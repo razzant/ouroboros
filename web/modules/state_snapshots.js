@@ -16,7 +16,7 @@ import { nextRevisionOrder } from './chat_timeline_order.js';
  * resolves to a request when the caller may read now. A periodic tick that
  * lands while a read is in flight is never queued: it resolves to null once
  * that read settles, so a caller that only needs some fresh read to have
- * landed (the boot prefetch before the socket opens) may await it. A forced
+ * landed may await it. A forced
  * caller shares ONE follow-up starting when the in-flight read settles — the
  * first forced caller receives that request, the others resolve to null once
  * the follow-up has applied or failed. Only listeners of the actual socket open can also join
@@ -60,6 +60,7 @@ export function createStateSnapshotSequencer(onApply, now = () => Date.now(), on
     let appliedGeneration = 0;
     // Newest applied body until a failed read or retire() clears it (late-mount seed).
     let latest = null;
+    let failed = false;  // it was a failed read that cleared it: a retired body is followed by a read, this one may not be
     let held = null;  // {revision, bindings}: the last full task_bindings map this page applied
     // The rooms (and the feed rows) of the last body that carried them: an open question its successor does not
     // vouch against stays in its room, with its row, for every reader (question_presentation.carryOpenQuestions),
@@ -116,7 +117,7 @@ export function createStateSnapshotSequencer(onApply, now = () => Date.now(), on
     const snapshots = {
         begin,
         retire() {
-            appliedGeneration = begin().generation; latest = null;
+            appliedGeneration = begin().generation; latest = null; failed = false;
             const previous = inflight;
             settle(previous?.request);
             previous?.controller.abort();
@@ -150,6 +151,7 @@ export function createStateSnapshotSequencer(onApply, now = () => Date.now(), on
                 const own = withBindings(data);  // the body as it came: the Project rows it carries itself
                 data = carryOpenQuestions(asked, heldFeed(asked, own));
                 latest = { data, dispatchOrder };
+                failed = false;
                 changed = true;
                 if (data?.rooms && Array.isArray(data.works)) {
                     const fed = Array.isArray(data.projects);
@@ -173,7 +175,7 @@ export function createStateSnapshotSequencer(onApply, now = () => Date.now(), on
                 if (!generation || generation <= appliedGeneration) return false;
                 appliedGeneration = generation;
                 latest = null;
-                changed = true;
+                changed = failed = true;
                 onUnavailable(request.requestedAt, generation, dispatchOrder);
                 return true;
             } finally {
@@ -182,6 +184,7 @@ export function createStateSnapshotSequencer(onApply, now = () => Date.now(), on
             }
         },
         latest: () => latest?.data ?? null,
+        failed: () => failed,
         latestSnapshot: () => latest,
         watch(watcher) {
             watchers.add(watcher);
@@ -189,6 +192,25 @@ export function createStateSnapshotSequencer(onApply, now = () => Date.now(), on
         },
     };
     return snapshots;
+}
+
+const LISTS_COMPLETE = ['supervisor_ready', 'works_complete', 'active_chat_activities_complete'];
+/** Whether a body may leave out a work that goes on, by the host's own word (an older host says nothing of it). */
+export const mayOmitWorks = (data) => LISTS_COMPLETE.some((said) => data[said] === false);
+
+const namesWork = (data) => Boolean(data?.works?.length || data?.active_chat_activities?.length || data?.running_count > 0 || data?.pending_count > 0);
+
+/** For a page left open: `look` at every state the page reads while something works, and once more after it stopped. A failed
+ *  read does not say that it stopped, nor does a body that may leave works out. `stands` answers whether the page itself
+ *  still shows a work. Answers the disposer. */
+export function whileWorking(snapshots, look, stands = () => false) {
+    let working = namesWork(snapshots.latest());
+    return snapshots.watch(() => {
+        const data = snapshots.latest(), before = working || stands();
+        if (!data) return;
+        working = namesWork(data) || (working && mayOmitWorks(data));
+        if (working || before) look();
+    });
 }
 
 /**

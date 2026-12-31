@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass, replace
 from typing import Any, Iterator
+from urllib.parse import urlencode
 
 from ouroboros import cli_interactive_wire as wire
 from ouroboros.cli_interactive_view import (
@@ -290,7 +291,8 @@ async def _read_question(session: Any, view: Any, ws: Any, key: QuizKey, ref: di
     task, quiz = key
     prior = view.questions.get(key)
     read_order = session.next_observation()
-    detail = await session.gateway.call("GET", wire.task_path(task))
+    # Older servers ignore quiz_id and can return a physical retry's full detail. Verify both ids below.
+    detail = await session.gateway.call("GET", wire.task_path(task) + "?" + urlencode({"quiz_id": quiz}))
     if not session.same(view, ws):
         raise wire.WireError("The room connection changed. No answer sent.")
     home = wire.mapping(wire.mapping(detail.get("question_rooms")).get(quiz))
@@ -359,7 +361,7 @@ def _can_retry(view: Any, key: QuizKey, quiz: dict, pending: PendingAnswer) -> b
             and delivery.get("state") == "owed" and not _no_retry(delivery))
 
 
-async def _post(session: Any, view: Any, key: QuizKey, pending: PendingAnswer, *, retry: bool = False) -> bool:
+async def _post(session: Any, view: Any, ws: Any, key: QuizKey, pending: PendingAnswer, *, retry: bool = False) -> bool:
     """True means a request owns the draft; False leaves it with the editor."""
     body, quiz = pending.body, pending.quiz
     refused = False
@@ -367,6 +369,11 @@ async def _post(session: Any, view: Any, key: QuizKey, pending: PendingAnswer, *
     try:
         receipt = await session.gateway.call("POST", "/api/decisions", body)
     except wire.WireError as exc:
+        if session.profile_lost(exc, view, ws):
+            # The local binding check precedes the write. Only an earlier press can still be outstanding.
+            if not retry:
+                view.answers.pop(key, None)
+            return False
         receipt = exc.payload
         refused = 400 <= exc.status < 500
         saved_pending = not refused and receipt.get("state") == "answered" and receipt.get("reason_code") in _OWED_ERRORS
@@ -381,7 +388,8 @@ async def _post(session: Any, view: Any, key: QuizKey, pending: PendingAnswer, *
             _unconfirmed(session, view, key, f"Answer not confirmed: {one(exc)}.")
             return True
     finally:
-        session.refresh_state()
+        if session.same(view, ws):
+            session.refresh_state()
     state = receipt.get("state")
     if (receipt.get("task_id", key[0]) != key[0]
             or receipt.get("decision_id", body["decision_id"]) != body["decision_id"]) or (
@@ -476,7 +484,7 @@ async def _retry(session: Any, view: Any, ws: Any, key: QuizKey, quiz: dict, pen
         return
     current = await _read_question(session, view, ws, key, pending.quiz, announce=True)
     if _can_retry(view, key, current, pending):
-        await _post(session, view, key, pending, retry=True)
+        await _post(session, view, ws, key, pending, retry=True)
         return
     if current.get("state") != "answered" and not _ordinary_closure(current):
         session.term.show_question(current, session.gateway.base_url, hint=False)
@@ -569,7 +577,7 @@ async def answer(session: Any, arg: str, draft: Draft | None, restore: RestoreDr
             submitted, keep = keep, None
             attempted = True
             try:
-                if not await _post(session, view, key, view.answers[key]):
+                if not await _post(session, view, ws, key, view.answers[key]):
                     keep = submitted
             except wire.WriteNotStarted:
                 # Only a verified pre-handoff cancellation returns custody of the unsent draft.

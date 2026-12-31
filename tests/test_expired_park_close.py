@@ -242,7 +242,7 @@ def test_a_parents_close_of_a_park_that_changed_is_withdrawn_and_the_parent_is_t
     assert sweep_cancel_intents(now=time.time() + 3600) == {CHILD: "expired_park_changed"}
     assert env.workers.RUNNING[CHILD]["attempt"] == 2 and not ci.active_intent(env.root, CHILD, include_close=True)
     [outcome] = drain_owner_entries(env.root, ROOT)
-    assert "not closed" in outcome["text"] and "ordinary Stop" in outcome["text"]
+    assert "not closed" in outcome["text"] and "An ordinary Stop can also end whatever that work runs now" in outcome["text"]
 
 
 def test_an_open_ordinary_stop_refuses_a_parents_close_and_keeps_its_own_custody(env, monkeypatch):
@@ -274,7 +274,7 @@ def test_an_ordinary_stop_beside_a_reserved_close_wins_and_unrelated_intents_sta
     assert ci.active_intent(env.root, CHILD, include_close=True)["request_id"] == "ci_olderbody"
     assert ci.active_intent(env.root, "other-task", include_close=True)["request_id"] == other["request_id"]
     assert ci.cancel_pending(env.root, CHILD)
-    assert ci.mark_intent_scope(env.root, "other-task", ci.SCOPE_CASCADE)  # any next write drops the Close row
+    ci.request_cancel(env.root, "other-task", source="agent_tool", scope=ci.SCOPE_CASCADE)  # any next write drops the Close row
     assert set(json.loads(path.read_text())["intents"]) == {CHILD, "other-task"}
     assert asked["request_id"] not in path.read_text()
 
@@ -438,7 +438,8 @@ def test_close_answers_name_terminal_and_pending_outcomes_separately(env, monkey
 
     token = "a" * 64
     monkeypatch.setattr(epc, "request_close", lambda *_a, **_k: {"ok": True, "request_id": "ci_x"})
-    answers = {}
+    answers, published = {}, []
+    monkeypatch.setattr(env.q, "publish_queue_snapshot", lambda reason="": published.append(reason))
     close_row = {"request_id": "ci_x", "source": ci.PARKED_CLOSE_SOURCE, "task_id": "t"}
     stop_row = {**close_row, "source": "http_single"}  # ``_close_replaced`` keeps the request id on the Stop
     for case, driven, record, intent in (
@@ -457,6 +458,7 @@ def test_close_answers_name_terminal_and_pending_outcomes_separately(env, monkey
         monkeypatch.setattr(ci, "active_intent", lambda *_a, intent=intent, **_k: intent)
         response = task_close.close_expired_response("t", token)
         answers[case] = (response.status_code, json.loads(response.body))
+    assert published == ["close_answered"] * len(answers)  # before every answer: a member may have ended whatever it says
     kept = (200, {"ok": True, "task_id": "t", "request_id": "ci_x", "reason_code": "result_kept"})
     assert answers["kept-alone"] == kept and answers["late-kept-read"] == kept
     assert answers["closed"] == answers["closed-read"] == (200, {"ok": True, "task_id": "t", "request_id": "ci_x"})
@@ -467,6 +469,22 @@ def test_close_answers_name_terminal_and_pending_outcomes_separately(env, monkey
         assert "made no change" not in body["error"]
     for case in ("cancelled-elsewhere", "status-unread"):  # this driver found it ended by another hand
         assert answers[case][0] == 409 and answers[case][1]["reason_code"] == epc.CHANGED, answers[case]
+
+
+def test_a_close_is_answered_once_the_saved_queue_has_lost_the_row(env, monkeypatch):
+    """Activity reads the saved queue once, on that answer, and the tick writes it only later: the closed row stayed
+    in its list until the page was opened again (a Stop's answer: ``test_cancel_queue_integration``)."""
+    from ouroboros.gateway import task_close
+    from ouroboros.queue_observation import load_queue_document
+    from supervisor import queue_publication
+
+    def listed():
+        return [row["id"] for row in load_queue_document(env.root)["pending"]]
+
+    token = _offer(env, _helper(env))["close_expired"]
+    assert env.q.persist_queue_snapshot(reason="a_parked_helper") is True and listed() == [CHILD]
+    monkeypatch.setattr(queue_publication, "tick_publisher_alive", lambda publisher=None: True)  # a running loop
+    assert task_close.close_expired_response(CHILD, token).status_code == 200 and listed() == []
 
 
 def test_an_unread_close_outcome_answers_retry_never_closed_or_nothing_closed(env, monkeypatch):
@@ -1186,7 +1204,7 @@ def test_an_inline_presence_parent_hears_its_reminder_and_outcome_through_its_ow
     epc._remind(env.q, CHILD, task, turn, (str(env.root), CHILD), marker)
     assert task.get("_expired_park_notice") == marker
     [reminder] = drain_owner_entries(env.root, turn)
-    assert token in reminder["text"]
+    assert token in reminder["text"] and "Without close_expired that call asks for an ordinary Stop" in reminder["text"]
     assert record_parent_close(env.root, CHILD, token, requester=turn)[1]  # its own cancel_task(close_expired=...)
     assert env.q.drive_cancel_intent_scope(CHILD) == "cancelled"
     texts = [entry["text"] for entry in drain_owner_entries(env.root, turn)]

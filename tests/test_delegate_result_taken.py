@@ -750,6 +750,7 @@ def test_a_held_task_is_decided_by_a_later_ordinary_pass_once_its_hold_ends(back
 
     write_task_result(backlog.root, "proj", "running", root_task_id="proj", parent_task_id="", delegation_role="root")
     backlog.settle("kid-1", parent="proj", runs=3)  # settled while its root still runs
+    backlog.queue()  # preparing the three legacy runs can outlast the queue's liveness stamp
     backlog.first()
     walked = backlog.walked()
     assert backlog.sent() == [] and backlog.waiting() == ["kid-1"]

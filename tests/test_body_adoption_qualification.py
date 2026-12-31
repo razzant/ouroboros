@@ -324,17 +324,48 @@ def test_bound_evolution_runs_its_forced_gate_selected_and_waits_on_no_publicati
     assert body_adoption.authorize(scene.ctx, sha, reason="evo")["tests"]["tier"] == "selected"
 
 
-def test_cyber_pro_unreviewed_commits_keep_the_full_route(scene, monkeypatch):
+def test_cyber_pro_adopts_without_qualifying_tests_and_says_so(scene, monkeypatch):
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
     sha = candidate_commit(scene.candidate, files=A_GOOD)  # never recorded as reviewed: Cyber Pro's exception
     scene.ctx._commit_test_request = dict(DEFAULTS)
     scene.qualify()
-    assert scene.ctx._preflight_test_proof.tier == "selected"
-    scene.refused(sha, "no qualifying test run")
+    assert scene.ctx._preflight_test_proof.tier == "selected"  # which qualifies only a reviewed delta
+    tests = body_adoption.authorize(scene.ctx, sha, reason="adopt")["tests"]
+    assert "no qualifying test run" in tests["missing"] and "tier" not in tests
+    assert "without qualifying tests" in body_adoption.tests_text(tests)
+    body_adoption.abandon(scene.data, "test")
 
     assert pr.run_hermetic_pytest(scene.candidate, ctx=scene.ctx) is None  # the full battery of exactly that commit
     handoff = body_adoption.authorize(scene.ctx, sha, reason="adopt")
     assert handoff["tests"]["tier"] == "full" and handoff["unreviewed_commits"] == [sha]
+    assert body_adoption.tests_text(handoff["tests"]) == ""
+
+
+def test_a_floor_test_red_on_this_computer_stops_no_adoption_and_a_break_of_the_candidates_own_does(
+        tmp_path, monkeypatch, receipt_python):  # noqa: F811
+    """A person's computer fails a required test on the clean version too: their change is still adopted, by name."""
+    monkeypatch.setitem(SUITE, "tests/test_floor.py", "def test_floor():\n    assert False, 'this computer'\n")
+    scene = Scene(tmp_path, monkeypatch, receipt_python)
+    sha, error = scene.commit(A_GOOD, full_tests=True, test_reason="broad impact", real=True)
+    assert error is None, error
+    [record] = scene.records(preflight_receipts.RECEIPT_SCHEMA)
+    red = {"starts": [scene.old], "before": ["tests/test_floor.py::test_floor"]}
+    assert record["result"] == preflight_receipts.NO_NEW_RED and record["not_this_change"] == red
+    for source, authorize in (("proof", lambda: body_adoption.authorize(scene.ctx, sha, reason="adopt")["tests"]),
+                              ("receipt", lambda: body_adoption.authorize_for_task(scene.data, "root-qualify", sha, "evo")
+                               and body_adoption.read(scene.data)["tests"])):
+        tests = authorize()
+        assert (tests["tier"], tests["source"], tests["not_this_change"]) == ("full", source, red)
+        assert "tests/test_floor.py::test_floor" in body_adoption.tests_text(tests)
+        body_adoption.abandon(scene.data, "test")
+    # What was red before the commit says nothing of a serving body that moved since.
+    gaps = []
+    assert preflight_qualification.receipt_for_commit(scene.data, scene.candidate, sha, gaps=gaps, onto="0" * 40) == {}
+    assert "red before it" in gaps[0]
+
+    broken, error = scene.commit({"ouroboros/mod_a.py": "GEN = ''\n"}, real=True)
+    assert "this change broke 1 test" in error and error.index("test_mod_a.py::test_a") < error.index("test_floor.py::test_floor")
+    scene.refused(broken, "no qualifying test run")
 
 
 def test_a_selected_adoption_switches_and_settles_but_publishes_neither_branch_nor_tag(scene, monkeypatch, tmp_path):

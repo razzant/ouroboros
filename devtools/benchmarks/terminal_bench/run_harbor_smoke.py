@@ -26,16 +26,18 @@ from devtools.benchmarks.common.manifests import (
 )
 from devtools.benchmarks.common.model_slots import (
     fixed_model_actor_snapshot,
+    read_benchmark_settings,
 )
 from devtools.benchmarks.common.result_index import task_result_row, write_result_index
 from devtools.benchmarks.common.run_roots import (
-    default_settings_path,
+    caller_settings_path,
     assert_file_output_outside_repo,
     assert_outside_repo,
     repo_root_from_devtools,
     run_root as default_run_root,
     safe_join_under,
 )
+from devtools.benchmarks.terminal_bench.container_profile import launch_models, lent_settings, trial_evidence, trial_metadata
 
 
 AGENT_IMPORT = "devtools.benchmarks.terminal_bench.harbor_installed_agent:OuroborosTerminalBenchAgent"
@@ -110,7 +112,7 @@ def harbor_command(
         "--agent-import-path",
         AGENT_IMPORT,
         "--model",
-        f"ouroboros-{model.replace('/', '-')}",
+        f"ouroboros-{str(opts.get('typed_model') or model).replace('/', '-')}",  # Harbor's record: as asked for
         "--agent-kwarg",
         f"ouroboros_model={model}",
         "--agent-kwarg",
@@ -125,6 +127,8 @@ def harbor_command(
     ]
     if host_settings_path:
         cmd.extend(["--agent-kwarg", f"host_settings_path={host_settings_path}"])
+        if not opts.get("host_settings_named", True):
+            cmd.extend(["--agent-kwarg", "host_settings_named=false"])
     cmd.extend(
         [
             "--agent-setup-timeout-multiplier",
@@ -170,6 +174,13 @@ def direct_trial_results(job_dir: pathlib.Path) -> Iterator[tuple[str, bytes | N
         except (OSError, ValueError):
             raw = None
         yield trial, raw
+
+
+def _json_or_none(raw: bytes | None) -> Any:
+    try:
+        return None if raw is None else json.loads(raw)
+    except ValueError:
+        return None
 
 
 def _own_harbor_result(run_root: pathlib.Path, job_name: str) -> pathlib.Path:
@@ -404,15 +415,7 @@ def main() -> int:
 
     repo_root = repo_root_from_devtools()
     effective_light = str(args.ouroboros_light_model or "").strip() or args.model
-    child_env = dict(os.environ)
-    fixed_actor = fixed_model_actor_snapshot(
-        args.model,
-        light_model=effective_light,
-        target=child_env,
-        target_is_env=True,
-    )
-    actor_slots = fixed_actor["model_slots"]
-    settings_path = pathlib.Path(args.settings_path).expanduser() if args.settings_path else default_settings_path()
+    settings_path = caller_settings_path(args.settings_path)
     run_root = assert_outside_repo(
         pathlib.Path(args.run_root).expanduser() if args.run_root else default_run_root("terminal_bench"),
         repo_root,
@@ -426,20 +429,22 @@ def main() -> int:
     job_name = generated_job_name()
     invocation_manifest_path = safe_join_under(run_root, f"run_manifest.{job_name}.json")
     own_job_dir = safe_join_under(run_root, job_name)
-    cmd = harbor_command(
-        task_names=actual_include_filters,
-        model=actor_slots["OUROBOROS_MODEL"],
-        run_root=run_root,
-        dataset=args.dataset,
-        harbor_bin=args.harbor_bin,
-        n_tasks=effective_n_tasks,
-        n_concurrent=args.n_concurrent,
-        k=args.k,
-        agent_setup_timeout_multiplier=args.agent_setup_timeout_multiplier,
-        environment_build_timeout_multiplier=args.environment_build_timeout_multiplier,
-        light_model=actor_slots["OUROBOROS_MODEL_LIGHT"],
-        options={"force_build": args.force_build, "host_settings_path": str(settings_path), "job_name": job_name},
-    )
+    launch = {
+        "task_names": actual_include_filters,
+        "run_root": run_root,
+        "dataset": args.dataset,
+        "harbor_bin": args.harbor_bin,
+        "n_tasks": effective_n_tasks,
+        "n_concurrent": args.n_concurrent,
+        "k": args.k,
+        "agent_setup_timeout_multiplier": args.agent_setup_timeout_multiplier,
+        "environment_build_timeout_multiplier": args.environment_build_timeout_multiplier,
+        "options": {"force_build": args.force_build, "host_settings_path": str(settings_path),
+                    "host_settings_named": bool(args.settings_path), "job_name": job_name,
+                    "typed_model": args.model},
+    }
+    # The record of the run begins with the names as typed; the settings are read once it exists.
+    cmd = harbor_command(model=args.model, light_model=effective_light, **launch)
     ledger_output = (
         assert_file_output_outside_repo(pathlib.Path(args.ledger_output), repo_root)
         if args.ledger_output
@@ -484,6 +489,22 @@ def main() -> int:
             },
         },
     )
+    child_env = dict(os.environ)
+    try:
+        host_settings = lent_settings(read_benchmark_settings(settings_path), named=bool(args.settings_path))
+        # With a single provider's own key the container's server respells Main, Light and Fallbacks and leaves
+        # the other fixed roles and the roster as typed, so one model gets one name in every role: the one it uses.
+        served_model, served_light = launch_models(args.model, effective_light, host_settings, child_env, {})
+        fixed_actor = fixed_model_actor_snapshot(
+            served_model, light_model=served_light, target=child_env, target_is_env=True,
+            roster_default=host_settings.get("OUROBOROS_SUBAGENTS"),
+        )
+    except (ValueError, OSError, RuntimeError) as exc:
+        with finalize_run_manifest(manifest_path, manifest, outcome="refused", exit_code=1) as final:
+            final["refusal"] = {"stage": "fixed_model_actor", "reason": str(exc), "exit_code": 1}
+        print(f"[run_harbor_smoke] REFUSED: {exc}", file=sys.stderr)
+        return 1
+    actor_slots = fixed_actor["model_slots"]
     manifest["model_slots"] = {
         key: actor_slots[key]
         for key in (
@@ -494,6 +515,10 @@ def main() -> int:
     }
     manifest["available_subagents"] = fixed_actor["available_subagents"]
     manifest["harness"]["fixed_model_actor"] = fixed_actor
+    cmd = harbor_command(model=served_model, light_model=served_light, **launch)
+    # This launcher always generates one unpinned seat. Preserve its delivery on Harbor resume too.
+    cmd.extend(["--agent-kwarg", f"fixed_review_delivery={fixed_actor['review_pool'][0]['delivery']}"])
+    manifest["official_command"] = cmd
     if not actual_include_filters:
         manifest["requested_count"] = effective_n_tasks
     manifest["output_paths"]["manifest"] = str(invocation_manifest_path)
@@ -585,6 +610,9 @@ def main() -> int:
                     manifest["output_paths"]["harbor_result"] = str(harbor_result)
                     manifest["observed_task_ids"] = (
                         [str(item["instance_id"]) for item in observed_outcomes] if not parse_errors else []
+                    )
+                    manifest["server_evidence"] = trial_evidence(
+                        trial_metadata(_json_or_none(raw)) for _trial, raw in direct_trial_results(own_job_dir)
                     )
                     manifest["official_result_summary"] = {
                         "result_path": str(harbor_result),

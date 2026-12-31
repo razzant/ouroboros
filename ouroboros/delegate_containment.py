@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import logging
 import pathlib
+import time
+from concurrent.futures import wait
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
@@ -230,6 +232,30 @@ def hold_to_grant(drive_root: Any, gateway: Any, entry: Any, detail: Dict[str, A
         log.warning("Rights floor of delegated run %s unread this beat", entry.run_id, exc_info=True)
         return False
     return True
+
+
+def hold_found_runs(body: Any) -> None:
+    """After the body's shared pass, answered or not: the details that runs a new body found working still owe the check
+    above. One after another, for a beat, on the connection the pass leaves idle: all at once, or beside a pass, they kept
+    a slow engine from answering. The last one begun has a beat of its own, so that the next pass finds that connection
+    idle too. A failed one ends the round, and the next begins with another run."""
+    from ouroboros.delegate_custody_current import run
+    from ouroboros.delegate_feed import _TICK_SEC
+
+    until, due = time.monotonic() + _TICK_SEC, body._ungranted if body._compact_wait else {}
+    if wait(body._holding, _TICK_SEC).not_done:  # the last one begun comes first; a wait may end before its beat (Windows)
+        return
+    for run_id in list(due):
+        entry = run(body.root, run_id)
+        if entry is None or entry.settled or entry.terminal_source:
+            due.pop(run_id, None)
+        elif time.monotonic() >= until or not body.active:
+            return
+        elif not body.unobservable(entry):
+            due[run_id] = due.pop(run_id, None)  # to the end of the line, until its detail was held to its grant
+            body._holding = (body._read(entry),)
+            if wait(body._holding, _TICK_SEC).not_done or run_id in due:
+                return
 
 
 def home_nested_under_operator_home(detail: Dict[str, Any]) -> bool:

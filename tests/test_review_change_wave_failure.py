@@ -206,6 +206,8 @@ def test_a_service_error_after_reservation_keeps_its_cause_and_the_unknown_outco
     notes = _notes(record)
     assert len(notes) == 1 and notes[0]["block_reason"] == "infra_failure"
     assert "Review service returned an error" in notes[0]["reported_cause"] and STAGE in notes[0]["reported_cause"]
+    # The recorded cause stands alone: no provider key is blamed and no paid retry is advised.
+    assert "OPENROUTER" not in notes[0]["reported_cause"] and "retry" not in notes[0]["reported_cause"].lower()
     # Custody recorded these reserved seats as lost (outcome unknown, never re-sent): the note rewrites none of them.
     assert {(row["status"], row["operation_state"]) for row in record["rows"]} == {("in_flight", "custody_lost")}
     assert record["state"] == "settled" and record["verdict"]["aggregate"] == "QUORUM_FAILED"

@@ -1,5 +1,5 @@
 """A REAL root actor fails on a provider refusal while its post-task synthesis
-is still open (#1110/#1011): the Main card reads the outcome first ("Failed")
+is still open (#1110/#1011): the Main card reads the outcome first ("Stopped")
 and "Finalizing…" only as the secondary phase — live, after a reload, after a
 real WebSocket reconnect and on a narrow light page — then settles once.
 
@@ -55,7 +55,7 @@ STATE_JS = """tid => {
 }"""
 HOLDING_JS = """tid => { const c = document.querySelector(`#chat-messages .chat-live-card[data-task-id="${tid}"]`);
     const chip = c?.querySelector('[data-live-phase]'), s = c?.querySelector('[data-live-phase-secondary]');
-    return Boolean(c && chip.textContent === 'Failed' && !s.hidden && s.textContent === 'Finalizing…'); }"""
+    return Boolean(c && chip.textContent === 'Stopped' && !s.hidden && s.textContent === 'Finalizing…'); }"""
 SETTLED_JS = """tid => { const c = document.querySelector(`#chat-messages .chat-live-card[data-task-id="${tid}"]`);
     const s = c?.querySelector('[data-live-phase-secondary]');
     return Boolean(c && c.dataset.finished === '1' && s.hidden); }"""
@@ -150,10 +150,10 @@ def _holding(page, task_id, stage):
     state = page.evaluate(STATE_JS, task_id)
     # Outcome owns the chip; the running finalization is only the secondary fact.
     assert state["count"] == 1 and state["finished"] == "0", (stage, state)
-    assert state["chip"] == "Failed" and not state["chipHidden"], (stage, state)
-    # The outcome keeps its failed dot in its red body; the running finalization moves nothing beside it.
-    assert (state["mark"], state["tone"]) == ("dot/failed", "failed"), (stage, state)
-    assert state["label"] == "Task status: Failed, Finalizing…", (stage, state)
+    assert state["chip"] == "Stopped" and not state["chipHidden"], (stage, state)
+    # The outcome keeps its neutral dot in its calm body; the running finalization moves nothing beside it.
+    assert (state["mark"], state["tone"]) == ("dot/neutral", "neutral"), (stage, state)
+    assert state["label"] == "Task status: Stopped, Finalizing…", (stage, state)
     # The name stays the task's own; the outcome is never smuggled into it.
     assert state["title"] == TITLE, (stage, state)
     assert page.locator(CARD.format(task_id) + " [data-live-phase-secondary]").is_visible(), stage
@@ -203,7 +203,7 @@ def test_failed_root_reads_failed_then_finalizing(wait_clone, tmp_path, monkeypa
                     assert task_id, created
                     # The held chooser call IS the open synthesis: the early final already left.
                     assert gate.arrived.wait(180), (model.kinds(), oracle.task_result(task_id))
-                    # The worker's own (forked) row already settled Failed; the canonical
+                    # The worker's own (forked) row already settled failed; the canonical
                     # row stays live until task_done, and carries the open checkpoint.
                     canonical, forked = _rows(oracle, task_id)
                     facts["held_rows"] = {"canonical": _brief(canonical), "forked": _brief(forked)}
@@ -258,12 +258,12 @@ def test_failed_root_reads_failed_then_finalizing(wait_clone, tmp_path, monkeypa
                     desk.wait_for_function(SETTLED_JS, arg=task_id, timeout=60000)
                     desk.wait_for_function(HEADER_IDLE_JS, timeout=60000)
                     facts["settled"] = state = desk.evaluate(STATE_JS, task_id)
-                    assert state["count"] == 1 and state["chip"] == "Failed" and state["secondary"] == "", state
+                    assert state["count"] == 1 and state["chip"] == "Stopped" and state["secondary"] == "", state
                     assert state["title"] == TITLE, state
-                    assert state["label"] == "Task status: Failed", state
+                    assert state["label"] == "Task status: Stopped", state
                     facts["phase_log"] = log = desk.evaluate("window.__phaseLog")
                     assert desk.evaluate("window.__proofCard.isConnected"), "the card was replaced, not settled"
-                    assert {chip for chip, _second, _finished in log} <= {"Failed"}, log
+                    assert {chip for chip, _second, _finished in log} <= {"Stopped"}, log
                     finished = [f for _c, _s, f in log]
                     assert "1" in finished and "0" not in finished[finished.index("1"):], log
                     # Provider death preserves intermediate work as a host incident,
@@ -281,7 +281,7 @@ def test_failed_root_reads_failed_then_finalizing(wait_clone, tmp_path, monkeypa
                     desk.wait_for_function(SETTLED_JS, arg=task_id, timeout=60000)
                     desk.wait_for_function(HEADER_IDLE_JS, timeout=60000)
                     facts["settled_reload"] = again = desk.evaluate(STATE_JS, task_id)
-                    assert again["chip"] == "Failed" and again["secondary"] == "" and again["count"] == 1, again
+                    assert again["chip"] == "Stopped" and again["secondary"] == "" and again["count"] == 1, again
                     assert again["title"] == TITLE, again
                     desk_ctx.close()
                 finally:

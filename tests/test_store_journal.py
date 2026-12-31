@@ -12,6 +12,7 @@ import threading
 import pytest
 
 from ouroboros import store, store_checkpoint, store_import, store_switch, usage_store
+from tests._workspace_git import stub_switch_target
 from tests.test_store import publish
 
 
@@ -329,8 +330,7 @@ def test_a_door_reset_hands_every_store_off_out_of_wal_first(tmp_path, monkeypat
     assert [store.wal_file(path) for path in paths] == [wal, wal]
     if not wal:
         monkeypatch.setattr(store, "prepare_handoff", lambda *a, **k: pytest.fail("rollback journals need no handoff"))
-    monkeypatch.setattr(store_switch, "switch_needs",
-                        lambda *_: {"facts": False, "money": False, "handles": False, "dialogue": dialogue})
+    stub_switch_target(monkeypatch, {"ouroboros/dialogue_store.py": None} if dialogue else {})
     monkeypatch.setattr(store_switch, "rev_parse", lambda _repo, _ref: "0" * 40)
     seen = []
 
@@ -361,7 +361,7 @@ def test_a_reset_that_changed_nothing_hands_the_stores_back(tmp_path, monkeypatc
     publish(tmp_path)
     with store.open_store(tmp_path, write=True) as txn:
         txn.set_meta("retained", 1)
-    monkeypatch.setattr(store_switch, "switch_needs", lambda *_: {"facts": False, "money": False})
+    stub_switch_target(monkeypatch)
     handed = os.path.abspath(store.store_path(tmp_path))
 
     class Refused(Exception):
@@ -401,7 +401,7 @@ def test_a_store_that_cannot_hand_off_refuses_the_door_reset(tmp_path, monkeypat
         raise store.StoreBusy("store checkpoint busy at handoff", reason="contention")
 
     monkeypatch.setattr(store, "prepare_handoff", busy)
-    monkeypatch.setattr(store_switch, "switch_needs", lambda *_: {"facts": False, "money": False})
+    stub_switch_target(monkeypatch)
     handed = os.path.abspath(store.store_path(tmp_path))
     store._HANDED_OFF.add(handed)  # a store the refused door had already handed off
     ok, message, deferred = store_switch.switch_or_reset(
@@ -1029,6 +1029,45 @@ def test_boot_prepares_existing_child_stores_before_lazy_consumers(tmp_path, mon
         assert dialogue_store.meta(root, "cutover") is not None
         with usage_store.read(root) as txn:
             assert txn.meta("import")["status"] == "completed"
+
+
+@pytest.mark.parametrize("changed", ["tier", "unpacker", "cut", "no_wal"])
+def test_a_start_walks_the_child_drives_again_only_where_it_is_due(tmp_path, monkeypatch, changed):
+    """Where WAL may be shared the walk is done once, not at every restart or update, and again when this runtime locks
+    another way, carries another unpacker or the walk was cut. A runtime that may not share WAL walks at every start:
+    whatever another one left in WAL is out of it before any reader of a child."""
+    from ouroboros import dialogue_store, evidence_packs as packs, store_journal
+
+    mode = ["WAL"]
+    monkeypatch.setattr(store, "_journal_mode", lambda *_: mode[0])
+    child = tmp_path / "task_drives" / "child"
+    stores = _three_stores(child)
+    packs.packs_dir(child).mkdir(parents=True)
+
+    def start(body="a" * 40):
+        return store_import.ensure_current_store(tmp_path, body_sha=body, initialize_journal=True)["children_walked"]
+
+    assert start() and not start() and not start("b" * 40)
+    if changed == "no_wal":
+        mode[0] = "PERSIST"
+    elif changed == "tier":  # to a disk without kernel locks, where no store shares WAL, and back
+        mode[0] = "PERSIST"
+        with monkeypatch.context() as patch:
+            patch.setattr(packs, "index_tier", lambda _root: store.TIER_NAME)
+            assert start()
+        mode[0] = "WAL"
+    else:
+        monkeypatch.setattr(packs, "_UNPACKER_SOURCE", packs._README_SOURCE)
+    store.close_connections()
+    if changed == "cut":
+        with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+            patch.setattr(store_journal, "root_stores", lambda _drive: (_ for _ in ()).throw(KeyboardInterrupt))
+            start()
+    assert start()
+    assert any(map(store.wal_file, stores)) is (changed in ("unpacker", "cut")) and dialogue_store.meta(child, "cutover") is not None
+    assert (packs.packs_dir(child) / packs.UNPACKER_NAME).read_bytes() == (
+        pathlib.Path(packs.__file__).with_name(packs._UNPACKER_SOURCE).read_bytes())
+    assert start() is (changed == "no_wal")
 
 
 @pytest.mark.parametrize("mode", ["PERSIST", "WAL"])

@@ -76,7 +76,7 @@
     box-sizing: content-box;
     max-width: min(var(--document-reader-measure), calc(100% - 2 * var(--space-5)));
 }
-.library-tools [data-library-view] { font-family: var(--font-sans); }
+.library-sheet .ui-segment { font-family: var(--font-sans); }
 .library-bar, .library-find, .library-actions {
     display: flex;
     align-items: center;
@@ -136,21 +136,33 @@
 }
 @container library (max-width: 22rem) {
     .library-find > .ui-search { flex-basis: 100%; }
-    .library-bar { gap: var(--space-1); }
+    .library-bar .library-actions { width: 100%; }
+    .library-bar [data-library-find] { margin-inline-start: auto; }
 }
-html[data-pointer="coarse"] :is(.library-body, .library-panel) { --control-h: var(--touch-target-min); }
-.library-full {
+html[data-pointer="coarse"] .library-sheet { --control-h: var(--touch-target-min); }
+/* One native sheet over Logs. Expansion hides the list but never remounts the article. */
+.library-sheet { --document-reader-size: 84rem; }
+@media (max-width: 620px) {
+    .library-sheet[open] { height: var(--vvh); }
+    .library-tools:has(.library-find:not([hidden])) .library-bar { display: none; }
+    .library-find { margin-top: 0; }
+}
+.library-head {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    padding: calc(var(--space-3) + var(--inset-top)) var(--space-4) var(--space-3);
+}
+.library-head [data-library-exit] { margin-inline-start: auto; }
+.library-sheet.library-full[open] {
     position: fixed;
     inset: 0;
     margin: 0;
     width: 100%;
-    height: 100%;
     height: var(--vvh);
-    max-width: none;
     max-height: none;
-    overflow: hidden;
-    border: 0;
-    background: var(--bg-primary);
-    color: var(--text-primary);
+    border-radius: 0;
     padding: max(var(--inset-top), var(--window-chrome-row, 0px)) var(--inset-right) 0 var(--inset-left);
 }
+.library-full .library-head, .library-full .section-shell[data-section-view] > .library-list { display: none; }
+.library-full .library-body .section-shell[data-section-view] { grid-template-columns: minmax(0, 1fr); }

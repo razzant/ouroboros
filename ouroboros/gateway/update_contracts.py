@@ -10,6 +10,23 @@ except ImportError:  # pragma: no cover - CI supports Python 3.10.
     from typing_extensions import Literal, NotRequired, TypedDict  # type: ignore[assignment]
 
 
+class DuplicateLocalCommit(TypedDict):
+    """A local commit the official history may already hold: a lead, no proof that the official version still has it."""
+
+    sha: str
+    subject: str  # the commit's own title, untrusted text; a long one is cut
+    kind: Literal["patch", "subject_time"]  # Git finds a matching patch, or only the title and author time match
+    official_sha: NotRequired[str]  # the one official commit with that title and time, no proof of a matching patch
+
+
+class DuplicateLocalCommits(TypedDict):
+    """Both histories of a conflicting update compared. Advice: no strategy or refusal depends on it."""
+
+    scan: Literal["ok", "partial", "unavailable"]  # only after ok do empty matches mean that none was found
+    matches: List[DuplicateLocalCommit]
+    omitted: NotRequired[int]  # matches found but not listed
+
+
 class UpdateMergePlan(TypedDict, total=False):
     """Exact, channel-bound merge plan shared by preflight and apply responses."""
 
@@ -32,6 +49,7 @@ class UpdateMergePlan(TypedDict, total=False):
     doc_conflict_paths: List[str]
     hot_code_paths: List[str]
     recommended_strategy: Literal["auto_merge", "assisted"]
+    duplicate_local_commits: DuplicateLocalCommits  # only in the preflight of a conflicting update
 
 
 class UpdatePreflightRequest(TypedDict, total=False):
@@ -62,6 +80,14 @@ class UpdateApplySuccessResponse(TypedDict):
     keep_branch: NotRequired[str]
 
 
+class ActiveWriter(TypedDict):
+    """A turn still registered at the drain deadline. The dictionary key is its activity id."""
+
+    kind: Literal["direct_chat", "presence", "unknown"]
+    chat_id: NotRequired[int]
+    executor: NotRequired[Literal["inline_call", "inline_degraded"]]
+
+
 class UpdateApplyErrorResponse(TypedDict):
     error: str
     outcome: NotRequired[Literal["not_applied", "rolled_back"]]
@@ -74,6 +100,7 @@ class UpdateApplyErrorResponse(TypedDict):
     rescue_path: NotRequired[str]  # Local snapshot location; its copy may be incomplete if the update was refused.
     keep_branch: NotRequired[str]
     blockers: NotRequired[List[str]]
+    active_writers: NotRequired[Dict[str, ActiveWriter]]
     rolled_back: NotRequired[bool]
     rollback: NotRequired[str]
     restart_required: NotRequired[bool]
@@ -154,6 +181,7 @@ class UpdateStatusReadyOutbound(TypedDict):
 
 
 __all__ = [
+    "DuplicateLocalCommit", "DuplicateLocalCommits",
     "UpdateMergePlan", "UpdatePreflightRequest", "UpdatePreflightResponse", "UpdateApplyRequest",
     "UpdateApplySuccessResponse", "UpdateApplyErrorResponse", "UpdateDescriptionRequest", "UpdateDescriptionResponse",
     "UpdateDescriptionLatestResponse", "UpdateDescriptionErrorResponse", "UpdateProgressChangedOutbound",

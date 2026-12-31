@@ -8,8 +8,9 @@ import { computersLead, LOCAL, NEW_SESSIONS_KEY, ORDER_SENTENCE, THIS_COMPUTER, 
 import { controlIcon } from './page_icons.js';
 import { ENGINE_CONNECTIONS_KEY, engineDetails, computerHeads, engineConnectionRows, enginePath, engineTitle,
     mountEnginePage, parseEnginePath, readComputerFacts, removedOwedLine } from './settings_engine_connections.js';
-import { DAEMON_STATES_STOPPED, claudexorStatus } from './claudexor_status_store.js';
+import { DAEMON_STATES_STOPPED, claudexorStatus, enginePhase } from './claudexor_status_store.js';
 import { daemonAnswered } from './harness_accounts.js';
+import { fmt } from './i18n.js';
 import { commitSetting, doorSign, outcomeLine } from './settings_controls.js';
 import { registerSettingsPage } from './settings_pages.js';
 import { HAND_WRITTEN } from './settings_rows.js';
@@ -47,8 +48,9 @@ export function localEngineWords(payload, { asked = false } = {}) {
     if (daemon.ownership_problem) return 'Built-in · Not managed here';
     if (runtime === 'installing') return 'Built-in · Preparing';
     if (runtime === 'error') return 'Built-in · Needs repair';
-    if (daemon.servingMode === 'recovery_only') return 'Built-in · Recovery only';
+    if (enginePhase(payload) === 'recovers') return 'Built-in · Recovering';
     if (daemonAnswered(payload)) return 'Built-in · Ready';
+    if (enginePhase(payload) === 'silent') return 'Built-in · Not answering';
     if (daemon.state === 'not_provisioned') return 'Built-in · Not set up';
     if (DAEMON_STATES_STOPPED.includes(String(daemon.state || ''))) return 'Built-in · Not running';
     return 'Built-in · Status unknown';
@@ -169,7 +171,7 @@ export function createComputersList(card, { api = apiClient, reread = () => {} }
         },
         say(note, added = '', warning = '') {
             reveal = added;
-            setResult(find('[data-engine-result]'), warning ? { text: `${note} ${warning}`, tone: 'warn' } : { text: note, tone: 'ok' });
+            setResult(find('[data-engine-result]'), warning ? { text: fmt('{note} {warning}', { note, warning }), tone: 'warn' } : { text: note, tone: 'ok' });
         },
         dispose() { gone = true; card.removeEventListener('click', onClick); },
     };
@@ -189,9 +191,9 @@ function mountList(container, { ctx = {} }) {
         if (gone) return;
         if (document) computers.paint(document); else computers.paint();
     }
-    // This Mac's word from the shared accounts store as it stands: a subscriber that is never a visible surface arms no
-    // poll and asks the engine nothing.
-    const paintLocal = (view = {}) => computers.paintLocal(view.snapshot || store.snapshot || {},
+    // This Mac's word from the shared accounts store as it stands, none from a lost status: a subscriber that is never
+    // a visible surface arms no poll and asks the engine nothing.
+    const paintLocal = (view = {}) => computers.paintLocal((!store.error && (view.snapshot || store.snapshot)) || {},
         { asked: Boolean(store.everSettled || store.loading) });
     const offStore = store.subscribe(paintLocal, { visible: () => false });
     const onClick = (event) => {

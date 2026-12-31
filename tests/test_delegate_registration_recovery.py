@@ -16,7 +16,7 @@ from ouroboros import delegate_workspace_hold as hold
 from ouroboros.gateways.claudexor import ClaudexorUnavailable
 from tests._bound_registration import binding, release
 from tests._delegated_transport_shared import _owned_gateway_uses_each_test_transport  # noqa: F401 -- autouse
-from tests.test_delegate_shared_registration import WAIT, _owed, _rows, _start, w  # noqa: F401 -- shared fixture
+from tests.test_delegate_shared_registration import WAIT, WORK_REF, Engine, _finish, _owed, _rows, _start, w  # noqa: F401 -- shared fixture
 
 
 def _answers(env, monkeypatch, *plan):
@@ -84,18 +84,41 @@ def test_a_release_applied_before_its_answer_was_lost_repeats_as_absent_without_
     assert w.engine.projects == {str(w.root): "prj-2"} and _owed(w.root) == ["prj-2"], "only B's live one stays owed"
 
 
-def test_a_repeat_refused_while_the_engine_works_keeps_the_mark_and_later_releases_once(w, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("engine_ref", [None, WORK_REF], ids=["own", "forwarded"])
+def test_a_repeat_refused_over_work_in_the_folder_ends_the_doubt_on_this_computers_engine_only(w, monkeypatch, engine_ref):  # noqa: F811
+    """The first release's answer was lost, and the engine finds a run in the folder at the repeat. This computer's
+    engine takes requests as they come: the first one had its turn and removed nothing, so both marks go and a start on
+    the folder runs under the same registration instead of being refused until that other run ends. Through a forward the
+    first request may still arrive once the work ended, on a registration in use again: both marks stay."""
+    w.use(Engine(engine_ref=engine_ref))
     working = ClaudexorUnavailable("project_has_active_run", "a run works there", status_code=409)
-    removed = _answers(w, monkeypatch, "lost", working)
-    _a_creator_loses_its_release_answer(w)
+    clock = [0.0]
+    monkeypatch.setattr(policy, "_now", lambda: clock[0])
+    removed = _answers(w, monkeypatch, "lost", working, *([working] * 3 if engine_ref else []))
+    folder, facts = str(w.root), policy.engine_facts(w.engine)
+    w.engine.projects[folder] = "prj-1"
+    assert policy.owe_registration(w.root, "prj-1", {**binding(root=folder), **facts}, task_id="t-a")
+    _finish(w.root, "t-a")
     _sweep(w)
-    assert removed == [] and _held(w) == ("custody", "prj-1") and _owed(w.root) == ["prj-1"]
-    assert _rows(w.root, custody.PROJECT_RETIRE_FAILED)[-1]["code"] == "project_has_active_run"
-    assert _start(w.root, "t-b")["reason"] == "registration_unconfirmed" and not w.engine.run_posts
+    assert current.removal_status(w.root, "prj-1", facts)[0] == "custody", "the first answer was lost"
+    _sweep(w)
+    row = {"project_id": "prj-1", "invocation_id": "b", "request": {"scope": {"kind": "project", "root": folder}}}
+    with policy.registration_held(w.root, w.engine, row) as refusal:
+        assert refusal.get("reason") == ("registration_unconfirmed" if engine_ref else None)
+    marks = current.removal_status(w.root, "prj-1", facts)[0], hold.folder_release(w.root, folder, facts)
+    assert marks == (("custody", "prj-1") if engine_ref else ("", "")) and removed == [] and _owed(w.root) == ["prj-1"]
+    assert [failed["code"] for failed in _rows(w.root, custody.PROJECT_RETIRE_FAILED)] == [""], "only the lost answer"
+    if engine_ref:  # an unanswered release holds back the folder's own starts: no pass leaves it unasked
+        for asked in (3, 4, 5):
+            clock[0] += 600
+            _sweep(w)
+            assert w.engine.deletes == ["prj-1"] * asked
+    before = len(w.engine.deletes)
+    clock[0] += 600
     _sweep(w)
     [retired] = _rows(w.root, custody.PROJECT_RETIRED)
-    assert retired["removal_outcome"] == "removed" and removed == ["prj-1"] and w.engine.deletes == ["prj-1"] * 3
-    assert _held(w) == ("", "") and not _owed(w.root)
+    assert retired["removal_outcome"] == "removed" and removed == ["prj-1"] and len(w.engine.deletes) == before + 1
+    assert not _owed(w.root) and not hold.folder_release(w.root, folder, facts)
 
 
 def test_a_crash_between_the_mark_and_the_request_sends_the_release_once_after_restart(w, monkeypatch):  # noqa: F811
@@ -123,30 +146,22 @@ def test_two_concurrent_passes_over_one_unanswered_release_remove_it_once(w, mon
     assert len(_rows(w.root, custody.PROJECT_RETIRED)) == 1 and not _owed(w.root) and _held(w) == ("", "")
 
 
-def test_an_unanswered_release_fences_its_folder_from_another_projects_workspace_until_answered(w, monkeypatch):  # noqa: F811
-    paths = {name: str(w.root / name) for name in ("p", "q", "v")}
+def test_an_unanswered_release_holds_back_no_work_of_another_project_in_its_folder(w, monkeypatch):  # noqa: F811
+    paths = {name: str(w.root / name) for name in ("p", "q")}
     w.engine.projects[paths["q"]] = "q"
     assert policy.owe_registration(w.root, "q", binding(root=paths["q"]), task_id="t-a")
     removed = _answers(w, monkeypatch, "lost")
     _sweep(w)
     assert removed == [] and _held(w, "q", paths["q"]) == ("custody", "q")
-
-    def resolve(workspace, invocation_id):  # P registers its own folder and works in WORKSPACE
-        with ExitStack() as preparing:
-            return policy.resolve_for_start(w.root, w.engine, paths["p"], workspace, "workspace_write",
-                                            task_id="t-b", invocation_id=invocation_id, preparation=preparing)[0]
-
-    with pytest.raises(ClaudexorUnavailable) as refused:
-        resolve(paths["q"], "b-1")
-    assert refused.value.code == "registration_unconfirmed" and w.engine.posts == [], "P sent nothing"
-    assert resolve(paths["v"], "b-2") == "prj-1", "an independent folder still serves P"
-    row = {"project_id": "prj-1", "invocation_id": "b-3", "request": {
+    with ExitStack() as preparing:  # P registers its own folder and works in Q's
+        assert policy.resolve_for_start(w.root, w.engine, paths["p"], paths["q"], "workspace_write", task_id="t-b",
+                                        invocation_id="b-1", preparation=preparing)[0] == "prj-1"
+    row = {"project_id": "prj-1", "invocation_id": "b-1", "request": {
         "scope": {"kind": "project", "root": paths["p"]}, "execution": {"workspaceRoot": paths["q"]}}}
     with policy.registration_held(w.root, w.engine, row) as refusal:
-        assert refusal["reason"] == "registration_unconfirmed", "a recorded start naming Q's folder waits too"
+        assert not refusal
     _sweep(w)  # the same release, answered this time
     assert removed == ["q"] and _held(w, "q", paths["q"]) == ("", "")
-    assert resolve(paths["q"], "b-4") == "prj-1", "answered: the folder serves P again"
 
 
 def test_a_later_registration_of_the_folder_waits_for_the_earlier_ones_unanswered_release(w, monkeypatch):  # noqa: F811

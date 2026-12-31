@@ -333,8 +333,9 @@ COVERAGE_GAPS = (
     "A review outside any task (the Skills page, an install) writes its llm_usage rows, at chat_id 0, only "
     "through an attached server event bus; one run where none is attached writes none, without retry, and "
     "its usage is in the accounting views only.",
-    "A terminal whose supervisor handler failed has no task_done: supervisor.jsonl worker_event_handler_error "
-    "records it, and the task's store row (get_task_result / query_data) stays the authority.",
+    "A supervisor handler can fail before or after its terminal's task_done row is written: supervisor.jsonl "
+    "worker_event_handler_error records the failure, and the task's store row (get_task_result / query_data) stays "
+    "the authority.",
     "tools rows carry no chat_id. Optional lineage appears only when the producer knows it; readers must "
     "not infer missing root_task_id from task_id on historical task rows.",
     "Neighbours of llm_api_error (local_context_overflow, remote_context_overflow, "

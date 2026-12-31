@@ -6,7 +6,7 @@ Transitions go through the same entry points the live socket and the owner use: 
 question, card_state replaces a living card's body, a chat frame gives a running task card its new line, an incomplete
 read keeps a work unconfirmed while a complete one clears it, an owner's press on an answer reaches the (refusing)
 server, a review group opens, the setup's connection card reads the host's recorded identity answers through its own
-check (nothing is posted), the setup's provider card opens on a saved key, and the chrome's own picker moves to
+check (nothing is posted), the setup page opens on its two forms, and the chrome's own picker moves to
 another family. A scene is ready, and current to the ui_look stand, only once it shows what its own tab asked for: two
 tabs of one browser each read their own scene and frame, a delayed read holds the Widgets scene back until its card is
 drawn, a read the page says failed and an address naming no scene are said on the page and never ready, and the
@@ -35,7 +35,7 @@ VIEWPORTS = {"desktop": (1440, 900), "phone": (390, 844)}
 # Scenes whose frames are kept in every viewport and theme: one per family, its hardest recorded state.
 FRAMED = ("quiz.long", "living_card.missing", "reviews.failure", "work.pausing_with_queued_helper",
           "consciousness.read_failed", "widgets.pinned_long", "skills.review_blocked", "login.failed",
-          "task_card.failed", "agents.disabled_reviewer", "share.card", "connection.qr", "provider_card.saved")
+          "task_card.failed", "agents.disabled_reviewer", "share.card", "connection.qr", "signin.key")
 # The corpus answer each family must have read (a family that stops asking would draw a placeholder instead). The
 # sign-in card's start is answered through its own transport seam; its poll is the sign-in test's.
 READS = {"living_card": "/api/cards/", "widgets": "/api/widgets", "skills": "/api/extensions",
@@ -216,7 +216,7 @@ def test_frames_and_presses_move_a_card_between_its_recorded_states(tmp_path, en
                 page = open_scene(context, server.scene_url("task_card.failed", theme))
                 card = page.locator('.chat-live-card[data-task-id="gallery-task-failed"]')
                 assert card.get_attribute("data-expanded") == "1" and card.get_attribute("data-finished") == "1"
-                expect(card.locator("[data-live-phase]").first).to_have_text("Failed")
+                expect(card.locator("[data-live-phase]").first).to_have_text("Stopped")
                 page.locator("[data-gallery-subject]").screenshot(path=str(evidence / f"transition-task-{engine}-{theme}.png"))
                 page.close()
 
@@ -233,17 +233,13 @@ def test_frames_and_presses_move_a_card_between_its_recorded_states(tmp_path, en
                 page.close()
                 assert {request["method"] for request in server.requests[before:]} == {"GET"}, server.requests[before:]
 
-                # The setup's provider card: closed while no compatible server is set, open on its ready Default key
-                # whose secret the page holds only as the bootstrap's placeholder.
-                page = open_scene(context, server.scene_url("provider_card.closed", theme))
-                expect(page.locator("[data-provider-toggle]")).to_have_attribute("aria-expanded", "false")
-                assert page.locator(".settings-provider-body").is_hidden()
+                # The setup page itself, on the two forms a newcomer types into.
+                page = open_scene(context, server.scene_url("signin.key", theme))
+                expect(page.locator('.signin-key input[type="password"]')).to_be_visible()
+                assert page.locator(".wizard-step").count() == 4
                 page.close()
-                page = open_scene(context, server.scene_url("provider_card.saved", theme))
-                expect(page.locator("[data-provider-toggle]")).to_have_attribute("aria-expanded", "true")
-                expect(page.locator("[data-connection-status]").first).to_have_text("Ready")
-                expect(page.locator("#s-openai-compatible-base-url")).to_have_value("https://llm.example.test/v1")
-                assert page.locator("#s-openai-compatible-key").get_attribute("type") == "password"
+                page = open_scene(context, server.scene_url("signin.server", theme))
+                expect(page.locator('[data-form="url"]')).to_be_visible()
                 page.close()
 
                 # An incomplete read keeps the work it did not list, unconfirmed; a complete one clears the room.

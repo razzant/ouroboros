@@ -194,7 +194,7 @@ def test_a_browser_file_intake_of_a_live_store_s_files_keeps_both_locks(tmp_path
     SHARED range and the index's read mark; a fresh descriptor closed after the read dropped both. The same
     holds where the store's folder may be searched but not listed (``sealed``), as read_file's path read crosses it."""
     from ouroboros.tools.registry import ToolContext
-    from tests.test_mcp_browser_guard import _ask, _guard
+    from tests._mcp_task_harness import _ask, _guard
 
     if sealed:
         _skip_without_search_only_open()

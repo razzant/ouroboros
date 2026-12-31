@@ -1,6 +1,6 @@
 // A model on an agent can name an API connection, a subscription transport, or an agent session.
 // The native program's session model catalog is independent of a raw transport with a similar name.
-import { awayEngine, localSeat } from './agent_computer_field.js';
+import { agentRateRow, awayEngine, localSeat } from './agent_computer_field.js';
 import { fetchJson } from './api_client.js';
 import { READ_OK } from './claudexor_status_store.js';
 import { modelCatalog } from './model_catalog_store.js';
@@ -119,6 +119,8 @@ export function createAgentModelCatalog({ state, saved, rows, readApiCatalog, ap
             canDiscoverAccounts: expectsWork() && Boolean(pin) && auto?.partial !== false };
     }
     const scoped = createScopedModelCatalog({ supportsScopes, legacyCatalog: () => saved ? modelCatalog.catalog() : state.modelCatalog,
+        // An owned-engine gap tells us nothing about the separate work engine already named by this form.
+        ownsSessionScope: (query) => !(expectsWork() && query.startsWith('harness_id=cursor&') && isContextRead(query)),
         fetchCatalog: (url, init) => (readApiCatalog && new URLSearchParams(url.split('?')[1]).has('provider_id') ? readApiCatalog : fetchJson)(url, init),
         onUpdate: (query, data) => {
             const before = contextScope();
@@ -297,7 +299,7 @@ export function createAgentModelCatalog({ state, saved, rows, readApiCatalog, ap
                 // source and offers its models as the alternatives.
                 if (fields.local) continue;
                 if ((list && row.route.kind !== ROUTE_KIND_AGENT_SESSION
-                        && (tierPriced(row.processing_preference || state.processingPreference)
+                        && (tierPriced(agentRateRow(row, state).processing_preference || state.processingPreference)
                             || connectionParts(fields.provider).kind !== DEFAULT_API_PROVIDER))
                     || (accounts && fields.provider) || (harness && fields.harness !== harness)) continue;
                 const query = ordinaryQuery(row);

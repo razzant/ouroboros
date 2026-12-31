@@ -33,7 +33,7 @@ def test_primary_endpoint_and_state_fallback_share_status(monkeypatch, tmp_path,
                 "places_brief": [{"place_id": "mail", "label": "Inbox"}], **facts}
     clock = object.__new__(BackgroundConsciousness)
     clock._drive_root = tmp_path
-    monkeypatch.setattr(clock, "status_snapshot", lambda: dict(snapshot))
+    monkeypatch.setattr(clock, "status_snapshot", lambda **_kw: dict(snapshot))
     monkeypatch.setattr(server, "_consciousness", clock)
     monkeypatch.setattr(server, "_supervisor_ready", SimpleNamespace(is_set=lambda: True))
     monkeypatch.setattr(state, "load_state", lambda: {"bg_consciousness_enabled": True})
@@ -108,6 +108,22 @@ def test_explained_outcomes_label_future_and_overdue_attempts(monkeypatch, outco
     assert result["status"] not in {"due", "sleeping"}
 
 
+@pytest.mark.parametrize("facts", [
+    {}, {"live_wake_task_id": "own-7f3a"}, {"next_wake_at": "2027-01-15T11:00:00Z", "appointment_at": "2027-01-15T10:00:00Z"},
+    *({"last_wake_outcome": outcome} for outcome in ("paused", "unknown", "failed", "rejected:busy", "stopped:budget")),
+    {"last_wake_outcome": "stopped:budget", "allowance_status": "exhausted"},
+    {"last_wake_outcome": "skipped:allowance_exhausted", "allowance_status": "exhausted", "spent_24h_usd": 3.2, "daily_usd": 3},
+])
+def test_a_sentence_with_a_time_an_amount_or_an_id_carries_its_template(monkeypatch, facts):
+    """A page in another language translates the template; the finished sentence would be a new label at every wake."""
+    monkeypatch.setattr(view, "time", SimpleNamespace(time=lambda: NOW))
+    monkeypatch.setattr(view, "_DISPLAY_ZONE", dt.timezone.utc)
+    shown = view.describe_consciousness_state({"next_wake_at": "2027-01-15T13:00:00Z", **facts}, True)
+    notice = shown["detail_notice"]
+    assert not any(value in notice["template"] for value in notice["values"].values()) and notice["values"]
+    assert notice["template"].format(**notice["values"]) == shown["detail"]
+
+
 @pytest.mark.parametrize(("outcome", "status", "head"), [
     ("skipped:owner_chat_unknown", "owner_chat_unknown", "The owner chat could not be read"),
     ("skipped:allowance_unknown", "allowance_unknown", "The usage ledger could not be read"),
@@ -138,7 +154,7 @@ def test_stored_control_and_unconstructed_clock_are_visible(monkeypatch, tmp_pat
     clock = object.__new__(BackgroundConsciousness)
     clock._drive_root = tmp_path
     observations, history_reads = [], []
-    monkeypatch.setattr(clock, "status_snapshot", lambda: observations.append(1) or {"enabled": enabled is True})
+    monkeypatch.setattr(clock, "status_snapshot", lambda **_kw: observations.append(1) or {"enabled": enabled is True})
     monkeypatch.setattr(view, "wake_ids", lambda *args: history_reads.append(1) or [])
     monkeypatch.setattr(view, "recent_wakes", lambda *args, **kw: [])
     monkeypatch.setattr(server, "_consciousness", None if phase == "missing" else clock)
@@ -251,13 +267,19 @@ def _epoch(text: str) -> float:
 ])
 def test_the_clock_names_the_zone_of_that_instant(monkeypatch, instant, zone, expected):
     monkeypatch.setattr(view, "_DISPLAY_ZONE", ZoneInfo(zone))
+    monkeypatch.setattr(view, "time", SimpleNamespace(time=lambda: _epoch(instant)))
     assert view.clock_at(_epoch(instant)) == remote_engines._clock(_epoch(instant)) == expected
     # the same instant through the status formatter carries it once
     assert expected in view._clock_of(instant)
+    # A wake can be days away (#5918): an hour of another day names that day.
+    monkeypatch.setattr(view, "time", SimpleNamespace(time=lambda: _epoch(instant) - 3 * 86400))
+    day = "Jul 15" if "-07-" in instant else "Jan 15"
+    assert view.clock_at(_epoch(instant)) == remote_engines._clock(_epoch(instant)) == f"{day} {expected}"
 
 
 def test_the_start_sentence_carries_the_zoned_clock(monkeypatch):
     monkeypatch.setattr(view, "_DISPLAY_ZONE", ZoneInfo("Europe/Berlin"))
+    monkeypatch.setattr(view, "time", SimpleNamespace(time=lambda: _epoch("2026-07-15T05:30:00+00:00")))
     at = view.clock_at(_epoch("2026-07-15T06:30:00+00:00"))
     said = view.on_sentence(at, [], "act")
     assert "next wake at 08:30 (UTC+02:00)." in said

@@ -202,6 +202,96 @@ def test_an_unpinned_failed_document_read_answers_none_and_is_never_remembered(r
     assert resolve_total_budget_usd() == 40             # same stamp: None was not memoized as "no budget saved"
 
 
+MONTH = {"TOTAL_BUDGET": 250, "OUROBOROS_MONTHLY_BUDGET_USD": 20, "OUROBOROS_BUDGET_TIMEZONE": "Asia/Tokyo",
+         "OUROBOROS_MONTHLY_BUDGET_SINCE": "2026-12-20T09:00:00+00:00"}
+
+
+def save(root, document):
+    """As the product saves: a new file takes the old one's place, so it is another file even within one tick of Windows' clock."""
+    (root / "settings.new").write_text(json.dumps(document), encoding="utf-8")
+    (root / "settings.new").replace(root / "settings.json")
+
+
+def test_a_monthly_sum_takes_the_place_of_the_total_until_it_is_removed(root, monkeypatch):
+    from ouroboros import settings_integrity, settings_setup_contract as contract
+
+    save(root, {"TOTAL_BUDGET": 250})
+    assert (contract.limit_identity(), contract.monthly_budget()) == ((250, ""), None)
+    reads, real_read = [], settings_integrity.read_settings_json_verified
+    monkeypatch.setattr(settings_integrity, "read_settings_json_verified", lambda path: reads.append(path) or real_read(path))
+    save(root, MONTH)
+    assert contract.resolve_total_budget_usd() == 20
+    assert contract.saved_total_budget_usd() == 250     # the total stays, beside all-time spending
+    assert contract.monthly_budget() == (20, "Asia/Tokyo", "2026-12-20T09:00:00+00:00", "")
+    assert contract.budget_month() == contract.limit_identity()[1] != ""
+    assert len(reads) == 1, "every limit of one document is one parse"
+    save(root, {"TOTAL_BUDGET": 250})
+    assert (contract.limit_identity(), contract.monthly_budget()) == ((250, ""), None)
+
+
+@pytest.mark.parametrize("value", ["", "unlimited", 0, -5, "nan", "inf", True, "forty", {"usd": 40}])
+def test_only_a_finite_sum_above_zero_is_a_month(root, monkeypatch, value):
+    from ouroboros import settings_setup_contract as contract
+
+    monkeypatch.setenv("OUROBOROS_MONTHLY_BUDGET_USD", "5")  # and no environment ever holds one
+    save(root, {**MONTH, "OUROBOROS_MONTHLY_BUDGET_USD": value})
+    assert (contract.limit_identity(), contract.monthly_budget()) == ((250, ""), None)
+
+
+def test_the_month_turns_with_the_clock_at_the_midnight_of_the_sums_own_zone(root, monkeypatch):
+    from ouroboros import settings_setup_contract as contract
+
+    now = [datetime(2026, 12, 31, 14, 59, 59, tzinfo=timezone.utc).timestamp()]  # 23:59:59 in Tokyo
+    monkeypatch.setattr(contract, "time", SimpleNamespace(time=lambda: now[0]))
+    save(root, MONTH)
+    held = contract.limit_identity()
+    assert held == (20, "2026-12")
+    now[0] += 1
+    assert contract.limit_identity() == (20, "2027-01") != held     # the same number is another month's
+    assert contract.budget_month(datetime(2026, 2, 28, 15, tzinfo=timezone.utc).timestamp()) == "2026-03"
+    save(root, {**MONTH, "OUROBOROS_BUDGET_TIMEZONE": "Mars/Olympus"})  # a zone no host can load stops no work
+    assert contract.monthly_budget().zone == "UTC" and contract.budget_month() == "2026-12"
+
+
+def test_an_isolated_runs_own_cap_knows_no_month(root, monkeypatch):
+    from ouroboros import settings_setup_contract as contract
+
+    save(root, MONTH)
+    for cap, limit in (("3", 3), ("broken", 0)):
+        monkeypatch.setenv("OUROBOROS_REVIEW_RUN_CAP_USD", cap)
+        assert (contract.limit_identity(), contract.monthly_budget()) == ((limit, ""), None)
+        assert contract.saved_total_budget_usd() == limit, "its ledger is its own, so all of its money has this one limit"
+
+
+@pytest.mark.parametrize("failure", ["refused", "unreadable", "missing"])
+def test_a_failed_read_keeps_the_month_this_process_last_verified(root, monkeypatch, failure):
+    """Windows can refuse to open the file while a writer replaces it. The environment holds no month, so its answer
+    would set all-time spending against a total nobody raises any more and stop paid work until the first."""
+    from ouroboros import config, settings_integrity, settings_setup_contract as contract
+
+    save(root, MONTH)
+    assert contract.resolve_total_budget_usd() == 20
+    raised = {**MONTH, "OUROBOROS_MONTHLY_BUDGET_USD": 35}
+
+    def read(_path):
+        if failure == "refused":
+            raise settings_integrity.SettingsIntegrityError("settings snapshot changed")
+        return None
+
+    with monkeypatch.context() as patch:
+        if failure == "missing":
+            (root / "settings.json").unlink()
+        else:
+            save(root, raised)
+            patch.setattr(settings_integrity, "read_settings_json_verified", read)
+        assert contract.resolve_total_budget_usd() == 20 and contract.monthly_budget().zone == "Asia/Tokyo"
+        assert contract.saved_total_budget_usd() == 100     # the total leaves such a moment to the environment, as ever
+        patch.setattr(config, "SETTINGS_PATH", root / "another.json")
+        assert contract.monthly_budget() is None            # another document's month answers for nothing
+    save(root, raised)
+    assert contract.resolve_total_budget_usd() == 35        # nothing about the failure was remembered
+
+
 def test_unbounded_fallback_is_explicit_without_nonfinite_json(root, monkeypatch):
     monkeypatch.setenv("TOTAL_BUDGET", "0")
     accounting.reserve_attempt(request(root))
@@ -379,7 +469,7 @@ def test_bounded_tool_view_discloses_omitted_calls_and_stays_independent_of_tran
 
 def test_review_scope_preserves_limit_provenance(tmp_path, monkeypatch):
     from ouroboros import usage_accounting as ua
-    from ouroboros.review_substrate import ReviewCoordinator
+    from ouroboros.review_substrate import ReviewCoordinator, ReviewRequest, ReviewSlot
     from ouroboros import review_custody
     monkeypatch.setenv('TOTAL_BUDGET', '999')
     class Captured(Exception):
@@ -396,11 +486,9 @@ def test_review_scope_preserves_limit_provenance(tmp_path, monkeypatch):
     monkeypatch.setattr(review_custody, 'run_custodied_review_slots', intercept)
     parent = ua.UsageScope(drive_root=tmp_path, task_id='task', root_task_id='task', global_limit_usd=80,
                           global_limit_source='task_start_budget_resolver', global_limit_revision='revision-42')
-    # Every field the coordinator reads before custody; no writable seat, so nothing is frozen.
-    request = SimpleNamespace(reconcile_only=False, surface='plan_review', reporting_surface='plan_review',
-                              task_id='task', usage_attribution={}, deadline_at='', task_attempt=None,
-                              checking_source={}, session_root='')
+    request = ReviewRequest(surface='plan_review', goal='Check budget provenance', task_id='task')
+    slot = ReviewSlot(slot_id='first', model='fixture')
     with ua.usage_scope(parent), pytest.raises(Captured):
-        ReviewCoordinator(llm=object(), drive_root=tmp_path).run(request, [object()])
+        ReviewCoordinator(llm=object(), drive_root=tmp_path).run(request, [slot])
     assert observed['global_limit_usd'] == 80
     assert (observed['global_limit_source'], observed['global_limit_revision']) == ('task_start_budget_resolver', 'revision-42')

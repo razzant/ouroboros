@@ -72,6 +72,31 @@ def test_bootstrap_matching_repo_identity_keeps_managed_reset(monkeypatch, tmp_p
     assert git.local_sync_calls == []
 
 
+@pytest.mark.parametrize("evolving", [False, True])
+def test_a_start_blocked_by_an_unfinished_update_leaves_the_campaign_alone(monkeypatch, tmp_path, evolving):
+    """An unfinished update keeps the checkout from the start's reset as an evolution transaction does. Only the
+    transaction pauses the campaign: over an update it was switched off, and told it had a transaction to protect."""
+    import server
+    from supervisor import evolution_lifecycle, update_merge
+
+    repo, git, told = tmp_path / "managed", _GitOps(), []
+    repo.mkdir()
+    git.safe_restart = lambda **_kwargs: (False, "the checkout has unsaved work")
+    monkeypatch.setattr(server, "REPO_DIR", repo)
+    monkeypatch.setattr(server, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(server, "_LAUNCHER_MANAGED", True)
+    monkeypatch.setattr(server, "_LAUNCHER_MANAGED_REPO_DIR", str(repo.resolve()))
+    monkeypatch.setattr(server, "setup_remote_if_configured", lambda *args: None)
+    monkeypatch.setattr(server, "_has_active_evolution_transaction", lambda: evolving)
+    monkeypatch.setattr(server, "_safe_restart_serialized", lambda fn, **kwargs: fn(**kwargs))
+    monkeypatch.setattr(update_merge, "active_update_tx", lambda: {"phase": "assisted_resolution"})
+    monkeypatch.setattr(evolution_lifecycle, "disable_evolution_projection", lambda: told.append("off"))
+    monkeypatch.setattr(evolution_lifecycle, "pause_evolution_campaign", told.append)
+
+    assert server._bootstrap_supervisor_repo({}, git) == (False, "the checkout has unsaved work")
+    assert [bool(told), "off" in told] == [evolving, evolving]
+
+
 def test_bootstrap_legacy_launcher_metadata_keeps_managed_reset(monkeypatch, tmp_path):
     import server
 

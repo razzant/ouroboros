@@ -958,10 +958,7 @@ def reconcile_review_custody_on_process_start(drive_root: pathlib.Path) -> Dict[
     )
 
 
-def reconcile_review_custody_after_confirmed_process_death(
-    drive_root: pathlib.Path,
-    owner_pid: int,
-) -> Dict[str, Any]:
+def reconcile_review_custody_after_confirmed_process_death(drive_root: pathlib.Path, owner_pid: int) -> Dict[str, Any]:
     """Settle tokenless review rows owned by one process confirmed dead."""
     return reconcile_review_custody_after_confirmed_process_deaths(drive_root, {int(owner_pid or 0)})
 
@@ -969,13 +966,15 @@ def reconcile_review_custody_after_confirmed_process_death(
 def reconcile_review_custody_after_confirmed_process_deaths(
     drive_root: pathlib.Path, owner_pids: set[int],
 ) -> Dict[str, Any]:
-    """Settle one confirmed-dead batch without replaying history per worker."""
+    """Settle one confirmed-dead batch without replaying history per worker. A row names its owner by number alone, so
+    the number must still be nobody's under each lock: a successor that got it may be holding a live review."""
+    from ouroboros.review_operation import attempt_owner_controller, controller_state
+
     pids = {int(pid) for pid in owner_pids if int(pid) > 0}
     if not pids:
         return {"reconciled": [], "expired": []}
-    return _reconcile_review_owners(
-        pathlib.Path(drive_root), lambda item: int(item.review_owner_pid) in pids,
-    )
+    return _reconcile_review_owners(pathlib.Path(drive_root), lambda item: int(item.review_owner_pid) in pids
+                                    and controller_state(attempt_owner_controller(item)) == "dead")
 
 
 def reconcile_confirmed_dead_review_owner(

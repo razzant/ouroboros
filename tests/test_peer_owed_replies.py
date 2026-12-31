@@ -388,7 +388,7 @@ def test_the_start_resumes_owed_replies_only_once_its_recovery_reconciled_their_
     server_maintenance._run_startup_task_recovery(tmp_path, tmp_path, skip_live_data=False, prior_worker_pids=None)
     assert resumed == [], "a deferred recovery hands nothing on"
     report = server_maintenance._run_startup_task_recovery(tmp_path, tmp_path, skip_live_data=False,
-                                                           prior_worker_pids=set())
+                                                           prior_worker_pids={})
     assert report.get("prior_workers_ended") is True and resumed == [tmp_path], (report, resumed)
 
 

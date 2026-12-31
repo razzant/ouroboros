@@ -152,3 +152,17 @@ def test_book_memo_does_not_share_mutable_frontmatter():
     first.chapters[0].frontmatter["labels"].append("reader edit")
     second = load_reference_book(Path("unused"), "architecture", corpus.__getitem__)
     assert second.chapters[0].frontmatter == {"labels": ["original"]}
+
+
+@pytest.mark.parametrize(("stem", "title", "said"), [
+    ("14-build-and-ci", "Build & CI", ""), ("change", "Change", ""),
+    ("03-size", "Size, stores, views", "stores, views"), ("01-review", "Review: R&D", "R&D"),
+    ("01-review", "Review protocol", "Review protocol"), ("change", "Changes", "Changes"), ("change", "Rework", "Rework")])
+def test_the_handbook_list_adds_only_what_a_title_says_beyond_its_file_name(stem, title, said):
+    """The Body Map lists a handbook chapter by its file's name; a title that repeats the name is not said twice, and
+    a title that says anything else reaches the mind unchanged."""
+    from ouroboros.markdown_source import parse_markdown_source
+    from ouroboros.reference_books import _title_beyond_name
+
+    chapter = parse_markdown_source(f"# {title}\n\nWhat it holds.\n".encode("utf-8"), f"docs/development/{stem}.md")
+    assert _title_beyond_name(chapter) == said

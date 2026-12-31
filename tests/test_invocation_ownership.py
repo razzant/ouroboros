@@ -15,16 +15,8 @@ import pytest
 from ouroboros import budget_pause, owner_pause, task_store, tool_custody
 from ouroboros.loop_tool_execution import _execute_with_timeout
 from ouroboros.model_wait import task_model_wait_scope
-from ouroboros.task_results import load_task_result, write_task_result
-from tests._invocation_harness import _registry
-
-
-
-from tests._invocation_harness import owner, run  # noqa: F401 -- shared (tests/_invocation_harness.py)
-
-
-def claims(root):
-    return load_task_result(root, "root", strict=True).get("launch_handoffs", {})
+from ouroboros.task_results import write_task_result
+from tests._invocation_harness import _registry, claims, owner, run
 
 
 def test_joined_read_has_one_executor_and_no_claim_despite_delayed_passive_callback(tmp_path, monkeypatch):

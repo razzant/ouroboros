@@ -87,7 +87,7 @@ def test_a_captionless_too_large_file_is_named_and_never_an_empty_event(focus):
 def test_the_turn_door_gives_the_model_the_same_facts_and_keeps_the_words_empty(focus, monkeypatch):
     root, _place, _admission, event = focus
 
-    async def authenticated(*_args):
+    async def authenticated(*_args, intake=False):
         return "bridge", {}
 
     monkeypatch.setattr(host_service, "_authenticated", authenticated)
@@ -196,6 +196,21 @@ def test_forwards_replies_albums_links_and_content_without_words_are_facts_besid
         '- Link behind "the archive": "https://disk.example/d/synthetic".',
     ]
     assert frame.count(text) == 1
+
+
+@pytest.mark.parametrize("key", ["entities", "caption_entities"])
+def test_links_keep_the_address_but_quote_only_complete_utf16_spans(focus, key):
+    text = "A📦Б"  # UTF-16 boundaries at 0, 1, 3 and 4.
+    invalid = [(0, -1), (-1, 1), (1, 0), (3, 2), (5, 1), (0, 2), (2, 2), (False, 1), (3, True)]
+    links = [{"type": "text_link", "offset": start, "length": length, "url": f"https://example.org/{i}"}
+             for i, (start, length) in enumerate(invalid)]
+    links.append({"type": "text_link", "offset": 1, "length": 3, "url": "https://example.org/valid"})
+
+    _task, frame = _frame(focus, {key: links}, text=text)
+    assert _section(frame) == text
+    expected = [f'- Link (text unknown due to invalid UTF-16 range): "https://example.org/{i}".'
+                for i in range(len(invalid))]
+    assert _reported(frame).splitlines() == [HEADING, *expected, '- Link behind "📦Б": "https://example.org/valid".']
 
 
 @pytest.mark.parametrize("length", [4000, 4001])
@@ -395,3 +410,23 @@ def test_a_cut_names_a_reader_that_returns_the_whole_description(focus):
     arguments = dict(re.findall(r'(\w+)=(\[[^\]]*\]|"[^"]*")', reader.removeprefix("query_data(")))
     read = registry.execute("query_data", {key: json.loads(value) for key, value in arguments.items()})
     assert description.strip() in read and "[truncated" not in read, read[:400]
+
+
+def test_memory_prints_a_change_as_a_later_version_and_a_deletion_as_one():
+    """A provider sends an edit, a link's preview and a deletion as events of their own: the words alone read as said again, an
+    empty row as nothing said. A change the connector describes itself, or one made before the message was first seen, adds nothing."""
+    from ouroboros.dialogue_provenance import dialogue_text
+
+    def text(words, **message):
+        return dialogue_text({"direction": "in", "type": "place_arrival", "source": "presence:slack", "text": words, "chat_id": 7, "place_id": "p",
+                              "transport": {"provider": "slack", "account_id": "T1", "conversation_id": "C1", "thread_id": "", "conversation": {},
+                                            "actor": {"platform_actor_id": "U1"}, "message": {"message_id": "7.1", "sent_at": "2026-03-04T10:10:05+00:00", **message}}})
+
+    of = 'the message sent "2026-03-04T10:10:05+00:00"'
+    assert text("Leave it.") == "Leave it." == text("Leave it.", edited_at="2026-03-04T10:11:00+00:00")
+    assert text("Leave it.", subtype="message_changed") == (f"Leave it.\n\n[A later version of {of}, changed at a time not given; a link's preview "
+                                                            "counts as a change too.]")
+    assert text("Take it.", event_kind="edited_message", edited_at="2026-03-04T10:12:00+00:00") == (
+        f'Take it.\n\n[A later version of {of}, edited "2026-03-04T10:12:00+00:00".]')
+    assert text("", subtype="message_deleted") == f"[The chat reports {of} deleted; who deleted it is not told.]"
+    assert "later version" not in text("", previous_source_event_id="e1", non_text=[{"kind": "state_change", "description": "Assigned Boris."}])

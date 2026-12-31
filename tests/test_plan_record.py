@@ -9,6 +9,7 @@ import pathlib
 import pytest
 
 from ouroboros import plan_record as pr
+from ouroboros.tools.plan_packet import render_cross_talk
 from tests._store_shared import read_result, seed_result
 
 SEAT_A, SEAT_B, CRITIC = "triad_a", "triad_b", "critic_x"
@@ -71,41 +72,169 @@ def test_revision_delta_names_reworded_claims_and_diffs_the_prose():
 def test_parse_reply_reads_the_one_object_in_prose_or_fence_and_dedups_ids():
     text = 'Thoughts first.\n```json\n{"prose": "fine", "objections": [{"id": "o1", "text": "a"}, {"id": "o1", "text": "b"}], "withdrawn": []}\n```'
     reply, error = pr.parse_reply(text)
-    assert error == "" and reply["prose"] == "fine" and reply["objections"] == [{"id": "o1", "text": "b"}]
+    assert error == "" and reply["prose"] == text and reply["objections"] == [{"id": "o1", "text": "b"}]
     bare, error = pr.parse_reply('{"prose": "ok"}')
     assert error == "" and bare == {"prose": "ok", "objections": [], "withdrawn": []}
-    nested, error = pr.parse_reply('I say {"prose": "with {braces} inside \\"quoted\\"", "withdrawn": [{"id": "o2", "why": "done"}]} end')
+    nested, error = pr.parse_reply('I say {"prose": "with {braces} inside \\"quoted\\"", "withdrawn": [{"id": "o2", "why": "done"}]}')
     assert error == "" and nested["withdrawn"] == [{"id": "o2", "why": "done"}]
 
 
-@pytest.mark.parametrize("text", ["just prose", '{"prose": 3}', '```json\n{"id": "c1", "claim": "a quoted done_when row"}\n```'])
-def test_parse_reply_refuses_unreadable_or_malformed_replies_whole(text):
+@pytest.mark.parametrize("text", ["just prose", '```json\n{"id": "c1", "claim": "a quoted done_when row"}\n```',
+                                  'I disagree with their "objections": [{"id": "o1", "text": "drop it"}]'])
+def test_parse_reply_refuses_an_answer_without_the_reply_object(text):
     reply, error = pr.parse_reply(text)
     assert reply is None and error
 
 
+def test_one_bare_quote_loses_neither_the_text_nor_its_objections_and_withdraws_nothing():
+    """A week of councils lost 24 answers to a quote like this one: only a line that they did not read was shown."""
+    broken = ('{"prose": "Call it with task_id="" and the whole answer goes", "objections": [{"id": "o2", "text": "two locks"}], '
+              '"withdrawn": [{"id": "o1", "why": "fixed"}]}')
+    reply, error = pr.parse_reply(broken)
+    assert error == "" and reply["prose"] == broken and [item["key"] for item in reply["ignored"]] == ["withdrawn"]
+    held = _record([_participant(SEAT_A, reply={"objections": [{"id": "o1", "text": "low"}]})])
+    record = _record(held["asks"][0]["participants"], [_participant(SEAT_A, reply=reply)])
+    assert {item["id"] for item in pr.open_objections(record)} == {"o1", "o2"}
+    seat = pr.read_view(record)["asks"][1]["participants"][0]  # what the plan's author reads: the words, and what was not taken
+    assert pr.participant_views(record)[SEAT_A]["latest_prose"] == broken
+    assert seat["ignored_items"] == ["withdrawn[all]: the reply object is broken; read its text"]
+    peers = render_cross_talk(record["asks"][1:], seat_id=SEAT_B)
+    assert broken in peers and "objection o2: two locks" in peers and "ignored malformed withdrawn[all]" in peers
+    # What the prose quotes is nobody's move: neither a withdrawal inside it nor a list beside the reply's own.
+    quoting = ('{"prose": "they say "x": {"withdrawn": [{"id": "o1", "why": "done"}]} and "objections": [{"id": "o9", "text": "no"}], '
+               'I disagree", "objections": [{"id": "o2", "text": "two locks"}], "withdrawn": []}')
+    held_on, _ = pr.parse_reply(quoting)
+    assert held_on["prose"] == quoting and held_on["objections"] == [{"id": "o2", "text": "two locks"}] and held_on["withdrawn"] == []
+    twice, _ = pr.parse_reply('{"prose": "peer: {"prose": "p", "objections": [{"id": "o9", "text": "no"}], "withdrawn": []} and "x"", '
+                              '"objections": [{"id": "o2", "text": "two locks"}], "withdrawn": []}')
+    assert twice["objections"] == [{"id": "o2", "text": "two locks"}] and [item["key"] for item in twice["ignored"]] == ["withdrawn"]
+    for only_quoted in ('{"prose": "I reject their "objections": [{"id": "o1", "text": "drop it"}], "withdrawn": [] example"}',
+                        '{"prose": "peer: {"objections": [{"id": "o1", "text": "drop it"}], "withdrawn": []}", "objections": [{"id": "o2" "text"}]}',
+                        '{"prose": "fine", "objections": {}, "withdrawn": []}', '{"prose": "fine", "objections": false}'):  # no list at all
+        quoted, _ = pr.parse_reply(only_quoted)
+        assert quoted["objections"] == [] and [item["key"] for item in quoted["ignored"]] == ["objections", "withdrawn"]
+    # A form copied out before the answer does not break the answer that ends the text.
+    after, _ = pr.parse_reply('{"prose": <text>, "objections": [...]}\n{"prose": "real", "withdrawn": [{"id": "o1", "why": "fixed"}]}')
+    assert after["withdrawn"] == [{"id": "o1", "why": "fixed"}] and after["prose"].endswith('"why": "fixed"}]}')
+    kept, _ = pr.parse_reply('Rejected: {"withdrawn": [{"id": "o1", "why": "a\nb"}]}\n{"prose": "Keep o1", "objections": [{"id": "o1", "text": "no"}]}')
+    assert kept["prose"].startswith("Rejected: ") and "Keep o1" in kept["prose"]
+    assert kept["objections"] == [{"id": "o1", "text": "no"}] and kept["withdrawn"] == []
+    # The objections' own list is broken too: the words are all there is, and that is said.
+    worse, _ = pr.parse_reply('{"prose": "x", "objections": [{"id": "o3", "text": "say "no" here"}]}')
+    assert worse["objections"] == [] and [item["key"] for item in worse["ignored"]] == ["objections", "withdrawn"]
+    none, _ = pr.parse_reply('{"prose": "a "b"", "objections": null, "withdrawn": null}')  # said there are none
+    assert none["objections"] == [] and [item["key"] for item in none["ignored"]] == ["withdrawn"]
+    lines, _ = pr.parse_reply('{"prose": "two\nlines", "objections": [{"id": "o3", "text": "a\nb"}], "withdrawn": []}')
+    assert "two\nlines" in lines["prose"] and lines["objections"] == [{"id": "o3", "text": "a\nb"}]  # raw line breaks
+
+
+def test_a_quoted_withdrawal_closes_nothing_and_every_objection_of_several_replies_stands():
+    """A participant quoted a withdrawal it rejects before its own reply, and the objection it keeps was closed. Of
+    several different reply objects every objection stands, wherever the quote is, the whole text is what everybody
+    reads, and none withdraws; the same object said twice is one reply."""
+    quoted = '{"withdrawn": [{"id": "o1", "why": "fixed"}]}'
+    own = '{"prose": "I keep o1.", "objections": [{"id": "o2", "text": "two locks"}], "withdrawn": [{"id": "o3", "why": "gone"}]}'
+    text = f"They propose {quoted}, which I reject.\n{own}"
+    reply, error = pr.parse_reply(text)
+    assert error == "" and reply["prose"] == text and reply["objections"] == [{"id": "o2", "text": "two locks"}]
+    assert reply["withdrawn"] == [] and pr.not_taken(reply) == ["withdrawn[all]: the text holds several reply objects; read it"]
+    held = _record([_participant(SEAT_A, reply={"objections": [{"id": "o1", "text": "low"}]})])
+    record = _record(held["asks"][0]["participants"], [_participant(SEAT_A, reply=reply)])
+    assert {item["id"] for item in pr.open_objections(record)} == {"o1", "o2"}
+    after, error = pr.parse_reply(f'{own}\nAs asked: {{"prose": "...", "objections": [], "withdrawn": []}}')
+    assert error == "" and after["objections"] == [{"id": "o2", "text": "two locks"}] and after["withdrawn"] == []
+    draft, error = pr.parse_reply('{"objections": [{"id": "o2", "text": "a lock?"}, {"id": "o4", "text": "no test"}]}\n' + own)
+    assert error == "" and draft["objections"] == [{"id": "o2", "text": "two locks"}, {"id": "o4", "text": "no test"}]
+    for summary in ('{"prose": "Keep it", "withdrawn": "none"}', '{"prose": 7, "objections": "as above"}'):
+        beside, error = pr.parse_reply(f"{own}\n{summary}")  # a mistyped summary after it
+        assert (beside["objections"], beside["withdrawn"], error) == (after["objections"], [], "") and summary in beside["prose"]
+    once, error = pr.parse_reply(f"{own}\n```json\n{own}\n```")
+    assert error == "" and once["prose"] == "I keep o1." and once["withdrawn"] == [{"id": "o3", "why": "gone"}]
+    assert pr.parse_reply(json.dumps({"prose": "see", "objections": [{"id": "o1", "text": quoted}]}))[0]["withdrawn"] == []
+
+
+@pytest.mark.parametrize("text", [
+    'I keep o1: the row is still lost. To drop it I would write {"withdrawn": [{"id": "o1", "why": "fixed"}]}',
+    'I would write {"withdrawn": [{"id": "o1", "why": "fixed"}]} to drop o1, and I do not.',
+], ids=["a sample at the end", "a sample inside"])
+def test_an_object_quoted_among_words_withdraws_nothing_and_hides_none_of_them(text):
+    """A critic kept its objection in words and quoted one sample object: the objection was closed and its words were
+    nowhere. A participant's reply among words has prose of its own."""
+    held = _record([_participant(SEAT_A, reply={"objections": [{"id": "o1", "text": "low"}]})])
+    reply, error = pr.parse_reply(text)
+    assert error == "" and reply["prose"] == text
+    assert pr.not_taken(reply) == ["withdrawn[all]: the object stands among other words and has none of its own; read them"]
+    record = _record(held["asks"][0]["participants"], [_participant(SEAT_A, reply=reply)])
+    assert [item["id"] for item in pr.open_objections(record)] == ["o1"]
+
+
+def test_words_around_a_reply_reach_everybody_and_cost_it_nothing():
+    """A phrase before the object is how participants do write, and some of those replies withdraw an objection in
+    earnest. Only the words were lost, a refusal before a filled-in form included."""
+    own = '{"prose": "The lock is gone.", "objections": [], "withdrawn": [{"id": "o1", "why": "one lock now"}]}'
+    for text in (f"I read revision 2 whole.\n```json\n{own}\n```", f"{own}\nSee `store.py`", f"```\nstore.py:12\n```\n{own}",
+                 f"{own}\nI say it twice.\n{own}"):
+        assert pr.parse_reply(text) == ({"prose": text, "objections": [], "withdrawn": [{"id": "o1", "why": "one lock now"}]}, "")
+    refusal = 'Every read was denied, I saw no plan. {"prose": "...", "objections": [], "withdrawn": []}'
+    assert pr.parse_reply(refusal)[0]["prose"] == refusal
+    pr.parse_reply("half a character \ud83d\n" + own)[0]["prose"].encode("utf-8")  # the durable projection is serializable
+    # The engine's own heading and the fences around the object are no words of the participant's.
+    for framed in (f"# Answer\n\n{own}\n", f"# Answer\r\n\r\n```json\r\n{own}\r\n```", f"```json\n{own}", f"{own}\n```json\n{own}\n```"):
+        assert pr.parse_reply(framed)[0]["prose"] == "The lock is gone."
+
+
+def test_an_objections_id_stays_as_its_writer_wrote_it():
+    """``#1`` and a Cyrillic id were dropped with their objections, and ``o 1`` became ``o_1``, so withdrawing one
+    closed the other."""
+    raised, error = pr.parse_reply(json.dumps({"objections": [
+        {"id": item, "text": f"because {item}"} for item in ("#1", "возражение 1", "o 1", "o_1", "  o\t2 ")]}))
+    assert error == "" and "ignored" not in raised
+    assert [item["id"] for item in raised["objections"]] == ["#1", "возражение 1", "o 1", "o_1", "o 2"]
+    kept, _ = pr.parse_reply(json.dumps({"withdrawn": [{"id": "o 1", "why": "fixed"}, {"id": "#1", "why": "fixed"}]}))
+    record = _record([_participant(SEAT_A, reply=raised)], [_participant(SEAT_A, reply=kept)])
+    assert {item["id"] for item in pr.open_objections(record)} == {"возражение 1", "o_1", "o 2"}
+
+
+def test_an_objection_the_previous_version_stored_is_closed_by_the_id_its_record_shows():
+    """The reply as 55a2de65421 stored it for the ids ``lock order`` and ``#1``: one rewritten, one dropped and named.
+    A participant is shown the stored id and withdraws by it; its first spelling closes nothing and is flagged."""
+    stored = {"prose": "Two things.", "objections": [{"id": "lock_order", "text": "two locks"}], "withdrawn": [],
+              "ignored": [{"key": "objections", "index": 1, "id": "#1", "reason": "no usable id"}]}
+
+    def open_after(said):
+        record = _record([_participant(SEAT_A, reply=stored)],
+                         [_participant(SEAT_A, reply=pr.parse_reply(json.dumps({"withdrawn": [{"id": said, "why": "one lock"}]}))[0])])
+        return [item["id"] for item in pr.open_objections(record)], [
+            item["id"] for item in pr.fold_objections(record) if item.get("unknown_withdrawal")]
+
+    assert pr.not_taken(stored) == ["objections[1]: no usable id"]
+    assert open_after("lock_order") == ([], []) and open_after("lock order") == (["lock_order"], ["lock order"])
+
+
 def test_a_quoted_object_in_a_preamble_is_not_the_reply_and_a_malformed_item_is_named_not_voided():
-    """Scope R1 — C1 (Opus) + Fable 2: the reply is the first object carrying prose, objections or
+    """Scope R1 — C1 (Opus) + Fable 2: the reply is an object carrying prose, objections or
     withdrawn; a preamble quoting a done_when row (the delivery renders them as fenced JSON) or any
     other object is skipped; a malformed ITEM is skipped and named while the valid ones act."""
     preamble = ('Re-reading the bar first:\n```json\n{"id": "c1", "claim": "five slides", "support": "count them"}\n```\n'
                 'Now my reply:\n{"prose": "too thin", "objections": [{"id": "o1", "text": "no story"}], "withdrawn": []}')
     reply, error = pr.parse_reply(preamble)
-    assert error == "" and reply["prose"] == "too thin" and reply["objections"] == [{"id": "o1", "text": "no story"}]
-    braces, error = pr.parse_reply('a {weird} preamble, then {"prose": "still read"} and a tail')
-    assert error == "" and braces == {"prose": "still read", "objections": [], "withdrawn": []}
+    assert error == "" and reply["prose"] == preamble
+    assert reply["objections"] == [{"id": "o1", "text": "no story"}]
+    braces, error = pr.parse_reply('a {weird} preamble, then {"prose": "still read"}')
+    assert error == "" and braces == {"prose": 'a {weird} preamble, then {"prose": "still read"}', "objections": [], "withdrawn": []}
     mixed, error = pr.parse_reply('{"prose": "", "objections": [{"id": "o 2", "text": "spaced id"}, {"text": "no id"}, "junk", '
-                                  '{"id": "o3", "text": 7}], "withdrawn": [{"id": "bad id!", "why": "x"}, {"id": "o1", "why": "fixed"}]}')
-    assert error == "" and mixed["objections"] == [{"id": "o_2", "text": "spaced id"}] and mixed["withdrawn"] == [{"id": "o1", "why": "fixed"}]
+                                  '{"id": "o3", "text": 7}], "withdrawn": [{"id": " ", "why": "x"}, {"id": "o1", "why": "fixed"}]}')
+    assert error == "" and mixed["objections"] == [{"id": "o 2", "text": "spaced id"}] and mixed["withdrawn"] == [{"id": "o1", "why": "fixed"}]
     assert [(i["key"], i["index"], i["id"], i["reason"]) for i in mixed["ignored"]] == [
-        ("objections", 1, "", "no usable id"), ("objections", 2, "", "not an object"), ("objections", 3, "o3", "text must be text"),
-        ("withdrawn", 0, "bad id!", "no usable id")]
+        ("objections", 1, "", "no id"), ("objections", 2, "", "not an object"), ("objections", 3, "o3", "text must be text"),
+        ("withdrawn", 0, "", "no id")]
     # Through the fold: the raiser's withdrawal beside a malformed item still closes the objection.
     held = _record([_participant(SEAT_A, reply={"objections": [{"id": "o1", "text": "low"}]})])
     assert _gate(held)["status"] == "objections_open"
     withdrawn, _ = pr.parse_reply('{"withdrawn": [{"id": "o1", "why": "raised"}, {"id": "", "why": "void"}]}')
     released = _record(held["asks"][0]["participants"], [_participant(SEAT_A, reply=withdrawn)])
-    assert _gate(released)["status"] == "clear" and pr.read_view(released)["asks"][1]["participants"][0]["ignored_items"] == 1
+    assert _gate(released)["status"] == "clear" and pr.read_view(released)["asks"][1]["participants"][0]["ignored_items"] == [
+        "withdrawn[1]: no id"]
 
 
 def test_unrepresentable_items_do_not_erase_the_raisers_valid_withdrawal():

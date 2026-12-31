@@ -396,21 +396,35 @@ def test_a_request_read_without_a_usable_reply_is_what_the_next_one_departs_from
     slot, usage = SimpleNamespace(drive_root=tmp_path, task_id="t-base"), {}
     start, changed = [system(), {"role": "user", "content": "task"}], [*TOOLS, {"type": "function", "function": {"name": "new"}}]
     send(slot, start, OPUS)
+    prefix.settle_rewrite_reread(usage)  # as the round of that answer leaves it
     ctx = _main_ctx(slot, usage, start + turn(1))
     ctx.tool_schemas, ctx.round_idx, ctx.fallback_source = changed, 2, (object() if trial else None)
     prefix.remember_attempt_prefix(ctx)
+    went = SimpleNamespace(state="dispatched")
+    prefix.count_dispatch(usage, went)
     if answered_by:
         _answered(usage, route=answered_by)
     prefix.count_processed_send(ctx)
     following = ctx.messages + turn(2)
     assert prefix.departure(slot, following, changed) == (None if moved else (0, "tools"))
     assert usage.get("prompt_prefix_breaks", 0) == int(moved)  # the change is counted with the request that carried it
-    assert not usage.get("_rewrite_pending"), "a later answer's counts are not this request's measure"
     if trial:
         ctx.messages = following  # the notice of its spent reply follows what was sent
         prefix.count_processed_send(ctx, adopted=True)
         assert prefix.departure(slot, following, changed) is None and usage["prompt_prefix_breaks"] == 1
         assert prefix.unsent_in_previous_send(slot, following[-1]), "only what the provider read is the base"
+    prefix.count_dispatch(usage, went)  # the next round's request, answered with both counts
+    usage["_last_round_cache_usage"] = {"round": 3, "prompt_tokens": 701_000, "cached_tokens": 700_000}
+    prefix.count_accepted_send(slot, following, changed, round_idx=3, usage=usage)
+    assert prefix.rewrite_tally_fact(usage) == "history changes this task: tool set changed 1", "a later answer is no measure"
+
+
+def test_a_candidate_stopped_before_it_went_is_no_send():
+    """The ledger publishes its release alone, so the request after it stays the sole send."""
+    usage = {"_rewrite_sends": 0}
+    for state in ("released", "dispatched"):
+        prefix.count_dispatch(usage, SimpleNamespace(state=state))
+    assert usage["_rewrite_sends"] == 1
 
 
 def test_a_body_error_read_nothing_and_moves_no_base():

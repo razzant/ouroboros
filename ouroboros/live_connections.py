@@ -82,11 +82,11 @@ class OpeningBudgetWait:
 
     def contended(self, owner):
         if self.successor and self.until is None:
-            from ouroboros._usage_wait import direct_accounting_wait_bound
+            from ouroboros.config import get_task_idle_timeout_sec
 
             started = time.monotonic()
-            if (bound := direct_accounting_wait_bound(owner)) is not None:
-                self.until = started + bound
+            if owner is not None and owner.task.get("_is_direct_chat"):  # a call: its serving connection goes on meanwhile
+                self.until = started + float(get_task_idle_timeout_sec())
 
     def check_time(self):
         if self.until is not None and time.monotonic() >= self.until:

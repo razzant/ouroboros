@@ -230,7 +230,7 @@ def _skill_mcp_card_facts(skills: list) -> Any:
 
 def _build_extensions_index(drive_root, repo_path):
     """Threaded, request-scope-free body for ``GET /api/extensions``."""
-    from ouroboros.extension_liveness import retained_companions_for_directory
+    from ouroboros.extension_liveness import left_running, retained_companions_for_directory
     from ouroboros.extension_loader import extension_name_prefix, runtime_state_for_loaded_skill
     from ouroboros.skill_install_record import activation_directory_revision
 
@@ -380,15 +380,14 @@ def _build_extensions_index(drive_root, repo_path):
             **({"trust": trust} if trust is not None else {}),
         }
         runtime = runtime_states.get(s.name, {})
-        # The inventory resolves every directory, even when a broken or colliding manifest has no runtime state.
-        # A collision row never owns that name-keyed state (the live same-name occupant does), so it resolves
-        # only its own directory: one occupant's pending exit never lands on its twin's card.
-        retained = (runtime.get("retained_companions")
-                    if runtime and not getattr(s, "identity_collision", False)
-                    else retained_companions_for_directory(s.name, str(s.skill_dir)))
-        if retained:
-            entry["retained_companions"] = retained
-        if bool(getattr(s, "identity_collision", False)):
+        # A collision owns only its directory's exits. Add listener observations to a card-local copy.
+        collision = getattr(s, "identity_collision", False)
+        retained = (runtime.get("retained_companions") if runtime and not collision else
+                    retained_companions_for_directory(s.name, str(s.skill_dir)))
+        retained = dict(retained or {})
+        left = {} if collision else left_running(s.name, retained)
+        entry.update({key: named for key, named in (("retained_companions", retained), ("left_running", left)) if named})
+        if collision:
             stale = True
             gate = skill_review_gate(s.review.status, stale=stale, findings=s.review.findings)
             # Serialize the collision fact itself: hub_sync must fail closed

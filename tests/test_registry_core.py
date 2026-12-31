@@ -160,10 +160,20 @@ def test_registry_core_extraction_preserves_only_proven_facades():
         "(self, name: 'str', args: 'Dict[str, Any]') -> 'str'"
     )
     assert str(inspect.signature(registry.ToolRegistry.execute_result)) == (
-        "(self, name: 'str', args: 'Dict[str, Any]') -> 'ToolResult'"
+        "(self, name: 'str', args: 'Dict[str, Any]', *, check_types: 'bool' = False) -> 'ToolResult'"
     )
     assert not hasattr(registry_core, "get_tools")
     assert not hasattr(registry_core, "_HEAL_PROTECTED_PAYLOAD_FILENAMES")
+
+
+def test_a_tool_that_changes_a_repository_resolves_its_target_before_the_gates():
+    """The gates judge the resolved target: a writer that bound none would meet them with its own spelling alone."""
+    from ouroboros.tools.registry import (
+        _REPO_MUTATION_TOOLS, _ROOT_ARG_REPO_WRITE_TOOLS, _SYSTEM_INTRINSIC_REPO_MUTATION_TOOLS, _TARGET_BINDING_OPERATIONS,
+    )
+
+    writers = (_REPO_MUTATION_TOOLS | _ROOT_ARG_REPO_WRITE_TOOLS) - _SYSTEM_INTRINSIC_REPO_MUTATION_TOOLS
+    assert writers and not writers - set(_TARGET_BINDING_OPERATIONS)
 
 
 def test_registry_core_uses_canonical_managed_update_resolver(tmp_path, monkeypatch):

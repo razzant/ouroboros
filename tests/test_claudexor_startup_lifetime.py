@@ -333,10 +333,13 @@ def test_unknown_custody_refuses_a_new_spawn(startup, monkeypatch, damage):
                 raise PermissionError("fixture ledger look refused")
             return opened(path, *args, **kwargs)
         monkeypatch.setattr(os, "open", refuse_ledger)
+    manager = owned.OwnedClaudexorDaemon()
     with pytest.raises(ClaudexorUnavailable) as refused:
-        owned.OwnedClaudexorDaemon().ensure_running(startup_wait_sec=0)
+        manager.ensure_running(startup_wait_sec=0)
     assert refused.value.code == "daemon_startup_unknown"
     assert not (startup.home / "spawned.jsonl").exists()
+    manager._proc = SimpleNamespace(pid=7, poll=lambda: None)  # a start of our own is waited for all the same
+    assert manager._startup_pids() == {7}
 
 
 def test_other_daemon_purposes_are_not_joined_as_claudexor(startup):

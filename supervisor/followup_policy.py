@@ -1,4 +1,4 @@
-"""Relationship admission over the existing schedule/result/control owners.
+"""Decides by followup_relation whether a follow-up shares the limits of its source.
 
 Provenance is host-authored; relationship is an explicit model decision. A row
 written before relationships were recorded (no ``followup_relation`` at all)
@@ -332,7 +332,7 @@ def observed_store(root, data):
     from ouroboros.consciousness_authority import schedule_requires_own_time
     from supervisor import schedule_watch
     from supervisor.consciousness_carriers import observe_own_time
-    from supervisor.schedule_view import _is_consumed_once, apply_own_time_observation
+    from supervisor.schedule_view import apply_own_time_observation, finished
 
     out = copy.deepcopy(data)
     own_time = None
@@ -350,7 +350,7 @@ def observed_store(root, data):
         row["relation"] = view["relation"]
         row["requires_consciousness"] = schedule_requires_own_time(row)
         relevant = (row["requires_consciousness"] and row.get("enabled", True) is not False
-                    and not row.get("delete_requested_at") and not _is_consumed_once(row))
+                    and not row.get("delete_requested_at") and not finished(row))
         if relevant and own_time is None:
             own_time = observe_own_time(root)
         apply_own_time_observation(row, own_time if relevant else None)
@@ -431,7 +431,7 @@ def confirm_policy_result(reads, tid):
     from supervisor.schedule_occurrence import ReceiptChanged, _read_back
 
     if tid in reads.errors:
-        raise reads.errors[tid]
+        reads.load(tid)  # refused again, in the same words
     if tid not in reads.rows:
         raise ReceiptChanged(tid)
     if reads.stamps.get(tid) is not None:
@@ -516,40 +516,37 @@ def control_guard(root, record):
             _CONTROL_DEPTH.keys = depths
 
 
-@contextmanager
-def scheduled_start(root, task):
-    """Final published worker handoff; no occurrence identity is manufactured.
+def start_allowed(root, task, row, view):
+    """The same test for the chooser's observation and the final, locked handoff."""
+    if row is None:
+        from ouroboros.task_results import load_task_result
+        actual = load_task_result(pathlib.Path(root), str(task.get("id") or ""), strict=True) or {}
+        meta = actual.get("metadata") if isinstance(actual.get("metadata"), dict) else {}
+        # Only related work needs its row; a published task recorded none.
+        kind = (meta.get("followup_relation") or {}).get("kind") if "followup_relation" in meta else ""
+        return bool(actual) and kind in {"", "independent", "unknown"}
+    if view.get("busy"):
+        from ouroboros.store import StoreBusy
+        error = StoreBusy("follow-up authority busy", reason="contention")
+        error.rollback_confirmed = True
+        raise error
+    return not (view.get("hold") or view["wait"] or row.get("followup_hold")) and bound_task(task, row)
 
-Every pending task keeps its ID and existing dispatch evidence. Missing rows or
-unknown relationships wait; restoring the schedule does not release task holds.
-The occurrence owner persists dispatch before the physical handoff inside this fence.
-"""
+
+@contextmanager
+def scheduled_start(root, task, *, screening=False):
+    """The occurrence owner persists dispatch inside this fence. A screening refresh only edits the table."""
     from supervisor import queue_schedules as store
 
-    meta = task.get("metadata") or {}
-    schedule_id = str(meta.get("schedule_id") or "")
+    schedule_id = str((task.get("metadata") or {}).get("schedule_id") or "")
     if not schedule_id:
         yield True
         return
-    with store.schedule_transaction(root):
+    with (store.schedule_table_transaction if screening else store.schedule_transaction)(root):
         data = store.load_schedule_store(root)
         row = next((r for r in data["tasks"] if r.get("id") == schedule_id), None)
-        if row is None:
-            from ouroboros.task_results import load_task_result
-            actual = load_task_result(pathlib.Path(root), str(task.get("id") or ""), strict=True) or {}
-            meta = actual.get("metadata") if isinstance(actual.get("metadata"), dict) else {}
-            # Only related work needs its row; a published task recorded none.
-            kind = (meta.get("followup_relation") or {}).get("kind") if "followup_relation" in meta else ""
-            yield bool(actual) and kind in {"", "independent", "unknown"}
-            return
-        with control_guard(root, row):
-            view = refresh_policy(root, data, row)
-            if view.get("busy"):  # contention defers the start; it never reads as a held row
-                from ouroboros.store import StoreBusy
-                error = StoreBusy("follow-up authority busy", reason="contention")
-                error.rollback_confirmed = True
-                raise error
-            yield not (view.get("hold") or view["wait"] or row.get("followup_hold")) and bound_task(task, row)
+        with control_guard(root, row) if row is not None else nullcontext():
+            yield start_allowed(root, task, row, refresh_policy(root, data, row) if row is not None else None)
 
 
 def launch_cancel_guard(root):

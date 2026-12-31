@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import pathlib
 from typing import Any, Dict
 
@@ -135,6 +136,12 @@ def _unavailable_basis(parent, child, task_id, result):
                 {"BadGzipFile", "DatabaseError", "EOFError", "JSONDecodeError", "UnicodeDecodeError", "ValueError",
                  "zlib.error"}):
             return None  # Transient read I/O can recover without changing the file.
+        if ref.get("kind") == "task_artifact":  # gone from the canonical store: its return reopens the walk
+            gone = pathlib.Path(str(ref["path"]))
+            if not gone.is_relative_to(parent.resolve()) or os.path.lexists(gone):
+                return None
+            watched.add(gone)
+            continue
         owner = str(ref.get("owner_task_id") or task_id)
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", owner):
             return None
@@ -155,8 +162,9 @@ def _unavailable_basis(parent, child, task_id, result):
         elif ref.get("call_id") and re.fullmatch(r"[A-Za-z0-9_.-]+", str(ref["call_id"])):
             watched.update(call_manifest_path(root, owner, ref["call_id"]) for root in (parent, child))
             if re.fullmatch(r"[0-9a-f]{64}", digest):
-                watched.update(pathlib.Path(retention.manifest_version_ref(root, digest)["path"])
-                               for root in (parent, child))
+                for root in (parent, child):  # its exact version: a loose file, else a row of the owner's call container
+                    watched.update((pathlib.Path(retention.manifest_version_ref(root, digest)["path"]),
+                                    root / "observability" / "call_containers" / f"{owner}.sqlite"))
         else:
             return None
         original = pathlib.Path(str(ref["path"]))
@@ -278,6 +286,30 @@ def _retry_pending_child_ref_promotion(parent: pathlib.Path, child: pathlib.Path
     return settled
 
 
+def _child_root(parent: pathlib.Path, task_id: str, facts: Dict[str, Any]):
+    from ouroboros.task_custody import own_child_drives
+
+    named = next((pathlib.Path(facts[key]) for key in ("headless_child_drive_root", "child_drive_root") if facts.get(key)), None)
+    return named or next((path for path in own_child_drives(parent, task_id) if path.is_dir()), None)
+
+
+def _in_turn(parent: pathlib.Path, candidates: Dict[str, Dict[str, Any]], memo: RetentionMemo) -> list:
+    """``(member, its drive)`` in the order a run takes them: those no run has tried, the fewest calls first, then the
+    tried ones. Every restart cuts a run and the next begins anew: by id, or with one long history in front, it would
+    meet the same first members each time and the last ones never."""
+    from ouroboros.observability import call_manifest_directory
+
+    def turn(row):
+        task_id, child = row
+        try:
+            calls = len(os.listdir(call_manifest_directory(child, task_id)))
+        except (OSError, TypeError, ValueError):
+            calls = 0  # no history to walk; whatever else is wrong the walk says
+        return task_id in memo.logged or task_id in memo.observed, calls, task_id
+
+    return sorted(((task_id, _child_root(parent, task_id, facts)) for task_id, facts in candidates.items()), key=turn)
+
+
 def retry_pending_child_ref_promotions(parent_drive_root: pathlib.Path, *, stop: Any = None) -> Dict[str, Any]:
     """Retry only newly ledgered pending refs, never the stale child result. A member whose
     deterministic refusal was observed with unchanged inputs is left without reading its result
@@ -286,7 +318,6 @@ def retry_pending_child_ref_promotions(parent_drive_root: pathlib.Path, *, stop:
     closes the run, asked before every item and again at each publication's commit: a closed run
     leaves the rest ``deferred``."""
     from ouroboros.obligations import members
-    from ouroboros.task_custody import own_child_drives
     from ouroboros.task_status import SETTLED_STATUSES
     from ouroboros.task_results import load_task_result, validate_task_id
 
@@ -294,11 +325,7 @@ def retry_pending_child_ref_promotions(parent_drive_root: pathlib.Path, *, stop:
     report: Dict[str, Any] = {"scanned": 0, "retried": [], "completed": [], "pending": [], "errors": [], "deferred": [], "unchanged": []}
     candidates = members(parent, "promotions")
     memo = retention_memo(parent, candidates)
-    for task_id, facts in candidates.items():
-        child_root = next((pathlib.Path(facts[key]) for key in ("headless_child_drive_root", "child_drive_root")
-                           if facts.get(key)), None)
-        if child_root is None:
-            child_root = next((path for path in own_child_drives(parent, task_id) if path.is_dir()), None)
+    for task_id, child_root in _in_turn(parent, candidates, memo):
         if child_root is None:
             report["errors"].append({"task_id": task_id, "error": "child_drive_missing"})
             continue

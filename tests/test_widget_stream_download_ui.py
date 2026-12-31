@@ -1,23 +1,18 @@
 """Optional real-browser/native-window widget exports through installed skill routes."""
 from __future__ import annotations
 
-import ast
-import base64
 import hashlib
 import json
-import logging
 import os
 from pathlib import Path
 import shutil
 import socket
-import tempfile
 import threading
 import time
-from types import SimpleNamespace
-import urllib.parse
-import urllib.request
 
 import pytest
+
+from tests._desktop_bridge import native_file_api
 
 pytestmark = [pytest.mark.ui_browser]
 REPO = Path(__file__).resolve().parents[1]
@@ -155,32 +150,6 @@ def widget_server(tmp_path, monkeypatch):
         sock.close()
         clean_extension_runtime_state()
         assert not thread.is_alive()
-
-
-def native_file_api(port, read_sizes):
-    """Reuse the sibling lane's AST harness for this checkout's real launcher owner."""
-    source = REPO / 'launcher.py'
-    names = {'_resolve_bridge_file_url','_unique_bridge_target','_fetch_bridge_url_to','MainApi'}
-    selected = [node for node in ast.walk(ast.parse(source.read_text()))
-                if isinstance(node,(ast.FunctionDef,ast.ClassDef)) and node.name in names]
-    assert {node.name for node in selected} == names
-    def open_recorded(*args, **kwargs):
-        response = urllib.request.urlopen(*args, **kwargs)
-        original = response.read
-        def read(size=-1):
-            assert 0 < size <= 1024 * 1024
-            read_sizes.append(size)
-            return original(size)
-        response.read = read
-        return response
-    from ouroboros.launcher_background import DesktopApi
-    # The names MainApi's class body reads, as the sibling harness supplies them (headless, no facts).
-    namespace = {'actual_port':port,'pathlib':__import__('pathlib'),'shutil':shutil,'tempfile':tempfile,
-                 'base64':base64,'log':logging.getLogger(__name__),
-                 'DesktopApi':DesktopApi,'background':None,'_shell_facts':lambda: {},
-                 'urllib':SimpleNamespace(parse=urllib.parse,request=SimpleNamespace(urlopen=open_recorded))}
-    exec(compile(ast.Module(body=selected,type_ignores=[]),str(source),'exec'),namespace)
-    return namespace['MainApi'](), hashlib.sha256(source.read_bytes()).hexdigest()
 
 
 def _evidence(tmp_path):

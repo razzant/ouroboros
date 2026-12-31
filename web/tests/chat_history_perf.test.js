@@ -112,14 +112,14 @@ test('idle scrolling does not rescan retained history or repaint pager controls'
 test('a large newer-page island scans the feed once and measures its shared card once', () => {
     let scans = 0, cardScans = 0, cardMeasures = 0;
     const card = {
-        querySelectorAll() { cardScans += 1; return rows; },
+        querySelectorAll(selector) { cardScans += 1; return selector === '[data-history-id]' ? rows : []; },
         getBoundingClientRect() { cardMeasures += 1; return { bottom: 500 }; },
     };
     const rows = Array.from({ length: 2688 }, (_, index) => ({
-        dataset: { historyId: `chat:${index}` }, closest: () => card,
+        dataset: { historyId: `chat:${index}` }, closest: (selector) => (selector === '.chat-live-card' ? card : null),
     }));
     const feed = {
-        querySelectorAll() { scans += 1; return rows; },
+        querySelectorAll(selector) { scans += 1; return selector === '[data-history-id]' ? rows : []; },
         getBoundingClientRect() { return { top: 100, bottom: 500 }; },
     };
     assert.equal(historyIslandAtEdge(feed, new Set(rows.map(row => row.dataset.historyId))), true);
@@ -128,15 +128,15 @@ test('a large newer-page island scans the feed once and measures its shared card
 
 test('history lookup preserves alias and duplicate copies while only physical stamps certify a card edge', () => {
     const row = (historyId, bottom, versionHistory, card = null) => ({
-        dataset: { historyId, versionHistory }, closest: () => card,
+        dataset: { historyId, versionHistory }, closest: (selector) => (selector === '.chat-live-card' ? card : null),
         querySelectorAll: () => [], getBoundingClientRect: () => ({ bottom }),
     });
-    const card = { querySelectorAll: () => [caption, other], getBoundingClientRect: () => ({ bottom: 180 }) };
+    const card = { querySelectorAll: selector => (selector === '[data-history-id]' ? [caption, other] : []), getBoundingClientRect: () => ({ bottom: 180 }) };
     const caption = row('chat:first', 170, 'chat:first chat:revision chat:revision', card);
     const other = row('chat:other', 180, '', card);
     const copy = row('chat:revision', 290, '');
     const rows = [caption, other, copy];
-    const feed = { querySelectorAll: () => rows, getBoundingClientRect: () => ({ top: 100, bottom: 200 }) };
+    const feed = { querySelectorAll: selector => (selector === '[data-history-id]' ? rows : []), getBoundingClientRect: () => ({ top: 100, bottom: 200 }) };
     const ids = new Set(['chat:first', 'chat:revision', 'chat:other', 'chat:missing']);
     const indexed = indexHistoryNodes(feed, ids);
     for (const id of ids) assert.deepEqual(indexed.get(id) || [], rows.filter(node => holdsHistory(node, id)));

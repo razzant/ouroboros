@@ -7,6 +7,7 @@ import sys
 import types
 
 from ouroboros.tools import media
+from ouroboros.tools.registry import ToolContext
 
 
 class _FakePage:
@@ -29,7 +30,7 @@ def test_ocr_pdf_text_layer(tmp_path, monkeypatch):
     pdf.write_bytes(b"%PDF-1.4 fake")
     monkeypatch.setattr(media, "_resolve_local_file", lambda c, p, **k: (pdf, ""))
     _patch_pypdf(monkeypatch, [_FakePage("Hello world"), _FakePage("page two")])
-    out = media._ocr_pdf(None, "doc.pdf")
+    out = media._ocr_pdf(ToolContext(repo_dir=tmp_path, drive_root=tmp_path), "doc.pdf")
     assert "Hello world" in out and "page two" in out
     assert "UNAVAILABLE" not in out
 
@@ -39,7 +40,7 @@ def test_ocr_pdf_scanned_unavailable(tmp_path, monkeypatch):
     pdf.write_bytes(b"%PDF-1.4 fake")
     monkeypatch.setattr(media, "_resolve_local_file", lambda c, p, **k: (pdf, ""))
     _patch_pypdf(monkeypatch, [_FakePage(""), _FakePage("   ")])
-    out = media._ocr_pdf(None, "scan.pdf")
+    out = media._ocr_pdf(ToolContext(repo_dir=tmp_path, drive_root=tmp_path), "scan.pdf")
     assert "OCR_PDF_SCANNED_UNAVAILABLE" in out
 
 
@@ -58,7 +59,7 @@ def test_youtube_video_id_parsing():
 def test_extract_video_frames_accepts_space_separated_timestamps(tmp_path, monkeypatch):
     video = tmp_path / "clip.mp4"
     video.write_bytes(b"fake-video")
-    monkeypatch.setattr(media.shutil, "which", lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None)
+    monkeypatch.setattr(media, "_resolve_ffmpeg", lambda: "/fake/ffmpeg")
     monkeypatch.setattr(media, "_resolve_local_file", lambda c, p, **k: (video, ""))
 
     out_root = tmp_path / "artifacts"
@@ -72,11 +73,10 @@ def test_extract_video_frames_accepts_space_separated_timestamps(tmp_path, monke
         return types.SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr("ouroboros.tools.shell._tracked_subprocess_run", fake_run)
-    result = media._extract_video_frames(None, "clip.mp4", timestamps="0 1.5", max_frames=2)
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path)
+    result = media._extract_video_frames(ctx, "clip.mp4", timestamps="0 1.5", max_frames=2)
     assert "Extracted video frame" in result
-    assert len(calls) == 2
-    assert calls[0][5] == "0"
-    assert calls[1][5] == "1.5"
+    assert [cmd[cmd.index("-ss") + 1] for cmd in calls] == ["0us", "1500000us"]
     import pathlib
 
     # An author's frames are its own task's derived output: under artifact_store/video_frames, one folder per call.
@@ -87,8 +87,8 @@ def test_frames_go_to_a_native_review_episodes_own_scratch_and_nowhere_else(tmp_
     """K14: the frame cutter's destination is a fact of its context: a native review episode's own scratch
     (``native_episode_scratch``, removed when the episode ends) when the context carries one, else the task's
     artifact_store/video_frames, as for every author and child. A call that outlives its episode never re-creates the
-    removed scratch (a typed error, nothing written), and only a native seat's ffmpeg is limited to local protocols
-    for what a playlist input names; the author's store is created as before and its command is unchanged."""
+    removed scratch (a typed error, nothing written). Whoever asks, ffmpeg opens one admitted local file in a format
+    that holds its own media, never what a playlist names."""
     import pathlib
 
     from ouroboros.tools.registry import ToolContext
@@ -114,11 +114,11 @@ def test_frames_go_to_a_native_review_episodes_own_scratch_and_nowhere_else(tmp_
     for ctx, root in ((reviewer, scratch), (author, tmp_path / "store")):
         frame = pathlib.Path(media._extract_video_frames(ctx, "clip.mp4", timestamps="0").splitlines()[1])
         assert frame.parent.parent == (root / "video_frames").resolve(), frame
-    native, authored = commands
-    limit = native.index("-protocol_whitelist")
-    assert native[limit + 1] == "file,crypto,data" and limit < native.index("-i"), native
-    assert "-protocol_whitelist" not in authored and authored[:7] == [
-        "/fake/ffmpeg", "-hide_banner", "-loglevel", "error", "-ss", "0", "-i"], authored
+    assert len(commands) == 2
+    for command in commands:
+        limit = command.index("-protocol_whitelist")
+        assert command[limit + 1:limit + 3] == ["file", "-format_whitelist"] and limit < command.index("-i"), command
+        assert not {"hls", "concat", "dash", "image2"} & set(command[limit + 3].split(",")), command
 
     ended = tmp_path / "ended-episode"  # removed by its episode before this late call created its folder
     late = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="t",
@@ -294,6 +294,17 @@ def test_resolve_ffmpeg_chain_sibling_then_imageio_then_path(tmp_path, monkeypat
     monkeypatch.setattr(media.sys, "executable", str(fake_bin / "python3"))
     monkeypatch.setattr(media.shutil, "which", lambda name: None)
     assert media._resolve_ffmpeg() == str(sibling)
+    # A venv's python is a link: the ffmpeg beside the link wins over one beside the interpreter it leads to.
+    if os.name != "nt":
+        venv = tmp_path / "venv" / "bin"
+        venv.mkdir(parents=True)
+        (fake_bin / "python3").write_text("")
+        (venv / "python3").symlink_to(fake_bin / "python3")
+        monkeypatch.setattr(media.sys, "executable", str(venv / "python3"))
+        assert media._resolve_ffmpeg() == str(sibling)  # the environment has none of its own
+        (venv / "ffmpeg").write_text("#!/bin/sh\n")
+        (venv / "ffmpeg").chmod(0o755)
+        assert media._resolve_ffmpeg() == str(venv / "ffmpeg")
     # 2) no sibling → the imageio-ffmpeg wheel binary (the TB agent-prefix leg).
     monkeypatch.setattr(media.sys, "executable", str(tmp_path / "nowhere" / "python3"))
     wheel_exe = str(tmp_path / "wheel-ffmpeg")
@@ -321,7 +332,7 @@ def test_no_ffmpeg_names_the_run_script_workaround_only_to_a_caller_that_holds_r
     from ouroboros.tools.registry import ToolContext
 
     described = next(entry.schema["description"] for entry in media.get_tools() if entry.name == "extract_video_frames")
-    assert "view_image" not in described and "the paths of the JPEGs it could extract" in described, described
+    assert "view_image" not in described and "Returns JPEG/WAV/MP4 paths and gaps" in described, described
     monkeypatch.setattr(media, "_resolve_ffmpeg", lambda: None)
     author = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="author")
     blind = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="blind",

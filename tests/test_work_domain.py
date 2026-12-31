@@ -110,7 +110,7 @@ def test_workspace_preflight_observes_mapped_manifests(env, monkeypatch, manifes
     git = {
         ("git", "rev-parse", "--verify", "HEAD^{commit}"): b"1" * 40 + b"\n",
         ("git", "rev-parse", "--abbrev-ref", "HEAD"): b"main\n",
-        ("git", "status", "--porcelain=v1", "--untracked-files=all"): b"?? changed.txt\n",
+        ("git", "-c", "core.quotePath=false", "status", "--porcelain=v1", "--untracked-files=all"): b"?? changed.txt\n",
     }
 
     def executor(argv, *, cwd=None, **_):
@@ -176,7 +176,8 @@ def test_workspace_preflight_observes_mapped_manifests(env, monkeypatch, manifes
     ] if manifests == "linked" else []
     if manifests == "executor-readable":
         expected = [("cat", "--", "/work/app/package.json")]
-    assert calls == [*expected, *git]
+    *first, status = git  # the starting commit before anything that may take long, the status last
+    assert calls == [*first, *expected, status]
 
 
 @posix_host
@@ -325,54 +326,6 @@ def test_cached_patch_observation_borrows_work_objects_without_forwarding_servic
     if managed:
         assert seen == [] and attached(docker, "--cached") and not docker.records()
         assert all(str(foreign) not in str(call) for call in docker.calls())
-
-
-@posix_host
-def test_native_preimages_keep_crlf_in_the_bound_work_mapping(env, monkeypatch):
-    from ouroboros import confined_files, workspace_file_outputs as outputs
-
-    repo = env.work / "repo"
-    nested = repo / "nested"
-    nested.mkdir(parents=True)
-    source_alias = env.root.resolve() / "source-alias"
-    source_alias.symlink_to(repo, target_is_directory=True)
-    env.manage(section(env, engine=False, path_mappings=[
-        {"host_path": str(env.work), "backend_path": str(env.work)},
-        {"host_path": str(nested), "backend_path": "/nested-bind"},
-    ]))
-    assert work_domain.work_spelling(source_alias) == str(repo)
-    assert work_domain.container_path(nested / "raw.txt") == "/nested-bind/raw.txt"
-
-    crlf, lf = b"one\r\ntwo\r\n", b"one\ntwo\n"
-    paths = ["raw.txt", "nested/raw.txt", "nested/clean.txt"]
-    for name in paths:
-        (repo / name).write_bytes(lf if name.endswith("clean.txt") else crlf)
-        (repo / name).chmod(0o644)
-
-    def git(*args):
-        assert args == ("rev-parse", "--show-object-format")
-        return b"sha1\n"
-
-    def no_work_process(*_args, **_kwargs):
-        pytest.fail("preimage intake must not launch a process in Work")
-
-    anchored, confined = [], confined_files.confined_directory
-
-    def open_parent(root, parts=(), **kwargs):
-        anchored.append((os.fspath(root), tuple(parts)))
-        return confined(root, parts, **kwargs)
-
-    monkeypatch.setattr(work_domain, "run_in_work", no_work_process)
-    monkeypatch.setattr(confined_files, "confined_directory", open_parent)
-    clean_oid = hashlib.sha1(b"blob 8\0" + lf).hexdigest().encode("ascii")
-    inventory = b"".join(b"100644 blob " + clean_oid + b"\t" + n.encode() + b"\0" for n in paths)
-    with service_effects_on(env.work, source_alias, allowed_opens=(str(env.work), str(nested))) as seen:
-        observed = outputs.observe_native_preimages(source_alias, git, b"", paths, set())
-        receipt = outputs.finish_native_preimages(source_alias, source_alias, inventory, observed)
-    assert seen == [], seen
-    assert anchored == [(str(env.work), ("repo",)), (str(nested), ())] * 2
-    side = {"kind": "file", "size": len(crlf), "sha256": hashlib.sha256(crlf).hexdigest(), "mode": 0o644}
-    assert receipt == {"received_git_preimages": {}, "git_file_preimages": {"raw.txt": side, "nested/raw.txt": side}}
 
 
 @posix_host
@@ -762,7 +715,6 @@ def test_work_outputs_return_as_checked_bytes_and_a_planted_link_returns_nothing
     """A run's file outputs come back as bytes the service checks: a work file through the confined intake into the
     task's artifacts, a work folder as the container's tar stream (each member a requested regular file, hashed as
     received). A member the employee made a link to a service file is refused, never followed or packaged."""
-    import hashlib
     import zipfile
 
     from ouroboros.artifact_directories import copy_directory_to_task_artifacts
@@ -930,7 +882,6 @@ def _work_read_spool(monkeypatch, cat, *, read_error=None, close_error=None):
 @pytest.mark.parametrize("stop", ["complete", "sink_full", "read_failed", "spool_read", "spool_close", "read_and_close"])
 def test_a_work_domain_read_names_its_unconfirmed_end_whatever_stopped_its_pour(monkeypatch, ended, stop):
     """A settled end keeps the first error; an unconfirmed end keeps both the result and the first error."""
-    import hashlib
 
     payload = b"x" * ((1 << 20) + 4)  # one MiB poured, then four bytes
     result = subprocess.CompletedProcess(["cat", "--", "/work/x"], 1 if stop == "read_failed" else 0, None, b"")

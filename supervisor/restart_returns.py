@@ -1,4 +1,6 @@
-"""Publish, forward, spend or withdraw a restart's queue selections.
+"""Writes into the receipt of a Restart or an update which tasks it brings back.
+
+Publish, forward, spend or withdraw a restart's queue selections.
 
 Naming work belongs to restart_retention; generation/exit and owner-door
 proofs belong to delegate_recovery. This writer takes one strict receipt look
@@ -10,7 +12,9 @@ from __future__ import annotations
 import logging
 import os
 import pathlib
+import time
 from contextlib import contextmanager
+from copy import deepcopy
 from functools import partial
 from typing import Any
 
@@ -27,9 +31,11 @@ def returned_ids(receipt: dict) -> set[str]:
 def return_read_gap(exc: Exception) -> bool:
     """The selected return's policy: a store that did not answer is not evidence of absence."""
     from ouroboros.store import StoreError
+    from ouroboros.usage_ledger import UsageLockUnavailable
     from supervisor.schedule_occurrence import unanswered_read
 
-    return isinstance(exc, StoreError) or unanswered_read(exc)
+    return (isinstance(exc, StoreError) or unanswered_read(exc)
+            or isinstance(exc, UsageLockUnavailable) and exc.reason == "contention")  # the money store's own word for busy
 
 
 def require_return_read_answer(exc: Exception) -> bool:
@@ -39,39 +45,88 @@ def require_return_read_answer(exc: Exception) -> bool:
     return False
 
 
-def _retry_return_read(waiting, task_id, operation, /, *args, **kwargs):
-    """Retry one selected boot return's unanswered observation, never a freeze or a queue effect."""
-    try:
-        return operation(*args, **kwargs)
-    except Exception as exc:
-        if not return_read_gap(exc) or (waiting is not None and not waiting(
-                "unreadable", f"saved work task:{task_id}: {exc}")):
-            raise
-    return operation(*args, **kwargs)
+RESTORE_PATIENCE_SEC = 25.0  # how long one start asks again about interrupted work before it gives any up; a last pause may add to it
 
 
-def return_reader(waiting, task_id):
+class RestoreStopped(Exception):
+    """The start was stopped while it asked again: nothing is decided about that work."""
+
+
+def patience_until() -> float:
+    return time.monotonic() + RESTORE_PATIENCE_SEC
+
+
+def _retry_return_read(waiting, task_id, until, operation, /, *args, **kwargs):
+    """Ask an unanswered observation again, never a freeze or a queue effect: once for a selected boot return
+    (``until`` 0), whose second failure keeps the queue; for a start's other work, all of it together, until then.
+    A damaged file is no passing failure there."""
+    from ouroboros.utils import JsonDamaged
+
+    looks = 0
+    while True:
+        try:
+            return operation(*args, **kwargs)
+        except Exception as exc:
+            looks += 1
+            exc.saved_work = task_id  # for the words of a start that ends over it (``unread_work_words``)
+            over = time.monotonic() >= until if until and waiting is not None else looks > 1
+            if over or not return_read_gap(exc) or until and isinstance(exc, JsonDamaged):
+                raise
+            if waiting is not None and not waiting("saved_work", f"saved work task:{task_id}: {exc}"):
+                if until:
+                    raise RestoreStopped(task_id) from exc
+                raise
+
+
+def unread_work_words(exc: Exception) -> str:
+    """What a start that one named work's unread record ended says; ``""`` for any other failure. The queue is whole
+    then: whoever put a backup in its place would lose the newer work in it. No path: ``/api/health`` tells it to anybody."""
+    work, cause = getattr(exc, "saved_work", ""), getattr(exc, "strerror", "") or type(exc).__name__
+    return work and (f"What Ouroboros saved about one work ({work}) could not be read ({cause}). The saved task queue is whole, "
+                     "so do not replace it. Make sure Ouroboros can read its data folder (the log names the file), then restart Ouroboros.")
+
+
+def return_reader(waiting, task_id, until=0.0):
     """A per-row reader for boot assessment off Q; the callback owns wait and stop policy."""
-    return partial(_retry_return_read, waiting, task_id)
+    return partial(_retry_return_read, waiting, task_id, until)
 
 
 def read_selected_return_result(read, root, task_id):
     from ouroboros.store import acquisition_budget
     with acquisition_budget(0):  # Late admission under Q: one immediate retry, no wait callback.
-        return _retry_return_read(None, task_id, read, root, task_id, strict=True)
+        return _retry_return_read(None, task_id, 0.0, read, root, task_id, strict=True)
 
 
-def retain_selected_binding(read, /, *args) -> bool:
-    """Keep a named row for boot on a read gap; this is custody, never proof of a move."""
-    from ouroboros.store import acquisition_budget
+def its_places_alone(task: dict, root: Any) -> bool:
+    """A correspondent's turn, proved not moved to a Project: nobody in its place could press Resume. A binding that
+    cannot be read now proves nothing, for the caller ends or keeps nothing of what this says."""
+    from ouroboros.presence_carrier import moved_text_turn
+    from ouroboros.task_carrier import execution_kind
 
-    with acquisition_budget(0):  # Teardown holds Q: boot owns the retry, not the stop door.
-        try:
-            return bool(read(*args))
-        except Exception as exc:
-            if not return_read_gap(exc):
-                raise
-            return True
+    return execution_kind(task) == "presence" and not moved_text_turn(
+        root, str(task.get("id") or task.get("task_id") or ""), task.get("metadata"), unreadable=True)
+
+
+def ends_with_its_place(task: dict, root: Any, named: set) -> bool:
+    """Whether boot leaves a queued correspondent's turn out of the queue: no returning door named it (Quit, a crash,
+    Panic). Its place's recovery then ends it as an unnamed RUNNING one; a hold may have written its row ``scheduled``,
+    which every reader takes for the queue's custody, so that word goes here. An exact pause with its source, a row
+    this server already runs, or one that cannot be read or written, stays."""
+    from ouroboros.task_results import STATUS_INTERRUPTED, STATUS_SCHEDULED, load_task_result, write_task_result
+    from supervisor import queue
+    from supervisor.restart_retention import exact_pause_row
+
+    task_id = str(task.get("id") or "")
+    if task_id in named or task_id in queue.RUNNING or exact_pause_row(task) or not its_places_alone(task, root):
+        return False
+    try:
+        if (load_task_result(pathlib.Path(root), task_id, strict=True) or {}).get("status") == STATUS_SCHEDULED:
+            write_task_result(pathlib.Path(root), task_id, STATUS_INTERRUPTED,
+                              result="The application stopped before this conversation's returned turn could continue.")
+    except Exception:
+        log.warning("Returned turn %s stays queued: its end could not be written", task_id, exc_info=True)
+        return False
+    return True
 
 
 def queued_stopped_seed(task: dict, meta: dict, seed: dict) -> dict:
@@ -88,11 +143,41 @@ def queued_stopped_seed(task: dict, meta: dict, seed: dict) -> dict:
     return row
 
 
+def returned_uncalled(task: dict, stored: dict | None) -> dict:
+    """The proof that a pooled task's one launch came back without a model call: the limit refused its body's first
+    (``events_budget._handle_budget_pause``). While that pause stands on the row it is the proof itself; a Resume, or a
+    stop's hold after it, carries it beside that launch's mark and start, and the next launch writes others. It does not
+    say that nothing was done: a session a helper had sent out before is found again by its own start receipt."""
+    from ouroboros.budget_pause import BUDGET_HOLD_KEY
+    from ouroboros.owner_wait import governing_continuation
+    from ouroboros.task_results import STATUS_SCHEDULED
+    from ouroboros.work_stop import SELECTION_KEY
+    from supervisor.task_admission import PRESTART_PROOF, _stored_row
+
+    hold = task.get(BUDGET_HOLD_KEY) if isinstance(task.get(BUDGET_HOLD_KEY), dict) else {}
+    pause = task.get("_budget_pause") or hold.get("replaced_fence_pause") or {}
+    standing = (pause.get("status") == "paused_before_dispatch" and pause.get("replay_safe") is True
+                and pause.get("physical_calls") == 0)
+    resumed = SELECTION_KEY in task or task.get("budget_resumed_at")
+    if (not (standing or hold or resumed) or governing_continuation(task) or (task.get("_attempt") or 1) != 1
+            or task.get("original_task_id") or task.get("timeout_retry_from")):
+        return {}
+    stored = _stored_row(task) if stored is None else stored
+    limit = stored.get("resource_limit") if isinstance(stored.get("resource_limit"), dict) else {}
+    carried, launch = limit.get(PRESTART_PROOF), {"dispatch_mark": stored.get("admitted_dispatch_mark") or "",
+                                                  "started_at": stored.get("started_at") or ""}
+    if (stored.get("status") != STATUS_SCHEDULED or stored.get("admission_outcome") == "never_admitted"
+            or not (standing or launch["dispatch_mark"] and isinstance(carried, dict)
+                    and all(carried.get(key) == value for key, value in launch.items()))):
+        return {}
+    return {"replay_safe": True, "physical_calls": 0, **launch}
+
+
 def hold_stopped_queue(task: dict, drive_root: Any, cause: str, *,
                        proof: dict | None = None, persist_result: bool = True) -> dict:
     """Boot after a holding stop: accepted, never-started work waits for Resume at any age.
 
-    ``proof``: a lane turn's pre-body return (``task_admission.prestart_returned_unsent``); this hold
+    ``proof``: a return that did nothing yet (``task_admission.prestart_returned_unsent``); this hold
     replaces the result's record of it, so the hold carries it by value. An unreadable
     proof keeps only the queue hold: its result must survive until recheck/Resume."""
     from supervisor.events_budget import HOLD_SAVED_WORK, hold_budget_row
@@ -105,6 +190,212 @@ def hold_stopped_queue(task: dict, drive_root: Any, cause: str, *,
                     extra={"root_task_id": str(task.get("root_task_id") or task.get("id") or ""), "door": cause,
                            **({PRESTART_PROOF: dict(proof)} if proof else {})})
     return task
+
+
+def prepared_stop_policy(hold: dict | None, successor: str, *, projected: bool = False) -> dict:
+    """Only a dated stop of this unissued root can supersede its writer wait.
+    Derive the release from the door before comparing it with the recorded permission."""
+    from ouroboros.work_stop import record_policy
+
+    if (not isinstance(hold, dict) or hold.get("root_task_id") != successor
+            or not isinstance(hold.get("held_at"), str) or not hold["held_at"].strip()):
+        return {}
+    if not projected and hold.keys() & {"status", "auto_resume", "exact_continuation", "resume_policy"}:
+        return {}  # a queue decision cannot supply its own card flags
+    policy = record_policy({"reason": hold.get("reason"), "door": hold.get("door")})
+    if (policy["cause"] in {"app_stop", "panic"} and not policy.get("door_replaceable")
+            and hold.get("release") == policy["release"]):
+        return policy
+    return {}
+
+
+def projected_stop(card, successor):
+    """Read a complete scheduled stop or the writer wait the admission recorded."""
+    from ouroboros.work_stop import record_policy, writer_wait
+    from supervisor.continuation_admission import ContinueRefusal
+
+    hold = card.get("resource_limit")
+    if (not isinstance(hold, dict) or card.get("task_id") != successor or card.get("status") != "scheduled"
+            or hold.get("root_task_id") != successor or hold.get("status") != "budget_hold"
+            or hold.get("auto_resume") is not False or hold.get("exact_continuation") is not False):
+        raise ContinueRefusal("continuation_identity_conflict")
+    receipt = card.get("continuation_admission")
+    if receipt and writer_wait({"_budget_pause_hold": hold}):
+        if (receipt.get("held") is not True or card.get("reason_code") != record_policy(hold)["ui_code"]
+                or hold.get("release") != "none" or "resume_policy" in hold or not hold.get("held_at")
+                or hold.get("predecessor_task_id") != receipt["binding"]["predecessor_task_id"]):
+            raise ContinueRefusal("continuation_identity_conflict")
+    else:
+        policy = prepared_stop_policy(hold, successor, projected=True)
+        if (not policy or card.get("reason_code") != policy["ui_code"]
+                or hold.get("resume_policy") != "explicit_selection_same_seam"):
+            raise ContinueRefusal("continuation_identity_conflict")
+    return {k: v for k, v in hold.items() if k not in {"status", "auto_resume", "exact_continuation", "resume_policy"}}
+
+
+def prepared_stop_matches(task, stop, *, paused, seed):
+    """Compare verified stops after reconciliation. Only the queue refreshes the writer list."""
+    from ouroboros.work_stop import writer_wait
+
+    if not task.get("_continuation_prepared"):
+        return False
+    held = task.get("_budget_pause_hold")
+    if stop["release"] == "none" and writer_wait(task):  # projected_stop required a receipt
+        for rows in (stop.get("blockers"), held.get("blockers")):
+            if not isinstance(rows, list) or not rows or not all(
+                    isinstance(b, dict) and isinstance(b.get("kind"), str) and b["kind"] for b in rows):
+                return False
+        stop = {**stop, "blockers": held["blockers"]}
+    if held == stop:
+        return True
+    if stop["release"] == "owner":
+        return False
+    # A Pause or application stop can replace a writer wait. A Panic wins over an ordinary stop.
+    if held is None:
+        return bool(paused)
+    policy = prepared_stop_policy(held, task["id"])
+    return bool(seed and policy and (stop["release"] == "none" or policy["cause"] == "panic"))
+
+
+def pending_stop_projection(task, card):
+    """Only the current hold can be owed after the admission receipt itself has landed."""
+    from supervisor.events_budget import hold_result_fields
+
+    hold = task.get("_budget_pause_hold")
+    if task.get("_continuation_prepared") and (policy := prepared_stop_policy(hold, task["id"])):
+        fields = hold_result_fields(hold, policy["ui_code"])
+        if any(card.get(key) != value for key, value in fields.items()):
+            return fields
+    return {}
+
+
+def pending_boot_stop(task) -> bool:
+    marker = task.get("_continuation_prepared")
+    return isinstance(marker, dict) and "unverified_boot_stop" in marker
+
+
+def _pause_id(latch, successor):
+    if (isinstance(latch, dict) and latch.get("cause") == "owner_pause" and latch.get("status") == "paused"
+            and latch.get("scope") == "root" and latch.get("root_task_id") == successor):
+        return latch.get("fence_id")
+
+
+def prepared_pause(card, successor, latch):
+    """A closed Pause may precede its queue latch. A restored latch must name that same Pause."""
+    from ouroboros.owner_pause import fence_closed
+    from supervisor.continuation_admission import ContinueRefusal
+
+    owner = card.get("owner_pause")
+    if "owner_pause" in card and (not isinstance(owner, dict) or not fence_closed(owner)
+                                  or owner.get("root_task_id") != successor or not owner.get("fence_id")):
+        raise ContinueRefusal("continuation_identity_conflict")
+    if latch and (owner or latch.get("cause") == "owner_pause"):
+        if not owner:
+            raise ContinueRefusal("continuation_unconfirmed")  # Pause may have landed after the card read
+        if _pause_id(latch, successor) != owner["fence_id"]:
+            raise ContinueRefusal("continuation_identity_conflict")
+        return owner["fence_id"]
+
+
+def _same_boot_stop(task, latch) -> bool:
+    marker = task.get("_continuation_prepared")
+    pending = marker.get("unverified_boot_stop") if isinstance(marker, dict) else None
+    held = task.get("_budget_pause_hold")
+    release = prepared_stop_policy(pending, task["id"]).get("release")
+    # Only a Pause of this tree can have removed an ordinary hold while the card was unreadable.
+    paused = held is None and release == "resume" and _pause_id(latch, task["id"])
+    return bool(release and (pending == held or paused))
+
+
+def _stronger_card_stop(task, card, latch) -> bool:
+    """Older boots left no read marker. Panic can tighten a Restart or the Pause
+    that replaced it. The join verifies the closed Pause and both copies of the attempt."""
+    limit = (card or {}).get("resource_limit")
+    held = task.get("_budget_pause_hold")
+    return bool(isinstance(limit, dict) and limit.get("release") == "owner" and (
+        prepared_stop_policy(held, task["id"]).get("release") == "resume"
+        or held is None and _pause_id(latch, task["id"])))
+
+
+def restore_prepared_stop(task: dict, prior: dict | None, card: dict | None, fences, *, read_error=None) -> None:
+    """A stop card may have landed after the saved wait. Remember which hold boot made over
+    that wait if the card cannot be read. An older tie without that proof stays disputed."""
+    marker = task.get("_continuation_prepared")
+    if not marker or not prior or prior.get("_continuation_prepared") != marker:
+        return
+    from ouroboros.work_stop import writer_wait
+
+    # The saved map and parked root fences are back now. Check the saved pair before accepting a new door.
+    latch = fences.get(task["id"])
+    if pending_boot_stop(prior) and not _same_boot_stop(prior, latch):
+        return
+    fresh = prior.get("_budget_pause_hold") is None or writer_wait(prior)
+    if read_error is not None:
+        from ouroboros.store import StoreLost
+
+        held = task.get("_budget_pause_hold")
+        if (fresh and prepared_stop_policy(held, task["id"]) and return_read_gap(read_error)
+                and not isinstance(read_error, (ValueError, StoreLost))):
+            proof = marker if isinstance(marker, dict) else {"binding_sha256": marker}
+            task["_continuation_prepared"] = {**proof, "unverified_boot_stop": deepcopy(held)}
+        return
+    if fresh or _same_boot_stop(task, latch) or _stronger_card_stop(task, card, latch):
+        try:
+            _join_prepared_stop(task, prior, card, latch)
+        except (KeyError, TypeError, ValueError):
+            return  # keep the evidence for replay to refuse
+        if isinstance(marker, dict):
+            marker.pop("unverified_boot_stop", None)
+
+
+def _join_prepared_stop(task, source, card, latch):
+    if not card or "resource_limit" not in card:
+        return
+    from ouroboros.work_stop import writer_wait
+    from supervisor.continuation_admission import card_stop
+
+    paused = prepared_pause(card, task["id"], latch)
+    stop = card_stop(card, task["id"], prepared=source)
+    if stop["release"] == "none":  # a receipted writer wait yields to the boot stop
+        return
+    # Keep the card's original stop at equal authority. Panic wins either way, even under a Pause.
+    held = task.get("_budget_pause_hold")
+    if held is None:
+        if paused and stop["release"] != "owner":
+            return  # Pause removed the ordinary member hold
+    elif not writer_wait(task):
+        release = prepared_stop_policy(held, task["id"]).get("release")
+        if not release or release == "owner" and stop["release"] != "owner":
+            return  # the receipt can bring the older card up to the queue's Panic
+    task["_budget_pause_hold"] = stop
+
+
+@contextmanager
+def retry_prepared_stop(q, row, snapshot, card, latch):
+    """Reconcile on a copy. Only publish the checked pair if no new stop or Pause took its place."""
+    from supervisor.continuation_admission import ContinueRefusal
+    from supervisor.queue_publication import mark_dirty_locked
+
+    marker = snapshot["_continuation_prepared"]
+    if pending_boot_stop(snapshot):
+        if not _same_boot_stop(snapshot, latch):
+            raise ContinueRefusal("continuation_identity_conflict")
+    elif not _stronger_card_stop(snapshot, card, latch):
+        yield
+        return
+    # The snapshot shares nested objects with the live row. Keep an independent copy for the comparison.
+    held = deepcopy(snapshot.get("_budget_pause_hold"))
+    _join_prepared_stop(snapshot, snapshot, card, latch)
+    yield
+    with q._queue_lock:
+        if (row.get("_continuation_prepared") is not marker or row.get("_budget_pause_hold") != held
+                or q.BUDGET_ROOT_FENCES.get(row["id"]) != latch):
+            raise ContinueRefusal("continuation_unconfirmed")
+        if snapshot.get("_budget_pause_hold") != held:
+            row["_budget_pause_hold"] = snapshot["_budget_pause_hold"]
+        if isinstance(marker, dict):
+            marker.pop("unverified_boot_stop", None)
+        mark_dirty_locked("owner_continue_held")
 
 
 def hold_revoked_return(task: dict, root: Any) -> bool:

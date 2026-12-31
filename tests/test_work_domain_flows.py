@@ -24,7 +24,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import time
 import zipfile
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -32,6 +31,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import work_domain
+from tests._docker_group import held_docker_member
 from tests.test_execution_domain import _registry, attached, posix_host, section
 from tests.test_execution_domain import env as env  # fixture
 from tests.test_work_domain import _git, _managed, _work_repo, service_effects_on
@@ -502,16 +502,16 @@ def test_a_foreground_command_keeps_custody_of_its_group_until_every_member_ende
 
     _managed(env, monkeypatch)
     registry, later = _registry(env, env.work), env.work / "helper-ran-after-return"
-    helper = f"(sleep 3; touch {later}) </dev/null >/dev/null 2>&1 & exit 0"
-    text = registry.execute("run_command", {"cmd": ["sh", "-c", helper]})
+    with held_docker_member(later) as (cmd, _):
+        text = registry.execute("run_command", {"cmd": cmd})
     assert "⚠️" not in text, text
     assert not _records(env)  # retired only after the whole group ended
-    time.sleep(3.5)
     assert not later.exists()  # stopped at settlement, never left running outside custody
     observer = workspace_executor._docker_proc_observer_function
     monkeypatch.setattr(workspace_executor, "_docker_proc_observer_function",
                         lambda: observer() + "; _ouroboros_proc_observe() { printf running; }")
-    registry.execute("run_command", {"cmd": ["sh", "-c", "(sleep 2) </dev/null >/dev/null 2>&1 & exit 0"]})
+    result = registry.execute_result("run_command", {"cmd": ["sh", "-c", "(sleep 2) </dev/null >/dev/null 2>&1 & exit 0"]})
+    assert result.meta.get("operation_outcome") == "unknown", result
     assert _records(env)  # an unconfirmed group keeps its record for settlement
 
 
@@ -1027,6 +1027,17 @@ def test_git_that_cannot_say_what_it_ignores_leaves_a_landed_write_reported_as_l
     assert (repo / "dist" / "report.txt").read_text() == "made\n"
 
 
+@pytest.fixture
+def container_git_observation(monkeypatch):
+    # One tree listing runs several Git commands, each through three fresh Python CLIs (#6334).
+    # These tests need the full listing, including changes made outside the tool trace.
+    from ouroboros import mutation_attribution, tree_reading
+
+    monkeypatch.setattr(mutation_attribution, "OBSERVE_SEC", 90)
+    monkeypatch.setattr(tree_reading, "OBSERVE_SEC", 90)
+
+
+@pytest.mark.usefixtures("container_git_observation")
 def test_a_work_folders_attribution_is_taken_by_its_own_git_and_confined_reads(env, monkeypatch):
     """The admission baseline of a work Git folder, its candidates, its commit epoch and its terminal snapshot: the
     repository's Git (whose filters are its own) runs only in the container, a dirty file is fingerprinted through
@@ -1098,6 +1109,7 @@ def test_a_work_folders_attribution_is_taken_by_its_own_git_and_confined_reads(e
     assert attached(docker, "status") and not docker.records()
 
 
+@pytest.mark.usefixtures("container_git_observation")
 def test_a_work_folder_mapped_at_another_address_is_still_its_own_git_tree(env, monkeypatch):
     """Git in the container prints the container's spelling of the folder, so no printed address decides whether the
     admitted folder is its own tree: the service's spelling stays the surface's identity."""
@@ -1119,21 +1131,28 @@ def test_a_work_folder_mapped_at_another_address_is_still_its_own_git_tree(env, 
     assert row["git"]["base_commit"] == _git(view, "rev-parse", "HEAD").decode().strip(), row
 
 
+@pytest.mark.usefixtures("container_git_observation")
 def test_a_results_material_is_read_and_kept_through_the_work_domain(env, monkeypatch):
     """``produced_material`` over a managed folder at its real consumers: identities and retained copies arrive
     through the confined intake, a folder the employee made a link after the write is the work domain's own read and
     never a service file, a produced link is its own text, and the words of the change come from the container's Git.
     The mocked ``cat`` is the namespace boundary a real container gives; the service opens nothing there by name."""
+    from functools import partial
+    from ouroboros import mutation_attribution, result_material
     from ouroboros.mutation_attribution import capture_root_baseline
     from ouroboros.result_material import answer_text, produced_material
     from ouroboros.task_results import STATUS_RUNNING, write_task_result
 
+    # LiveReads binds its default before the fixture sets the simulated container's budget.
+    monkeypatch.setattr(result_material, "LiveReads", partial(mutation_attribution.LiveReads,
+                                                             seconds=mutation_attribution.OBSERVE_SEC))
     docker = _managed(env, monkeypatch)
     repo = _work_repo(env.work / "app", {"kept.py": 'MESSAGE = "Keeps the value."\n'})
     registry = _registry(env, repo)
     ctx, data = registry._ctx, env.root / "drive"
     write_task_result(data, ctx.task_id, STATUS_RUNNING)
-    capture_root_baseline(data, {"id": ctx.task_id}, system_repo=env.root / "system", workspace=repo, conversation=True)
+    baseline = capture_root_baseline(data, {"id": ctx.task_id}, system_repo=env.root / "system", workspace=repo, conversation=True)
+    assert baseline and baseline["baseline"]["surfaces"][0].get("git", {}).get("dirty_paths") == [], baseline
     calls = []
     kept_text = 'MESSAGE = "Keeps the new value."\n'
     for path, content in (("kept.py", kept_text), ("out/result.txt", "the made result\n")):
@@ -1162,6 +1181,7 @@ def test_a_results_material_is_read_and_kept_through_the_work_domain(env, monkey
         subject = answer_text(reply="done", produced=produced, verification="checked")
     assert seen == [], seen
     listed = {item["path"]: item for item in produced["files"]}
+    assert str(repo / "made-link") in listed, (produced["issues"], sorted(listed), _records(env))
     kept = listed[str(repo / "kept.py")]
     assert kept["sha256"] == hashlib.sha256(kept_text.encode()).hexdigest(), kept
     assert pathlib.Path(kept["retained"]).read_text(encoding="utf-8") == kept_text, kept
@@ -1185,7 +1205,7 @@ def test_a_browser_file_intake_reads_a_work_file_as_read_file_does_never_through
     The mocked ``cat`` is the namespace boundary a real container gives; the service opens nothing there by name."""
     from ouroboros import mcp_browser_guard
     from ouroboros.artifacts import task_artifact_dir_path
-    from tests.test_mcp_browser_guard import _ask
+    from tests._mcp_task_harness import _ask
 
     _managed(env, monkeypatch)
     repo = _work_repo(env.work / "app", {"upload/direct.bin": "placeholder\n"})

@@ -63,7 +63,23 @@ def test_a_roomy_window_holds_max_and_names_the_measured_parts(monkeypatch):
             f"{dict(fact['parts'])['body map']:,}, reply reserve {fact['reserve']:,}, work room {fact['work']:,}; core ") in line
     assert f"story {fact['story']:,} (40 pages no part or account holds yet, {fact['unfolded']:,} tokens, most in " in line
     assert f"beside a Max room of {fact['allowance']:,}; Max held;" in line
-    assert "; marks in view 0" in line and "drafts awaiting" not in line and "shown only by address" not in line
+    assert "; marks in view 0" in line and "drafts awaiting" not in line and "reduced forms" not in line
+
+
+def test_a_story_whose_conversations_could_not_be_read_gives_way_like_any_other(monkeypatch):
+    """The story is drawn over an unread dialogue too, so a window it does not fit takes its shorter forms and the same
+    mode as with the whole view, never a lower one and never a refused start."""
+    core = _core()
+    whole = core.memory_view
+    short = dataclasses.replace(whole, conversations=(), room={"room_id": "room01", "label": "Main"}, store_status={
+        "state": "dialogue_unreadable", "reason": "StoreBusy: busy", "held": ["marks", "story"]})
+    window = _crowded_window(_fact(_start(core, 2_000_000, monkeypatch)))
+    for tight, mode in ((window, "low"), (window // 2, "nano")):
+        plans = [_start(dataclasses.replace(core, memory_view=canonical_view(view)), tight, monkeypatch) for view in (whole, short)]
+        assert [plan.initial_mode for plan in plans] == [mode, mode]
+        steps = [plan.projection(mode).memory_facts["floor"]["steps"] for plan in plans]
+        # The unread room weighs less, so no more of the story goes than there.
+        assert steps[1] and all(step.startswith("F5") and 0 < taken <= steps[0][step] for step, taken in steps[1].items())
 
 
 def test_the_measure_reads_each_host_section_by_whose_part_and_adds_up(monkeypatch):
@@ -182,7 +198,7 @@ def test_memory_or_schemas_that_take_the_max_room_are_measured_without_advice(tm
     gate = fact["telling_need"]  # the gate's need, printed beside the ordinary one (owner 21.11.2026)
     assert fact["zero_need"] <= fact["window"] < gate <= fact["need"] and 0 < fact["telling"] <= fact["story"] + fact["room"]
     shown = plan.low_projection.system_content_json
-    assert (f"Low, temporarily, for the window; my human's mode is Max. The body map, my memory at the gate's level and the "
+    assert (f"Low for this window; my human's mode is Max. The body map, my memory at the gate's level and the "
             f"work's room need {gate:,}; the window holds {fact['window']:,}; short by {gate - fact['window']:,}. Only the "
             "window cuts my memory here; Low's own target does not bind. The host's measure of this start: window "
             f"{fact['window']:,}; the gate's need {gate:,}, short by ") in shown and "b" * 40_000 not in shown
@@ -195,9 +211,9 @@ def test_memory_or_schemas_that_take_the_max_room_are_measured_without_advice(tm
     assert f"(pages no part or account holds yet {fact['unfolded']:,})" in shown
     assert not any(words in shown for words in ("failure", "crowds the books out", "cannot make room", "did not fit beside", "Low with"))
     line = memory_facts(plan, "low")
-    assert f"beside a Max room of {fact['allowance']:,}; Low, temporarily, for the window, cause memory; " in line
+    assert f"beside a Max room of {fact['allowance']:,}; Low for this window, cause memory; " in line
     from ouroboros.context_view_facts import mode_words
-    assert mode_words(plan, "low") == ("low, temporarily, for the window (my human's mode: max); cause memory; "
+    assert mode_words(plan, "low") == ("low for this window (my human's mode: max); cause memory; "
                                        f"short {gate - fact['window']:,}")
     assert not any(words in line for words in ("may bring", "Folding", "failure"))
     # The fact rides in the receipt the task trace keeps, and a selection keeps the start's frame.
@@ -209,17 +225,17 @@ def test_memory_or_schemas_that_take_the_max_room_are_measured_without_advice(tm
 
 def test_a_max_start_the_window_took_to_nano_is_named_nano_in_its_facts(tmp_path, monkeypatch):
     """Review round 1 (Astra 4): the owner's shape at 92K leaves even the Low frame no room, so its Max start runs in
-    Nano; its captured facts name Nano, temporarily, for the window, never the Low words, while a start the window took
+    Nano; its captured facts name Nano for this window, never the Low words, while a start the window took
     to Low keeps them."""
     from tests import _memory_scale_fixture as scale
 
     nano = scale.build(tmp_path, monkeypatch)
     assert nano.initial_mode == "nano" and _fact(nano)["cause"] in ("crowded", "route")
     line = memory_facts(nano, "nano")
-    assert f"; Nano, temporarily, for the window, cause {mf.lowered_cause(_fact(nano))}" in line and "Low, temp" not in line
+    assert f"; Nano for this window, cause {mf.lowered_cause(_fact(nano))}" in line and "Low for" not in line
     core = _core()
     low = _start(core, _crowded_window(_fact(_start(core, 2_000_000, monkeypatch))), monkeypatch)
-    assert low.initial_mode == "low" and "; Low, temporarily, for the window, cause memory; " in memory_facts(low, "low")
+    assert low.initial_mode == "low" and "; Low for this window, cause memory; " in memory_facts(low, "low")
     # Review round 2 (Astra 4): a Low start a smaller route later takes to Nano names its captured build's mode.
     crowded = next(plan for plan in (scale.build(tmp_path, monkeypatch, window=window) for window in (
         300_000, 200_000, 150_000, 120_000, 100_000)) if plan.initial_mode == "low"
@@ -230,7 +246,7 @@ def test_a_max_start_the_window_took_to_nano_is_named_nano_in_its_facts(tmp_path
         tool_schemas=scale.tools(), start_mode="low", current_messages=crowded.messages_for("low"))
     assert taken.initial_mode == "nano" and taken.start == crowded.start == ("low", "memory")
     line = memory_facts(taken, "nano")
-    assert "; Low, temporarily, for the window, cause memory; " in line and "Nano, temp" not in line
+    assert "; Low for this window, cause memory; " in line and "Nano for" not in line
 
 
 def test_reprojected_restore_names_its_captured_build_not_an_unknown_original_start(monkeypatch):
@@ -248,23 +264,23 @@ def test_reprojected_restore_names_its_captured_build_not_an_unknown_original_st
 
 def test_a_route_whose_window_cannot_hold_the_max_floor_is_a_disclosed_fact(tmp_path, monkeypatch):
     # A Body Map larger than this route's window beside my core: Max cannot be sent, the lowered frame (the Map at
-    # its parts) can, so the start runs in the named temporary Low and the shortfall is the route's fact.
+    # its parts) can, so the start runs in Low for this window and the shortfall is the route's fact.
     plan = _start(_core(pages=1, page_chars=100, map_chars=900_000, root=tmp_path), 200_000, monkeypatch)
     fact = _fact(plan)
     assert plan.initial_mode == "low" and fact["cause"] == "route" and fact["floor_need"] > fact["window"]
     assert fact["parts"][0][0] == "body map"  # largest first
     assert fact["telling_need"] >= fact["zero_need"] >= fact["floor_need"]  # the gate's need is printed for every cause
     shown = plan.low_projection.system_content_json
-    assert ("Low, temporarily, for the window; my human's mode is Max. With no memory and no tool schemas, the body map beside "
+    assert ("Low for this window; my human's mode is Max. With no memory and no tool schemas, the body map beside "
             f"the rest of this start (my core, the host's sections and the assignment) and the work's room need "
             f"{fact['floor_need']:,}; the window holds 200,000; short by "
             f"{fact['floor_need'] - 200_000:,}, a disclosed fact of this route: folding my memory or dropping tool schemas "
             "cannot make room here.") in shown and "may bring" not in shown
     line = memory_facts(plan, "low")
-    assert ("; Low, temporarily, for the window, cause route, a disclosed fact of this route: folding memory or dropping "
+    assert ("; Low for this window, cause route, a disclosed fact of this route: folding memory or dropping "
             "tool schemas cannot make room here") in line
     from ouroboros.context_view_facts import mode_words
-    assert mode_words(plan, "low").startswith("low, temporarily, for the window (my human's mode: max); cause route; short ")
+    assert mode_words(plan, "low").startswith("low for this window (my human's mode: max); cause route; short ")
 
 
 def test_a_directly_required_book_at_the_max_boundary_never_lowers_the_start(monkeypatch):
@@ -411,7 +427,7 @@ def test_three_causes_name_what_took_the_max_room(tmp_path, monkeypatch):
         # Review round 1 (Astra 5, Carbon 2): the facts row's shortfall names its basis, and only beside its own cause:
         # a cold restore's capture that lost its Max for another cause than the recorded one names none.
         basis = {"memory": "", "request": " with no memory", "route": " with no memory and no tool schemas"}[cause]
-        said = f"low, temporarily, for the window (my human's mode: max); cause {cause}"
+        said = f"low for this window (my human's mode: max); cause {cause}"
         assert mode_words(plan, "low") == f"{said}; short {mf.lowered_need(fact)[1] - fact['window']:,}{basis}"
         other = "memory" if cause == "route" else "route"
         assert mode_words(dataclasses.replace(plan, start=("low", other)), "low") == said.replace(cause, other)
@@ -533,7 +549,7 @@ def test_the_gate_s_shortest_telling_by_kind_sums_to_its_figure_and_rides_the_fa
     """What keeps Max out, by kind: the gate's telling split over the drawn parts sums to the figure the gate
     priced; the facts row (the changing tail) names it, the floor note in the room block stays as it was, and the
     start's Max room fact keeps its fields (no new field rides the event)."""
-    from ouroboros.context_view_facts import telling_parts
+    from ouroboros.context_view_facts import heaviest_rooms, kind_chars, telling_parts
 
     core = _core()
     held = _fact(_start(core, 2_000_000, monkeypatch))
@@ -545,7 +561,10 @@ def test_the_gate_s_shortest_telling_by_kind_sums_to_its_figure_and_rides_the_fa
     assert "telling_parts" not in fact and "telling_parts" not in held
     kinds = ", ".join(f"{kind} {tokens:,}" for kind, tokens in parts)
     line = memory_facts(plan, "low")
-    assert f"; mine: my memory at the gate's level {fact['telling']:,} ({kinds}); what the request " in line
+    rooms = heaviest_rooms(kind_chars(core.memory_view)[2])
+    assert rooms.startswith("Main [chat_id=1] ") and (
+        f"; mine: my memory at the gate's level {fact['telling']:,} ({kinds}; by room: {rooms}; every room: "
+        "compact_context(inspect=true)); what the request ") in line
     assert f"; mine: my memory at the gate's level {held['story'] + held['room']:,}; what" in memory_facts(
         _start(core, 2_000_000, monkeypatch), "max")  # a held Max priced no telling: nothing itemized
     shown = plan.low_projection.system_content_json
@@ -569,7 +588,7 @@ def test_the_telling_by_kind_names_each_drawn_part_once_as_the_renderer_drew_it(
                         conversations=[syn.conversation(i, words=3, owner=i == 1) for i in range(2)])
     level = mf.telling_level(snap)
     blocks = memory_composition(snap, level)["blocks"]
-    story, room_kinds = kind_chars(snap)
+    story, room_kinds, _rooms = kind_chars(snap)
     assert sum(story.values()) == blocks["story"]["json_chars"] == mv.story_chars(snap, level)
     assert sum(room_kinds.values()) == blocks["room"]["json_chars"]
 
@@ -627,5 +646,307 @@ def test_two_windows_over_one_core_draw_its_telling_once_and_each_splits_its_own
     assert work.get("view_compositions") == 1 and not work.get("view_compositions_again")
     for line, plan in zip(lines, plans):
         telling = _fact(plan)["telling"]
-        kinds = line.split(f"my memory at the gate's level {telling:,} (")[1].split(")")[0]
+        kinds = line.split(f"my memory at the gate's level {telling:,} (")[1].split("; by room: ")[0]
         assert sum(int(n.replace(",", "")) for n in re.findall(r" (\d[\d,]*)(?=, [a-z]|$)", kinds)) == telling
+
+
+# --- the gate's telling by room -------------------------------------------------------------------
+
+def _rooms(snapshot):
+    """The ledger's rows by room id, proven to add up: each block's kinds to its drawn characters, the rooms of each kind
+    to that kind, all rows to the two blocks; the heaviest room first, what no one room owns last."""
+    from ouroboros.context_view_facts import kind_chars, telling_parts
+
+    level, (story, room, rows) = mf.telling_level(snapshot), kind_chars(snapshot)
+    assert (sum(story.values()), sum(room.values())) == (mv.story_chars(snapshot, level), mv.room_chars(snapshot, level))
+    whole = mf.tokens_of(sum(story.values())) + mf.tokens_of(sum(room.values()))
+    assert telling_parts(snapshot, whole, (story, room, rows)) == [[kind, tokens] for kind, tokens in sorted(
+        {kind: sum(row["kinds"].get(kind, 0) for row in rows) for row in rows for kind in row["kinds"]}.items(),
+        key=lambda item: (-item[1], item[0]))]
+    assert sum(row["estimated_tokens"] for row in rows) == whole
+    own = [row for row in rows if row["room_id"] is not None]
+    assert rows[:len(own)] == own == sorted(own, key=lambda row: (-row["estimated_tokens"], row["room_id"]))
+    assert all(row["estimated_tokens"] == sum(row["kinds"].values()) for row in rows)
+    return {row["room_id"]: row for row in rows}
+
+
+def _his(row):
+    return sum(tokens for kind, tokens in row["kinds"].items() if kind.startswith("my human's words"))
+
+
+def _shared_place(first, second):
+    """Two threads of one place as the capture groups them: one conversation, each room with its own rows."""
+    return {**first, "key": "github:me:repo", "label": "Repo", "rooms": [*first["rooms"], *second["rooms"]]}
+
+
+def test_a_room_with_a_part_over_its_pages_keeps_both_and_names_the_heaviest_record():
+    story = syn.placed_pages(3, 900)
+    story[0].update(kind="part", id="part-0", revision="part-0@2", text="October in one part. " + syn.prose(900))
+    story[0].pop("lead_rule")
+    story[2].update(room_id="2001", label="Harbor [chat_id=2001]")
+    story.append({**syn.placed_pages(1, 300)[0], "id": "telling-9", "kind": "telling", "scope": "across", "room_id": "2001",
+                  "label": "My telling across rooms", "holds": {"rows": 3, "notes": 0, "rooms": 2, "records": 0}})
+    here = syn.room("1", under=2, notes=1)
+    here["sealed_by"] = [{"id": "page-far", "revision": "page-far", "room_id": "2001", "label": "Harbor [chat_id=2001]"}]
+    rooms = _rooms(syn.snapshot(story=story, room_facts=here))
+    assert set(rooms) == {"1", "2001", None}
+    assert rooms["2001"]["label"] == "Harbor [chat_id=2001]"  # its own name, not that of a telling across rooms kept there
+    assert set(rooms["2001"]["kinds"]) == {"pages standing as leads", "tellings"}  # the line naming its page stands in Main
+    assert rooms["1"]["kinds"]["this room's records"] > 0 and rooms["1"]["kinds"]["parts"] > 0 and rooms["1"]["kinds"]["my notes"] > 0
+    heaviest = rooms["1"]["heaviest_record"]
+    assert heaviest["id"] == "part-0" and heaviest["read"] == {
+        "tool": "memory_read", "arguments": {"node_id": "part-0", "revision": "part-0@2"}}
+
+
+def test_this_room_says_what_stands_untold_in_it_by_day_and_in_words_its_heaviest_days_first():
+    """Where the weight of this room's talk lies in time: its rows, and a finished work once, with a reply here or without, by
+    the UTC day it began, as the renderer drew them. A note, a Project's opening and words a page already sealed are dated
+    too and are not untold."""
+    from ouroboros.context_view_facts import heaviest_rooms, kind_chars
+
+    def on(day, i, kind, text, at="T23:59:00+00:00", **facts):
+        return {**syn.said(i, kind, text, **facts), "ts": f"2026-12-{day}{at}"}
+    work = {"work_id": "w1", "gist": {"summary": "The count is ready.", "address": "row:1@g", "room_id": "1", "ts": ""}}
+    lane = [on(25, 0, "ouroboros", "Kept."), on(26, 1, "ouroboros", "Counting. " * 90, **work), on(27, 2, "ouroboros", "Long. " * 900),
+            on(27, 3, "ouroboros", "Counted. " * 90, **work), on(28, 4, "human", "Go on.", owner_side=True),
+            on(29, 5, "ouroboros", "More. " * 300, at="T01:00:00+03:00"), on(29, 6, "ouroboros", "Undated.", at=" ?")]
+    here = syn.room("1", lane1=lane, origins=1, notes=1)
+    here["notes"][0]["ts"] = "2026-12-24T10:00:00+00:00"
+    here["lane2"] = [{**syn.task_line(0), "ts": "2026-12-22T09:00:00+00:00", "gist": {**work["gist"], "summary": "Elsewhere it ended."}}]
+    here["project_words"] = [{**on(23, 7, "human", "Sealed already. " * 50, owner_side=True), "short": "an address"}]
+    snap = syn.snapshot(room_facts=here, story=syn.placed_pages(2, 900), mark_count=2, conversations=[syn.conversation(1, words=2, owner=True)])
+    rooms = _rooms(snap)
+    days = rooms["1"]["untold_by_day"]
+    assert list(days) == ["2026-12-28", "2026-12-27", "2026-12-26", "2026-12-25", "2026-12-22"]  # the newest first
+    for day, drawn in (("2026-12-28", [lane[4], lane[5]]), ("2026-12-27", [lane[2]]), ("2026-12-25", [lane[0]])):
+        assert abs(days[day] - mf.tokens_of(sum(mv.json_chars(row["line"]) + 2 for row in drawn))) <= 1  # and its line break
+    assert mf.tokens_of(mv.json_chars(lane[1]["line"])) > days["2026-12-26"] > 0  # the work stands once, by its gist
+    said = heaviest_rooms(kind_chars(snap)[2])
+    assert (f"; untold {sum(days.values()):,}, most on 2026-12-27 {days['2026-12-27']:,}, 2026-12-28 {days['2026-12-28']:,}, "
+            f"2026-12-22 {days['2026-12-22']:,}; ") in said and "2026-12-26" not in said
+    assert not any("untold_by_day" in row for room, row in rooms.items() if room != "1")  # a far room's parts are not all dated
+    assert "untold" not in heaviest_rooms(kind_chars(syn.snapshot(room_facts=syn.room("1", notes=1), story=syn.placed_pages(2, 900)))[2])
+    away = syn.room("777", label="Harbor", lane1=[on(28, 0, "ouroboros", "Done.")])  # not the heaviest room, and it says its own days
+    said = heaviest_rooms(kind_chars(syn.snapshot(room_facts=away, story=syn.placed_pages(40, 900)))[2])
+    assert re.fullmatch(r"Main .+, Harbor \[chat_id=777\] \d+ \(untold \d+, most on 2026-12-28 \d+\)", said)
+
+
+def test_threads_of_one_place_keep_their_own_rows_and_share_the_lines_that_name_both():
+    """Two rooms of one conversation, and a thread beside the very thread this focus sits in."""
+    both = _shared_place(syn.conversation(1, words=2, owner=True), syn.conversation(2, words=1, owner=True))
+    here = syn.room("777", label="Place telegram c7", lane1=[syn.said(0, "human", "Here.", "777", owner_side=True)])
+    rooms = _rooms(syn.snapshot(room_facts=here, conversations=[both]))
+    assert set(rooms) == {"777", "2001", "2002", None}
+    assert _his(rooms["2001"]) > _his(rooms["2002"]) > 0 and _his(rooms["777"]) > 0
+    assert rooms[None]["kinds"]["far conversations as lines"] > 0  # the line that names both threads is neither's
+    alone = _rooms(syn.snapshot(room_facts=here, conversations=[syn.conversation(1, words=2, owner=True)]))
+    assert alone["2001"]["kinds"]["far conversations as lines"] > 0  # an only room owns its conversation's line
+
+
+def test_a_works_line_that_names_no_room_belongs_to_its_conversation_only_where_that_has_one():
+    group = syn.conversation(1, words=3, word_chars=900)
+    [item] = group["rooms"]
+    for word in item["words"]:  # my untold replies: the conversation stands as its line, its works by their gists
+        word.update(kind="ouroboros", rank=1)
+    row = "row:2001@2026-10-30T00:09:00+00:00#bbbbbbbbbbbb"
+    item["tasks"] = [{"task": "t1", "line": f"[{row}; host; task t1] completed; rows 3", "pos": 20_100, "last_pos": 20_109, "chars": 900,
+                      "first": row, "last": row, "ts": "2026-10-30T00:09:00+00:00",
+                      "gist": {"summary": "The list is ready. More follows.", "address": row, "room_id": "2001", "ts": ""}}]
+    alone = _rooms(syn.snapshot(room_facts=syn.room("1"), conversations=[group]))
+    assert alone["2001"]["kinds"]["far works' gists"] > 0 and "far works' gists" not in alone[None]["kinds"]
+    shared = _rooms(syn.snapshot(room_facts=syn.room("1"), conversations=[_shared_place(group, syn.conversation(2))]))
+    assert shared[None]["kinds"]["far works' gists"] > 0 and not {"2001", "2002"} & set(shared)  # neither owns a line of its own
+
+
+def test_a_gap_and_a_visitors_quotation_are_neither_a_record_to_open_first_nor_my_humans_words():
+    """A gap is no record to open first, whether the story names it or this room's page alone draws it (a view without story)."""
+    gap = {**syn.pointers(1, 1)[0], "gap": "the old writer kept no rows of this period"}
+    mine = {**gap, "id": "gap-here", "room_id": "1", "label": "Main"}
+    here = syn.room("1", legacy=1, legacy_chars=100)
+    here["legacy"].append({**here["legacy"][0], "id": "gap-here", "text": "No rows were kept. " * 40})
+    page = {**syn.placed_pages(1, 900, "3001")[0], "label": "Visitor [chat_id=3001]", "quotes": [
+        {"speaker": "human", "address": "row:3001@2026-12-01T00:00:00+00:00#a", "text": "I need the parcel by Friday. " * 9}]}
+    rooms = _rooms(syn.snapshot(room_facts=here, story=[gap, mine, page]))
+    assert rooms["1000"]["kinds"] == {"old story": rooms["1000"]["estimated_tokens"]} and "heaviest_record" not in rooms["1000"]
+    assert rooms["1"]["heaviest_record"]["id"] == here["legacy"][0]["id"]
+    for named in (gap["gap"], ""):  # with no story the page's own mark says it; without the mark the longest text is a record
+        here["legacy"][1]["gap"] = named
+        assert _rooms(syn.snapshot(room_facts=here))["1"]["heaviest_record"]["id"] == here["legacy"][0 if named else 1]["id"]
+    assert _his(rooms["3001"]) == 0 and rooms["3001"]["heaviest_record"]["id"] == page["id"]
+    assert rooms["3001"]["estimated_tokens"] > mf.tokens_of(len(page["quotes"][0]["text"]))  # the quotation stands in its record
+
+
+def test_a_projects_sealed_words_are_my_humans_there_and_a_notice_of_a_gap_is_not():
+    room = syn.room("2001", label="Harbor [chat_id=2001]", lane1=[syn.said(0, "ouroboros", "Done.", "2001")])
+    sealed = syn.said(1, "human", "Ship it on Friday. " * 20, "2001", owner_side=True)
+    notice = {"line": "[Host fact: a retained opening of this project could not be verified] " * 4, "gap": True}
+    room["project_words"] = [notice, {**notice}]
+    assert _his(_rooms(syn.snapshot(room_facts=room))["2001"]) == 0  # nothing of theirs is here, only the host's notices
+    room["project_words"] = [{**sealed, "short": "an address"}, notice]
+    rooms = _rooms(syn.snapshot(room_facts=room))
+    assert abs(_his(rooms["2001"]) - mf.tokens_of(mv.json_chars(sealed["line"]))) <= 2
+    assert rooms["2001"]["label"] == "Harbor [chat_id=2001]"
+
+
+def test_a_room_all_of_whose_records_are_retold_is_no_row_and_the_memory_without_a_room_has_no_chat_id():
+    story = [{**page, "room_id": room, "label": label, **told} for page, room, label, told in zip(syn.placed_pages(3, 900), (
+        "3001", "1", "legacy"), ("Quiet [chat_id=3001]", "Main", "Unknown provenance"), ({"told_by": "page-001"}, {}, {"kind": "legacy"}))]
+    rooms = _rooms(syn.snapshot(room_facts=syn.room("1"), story=story))
+    assert set(rooms) == {"1", "legacy", None} and rooms["legacy"]["label"] == "Unknown provenance"
+
+
+def test_a_childs_list_of_older_pages_over_two_rooms_is_no_rooms_and_their_quotes_stay_with_their_records():
+    story = syn.placed_pages(4, 900)
+    for page in story[:2]:
+        page.update(room_id="2001", label="Harbor [chat_id=2001]")
+    story[0]["quotes"] = [{"speaker": "human", "address": "row:2001@q", "text": "Keep this word for word. " * 12}]
+    parent = syn.snapshot(story=story)
+    listed = next(ident for step, ident, *_ in mf.degradable_elements(parent) if step == "F5a")
+    level = mf._elements(parent).level({("F5a", listed), *(("F5", page["id"]) for page in story)})
+    child = dataclasses.replace(syn.snapshot(role="child", story=story, room_facts=syn.room("1"), owner_words=syn.OWNER_WORDS),
+                                story_floor=mf.carried_story_floor(mf.story_floor_of(syn.held_plan(parent, level), "max")))
+    rooms, older = _rooms(child), "pages by opening, address or count"
+    assert rooms["2001"]["kinds"] == {older: rooms["2001"]["estimated_tokens"]}
+    assert rooms["2001"]["estimated_tokens"] >= mf.tokens_of(len(story[0]["quotes"][0]["text"]))
+    assert older not in rooms["1"]["kinds"] and rooms[None]["kinds"][older] > 0
+    assert rooms[None]["kinds"]["my human's words for this work"] > 0
+
+
+def test_a_start_never_asks_for_the_rooms_so_only_its_facts_row_carries_them(monkeypatch):
+    """The system text, the mode, the tools and every form of a start are byte for byte the same with the ledger as where
+    asking for it fails the build: only the facts row, after the fit, tells the rooms."""
+    import ouroboros.context_view_facts as facts
+    from tests import _memory_scale_fixture as scale
+
+    window = _crowded_window(_fact(_start(_core(), 2_000_000, monkeypatch)))
+
+    def started():
+        return cf.build_context_fit_plan(None, _core(), {"id": "room01", "usage_category": "consciousness"}, preferred_mode="max",
+            tool_schemas=scale.tools(), route_resolver=lambda *_a, **_kw: ({"provider": "test", "model": "test"},
+                                                                         ce.CapabilityEvidence(window, "confirmed", "metadata", "room-route")))
+    told = started()
+    line = memory_facts(told, told.initial_mode)
+    with monkeypatch.context() as patch:
+        patch.setattr(facts, "kind_chars", lambda *_a, **_k: pytest.fail("a start asked for the ledger"))
+        silent = started()
+    assert (told.start, told.initial_mode) == (silent.start, silent.initial_mode)
+    for mode in mf.MODES:
+        assert told.start_schema_names(mode) == silent.start_schema_names(mode) and told.start_schema_names(told.initial_mode)
+        assert json.dumps(told.messages_for(mode)) == json.dumps(silent.messages_for(mode))
+        assert told.projection(mode).memory_facts == silent.projection(mode).memory_facts
+        assert told.projection(mode).estimated_tokens == silent.projection(mode).estimated_tokens
+    assert "; by room: Main [chat_id=1] " in line and "; by room: " not in json.dumps(told.messages_for(told.initial_mode))
+
+
+@pytest.mark.parametrize("mode,window,pages", [("low", 90_000, 40), ("nano", 45_000, 40), ("nano", 0, 100)],
+                         ids=["low", "nano", "nano-and-no-known-window"])  # Nano keeps a smaller reply reserve
+def test_a_mode_my_human_chose_gets_the_same_split_once_its_view_goes_below_my_tellings(mode, window, pages, monkeypatch):
+    """No Max room is priced where my human's own mode is Low or Nano, nor where no window is known. The same ledger then
+    says what my memory weighs, by kind and by room, exactly where this view stands by less than my telling; a view that
+    keeps every telling says no more than its two sizes, and neither names a gate."""
+    from ouroboros.context_view_facts import kind_chars
+
+    def started(window, pages=40):
+        core = _core(pages=pages)
+        return core, cf.build_context_fit_plan(None, core, {"id": "room01", "usage_category": "consciousness"}, preferred_mode=mode,
+            route_resolver=lambda *_a, **_kw: ({"provider": "test", "model": "test"}, ce.CapabilityEvidence(
+                window, "confirmed", "metadata", "room-route")))
+    monkeypatch.setattr(cf, "_route_calibration_ratio", lambda *_a, **_kw: 1.0)
+    roomy, tight = started(2_000_000), started(window, pages)
+    for core, plan in (roomy, tight):
+        receipt = plan.projection(plan.initial_mode).memory_facts
+        below = bool(mf.untold_forms(core.memory_view, mf.kept_level(core.memory_view, receipt), mf.TELLING_STAGES))
+        line = memory_facts(plan, plan.initial_mode)
+        assert line.startswith("memory: story ") and "the gate" not in line and "max_room" not in receipt
+        assert ("; my shortest tellings by kind: " in line) is below
+        if below:
+            story, room, _rooms_ = kind_chars(core.memory_view)
+            whole = mf.tokens_of(sum(story.values())) + mf.tokens_of(sum(room.values()))
+            kinds = line.split("; my shortest tellings by kind: ")[1].split("; by room: ")[0]
+            assert sum(int(n.replace(",", "")) for n in re.findall(r" (\d[\d,]*)(?=, [a-z]|$)", kinds)) == whole
+            assert "; every room: compact_context(inspect=true)" in line
+    assert "; my shortest tellings by kind: " in memory_facts(tight[1], tight[1].initial_mode)
+
+
+def test_a_failure_after_the_ledger_drops_the_composition_and_never_the_facts_row(monkeypatch):
+    import ouroboros.context_view_facts as facts
+
+    plan = _start(_core(), _crowded_window(_fact(_start(_core(), 2_000_000, monkeypatch))), monkeypatch)
+    for name in ("telling_parts", "heaviest_rooms"):
+        with monkeypatch.context() as patch:
+            patch.setattr(facts, name, lambda *_a, **_k: (_ for _ in ()).throw(KeyError(name)))
+            line = memory_facts(plan, "low")
+        assert line.startswith("Max room in this captured build: ") and "by room" not in line and "pages whole " not in line
+    assert "; by room: Main [chat_id=1] " in memory_facts(plan, "low")
+
+
+def test_the_words_of_the_table_name_the_reader_that_lists_every_untold_row(tmp_path):
+    """A far room whose replies a finish read and folded, stored in another order than sent: the reader the table's words
+    name lists all five rows, by runs whose own readers return them."""
+    from ouroboros import dialogue_store as ds
+    from ouroboros.context_view_facts import ROOMS_BASIS
+    from ouroboros.tools.registry import ToolContext, ToolRegistry
+    from tests import _memory_inventory_shared as shared
+
+    rooms, far = shared.world(tmp_path), 87436
+    for minute, text, direction, extra in ((2, "First in storage.", "out", {"delegation_role": "root"}),
+                                           (1, "First by send time.", "out", {"delegation_role": "root"}),
+                                           (3, "Last in both orders.", "out", {"delegation_role": "root"}),
+                                           (4, "Finished.", "system", {"type": "task_summary", "fold_read": True,
+                                            "summary_kind": "terminal_root_projection", "wake_summary": "The three replies settled."})):
+        ds.append(tmp_path, "chat", shared.msg(f"2026-09-10T00:0{minute}:00Z", text, chat_id=far, direction=direction,
+                                              source="presence:test", task_id="fold0001", **extra))
+    ds.append(tmp_path, "chat", shared.msg("2026-09-10T00:00:00Z", "Imported arrival.", chat_id=far, source="presence:test",
+                                          type="place_arrival", historical_import={"authorship": "platform_account"}))
+    snapshot = mv.capture_memory_view(tmp_path, {"id": "look0001", "chat_id": rooms["beta"]},
+                                      dataclasses.replace(mv.ROLE_DEFAULTS["integrator"], room_id=str(rooms["beta"])))
+    assert _rooms(snapshot)[str(far)]["estimated_tokens"] > 0
+    registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
+    registry._ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="look0001", current_chat_id=rooms["beta"])
+    [printed] = re.findall(r"memory_read\(room_id='…', members=true\)", ROOMS_BASIS)
+    listed = registry.execute("memory_read", {"room_id": str(far), "members": True})
+    assert printed and "untold rows: 5 in " in listed
+    shown = "".join(registry.execute("memory_read", {"room_id": str(far), "rows": True, "from": first, "to": last}) for first, last in
+                    set(re.findall(r"rows=true, from='([^']+)', to='([^']+)'", listed)))
+    assert all(text in shown for text in ("First in storage.", "First by send time.", "Last in both orders.", "Finished.", "Imported arrival."))
+
+
+def test_the_heaviest_record_opens_by_the_reader_the_ledger_prints(tmp_path):
+    from ouroboros.context_view_facts import heaviest_rooms, kind_chars
+    from ouroboros.tools.registry import ToolContext, ToolRegistry
+    from tests.test_memory_view_room import MAIN_TASK, _install, _view
+
+    rooms, _rows = _install(tmp_path)
+    snapshot, _text = _view(tmp_path, MAIN_TASK)
+    registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
+    registry._ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="look0001", current_chat_id=1)
+    listed = _rooms(snapshot)
+    assert {"1", str(rooms["alpha"]), str(rooms["beta"])} <= set(listed)
+    record = listed["1"]["heaviest_record"]
+    assert f"memory_read(node_id='{record['id']}')" in heaviest_rooms(kind_chars(snapshot)[2])
+    assert "Old Main talk." in registry.execute("memory_read", {"node_id": record["id"]})
+    assert "Old Main talk." in registry.execute(record["read"]["tool"], record["read"]["arguments"])
+
+
+def test_the_mode_says_since_when_this_conversation_stands_whole_and_never_calls_itself_temporary():
+    """The line called a Low of many weeks temporary and said nothing of what it left standing. In any mode it now gives
+    the time after which every untold row of this conversation is whole, and only where one of them is not."""
+    from ouroboros.context_view_facts import mode_words
+    lane = [syn.spoken(n, "ouroboros", 900) for n in range(6)]
+    snapshot = syn.snapshot(room_facts=syn.room(lane1=lane))
+
+    def said(*short, preferred="max", mode="low"):
+        level = mf.level_with(snapshot, mv.FULL_VIEW, [f"F2:{lane[n]['address']}" for n in short])
+        facts = mf.view_facts(snapshot, level, window_tokens=200_000, mode=mode, allowances={})
+        return mode_words(SimpleNamespace(preferred_mode=preferred, projection=lambda _mode: SimpleNamespace(memory_facts=facts)), mode)
+    after = "; what I have not told of this conversation stands whole since 2026-09-08 00:0{}Z"
+    assert said().startswith("low for this window (my human's mode: max)") and "whole" not in said()
+    assert said(0, 2) == said() + after.format(3)
+    assert said(1, preferred="low") == "low" + after.format(2) and said(preferred="low") == "low"
+    assert said(5) == said() + "; the newest row I have not told of this conversation does not stand whole"
+    # A program's late result stands by its address in every view: what came after it is whole, it is not.
+    lane[3].update(kind="program", program_source="late_result")
+    assert said() == said(0) and said().endswith(after.format(4))
+    # A saved start from before the fact was kept says nothing of it.
+    old = SimpleNamespace(preferred_mode="low", projection=lambda _mode: SimpleNamespace(memory_facts={"floor": {}}))
+    assert mode_words(old, "low") == "low"

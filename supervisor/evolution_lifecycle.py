@@ -17,10 +17,13 @@ from typing import Any, Dict, Optional
 
 from ouroboros.consciousness_authority import consciousness_origin_metadata
 from ouroboros.host_notice import fields, fixed_source, phrase
+from ouroboros.launch_roots import packaged_body
 from ouroboros.cost_projection import honest_cost_pair_amount
+from ouroboros.evolution_checkpoints import cycle_facts, fold_cycle_row, own_objective
 from ouroboros.evolution_fingerprint import canonical_objective_fingerprint
 from ouroboros.outcomes import normalize_outcome_axes
-from ouroboros.utils import atomic_write_json, read_json_dict, utc_now_iso
+from ouroboros.post_task_evolution import SMALLEST_MEANS
+from ouroboros.utils import JsonDamaged, atomic_write_json, read_json_dict, read_json_strict, utc_now_iso
 from supervisor.evolution_cleanup import _cleanup_worktree_after_cycle, cleanup_fields, publish_cleanup
 
 log = logging.getLogger(__name__)
@@ -55,6 +58,7 @@ def _read_evolution_campaign(drive_root: Optional[pathlib.Path] = None) -> Dict[
 # state flag and whether or not cancellation finished. Only an owner-sourced successful
 # ``start_evolution_campaign`` clears them.
 _STOP_LATCH = {"stopped": False}
+_CAMPAIGN_UNREAD = {"said": ""}  # the failure the idle tick last logged: said once, not at every tick
 _OWNER_START_SOURCES = frozenset({"owner", "owner_chat"})
 
 
@@ -150,9 +154,12 @@ def _deliver_pending_owner_report() -> None:
 def enqueue_evolution_task_if_needed() -> None:
     """Queue evolution only when idle (no conversation turn holds it), enabled and admitted by the global budget limit.
 
-    Failure and repeat counts are evidence for the mind, never a stop (owner, 2026-11-02)."""
+    Failure and repeat counts are evidence for the mind, never a stop (owner, 2026-11-02). In an installed package a
+    campaign is a checkout's: it and its switch wait there as they are."""
     from supervisor import queue as q
 
+    if packaged_body():  # The checkout that ran the cycle also owns its pending report.
+        return
     q._deliver_pending_owner_report()
     if q.PENDING or q.project_running():
         return
@@ -166,13 +173,27 @@ def enqueue_evolution_task_if_needed() -> None:
     owner_chat_id = st.get("owner_chat_id")
     if not owner_chat_id:
         return
-    campaign = q._read_evolution_campaign()
+    damaged = False
+    try:
+        campaign = read_json_strict(_evolution_campaign_path()) or {}
+        _CAMPAIGN_UNREAD["said"] = ""
+    except JsonDamaged:  # it says nothing any more, and a new campaign is not written over it
+        campaign, damaged = {}, True
+    except OSError as exc:  # not read is no campaign that ended: nothing is turned off below, and the next tick asks again
+        if _CAMPAIGN_UNREAD["said"] != str(exc):
+            _CAMPAIGN_UNREAD["said"] = str(exc)
+            log.warning("Evolution waits: its campaign was not read: %s", exc)
+        return
     if evolution_stop_reason(campaign):
         return
     has_authority = all(str(campaign.get(key) or "").strip() for key in ("id", "source"))
     if campaign.get("status") != "active" or not has_authority:
-        q.disable_evolution_authority("bare_flag_disabled", campaign_id=str(campaign.get("id") or ""))
-        text, said = phrase("evolution_authority_missing", "Evolution stayed off: the enable flag had no active "
+        q.disable_evolution_authority("campaign_damaged" if damaged else "bare_flag_disabled",
+                                      campaign_id=str(campaign.get("id") or ""))
+        text, said = phrase("evolution_campaign_damaged", "Evolution stayed off: its saved campaign can't be read. Restore "
+                            "state/evolution_campaign.json from a copy or delete that file, then use /evolve start."
+                            ) if damaged else phrase(
+                            "evolution_authority_missing", "Evolution stayed off: the enable flag had no active "
                             "campaign authority. Use /evolve start to begin a fresh campaign.")
         q.send_with_budget(
             int(owner_chat_id), f"🧬 {text}", progress_meta=said,
@@ -192,9 +213,9 @@ def enqueue_evolution_task_if_needed() -> None:
     # pause once; entry points already refuse new starts up front.
     block = q.evolution_block_reason()
     if block:
-        q.pause_evolution_campaign("blocked in light runtime mode")
+        q.pause_evolution_campaign("access_light")
         q.disable_evolution_projection()
-        q.send_with_budget(int(owner_chat_id), block, progress_meta=evolution_light_notice(),
+        q.send_with_budget(int(owner_chat_id), block, progress_meta=evolution_block_notice(),
                            role="system", system_type="evolution_notice")
         return
 
@@ -262,7 +283,7 @@ def enqueue_evolution_task_if_needed() -> None:
             if transaction.get("admission_refused", {}).get("reason") != reason:
                 log.warning("evolution cycle %s was not admitted (%s); retrying on the next pass", tid, reason)
             return
-        q.pause_evolution_campaign(f"admission_refused:{reason}")
+        q.pause_evolution_campaign(reason)
         q.disable_evolution_projection()
         q.send_with_budget(  # the admission's code and detail are the notice's details (DESIGN principle 7)
             int(owner_chat_id), fixed_source("evolution_admission_refused"),
@@ -345,28 +366,39 @@ def _write_evolution_campaign(
             state.release_file_lock(lock_path, lock_fd)
 
 
-_LIGHT_MODE_BLOCK = ("Evolution campaigns are self-modification work and require runtime "
-                     "mode 'advanced' or 'pro'. The runtime is in 'light' mode "
-                     "(self-modification is disabled), so no campaign was started. Switch "
-                     "the runtime mode in Settings to evolve.")
+_LIGHT_MODE_BLOCK = ("Evolution campaigns are self-modification work and need Access above Light, so none runs now. "
+                     "Choose a higher level in Settings › Permissions and checks and restart Ouroboros.")
 
 
-def evolution_light_notice() -> dict:
-    return fields("evolution_light_mode", template=_LIGHT_MODE_BLOCK)
+PACKAGED_BLOCK = ("Evolution changes Ouroboros's own code. This installation runs from a Python package. "
+                  "To use Evolution, run Ouroboros from a separate source checkout.")
+
+
+def evolution_block_notice() -> dict:
+    """The host notice of ``evolution_block_reason``'s answer."""
+    return (fields("evolution_packaged_body", template=PACKAGED_BLOCK) if packaged_body()
+            else fields("evolution_light_mode", template=_LIGHT_MODE_BLOCK))
 
 
 def evolution_block_reason() -> str:
-    """Refusal message when evolution may not run in the current runtime mode.
+    """Refusal message when evolution may not run in this installation or in its current runtime mode.
 
-    Evolution campaigns are self-modification work, so they require runtime
-    mode ``advanced`` or ``pro``. In ``light`` (conversation-only) mode they are
+    Evolution campaigns are self-modification work, so they require a checkout Ouroboros owns (an installed
+    package has none) and runtime mode ``advanced`` or ``pro``. In ``light`` (conversation-only) mode they are
     hard-blocked before any campaign state, queue entry, or expensive round.
     Consulted at the owner and post-task entry points and idle enqueue; ``worker_assignment`` repeats it.
     Returns ``""`` when evolution is allowed.
     """
     from ouroboros.config import get_runtime_mode
 
+    if packaged_body():
+        return f"🧬 {PACKAGED_BLOCK}"
     return f"🧬 {_LIGHT_MODE_BLOCK}" if get_runtime_mode() == "light" else ""
+
+
+def waits_for_checkout(task: Any) -> bool:
+    """An Evolution cycle in a Python package: no worker takes it here, so its checkout or a Stop ends the wait."""
+    return isinstance(task, dict) and str(task.get("type") or "") == "evolution" and packaged_body()
 
 
 def evolution_stop_notices(outcomes: Dict[str, list[str]]) -> tuple[list[tuple[str, dict]], bool]:
@@ -417,7 +449,7 @@ def start_evolution_campaign(objective: str = "", *, source: str = "owner", orig
                 "cycles_done": 0,
                 "absorbed_cycles_done": 0,
                 "objective_repeat_counts": {},  # BUG3: fp -> non-absorbing-cycle count
-                "dropped_objective_fps": [],  # BUG3 Layer B: attempted-and-dropped objective fps
+                "dropped_objective_fps": [],  # beside the counts: fps whose latest counted cycle was not absorbed
                 "budget_spent_usd": 0.0,
                 "last_task_id": "",
                 "progress_notes": "",
@@ -425,7 +457,10 @@ def start_evolution_campaign(objective: str = "", *, source: str = "owner", orig
                 "completion_reason": "",
             }
         else:
-            if objective:
+            if objective and objective != campaign.get("objective"):
+                if isinstance(tx := campaign.get("active_transaction"), dict):  # keeps the objective it started with
+                    tx["objective"] = own_objective(
+                        tx.get("objective_fp"), tx.get("objective"), campaign.get("objective"))
                 campaign["objective"] = objective
             if not str(campaign.get("source") or "").strip() and source:
                 campaign["source"] = str(source)
@@ -438,6 +473,7 @@ def start_evolution_campaign(objective: str = "", *, source: str = "owner", orig
             campaign.update({k: v for k, v in consciousness_origin_metadata(origin).items() if not campaign.get(k)})
             campaign["status"] = "active"
             campaign.pop("pause_reason", None)
+            campaign.pop("pause_detail", None)
             campaign["updated_at"] = now
         generation = current_evolution_boot_generation()
         if generation:
@@ -455,14 +491,15 @@ def start_evolution_campaign(objective: str = "", *, source: str = "owner", orig
         state.release_file_lock(state.STATE_LOCK_PATH, lock_fd)
 
 
-def pause_evolution_campaign(reason: str = "") -> Dict[str, Any]:
+def pause_evolution_campaign(reason: str = "", detail: str = "") -> Dict[str, Any]:
     """Pause the active evolution campaign without deleting its state.
 
     RESUMABLE: a later ``/evolve start`` resumes the SAME campaign in place
     (start_evolution_campaign treats ``paused`` as resumable). Used by the system
-    breakers (light mode, a refused consciousness admission, blocked bootstrap or
-    restart) — NOT by an owner stop. For an owner stop use
-    ``complete_evolution_campaign`` (terminal).
+    breakers (light mode, a refused consciousness admission, a blocked bootstrap or
+    its own restart) — NOT by an owner stop. For an owner stop use
+    ``complete_evolution_campaign`` (terminal). ``reason`` is a code, said in words by the
+    Evolution page (``PAUSED_BY`` in evolution.js); ``detail`` is what a refusal said, its first line.
     """
     from supervisor import state
 
@@ -476,6 +513,7 @@ def pause_evolution_campaign(reason: str = "") -> Dict[str, Any]:
             campaign["status"] = "paused"
             campaign["updated_at"] = utc_now_iso()
             campaign["pause_reason"] = str(reason or "")
+            campaign["pause_detail"] = (str(detail or "").splitlines() or [""])[0]
             if not _write_evolution_campaign(campaign, _state_lock_held=True):
                 return {}
         return campaign
@@ -536,6 +574,7 @@ def complete_evolution_campaign(
                 campaign.pop("active_transaction", None)
             campaign.pop("post_task_backlog_id", None)
             campaign.pop("pause_reason", None)
+            campaign.pop("pause_detail", None)
             campaign["status"] = str(status or "stopped")
             campaign["updated_at"] = now
             campaign["completed_at"] = now
@@ -936,8 +975,7 @@ def _bump_objective_repeat_count(campaign: Dict[str, Any], tx: Dict[str, Any]) -
         return
     counts = campaign.setdefault("objective_repeat_counts", {})
     counts[fp] = int(counts.get(fp, 0) or 0) + 1
-    # Layer B: mark the objective attempted-and-dropped so the chooser stops re-proposing it;
-    # a campaign-local signal: the authored backlog is untouched, its author alone revises it.
+    # A record beside the count, and no reader decides by it: what the chooser weighs is the ledger's past attempts.
     dropped = campaign.setdefault("dropped_objective_fps", [])
     if fp not in dropped:
         dropped.append(fp)
@@ -948,8 +986,7 @@ def _clear_objective_repeat_count(campaign: Dict[str, Any], tx: Dict[str, Any]) 
 
     Called at every site that sets ``cycle_outcome == "absorbed"`` (task-done here, plus the
     two durable boot/restart-verify absorb sites in agent_startup_checks). Keyed on the same
-    SSOT fingerprint as the bump so success on the looping objective resets exactly its bucket
-    and un-drops it (it landed, so it is no longer do-not-re-propose).
+    SSOT fingerprint as the bump so success on the looping objective resets exactly its bucket.
     """
     fp = str((tx or {}).get("objective_fp") or "")
     if not fp:
@@ -1286,39 +1323,36 @@ def build_evolution_task_text(cycle: int) -> str:
             steer,
         ])
     progress = str(campaign.get("progress_notes") or "").strip()
-    if progress:
-        parts.extend(["", "## Progress So Far", progress])
     history = list(campaign.get("history") or [])[-3:]
+    # The last cycle's own note would repeat its row below, and without who judged the goal.
+    if progress and not (history and progress.startswith(f"Last cycle {history[-1].get('task_id')}:")):
+        parts.extend(["", "## Progress So Far", progress])
     if history:
         parts.extend(["", "## Recent Campaign Cycles"])
+        # Only ``transaction_history`` has what a later start decided; a record can hold an earlier objective's cycles.
+        decided = {tx["transaction_id"]: tx for tx in campaign.get("transaction_history") or []
+                   if isinstance(tx, dict) and tx.get("transaction_id")}
+        objective_fp = canonical_objective_fingerprint(str(campaign.get("objective") or ""))
         for row in history:
-            axes = normalize_outcome_axes(row)
-            execution_status = str((axes.get("execution") or {}).get("status") or "unknown")
-            objective_status = str((axes.get("objective") or {}).get("status") or "not_evaluated")
+            cycle_row, tx = {}, row.get("transaction") if isinstance(row.get("transaction"), dict) else {}
+            fold_cycle_row(cycle_row, row)
+            fold_cycle_row(cycle_row, {**decided.get(tx.get("transaction_id"), {}), "kind": "cycle_outcome"})
+            other = " (another objective)" if cycle_row.get("objective_fp", objective_fp) != objective_fp else ""
             # ABI-3 read tolerance: a stored legacy row's spelling resolves
             # deprecated-wins; new rows carry the honest name only.
-            _, row_amount = honest_cost_pair_amount(
-                row, "accounted_upper_bound_usd", "cost_usd",
-            )
-            row_cost = (
-                f"${row_amount:.4f}"
-                if row.get("cost_accounting_status") != "unavailable"
-                and row_amount is not None else "unavailable"
-            )
-            parts.append(
-                f"- {row.get('task_id')}: execution={execution_status}, objective={objective_status}; "
-                f"rounds={row.get('rounds', 0)}; cost={row_cost}"
-            )
+            _, row_amount = honest_cost_pair_amount(row, "accounted_upper_bound_usd", "cost_usd")
+            unpriced = row_amount is None or row.get("cost_accounting_status") == "unavailable"
+            parts.append(f"- {row.get('task_id')}{other}: {cycle_facts(cycle_row)}; rounds={row.get('rounds', 0)}; "
+                         f"cost={'unavailable' if unpriced else f'${row_amount:.4f}'}")
     # Recent solve-capability is optional CONTEXT, never a directive: a cycle is not
     # obligated to repeat past patterns. The complete authored backlog reaches an
     # evolution task once, through its context (context.py), never as a ranked digest.
     try:
         from ouroboros.evolution_checkpoints import build_solve_capability_digest
-        from ouroboros.utils import truncate_review_artifact
         from supervisor import queue
 
         _digest_root = pathlib.Path(queue.DRIVE_ROOT)
-        _capability_digest = truncate_review_artifact(build_solve_capability_digest(_digest_root), 2000)
+        _capability_digest = build_solve_capability_digest(_digest_root, max_chars=2000)
         if _capability_digest:
             parts.extend([
                 "",
@@ -1330,15 +1364,14 @@ def build_evolution_task_text(cycle: int) -> str:
     parts.extend([
         "",
         "## Execution Contract",
-        "- Work as a normal Ouroboros self-improvement task.",
-        "- Use standard tests and the normal commit review by the review panel (`commit_reviewed`) before committing code.",
-        "- Land at most ONE reviewed self-modification commit in this cycle. Fold reviewer fixes into that commit before committing; do not churn follow-up commits.",
-        "- After a reviewed commit lands, call request_restart once and stop. Restart verification is the absorption boundary for the cycle.",
-        "- An honest no-op is a legitimate outcome when the objective is unsafe, already solved, too broad, or needs owner input; do not commit just to make a cycle non-empty.",
-        "- If the best next step is memory/identity/backlog rather than code, update those durable artifacts with provenance, but do not treat that as an absorbed self-evolution cycle.",
-        "- A true absorbed self-evolution cycle requires one reviewed self-modification commit followed by successful restart verification before the next campaign cycle.",
+        "- Work as a normal Ouroboros self-improvement task. What counts is what works better and can be checked: a commit is one way there, not the goal.",
+        f"- {SMALLEST_MEANS}",
+        "- Before you build, compare with the official version. `official_update` in the Runtime context is the last saved check: its `letter` describes the whole update on offer only where `letter.description_current` is true, and an earlier part of it only where `letter.target_in_offer` is true. `vcs_read` can show the official commit only once it has been fetched. What is unknown or missing there proves nothing either way. What the official version already has is not written again; taking an update is the owner's step.",
+        "- For core code use standard tests and the normal commit review by the review panel (`commit_reviewed`) before committing. Land at most ONE reviewed commit in this cycle, with reviewer fixes folded in before it, then call request_restart once and stop. It counts as absorbed only when a later start runs it.",
+        "- A cycle without a commit is recorded as no_op, or as abandoned when a rescue copy of its edits was made. Neither word says that it failed or that it met its goal. Ending without a commit is honest when a smaller means did the work, or when the objective is unsafe, already solved, too broad or needs the owner; do not commit just to avoid it. The host as a rule moves edits left uncommitted in the checkout to a stash.",
+        "- If the best next step is memory, identity or the backlog, update them with provenance.",
         "- Do NOT hardcode review findings to block or pass: a reviewer's answer informs my decision and never forbids it (BIBLE P3); forcing per-finding blocks is forbidden self-modification, not a hardening. If going on over a critical finding feels wrong, say so to the owner.",
-        "- If the objective is complete or needs owner input, say so clearly in the final result.",
+        "- Say in the final result what was done, how it was checked, and what stays open or needs the owner.",
     ])
     return "\n".join(parts)
 
@@ -1358,8 +1391,9 @@ def notify_owner_cycle_outcome(campaign: Dict[str, Any], tx: Dict[str, Any]) -> 
     owner_chat_id = int(load_state().get("owner_chat_id") or 0)
     if not owner_chat_id:
         return
-    # The campaign's objective is its own detail, never the phrase's words (it is authored, never translated).
-    objective = f"objective: {str(campaign.get('objective') or '').strip() or 'autonomous self-improvement'}"
+    # The cycle's own objective is its own detail, never the phrase's words (it is authored, never translated).
+    own = own_objective(tx.get("objective_fp"), tx.get("objective"), campaign.get("objective")).strip()
+    objective = f"objective: {own or ('not recorded' if tx.get('objective_fp') else 'autonomous self-improvement')}"
     if outcome == "absorbed":
         from ouroboros.review_overrides import landed_outcome
         from supervisor import queue
@@ -1430,6 +1464,33 @@ def write_pending_restart_marker(
         **({"evolution_claim": dict(evolution_claim)} if evolution_claim else {}),
     }, trailing_newline=True)
     return path
+
+
+PACKAGE_RESTART_FILE = pathlib.Path("state/package_restart.json")
+
+
+def note_package_restart(drive_root: pathlib.Path, reason: str) -> None:
+    """At the end of a successful drain only. A package has no checkout or change to verify."""
+    if packaged_body():
+        try:
+            atomic_write_json(pathlib.Path(drive_root) / PACKAGE_RESTART_FILE,
+                              {"ts": utc_now_iso(), "reason": reason}, trailing_newline=True)
+        except OSError:
+            log.warning("Could not save the package restart note for Main", exc_info=True)
+
+
+def take_package_restart(drive_root: pathlib.Path) -> Optional[bool]:
+    """None in a checkout. A package spends its own one-shot note even if this start cannot wake Main."""
+    if not packaged_body():
+        return None
+    try:
+        (pathlib.Path(drive_root) / PACKAGE_RESTART_FILE).unlink()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        log.warning("Cannot consume the package restart note; skipping the turn", exc_info=True)
+        return False
+    return True
 
 
 def request_evolution_restart(drive_root: pathlib.Path, tx: Dict[str, Any], log: Any = None,

@@ -13,7 +13,8 @@ from contextlib import contextmanager
 from typing import Any, Dict, List
 
 from ouroboros.chronicle_store import ChronicleStore
-from ouroboros import dialogue_store as ds
+from ouroboros import chat_chain, dialogue_store as ds
+from ouroboros.memory_inventory import minute
 from tests._dialogue import import_all
 from ouroboros.utils import jsonl_generation_signature
 
@@ -33,9 +34,23 @@ def append(path: pathlib.Path, *rows: Any) -> None:
             ds.append(path.parent.parent, "chat", row)
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as handle:
+    with path.open("a", encoding="utf-8", newline="\n") as handle:  # a row's number counts the bytes before it on every system
         for row in rows:
             handle.write(row if isinstance(row, str) else json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def short(root: pathlib.Path, row: Dict[str, Any]) -> str:
+    """A stored row's id as my memory view prints it: ``r<seq>#<4 hex>``, an imported row's full address."""
+    return chat_chain.short_address(chat_chain.resolve_row(root, chat_chain.row_address(row))[1]["address"])
+
+
+def head(root: pathlib.Path, row: Dict[str, Any], label: str, room: Any = None) -> str:
+    """A stored row's head in a view that states the row's year; ``room``: the one that shows it, where another chat's."""
+    shown, written = short(root, row), row.get("chat_id", 1)
+    if shown.startswith("row:"):
+        return f"[{label}; {shown}]"
+    away = "" if room is None or int(room) == written else f" in chat {written}"
+    return f"[{minute(row['ts'])[5:-1]}; {label}; {shown}{away}]"
 
 
 def projects(root: pathlib.Path) -> Dict[str, int]:

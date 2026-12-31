@@ -1,4 +1,4 @@
-"""Private Context requires direct-local admission, before source access."""
+"""Both private libraries share the same direct-local admission, before source access."""
 from starlette.applications import Starlette
 from starlette.routing import Route
 from starlette.testclient import TestClient
@@ -30,19 +30,21 @@ def test_private_reader_boundary(tmp_path, monkeypatch):
         (local, {'Origin': 'null'}, True, False),
     ]:
         with TestClient(app if stamped else gate, base_url='http://localhost', client=(peer, 50100)) as client:
-            hits.clear()
-            selection = {'kind': 'context', 'acknowledged': True}
-            response = client.post('/api/library', headers=headers, json=selection)
-            assert response.status_code == (200 if allowed else 403), (peer, headers)
-            assert hits == ([(tmp_path, selection)] if allowed else [])
-            if not allowed:
-                continue
-            hits.clear()
-            for bad in ({'kind': 'context'}, {**selection, 'acknowledged': 1}, {**selection, 'path': 'file'},
-                        {**selection, 'id': 'doc', 'cursor': 'next'}, {**selection, 'id': []}):
-                err = client.post('/api/library', json=bad)
-                assert err.status_code == 400 and err.headers['cache-control'] == 'no-store'
-            assert hits == []
+            for kind in ('context',):
+                hits.clear()
+                selection = {'kind': kind, 'acknowledged': True}
+                response = client.post('/api/library', headers=headers, json=selection)
+                assert response.status_code == (200 if allowed else 403), (peer, headers)
+                assert hits == ([(tmp_path, selection)] if allowed else [])
+                if not allowed:
+                    continue
+                hits.clear()
+                for bad in ({'kind': kind}, {**selection, 'acknowledged': 1}, {**selection, 'path': 'file'},
+                            {**selection, 'id': 'doc', 'cursor': 'next'}, {**selection, 'id': []},
+                            {**selection, 'group': 'Other'}, {**selection, 'id': 'doc', 'group': 'Core'}):
+                    err = client.post('/api/library', json=bad)
+                    assert err.status_code == 400 and err.headers['cache-control'] == 'no-store'
+                assert hits == []
 
 
 def test_unavailable_ledger_is_not_a_missing_attempt(tmp_path, monkeypatch):
@@ -63,3 +65,21 @@ def test_unavailable_ledger_is_not_a_missing_attempt(tmp_path, monkeypatch):
     assert library._read(tmp_path, selection).status_code == 503
     del selection['id']
     assert library._read(tmp_path, selection).status_code == 503
+
+
+def test_unreadable_mask_inventory_closes_context(tmp_path, monkeypatch):
+    from ouroboros import redaction
+    from ouroboros.settings_integrity import SettingsDocumentUnknown
+    from tests._context_reports import _dispatch
+
+    call = _dispatch(tmp_path, 'present')['attempt_id']
+
+    def unknown(*, strict):
+        assert strict
+        raise SettingsDocumentUnknown('private-detail')
+
+    monkeypatch.setattr(redaction, 'configured_secret_values', unknown)
+    for kind, ident in [('context', call)]:
+        for fields in ({}, {'id': ident}):
+            response = library._read(tmp_path, {'kind': kind, 'acknowledged': True, **fields})
+            assert response.status_code == 503 and b'private-detail' not in response.body

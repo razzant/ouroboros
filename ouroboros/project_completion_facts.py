@@ -6,15 +6,17 @@ import logging
 
 from ouroboros.chat_references import origin_reply
 from ouroboros.cost_projection import carry_cost_meta
+from ouroboros.outcome_ending import recorded_phase
 from ouroboros.outcomes import _merge_objective_warning, normalize_outcome_axes
 from ouroboros.task_finalization import schedule_report_run
 
 log = logging.getLogger(__name__)
 
 
-def completion_facts(root, task_id: str, task: dict, result: dict, event: dict) -> dict:
+def completion_facts(root, task_id: str, task: dict, result: dict, event: dict, *, phase: str = "") -> dict:
     """Freeze these facts with the owed delivery, before live or history projection; ``place_origin`` too, the one its
     Main portal has once the census lists the work no more (``subagent_messages.place_origin``, by value)."""
+    from ouroboros.projects_registry import mirrored_answer
     from ouroboros.subagent_messages import place_origin
 
     axes = {key: value for source in (event, result)
@@ -32,7 +34,8 @@ def completion_facts(root, task_id: str, task: dict, result: dict, event: dict) 
             facts["named_by_summary"] = True
     # Main is published once the answer is no longer owed (``terminal_projection._publication_inputs``), so its row
     # is saved by now; unknown now, the copy's read derives it from the whole answer it keeps (``copied_answer_row``).
-    facts.update(answer_row(root, {**result, "task_id": task_id}))
+    mirror = mirrored_answer(result, phase)
+    facts.update(mirror, **answer_row(root, {**result, "task_id": task_id}, include_access=bool(mirror)))
     return facts
 
 
@@ -48,15 +51,22 @@ def _sentence_gave_name(task: dict, result: dict, metadata) -> bool:
             and summary_names_run(metadata, {**task, **result}.get("task_contract")))
 
 
-def answer_row(root, row: dict, *, answer: str = "") -> dict:
-    """``{project_row_address}``: the saved row that delivered the answer of ``row``'s task, where its Main copy's
-    door lands (DESIGN "Project completion mirror"; ``delivered_answer_address``), else ``{}``."""
+def answer_row(root, row: dict, *, answer: str = "", include_access: bool = False) -> dict:
+    """The saved answer's address (DESIGN 'Project completion mirror'), plus its receipt when copying its words."""
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.terminal_outbox import mirrored_attachment_meta
+
     try:
-        address = delivered_answer_address(root, row, answer=answer)
+        saved = _delivered_answer(root, row, answer=answer)
+        facts = {"project_row_address": format_address(row_address(saved))} if saved else {}
     except Exception:
         log.debug("Answer row of %s unknown", row.get("task_id"), exc_info=True)
-        return {}
-    return {"project_row_address": address} if address else {}
+        saved, facts = None, {}
+    # When the row is absent, the selected result kept its receipt with those same words. A lifecycle-only
+    # row or a legacy mirror never acquires the receipt of a later answer when resolving its door.
+    if include_access:
+        facts.update(mirrored_attachment_meta(row, saved))
+    return facts
 
 
 def copied_answer_row(root, entry: dict) -> dict:
@@ -70,33 +80,28 @@ def copied_answer_row(root, entry: dict) -> dict:
 
 
 def delivered_answer_address(root, row: dict, *, answer: str = "") -> str:
+    """Where the exact authored answer was saved, if it names just one row."""
+    from ouroboros.chat_chain import format_address, row_address
+
+    saved = _delivered_answer(root, row, answer=answer)
+    return format_address(row_address(saved)) if saved else ""
+
+
+def _delivered_answer(root, row: dict, *, answer: str = "") -> dict | None:
     """The saved address of the one chat row that delivered an authored answer of ``row``'s task, else ``""``: the row
     whose ``delivery_id`` is the answer's own id. The answer is the task's current one (``current_answer``) if the
     model wrote it, an adopted recovery too, whatever the status (a Stop receipt or host text is none), or ``answer``,
     the trimmed text a Main copy kept (``projects_registry.mirrored_answer``), by its bytes' id as the task's one final.
     Two saved rows leave it unknown; one, or none, while the store still imports raises."""
-    from ouroboros import dialogue_store as ds
-    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.terminal_outbox import delivered_answer_row
     from supervisor.terminal_delivery import delivery_id_for
 
     tid = str(row.get("task_id") or "")
     answer_id = tid and (answer or row.get("terminal_origin") == "model_final") and (
         delivery_id_for(tid, answer) if answer else current_answer(root, row, recorded_attempt(row))[0])
     if not answer_id or answer_id.startswith(("cancel:", "cascade:")):
-        return ""
-    key = f"final:{tid}:" if answer else answer_id  # a kept copy's: the task's finals, of which it must be the one
-    with ds.transaction(root, write=False) as conn:
-        # An answer's own rows only: its custody notice and retained work extend its id (``bundled_rows``).
-        found = conn.execute("SELECT seq, json_extract(body, '$.delivery_id') FROM dialogue INDEXED BY dialogue_task WHERE "
-                             "stream='chat' AND task_id=? AND substr(json_extract(body, '$.delivery_id'), 1, ?)=? "
-                             "AND instr(substr(json_extract(body, '$.delivery_id'), ?), ':')=0 LIMIT 2",
-                             (tid, len(key), key, len(key) + 1)).fetchall()
-        # Judged in this same snapshot (``dialogue_store.owner_exchange``): another final, or this id's second
-        # delivery, may wait in a pending segment. Two rows saved already are two whatever still imports.
-        missing = "" if len(found) > 1 else ds._unimported(conn, root, "chat", 0, ds._bound(None))
-    ds._raise_unimported(missing)
-    seq = found[0][0] if len(found) == 1 and found[0][1] == answer_id else None
-    return "" if seq is None else format_address(row_address(ds.rows_at(root, "chat", [seq])[seq].row))
+        return None
+    return delivered_answer_row(root, tid, answer_id, kept_copy=bool(answer))
 
 
 def recorded_attempt(row):
@@ -128,11 +133,16 @@ def matches_result_attempt(row, attempt):
     return True  # a legacy unnumbered carrier can still display the task's result
 
 
+def _child_words(row) -> bool:
+    """A child's own answer row, its end saved with it or not: no progress line, no host's notice."""
+    return (row.get("role") == "assistant" and str(row.get("delegation_role") or "").lower() == "subagent"
+            and not row.get("is_progress") and not row.get("system_type"))
+
+
 def _child_report(row) -> bool:
     """A child's own final as it was saved with its end: its words, status and ordinal, or no ordinal, publish one
     attempt; its lineage says only who wrote it (CLIENT_CONTRACT §5, #4549). Words saved without an end are not one."""
-    return (row.get("role") == "assistant" and str(row.get("delegation_role") or "").lower() == "subagent"
-            and bool(row.get("task_terminal_status")) and not row.get("is_progress") and not row.get("system_type"))
+    return _child_words(row) and bool(row.get("task_terminal_status"))
 
 
 def matches_history_attempt(row, attempt):
@@ -260,15 +270,7 @@ def _card_role_facts(result: dict, rooms, drive_root) -> dict:
                     reserved_chats = frozenset(
                         int(p["chat_id"]) for p in (reserved_map or {}).values() if p.get("chat_id") is not None
                     )
-                placed_chats = getattr(rooms, "placed", None) if rooms is not None else None
-                if placed_chats is None and role_root is not None:
-                    from ouroboros.place_arrivals import place_room_chats
-
-                    placed_chats = frozenset(int(c) for c in place_room_chats(role_root))
-                main_room = is_main_room_record(
-                    result, drive_root=role_root, project_chat_ids=reserved_chats,
-                    place_chats=placed_chats or frozenset(),
-                )
+                main_room = is_main_room_record(result, drive_root=role_root, project_chat_ids=reserved_chats)
         else:
             main_room = None
         facts = {
@@ -453,11 +455,11 @@ class PageRooms:
     nothing reads neither. A failed snapshot builds nothing, and the next question reads again. ``reads`` (the page's
     ``TaskReads``) and ``answer_ids`` share each pinned answer's words and id among its cards (``current_answer``)."""
 
-    __slots__ = ("root", "_resolve", "_reserved_chats", "_placed", "reads", "answer_ids", "role_cache")
+    __slots__ = ("root", "_resolve", "_reserved_chats", "reads", "answer_ids", "role_cache")
 
     def __init__(self, root) -> None:
-        self.root, self._resolve, self._reserved_chats, self._placed, self.reads, self.answer_ids, self.role_cache = (
-            root, None, None, None, None, {}, {}
+        self.root, self._resolve, self._reserved_chats, self.reads, self.answer_ids, self.role_cache = (
+            root, None, None, None, {}, {}
         )
 
     def _ensure_resolver(self):
@@ -480,14 +482,6 @@ class PageRooms:
     def reserved_chats(self):
         self._ensure_resolver()
         return self._reserved_chats
-
-    @property
-    def placed(self):
-        if self._placed is None:
-            from ouroboros.place_arrivals import place_room_chats
-
-            self._placed = frozenset(int(c) for c in place_room_chats(self.root))
-        return self._placed
 
     def with_saved_publication(self, endings, result: dict) -> dict:
         """``result`` for a history read that lands between a publication's two saves (``terminal_projection._append_project``:
@@ -791,9 +785,13 @@ def same_attempt_ending(result: dict, current: dict, offer, *, final: bool, room
 
 
 def apply_current_ending(row: dict, facts: dict) -> None:
-    """Backfill current metadata without replacing a same-attempt publication's notice."""
+    """Backfill current metadata without replacing a same-attempt publication's notice or an answer's own origin. A child's
+    words saved before such rows named their author take none from its result, as their replay (``send_with_budget``)."""
     if isinstance(notice := row.get("completion_notice"), dict) and facts.get("completion_notice"):
         facts = {**facts, "completion_notice": {**facts["completion_notice"], **notice}}
+    if _child_words(row) or (row.get("role") == "assistant" and row.get("terminal_origin")):
+        # Who wrote these words, as their row was saved, whatever ended the attempt.
+        facts = {key: value for key, value in facts.items() if key != "terminal_origin"}
     if facts.get("suggested_name") and not facts.get("own_time_title"):
         row.pop("own_time_title", None)  # absence in the selected name supersedes an earlier stamp
     if row.get("msg_type"):  # a links, media or card row owns its own heading and is never a convertible task card
@@ -844,7 +842,7 @@ def recorded_ending_labels(row: dict) -> dict:
         labels["schedule_report_only"] = True
     if isinstance(row.get("place_origin"), dict):
         labels["place_origin"] = dict(row["place_origin"])
-    for key in ("wake_silent", "quiet_effective", "schedule_report_only", "named_by_summary",
+    for key in ("wake_silent", "quiet_effective", "spoke_elsewhere", "schedule_report_only", "named_by_summary",
                 "convertible_to_project", "main_message_sent"):
         if type(row.get(key)) is bool and (key != "named_by_summary" or "wake_summary" in labels):
             labels[key] = row[key]
@@ -933,6 +931,8 @@ def _copy_recorded_outcomes(rec: dict, entry: dict) -> None:
             facts = recorded_ending_details(outcome)
             facts.update({k: outcome[k] for k in ("status", "task_terminal_status", "outcome_phase", "outcome_final",
                           "task_completion", "artifact_status", "terminal_delivery", "revision") if k in outcome})
+            if "outcome_phase" in outcome:
+                facts["outcome_phase"] = recorded_phase(outcome)
             if (isinstance(outcome.get("terminal_time"), dict)
                     and outcome["terminal_time"].get("source") in {"executor_terminal", "supervisor_cancel"}):
                 facts["terminal_time"] = dict(outcome["terminal_time"])
@@ -990,4 +990,6 @@ def copy_task_summary_metadata(rec: dict, entry: dict) -> None:
     # converts legacy pairs deprecated-wins, exposing only honest names.
     rec.update(carry_cost_meta(entry))
     # Live-card axes/origin are row fallbacks; persisted task_results override them.
-    rec.update({key: entry[key] for key in ("outcome_phase", "outcome_final", "initiator", "continue_requester") if key in entry})
+    rec.update({key: entry[key] for key in ("outcome_final", "initiator", "continue_requester") if key in entry})
+    if "outcome_phase" in entry:
+        rec["outcome_phase"] = recorded_phase(entry)

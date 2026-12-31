@@ -22,45 +22,33 @@ from ouroboros import (
     llm_openai_compatible,
     llm_pricing,
     llm_ollama,
-    llm_ollama_guard,
-    llm_ollama_policy,
     llm_ollama_wire,
-    llm_probe,
     llm_route_options,
     llm_routing,
-    llm_stream,
-    llm_substitution,
 )
 from ouroboros.llm import LLMClient
 
 REPO = pathlib.Path(__file__).parents[1]
 PKG = REPO / "ouroboros"
 
-_LEAVES = (
-    llm_attempt,
-    llm_helper_window,
-    llm_capability_policy,
-    llm_claudexor,
-    llm_substitution,
-    llm_route_options,
-    llm_routing,
-    llm_messages,
-    llm_fallback,
-    llm_anthropic,
-    llm_gigachat,
-    llm_local,
-    llm_openai_compatible,
-    llm_pricing,
-    llm_ollama,
-    llm_ollama_guard,
-    llm_ollama_policy,
-    llm_ollama_wire,
-    # Not a mixin and not an extraction: the probe transport arrived whole from
-    # upstream. It is an llm_* leaf all the same, so the leaf rules bind it —
-    # never import the parent and never form cycles.
-    llm_probe,
-    llm_stream,
-)
+
+def _leaf_imports():
+    """Inventory all source leaves, including package and function-local imports."""
+    for path in sorted(PKG.glob("llm_*.py")):
+        targets = set()
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.ImportFrom):
+                module = node.module or ""
+                if module == "ouroboros" or (node.level == 1 and not module):
+                    targets.update(alias.name for alias in node.names)
+                elif module.startswith("ouroboros."):
+                    targets.add(module.split(".")[1])
+                elif node.level == 1:
+                    targets.add(module.split(".")[0])
+            elif isinstance(node, ast.Import):
+                targets.update(alias.name.split(".")[1] for alias in node.names
+                               if alias.name.startswith("ouroboros."))
+        yield path.stem, targets
 
 # Module-level names that moved. llm.py re-exports every one of them, so its
 # import surface (and every existing importer) is unchanged.
@@ -68,8 +56,7 @@ _MODULE_OWNERS = {
     llm_attempt: (
         "_CACHE_TTL_SECONDS _VALID_CACHE_TTLS _applied_payload_cache_ttl _attempt_request "
         "_candidate_before_dispatch _canonical_candidate_bytes _execute_candidate "
-        "_execute_candidate_async _physical_candidate "
-        "_route_normalizes_cache_breakpoints cache_ttl_seconds "
+        "_physical_candidate _route_normalizes_cache_breakpoints cache_ttl_seconds "
         "supports_message_cache_control"
     ),
     llm_capability_policy: "_OPTIONAL_DROPPABLE_PARAMS _OPTIONAL_SAMPLING_PARAMS normalize_reasoning_effort",
@@ -94,8 +81,8 @@ _MIXIN_OWNERS = {
     ),
     (llm_routing, "_ProviderRoutingMixin"): (
         "_chat_remote claudexor_model_sources claudexor_model_catalog supports_response_format "
-        "_explicit_cache_affinity_identity _get_async_remote_client _get_client _get_local_client "
-        "_get_remote_client _make_no_proxy_async_client _make_no_proxy_client _new_remote_client "
+        "_explicit_cache_affinity_identity _get_client _get_local_client "
+        "_get_remote_client _make_no_proxy_client _new_remote_client "
         "_no_proxy_timeout _openrouter_session_identity _parse_provider_model "
         "_prompt_cache_identity _qualified_model_name _resolve_remote_target "
         "probe_provider_readiness"
@@ -108,7 +95,7 @@ _MIXIN_OWNERS = {
         "_strip_openrouter_roundtrip_metadata sanitize_reasoning_on_model_switch"
     ),
     (llm_fallback, "_RecoveryLadderMixin"): (
-        "_create_chat_completion_with_retries _create_chat_completion_with_retries_async "
+        "_create_chat_completion_with_retries "
         "_is_http_status _is_transient_body_error _openrouter_signature_retry_kwargs "
         "_provider_body_error _reroute_kwargs_for_body_error "
         "_reroute_same_model_kwargs _retry_without_prompt_cache_parameter "
@@ -135,7 +122,7 @@ _MIXIN_OWNERS = {
 # Members llm.py keeps: the composition itself, the caller-facing chat surface,
 # and the tool-schema/tool-call translators every lane reaches by class name.
 _PARENT_MEMBERS = frozenset({
-    "__init__", "chat", "chat_async", "vision_query", "default_model",
+    "__init__", "chat", "vision_query", "default_model",
     "available_models", "_parse_tool_calls_from_content",
     "_stringify_tool_description", "_sanitize_chat_completion_tools", "_build_anthropic_tools",
     "_gigachat_sanitize_schema", "_gigachat_functions",
@@ -143,13 +130,8 @@ _PARENT_MEMBERS = frozenset({
 
 
 def test_llm_leaves_never_import_their_parent():
-    for module in _LEAVES:
-        tree = ast.parse(pathlib.Path(module.__file__).read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom):
-                assert node.module != "ouroboros.llm", module.__name__
-            if isinstance(node, ast.Import):
-                assert not any(a.name == "ouroboros.llm" for a in node.names), module.__name__
+    for name, imports in _leaf_imports():
+        assert "llm" not in imports, name
 
 
 def test_llm_facade_reexports_every_moved_module_identity():
@@ -172,7 +154,7 @@ def test_llm_facade_reexports_every_moved_module_identity():
 
 
 def test_claudexor_catalog_aliases_keep_the_metadata_owner_identity():
-    for name in ("model_catalog", "catalog_admits_model"):
+    for name in ("model_catalog", "catalog_admits_model", "metadata_gateway", "turn_engine_identity"):
         assert getattr(llm_claudexor, name) is getattr(llm_capability_policy, name)
 
 
@@ -237,7 +219,8 @@ def test_llm_client_member_inventory_is_unchanged():
     ``clamp_effort_for_route`` band had no production caller either; it is retired
     with its floor/ceiling readers and caches. (11) The local reply reader's one
     rule (``local_reply_grammar.read_qwen_reply``) pairs think tags itself; ``_strip_reasoning_wrappers``
-    is retired with the Markdown model it read through.
+    is retired with the Markdown model it read through. (12) The second, asynchronous way
+    to call a model is removed with its retry driver and its two client builders.
     """
     assert _defined_members(pathlib.Path(llm.__file__), "LLMClient") == _PARENT_MEMBERS
     moved = {name for names in _MIXIN_OWNERS.values() for name in names.split()}
@@ -245,7 +228,7 @@ def test_llm_client_member_inventory_is_unchanged():
     assert hashlib.sha256(
         json.dumps(composed, separators=(",", ":")).encode()
 
-    ).hexdigest() == "35451286b302f4e373822d2520574845bc6580a9fba52146c961d77e428323ee"
+    ).hexdigest() == "8a57a651948b61278eab66cc49dbd30b665f46232ba36ac0d2bee0c0a211bd08"
     for name in composed:
         assert hasattr(LLMClient, name), name
 
@@ -273,21 +256,8 @@ def test_llm_mixin_composition_order_is_pinned():
 
 
 def _leaf_import_graph():
-    """Include package imports such as 'from ouroboros import llm_ollama_guard as guard'."""
-    edges: dict[str, set[str]] = {}
-    for module in _LEAVES:
-        name = module.__name__.rsplit(".", 1)[-1]
-        tree = ast.parse(pathlib.Path(module.__file__).read_text(encoding="utf-8"))
-        targets = edges[name] = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom):
-                if (node.module or "").startswith("ouroboros.llm_"):
-                    targets.add(node.module.rsplit(".", 1)[-1])
-                elif node.module == "ouroboros":
-                    targets.update(alias.name for alias in node.names if alias.name.startswith("llm_"))
-            elif isinstance(node, ast.Import):
-                targets.update(alias.name.split(".")[1] for alias in node.names if alias.name.startswith("ouroboros.llm_"))
-    return edges
+    return {name: {target for target in imports if target.startswith("llm_")}
+            for name, imports in _leaf_imports()}
 
 
 def test_llm_leaf_import_graph_is_acyclic_and_shallow():

@@ -21,7 +21,7 @@ import time
 from collections import deque  # noqa: F401
 from typing import Any, Dict, Optional
 
-from ouroboros.utils import append_jsonl, atomic_write_json, truncate_for_log, utc_now_iso  # noqa: F401
+from ouroboros.utils import append_jsonl, atomic_write_json, error_fields, truncate_for_log, utc_now_iso  # noqa: F401
 from ouroboros.config import get_max_subagent_depth  # noqa: F401 -- facade name tests monkeypatch
 from ouroboros.tool_capabilities import ACTING_SUBAGENT_MODE, LOCAL_READONLY_SUBAGENT_MODE  # noqa: F401
 from ouroboros.contracts.task_constraint import VALID_WRITE_SURFACES  # noqa: F401
@@ -114,6 +114,7 @@ def _parent_delegation_budget(ctx: Any, parent_task_id: Any, drive_root: Any, *,
 # lives in supervisor/steering.py (module-size boundary for this pinned
 # surface); imported back so the dispatch table and callers keep one name.
 from supervisor.steering import (  # noqa: E402 -- intentional re-import
+    _handle_message_undelivered,
     _handle_steer_task,
     _refuse_steering_while_cancelling,  # noqa: F401 -- re-exported for callers/tests
 )
@@ -154,11 +155,16 @@ def _handle_work_lead(evt: Dict[str, Any], ctx: Any) -> None:
         attempt = waiter.attempt
     if evt.get("task_attempt") != attempt:
         return
+    routed = evt.get("model_routing_result")  # this attempt's routing decision rides its lead (``route_rules``)
     if direct is not None:
         direct.lead = dict(fact)
+        if isinstance(routed, dict):
+            direct.model_routing_result = dict(routed)
     else:
         meta["lead"] = dict(fact)
         meta["_lead_request_id"] = evt.get("lead_request_id")
+        if isinstance(routed, dict):
+            meta["model_routing_result"] = dict(routed)
 
 
 def _record_turn_receipt(evt: Dict[str, Any], ctx: Any, phase: str, task_attempt: int, holder: Any) -> None:
@@ -256,7 +262,11 @@ def _handle_main_llm_call_state(evt: Dict[str, Any], ctx: Any) -> None:
         _fold_context_attempt(direct, meta, {**fact, **identity}, in_call)
     if phase != "started" and not in_call:
         return  # a frame of a call that is not this task attempt's active one: only its attempt's context counted
-    if phase == "dispatched":  # the ledger's dispatch of the active call: only its context, the call stays open
+    if phase == "dispatched":
+        # An unmeasured helper send has no context_attempt. Its ledger mark belongs only to this matched call,
+        # and the next physical variant of that call (measured or not) replaces it.
+        if direct is None and task.get("parent_task_id"):
+            meta["active_llm_call"] = {**active, "unmeasured_ledger_state": evt.get("unmeasured_ledger_state")}
         return
     if isinstance(meta, dict) and phase in {"finished", "failed"}:
         # The matched close carries the response clock even when the response cannot be used and telemetry is
@@ -351,6 +361,7 @@ from supervisor.events_runtime_controls import (  # noqa: E402, F401 -- intentio
     _handle_owner_message_injected,
     _handle_promote_to_stable,
     _handle_rollback_request,
+    _handle_consciousness_wake_sooner,
     _handle_toggle_consciousness,
     _handle_toggle_evolution,
 )
@@ -391,6 +402,7 @@ from supervisor.events_worker_reports import (  # noqa: E402, F401 -- intentiona
     _handle_acceptance_fence,
     _handle_chat_row_saved,
     _handle_log_event,
+    _handle_mcp_call_answered,
     _handle_mcp_configuration_changed,
     _handle_mcp_signed_in,
     _handle_skill_lifecycle,
@@ -411,11 +423,11 @@ from supervisor.worker_pool_lifecycle import handle_worker_quiescent  # noqa: E4
 from supervisor.conversation_lane import handle_direct_turn_bound, handle_direct_turn_phase, handle_task_named  # noqa: E402
 
 
-def handle_presence_turn_initial(evt: Dict[str, Any], ctx: Any) -> None:
+def handle_presence_turn_initial(evt: Dict[str, Any], ctx: Any, *, ready_hint: bool = False) -> None:
     """A carrier published a continuing author's initial envelope (lazy: the dispatcher does not import Presence)."""
     from ouroboros.presence_carrier import handle_presence_turn_initial as handler
 
-    handler(evt, ctx)
+    handler(evt, ctx, ready_hint=ready_hint)
 
 
 def handle_presence_turn_settled(evt: Dict[str, Any], ctx: Any) -> None:
@@ -475,6 +487,7 @@ EVENT_HANDLERS = {
     "ui_i18n_updated": _handle_ui_i18n_updated,
     "ui_preferences_changed": _handle_ui_preferences_changed,
     "mcp_signed_in": _handle_mcp_signed_in,
+    "mcp_call_answered": _handle_mcp_call_answered,
     "update_progress_changed": _handle_update_progress_changed,
     "typing_start": _handle_typing_start,
     "send_message": _handle_send_message,
@@ -494,9 +507,11 @@ EVENT_HANDLERS = {
     "promote_chat_to_task": _handle_promote_chat_to_task,
     "ensure_project_scope": _dispatch_ensure_project_scope,
     "steer_task": _handle_steer_task,
+    "message_undelivered": _handle_message_undelivered,
     "project_digest": _handle_project_digest,
     "cancel_task": _handle_cancel_task,
     "toggle_evolution": _handle_toggle_evolution,
+    "consciousness_wake_sooner": _handle_consciousness_wake_sooner,
     "toggle_consciousness": _handle_toggle_consciousness,
     "owner_message_injected": _handle_owner_message_injected,
     "log_event": _handle_log_event,
@@ -586,7 +601,7 @@ def dispatch_event(evt: Dict[str, Any], ctx: Any, *, progress_writer=None, first
                 "ts": utc_now_iso(),
                 "type": "worker_event_handler_error",
                 "event_type": event_type,
-                "error": repr(e),
+                **error_fields(e),
                 **_event_shape(evt),  # the event's own task ids (content-free): the row stays attributable
             },
         )

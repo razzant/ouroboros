@@ -128,6 +128,33 @@ def test_the_new_head_reads_the_present_at_capture_outside_the_cache_prefix(tmp_
     assert "last_line_source" not in present and works["sleeper"]["title"] == focus["text"]
 
 
+def test_a_helpers_head_lists_no_work_of_others_and_keeps_the_notes_of_its_tree(tmp_path, monkeypatch):
+    """The list is for a focus that integrates. A helper, a nanny among them, starts without it, as ``live_roots`` and
+    the late note already refuse it to them, and no later refresh of the section brings it back; what belongs to its
+    work, the notes of its tree, stands. The root beside it lists every other work."""
+    from ouroboros import context, context_sections
+    from ouroboros.task_tree_ledger import tree_ledger_append
+    from tests.test_cache_optimization import _make_env_and_memory
+
+    env, memory = _make_env_and_memory(tmp_path)
+    _fixture(env.drive_root)
+    assert tree_ledger_append("native", "decision", "TREE_NOTE the frame of this tree", task_id="native",
+                              data_root=env.drive_root).startswith("OK")
+    lineage = {"delegation_role": "subagent", "parent_task_id": "native", "root_task_id": "native"}
+    nanny = {"configured_subagent": {"route": {"kind": "agent_session"}}}
+    for facts, foreign in (({}, True), (lineage, False), ({**lineage, **nanny}, False)):
+        task = {"id": "head", "type": "task", "text": "Next request", "metadata": dict(facts), **facts}
+        messages, _ = context.build_llm_messages(env=env, memory=memory, task=task)
+        ctx = SimpleNamespace(task_id="head", drive_root=env.drive_root, task_metadata=dict(facts))
+        for again in (False, True):
+            if again:  # a cold Resume renders the works of now into a section that lists them
+                context_sections.refresh_runtime_for_resume(ctx, messages, None)
+            runtime = _runtime(messages)
+            assert ("live_works_present" in runtime) is foreign, (facts, again)
+            assert ("Which version?" in str(messages)) is foreign and ("A moved work" in str(messages)) is foreign
+        assert ("TREE_NOTE the frame of this tree" in str(messages)) is not foreign
+
+
 def test_new_head_discloses_prepared_and_uncertain_intents_without_replaying(tmp_path):
     from ouroboros.promotion_intent import prepare_promotion_intent, claim_promotion_intent, reconcile_promotion_intents
     from ouroboros.server_routing_context import _recent_root_results
@@ -155,6 +182,67 @@ def test_new_head_discloses_prepared_and_uncertain_intents_without_replaying(tmp
         assert stored["promotion_intent"] == event
 
 
+def test_roster_matches_the_binding_key_and_first_reservation_even_on_collisions(tmp_path, monkeypatch):
+    from ouroboros import conversation_lease, peer_roster, projects_registry, store_bindings
+    from tests._bindings import save_bindings
+
+    # Identical chat numbers, duplicate ids, a closed room, a deleted room and a nameless one.
+    rooms = [{"id": "alpha", "chat_id": 9010, "name": "Older", "updated_at": "2026-01-01"},
+             {"id": "beta", "chat_id": 9010, "name": "B  room", "closed": {"by": "owner"}},
+             {"id": "alpha", "chat_id": 9011, "name": "Newer", "updated_at": "2026-02-01"},
+             {"id": "deleted", "chat_id": 9012, "name": "Former", "lifecycle": "tombstoned"},
+             {"id": "blank", "chat_id": 9013}]
+    save_bindings(tmp_path, {"bindings": {
+        "moved": {"task_id": "peer", "project_id": "alpha", "project_chat_id": 9011},
+        "peer": {"task_id": "moved", "project_id": "beta", "project_chat_id": 9010},
+        "broken": None, "damaged": {"project_id": "beta", "project_chat_id": True},
+    }})
+    projects_registry._registry_path(tmp_path).write_text(json.dumps({"projects": rooms}), encoding="utf-8")
+    write_queue_document(tmp_path / "state/queue_snapshot.json", {"ts": utc_now_iso(),
+        "running": [{"id": " moved ", "task": {"id": "old", "project_id": "beta", "chat_id": 1}},
+                    {"id": "broken", "task": {"chat_id": 42}}],
+        "pending": [{"id": pid, "task": {"project_id": pid}} for pid in ("deleted", "blank")]})
+    census = [{"task_id": tid, "row": {"chat_id": 42}, "state": "running"}
+              for tid in ("moved", "peer", "unmoved", "damaged")]
+    monkeypatch.setattr(conversation_lease, "resolved_presence_turns", lambda root: {"roots": census, "complete": True})
+    read, selected = store_bindings.slim_rows, []
+
+    def select(root, ids):
+        selected.append(set(ids))
+        return read(root, ids)
+
+    monkeypatch.setattr(store_bindings, "slim_rows", select)
+    roster = peer_roster.independent_roots(tmp_path)
+    assert selected == [{"moved", "broken", "deleted", "blank", "peer", "unmoved", "damaged"}]
+    assert [row["task_id"] for row in roster["roots"]] == ["moved", "broken", "deleted", "blank", "peer", "damaged"]
+    moved, broken, deleted, blank, peer, damaged = roster["roots"]
+    assert (moved["chat_id"], moved["project_name"]) == (9011, "Newer") and "inline_presence" not in moved
+    assert (peer["chat_id"], peer["project_name"], peer["inline_presence"]) == (9010, "B  room", True)
+    assert deleted["project_name"] == blank["project_name"] == ""
+    assert roster["incomplete"] and broken["chat_id"] == 42 and "project" in broken["unavailable"]
+    assert damaged["inline_presence"] and damaged["chat_id"] is None and "project" in damaged["unavailable"]
+
+
+def test_an_unmatched_move_has_an_address_and_a_name_gap(tmp_path):
+    from ouroboros import projects_registry
+    from tests._bindings import save_bindings
+
+    save_bindings(tmp_path, {"bindings": {"moved": {"project_id": "garden", "project_chat_id": 17}}})
+    path = projects_registry._registry_path(tmp_path)
+    for document in (None, {"projects": [None, {"id": "other", "chat_id": 19}]},
+                     {"projects": [{"id": "garden", "chat_id": 17}]}):
+        if document is not None:
+            path.write_text(json.dumps(document))
+        write_queue_document(tmp_path / "state/queue_snapshot.json", {"ts": utc_now_iso(), "pending": [
+            {"id": "moved", "task": {"chat_id": 1}}, {"id": "bare", "task": {"project_id": "workspace"}}]})
+        present = live_works_present(tmp_path)
+        moved, bare = present["works"]
+        assert moved["room"] == {"project_id": "garden", "chat_id": 17, "project_name": ""}
+        assert "unavailable" not in bare
+        missing = document is None or len(document["projects"]) > 1
+        assert ("project" in moved.get("unavailable", {})) == present["incomplete"] == missing
+
+
 def test_roster_keeps_available_facts_when_project_store_is_busy(tmp_path, monkeypatch):
     from ouroboros import projects_registry
     from ouroboros.peer_roster import independent_roots
@@ -162,8 +250,8 @@ def test_roster_keeps_available_facts_when_project_store_is_busy(tmp_path, monke
 
     project, focus = _fixture(tmp_path)
     def busy(*_args, **_kwargs):
-        raise StoreBusy("dialogue busy")
-    monkeypatch.setattr(projects_registry, "get_project", busy)
+        raise StoreBusy("project names busy")
+    monkeypatch.setattr(projects_registry, "list_reserved_projects", busy)
     roster = independent_roots(tmp_path)
     assert roster["incomplete"] is True
     moved = next(row for row in roster["roots"] if row["task_id"] == "moved")
@@ -185,7 +273,7 @@ def test_roster_discloses_both_unreadable_task_and_project_enrichment(tmp_path, 
         raise StoreBusy("busy")
     from ouroboros import task_store
 
-    monkeypatch.setattr(store_bindings, "projection", busy)  # the roster's one read of the bindings
+    monkeypatch.setattr(store_bindings, "slim_rows", busy)  # the roster's one read of the bindings
     monkeypatch.setattr(task_store, "documents_by_ids", busy)  # the roster's one read of every root's result
     roster = independent_roots(tmp_path)
     assert roster["incomplete"] is True

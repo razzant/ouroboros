@@ -49,6 +49,7 @@ test('each call sends exactly what the host takes', async () => {
         await skillSourcesApi.install('clawhub/steipete/weather', { expectedSourceKey: 'registry-view', version: '1.0.0', replace: true });
         await skillSourcesApi.updateSkill('anime_studio', 'merge', 'a'.repeat(64), 'b'.repeat(64));
         await skillSourcesApi.updateSkill('weather', 'replace', 'c'.repeat(64));
+        await skillSourcesApi.updateSkill('weather', 'replace', '', 'b'.repeat(64), { author: 'steipete', version: '2.0.0' });
         await skillSourcesApi.uninstallSkill('weather');
         await skillSourcesApi.starterSkills();
         assert.deepEqual(calls, [
@@ -69,6 +70,7 @@ test('each call sends exactly what the host takes', async () => {
             { url: '/api/skill-catalog/install', method: 'POST', body: { id: 'clawhub/steipete/weather', turn_on_when_ready: true, replace: true, expected_source_key: 'registry-view', version: '1.0.0' } },
             { url: '/api/skills/anime_studio/update', method: 'POST', body: { mode: 'merge', digest: 'a'.repeat(64), local_digest: 'b'.repeat(64) } },
             { url: '/api/skills/weather/update', method: 'POST', body: { mode: 'replace', digest: 'c'.repeat(64) } },
+            { url: '/api/skills/weather/update', method: 'POST', body: { mode: 'replace', digest: '', local_digest: 'b'.repeat(64), author: 'steipete', version: '2.0.0' } },
             { url: '/api/skills/weather/uninstall', method: 'POST', body: {} },
             { url: '/api/onboarding/starter-skills', method: 'GET', body: undefined },
         ]);

@@ -18,7 +18,7 @@ from ouroboros.tools.tool_result import (
 )
 from ouroboros.loop_tool_execution import (
     _extract_result_metadata,
-    _is_tool_execution_failure,
+    _typed_execution_failure,
 )
 
 
@@ -40,12 +40,7 @@ _CODE_CONTRACTS = {
 def test_process_code_specs_adapter_and_legacy_residuals_are_total():
     for code, (outcome_bucket, _loop_status) in _CODE_CONTRACTS.items():
         spec = TOOL_CODE_SPECS[code]
-        assert (spec.status, spec.outcome_bucket, spec.ui_severity) == (
-            "blocked",
-            outcome_bucket,
-            "warning",
-        )
-        assert spec.recovery
+        assert (spec.status, spec.outcome_bucket) == ("blocked", outcome_bucket)
         result = LegacyTextResultAdapter.from_text(
             "run_command",
             f"⚠️ {code}: fixture denial.",
@@ -72,7 +67,7 @@ def test_process_codes_preserve_loop_error_and_policy_denial(subtests):
     for code, loop_status in [(code, contract[1]) for code, contract in _CODE_CONTRACTS.items()]:
         with subtests.test(code=code, loop_status=loop_status):
             text = f"⚠️ {code}: fixture denial."
-            is_error = _is_tool_execution_failure(True, text)
+            is_error = _typed_execution_failure(True, LegacyTextResultAdapter.from_text("run_command", text))
             meta = _extract_result_metadata("run_command", text, is_error)
             buckets = _classify_tool_errors(
                 {

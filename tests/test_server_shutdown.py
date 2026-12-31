@@ -844,6 +844,24 @@ def test_the_fault_backstop_takes_the_same_door_as_mains_return(monkeypatch, lau
     assert exits == [1] and [call[0] for call in calls] == ["cleanup", "restart"]
 
 
+def test_a_panic_accepted_beside_a_backstop_keeps_its_own_exit(monkeypatch):
+    """Either timer can fire while Panic is stopping what it owns: its exit follows, and no other code replaces it."""
+    from ouroboros import server_control, server_process
+
+    exits = []
+    monkeypatch.setattr(server_process.os, "_exit", exits.append)
+    monkeypatch.setattr(server_control, "_restart_stop_requested", False)
+    monkeypatch.setattr(server_process, "fault_exit", lambda: setattr(server_control, "_restart_stop_requested", True) or 0)
+    server_process._launcher_stop_backstop("launcher_closed")
+    server_process._fault_backstop("bus_lost")  # pressed while the exit was being decided
+    server_process._launcher_stop_backstop("launcher_closed")
+    monkeypatch.setattr(server_control, "_restart_stop_requested", False)
+    monkeypatch.setattr(server_process.log, "critical",
+                        lambda *_a: setattr(server_control, "_restart_stop_requested", True))
+    server_process._launcher_stop_backstop("launcher_closed")  # pressed while its last line was being written
+    assert exits == [1]
+
+
 def test_a_stuck_census_does_not_hang_the_fault_door(monkeypatch):
     """The Fault door's bounded census: on a direct install the pre-exec census (``_emergency_process_cleanup``) can
     block behind a teardown holding the queue lock while ``fault_exit`` holds its own; the one decision is still
@@ -1030,8 +1048,8 @@ def test_the_fault_door_texts_say_its_kept_works_runs_end():
     kept work's own delegated runs end, which a Close does not do, while the shared engine stays."""
     docs = pathlib.Path(__file__).resolve().parents[1] / "docs"
     rows = (docs / "architecture" / "09-shutdown-and-process-cleanup.md").read_text(encoding="utf-8").splitlines()
-    row = next(line for line in rows if line.startswith("| Fault ("))
-    assert row.split(" | ")[1] == "as Close; kept work's delegated runs end"
+    row = next(line for line in rows if line.startswith("| **Fault**"))
+    assert row.split(" | ")[1] == "as on Close, and the delegated runs of the work that is kept"
     deployment = " ".join((docs / "DEPLOYMENT.md").read_text(encoding="utf-8").split())
     assert "daemon is untouched, while the kept tasks' own delegated runs end." in deployment
 
@@ -1157,7 +1175,6 @@ def test_emergency_cleanup_joins_the_one_owned_stop(monkeypatch):
     monkeypatch.setattr(server, "stop_owned_work", lambda root: stop_calls.append(root))
     monkeypatch.setattr("supervisor.workers.kill_workers", lambda **kw: worker_calls.append(kw))
     monkeypatch.setattr("multiprocessing.active_children", lambda: [])
-    monkeypatch.setattr("ouroboros.platform_layer.kill_process_on_port", lambda _port: None)
     monkeypatch.setattr("ouroboros.extension_companion.panic_kill_all", lambda: None)
     monkeypatch.setattr("ouroboros.gateway.host_service.host_service_port", lambda: 8767)
     server._restart_requested.clear()
@@ -1178,7 +1195,6 @@ def test_emergency_cleanup_during_restart_marks_tasks_cancelled(monkeypatch):
     monkeypatch.setattr(server, "stop_owned_work", lambda _root: None)
     monkeypatch.setattr("supervisor.workers.kill_workers", lambda **kw: worker_calls.append(kw))
     monkeypatch.setattr("multiprocessing.active_children", lambda: [])
-    monkeypatch.setattr("ouroboros.platform_layer.kill_process_on_port", lambda _port: None)
     monkeypatch.setattr("ouroboros.extension_companion.panic_kill_all", lambda: None)
     monkeypatch.setattr("ouroboros.gateway.host_service.host_service_port", lambda: 8767)
     server._restart_requested.set()
@@ -1214,6 +1230,27 @@ def _quiet_cleanup(monkeypatch):
     monkeypatch.setattr(server, "_restart_requested", threading.Event())
     monkeypatch.setattr(local_model, "_manager", None)
     return server, local_model
+
+
+@pytest.mark.parametrize("refused", [False, True])
+def test_the_last_sweep_ends_a_child_by_its_own_process_and_never_by_its_number(monkeypatch, refused):
+    """By now that number may be another program's. A refusal skips neither the reaping nor what follows it."""
+    from ouroboros import platform_layer
+
+    server, _local_model = _quiet_cleanup(monkeypatch)
+    calls = []
+
+    def kill():
+        calls.append("kill")
+        if refused:
+            raise OSError("no descriptor takes a signal to process 4321")
+
+    child = SimpleNamespace(pid=4321, kill=kill, join=lambda timeout: calls.append(("join", timeout)))
+    monkeypatch.setattr("multiprocessing.active_children", lambda: [child])
+    monkeypatch.setattr(platform_layer, "force_kill_pid", lambda _pid: pytest.fail("a number was asked"))
+    monkeypatch.setattr("ouroboros.extension_companion.panic_kill_all", lambda: calls.append("companions"))
+    assert child in server._emergency_process_cleanup()["live_children"]
+    assert calls == ["kill", ("join", 2), "companions"]
 
 
 def _model_child(*code):
@@ -1485,13 +1522,12 @@ def test_panic_stop_kills_services_without_log_finalization(monkeypatch, tmp_pat
 
     foreground_calls = []
     service_calls = []
-    worker_calls = []
 
     class ExitCalled(RuntimeError):
         pass
 
     monkeypatch.setattr("ouroboros.startup_historical_audit.audit.stop", lambda: None)
-    monkeypatch.setattr("ouroboros.tools.shell.kill_all_tracked_subprocesses", lambda **kw: None)
+    monkeypatch.setattr("ouroboros.tools.shell_process.kill_all_tracked_subprocesses", lambda **kw: None)
     monkeypatch.setattr("ouroboros.workspace_executor.kill_all_foreground", lambda *a, **k: foreground_calls.append((a, k)))
     monkeypatch.setattr("ouroboros.tools.services.kill_all_services", lambda *a, **k: service_calls.append((a, k)))
     monkeypatch.setattr("ouroboros.local_model.get_manager", lambda **kw: SimpleNamespace(
@@ -1502,9 +1538,8 @@ def test_panic_stop_kills_services_without_log_finalization(monkeypatch, tmp_pat
     monkeypatch.setattr("ouroboros.extension_companion.panic_kill_all", lambda **kw: None)
     monkeypatch.setattr("multiprocessing.active_children", lambda: [SimpleNamespace(pid=4321)])
     native_calls = []
-    monkeypatch.setattr("supervisor.worker_pool_lifecycle.kill_worker_tree",
-                        lambda pid, panic_process=None: native_calls.append(pid) or {"requested": True})
-    monkeypatch.setattr("ouroboros.platform_layer.kill_process_on_port", lambda _port: None)
+    monkeypatch.setattr("ouroboros.platform_layer.request_process_tree_kill",
+                        lambda child: native_calls.append(child.pid) or {"requested": True})
     monkeypatch.setattr("ouroboros.gateway.host_service.host_service_port", lambda: 8767)
     monkeypatch.setattr(server_control.os, "_exit", lambda code: (_ for _ in ()).throw(ExitCalled(code)))
 
@@ -1513,7 +1548,6 @@ def test_panic_stop_kills_services_without_log_finalization(monkeypatch, tmp_pat
         with pytest.raises(ExitCalled):
             server_control.execute_panic_stop(
             consciousness=SimpleNamespace(stop=lambda: None),
-            kill_workers_fn=lambda **kw: worker_calls.append(kw),
             data_dir=tmp_path,
             panic_exit_code=120,
             log=SimpleNamespace(critical=lambda *a, **k: None),
@@ -1529,7 +1563,6 @@ def test_panic_stop_kills_services_without_log_finalization(monkeypatch, tmp_pat
     assert any(k.get("wait") is False for _, k in foreground_calls)
     assert any(k.get("request_only") for _, k in service_calls)
     assert any(k.get("wait") is False for _, k in service_calls)
-    assert worker_calls == []  # no root-first cooperative callback dependency
     assert (tmp_path / "state/panic_stop.flag").read_text(encoding="utf-8") == "panic"
 
 
@@ -1598,6 +1631,7 @@ def _supervisor_harness(monkeypatch, tmp_path, steps, *, restore_saved_queue=Fal
     import supervisor.state as state_mod
     import supervisor.workers as workers_mod
     from ouroboros import server_control, server_restart
+    from supervisor import queue_publication
 
     rec = _Recorder()
     rec.steps = list(steps)
@@ -1716,6 +1750,17 @@ def _supervisor_harness(monkeypatch, tmp_path, steps, *, restore_saved_queue=Fal
         monkeypatch.setattr(queue_pkg, "sort_pending", noop)
         monkeypatch.setattr(queue_pkg, "persist_queue_snapshot", lambda **_k: True)
         monkeypatch.setattr(queue_pkg, "restore_pending_from_snapshot", rec.restore)
+
+    def stop_queue_writer(*args, **kwargs):
+        """The loop's own stop, then the publisher's real end: ``stop`` waits five seconds, and on a busy disk the write
+        in hand takes longer. Only the loop's call comes here, so an exit that forgets it still leaks the thread."""
+        publisher = queue_publication._WRITER.thread
+        queue_publication.stop_queue_writer(*args, **kwargs)
+        if publisher is not None:
+            publisher.join(60)
+            assert not publisher.is_alive(), "the queue publisher is still at work after the loop stopped it"
+
+    monkeypatch.setattr(queue_pkg, "stop_queue_writer", stop_queue_writer)
     for name in ("init", "spawn_workers", "kill_workers", "assign_tasks", "auto_resume_after_restart"):
         monkeypatch.setattr(workers_mod, name, noop)
     monkeypatch.setattr(workers_mod, "ensure_workers_healthy", lambda: rec.health.append(rec.ticks))
@@ -1830,14 +1875,17 @@ def test_real_loop_checks_short_served_pass_before_idling(monkeypatch, tmp_path,
 
     idle = [("wait", 1), ("sleep", 0.5)]
     expected = [("first", 0), ("first", 1)]
-    expected += [("wait", 0)] if tail_polled and late_control else idle
-    if late_control:
-        expected.append(("control", "other"))
+    second_pass = tail_polled and late_control  # the control seen after dispatch is served in the same turn
+    if second_pass:
+        expected += [("control", "other"), ("wait", 0)]
+    else:
+        expected += [*idle, ("control", "other")] if late_control else idle
     assert trace == [*expected, *idle]
     assert polls == [(4, None, 2, False),
                      *([(0, 0, 0, late_control)] if tail_polled else []),
                      (4, None, int(late_control), False),
-                     *([(0, 0, 0, False)] if split and late_control else [])]
+                     *([(0, 0, 0, False)] if split and late_control else []),
+                     *([(4, None, 0, False)] if second_pass else [])]
     assert bus.empty()
 
 
@@ -1851,7 +1899,7 @@ def test_real_loop_paces_only_the_refused_progress_and_never_waits_in_panic(monk
     from supervisor import event_observation, events, events_chat_delivery, message_bus, workers
 
     dispatch, make_bridge = events.dispatch_event, message_bus.LocalChatBridge
-    rec = _supervisor_harness(monkeypatch, tmp_path, ["ok"] * 4 + ["stop"])
+    rec = _supervisor_harness(monkeypatch, tmp_path, ["ok"] * 3 + ["stop"])
     bus, bridge, trace = event_observation.ObservedEventQueue(), make_bridge(), []
     now, waits, takes, restores = [100.0], [], [], []
     clock = SimpleNamespace(monotonic=lambda: now[0], time=time.time,
@@ -1889,10 +1937,10 @@ def test_real_loop_paces_only_the_refused_progress_and_never_waits_in_panic(monk
 
     def intake(connected, offset, _ctx, *, timeout, offset_state=None):
         waits.append(timeout)
-        if len(waits) == 2:  # a bridge message arrives part-way through the first bounded wait
+        if len(waits) == 1:  # a bridge message arrives part-way through the first bounded wait
             now[0] += ACQUISITION_SLICE_SEC / 2
             connected.enqueue_local_message("owner message")
-        elif len(waits) == 3:
+        elif len(waits) == 2:
             now[0] += timeout
         for update in connected.get_updates(offset, timeout=0):
             trace.append((update["message"]["text"], now[0]))
@@ -1915,7 +1963,7 @@ def test_real_loop_paces_only_the_refused_progress_and_never_waits_in_panic(monk
         assert bus.qsize() == 2
     else:
         at_retry = 100.0 + ACQUISITION_SLICE_SEC
-        assert waits == [0, ACQUISITION_SLICE_SEC, ACQUISITION_SLICE_SEC / 2, 1]
+        assert waits == [ACQUISITION_SLICE_SEC, ACQUISITION_SLICE_SEC / 2, 1]
         assert trace == [("step", 100.0), ("steer_task", 100.0), ("owner message", 100.0 + ACQUISITION_SLICE_SEC / 2),
                          ("step", at_retry), ("send_video", at_retry), ("untouched", at_retry)]
         assert takes == [[1, 2], [3], [], [], [1], [4, 2], []] and bus.empty()
@@ -2356,6 +2404,7 @@ def test_supervisor_revival_clears_a_stale_stop_flag(monkeypatch):
     monkeypatch.setattr(server, "has_startup_ready_provider", lambda _s: True)
     monkeypatch.setattr(server, "_supervisor_thread", None)
     monkeypatch.setattr(server, "_supervisor_error", "stale")
+    server.BOOT.reset()
     monkeypatch.setattr(server, "threading", SimpleNamespace(Thread=_Thread, Event=threading.Event))
     server._supervisor_stop.set()
     try:

@@ -582,7 +582,7 @@ def test_main_portal_follows_a_continue_made_in_the_project_room(project_chat, j
         state = project_chat["state"]
         state["active_chat_activities"] = [row for row in state["active_chat_activities"] if row["activity_id"] != "creation"]
         page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
-        expect(creation.locator('.chat-live-phase').first).to_have_text("Failed", timeout=15000)
+        expect(creation.locator('.chat-live-phase').first).to_have_text("Stopped", timeout=15000)
         expect(creation.locator('[data-continue-task]')).to_have_text("Continue")
     state = _room_continue(project_chat)
     if journey == "reload":
@@ -605,7 +605,7 @@ def test_main_portal_follows_a_continue_made_in_the_project_room(project_chat, j
     _assert_b_row(card.evaluate(_PORTAL_ROW), buttons=1)
     episodes = card.locator('.chat-live-episode')
     expect(episodes).to_have_count(2)
-    expect(episodes.nth(0)).to_contain_text(_episode(1, "13:57–14:09", "Failed", name=WORK))
+    expect(episodes.nth(0)).to_contain_text(_episode(1, "13:57–14:09", "Stopped", name=WORK))
     expect(episodes.nth(1)).to_have_text(_episode(2, "since 14:00"))
     expect(episodes.nth(1)).to_have_attribute("data-current", "1")
     assert page.locator('#chat-messages [data-continue-task]:visible').count() == 0, "no Continued stands as its action"
@@ -682,7 +682,7 @@ def test_room_card_follows_a_continue_pressed_in_the_room(project_chat, chat_id,
         content: 'The model provider failed.', ts: '2026-10-08T14:09:00Z'})""")
     state["active_chat_activities"] = [row for row in state["active_chat_activities"] if row["activity_id"] != "creation"]
     page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
-    expect(creation.locator('.chat-live-phase').first).to_have_text("Failed", timeout=15000)
+    expect(creation.locator('.chat-live-phase').first).to_have_text("Stopped", timeout=15000)
     offer = creation.locator('[data-continue-task]')
     expect(offer).to_have_text("Continue")
     expect(offer).to_have_class(re.compile(r"\bbtn-primary\b"))
@@ -731,7 +731,7 @@ def test_room_card_follows_a_continue_pressed_in_the_room(project_chat, chat_id,
         expect(card.locator('.chat-live-actions > button')).to_have_text(["Stop…"])
         episodes = card.locator('.chat-live-episode')
         expect(episodes).to_have_count(2)
-        expect(episodes.nth(0)).to_contain_text(_episode(1, "13:57–14:09", "Failed", name=WORK))
+        expect(episodes.nth(0)).to_contain_text(_episode(1, "13:57–14:09", "Stopped", name=WORK))
         expect(episodes.nth(1)).to_have_text(_episode(2, "since 14:12"))
         expect(episodes.nth(1)).to_have_attribute("data-current", "1")
         assert page.locator('#chat-messages [data-continue-task]:visible').count() == 0, "no Continued stands as its action"
@@ -969,7 +969,7 @@ def test_main_portal_follows_a_successor_that_already_finished(project_chat, jou
     _assert_b_row(card.evaluate(_PORTAL_ROW), buttons=0)
     episodes = card.locator('.chat-live-episode')
     expect(episodes).to_have_count(2)
-    expect(episodes.nth(0)).to_contain_text(_episode(1, "13:57–14:09", "Failed", name=WORK))
+    expect(episodes.nth(0)).to_contain_text(_episode(1, "13:57–14:09", "Stopped", name=WORK))
     expect(episodes.nth(1)).to_have_text(_episode(2, "14:10–14:12"))
     expect(episodes.nth(1)).to_have_attribute("data-current", "1")
     assert page.locator('#chat-messages [data-continue-task]:visible').count() == 0, "no Continued stands as its action"
@@ -978,7 +978,7 @@ def test_main_portal_follows_a_successor_that_already_finished(project_chat, jou
 
 @pytest.mark.parametrize("journey", ["live", "reload"])
 def test_an_already_failed_portal_follows_a_later_fast_continue(project_chat, journey, tmp_path):
-    """Astra W3: Main already read the moved work's Failed record and offers Continue; the owner continues in the room
+    """Astra W3: Main already read the moved work's Stopped record and offers Continue; the owner continues in the room
     and the successor finishes before any census lists it. Main receives its new binding, its mirrored final and complete
     snapshots with no live Alpha work. The settled portal reads its own record once on those observations and follows
     its admitted link: one card for the work, settled Done, live and after a reload."""
@@ -988,7 +988,7 @@ def test_an_already_failed_portal_follows_a_later_fast_continue(project_chat, jo
     project_chat["details"]["creation"] = _interrupted(continuation_offer={"eligible": True, "cause": "model_provider_failed"})
     state["active_chat_activities"] = [row for row in state["active_chat_activities"] if row["activity_id"] != "creation"]
     page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
-    expect(old.locator('.chat-live-phase').first).to_have_text("Failed", timeout=15000)
+    expect(old.locator('.chat-live-phase').first).to_have_text("Stopped", timeout=15000)
     expect(old.locator('[data-continue-task]')).to_have_text("Continue")
     later = "creation-clater"
     binding = {"project_id": "alpha", "chat_id": 7}
@@ -1020,7 +1020,7 @@ def test_an_already_failed_portal_follows_a_later_fast_continue(project_chat, jo
     expect(card.locator(DOOR)).to_be_visible()
     episodes = card.locator('.chat-live-episode')
     expect(episodes).to_have_count(2)
-    expect(episodes.nth(0)).to_contain_text(_episode(1, "13:57–14:09", "Failed", name=WORK))
+    expect(episodes.nth(0)).to_contain_text(_episode(1, "13:57–14:09", "Stopped", name=WORK))
     expect(episodes.nth(1)).to_have_text(_episode(2, "14:10–14:12"))
     assert page.locator('#chat-messages [data-continue-task]:visible').count() == 0, "no Continue stands as its action"
     card.screenshot(path=_evidence(tmp_path, project_chat, f"later-continue-{journey}"), animations="disabled")
@@ -1044,7 +1044,7 @@ def test_empty_output_recovery_preserves_failed_card_and_continue(project_chat, 
             page.wait_for_function("() => window.chat && document.querySelector('#chat-messages .chat-bubble')")
         page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
         card = _card(page, "creation")
-        expect(card.locator('.chat-live-phase').first).to_have_text("Failed", timeout=15000)
+        expect(card.locator('.chat-live-phase').first).to_have_text("Stopped", timeout=15000)
         expect(card.locator('[data-continue-task]')).to_have_text("Continue")
         expect(card).to_contain_text(TASK_CAUSE_PHRASES[reason])
     card.screenshot(path=_evidence(tmp_path, project_chat, "output-recovery"), animations="disabled")
@@ -1081,7 +1081,7 @@ def test_empty_output_recovery_preserves_failed_card_and_continue(project_chat, 
         assert _visible_cards(page) == [SUCCESSOR, "transfer"], "Continue keeps one card for the work"
         episodes = successor.locator('.chat-live-episode')
         expect(episodes).to_have_count(2)
-        expect(episodes.first).to_contain_text(_episode(1, "13:57–14:09", "Failed", name=WORK))
+        expect(episodes.first).to_contain_text(_episode(1, "13:57–14:09", "Stopped", name=WORK))
         expect(episodes.first).to_contain_text(TASK_CAUSE_PHRASES[reason])
         expect(successor.locator('[data-continue-task]')).to_have_count(0)
     assert len(admitted) == 1 and not record["continuation_offer"]["eligible"], admitted

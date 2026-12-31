@@ -12,7 +12,6 @@ from ouroboros.tool_policy import (
     compact_tool_catalog,
     format_capability_omissions,
     initial_tool_schemas,
-    list_non_core_tools,
     request_tool_schema_selection,
     select_tool_schemas,
 )
@@ -50,7 +49,8 @@ def test_only_nano_selects_schemas_and_never_changes_shared_canonical_bytes():
     assert _names(nano) == ("list_available_tools", "send_user_message", "enable_tools", "compact_context")
     for mode in ("low", "max"):
         assert initial_tool_schemas(registry, mode, []) == full
-        assert list_non_core_tools(registry, mode) == []
+        rows = compact_tool_catalog(registry.schemas(), schema_names=_names(initial_tool_schemas(registry, mode)))
+        assert {row["residency"] for row in rows} == {"loaded"}  # nothing permitted is left on demand
     nano[1]["function"]["parameters"]["properties"]["path"]["type"] = "integer"
     assert json.dumps(registry.schemas()) == before
     assert json.dumps(initial_tool_schemas(registry, "max")) == before

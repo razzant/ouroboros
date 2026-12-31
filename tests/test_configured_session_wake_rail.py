@@ -254,8 +254,8 @@ def test_child_terminal_before_first_sleep_is_not_lost_as_cursor_baseline(tmp_pa
 
 def test_oversized_coordination_wake_is_valid_bounded_json_with_exact_source(tmp_path):
     from ouroboros.artifacts import read_actor_source_bytes
-    from ouroboros.loop_tool_execution import _truncate_tool_result
     from ouroboros.tool_capabilities import tool_result_limit
+    from tests._tool_result_delivery_shared import first_show
 
     ctx = _ctx(tmp_path)
     ctx.task_contract = {
@@ -277,7 +277,7 @@ def test_oversized_coordination_wake_is_valid_bounded_json_with_exact_source(tmp
         }),
     )
     assert len(raw.text) <= tool_result_limit("delegate_wait")
-    assert _truncate_tool_result(raw.text, "delegate_wait", {}) == raw.text
+    assert first_show(tmp_path, "delegate_wait", raw.text)["result"] == raw.text
     delivered = json.loads(raw.text)
     assert delivered["supervision_wake_id"]
     assert delivered["wake_delivery"]["complete"] is False

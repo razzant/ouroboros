@@ -15,14 +15,16 @@ import json
 import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
-from urllib.parse import unquote
+from urllib.parse import quote, quote_plus, unquote
 
 from ouroboros.secret_masking import (
     SCHEMA_KINDS, SCHEMA_MAPS, SCHEMA_NOTES, SECRET_TOKEN_PATTERNS, call_mask_walk, configured_secret_values,
     UNVERIFIED_SETTING_REFERENCE as UNVERIFIED_SETTING_REFERENCE, known_value_echoes, masked_form_value,
-    masked_setting_references, opaque_argument, opaque_field_names, redact_pem_private_keys, unique_shown_key,
+    masked_setting_references, opaque_argument, opaque_field_names, redact_known_values, redact_pem_private_keys,
+    unique_shown_key,
 )
 from ouroboros.tool_capabilities import GATEWAY_TOOL_NAMES
+from ouroboros.utils import sanitize_tool_result_for_log
 
 # A trailing quantity/identity qualifier names METADATA about a credential —
 # a count, budget, or label — never the secret value itself (``token_estimate``,
@@ -389,6 +391,38 @@ def redact_projection(value: Any, *, facts: Optional[Dict[tuple, tuple]] = None,
     return RedactionResult(_redact_any(value, records, "$", part=part if facts is not None else None, walk=walk), records)
 
 
+_LOG_KEYS: Tuple[Tuple[str, ...], frozenset] = ((), frozenset())  # what ``saved_key_values`` last read, and its spellings
+
+
+def saved_key_values() -> Tuple[str, ...]:
+    """``configured_secret_values``; an answer is kept for the logs of this process (``mask_for_log``)."""
+    global _LOG_KEYS
+    values = configured_secret_values()
+    if values and values != _LOG_KEYS[0]:  # nothing read or none saved: what a log hid before stays hidden
+        in_address = {spell(value, errors="replace") for value in values for spell in (quote, quote_plus)}
+        _LOG_KEYS = values, frozenset(known_value_echoes({*values, *in_address}))
+    return values
+
+
+def projected_text(text: str, *, walk=None) -> str:
+    """``redact_projection`` of one text."""
+    return redact_projection(text, walk=walk).value
+
+
+def mask_for_log(text: str, rules: Callable[..., str] = sanitize_tool_result_for_log) -> str:
+    """``rules`` over a log's copy of ``text``, with the keys saved in Settings masked too: the rules know few keys by
+    their form. Both read the original text, as for a call's arguments, so neither hides from the other what it looks for.
+    The keys are those this process last read; nothing is read here, for a line can be logged inside a save, under its lock."""
+    kept = [key for key in _LOG_KEYS[1] if key in text]
+    if not kept:
+        return rules(text)
+    try:
+        walk = call_mask_walk(text, kept)
+        return walk.finish(rules(text, walk=walk))
+    except Exception:  # a walk that does not complete costs no row: what the rules do alone, then the values
+        return redact_known_values(rules(text), kept)
+
+
 _NOT_OPAQUE = object()  # ``_redact_any``'s ``opaque``: this field has no mask of its tool's own
 
 
@@ -418,7 +452,7 @@ def redact_call_projection(value: Any, *, tool: str = "") -> RedactionResult:
     each original text, so a conventional rule that cuts a value leaves no part of it. ``tool`` (the resolved tool's
     name) adds its own field rules (``opaque_argument``; a gateway envelope's ``arguments`` take its target's); without
     it only the call's words decide."""
-    return _call_projection(value, configured_secret_values(), tool=tool)
+    return _call_projection(value, saved_key_values(), tool=tool)
 
 
 def _call_projection(value: Any, secrets: Tuple[str, ...], *, tool: str = "", path: str = "$") -> RedactionResult:
@@ -480,7 +514,7 @@ def shown_page_address(scheme: str, host: str, path: str) -> Tuple[str, str]:
     hides what it is in: both when it runs across them or stands in another case (a browser lower-cases a host), the
     path when it is percent-encoded there."""
     origin, plain = scheme + host, unquote(path)
-    secrets = configured_secret_values()  # all parts of this display use the same snapshot
+    secrets = saved_key_values()  # all parts of this display use the same snapshot
     start, shown, read, whole = _call_projection((origin, path, plain, origin + plain), secrets).value
     folded = whole.lower()
     if whole != start + read or any(value.lower() in folded for value in secrets):
@@ -504,7 +538,7 @@ def redact_call_record(record: Dict[str, Any]) -> RedactionResult:
                                                rule="unparsed_opaque_arguments"))
                 out[key] = {"raw_arguments": omitted} if wrapped else omitted
                 continue
-            secrets = configured_secret_values() if secrets is None else secrets
+            secrets = saved_key_values() if secrets is None else secrets
             found = _call_projection(item, secrets, tool=tool, path=f"$.{key}")
             out[key] = found.value
         else:

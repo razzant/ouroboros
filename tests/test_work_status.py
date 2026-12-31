@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
@@ -88,6 +90,74 @@ def test_a_start_step_speaks_only_while_preparing_and_a_started_call_reads_the_c
     # Sending is the census's own observation of the request going out.
     sending = row("d", "working", kind="direct_chat", turn_phase="requested", model_activity={"phase": "dispatching"})
     assert ws.classify_member(sending)["call"] == "sending"
+
+
+SAID_AT = "2026-12-26T10:00:00+00:00"
+SAID = {"last_line": "Reading the queue", "last_line_at": SAID_AT}
+BEGAN = datetime.fromisoformat(SAID_AT).timestamp() - 60
+
+
+@pytest.mark.parametrize("phase, raw, extra, expected", [
+    ("working", {"running": True}, {}, {**SAID, "started_at": BEGAN}),
+    ("working", {"running": True}, {"started_at": BEGAN + 61}, {"started_at": BEGAN + 61}),
+    ("working", {"running": True}, {"last_line": "", "last_line_at": ""}, {"started_at": BEGAN}),
+    ("budget_paused", {"owner_pause_warm": True}, {"pause_cause": "owner"}, {**SAID, "started_at": BEGAN}),
+    ("budget_paused", {}, {"pause_cause": "owner", "started_at": BEGAN + 61}, SAID),
+    ("queued", {}, {"started_at": BEGAN + 61}, SAID),
+    ("queued", {}, {"started_at": BEGAN + 61, "task_attempt": 2}, {}),
+    ("budget_paused", {}, {"pause_cause": "owner", "task_attempt": 2}, {}),
+    ("budget_paused", {"owner_pause_warm": True}, {"pause_cause": "owner", "task_attempt": 2}, {**SAID, "started_at": BEGAN}),
+    ("unknown", {"running": True}, {}, {}),
+    ("working", {"running": True}, {"required_question_unavailable": True}, {}),
+    ("working", {"running": True}, {"parent_task_id": ""}, {}),
+], ids=["works", "said-by-an-earlier-run", "silent", "parked-warm", "parked", "resumed-and-queued", "queued-retry",
+        "parked-retry", "parked-warm-retry", "unknown", "unread-question", "a-root"])
+def test_a_helper_says_its_last_words_and_when_its_attempt_began(tmp_path, phase, raw, extra, expected):
+    """A row that is not running carries the time it was queued in ``started_at``: never a start, nor a bound on its words."""
+    member = row("kid", phase, **{"parent_task_id": "root", "root_task_id": "root", "started_at": BEGAN, **SAID, **extra})
+    works = wp.works_snapshot(tmp_path, [row("root"), member], {"kid": raw})["works"]
+    [state] = [state for work in works for task_id, state in work["members"]["states"].items() if task_id == "kid"]
+    assert {key: state[key] for key in ("last_line", "last_line_at", "started_at") if key in state} == expected
+
+
+SLEEPS = {"owner_wait": {"state": "waiting", "reason": "sleep", "task_attempt": 1, "sleep": {"mode": "warm"}}}
+WAITS = {"w1": {"state": "waiting", "task_attempt": 1, "requires_owner_action": True}}
+
+
+@pytest.mark.parametrize("phase, raw, extra, actions", [
+    ("working", {"running": True}, {}, ["wrap_up", "stop"]),
+    ("finalizing", {"running": True}, {}, ["wrap_up", "stop"]),
+    ("working", {"running": True, **SLEEPS}, {}, ["wrap_up", "stop"]),
+    ("working", {"running": True, "connection_wait": "connection_wait"}, {}, ["wrap_up", "stop"]),
+    ("working", {"running": True}, {"model_waits": WAITS}, ["stop"]),
+    ("queued", {}, {}, ["stop"]),
+    ("budget_paused", {}, {"pause_cause": "owner"}, ["stop"]),
+    ("budget_pausing", {"running": True}, {"pause_cause": "owner"}, ["stop"]),
+    ("working", {"running": True, "nothing_to_stop": True}, {}, []),
+    ("unknown", {"running": True}, {}, None),
+    ("working", {"running": True}, {"required_question_unavailable": True}, None),
+    ("working", {"running": True}, {"parent_task_id": ""}, None),
+    ("working", {"running": True}, {"parent_task_id": "", "kind": "presence", "cancelable": False}, None),
+], ids=["works", "finalizes", "sleeps-warm", "redials", "waits-for-access", "queued", "paused", "pausing",
+        "nothing-to-stop", "unknown", "unread-question", "a-root", "a-presence-turn"])
+def test_a_helper_names_the_doors_that_take_it(tmp_path, phase, raw, extra, actions):
+    """Stop for every confirmed unfinished one, Wrap up while it can answer; never Hurry or Pause, which refuse it."""
+    member = row("kid", phase, **{"parent_task_id": "lead", "root_task_id": "root", **extra})
+    works = wp.works_snapshot(tmp_path, [row("root"), member], {"kid": raw})["works"]
+    [state] = [state for work in works for task_id, state in work["members"]["states"].items() if task_id == "kid"]
+    expected = {"wrap_up": {"action": "wrap_up", "target": "kid"}, "stop": {"action": "stop", "target": "kid", "scope": "cascade"}}
+    assert state.get("controls") == (None if actions is None else [expected[action] for action in actions])
+
+
+def test_a_long_line_is_cut_as_the_page_cuts_it_with_no_mark_left_open():
+    def line(words):
+        helper = row("kid", parent_task_id="root", last_line=words, last_line_at=SAID_AT)
+        return ws.member_with_words(helper, {}, {}, {})["last_line"]
+
+    long = line("**Checked** the [queue](https://example.test/a) and\n\n" + "`one` more **bold** step, " * 40)
+    assert long.startswith("Checked the queue and one more bold step") and len(long) <= 240 and long.endswith("…")
+    assert not any(mark in long for mark in ("*", "`", "](", "\n"))
+    assert line("**Checked** the queue") == "**Checked** the queue", "short words go whole: the page reads their marks"
 
 
 def test_writer_held_continue_waits_and_is_never_the_owners_turn():
@@ -196,6 +266,12 @@ def test_a_warm_sleep_names_only_the_helpers_it_chose_that_a_stop_holds_and_who_
     assert [(tail["code"], tail["ids"], tail["text"]) for tail in work["tails"]] == [
         ("awaited_helpers_owner", ["panic"], "1 subagent it waits for is paused until you resume it"),
         ("awaited_helpers_paused", ["chosen"], "1 subagent it waits for is paused")]
+    # One the monthly limit stopped goes on by itself: Ouroboros need not resume it, and its own card names the day.
+    returning = helper("chosen", {"_budget_pause": {"reason": "budget", "returns_on": "2100-12-31T21:00:00+00:00"}})
+    root = sleeper("chosen")
+    work = ws.roll_up_work("root", [root, {**returning, "returns_on": "2100-12-31T21:00:00+00:00"}],
+                           episode={"task_id": "root", "state": root})
+    assert [tail["text"] for tail in work["tails"]] == ["1 subagent it waits for is paused"]
     # Without the saved selection (or once the episode ended) the line says no such thing.
     awake = ws.roll_up_work("root", [sleeper(), selected], episode={"task_id": "root", "state": sleeper()})
     assert awake["tails"] == []
@@ -421,14 +497,16 @@ def test_the_work_row_and_resume_answer_name_the_recorded_refusal(record, words)
 
 
 def test_the_word_beside_finalizing_follows_the_cards_status_fold():
-    """``shown_outcome`` says the stored lifecycle except where the card's fold reads otherwise: a delivered adopted
-    answer is ``completed`` there as on its card, one still owed stays ``failed``, an author's stop is ``cancelled``."""
+    """``shown_outcome`` says the card's own word in lifecycle terms: a delivered adopted answer is ``completed``, one
+    still owed and any other work cut off ``cancelled``, as an author's stop; ``failed`` is only a rejected result."""
     cut = {"lifecycle": {"status": "failed"}, "execution": {"status": "infra_failed", "reason_code": "finalization_incomplete"}}
     adopted = lambda answer: {"status": "failed", "reason_code": "finalization_incomplete", "outcome_axes": cut,  # noqa: E731
                               "terminal_origin": "model_final", "finalization_recovery": {"answer": answer}}
     assert ws.shown_outcome(adopted("delivered")) == "completed"
-    assert ws.shown_outcome(adopted("owed")) == "failed"
-    assert ws.shown_outcome({"status": "failed", "reason_code": "worker_crash_signal"}) == "failed"
+    assert ws.shown_outcome(adopted("owed")) == "cancelled"
+    assert ws.shown_outcome({"status": "failed", "reason_code": "worker_crash_signal"}) == "cancelled"
+    rejected = {"objective": {"status": "fail", "source": "task_acceptance_review"}}
+    assert [ws.shown_outcome({"status": status, "outcome_axes": rejected}) for status in ("completed", "failed")] == ["failed"] * 2
     assert ws.shown_outcome({"status": "completed", "outcome_axes": _AUTHOR_STOP_AXES, "result": "partial"}) == "cancelled"
     assert ws.shown_outcome({"status": "completed"}) == "completed" and ws.shown_outcome({"status": "running"}) == "running"
 
@@ -451,6 +529,14 @@ def test_model_wait_is_the_owners_turn_only_when_it_requires_him():
     assert calm["activity"] == "waiting" and calm["turn"] == [] and calm["release"] == "self"
     other_attempt = ws.classify_member(row("t", model_waits={"w1": {**waits["w1"], "task_attempt": 2}}))
     assert other_attempt["activity"] == "working"
+    unreachable = ws.classify_member(row("t"), {"running": True, "connection_wait": "connection_wait"})
+    assert (unreachable["activity"], unreachable["live"], unreachable["turn"], unreachable["release"]) == (
+        "waiting", False, [], "self")
+    assert unreachable["reasons"][0]["text"] == calm["reasons"][0]["text"] == "Waiting for the model to become available"
+    working = ws.classify_member(row("t"), {"running": True})
+    assert ws.controls_for(unreachable, row("t")) == ws.controls_for(working, row("t")), "Wrap up and Hurry wake it"
+    asks = ws.classify_member(row("t"), {"running": True, "connection_wait": "consent_wait"})
+    assert asks["activity"] == "working", "its card asks for the owner's word: nothing becomes available by itself"
 
 
 def test_project_hold_queue_finalizing_and_unknown():
@@ -1434,6 +1520,10 @@ def test_the_live_silence_fact_reaches_the_work_line_from_the_running_row(tmp_pa
     meta["last_progress_at"] = 1794193900.0
     silence_attention.recovered(queue, "quiet", meta, 1794193900.0)
     assert all(code != "no_progress" for code, _since in reasons())
+    # The live wait for an unreachable model rides the same row and way.
+    meta["active_operation_leases"] = {"in_slot_wait:model:": {"kind": "connection_wait", "until_ts": time.time() + 60,
+                                                               "task_attempt": 1}}
+    assert reasons() == [("model_wait", None)]
 
 
 # #2801: the word beside Finalizing… is a settled lifecycle's. A split-drive root's census row stays its canonical

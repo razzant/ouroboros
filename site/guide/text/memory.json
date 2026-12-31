@@ -1,0 +1,138 @@
+{
+  "id": "memory",
+  "name": ["Память", "Memory"],
+  "sub": [
+    "То, что Ouroboros помнит между разговорами, проектами и перезапусками.",
+    "What Ouroboros remembers across conversations, projects, and restarts."
+  ],
+  "min": 4,
+  "what": [
+    "Память хранит то, что Ouroboros запоминает между чатами и перезапусками: переписку, заметки знаний, рабочие записи, описание компьютера и личность (описание себя). Смотреть память бесплатно, а сколько данных передаётся модели, задаёт `Context`.",
+    "Memory stores what Ouroboros remembers across chats and restarts: conversations, knowledge notes, working notes, a description of your computer, and its own identity. Reading memory is free, and `Context` sets how much goes to the model."
+  ],
+  "need": [
+    [
+      "Для просмотра на экране нужен навык `Memory Atlas`. В каталоге `Browse` он подписан `Memory browser`.",
+      "To browse records on screen you need the `Memory Atlas` skill. In the `Browse` catalog it is listed as `Memory browser`."
+    ]
+  ],
+  "when": [
+    [
+      "Вы хотите, чтобы правило, предпочтение или факт применялись в будущих проектах.",
+      "You want a rule, preference, or fact to apply across future projects."
+    ],
+    [
+      "Нужно проверить, что Ouroboros запомнил и на какие сообщения опирается.",
+      "You want to verify what Ouroboros remembers and inspect its chat quotes."
+    ],
+    [
+      "Длинный чат перестал помещаться в предел одного запроса (окно модели), и нужно сменить `Context`.",
+      "A long chat reached the model’s size limit (window), and you need to adjust `Context`."
+    ]
+  ],
+  "table": {
+    "title": ["Что хранится в памяти", "What memory stores"],
+    "head": [
+      ["Что хранится", "What is stored"],
+      ["Что это", "What it is"],
+      ["Как посмотреть или изменить", "How to view or change"]
+    ],
+    "rows": [
+      [
+        ["Переписки", "Conversations"],
+        ["История сообщений со ссылками на цитаты", "Chat history with links to exact quotes"],
+        ["В `Memory Atlas` или в чате", "In `Memory Atlas` or in chat"]
+      ],
+      [
+        ["Заметки знаний", "Knowledge notes"],
+        ["Тематические заметки: общие и для проектов", "Topic notes, shared or per project"],
+        ["Вкладка `Knowledge` или запрос в чате", "Under `Knowledge` or ask in chat"]
+      ],
+      [
+        ["Личность", "Identity"],
+        ["Как Ouroboros описывает себя и стиль работы", "Ouroboros’s own self-description and style"],
+        ["Вкладка `Identity` или запрос в чате", "Under `Identity` or ask in chat"]
+      ],
+      [
+        ["Рабочие заметки", "Working notes"],
+        ["Рабочие записи и описание вашего компьютера", "Working notes and computer description"],
+        [
+          "Раздел `Other sources` в `Memory Atlas` или запрос в чате",
+          "Under `Other sources` in `Memory Atlas`, or ask in chat"
+        ]
+      ]
+    ]
+  },
+  "steps": [
+    {
+      "t": ["Спросите о прошлых договорённостях", "Ask about past conversations"],
+      "p": [
+        "Спросите в чате о прошлом решении или факте. Кнопка `Context` задаёт объём памяти и переписки для запроса. Подробнее о ней рассказано в [[composer|«Модель, Context и Effort»]].",
+        "Ask in chat about an earlier decision or fact. The `Context` button controls how much memory and history each request includes, as explained in [[composer|Model, Context and Effort]]."
+      ]
+    },
+    {
+      "t": ["Попросите запомнить или исправить факт", "Ask to remember or correct"],
+      "p": [
+        "Напишите в чате, что запомнить, обновить или забыть: Ouroboros обновляет заметки сам. Постоянные правила надёжнее записать в `Settings` → `Your rules`.",
+        "Tell Ouroboros in chat what to remember, update, or forget. Ouroboros updates memory itself. Put permanent rules under `Settings` → `Your rules`."
+      ]
+    },
+    {
+      "t": ["Откройте виджет `Memory Atlas`", "Open the `Memory Atlas` widget"],
+      "p": [
+        "Перейдите в `Widgets` → `Memory Atlas`, чтобы бесплатно читать переписки, заметки и личность со ссылками на точные цитаты. Поиск по записям работает через поле `Search memory`.",
+        "Open `Widgets` → `Memory Atlas` to browse conversations, notes, and identity with exact quotes at zero cost. Use the `Search memory` field to find entries."
+      ]
+    }
+  ],
+  "know": [
+    [
+      "`Memory Atlas` показывает то, что записано на диск, а не содержимое одного запроса. Объём памяти и переписки для запроса вы задаёте кнопкой `Context`.",
+      "`Memory Atlas` shows what is saved on disk, not what went into a single request. The `Context` control sets how much memory and history each request gets."
+    ],
+    [
+      "Если история не помещается в окно модели (предел одного запроса) в режиме `Max`, запрос временно уходит в `Low`. Сама настройка `Max` при этом не меняется.",
+      "If history exceeds the model’s window (the single-request limit) in `Max`, that single request runs in `Low`. Your saved `Max` setting stays unchanged."
+    ],
+    [
+      "Субагенты не получают всю переписку и рабочие заметки. Им передают задание, ваши правила и оглавление заметок знаний.",
+      "Subagents do not get your whole chat history or working notes. They receive the assignment, your rules and an outline of knowledge notes."
+    ],
+    [
+      "Удаление проекта и `Reset all data…` не трогают ваши папки с кодом. При сбросе заметки проектов сохраняются в отдельной папке внутри данных.",
+      "Deleting a project and `Reset all data…` do not touch your code folders. A reset keeps project notes in a separate folder inside the data folder."
+    ]
+  ],
+  "fix": [
+    {
+      "q": [
+        "Переключатель `Context` показывает `Low` вместо `Max`",
+        "The `Context` control shows `Low` instead of `Max`"
+      ],
+      "a": [
+        "История чата не поместилась в окно модели, и этот запрос прошёл в `Low`. Выберите модель с большим окном или попросите Ouroboros сократить старые чаты с сохранением ссылок.",
+        "History exceeded the model’s window, so that request ran in `Low`. Switch to a model with a larger window, or ask Ouroboros to summarize older chats while keeping links."
+      ]
+    },
+    {
+      "q": ["На странице `Widgets` нет карточки `Memory Atlas`", "`Memory Atlas` is missing from `Widgets`"],
+      "a": [
+        "Это дополнительный навык. Откройте `Settings` → `Extensions` → `Browse`, установите `Memory browser` и включите его, затем запустите `Memory Atlas` на странице `Widgets`.",
+        "It is an optional skill. Open `Settings` → `Extensions` → `Browse`, install `Memory browser` and turn it on, then start `Memory Atlas` on the `Widgets` page."
+      ]
+    },
+    {
+      "q": ["Ouroboros забыл правило из старого чата", "Ouroboros forgot a rule from an older chat"],
+      "a": [
+        "Правило осталось только в чате и не попало в заметки или правила. Добавьте его в `Settings` → `Your rules` и попросите обновить заметку знаний.",
+        "The rule stayed only as a chat message instead of a note or rule. Add it under `Settings` → `Your rules` and ask Ouroboros to update the knowledge note."
+      ]
+    }
+  ],
+  "rel": ["composer", "project", "data", "widgets"],
+  "keys": [
+    "воспоминания, атлас, блокнот, долгосрочная память, архив диалогов, биография",
+    "recall, diary, bio, long-term memory, biography, stored facts, notebook"
+  ]
+}

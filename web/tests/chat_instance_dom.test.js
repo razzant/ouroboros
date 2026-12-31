@@ -63,9 +63,8 @@ test('createChatInstance renders a real assistant bubble without senderLabel sha
         restoreDom(prior);
     }
 });
-// A room's feed carries no fade (DESIGN principle 9): its own mask would make it one stacking context, so a card
-// could not lift over the composer, and Chromium drops the lazy-load margin of the photos inside a masked scroller.
-// A card's own scrollers inside the feed keep the shared fade.
+// A room's feed carries no fade (DESIGN principle 9); a mask would also make Chromium drop the lazy-load margin of the
+// photos inside it. A card's own scrollers inside the feed keep the shared fade.
 for (const [room, options] of [['Main', { chatId: 1, asPanel: false }], ['a Project', { chatId: 2, asPanel: true }]]) {
     test(`${room}'s feed takes no shared fade or room-top switch; its live card's scrollers keep theirs`, async () => {
         const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({
@@ -1027,7 +1026,7 @@ test('a stopped direct turn replays its persisted terminal word, never a blanket
     // The pipeline's closed-phase outbox stamp is persisted on the chat row
     // (message_bus copies task_terminal_status) and replay reads it as the
     // card's phase: a "Stop now" turn settles `failed` under
-    // owner_requested_finalization, so its final row must not read Done.
+    // owner_requested_finalization, so its final row must not read Done: a person stopped it.
     const replay = async (terminalStatus) => {
         const rows = [
             {
@@ -1078,7 +1077,7 @@ test('a stopped direct turn replays its persisted terminal word, never a blanket
             restoreDom(prior);
         }
     };
-    assert.equal(await replay('failed'), 'Failed', 'the stopped turn keeps its durable terminal word');
+    assert.equal(await replay('failed'), 'Stopped', 'the stopped turn keeps its durable terminal word');
     assert.equal(await replay('completed'), 'Done', 'the old blanket stamp is exactly what flipped the card');
 });
 
@@ -1268,7 +1267,7 @@ test('a direct turn renders tool work as an activity block and needs host author
     }
 });
 
-for (const [execution, phase] of [['ok', 'done'], ['degraded', 'warn'], ['failed', 'error'], ['infra_failed', 'error']]) {
+for (const [execution, phase] of [['ok', 'done'], ['degraded', 'warn'], ['failed', 'cancelled'], ['infra_failed', 'cancelled']]) {
 test(`history replay of a direct turn preserves ${execution}`, async () => {
     const rows = [
         { chat_id: 1, role: 'user', content: 'compare the reset windows', text: 'compare the reset windows',

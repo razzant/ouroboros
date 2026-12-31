@@ -20,6 +20,7 @@ ARTIFACT_STATUS_READY_NO_CHANGES = "ready_no_changes"
 ARTIFACT_STATUS_MISSING = "missing"
 ARTIFACT_STATUS_FAILED = "failed"
 CAPTURE_GAP_RETIRED_SOURCE = "retired_source"
+CAPTURE_GAP_NOT_SAVED_AT_STOP = "not_saved_at_stop"  # ``artifact_error`` says why a stopped task's edits are not here
 
 
 ARTIFACT_TERMINAL_STATUSES = {

@@ -1,0 +1,21 @@
+name: Cancel Claudexor platform checks on PR close
+
+on:
+  pull_request:
+    # The PR may have changed base since the platform check started.
+    types: [closed]
+
+permissions: {}
+
+# A merge changes github.ref to the base branch. Use the gate's original PR group even then.
+concurrency:
+  group: claudexor-platform-gate-refs/pull/${{ github.event.pull_request.number }}/merge
+  cancel-in-progress: true
+
+jobs:
+  cancel:
+    name: Cancel closed PR Claudexor platform checks
+    if: false
+    runs-on: ubuntu-latest
+    steps:
+      - run: exit 1

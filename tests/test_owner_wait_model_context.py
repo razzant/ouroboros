@@ -34,7 +34,6 @@ def no_network(monkeypatch):
         raise AssertionError("owner-wait model-state fixture attempted a provider/catalog call")
 
     monkeypatch.setattr("ouroboros.llm.LLMClient.chat", refuse)
-    monkeypatch.setattr("ouroboros.llm.LLMClient.chat_async", refuse)
     monkeypatch.setattr("ouroboros.pricing._fetch_live_rows", refuse)
     monkeypatch.setenv("OUROBOROS_CONTEXT_MODE", "max")
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
@@ -342,10 +341,9 @@ def test_a_cold_continuation_fits_its_start_in_the_effort_it_resumes_on(tmp_path
     elif carrier.startswith("working_"):
         boundary = "resumed" if "resumed" in carrier else carrier.removeprefix("working_")
         state["working"] = {"boundary": boundary, "budget_tail": "no_tool" if carrier.endswith("no_tool") else "tool"}
-        source = owner_wait.store_continuation_source(before, state, "working")
-        task["_working_recovery"] = {"source_ref": source, "source_task_id": "t-wait", "from_attempt": 1,
-                                     "source_kind": wc.SOURCE_WORKING, "boundary": boundary,
-                                     "started_at": before.task_started_at}
+        wc.checkpoint_path(tmp_path, "t-wait", 1, create=True).write_text(json.dumps(state), encoding="utf-8")
+        task["_attempt"] = 2  # as after a crash: the next attempt goes on from what the dead one saved
+        assert wc.attach_recovery(tmp_path, task, source_task_id="t-wait", from_attempt=1, cause="worker_crash")
     agent = object.__new__(agent_module.OuroborosAgent)
     agent.__dict__.update(env=env, tools=registry, memory=None, _event_queue=None, _current_chat_id=1,
                           _current_task_type="task", _pending_events=[], _task_started_ts=before.task_started_at,

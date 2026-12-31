@@ -18,12 +18,15 @@ except ImportError:  # pragma: no cover - Python 3.10 compatibility.
 class ScheduledTasksResponse(TypedDict):
     """GET /api/schedules. Every row carries its lifecycle word in ``status``:
     ``active``, ``disabled``, ``consumed`` (a one-shot that already fired, a watch
-    that used its runs or whose source ended), ``held``/``waiting`` (a follow-up or Consciousness control) or ``delete_pending`` (withdrawn;
+    that used its runs or whose source ended, a recurring schedule with no run left before its ``until``),
+    ``held``/``waiting`` (a follow-up or Consciousness control) or ``delete_pending`` (withdrawn;
     future dispatch stopped, kept until accepted work settles and retention
     expires — ``delete_pending`` is also a boolean).
     ``retained`` marks history rather than a standing schedule; only
     ``restorable`` can come back. Row ``author`` (``own``, ``owner``, ``peer`` or ``unknown``)
-    is separate from its dispatch rule, ``requires_consciousness``. A watch adds
+    is separate from its dispatch rule, ``requires_consciousness``. ``keeps_awake`` stands only
+    where this computer stays awake for the row's hour on mains power. A recurring row
+    without ``until`` has no end. A watch adds
     ``watch_status``, never its read's arguments or values. An unreadable table
     is an error here, never an empty list — "no schedules" is a claim."""
 
@@ -83,6 +86,8 @@ class ScheduleActionResponse(TypedDict, total=False):
     outcome. On ``audit_unavailable``, a saved restriction refresh or legacy
     conversion can yield ``changed: true`` without applying the requested action.
     Generic restore may cancel a pending deletion; exact hold release keeps it.
+    A ``history_only`` Restore whose ended withdrawal or exact hold no longer
+    matches returns ``restore_offer_changed``, ``changed: false``, ``audit: not_written``.
     ``schedule.author`` is the recorded assignment author. ``make_owner`` uses
     the listed ``assignment_revision`` and keeps the related letter binding,
     if any; a missing or changed revision refuses as ``assignment_changed``.

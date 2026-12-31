@@ -34,6 +34,7 @@ import stat
 from datetime import datetime
 from typing import Callable, Optional
 
+from ouroboros.confined_files import open_confined_file
 from ouroboros.secret_masking import MaskingFailed
 
 from . import common as c
@@ -258,6 +259,7 @@ def discover(state_dir: pathlib.Path, *, include_closed: bool = False, declined:
 
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,127}")  # an exact id: a folder name, never an option
+_FULL = "transcript_full.jsonl"
 
 
 def transcript(conversation_id: str) -> pathlib.Path:
@@ -298,7 +300,10 @@ def target(conversation_id: str, state_dir: pathlib.Path) -> tuple[Optional[dict
     if not _ID.fullmatch(conv):
         return None, c.SESSION_NOT_FOUND, ""
     at = _file(transcript(conv))
-    row = c.first(_summaries("AND conversation_id = ?", (conv,), 1))
+    try:
+        row = c.first(_summaries("AND conversation_id = ?", (conv,), 1, report_errors=True))
+    except (OSError, sqlite3.Error) as exc:  # unread, which says nothing about whether the chat exists
+        return None, c.FAILED, f"the Antigravity chat index could not be read ({type(exc).__name__}); nothing was sent"
     if not row:
         return None, c.SESSION_NOT_FOUND, ""
     if row.get("killed"):
@@ -319,13 +324,14 @@ def watermark(row: dict) -> dict:
     """The letter's watch anchor: the transcript position ``target`` took before it read the summary row (``_at``),
     kept across the whole connection, so input that reaches the transcript while the launch is checked or the letter
     prepared stays inside the watched window; without one (a direct look) the transcript's current end. The file
-    identity travels with the offset. Keep just the expected next index after a completed reply, never its text."""
+    identity travels with the offset. Save the full log's end too, so even a first look after large tool output
+    can start there. Keep just the expected next index after a completed reply, never its text."""
     path = transcript(str(row["conversation_id"]))
     seen = row["_at"] if "_at" in row else _file(path)
     state = _state(row) if seen else "unknown"
     if state == "idle" and not _confirmed_idle(row):
         state = "unknown"
-    return {"path": str(path), "offset": seen[2] if seen else 0,
+    return {"path": str(path), "offset": seen[2] if seen else 0, "full_at": _file(path.with_name(_FULL)),
             "pre_send_state": state,
             "after_reply": _after_reply(path, seen[:2], seen[2]) if seen and state == "idle" else None,
             **({"file": seen[:2]} if seen else {})}
@@ -372,8 +378,8 @@ def send(row: dict, text: str, *, room: str, state_dir: pathlib.Path, corr_id: s
         return c.DELIVERED_WAITING, (f"agentapi accepted the letter ({_said(answer)}); when the chat takes it is "
                                     "not confirmed")
     if answer.get("refused") is True:  # the grant was refused before agentapi ran: nothing was sent
-        return c.ADAPTER_NOT_CONNECTED, ("Ouroboros did not grant this letter (stopped, Panic, skill off or a stale "
-                                         "request); nothing sent")
+        return c.ADAPTER_NOT_CONNECTED, ("The sidecar received no usable grant before launch. The watcher may have "
+                                         "refused or its answer may not have arrived in time. Nothing sent.")
     if answer.get("outcome") == "not_started":
         if answer.get("code") == "cmd_wrapper":
             return c.UNSUPPORTED, WRAPPER
@@ -421,7 +427,7 @@ def _ours(row: dict, mark: dict) -> bool:
     """The step that is our letter: a ``SYSTEM_MESSAGE`` of ``SYSTEM`` whose whole content is either the agent-message
     wrapper with ``sender=system`` around exactly the letter sent, or exactly the letter. A wrapper of another sender
     or form, extra words, the person's input quoting it, or an injection of the SDK's is never ours."""
-    if row.get("type") != "SYSTEM_MESSAGE" or row.get("source") != "SYSTEM":
+    if row.get("type") != "SYSTEM_MESSAGE" or row.get("source") != "SYSTEM" or row.get("truncated_fields"):
         return False
     content = str(row.get("content") or "")
     if c.is_our_letter(content, mark):  # exactly the letter, even one whose own text names the wrapper's tag
@@ -437,7 +443,8 @@ def _input(row: dict) -> bool:
 
 def _canonical_body(row: dict, priority: str) -> Optional[str]:
     """Antigravity's complete system envelope as recorded in 2.41.1, including a valid UTC clock."""
-    if row.get("type") != "SYSTEM_MESSAGE" or row.get("source") != "SYSTEM" or row.get("status") != "DONE":
+    if (row.get("type") != "SYSTEM_MESSAGE" or row.get("source") != "SYSTEM" or row.get("status") != "DONE"
+            or row.get("truncated_fields")):
         return None
     content = row.get("content")
     match = _CANONICAL.fullmatch(content) if isinstance(content, str) else None
@@ -448,6 +455,114 @@ def _canonical_body(row: dict, priority: str) -> Optional[str]:
     except ValueError:
         return None
     return match[3]
+
+
+def _short_letter(row: dict, corr_id: str) -> bool:
+    """Only decide whether to look for a full record. A reference supplies no proof."""
+    if (row.get("truncated_fields") != ["content"] or c.is_gap(row) or row.get("type") != "SYSTEM_MESSAGE"
+            or row.get("source") != "SYSTEM" or row.get("status") != "DONE"
+            or type(row.get("step_index")) is not int or row["step_index"] < 0
+            or type(row.get("created_at")) not in (str, int, float) or not row["created_at"]
+            or not isinstance(row.get("content"), str)):
+        return False
+    header = c.REF_RE.match(row["content"].partition(" sender=system priority=MESSAGE_PRIORITY_HIGH content=")[2])
+    return bool(header and header[1] == corr_id)
+
+
+def _matches_cut(full: str, short: str) -> bool:
+    """Reproduce Antigravity's cut of the entire envelope, counting even split characters as missing."""
+    try:
+        raw = full.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    if len(raw) <= 4096:
+        return False
+    # raw is valid UTF-8, so only a partial character at a cut can be dropped.
+    head = raw[:2048].decode("utf-8", "ignore")
+    tail = raw[-2048:].decode("utf-8", "ignore")
+    missing = len(raw) - len(head.encode()) - len(tail.encode())
+    return short == f"{head}\n<truncated {missing} bytes>\n{tail}"
+
+
+def _revision(path: pathlib.Path) -> Optional[list]:
+    """A wait can skip another read only while neither file has changed."""
+    try:
+        info = path.lstat()
+    except OSError:
+        return None
+    if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+        return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+    return None
+
+
+def _short_digest(rows: list[dict]) -> str:
+    """Remember the complete rows already read, including gaps, without keeping their text."""
+    return hashlib.sha256(json.dumps(rows, separators=(",", ":")).encode()).hexdigest()
+
+
+def _full_window(handle, start: int) -> tuple[list[dict], int]:
+    """The send or the previous window may have ended inside a line, even inside valid JSON."""
+    handle.seek(max(0, start - 1))
+    boundary = not start or handle.read(1) == b"\n"
+    data = handle.read(c.TAIL_BYTES)
+    if not boundary:
+        skipped = data.find(b"\n") + 1 or len(data)
+        start, data = start + skipped, data[skipped:]
+    return c.jsonl_lines(data, start, c.TAIL_BYTES)
+
+
+def _full_letter(candidates: list[dict], path: pathlib.Path, mark: dict) -> tuple[Optional[dict], dict]:
+    """Read one window of the same chat's full log. Only the short log orders inputs and answers.
+
+    The files can be flushed separately. Keep the short position until the complete line arrives.
+    Save only file positions and revisions, never the letter or other full-log content.
+    """
+    full = path.with_name(_FULL)
+    wait_revision, revision = _revision(path), _revision(full)
+    wait = {**mark, "full_wait": [wait_revision, revision]}
+    if not revision or not wait_revision:
+        return None, wait
+    anchor = mark.get("full_at")
+    if "full_at" in mark and anchor is None:  # the full log first appeared after the send
+        anchor = wait["full_at"] = [*revision[:2], 0]
+    rotated = anchor and (anchor[:2] != revision[:2] or revision[2] < anchor[2])
+    end = 0
+    try:
+        root = c.operator_home()
+        handle, info = open_confined_file(root, full.relative_to(root).parts)
+        with handle:
+            if revision != [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]:
+                return None, mark
+            if not anchor or rotated:  # a legacy mark or a replacement has no usable byte position
+                rows, _ = c.jsonl_window_on(handle, None, c.TAIL_BYTES)
+            else:
+                rows, end = _full_window(handle, anchor[2])
+    except (OSError, ValueError, RecursionError):
+        return None, mark
+    if _revision(full) != revision or _revision(path) != wait_revision:
+        return None, mark
+    # A quote bearing this reference can precede the real input. Check every candidate against the
+    # same bounded page, rejecting conflicting records at one step.
+    by_step = {}
+    for row in rows:
+        index = row.get("step_index")
+        if type(index) is int:
+            by_step[index] = None if index in by_step else row
+    for short in candidates:
+        row = by_step.get(short["step_index"])
+        if not row or c.is_gap(row) or "truncated_fields" in row:
+            continue
+        body = _canonical_body(row, "HIGH")
+        if (body and type(row.get("created_at")) is type(short["created_at"])
+                and row["created_at"] == short["created_at"] and _matches_cut(row["content"], short["content"])
+                and c.is_our_letter(body, mark)):
+            return short, {**mark, "mixed": True} if rotated else mark
+    # A rejected quote cannot pin the search while a later candidate still needs its page.
+    if anchor and end > anchor[2] and candidates[-1]["step_index"] not in by_step:
+        wait["full_at"] = [*revision[:2], end]
+        if revision[2] - anchor[2] > c.TAIL_BYTES:
+            wait.pop("full_wait")  # another bounded window can still advance without a write
+    return None, wait
 
 
 def _model_answer(row: dict) -> bool:
@@ -501,43 +616,54 @@ def progress(mark: dict, corr_id: str, conversation_id: str) -> tuple[str, Optio
     the answer must be consecutive, including across reads."""
     if not mark.get("path"):
         return "queued", None, mark
-    previous = mark
     path = pathlib.Path(mark["path"])
-    before = _file(path)
     seen = bool(mark.get("seen"))
     waiting = "running" if seen else "queued"
+    if not _ID.fullmatch(conversation_id):
+        return waiting, None, mark
+    if ("full_at" in mark or "full_wait" in mark) and path != transcript(conversation_id):
+        return waiting, None, mark
+    if mark.get("full_wait"):
+        if mark["full_wait"] == [_revision(path), _revision(path.with_name(_FULL))]:
+            return waiting, None, mark
+        mark = {k: v for k, v in mark.items() if k != "full_wait"}
+    previous = mark
+    before = _file(path)
     if before is None:
         return waiting, None, mark
     start = int(mark.get("offset") or 0)
     mixed = mark.get("pre_send_state") != "idle" or bool(mark.get("mixed"))
     rotated = before[2] < start or (mark.get("file") and mark["file"] != before[:2])
+    if pending := mark.get("pending_short"):
+        identity, page_start, end, count, digest = pending
+        rotated = rotated or page_start != start  # a truncated file can grow past the original send position
+        mixed = mixed or identity != before[:2] or before[2] < end
     expected = mark.get("after_reply")
     if rotated:
-        if mixed or seen or mark.get("took") or expected is None:
+        if seen or mark.get("took"):
             return _ambiguous(mark)
         start = 0  # never seek in another file using the original offset
     rows, offset = c.jsonl_after(path, start)
     observed = _file(path)
     if observed is None:
-        return waiting, None, mark
+        return waiting, None, {**mark, "mixed": True} if rows else mark
     if observed[:2] != before[:2] or offset < start or observed[2] < offset:
         if not seen and not mark.get("took") and not any(_ours(row, mark) for row in rows):
             # We may still find the exact input on the next read, but cannot exclude intervening work.
             return "queued", None, {**mark, "offset": 0, "file": observed[:2], "mixed": True}
         return _ambiguous(mark)
+    # A rewind for a late full record must see the same prefix. Even a longer file on the same
+    # inode may have lost an input or gap after the candidate. Appended rows are still read below.
+    if pending and (offset < end or _short_digest(rows[:count]) != digest):
+        mixed = True
     if rotated:
-        if not rows:
-            return ("queued", None, mark) if not offset else _ambiguous(mark)
-        # A new file can continue an ordinary reply only when it starts with our exact next step.
-        if (type(rows[0].get("step_index")) is not int or rows[0]["step_index"] != expected
-                or not c.is_our_letter(_canonical_body(rows[0], "HIGH"), mark)):
-            return _ambiguous(mark)
-        expected = None  # never skip a restart notice across files
-        # Masking can fail transiently. Retry from this verified file, never the old file's end.
-        previous = {**previous, "offset": 0, "file": before[:2], "after_reply": None}
+        mixed = mixed or expected is None
+        if not mixed and not offset:
+            return waiting, None, mark  # wait for the first complete step of the new file
     elif not seen and not mixed and "after_reply" not in mark and mark.get("file") and rows:
         expected = _after_reply(path, before[:2], start)  # a still-waiting 1.0.5 letter
     mark = {**mark, "offset": offset, "file": before[:2]}
+    mark.pop("pending_short", None)
     if not seen and not mixed and offset != start:
         # The terminator of a pre-existing input can be followed by the letter and a shared answer in this read.
         mixed = not rows or not _at_line_boundary(path, before[:2], start)
@@ -545,23 +671,40 @@ def progress(mark: dict, corr_id: str, conversation_id: str) -> tuple[str, Optio
         return _ambiguous(mark)
     said, ended = list(mark.get("said") or []), False
     next_step, passed = mark.get("next_step"), bool(mark.get("passed_notice"))
+    short = None
     for row in rows:
         index = row.get("step_index")
         if not seen:
-            seen = _ours(row, mark)
+            # Account for earlier activity before waiting. Rotation can erase those rows between looks.
+            if short is None and _short_letter(row, corr_id):
+                if path != transcript(conversation_id):
+                    return waiting, None, {**previous, "mixed": mixed}
+                candidates = [r for r in rows if _short_letter(r, corr_id)]
+                short, checked = _full_letter(candidates, path, previous)
+                current = _file(path)
+                if current is None or current[:2] != observed[:2] or current[2] < observed[2]:
+                    return waiting, None, {**previous, "mixed": True}
+                mixed = mixed or bool(checked.get("mixed"))
+                if short is None:
+                    page = [before[:2], start, offset, len(rows), _short_digest(rows)]
+                    return waiting, None, {**checked, "pending_short": page, "mixed": mixed or len(candidates) > 1}
+            seen = row is short or _ours(row, mark)
             if seen:
                 mark = {**mark, "seen": True, "took": True}
-                if mixed:
+                exact_next = (not said and type(index) is int and index == expected
+                              and (row is short or c.is_our_letter(_canonical_body(row, "HIGH"), mark)))
+                if mixed or (rotated and not exact_next):
                     return _ambiguous(mark)
-                if (not said and type(index) is int and index == expected
-                        and c.is_our_letter(_canonical_body(row, "HIGH"), mark)):
+                if rotated:  # retry masking in this file, but never skip a restart notice across files
+                    previous = {**previous, "offset": 0, "file": before[:2], "after_reply": None}
+                elif exact_next:
                     next_step = index + 1
-            elif c.is_gap(row) or _input(row) or row.get("source") == "MODEL":
+            elif rotated or c.is_gap(row) or _input(row) or row.get("source") == "MODEL":
                 mixed = True
             expected = None
             mark["after_reply"] = None
             continue
-        if c.is_gap(row) or _ours(row, mark):  # an unread step or a repeated copy cannot identify one answer
+        if c.is_gap(row) or _ours(row, mark) or _short_letter(row, corr_id):
             return _ambiguous(mark)
         adjacent = type(index) is int and index == next_step
         if passed:

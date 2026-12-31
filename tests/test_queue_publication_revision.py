@@ -216,6 +216,70 @@ def test_alive_is_written_without_fsync_and_only_on_change(published, monkeypatc
     assert observed["fresh"] and observed["age_sec"] == 0
 
 
+def test_an_ordinary_helper_call_moves_the_certificate_only_and_its_readers_follow_it(published, monkeypatch):
+    """A helper's model call starts, is dispatched and ends many times a minute, and a tool of its waits in its slot: the
+    whole queue is written again (two fsyncs) for none of them, and each reader still sees the call and the wait."""
+    from supervisor import cognitive_operations, events
+
+    root, now = published
+    monkeypatch.setattr("supervisor.task_model_wait.time", SimpleNamespace(time=lambda: now[0]))
+    monkeypatch.setattr(cognitive_operations, "time", SimpleNamespace(time=lambda: now[0], monotonic=lambda: now[0]))
+    helper = {"id": "h", "type": "task", "chat_id": 1, "root_task_id": "root", "parent_task_id": "root", "text": "look"}
+    queue.RUNNING["h"] = {"task": helper, "attempt": 1, "started_at": now[0] - 10, "last_heartbeat_at": now[0] - 1}
+    assert queue.persist_queue_snapshot("start") is True
+    queue_publication.tick_publisher_started()
+    writes, fsyncs = _writes(monkeypatch)
+    document = (root / "state/queue_snapshot.json").read_bytes()
+    ctx = SimpleNamespace(RUNNING=queue.RUNNING, DRIVE_ROOT=root)
+
+    def said(**event):
+        """One event of the helper through its own reducer, one tick: what was written, and the row its readers get."""
+        now[0] += 1
+        writes.clear()
+        events.EVENT_HANDLERS[event["type"]]({"task_id": "h", "task_attempt": 1, "ts": "2027-01-15T08:00:00+00:00", **event}, ctx)
+        assert queue_publication.publish_queue_changes() is True
+        [row] = queue_observation.load_queue_document(root)["running"]
+        assert [name for name, _ in writes] == ["queue.alive"] and fsyncs == [], event
+        assert (root / "state/queue_snapshot.json").read_bytes() == document
+        return row.get("model_request") or {}, row.get("awaits") or []
+
+    call = {"type": "main_llm_call_state", "llm_call_id": "c1", "execution_id": "e1", "round_id": "e1:round:1", "call_attempt": 1}
+    started, dispatched = said(**call, phase="started"), said(**call, phase="dispatched", unmeasured_ledger_state="dispatched")
+    assert [(seen["state"], seen["request_dispatched"]) for seen, _ in (started, dispatched)] == [
+        ("active_call", None), ("active_call", True)]
+    assert said(**call, phase="finished") == ({}, []), "a finished call leaves no evidence"
+    assert said(type="cognitive_operation", phase="started", operation_id="tasks:1", kind="in_slot_wait",
+                lease_until=now[0] + 600, wait_for_tasks=["other"]) == ({}, ["other"])
+
+
+CALL = {"model_request": {"state": "active_call"}, "awaits": ["other"]}
+
+
+@pytest.mark.parametrize("damage,fresh", [
+    ({"row_waits": {"h": CALL}}, True), ({}, True), ({"generation": "another", "row_waits": {"h": CALL}}, False),
+    *(({"row_waits": waits}, False) for waits in (
+        None, ["h"], {"h": ["other"]}, {"h": {**CALL, "id": "x", "task": {}}}, {"h": {"model_request": {}}},
+        {"h": {**CALL, "model_request": "active_call"}}, {"h": {**CALL, "awaits": "other"}}, {"h": {**CALL, "awaits": [1]}},
+        {"h": CALL, "gone": None})),
+], ids=["sound", "from-before-the-waits", "another-generation", "no-map", "a-list", "a-row-s-list", "a-row-s-own-facts",
+        "no-awaits", "a-call-s-name", "awaits-a-name", "awaits-a-number", "another-row-s-damage"])
+def test_a_certificate_s_waits_are_taken_whole_or_date_nothing(published, damage, fresh):
+    """Live and boot readers alike: a misshapen wait never replaces a row's own facts, nor hides a reader under a stamp that
+    still looks fresh."""
+    root, now = published
+    helper = {"id": "h", "type": "task", "chat_id": 1, "root_task_id": "root", "text": "look"}
+    queue.RUNNING["h"] = {"task": helper, "attempt": 1, "started_at": now[0] - 10, "last_heartbeat_at": now[0] - 1}
+    assert queue.persist_queue_snapshot("start") is True
+    alive = {key: value for key, value in _read(root, "queue.alive").items() if key != "row_waits"}
+    (root / "state/queue.alive").write_text(json.dumps({**alive, **damage}), encoding="utf-8")
+    for document in (queue_observation.load_queue_document(root),
+                     queue_observation.read_saved_queue(root, schema_version=queue_snapshot.QUEUE_SNAPSHOT_SCHEMA_VERSION).document):
+        [row] = document["running"]
+        assert (row["id"], row["task"]["text"], row["attempt"]) == ("h", "look", 1)
+        assert {key: row[key] for key in CALL if key in row} == (CALL if fresh and damage else {})
+        assert task_status.queue_snapshot_observation(document)["fresh"] is fresh
+
+
 def test_a_pool_count_change_rewrites_the_certificate_and_every_reader_sees_it(published, monkeypatch):
     """A boot, retirement or reap moves the pool's counts with no row changing: the tick rewrites ``queue.alive``
     (no fsync), not the queue; readers through ``load_queue_document`` take the certified counts, a raw reader

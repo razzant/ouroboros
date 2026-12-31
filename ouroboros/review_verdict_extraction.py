@@ -2,9 +2,10 @@
 
 Split out of ``review_execution`` for module altitude (P7): both the delegated
 session route and the native tool-round route feed their collected answers
-through this ONE seam — trusted structured output first, then the strict
-parser, then bounded light-model extraction over the WHOLE answer. Extraction
-extracts; it never judges, repairs, summarizes or attests (D19). Beside an
+through this ONE seam — an answer that is, whole, the contract's own
+(``triad_review.whole_answer``) as it is, any other text by one bounded
+light-model extraction over the WHOLE answer. Extraction extracts; it never
+judges, repairs, summarizes or attests (D19). Beside an
 earlier answer of the same run the order is the pair's (``_canonicalize_paired``):
 only the assigned whole all-clear is read directly; any other final goes to one
 extraction of both texts, which must keep every finding the final itself proves
@@ -18,19 +19,18 @@ from __future__ import annotations
 import json
 import logging
 import re
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 from ouroboros.config import get_finalization_grace_sec
 from ouroboros.deadline_utils import caller_deadline_arguments, owner_deadline_exhausted, review_transport_timeout
 from ouroboros.triad_review import (
     _whole_json,
+    _without_closing_line,
     default_output_contract,
-    empty_array_is_verified_clean,
-    extract_fenced_json,
-    extract_json_array,
     finding_reason_value,
+    parse_seat_answer,
     parse_two_part_answer,
-    two_part_payload,
+    whole_answer,
 )
 
 log = logging.getLogger("review_execution")
@@ -121,15 +121,13 @@ def successful_ask_answer(detail: dict, run_id: str) -> bool:
             and matching[0].get("deliverable_present") is True)
 
 
-def _valid_fail(row: Any, part: str, *, native_change_reason: bool = False) -> bool:
-    """A FAIL row with an item, a severity and a text explanation (a skill row names its checklist item).
-    Preserve B's change findings as the native parser reads them; extracted rows still need the contracted reason."""
-    if not isinstance(row, dict) or str(row.get("verdict") or "").upper() != "FAIL":
+def _valid_fail(row: Any, part: str) -> bool:
+    """An extracted FAIL row with an item, a severity and a text reason (a skill row names its checklist item)."""
+    if not isinstance(row, dict) or str(row.get("verdict") or "").strip().upper() != "FAIL":
         return False
-    item = row.get("item")
-    reason = finding_reason_value(row) if native_change_reason else row.get("reason")
+    item, reason = row.get("item"), row.get("reason")
     if (not isinstance(item, str) or not item.strip() or not isinstance(reason, str) or not reason.strip()
-            or str(row.get("severity") or "").lower() not in ("critical", "advisory")):
+            or str(row.get("severity") or "").strip().lower() not in ("critical", "advisory")):
         return False
     if part == "skill":
         from ouroboros.tools.review_skill import SKILL_REVIEW_ITEMS
@@ -144,11 +142,11 @@ def _readable(rows: Any, part: str) -> bool:
     answer lists problems only (CHECKLISTS Skill Review "Output contract": no PASS entries); the shared array element
     of the other questions may also carry PASS."""
     return isinstance(rows, list) and all(
-        _valid_fail(row, part) if part == "skill" or isinstance(row, dict) and str(row.get("verdict") or "").upper() == "FAIL"
-        else (isinstance(row, dict) and str(row.get("verdict") or "").upper() == "PASS"
+        _valid_fail(row, part) if part == "skill" or isinstance(row, dict) and str(row.get("verdict") or "").strip().upper() == "FAIL"
+        else (isinstance(row, dict) and str(row.get("verdict") or "").strip().upper() == "PASS"
               and isinstance(row.get("item"), str) and bool(row["item"].strip())
               and isinstance(row.get("reason"), str)
-              and str(row.get("severity") or "").lower() in ("critical", "advisory"))
+              and str(row.get("severity") or "").strip().lower() in ("critical", "advisory"))
         for row in rows)
 
 
@@ -193,10 +191,10 @@ def _whole_all_clear(text: str, shape: str, parts: tuple, conformed: bool, outpu
         if _whole_clean_array(text):
             return "[]", "strict"
         if (shape == "array" and _admits_findings_envelope(output_schema, empty=True)
-                and _whole_json(text, unique_keys=True) == {"findings": []}):
+                and _whole_json(text) == {"findings": []}):
             return "[]", "schema" if conformed else "strict"
         return None
-    value = _whole_json(text, unique_keys=True)
+    value = _whole_json(text)
     if isinstance(value, list) and parts == ("coupling",):
         value = {"coupling": value}
     if not isinstance(value, dict) or set(value) != (set(parts) | ({"change_clean"} if "change" in parts else set())):
@@ -216,10 +214,13 @@ def _whole_all_clear(text: str, shape: str, parts: tuple, conformed: bool, outpu
 def _paired_payload(text: str, shape: str, parts: tuple, output_schema: Any) -> Optional[dict]:
     """One whole payload in the assigned contract's form: a single question's findings array (its findings envelope
     where the session schema is the array's, empty only where that schema admits it; never another contract's
-    object), or contract B's object, a bare array standing for its change block. Each part is still checked alone."""
+    object; the contract's closing line may follow it), or contract B's object, a bare array standing for its change
+    block. Each part is still checked alone."""
     if _one_list(parts) and _whole_clean_array(text):
         return {parts[0]: []}
-    value = _whole_json(text, unique_keys=True)
+    value = _whole_json(text)
+    if value is None:
+        value = _whole_json(_without_closing_line(text)) or None  # after a nonempty list: an empty one has its own grammar
     if _one_list(parts):
         if (shape == "array" and isinstance(value, dict) and set(value) == {"findings"}
                 and isinstance(value["findings"], list)
@@ -237,16 +238,26 @@ def _parts_text(payload: dict, parts: tuple) -> str:
     return json.dumps(payload, ensure_ascii=False)
 
 
-def _extracted_position(text: str, shape: str, parts: tuple, array_validator: Any, output_schema: Any) -> Optional[str]:
+def _single_reading(reply: str, parts: tuple, severity_policy: Any) -> Optional[str]:
+    """Light's reply over one answer, only when it is itself a whole answer the gate can count: its refusal word, its
+    own prose around a list, a form that answers no question or a lone FAIL that lost its weight is no reading; a
+    critical finding counts beside such a row, as in the reviewer's own list. A coupling matrix is left to the gate's
+    own check; a part the reviewer left out stays left out."""
+    payload = whole_answer(reply, parts)
+    answers = parse_seat_answer({"text": reply}, parts, severity_policy=severity_policy).answers
+    if payload is None or not any(answer["status"] == "responded" for answer in answers.values()) or any(
+            answer.get("discarded") and answer["status"] != "responded" for part, answer in answers.items() if part != "coupling"):
+        return None
+    return _parts_text(payload, parts)
+
+
+def _extracted_position(text: str, shape: str, parts: tuple, output_schema: Any) -> Optional[str]:
     """An extraction's reply, only when it is the whole assigned position the gate reads without dropping a row."""
     payload = _paired_payload(text, shape, parts, output_schema)
     if payload is None or not all(part in payload for part in parts):
         return None
-    for part in parts:
-        rows = payload[part]
-        if part != "coupling" and (not _readable(rows, part) or (
-                rows and array_validator is not None and not array_validator(rows))):
-            return None
+    if not all(part == "coupling" or _readable(payload[part], part) for part in parts):
+        return None
     canonical = _parts_text(payload, parts)
     if not _one_list(parts):
         answers = parse_two_part_answer(canonical, parts)
@@ -256,27 +267,21 @@ def _extracted_position(text: str, shape: str, parts: tuple, array_validator: An
 
 
 def _known_final_blocker(text: str, shape: str, parts: tuple, severity_policy: Any, output_schema: Any) -> dict:
-    """The parts B alone proves blocking, read by the gate's own parser under its severity policy. In an array its
-    valid FAIL rows decide, so a malformed sibling cancels no proven blocker; a coupling matrix stands or falls whole,
-    as the gate reads it. A change block's valid nonempty findings take precedence over its clean flag, just as in
-    ``parse_two_part_answer``. Never a neighbour's PASS."""
-    from ouroboros.triad_review import parse_seat_answer
-
+    """The parts B alone proves blocking, read by the gate's own parser under its severity policy: what blocks as a
+    single answer blocks here, however its item or weight is spelled, and a malformed sibling cancels none of it. Only a
+    row without an explanation, which counts alone, proves nothing beside an earlier report; a coupling matrix stands or
+    falls whole. A change block's findings take precedence over its clean flag, just as in ``parse_two_part_answer``.
+    Never a neighbour's PASS."""
     payload = _paired_payload(text, shape, parts, output_schema) or {}
     blocking: Dict[str, Any] = {}
     for part in parts:
-        rows = payload.get(part)
-        if not isinstance(rows, list):
+        if not isinstance(rows := payload.get(part), list):
             continue
-        if part == "coupling":
-            candidate = {part: rows}
-        else:
-            candidate = {part: [row for row in rows if _valid_fail(row, part, native_change_reason=(part == "change"))]}
-            if not candidate[part]:
-                continue
-        seat = parse_seat_answer({"text": _parts_text(candidate, parts)}, parts, severity_policy=severity_policy)
+        if part != "coupling":
+            rows = [row for row in rows if isinstance(row, dict) and str(finding_reason_value(row)).strip()]
+        seat = parse_seat_answer({"text": _parts_text({part: rows}, parts)}, parts, severity_policy=severity_policy)
         if (seat.answers.get(part) or {}).get("verdict") == "FAIL":
-            blocking.update(candidate)
+            blocking[part] = rows
     return blocking
 
 
@@ -284,8 +289,6 @@ def _counted_findings(text: str, parts: tuple, severity_policy: Any) -> Dict[str
     """Each answered part's findings exactly as the gate's own parser reads them (item, severity under the policy,
     reason, obligation), counted: two findings under one checklist item stay two."""
     from collections import Counter
-
-    from ouroboros.triad_review import parse_seat_answer
 
     answers = parse_seat_answer({"text": text}, parts, severity_policy=severity_policy).answers
     return {part: Counter((str(row.get("item") or ""), str(row.get("severity") or ""), str(row.get("reason") or "").strip(),
@@ -311,7 +314,8 @@ _PAIRED_EXTRACT_PROMPT = (
     "Retain unrelated findings and unchanged answers; apply clear additions, corrections and withdrawals, "
     "including a clearly stated full reconsideration. A partial result or test update cannot withdraw an unrelated "
     "finding, even if it uses the same checklist category or a complete-looking form. Keep independent "
-    "findings in the same category as separate FAIL entries. Do not judge the change, invent findings or fill gaps. "
+    "findings in the same category as separate FAIL entries, and copy each FAIL entry of official_final_answer word "
+    "for word: a reworded one is refused. Do not judge the change, invent findings or fill gaps. "
     "Return only the canonical JSON for the assigned questions ({form}), without fences. If you cannot recover "
     "the whole assigned position faithfully, return UNEXTRACTABLE.\n\n"
     "Assigned questions: {parts}.\n\nThe review's output contract:\n{contract}\n\n"
@@ -320,7 +324,7 @@ _PAIRED_EXTRACT_PROMPT = (
 
 
 def _canonicalize_paired(text: str, earlier: dict, *, shape: str, parts: tuple, contract: str,
-                         llm: Any, deadline_at: Any, transport_timeout_sec: Any, array_validator: Any,
+                         llm: Any, deadline_at: Any, transport_timeout_sec: Any,
                          allow_extraction: bool, conformance_passed: bool, severity_policy: Any,
                          ask_answer_framed: bool, output_schema: Any) -> tuple:
     parts = _assigned_parts(shape, parts)
@@ -338,7 +342,7 @@ def _canonicalize_paired(text: str, earlier: dict, *, shape: str, parts: tuple, 
         else:
             canonical, usage = _extract_verdict_via_light_model(
                 raw_pair, contract=contract, llm=llm, deadline_at=deadline_at,
-                transport_timeout_sec=transport_timeout_sec, shape=shape, array_validator=array_validator,
+                transport_timeout_sec=transport_timeout_sec, shape=shape,
                 paired=True, parts=parts, output_schema=output_schema)
             if canonical is not None and _keeps_blockers(canonical, blocker, parts, severity_policy):
                 return canonical, "light_model_extraction", usage
@@ -421,87 +425,19 @@ def earlier_session_report_hint(response_ref: Any, *, gap: str = "") -> str:
             f"max_bytes={max(256, size)}).")
 
 
-def _findings_array(payload: Any) -> Optional[List[Dict[str, Any]]]:
-    """The findings list inside a structured payload, or None when it has none."""
-    if isinstance(payload, dict):
-        payload = payload.get("findings")
-    if isinstance(payload, list) and all(isinstance(item, dict) for item in payload):
-        return payload
-    return None
-
-
-def _strictly_parseable(
-    text: str, shape: str = "array", array_validator: Optional[Callable[[list], bool]] = None,
-) -> bool:
-    """Would the surfaces' own strict parsers accept this text as a verdict?
-
-    The strict path comes FIRST (D19): a session that already obeyed the output
-    contract is passed through byte-identical, and the constitutional
-    ``empty_array_is_verified_clean`` predicate stays untouched — its strictness
-    is the reason extraction exists, not a defect extraction papers over. A final
-    read beside an earlier answer takes the pair's order instead
-    (``_canonicalize_paired``), where only a whole all-clear is read directly.
-
-    ``shape`` gates the predicate: a two-part contract accepts its one answer
-    object or the bare change array; every other contract the findings array.
-
-    The WHOLE answer must BE the payload. This used to SCAN with
-    ``extract_json_array``, so any JSON array of objects appearing anywhere in a
-    transcript made it "strict" — a refusal that quoted the contract's own
-    example ("I reviewed NOTHING. The contract asked for entries like
-    [{"item": ..., "verdict": "PASS", ...}]") was passed through byte-identical
-    as a TRUSTED verdict, and the extraction rail that exists precisely to
-    canonicalize a non-verdict never ran. Requiring the whole text removes that
-    leniency; it matches the discipline ``empty_array_is_verified_clean``
-    already applies, and a narrative falls through to extraction, which is what
-    extraction is for.
-    """
-    body = str(text or "")
-    if shape == "two_part":
-        # The two-part object, or the bare change array (recorded by the gate as
-        # a seat that left the coupling block out — still a readable answer).
-        if empty_array_is_verified_clean(body):
-            return True
-        try:
-            return two_part_payload(json.loads(body.strip())) is not None
-        except (TypeError, ValueError):
-            return False
-    if empty_array_is_verified_clean(body):
-        return True
-    try:
-        parsed = json.loads(body.strip())
-    except (TypeError, ValueError):
-        return False
-    return bool(parsed) and isinstance(parsed, list) and all(isinstance(item, dict) for item in parsed) \
-        and (array_validator is None or array_validator(parsed))
-
-
-def _canonical_payload_text(
-    payload: Any, shape: str, array_validator: Optional[Callable[[list], bool]] = None,
-) -> Optional[str]:
-    """Canonical text of a structured payload for ``shape``, or None when it
-    does not carry the contract's shape."""
-    if shape == "two_part":
-        answer = two_part_payload(payload)
-        return None if answer is None else json.dumps(answer, ensure_ascii=False)
-    findings = _findings_array(payload)
-    if findings is None or (findings and array_validator is not None and not array_validator(findings)):
-        return None
-    return "[]" if not findings else json.dumps(findings, ensure_ascii=False)
-
-
 def canonicalize_session_verdict(
     raw_text: str, *, conformance_passed: bool, contract: str = "", llm: Any = None,
     deadline_at: Any = None, transport_timeout_sec: Any = None, shape: str = "array",
-    array_validator: Optional[Callable[[list], bool]] = None, allow_extraction: bool = True,
-    earlier_assistant_output: Optional[dict] = None, parts: tuple = (),
+    allow_extraction: bool = True, earlier_assistant_output: Optional[dict] = None, parts: tuple = (),
     ask_answer_framed: bool = False, severity_policy: Any = None, output_schema: Any = None,
 ) -> tuple[str, str, Dict[str, Any]]:
     """Return ``(canonical_text, method, extraction_usage)`` for a session answer.
 
-    Order is the owner's (D19): trusted structured output first (gated on the
-    run's ``outputConformance == "passed"``, never on run success), then the
-    strict parser, then LIGHT-MODEL extraction over the WHOLE answer.
+    Order is the owner's (D19): an answer that is, whole, the contract's own first
+    (``schema`` on the run's ``outputConformance == "passed"``, never on run success;
+    else ``strict``, passed through byte-identical), then LIGHT-MODEL extraction
+    over the WHOLE answer. The one reader of both is ``triad_review.whole_answer``:
+    a refusal that quotes the contract's own example is words, here and at the gate.
     Extraction is not a review call: it runs under its OWN one-send physical
     rail so it can never consume the reviewing actor's permitted sends, and it
     spends no reviewer slot. An answer too large for the one-send rail is the
@@ -530,13 +466,10 @@ def canonicalize_session_verdict(
     turn a diagnosis into a findings array) or ``plan_reply`` (the planning
     organ's reply object, passed through whole for ``plan_record.parse_reply``).
 
-    An array surface may supply its existing row validator. Shape-valid but
-    contract-invalid rows then reach the same extraction rail; the host never
-    guesses a verdict or severity. Other surfaces keep their own parsing rules.
-
-    ``allow_extraction=False`` is pure collection of an already-paid answer: a
-    narrative that the trusted/strict branches cannot read is returned WHOLE
-    with method ``parse_unavailable``; no Light model is called for it.
+    ``allow_extraction=False`` is pure collection of an already-paid answer: words
+    are returned WHOLE with method ``parse_unavailable``; no Light model is called.
+    So are words no reading was found for (``unparsed``): they stay the reviewer's
+    words, and the gate's reader, which takes only a whole answer, counts nothing in them.
     """
     text = str(raw_text or "")
     if shape == "report":
@@ -548,45 +481,30 @@ def canonicalize_session_verdict(
     if pairs_with_final(earlier_assistant_output):
         return _canonicalize_paired(text, earlier_assistant_output, shape=shape, parts=parts, contract=contract,
                                     llm=llm, deadline_at=deadline_at, transport_timeout_sec=transport_timeout_sec,
-                                    array_validator=array_validator, allow_extraction=allow_extraction,
+                                    allow_extraction=allow_extraction,
                                     conformance_passed=conformance_passed, severity_policy=severity_policy,
                                     ask_answer_framed=ask_answer_framed, output_schema=output_schema)
-    parsed_text = session_parsing_text(text, ask_answer_framed)
-    if conformance_passed:
-        try:
-            payload = json.loads(parsed_text.strip())
-        except (TypeError, ValueError):
-            payload = None
-        canonical = _canonical_payload_text(payload, shape, array_validator)
-        if canonical is not None:
-            return canonical, "schema", {}
-        # The engine claimed conformance over a payload that does not carry the
-        # contract's shape: fall through to the honest branches, and the caller
-        # discloses the delta.
-    if _strictly_parseable(parsed_text, shape, array_validator):
-        return parsed_text, "strict", {}
+    parsed_text, parts = session_parsing_text(text, ask_answer_framed), _assigned_parts(shape, parts)
+    if shape == "array" and not _one_list(parts):
+        parts = ("change",)  # the array contract is one list, whichever question it answers
+    if conformance_passed and _one_list(parts) and _whole_json(parsed_text) == {"findings": []}:
+        return "[]", "schema", {}  # the sent schema's own all-clear; without its conformance it is words
+    if (payload := whole_answer(parsed_text, parts)) is not None:
+        return (_parts_text(payload, parts), "schema", {}) if conformance_passed else (parsed_text, "strict", {})
     if not allow_extraction:
         return text, "parse_unavailable", {}
     if len(text) > _EXTRACT_MAX_CHARS:
         return text, "extraction_incomplete", {}
     canonical, usage = _extract_verdict_via_light_model(
         text, contract=contract, llm=llm, deadline_at=deadline_at,
-        transport_timeout_sec=transport_timeout_sec, shape=shape, array_validator=array_validator)
-    if canonical is not None:
-        return canonical, "light_model_extraction", usage
-    # `unparsed` is the honest end of THIS layer's knowledge. The coordinator's
-    # own fenced scanner may still parse the text downstream; labeling that
-    # here would need either a duplicate parser (drift) or a backward import
-    # of the coordinator (the one-way seam ARCHITECTURE pins) — both cost more
-    # than the telemetry cosmetics are worth. Disclosed residual: a fenced
-    # verdict that lands downstream is telemetered `unparsed` at this layer.
-    return text, "unparsed", usage
+        transport_timeout_sec=transport_timeout_sec, shape=shape, parts=parts, severity_policy=severity_policy)
+    return (canonical, "light_model_extraction", usage) if canonical is not None else (text, "unparsed", usage)
+
 
 def _extract_verdict_via_light_model(
     raw_text: str, *, contract: str = "", llm: Any = None, deadline_at: Any = None,
     transport_timeout_sec: Any = None, shape: str = "array",
-    array_validator: Optional[Callable[[list], bool]] = None,
-    paired: bool = False, parts: tuple = (), output_schema: Any = None,
+    paired: bool = False, parts: tuple = (), output_schema: Any = None, severity_policy: Any = None,
 ) -> tuple[Optional[str], Dict[str, Any]]:
     """One bounded light-model call canonicalizing narrative to the contract."""
     from ouroboros.model_slots import local_lane_label
@@ -665,24 +583,5 @@ def _extract_verdict_via_light_model(
     body = str(content or "").strip()
     usage = dict(usage or {})
     usage["model"] = named
-    if not body or _UNEXTRACTABLE in body.upper()[:80]:
-        return None, usage
-    if paired:
-        return _extracted_position(body, shape, parts, array_validator, output_schema), usage
-    if shape == "two_part":
-        try:
-            payload: Any = json.loads(body)
-        except (TypeError, ValueError):
-            payload = extract_fenced_json(body)
-        return _canonical_payload_text(payload, shape), usage
-    if empty_array_is_verified_clean(body):
-        return "[]", usage
-    findings = _findings_array(extract_json_array(body))
-    if findings is None:
-        try:
-            findings = _findings_array(json.loads(body))
-        except (TypeError, ValueError):
-            findings = None
-    if findings is None:
-        return None, usage
-    return _canonical_payload_text(findings, shape, array_validator), usage
+    return (_extracted_position(body, shape, parts, output_schema) if paired
+            else _single_reading(body, _assigned_parts(shape, parts), severity_policy)), usage

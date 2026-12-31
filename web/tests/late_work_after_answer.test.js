@@ -17,7 +17,7 @@ test('open upkeep keeps the answered card open; the Pause cutting it settles the
             const record = { type: 'task_done', status, root_phase_checkpoint: { post_task_synthesis } };
             assert.equal(isTerminalTaskDetail(record), false, `${status}/${post_task_synthesis}`);
             assert.equal(taskDoneIsTerminal(record), false, `${status}/${post_task_synthesis}`);
-            assert.equal(summarizeChatLiveEvent(record).observedOutcome, status === 'failed' ? 'error' : 'done');
+            assert.equal(summarizeChatLiveEvent(record).observedOutcome, status === 'failed' ? 'cancelled' : 'done');
         }
     }
     // A late outcome of work still open revises the card's facts and ends nothing.

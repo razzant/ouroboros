@@ -10,6 +10,7 @@ import json
 
 import pytest
 
+from tests._shell_navigation import open_nav, rest
 from tests.settings_browser_helpers import open_entry, open_settings, settings_page
 from tests.settings_section_helpers import lead_name
 
@@ -168,167 +169,6 @@ def test_ui_smoke_agents_panel_list_editor(direct_server_with_data):
                             .at(-1).contains(document.activeElement)""", timeout=10_000)
                 finally:
                     webkit.close()
-    except PlaywrightError as exc:
-        if "Executable doesn't exist" in str(exc) or "playwright install" in str(exc).lower():
-            pytest.skip(str(exc))
-        raise
-
-
-def _wizard_step_until(page, predicate_js: str, forward: bool, limit: int = 8) -> None:
-    """Walk the wizard with Next/Back until `predicate_js` holds. Steps that hold Continue
-    until they have a value (a provider key, the main/light models) get placeholders — the
-    subject here is Models' Available subagents and the summary's Finish, not those steps."""
-    placeholders = {
-        "#openrouter-key": "sk-or-placeholder-not-real",
-        "#main-model": "openai/gpt-5.6-luna",
-        "#light-model": "openai/gpt-5.6-luna",
-    }
-    for _ in range(limit):
-        if page.locator("#onboarding-available-subagents").count():
-            # Models keeps the roster in a disclosure; open it as an owner would.
-            disclosure = page.locator("details.wizard-collapse").filter(
-                has=page.locator("#onboarding-available-subagents"))
-            if disclosure.count() and not disclosure.evaluate("node => node.open"):
-                disclosure.locator(":scope > summary").click()
-            # The roster settles asynchronously (saved roster or generated draft);
-            # judge it only once it shows rows or its own failure line.
-            page.wait_for_function(
-                "() => document.querySelectorAll('#onboarding-available-subagents .available-subagent-row').length"
-                " || !document.querySelector('#onboarding-available-subagents [data-subagents-validation]').hidden",
-                timeout=20_000)
-        if page.evaluate(predicate_js):
-            return
-        if forward and page.evaluate("() => Boolean(document.getElementById('next-btn')?.disabled)"):
-            for selector, value in placeholders.items():
-                # Account discovery can hold Continue while optional API fields stay collapsed.
-                field = page.locator(selector)
-                if field.is_visible() and not field.input_value():
-                    field.fill(value)
-        button = "#next-btn" if forward else "#back-btn"
-        try:
-            # A step may hold its button while it settles (a probe, a preview).
-            page.wait_for_function(
-                "(id) => !document.querySelector(id)?.disabled", arg=button, timeout=15_000)
-        except Exception as exc:  # noqa: BLE001 - the step's own state is the useful message
-            step = page.evaluate(
-                "() => ({title: document.querySelector('.step-title')?.textContent,"
-                " error: document.querySelector('.wizard-error')?.textContent,"
-                " inputs: [...document.querySelectorAll('input:not([type=hidden])')].map((i) => i.id)})")
-            raise AssertionError(f"wizard button {button} stayed disabled on {step}") from exc
-        page.click(button)
-        page.wait_for_timeout(300)
-    seen = page.evaluate(
-        "() => ({title: document.querySelector('.step-title')?.textContent,"
-        " agents: (document.querySelector('#onboarding-available-subagents')?.innerText || '').slice(0, 400)})")
-    raise AssertionError(f"wizard never reached: {predicate_js}; last seen {seen}")
-
-
-_WIZARD_ON_AGENTS_JS = "() => document.querySelectorAll('#onboarding-available-subagents .available-subagent-row').length > 0"
-_WIZARD_ON_SUMMARY_JS = "() => (document.querySelector('.step-title')?.textContent || '').startsWith('Review before launch')"
-
-
-@pytest.mark.ui_browser
-def test_ui_smoke_agents_panel_wizard_finish_judges_the_roster(direct_server_with_data):
-    """First-run wizard (docs/ARCHITECTURE.md §2): an unrouted entry added on the Models step
-    does not block Continue; Finish on the summary reports it and, back on Models, the card
-    is already tinted and self-naming; the fix reconciles line and tint together; a roster
-    marking no Reviewer is named next, until the owner ticks Save without reviewers, and
-    then Finish passes the wizard's own checks and enters saving (the save's provider
-    round-trip is not this test's subject)."""
-    pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
-    from playwright.sync_api import Error as PlaywrightError
-    from playwright.sync_api import sync_playwright
-    from tests.test_subscription_setup_browser import capture
-
-    # A saved roster on an OpenRouter-shaped install: the Models step's preview validates
-    # the model setup the way a first run does, and the shared fixture's mock-LLM model is
-    # not a confirmed main model — so this test mirrors an owner's machine instead.
-    settings_path = direct_server_with_data["data_dir"] / "settings.json"
-    saved = json.loads(settings_path.read_text(encoding="utf-8"))
-    for key in ("OUROBOROS_MODEL", "OUROBOROS_MODEL_HEAVY", "OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL_FALLBACKS"):
-        saved.pop(key, None)
-    saved["OPENROUTER_API_KEY"] = "sk-or-v1-smoke-placeholder-not-real"
-    roster = json.loads(json.dumps(_AGENTS_PANEL_ROSTER))
-    roster['items'][0]['review_eligible'] = True  # the first Finish tests the missing route, then the empty pool
-    saved["OUROBOROS_SUBAGENTS"] = json.dumps(roster)
-    settings_path.write_text(json.dumps(saved), encoding="utf-8")
-    direct_server_with_data["restart_server"]()
-    url = direct_server_with_data["url"]
-    try:
-        with sync_playwright() as pw:
-            browser = pw.chromium.launch()
-            try:
-                page = browser.new_page(viewport={"width": 1440, "height": 900})
-                page.goto(f"{url}/onboarding", wait_until="domcontentloaded")
-                page.wait_for_selector("#next-btn", timeout=30_000)
-                _wizard_step_until(page, _WIZARD_ON_AGENTS_JS, forward=True)
-                # The step may still be generating its draft; Add waits for it to settle.
-                page.wait_for_function(
-                    "() => !document.querySelector('#onboarding-available-subagents [data-subagent-add]').disabled",
-                    timeout=20_000)
-                before = page.locator("#onboarding-available-subagents .available-subagent-row").count()
-                page.click("#onboarding-available-subagents [data-subagent-add]")
-                page.wait_for_function(
-                    "(n) => document.querySelectorAll('#onboarding-available-subagents .available-subagent-row')"
-                    ".length === n + 1", arg=before, timeout=5_000)
-                assert page.locator(
-                    "#onboarding-available-subagents .available-subagent-row[data-invalid]").count() == 0
-
-                _wizard_step_until(page, _WIZARD_ON_SUMMARY_JS, forward=True)
-                page.click("#next-btn")
-                page.wait_for_function(
-                    "(n) => (document.querySelector('.wizard-error')?.textContent || '')"
-                    ".startsWith('Subagent ' + n + ' needs')", arg=before + 1, timeout=5_000)
-
-                _wizard_step_until(page, _WIZARD_ON_AGENTS_JS, forward=False)
-                tinted = page.locator("#onboarding-available-subagents .available-subagent-row[data-invalid]")
-                assert tinted.count() == 1
-                assert tinted.locator('[data-subagent-meta][data-tone="error"]').inner_text().startswith(
-                    f"Subagent {before + 1} needs")
-                assert not page.evaluate(
-                    "() => document.querySelector('#onboarding-available-subagents [data-subagents-validation]').hidden")
-                tinted.scroll_into_view_if_needed()
-                capture(page, "wizard-roster-invalid")
-
-                # A distinct fixture model fixes the missing route without creating a twin of another row.
-                tinted.locator('[data-subagent-field="model"]').fill("owner/roster-validation-fixture")
-                page.wait_for_function(
-                    "() => document.querySelector('#onboarding-available-subagents [data-subagents-validation]').hidden"
-                    " && !document.querySelector('#onboarding-available-subagents .available-subagent-row[data-invalid]')",
-                    timeout=5_000)
-                capture(page, "wizard-roster-repaired")
-
-                # With every Reviewer box cleared, Finish names the empty pool until the owner
-                # says Save without reviewers.
-                boxes = page.locator('#onboarding-available-subagents [data-subagent-field="review_eligible"]')
-                for index in range(boxes.count()):
-                    boxes.nth(index).set_checked(False)
-                _wizard_step_until(page, _WIZARD_ON_SUMMARY_JS, forward=True)
-                page.click("#next-btn")
-                page.wait_for_function(
-                    "() => (document.querySelector('.wizard-error')?.textContent || '').includes('No row is marked Reviewer')",
-                    timeout=5_000)
-                _wizard_step_until(page, _WIZARD_ON_AGENTS_JS, forward=False)
-                page.check('#onboarding-available-subagents [data-review-pool-allow-empty]')
-
-                _wizard_step_until(page, _WIZARD_ON_SUMMARY_JS, forward=True)
-                page.click("#next-btn")
-                # The last Finish passes the wizard's own checks and hands the draft to
-                # the save (which probes providers — with a placeholder key that round-trip
-                # is not this test's subject): saved, or saving with no wizard error.
-                try:
-                    page.wait_for_function(
-                        "() => (document.querySelector('.step-title')?.textContent || '').startsWith('Setup saved')"
-                        " || (document.getElementById('next-btn')?.disabled"
-                        "     && !(document.querySelector('.wizard-error')?.textContent || '').trim())",
-                        timeout=10_000)
-                except Exception as exc:  # noqa: BLE001 - the wizard's own error is the useful message
-                    seen = page.evaluate(
-                        "() => ({title: document.querySelector('.step-title')?.textContent,"
-                        " error: document.querySelector('.wizard-error')?.textContent})")
-                    raise AssertionError(f"the last Finish was refused: {seen}") from exc
-            finally:
-                browser.close()
     except PlaywrightError as exc:
         if "Executable doesn't exist" in str(exc) or "playwright install" in str(exc).lower():
             pytest.skip(str(exc))
@@ -584,7 +424,7 @@ def test_ui_smoke_list_editor_remove_hands_the_caret_on(direct_server_with_data,
             page.route("**/api/settings", delayed_settings)
             page.goto(direct_server_with_data["url"], wait_until="domcontentloaded")
             page.wait_for_selector("#page-chat", timeout=30_000)
-            page.click('[data-nav-page="settings"]')
+            open_nav(page, 'settings')
             page.wait_for_selector(".settings-shell", timeout=15_000)
 
             def remove(buttons, index, target, value=None):
@@ -596,7 +436,12 @@ def test_ui_smoke_list_editor_remove_hands_the_caret_on(direct_server_with_data,
                     expect(page.locator(":focus")).to_have_value(value)
 
             if surface == 'fallbacks':
-                open_settings(page, 'models')
+                # The page stands at once from the last read and is drawn anew by its own: a key pressed between them
+                # goes to a row that is gone.
+                with page.expect_response(lambda answer: answer.url.endswith('/api/settings')) as own:
+                    open_settings(page, 'models')
+                own.value.finished()
+                rest(page)
                 fallbacks = page.locator('[data-fallback-remove]')
                 refused = []
 

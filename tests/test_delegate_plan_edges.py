@@ -341,10 +341,15 @@ def test_a_plan_thread_turn_sends_its_own_clarification_never_the_canonical_orde
 def test_an_empty_plan_clarification_sends_its_own_empty_text_never_the_canonical_order(plan_setup, monkeypatch, compiled):
     """A plan turn owing nothing new (no note, no rows of my human, no inputs or named notes) sends the caller's own empty
     text in a configured session as a direct start does; the canonical work order, which the plan thread already holds,
-    is never sent again in its place. The engine judges the empty turn; the host adds no input of its own."""
+    is never sent again in its place. The engine judges the empty turn; the host adds no input of its own. A read of my
+    human's rows that fails is a host line said once, never a clarification: beside the caller's text it rides the
+    prompt, which a resumed thread reads, and brings no access text; an empty turn stays empty, so its instructions
+    say it."""
     import ouroboros.tools.delegate as delegate
+    from ouroboros import owner_words
 
     p = plan_setup
+    p.ctx.task_contract = {"objective": "Plan the change"}  # a direct start's own instructions carry its words too
     prior = ready_plan(p)
     if compiled:
         bound = delegate.prepare_delegate_start_actor
@@ -358,6 +363,16 @@ def test_an_empty_plan_clarification_sends_its_own_empty_text_never_the_canonica
     assert turn["status"] == "started", turn
     path, body, _key = p.engine.calls[-1]
     assert path.startswith("/v2/threads/") and path.endswith("/turns") and body["prompt"] == "", body
+    gap = "[Host fact: my human's rows of room 7 could not be read here (OSError); the host's memory_read(room_id='7', rows=true) reads that room.]"
+    monkeypatch.setattr(owner_words, "_live_words", lambda *_a, **_k: ([], [gap]))
+    for said in ("Use the second file", ""):
+        prior, _payload = p.finish(turn["run_id"])
+        turn = p.start("THE CANONICAL WORK ORDER" if compiled else said, continue_from=prior.run_id, mode="plan",
+                       **({"_coordination_context": said} if compiled else {}))
+        assert turn["status"] == "started", turn
+        _path, body, _key = p.engine.calls[-1]
+        assert (body["prompt"].count(gap), body["instructions"].count(gap)) == ((1, 0) if said else (0, 1)), body
+        assert body["prompt"].startswith(said) and bool(body["prompt"]) == bool(said) and "ACCESS:" not in body["prompt"]
 
 
 def test_authorization_card_names_the_starter_act_after_durable_record(plan_setup):

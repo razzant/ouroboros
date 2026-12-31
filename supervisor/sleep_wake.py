@@ -119,11 +119,12 @@ def wake_ready_sleepers(q: Any = None, *, only: str = "") -> List[Dict[str, Any]
     from ouroboros.budget_pause import BudgetPauseSuperseded, budget_pause_row, set_budget_pause
     from ouroboros.store_hot_facts import read_ahead, serving
     from supervisor.budget_resume import grant_exact_sleep_resume
+    from supervisor.events_budget import HOLD_RESTORE_REFUSED_PREFIX, hold_budget_row
 
     if q is None:
         from supervisor import queue as q
     from supervisor.restart_retention import publish_pending_parks
-    from supervisor.queue_publication import writer_alive
+    from supervisor.queue_publication import mark_dirty_locked, writer_alive
     if not only and not writer_alive():
         publish_pending_parks(q, "budget_pause_exact_continuation")
     outcomes: List[Dict[str, Any]] = []
@@ -181,6 +182,15 @@ def wake_ready_sleepers(q: Any = None, *, only: str = "") -> List[Dict[str, Any]
                     continue
                 pause = live["_budget_pause"]
             granted = grant_exact_sleep_resume(live, pause, external=external, batch=batch)
+            if granted.get("error") == "pause_source_unreadable" and granted["action"] == "cancel_or_new_run":
+                # A start asks only whether the saved work is there. Read whole, it is damaged or gone: held as a start
+                # holds a missing one, so its card says so and no later pass reads it again. A person's Resume does.
+                with q._queue_lock:
+                    if (live.get("_budget_pause") is pause and not live.get("_budget_pause_resume")
+                            and any(item is live for item in q.PENDING)):
+                        hold_budget_row(live, reason=HOLD_RESTORE_REFUSED_PREFIX + granted["error"],
+                                        detail="the work saved at the pause could not be read when it was due to go on")
+                        mark_dirty_locked("saved_work_unreadable")
             granted.update(task_id=task_id, ready=ready)
             outcomes.append(granted)
     finally:

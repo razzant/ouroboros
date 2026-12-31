@@ -1,7 +1,7 @@
 """The correlation outbox: what was sent where, who carries its answer, and where that answer goes.
 
-``correlations.sqlite`` (WAL) is shared by the server's watcher and by tool calls in worker processes. Every change
-is one ``BEGIN IMMEDIATE`` compare-and-set (``transition``), so a record has one carrier at a time: ``inline``
+``correlations.sqlite`` is shared by the server's watcher and by tool calls in worker processes. Every change
+is one transactional compare-and-set (``transition``), so a record has one carrier at a time: ``inline``
 while the send that made it still waits (until its ``lease``), then ``watcher``; a step whose expected state or
 carrier no longer holds writes nothing. A record is saved as ``pending_send`` before any transport runs; one still
 ``pending_send`` ``RECOVER_SEC`` later (its sender died mid-send) is never resent; an unarmed Codex offer is a
@@ -32,6 +32,8 @@ import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterable, Optional
+
+from ouroboros.store_access import bounded_wait
 
 from . import common as c
 
@@ -90,6 +92,8 @@ _HOLDER_ROW = (f"SELECT json_object({_ROOM_REF}, 'hold_kind', CASE WHEN {_OPEN_O
                f"ELSE 'unconfirmed' END) FROM corr WHERE ({_CHAT_KEYS}) = ('codex', :sid) AND {_HOLD}")
 # An unclaimed offer still waiting for its watcher's next look is bound to its old turn too.
 # Leave its withdrawal and notice to that watcher. Never pass an in-flight payload claim.
+# :file_id is JSON text: a device or inode can exceed SQLite's integer (Windows, Python 3.12), where binding it raises
+# and extracting it alone rounds it to REAL. Both paths in one json_extract keep every digit.
 _OLD_OFFER = (f"(state = '{UNKNOWN}' OR (:successor AND {_OPEN_OFFER})) AND json_type(data, '$.codex_offer') IS 'true' "
               f"AND json_type(data, '$.pre_send_watermark.steer_turn_id') IS 'text' AND {_STEER_TURN} IS NOT '' "
               f"AND {_DIFFERENT_BODY} AND ((state = '{UNKNOWN}' AND "
@@ -100,9 +104,8 @@ _OLD_OFFER = (f"(state = '{UNKNOWN}' OR (:successor AND {_OPEN_OFFER})) AND json
               "AND json_extract(data, '$.pre_send_watermark.thread') IS :sid "
               "AND :source IS NOT NULL AND json_extract(data, '$.pre_send_watermark.codex_source') IS :source "
               "AND json_extract(data, '$.workspace_path') IS :workspace "
-              "AND :dev IS NOT NULL AND :ino IS NOT NULL "
-              "AND json_extract(data, '$.pre_send_watermark.file[0]') IS :dev "
-              "AND json_extract(data, '$.pre_send_watermark.file[1]') IS :ino "
+              "AND :file_id IS NOT NULL AND json_extract(data, '$.pre_send_watermark.file[0]', "
+              "'$.pre_send_watermark.file[1]') IS :file_id "
               "AND typeof(:boundary) = 'integer' AND json_type(data, '$.pre_send_watermark.offset') IS 'integer' "
               "AND COALESCE(:boundary >= json_extract(data, '$.pre_send_watermark.offset'), 0)))")
 _CODEX_HOLDER_SQL = (f"{_HOLDER_ROW} AND NOT ({_OLD_OFFER}) AND NOT (:steer AND {_DISTINCT_QUEUE}) "
@@ -195,7 +198,48 @@ def unproved_reply(record: dict) -> dict:
                           "that answer is withheld from this read; nothing is replayed"}
 
 
+def ungranted_sidecar(record: dict) -> dict:
+    """A lost sidecar receipt without a grant is conclusive only once pending_send closes.
+    Authority._grant_letter requires that state and commits granted_at before it can say yes."""
+    if (record.get("state") == WAITING and record.get("program") == "antigravity"
+            and record.get("transport_status") == c.SENT_UNCONFIRMED and record.get("authority_epoch")
+            and not record.get("granted_at") and not c.letter_taken(record)):
+        return {"state": FAILED, "status": c.FAILED, "lease": 0,
+                "last_error": "The Antigravity sidecar never got permission to launch this send."}
+    return {}
+
+
+def answer_line(record: dict) -> str:
+    """The passive line about a kept answer: which chat, which letter and what the owner does next, never its text."""
+    return (f"{c.DISPLAY.get(record.get('program', ''), 'A desktop agent')} chat "
+            f"{c.short_id(record.get('session_id', ''))} answered Ouroboros letter {record['corr_id']}. The answer is "
+            "kept: ask Ouroboros in this room to show it.")[:400]
+
+
+def _ending_line(before: str, record: dict) -> tuple[str, str]:
+    """The key and text of the line a letter's room is owed by the write that ends it, or two empty strings: an answer
+    kept for reading, or a watch that ended with no take confirmed. A Codex offer has its placement line instead, a
+    refused send only its own result."""
+    ref, state = record["corr_id"], record["state"]
+    if state == REPLIED:
+        kept = record.get("delivered_by") == "kept_for_read" and (
+            before == WAITING or before == POSTING and record.get("late_report"))
+        return (f"peer-reply:{ref}", answer_line(record)) if kept else ("", "")
+    fate = c.letter_fate(record) if before in (PENDING_SEND, WAITING) and state in TERMINAL else ""
+    if record.get("codex_offer") or fate not in (c.WATCH_ENDED, c.NOT_DELIVERED):
+        return "", ""
+    fact = (f"did not get Ouroboros letter {ref}: it was never handed over and no longer waits"
+            if fate == c.NOT_DELIVERED else
+            f"never confirmed that it took Ouroboros letter {ref}, and the watch on it has ended")
+    return f"peer-untaken:{ref}", (
+        f"{c.DISPLAY.get(record.get('program', ''), 'A desktop agent')} chat "
+        f"{c.short_id(record.get('session_id', ''))} {fact}. It was not sent again. If something depends on it, ask "
+        "Ouroboros in this room to check.")[:400]
+
+
 class Outbox:
+    tells_rooms = False  # set by a service whose host takes room notices: a letter's last write then owes its line
+
     def __init__(self, state_dir: Any) -> None:
         self.root = pathlib.Path(state_dir)
         self.db = self.root / "correlations.sqlite"
@@ -206,14 +250,18 @@ class Outbox:
         if not self.db.exists():
             self.root.mkdir(parents=True, exist_ok=True)
             os.close(os.open(self.db, os.O_WRONLY | os.O_CREAT, 0o600))  # other programs' words: owner-only
-        conn = sqlite3.connect(self.db, timeout=15.0, isolation_level=None)
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute(_SCHEMA)
-        conn.execute(_INDEX)
-        conn.execute(_HOLDER_INDEX)
-        conn.execute(_STEER_INDEX)
-        conn.execute(_NOTICE)
-        return conn
+        conn = sqlite3.connect(self.db, timeout=bounded_wait(15.0), isolation_level=None)
+        try:
+            # Ask the opened file, even after replacement. A ready database needs no DDL or journal switch.
+            if conn.execute("SELECT count(*) FROM sqlite_master WHERE name IN "
+                            "('corr','corr_state','corr_holders','corr_steers','notice')").fetchone()[0] != 5:
+                # Keep the existing journal. A new file uses SQLite's default even on an unknown volume.
+                for statement in (_SCHEMA, _INDEX, _HOLDER_INDEX, _STEER_INDEX, _NOTICE):
+                    conn.execute(statement)
+            return conn
+        except BaseException:
+            conn.close()
+            raise
 
     def _rows(self, sql: str, args: Iterable = ()) -> list[dict]:
         conn = self._connect()
@@ -247,12 +295,13 @@ class Outbox:
                     successor = bool(direct and record.get("codex_offer") is True and mark.get("thread") == sid
                                      and direct == mark.get("live_turn_id") and mark.get("lifecycle") == "busy")
                     file = mark.get("file")
-                    dev, ino = file[:2] if isinstance(file, list) and len(file) == 3 else (None, None)
+                    known = isinstance(file, list) and len(file) == 3 and all(type(part) is int for part in file[:2])
                     held = conn.execute(_CODEX_HOLDER_SQL, {"sid": sid, "body": record.get("body_sha256") or None,
                         "turn": mark.get("live_turn_id") or None, "lifecycle": mark.get("lifecycle") or "",
                         "boundary": mark.get("boundary_offset"), "path": mark.get("path") or None,
                         "workspace": record.get("workspace_path"), "source": mark.get("codex_source"),
-                        "dev": dev, "ino": ino, "now": now_iso(), "steer": bool(direct), "successor": successor,
+                        "file_id": json.dumps(file[:2], separators=(",", ":")) if known else None,
+                        "now": now_iso(), "steer": bool(direct), "successor": successor,
                         "defer": not direct and record.get("delivery") == c.NEXT_TURN}).fetchone()
                     held = json.loads(held[0]) if held else None
                 if held:
@@ -272,32 +321,47 @@ class Outbox:
 
     def transition(self, corr_id: str, *, states: Optional[Iterable[str]] = None, by: Optional[str] = None,
                    where: Optional[Callable[[dict], bool]] = None, watcher_notice: str = "",
-                   **changes: Any) -> Optional[dict]:
+                   before_commit: Optional[Callable[[dict], None]] = None, **changes: Any) -> Optional[dict]:
         """Apply ``changes`` only while the record is in one of ``states``, carried ``by`` that carrier and ``where``
-        holds for it (each when given); the new record, or None if someone else moved it. Placement facts and
-        their notices commit together. During an inline lease the notice waits for the worker to take custody."""
+        holds for it (each when given); the new record, or None if someone else moved it. A fact and the room's
+        line about it (``watcher_notice``, ``_ending_line``) commit together; a line waits while the sender may still
+        report the fact itself. A grant's final check can still roll the write back before COMMIT."""
         conn = self._connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            if before_commit:
+                conn.execute(f"PRAGMA busy_timeout = {int(1000 * bounded_wait(15.0))}")
+            # In a rollback journal a reader can block COMMIT. Wait for it before admission, within
+            # the request's remaining budget. In WAL, EXCLUSIVE takes the same lock as IMMEDIATE.
+            conn.execute("BEGIN EXCLUSIVE" if before_commit else "BEGIN IMMEDIATE")
+            if before_commit:
+                conn.execute("PRAGMA busy_timeout = 0")  # never wait on a reader after checking authority
             row = conn.execute("SELECT data FROM corr WHERE corr_id = ?", (corr_id,)).fetchone()
             record = json.loads(row[0]) if row else None
             if record is None or (states is not None and record.get("state") not in set(states)) \
                     or (by is not None and record.get("carrier") != by) or (where is not None and not where(record)):
                 conn.execute("ROLLBACK")
                 return None
-            inline_until = float(record.get("lease") or 0) if watcher_notice else 0
+            before, inline_until = str(record.get("state")), float(record.get("lease") or 0)
             record = {**record, **changes, "updated_at": now_iso()}
+            if before == PENDING_SEND:  # decide against the same row and under the same lock as a racing grant
+                record.update(ungranted_sidecar(record))
             conn.execute("UPDATE corr SET state = ?, carrier = ?, updated = ?, data = ? WHERE corr_id = ?",
                          (record["state"], record["carrier"], time.time(), json.dumps(record, ensure_ascii=False),
                           corr_id))
-            room = record.get("return_to") or {}
-            if watcher_notice and room and "local" not in room:
+            room, key, line = record.get("return_to") or {}, f"peer-placement:{corr_id}", watcher_notice
+            if not line and self.tells_rooms:
+                key, line = _ending_line(before, record)
+                if before == PENDING_SEND:  # no lease yet: its sender reports until ``recover`` would call it dead
+                    inline_until = float(record.get("created") or 0) + RECOVER_SEC
+            if line and room and "local" not in room:
                 wait = max(0, inline_until - time.time()) if record["carrier"] == "inline" else 0
-                self._insert_notice(conn, f"peer-placement:{corr_id}", wait, {
-                    "text": watcher_notice, "return_to": room, "origin_task_id": record.get("origin_task_id"),
-                    "call_ref": record.get("call_ref")})
+                self._insert_notice(conn, key, wait, {
+                    "text": line, "return_to": room, "origin_task_id": record.get("origin_task_id"),
+                    "call_ref": record.get("call_ref"), **({} if watcher_notice else {"corr_id": corr_id})})
             if record["state"] in OWED:
                 self.flag.touch()  # before the commit, as in ``begin``
+            if before_commit:
+                before_commit(record)
             conn.execute("COMMIT")
         except BaseException:
             if conn.in_transaction:
@@ -422,14 +486,18 @@ class Outbox:
         nothing owed runs this after its commit, so the last one to run saw the newest state)."""
         conn = self._connect()
         try:
+            def owed():
+                return conn.execute(f"SELECT 1 FROM corr WHERE state IN ({','.join('?' * len(OWED))}) "
+                                    "UNION ALL SELECT 1 FROM notice LIMIT 1", tuple(OWED)).fetchone()
+
+            if self.flag_mtime() and owed():
+                return  # a writer that ends the last obligation runs its own sync after commit
             conn.execute("BEGIN IMMEDIATE")
             try:
-                owed = conn.execute(f"SELECT 1 FROM corr WHERE state IN ({','.join('?' * len(OWED))}) LIMIT 1",
-                                    tuple(sorted(OWED))).fetchone()
-                if owed or conn.execute("SELECT 1 FROM notice LIMIT 1").fetchone():
-                    self.flag.touch()
-                else:
+                if not owed():
                     self.flag.unlink(missing_ok=True)
+                elif not self.flag_mtime():
+                    self.flag.touch()
             finally:
                 conn.execute("ROLLBACK")
         finally:
@@ -561,19 +629,26 @@ class Outbox:
         """Where ``corr_id`` is now: ``("queued", None, {})`` in its unclaimed slot, ``("claimed", claim,
         observation)`` once a hook took it, ``("lost", None, {})`` when neither names it. The hook's rename, and the
         put-back of a slot it took for another letter, land between two looks, so each place is looked at twice
-        before a letter counts as lost."""
+        before a letter counts as lost. A place that cannot be read may still hold it: that raises, and the letter
+        is looked at again."""
         for _ in range(2):
             claim, seen = self.cursor_claim(session_id, corr_id)
             if claim is not None:
                 return "claimed", claim, seen
             if (self.cursor_slot(session_id) or {}).get("corr_id") == corr_id:
                 return "queued", None, {}
+        if self._may_hold(session_id, corr_id):
+            raise OSError("the chat's letter slot could not be read")
         return "lost", None, {}
+
+    def _may_hold(self, session_id: str, corr_id: str) -> bool:
+        """Whether a slot or claim names the letter or cannot be read: only an absent file, or another's, rules it out."""
+        return any(_slot_ref(self._slot(session_id, suffix)) in (None, corr_id) for suffix in ("", ".taken"))
 
     def withdraw_cursor(self, session_id: str, corr_id: str) -> bool:
         """Take ``corr_id`` back before any hook has it: remove its unclaimed slot. True when no hook holds the letter
         and none can take it any more; False when a claim names it (with or without its facts yet) or the slot could
-        not be removed. A claim is never touched here: a claimed letter is the chat's. Decided under the outbox's
+        not be read or removed. A claim is never touched here: a claimed letter is the chat's. Decided under the outbox's
         write lock, which a new slot is created under, so the slot removed is the one looked at."""
         slot, taken = self._slot(session_id), self._slot(session_id, ".taken")
         conn = self._connect()
@@ -592,7 +667,7 @@ class Outbox:
                             return True
                     if (read_json(taken) or {}).get("corr_id") == corr_id:
                         return False
-                return (read_json(slot) or {}).get("corr_id") != corr_id
+                return not self._may_hold(session_id, corr_id)
             finally:
                 conn.execute("ROLLBACK")
         finally:
@@ -642,6 +717,17 @@ def read_json(path: pathlib.Path) -> Optional[dict]:
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
+
+
+def _slot_ref(path: pathlib.Path) -> Optional[str]:
+    """Which letter a Cursor slot file names: '' for no file, None for one that cannot be read."""
+    try:
+        ref = json.loads(path.read_text("utf-8")).get("corr_id")
+        return ref if isinstance(ref, str) and ref else None
+    except FileNotFoundError:
+        return ""
+    except (OSError, ValueError, AttributeError):
+        return None
 
 
 def _private_create(path: pathlib.Path, text: str) -> None:

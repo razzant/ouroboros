@@ -24,6 +24,8 @@ from ouroboros import local_custody_repair as repair
 from ouroboros.task_results import load_task_result, write_task_result
 from tests._tool_claim_custody_helpers import INCIDENT_BIRTH, _claim, _platform, _retired
 
+_SAME, _LATER = "4242." + "ab" * 16, "5000." + "ab" * 16  # validated births: the ended worker's, and one born after it
+
 
 def _claims(root, holder):
     return dict((load_task_result(root, holder) or {}).get("launch_handoffs") or {})
@@ -115,8 +117,73 @@ def test_a_confirmed_exit_is_owed_under_the_lock_and_written_by_the_drain(tmp_pa
                            process_birth=INCIDENT_BIRTH, kernel_birth="")
     worker_health.owe_worker_exit(dead)
     assert custody_owed.pending() == 1 and "op-a" in _claims(tmp_path, "t1"), "only memory under the queue lock"
+    _platform(monkeypatch, gone={63888})
     assert custody_owed.drain() == 0
     assert "op-a" not in _claims(tmp_path, "t1") and _retired(tmp_path, "t1")["op-a"]["state"] == "owner_dead"
+
+
+@pytest.mark.parametrize("bearer", [{"kernel": {63888: _SAME}, "lstart": _SAME}, {"lstart": ""}],
+                         ids=["born in the same clock tick", "its birth unread"])
+@pytest.mark.parametrize("later", [{"gone": {63888}}, {"kernel": {63888: _LATER}, "lstart": _LATER}],
+                         ids=["nobody has the number", "one born later has it"])
+def test_a_delayed_exit_takes_no_claim_while_a_successor_of_the_same_birth_may_hold_it(
+        tmp_path, monkeypatch, bearer, later):
+    """The pool joined its worker, and the write comes later. The number can be a live process's by then, whose claims
+    look the same where it shares the birth too: no row says which of the two wrote it, so each stays held."""
+    from supervisor import worker_health
+
+    _claim(tmp_path, "t1", "op-a", pid=63888, birth=_SAME, kernel=_SAME)
+    _claim(tmp_path, "t2", "op-b", pid=63888, birth=_SAME)
+    dead = SimpleNamespace(proc=SimpleNamespace(pid=63888, exitcode=0, is_alive=lambda: False),
+                           process_birth=_SAME, kernel_birth=_SAME)
+    worker_health.owe_worker_exit(dead, tmp_path)
+    _platform(monkeypatch, **bearer)
+    assert custody_owed.drain() == custody_owed.drain() == 1, "the fact is kept for whenever it can be told"
+    assert set(_claims(tmp_path, "t1")) == {"op-a"} and set(_claims(tmp_path, "t2")) == {"op-b"}
+    _platform(monkeypatch, **later)
+    assert custody_owed.drain() == 0 and not _claims(tmp_path, "t1") and not _claims(tmp_path, "t2")
+    retired = {**_retired(tmp_path, "t1"), **_retired(tmp_path, "t2")}
+    assert {op: row["effect_outcome"] for op, row in retired.items()} == {"op-a": "unknown", "op-b": "unknown"}
+
+
+def test_a_delayed_exit_writes_only_the_claims_it_read_before_it_asked_who_has_the_number(tmp_path, monkeypatch):
+    """Nobody has the number at that moment. Whoever is given it next, still within that tick, opens a claim of the same
+    number and birth in the very task that is being written."""
+    _claim(tmp_path, "t1", "op-a", pid=63888, birth=_SAME, kernel=_SAME)
+    _platform(monkeypatch)
+    successor = iter([lambda: _claim(tmp_path, "t1", "op-later", pid=63888, birth=_SAME, kernel=_SAME)])
+
+    def gone(pid):
+        if pid == 63888:
+            next(successor, lambda: None)()
+        return pid == 63888
+
+    monkeypatch.setattr(platform_layer, "pid_provably_gone", gone)
+    repair.retire_exited_process(tmp_path, pid=63888, process_birth=_SAME, kernel_birth=_SAME)
+    assert custody_owed.drain() == 0
+    assert set(_retired(tmp_path, "t1")) == {"op-a"} and set(_claims(tmp_path, "t1")) == {"op-later"}
+
+
+def test_an_addressed_repair_takes_no_claim_that_appeared_after_its_proof_of_the_end(tmp_path, monkeypatch):
+    """The repair proves an owner ended, then reads every claim of its number and birth. A successor of both, there
+    since that proof, may have opened some of them: nothing is written, and every retry of the owed fact asks anew."""
+    _claim(tmp_path, "t1", "op-a", pid=63888, birth=_SAME, kernel=_SAME)
+    _platform(monkeypatch, kernel={63888: _SAME}, lstart=_SAME)
+    asked = []
+
+    def gone(pid):
+        asked.append(pid)
+        if len(asked) == 1:  # nobody has the number, and right after this answer somebody does
+            _claim(tmp_path, "t2", "op-later", pid=63888, birth=_SAME, kernel=_SAME)
+        return len(asked) == 1
+
+    monkeypatch.setattr(platform_layer, "pid_provably_gone", gone)
+    [row] = repair.repair_ended_local_custody(tmp_path, ["t1"], root_task_id="root")
+    assert row["owed"] is True and row["claims"] == [] and len(asked) == 2, "asked again, after the rows were read"
+    assert custody_owed.drain() == 1 and len(asked) == 3, "the retry needs its own proof too"
+    assert set(_claims(tmp_path, "t1")) == {"op-a"} and set(_claims(tmp_path, "t2")) == {"op-later"}
+    _platform(monkeypatch, gone={63888})
+    assert custody_owed.drain() == 0 and not _claims(tmp_path, "t1") and not _claims(tmp_path, "t2")
 
 
 def test_retirement_keeps_a_known_return_and_rewrites_nothing_twice(tmp_path):
@@ -181,6 +248,7 @@ def test_a_failed_retirement_is_owed_by_the_process_not_left_as_a_witness(tmp_pa
     retire = tool_custody.retire_process_invocations
     monkeypatch.setattr(tool_custody, "retire_process_invocations",
                         lambda *_a, **_k: (_ for _ in ()).throw(OSError("retirement disk failure")))
+    _platform(monkeypatch, gone={5})
     assert repair.retire_ended_process(tmp_path, pid=5, process_birth="b")["owed"] is True
     assert custody_owed.labels() == ["exit:5"] and obligations.members(tmp_path, repair.WITNESS_SET) == {}
     monkeypatch.setattr(tool_custody, "retire_process_invocations", retire)
@@ -461,6 +529,7 @@ def test_the_servers_delivery_duty_writes_what_the_process_owes(tmp_path, monkey
 
     monkeypatch.setattr("ouroboros.dialogue_retry.drain", lambda *, may_continue, after_progress: None)
     monkeypatch.setattr("supervisor.terminal_delivery.replay_pending_deliveries", lambda _root, *, may_send: None)
+    _platform(monkeypatch, gone={63888})
     _claim(tmp_path, "t1", "op-a", pid=63888)
     repair.retire_exited_process(tmp_path, pid=63888, process_birth=INCIDENT_BIRTH)
     latch = threading.Lock()
@@ -474,7 +543,6 @@ def test_the_startup_sweep_retires_an_ended_owners_claims_after_the_reaper(tmp_p
 
     order = []
     monkeypatch.setattr(server_maintenance, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(server_maintenance, "_installed_skill_names", lambda: set())
     monkeypatch.setattr("ouroboros.process_custody.reap_orphaned_processes",
                         lambda *_a, **_k: order.append("reaper") or [])
     monkeypatch.setattr("ouroboros.process_scope.settle_task_scopes", lambda *_a, **_k: None)
@@ -514,6 +582,7 @@ def test_replacing_the_pools_last_dead_member_owes_its_exit(tmp_path, monkeypatc
     monkeypatch.setattr(pool_admission, "physical_memory", lambda: MemorySnapshot(64 * 2 ** 30, 48 * 2 ** 30))
     assert lifecycle.retire_or_replace_worker(0, dead, reading=pool_admission.read()) == "replaced"
     assert custody_owed.labels() == ["exit:42"], "a replacement door owes the ended member's exit too"
+    _platform(monkeypatch, gone={42})
     assert custody_owed.drain() == 0 and "op-a" not in _claims(tmp_path, "t1")
 
 
@@ -578,6 +647,7 @@ def test_one_refusing_row_never_starves_the_other_tasks_of_an_ended_process(tmp_
             raise ValueError("tool_invocation_authority_unreadable")
         return retire(root, holder, owned)
     monkeypatch.setattr(tool_custody, "_retire_owned_claims", refusing)
+    _platform(monkeypatch, gone={63888})
     assert repair.retire_ended_process(tmp_path, pid=63888, process_birth=INCIDENT_BIRTH)["owed"] is True
     assert "op-good" not in _claims(tmp_path, "t-good"), "the other task's claim retired anyway"
     assert "op-bad" in _claims(tmp_path, "t-bad") and custody_owed.labels() == ["exit:63888"]
@@ -586,7 +656,8 @@ def test_one_refusing_row_never_starves_the_other_tasks_of_an_ended_process(tmp_
 def test_a_receiver_retirement_owed_for_a_task_that_is_gone_is_discharged(tmp_path):
     from ouroboros import model_wait
 
-    model_wait._owe_consumer_retirement(tmp_path, "gone-task", {"consumer": 1})
+    model_wait._retire_or_owe(tmp_path, "gone-task", {"consumer": 1})
+    assert custody_owed.pending() == 1, "the write that failed is owed"
     assert custody_owed.drain() == 0, "nothing is left to retire on a task whose row is gone"
 
 
@@ -614,6 +685,7 @@ def test_retiring_a_non_last_dead_member_owes_its_exit(tmp_path, monkeypatch):
     _claim(tmp_path, "t1", "op-a", pid=42)
     assert lifecycle.retire_or_replace_worker(0, dead) == "retired"
     assert custody_owed.labels() == ["exit:42"]
+    _platform(monkeypatch, gone={42})
     assert custody_owed.drain() == 0 and "op-a" not in _claims(tmp_path, "t1")
 
 

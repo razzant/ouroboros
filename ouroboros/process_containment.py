@@ -22,6 +22,7 @@ from typing import List, Optional
 # Module-object access (not from-imports): tests and callers monkeypatch these
 # names on platform_layer, and rebinding them here would freeze the originals.
 from ouroboros import platform_layer as _pl
+from ouroboros import process_identity as _pi
 
 log = logging.getLogger(__name__)
 
@@ -136,6 +137,8 @@ def pid_is_zombie(pid: int) -> bool:
     reaps before waiting pytest; a corpse can execute nothing, so counting it only burns time."""
     if _pl.IS_WINDOWS or int(pid) <= 0:
         return False
+    if (known := _pi.process_zombie(pid)) is not None:  # macOS: the kernel record its birth comes from, no ``ps``
+        return known
     try:
         if os.path.isdir("/proc"):
             # comm is parenthesised and may contain ')', so state is the field after the LAST.
@@ -150,7 +153,12 @@ def pid_is_zombie(pid: int) -> bool:
 
 
 def process_group_has_live_members(pgid: int) -> bool:
-    """Whether a recorded service group can still execute; unknown stays alive.
+    """Whether a recorded service group can still execute; unknown stays alive."""
+    return process_group_liveness(pgid) is not False
+
+
+def process_group_liveness(pgid: int) -> Optional[bool]:
+    """Whether a process group has a member that still runs; None when that could not be read.
 
     Signal-zero sees a zombie-only group as present. Inspect ALL group members,
     because an exited leader can still have a live child. This is a fresh read,
@@ -159,21 +167,23 @@ def process_group_has_live_members(pgid: int) -> bool:
     if not _pl.process_group_is_alive(pgid):
         return False
     if not _pl.IS_WINDOWS and os.path.isdir("/proc"):
-        return (process_groups_have_live_members({pgid}) or {}).get(pgid) is not False
+        return (process_groups_have_live_members({pgid}) or {}).get(pgid)
     try:
         rows = subprocess.run(["ps", "-A", "-o", "pgid=,state="],
                               capture_output=True, text=True, timeout=5)
         if rows.returncode != 0:
-            return True
+            return None
         states = [fields[1] if len(fields) == 2 else "unknown"
                   for line in rows.stdout.splitlines()
                   if (fields := line.split()) and fields[0] == str(pgid)]
+        if any(state != "unknown" and not state.startswith("Z") for state in states):
+            return True
         if states:
-            return any(not state.startswith("Z") for state in states)
+            return None if "unknown" in states else False
     except (OSError, subprocess.TimeoutExpired):
-        return True
+        return None
     # No visible member is not proof that a still-existing group is empty.
-    return _pl.process_group_is_alive(pgid)
+    return None if _pl.process_group_is_alive(pgid) else False
 
 
 _PGID_GONE = object()
@@ -411,7 +421,7 @@ def pids_with_env_marker(marker: str, pgid: int = 0, since_ticks: int = 0) -> "O
         return found
     try:
         out = subprocess.run(["ps", "-E", "-ww", "-Ao", "pid=,pgid=,command="],
-                             capture_output=True, text=True, timeout=20)
+                             capture_output=True, text=True, errors="replace", timeout=20)  # one odd byte voids no table
     except Exception:
         return None
     if out.returncode != 0:
@@ -446,6 +456,11 @@ def _containment_leak_reason(alive: List[int], undetermined: List[int]) -> str:
     return f"the contained tree could not be proven gone within {_REAP_DEADLINE_SEC:.0f}s — {'; '.join(parts)}"
 
 
+def _joined(*texts: str) -> str:
+    """Everything one teardown has to say, in its order: no text replaces another."""
+    return "; ".join(text for text in texts if text)
+
+
 class ProcessContainer:
     """DETECTION for a spawned tree that outlives its root — not a teardown guarantee.
 
@@ -462,6 +477,7 @@ class ProcessContainer:
 
     def __init__(self, *, lifeline: bool = False, overload: bool = False) -> None:
         self._job = None
+        self._job_members: Optional[dict] = None  # held from before a Windows memory stop through reap
         # The pid `spawn` started and the group it leads: known WITHOUT having to be read.
         self._root = 0
         self._pgid = 0
@@ -480,10 +496,13 @@ class ProcessContainer:
         self._protect_owner = lifeline
         self._watch_overload = overload
         self._lifeline = self._watch = None
+        self.peak_rss_bytes = 0  # the most the tree held at a sample of its overload watch, read by its first reap
         self._birth = ""
         self._protection_error = ""
-        # ``reap``'s first answer; ``None`` until it starts.
-        self._teardown: Optional[str] = None
+        # ``reap``'s first answer as its two facts: the memory stop that ended the run (``process_overload.OverloadStop``)
+        # and what was not proven gone (``None`` until that reap starts). Only the second is a reason to keep its folder.
+        self.overload_stop = None
+        self.unproven: Optional[str] = None
 
     def containment_env(self) -> "dict[str, str]":
         """Environment entries that make a process and its descendants members. ``spawn`` applies
@@ -497,7 +516,9 @@ class ProcessContainer:
         a descendant preceding the job assignment would survive terminate/close. ``adopt`` resumes.
         ``background`` puts the root in the host's background priority class, which its whole tree
         inherits: POSIX nice +10 set on the root's new process group right after it exists (argv stays
-        the caller's, no fork hook runs in a threaded owner), Windows ``BELOW_NORMAL_PRIORITY_CLASS``."""
+        the caller's, no fork hook runs in a threaded owner), Windows ``BELOW_NORMAL_PRIORITY_CLASS``.
+        macOS gives a nice process no smaller share; there the server goes first by its own class
+        (``platform_darwin_abi.go_before_ordinary_work``)."""
         kwargs = dict(popen_kwargs)
         group_kwargs = dict(_pl.subprocess_new_group_kwargs(background=background))
         flags = int(kwargs.pop("creationflags", 0)) | int(group_kwargs.pop("creationflags", 0))
@@ -551,7 +572,7 @@ class ProcessContainer:
             try:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                self._teardown = self._teardown or "the root did not exit after its reap"
+                self.unproven = _joined(self.unproven, "the root did not exit after its reap")
             raise
         return proc
 
@@ -626,13 +647,22 @@ class ProcessContainer:
                 undetermined.append(pid)
         return alive, undetermined, ""
 
-    def stop_tree(self) -> None:
+    def stop_tree(self, *, memory_stop: bool = False) -> None:
         """Stop this invocation, keeping attribution alive for the final scan."""
         if _pl.IS_WINDOWS:
-            if self._job is not None:
-                error = _pl.terminate_job(self._job)
-                if error:
-                    self._protection_error = "; ".join(part for part in (self._protection_error, error) if part)
+            if self._job is None:
+                return
+            if memory_stop and self._job_members is None:
+                # TerminateJobObject can empty the list before the processes signal.
+                self._job_members = {}
+                gap = ""
+                try:
+                    if _pl.job_members_running(self._job, self._job_members) is None:
+                        gap = "a Windows Job member was unreadable before the memory stop"
+                except Exception as exc:
+                    gap = f"Windows Job unreadable before the memory stop: {exc}"
+                self._protection_error = _joined(self._protection_error, gap)
+            self._protection_error = _joined(self._protection_error, _pl.terminate_job(self._job))
         elif self._token:
             from ouroboros.process_lifeline import kill_attributed_tree
             kill_attributed_tree(self._token, self._root, self._birth)
@@ -677,38 +707,61 @@ class ProcessContainer:
         The first call is the answer. It consumes the token, root and group a later scan would
         need, so a later call (the owner's, after ``spawn``'s own) repeats it: an empty rescan of
         nothing is not evidence. A first call that never finished stays unconfirmed, though an
-        interrupt while the watch stops still reaches the tree and guardian cleanup below."""
-        if self._teardown is not None:
-            return self._teardown
-        self._teardown = "the container's first reap did not finish, so nothing is proven gone"
-        error = ""
+        interrupt while the watch stops still reaches the tree and guardian cleanup below.
+        Any text refuses the run; only ``unproven`` says that something of it may still live."""
+        if self.unproven is not None:
+            return self._answer()
+        self.unproven = "the container's first reap did not finish, so nothing is proven gone"
+        watch_error = error = ""
         try:
             if self._watch is not None:
                 watch, self._watch = self._watch, None
                 try:
-                    self._protection_error = watch.stop() or self._protection_error
+                    watch_error = watch.stop()  # its stop request can fail even when the final scan succeeds
                 except Exception as exc:
-                    self._protection_error = f"overload watch stop unconfirmed: {exc}"
+                    self._protection_error = _joined(self._protection_error, f"overload watch stop unconfirmed: {exc}")
+                finally:  # a watch that could not be joined still says what it had seen
+                    self.overload_stop, self.peak_rss_bytes = watch.stopped, watch.peak_bytes
         finally:
             try:
-                if self._protect_owner or self._watch_overload:
+                # A memory-stopped Job gets its final terminate under the handle cleanup in _reap.
+                if (self._protect_owner or self._watch_overload) and not (_pl.IS_WINDOWS and self.overload_stop):
                     try:
                         self.stop_tree()
                     except Exception as exc:
                         error = f"contained tree stop unconfirmed: {exc}"
                 try:
-                    error = "; ".join(part for part in (error, self._reap()) if part)
+                    scan = self._reap()
                 except Exception as exc:
-                    error = "; ".join(part for part in (error, f"container reap unconfirmed: {exc}") if part)
+                    scan = f"container reap unconfirmed: {exc}"
+                if self.overload_stop and not _pl.IS_WINDOWS and scan == "" and (watch_error or error):
+                    log.warning("POSIX scan confirmed exit after a stop error: %s", _joined(watch_error, error))
+                    watch_error = error = ""
+                error = _joined(error, scan)
             finally:
                 if self._lifeline is not None:
                     lifeline, self._lifeline = self._lifeline, None
                     try:
-                        error = lifeline.finish(released=not error) or error
+                        error = _joined(error, lifeline.finish(released=not error))
                     except Exception as exc:
-                        error = "; ".join(part for part in (error, f"lifeline release unconfirmed: {exc}") if part)
-        self._teardown = "; ".join(part for part in (self._protection_error, error) if part)
-        return self._teardown
+                        error = _joined(error, f"lifeline release unconfirmed: {exc}")
+        self.unproven = _joined(self._protection_error, watch_error, error)
+        return self._answer()
+
+    def _answer(self) -> str:
+        return _joined(str(self.overload_stop or ""), self.unproven)
+
+    def _confirm_memory_job_exit(self, job) -> str:
+        """Await the same process handles the watch took, including members since delisted."""
+        if self._job_members is None:
+            return "Windows Job members were not observed before the memory stop"
+        deadline = time.monotonic() + _REAP_DEADLINE_SEC
+        running = awaited_remains(lambda _wait: _pl.job_members_running(job, self._job_members), deadline)
+        if running is False:
+            return ""
+        if running is None and time.monotonic() <= deadline:
+            return "a Windows Job member was unreadable after the memory stop"
+        return f"a Windows Job member did not confirm exit within {_REAP_DEADLINE_SEC:g}s"
 
     def _reap(self) -> str:
         """SCAN the container; return "" only when nothing of it is left, else why not. Detection,
@@ -723,16 +776,28 @@ class ProcessContainer:
                 return self._setup_error
             job, self._job = self._job, None
             if job is None:
-                return ""
+                return "the memory stop had no Windows Job to verify" if self.overload_stop else ""
             # Teardown happens HERE, where a failure can still reach the verdict. Terminate AND
             # close — kill-on-close backstops a termination that did not take.
-            return "; ".join(text for text in (_pl.terminate_job(job), _pl.close_job(job)) if text)
+            if self.overload_stop is None and self._job_members is None:
+                return _joined(_pl.terminate_job(job), _pl.close_job(job))
+            try:
+                error = _pl.terminate_job(job) or self._confirm_memory_job_exit(job)
+            except Exception as exc:
+                error = f"Windows Job exit unconfirmed: {exc}"
+            finally:
+                try:
+                    if self._job_members is not None:
+                        _pl.release_job_members(self._job_members)
+                finally:
+                    closed = _pl.close_job(job)
+            return _joined(error, closed)
         token, self._token = self._token, ""
         root, self._root = self._root, 0
         pgid, self._pgid = self._pgid, 0
         since, self._start_ticks = self._start_ticks, 0
         if self._setup_error or not token:
-            return self._setup_error
+            return self._setup_error or ("the memory stop had no token to scan" if self.overload_stop else "")
         # Seeded with the spawned root: a member by construction, not by having been read.
         known: "set[int]" = {root} if root > 0 else set()
         deadline = time.monotonic() + _REAP_DEADLINE_SEC

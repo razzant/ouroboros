@@ -5,7 +5,8 @@ import threading
 import types
 
 from ouroboros.tool_capabilities import (
-    PARALLEL_SAFE_ENQUEUE_TOOLS,
+    INERT_READ_TOOLS,
+    LEGACY_POOL_TOOLS,
     READ_ONLY_PARALLEL_TOOLS,
     call_segments,
     legacy_pool_response,
@@ -19,8 +20,8 @@ def _call(name):
 
 # --- WS1: parallel gate ---
 def test_schedule_subagent_parallel_safe_not_readonly():
-    assert "schedule_subagent" in PARALLEL_SAFE_ENQUEUE_TOOLS
-    assert "schedule_subagent" not in READ_ONLY_PARALLEL_TOOLS
+    assert "schedule_subagent" in LEGACY_POOL_TOOLS
+    assert "schedule_subagent" not in READ_ONLY_PARALLEL_TOOLS | INERT_READ_TOOLS
 
 
 def test_burst_of_spawns_runs_parallel():

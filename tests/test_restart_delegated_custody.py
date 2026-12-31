@@ -33,7 +33,6 @@ def test_saved_parent_boot_retains_then_settles_original_run(tmp_path, monkeypat
 
     queue, _state, workers = _install_queue(tmp_path, monkeypatch)
     monkeypatch.setattr(server_maintenance, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(server_maintenance, "_installed_skill_names", lambda: set())
     monkeypatch.setattr(process_custody, "reap_orphaned_processes", lambda *a, **kw: [])
     monkeypatch.setattr(post_task_checkpoint, "POST_TASK_SYNTHESIS_INFLIGHT", {})
     monkeypatch.setattr(active_activity, "_DIRECT_ACTIVITY_REGISTRY", active_activity.DirectActivityRegistry())

@@ -4,8 +4,10 @@ import test from 'node:test';
 import { keyHeadChip, keyRefusalBannerHtml } from '../modules/connection_server_check.js';
 import { routePreferencesPresentation } from '../modules/costs.js';
 import { connectionSettingsPath, createModelWaitController } from '../modules/model_wait.js';
-import { connectionRowFacts, keyHeads } from '../modules/settings_connections.js';
+import { keyHeads } from '../modules/settings_connections.js';
+import { escapeHtmlAttr } from '../modules/utils.js';
 import { domDouble } from './dom_double.js';
+import { overlaid } from './helpers/overlay_page.js';
 
 test('keyHeads surfaces active refusal_episode on both owner and fixed org-managed keys without breaking door anatomy', () => {
     const refusal = {
@@ -59,19 +61,6 @@ test('keyRefusalBannerHtml escapes verbatim provider words, renders disclosure d
     assert.match(fixedHtml, /Managed by your organization — contact your administrator\./);
     assert.match(fixedHtml, /Clears automatically once requests succeed again\./);
     assert.equal(keyRefusalBannerHtml(null, false), '');
-});
-
-test('setup wizard connectionRowFacts shows warn Refusing instead of green Ready when refusalEpisode is active', () => {
-    const facts = connectionRowFacts({
-        enabled: true,
-        configured: true,
-        source: 'settings',
-        usedBy: ['Main'],
-        refusalEpisode: { status_code: 401, words: 'Invalid API key' },
-    });
-    assert.equal(facts.tone, 'warn');
-    assert.equal(facts.label, 'Refusing · HTTP 401');
-    assert.match(facts.meta, /Invalid API key/);
 });
 
 test('routePreferencesPresentation surfaces active observed_refusal inside preference body data without altering clean rows', () => {
@@ -160,4 +149,17 @@ test('connectionSettingsPath and failed task card render deep-linking Open Accou
     } finally {
         ctrl.destroy();
     }
+});
+
+test('an address, a provider\'s words and a key\'s route are never asked of the translator; the facts beside them are', () => {
+    const refused = { status_code: 402, words: 'Quill has no credit', failing_since: '2026-12-09T10:00:00Z', count: 2,
+        model: 'openrouter@quill::vendor/quill-1', upstream: [['Quill Cloud', 400]] };
+    const address = 'https://quill.private.test/v1';
+    const settings = { OPENAI_BASE_URL: address, OPENAI_API_KEY: 'sk-***', _meta: { connections: [{ id: 'openai-compatible', kind: 'openai-compatible',
+        name: '', builtin: true, enabled: true, configured: true, source: 'settings' }] } };
+    const { page, asked } = overlaid(() => `<p>${escapeHtmlAttr(keyHeads(settings).keys[0].meta)}</p>` + keyRefusalBannerHtml(refused));
+    assert.ok(page.querySelector('p').textContent.startsWith(`Legacy address ${address}`));
+    assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+    for (const key of ['Legacy address {address}', 'Route: {model}', 'Upstream attempts: {attempts}', 'Refusals in this episode: {n}',
+        'Last requests refused (HTTP {n}). {words}. Clears automatically on the next accepted request or key update.']) assert.ok(asked.includes(key), `${key} is asked for`);
 });

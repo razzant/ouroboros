@@ -579,14 +579,14 @@ def test_each_bound_input_misses_while_launch_descriptors_and_containment_do_not
 def test_a_green_node_lane_that_proved_other_web_tests_than_its_workload_names_mints_nothing(tmp_path, monkeypatch,
                                                                                             stubbed_lanes, proved):
     """#5253: an exit 0 stands only for the files the lane proved, and only when they are exactly the ones its
-    workload names: the six floor files in place of every web test, or as many files with one other, block the gate
+    workload names: the floor's files in place of every web test, or as many files with one other, block the gate
     before any Python pass, with no proof and no receipt."""
     from ouroboros.test_selection import NODE_FLOOR_TESTS
 
     receipts.capture_executing_source_baseline()
     repo = _tiny_repo(tmp_path, web=True)
     floor = sorted(NODE_FLOOR_TESTS)
-    for name in floor:  # untracked, so the candidate carries seven web tests and its full workload names them all
+    for name in floor:  # untracked, so the candidate carries one web test more and its full workload names them all
         (repo / "web" / name).write_text("// a floor file\n", encoding="utf-8")
     every = sorted([*floor, "tests/tiny.test.js"])
     ran = floor if proved == "the floor" else [*every[:-1], "tests/zz_other.test.js"]
@@ -632,19 +632,23 @@ def test_only_a_complete_default_run_with_a_root_and_a_baseline_becomes_durable(
         assert (run["outcome"], run["relation"], run["differs"]) == ("passed", "same_bytes", ["workload"])
     assert exhibit.get("lanes", exhibit) == {
         "serial_escape": ["single"], "no_root": ["parallel", "serial"], "no_baseline": ["parallel", "serial"],
-        "focused_args": {"status": "not_run", "reason": "the green run's proof does not cover this candidate"}}[case]
+        "focused_args": {"status": "not_run", "reason": "the accepted run's proof does not cover this candidate"}}[case]
 
 
-@pytest.mark.parametrize("outcome", ["red", "timeout", "containment", "workers_lost", "parallel_empty"])
+@pytest.mark.parametrize("outcome", ["red", "timeout", "containment", "memory_stop", "workers_lost", "parallel_empty"])
 def test_a_red_hung_leaking_or_partial_run_never_mints(tmp_path, monkeypatch, outcome):
+    from ouroboros.process_overload import MemberMemory, OverloadStop
+    from ouroboros.test_evidence import CapturedPass
     from tests._shared import retire_synthetic_gate_hold
     from tests.test_preflight_runner import _pin_preflight_root
 
     receipts.capture_executing_source_baseline()
     repo = _tiny_repo(tmp_path)
     canonical = tmp_path / "canonical"
+    stop = OverloadStop("low memory", 9 << 30, 6 << 30, 1 << 29, 2 << 30, MemberMemory(7, 5 << 30, "worker"))
     fixed = {"red": {"parallel": (1, "1 failed", "")}, "timeout": {"parallel": (None, "partial", "")},
              "containment": {"serial": (0, "green", "pid 4242 is still alive")},
+             "memory_stop": {"serial": CapturedPass(0, "green", "", overload_stop=stop)},
              "workers_lost": {}, "parallel_empty": {"parallel": (5, "no tests ran", "")}}[outcome]
     monkeypatch.setattr(pr, "_execute_pytest_pass", lambda python, worktree, temp, args, timeout: fixed.get(
         "parallel" if "-n" in args else "serial", (0, "green", "")))
@@ -670,6 +674,9 @@ def test_a_red_hung_leaking_or_partial_run_never_mints(tmp_path, monkeypatch, ou
             assert (receipt["status"], receipt["reason"]) == ("declined", "the parallel pass collected no tests")
         else:
             assert error and not getattr(ctx, "_preflight_test_proof", None)
+            if outcome == "memory_stop":
+                assert "PREFLIGHT_MEMORY_STOP" in error and not ctx._preflight_tests_passed
+                assert ctx._preflight_test_disclosure["outcome"] == "interrupted"
             if outcome == "workers_lost":
                 assert "PREFLIGHT_PARALLELISM_LOST" in error, error
         assert temp_root.exists() is (outcome == "containment")
@@ -769,7 +776,7 @@ def test_the_exhibit_never_claims_a_run_for_a_candidate_edited_after_it(tmp_path
     (repo / "tests" / "test_parallel.py").write_text("def test_one():\n    assert False\n", encoding="utf-8")
     exhibit = receipts.execution_exhibit(ctx)
     [run] = exhibit.pop("observed")
-    assert exhibit == {"status": "not_run", "reason": "the green run's proof does not cover this candidate"}
+    assert exhibit == {"status": "not_run", "reason": "the accepted run's proof does not cover this candidate"}
     # The green run stays visible as what it was: a pass of the earlier bytes, not of these.
     assert (run["outcome"], run["relation"], run["differs"]) == ("passed", "other_bytes", ["tree"])
     section = receipts.execution_section({**exhibit, "observed": [run]})

@@ -18,17 +18,20 @@ guessed chat or chat 0 → launch. A skip keeps the window it met
 (``allowance_fact``, the projection a wake's preparation carries) in its event and in the one
 overwritten ``consciousness_last_skip`` state key, which the mind's status read shows. An exhausted
 allowance waits for its window to free, a time chosen under the limit it met: a changed daily limit
-retries it like any skip, MIN after the skip and after boot (``_due_at``; appointment untouched).
+is checked at the next tick, MIN after boot at the earliest (``_due_at``; appointment untouched).
 What is left of that allowance is the launched tree's producer ceiling
 (``metadata.root_cost_ceiling_usd``, В26=A): the in-task stop pauses the wake when its known
 spend reaches it — no extra planning margin is subtracted or skipped (owner 2026-10-07) — while the
 ledger fence stays at the owner's per-task cap, so a wake never dies before its first call on a
 nearly spent day. The next
 wake is ``last finish + interval``: the MODEL's choice (``set_next_wakeup(seconds)`` persists
-``consciousness_next_interval_sec``) or ``WAKE_DEFAULT_SEC``, clamped into the owner's
-[min, max]; a runner failure — or a wake the lane could not admit — doubles it up to max until a
-wake succeeds. A time the mind named (``set_next_wakeup(at)``, ``consciousness_clock``) makes it
-sooner while it lies strictly ahead, never below min nor above max after that finish (and turning
+``consciousness_next_interval_sec``) or ``WAKE_DEFAULT_SEC``, never below the owner's min nor above
+their max when they gave one (blank by default: how long to sleep is the mind's); a max given or
+lowered later, and a sooner choice of the mind's own (``bring_nearer``, owner 23 Dec), reach the sleep
+under way: it only ever comes nearer. A runner failure — or a wake the lane
+could not admit — doubles it until a wake succeeds, and no wake that did not happen waits longer
+than ``WAKE_RETRY_MAX_SEC``. A time the mind named (``set_next_wakeup(at)``, ``consciousness_clock``) makes it
+sooner while it lies strictly ahead, within the same bounds after that finish (and turning
 consciousness on comes first at one still ahead); the settlement of a wake appointed after it was
 stored consumes it once that wake ends at or after it, deciding on the state its own write holds
 (``_next_delay``). The persisted own actor id and cause fence completion; a carrier handoff
@@ -64,6 +67,7 @@ from typing import Any, Callable, Dict, Optional, Tuple
 from ouroboros import own_time_seed
 from ouroboros.config import (
     WAKE_DEFAULT_SEC,
+    WAKE_RETRY_MAX_SEC,
     get_bg_wakeup_max_sec,
     get_bg_wakeup_min_sec,
     get_consciousness_autonomy,
@@ -71,7 +75,7 @@ from ouroboros.config import (
     get_consciousness_max_tasks,
     runtime_setting,
 )
-from ouroboros.consciousness_allowance import STATUS_EXHAUSTED, STATUS_UNKNOWN, allowance_window
+from ouroboros.consciousness_allowance import STATUS_AVAILABLE, STATUS_EXHAUSTED, STATUS_UNKNOWN, allowance_window
 from ouroboros.consciousness_authority import is_consciousness_origin, is_own_clock_wake
 from ouroboros.consciousness_clock import OWNER_ZONE_STATE_KEY, WAKE_TARGET_STATE_KEY, consumed_by, target_ts
 from ouroboros.consciousness_controls import (
@@ -85,6 +89,7 @@ from ouroboros.consciousness_controls import (
     _PassChanged,
     _iso as _iso,
     _money_skip_basis,
+    refused_limit,
     _persist_start,
     _persist_stop,
     _save_clock,
@@ -95,6 +100,7 @@ from ouroboros.consciousness_controls import (
 from ouroboros.consciousness_wake import WAKE_OBSERVATION_KEY, wake_continuity, wake_continuity_after, wake_task_metadata
 from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
 from ouroboros.deadline_utils import parse_deadline_ts
+from ouroboros.settings_setup_contract import limit_identity
 from ouroboros.utils import append_jsonl, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -103,7 +109,7 @@ NEXT_WAKE_STATE_KEY = "consciousness_next_wake_at"
 INTERVAL_STATE_KEY = "consciousness_next_interval_sec"
 LAST_WAKE_STATE_KEY = "consciousness_last_wake_at"
 APPOINTMENT_STATE_KEY = "consciousness_appointment_at"  # the scheduled time; skips and refusals move only the next attempt
-LAST_SKIP_STATE_KEY = "consciousness_last_skip"  # the newest skipped wake with the allowance window it met; overwritten
+LAST_SKIP_STATE_KEY = "consciousness_last_skip"  # the newest skipped wake with the allowance window it met, or the refused one with the limit; overwritten
 OWN_WAKE_STATE_KEY = "consciousness_own_wake"  # the admitted clock actor, retained across carrier changes/restart
 OBSERVATION_STATE_KEY = "consciousness_observation_boundary"  # chat position + transition state the last ACCEPTED wake observed
 OBSERVATION_BOOTSTRAP_STATE_KEY = "consciousness_observation_bootstrap_since"
@@ -112,7 +118,7 @@ LEGACY_INBOX_REL = pathlib.Path("state") / "consciousness_observations.jsonl"
 ARCHIVED_INBOX_REL = pathlib.Path("archive") / "consciousness_observations.jsonl"
 HEARTBEAT = "heartbeat"
 PASS_CHANGED = "wake_preparation_changed"
-_TICK_FLIGHT = TickFlight()
+_TICK_FLIGHT, _VIEW_FLIGHT = TickFlight(), TickFlight()  # the due check; a polled display's read behind its answer
 ALLOWANCE_VIEW_TTL_SEC = 60.0
 SNAPSHOT_KEYS = ("enabled", "level", "next_wake_at", "last_wake_at", "last_wake_task_id",
                  "last_wake_outcome", "last_error", "spent_24h_usd", "daily_usd", "allowance_resets_at",
@@ -144,9 +150,10 @@ def allowance_fact(window: Dict[str, Any]) -> Dict[str, Any]:
             "resets_at": window.get("resets_at") or None}
 
 
-def tick_in_flight() -> bool:
-    """The clock pass still owns its store I/O, even if its generation retired."""
-    return _TICK_FLIGHT.active()
+def tick_in_flight(finish_by: float | None = None) -> bool:
+    """The clock pass or the display's read still owns its store I/O, even if its generation retired. That read writes
+    nothing: only the census before a store switch waits for it (``finish_by``), once every pass that writes had its time."""
+    return _TICK_FLIGHT.active() or (_VIEW_FLIGHT.active() if finish_by is None else not _VIEW_FLIGHT.finish(finish_by))
 
 
 def finish_tick(deadline: float | None) -> bool:
@@ -161,7 +168,7 @@ class BackgroundConsciousness:
                  *, routing_metadata_fn: Optional[Callable[[int], Dict[str, Any]]] = None,
                  now: Optional[float] = None) -> None:
         self._drive_root, self._repo_dir = pathlib.Path(drive_root), pathlib.Path(repo_dir)
-        self._owner_chat_id_fn, self._lock = owner_chat_id_fn, threading.RLock()
+        self._owner_chat_id_fn, self._lock, self._allowance_lock = owner_chat_id_fn, threading.RLock(), threading.Lock()
         self._routing_metadata_fn = routing_metadata_fn
         self._switch_epoch = self._settlement_epoch = 0
         self._settling: dict | None = None  # a matched terminal owns the clock even after its row left RUNNING
@@ -215,9 +222,12 @@ class BackgroundConsciousness:
         except (TypeError, ValueError):
             bootstrap = persisted_last_wake or self._booted_at
         self._observation_bootstrap_since = bootstrap
-        self._backoff, self._allowance = 1, (0.0, {}, False)
+        self._backoff, self._allowance = 1, ((0, 0.0), 0.0, {})  # its read began (wakes settled, instant), ended; what it shows
         self._last_skip = None  # a skip decided by this clock; an inherited record already lives in the state
         self._skip_basis = _money_skip_basis(state.get(LAST_SKIP_STATE_KEY), persisted)
+        self._limit_met = refused_limit(state.get(LAST_SKIP_STATE_KEY), persisted)  # the limit of all works that refused the last wake
+        if self._limit_met:
+            self._last_wake_outcome = "rejected:budget_exhausted"
         self._in_flight = ""  # the id this process is binding, until its admission answers
         self._binding: WakeBinding | None = None
         self._archive_legacy_inbox()
@@ -225,9 +235,13 @@ class BackgroundConsciousness:
         self._seed_owed = own_time_seed.settle(self._drive_root)
 
     floor = property(lambda self: int(get_bg_wakeup_min_sec()))
-    ceiling = property(lambda self: int(get_bg_wakeup_max_sec()))
+    ceiling = property(lambda self: get_bg_wakeup_max_sec())  # the owner's longest wait; None: they gave none
     enabled = property(lambda self: self._enabled is True)
     next_wake_at = property(lambda self: self._next_wake_at)
+
+    def polled_allowance(self, drive_root) -> Optional[Dict[str, Any]]:
+        """The window a polled status of this clock's installation shows now; a look that finds it due starts its read."""
+        return self._allowance_view(time.time(), behind=True) if self._drive_root == pathlib.Path(drive_root) else None
 
     def stopped_here(self, drive_root) -> bool:
         """Veto only for this clock's installation; admission may already hold the queue lock."""
@@ -247,27 +261,32 @@ class BackgroundConsciousness:
             log.debug("consciousness: runtime state unreadable", exc_info=True)
             return {}
 
-    def _interval(self, state: Optional[Dict[str, Any]] = None, bounds: Optional[Tuple[int, int]] = None) -> int:
+    def _interval(self, state: Optional[Dict[str, Any]] = None, bounds: Optional[Tuple[int, Optional[int]]] = None) -> int:
         """The model's chosen interval (``set_next_wakeup(seconds)``) or the default, clamped into ``bounds`` (MIN,
-        MAX; read from the settings when not given)."""
+        MAX or ``None``; read from the settings when not given)."""
         floor, ceiling = bounds or (self.floor, self.ceiling)
         try:
             chosen = int((self._read_state() if state is None else state).get(INTERVAL_STATE_KEY) or WAKE_DEFAULT_SEC)
         except (TypeError, ValueError):
             chosen = WAKE_DEFAULT_SEC
-        return max(floor, min(ceiling, chosen))
+        return max(floor, chosen if ceiling is None else min(ceiling, chosen))
 
-    def _next_delay(self, now: float, state: Dict[str, Any], bounds: Optional[Tuple[int, int]] = None,
-                    *, backoff: Optional[int] = None) -> float:
+    def _next_delay(self, now: float, state: Dict[str, Any], bounds: Optional[Tuple[int, Optional[int]]] = None,
+                    *, backoff: Optional[int] = None, missed: bool = False) -> float:
         """The one next-delay rule of a settlement and a refused admission: the rhythm (the chosen interval times
-        the failure backoff, up to MAX), or sooner while a named time (``set_next_wakeup(at)``) lies strictly
-        ahead of ``now``, never below MIN nor above MAX after it. A passed named time changes nothing here."""
+        the failure backoff), or sooner while a named time (``set_next_wakeup(at)``) lies strictly ahead of ``now``;
+        never below MIN, nor above my human's MAX, nor above WAKE_RETRY_MAX_SEC after a wake I did not end myself
+        (``missed``: it failed, a budget stopped it, the door refused it). A passed named time changes nothing here."""
         floor, ceiling = bounds or (self.floor, self.ceiling)
-        delay = min(ceiling, self._interval(state, (floor, ceiling)) * (self._backoff if backoff is None else backoff))
+        delay = self._interval(state, (floor, ceiling)) * (self._backoff if backoff is None else backoff)
         target = target_ts(state.get(WAKE_TARGET_STATE_KEY))
         if target is not None and target > now:
-            delay = min(delay, max(floor, min(ceiling, target - now)))
-        return delay
+            delay = min(delay, target - now)
+        if ceiling is not None:
+            delay = min(delay, ceiling)
+        if missed:
+            delay = min(delay, WAKE_RETRY_MAX_SEC)
+        return max(floor, delay)
 
     def _archive_legacy_inbox(self) -> None:
         """One-time move of the retired observation inbox into the archive (never read)."""
@@ -307,7 +326,8 @@ class BackgroundConsciousness:
         """Offer one due check; ``stopping`` must be cheap and stay true after this generation ends."""
         from supervisor.queue import _queue_lock
 
-        if stopping() or self._stopped or self._enabled is False or self._settling or now < self._due_at():
+        if (stopping() or self._stopped or self._enabled is False or self._settling
+                or now < self._due_at() and self._shortened(now) is None):
             return
         switch, settled = self._switch_epoch, self._settlement_epoch
         if not _TICK_FLIGHT.take():
@@ -373,9 +393,16 @@ class BackgroundConsciousness:
                 return "disabled"
             if wake or self._settling:
                 return "wake_live"
-            if now < self._due_at():
+            waiting = now < self._due_at()
+            due = self._shortened(now) if waiting else None  # a wake already due comes, whatever its stored time
+            if due is not None:
+                self._next_wake_at = self._appointment_at = due
+            elif waiting:
                 return "not_due"
             settled = self._settlement_epoch
+        if due is not None:
+            self._save_sooner(due, current)
+            return "not_due"
         if now >= self._next_wake_at and self._settle_unreported_terminal(current=current):
             return "wake_live"
         if now < self._due_at():
@@ -389,7 +416,7 @@ class BackgroundConsciousness:
 
         if not current():
             return PASS_CHANGED
-        window = self._allowance_view(now, fresh=True)
+        window = self._read_allowance(now, admits=True)
         if not current() or (serving is not None and window.get("limit_usd", limit) != limit):
             return PASS_CHANGED  # do not carry an old allowance or defer the new limit's check
         if window.get("status") == STATUS_UNKNOWN:
@@ -483,13 +510,54 @@ class BackgroundConsciousness:
         self._record("consciousness_wake_skipped", **skip)
         return f"skipped:{reason}"
 
+    def _money_skip(self) -> Optional[Tuple[float, float, float]]:
+        """The money skip whose wait is still ahead (``_money_skip_basis``), else None: a wake since then ended it, also
+        one that chose for the next wake the very time that skip had named."""
+        basis = self._skip_basis
+        return basis if basis and basis[0] == self._next_wake_at and basis[2] >= self._last_wake_at else None
+
     def _due_at(self) -> float:
         """When the next check can come: the stored time, or, after a changed limit turned a money skip's wait into
-        any skip's retry, MIN after that skip and after boot (#2654). No ledger or state read."""
-        basis = self._skip_basis
-        if basis is None or basis[0] != self._next_wake_at or basis[1] == float(get_consciousness_daily_usd()):
+        a check at the next tick, MIN after boot at the earliest (#2654). The same for a wake the limit of all works
+        refused, once that limit is another one: raised, or the first of the month. No ledger or state read."""
+        if self._last_wake_outcome == "rejected:budget_exhausted" and self._limit_met != limit_identity():
+            return min(self._next_wake_at, self._booted_at + self.floor)
+        skip = self._money_skip()
+        if skip is None or skip[1] == float(get_consciousness_daily_usd()):
             return self._next_wake_at
-        return min(self._next_wake_at, max(basis[2], self._booted_at) + self.floor)
+        return min(self._next_wake_at, max(skip[2], self._booted_at + self.floor))
+
+    def _sleeps_past(self, due: float) -> bool:
+        """Whether a sleep is under way that lies further ahead than ``due``. A wait a skip or a refused admission chose
+        is none and keeps its own time: its attempt stands apart from the appointment, or, once Start carried both on
+        together, is the one a money skip named (``_money_skip``)."""
+        return self._next_wake_at == self._appointment_at > due and self._money_skip() is None
+
+    def _shortened(self, now: float) -> Optional[float]:
+        """The new appointment of a sleep that lies further ahead than the longest wait my human gives, else None: a
+        MAX set or lowered since reaches the sleep under way, counted from now."""
+        ceiling = self.ceiling
+        return now + ceiling if ceiling is not None and self._sleeps_past(now + ceiling) else None
+
+    def _not_before(self) -> float:
+        """MIN after the last wake, boot or skip: no wake starts sooner. A skip this clock inherited is older than its boot."""
+        skipped = parse_deadline_ts(self._last_skip.get("at")) if isinstance(self._last_skip, dict) else None
+        return max(self._last_wake_at, self._booted_at, skipped.timestamp() if skipped is not None else 0.0) + self.floor
+
+    def bring_nearer(self, at: float, after: float) -> None:
+        """A newer choice of the mind's own (``set_next_wakeup``) reaches the sleep under way if it comes sooner (owner
+        23 Dec); no choice moves one later. ``after``: the last wake's end the choice was stored beside; a wake that
+        ended since has read it. An appointment already come is no sleep: that wake's end appoints the next."""
+        with self._lock:
+            due = max(float(at), time.time(), self._not_before())
+            if not self.enabled or self._last_wake_at > after or not self._sleeps_past(due):
+                return
+            self._next_wake_at = self._appointment_at = due
+        self._save_sooner(due)
+
+    def _save_sooner(self, due: float, current=None) -> None:
+        _save_clock(lambda st: st.update({NEXT_WAKE_STATE_KEY: due, APPOINTMENT_STATE_KEY: due}),
+                    current=lambda: self._next_wake_at == self._appointment_at == due and (current is None or current()))
 
     @staticmethod
     def _per_task_cap() -> float:
@@ -641,17 +709,20 @@ class BackgroundConsciousness:
                 return f"rejected:{why}"
             # A wake the lane could not admit (its admission raised; the lane logged it) backs off
             # like a failed wake. A closed door is retried quietly — the repo-writer gate at
-            # the floor, the owner's budget at the interval.
+            # the floor, the owner's budget at the interval, both within WAKE_RETRY_MAX_SEC.
             state = self._read_state()
             with self._lock:
                 if not current():
                     return PASS_CHANGED
-                self._last_wake_outcome = f"rejected:{why}"
+                self._last_wake_outcome, self._limit_met = f"rejected:{why}", limit_identity()
                 if why == "admission_failed":
                     self._backoff = min(self._backoff * 2, 1024)
-                delay = self.floor if why == "repo_writer_gate_closed" else self._next_delay(now, state)
+                delay = self.floor if why == "repo_writer_gate_closed" else self._next_delay(now, state, missed=True)
                 self._next_wake_at = next_at = now + delay
-            _save_clock(lambda st: st.__setitem__(NEXT_WAKE_STATE_KEY, next_at), current=current)
+                # Kept as a money skip is, so that after a restart another limit is still looked at at once.
+                skip = {LAST_SKIP_STATE_KEY: {"at": _iso(now), "reason": why, "next_wake_at": _iso(next_at),
+                                              "limit": self._limit_met}} if why == "budget_exhausted" else {}
+            _save_clock(lambda st: st.update({NEXT_WAKE_STATE_KEY: next_at, **skip}), current=current)
             self._record("consciousness_wake_rejected", reason=why, wake_reason=reason)
             return f"rejected:{why}"
         if stopped_before_binding:
@@ -722,6 +793,7 @@ class BackgroundConsciousness:
             # except on a spending-limit stop, where the unseen window stays open for the next wake (Q3=A).
             bound = ((row or {}).get("metadata") or {}).get(WAKE_OBSERVATION_KEY)
             accepted = bound.get("accepted_boundary") if isinstance(bound, dict) else None
+            chat_read = isinstance(bound, dict) and (bound.get("window") or {}).get("upper") is not None
             if not budget_stopped and isinstance(accepted, dict) and accepted.get("task_id") == task_id:
                 observation = {OBSERVATION_STATE_KEY: accepted}
             if budget_stopped:
@@ -745,10 +817,10 @@ class BackgroundConsciousness:
             if self._own_wake is not wake or (current is not None and not current()):
                 return
             now = time.time()
-            self._settlement_epoch += 1  # invalidate old preparation even after the claim is released
+            self._settlement_epoch += 1  # invalidate old preparation, and the spend shown, even after the claim is released
             self._last_wake_at, self._last_wake_task_id = now, str(task_id)
             finished = self._own_wake = {**wake, "finished": True}
-            if observation and (captured := parse_deadline_ts(observation[OBSERVATION_STATE_KEY].get("captured_at"))) is not None:
+            if observation and chat_read and (captured := parse_deadline_ts(observation[OBSERVATION_STATE_KEY].get("captured_at"))) is not None:
                 self._observation_bootstrap_since = captured.timestamp()
             # Like the predecessor id, retain this computation when the state write fails.
             self._continuity = wake_continuity_after(row, task_id, self._continuity)
@@ -761,7 +833,7 @@ class BackgroundConsciousness:
             prior, bounds = self._appointment_at, (self.floor, self.ceiling)
             switch, backoff = self._switch_epoch, self._backoff
             # Held when the settlement cannot be written; a written one decides on the state it holds.
-            due = self._next_wake_at = self._appointment_at = now + self._next_delay(now, stored, bounds)
+            due = self._next_wake_at = self._appointment_at = now + self._next_delay(now, stored, bounds, missed=not ok)
             settled = {**observation, OWN_WAKE_STATE_KEY: finished, LAST_WAKE_STATE_KEY: now,
                        OBSERVATION_BOOTSTRAP_STATE_KEY: self._observation_bootstrap_since,
                        CONTINUITY_STATE_KEY: dict(self._continuity)}
@@ -780,7 +852,7 @@ class BackgroundConsciousness:
             if self._lock.acquire(blocking=False):  # Start takes clock -> state; never wait in reverse
                 try:
                     if owns_appointment():
-                        resolved = self._next_wake_at = self._appointment_at = now + self._next_delay(now, st, bounds)
+                        resolved = self._next_wake_at = self._appointment_at = now + self._next_delay(now, st, bounds, missed=not ok)
                         st.update({NEXT_WAKE_STATE_KEY: resolved, APPOINTMENT_STATE_KEY: resolved})
                 finally:
                     self._lock.release()
@@ -788,7 +860,7 @@ class BackgroundConsciousness:
                 st.get("bg_consciousness_enabled") is True and stored.get("bg_consciousness_enabled") is not True
             ):
                 # Even when the clock is busy, resolve the delay from this writer's inputs.
-                deferred_due = now + self._next_delay(now, st, bounds, backoff=backoff)
+                deferred_due = now + self._next_delay(now, st, bounds, backoff=backoff, missed=not ok)
                 st.update({NEXT_WAKE_STATE_KEY: deferred_due, APPOINTMENT_STATE_KEY: deferred_due})
             st.update(settled)
 
@@ -821,16 +893,15 @@ class BackgroundConsciousness:
 
             def schedule(st):
                 nonlocal due
-                # Start keeps the attempt Off left, or an earlier named time, bounded by the last wake/boot/skip.
+                # Start keeps the attempt Off left, or comes sooner: a sleep by the rhythm counted from now (one chosen
+                # while off, a MAX lowered, a failure's back-off) or by a named time, bounded by the last wake/boot/skip.
                 now = time.time()
-                due, named = max(self._next_wake_at, now), target_ts(st.get(WAKE_TARGET_STATE_KEY))
+                rhythm, named = now + self._interval(st), target_ts(st.get(WAKE_TARGET_STATE_KEY))
+                due = rhythm if self._sleeps_past(rhythm) else max(self._next_wake_at, now)
                 if isinstance(self._last_skip, dict):
                     st[LAST_SKIP_STATE_KEY] = self._last_skip  # also recover the basis when a skip's own save failed
                 if named is not None and named > now:
-                    skip = st.get(LAST_SKIP_STATE_KEY)
-                    skipped = parse_deadline_ts(skip.get("at")) if isinstance(skip, dict) else None
-                    last = max(self._last_wake_at, self._booted_at, skipped.timestamp() if skipped is not None else 0.0)
-                    due = min(due, max(named, last + self.floor))
+                    due = min(due, max(named, self._not_before()))
                 st.update({NEXT_WAKE_STATE_KEY: due, APPOINTMENT_STATE_KEY: due})
 
             refusal, note = _persist_start(source, shown, stopped_here=self._stopped, already_on=self.enabled,
@@ -962,11 +1033,11 @@ class BackgroundConsciousness:
             pass
         return self._stop_source
 
-    def status_snapshot(self) -> Dict[str, Any]:
+    def status_snapshot(self, *, behind: bool = False) -> Dict[str, Any]:
         from supervisor.consciousness_carriers import queued_wakes
 
         wake = self.live_wake()
-        window = self._allowance_view(time.time())
+        window = self._allowance_view(time.time(), behind=behind)
         context = self._context_facts(window)
         values = (self.enabled, get_consciousness_autonomy(), _iso(self._due_at()),
                   _iso(self._last_wake_at), self._last_wake_task_id, self._last_wake_outcome, self._last_error,
@@ -991,7 +1062,7 @@ class BackgroundConsciousness:
                 "allowance_room_after": str(window.get("room_after") or ""),
                 "model_route": model_route(),
                 # A linked Ouroboros's row says whether its letters start work here: the switch's words name it.
-                "places_brief": [{**{key: place.get(key) for key in ("place_id", "label", "state", "unanswered")},
+                "places_brief": [{**{key: place.get(key) for key in ("place_id", "label", "state")},
                                   **({"connector": "ouroboros", "letters_start_work": starts_work_here(place)}
                                      if place.get("connector") == "ouroboros" else {})}
                                  for place in places] if places is not None else None}
@@ -1006,34 +1077,58 @@ class BackgroundConsciousness:
         from ouroboros.consciousness_view import cause_views, place_views, root_views
         from supervisor.queue import live_consciousness_roots
         try:
-            places = place_views(self._drive_root, window)
+            places = place_views(self._drive_root, window, rooms=False)
         except Exception:
             places = None
         return {"spend_by_cause": cause_views(window.get("spend_by_cause"), places),
                 "counted_roots": root_views(live_consciousness_roots(), places), "places": places}
 
-    def _allowance_view(self, now: float, *, fresh: bool = False) -> Dict[str, Any]:
-        """The status view's window (with its display forecast) or a wake's exact admission read (without one).
-        A view reuses a cached window only while it is still this window: a display read, under the same limit,
-        before its first counted row leaves and inside the TTL; a wake's forecast-less read never stands in."""
-        cached_at, cached, shown = self._allowance
-        changes_at = cached.get("window_changes_at") if cached else None
-        if (not fresh and shown and cached and now - cached_at < ALLOWANCE_VIEW_TTL_SEC
-                and cached.get("limit_usd") == float(get_consciousness_daily_usd())
-                and (changes_at is None or now <= changes_at)):
-            return cached
-        try:  # status shows; a wake admits
-            window = allowance_window(self._drive_root, now=now, allow_stale=not fresh, **({} if fresh else {"forecast": True}))
+    def _allowance_view(self, now: float, *, behind: bool = False) -> Dict[str, Any]:
+        """The window a status shows, until its ``room_after`` (the instant at which rows that leave turn its verdict) or
+        a new limit. It is due a TTL from the end of its read, whichever way the clock was set, and once a wake settled
+        since that read began: a reader that polls (``behind``) takes it at once while the process's one read brings the next."""
+        began, read_at, window = self._allowance
+        room = parse_deadline_ts(window.get("room_after"))
+        stands = window.get("limit_usd") == float(get_consciousness_daily_usd()) and (room is None or now <= room.timestamp())
+        if stands and began[0] == self._settlement_epoch and abs(now - read_at) < ALLOWANCE_VIEW_TTL_SEC:
+            return window
+        if not (behind and stands and (window.get("status") == STATUS_AVAILABLE or window.get("integrity_degraded") is False)):
+            return self._read_allowance(now)  # also for an unread ledger, and a spent day whose degraded one names no room
+        if _VIEW_FLIGHT.take():
+            try:
+                threading.Thread(target=self._read_behind, args=(now,), name="consciousness-allowance", daemon=True).start()
+            except Exception:  # no thread to start (a PID-limited container): this answer reads for itself
+                return self._read_behind(now)
+        return window
+
+    def _read_behind(self, now: float) -> Dict[str, Any]:
+        """The display read that holds ``_VIEW_FLIGHT``: none once a stop has begun, and a later stop's census counts it."""
+        try:
+            from ouroboros.owned_shutdown import stop_begun
+
+            return self._allowance[2] if stop_begun() else self._read_allowance(now)
+        finally:
+            _VIEW_FLIGHT.done()
+
+    def _read_allowance(self, now: float, *, admits: bool = False) -> Dict[str, Any]:
+        """One read of the window, dated from the moment it ENDED, so a long read is reused like a short one. Of two
+        reads the status keeps the one that BEGAN later, whoever asked and whichever lands last. A wake's (``admits``)
+        is exact and carries no display forecast, which only a spent day has: such a day leaves nothing to show."""
+        began = (self._settlement_epoch, time.monotonic())
+        try:
+            window = allowance_window(self._drive_root, now=now, allow_stale=not admits, **({} if admits else {"forecast": True}))
         except Exception as exc:  # the reader types every failure; this is the last net
-            window = {"status": STATUS_UNKNOWN, "error": f"{type(exc).__name__}: {exc}"}
-        self._allowance = (now, window, not fresh)
+            window = {"status": STATUS_UNKNOWN, "error": f"{type(exc).__name__}: {exc}", "limit_usd": float(get_consciousness_daily_usd())}
+        shown = window if not admits or window.get("status") == STATUS_AVAILABLE else {}
+        with self._allowance_lock:
+            self._allowance = max((began, now + time.monotonic() - began[1], shown), self._allowance, key=lambda read: read[0])
         return window
 
     def _routing_facts(self, chat_id: int) -> Dict[str, Any]:
         """The Main-lane host facts an owner turn in this chat gets (the routing manifest,
         the addressable roots). A wake is an ordinary Main turn, so the results it may
         continue must be addressable the same way; a failed seam is disclosed and the wake
-        still starts fresh work with ``predecessor_task_id=""``."""
+        still starts fresh work."""
         try:
             facts = self._routing_metadata_fn(int(chat_id)) if self._routing_metadata_fn else {}
         except Exception:

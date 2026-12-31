@@ -257,7 +257,8 @@ def test_a_call_closes_its_own_conversation_over_what_its_adopted_connection_was
         over = [{'to': mine[0]}]
 
         def left(written):
-            return [(item["count"], item["from"], item["to"]) for item in (written.get("left") or {}).get("unread", ())]
+            kept = store.get(written["node_id"])["over"].get("left") or {}
+            return [(item["count"], item["from"], item["to"]) for item in kept.get("unread", ())]
 
         def only_its_own_reply(written):
             assert written["ok"] and written["rows"] == 1, written
@@ -299,10 +300,12 @@ def test_a_call_closes_its_own_conversation_over_what_its_adopted_connection_was
         await answered(view, 'whole', delivered())
         assert not record()["pending"]
         assert all(memory_reading.inside(record()["rooms"][room]["read"], row[3]) for row in (before, said, mine))
-        told = await write('tell-2', kind='telling', text='The call: my human counted twelve crates.', over=over)
-        assert told["ok"] and told["rows"] == 3 and "left" not in told, told
-        assert store.get(told["node_id"])["over"]["rooms"] == {room: [before[1], said[1], mine[1]]}
+        named = [before[0], said[0]]  # my human's two messages, told by this text
+        told = await write('tell-2', kind='telling', text='The call: my human counted twelve crates.', over=over, told=named)
+        assert told["ok"] and told["rows"] == 3, told
+        kept = store.get(told["node_id"])["over"]
+        assert kept["rooms"] == {room: [before[1], said[1], mine[1]]} and "left" not in kept
         withdrawn(told)
-        page = await write('page-1', kind='page', text='The call: my human counted twelve crates.', covers={'to': mine[0]})
+        page = await write('page-1', kind='page', text='The call: my human counted twelve crates.', covers={'to': mine[0]}, told=named)
         assert page["ok"] and store.get(page["node_id"])["covers"]["rows"] == [before[1], said[1], mine[1]], page
     asyncio.run(run())

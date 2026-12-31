@@ -385,6 +385,46 @@
         "providerCopy": "OpenAI is present, so the next step prefills OpenAI's own model ids."
       },
       "openai-compatible": {
+        "kimiEffort": {
+          "profiles": {
+            "kimi-code": {
+              "adjustable": [
+                "k3.1-pro",
+                "k3.1-pro-highspeed",
+                "k3",
+                "k3-256k",
+                "kimi-for-coding"
+              ],
+              "default": "adjustable",
+              "fixed": [
+                "kimi-for-coding-highspeed"
+              ]
+            },
+            "kimi-payg": {
+              "adjustable": [
+                "kimi-k3",
+                "kimi-k3.1-pro",
+                "kimi-k3.1-pro-highspeed"
+              ],
+              "default": "generic",
+              "fixed": [
+                "kimi-k2.6",
+                "kimi-k2.7-code",
+                "kimi-k2.7-code-highspeed"
+              ]
+            }
+          },
+          "tiers": {
+            "high": "high",
+            "low": "low",
+            "max": "max",
+            "medium": "high",
+            "minimal": "low",
+            "none": "low",
+            "ultra": "max",
+            "xhigh": "max"
+          }
+        },
         "label": "OpenAI-compatible endpoint",
         "modelCopy": "OpenAI-compatible endpoint detected. Choose the OpenAI-compatible endpoint as the source and enter the model names your server exposes. The model list is whatever your server supports.",
         "providerCopy": "An OpenAI-compatible base URL is configured. Enter the model names your server exposes in the next step."
@@ -433,67 +473,43 @@
     "scopedModelCatalogs": true,
     "steps": [
       {
-        "copy": "Connect Codex to start without an API key, or add an API key or local model. The same account can serve models and agents.",
-        "footer": "Add more subscriptions or API access later in Settings \u2192 Accounts and keys.",
+        "copy": "One plan, one API key or a local model is enough to start.",
+        "footer": "",
         "id": "accounts",
-        "railCopy": "Subscriptions + API",
-        "railTitle": "Accounts",
-        "title": "Connect your accounts"
+        "railCopy": "",
+        "railTitle": "Sign in",
+        "title": "Sign in"
       },
       {
-        "copy": "Review the visible model defaults derived from your current setup, then edit anything you want before launch.",
-        "footer": "Each slot names its source. OpenRouter stays the source for ids such as openai/gpt-5.6-terra; a provider's own key routes that slot straight to the provider.",
-        "id": "models",
-        "railCopy": "model slots",
-        "railTitle": "Models",
-        "title": "Choose models"
-      },
-      {
-        "copy": "Choose how much access Ouroboros gets.",
-        "footer": "",
-        "id": "review_mode",
-        "railCopy": "Reach",
-        "railTitle": "Access",
-        "title": "Choose access"
-      },
-      {
-        "copy": "",
-        "footer": "",
-        "id": "consciousness",
-        "railCopy": "When it acts",
-        "railTitle": "Consciousness",
-        "title": "Consciousness"
-      },
-      {
-        "copy": "Ouroboros starts with the ticked skills; clear any you do not want.",
+        "copy": "Connect your phone, and untick what you don\u2019t need.",
         "footer": "Add or remove skills any time in Extensions.",
         "id": "skills",
-        "railCopy": "What it can do",
+        "railCopy": "",
         "railTitle": "Skills",
-        "title": "Skills"
+        "title": "What I start with"
       },
       {
-        "copy": "Review subscription quotas and API spending limits.",
+        "copy": "Already set. Change anything, now or later.",
         "footer": "",
         "id": "budget",
-        "railCopy": "Quota + API budget",
+        "railCopy": "",
         "railTitle": "Limits",
-        "title": "Review limits"
+        "title": "How much may I do?"
       },
       {
-        "copy": "Check your choices. Start Ouroboros saves them.",
-        "footer": "The same onboarding values remain editable later in Settings.",
+        "copy": "Change any line, or start.",
+        "footer": "",
         "id": "summary",
-        "railCopy": "Final check",
+        "railCopy": "",
         "railTitle": "Review",
-        "title": "Review before launch"
+        "title": "This is how I\u2019ll work."
       }
     ],
     "subscriptionFields": [
       {
         "id": "subscriptions-connected",
         "label": "Agent subscription connected",
-        "note": "Set by the wizard when at least one agent account was signed in during onboarding. The server re-reads the live account state before applying anything.",
+        "note": "Set when at least one connected program remains after individual omissions. Setup verifies the included subscriptions unless all agent defaults are skipped.",
         "payloadKey": "subscriptionsConnected"
       },
       {
@@ -501,12 +517,24 @@
         "label": "Finish without agent defaults",
         "note": "Completes onboarding without moving reviewers and subagents onto the connected subscriptions. Everything stays editable in Settings afterwards.",
         "payloadKey": "skipSubscriptionPresets"
+      },
+      {
+        "id": "skip-subscription-presets-for",
+        "label": "Programs left out",
+        "note": "List the program IDs to omit from suggestions in Preview and Start. Their accounts stay signed in.",
+        "payloadKey": "skipSubscriptionPresetsFor"
+      },
+      {
+        "id": "generated-subagents",
+        "label": "Generated agents",
+        "note": "Set only on Start with an untouched generated list. Setup checks that the included subscription models are still available.",
+        "payloadKey": "generatedSubagents"
       }
     ],
     "version": 1
   },
   "deployment": null,
-  "freshInstall": false,
+  "freshInstall": true,
   "hostMode": "desktop",
   "initialState": {
     "aimlapiKey": "",
@@ -551,6 +579,7 @@
     "openaiApiSurface": "",
     "openaiKey": "",
     "openrouterKey": "",
+    "ownAddressKinds": [],
     "perTaskCostUsd": 50.0,
     "providerProfile": "openrouter",
     "runtimeMode": "advanced",
@@ -565,22 +594,31 @@
     "qwen35-9b": {
       "chatFormat": "",
       "contextLength": 80000,
+      "fileGb": 5.7,
       "filename": "Qwen3.5-9B-Q4_K_M.gguf",
       "label": "Qwen3.5-9B Q4_K_M (5.7 GB file)",
+      "memoryContextLength": 80000,
+      "memoryGb": 12.7,
       "source": "unsloth/Qwen3.5-9B-GGUF"
     },
     "qwen36-35b-a3b": {
       "chatFormat": "",
       "contextLength": 80000,
+      "fileGb": 22.0,
       "filename": "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
       "label": "Qwen3.6-35B-A3B Q4_K_M (22 GB file)",
+      "memoryContextLength": null,
+      "memoryGb": null,
       "source": "unsloth/Qwen3.6-35B-A3B-GGUF"
     },
     "qwen38-27b": {
       "chatFormat": "",
       "contextLength": 80000,
+      "fileGb": 16.6,
       "filename": "Qwen3.8-27B-UD-Q4_K_M.gguf",
       "label": "Qwen3.8-27B Q4_K_M (16.6 GB file)",
+      "memoryContextLength": 65536,
+      "memoryGb": 19.45,
       "source": "unsloth/Qwen3.8-27B-GGUF"
     }
   },
@@ -604,9 +642,9 @@
     },
     "cloudru": {
       "consciousness": "",
-      "fallback": "cloudru::zai-org/GLM-4.7",
-      "light": "cloudru::zai-org/GLM-4.7",
-      "main": "cloudru::zai-org/GLM-4.7",
+      "fallback": "cloudru::zai-org/GLM-5.3",
+      "light": "cloudru::zai-org/GLM-5.3",
+      "main": "cloudru::zai-org/GLM-5.3",
       "safety": "",
       "vision": ""
     },
@@ -725,16 +763,23 @@
     "zai::glm-5.3",
     "zai::glm-5.3-flash",
     "openai-compatible::meta-llama/compatible",
-    "cloudru::zai-org/GLM-4.7",
+    "cloudru::zai-org/GLM-5.3",
     "minimax::MiniMax-M3",
     "minimax::MiniMax-M3.1-Flash"
   ],
   "secretPlaceholder": "***set***",
+  "spendingLimit": {
+    "default": 200.0,
+    "min": "0.01",
+    "period": "month",
+    "sendUntouched": true,
+    "settingKey": "OUROBOROS_MONTHLY_BUDGET_USD",
+    "step": "any",
+    "value": 200.0,
+    "zone": ""
+  },
   "stepOrder": [
     "accounts",
-    "models",
-    "review_mode",
-    "consciousness",
     "skills",
     "budget",
     "summary"

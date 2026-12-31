@@ -236,6 +236,29 @@ def test_short_unit_stays_raw_while_an_independent_large_unit_shrinks(tmp_path, 
     assert all(row in rebuilt for row in tail)
 
 
+@pytest.mark.parametrize("rung", ["bodies", "host_copies"])
+def test_text_that_mentions_an_embedded_image_leaves_by_its_address_like_any_text(tmp_path, rung):
+    """An image is a typed block, never a word: a shown page that quotes ``data:image/`` leaves in its turn, named with
+    its outcome, and one superseded host row that quotes it does not keep every other superseded row in view."""
+    page = '<img src="data:image/png;base64,iVBORw0KGgo=">' + BODY
+    if rung == "bodies":
+        leaves = _tool("page", invocation="read-page", text=page, facts={"status": "ok"})
+        messages = [*_prefix(), *leaves]
+    else:
+        leaves = [bound_host_row(ROSTER_SNAPSHOT_NAME, page), bound_host_row(CONTEXT_FACTS_NAME, "Old facts. " * 600)]
+        messages = [*_prefix(), *leaves, bound_host_row(ROSTER_SNAPSHOT_NAME, "current roster"),
+                    bound_host_row(CONTEXT_FACTS_NAME, "current facts")]
+    request = _request(messages, 100_000)
+    rebuilt, receipt = emergency_address_view(messages, request, rung=rung, observation=_observation(messages),
+                                              drive_root=tmp_path, task_id="source-view")
+    assert receipt.status == "applied" and not any(row in rebuilt for row in leaves)
+    if rung == "bodies":
+        assert "invocation read-page" in _visible(_records(rebuilt)[0])
+        _assert_exact_restore(tmp_path, messages, request, receipt)
+    else:
+        assert _checkpoint(tmp_path, receipt)["rows"] == leaves
+
+
 def test_address_recovery_does_not_relax_authored_exposure(tmp_path):
     messages = [*_prefix(), *_tool()]
     request = _request(messages, 1)

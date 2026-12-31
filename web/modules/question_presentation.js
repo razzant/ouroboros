@@ -1,5 +1,5 @@
 import { fmt, tr, tx } from './i18n.js';
-import { MAX_QUIZ_OPTIONS, MAX_DECISION_COMMENT } from './api_types.js';
+import { MAX_QUIZ_OPTIONS } from './api_types.js';
 import { bindEnterSubmit } from './ui_interactions.js';
 import { secretRequestOf } from './secret_hitl.js';
 import { fluentIcon } from './page_icons.js';
@@ -84,6 +84,7 @@ const STATUS = {
 // answered/superseded — turns a card into a pure record). One JS home for both lists.
 export const QUIZ_LIFECYCLE = ['open', 'answered', 'expired_terminal', 'superseded', 'closed'];
 export const ANSWERABLE_QUIZ_STATES = ['open', 'expired_terminal'];
+export const SETTLED_QUIZ_STATES = ['answered', 'closed', 'superseded'];
 
 // Waiting needs positive evidence: the task's live wait record, or the original
 // required flag before any record exists. A resumed record or a closed bound ends it.
@@ -476,11 +477,11 @@ const CLOSE_GLYPH = fluentIcon('dismiss', 14, 'regular');
 // quiet × at the end of the card's head (a tall card's foot can be screens away), one tap with no
 // reason to type; it waits while an answer is typed, so a mis-tap never discards the owner's words.
 // The wrapper keeps the answer lifecycle together, while the textarea owns the visible field and Send follows below it.
-export function appendQuestionReplyControls(card, quiz, { submit, close, showToast, onDomWrite }) {
+export function appendQuestionReplyControls(card, quiz, { submit, close, onDomWrite }) {
     const box = document.createElement('div');
     box.className = 'chat-quiz-comment-box';
     const field = document.createElement('textarea');
-    field.className = 'chat-quiz-comment'; field.rows = 2; field.maxLength = MAX_DECISION_COMMENT;
+    field.className = 'chat-quiz-comment'; field.rows = 2;
     const send = document.createElement('button');
     send.type = 'button'; send.className = 'chat-quiz-send ui-hit-area';
     send.disabled = true;
@@ -490,15 +491,12 @@ export function appendQuestionReplyControls(card, quiz, { submit, close, showToa
     paintQuestionReplyLabels(field, send, closeButton);
     field.addEventListener('input', () => onDomWrite(() => {
         const answerable = ANSWERABLE_QUIZ_STATES.includes(card.dataset.state);
-        send.disabled = !answerable || !String(field.value || '').trim() || field.value.length > MAX_DECISION_COMMENT;
+        send.disabled = !answerable || !String(field.value || '').trim();
         closeButton.disabled = !answerable || Boolean(String(field.value || '').trim());
         return true;
     }));
     send.addEventListener('click', () => {
         if (!ANSWERABLE_QUIZ_STATES.includes(card.dataset.state) || !String(field.value || '').trim()) return;
-        if (field.value.length > MAX_DECISION_COMMENT) {
-            showToast(`Keep the answer under ${MAX_DECISION_COMMENT} characters — it is delivered word for word.`, 'error'); return;
-        }
         submit(String(field.value));
     });
     closeButton.addEventListener('click', () => {

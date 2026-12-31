@@ -158,7 +158,7 @@ def test_a_cold_resume_names_what_became_of_the_runs_the_pause_stopped(tmp_path,
     assert "try 1 (att-1): session after transport_fault" in line
     assert 'it may be continued: delegate_start(subagent_id=..., continue_from="run-own")' in line
     assert 'inspect: delegate_wait(run_id="run-own")' in line
-    assert "never start a second writer over such a run" in notice
+    assert "never start a second writer" not in notice, "its end is confirmed: the duty stands on a line whose run is open"
     # Facts only: nothing was started, continued or granted by the disclosure itself.
     assert set(task_snapshot(tmp_path, "solo")["runs"]) == {"run-own"}
     assert [task["id"] for task in workers.PENDING] == [] and remote["cancels"] == (
@@ -351,6 +351,8 @@ def test_every_unknown_is_named_and_a_natural_completion_is_not_called_a_stop(tm
         txn.put_custody("run-gone", {"run_id": "run-gone", "task_id": "t", "settled": True}, state=current.CLOSED)
         txn.put_custody("run-review", {"run_id": "run-review", "task_id": "t", "source": "review_substrate",
                                        "route_id": "codex"}, state=current.HELD)
+        txn.put_custody("run-critic", {"run_id": "run-critic", "task_id": "t", "source": "review_substrate",
+                                       "route_id": "codex", "authority_source": "readonly"}, state=current.HELD)
     assert dc.record_start_requested(tmp_path, run_id="", task_id="t", invocation_id="inv-wait",
                                      idempotency_key="inv-wait", max_seconds=60, request={"prompt": "x"},
                                      project_id="p", project_owned=False, route="claude")
@@ -359,6 +361,7 @@ def test_every_unknown_is_named_and_a_natural_completion_is_not_called_a_stop(tm
         {"run_id": "run-bad", "stop_requested": True, "stop_outcome": "confirmed"},
         {"run_id": "run-gone", "stop_requested": True, "stop_outcome": "requested"},
         {"run_id": "run-review", "review_owned": True},
+        {"run_id": "run-critic", "review_owned": True},
         {"invocation_id": "inv-wait"},
         {"run_id": "run-missing", "stop_requested": True, "stop_outcome": "error:Timeout"},
     ]
@@ -374,14 +377,18 @@ def test_every_unknown_is_named_and_a_natural_completion_is_not_called_a_stop(tm
     assert "continue_from" not in lines["- run run-gone"]
     review = lines["- run run-review (codex)"]
     assert "its panel owns it" in review and "continue_from" not in review and "delegate_wait" not in review
-    assert 'delegate_start(retry_of="inv-wait") retrieves it without starting another' in lines["- start inv-wait"]
+    # A reviewer recorded as unable to write is no writer to keep clear of; one without that record may be.
+    assert review.endswith("it may still be running; never start a second writer over it")
+    assert lines["- run run-critic (codex)"].endswith("no engine terminal observed yet: it may still be running")
+    assert ('its start outcome is UNKNOWN; it may still be running; never start a second writer over it; '
+            'delegate_start(retry_of="inv-wait") retrieves it without starting another') in lines["- start inv-wait"]
     assert "custody holds no row for it now: its fate is UNKNOWN" in lines["- run run-missing"]
 
 
 def test_a_terminal_whose_output_custody_still_owes_is_not_reported_as_having_none(tmp_path, monkeypatch):
     """A stopped run whose retained output is still owed to collection says so; one that owes nothing does not."""
     from ouroboros import delegate_custody_current as current, store
-    from ouroboros.external_runs import episode_disclosure
+    from ouroboros.external_runs import episode_disclosure, held_run_lines, observe_task_runs
 
     _engine_offline(monkeypatch)
     _settled_run(tmp_path, "t", "run-owed")  # a retained terminal whose output was not collected yet
@@ -396,6 +403,18 @@ def test_a_terminal_whose_output_custody_still_owes_is_not_reported_as_having_no
     assert "no retained output recorded" not in owed
     none = lines["- run run-none (codex)"]
     assert "no retained output recorded" in none and "not collected yet" not in none
+    # A crash's or a restart's return reads the open rows alone: one the engine already ended is no running writer there.
+    row = {"task_id": "t", "route_id": "codex", "terminal_state": "succeeded", "terminal_source": {"sha256": "a" * 64}}
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.put_custody("run-ended", {"run_id": "run-ended", **row}, state=current.HELD)
+        txn.put_custody("run-kept", {"run_id": "run-kept", **row, "output_complete": True}, state=current.HELD)
+        txn.put_custody("run-panel", {"run_id": "run-panel", **row, "source": "review_substrate"}, state=current.HELD)
+        txn.put_custody("run-live", {"run_id": "run-live", "task_id": "t", "route_id": "codex"}, state=current.HELD)
+    said = held_run_lines(observe_task_runs(tmp_path, "t", request_stop=False)).splitlines()
+    assert sorted(filter(None, said)) == ["- run run-ended: ended (succeeded); its output awaits collection",
+                                          "- run run-kept: ended (succeeded)",
+                                          "- run run-live: running; never start a second writer over it",
+                                          "- run run-panel: ended (succeeded)"]
 
 
 def test_an_unreadable_store_a_record_without_a_list_and_a_long_list_are_disclosed(tmp_path, monkeypatch):
@@ -416,7 +435,7 @@ def test_an_unreadable_store_a_record_without_a_list_and_a_long_list_are_disclos
     monkeypatch.setattr(delegate_custody_current, "task_snapshot", broken)
     assert episode_disclosure(tmp_path, "t", many[:1]) == (
         '- custody unreadable now (OSError): what became of run run-0 is UNKNOWN; '
-        'delegate_wait(run_id="...") reads each run')
+        'delegate_wait(run_id="...") reads each run; never start a second writer over a run whose end is not confirmed')
 
 
 @pytest.mark.parametrize(("by", "words", "woken"), [
@@ -467,7 +486,7 @@ def test_a_budget_pause_resume_keeps_its_own_census_disclosure(tmp_path, monkeyp
     budget_pause._resume_disclosure(ctx, row, {}, {"consumed_at": 1.0}, {"reason": "hard_rail"}, messages)
     text = messages[-1]["content"]
     assert "Delegated runs this task holds (re-observed at this Resume):\n- run run-1: stop_confirmed" in text
-    assert "its participants" not in text
+    assert "its participants" not in text and "never start a second writer" not in text
     # A Resume that passed an unbound review start names it by its start and says it is no writer of this work.
     row["external_runs"] = {"runs": [
         {"run_id": "", "invocation_id": "inv-review", "state": "stop_unknown", "stop_outcome": "pending_invocation_unbound",
@@ -476,7 +495,31 @@ def test_a_budget_pause_resume_keeps_its_own_census_disclosure(tmp_path, monkeyp
     budget_pause._resume_disclosure(ctx, row, {}, {"consumed_at": 2.0}, {"reason": "hard_rail"}, messages)
     text = messages[-1]["content"]
     assert ("\n- start inv-review: stop_unknown (stop outcome: pending_invocation_unbound); independent review that "
-            "cannot change this work\n- start inv-own: stop_unknown (stop outcome: pending_invocation_unbound)\n") in text
+            "cannot change this work\n- start inv-own: stop_unknown (stop outcome: pending_invocation_unbound); it may still "
+            "be running; never start a second writer over it\n") in text
+    # A run that ended waits for its output to be collected: nobody asked it to stop, and it writes nothing more.
+    row["external_runs"] = {"runs": [{"run_id": "run-late", "state": "terminal", "stop_outcome": "awaiting_collection"},
+                                     {"run_id": "run-read", "state": "terminal", "stop_outcome": "awaiting_collection",
+                                      "output_complete": True},  # only its money is still owed
+                                     {"run_id": "run-done", "state": "running", "terminal_state": "succeeded",
+                                      "terminal_source": {"sha256": "a" * 64}},
+                                     {"run_id": "run-open", "state": "running"}]}
+    budget_pause._resume_disclosure(ctx, row, {}, {"consumed_at": 2.5}, {"reason": "hard_rail"}, messages)
+    assert ("\n- run run-late: terminal; its output awaits collection\n- run run-read: terminal\n- run run-done: ended "
+            "(succeeded); its output awaits collection\n- run run-open: running; never start a second writer over it\n"
+            ) in messages[-1]["content"]
+    # Custody nobody could read is no empty list.
+    row["external_runs"] = {"runs": [], "custody_read": "failed"}
+    budget_pause._resume_disclosure(ctx, row, {}, {"consumed_at": 3.0}, {"reason": "hard_rail"}, messages)
+    text = messages[-1]["content"]
+    assert "\n- none" not in text and ("\n- custody could not be read, so another run of this work may still be going: never "
+                                       "start a second writer over a run whose end is not confirmed\n") in text
+    # A sleep whose last batch lost an answer is no budget pause, and no money rail moved.
+    lost = [{"role": "assistant", "content": "", "tool_calls": [{"id": "call-lost", "type": "function",
+             "function": {"name": "run_command", "arguments": "{}"}}]}]
+    budget_pause._resume_disclosure(ctx, {"reason": "sleep", "rail": "model_sleep", "external_runs": {"runs": [], "custody_read": "ok"}},
+                                    {}, {"consumed_at": 4.0, "authority": "sleep_readiness"}, {"reason": "hard_rail"}, lost)
+    assert "continued from its sleep after its wake condition was met (paused 0s). " in lost[-1]["content"]
 
 
 # --- R1 repairs: a racing same-wait write and a record without a full list -------------------

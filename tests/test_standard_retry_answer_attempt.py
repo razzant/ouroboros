@@ -248,6 +248,25 @@ def test_a_replay_of_a_send_stored_before_answers_named_their_attempt_keeps_its_
             bus.send_with_budget(1, "Plain words.", task_id="plain", ts=ts, require_write=True, task_attempt=attempt,
                                  progress_meta={"task_terminal_status": "completed"})
         assert [row.get("task_attempt") for row in _cold(tmp_path, "plain")] == [None, 0]
+        child, own = {"delegation_role": "subagent"}, {"terminal_origin": "model_final"}
+        for tid, sends, kept in (
+            ("kid", (child, {**child, **own}), [None]),  # a child's report stored before reports named their author: one row
+            ("two", ({**child, **own}, {**child, "terminal_origin": "host_notice"}), ["model_final", "host_notice"]),  # two authors
+            ("root", ({}, own), [None, "model_final"]),  # no child's: the mark is compared like any other content
+        ):
+            for meta in sends:
+                bus.send_with_budget(1, "Found it.", task_id=tid, ts=ts, require_write=True, task_attempt=1,
+                                     progress_meta={"delivery_id": f"final:{tid}:own", **meta})
+            assert [(row.get("terminal_origin"), row.get("delivery_id")) for row in _cold(tmp_path, tid)] == [
+                (origin, f"final:{tid}:own" if origin else None) for origin in kept], tid
+            # Each send's frame names the author its row keeps: the replay that found a child's old row names none.
+            assert [frame.get("terminal_origin") for frame in _answers(h.frames, tid)] == (kept * 2)[:2], tid
+        # The result that names the author revises that old row's ending on a reload, never who wrote its words.
+        seed_result(tmp_path, "kid", {"status": "completed", "chat_id": 1, **child, "parent_task_id": "root-9",
+                                      "root_task_id": "root-9", "result": "Found it.", "task_attempt": 1, **own})
+        [row] = _cold(tmp_path, "kid")
+        assert (row["task_attempt"], row["task_terminal_status"], row["outcome_final"]) == (1, "completed", True)
+        assert not {"terminal_origin", "delivery_id"} & row.keys()
 
 
 def test_a_fresh_direct_turns_solve_send_marks_its_physical_zero(tmp_path, monkeypatch):

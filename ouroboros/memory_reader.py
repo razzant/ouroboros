@@ -45,8 +45,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import pathlib
 import sqlite3
+from contextlib import nullcontext
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from ouroboros.chronicle_store import AUTHOR_KINDS, KINDS, ChronicleStore, draft_signer, is_late_review_mark
@@ -561,7 +563,8 @@ def _project_dirs(root: pathlib.Path) -> Tuple[List[str], int]:
     from ouroboros.project_facts import explicit_project_id_ok
 
     base = root / "projects"
-    names = sorted(path.name for path in base.iterdir() if path.is_dir()) if base.is_dir() else []
+    with os.scandir(base) if base.is_dir() else nullcontext(()) as entries:  # a folder says so itself: no look at each
+        names = sorted(each.name for each in entries if (pathlib.Path(each.path) if each.is_symlink() else each).is_dir())
     valid = [name for name in names if explicit_project_id_ok(name)]
     return valid, len(names) - len(valid)
 

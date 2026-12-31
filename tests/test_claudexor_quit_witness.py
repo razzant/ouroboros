@@ -246,17 +246,15 @@ def _generations(root, count, driver, seconds=60):
     return [json.loads(path.read_text(encoding="utf-8"))["pid"] for path in found]
 
 
-def test_the_witness_launcher_passes_recycle_and_planned_restart_without_a_real_sync(tmp_path):
-    """No engine: the witness's own driver on this checkout's launcher. A settings recycle and a planned Restart
-    (exit 42) each start a new generation, and the planned Restart calls each stand-in once."""
+def test_the_witness_launcher_passes_a_planned_restart_without_a_real_sync(tmp_path):
+    """No engine: the witness's own driver on this checkout's launcher. A planned Restart (exit 42) starts a new
+    generation and calls each stand-in once."""
     driver, root = _driver(tmp_path)
     try:
         first = _generations(root, 1, driver)
-        driver.stdin.write("recycle\n")
+        driver.stdin.write(f"restart {first[0]}\n")
         driver.stdin.flush()
         second = _generations(root, 2, driver)
-        (root / "control" / f"{(set(second) - set(first)).pop()}.restart").touch()
-        third = _generations(root, 3, driver)
         driver.stdin.write("quit\n")
         driver.stdin.flush()
         assert driver.wait(120) == 0
@@ -264,12 +262,12 @@ def test_the_witness_launcher_passes_recycle_and_planned_restart_without_a_real_
         if driver.poll() is None:
             driver.kill()
             driver.wait(30)
-    assert len(set(third)) == 3
+    assert len(set(second)) == 2
     assert json.loads((root / "seam-calls.json").read_text(encoding="utf-8")) == dict.fromkeys(witness.SEAMS, 1)
     logged = (tmp_path / "data" / "logs" / "launcher.log").read_text(encoding="utf-8")
     assert "Agent requested restart (exit code 42)" in logged and "manifest is missing" not in logged
-    before = json.loads((root / "job-diagnostics" / "before-recycle.json").read_text(encoding="utf-8"))
-    after = json.loads((root / "job-diagnostics" / "after-recycle.json").read_text(encoding="utf-8"))
+    before = json.loads((root / "job-diagnostics" / "before-restart.json").read_text(encoding="utf-8"))
+    after = json.loads((root / "job-diagnostics" / "after-restart.json").read_text(encoding="utf-8"))
     if os.name == "nt":
         assert before["status"] == "observed" and before["limit_flags"] & 0x800
         assert before["managed_pid"] in {row["pid"] for row in before["members"]}
@@ -319,7 +317,7 @@ def test_job_diagnostics_retain_members_or_the_query_error_without_interpreting_
     namespace = {}
     exec(witness._JOB_DIAGNOSTICS, namespace)
     facts = namespace["job_snapshot"](job)
-    namespace["save_diagnostic"](tmp_path, "before-recycle", facts)
+    namespace["save_diagnostic"](tmp_path, "before-restart", facts)
     if query_fails:
         assert facts["status"] == "unknown" and "QueryInformationJobObject(members) failed: 5" in facts["error"]
         assert "members" not in facts, "a failed query is never an empty Job"
@@ -333,7 +331,7 @@ def test_job_diagnostics_retain_members_or_the_query_error_without_interpreting_
     out.mkdir()
     result = witness.cleanup({"job_diagnostics": tmp_path / "job-diagnostics"}, out, {})
     assert result["steps"]["job_diagnostics"]["ok"]
-    assert json.loads((out / "job-diagnostics" / "before-recycle.json").read_text(encoding="utf-8")) == facts
+    assert json.loads((out / "job-diagnostics" / "before-restart.json").read_text(encoding="utf-8")) == facts
 
 
 def test_a_launcher_without_a_substituted_name_is_refused_before_any_generation(tmp_path):
@@ -502,6 +500,9 @@ def test_unreadable_or_unmeasured_processes_are_never_clean(tmp_path, monkeypatc
     rows = witness._remaining(tmp_path, captured)
     assert (live, born) in rows and (live, "unknown: None") in rows
     assert (live, "unknown: ledger row without measured identity") in rows and all(pid != dead.pid for pid, _ in rows)
+    other = {"darwin": "darwin-start:1.000000", "win32": "win-filetime:1"}.get(sys.platform, f"1.{'0' * 32}")
+    for recorded, told in (("четверг, 24 декабря 2026 г. 07:41:59", "unknown"), (other, "gone")):  # an older date; a birth
+        assert witness._liveness({"pid": live, "root": False, "fingerprint": {"start_time": recorded}}) == told
     monkeypatch.setattr(platform_layer, "process_start_time", lambda pid: "")
     assert witness._liveness({"pid": live, "birth": born, "root": False}) == "unknown"
     assert witness._gone([{"pid": live, "birth": born, "root": False}]) is False

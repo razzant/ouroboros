@@ -107,7 +107,8 @@ def loop_phase_facts(liveness: list, phase: str, *, new_tick: bool = False) -> d
     """The measurements the LOOP THREAD publishes with its own liveness stamp.
 
     ``phase`` is the coarse tick phase the loop is entering — ``events`` |
-    ``maintenance`` | ``assign``, one stamp per phase and never per sub-step — so a
+    ``maintenance`` | ``assign``, one stamp per phase (one more before a second events
+    pass, ``drain_foreground``) and never per sub-step — so a
     stall names where the thread went silent instead of only how long it was.
     ``loop_thread_cpu_sec`` is the ``time.thread_time()`` delta over the interval
     that ENDS with this stamp, sampled on the loop thread itself, and
@@ -153,7 +154,11 @@ def observe_worker_event_lag(liveness: list, waited_sec: Optional[float]) -> Opt
 
 def drain_foreground(server, event_q, ctx, liveness, offset, *, stopping, on_restart, idle_timeout=1,
                       split_telemetry=False, restart_requested=None) -> bool:
-    """The event pass owns intake timing; the serving generation owns routing and its single offset."""
+    """The event passes own intake timing; the serving generation owns routing and its single offset.
+
+    Under load the rest of a turn (starts, wakes, time limits) lasts longer than one pass, so a pass that stopped at its
+    bound or for newer control is followed by a second one. My human's message, a stop and a restart come before it, and
+    a message that arrives as it begins comes before its first event too."""
     from supervisor.event_observation import ProgressRetryWait
 
     bridge, early = ctx.bridge, False
@@ -169,15 +174,26 @@ def drain_foreground(server, event_q, ctx, liveness, offset, *, stopping, on_res
         early = True
         intake(0)
 
-    backlog = server.drain_worker_events(event_q, ctx, liveness, on_restart=on_restart, inbox_pending=inbox_pending,
-                                  stopping=stopping, restart_requested=restart_requested, split_telemetry=split_telemetry,
-                                  progress_intake=intake_while_writing if writer is not None else None)
-    if not stopping() and not (restart_requested is not None and restart_requested()):
+    def closing() -> bool:
+        return stopping() or (restart_requested is not None and restart_requested())
+
+    def one_pass(**second):
+        return server.drain_worker_events(event_q, ctx, liveness, on_restart=on_restart, inbox_pending=inbox_pending,
+                                          stopping=stopping, restart_requested=restart_requested, split_telemetry=split_telemetry,
+                                          progress_intake=intake_while_writing if writer is not None else None, **second)
+
+    backlog = one_pass()
+    again = backlog is True and not (early or closing() or (inbox_pending is not None and inbox_pending()))
+    if again:
+        liveness[1], liveness[0] = loop_phase_facts(liveness, "events"), time.monotonic()  # one pass's silence, not two
+        backlog = one_pass(second=True)
+    busy = again or bool(backlog) or early
+    if not closing():
         if isinstance(backlog, ProgressRetryWait):
             intake(backlog.seconds)  # input can arrive before the original room retry becomes eligible
         elif not early or inbox_pending():
-            intake(0 if backlog or early else idle_timeout)
-    return bool(backlog) or early
+            intake(0 if busy else idle_timeout)
+    return busy
 
 
 def _settle_progress_slot(bridge: Any, writer: Any, intake: Callable[[], None],
@@ -199,13 +215,14 @@ def _settle_progress_slot(bridge: Any, writer: Any, intake: Callable[[], None],
 
 def drain_worker_events(event_q: Any, ctx: Any, liveness: list, *, on_restart: Callable[..., Any],
                         inbox_pending=None, stopping=None, restart_requested=None,
-                        split_telemetry=False, progress_intake: Callable[[], None] | None = None) -> bool | ProgressRetryWait:
+                        split_telemetry=False, progress_intake: Callable[[], None] | None = None,
+                        second: bool = False) -> bool | ProgressRetryWait:
     """Serve one bounded pass on the supervisor thread before bridge intake (§5).
 
     The bus owns order and eligible prefixes; a separate consumer owns telemetry only when
     ``split_telemetry`` is set. The first take opens one handler deadline and activity retry
     for the whole pass; each take gets its own binding read. An already pending inbox
-    allows the first event unless stopping. An ordinary Restart can finish its taken batch.
+    allows the first event unless stopping or in a turn's ``second`` pass. An ordinary Restart can finish its taken batch.
     True skips idle waits at a bound or when newer control is waiting beyond the prefix.
     Before an idle wait, a short split pass checks for control again after dispatch;
     combined mode keeps that check only for a batch that served progress.
@@ -287,7 +304,7 @@ def drain_worker_events(event_q: Any, ctx: Any, liveness: list, *, on_restart: C
                     late_control or (not remaining and (used >= chunk or not check_tail))):
                 reason = "late_control" if late_control else "exhausted"
                 break
-            if not closing and used and inbox_pending is not None and inbox_pending():
+            if not closing and (used or second) and inbox_pending is not None and inbox_pending():
                 reason = "inbox"
                 break
             if need_batch:
@@ -1078,7 +1095,22 @@ def boot_document(root: Any, app_state: Any = None, *, jobs: bool = True) -> Dic
     )
 
 
+_NOT_STARTED = "so it did not start to work: your limits, model and rules belong in that file."
+HELD_WORDS = {  # why a start is held for its owner and what to do; a technical cause follows on a line of its own
+    "reset": "Reset was interrupted. Open Settings → Host computer → About and confirm Reset all data again.",
+    # the file may be whole: nobody is told to replace it
+    "settings_unreadable": f"Ouroboros could not read settings.json, {_NOT_STARTED} Make sure Ouroboros can read that file, "
+                           "then restart Ouroboros.",
+    "settings_damaged": f"The file settings.json is damaged, and Ouroboros could not read it, {_NOT_STARTED} Repair it or "
+                        "restore a copy of it in the data folder, then restart Ouroboros.",
+    # what a power loss leaves; what goes with the file is said before the only way on for whoever has no copy
+    "settings_empty": f"The file settings.json is empty, {_NOT_STARTED} Restore a copy of it in the data folder, then restart "
+                      "Ouroboros. No copy? Your chats stay, but your keys, limits and model are to be set again, and if this "
+                      "server is open to the network, anybody can enter until a password is set. If that is fine, delete the "
+                      "file and restart Ouroboros.",
+}
 BOOT_NOTICE_TEMPLATES = {
+    **{f"boot_held_{code}": f"{words} This message was not saved." for code, words in HELD_WORDS.items()},
     "boot_failed": ("Startup failed before the chat could accept messages, so this message was not saved. "
                     "Restart Ouroboros and send it again. ({error})"),
     "boot_ready": "The chat is not accepting messages right now; this message was not saved. Send it again in a moment.",
@@ -1087,14 +1119,26 @@ BOOT_NOTICE_TEMPLATES = {
 }
 
 
-def boot_notice(app_state: Any = None) -> Tuple[str, Dict[str, Any]]:
-    """English content plus notice fields for a chat frame that found no bridge; Reset keeps its diagnostic literal."""
+HELD_STEPS = ("reset", "settings")  # what ``server_boot.hold_boot`` holds a start for until its owner acts
+
+
+def held_reason(app_state: Any = None) -> str:
+    """Why this start is held for its owner (an interrupted Reset, settings nobody could read), ``""`` where it is not:
+    words of ``HELD_WORDS``, then the cause on its own line. Any other failed start is one a restart may help."""
     document = boot_document(None, app_state, jobs=False)
-    if reset_boot_failed(document):
-        return f"⚠️ {document['error']} This message was not saved.", {}
-    phase = f"boot_{document['phase']}"
-    code = phase if phase in BOOT_NOTICE_TEMPLATES else "boot_pending"
-    text, said = phrase(code, BOOT_NOTICE_TEMPLATES[code], **({"error": document["error"]} if code == "boot_failed" else {}))
+    held = document["phase"] == "failed" and any(
+        step["name"] in HELD_STEPS and step["state"] == "failed" for step in document["steps"])
+    return document["error"] if held else ""
+
+
+def boot_notice(app_state: Any = None) -> Tuple[str, Dict[str, Any]]:
+    """English content plus notice fields for a chat frame that found no bridge; a held start says its own reason."""
+    document = boot_document(None, app_state, jobs=False)
+    words, _, cause = held_reason(app_state).partition("\n")
+    code = next((f"boot_held_{key}" for key, held in HELD_WORDS.items() if held == words), f"boot_{document['phase']}")
+    code = code if code in BOOT_NOTICE_TEMPLATES else "boot_pending"
+    text, said = phrase(code, BOOT_NOTICE_TEMPLATES[code], details=cause,
+                        **({"error": document["error"]} if code == "boot_failed" else {}))
     return "⚠️ " + text, said
 
 

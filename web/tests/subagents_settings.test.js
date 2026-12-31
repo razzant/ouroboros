@@ -27,14 +27,15 @@ import {
     generatedPreviewCanReplace,
     parseAvailableSubagentsSetting,
     reviewerTickCaption,
-    toggleHtml,
     validateAvailableSubagentsSetting,
 } from '../modules/subagents_settings.js';
+import { toggleHtml } from '../modules/agents_list_view.js';
 import {
     lastReviewRunText, modelTariffText, reviewCostText, reviewMoneyLine, reviewTwinAllowed, rowIdentity, rowMeta, rowStatus, rowTaskRun, sessionRouteVerdict,
 } from '../modules/subagent_status_primitives.js';
 import { revealNewRow } from '../modules/ui_helpers.js';
 import { createAgentModelCatalog } from '../modules/agent_model_catalog.js';
+import { overlaid } from './helpers/overlay_page.js';
 import { accessEditorDom, apiRow, sessionRow, setting } from './helpers/subagents_editor.js';
 
 const CONTRACT_FIXTURE = JSON.parse(fs.readFileSync(
@@ -71,6 +72,13 @@ test('canonical parser accepts object or JSON and refuses unknown saved fields',
     const unknown = parseAvailableSubagentsSetting({ ...setting(), surprise: true });
     assert.equal(unknown.setting, null);
     assert.match(unknown.error, /unknown field: surprise/);
+    // A damaged value shows a piece of itself, a field or a stable ID of the owner's: the sentence is asked for, never those.
+    const damaged = ['{"note": Alice}', { ...setting(), alice: 1 }, setting([{ ...apiRow(), alice: 1 }]), setting([apiRow({ route: { ...apiRow().route, alice: 1 } })]),
+        setting([apiRow({ subagent_id: 'alice' }), apiRow({ subagent_id: 'alice' })])];
+    const { page, asked } = overlaid(() => damaged.map((saved) => `<p>${parseAvailableSubagentsSetting(saved).error}</p>`).join(''));
+    assert.match(page.textContent, /saved value is not valid JSON: .+saved value is invalid: Subagent 2 repeats stable ID “alice”\.$/);
+    assert.deepEqual(asked.filter((key) => /alice/i.test(key)), []);
+    for (const key of ['saved value is not valid JSON: {error}', 'row {n} has unknown field: {field}', 'Subagent {n1} repeats stable ID “{quoted2}”.']) assert.ok(asked.includes(key), key);
 
     const rowUnknown = parseAvailableSubagentsSetting(setting([{ ...apiRow(), role: 'scout' }]));
     assert.equal(rowUnknown.setting, null);
@@ -589,19 +597,19 @@ test('last actual execution uses the one typed receipt and only its exact actor 
         },
     };
     const matching = availableSubagentRowMarkup(sessionRow(), state);
-    assert.match(matching, /<dt>Last task run<\/dt><dd>Settings not reported · codex session/);
+    assert.match(matching, /<dt>Last task run<\/dt><dd data-i18n-authored>Settings not reported · codex session/);
     assert.match(matching, /GPT-5\.6 Sol High/);
     assert.match(matching, /account lagoon/);
 
     const other = availableSubagentRowMarkup(sessionRow({ subagent_id: 'other' }), state);
-    assert.match(other, /<div hidden data-subagent-last-task><dt>Last task run<\/dt><dd><\/dd>/);
+    assert.match(other, /<div hidden data-subagent-last-task><dt>Last task run<\/dt><dd data-i18n-authored><\/dd>/);
 
     state.snapshot.subagent_last_delegation.applied_model = '';
     state.snapshot.subagent_last_delegation.applied_profile = '';
     const oldReceipt = availableSubagentRowMarkup(sessionRow(), state);
-    assert.match(oldReceipt, /<dd>Settings not reported · codex session · model not disclosed/);
-    assert.doesNotMatch(oldReceipt, /Last task run<\/dt><dd>[^<]*gpt-5\.6-sol-high/);
-    assert.doesNotMatch(oldReceipt, /Last task run<\/dt><dd>[^<]*account lagoon/);
+    assert.match(oldReceipt, /<dd data-i18n-authored>Settings not reported · codex session · model not disclosed/);
+    assert.doesNotMatch(oldReceipt, /Last task run<\/dt><dd[^>]*>[^<]*gpt-5\.6-sol-high/);
+    assert.doesNotMatch(oldReceipt, /Last task run<\/dt><dd[^>]*>[^<]*account lagoon/);
 });
 
 test('preview replaces only a clean generated baseline', () => {
@@ -618,23 +626,6 @@ test('preview replaces only a clean generated baseline', () => {
     });
     assert.equal(result.applied, true);
     assert.equal(editor.setting.items[0].subagent_id, 'codex_builder');
-});
-
-test('explicit owner preview becomes an unsaved draft and survives later generated previews', () => {
-    const changes = [];
-    const editor = createAvailableSubagentsEditor({ doc: null, win: null, onChange: (value) => changes.push(value) });
-    const original = setting([apiRow()]);
-    editor.load(original, { source: 'onboarding_default' });
-    const recovered = setting([apiRow(), apiRow({ subagent_id: 'main-reviewer',
-        route: { kind: 'api_model', target_id: 'claudexor::codex=main' } })]);
-    assert.equal(editor.applyOwnerPreview({ available_subagents: recovered }).applied, true);
-    assert.equal(editor.dirty, true);
-    assert.deepEqual(changes.at(-1), recovered);
-    assert.equal(editor.applyGeneratedPreview({ available_subagents: original }).applied, false);
-    assert.deepEqual(editor.setting, recovered);
-    assert.equal(editor.applyOwnerPreview({ available_subagents: 'broken' }).applied, false);
-    assert.deepEqual(editor.setting, recovered, 'invalid replacement does not erase the authored draft');
-    editor.destroy();
 });
 
 test('dated API failures stay informational and bind to the exact execution choices', () => {
@@ -980,7 +971,7 @@ test('session access uses a named native select with a readable capability expla
     assert.match(rowTaskRun({ ...row, access: 'workspace_write' }, history), /^Earlier settings · codex session/);
     const both = availableSubagentRowMarkup(row, history);
     assert.match(both, /data-subagent-field="access"/);
-    assert.match(both, /data-subagent-last-task><dt>Last task run<\/dt><dd>codex session · observed/);
+    assert.match(both, /data-subagent-last-task><dt>Last task run<\/dt><dd data-i18n-authored>codex session · observed/);
 });
 
 test('access edit saves and clones the lower choice, resets for API and restores full', () => {
@@ -1115,7 +1106,7 @@ test('the roster picker offers only credentialed providers and keeps a saved key
     assert.match(html, /data-subagent-field="model"[^>]*value="gpt-x"/);
     // The chip names the provider, and the exact stored id is a Details fact, never a standing caption.
     assert.match(html, />API · OpenAI<\/span>/);
-    assert.match(html, /<div data-subagent-stored><dt>Stored as<\/dt><dd>openai::gpt-x<\/dd>/);
+    assert.match(html, /<div data-subagent-stored><dt>Stored as<\/dt><dd data-i18n-authored>openai::gpt-x<\/dd>/);
     assert.match(html, /title="OpenAI API model · availability is checked when a child starts"/);
 
     // A saved provider whose key is gone stays selectable and says why.
@@ -1137,7 +1128,7 @@ test('the roster row status and meta name the source, never a bare channel', () 
     const subscription = apiRow({ route: { kind: ROUTE_KIND_API_MODEL, target_id: 'claudexor::codex-models=gpt' } });
     assert.match(rowStatus(subscription, base).text, /Subscription model/);
     assert.match(availableSubagentRowMarkup(subscription, base, 0),
-        /<dt>Stored as<\/dt><dd>claudexor::codex-models=gpt<\/dd>/);
+        /<dt>Stored as<\/dt><dd data-i18n-authored>claudexor::codex-models=gpt<\/dd>/);
     // A session already spells harness and model in its own controls.
     assert.deepEqual(rowMeta(sessionRow(), base, []), { text: '', tone: '' });
     // An error and the fresh-row invitation still outrank the disclosure.
@@ -1305,6 +1296,20 @@ test('every card carries the Reviewer box and its Review cost; a marked API row 
     assert.doesNotMatch(session, /data-subagent-field="delivery"/);
     assert.match(availableSubagentRowMarkup(apiRow({ review_eligible: true, enabled: false }), QUIET_STATE, 0),
         /data-subagent-review-exception>Switched off, so not in the review pool\.</);
+});
+
+test('a possible return to the payer of a held Fast claims neither an active Fast nor a known catalog rate', () => {
+    const row = apiRow({ processing_preference: 'fast', route: { kind: ROUTE_KIND_API_MODEL, target_id: 'vendor/model' } });
+    const item = { id: 'vendor/model', provider_id: 'openrouter', value: 'vendor/model', price: { input: 4, output: 20 } };
+    const earlier = { ...row, route: { kind: ROUTE_KIND_API_MODEL, target_id: 'openai::gpt-test' } };
+    const markup = (original) => availableSubagentRowMarkup(row, { ...QUIET_STATE, apiModels: [item],
+        modelCatalog: { items: [item], read_state: 'ok' }, loadedItems: [original],
+        fastRead: { statuses: { [row.subagent_id]: 'held' } } }, 0);
+    assert.match(markup(row), /\$4 in \/ \$20 out/, 'on a known different payer the catalog rate is visible');
+    const returning = markup(earlier);
+    assert.match(returning, /value="withheld" selected disabled>Fast · saved/);
+    assert.match(returning, /original connection/);
+    assert.doesNotMatch(returning, /Fast \(override\)|\$4 in|\$20 out/);
 });
 
 test('a helper on Fast or Economy is offered its models without the catalog price; on Standard with it', () => {
@@ -1573,7 +1578,7 @@ test('a list head reads a key\'s catalog only for a row that shows a rate: a tie
     t.after(() => { globalThis.fetch = real; });
     const settle = () => new Promise((resolve) => setTimeout(resolve, 25));
     const keys = () => asked.filter((query) => String(query).startsWith('provider_id'));
-    const catalogFor = (rows) => createAgentModelCatalog({ state: { providers: [{ id: 'openrouter' }], modelSources: [] },
+    const catalogFor = (rows, fastRead) => createAgentModelCatalog({ state: { providers: [{ id: 'openrouter' }], modelSources: [], fastRead, loadedItems: rows },
         saved: true, rows: () => rows, apiCatalogAllowed: () => true, supportsScopes: () => true, changed() {}, adoptSources() {} });
     const tier = apiRow({ subagent_id: 'tier', processing_preference: 'fast' });
     const standard = apiRow({ subagent_id: 'plain', processing_preference: 'standard' });
@@ -1589,6 +1594,9 @@ test('a list head reads a key\'s catalog only for a row that shows a rate: a tie
     catalogFor([tier]).refresh({ list: true });
     await settle();
     assert.deepEqual(keys(), [], 'a tier-only key is not read for the list');
+    catalogFor([tier], { statuses: { tier: 'unbound' } }).refresh({ list: true });
+    await settle();
+    assert.deepEqual(keys(), ['provider_id=openrouter'], 'a saved Fast without a payer shows the ordinary rate');
     // The screen is the list head's alone: the edit form still reads that key.
     asked.length = 0;
     catalogFor([]).read(tier);

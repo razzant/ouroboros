@@ -274,6 +274,18 @@ def test_every_frozen_contract_row_is_reachable_from_its_owner_file():
     assert {(c.contract, c.path, c.role) for c in impact.contracts} == set(triples)
 
 
+def test_chapter_11_names_every_contract_of_the_table():
+    """A council on a body plan always reads chapter 11, but §11.1 only if the plan names a contract's file, so the short
+    list there has to name every row."""
+    from ouroboros.reference_books import load_reference_book
+
+    book = load_reference_book(REPO, "architecture")
+    chapter = next(source for source in book.chapters if source.source_path.endswith("/11-frozen-contracts-v1.md"))
+    short_list = chapter.raw.decode("utf-8")
+    missing = sorted({label for label, _path, _role in _frozen_contract_rows(REPO) if f"`{label}`" not in short_list})
+    assert not missing, f"docs/architecture/11-frozen-contracts-v1.md does not name these contracts of §11.1: {missing}"
+
+
 def test_protected_inventories_are_fully_categorized():
     from ouroboros.runtime_mode_policy import (
         FROZEN_CONTRACT_PATHS,
@@ -460,6 +472,35 @@ def test_module_map_answers_through_the_real_registry_on_this_tree(tmp_path, mon
     assert '"web/" | manuals:' not in domains and "web/ | manuals:" in domains
     d06 = module_map("D06")
     assert "ouroboros/review.py — " in d06 and "docs/CHECKLISTS.md" in d06
+
+
+def test_a_files_manuals_are_the_same_for_every_reader_of_the_table():
+    """One order for every reader: the ``[references]`` row that names the file, else its domain's, else the nearest
+    folder's. The line under a body read and the diff pulse ask ``manuals_for``, ``query_code`` asks ``module_map``."""
+    from ouroboros.code_intelligence_architecture import DomainManifest
+    from ouroboros.code_intelligence_module_map import module_map_rows
+
+    def head(manifest, prefix, files=None):
+        return module_map_rows(REPO, prefix, manifest, list_prefix=lambda p: (files or [p], []), read_bytes=lambda p: b"")[0]
+
+    manifest = DomainManifest(
+        domains={"D01": "Core", "D02": "Web"}, modules={"ouroboros/a.py": "D01", "ouroboros/b.py": "D01", "ouroboros/c.py": "D01",
+                                                        "web/host.py": "D01", "web/static.py": "D02", "mixed/a.py": "D01", "mixed/b.py": "D02"},
+        graph_allowed=(), lazy_only=(),
+        references={"D01": ("core.md",), "ouroboros/b.py": ("b.md",), "ouroboros/c.py": (), "web/": ("web.md",), "web/modules": ("modules.md",)})
+    for path, manuals in {"ouroboros/a.py": ("core.md",), "ouroboros/b.py": ("b.md",), "ouroboros/c.py": (), "web/app.js": ("web.md",),
+                          "web/host.py": ("core.md",), "web/static.py": ("web.md",),  # its domain has no row
+                          "web/modules/chat.js": ("modules.md",), "website/index.js": (), "notes.md": ()}.items():
+        assert manifest.manuals_for(path) == manuals, path
+        assert head(manifest, path).endswith(f"| manuals: {', '.join(manuals) or '—'}"), path
+    assert head(manifest, "ouroboros", ["ouroboros/a.py", "ouroboros/b.py"]).endswith("| manuals: core.md")  # a folder of one domain
+    assert head(manifest, "mixed", ["mixed/a.py", "mixed/b.py"]).endswith("| manuals: per domain (module_map domains)")
+
+    real = load_domain_manifest(REPO)
+    named = [key for key in real.references if key in real.modules]
+    assert all(real.manuals_for(p) == real.references[p] for p in named)
+    for prefix in (*named, "ouroboros/review.py", "build.sh", "web", "web/modules", "scripts/check_domains.py"):
+        assert real.manuals_for(prefix) and head(real, prefix).endswith(f"| manuals: {', '.join(real.manuals_for(prefix))}"), prefix
 
 
 def test_module_map_cut_answers_are_typed_incomplete_never_a_complete_zero(tmp_path, monkeypatch):

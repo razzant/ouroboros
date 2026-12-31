@@ -2,7 +2,7 @@
 
 ## Roots, Ports and One Server per Data Directory
 
-Context requires direct loopback to the core (CLIENT_CONTRACT §5). A Docker bridge, even with a port published on the host's localhost, does not provide that connection. A network password does not open these readers remotely.
+Context requires direct loopback to the core (CLIENT_CONTRACT §5). A Docker bridge, even with a port published on the host's localhost, does not provide that connection. A network password does not open the reader remotely.
 
 Paths: `OUROBOROS_REPO_DIR` (checkout), `OUROBOROS_DATA_DIR` (memory/state/settings/logs),
 `OUROBOROS_SETTINGS_PATH`, `OUROBOROS_PID_FILE` (launcher lock), `OUROBOROS_PORT_FILE`.
@@ -19,10 +19,14 @@ may load an env file; Ouroboros does not. A direct server uses its checkout (Res
 refuses before the stop if dependencies or the import fail) and
 `<APP_ROOT>/data`; while DATA_DIR is unset and `~/Ouroboros/data` holds memory (or cannot
 be examined), it exits 2 naming both choices: that data with the old
-`<APP_ROOT>/data/settings.json`, or `<APP_ROOT>/data` (ARCHITECTURE §7).
+`<APP_ROOT>/data/settings.json`, or `<APP_ROOT>/data` (ARCHITECTURE §7.1).
 
 `OUROBOROS_SERVER_PORT` defaults to 8765; fallback skips Host Service/local-model
-ports. Source CLI, desktop CLI, Settings, extensions and launcher use the published
+ports. An `OUROBOROS_SERVER_HOST` that does not open here moves to no other port or
+address: the log says the system's answer at once, the server retries for about ten
+seconds only while the address may still come up (a boot before the network), then
+exits 2 naming where the value is written.
+Source CLI, desktop CLI, Settings, extensions and launcher use the published
 port of the roots they resolve. Desktop `run --start` accepts a running server only when
 that data root's service binding names it (`--url` names one outright); otherwise it opens
 the app, on macOS through `open -n --env` with its resolved paths, including defaults. Keep containers'
@@ -151,8 +155,7 @@ policy file (below) can cap the Access level and raise the minimum coverage.
 ## Unknown model role at startup
 
 **Main Ultrafast.** Confirm a move in Settings → Models. For one waiting task, leave “Also save this role” off.
-Before rollback save Standard or Default. Older readers reject the whole settings file with `"main":"ultrafast"` in `OUROBOROS_MODEL_PROCESSING_PREFERENCES`.
-After an unexpected rollback, back up, restore a compatible reader and change the tier.
+This writer stores Main Ultrafast behind a null marker: an older reader sees Default. Older readers can still reject a legacy literal `"main":"ultrafast"` in `OUROBOROS_MODEL_PROCESSING_PREFERENCES`; change it to Standard or Default with a compatible reader before rolling back such a document.
 
 `OUROBOROS_MODEL_CONTEXT_WINDOWS: unknown model role(s)` identifies an unfamiliar
 role by name without logging its value. Older packages say `OUROBOROS_MODEL_CONTEXT_WINDOWS
@@ -275,6 +278,59 @@ After retiring the old app, you can delete `state/python-userbase/lib/python3.10
 (whole lock, hundreds of MB). Ordinary sweeps reclaim aged earlier CPython bytecode (e.g. 3.10 on 3.12).
 Deleting `state/pycache.noindex` only costs recompilation.
 
+## Python Package Installed with uv
+
+`uv tool install` ([README](../README.md#headless-cli-with-uv)) puts one private folder,
+`_ouroboros_body`, into its tool environment. It has the layout of a source checkout: code,
+Constitution, prompts, books, built-in skills and interface, without Git history, tests or
+development tools. The package installer owns these files; Ouroboros only reads them. Both
+commands, Restart and Reset start the server from that folder, whichever directory they are
+called from and whatever `OUROBOROS_REPO_DIR` the shell carries.
+
+A start first looks for `server.py`, `BIBLE.md`, `VERSION`, `prompts/SYSTEM.md`, `prompts/SAFETY.md`,
+`docs/ARCHITECTURE.md`, `web/index.html`, a readable `skills/builtin.json` and the `SKILL.md`
+of every built-in skill it lists. If one is missing, the server names it and does not start.
+No other file is checked: a loss elsewhere fails where that file is used.
+`uv tool upgrade --reinstall ouroboros` puts the whole package back from the source it was
+installed from.
+
+* **Update.** Dashboard → Updates offers no check, update or channel here: an upgrade follows
+  the reference the package was installed from. An upgrade or a reinstall replaces the
+  program's files: first copy edits made there, and a `.git` an earlier release left in
+  `site-packages`, perhaps their only record, to a folder outside the tool environment. Then
+  stop Ouroboros, run `uv tool upgrade ouroboros` and start it again: a running server loads
+  parts of itself later and could meet files of two versions. A package installed with pip or
+  pipx is upgraded with that tool. Restart alone starts what the folder holds. For another
+  branch or tag, install the package again with that reference.
+* **Changes to Ouroboros itself.** Evolution, body candidates, reviewed commits, edits of the
+  program and a GitHub copy of its code refuse before any Git command. Work in a
+  [source checkout](../README.md#run-from-source) and run the server from it. Once the
+  installed server has stopped, a checkout of the same or a newer compatible version can
+  use the same data folder; resume its unfinished changes there. Removing a GitHub token in
+  the packaged server leaves any copy in the checkout's Git credentials in place. To stop
+  its use, revoke it on GitHub.
+* **Where work happens.** A chat or a place without a folder of its own works in its task's
+  scratch folder. Git and the GitHub CLI there ignore the repository around the data folder.
+  They still find repositories created in scratch. A project you open keeps its own folder.
+* **Git and pip.** Start installs no Python packages. Ouroboros runs no Git in the library's
+  folder, so a project whose virtual environment holds the library is neither taken for
+  Ouroboros's history nor changed; a `.git` an earlier release left there is ignored too.
+  Browser tools and the local model runtime still install their optional packages into that
+  environment when asked. Every `uv tool upgrade` removes them: the next browser call brings its
+  package back, the runtime is installed again in Settings.
+* **Version.** `/api/state` names the commit uv recorded for an installation from Git, else
+  none.
+* **Going back.** Stop Ouroboros and back up its data before a downgrade. `uv` replaces only
+  the program; Restore in a checkout first exports data an older version cannot read. An
+  older complete version can replace unchanged built-ins with older copies or uninstall
+  ones it does not ship.
+* **Recovering built-ins.** An earlier wheel without `skills/` could uninstall unchanged
+  built-ins and record the removals like your own uninstalls. In a complete compatible
+  version, install the missing built-ins you want from Extensions › Browse and check their
+  settings: grants survive, but other saved state may be gone. An edited copy may remain as
+  a user-managed skill. To return to the built-in copy, save `skills/native/<name>` outside
+  the data folder, choose **Uninstall** in Extensions › Skills, then install from Browse.
+
 ## Containers
 
 Two images, one recipe file: [`packaging/docker/compose.yaml`](../packaging/docker/compose.yaml)
@@ -292,25 +348,31 @@ the same data.
 | Entry | `python server.py` | the common launcher, `--no-ui` |
 | Volumes | data, work, `HOME` | one parent volume, or body/data/work/home |
 
+Start each image through its own entry: `ouroboros server` inside it runs the image's Python
+package instead of `/app` or the checkout on the volume.
+
 **Interpreter.** The image's Python is python-build-standalone release 20261009:
 CPython 3.12.15 and SQLite 3.53.1, the same assets
 `scripts/download_python_standalone.sh` and `scripts/download_python_standalone.ps1`
 pin for the desktop packages. It is not a Debian `python:*-slim` image.
-Desktop installs receive that interpreter only by installing the app again.
-Dashboard → Updates replaces the repository and its packages; it does not replace
-the bundled interpreter. A managed container keeps its runtime venv on a volume,
-named for the image's Python minor (`/ouroboros/body/venv-3.12`): a volume prepared
-by an image with another Python keeps that venv untouched beside the new one, so the
-old image still starts on it. A venv passed with `--runtime-venv` whose interpreter
-no longer matches this image is left untouched, and the log names the recovery
-step: stop, move that directory aside or pass another path, start again. Code and
+Dashboard → Updates replaces the repository and its packages, never the bundled
+interpreter: desktop installs receive it only by installing the app again. A managed
+container keeps its runtime venv on a volume, named for the image's Python minor
+(`/ouroboros/body/venv-3.12`): a volume prepared by an image with another Python
+keeps that venv untouched beside the new one, so the old image still starts on it. A
+venv passed with `--runtime-venv` whose interpreter no longer matches this image is
+refused untouched, and the log names the recovery step: stop, move that directory
+aside or pass another path, start again; that start prepares a fresh one. Code and
 data stay; packages that lived only in the old venv do not.
 
 **Exposure.** Both images bind `0.0.0.0` and set no `OUROBOROS_NETWORK_PASSWORD`:
 a missing password only warns and the gate then admits every request, so a
 published port without it exposes the whole owner surface. The recipes publish on
 `127.0.0.1`; set the password before publishing further, or keep the port
-unpublished. Packaging adds no stronger boundary of its own. To publish on another
+unpublished. Packaging adds no stronger boundary of its own. After a start that cannot
+read `settings.json` nobody signs in from the network, with a password saved there or
+without one, until the file is repaired or the server is started with
+`OUROBOROS_NETWORK_PASSWORD`; the sign-in page says so. To publish on another
 address, pass a password of your own and replace `192.168.1.20` with the server's own
 address: the shell refuses this command while the variable is unset or empty, and
 without `--service-ports` only its own `-p` applies. Like every one-off below, it
@@ -343,10 +405,8 @@ moves nothing. At exit 42, changed launcher helpers imported from `/app` hand of
 checkout, as at cold start; server-only changes keep the shell. A new image supplies
 the startup shell and seed for future first boots. New Python or system dependencies
 require a new image; WebKit follows the image too. The managed body's Chromium pin
-can instead be downloaded into `/ms-playwright` on first use. A venv created by
-another Python is refused untouched with the recovery step
-(move it aside; the next start prepares a fresh one). Git rollback restores code
-and its lock, not data or the exact package set.
+can instead be downloaded into `/ms-playwright` on first use. Git rollback restores
+code and its lock, not data or the exact package set.
 
 **Restart policy and Panic.** Use `restart: on-failure` with automatic intent
 (both recipes): after Panic the automatic entry exits 0, leaving the stop marker
@@ -819,10 +879,18 @@ service on a trusted Linux host and the work in containers of its own:
   Replacing the installed folder refreshes this copy even at the same hash. Dependencies are built there
   (Python packages with the image's own `python3`
   and pip, which Ouroboros does not update). Without it, these are refused; nothing falls back to the service.
-- `dedicated_containers` belong to this installation alone. Panic sends one `docker kill` to the
-  identities this server measured at its start (at Panic itself, when it had none) and never waits
-  for it: what Docker answers before the exit is logged, anything else stays unconfirmed. Nothing
-  restarts them, so give them no restart policy that would.
+- `dedicated_containers` belong to this installation alone, and their names are what makes them so.
+  Panic sends each of those names its own `docker kill`, so a container started late or recreated
+  during the work stops too. It waits for no answer: what Docker says before the exit is logged, and
+  an attempt it had no time to answer stands there as unfinished. Where the whole service ends with
+  its main process (systemd's default, a server in a container of its own), Docker has only the
+  moment before that exit to take the request. Never give such a name to a container of anyone
+  else's, nor a name made of fewer than twelve of the characters 0-9 and a-f (`db`): Docker also reads
+  it as the start of an id, so Panic has to look it up first and may come too late. An id works here
+  too, whole or in the twelve characters Docker prints, a shorter piece of one does not. Nothing restarts
+  these containers, so give them no restart policy that would. The work container itself may be shared
+  with others: leave it out of the list then. Panic does not stop it, a command Ouroboros was running
+  in it may go on, and both the start and Panic's line in the server's log name it.
 - `extensions.trusted` (only with `execution`, up to 64) lists the extensions whose code the service
   runs, each by `name`, `path` and `content_hash` as a required one; every required package is one
   of them, and none lies in or holds a folder the work domain writes (a mapping,
@@ -856,7 +924,7 @@ directories only. If the executor reports Git missing, a plain folder without Gi
 Preflight reads project manifests in this same domain. Commands and services keep the mapped
 working directory; if the selected folder is missing or has become a link, launch refuses it.
 
-A path belongs to the work by its spelling inside a mapping, whatever a link there resolves to now.
+A path belongs to the work from its first mapped prefix, even inside a service link's target.
 Every effect on it runs in the work container under the executor's custody (`work_domain`): file
 writes, renames and removals, and every Git command the tools run over a work tree, including private
 copies, capture, apply, `restore`, `revert` and network Git, so the repository's hooks, filters,
@@ -894,8 +962,11 @@ deployment connects a destination of its own.
   processes. An unexpected failure — a task
   exception, a worker crash, an unhandled gateway request (HTTP 500), an
   uncaught thread exception — is a stdlib `logging` record with its traceback,
-  so a handler attached in that process receives it. Message text passes the
-  secret-redacting filter; tracebacks and structured extras do not.
+  so a handler attached in that process receives it. Message,
+  traceback and stack pass the secret-redacting filter as a handler formats them,
+  and so do the error and traceback of the crash rows in the JSON logs. Structured
+  extras do not, nor does the live exception (`record.exc_info`) for a handler that
+  reads it itself, as error trackers do.
 - File collectors (OpenTelemetry Collector, Vector, Fluent Bit) can ship durable
   JSONL under `logs/` and task drives without changing Ouroboros (`docs/PERSISTENCE.md`).
   The record passport, `ouroboros/contracts/record_contract.py`, defines guaranteed
@@ -923,6 +994,9 @@ deployment connects a destination of its own.
   bytes. `read_paths` (`n`, `total_ms`, `max_ms`) records reader work: `server` times each
   inline build, including exceptions; `child` times admitted dispatch, including input
   capture, through a complete status reply, including HTTP refusals returned by the child.
+  `child.sections_ms` sums that process's own steps over the same replies (`context`, `lens`,
+  `selection`, `rows`, `truth`; `total` is its whole build); the rest of its `total_ms` is
+  input capture, a thread and the pipe.
   Slot waits, server-side refusals before a build and child failures without complete
   status replies do not count. A HEAD that produces timed work counts only by path.
   Path counts follow completion, even after a client leaves; they can differ from GET

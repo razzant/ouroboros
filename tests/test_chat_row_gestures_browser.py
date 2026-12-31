@@ -19,7 +19,7 @@ import pytest
 from PIL import Image
 
 from tests import test_subscription_setup_browser as setup_browser
-from tests._task_map_shared import pick_on_map
+from tests._task_map_shared import pick_on_map, read_root
 from tests.test_design_system_gate_browser import seed_page
 from tests.test_shell_interactions_browser import DRAWER, boot, chromium_ui, evidence, saved_history
 
@@ -333,12 +333,18 @@ def with_work_card(page):
     frame(role='system', system_type='host_progress', task_id='child-1', card_row='timeline', card_row_id='sys-1',
           card_row_revision=1, content='Worker paused for verification', ts='2026-11-24T10:00:09+00:00', **LINEAGE)
     page.wait_for_selector(ROOT)
-    pick_on_map(page, 'child-1')  # the helper is read under its root's map once the reader picks it there
     page.evaluate("""() => { for (const id of ['root-1', 'child-1']) {
         const card = document.querySelector(`.chat-live-card[data-task-id="${id}"]`);
         if (card && card.dataset.expanded !== '1') card.querySelector('[data-live-disclosure]').click(); } }""")
-    for selector in LINES.values():
-        page.wait_for_selector(selector, state='visible')
+
+
+def read_card_of(page, name):
+    """The card whose line `name` is, read on the root's card: the helper picked on the map, or the root's own words."""
+    if name == 'bare_root':
+        read_root(page.locator(ROOT))
+    else:
+        pick_on_map(page, 'child-1')
+    page.wait_for_selector(LINES[name], state='visible')
     page.wait_for_timeout(500)
 
 
@@ -402,11 +408,16 @@ def test_a_line_inside_a_work_card_answers_for_the_target_the_reader_meant(chrom
     try:
         with_work_card(page)
         for name, line in LINES.items():
+            read_card_of(page, name)
             facts[name], frame = long_press(page, finger, line)
             (tmp_path / f'work-card-{name}-{theme}.png').write_bytes(frame)
         # A swipe replies only to a line that has an address; the same finger on a bare line moves nothing.
-        facts['swipe'] = {name: swipe_left(page, finger, LINES[name]) for name in ('bare_child', 'bare_root', 'addressed')}
+        facts['swipe'] = {}
+        for name in ('bare_child', 'bare_root', 'addressed'):
+            read_card_of(page, name)
+            facts['swipe'][name] = swipe_left(page, finger, LINES[name])
         # A right button on a bare line opens its card's menu, as a long press does.
+        read_card_of(page, 'bare_root')
         page.locator(LINES['bare_root']).click(button='right')
         facts['right_click'] = page.evaluate(ROW, LINES['bare_root'])
         page.keyboard.press('Escape')

@@ -1,11 +1,39 @@
 # Platform Abstraction Rule
 
-Use `platform_layer.py`: `platform_{win32,darwin}_abi.py` (native), `platform_peer.py`, `platform_process_target.py` (observe or pin a process), `platform_tcp_owner.py` (Win TCP/ACL).
+Read this before you call one operating system directly, start a program, store a path, or write or lock a state file.
 
-Modules (`fcntl`, `resource`, `grp`, `pwd`, `msvcrt`, `winreg`, `ctypes.windll`), `os.kill`/`os.killpg`/`os.setsid`/`os.getpgid`, `signal.SIGKILL`/`signal.SIGTERM`, platform subprocess flags (`subprocess_new_group_kwargs()`/`subprocess_hidden_kwargs()`) use the layer; paths use `pathlib.Path`, no hardcoded separators. Owners re-point kept host paths (skill venv, CLI link, sign-in entry, dependency receipt); no tracked name is application-typed (`tests/test_no_application_names.py`); trees that may hold one (bytecode mirror, safe_test roots) are born `.noindex`, unlike kept work (projects, Deliverables, uploads, task results). Platform-guarded function-local exceptions: `resource` (`extension_process_runner.py`, `llm_observability.py`), `winreg` (`windows_autostart.py`), `msvcrt`/kernel32/ntdll (`confined_files.py`), `fcntl`/`msvcrt`/`_winapi`/kernel32 (`body_switch.py`, stdlib-only), typed `ctypes` caption/`winreg` app mode (`launcher_appearance.py`: one window's `before_show` handle, UI-thread `BeginInvoke`, close; WebView2's rule), direct `CREATE_NO_WINDOW` (`launcher_windows_runtime.py`: stdlib-only pre-import repair, plus `winreg`/`ctypes`; `git_selection.py`: stdlib-only, imported by `platform_layer.py`), `ctypes`/`fcntl`/`msvcrt` clones/transparent compression (`artifact_storage.py`: APFS `clonefile`/`ditto`, Linux `FICLONE`, NTFS `DeviceIoControl`; best effort), child-local `ctypes` I/O priority (`storage.py`: `setiopolicy_np`, `ioprio_set`, Windows background mode; reported, best effort); all reviewable.
+### Calls to one operating system
 
-Enforcement: `tests/test_platform_guard.py` (native APIs, launcher subprocess flags, detachment), `tests/test_launcher_source_handoff.py` (hidden GUI spawns, inherited CLI consoles, PyInstaller pre-import GUI/console; seed argv never detaches), and `tests/launcher_network_guard.py` (launcher unit tests must use dead ports and keep its independent HTTP/socket refusal; swallowed attempts fail teardown). Other flags: review, `cross_platform`.
+**Go through `ouroboros/platform_layer.py`** for processes, signals, locks and console windows (ARCHITECTURE §1 "Platform substrate"). A call that another system lacks can stop Ouroboros from starting there, or it means something else: on Windows `os.kill(pid, 0)`, the usual test for a living process, sends Ctrl+C to a whole console group, so use `pid_is_alive`. Do not use directly:
+
+- `fcntl`, `resource`, `grp`, `pwd`, `msvcrt`, `winreg` and `ctypes.windll`
+- `os.kill`, `os.killpg`, `os.setsid`, `os.getpgid`, `signal.SIGKILL` and `signal.SIGTERM`
+- the system's flags for a new process: `subprocess_new_group_kwargs()` gives it a group of its own, and `subprocess_hidden_kwargs()` keeps Windows from opening a console window
+
+**If a call has to stay outside the layer,** put the import inside the function that needs it, guard it by a check of the system or by handling the failed import, and say in the code why. Good reasons: the layer cannot be imported there (`body_switch.py`), the choice belongs to one module (`launcher_appearance.py`, `windows_autostart.py`, `confined_files.py`, `artifact_storage.py`, `storage.py`), or the layer has nothing for it (`server_process.py`, `extension_process_runner.py`).
+
+**Tests see only this.** `tests/test_platform_guard.py` finds the calls above in `ouroboros/`, `supervisor/` and `server.py`. It also fails when launcher code starts a program that may open a console window, and when any code detaches a process from its console. A unit test of the launcher uses a port where nothing listens and keeps `tests/launcher_network_guard.py`, or it could reach the running installation.
+
+Code: `platform_layer.py`, `platform_darwin_abi.py`, `platform_linux_abi.py`, `platform_win32_abi.py`, `platform_process_target.py`, `platform_peer.py`, `platform_tcp_owner.py`; `tests/test_launcher_source_handoff.py`.
+
+### Paths and names
+
+**Build paths with `pathlib.Path`**, never with a hand-written separator.
+
+**A stored path into the app goes stale** when the app is moved or reinstalled, so the code that stores one must plan for that. A disabled sign-in entry stays disabled when its path changes (`desktop_autostart.py`).
+
+**No tracked name may look like an application to macOS** (`.app`, `.service`, `.placeholder`, `.remoteplaceholder`), or Spotlight lists it as a broken app (`tests/test_no_application_names.py`). Folders that can contain such names, and new copies for reviews and tasks, lie under a name ending in `.noindex`, which Spotlight skips (`unindexed.py`). Never hide what a person keeps: projects, Deliverables, uploads and task results.
 
 ### Shared state-file helpers
 
-Prefer `ouroboros/utils.py` over bare `Path` writes (review-only): `atomic_write_json`/`read_json_dict`, `write_text_atomic`/`write_bytes_atomic` enforce byte-exact crash-atomic overwrites, opt-in `fsync`, non-atomic append. Use `platform_layer.acquire_exclusive_file_lock`/`release_exclusive_file_lock` except never-unlinked lifetime holds (PID lock, `server_entrypoint.admit_data_root`). `supervisor/state.py` keeps `atomic_write_text` for mirrored state; `config.py` locks early settings before helpers load. Registry publication: `platform_file_rename.rename_exclusive` for no-replace/exchange; certificate lock (PERSISTENCE).
+**Write whole files with `atomic_write_json`, `write_text_atomic` or `write_bytes_atomic`,** not with `Path.write_text`: after a crash the old file or the new one is complete. A secret needs `write_owner_only_bytes`. In the first three `fsync=True` as a rule saves the content through a power cut, but the new name may not survive. So before you remove the only other copy of a file, call `fsync_folder` on every folder with a new name, and keep the original if that fails. `append_jsonl` adds a line; a crash can cut it, and without `ensure_record_boundary=True` the next one joins it.
+
+**Use `read_json_dict` only to show something,** because it answers `None` for a missing and a damaged file alike. Whoever decides or writes by the answer takes `read_json_strict`, where a damaged or unreadable file raises an error. If several processes change one JSON file, use its own writer or `update_json_locked`, or changes are lost.
+
+**Use the file's existing lock.** For short operations use `acquire_exclusive_file_lock` with `owner_aware_stale=True`; `recover_released=True` alone keeps expiry by age (§1, PERSISTENCE). On `None` do not write. Release by descriptor. Never unlink a persistent lock (`file_lock_exclusive`, `file_lock_exclusive_nb`, `file_lock_shared`): another writer could lock a new file. Only a valid certificate in the Projects registry's lock file proves that its spare copy is the latest.
+
+**Write settings only through `save_settings` or `gateway/owner_settings.py`,** which take the settings' own lock.
+
+**To take a free name, do not look first and then rename.** `publish_exclusive` and `rename_exclusive` give a file a name only while nothing else has it; the second can also swap two names. `publish_exclusive` has done so only if it returns `""`. Where the system cannot do this, neither imitates it: the caller decides, as `publish_new` does.
+
+Code: `utils.py`, `config.py`, `supervisor/state.py`, `platform_file_rename.py`.

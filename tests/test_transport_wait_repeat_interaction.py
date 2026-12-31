@@ -8,7 +8,10 @@ retired Presence-specific repeat policy.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from functools import partial
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -65,22 +68,36 @@ def no_sleep(monkeypatch):
     return sleeps
 
 
-@pytest.mark.parametrize("deaths", [1, 2])
+@pytest.mark.parametrize(("attempt_ids", "sleeps"), [
+    pytest.param(("pa-1",), [4.0], id="one-loss"),
+    pytest.param(("pa-1", "pa-2"), [4.0, 8.0], id="two-distinct-losses"),
+    pytest.param(("pa-1", "pa-1"), [4.0, 8.0], id="same-loss-observed-twice"),
+])
 def test_presence_unknown_uses_paced_recovery_without_paid_repeat_counter(
-    tmp_path, monkeypatch, no_sleep, deaths,
+    tmp_path, monkeypatch, no_sleep, attempt_ids, sleeps,
 ):
-    """Raw HTTP losses use the same paced continuation as ordinary turns."""
+    """The episode backoff advances even when the same physical loss is observed twice."""
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
     saved_settings(monkeypatch, tmp_path, OUROBOROS_MODEL_FALLBACKS="")  # a saved blank: no chain
     monkeypatch.delenv("USE_LOCAL_FALLBACK", raising=False)
     monkeypatch.setattr(loop_transport, "upstream_transport_reachable",
                         lambda *_a, **_kw: {"kind": "upstream_http", "status_code": 200})
     clock = _FakeClock(monkeypatch)
-    llm = _ScriptedLLM(*([_death] * deaths))
-    result, usage, _trace = run_llm_loop(**_presence_turn(_loop_kwargs(tmp_path, llm, [])))
-    assert result == "done" and llm.calls == deaths + 1
-    assert no_sleep == [] and len(clock.sleeps) == deaths
-    assert clock.sleeps == [4.0, 8.0][:deaths]
+
+    def loss(attempt_id):
+        error = _death()
+        error.physical_attempt_capture = replace(error.physical_attempt_capture, attempt_id=attempt_id)
+        return error
+
+    llm = _ScriptedLLM(*(partial(loss, attempt_id) for attempt_id in attempt_ids))
+    notes = []
+    result, usage, _trace = run_llm_loop(**_presence_turn(_loop_kwargs(tmp_path, llm, notes)))
+    assert result == "done" and llm.calls == len(attempt_ids) + 1
+    assert no_sleep == [] and clock.sleeps == sleeps
+    assert [row["physical_attempt_id"] for row in _events(tmp_path, "llm_api_error")] == list(attempt_ids)
+    counts = re.findall(r"\b(\d+) lost answers?\b", "\n".join(notes))
+    assert set(counts) == {str(i) for i in range(1, len(set(attempt_ids)) + 1)}
+    assert counts[-1] == str(len(set(attempt_ids)))
     assert RESTORED_UNKNOWN_ROUND_KEY not in usage
     assert usage["transport_recovery"]["old_outcome"] == "unknown"
     events = _events(tmp_path, "network_wait")
@@ -91,11 +108,10 @@ def test_presence_unknown_uses_paced_recovery_without_paid_repeat_counter(
 
 @pytest.mark.parametrize("turn", ["managed", "presence"])
 def test_wait_episode_exhaustion_keeps_the_ordinary_transport_terminal(tmp_path, monkeypatch, no_sleep, turn):
-    """Without an unresolved saved round, a released attempt stays eligible for paced redial."""
+    """Without an unresolved saved round, a released attempt stays eligible for paced redial until the owner deadline."""
     from ouroboros.config import get_finalization_grace_sec
 
     clock = _FakeClock(monkeypatch)
-    monkeypatch.setattr(loop_transport, "get_task_idle_timeout_sec", lambda: 60)
     walks = []
     monkeypatch.setattr(loop_mod, "_run_cross_model_fallback_chain", _failing_walk(walks))
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
@@ -104,20 +120,20 @@ def test_wait_episode_exhaustion_keeps_the_ordinary_transport_terminal(tmp_path,
     script = [_released_connect] * 12
     llm = _ScriptedLLM(*script)
     kwargs = _loop_kwargs(tmp_path, llm, [])
-    if turn == "managed":
-        deadline = datetime.now(timezone.utc) + timedelta(seconds=get_finalization_grace_sec() + 8)
-        kwargs["tools"]._ctx.task_metadata = {"deadline_at": deadline.isoformat()}
-    else:
+    if turn == "presence":
         _presence_turn(kwargs)
+    ctx = kwargs["tools"]._ctx
+    deadline = datetime.now(timezone.utc) + timedelta(seconds=get_finalization_grace_sec() + 60)
+    ctx.task_metadata = {**(ctx.task_metadata or {}), "deadline_at": deadline.isoformat()}
     result, usage, trace = run_llm_loop(**kwargs)
     assert len(walks) > 1 and set(walks) == {"transport_unavailable"}
     assert 2 <= llm.calls <= len(script) and no_sleep == []
     ended = [row["detail"] for row in _events(tmp_path, "network_wait") if row["phase"] == "ended"]
-    assert ended == ["deadline_after_final_redial" if turn == "managed" else "interactive_wait_window_exhausted"]
+    assert ended == ["deadline_after_final_redial"]
     assert (usage["execution_status"], usage["reason_code"]) == ("infra_failed", "provider_unavailable")
     base = loop_transport.provider_terminal_fallback_text(
         {}, is_context_overflow=False, is_transport_wait=True, waited_sec=sum(clock.sleeps),
-        interactive=turn != "managed", is_deadline_exhausted=False,
+        is_deadline_exhausted=False,
     )
     assert "waited and redialed" in base
     assert trace["forced_finalization"]["source"] == "transport_unavailable_no_resend"
@@ -152,7 +168,7 @@ def test_fallback_chain_fence_holds_inside_a_wait_episode_too(monkeypatch):
     monkeypatch.delenv("USE_LOCAL_FALLBACK", raising=False)
     routable = SimpleNamespace(exact_model_route=False, task_id="t")
     record = {"round_id": "r"}
-    episode = loop_transport.TransportWaitEpisode(started_monotonic=1.0, interactive=True, wait_bound_sec=900.0)
+    episode = loop_transport.TransportWaitEpisode(started_monotonic=1.0)
 
     assert loop_transport.fallback_chain_allowed(routable, "transport_unavailable", None, {}) is True
     assert loop_transport.fallback_chain_allowed(routable, "provider_outcome_unknown", None, {}) is True
@@ -194,40 +210,32 @@ def _overflowing_local_pass(spend_window):
     return failing_chain, chain_calls
 
 
-@pytest.mark.parametrize("turn", ["managed"])
+@pytest.mark.parametrize("turn", ["managed", "is_direct_chat"])
 def test_latched_wait_cause_outranks_the_overflow_a_failed_local_pass_left(tmp_path, monkeypatch, turn):
     """outage → the one route walk before the wait fails with a context overflow →
     the owner deadline is spent before any redial: the round's own outage owns its
     wait (the walk's overflow never re-aims it), and the latched wait cause wins —
-    (An interactive turn's idle bound measures waiting from episode entry, which now
-    follows the walk, so a slow walk cannot spend it; the rail-level precedence is
-    pinned below.)
     durable source ``transport_unavailable_no_resend``, the wait terminal's
     ``provider_unavailable``/``infra_failed`` stamps, the outage wording and no
     forced-final dial — never the overflow salvage's source, ``llm_api_error``
     or window wording."""
     clock = _FakeClock(monkeypatch)
-    monkeypatch.setattr(loop_transport, "get_task_idle_timeout_sec", lambda: 60)
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "local/candidate")
     monkeypatch.setenv("USE_LOCAL_FALLBACK", "1")
     llm = _ScriptedLLM(_released_connect)  # a redial would recover, so none may happen
     notes = []
     kwargs = _loop_kwargs(tmp_path, llm, notes)
-    metadata = {}
-    if turn == "managed":
-        from ouroboros.config import get_finalization_grace_sec
+    from ouroboros.config import get_finalization_grace_sec
 
-        deadline = datetime.now(timezone.utc) + timedelta(seconds=get_finalization_grace_sec() + 8)
-        metadata["deadline_at"] = deadline.isoformat()
-        kwargs["tools"]._ctx.task_metadata = metadata
-    else:
+    deadline = datetime.now(timezone.utc) + timedelta(seconds=get_finalization_grace_sec() + 60)
+    metadata = kwargs["tools"]._ctx.task_metadata = {"deadline_at": deadline.isoformat()}
+    if turn != "managed":
         setattr(kwargs["tools"]._ctx, turn, True)
 
     def _slow_local_inference():
-        clock.now += 61.0  # past the interactive idle bound
-        if metadata:
-            metadata["deadline_at"] = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+        clock.now += 61.0
+        metadata["deadline_at"] = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
 
     failing_chain, chain_calls = _overflowing_local_pass(_slow_local_inference)
     monkeypatch.setattr(loop_mod, "_run_cross_model_fallback_chain", failing_chain)
@@ -241,10 +249,10 @@ def test_latched_wait_cause_outranks_the_overflow_a_failed_local_pass_left(tmp_p
     assert trace["forced_finalization"]["source"] == "transport_unavailable_no_resend"
     assert RESTORED_UNKNOWN_ROUND_KEY not in usage
     ended = [row["detail"] for row in _events(tmp_path, "network_wait") if row["phase"] == "ended"]
-    assert ended == ["deadline_exhausted" if turn == "managed" else "interactive_wait_window_exhausted"]
+    assert ended == ["deadline_exhausted"]
     base = loop_transport.provider_terminal_fallback_text(
         {}, is_context_overflow=False, is_transport_wait=True, waited_sec=0.0,
-        interactive=turn != "managed", is_deadline_exhausted=False,
+        is_deadline_exhausted=False,
     )
     assert result == base  # byte-identical zero-wait outage wording
     assert "The request did not reach the provider" in result
@@ -311,7 +319,7 @@ def test_round_record_outranks_a_wait_cause_that_holds_an_overflow_kind(tmp_path
     assert trace["forced_finalization"]["source"] == "provider_outcome_unknown_no_resend"
     assert usage["execution_status"] == "infra_failed"
     assert usage["reason_code"] == "provider_unavailable"
-    assert "The task spent" in text and "provider wait" in text
+    assert "The work spent" in text and "provider wait" in text
     assert "no terminal provider outcome" in text
     assert "not a settled receipt" in text
     assert "context exceeded" not in text

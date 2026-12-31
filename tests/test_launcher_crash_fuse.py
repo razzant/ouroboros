@@ -5,9 +5,10 @@ process effect); the window, renderer watch and indicator are stand-ins. No wind
 """
 from __future__ import annotations
 
-import ast
 import inspect
 import io
+import json
+import logging
 import sys
 import threading
 import types
@@ -19,14 +20,15 @@ from ouroboros import launcher_background as lb
 from ouroboros import launcher_startup_failure
 from ouroboros.desktop_renderer import MAIN_FACE
 from ouroboros.launcher_startup_failure import CrashFuse, FailurePageApi, StartupFailure
+from tests._desktop_bridge import native_file_api
 from tests.test_launcher_handoff_stop import native_guard as native_guard
 
 URL = "http://127.0.0.1:8765"
 
 
-def _run_lifecycle(monkeypatch, tmp_path, generations, *, headless=False, endpoint_events=None):
+def _run_lifecycle(monkeypatch, tmp_path, generations, *, headless=False, endpoint_events=None, **real):
     """``generations``: (serves, exit code, output, then) per child; ``then`` is set before its ``wait`` returns
-    ("stop": the launcher's shutdown latch, "recycle": the launcher's own restart request)."""
+    ("stop": the launcher's shutdown latch). ``real``: what a test puts in place of a stand-in below."""
     import launcher
 
     repo = tmp_path / "repo"
@@ -49,8 +51,6 @@ def _run_lifecycle(monkeypatch, tmp_path, generations, *, headless=False, endpoi
         def wait(self):
             if self.then == "stop":
                 launcher._shutdown_event.set()
-            elif self.then == "recycle":
-                launcher._agent_restart_requested.set()
             self.ended = True
             return self.returncode
 
@@ -63,18 +63,18 @@ def _run_lifecycle(monkeypatch, tmp_path, generations, *, headless=False, endpoi
     for name, value in {
         "IS_WINDOWS": False, "DATA_DIR": tmp_path, "REPO_DIR": repo, "EMBEDDED_PYTHON": sys.executable,
         "_shutdown_event": threading.Event(), "_agent_exit_before_ready": threading.Event(),
-        "_agent_restart_requested": threading.Event(), "_agent_proc": None, "_agent_start": None,
+        "_agent_proc": None, "_agent_start": None,
         "_agent_stopping": None, "_background": SimpleNamespace(renderer=renderer, stopped=""),
-        "_start_output": None, "_generation_port": None, "_external_host_result": {}, "_headless": headless,
+        "_start_output": None, "_generation_at": None, "_external_host_result": {}, "_headless": headless,
         "_crash_fuse": fuse, "_pre_generation_cleanup": lambda: [], "automatic_launch_allowed": lambda *a: True,
         "_clear_port_file": lambda: True, "update_external_host": lambda *a: {},
         "_shell_facts": lambda: {"bundle_version": ""}, "_load_settings": lambda: {},
         "_apply_settings_to_env": lambda settings: None, "subprocess_new_group_kwargs": lambda *, suspended: {},
         "_hidden_popen": spawn, "_write_server_process_record": lambda *a, **kw: None,
         "_await_generation_endpoint": lambda proc, **kw: proc.port, "_update_server_process_record_port": lambda *a: None,
-        "_wait_for_server": lambda port, **kw: kw["proc"].serves, "_retire_agent": lambda *a: None,
+        "_wait_for_server": lambda port, **kw: setattr(kw["proc"], "asked_at", kw["host"]) or kw["proc"].serves, "_retire_agent": lambda *a: None,
         "sync_existing_repo_from_bundle": lambda *a: None, "_bootstrap_context": lambda: None,
-        "install_deps": lambda *a: True, "launcher_sources_changed": lambda *a, **kw: False,
+        "install_deps": lambda *a: True, "launcher_sources_changed": lambda *a, **kw: False, **real,
     }.items():
         monkeypatch.setattr(launcher, name, value)
     monkeypatch.delenv("OUROBOROS_DEPLOYMENT_POLICY", raising=False)
@@ -109,17 +109,47 @@ def test_the_lifecycle_publishes_only_proven_endpoints_and_retires_them(native_g
     assert events == [(8765, children[0]), None, (8767, children[2]), None]
 
 
+def test_a_restart_goes_on_after_the_apps_files_were_replaced(native_guard, tmp_path, monkeypatch, caplog):
+    """A Linux package updated while the app is open: the seed on disk names another version than this launcher, and the
+    real refresh refuses it. The checkout to start is there already, so the next server starts; the refusal used to end
+    the launcher's loop and leave the window on "Reconnecting…" for good."""
+    from ouroboros import launcher_bootstrap as boot
+
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    (seed / boot.BUNDLE_MANIFEST_NAME).write_text(json.dumps({
+        "schema_version": boot.MANIFEST_SCHEMA_VERSION, "app_version": "7.14.8", "source_sha": "a" * 40,
+        "bundle_file": "repo.bundle", "bundle_sha256": "b" * 64, "managed_remote_branch": "ouroboros"}), encoding="utf-8")
+    context = boot.BootstrapContext(seed, tmp_path / "repo", tmp_path, tmp_path / "settings.json", sys.executable, "7.14.7",
+                                    lambda *a, **kw: pytest.fail("no Git runs"), lambda settings: None, logging.getLogger("seed"))
+    _, fuse, spawned = _run_lifecycle(
+        monkeypatch, tmp_path, [(True, 42, b"restart\n", None), (True, 0, b"quit\n", "stop")],
+        sync_existing_repo_from_bundle=boot.sync_existing_repo_from_bundle, _bootstrap_context=lambda: context)
+    assert len(spawned) == 2 and fuse.failure is None
+    assert "does not match launcher app version" in caplog.text
+
+
+def test_the_lifecycle_probes_and_publishes_the_address_its_binding_names(native_guard, tmp_path, monkeypatch):
+    """A server on one network address (#5995): asked there, not on loopback, and offered to no loopback door."""
+    import launcher
+
+    monkeypatch.setattr(launcher, "_generation_binding", (None, {"host": "192.0.2.7", "port": 8765}))
+    events = []
+    _, _, children = _run_lifecycle(monkeypatch, tmp_path, [(True, 0, b"quit\n", "stop")], endpoint_events=events)
+    assert children[0].asked_at == "192.0.2.7" and events == [None, None]
+
+
 @pytest.mark.parametrize("case", ["never served", "headless", "restarts are not crashes"])
 def test_only_a_served_desktop_servers_fifth_crash_trips_it(native_guard, tmp_path, monkeypatch, case):
     """Negative controls: a server that never served keeps main()'s Startup Failed path; a headless launcher keeps
-    its exit; exit 42 and the launcher's own recycle are no crashes, so four crashes and a quit trip nothing."""
+    its exit; exit 42, before or after its server served, is no crash, so four crashes and a quit trip nothing."""
     if case == "never served":
         generations = [(False, 3, b"ModuleNotFoundError\n", None)] * 5
     elif case == "headless":
         generations = _served_then_crash_loop()
     else:
         generations = [(True, 1, b"crash 1\n", None), (False, 42, b"update\n", None), (False, 1, b"crash 2\n", None),
-                       (True, 0, b"recycle\n", "recycle"), (False, 1, b"crash 3\n", None),
+                       (True, 42, b"restart\n", None), (False, 1, b"crash 3\n", None),
                        (False, 1, b"crash 4\n", None), (False, 0, b"quit\n", "stop")]
     launcher, fuse, spawned = _run_lifecycle(monkeypatch, tmp_path, generations, headless=case == "headless")
     assert fuse.failure is None and fuse.document(URL) == {"url": URL}
@@ -258,12 +288,11 @@ def test_winforms_shown_does_not_allow_late_webview2_init_to_restore_the_url(tmp
     assert window.loaded == ([window.html] if trip_at == "after init" else [])
 
 
-@pytest.mark.parametrize("page", ["wizard", "two 404s"])
 @pytest.mark.parametrize(("backend", "event"), [
     ("gtk", "normal close"), ("gtk", "fuse before shown"), ("gtk", "owner closed first"),
     ("winforms", "fuse before webview init"), ("winforms", "quit while queued"),
 ])
-def test_onboarding_fuse_only_replaces_the_setup_window_it_actually_closed(tmp_path, monkeypatch, page, backend, event):
+def test_onboarding_fuse_only_replaces_the_setup_notice_it_actually_closed(tmp_path, monkeypatch, backend, event):
     from ouroboros import launcher_onboarding as host
 
     fuse = CrashFuse("1.2.3", tmp_path, 120)
@@ -307,11 +336,7 @@ def test_onboarding_fuse_only_replaces_the_setup_window_it_actually_closed(tmp_p
 
     def start(**kwargs):
         [window] = windows
-        if page == "wizard":
-            assert not hasattr(window.js_api, "panic_stop") and not hasattr(window.js_api, "open_logs_folder")
-            assert window.js_api.onboarding_finished({"restart_required": True}) == "ignored"
-        else:
-            assert window.js_api is None and "Setup cannot open" in window.html
+        assert window.js_api is None and "Setup cannot open" in window.html
         if event != "normal close":
             fuse.trip(None, 5, True)
         if event == "fuse before shown":  # GTK may never report the failed view's show
@@ -346,23 +371,18 @@ def test_onboarding_fuse_only_replaces_the_setup_window_it_actually_closed(tmp_p
 
     webview.create_window, webview.start = create, start
     monkeypatch.setitem(sys.modules, "webview", webview)
-    monkeypatch.setattr(host, "_setup_page_status", lambda port: 405 if page == "wizard" else 404)
+    monkeypatch.setattr(host, "_setup_page_status", lambda port: 404)
     monkeypatch.setattr(host, "_main_page_status", lambda port: 404)
-    monkeypatch.setattr(host, "fit_to_work_area", lambda window: None)
     monkeypatch.setattr(host, "paint_room", lambda window: None)
-    monkeypatch.setattr(host, "NativeAppearance", lambda: SimpleNamespace(attach=lambda window: None))
-    result = host.present_first_run_onboarding({}, 8765, open_external_url=lambda url: {},
-                                              crash_fuse=fuse, background=background)
+    result = host.first_run_page({}, 8765, crash_fuse=fuse, background=background)
     assert not windows and len(made) == 1
     assert background._setup_notice is None
     window = made[0]
     handed_off = event in {"fuse before shown", "fuse before webview init"}
     assert native_closes == ([window] if handed_off else [])
-    assert window.loaded == []  # neither Setup document is rewritten with a different bridge
-    if page == "wizard":
-        assert window.js_api.onboarding_finished({"ok": True, "restart_required": True}) == "ignored"
-    if page == "wizard" or handed_off:
-        assert result == {"saved": False, "restart_required": False}
+    assert window.loaded == []  # the notice is not rewritten with a different bridge
+    if handed_off:
+        assert result is host.MAIN_FACE  # Main says what followed
     else:
         assert result is None  # ordinary dismissal still has no successor, even with a published fuse result
     if handed_off:
@@ -375,8 +395,7 @@ def test_setup_fuse_requires_a_native_close_owner_before_probing(tmp_path, monke
 
     monkeypatch.setattr(host, "_setup_page_status", lambda port: pytest.fail("must fail before opening Setup"))
     with pytest.raises(ValueError, match="desktop background owner"):
-        host.present_first_run_onboarding({}, 8765, open_external_url=lambda url: {},
-                                          crash_fuse=CrashFuse("1.2.3", tmp_path, 120))
+        host.first_run_page({}, 8765, crash_fuse=CrashFuse("1.2.3", tmp_path, 120))
 
 
 def test_a_server_that_never_served_trips_nothing(tmp_path):
@@ -417,15 +436,7 @@ def test_the_last_failed_start_keeps_its_exit_even_if_no_output_copy_started(tmp
 
 def test_the_main_windows_bridge_opens_the_one_fixed_logs_folder(tmp_path, monkeypatch):
     """The page's Open logs folder over the main window's bridge: no argument, so no target the page chooses."""
-    import launcher
-
-    node = next(node for node in ast.walk(ast.parse(inspect.getsource(launcher.main)))
-                if isinstance(node, ast.ClassDef) and node.name == "MainApi")
-    namespace = {"DesktopApi": launcher.DesktopApi, "FailurePageApi": FailurePageApi, "_log_dir": tmp_path,
-                 "_open_external_url": launcher._open_external_url, "_shell_facts": launcher._shell_facts,
-                 "background": None}
-    exec(compile(ast.Module(body=[node], type_ignores=[]), "MainApi", "exec"), namespace)
-    api, opened = namespace["MainApi"](), []
+    (api, _digest), opened = native_file_api(1, FailurePageApi=FailurePageApi, _log_dir=tmp_path), []
     assert list(inspect.signature(api.open_logs_folder).parameters) == []
     monkeypatch.setattr(launcher_startup_failure, "open_path_external", opened.append)
     assert api.open_logs_folder() == {"ok": True} and opened == [tmp_path]

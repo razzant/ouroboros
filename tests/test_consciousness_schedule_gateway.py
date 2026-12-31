@@ -201,7 +201,7 @@ def test_the_gateway_reports_unconfirmed_intent_without_saving_the_table(tmp_pat
     path = tmp_path / "state/scheduled_tasks.json"
     audit_path = tmp_path / "logs/events.jsonl"
     before = path.read_bytes(), path.stat().st_mtime_ns
-    opener = ouro_utils._open_jsonl_append
+    opener, writer = ouro_utils._open_jsonl_append, ouro_utils._write_fd_fully
     attempted = []
 
     def failing_handle(target):
@@ -209,22 +209,24 @@ def test_the_gateway_reports_unconfirmed_intent_without_saving_the_table(tmp_pat
             return opener(target)
         handle = target.open("ab", buffering=0)
 
-        def write(data):
-            attempted.append(json.loads(bytes(data)))
-            if torn:
-                handle.write(data[:5])
-                raise OSError(errno.EIO, "journal write failed partway")
-            return handle.write(data)
-
         def close():
             handle.close()
             if not torn:
                 raise OSError(errno.EIO, "journal close failed")
 
-        return SimpleNamespace(write=write, close=close)
+        return SimpleNamespace(fileno=handle.fileno, close=close)
+
+    def failing_write(fd, data, target):
+        if target == audit_path:
+            attempted.append(json.loads(data))
+            if torn:
+                writer(fd, data[:5], target)
+                raise OSError(errno.EIO, "journal write failed partway")
+        return writer(fd, data, target)
 
     with monkeypatch.context() as patch:
         patch.setattr(ouro_utils, "_open_jsonl_append", failing_handle)
+        patch.setattr(ouro_utils, "_write_fd_fully", failing_write)
         if door == "action":
             response = client.post("/api/schedules/skill-demo-daily/action", json={"action": "disable", "reason": "pause"})
             assert response.status_code == 200 and response.json()["changed"] is False
@@ -240,7 +242,7 @@ def test_the_gateway_reports_unconfirmed_intent_without_saving_the_table(tmp_pat
     assert receipt["operation_id"] == intent["operation_id"] and intent["phase"] == "intent"
     assert (path.read_bytes(), path.stat().st_mtime_ns) == before
     if torn:
-        assert audit_path.read_bytes() == ouro_utils.machine_json(intent).encode("utf-8")[:5]
+        assert audit_path.read_bytes() == b"    \n", "the half that landed is a blank line"
     else:
         assert _events(tmp_path) == [intent]
 

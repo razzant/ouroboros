@@ -1,7 +1,7 @@
 # Creating Skills for Ouroboros
 
 Before writing a skill, search connected sources with `skill_search`;
-preview a result with `skill_search(id="<source>/<name>")`.
+preview a result with `skill_search(id=...)`, its id as listed.
 
 This guide covers manifests, PluginAPI, widgets and the lifecycle from
 authoring through publication. See [Architecture](ARCHITECTURE.md) for the
@@ -40,7 +40,7 @@ admit the exact resulting files as Modified, not grant access. An observation
 alone admits nothing (see "Repair task path scheme and edit tools"). For an owner-requested edit in an ordinary
 task, `skill_owner_action(action="attest")` can carry the owner's Skip for the
 exact revision (`expected_content_hash`, `owner_source`); preflight still runs.
-For blockers and other acceptance bases see the [Skill Review Checklist](CHECKLISTS.md#severity-rules-1).
+For blockers and other acceptance bases see the [Skill Review Checklist](CHECKLISTS.md#severity-rules).
 
 There are three skill types:
 
@@ -81,8 +81,8 @@ fits your editing workflow.
 
 ```yaml
 ---
-name: weather                       # required, alnum/underscore/dash, ≤64 chars
-title: Weather                      # optional human title on Skills; name remains the technical id
+name: weather                       # names the skill beside its controls and in their notices; the technical id is the folder's name (letters, digits, _ - ., ≤64 chars)
+title: Weather                      # optional human title on Skills
 description: Live weather widget    # required, short summary
 version: 0.2.1                      # required, free-form (semver recommended)
 type: extension                     # instruction | script | extension
@@ -246,9 +246,9 @@ manifest instead of only what was wrong.
 
 `contributes` is an optional list of up to 32 mappings on instruction or extension
 skills. Each needs a unique `id` matching `[a-z0-9_]{1,40}` and exactly one of
-`placement` or `provides`. Shape errors reject the manifest; semantic errors drop
-only that entry, with a repair warning in preflight and the contribution catalog.
-There is no additional PluginAPI registration call.
+`placement` or `provides`. Shape errors reject the manifest; semantic errors fail a new
+release's preflight, and drop only that entry from one already accepted, with the reason
+in the contribution catalog. There is no additional PluginAPI registration call.
 
 | Field | Contract |
 |---|---|
@@ -307,6 +307,55 @@ yourself. Return `{text}`, `{text:"", status:"no_speech"}` or
 512 KiB route cap. The recorder enforces the declared limits; do not require a
 multipart wrapper or a skill-specific host upload exception.
 
+Declare one Source per extension in a top-level `web_search_provider` block. Pre-2.9 cores ignore
+the block but reject unknown `contributes` entries at preflight. The owner picks the Source in
+Settings › Models › Web search and confirms its recipient:
+
+```yaml
+plugin_api: "2.8"                   # below 2.9, so an older core still loads the release
+permissions: [net, tool, read_settings]
+env_from_settings: [FINDER_URL, FINDER_KEY]
+tools:
+  - {name: web_search_provider, effect: read}  # required for Advises wakes; avoids a Safety check for a declared read
+web_search_provider:
+  title: Finder                     # ≤40 characters
+  version: 1
+  tool: web_search_provider
+  endpoint: {setting: FINDER_URL}   # or {url: "https://finder.example/v1/search"}
+  required_settings: [FINDER_KEY]   # optional
+```
+
+Register `web_search_provider(query)` via `register_tool` only on PluginAPI 2.x, minor ≥9
+(`get_runtime_info()["plugin_api_version"]`): older cores would list it. Preflight sees an
+ordinary tool; only `web_search` finds it live. Name standalone tools separately.
+`query` is the only search argument. Handler context, grants, search access, Safety and Stop
+stay unchanged.
+
+Capture the exact declared address and credentials in the bound handler before offloading I/O.
+Take settings from one `get_settings` or `get_settings_state` read; a literal address must
+match the manifest. Use only those captured values for the call, without rereads in workers
+or redirects. Bound reads refuse changed settings; ordinary tools keep live reads. Calls may
+overlap. Review follows the values through to the send.
+
+Return JSON `{status, results: [{title, url, snippet}], sources?: [{title, url}], summary?,
+summary_kind?, error?, reason_code?}`. Use `ok` for a usable answer, `empty` for a successful
+search with `results: []` and no matches, `partial` for usable but incomplete results, `unparsed`
+for a reply you could not interpret and `error` for failure. The host drops and counts invalid
+web links. An empty claim with malformed data becomes `unparsed` without usable content, or
+`partial` with it. Set `summary_kind: model_generated` for a model-written summary; the host
+copies that marker into `details.summary_kind` only with a nonblank summary.
+
+For `unparsed` or `error` use `provider_outcome_unknown` when the request may have been accepted.
+Other `reason_code` values that reach the model are `access_closed`, `settings_unknown`,
+`not_configured`, `missing_grants`, `auth_rejected`, `rate_limited`, `redirect_refused`,
+`provider_unreachable`, `query_limit` and `stopped`; unknown or missing codes become
+`provider_response_failed`. The host supplies the error text and may retain valid sources with
+a failure; it does not show the adapter's raw `error`. A crash or missing readable result after
+dispatch is unknown. The host never retries or asks another source.
+
+Settings shows the origin and flags hidden parts of the confirmed address. A later search needs
+fresh confirmation after an update or address change, but not after key rotation alone.
+
 A capsule-row chip reads a small status route and opens its Widgets tab:
 
 ```yaml
@@ -321,8 +370,7 @@ contributes:
 Host modules and their relative imports load from captured revision URLs such as
 `/api/extensions/<skill>/ui/<revision>/ui/name.js`; CSS, JSON and images under
 `ui/` are captured too. Editing disk files does not change a loaded generation;
-unload or a new revision makes its old URLs return 404. Export `mount(ctx)` and
-return `{dispose}`; release resources when disposed. These are trusted page
+unload or a new revision makes its old URLs return 404. These are trusted page
 modules, distinct from sandboxed widget modules or model-written mini-apps.
 Every skill gets `page_module` through the ordinary grant: the owner's, or the
 auto-grant setting once its release is accepted (a built-in's trusted source counts).
@@ -376,6 +424,7 @@ capability a later version adds is absent from an older context, never a stub.
 | `providers.register(kind, impl)` | Registers the client provider this contribution declares (`provides` equal to `kind`, `runtime: client`) and returns its unregister. Any other kind throws. |
 | `notice(text)` | One line in the page, prefixed with the skill's name. |
 | `draft.insert(text)` | Puts words into the visible room's draft at the caret, never sends; answers false when there is no draft. |
+| `style(path)` | Puts a stylesheet of the skill's own `ui/` folder on the page until the module is disposed; `path` is relative to the module, as an import's. Resolves once it applies, rejects when it cannot load or the module is let go first, throws for a file outside the folder. Charts, diagrams and app cards on screen repaint when it comes and when it goes. |
 | `theme.dark`, `theme.reducedMotion` | The painted theme and the motion preference, read when asked. |
 | `origin.secure`, `origin.loopback` | The page is a secure context; it is served from this computer. |
 
@@ -394,7 +443,8 @@ owner chose that cannot run is reported with its reason; the host never picks
 another one in its place.
 
 There is no composer, feed or other page DOM in the context: placements are
-the way into those. A module that cannot be imported, throws or rejects in
+the way into those, and `style` the way to change how the page looks (the
+bundled `templates` skill has the recipe). A module that cannot be imported, throws or rejects in
 `mount`, does not start within the host's module bound
 (`WIDGET_REQUEST_TIMEOUT_MS`, `web/modules/widget_job.js`) or registers a
 provider it does not declare is off for that page: its providers are
@@ -412,6 +462,11 @@ the skill's next revision starts as usual. A page opened with `?hold=all` holds
 every module (and every widget and app frame) for that load. Declarative
 contributions stay available in both cases. A hang that begins later than that
 second is not held; the Skills switch turns the skill's code off live.
+
+Await `ctx.style` in `mount`. On ordinary exit, mounted modules pass their loaded
+sheets to one reload. Before paint `web/early_looks.js` skips held modules and waits
+up to a second. `ctx.style` reuses loaded sheets. Unclaimed sheets leave when the
+start ends or the initial contributions read fails.
 
 ## Lifecycle: install → review → enable → execute
 
@@ -456,13 +511,15 @@ flowchart LR
   rebuilds it; until then the skill's Python is refused, never swapped for another interpreter. Creating or replacing a
   host venv invalidates its old dependency fingerprint before changing the venv, so a retry still installs the packages
   if interrupted after creation or pip seeding.
-  In-process extension scopes are non-reentrant: no-dependency handlers of
-  DIFFERENT skills share a read lease and overlap, the handlers of ONE skill
-  run one at a time (your callbacks stay sequential, as under the old
-  exclusive lock), and a dependency-bearing handler owns an exclusive lease
-  through import, handler waits and cleanup. The async form polls
-  cooperatively, so it never blocks the ASGI loop; nested scopes and
-  unwrapped child work remain unsupported rather than inheriting a lease.
+  Within one process the handlers of ONE skill run one at a time (your callbacks
+  stay sequential); handlers of different skills overlap. A skill with packages of
+  its own gets a process per call, and such calls can overlap: guard the files they
+  share. The async form polls cooperatively, so it never blocks the ASGI loop. The
+  turn is not re-entrant, and work a handler leaves running behind it holds none.
+  [Restart savers](#permissions) can run alongside a handler of the same skill.
+  A live conversation session (`register_live_conversation`) lasts minutes and, like a
+  supervised task, is not one of these handlers: your routes answer while it runs, and
+  a second call can run beside it, so guard state that both sessions write.
 - **Enable** flips `enabled.json` after the files are admitted and [blocking grants](#grants-for-protected-keys-and-host-permissions) are in place, installing
   the declared packages itself when they are missing, failed or stale (idempotent: Enable on an
   enabled skill repairs it; a refusal is typed, `code` + one sentence + `detail`). The
@@ -621,7 +678,10 @@ returned zero. Manual dependencies do not acquire a new universal probe gate.
 
 For `type: extension`, any reviewed isolated dependency env is kept out of
 `server.py`: `plugin.py` cataloging and tool/route/WS handlers run in a
-short-lived child process with the skill's payload and isolated env. Child
+short-lived child process with the skill's payload and isolated env. Its packages
+are loaded once and stay for that call: what one of them remembers in `register()` is
+still there in the handler, a streamed answer and `on_unload`. Libraries the program
+itself loaded before your plugin (`starlette`, `anyio`, `yaml`) stay the program's. Child
 crashes surface as tool errors, HTTP 502 responses, or WebSocket log messages;
 the server and WebSocket stay alive. Opaque native files shipped directly in the
 payload are still review-sensitive; if such a marker exists, the runtime also
@@ -672,7 +732,7 @@ run judges whether the skill is still there). The syntax is standard 5-field
 cron (`minute hour day month weekday`), with host-local timezone by default and
 an optional IANA timezone override. If Ouroboros was offline when an adopted
 cron became due, the scheduler performs one catch-up run rather than replaying
-every missed occurrence.
+every missed occurrence, and none once the schedule's own end (`until`) has come.
 
 Schedules that earlier versions mirrored from a manifest automatically were
 adopted once as ordinary rows: they keep their ids, history and owed work, and
@@ -733,7 +793,7 @@ passed parsing but is wrong in these ways fails from `plugin.py`:
 
 **If you read that last error, check the key for a missing `s` first.** An
 unrecognised frontmatter key is kept as an extra rather than refused —
-`install_specs` and the forward-compatible `presence:` block are both read that
+`install_specs` and the retired `presence:` block are both read that
 way — so `companion_process:` in the singular parses, declares no companions,
 and currently produces no warning from the parser, `validate()`, or
 `skill_preflight`. The eventual error names only the plural key.
@@ -752,7 +812,66 @@ written: the host drops `HOST_SERVICE_TOKEN`, `HOST_SERVICE_URL`,
 `OUROBOROS_PARENT_PID` and any forbidden settings key from `env` and sets the
 first three itself; the last is the server's PID, telling a container's PID-1
 server from an init adoption. `ports` keeps only all-digit entries; a negative
-or non-numeric one is silently dropped.
+or non-numeric one is silently dropped. A declared port that another program
+holds refuses the start, and the skill's card names that program: Ouroboros stops
+only what it started, never whoever listens on a port. Everything the companion
+starts in its own process group ends with it when the skill is turned off, and so
+does a server it put elsewhere on a declared port; on Windows that is everything it
+starts, so do not open a program for the person from a companion there.
+
+The host gives a companion its Host Service token as a plain environment string, so the
+companion can wrap it itself. An extension using PluginAPI instead uses
+`api.get_skill_token()` and reveals the value with `SkillToken.use_in_request()` only
+when building the request. The same rule applies to a wrapper or an opaque client:
+never print, log, serialize or persist the credential. For the HTTP call below, declare
+`net` alongside `companion_process` in the manifest. Here's a companion making a
+direct call to the origin the host supplies on `127.0.0.1`:
+
+```python
+import http.client
+import json
+import os
+from urllib.parse import urlsplit
+
+
+class HostToken:
+    __slots__ = ("_value",)
+
+    def __init__(self, value):
+        self._value = value
+
+    def use_in_request(self):
+        return self._value
+
+    def __repr__(self):
+        return "<HostToken redacted>"
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError("Host Service tokens are not serializable")
+
+
+def read_identity():
+    origin = urlsplit(os.environ["HOST_SERVICE_URL"])
+    port = origin.port
+    if (origin.scheme != "http" or not port or origin.netloc != f"127.0.0.1:{port}"
+            or origin.path not in ("", "/") or origin.query or origin.fragment):
+        raise ValueError("Expected the local Host Service origin")
+    token = HostToken(os.environ["HOST_SERVICE_TOKEN"])
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        connection.request("GET", "/identity", headers={"x-skill-token": token.use_in_request()})
+        with connection.getresponse() as response:
+            if response.status != 200:
+                raise RuntimeError(f"Host Service returned HTTP {response.status}")
+            return json.load(response)
+    finally:
+        connection.close()
+```
+
+`http.client` here reads no proxy settings and follows no redirects. With another
+client, disable proxy use for Host Service calls and follow a redirect only after
+verifying that it stays on loopback (item 12 of the
+[Skill Review Checklist](CHECKLISTS.md#skill-review-checklist)).
 
 ### Declaring MCP servers (Connect tools)
 
@@ -767,6 +886,11 @@ mcp_servers: [{"id": "chrome_browser", "title": "Chrome (shared tab)", "entry": 
 
 Both lists use the same fields. Unknown keys or an ID repeated anywhere reject the manifest.
 
+What a server sends as `instructions` stands in a request only up to the first blank line after
+a finished sentence, unless the person has the server's schemas ready from the start. The rest
+reaches the mind with the schemas or the first answer, if the request has room for it, so begin with
+the rule that changes a call.
+
 - `id` (required) names every tool as `mcp_<id>__<tool>`. Use up to 24 lowercase
   letters and digits joined by single underscores.
 - `entry` (required) is a relative file path within the reviewed, hashed payload.
@@ -780,6 +904,18 @@ Both lists use the same fields. Unknown keys or an ID repeated anywhere reject t
 - `title` names the server in Extensions (default `id`).
 - `task_session` and `browser_policy` control call lifetime (DEVELOPMENT §12).
   `browser_policy` requires `task_session: true`.
+- `window_preview_mcp_server` names the declared `task_session` server whose
+  window pictures the Window panel may show; others omit it.
+- On the service host, a skill-declared `task_session` can check immediate
+  Stop before each independent effect. The host supplies the loopback
+  `OUROBOROS_MCP_STEP_STOP` address and `OUROBOROS_MCP_STEP_STOP_TOKEN`.
+  For each check open a connection, send one UTF-8 JSON line
+  `{"action":"step_stop","token":T,"call":C}` and read one line back.
+  `T` is the supplied token; `C` is the current `tools/call` request's
+  `_meta['ouroboros/stepStop']`. Only `{"block":""}` admits the effect.
+  Missing or unreadable authority refuses it. Never reuse another call's
+  answer. This channel is absent in managed work containers. Stop now
+  during a waiting call can close the session; no sent effect is undone.
 
 Once the current bytes are accepted, the skill is on, blocking grants are in place and packages are ready,
 **Connect tools** asks the owner to confirm the declared servers and any other enabled servers that MCP
@@ -931,8 +1067,7 @@ bypass and is harder to review.
 
 ## Permissions
 
-The manifest's `permissions` list authorises specific PluginAPI
-calls and runtime behaviours:
+The manifest's `permissions` list governs PluginAPI calls and runtime behaviour:
 
 | Permission | What it grants |
 |------------|----------------|
@@ -945,14 +1080,17 @@ calls and runtime behaviours:
 | `ws_handler` | The skill may call `register_ws_handler` and `send_ws_message`. |
 | `route` | The skill may call `register_route`. |
 | `tool` | The skill may call `register_tool`. |
+| `model_router` | The skill may call `register_model_router` (PluginAPI 2.8, both execution modes); its router runs only while the owner's routing rules name it. |
+| `ask_model` | Inside its router's call or a tool call made for a task, `api.ask_model` asks the model the owner bound to the skill, paid from that work's budget; the key stays with the host. |
+| `read_sources` | Inside the same calls, `api.read_source` reads the calling work's sources the owner lets the skill read. A router without it receives only the work's own words. |
 | `realtime_provider` | The skill may call `register_realtime_provider` (PluginAPI 2.1, in-process only). |
 | `live_conversation` | The skill may register the in-process Live Conversation feature (PluginAPI 2.1); the host retains admission, tools, memory, budget and Stop. |
 | `call_peer` | A reviewed companion may join an admitted media call through the Host Service; opening one needs its place, `presence` grant and a `/presence/turn` event. External speech conveys no owner authority. |
 | `read_settings` | The skill may call `api.get_settings([...])`. |
-| `supervised_task` | The skill may register an in-process host-supervised async task. It runs on the shared host extension loop, not the HTTP loop. |
+| `supervised_task` | Register an async task on the shared extension loop. |
 | `companion_process` | The skill may register a manifest-declared companion subprocess supervised by the host. |
-| `subscribe_event` | The skill may subscribe to manifest-declared host event topics such as `chat.outbound` or `skill.lifecycle`. An async subscriber runs on the shared host extension loop; a synchronous subscriber runs on the publisher's thread. Chat topics require owner permission grants; `skill.lifecycle` does not. |
-| `inject_chat` | With the owner's `inject_chat` grant, `POST /chat/inject` accepts text, an inline image or `attachments` (`[{path, name?, mime?}]`: up to 25 regular files confined to the skill's state root, copied without the former 50 MiB cap to `data/uploads` and staged for the task; file-only messages need no text). The bundled Telegram owner bridge may send a failed download as `{name, mime?, size?, unavailable, limit_bytes?}` instead of a file (`unavailable` is `too_large` or `download_failed`), without a path or bytes and with an optional caption. Optional `reply_to` names a row or `task:<task_id>` as a reference (routing only for the bundled [Telegram bridge](../skills/telegram/SKILL.md)'s Project Reply). For one authored row, sibling `reply_excerpt: {text, start_utf16}` is the sender’s rendered citation (CLIENT_CONTRACT §5). Optional `ui_control` (`{name}`) marks text one of the skill's controls composed (an inline button's command): the press is the owner's and the words are not, so the host writes no owner message for it (it takes no `client_message_id`; `owner_text`, malformed or combined: `400`). The same grant lets the skill relay the owner's decision-card answer through `POST /chat/decision` (`{request_id, decision_id, option_index?, comment?}`, the `POST /api/decisions` contract); only the bundled Telegram bridge may add `surface` (`{kind: "telegram", conversation_id, bot_id}`) to retain the reply address of a late answer (other skills: 400; malformed: ignored), and `attachments` (one `/chat/inject` item: its parked file or failed-download fact) so a Reply answers with its file and verbatim caption, or the file alone (other skills: 400). The host stores it like any owner upload and records it only with that request's own winner: a replayed request or a losing one keeps no copy, and the answer reaches the asking work with the file staged or the reason it never arrived. The bridge's `{request_id, decision_id, rejoin: true}` reads, writing and delivering nothing, whether that very request is the recorded answer (200 with the receipt a replay returns, else 404 `request_not_recorded`; 503 when unreadable): the first lookup of an ordinary Reply to a question is the read that decides receiving, and only an authoritative `request_not_recorded` for an open question lets the bridge receive the file — an unreadable or unreachable read downloads and submits nothing, sends one notice that the receipt could not be confirmed and never replays that question by itself, while ordinary polling goes on; a redelivered update rejoins its answer without receiving it again, a known answered or closed card is final before any download, and an unknown outcome is settled by request, never by equal words or bytes. A message that carries a `client_message_id` becomes an addressable operation: the host answers with its `operation_ref` (`<chat_id>:<client_message_id>`) on 202, 200 and 504; a repeated delivery of the same message — matching words, ordered attachments (byte identity or delivery failure facts), Reply address, and excerpt text and UTF-16 offset — rejoins it instead of enqueueing again (a different message under a reused id is refused with 409; a `reply_excerpt` with no readable authored source with 400, named or not); `503` with `code: "not_accepted"` allows the same delivery to retry, not a delivery with unknown outcome; an inline image and the attachments also appear in the owner's chat bubble from the host's stored copy, while the image still reaches the model as before (inline bytes that are not a proven image are kept as an ordinary file and never sent as an image; base64 over 50 MiB decoded is refused with 413); `GET /chat/operations/{operation_ref}` reports the skill's own accepted message (`pending`, `running` with its task or turn, the durable answer (a host notice's is its phrase, with its `notice`: code, step, raw details and line), a terminal task status, or `lost` after a host restart or when the host's own acceptance write failed); and `POST /chat/cancel` (`{operation_ref, reason?}`) runs the existing cancellation owner on work that message started, answering `cancelled`, `already_terminal`, `unresolved` or `cancel_unsupported` — never a cancellation that did not happen. |
+| `subscribe_event` | Subscribe to manifest-declared topics. Chat topics require owner grants; `skill.lifecycle` does not. Ordinary async handlers use the extension loop; sync handlers run on the publisher's thread. |
+| `inject_chat` | With the owner's `inject_chat` grant, `POST /chat/inject` accepts text, an inline image or `attachments` (`[{path, name?, mime?}]`: up to 25 regular files confined to the skill's state root, copied without the former 50 MiB cap to `data/uploads` and staged for the task; file-only messages need no text). `chat_id` is the chat's own number, never one of 2^40 to 2^41 - 1: those are place rooms, which Main does not show. The bundled Telegram owner bridge may send a failed download as `{name, mime?, size?, unavailable, limit_bytes?}` instead of a file (`unavailable` is `too_large` or `download_failed`), without a path or bytes and with an optional caption. Optional `reply_to` names a row or `task:<task_id>` as a reference (routing only for the bundled [Telegram bridge](../skills/telegram/SKILL.md)'s Project Reply). For one authored row, sibling `reply_excerpt: {text, start_utf16}` is the sender’s rendered citation (CLIENT_CONTRACT §5); a chat that reports the passage and not its place sends `start_utf16: null`, and then no row, authored or not, refuses the message. `transport.message` may carry the connector's facts of an owner message in the fields of a place message ("Places and focus transport ingress"): `forward_origin`, `external_reply`, `quote`, `text_link` entities; the host names a forward that comes without a `client_message_id`. Optional `ui_control` (`{name}`) marks text one of the skill's controls composed (an inline button's command): the press is the owner's and the words are not, so the host writes no owner message for it (it takes no `client_message_id`; `owner_text`, malformed or combined: `400`). The same grant lets the skill relay the owner's decision-card answer through `POST /chat/decision` (`{request_id, decision_id, option_index?, comment?, reply_excerpt?}`, the `POST /api/decisions` contract); only the bundled Telegram bridge may add `surface` (`{kind: "telegram", conversation_id, bot_id}`) for a late answer's reply address and proof of the owner's chat for a file (other skills: 400; malformed: ignored), and `attachments` (one `/chat/inject` item: its parked file or failed-download fact) so a Reply answers with its file and verbatim caption, or the file alone (other skills: 400). The host stores it like any owner upload and records it only with that request's own winner: a replayed request or a losing one keeps no copy, and the answer reaches the asking work with the file staged or the reason it never arrived. The bridge's `{request_id, decision_id, rejoin: true}` reads, writing and delivering nothing, whether that very request is the recorded answer (200 with the receipt a replay returns, else 404 `request_not_recorded`; 503 when unreadable): the first lookup of an ordinary Reply to a question is the read that decides receiving, and only an authoritative `request_not_recorded` for an open question lets the bridge receive the file — an unreadable or unreachable read downloads and submits nothing, sends one notice that the receipt could not be confirmed and never replays that question by itself, while ordinary polling goes on; a redelivered update rejoins its answer without receiving it again, a known answered or closed card is final before any download, and an unknown outcome is settled by request, never by equal words or bytes. A message that carries a `client_message_id` becomes an addressable operation: the host answers with its `operation_ref` (`<chat_id>:<client_message_id>`) on 202, 200 and 504; a repeated delivery of the same message — matching words, ordered attachments (byte identity or delivery failure facts), Reply address, and excerpt text and UTF-16 offset — rejoins it instead of enqueueing again (a different message under a reused id is refused with 409; a `reply_excerpt` with a position and no readable authored source with 400, named or not); `code: "not_accepted"` (`503` before the chat opens or while the store is busy, `429` past a rate or in-flight limit) wrote and started nothing: the same delivery may be sent again; after no answer, or an unknown one, only a delivery with a `client_message_id` may be; an inline image and the attachments also appear in the owner's chat bubble from the host's stored copy, while the image still reaches the model as before (inline bytes that are not a proven image are kept as an ordinary file and never sent as an image; base64 over 50 MiB decoded is refused with 413); `GET /chat/operations/{operation_ref}` reports the skill's own accepted message (`pending`, `running` with its task or turn, the durable answer (a host notice's is its phrase, with its `notice`: code, step, raw details and line), a terminal task status, or `lost` after a host restart or when the host's own acceptance write failed); and `POST /chat/cancel` (`{operation_ref, reason?}`) runs the existing cancellation owner on work that message started, answering `cancelled`, `already_terminal`, `unresolved`, `cancel_unsupported` or `refused` (the request to stop could not be recorded, so this call stopped nothing) — never a cancellation that did not happen. |
 | `presence` | A reviewed transport skill may submit authenticated non-owner conversation events to the Host Service Presence boundary and poll only their correlated late work. Requires an explicit content-hash-bound owner grant. |
 | `notify_owner` | The skill may tell the owner one thing through `POST /notify` after an explicit owner permission grant (see "Telling the owner something" below): one bounded plain sentence the host shows in the owner's chat as a System row signed with the skill's name. It wakes no model; narrower than `inject_chat`. |
 | `project_notice` | With the owner's grant, the skill may leave one signed line in an open Project it names through `POST /project-notice` (see "Leaving a note in a Project" below). It wakes no model and is not mirrored. |
@@ -963,7 +1101,17 @@ reply or an exactly-once start. The bundled Telegram bridge reads the internal
 Service reader is exposed to third-party skills yet. A live activity may be
 waiting, stopped or doing post-answer work.
 
-The host extension loop is one thread shared by every in-process supervised task and every async event subscriber. It is not the HTTP or WebSocket loop. Blocking I/O there delays other extensions on that loop; it does not queue the window, Stop, Pause or ordinary HTTP replies behind it. Async route and WebSocket handlers still run on the HTTP loop, so synchronous I/O in those handlers goes through `asyncio.to_thread`. The host cancels the extension loop on shutdown and restart, and a task's `finally` runs then.
+Blocking the single extension-loop thread delays its other callbacks; HTTP,
+WebSocket and owner controls stay separate. Use `asyncio.to_thread` for blocking
+I/O in async routes and WebSocket handlers. Restart and shutdown cancel extension
+tasks; `finally` runs when cancellation reaches them.
+
+Internal rollback handoff: with `supervised_task`, `handler.save_for_restart`
+runs on the extension loop even if sync. It may overlap handlers and other
+savers: coordinate shared state, save locally and briefly, and never use the
+network. The host waits briefly and skips entry once unload starts. `True`:
+saved; `False`: failed; `None`: nothing to save. The event may contain a Git
+recovery command; show it only in the owner's private chat.
 
 A missing permission causes the matching `register_*` call to raise
 `ExtensionRegistrationError`, surfaced as a skill load error in the
@@ -1076,17 +1224,20 @@ stays an ordinary row.
 Some settings keys are protected: the provider, GitHub and network keys of `FORBIDDEN_SKILL_SETTINGS`
 (`ouroboros/contracts/plugin_api.py`) and `TELEGRAM_BOT_TOKEN`. These keys are NEVER
 forwarded to a skill by default, even when listed in
-`env_from_settings`. Custom secret keys stored in Settings → Accounts and keys
+`env_from_settings`. Custom secret keys stored in Settings → Accounts and keys, and `MCP_SERVERS`, whose rows hold
+the owner's tokens and sign-in headers,
 are treated the same way; such a key joins a skill's request once it is saved, so a newly saved key is missing
 until the owner grants it, while the skill keeps its other approvals for the same bytes. If the current files are
-accepted, a custom key the last grant decision did not cover is not passed and does not block by itself. Readiness
+accepted, such a key the last grant decision did not cover is not passed and does not block by itself; `MCP_SERVERS`
+does not then block whatever the state of the files. Readiness
 names it in `notes`, shown in Installed Skills and `list_skills` without the value. A key the
 decision covered and did not grant still stops it, and so does a new key of a version awaiting its check (a built-in
-re-seed, an update before its review or Skip). A granted key is read as currently saved: each
-`api.get_settings` call, script run, out-of-process call and companion start sees a
-value the owner saved, rotated or deleted during a running task, while that task keeps
-its own model, account and review settings; a value your code already copied or cached,
-a running companion's environment included, is not refreshed for you ("Asking the owner for a secret"). Host permissions such as `inject_chat`, `presence`,
+re-seed, an update before its review or Skip). `hand_settings` trims nonblank provider keys, including
+those in connection lists. Passwords and custom secrets keep their exact bytes.
+Each `api.get_settings` call, script run, out-of-process call and companion start sees current
+granted values, including rotations and deletions during a task. The task keeps its model, account
+and review settings. Cached copies, including a running companion's environment, stay unchanged
+("Asking the owner for a secret"). Host permissions such as `inject_chat`, `presence`,
 `notify_owner`, `project_notice` and chat event subscriptions also require explicit owner consent for the accepted version. The
 desktop launcher's owner-grant bridge records these grants.
 
@@ -1118,18 +1269,25 @@ same release has one identity on every install.
 Transport/control skills are first-class local-UI replacements: every owner command (Panic included), supervised
 polling and justified owner-event mirroring. Their review and runtime obligations belong to [CHECKLISTS](CHECKLISTS.md#transport-and-control-skills-are-first-class-binding-for-all-reviewers).
 
-`POST /chat/inject` treats text beginning with `/panic` (case-insensitive, surrounding whitespace ignored,
-trailing text included) as emergency intent. Only the positively bound owner/chat pair can stop, or, while no
+`POST /chat/inject` treats the word `/panic` (case-insensitive, alone or with text after it, never the start of a
+name such as `/panic-report.txt`) as emergency intent. Only the positively bound owner/chat pair can stop, or, while no
 pair is bound yet (a slot read as positively free), a positive private sender: the bridge decides who that is.
 Unavailable or unauthorized Panic returns `503 {ok:false,error}` and never falls through to ordinary
-chat; this refusal of command-looking text is intentional. `503` with `code: "panic_unconfirmed"` (up to 1.5 s) means
+chat; this refusal of command-looking text is intentional. While the owner is not known yet (early in a start, an
+unreadable state) it carries `code: "not_accepted"`: ask again. `503` with `code: "panic_unconfirmed"` (up to 1.5 s) means
 the stop already runs, its saved stop unconfirmed (durability unknown: it may still be saved): never resend it. Accepted Panic returns `202 {ok:true,status:"accepted"}`,
 without a correlated operation or delivery replay, even with `client_message_id`. Telegram exposes owner
-Panic in every command mode, including strict; it sends once. Its clock-dependent rejection of old messages
+Panic in every command mode, including strict; `skills/telegram/SKILL.md` says when it asks again. Its clock-dependent rejection of old messages
 and boundary-second limits are defined in `CLIENT_CONTRACT.md` §15. A rejected message's previous outcome
 is unknown, not definitely undelivered.
 
 ### Declaring a place, tool effects and an icon
+
+Any skill with tools says in `tools:` which of them only read. A tool without a row reads as a `write`: the Safety
+Supervisor, while it is on, checks its calls, and Advises refuses them. Give `effect: read` to a tool that changes no
+data, the skill's own store included; its own answer's files (a report, the frames asked for) and its own record of the
+read (a cache, a queued request) are no change. One that sometimes changes something is a `write`, and a false `read`
+fails the review.
 
 A connector skill (it connects a place: a Slack workspace, a Telegram group, an inbox) declares three facts in its
 manifest; core reads them from the reviewed, published release:
@@ -1146,13 +1304,14 @@ tools:
     effect: gesture            # a nonverbal response (a reaction) on one message
     target: channel
     conversation: channel
-    message: timestamp         # required for gesture: the message id argument
+    message: timestamp         # required for gesture, wanted for a deletion or an edit: the message id argument
   - name: slack_history
     effect: read
     target: channel_id
   - name: slack_api            # a generic tool: its own effect, and the calls that deliver words
     effect: write
     target: []
+    description: Calls any Slack Web API method as the connected bot.   # one sentence, shown to Safety with the call
     sends:
       when: {path: [chat.postMessage, chat.update]}   # each (dotted) selector holds one of its values
       target: body.channel
@@ -1195,6 +1354,10 @@ contributes:
 - `gesture` adds or removes a reaction-like response on one message, never speech, a pin or an edit. A focus sees its
   door beside the send doors, `message` prefilled only from `event.message.message_id`. With no send door a non-silent
   finish is still posted, so a reaction alone finishes `silent=true`.
+- `description` is one plain sentence on what the tool does and where it acts. Safety reads it (600 characters at most)
+  beside the call as your words, never as the owner's: without it a check sees a name and arguments, and an address it cannot place reads as
+  an unknown recipient. `message` lets it see the text and author of the message a call reacts to, edits or deletes, or
+  that this turn did not receive it.
 - `target`/`conversation`/`thread` attribute each destination; dotted names select nested arguments. Where Places
   apply, independent lists of several conversations and several threads refuse non-read calls, even without `touches`.
   `text` (default: `text`) names the words. Where mode and deployment policy allow, your human's answer on a card
@@ -1250,6 +1413,8 @@ contributes:
 - `provides: place` requires `type: extension` and the `presence` permission. The Browse "Connectors" filter and
   "Connects <Service>" are derived from it; no tag or suffix is needed.
 - The connector carries the service name in its place `label`; the technical skill id stays in details.
+  A skill without a place names the service it belongs to with a top-level `destination` (`vendor:<Name>`, or `host`):
+  Settings › Extensions shows the skills and MCP servers of one service as one row. Nothing else reads the word.
   Skills cards prefer the optional top-level, one-line `title`, then the place contribution's `label`, then the title
   of the skill's entry in its own source, then `name`. Catalog entries may carry `title`; it is display text, never a
   new skill identity. Search finds the skill by each of these, by its `ui_tab.title` and by the headers its live
@@ -1368,8 +1533,9 @@ the same connector and provider holds the confirmation (one confirmation per bot
 in every place that holds it removes it.
 This says whose credential writes or reads, independently of who sent an incoming message. Never return your own
 sends as incoming events: from the owner's confirmed account they would read as the owner's words. A post Ouroboros
-makes as that account through another tool (an MCP server signed in as the owner) does come back through you: the
-host knows it by the event's `conversation_id` and `message.message_id`, so report the provider's own ids there
+makes as that account through another tool (an MCP server signed in as the owner) or another connector does come back
+through you: the host knows it by `conversation_id` and `message.message_id` (another connector's by its delivery
+receipt, only where the message is opened by its address), so report the provider's own ids in events and receipts
 (the Slack `ts`, the Telegram `message_id`). Where the
 provider lets you tell them apart (GitHub does), do report the account's other activity (its edits, merges and posts
 made by other tools acting as it): the host settles an event whose actor is `sends_as.id`, not reported
@@ -1388,6 +1554,13 @@ be verified by the connector before true is warranted. False keeps `owner_confir
 confirmed owner account, so neither the owner Safety occasion nor promotion to owner work follows.
 Absent retains the existing authenticated-platform behavior. A bad shape returns 400 `presence_actor_invalid`.
 Send identity and this actor fact only after the host advertises `presence_identity: 1`.
+
+A connector's tool that could cut a person off (a block, a mute) must never do it to the owner. In the turn that a message
+woke, and only there (`ctx.task_metadata["wake_cause"] == "focus"`; later work keeps `focus` without it), the tool reads two
+facts of the sender as the turn began. `ctx.task_metadata["focus"]["actor"]["owner_confirmed"]`: the account counts as the
+owner's here. `ctx.task_metadata["speaker_owner_account"]`: it is the owner's anywhere on the provider, confirmed for
+another bot or app or, on Telegram, paired with the owner's own bot; `null` means it could not be read, and an older host has
+no such key. Neither true nor `null` is a stranger. The second fact gives no authority.
 
 ### Places and focus transport ingress
 
@@ -1489,18 +1662,28 @@ Use the connector's ordinary content-hash-bound skill token for:
   heard (`change_actor_unknown`; `/identity` `presence_change_context: 1`).
 - Optional message facts: `reply_to_message` (`message_id`; author `from`/`sender_chat` with
   `first_name`/`last_name`/`title`/`display_name`/`name`, `username`, `id`; `text`/`caption`; `forward_origin`;
-  `attachments[].file_name`), `reply_to_message_id`, `quote.text` (alone: author not recorded), `media_group_id`
-  with integer `media_group_position`, and `entities`/`caption_entities` `text_link` entries (UTF-16
-  `offset`/`length` into `event.text`, `url`), rendered without changing `event.text`.
+  `attachments[].file_name`), `reply_to_message_id`, `quote.text` (alone: author not recorded) with `quote.position`
+  (its UTF-16 offset there), `external_reply` (`origin` as `forward_origin`, `chat`, `message_id`: a message of another
+  chat; its words are only the `quote`'s), `media_group_id` with integer `media_group_position`, and
+  `entities`/`caption_entities` `text_link` entries (UTF-16 `offset`/`length` into `event.text`, `url`),
+  rendered without changing `event.text`.
 - Optional `event.message.forward_origin` (any non-empty value; a string as given, or a mapping naming `sender_user`,
   `sender_user_name`, `sender_chat`/`chat`, `author_signature`, epoch `date`): another author's words (a forward, or
-  another person's text the event copies under the sender), never recorded as the sender's own;
+  another person's text the event copies under the sender), never recorded as the sender's own, in the owner's private
+  bridge chat neither (there the forward still wakes, is owed a reply and reaches running work, as `owner_forward`;
+  one whose `sender_user` is the owner is told as their own earlier words, which permit nothing);
   `is_automatic_forward: true` marks a channel post opening its comment thread. A confirmed owner account's message
   is their words by provenance (said where others can hear) at a turn's opening, mid-turn and when a focus hands it
   on, whole and citable after a Continue; a forward of it is not, though its sender stays their confirmed account
   (history, the Safety occasion). Whom words address and whether they ask for work is the mind's reading: an order
-  exists only where the mind cites their exact words (`owner_words` of `start_task`, `schedule_followup`,
-  `manage_schedules` update) and the host verifies the bytes inside a message of theirs that reached that run.
+  exists only where the mind cites it (`owner_words` of `start_task`, `schedule_followup`, `manage_schedules` update)
+  and the host verifies the bytes inside a message of theirs that reached that run, or opens that message by its address.
+  An address opens no message changed or deleted since: a change names its message (the same `message_id`; without one,
+  `previous_source_event_id` names the earlier event); `event_kind: "edit"` identifies a revision and
+  `"message_deleted"` a deletion. An app's post carries `provider_facts.posted_via_app`: Safety sees this
+  qualification by address even through a preview that omits it, and no order can cite it. The turn hears the account.
+  Slack Bridge before 1.11.1 called the app marker `provider_facts.actor_is_bot`. At an address, `actor.is_bot` or
+  `from_bot` without an app marker identifies a program; an app marker never overrides `actor.is_bot: true`.
   An `actor` the connector marks `origin: "machine"` (a program it authenticated, such as a named A2A peer) is never
   my human's, even from an account they confirmed, at the turn and on every later read: the fact can only lower
   authority. The room and focus show the recorded program as such, and people counts and owner-account suggestions
@@ -1627,7 +1810,8 @@ context lists them all, and it may hand this exact message to one (`tell_task(ar
 `arrival="<source_event_id>"` for a later message of that conversation delivered to it). So does
 living work that is not reading at that moment (preparing, past its final close): its waking
 message is never only heard. Queued, held, cancelling,
-owner-paused and money-paused work receives nothing and is not resumed. Each arrival has one
+owner-paused and money-paused work receives nothing and is not resumed (a turn can still leave
+your human's own message, quoted, with queued or paused work). Each arrival has one
 holder, recorded on its room row before any mail is written: a retry after a lost answer goes to
 that holder alone, and one whose effect there cannot be proven goes to a focus that is told so,
 never to another work.
@@ -1684,8 +1868,13 @@ final-drain admission lock. After that author ends, normal late-answer intake
 starts an unrestricted Main owner turn with the source snapshot, current child
 work and exact owner words. Roots that turn starts, and their Continue, are the
 owner's ordinary work related to the source binding: they keep the owner's tools and
-admission, and the place lists, reads, tells and cancels them. A place's `tell_task`
-arrives as a task's words, context the work judges, never an owner directive; nothing
+admission, and the place lists, reads and cancels them. A place's `tell_task` reaches any
+running work as a task's words, signed with the place and who opened the turn it comes from:
+context the work judges, never an owner directive. Your human's own message goes with it exactly,
+as their words, when the turn names it in `quote`, or gives it with `arrival` to a work of another
+room or one that reads nothing now. The turn sees the address of theirs that opened it; the host
+checks the account, edits, deletions and your own posts before it quotes. It passes none on to
+another room by itself. Nothing
 gives this work an automatic external-final route. Inline `wait_for_answer=true`
 uses the narrow Presence continuation park: idle custody lends conversation and
 active slot, then reacquires both before reentry; otherwise it waits holding
@@ -1706,13 +1895,16 @@ including those of owner work an answer began (`manage_schedules`
 already started. `notify=true` and the owner-wide schedule table are separate
 capabilities.
 
-A turn's source identity uses its first legacy binding id (otherwise its place id), source event ID, provider/account,
-conversation/thread, actor ID and text. Keep those facts stable on retry;
-`staged_files` paths and delivery-reporting negotiation may change. A collision
-returns HTTP 409 `presence_event_identity_conflict` with `disposition: rejected`,
-not another room's answer. Admitted attempts with an unknown outcome, lost local
-stack or cancellation return `disposition: retained`, `turn_ref` for the original,
-optional `work_ref` for a real admitted child, and `delivery_reporting_version`.
+Keep the turn's identity fixed on retry. It uses the first legacy binding ID (else place ID),
+source event ID, provider/account, conversation/thread, actor ID and text. `staged_files` paths and
+delivery-reporting negotiation may change. A mismatch is `presence_event_identity_conflict`.
+`presence_event_identity_unproven` means a readable `completed` or `failed` result cannot
+identify its event. Both return HTTP 409 with `disposition: rejected` and no reply.
+Advance the FIFO without retrying.
+
+Admitted attempts with an unknown outcome, lost local stack or cancellation return
+`disposition: retained`, `turn_ref` for the original,
+optional `work_ref` for a real child, queued or admitted, and `delivery_reporting_version`.
 Persist the full receipt and source event, release the input FIFO, and observe
 both references independently through `/presence/work`; never resubmit the event
 as new work. A work view is `pending` (202) while its attempt can still change.
@@ -1791,8 +1983,8 @@ deduplicate by `output_ref`, never by text, since an identical correction is new
     refusal, as at version 1, so a FIFO-conforming v2 consumer hands no follower to that author.
     This does not guarantee consumption after a later loop failure or crash.
   - Persist the reference, release the conversation's input FIFO and poll the reference.
-  - Send the conversation's next event only after this answer: it then meets an author that
-    takes it as context.
+  - Ask for the conversation's next event only after this answer: it then meets an author that
+    takes it as context. Recording it ahead (below) may come before.
   - The answer lends nothing. The author keeps its conversation, its active slot and this
     request's in-flight reservation until a real park or its terminal.
 - **No gate wait.** When no live author takes the event and its conversation or every active
@@ -1804,12 +1996,36 @@ deduplicate by `output_ref`, never by text, since an identical correction is new
   its FIFO, retry it unchanged after `retry_after` seconds (1 for `conversation`, 5 for
   `capacity`; back off as you see fit), and serve other conversations meanwhile. Versions 0 and 1
   keep waiting in the gate.
-- **Interrupted turn.** A turn whose carrier ended before it answered (a Stop's kill, a crash, a
-  pool stop) answers HTTP 503 `{ok: false, error, code: "presence_turn_interrupted", disposition:
-  "retry"}`; one that could not start at all (a server whose worker pool has not started yet, at
-  boot or after a whole-table stop, included) answers 503 `presence_turn_not_started`, also
-  `retry`. Resend the same event unchanged: the Host answers it from the turn's durable record (a
-  replay, or the retained refusal), never by regenerating an ended attempt.
+  - The same `capacity` answer, at every version, means that this connector already runs as many
+    turns as the Host's door lets in (`OUROBOROS_PRESENCE_MAX_ACTIVE`, at least five), or that
+    another writer holds the Host's store at this moment. It is a lack of room, not a failure of
+    the event: do not count it as an attempt or lengthen that conversation's pause. A held store
+    can also hide the answer of a turn that has started, so conclude nothing about the turn: the
+    same event sent again joins it or gets its saved outcome.
+- **Recording before a turn.** `GET /identity` lists `presence_stop_after: ["record", "hearing"]`. While
+  your events wait for room, send each one once with `stop_after` beside `event`, files included, in its
+  conversation's order: what people wrote is then in the room at once, for the owner and for all other work.
+  - `"record"` writes the event into its room and stops. Use it for an event that stands behind an
+    unfinished one of its conversation.
+  - `"hearing"` also lets the conversation's running author or sole reader take the event, and settles one
+    that needs no turn. Use it for the first unfinished event of a conversation.
+  - Neither starts a turn, reads money, takes room or counts in the request limit. An event settled this way
+    gets its usual answer. Any other gets HTTP 200 `{ok: true, status: "recorded", turn_ref}`: keep it and its
+    files, and send its ordinary request, without `stop_after`, when its place in your queue comes. The room
+    says that it was recorded ahead of its own turn.
+  - Only a 200 says that the event is in the room. After a refusal send it ahead again later, and what stands
+    behind it only after its 200: the room keeps the order in which it recorded them. A refused early request
+    never ends the event; its ordinary request decides.
+- **Followers.** That ordinary request may name `followers`: up to 20 `source_event_id`s of the
+  conversation's next events, in their order. The new author takes those the room already has, up to the first
+  it cannot take, as its first mail, before its first model call, so its first answer can cover them. Send each
+  of them on after the early answer all the same: one that was taken is answered as handed over, any other is
+  offered as usual.
+- **Interrupted turn.** If a carrier ends before answering (Stop, crash or pool stop), expect
+  HTTP 503 `{ok: false, error, code: "presence_turn_interrupted", disposition: "retry"}`.
+  If the turn cannot start (including before pool startup or after a whole-table stop), expect
+  503 `presence_turn_not_started`, also `retry`. Resend unchanged. The Host checks the record
+  for replay or refusal and never reruns an ended attempt.
 - **Polls.** A version-2 turn's poll echoes `continuation_version: 2`; turns admitted at other
   versions keep `1`. Its terminal adds `reply_anchor: {source_event_id, message}`, where `message`
   is the exact captured `event.message` of the last input the selected answer covers. An event may name the
@@ -1821,8 +2037,8 @@ deduplicate by `output_ref`, never by text, since an identical correction is new
   send exactly to that anchor's envelope and hold, never fall back to another message, when they differ. Covered
   inputs are the turn's own event and arrivals delivered to the model before the answered send
   that selected the answer. After a review park they include the incoming messages its reentry
-  facts carry whole, never those named only by address. "Last" is the greatest
-  `message.source_order`, or delivery order when one lacks it.
+  facts carry whole, never those named only by address or recorded ahead of a turn of their own.
+  "Last" is the greatest `message.source_order`, or delivery order when one lacks it.
   - Arrivals drained after that send, such as at the author's final closure, never move the
     anchor. Nor does a typed reaction (`event.message.reaction`), whenever it arrives.
   - A send refused before dispatch, or answered by nothing, covers nothing.
@@ -1831,17 +2047,19 @@ deduplicate by `output_ref`, never by text, since an identical correction is new
   - Promoted children and retained refusals keep their own references and carry no anchor.
   - A turn answered within the request (`status: "completed"`) carries the same anchor.
 
-**Saved work of a moved turn.** When the owner has moved a text turn to a Project, the owner's Pause,
-spent money or a technical stop saves it instead of ending it: the server's queue keeps its work under
-the same task id until the owner resumes it or a restart returns it. Once that custody is durable the
-request answers at every version: 1 and 2 take the `continuing` envelope; a request without
+**Saved work of a turn.** An update or a Restart that cuts a text turn returns it: the server's queue keeps
+its work under the same task id and the next process continues it from its last saved step. A request still
+waiting then answers 503 `presence_turn_interrupted` at every version. When the owner has moved the turn to a
+Project, their Pause, spent money or a technical stop saves it too, until they resume it, and once that custody
+is durable the request answers: 1 and 2 take the `continuing` envelope; a request without
 `continuation_version` answers HTTP 409 `{ok: false, code: "presence_turn_parked", disposition:
 "retained", custody: "queued", turn_ref}` instead of waiting. A resend of the same event gets the same
 answer, never a rerun. While the server's queue is unrestored or unreadable, a resend of a turn it
 may keep answers 409 `presence_turn_custody_unknown` (`custody: "unknown"`, `retained`): neither
 lost nor running; resend later. Its poll answers 202 `pending` while the queue keeps or may keep the
-work and the terminal once it ends; the resumed author reacquires the conversation and receives the
-facts since it was saved before it speaks again. Live calls and turns not moved keep the behaviour above.
+work and the terminal once it ends; the returned author reacquires the conversation and receives the
+facts since it was saved before it speaks again. A new event that meets a server already stopping for a
+restart answers 503 `presence_turn_not_started`, `retry`. Live calls keep the behaviour above.
 
 Before speaking again, the same author reacquires the conversation and active slot and receives
 observed conversation and delivery facts since its yield. Reentry retains the exact observed text,
@@ -1884,6 +2102,30 @@ snapshot in its exact source and dates the observation: it is not proof that the
 still has those contents. No received snapshot means unknown, never an empty inbox. Posting facts
 neither dequeues nor executes the events; the transport retains its ordinary admission and outbox
 custody. A later arrival can still race the author's decision and delivery.
+
+#### Answering only the event that opened a turn
+
+Message B can join a turn that message A opened, even before the first tool call. In
+[Version 2](#version-2-early-answer-and-reply-anchor), `reply_anchor` can then point to B
+for an automatic reply. `ctx.task_metadata["presence"]["event"]` stays A for the whole turn.
+A tool that must answer only A reads it there through its handler's first `ctx` argument,
+in process or out of process.
+For this purpose alone, v7.14.8 and later compatible versions support five keys of that event,
+all strings: `source_event_id`, `provider`, `account_id`, `conversation_id` and `thread_id`
+(empty when A has no thread). The other keys are private and can change.
+
+For a tool dedicated to opening replies, require those keys to match a request your connector
+saved and still holds open, and require the call's
+[declared destination](#declaring-a-place-tool-effects-and-an-icon) to match it. Refuse this
+kind of reply on missing or mismatched context. A delegated child does not inherit the event.
+A Continue can lack it too; work handed off or scheduled by a turn can carry an earlier one.
+For a connector with a conversation-scoped `effect: message` tool as described under
+[ingress](#places-and-focus-transport-ingress), the ordinary final stays on the work card.
+
+The event identifies the request. Host checks still govern whether the connector may send
+now; a successful check does not attest uninterrupted permission since ingress. Record the
+attempt before delivery, and reconcile an unclear result with the provider instead of sending
+again ([receipts](#reporting-actual-presence-delivery)).
 
 #### Reporting actual Presence delivery
 
@@ -1937,26 +2179,37 @@ The Host establishes source identity, and a task reference grants no authority.
 Reports stay in chat history, where the room view names them as delivery facts.
 
 Report physical parts separately. Preserve resolved DM IDs, actual chunk or
-fallback text, captions and provider message IDs in the receipt snapshot.
+fallback text, captions and provider message IDs (`message.message_id`, or
+`provider_message_id`) in the receipt snapshot. A receipt of a reaction or another
+operation says `message.kind: "operation"`, else the message it names reads as yours. An operation replacing
+words (`replacement_text` or `replacement_caption`) concerns a revision, not the original post; keep
+`target_message_id` and the provider-confirmed `edited_at` when available. Speech reported beside a
+reaction needs its new message ID distinct from `reaction.target.message_id`.
 For email, `accepted` means SMTP acceptance; include actual accepted/refused
 recipients and Message-ID/References, without claiming inbox arrival or reading.
 Only confirmed sent/accepted content becomes outgoing speech; failure and
 uncertainty are typed System facts. Do not report queued text as delivered.
 
-An unreadable or malformed retained chat chain makes receipt-index rebuilding
-return HTTP 503. Provider sending continues; durable receipts remain pending
-for reporting. Restore the retained history's readability before retrying the
-reports, without resending provider messages or treating missing history as empty.
+A message that did not arrive can go back to whoever sent it. Once a send tool has
+answered `queued`, a later `failed` or `uncertain` report of that message carries
+`message.answered: true`, its cause in `message.error` and, in `text`, the words
+that did not arrive. The Host checks that the named task called this skill and
+writes it one letter, which ends with the other facts of `message` (a file's name,
+the parts that did arrive): into its mailbox while it runs or is paused, later to its
+root, the owner's room or its result; a place's ended turn gives Main one System
+row too, and a reaction stays mail. It never sends the message again. Mark no end
+that the tool itself answered, and only one part of a message, once. The tool may
+promise this return only where `GET /identity` advertises
+`presence_undelivered_return: 1`; to an older Host the mark, and to any Host a value
+other than `true`, is one more provider fact.
 
-Keep report acknowledgement and backoff in the existing outbox. A Host failure
-must never put an already delivered provider message back into its send queue
-or hold later provider messages behind a failed report. Retrying the same
-immutable report returns `duplicate: true`; changed facts for the same identity
-return HTTP409. Successful response shape is
-`{ok: true, recorded: true, duplicate: false}`. The existing shared autobiography
-is the only canonical history; no separate memory or reporting scheduler is
-needed. Expose unsupported reporting or pending report failures through ordinary
-transport status and receipts.
+Keep report acknowledgement and backoff in the existing outbox. HTTP 503 means the
+Host could not read or write now: send the same report again, never the message, and
+hold no later message behind it. Retrying the same immutable report returns
+`duplicate: true`; changed facts for the same identity return HTTP 409. Successful
+response shape is `{ok: true, recorded: true, duplicate: false}`. Chat history is the
+only canonical record. Expose unsupported reporting or pending report failures
+through ordinary transport status and receipts.
 
 #### Importing earlier history
 
@@ -2095,8 +2348,9 @@ skill mirrors it (in `telegram_only` mode too, to the pinned Chat ID), a running
 client with notifications on rings it under "Messages Ouroboros sends you while it
 works, its reminders, and skill notices" (titled `Notice from <skill>`, the
 sentence only with message text on), and
-Ouroboros reads it on its next turn as `📋 [skill_notice]`, so it
-knows what you told the owner. No model turn starts.
+Ouroboros reads it on its next turn as a host row of type `skill_notice`,
+signature line included, so it knows what you told the owner. No model turn
+starts.
 
 `text` is required, plain, at most 400 characters. `200 {ok, ts, chat_id}`: the
 row is written. `400`: not one plain sentence. `403`: no live grant (a disabled
@@ -2175,15 +2429,16 @@ The frozen ABI is documented in
 This section shows the practical shape.
 
 Extensions declare the PluginAPI generation they bind against in the manifest
-(PluginAPI 2.7; a payload declaring any 2.x minimum negotiates the host's 2.7, methods included; a tool row
-with `touches` needs "2.5", a payload relying on `get_stop_state` "2.6" and a connector that stops following work for
-finals "2.7", which an older host refuses before import):
+(PluginAPI 2.9; a payload declaring any 2.x minimum negotiates the host's 2.9, methods included; a tool row
+with `touches` needs "2.5", a payload relying on `get_stop_state` "2.6", a connector that stops following work for
+finals "2.7" and a model router, `ask_model` or `read_source` "2.8", which an older host refuses before import;
+2.9 adds only the `web_search_provider` block, which a payload detects at run time instead of declaring it):
 
 ```yaml
-plugin_api: "2.7"            # major strict; minor = required minimum
+plugin_api: "2.8"            # major strict; minor = required minimum
 # or, with required capabilities (closed set, validated per execution mode):
 # plugin_api:
-#   version: "2.7"
+#   version: "2.8"
 #   capabilities: [register_tool, subscribe_event]
 ```
 
@@ -2292,7 +2547,8 @@ Companion framing and call doors: `CLIENT_CONTRACT.md`, “Live Conversation”.
 ```python
 def register(api):
     # Tools — agent-callable, namespaced as ext_<len>_<token>_<name>. Unpinned extension tools
-    # appear in Block B `## Connections` with full descriptions and are callable from round one via
+    # appear in Block B `## Connections` with full descriptions (a small window that needs the room for memory
+    # shows their names) and are callable from round one via
     # call_tool(name, arguments); enable_tools("<skill name>") returns their full schemas in text
     # without changing the request's tools array (owners may pin a skill via OUROBOROS_STANDING_TOOLS).
     api.register_tool(
@@ -2348,13 +2604,13 @@ def register(api):
     # Submit always POSTs the field values as JSON to the component's route
     # (a fieldless action is never read first and POSTs {}); Settings ignores
     # `method` and `target`, so a GET-only route answers 405. Beside the button
-    # appears the answer's `message`, else a summary of its `{state}` objects,
-    # else "Saved." ("Status checked." for a status form, below); a non-2xx
-    # answer, `error` or `ok: false` shows as a failure. A `json` component
-    # shows only its own `value`/`data`, never an answer.
-    # A form whose fields are all disabled is a status (Telegram's Connection):
-    # its neutral button checks again (busy_label) and refills them from the
-    # POST answer, announcing no save; a disabled textarea is shown whole.
+    # displays `message` or a `{state}` summary as written. The host supplies
+    # "Saved." or "Status checked." when neither is present; a status check can
+    # echo its exact acknowledgement. Non-2xx, `error` or `ok: false` shows
+    # failure. A `json` component shows only its own `value`/`data`.
+    # A form with all fields disabled (e.g. Connection) checks again (busy_label),
+    # refills values verbatim from POST and announces no save. Disabled textarea
+    # values are shown in full and stay outside the translation dictionary.
     api.register_settings_section(
         "config",
         title="Search settings",
@@ -2369,7 +2625,7 @@ def register(api):
     # Read-only runtime info.
     info = api.get_runtime_info()
     # {runtime_mode, app_version, data_dir, server_port, skill_dir, state_dir,
-    #  execution_mode, capabilities}  # execution_mode/capabilities: negotiate OOP availability
+    #  execution_mode, capabilities, plugin_api_version}  # execution_mode/capabilities: negotiate OOP availability
 
     # Read settings keys allow-listed in env_from_settings.
     keys = api.get_settings(["OPENROUTER_API_KEY"])
@@ -2408,6 +2664,8 @@ A declaration carries no credentials (`client_id`/`client_secret` are refused): 
 consent; only primary words are requested. This is not permission to widen an earlier grant. `skill_preflight`
 reports invalid entries (`sign_in_schema`). Each skill and account has its own grant. A new sign-in and its return need the skill's current bytes admitted as the Host Service admits them (executable review in any mode, enabled); leaving one never does.
 In a scheduled watch, return complete JSON. The host treats `complete: false`, true `partial`, `truncated` or `has_more`, or nonempty `omitted`, `next_cursor` or `nextCursor` at the top level as incomplete. Nest application fields with these meanings under a data key instead.
+
+A tool that a watch reads in the mode `windows` says itself when work may start. It answers `{"state": "ready", "observed_at": "…", "valid_until": "…", "windows": [{"key": "…", "due_at": "…", "not_after": "…"}]}`, with ISO 8601 times that carry a time zone. `valid_until` lies at most ten minutes after `observed_at`. The answer must still be valid when it arrives, and it may not be older than the last one accepted. There are at most 128 windows. Each has a key of its own, 32 lowercase hexadecimal digits, which it keeps if its times move, and a `due_at` before its `not_after`. A window is due if `due_at <= observed_at < not_after`, and work starts only while the answer is valid and the window open. One run can cover several windows, and a key that a run has carried starts no work again. `"state": "ended"`, with the same two times, finishes the watch and withdraws a window that has not started; only a new request of the owner reopens it. `"state": "unavailable"` says that the source cannot answer now, and with `"access_lost": true` or `"rebind": true` that the owner must restore the access or set up the watch again.
 
 The Host Service identifies the skill by `x-skill-token`. During a scheduled watch read, keep work in the handler's context (propagate it to any threads); its token works only for `/identity`, `/sign-in/accounts` and `/sign-in/token` and expires when the handler returns:
 
@@ -2525,7 +2783,8 @@ Use separate local disconnect and provider-wide revoke semantics; shared client 
 ### Reading memory
 
 With `plugin_api: "2.1"`, `api.read_memory(operation, parameters)` is the supported memory read
-(contract `ouroboros.memory/1`, shapes in `ouroboros/memory_reader.py`) in both execution modes.
+(contract `ouroboros.memory/1`, shapes in `ouroboros/memory_reader.py`) in both execution modes, except inside a
+model router's call (below).
 It answers with the installation's whole memory under host authority, never the calling task's
 view: a tool or route that passes answers on hands that memory to its caller. No memory source is
 written or activated (the chronicle's derived index may catch up); a refusal raises
@@ -2541,8 +2800,9 @@ links are the skill's work over these reads, stating the coverage read.
 
 ### Stop inside a multi-step tool call
 
-A Stop reaches a running call only when the call asks. `api.get_stop_state()` answers for the tool call running in this
-context, in both execution modes, with no permission or grant; the host names the call and its task. Ask it last before
+A Stop reaches a running call only when the call asks. `api.get_stop_state()` answers for the tool call (with 2.8 also
+the model router call) running in this context, in both execution modes, with no permission or grant; the host names the
+call and its task. Ask it last before
 each new independent action of the call, after that action's preparation, the first one included: the next request of
 a message sent in parts, the next key chord. The answer is `{"status", "reason", "note"}`; only `continue` lets the
 action start (`reason` `no_task`: a call made for no task, which no Stop governs). `stop` names why it must not
@@ -2560,6 +2820,50 @@ reads your report unchanged; the host attests only its refusal. Return rather th
 of effects; only your state retains them. This reads immediate task Stop, not Wrap up, Pause, a deadline or the End of a live conversation.
 Stop after the read cannot reach an action already starting. Never split one action (key press/release, drag).
 The host checks between whole calls for extensions that never ask. Bundled `unix_computer_use` also checks before `key` can raise the target and before each chord.
+
+### Model routers, `ask_model` and `read_source`
+
+With `plugin_api: "2.8"` an extension can route new work and ask a configured model from its own code in either
+execution mode. The host keeps the key and enforces budget, recipient, Stop and deadline. Routing and tool bindings
+follow the confirmed publication's accepted bytes and installation. Replacement code needs fresh confirmation in
+Settings › Models; a matching skill or router name does not carry the grant.
+
+`api.register_model_router(name, handler, *, title, description="", timeout_sec=30)` (permission `model_router`)
+publishes `<skill>:<name>` in Settings › Models. When the active rules name it, the synchronous `handler(request)`
+runs at most once per work, before the lead is bound. Its `timeout_sec` (1–300 s) includes child startup and is
+bounded by the time left for the work. See [`ouroboros.model_route/1`](../ouroboros/contracts/model_routing.py)
+for request, answer and source fields. Return an available offered option with its reason or `None` to abstain;
+the host tries the configured default on abstention and owns fallback after refusal.
+
+Read only what bears on the choice. Conversation paging follows the source room; an addressed correction in the
+current Project can link its Reply there without adding that room's history. Later verified files, including a
+file-only correction, have their own refs; the opening attachment list stays intact. Use the contract's order and
+slot facts for later acts, keeping unordered acts uncertain. For example, when “use the revised brief” follows an
+accepted card answer, read the decision's terms and answer, then the file addressed with the correction. If the
+relative order or the decisive source is unavailable and would change the choice, abstain.
+
+Inside the router's call, and inside a tool call made for a task:
+
+- `api.ask_model(messages, *, max_tokens=None, timeout_sec=None)` (permission `ask_model`) asks the model the owner
+  bound: the routing rules' evaluator in a router, the skill's own tool model in a tool. `messages` are
+  `{"role": "system" | "user" | "assistant", "content": str}`, without tools. It returns `{"text", "model",
+  "truncated", "usage"}` (`usage`: `input_tokens`, `output_tokens`, `cost_usd`, each `None` when unknown), paid from
+  the calling work's budget.
+- `api.read_source(ref, *, start=0, limit=None)` (permission `read_sources`) reads `"work"` or a granted ref from
+  this invocation. Join `text` slices via `next` before parsing JSON. Read a message's verified Reply ref separately;
+  its kind distinguishes published terms from a recorded answer. MultiBrain letter parts give no ref (`reply` gap).
+  Non-text files report `text_unavailable`. See the source contract above for page fields and links.
+
+Both calls are synchronous; call them off the event loop in process. Bindings end when the handler returns, including
+in a child before async cleanup, and expired calls cannot answer. Registration, routes, WebSocket handlers,
+companions, unload callbacks and threads without the call's context have no binding. Child host calls use stdout;
+the extension's prints go to stderr. Refusals are `HostCallError` (`HOST_CALL_CODES` in the linked contract).
+
+The host rechecks the publication, Stop and the grant at the read/send boundaries, including after a model slot
+wait. It withholds a page whose grant changed while it read, or a router answer after consent was withdrawn. Once
+a tool receives a page, later sends in that invocation use the same route, recipient and read grant. A different
+binding requires a fresh invocation and fresh reads under that binding. Without `read_sources`, routing gets no
+related sources or refs; `read_memory` remains unavailable inside the router.
 
 ### Reporting a permission the skill lacks
 
@@ -2584,7 +2888,8 @@ newer image of it replaces older pixels in what is sent.
 
 ### Async tool handlers
 
-Tool handlers may be plain functions or `async def`. A coroutine runs on a helper thread's own loop or in the
+Tool handlers may be plain functions or `async def`. A handler answers with text, or with data the host writes as
+JSON: a returned `{"ok": False, …}` is the same failure as its JSON text. A coroutine runs on a helper thread's own loop or in the
 per-call child's loop. Returning or raising closes the handler's Stop reader before loop cleanup. Its report is
 distinct from runner shutdown. If a child exits or times out before handing over its result, neither its report nor its refusal is confirmed.
 Do not rely on loop-local state captured at registration. Supervised tasks and async event subscribers share
@@ -2659,15 +2964,13 @@ host cannot inspect their opaque document. The owner may give any card a
 height of their own, taller or shorter than its content: the frame is then
 exactly that tall and your document scrolls inside it when it needs to (the host
 releases its vertical overflow there), so keep useful controls reachable in a
-shorter or taller viewport. The parent owns iframe removal and
-the module bootstrap rejects pending fetch promises and errors open body streams
-on disposal, so module
-code must not invent a second resize, vertical-scrolling, or teardown protocol:
-the host-owned dispose → acknowledgement handshake described under "Launch
-policy" below is the teardown protocol, and `window.__ouroWidgetOnDispose(fn)`
-is the only hook into it.
-These geometry keys are valid only for framed `iframe` and `module` renders;
-declarative renders remain content-driven and reject them.
+shorter or taller viewport. The parent owns iframe removal; on
+disposal the bootstrap rejects pending fetch promises and errors open body
+streams. Module code must not invent a second resize, vertical-scrolling, or
+teardown protocol: `window.__ouroWidgetOnDispose(fn)` is the only hook into the
+host's dispose handshake ("Launch policy" below).
+These geometry keys are valid only for `iframe` and `module` renders; declarative
+ones are content-driven and reject them.
 
 Any render kind may add `span`: `1` (the default) or `2`, the card's default
 column span on the Widgets masonry (`grid_span` is read as an alias; a larger
@@ -2686,17 +2989,16 @@ box sized as a share of the viewport (60vh, `max-height: 70vh`) shrinks with the
 frame until its content stops it. A layout that should fill an area, or a share
 of one, can declare `height`.
 
-For auto-height module CSS, prefer one owner of padding and box geometry between
-`body` and `#root`, and choose `border-box` deliberately. Nested percentage
+In auto-height module CSS, give padding and box geometry one owner, `body` or
+`#root`, and choose `border-box` deliberately. Nested percentage
 `min-height`/padding owners, especially with `overflow-x: hidden`, can compute
 `overflow-y: auto` and feed scrollbar width back into wrapping; such CSS stays
-supported. For auto-height modules, the host bootstrap suppresses only
-document-viewport `overflow-y` below the ceiling and releases it at the ceiling;
-horizontal overflow stays the author's. The bootstrap re-measures after a
-`ResizeObserver` notice, never inside its delivery, where a layout write can
+supported. The host bootstrap suppresses only document-viewport `overflow-y`,
+until the ceiling; horizontal overflow stays the author's. It re-measures after
+a `ResizeObserver` notice, never inside its delivery, where a layout write can
 leave a change undelivered and the loop error would reach the fault channel as
-a widget script error (WebKit: `Script error.`); an author observer that writes
-layout in its own callback can raise the same error.
+a widget script error (WebKit: `Script error.`), as an author observer that
+writes layout in its own callback can.
 
 #### The in-frame bridge (`window.OuroborosWidget`)
 
@@ -2709,30 +3011,25 @@ loads of its own declared files, are the exceptions — "What the frame may do"
 below). The bridge exposes:
 
 - **`OuroborosWidget.fetch(url, init)`** (also installed as the frame's
-  `fetch`). `url` must resolve under `/api/extensions/<skill>/...`, or, for an
-  ESM widget, be a GET/HEAD of one of its declared files (a relative `url`
-  resolves against the mount's file lease, the document base); anything
-  else — another skill's prefix, a host API, another mount's files, an off-origin
-  URL — rejects with `module widget fetch outside extension route prefix`. The
-  parent sends a route request with the owner's session and a declared-file
-  read with `credentials: "omit"`, and refuses to follow a redirect — the
-  prefix is checked once, before the request, and a followed hop would carry
-  your request and the owner's session wherever it pointed — so a route that
-  answers with a redirect rejects instead of being followed; it streams the
-  answer back, so you get a
-  real `Response`: `status`, `statusText`, **every** response header, and a
-  body that is binary by default. Each next chunk is read only when your
-  consumer requests it — `.text()`, `.json()`, `.arrayBuffer()`,
-  `.blob()` and incremental `body.getReader()` reads all work. Server-sent
-  events are a plain streaming `GET` with `Accept: text/event-stream` read
-  through `body.getReader()` (there is no `EventSource` polyfill); NDJSON works
-  the same way. `HEAD` and 204/205/304 answers carry a `null` body.
-  `init.method`, `init.headers` and `init.body` (string, `ArrayBuffer`, typed
-  array or `Blob`) pass through. There is **no default timeout**: a request or
-  stream lives until it ends, until you abort it, or until the frame is
-  disposed. `init.signal` (an `AbortController`) or cancelling the body stream
-  aborts the parent's request; the optional `init.timeoutMs` is an author-side
-  bound that aborts it for you (the read fails with
+  `fetch`). `url` must resolve under `/api/extensions/<skill>/...` or, in an ESM
+  widget, name one of its declared files for GET/HEAD (a relative `url` resolves
+  against the document base, the mount's file lease). Anything else — another
+  skill's prefix, a host API, another mount's files, an off-origin URL — rejects
+  with `module widget fetch outside extension route prefix`. A route request
+  carries the owner's session, a declared-file read none (`credentials: "omit"`).
+  A redirect is never followed, it rejects: the prefix is checked once, and the
+  next hop could take your request and the session anywhere. The answer streams
+  back as a real `Response`: `status`, `statusText`, **every** response header
+  and a body that is binary by default, each chunk read only when your consumer
+  asks for it, so `.text()`, `.json()`, `.arrayBuffer()`, `.blob()` and
+  `body.getReader()` all work. Server-sent events are a streaming `GET` with
+  `Accept: text/event-stream` read through `body.getReader()` (there is no
+  `EventSource` polyfill); NDJSON works the same way. `HEAD` and 204/205/304
+  answers carry a `null` body. `init.method`, `init.headers` and `init.body`
+  (string, `ArrayBuffer`, typed array or `Blob`) pass through. There is **no
+  default timeout**: a request or stream lives until it ends, the frame is
+  disposed or you abort it (`init.signal`, or cancelling the body stream). The
+  optional `init.timeoutMs` aborts it for you (the read fails with
   `widget request timed out`).
 - **`OuroborosWidget.resourceUrl(url)`** (classic widgets) returns the URL your
   frame's own elements load a route through: this mount's route lease,
@@ -2746,43 +3043,34 @@ below). The bridge exposes:
   `api.send_ws_message(type, data)` — `type` is the short name you passed; the
   host strips its own namespace prefix. The first listener subscribes the frame,
   the last unsubscribe stops delivery, and other skills' events never reach it.
-
-- **`OuroborosWidget.onTheme(callback)`** is an optional resolved-palette
-  subscription for module widgets. The callback receives `light` or `dark`
-  through the parent bridge; `onTheme` returns an unsubscribe function.
-  The module applies the value itself, commonly with
-  `document.documentElement.dataset.theme = theme`; the host never injects CSS,
-  changes the child DOM or forces a remount. The first callback receives the
-  resolved value embedded in the frame's initial document, later changes arrive
-  on authenticated bridge messages derived from the host's `ouro:theme-changed`
-  event, and disposal releases the parent subscription. The first listener
-  normally sees the injected bootstrap value immediately, then the parent
-  confirms the current value asynchronously; after a prior unsubscribe, the
-  next listener waits for that confirmation instead of using stale bootstrap.
-  A route
-  page gets the bridge by loading it ("What the frame may do" below). A module declaration may record
-  `render.appearance: host | independent | fixed` for author/reviewer intent:
-  `host` opts into the resolved bridge, `independent` leaves palette choice to
-  the author, and `fixed` names an intentionally stable visual world;
-  the declaration does not gate legacy modules or prove that the source repaints.
-  `appearance` is valid only inside a `kind: module` render; adding it to an
-  iframe or declarative render is a registration error rather than a theme claim.
+- **`OuroborosWidget.input`** is the object a card in a message opens
+  ("Your widget inside Ouroboros's messages" below).
+- **`OuroborosWidget.onTheme(callback)`** gives the callback the host's resolved
+  palette, `light` or `dark`, first and at every change, and returns an
+  unsubscribe function. The first value is normally the one embedded in the
+  frame's document, which the host then confirms; a listener added after the
+  last one left waits for that confirmation. Apply it yourself, commonly with
+  `document.documentElement.dataset.theme = theme`: the host never injects CSS,
+  changes the child DOM or forces a remount. A module may declare
+  `render.appearance: host | independent | fixed` to tell reviewers its intent:
+  `host` follows this palette, `independent` leaves the palette to the author
+  and `fixed` names an intentionally stable visual world. The declaration gates
+  nothing and does not prove that the source repaints; outside a `kind: module`
+  render it is a registration error.
   The frame inherits the page's colour scheme; a document whose own scheme
   differs gets the browser's opaque canvas of that scheme (white around narrow
   content on the dark theme, which keeps an unstyled page readable). A module that
   paints its own dark palette on a transparent page declares `color-scheme: dark`
   on its root while it is dark; the host changes neither.
-
 - **`OuroborosWidget.download(name, source)`** saves an existing `Blob`, a
   `data:` URL, a URL under this skill's extension route prefix or an ESM
-  widget's declared file. It resolves to the host's delivery result or rejects
-  with a visible error. In the desktop app it uses the same native Downloads
-  owner as other file controls; in a browser success means the download was
+  widget's declared file, and resolves to the host's delivery result or rejects
+  with a visible error. In a module widget an ordinary `<a download>` to one of
+  these or to a Blob URL the frame made does the same. The desktop app saves with
+  its native Downloads owner; in a browser success means the download was
   started, not that disk writing was confirmed. A declared file is saved as its
   captured bytes (the 32 MiB set bounds it); pass large backend files as route
-  URLs so the host does not turn an HTTP stream into a Blob. Ordinary
-  `<a download>` controls using these URLs, `data:` URLs or frame-created Blob
-  URLs use this same path.
+  URLs so the host does not turn an HTTP stream into a Blob.
 
 Out-of-process routes execute standard Starlette responses in the child and
 stream their ordered headers and body to the host, including `FileResponse`
@@ -2841,13 +3129,16 @@ closed. The classic capabilities below are verified on Chromium and WebKit throu
   "Assets" below, including the CORS rule for fonts.
 - **Clipboard write** (`navigator.clipboard.writeText`) from a user click; the
   clipboard is never readable from the frame.
-- **Downloads**: module widgets use `OuroborosWidget.download` or ordinary
-  `<a download>` controls for their own route files, declared ESM files, data
-  URLs and frame-created Blobs; the existing host save path supports both the
-  desktop app and browsers.
-  A `kind: iframe` route page gets the same native Downloads handoff through
-  `OuroborosWidget.download` once it loads the bridge; its own `<a download>`
-  clicks are left to the embedding engine.
+- **Downloads**: `OuroborosWidget.download` and `<a download>` (above). A
+  `kind: iframe` route page has the first once it loads the bridge; its own
+  `<a download>` clicks are left to the embedding engine.
+- **Links to other sites**: in a module widget an ordinary `<a href>` to an
+  `http:`, `https:` or `mailto:` address and `window.open(url)` open it outside
+  the app; `OuroborosWidget.openExternal(url)` does the same, also in a route
+  page that has loaded the bridge. They work only during a person's click or key
+  press, so call them before any `await`. If your own click handler on a link
+  opens it, or uses the click for something else, let it call
+  `event.preventDefault()`; otherwise the host opens the link as well.
 - **Pointer lock** (`allow-pointer-lock`) and **fullscreen**
   (`allowfullscreen` + `allow="fullscreen"`) for games and emulators. Both need
   a user gesture and a focused window; feature-detect with
@@ -2875,8 +3166,8 @@ bridge, admitted by your own policy (a nonce, or `'self'`):
 
 It gives the page `OuroborosWidget.fetch` (any method, headers and body, to
 your own routes, with the owner's session, streamed back), `onEvent`, `onTheme`,
-`download`, `openExternal`, `resourceUrl` and `ready` (resolves once the host
-accepted the page). A relative `url` resolves against your page. It changes
+`download`, `openExternal`, `resourceUrl`, `input` and `ready` (resolves once
+the host accepted the page). A relative `url` resolves against your page. It changes
 nothing else: your page's own `fetch`, links, popups and error handling stay
 yours, and media stay native under the lease. The host hears the page only on a
 channel its own document opened, proven by the lease in its URL: a page your
@@ -2886,40 +3177,37 @@ its origin is opaque, the page's own `fetch` calls are cross-origin: a route it
 reads that way must answer with `Access-Control-Allow-Origin: *` (or be
 requested with `mode: "no-cors"` for a fire-and-forget opaque response).
 
-What the module frame does not give you, by design: a scriptable network (`connect-src` is
-closed — use `OuroborosWidget.fetch`), `eval`/`new Function` (there is no
+What the module frame does not give you, by design: a scriptable network (use
+`OuroborosWidget.fetch`), `eval`/`new Function` (there is no
 `'unsafe-eval'`; WebAssembly is the sanctioned compiled-code path), and any
 load from another skill's prefix or a foreign origin (the document policy
 refuses it and dispatches a `securitypolicyviolation` event you can observe).
 
 #### Launch policy (`render.start`)
 
-A widget card declares how it starts with `render.start`. The validator in
-`ouroboros/extension_ui_validation.py` (`WIDGET_START_MODES`) is the single
-source of truth for the allowed values and fills the default into the stored
-declaration, so every framed or declarative widget tab carries an explicit value
-(a tab without a render has nothing to launch):
+A widget card declares how it starts with `render.start`. `WIDGET_START_MODES` in
+`ouroboros/extension_ui_validation.py` owns the allowed values, and the validator
+there writes the default into the stored declaration (a tab without a render has
+nothing to launch):
 
 | `start` | Behaviour | Default for |
 |---|---|---|
 | `auto` | Starts when the Widgets page is shown; leaving the page stops it. For cheap instruments (a quota gauge, a status board). | `declarative` — the only value it accepts: the host draws it, there is nothing to start |
-| `manual` | The card shows the title, icon, and a Start button; the program runs only after the owner presses Start. Leaving the page is an ordered Stop: for `kind: module` (and a route page that loaded `/api/widget-bridge.js`) the host sends the dispose message and gives the widget up to one second to save before the frame is removed; a route page without the bridge is removed at once. | `module`, `iframe` |
+| `manual` | The card shows the title, icon, and a Start button; the program runs only after the owner presses Start. Leaving the page is an ordered Stop (the handshake below). | `module`, `iframe` |
 | `retain` | "Keep running": starts on the first Widgets visit like `auto` and keeps running while the owner is on other pages; the card's status reads "Keeps running". It stops on the owner's Stop, on skill disable / unload / delete (also while Widgets is hidden), when the window reloads, and when Ouroboros closes. A server reconnect with the same served code keeps the frame when the skill is live again with the same revision; a changed revision stops it in order and starts it again. An `entry_type: "module"` widget also restarts on a new publication of the same bytes, because its file lease ends with the old one. | — |
 
 Rules every module author follows:
 
 - **`icon` is one glyph** — an emoji or a symbol character — shown beside the
   title on a stopped card's facade. An identifier-like name (`cloud`,
-  `gamepad`, the `extension` default) is not a glyph: the host has no named-icon
-  set, does not render the word, and shows its own widgets glyph instead.
+  `gamepad`, the `extension` default) is not a glyph: the host shows its own
+  widgets glyph instead.
 - **Declare `start` explicitly for a heavy program.** A game, emulator, or
   simulation that should not run all the time is `manual`; only a program that
   genuinely must keep running while the owner is elsewhere — and that stays
   cheap while hidden — is `retain`. Omitting the key gives a framed widget
-  `manual`. An existing `module` or `iframe` widget whose declaration omits
-  `start` therefore now renders as a stopped facade with a Start button until
-  either the author republishes it with `start: "auto"` or the owner selects
-  Auto in the card's menu.
+  `manual`: a stopped facade with a Start button until you republish it with
+  `start: "auto"` or the owner selects Auto in the card's menu.
 - **The owner always wins, and Stop always wins.** The owner can change any
   card's mode from the card; that choice is stored in
   `ui_preferences.widget_start_mode` (`"<skill>:<tab_id>"` → mode) and
@@ -2939,18 +3227,14 @@ Rules every module author follows:
   frame like an editor tab (VS Code's `getState`/`setState` model): autosave
   through your own `/api/extensions/<skill>/...` routes while running, and
   register `window.__ouroWidgetOnDispose(fn)` — the hook may be async — to
-  flush what is left. Register with the function; never assign over it. The
-  declared handshake is the teardown protocol: the host posts the dispose
-  message, your hooks run and may finish bridged requests within one second,
-  the bootstrap acknowledges, and only then is the frame removed. `localStorage`
+  flush what is left. Register with the function; never assign over it. On a
+  stop your hooks may finish bridged requests within one second, and only then is
+  the frame removed. `localStorage`
   and cookies throw in the opaque origin; never keep state only in the frame.
-- **`retain` is not a daemon.** It never survives Ouroboros closing: closing the
-  app ends every widget together with every other Ouroboros process, and a page
-  reload ends every widget too — a frame cannot outlive the page that hosts it.
-  Retained instances are per browser client, not a singleton
-  — a second window or device runs a second instance. A program that must be a
-  singleton, be supervised, or be independent of any window is a
-  `companion_process`, not a widget.
+- **`retain` is not a daemon.** A frame cannot outlive the page that hosts it:
+  a reload or closing Ouroboros ends every widget, and a second window or device
+  runs a second instance. A program that must be a singleton, be supervised, or
+  be independent of any window is a `companion_process`, not a widget.
 - **Hidden pages are throttled by the browser, not by the host.** While the
   page or the widgets view is hidden, Chromium-based browsers and the Windows
   shell (WebView2) pause a kept frame's animation frames, and the macOS shell
@@ -2961,25 +3245,12 @@ Rules every module author follows:
   browser code themselves. Showing Widgets, showing Costs for a card placed there,
   or adding a card to either page while it is open can start it under its launch policy.
 
-What the host does today: all three policies are honoured — an `auto` card
-mounts when Widgets is shown and stops when the owner leaves, a `manual` card
-waits behind its Start button, and a `retain` card starts on the first visit
-and stays mounted while the owner is elsewhere with a "Keeps running" status
-until Stop, the skill leaving the live list (even while Widgets is hidden) or
-the window going away; the owner's
-per-card override wins over your declaration; and the dispose →
-acknowledgement handshake is live for `kind: module`: your
-`__ouroWidgetOnDispose` hooks may be async and may use the fetch bridge, and
-the parent gives them up to one second before it removes the frame — on Stop,
-on leaving the page, and when your skill's revision changes while the card
-runs (the old frame flushes first, then the fresh card mounts). A route page
-gets the same handshake once it loads the bridge; without it, it is removed at once. Autosave while running plus the one-second flush
-is still the whole durable path — nothing survives a reload or Ouroboros
-closing, kept-running cards included. When the owner disables your skill while
-its widget runs, the dispose hook still runs, but the server unregisters the
-skill's routes before the lifecycle event reaches the page, so a bridged
-request to your own route from that hook may already answer 409 — autosave
-while running remains the durable path.
+The handshake runs on Stop, on leaving the page and when your skill's revision
+changes while the card runs (the old frame flushes first, then the new one
+mounts). A route page gets it once it loads `/api/widget-bridge.js`; without the
+bridge it is removed at once. When the owner disables your skill, the hook still runs, but the server
+has already unregistered its routes, so a request to one of them may answer 409:
+only what was saved while running is safe.
 
 #### WebAssembly (`.wasm`) in the payload
 
@@ -2991,14 +3262,13 @@ open a reachable binary by path) — and the payload content hash
 covers every byte, so changing one byte of a module stales the stored review
 exactly like editing `widget.js`. The admission exists because WebAssembly
 executes only inside the browser's sandboxed widget frame, never natively in
-the host process; native loader magics (ELF, PE, Mach-O, `.pyc`) remain hard
-review blockers. Reviewers judge the JavaScript that instantiates the module
+the host process; outside Cyber Pro native loader magics (ELF, PE, Mach-O, `.pyc`)
+remain hard review blockers. Reviewers judge the JavaScript that instantiates the module
 and the module's provenance instead of its bytes.
 
 Ship and load it through your own route: register a route that returns the
-module bytes with a Starlette `Response` or `FileResponse`. The same response
-runs in an isolated child for dependency-bearing skills and streams without the
-old serialized-result body cap. Then in the widget:
+module bytes with a Starlette `Response` or `FileResponse`; an isolated child
+streams it too. Then in the widget:
 
 ```js
 const bytes = await (await OuroborosWidget.fetch('/api/extensions/<skill>/core.wasm')).arrayBuffer();
@@ -3014,11 +3284,9 @@ may instead declare them in `assets` (below). The frame CSP admits this with `'w
 
 #### Assets: fonts, audio, video, images
 
-For classic widgets, assets travel the same way as WebAssembly: your own routes serve them (`register_route` returning a standard
-response, streamed from an isolated child when required), the
+For classic widgets, assets travel the same way as WebAssembly: your own routes serve them, the
 widget references them by `/api/extensions/<skill>/...` URL, and review
-sees each non-text asset as a content-hash-bound descriptor. The module
-endpoint stays JavaScript-only. Installs from sources and ClawHub archives
+sees each non-text asset as a content-hash-bound descriptor. Installs from sources and ClawHub archives
 admit inert assets such as `.png .jpg .jpeg .gif .webp .svg`, `.mp3 .ogg .wav`,
 `.mp4 .webm`, `.woff .woff2 .ttf .otf` and `.wasm`, and refuse loadable binaries
 outside Cyber Pro; a credential-like name such as `.env` refuses nothing. Both are capped at 8 MiB per
@@ -3026,10 +3294,9 @@ file, 50 MiB in total and 200 files (`ouroboros/marketplace/fetcher.py`). A larg
 — a v86 disk image of several megabytes and up — does not fit a package: have
 the installer fetch it through an exact `download` spec and serve it from
 `<skill_dir>/.ouroboros_env/resources/` (`skill_dir` comes from
-`api.get_runtime_info()`). The existing runtime-download path into the skill
-state directory remains available for dynamic data. Declared automatic
-dependencies select the existing process executor; persistent subscriptions
-and long-lived work still use the documented companion facilities.
+`api.get_runtime_info()`). Dynamic data may be downloaded into the skill state
+directory. Declared automatic dependencies select the process executor;
+persistent subscriptions and long-lived work use the companion facilities.
 Locally installed skills have no per-file cap; the review pack budget is the
 only bound. A classic frame's elements load your routes natively through the
 mount's **route lease**: `img.src = OuroborosWidget.resourceUrl('logo.png')`,
@@ -3093,8 +3360,8 @@ traversal, excluded dependency/cache files and missing files refuse loading.
 Accepted suffixes are `.js .mjs .css .json .txt .wasm .bin`,
 `.png .jpg .jpeg .gif .webp .avif .svg .ico`, `.woff .woff2 .ttf .otf`,
 `.mp3 .wav .ogg .mp4 .webm`. Text formats must be UTF-8. HTML applications and
-native worker graphs are outside this contract; larger runtime downloads
-continue to use the existing extension routes.
+native worker graphs are outside this contract; larger runtime downloads use
+the extension routes.
 
 The host captures these exact reviewed bytes at publication, in both in-process
 and isolated-dependency loading. Native static imports, re-exports, valid
@@ -3102,14 +3369,14 @@ cycles and computed or delayed `import()` resolve normally within that set.
 For module-relative resources use `new URL('../images/logo.png', import.meta.url)`.
 The document base is the captured skill root: `<link href="style.css">`, CSS
 `@import`, CSS-relative `url()`, images and fonts work without bundling.
-`fetch('./data.bin')` resolves from that document base through the existing
-parent bridge; `fetch(new URL(..., import.meta.url))` is module-relative.
-Explicit `/api/extensions/<skill>/...` requests retain their existing bridge.
+`fetch('./data.bin')` resolves from that document base through the parent
+bridge; `fetch(new URL(..., import.meta.url))` is module-relative. Explicit
+`/api/extensions/<skill>/...` requests use the same bridge.
 
 Each open widget receives a temporary read URL for only its declared files.
 The frame can see and share it; anyone holding it can read those bytes while
 valid. It grants no session, settings, chats, other skill or control-API access.
-HTTP exposes the URL in transit; HTTPS protects transport. The parent renews
+HTTP exposes the URL in transit; HTTPS protects it. The parent renews
 its 120-second lease every 40 seconds. Stop/disposal, unload/reload, disable,
 authority withdrawal, logout and password changes end access. A lost cleanup
 request or a crashed/disconnected tab leaves at most 120 seconds after the last
@@ -3123,11 +3390,11 @@ credentialless CORS from the opaque origin. The host's access/fault logs redact
 the lease URL; a reverse proxy must redact its own access logs. Host implementers:
 [`WIDGET_HOST_PROTOCOL.md`](WIDGET_HOST_PROTOCOL.md).
 
-Classic widgets retain the existing `/api/extensions/<skill>/module/...`
-endpoint and inline entry semantics. It captures reviewed UTF-8 `.js`/`.mjs`
-files outside dependency/cache and dot-prefixed paths. Direct sibling loads
-still depend on network authentication; opting into the contract above gives
-ordinary modules and resources the same loader on local and network installs.
+Classic widgets keep the `/api/extensions/<skill>/module/...` endpoint and the
+inline entry. It captures reviewed UTF-8 `.js`/`.mjs` files outside
+dependency/cache and dot-prefixed paths. Direct sibling loads depend on network
+authentication; the contract above loads modules and resources the same way on
+local and network installs.
 GET/HEAD for `manifest`, `module/...`, `ui/<revision>/...` and `settings_section`
 under the extension prefix are host-owned and shadow skill routes there;
 POST dispatch is unaffected.
@@ -3136,8 +3403,6 @@ For everything else, prefer declarative components (`form`, `action`, `poll`,
 `subscription`, `stream`, `table`, `chart`, `markdown`, `json`, `kv`, `status`,
 `tabs`, `progress`, media/file/gallery, map/calendar/kanban, `group`, `metric`,
 and `callout`). They handle XSS, CSRF, and lifecycle automatically.
-`subscription.render` is transitively passive and may contain display children
-only; never nest interactive or mutating lifecycle components anywhere below it.
 
 ### Widget composition rules
 
@@ -3148,15 +3413,13 @@ explicit `id` when it needs a durable author-facing identity; otherwise the host
 uses its stable tree path. Never rely on a top-level array index for lifecycle
 identity.
 
-Nested composition still has one strict passive boundary:
-`subscription.render` cannot contain `form`, `action`, `poll`, `stream`, another
-`subscription`, or mutating `kanban`, even through nested groups or tabs. One
-widget-level disposer owns timers, streams, abort controllers, charts, and
-snapshots, and inactive tabs do not restart lifecycle work. Job widgets keep
-their `job_id` across bounded retryable transport/server failures and request
-timeouts; explicit terminal states clear it. Skill declarations cannot supply
-arbitrary HTML/JavaScript/CSS, raw chart options, colors, selectors, or
-cross-widget bindings.
+`subscription.render` only displays: it cannot contain `form`, `action`, `poll`,
+`stream`, another `subscription`, or mutating `kanban`, even through nested
+groups or tabs. One widget-level disposer owns timers, streams, abort controllers,
+charts, and snapshots, and inactive tabs do not restart lifecycle work (jobs:
+"Async job error contract" below). Skill declarations cannot supply arbitrary
+HTML/JavaScript/CSS, raw chart options, colors, selectors, or cross-widget
+bindings.
 
 The additive schema-v1 composition components are intentionally small:
 
@@ -3174,20 +3437,86 @@ unknown/non-finite values as `null`, use `spanGaps=false`, and expose an ARIA
 label plus an expandable same-data semantic table (also the Chart.js fallback).
 Kanban drag/drop (a column takes only its own board's card, never a file or
 text) and the native `Move to` control call the same `on_move` route with
-`{card_id, column_id}` and share busy/error state. A `status` component can
-also observe `refreshing`: a background poll refetch that already has
-data keeps the content and shows a thin indicator instead of a loading swap —
-your declared `loading` label is reused unless you declare a `refreshing` one.
+`{card_id, column_id}` and share busy/error state. A background poll refetch
+over existing data keeps the content, and a `status` component shows it as
+`refreshing`, a thin indicator with your `loading` label unless you declare a
+`refreshing` one.
 
 ### Your widget inside Ouroboros's messages
 
-Ouroboros can show an installed skill's widget inline in its own chat message
-with `show_card(widget={skill, tab_id, input?})`. Only a live tab qualifies (the
-tool refuses a disabled, unreviewed or unloaded skill and names the live tabs),
-and the card refers to the widget instead of copying it: the chat draws the tab
-`GET /api/widgets` lists for that skill, so a later disable or upgrade applies
-there too. Nothing extra is declared for this; keep the widget usable at a
-compact height, since a message gives it less room than the Widgets page.
+Ouroboros can show an installed skill's widget in its own chat message with
+`show_card(widget={skill, tab_id, input?})`. Only a live tab qualifies (the tool
+refuses a disabled, unreviewed or unloaded skill and names the live tabs), and
+the card refers to the tab instead of copying it, so a later disable or upgrade
+applies there too. Keep the widget usable at a compact height. A module's
+auto-height frame there counts `body`'s padding but not its margin, so set
+`margin: 0`, or its last lines are cut.
+
+`input` is an object saying what this card is about, such as
+`{"exhibit": 7, "version": 3}`. Your SKILL.md names its fields, the kind of
+value each takes and the tool whose answer gives it, because Ouroboros fills them
+from that text. An id or version that can exceed 2^53-1 must be a string: a
+browser may round such a number. Ask there too for a `title` and a
+`fallback_text` that name the object in words: Telegram and a closed card show
+nothing else.
+
+In a declarative form, `input` prefills fields by name. Edits last until reload,
+a different `input`, a change of widget, its removal from the card or a switch
+to a frame. Changing the widget's `render` drops results and stops tracking jobs
+without cancelling them on your server. Matching forms keep edits by field name
+and type. Give each form an `id` so it can be matched.
+
+A `module` widget, or a `kind: iframe` page with `/api/widget-bridge.js`, reads
+`input` from a promise:
+
+```js
+// with entry_type: "module"
+const input = (await window.OuroborosWidget?.input) ?? null;
+// in a classic script
+Promise.resolve(window.OuroborosWidget?.input).then((input) => render(input ?? null));
+```
+
+Both also run on a host without the field. `if (OuroborosWidget.input)` tells
+nothing: a promise is always true. `docs/examples/card_object/` is a small skill
+doing all of the following; `docs/examples/author_ui_kit/` builds with the host's
+own controls.
+
+**What arrives.** An object, or `null`: on the Widgets page and Costs, in a card
+without `input` and on an older host. The model wrote it and may be wrong, so
+have three answers ready:
+
+- your field is absent: show the general view. Look for the field itself, since
+  `{}` is an object too;
+- its value is not of the declared kind: say that the card names nothing you can
+  open;
+- the server does not find the object, refuses it or holds another version of
+  it: say which of the three.
+
+In the last two cases offer the general list as a button and never open it
+unasked, or a person takes it for the object. Show values as text
+(`textContent`) and put them into a path or a query only through
+`encodeURIComponent` or `URLSearchParams`. No secret belongs in `input`. Your
+route checks rights and version at every request, and the name and version on the
+screen come from its answer, never from `input`.
+
+**What may happen before a person presses.** A card near the screen starts its
+frame by itself, even when the tab's launch policy is `manual`. `input` chooses
+what to show and stands for no press, so the route that reads the object marks
+nothing as seen and creates nothing.
+
+**What lives on in old messages.** Every start of a card's frame gives its
+`input`, as it was sent, to whatever version of your skill is installed. So go on
+reading fields you once declared and never rename a `tab_id`. Several frames of
+one widget may run at once, each with its own object: never keep "the open object"
+in one variable on the server, and name the object in your events, since each
+reaches all the skill's frames. A frame in a message goes at once when it scrolls
+far away or its card is replaced, so save what a person enters as they enter it
+and leave nothing to a dispose hook.
+
+**Your own page (`kind: iframe`).** Each document of yours that opens in the frame
+gets the same `input`, so the page's own address must outrank it: `page` opens
+the card's object, `page?exhibit=9` another one and `page?list=1` the list.
+
 Ouroboros's own component cards (`show_card(components=...)`) reuse this
 catalog without routes: their `action`/`form` controls bind
 `submit: {id, once?}`, and a press returns to Ouroboros as owner input.
@@ -3210,15 +3539,19 @@ predates the field passes it through unused, so the widget stays on Widgets alon
 
 ### Async job error contract
 
-Long-running widget actions follow the declarative async job contract: start
-route returns `job_id`; status route normally returns `queued`, `running`,
-`done`, or `error`; the host resumes polling by `job_id` after tab switches.
-Transport/408/429/5xx failures and the host's bounded request timeout retain
-the job id and retry on the existing interval. A missing or malformed status
-envelope is shown as an immediate protocol error; a non-empty vendor-specific
-in-progress status remains pending until the existing `max_ticks` bound. If
-you use `asyncio.gather(..., return_exceptions=True)`, convert exceptions into
-an explicit job failure instead of only logging them:
+Long-running widget actions work as jobs: the start route returns `job_id`; the
+status route normally returns `queued`, `running`, `done`, or `error`. The host
+reads the status at once, then every `interval_ms` (default 2000), at most
+`max_ticks` times per run (default 240, about 8 minutes; up to 1000). On remount
+a pending job resumes by `job_id`. A final state ends the job.
+Transport/408/429/5xx failures and the host's request timeout use up a read and
+keep the job id while reads remain. If the last read finds the job pending, the
+widget shows a timeout; if it fails, that error. Polling does not restart, though
+another copy of the card may still bring the outcome. Your server's job is not
+cancelled. A missing or malformed status envelope is an immediate protocol
+error; any other non-empty status counts as pending. With
+`asyncio.gather(..., return_exceptions=True)`, make exceptions an explicit job
+failure, not just a log line:
 
 ```python
 results = await asyncio.gather(*tasks, return_exceptions=True)
@@ -3362,7 +3695,11 @@ each payload file plus the manifest's raw dependency declaration
 different version string. A skill whose files changed here shows as Modified;
 its update offers replace (the previous payload is kept as `.previous`), keep, or **Ask Ouroboros
 to merge**, which merges three-way when the original release can still be
-fetched.
+fetched. The kept payload stays in `skills/<bucket>/.rollback/<name>.previous` until the next update
+replaces it. Until then it can come back as a [local replacement](#review-a-local-replacement-before-switching):
+copy it out of the data folder without the host's files (`.clawhub.json`, `.ouroboroshub.json`,
+`.self_authored.json`, `SKILL.openclaw.md`), caches and environments. That way is closed to built-ins, and
+to a ClawHub skill that installs packages: their list is in `.clawhub.json`, not in the manifest.
 
 A source replacement under review trust lands first and stays off pending its
 review. Keep the old skill serving with [local replacement review](#review-a-local-replacement-before-switching)
@@ -3527,7 +3864,10 @@ scanner output.
 ClawHub is the broader OpenClaw registry. Publishing requires an
 OpenClaw publisher account; once your skill is on the registry, a search in
 Browse finds it and installs it via the `adapt_openclaw_skill`
-translation pipeline. The adapter
+translation pipeline. Several authors can publish one name there, so an
+install keeps yours beside it (`<author>/<name>`), and updates follow only
+that author. The folder is the name alone; where another skill holds it,
+`<name>-<author>`. The adapter
 preserves the original `SKILL.openclaw.md` next to the translated
 `SKILL.md` so reviewers can cross-check both manifests.
 

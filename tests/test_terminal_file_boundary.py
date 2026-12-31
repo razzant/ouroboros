@@ -45,9 +45,8 @@ def worker(tmp_path, monkeypatch):
     monkeypatch.setattr(worker_process, "_prepare_worker_task_runtime", lambda: None)
     monkeypatch.setattr(utils, "set_log_sink", lambda _sink: None)
     monkeypatch.setattr(utils, "get_git_info", lambda _root: ("fixture", "test-sha"))
-    for method in ("chat", "chat_async"):
-        monkeypatch.setattr("ouroboros.llm.LLMClient." + method,
-                            lambda *_a, **_kw: pytest.fail("provider call in boundary fixture"))
+    monkeypatch.setattr("ouroboros.llm.LLMClient.chat",
+                        lambda *_a, **_kw: pytest.fail("provider call in boundary fixture"))
     crashes, calls, reads = [], [], []
     task = {"id": "file-root", "type": "task", "_attempt": 3,
             "drive_root": str(root), "chat_id": 1}
@@ -258,6 +257,53 @@ def terminal_context(tmp_path, monkeypatch):
     return ctx, worker, pushed
 
 
+@pytest.mark.parametrize("winner", ["terminal", "paused", "foreign"])
+def test_a_late_catch_returns_only_its_own_worker_settlement(terminal_context, monkeypatch, winner):
+    from ouroboros import agent, obligations
+    from supervisor import worker_process
+    from supervisor.events import dispatch_event
+
+    ctx, worker, _ = terminal_context
+    root, tid = ctx.DRIVE_ROOT, worker.busy_task_id
+    task = dict(ctx.RUNNING[tid]["task"])
+    monkeypatch.setattr(agent.OuroborosAgent, "_log_worker_boot_once", lambda *_: None)
+    runner = agent.OuroborosAgent(agent.Env(root, root))
+    monkeypatch.setattr(runner, "handle_task", runner._handle_task_scoped)
+    monkeypatch.setattr(agent, "validate_task_authority_sources", lambda *_: None)
+    monkeypatch.setattr(runner, "_emit_live_log", lambda *a, **kw: None)
+    monkeypatch.setattr(runner, "_start_task_heartbeat_loop", lambda *_: None)
+    monkeypatch.setattr(runner, "_prepare_task_context", lambda *_: (runner.tools._ctx, [], {}))
+    monkeypatch.setattr(pipeline, "_run_post_task_processing_async", lambda *a, **kw: pytest.fail("unexpected synthesis"))
+
+    def late(**kwargs):
+        runner.tools._ctx._skip_post_task_synthesis = True
+        pause = {"state": "pausing", "task_attempt": 3, "pause_id": "held", "source_ref": {"path": "saved"}}
+        pipeline.write_task_result(root, tid, "failed" if winner == "terminal" else "running",
+            task_attempt=4 if winner == "foreign" else 3, result="Earlier", reason_code="prior",
+            **({"budget_pause": pause} if winner == "paused" else {}))
+        raise RuntimeError("late")
+
+    monkeypatch.setattr(agent, "run_llm_loop", late)
+    frames = []
+    worker_process.run_worker_task(runner, task, wid=7, out_q=SimpleNamespace(put=frames.append),
+                                   repo_dir=str(root), drive_root=str(root))
+    assert not any(row["type"] == "send_message" for row in frames)
+    returned = [row for row in frames if row["type"] in {"task_done", "budget_pause"}]
+    if winner == "terminal":
+        done, = returned
+        assert (done["type"], done["status"], done["reason_code"]) == ("task_done", "failed", "prior")
+        dispatch_event(done, ctx)
+        assert tid not in ctx.RUNNING and worker.busy_task_id is None
+    elif winner == "paused":
+        park, = returned
+        assert park["type"] == "budget_pause" and park["resource_limit"]["checkpoint"]["pause_id"] == "held"
+    else:
+        assert not returned
+    stored = pipeline.load_task_result(root, tid, strict=True)
+    assert stored["result"] == "Earlier" and "root_phase_checkpoint" not in stored
+    assert not obligations.members(root, "project_letters")
+
+
 @pytest.mark.parametrize("status", ["completed", "cancelled"])
 def test_prepared_frame_uses_current_disk_without_second_copy(terminal_context, monkeypatch, status):
     from supervisor.events import dispatch_event
@@ -403,7 +449,7 @@ def test_missing_terminal_returns_to_existing_lifecycle_fault(file_recovery, ear
     from ouroboros.task_status import _terminal_failure_from_outcome
 
     assert stored["status"] == ("completed" if early_canonical else "failed")
-    assert outcome_phase(stored, pushed[-1]) == "error" and _terminal_failure_from_outcome(stored)
+    assert outcome_phase(stored, pushed[-1]) == "cancelled" and _terminal_failure_from_outcome(stored)
     assert stored["reason_code"] == "task_done_lifecycle_fault"
     if early_canonical:
         assert stored["result"] == "Previously authored answer"

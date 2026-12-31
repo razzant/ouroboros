@@ -41,18 +41,18 @@ test('confirmation details name failed, absent and green evidence without conver
     qualification.landed_over_review = [{ sha: 'cccc1111dddd', subject: 'own change', reason: 'critical_findings', outcome },
         { sha: 'bbbb', subject: '#123', reason: 'review_quorum', outcome: 'no review verdict: review quorum' }];
     const own = preflightEvidenceRows({ merge_plan: plan, letter, qualification });
-    assert.deepEqual(own[0], { label: 'Commits', value: 'aaaa → bbbb' }, 'the exact range leads its Details');
+    assert.deepEqual(own[0], { label: 'Commits', value: 'aaaa → bbbb', authored: true }, 'the exact range leads its Details');
     // The review history follows once, counted; then this install's own commits by name.
     assert.deepEqual(own[1], { label: 'Review history',
         value: 'Went in over a review FAIL or no verdict: 2 commits Ouroboros made on this computer.' });
-    assert.deepEqual(own[2], { label: 'cccc1111', value: `own change\nOuroboros made it on this computer; ${outcome}` });
+    assert.deepEqual(own[2], { label: 'cccc1111', value: `own change\nOuroboros made it on this computer; ${outcome}`, commit: true });
     assert.equal(own[3].value, '#123\nOuroboros made it on this computer; no review verdict: review quorum.');
     assert.equal(rowsText(own).match(/Went in over a review FAIL/g).length, 1, 'counted once');
     assert.doesNotMatch(rowsText(own), /Not read for this range/);
     const over = updateOverReview(qualification);
     assert.equal(over.line, 'Went in over a review FAIL or no verdict: 2 commits Ouroboros made on this computer.');
-    assert.deepEqual(over.made, [{ label: 'cccc1111', value: `own change\nOuroboros made it on this computer; ${outcome}` },
-        { label: 'bbbb', value: '#123\nOuroboros made it on this computer; no review verdict: review quorum.' }]);
+    assert.deepEqual(over.made, [{ label: 'cccc1111', value: `own change\nOuroboros made it on this computer; ${outcome}`, commit: true },
+        { label: 'bbbb', value: '#123\nOuroboros made it on this computer; no review verdict: review quorum.', commit: true }]);
     assert.deepEqual(over.merges, [], 'a commit that is both counts once, as a commit');
     const at = (sha, review) => ({ sha, subject: sha, receipt: { checks: [], review } });
     assert.equal(updateOverReview({ ...plan, landed_over_review: [], commits: [
@@ -60,7 +60,7 @@ test('confirmation details name failed, absent and green evidence without conver
         at('earlier', { observed: 'PASS', relation: 'changes_after_review' }), at('sparse', {}), at('future', { observed: 'LATER' }),
         { sha: 'bare', subject: 'no receipt' }] }).line, 'Went in over a review FAIL or no verdict: 3 merges.');
     assert.deepEqual(updateOverReview({ ...plan, commits: [at('m1', { observed: 'FAIL' }), at('m3', { observed: 'unknown' })] }).merges,
-        [{ label: 'm1', value: 'm1\nMerged over a review FAIL.' }, { label: 'm3', value: 'm3\nMerged with no review verdict recorded.' }]);
+        [{ label: 'm1', value: 'm1\nMerged over a review FAIL.', commit: true }, { label: 'm3', value: 'm3\nMerged with no review verdict recorded.', commit: true }]);
     // A range checked before every first-parent receipt was read: the commits behind its body bound are counted as
     // not read, beside what is named and also when nothing is, in the line and in Details alike.
     const unread = (sha) => ({ sha, subject: sha, receipt: null, body_read: false });
@@ -89,7 +89,7 @@ test('confirmation details name failed, absent and green evidence without conver
     assert.match(rowsText(preflightEvidenceRows({ merge_plan: plan, letter, qualification })), /This run also covers: earlier-/);
     // Facts of another range are unknown for this one, never borrowed; its commits still lead the Details.
     assert.deepEqual(preflightEvidenceRows({ merge_plan: { ...plan, target_sha: 'cccc' }, letter, qualification }),
-        [{ label: 'Commits', value: 'aaaa → cccc' }, { label: 'Checks', value: 'Qualification for this range is unknown.' }]);
+        [{ label: 'Commits', value: 'aaaa → cccc', authored: true }, { label: 'Checks', value: 'Qualification for this range is unknown.' }]);
 });
 
 test('an update is named by its versions, else by its count of changes, never by its commits', () => {
@@ -121,7 +121,7 @@ test('a rerun and its earlier red name and address different exact attempts', ()
         { label: 'bbbb post-merge · run ID 77, attempt 1', value: `failure (previously observed) ${url}/attempts/1\nThis run also covers: earlier-.` },
         { label: 'bbbb post-merge · run ID 77, attempt 3', value: 'cancelled' },
         { label: 'bbbb post-merge · run ID 77, attempt 4', value: 'failure' },
-    ]);
+    ].map((row) => ({ ...row, commit: true })));
 });
 
 test('an attempt a newer one followed, never read as settled, keeps its exact link and says its outcome is unknown', () => {
@@ -131,7 +131,7 @@ test('an attempt a newer one followed, never read as settled, keeps its exact li
     assert.deepEqual(preflightEvidenceRows({ merge_plan: plan, letter, qualification }).filter(row => row.label.startsWith('bbbb post-merge')), [
         { label: 'bbbb post-merge · run ID 77, attempt 1', value: `final outcome unknown, last seen in_progress (previously observed) ${url}/attempts/1` },
         { label: 'bbbb post-merge · run ID 77, attempt 2', value: `in_progress ${url}/attempts/2` },
-    ]);
+    ].map((row) => ({ ...row, commit: true })));
 });
 
 test('each commit keeps its own verdict, record state and request-time relation; a legacy receipt invents neither', () => {

@@ -1,4 +1,4 @@
-import asyncio, importlib.util, json, sys, types
+import asyncio, importlib.util, json, os, sys, time, types
 from pathlib import Path
 
 import pytest
@@ -66,6 +66,24 @@ def test_subagent_gets_one_edited_bubble(tmp_path, monkeypatch, silent):
     assert "done" in _Rec.edited[0][2] and "$0.04" in _Rec.edited[0][2]
 
 
+@pytest.mark.parametrize(("event", "facts", "head", "why"), [
+    ("failed", {"status": "failed", "reason_code": "provider_unavailable",
+                "outcome_axes": {"execution": {"status": "infra_failed"}}}, "🚫 reader — stopped",
+     ["The task could not get a usable model answer, so it could not finish."]),
+    ("cancelled", {"status": "cancelled", "cancel_origin": {"source": "http_single", "stop_policy": "immediate"}},
+     "🚫 reader — stopped", []),  # a person's Stop: the word says it
+    ("completed", {"status": "completed", "outcome_axes": {"review": {"status": "fail"}}}, "❌ reader — failed", []),
+    ("completed", {"status": "completed", "outcome_axes": {"execution": {"status": "degraded"}}}, "⚠️ reader — done (warn)", []),
+    ("completed", {"status": "completed", "outcome_axes": {"execution": {"status": "ok"}}}, "✅ reader — done", []),
+    ("failed", {}, "❌ reader — failed", []),  # an older frame without its facts keeps its own word
+])
+def test_a_finished_helpers_bubble_says_its_outcome_as_the_app_does(tmp_path, monkeypatch, event, facts, head, why):
+    plugin, api = _setup(tmp_path, monkeypatch)
+    asyncio.run(plugin._make_outbound(api)({"text": "Its line.", "is_progress": True, "subagent_event": event,
+                                            "subagent_task_id": "abc123", "subagent_role": "reader", **facts}))
+    assert _Rec.sent[0][1].splitlines() == [f"{head} [abc123]", *why, "Its line."]
+
+
 def test_generic_progress_hidden_by_default(tmp_path, monkeypatch):
     plugin, api = _setup(tmp_path, monkeypatch)
     handle = plugin._make_outbound(api)
@@ -91,7 +109,7 @@ def test_a_cards_placed_row_is_a_progress_note_here(tmp_path, monkeypatch, mirro
            "system_type": "acceptance_late_settlement", "card_row": "reviews", "task_id": "root-1"}
     asyncio.run(handle(row))
     child = {**row, "delegation_role": "subagent", "root_task_id": "root-done"}
-    asyncio.run(handle(child))  # its root's outcome is unreadable: the row waits
+    asyncio.run(handle(child))  # its root has no stored result: the row stays out
     assert [sent[1] for sent in _Rec.sent] == ([row["text"]] if mirror == "on" else [])
     # Once the root has finished, a child's late row goes as it always did, toggle or not.
     from tests._store_shared import seed_result
@@ -121,6 +139,65 @@ def test_wrap_up_receipt_row_goes_while_other_card_rows_follow_the_toggle(tmp_pa
     assert (custody["text"] in sent) is (mirror == "on")
     if mirror != "on":
         assert sent == [receipt["text"]]
+
+
+def test_a_key_without_money_reaches_the_bot_with_progress_off(tmp_path, monkeypatch):
+    """This chat has no waiting card: Main's System line is the one word it gets of a refusal that holds a work (owner 22.12.2026)."""
+    from ouroboros import llm_substitution
+
+    owed = []
+    monkeypatch.setattr("supervisor.terminal_delivery.enqueue_terminal_delivery_outcome", lambda root, payload, event_queue=None: owed.append(payload))
+    monkeypatch.setattr("supervisor.schedule_notes.owner_chat_id", lambda root: 1)
+    plugin, api = _setup(tmp_path, monkeypatch, TELEGRAM_MIRROR_PROGRESS="off")
+    handle = plugin._make_outbound(api)
+    failure = {"status_code": 402, "failure_code": "quota_exhausted", "provider_code": "api_key_billing", "connection_revision": "",
+               "provider_display": {"_last_llm_provider_message": "Top up at https://openrouter.ai/settings/credits"}}
+    for lineage in ({}, {"delegation_role": "subagent", "parent_task_id": "root-1", "root_task_id": "root-1"}):
+        assert llm_substitution.announce_api_connection_refusal(tmp_path, model="google/gemini-4-hydrogen", task_id="held",
+                                                                task={"id": "held", **lineage}, failure=failure, waits=True)
+        asyncio.run(handle({**{key: value for key, value in owed[-1].items() if key != "progress_meta"}, **owed[-1]["progress_meta"]}))
+    assert len(_Rec.sent) == 2 and all("https://openrouter.ai/settings/credits" in text for _chat, text, *_rest in _Rec.sent)
+
+
+def test_a_reply_that_waits_for_its_model_says_so_where_it_was_asked(tmp_path, monkeypatch):
+    """Typing goes dark while the model is out of reach and progress is hidden here, so the host's two lines about it come
+    through, on their way from the turn to the bot: that the reply waits, and that the model answers. The wait's other notes
+    stay on its card, and so does everything of a turn begun on the web. The chat's binding may be gone by then (a restart)."""
+    import queue
+
+    from ouroboros.agent import OuroborosAgent
+    from ouroboros.project_dialogue import build_owner_message_ref
+    from ouroboros.task_results import write_task_result
+    from ouroboros.utils import append_jsonl
+    from supervisor import events_chat_delivery as delivery, message_bus
+    from tests.test_chat_references import _bot_message
+
+    plugin, api = _setup(tmp_path, monkeypatch, TELEGRAM_MIRROR_PROGRESS="off")
+    api.get_settings = lambda _keys: {"TELEGRAM_BOT_TOKEN": "123:token"}  # the bot that took the question
+    handle = plugin._make_outbound(api)
+    bridge = message_bus.LocalChatBridge({})
+    monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(message_bus, "get_bridge", lambda: bridge)
+    monkeypatch.setattr(message_bus, "load_state", lambda: {"owner_id": 7})
+    monkeypatch.setattr(message_bus, "publish_event", lambda _topic, event: asyncio.run(handle(dict(event))))
+    host = types.SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING={}, append_jsonl=append_jsonl,
+                                 send_with_budget=message_bus.send_with_budget)
+    asked = _bot_message(bridge, tmp_path, "", mid=51, text="How is the shop page?")
+    write_task_result(tmp_path, "turn-42", "running", chat_id=42, origin_message_ref=build_owner_message_ref(
+        chat_id=42, client_message_id=asked["client_message_id"], ts=asked["ts"], text=asked["text"]))
+    write_task_result(tmp_path, "turn-1", "running", chat_id=1)
+    bridge._chat_transports.clear()
+    events = queue.Queue()
+    for chat in (42, 1):
+        turn = types.SimpleNamespace(_last_progress_ts=None, _event_queue=events, _current_chat_id=chat, _current_task_id=f"turn-{chat}",
+                                     tools=types.SimpleNamespace(_ctx=types.SimpleNamespace(task_attempt=0)),
+                                     _subagent_progress_meta=lambda _event: {})
+        for text, mark in (("The request did not reach the provider", ""), ("Still waiting", "entered"),
+                           ("Another loss", ""), ("Connection restored", "recovered")):
+            asked_here = {"kind": "telegram", "conversation_id": "42", "bot_id": "123", "host_address": "reply", "reply_wait": mark}
+            OuroborosAgent._emit_progress(turn, text, incident={"transport": asked_here} if mark and chat == 42 else None)
+            delivery._handle_send_message(events.get_nowait(), host)
+    assert [(chat, text) for chat, text, *_rest in _Rec.sent] == [(42, "💬 Still waiting"), (42, "💬 Connection restored")]
 
 
 def test_real_reply_is_sent(tmp_path, monkeypatch):
@@ -606,6 +683,32 @@ def test_unconfirmed_edit_and_replacement_do_not_advance_the_card(tmp_path, monk
     assert len(_Rec.sent) == 1
     [(_, edited_mid, text, _)] = _Rec.edited
     assert edited_mid == mid and "Journal step 11." in text
+
+
+def test_a_card_index_held_open_by_a_reader_is_tried_once_without_a_wait(tmp_path, monkeypatch):
+    """Windows refuses a rename onto a file that a reader holds open. These saves run on the loop that hears the owner's
+    Panic, so a refused one ends at once: the edit stands, the saved index stays whole, and the next update saves."""
+    plugin, api = _setup(tmp_path, monkeypatch)
+    handle = plugin._make_outbound(api)
+    asyncio.run(handle(_journal_progress(8, 10)))
+    index = api.sd / "subagent_state.json"
+    before, replace, attempts, waits = index.read_bytes(), os.replace, [], []
+
+    def held_open(source, target):
+        if Path(target) != index:
+            return replace(source, target)
+        attempts.append(source)
+        raise PermissionError(13, "a reader holds this file open", str(target), 32)  # ERROR_SHARING_VIOLATION
+
+    with monkeypatch.context() as windows:
+        windows.setattr(os, "replace", held_open)
+        windows.setattr(Path, "replace", held_open)  # Python 3.10 paths keep the os.replace they were built with
+        windows.setattr(time, "sleep", waits.append)
+        asyncio.run(handle(_journal_progress(10, 12)))
+    assert len(attempts) == 1 and waits == []
+    assert "Journal step 12." in _Rec.edited[-1][2] and index.read_bytes() == before
+    asyncio.run(handle(_journal_progress(12, 13)))
+    assert json.loads(index.read_text(encoding="utf-8"))["activity_positions"] == {"42:helper-1": {"run-1": 13}}
 
 
 def test_unknown_outbox_edit_does_not_advance_position_or_send_replacement(tmp_path, monkeypatch):

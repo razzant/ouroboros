@@ -14,6 +14,7 @@ import {
     resetNotifier,
 } from '../modules/notifications.js';
 import { loadDesktopShell, mountDesktopShell } from '../modules/desktop_shell.js';
+import { applyPayload, pendingMisses, setMissTransport, tx } from '../modules/i18n.js';
 import { recordingAudio, settle } from './notification_audio_fixture.js';
 
 const ON = { ...DEFAULT_NOTIFY_PREFS, enabled: true };
@@ -274,6 +275,20 @@ test('the status line names what the desktop app can do, and the old app honestl
     const legacy = nativeStatusText({ native: false, shell: { desktop: true, version: '6.82.0' } });
     assert.match(legacy, /This desktop app \(6\.82\.0\) has no system-notification method here, so alerts fall back/);
     assert.doesNotMatch(legacy, /predates|current Ouroboros desktop app|Update/, 'a missing method proves no remedy');
+});
+
+test('a system\'s own reason and the app\'s version are values of the status line: only the words around them are asked for', (t) => {
+    setMissTransport(() => Promise.resolve(null));
+    applyPayload({ language: 'ru', english: false, revision: 1, entries: {} });
+    t.after(() => applyPayload({ language: '', english: true, entries: {} }));
+    const on = { native: true, shell: { desktop: true, version: '7.7.0' } }, reason = '[Errno 2] /Users/quill/x';
+    const lines = [{ capability: { status: 'not_determined', reason } }, { capability: { status: 'unavailable', reason } },
+        { capability: { status: 'unavailable' } }, { outcome: { status: 'failed', reason } }].map((facts) => tx(nativeStatusText({ ...on, ...facts })));
+    assert.equal(lines[1], `System notifications are unavailable to this desktop app (7.7.0) here (${reason}), so alerts fall back to the app.`);
+    assert.deepEqual(pendingMisses(), ['The system could not ask whether Ouroboros may show notifications ({reason}), so alerts fall back to the app.',
+        'System notifications are unavailable to this desktop app ({version}) here ({reason}), so alerts fall back to the app.',
+        'System notifications are unavailable to this desktop app ({version}) here, so alerts fall back to the app.',
+        'The last alert could not be handed to the system ({reason}), so it fell back to the app.']);
 });
 
 test('permission and the last hand-off are two facts: a failure never reads as a withdrawn permission', () => {

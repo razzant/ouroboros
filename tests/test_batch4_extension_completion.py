@@ -11,6 +11,8 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import extension_loader, owner_pause
+from ouroboros.contracts.skill_manifest import SkillManifest
+from ouroboros.skill_loader import LoadedSkill
 from ouroboros.task_results import load_task_result
 from tests.test_batch4_producer_custody import _registry, _consumers
 from tests.test_batch4_full_repair import _park
@@ -144,7 +146,11 @@ def test_process_proxy_requires_host_exit_and_valid_protocol(tmp_path, monkeypat
     from ouroboros import extension_process_runner as runner
 
     registry, queue, workers, name = _local(tmp_path, monkeypatch, lambda _ctx: None, process=True)
-    skill = SimpleNamespace(name="localcompletion", skill_dir=tmp_path)
+    # The dispatcher reads the manifest before it spawns (PluginAPI permissions decide the child's host calls);
+    # these skills declare none, so the child's stdout is drained as before.
+    skill = LoadedSkill(name="localcompletion", skill_dir=tmp_path, content_hash="localcompletion",
+                        manifest=SkillManifest(name="localcompletion", description="local completion",
+                                               version="1", type="extension"))
     monkeypatch.setattr(runner, "_skill_for_dispatch", lambda *_a: skill)
     monkeypatch.setattr(runner, "_base_env_for_skill", lambda *_a: {})
     monkeypatch.setattr(runner, "_extension_has_model_credentials", lambda *_a: False)

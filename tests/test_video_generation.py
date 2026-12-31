@@ -7,6 +7,7 @@ the task's own records. Only the provider is synthetic (httpx MockTransport); no
 
 import base64
 import dataclasses
+import errno
 import uuid
 from pathlib import Path
 
@@ -204,6 +205,45 @@ def test_a_lost_create_without_a_job_id_stays_unknown_and_is_never_sent_again(wo
     later = registry.execute_result("recover_video", {"request_id": attempt})
     assert later.code == "VIDEO_OUTCOME_UNKNOWN" and "no provider job ID" in later.text
     assert creates == [1]
+
+
+@pytest.mark.parametrize("raised, number, code, state, named", [
+    (httpx.ConnectError, errno.ECONNREFUSED, "VIDEO_NOT_DISPATCHED", "released", "ECONNREFUSED"),
+    (httpx.ReadError, errno.ECONNRESET, "VIDEO_OUTCOME_UNKNOWN", "unresolved", "ECONNRESET"),
+    (httpx.ReadTimeout, None, "VIDEO_OUTCOME_UNKNOWN", "unresolved", None),  # the client's own measure: no code
+])
+def test_a_create_the_network_ended_keeps_its_symbol_alone(world, monkeypatch, raised, number, code, state, named):
+    """The public error drops its cause; the row still names the socket's error, and none of its words or address."""
+    registry, ctx = world
+    provider = _openrouter(monkeypatch)
+
+    def ended(request):
+        raise raised("fixture words", request=request) from (OSError(number, "fixture words") if number else None)
+
+    provider.script[("POST", "/api/v1/videos")] = [ended]
+    result = registry.execute_result("generate_video", _ARGS)
+    assert result.code == code, result.text
+    row = _row(ctx.drive_root, _facts(result)["request_id"])
+    assert (row["state"], row.get("network_error")) == (state, named) and "fixture words" not in str(row)
+    assert provider.requests == [("POST", "/api/v1/videos")]
+
+
+class _CutBody(httpx.SyncByteStream):
+    def __iter__(self):
+        yield b'{"error": '
+        raise httpx.ReadError("fixture words") from OSError(errno.ECONNRESET, "fixture words")
+
+
+@pytest.mark.parametrize("status", [403, 502])
+def test_a_refusal_whose_body_the_network_cut_keeps_both_its_status_and_the_symbol(world, monkeypatch, status):
+    registry, ctx = world
+    provider = _openrouter(monkeypatch)
+    provider.script[("POST", "/api/v1/videos")] = [httpx.Response(status, stream=_CutBody())]
+    result = registry.execute_result("generate_video", _ARGS)
+    assert result.code == "VIDEO_OUTCOME_UNKNOWN" and f"HTTP {status}" in result.text, result.text
+    row = _row(ctx.drive_root, _facts(result)["request_id"])
+    assert (row["state"], row["physical_failure"]["provider_status_code"]) == ("unresolved", status)
+    assert row["network_error"] == "ECONNRESET" and "fixture words" not in str(row)
 
 
 @pytest.mark.parametrize("inline", [True, False])

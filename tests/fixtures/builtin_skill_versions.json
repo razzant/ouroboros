@@ -12,51 +12,51 @@
   "version": "1.0.0"
  },
  "desktop_agents": {
-  "content_hash": "6151b3df1843bd2d9cc524c929a640ab9c84c180a68355df58366a759fed79ab",
-  "version": "1.1.1"
+  "content_hash": "0b8f9dffa9ed7e69bf6c01df92d7d3a3b3f1ee4aa304c188f9bd951750ac60f4",
+  "version": "1.1.9"
  },
  "device_voice": {
   "content_hash": "23820cbd92b42f0e1b8f67d5a3f645c140b9f0e19ab58447b5037363618b788c",
   "version": "1.0.0"
  },
  "gemini_live": {
-  "content_hash": "1fbf160b0c4fd15d0c13cf2d331c228dc0a2b73cc88458870a2a90c0a6bd036a",
-  "version": "0.1.29"
+  "content_hash": "62d12a9b75ae0b76c7c3747e7e63d64dddd599f2cf88d5da9ed78d39aff13866",
+  "version": "0.1.31"
  },
  "grok_realtime": {
-  "content_hash": "923622aee68207610bd36302abdbdc271863412702be92f8368ba64f64204ce7",
-  "version": "0.1.25"
+  "content_hash": "1b5122c46543605bce9b3649d89676d32ddd387f78aac6c072355b9232193cf7",
+  "version": "0.1.26"
  },
  "live_conversation": {
-  "content_hash": "5011ab95622526f313a0a0321d3ee05061fa58b7abd767e51ddfe0ffcf27261f",
-  "version": "0.1.62"
+  "content_hash": "821499296602f439e6c438d35b4de073e57f50b956de9868baf28fcdb9538d5e",
+  "version": "0.1.68"
  },
  "openai_realtime": {
   "content_hash": "89fb740bdb88cf45ec190adf781594e19e6b80f0073a1b3fa5752b7a9b13a680",
   "version": "0.1.21"
  },
  "telegram": {
-  "content_hash": "c7714eefbb00b18042a79f1bc6619c5ef3931326aac74d6ccac05d3da666b50f",
-  "version": "1.6.13"
+  "content_hash": "8da6b848f9232c69e5dd3d578df36cb1544d955194f6d58653d0d9e03f717a61",
+  "version": "1.6.30"
  },
  "templates": {
-  "content_hash": "618fdf09134e2700d1a7fd2aefe51dde4d23e0c1ec30db7824852bbcb2016f62",
-  "version": "1.0.0"
+  "content_hash": "b5504b55b528b85dce8fccb8b3c7a5f77d94cea21f36c05cb842422fea0d8d4a",
+  "version": "1.1.0"
  },
  "ui_design": {
-  "content_hash": "8bcbf875f5037812354bf0358fdb96b12e830f0557814a579164e95c6345939e",
-  "version": "2.0.12"
+  "content_hash": "fd04f3675cde19d153fb6374e9ec9ae99c65f6689c36a962e44c651328bb2c8b",
+  "version": "2.0.16"
  },
  "ui_look": {
-  "content_hash": "fa2e02b0eb083ac67222f606c43bf85293aa164525fd7e5f4b3e6ee6f7b5ed52",
-  "version": "0.1.2"
+  "content_hash": "6b417f7aa9ca95b98b7482cb428c7191cce175048bbaf5ac3a77e4346489d885",
+  "version": "0.1.3"
  },
  "unix_computer_use": {
-  "content_hash": "498d6ac761e9d3c8ca8acf6202c408ff9dbb479fe96defb0badf3dcbec564f2e",
-  "version": "0.9.5"
+  "content_hash": "646c6c15d44ae0a57e225a8c673ad47210ce1e284e1b39989eccd7c54d9b0b93",
+  "version": "0.11.1"
  },
  "windows_computer_use": {
-  "content_hash": "466993c905fd8d40f2984f2df16c07ea22961746c32b5de7c168a3a02cd16fd0",
-  "version": "0.1.1"
+  "content_hash": "99b055271a103b14803dde7c41f772b3dce7f2226cec0fc61cc018b949adde21",
+  "version": "0.1.2"
  }
 }

@@ -1,5 +1,4 @@
-/** Skill forms and skill sources, pages of Extensions (docs/DESIGN.md "Settings"; extensions.js opens them, their old
- * Settings addresses lead there).
+/** Skill forms and skill sources, pages of Settings › Extensions (docs/DESIGN.md "Settings").
  *
  * `skill` lists the skills that registered a settings form, one door each; search lands on it by the names this
  * list had ("Extension Settings", under Advanced). `skill/<id>` is the form a skill registered (its reviewed,
@@ -16,6 +15,8 @@
 import { apiClient, apiFetch, cleanExtensionRoute, extensionRoutePath } from './api_client.js';
 import { getContributions } from './contributions.js';
 import { extensionActionStatus } from './extension_status_text.js';
+import { callModelRefusal } from './host_notice_text.js';
+import { fmt } from './i18n.js';
 import { bindSettingRows, settingsRow } from './settings_controls.js';
 import { registerSettingsPage } from './settings_pages.js';
 import { rowsOf } from './settings_rows.js';
@@ -60,6 +61,57 @@ export function isStatusForm(component = {}) {
 }
 
 const submitLabel = (spec, check) => spec.submit_label || spec.label || (check ? 'Check status' : 'Save');
+
+/** A result whose words are partly a skill's own: `lead` is the host's framing, read by the overlay in the interface
+ *  language; `said` is what the skill answered (its message, the states it reports), which can name an account or an
+ *  address, so it stands as written beside the lead and never becomes a lookup. */
+function setOutcome(node, { lead = '', said = '', tone = 'muted', ends = false }) {
+    if (!said) { setResult(node, { text: lead, tone, ends }); return; }
+    if (!lead) { setResult(node, { text: said, tone, ends, authored: true }); return; }
+    setResult(node, { text: lead, tone, ends });
+    const words = node.ownerDocument.createElement('span');
+    words.dataset.i18nAuthored = '';
+    words.textContent = ` ${said}`;
+    node.append(words);
+}
+
+// The refusals a Save says in the interface language besides a missing model: the constant sentences the bundled Calls
+// Save and its core checks write. Any other answer stays its own words, so no reply ever becomes a dictionary key.
+const SAVE_REFUSALS = [  // [template, the code its `error` opens with, the phrase's own code when that differs]
+    ['instructions must be text up to 8000 characters', 'configuration', 'call_instructions_invalid'],
+    ['Choose an engine.', 'configuration'],
+    ['The selected engine is not loaded.', 'provider_unavailable'],
+    ["Choose a voice from the selected model's catalog.", 'voice_unavailable'],
+    ["Choose a thinking level from the selected model's catalog.", 'configuration'],
+];
+
+function settingsRefusal(body) {
+    const model = callModelRefusal(body);
+    if (model) return model;
+    const notice = body?.notice, values = notice?.values;
+    const known = SAVE_REFUSALS.find(([template, code, said = code]) => notice?.template === template
+        && notice.code === said && body.error === `${code}: ${template}`);
+    if (!known || body.ok !== false || Object.keys(notice).length !== 3
+        || !values || typeof values !== 'object' || Array.isArray(values) || Object.keys(values).length !== 0) return null;
+    return { code: notice.code, template: notice.template, values: {} };
+}
+
+/** A refused Save whose phrase the host owns: that phrase composed in the interface language (its template is the only
+ *  key, its values stand as written), the answer's English behind Details. */
+const SAVED_REFUSALS = new WeakMap();  // the live result node owns the values; replacing it releases them
+// An empty stored translation still says the English: the line keeps a phrase, and a later language says it again.
+const phraseWords = ({ template, values }, passive = false) => fmt(template, values, template, { passive })
+    || template.replace(/\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (slot, name) => (name in values ? String(values[name]) : slot));
+function setHostRefusal(node, err, refusal) {
+    setResult(node, { ...errorWords(err), text: phraseWords(refusal), authored: true });
+    // The overlay leaves composed words alone (`data-i18n-fmt`), as it leaves authored ones.
+    const words = [...(node.children || [])].find((child) => child?.dataset && 'i18nAuthored' in child.dataset);
+    if (words) {
+        delete words.dataset.i18nAuthored;
+        words.dataset.i18nFmt = refusal.template;
+        SAVED_REFUSALS.set(words, refusal);
+    }
+}
 
 export async function renderExtensionSettingsSections(root, sections, {
     isCurrent = () => true, edits = new Map(), nextEdit = () => Symbol(), scrollFades,
@@ -132,17 +184,16 @@ export async function renderExtensionSettingsSections(root, sections, {
                 </form>
             `;
         }
-        return `<div class="settings-inline-note">Unsupported extension settings component ${idx + 1}: ${escapeHtml(type || 'unknown')}</div>`;
+        return `<div class="settings-inline-note">${escapeHtml(fmt('Unsupported extension settings component {number}: {type}', { number: idx + 1, type: type || { own: 'unknown' } }))}</div>`;
     };
     host.innerHTML = items.map((section) => {
-        const title = escapeHtml(section.title || section.section_id || section.key || 'Extension settings');
-        const skill = escapeHtml(section.skill || '');
+        const id = section.title ? '' : section.section_id || section.key || '';  // its form's title translates, an id never
         const components = Array.isArray(section.render?.components) ? section.render.components : [];
         return `
             <article class="settings-extension-section">
                 <div class="settings-extension-section-head">
-                    <strong>${title}</strong>
-                    ${skill ? `<span class="settings-inline-note">from ${skill}</span>` : ''}
+                    <strong${id ? ' data-i18n-authored' : ''}>${escapeHtml(section.title || id || 'Extension settings')}</strong>
+                    ${section.skill ? `<span class="settings-inline-note">${escapeHtml(fmt('from {skill}', { skill: section.skill }))}</span>` : ''}
                 </div>
                 <div class="settings-extension-components">
                     ${components.length ? components.map((component, idx) => componentHtml(section, component, idx)).join('') : '<div class="muted">No declarative components.</div>'}
@@ -220,17 +271,21 @@ export async function renderExtensionSettingsSections(root, sections, {
                     if (input.type === 'checkbox') input.checked = Boolean(data[name]);
                     else input.value = String(data[name] ?? '');
                 }
+                const { text: said, tone } = extensionActionStatus(data, '');
                 if (data.ok === false) {
-                    setResult(status, { ...extensionActionStatus(data, 'Request failed.'), tone: 'danger' });
+                    setOutcome(status, { lead: said ? '' : 'Request failed.', said, tone: 'danger' });
                     return;
                 }
-                const outcome = extensionActionStatus(data, check ? 'Status checked.' : 'Saved.');
+                const fallback = check ? 'Status checked.' : 'Saved.';
+                // A status check can echo its fixed acknowledgement. Other answers stand as written.
+                const reply = check && said === fallback ? '' : said;
                 const stillSent = edits.get(form) === sentRevision;
                 if (!check && !stillSent) {
-                    const note = 'Earlier changes saved. Your latest edits are unsaved.';
-                    setResult(status, { text: outcome.text === 'Saved.' ? note : `${note} ${outcome.text}`, tone: 'warn' });
+                    // The lead already says the earlier changes were saved: a bare "Saved." adds nothing to it.
+                    setOutcome(status, { lead: 'Earlier changes saved. Your latest edits are unsaved.',
+                        said: said === fallback ? '' : said, tone: 'warn' });
                 } else {
-                    setResult(status, { ...outcome, ends: outcome.tone === 'ok' });
+                    setOutcome(status, { lead: reply ? '' : fallback, said: reply, tone, ends: tone === 'ok' });
                 }
                 // A check saves nothing, so it announces no settings change to other pages.
                 if (!check) {
@@ -240,7 +295,11 @@ export async function renderExtensionSettingsSections(root, sections, {
                     }));
                 }
             } catch (err) {
-                setResult(status, errorWords(err));
+                // The extension's reason can quote a saved field. It belongs to this result, not the dictionary, unless
+                // it is a refusal the host words itself.
+                const refusal = settingsRefusal(err?.body);
+                if (refusal) setHostRefusal(status, err, refusal);
+                else setResult(status, errorWords(err, { authored: true }));
             } finally {
                 pendingExtensionSettings.delete(requestKey);
                 if (button) {
@@ -264,11 +323,25 @@ export async function renderExtensionSettingsSections(root, sections, {
 const onScreen = (ctx, path) => Boolean(ctx?.onScreen?.(path));
 const stillShown = (ctx, path) => typeof ctx?.onScreen !== 'function' || ctx.onScreen(path);
 const FORMS = new Map();  // skill id → { skill, name, sections }: what the last read of the installed skills says
+// The order of those reads, the newest answer and the skills it lists (an answer without a list leaves the last one).
+let skillsAsked = 0, skillsHeard = { order: 0, data: null, skills: [] };
+const SKILL_READERS = new Set();
+
+/** The installed skills as the newest answer lists them, whichever surface read them. */
+export const installedSkills = () => skillsHeard.skills;
+/** Hear each newer answer, whichever surface read it (`listener(data)`); returns the disposer. */
+export function onSkillsRead(listener) {
+    SKILL_READERS.add(listener);
+    return () => SKILL_READERS.delete(listener);
+}
 
 /** One read of the installed skills (`GET /api/extensions`, a passive read). It answers the list and remembers which
- *  skills registered a settings form, for the skill page, its title and search. */
+ *  skills registered a settings form, for the skill page, its title and search. An answer older than one already here
+ *  changes nothing: its reader is given that newer one. */
 export async function readSkills({ signal } = {}) {
-    const data = await apiClient.extensions({ signal });
+    const order = ++skillsAsked, data = await apiClient.extensions({ signal });
+    if (order < skillsHeard.order) return skillsHeard.data;
+    skillsHeard = { order, data, skills: Array.isArray(data?.skills) ? data.skills : skillsHeard.skills };
     const names = new Map((Array.isArray(data?.skills) ? data.skills : []).map((skill) => [String(skill?.name || ''), skill]));
     FORMS.clear();
     for (const section of Array.isArray(data?.live?.settings_sections) ? data.live.settings_sections : []) {
@@ -278,6 +351,7 @@ export async function readSkills({ signal } = {}) {
         if (!FORMS.has(skill)) FORMS.set(skill, { skill, name: String((known && skillTitle(known)) || skill), sections: [] });
         FORMS.get(skill).sections.push(section);
     }
+    SKILL_READERS.forEach((listener) => listener(data));
     return data;
 }
 
@@ -286,12 +360,13 @@ export const skillForms = () => [...FORMS.values()];
 
 const skillOf = (path) => { try { return decodeURIComponent(String(path).split('/')[1] || ''); } catch { return ''; } };
 
+const ownTitle = (form) => (form?.sections.length === 1 ? String(form.sections[0].title || '') : '');
+
 /** A skill page's title: its one section's own title, else the skill's name; the id until the skills are read. The
  *  page without a skill is the list of them. */
 export function skillFormTitle(path) {
     const form = FORMS.get(skillOf(path));
-    const titled = form?.sections.length === 1 ? String(form.sections[0].title || '') : '';
-    return titled || form?.name || skillOf(path) || 'Skill settings';
+    return ownTitle(form) || form?.name || skillOf(path) || 'Skill settings';
 }
 
 // `skill` alone: one door per skill that registered a form. A list that could not be read says so and claims nothing.
@@ -318,7 +393,11 @@ function mountSkillList(container, { path, ctx }) {
         container.innerHTML = `<section class="ui-card settings-card" data-skill-forms>${doors.length
             ? `<div class="settings-rows">${doors.map((row) => settingsRow(row)).join('')}</div>`
             : `<p class="${failure ? 'ui-result' : 'settings-card-lead'}">${failure ? '' : 'No installed skill has settings.'}</p>`}</section>`;
-        if (failure) setResult(container.querySelector('.ui-result'), errorWords(failure));
+        // A skill's name (the row's own, or the note under its form's title) stands as written, as its card shows it.
+        container.querySelectorAll('[data-setting-row]').forEach((node, at) => {
+            node.querySelector(doors[at].meta ? '[data-setting-meta]' : '.ui-row-title')?.setAttribute('data-i18n-authored', '');
+        });
+        if (failure) setResult(container.querySelector('.ui-result'), errorWords(failure, { authored: true }));
         rows = bindSettingRows(container, { rows: doors,
             openDoor: (row, opener) => ctx.openSettings(`skill/${encodeURIComponent(row.id.slice('skill:'.length))}`, { opener }) });
     };
@@ -348,6 +427,8 @@ function mountSkillForm(container, { path, ctx }) {
     let serial = 0;
     let filling = null;
     const edits = new Map();
+    // Titled by the skill's name where its form has no title of its own: the name stands as written.
+    const retitle = () => ctx?.setLiteralTitle?.(ownTitle(FORMS.get(skill)) ? undefined : skillFormTitle(path));
     // A field the owner is in, or has typed into, is not redrawn: not by a read that starts now and not by one that
     // was on its way when the owner began (a skill changed elsewhere starts such a read at any moment).
     const untouched = () => !edits.size && !(host.contains(document.activeElement) && host !== document.activeElement);
@@ -357,21 +438,34 @@ function mountSkillForm(container, { path, ctx }) {
         const run = ++serial;
         const current = () => alive && run === serial && host.parentElement === container && untouched() && stillShown(ctx, path);
         try { await readSkills(); } catch (err) {
-            if (current() && !host.innerHTML) setResult(host.appendChild(Object.assign(document.createElement('p'), { className: 'ui-result' })), errorWords(err));
+            if (current() && !host.innerHTML) setResult(host.appendChild(Object.assign(document.createElement('p'), { className: 'ui-result' })), errorWords(err, { authored: true }));
             return;
         }
+        if (alive) retitle();
         if (current()) await renderExtensionSettingsSections(container, FORMS.get(skill)?.sections || [], {
             isCurrent: current, edits, nextEdit: () => ++serial, scrollFades,
         });
     })().finally(() => { filling = null; }));
-    const onShown = (event) => { if (event.detail?.path === path) void fill(); };
+    const sayRefusals = () => {
+        if (!host.isConnected || !stillShown(ctx, path)) return;
+        for (const words of host.querySelectorAll('[data-extension-settings-status] > [data-i18n-fmt]')) {
+            const notice = SAVED_REFUSALS.get(words);
+            if (!notice) continue;
+            const text = phraseWords(notice, true);
+            if (words.textContent !== text) words.textContent = text;
+        }
+    };
+    const onShown = (event) => { if (event.detail?.path === path) { sayRefusals(); void fill(); } };
     window.addEventListener('ouro:settings-page-shown', onShown);
+    window.addEventListener('ouro:language-changed', sayRefusals);
     const offLifecycle = getContributions().onLifecycle(() => { if (onScreen(ctx, path)) void fill(); });  // as the list above
+    retitle();
     return Promise.resolve(fill()).then(() => ({
         unsaved: () => edits.size > 0,
         unmount() {
             alive = false;
             window.removeEventListener('ouro:settings-page-shown', onShown);
+            window.removeEventListener('ouro:language-changed', sayRefusals);
             offLifecycle();
             scrollFades.dispose();
             window.dispatchEvent(new CustomEvent('ouro:extension-settings-unmounted', { detail: { root: host } }));

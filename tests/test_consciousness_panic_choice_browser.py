@@ -20,6 +20,7 @@ from pathlib import Path
 
 import pytest
 
+from tests._shell_navigation import close_place
 from tests.test_subscription_setup_browser import subscription_ui as subscription_ui
 from tests.test_ui_smoke_playwright import direct_server_with_data as direct_server_with_data
 
@@ -224,7 +225,7 @@ def test_a_real_server_turns_consciousness_on_from_the_browser_after_panic_with_
             assert listed() == holds, "Keep off leaves consciousness off and both Panic holds standing"
 
             # Manual per-task Resume in Main remains available to the browser user while consciousness stays off.
-            page.click('[data-nav-page="chat"]')
+            close_place(page)
             page.wait_for_selector('#page-chat.active [data-owner-action="panic-recovery"]')
             page.wait_for_function(
                 "() => { const box = document.querySelector('.panic-recovery-row[data-task-id=\"report\"] input[type=\"checkbox\"]');"

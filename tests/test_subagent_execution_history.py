@@ -101,6 +101,34 @@ def test_recovery_settlement_and_refused_start_share_history(tmp_path, monkeypat
     assert subagent_last_delegation(tmp_path) == row
 
 
+def test_a_start_a_later_pass_closes_keeps_the_date_of_its_own_request(tmp_path, monkeypatch):
+    """Its closure corrects what that same start said before, and never outdates a run that succeeded in between."""
+    monkeypatch.setattr("ouroboros.config.DATA_DIR", tmp_path)
+    facts = session_request_facts({"model": "fixture"}, selected_subagent_id="worker", task_id="task-history",
+                                  route="codex", processing={})
+
+    def failed(key, definite, second):
+        custody.emit(tmp_path, custody.START_FAILED, {
+            "invocation_id": key, "definite": definite, "reason": "daemon_unreachable",
+            "occurred_at": f"2001-09-18T12:00:{second}Z", **facts})
+        return subagent_last_delegation(tmp_path)
+
+    for key in ("first", "second"):
+        custody.record_start_requested(tmp_path, invocation_id=key, selected_subagent_id="worker", route="codex",
+                                       request={"model": "fixture"}, task_id="task-history")
+    assert failed("first", False, "05")["outcome"] == "unknown"
+    closed = failed("first", True, "00")
+    assert (closed["invocation_id"], closed["outcome"], closed["occurred_at"]) == (
+        "first", "not_started", "2001-09-18T12:00:00Z")
+    entry = custody.RunCustody(run_id="run-new", task_id="task-history", route_id="codex", model="fixture",
+                               selected_subagent_id="worker")
+    custody.record_started(tmp_path, entry)
+    assert custody.settle_run(tmp_path, SimpleNamespace(), entry, {"summary": {
+        "state": "succeeded", "spendUsd": 0, "finishedAt": "2001-09-18T12:30:00Z"}})["settled"]
+    succeeded = subagent_last_delegation(tmp_path)
+    assert succeeded["outcome"] == "succeeded" and failed("second", True, "10") == succeeded
+
+
 def test_first_post_upgrade_write_preserves_legacy_subagent_row(tmp_path):
     path = tmp_path / "state" / "subagent_last_delegation.json"
     path.parent.mkdir()

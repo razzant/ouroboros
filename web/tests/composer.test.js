@@ -6,10 +6,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
 import { composerMarkup, createPlusMenu, NEW_WORK_CHANGED, SETTINGS_NOT_SAVED } from '../modules/composer.js';
-import { applyPayload } from '../modules/i18n.js';
+import { applyPayload, pendingMisses, setMissTransport } from '../modules/i18n.js';
 import { fluentIcon } from '../modules/page_icons.js';
 import { ElementStub, installDom, memoryStorage, PREVIEW_SCOPE, restoreDom, roomKey, toastMessages } from './chat_dom_fixture.js';
 import { installDomDouble } from './dom_double.js';
+import { ENGLISH, RUSSIAN, speak } from './helpers/overlay_page.js';
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 const SUFFIXES = ['input-area', 'attachment-preview', 'model-mode', 'subagents-mode', 'context-mode', 'plus', 'file-input',
@@ -91,11 +92,13 @@ const COGNITION = { context_mode: 'max', subagents_mode: 'auto', effort_range: {
 
 /* A Project room whose Model capsule can be worked: its saves wait in `saves` to be answered (`reply`), the recent
    models are the rows its sheet offers, and `pick(model)` presses one of them as a pointer would (null: Main's row). */
-function modelRoom({ recents = [SOL, KIMI], own = { kind: 'model', model: ASTRA, use_local: false }, staged = null } = {}) {
+function modelRoom({ recents = [SOL, KIMI], own = { kind: 'model', model: ASTRA, use_local: false }, staged = null, routing } = {}) {
     const saves = [];
     const history = [];  // the rows the room's next history read answers with
     const env = installDom(async (url, init = {}) => {
-        if (String(url) === '/api/owner/chat-model') return new Promise((resolve) => saves.push({ body: JSON.parse(init.body), resolve }));
+        if (['/api/owner/chat-model', '/api/owner/chat-processing'].includes(String(url))) {
+            return new Promise((resolve) => saves.push({ body: JSON.parse(init.body), resolve }));
+        }
         if (String(url).startsWith('/api/ui/preferences')) return { ok: true, json: async () => ({ model_recents: recents.map((model) => ({ model, use_local: false })) }) };
         return fetchStub(history)(url);
     });
@@ -105,6 +108,7 @@ function modelRoom({ recents = [SOL, KIMI], own = { kind: 'model', model: ASTRA,
     const handlers = {};
     const instance = mount(env, { ...PROJECT, frames, handlers });
     const state = (choice = own) => ({ main_route: { model: SOL, use_local: false },
+        ...(routing ? { model_routing: routing } : {}),
         projects: [{ id: 'p7', chat_id: 7, model_choice: choice, cognition: COGNITION }] });
     instance.hydrateStateSnapshot(state());
     document.defaultView = window;  // the sheet's place reads the page's window, as a browser's document has one
@@ -112,11 +116,15 @@ function modelRoom({ recents = [SOL, KIMI], own = { kind: 'model', model: ASTRA,
     const capsule = node(instance, 'pchat-p7-model-mode');
     const input = node(instance, 'pchat-p7-input');
     const send = node(instance, 'pchat-p7-send');
-    const pick = async (model) => {
+    const openSheet = async () => {
         for (const fn of capsule.querySelector('.chat-model-head').listeners.get('click')) fn({ detail: 1 });
         await tick(); await tick();  // the sheet's own read of the recent models
-        const list = document.body.children.find((made) => made.classList.contains('model-sheet')).querySelector('.model-sheet-list');
-        const row = list.querySelectorAll('.chat-model-row').find((made) => made.dataset.row === (model ? `route|${model}` : 'main'));
+        return document.body.children.find((made) => made.classList.contains('model-sheet'));
+    };
+    const pick = async (model) => {
+        const list = (await openSheet()).querySelector('.model-sheet-list');
+        const key = model === 'rules' ? 'rules' : model ? `route|${model}` : 'main';
+        const row = list.querySelectorAll('.chat-model-row').find((made) => made.dataset.row === key);
         assert.ok(row, `a row for ${model || 'Main'}`);
         for (const fn of list.listeners.get('click')) fn({ target: { closest: (selector) => (selector === '.chat-model-row' ? row : null) } });
     };
@@ -138,7 +146,7 @@ function modelRoom({ recents = [SOL, KIMI], own = { kind: 'model', model: ASTRA,
         ...(delivered ? { ingress_dispatched: true } : {}), ...(newWork ? { new_work: true } : {}) });
     const copy = (n) => instance.page.querySelectorAll('.chat-bubble.user').find((bubble) => bubble.dataset.clientMessageId === `cm-${n}`);
     const actions = (n) => (copy(n)?.querySelectorAll('.msg-pending') || []).flatMap((note) => note.children.filter((made) => made.tagName === 'BUTTON'));
-    return { env, instance, frames, saves, state, capsule, input, send, pick, press, type, reply, saved,
+    return { env, instance, frames, saves, state, capsule, input, send, openSheet, pick, press, type, reply, saved,
         /** A frame from the host, as the socket hands it to the room. */
         fire,
         /** That row as the host's live echo. */
@@ -156,6 +164,26 @@ function modelRoom({ recents = [SOL, KIMI], own = { kind: 'model', model: ASTRA,
         toasts: () => toastMessages(document.body),
         close() { instance.destroy(); restoreDom(env.prior); } };
 }
+
+test('a stale processing target stops the waiting Send and keeps the latest draft', async () => {
+    const r = modelRoom();
+    try {
+        const snapshot = r.state();
+        Object.assign(snapshot.projects[0], { processing_choice: '', processing_target: 'shown' });
+        r.instance.hydrateStateSnapshot(snapshot);
+        const strip = (await r.openSheet()).querySelector('.model-tier');
+        const fast = strip.querySelectorAll('.model-tier-seg').find((seg) => seg.dataset.tier === 'fast');
+        for (const fn of strip.listeners.get('click')) fn({ target: { closest: () => fast } });
+        assert.deepEqual(r.saves.map((save) => save.body), [{ project_id: 'p7', processing: 'fast', if_target: 'shown' }]);
+        r.press('send on Fast');
+        assert.equal(r.send.disabled, true);
+        r.type('still editing');
+        r.reply(0, { code: 'settings_changed_elsewhere', saved: false, error: 'Check the connection.' }, false, 409);
+        await tick(); await tick();
+        assert.deepEqual([r.frames.length, r.saves.length, r.input.value, r.send.disabled], [0, 1, 'still editing', false]);
+        assert.equal(node(r.instance, 'pchat-p7-send-failure').textContent, SETTINGS_NOT_SAVED);
+    } finally { r.close(); }
+});
 
 test('Send waits for the room\'s model to be saved, Panic never does; a refused save keeps the draft', async () => {
     const r = modelRoom();
@@ -528,6 +556,10 @@ const WORK_CARD = { address: 'task:work-a', chat_id: 7, role: 'assistant', kind:
     snippet: 'reading', ts: '2026-01-02T03:04:05+00:00', task_id: 'work-a' };
 const PLAIN_ROW = { address: 'row:7@2026-01-02T03:00:00+00:00#bbbbbbbbbbbb', chat_id: 7, role: 'user', kind: 'message',
     author_label: 'You', snippet: 'my earlier words', ts: '2026-01-02T03:00:00+00:00', task_id: '' };
+// A letter's part (`peer_letter_card.js` `letterRef`): its `task_id` is the work that wrote the letter, ended or not.
+const LETTER_PART = { address: 'letter:letter:row:7@2026-01-02T03:05:00+00:00#cccccccccccc', chat_id: 7, role: 'assistant',
+    kind: 'peer_letter', row_address: 'row:7@2026-01-02T03:05:00+00:00#cccccccccccc', letter_part: 'letter',
+    letter_id: 'letter-a', author_label: 'Ouroboros', snippet: 'count the chairs', ts: '2026-01-02T03:05:00+00:00', task_id: 'turn-a' };
 
 test('a Reply to a work\'s card is its work\'s like a Reply to a row inside it', async () => {
     const r = modelRoom({ staged: WORK_CARD });
@@ -540,6 +572,34 @@ test('a Reply to a work\'s card is its work\'s like a Reply to a row inside it',
         r.press('stop after this file');
         await tick();
         assert.deepEqual(r.frames.map((frame) => [frame.content, frame.reply_to, frame.new_work]), [['stop after this file', 'task:work-a', undefined]]);
+    } finally { r.close(); }
+});
+
+test('a confirmed Rules pick waits through a work Reply and a slash command, then is spent on one plain message', async () => {
+    const model = { model: SOL, use_local: false };
+    const r = modelRoom({ staged: WORK_CARD, routing: { revision: 'r2', routers: [{ id: 'tide:choose', title: 'Tide' }],
+        policy: { router: 'tide:choose', default: 'sol', options: [{ id: 'sol', ...model }] } } });
+    try {
+        await r.pick('rules');
+        assert.deepEqual(r.saves[0].body, { kind: 'rules', routing_revision: 'r2', project_id: 'p7' });
+        r.reply(0, { ok: true, project_id: 'p7', choice_token: 'token-rules',
+            model_choice: { kind: 'rules', fallback: { kind: 'model', ...model } } });
+        await tick(); await tick();
+        assert.equal(r.send.textContent, 'Send');
+        r.press('Keep working on this.');
+        await tick();
+        r.press('/status');
+        await tick();
+        assert.equal(r.send.title, 'Send as a new task under your model rules');
+        r.press('A new request');
+        await tick();
+        r.echo(3, { newWork: true });
+        r.press('The following message');
+        await tick();
+        assert.deepEqual(r.frames.map(({ content, reply_to, new_work }) => [content, reply_to, new_work]), [
+            ['Keep working on this.', 'task:work-a', undefined], ['/status', undefined, undefined],
+            ['A new request', undefined, 'token-rules'], ['The following message', undefined, undefined],
+        ]);
     } finally { r.close(); }
 });
 
@@ -598,6 +658,66 @@ test('a Reply to an ordinary bubble names the choice and is the host\'s to place
             [['do this instead', PLAIN_ROW.address, 'token-sol']]);
         assert.deepEqual([changed.input.value, changed.toasts()], ['', []], 'nothing held it back on the page');
     } finally { changed.close(); }
+});
+
+test('a Reply to a letter\'s part names the choice: the work that wrote it is not the one that must take it', async () => {
+    const r = modelRoom({ staged: LETTER_PART });
+    try {
+        await r.pick(SOL);
+        r.saved(0, SOL, 'token-sol');
+        await tick(); await tick();
+        assert.deepEqual([r.send.textContent, r.input.placeholder], ['Send', 'Reply or new task...']);
+        r.press('and the south hall?');
+        await tick();
+        assert.deepEqual(r.frames.map((frame) => [frame.content, frame.reply_to, frame.new_work]),
+            [['and the south hall?', { row_address: LETTER_PART.row_address, letter_part: 'letter' }, 'token-sol']]);
+        // A running work took it as its Reply: the pick still waits for a message of its own.
+        r.echo(1);
+        assert.deepEqual([r.send.textContent, r.input.placeholder], ['New task', 'New task...']);
+    } finally { r.close(); }
+});
+
+test('a path is words: it names the choice alone, replying to a letter\'s part and quoting a plain bubble', async () => {
+    const path = '/tmp/report.txt', wire = { row_address: LETTER_PART.row_address, letter_part: 'letter' };
+    for (const [staged, reply_to, token, face, after] of [
+        [null, undefined, 'token-sol', ['New task', 'New task...'], ['Send', 'Message Ouroboros...']],
+        [LETTER_PART, wire, 'token-sol', ['Send', 'Reply or new task...'], ['Send', 'Message Ouroboros...']],
+        [PLAIN_ROW, PLAIN_ROW.address, 'token-sol', ['Send', 'Reply or new task...'], ['Send', 'Message Ouroboros...']],
+    ]) {
+        const r = modelRoom({ staged });
+        try {
+            await r.pick(SOL);
+            r.saved(0, SOL, 'token-sol');
+            await tick(); await tick();
+            const said = () => [r.send.textContent, r.input.placeholder];
+            r.type(path);
+            assert.deepEqual(said(), face);
+            r.press(path);
+            await tick();
+            assert.deepEqual(r.frames.map((frame) => [frame.content, frame.reply_to, frame.new_work]), [[path, reply_to, token]]);
+            assert.deepEqual(said(), after, 'the pick went with the message that named it, and otherwise still waits');
+        } finally { r.close(); }
+    }
+});
+
+test('a command refused before saving a letter Reply leaves the model pick for the next message', async () => {
+    const r = modelRoom({ staged: LETTER_PART });
+    try {
+        await r.pick(SOL);
+        r.saved(0, SOL, 'token-sol');
+        await tick(); await tick();
+        r.press('/status');
+        await tick();
+        assert.deepEqual([r.frames[0].new_work, r.send.textContent], [undefined, 'New task'], 'a command names no pick');
+        r.fire('chat', { type: 'chat', role: 'system', system_type: 'initialization_notice',
+            chat_id: 7, client_message_id: 'cm-1', reason_code: 'peer_letter_reply_command',
+            content: 'Commands cannot reply to a letter part. Clear the quote to send the command.' });
+        await tick();  // The mock transport returns the id in its receipt, separately from the sent frame.
+        assert.deepEqual(r.actions(1), ['Send again', 'Send as new', 'Discard']);
+        r.press('Make the report.');
+        await tick();
+        assert.equal(r.frames[1].new_work, 'token-sol');
+    } finally { r.close(); }
 });
 
 test('refused because the model changed elsewhere, the words return to the field and the next Send is an ordinary one', async () => {
@@ -667,6 +787,23 @@ test('a room keeps its own draft: setDraft and insertAtCursor keep it, a reopene
         globalThis.sessionStorage = memoryStorage();
         instance = mount(env, { ...PROJECT, frames });
         assert.equal(instance.composer.getDraft(), '', 'sent text does not restore');
+    } finally { instance.destroy(); restoreDom(env.prior); }
+});
+
+test('words that join the draft while another field has the cursor go in at their place, are kept, and call no focus', () => {
+    const env = installDom(fetchStub());
+    const instance = mount(env, PROJECT);
+    try {
+        const { composer } = instance, field = composer.input, other = document.createElement('input');
+        composer.setDraft('Buy  today');
+        field.selectionStart = field.selectionEnd = 0;
+        // An older WebKit gives a field the focus with a selection set in it, so none is set.
+        field.setSelectionRange = () => assert.fail('no selection is set in a field without the cursor');
+        other.focus();
+        composer.insertAtCursor('milk', { start: 4, end: 4, focus: false });
+        assert.equal(composer.getDraft(), 'Buy milk today', 'the place the caller kept, not the field\'s caret');
+        assert.equal(document.activeElement, other);
+        assert.equal(ownDraft(7), 'Buy milk today', 'kept for the room like typed words');
     } finally { instance.destroy(); restoreDom(env.prior); }
 });
 
@@ -990,6 +1127,30 @@ test('failed file Send says so before cleanup; retry leaves no stale error', asy
     } finally { deletion.resolve({ ok: true }); await tick(); instance.destroy(); restoreDom(env.prior); }
 });
 
+test('a file sent from a Project the sidebar does not list names the recipient its own read gave, not Main\'s for that name', async () => {
+    const stored = `${'0'.repeat(31)}4_clip.mp4`, frames = [], fallback = fetchStub();
+    const answers = {
+        '/api/projects?chat_id=7': { projects: [{ id: 'p7', chat_id: 7, cognition: COGNITION, model_choice: { kind: 'model', model: ASTRA, use_local: false } }],
+            media_recipients: { [`${ASTRA}|0|model`]: 'w-own' } },
+        '/api/chat/upload': { ok: true, filename: stored, display_name: 'clip.mp4', mime: 'video/mp4',
+            view: { name: 'clip.mp4', kind: 'video', available: true, size: 3, url: `/api/files/download?upload=${stored}` } },
+    };
+    const env = installDom(async (url) => (Object.hasOwn(answers, url) ? { ok: true, json: async () => answers[url] } : fallback(url)));
+    const instance = mount(env, { ...PROJECT, frames, transport: { ws: { readyState: WebSocket.OPEN } } });
+    try {
+        instance.hydrateStateSnapshot({ main_route: { model: ASTRA, use_local: false }, projects: [],
+            media_recipients: { [`${ASTRA}|0|main`]: 'w-main', [`${ASTRA}|0`]: 'w-main' } });
+        await tick();
+        const file = node(instance, 'pchat-p7-file-input');
+        file.files = [{ name: 'clip.mp4', type: 'video/mp4' }];
+        for (const fn of file.listeners.get('change')) fn({ target: file });
+        instance.composer.setDraft('When does the tone start?');
+        node(instance, 'pchat-p7-send').click();
+        await tick();
+        assert.deepEqual(frames.map((frame) => frame.attachment_recipient), [{ model: ASTRA, use_local: false, witness: 'w-own' }]);
+    } finally { instance.destroy(); restoreDom(env.prior); }
+});
+
 test('storage refusal leaves the new words in the field and does not replace the saved text', () => {
     const env = installDom(fetchStub());
     let instance = mount(env, PROJECT);
@@ -1003,4 +1164,39 @@ test('storage refusal leaves the new words in the field and does not replace the
         instance = mount(env, PROJECT);
         assert.equal(instance.composer.getDraft(), 'kept');
     } finally { instance.destroy(); restoreDom(env.prior); }
+});
+
+test('a refused upload is said around the server\'s own words, which the translator is never asked for; the page\'s own reason translates', async (t) => {
+    let refusal = async () => ({ ok: false, status: 413, json: async () => ({ error: 'quill plan.pdf is too large' }) });
+    const fallback = fetchStub();
+    const env = installDom(async (url) => (String(url) === '/api/chat/upload' ? refusal() : fallback(url)));
+    setMissTransport(() => Promise.resolve(null));
+    speak({ ...RUSSIAN, entries: { 'Upload error: {reason}': { text: 'Файл не отправлен: {reason}' }, 'The line dropped.': { text: 'Связь прервалась.' } } });
+    t.after(() => speak(ENGLISH));
+    const instance = mount(env, { ...PROJECT, transport: { ws: { readyState: WebSocket.OPEN }, send: () => ({ status: 'sent' }) } });
+    try {
+        const file = node(instance, 'pchat-p7-file-input'), line = node(instance, 'pchat-p7-send-failure');
+        file.files = [new File(['note'], 'quill plan.pdf', { type: 'application/pdf' })];
+        for (const fn of file.listeners.get('change')) fn({ target: file });
+        const send = async () => { node(instance, 'pchat-p7-send').click(); await tick(); await tick(); };
+        await send();
+        assert.equal(line.textContent, 'Файл не отправлен: quill plan.pdf is too large');
+        refusal = async () => { throw new Error('The line dropped.'); };
+        await send();
+        assert.equal(line.textContent, 'Файл не отправлен: Связь прервалась.');
+        assert.deepEqual(pendingMisses().filter((said) => /quill/i.test(said)), []);
+    } finally { instance.destroy(); restoreDom(env.prior); }
+});
+
+test('in "+" a skill\'s name over its items and a chip\'s description are left as written; what the items do translates', () => {
+    const f = plusFixture();
+    try {
+        f.menu.setSections([{ key: 'skill:quill', label: 'Settings', items: [{ key: 'chip:quill:mail', label: 'Mail 3', title: 'Letter from Quill' },
+            { key: 'quill:note', label: 'Make a note', title: 'Writes it down' }] }, { key: 'host', label: 'Add to composer', items: [{ key: 'make-button', label: 'Make a button…' }] }]);
+        f.button.click();
+        const [skill, host] = f.sheet().querySelectorAll('[role="group"]'), named = (node) => node.hasAttribute('data-i18n-skip-attrs');
+        assert.deepEqual([named(skill), skill.children[0].hasAttribute('data-i18n-authored'), named(host), host.children[0].hasAttribute('data-i18n-authored')],
+            [true, true, false, false]);
+        assert.deepEqual(f.items().map(named), [false, true, false, false], 'only the chip is described by its skill\'s answer');
+    } finally { f.close(); }
 });

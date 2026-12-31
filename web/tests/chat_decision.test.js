@@ -4,6 +4,8 @@ import { NodeStub, countPropertyWrites, fixture, frameBubble, layOut, laidOutFee
 import { questionPresentation, resayDecisionNotices } from '../modules/question_presentation.js';
 import { applyPayload, currentPayload, pendingMisses, withPassiveLookups } from '../modules/i18n.js';
 import { PREVIEW_SCOPE_META } from '../modules/chat_preview.js';
+import { domDouble } from './dom_double.js';
+import { roomWithFeed } from './helpers/room_cover.js';
 // The head's shared status mark (web/modules/status_mark.js): [shape, hue, hidden].
 const markOf = (card) => { const mark = card.querySelector('.chat-quiz-mark'); return [mark.dataset.shape, mark.dataset.hue, mark.hidden]; };
 // Settled options: the recorded choice stays inert yet focusable (aria-disabled, out of the tab order) so a Reply
@@ -81,6 +83,18 @@ test('targeted detail preserves normalized option details, single-flight, and th
     } finally { fx.restore(); }
 });
 
+test('two questions of one task are read each on its own, and only the same question joins a read', async () => {
+    const asked = [];
+    const fx = fixture({ fetchDetail: async (taskId, { quizId }) => {
+        asked.push(`${taskId}/${quizId}`); await turn();
+        return { task_id: taskId, project_id: 'p1', owner_quiz: { [quizId]: { ...WS_MSG, quiz_id: quizId, question: quizId } } };
+    } });
+    try {
+        const read = await Promise.all(['a', 'b', 'a'].map(quizId => fx.decision.readQuestion('t-1', quizId, 'p1')));
+        assert.deepEqual([asked, read.map(question => question.question)], [['t-1/a', 't-1/b'], ['a', 'b', 'a']]);
+    } finally { fx.restore(); }
+});
+
 test('closing a native card with its × keeps focus on the question, not the page', async () => {
     const fx = fixture({ fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, state: 'closed',
         closed_reason: 'Closed by the owner without an answer.', closed_actor: 'owner' }) }) });
@@ -142,6 +156,63 @@ test('a late targeted question read cannot steal a newer navigation or a hidden 
         pending.get('reopened')(detail('reopened'));
         assert.equal(await reopened, false);
         assert.deepEqual(appended, ['new']);
+    } finally { fx.restore(); }
+});
+
+test('a question read late takes the focus from nowhere or from its own room, never from where the person went meanwhile', async () => {
+    const env = domDouble(), { el } = env, { feed, room } = roomWithFeed('chat-instance-panel', env);
+    const [message, frame, expand, find, row] = [el('textarea'), el('iframe'), el('button'), el('input', { attrs: { type: 'search' } }), el('button')];
+    room.append(message, frame, expand);
+    env.doc.body.append(room, find, row);
+    let land, card;
+    const fx = fixture({ feed, fetchDetail: () => new Promise(resolve => { land = resolve; }) });
+    const nowhere = globalThis.document.body = env.doc.body;
+    let asked = 0;
+    // One jump to a question not drawn yet: the focus as it begins and, unless nobody moves it, as its read lands.
+    const jump = async (from, at = from, options = {}) => {
+        const task_id = `late-${asked += 1}`;
+        let placed = 0;
+        document.activeElement = from;
+        const landing = fx.decision.revealQuestion(task_id, 'qz-1', 'p1', 23, msg => { card = fx.decision.buildQuizCard(msg); },
+            () => true, () => {}, () => { placed += 1; }, options);
+        await Promise.resolve();
+        document.activeElement = at;
+        land({ task_id, project_id: 'p1', owner_quiz: { 'qz-1': WS_MSG } });
+        assert.deepEqual([await landing, placed], [true, 1], 'the question itself lands in every case');
+        return document.activeElement;
+    };
+    const answer = () => card.querySelector('.chat-quiz-comment');
+    try {
+        for (const [from, at, why] of [[feed, feed, 'the room as it opened'], [row, feed, 'the shell moved the focus into the room'],
+            [row, nowhere, 'the pressed row has left'], [feed, expand, 'a control of the room, where nothing is typed'],
+            [message, message, 'a press that leaves the cursor in the message field moved nothing']]) {
+            assert.equal(await jump(from, at), answer(), why);
+        }
+        for (const [at, why] of [[message, 'the message field of the same room'], [frame, 'a frame in the room'],
+            [find, 'a field outside the room'], [row, 'a control outside the room']]) {
+            assert.equal(await jump(feed, at), at, why);
+            assert.equal(await jump(feed, at, { focus: 'question' }), at, `${why}, from the work list too`);
+        }
+        assert.equal(await jump(feed, feed, { focus: 'question' }), card.querySelector('.chat-quiz-question'));
+        // A question already drawn is the press itself: nobody had time to go anywhere.
+        document.activeElement = message;
+        assert.equal(await fx.decision.revealQuestion(`late-${asked}`, 'qz-1', 'p1', 23, () => assert.fail('drawn already'), () => true), true);
+        assert.equal(document.activeElement, answer());
+        // Opened from a place whose window still folds away over the room (room_retire.js `cover`), which can take no focus yet.
+        card.closest = (selector) => (selector === '[data-covered]' && 'covered' in room.dataset ? room : null);
+        const uncover = () => { delete room.dataset.covered; room.emit('ouro:room-covered'); return document.activeElement; };
+        const over = async (meanwhile = () => {}) => {
+            room.dataset.covered = '';
+            document.activeElement = row;
+            assert.equal(await fx.decision.revealQuestion(`late-${asked}`, 'qz-1', 'p1', 23, () => assert.fail('drawn already'), () => true), true);
+            assert.equal(document.activeElement, row, 'nothing is asked of a covered field');
+            document.activeElement = nowhere;
+            await meanwhile();
+            return uncover();
+        };
+        assert.equal(await over(), answer(), 'the answer has the caret once the window has gone');
+        assert.equal(await over(() => { document.activeElement = find; }), find, 'a field the person took meanwhile keeps it');
+        assert.equal(await over(() => fx.decision.revealQuestion('', '', 'p1', 23, () => {}, () => true)), nowhere, 'so does a later navigation');
     } finally { fx.restore(); }
 });
 
@@ -919,20 +990,25 @@ test('an empty field leaves the send button disabled and sends nothing', async (
     } finally { fx.restore(); }
 });
 
-test('an over-long answer is refused client-side, not truncated', async () => {
-    const fx = fixture();
-    try {
-        const card = fx.decision.buildQuizCard(WS_MSG);
-        const { field, send } = commentParts(card);
-        field.value = 'x'.repeat(2001);
-        field.listeners.get('input')();
-        assert.equal(send.disabled, true, 'the cap is the ingress limit, mirrored');
-        send.click();
-        await new Promise((resolve) => setTimeout(resolve, 0));
-        assert.equal(fx.calls.length, 0);
-        assert.match(fx.toasts[0].text, /under 2000 characters/);
-        assert.equal(card.dataset.state, 'open');
-    } finally { fx.restore(); }
+test('a long answer stays whole in the field and goes out whole, alone or with a pressed option', async () => {
+    for (const [words, press] of [['x'.repeat(5000), 'send'], ['😀'.repeat(1500), 'send'], ['x'.repeat(5000), 'option']]) {
+        const fx = fixture();
+        try {
+            const card = fx.decision.buildQuizCard(WS_MSG);
+            const { field, send } = commentParts(card);
+            // A native length limit would cut a paste without a word: the field has none.
+            assert.equal(field.maxLength, undefined);
+            assert.equal(field.getAttribute('maxlength'), null);
+            field.value = words;
+            field.listeners.get('input')();
+            assert.equal(send.disabled, false);
+            if (press === 'send') send.click(); else card.querySelectorAll('.chat-quiz-option')[0].click();
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            assert.equal(fx.calls.length, 1);
+            assert.equal(JSON.parse(fx.calls[0].init.body).comment, words);
+            assert.equal(card.querySelector('.chat-quiz-answer').textContent, `Owner's answer: ${words}`);
+        } finally { fx.restore(); }
+    }
 });
 
 const pressEnter = (field, init = {}) => {
@@ -1135,24 +1211,30 @@ test('a routing 409 that reopens the card names the host cause before the raw re
     } finally { fx.restore(); }
 });
 
-test('an unconfirmed steer shows the receipt, including after reload with only the pending claim', async () => {
-    for (const live of [false, true]) {
+test('a choice still in the queue says so, the same live and after a reload, and one that may have landed says that', async () => {
+    // 0 steers a running task, 1 starts a new one: until the supervisor answers, both are only queued, never a failure.
+    for (const [option, reason, live] of [[0, 'confirmation_timeout'], [1, 'confirmation_timeout'], [0, 'confirmation_timeout', true],
+        [0, 'mailbox_write_unconfirmed'], [0, undefined]]) {
         const bubble = routingBubble();
         const fx = fixture({ fetchImpl: async () => {
             if (live) fx.decision.renderRoutingDecision(bubble, { status: 'read', action: 'steer_task', target: 't1' });
-            return { ok: false, status: 503, json: async () => ({ error: 'dispatch_unconfirmed', state: 'unconfirmed' }) };
+            return { ok: false, status: 503, json: async () => ({ error: 'dispatch_unconfirmed', state: 'unconfirmed', reason }) };
         } });
+        const line = () => bubble.querySelector('.msg-routing-annotation').textContent;
         try {
             fx.decision.renderRoutingDecision(bubble, ROUTING_ANNOTATION);
-            bubble.querySelectorAll('.chat-quiz-option')[0].click();
+            bubble.querySelectorAll('.chat-quiz-option')[option].click();
             await turn();
             assert.equal(bubble.querySelector('.chat-routing-card'), null);
-            assert.equal(bubble.querySelector('.msg-routing-annotation').dataset.annotationStatus, live ? 'read' : 'unconfirmed');
             assert.deepEqual(fx.toasts, []);
+            assert.equal(line(), live ? 'Steered task · Task'
+                : reason === 'confirmation_timeout' ? 'Queued, not confirmed yet' : 'Delivery not confirmed');
             const reloaded = routingBubble();
             fx.decision.renderRoutingDecision(reloaded, { ...ROUTING_ANNOTATION, action: 'route_decision', status: 'dispatch_pending' });
-            assert.equal(reloaded.querySelector('.msg-routing-annotation').textContent, 'Delivery not confirmed');
+            assert.equal(reloaded.querySelector('.msg-routing-annotation').textContent, 'Queued, not confirmed yet');
             assert.equal(reloaded.querySelector('.chat-routing-card'), null);
+            fx.decision.renderRoutingDecision(bubble, { action: 'promote_chat_to_task', status: 'scheduled', target: 't2', target_label: 'Audit' });
+            assert.equal(line(), 'Started task · Audit', 'the receipt takes the line when it comes');
         } finally { fx.restore(); }
     }
 });

@@ -161,6 +161,7 @@ SCENARIOS = {
     "S45": ("two installations of one owner: introduction at both owner doors, a letter refused until the six digits are confirmed on each side, A's delegate_to_ouroboros letter becomes one link-key-authored root on B under its ceiling, B's ask_sender question wakes A asleep in delegate_wait and delegate_answer's answer wakes the same root, B's result returns into A's work; B never starts work on A, B's pause refuses A's next letter before any work and B's revocation makes A's key link_unknown", LANE_MOCK),
     "S46": ("two installations of one owner exchange standalone messages: B, which may not start work on A, writes A a note; with A's consciousness Off the note is saved in the link's room as heard, with no model call and no task there; with it On the next note starts one focus turn whose reply returns to B once, never as the owner's words, and each sender's room shows its words delivered only from the receiver's typed answer", LANE_MOCK),
     "S47": ("Linux terminal: discover the running installation, join the caller's Project, steer a held turn and render its progress, detach before the answer, then reopen saved history and recall the answer in a new turn", LANE_MOCK),
+    "S48": ("the installed Python package (#6067): the wheel built from the tree under test carries exactly its program files, and `ouroboros server` run from a foreign folder, with its tool environment inside somebody's Git project and a stale checkout variable, serves its own page, Constitution, prompts and skills, works in the task's scratch, refuses edits of itself and keeps an edited built-in skill across a Restart, syncs no dependency and starts no Git on its folder; a package without its prompt refuses to start by name", LANE_MOCK),
 }
 
 MOCK_SLUG = "openai-compatible::mock-model"
@@ -173,7 +174,6 @@ DISTINCT_MOCK_MODEL_IDS = tuple(f"mock-model-t{i}" for i in (1, 2, 3))
 # Prompt markers the stub classifies review-organ calls by (roast F22).
 #
 # These are VERBATIM literals from the tree under test and WILL drift with upstream:
-#   REVIEWER_SLOT_MARKER   — ouroboros/review_execution.py::_render_prompt_parts
 #   TRIAD_USER_MARKER      — ouroboros/tools/review.py::_dispatch_unified_review
 #   TWO_PART_SURFACE       — ouroboros/triad_review.py::REVIEW_OUTPUT_SHAPES (the commit gate's
 #                            native inspection episode names it on its "Surface:" line)
@@ -182,7 +182,6 @@ DISTINCT_MOCK_MODEL_IDS = tuple(f"mock-model-t{i}" for i in (1, 2, 3))
 # The default-lane marker-pin test greps them out of the source files so drift is a
 # named test failure, not a silently mute stub.
 # ---------------------------------------------------------------------------
-REVIEWER_SLOT_MARKER = "You are an independent Ouroboros reviewer slot."
 TRIAD_USER_MARKER = "Review the staged diff and context provided in the instructions above."
 # The one wave's native inspection episode (one brief, two parts — contract B):
 # classified by the surface NAME on its prompt line, never by a packet marker.
@@ -219,7 +218,6 @@ _NATIVE_SURFACE_KINDS = {
 }
 
 MARKER_SOURCES = {
-    REVIEWER_SLOT_MARKER: "ouroboros/review_execution.py",
     TRIAD_USER_MARKER: "ouroboros/tools/review_multi_model.py",   # TRIAD_USER_TURN: the one literal the send and the admission share
     SKILL_REVIEW_MARKER: "ouroboros/tools/review_skill.py",
     PLAN_REVIEW_MARKER: "ouroboros/tools/plan_packet.py",
@@ -440,8 +438,7 @@ def classify_call(body: dict) -> str:
     """Name the branch a chat-completion body belongs to.
 
     Returns one of: ``safety``, ``skill_review``, ``two_part_review``, ``triad_review``,
-    ``reviewer_slot``, ``plan_review``, ``advisory_review``, ``native_episode``,
-    ``finalization``, ``agent``. ORDER MATTERS (roast F22):
+    ``plan_review``, ``advisory_review``, ``native_episode``, ``finalization``, ``agent``. ORDER MATTERS (roast F22):
     every review-organ branch is checked BEFORE the finalization-turn check,
     because a review packet may quote a transcript that itself contains a
     finalization marker — a stub that answered such a packet with a final chat
@@ -470,8 +467,6 @@ def classify_call(body: dict) -> str:
     if NATIVE_EPISODE_MARKER in full:
         match = _SURFACE_LINE_RE.search(full)
         return _NATIVE_SURFACE_KINDS.get(match.group(1) if match else "", "native_episode")
-    if REVIEWER_SLOT_MARKER in full:
-        return "reviewer_slot"
     if any(marker in full for marker in FINALIZATION_MARKERS):
         return "finalization"
     return "agent"
@@ -481,7 +476,7 @@ def classify_call(body: dict) -> str:
 # consume an agent script step or a ReplayModel fixture row, and a scenario's
 # ReviewScript may override their canned answers.
 REVIEW_KINDS = frozenset({
-    "safety", "two_part_review", "triad_review", "reviewer_slot",
+    "safety", "two_part_review", "triad_review",
     "plan_review", "advisory_review", "native_episode",
 })
 
@@ -491,8 +486,7 @@ REVIEW_KINDS = frozenset({
 # triad — triad_review.REVIEW_JSON_ARRAY_CONTRACT ([] + NO_FINDINGS sentinel);
 # two-part — triad_review.REVIEW_TWO_PART_OBJECT_CONTRACT: one object {change, change_clean,
 # coupling}, the coupling matrix per scope_review_contract.normalize_scope_items (required
-# matrix, every row carries a reason); reviewer slot — review_execution's "Return JSON
-# with keys" list.
+# matrix, every row carries a reason).
 # ---------------------------------------------------------------------------
 
 TRIAD_CLEAN_TEXT = "[]\nNO_FINDINGS"
@@ -512,8 +506,6 @@ def canned_review_answer(kind: str) -> dict | None:
         return {"role": "assistant", "content": two_part_clean_text()}
     if kind in ("triad_review", "skill_review"):
         return {"role": "assistant", "content": TRIAD_CLEAN_TEXT}
-    if kind == "reviewer_slot":
-        return {"role": "assistant", "content": reviewer_slot_clean_text()}
     if kind == "plan_review":
         # The planning organ's reply contract (plan_packet.PLAN_REPLY_CONTRACT, parsed by
         # plan_record.parse_reply): prose plus the participant's own objections and
@@ -563,10 +555,6 @@ def two_part_clean_text() -> str:
             for item in sorted(SCOPE_REQUIRED_ITEMS)
         ],
     })
-
-
-def reviewer_slot_clean_text() -> str:
-    return json.dumps({"verdict": "PASS", "findings": [], "summary": "stub reviewer slot: clean."})
 
 
 class ReviewScript:
@@ -621,7 +609,6 @@ class ReviewScript:
 
 
 _RETAINED_ANSWER_RE = re.compile("(?:" + "|".join(map(re.escape, RETAINED_ANSWER_MARKERS)) + ")([0-9a-f]{64})")
-_TAIL_OWNER_SOURCE_RE = re.compile(r'"owner_source_sha256": "([0-9a-f]{64})"')
 
 
 def retained_answer_selection(body: dict) -> dict | None:
@@ -643,11 +630,7 @@ def retained_answer_selection(body: dict) -> dict | None:
     retained = _RETAINED_ANSWER_RE.findall(tail)
     if not retained:
         return None
-    arguments = {"action": "finish", "answer_sha256": retained[-1]}
-    owner = _TAIL_OWNER_SOURCE_RE.findall(tail)
-    if owner:
-        arguments["acceptance_subject"] = {"owner_source_sha256": owner[-1]}
-    return {"tool": "finish_task", "arguments": arguments}
+    return {"tool": "finish_task", "arguments": {"action": "finish", "answer_sha256": retained[-1]}}
 
 
 def scripted_completion(body: dict, seq: int, script_next, final_answer: str,

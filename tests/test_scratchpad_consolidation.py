@@ -60,6 +60,11 @@ def test_a_flat_scratchpad_is_never_rewritten(tmp_path, operation):
     assert mem.scratchpad_path().read_text(encoding="utf-8") == legacy
     assert not mem.scratchpad_blocks_path().exists()
 
+    mem.scratchpad_path().write_bytes(unreadable := b"\xff" + legacy.encode("utf-8"))  # not read is not empty
+    with pytest.raises(UnicodeDecodeError):
+        mem.fold_scratchpad_blocks("A fold.", ["0" * 64]) if operation == "fold" else mem.append_scratchpad_block("An append.")
+    assert mem.scratchpad_path().read_bytes() == unreadable and not mem.scratchpad_blocks_path().exists()
+
 
 def test_consolidation_route_preserves_explicit_local_light(monkeypatch):
     mod = _get_consolidator()

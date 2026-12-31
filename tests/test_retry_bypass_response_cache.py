@@ -258,7 +258,7 @@ class TestStrictCompatibleRecovery:
         monkeypatch.setattr(
             llm_attempt_mod,
             "execute_physical_attempt",
-            lambda _request, send: send(),
+            lambda _request, send, **_options: send(),
         )
         client = LLMClient(api_key="unused")
         calls = []

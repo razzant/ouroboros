@@ -1,0 +1,423 @@
+{
+  "state": {"accounting": {"available": true}, "runtime_mode": "advanced"},
+  "answers": {
+    "/api/evolution-data": {
+      "versions": [
+        {
+          "tag": "v7.0.0",
+          "aliases": [],
+          "version": "7.0.0",
+          "date": "2026-09-02T10:00:00Z",
+          "commit": "700700700700700700700700",
+          "level": "major",
+          "milestone": true,
+          "code_lines": 301200,
+          "bible_bytes": 38100,
+          "system_bytes": 29400,
+          "release": {
+            "source": "readme",
+            "title": {"ru": "Проекты", "en": "Projects"},
+            "kind": "feat",
+            "heading": "",
+            "body": {"ru": "У каждой большой работы появилась своя комната.", "en": "Every long piece of work got its own room."}
+          }
+        },
+        {
+          "tag": "v7.6.0",
+          "aliases": [],
+          "version": "7.6.0",
+          "date": "2026-09-28T10:00:00Z",
+          "commit": "760760760760760760760760",
+          "level": "minor",
+          "milestone": true,
+          "code_lines": 318900,
+          "bible_bytes": 39000,
+          "system_bytes": 30100,
+          "release": {
+            "source": "readme",
+            "title": {"ru": "Круги", "en": "Circles"},
+            "kind": "feat",
+            "heading": "",
+            "body": {"ru": "Ouroboros отвечает в общих чатах по твоим правилам.", "en": "Ouroboros answers in group chats by your rules."}
+          }
+        },
+        {
+          "tag": "v7.10.0",
+          "aliases": [],
+          "version": "7.10.0",
+          "date": "2026-10-20T10:00:00Z",
+          "commit": "71007100710071007100710071007100",
+          "level": "minor",
+          "milestone": true,
+          "code_lines": 334500,
+          "bible_bytes": 40200,
+          "system_bytes": 30600,
+          "release": {
+            "source": "readme",
+            "title": {"ru": "Место на диске", "en": "Storage"},
+            "kind": "feat",
+            "heading": "",
+            "body": {"ru": "Страница показывает, что занимает место, и освобождает его.", "en": "A page that shows what takes space and frees it."}
+          }
+        },
+        {
+          "tag": "v7.13.0",
+          "aliases": [],
+          "version": "7.13.0",
+          "date": "2026-11-18T10:00:00Z",
+          "commit": "71307130713071307130713071307130",
+          "level": "minor",
+          "milestone": true,
+          "code_lines": 349800,
+          "bible_bytes": 41100,
+          "system_bytes": 31000,
+          "release": {
+            "source": "readme",
+            "title": {"ru": "Голосовые звонки", "en": "Voice calls"},
+            "kind": "feat",
+            "heading": "",
+            "body": {"ru": "Разговор с Ouroboros прямо из поля сообщения.", "en": "Talk to Ouroboros from the message field."}
+          }
+        },
+        {
+          "tag": "v7.14.0",
+          "aliases": [],
+          "version": "7.14.0",
+          "date": "2026-12-01T10:00:00Z",
+          "commit": "71407140714071407140714071407140",
+          "level": "minor",
+          "milestone": true,
+          "code_lines": 356100,
+          "bible_bytes": 41400,
+          "system_bytes": 31200,
+          "release": {
+            "source": "readme",
+            "title": {"ru": "Новые настройки", "en": "A calmer Settings"},
+            "kind": "feat",
+            "heading": "",
+            "body": {"ru": "Один список вопросов, у каждого свой ответ.", "en": "One list of questions, each with its answer."}
+          }
+        },
+        {
+          "tag": "v7.14.6",
+          "aliases": [],
+          "version": "7.14.6",
+          "date": "2026-12-08T10:00:00Z",
+          "commit": "71467146714671467146714671467146",
+          "level": "patch",
+          "milestone": false,
+          "code_lines": 358700,
+          "bible_bytes": 41400,
+          "system_bytes": 31300,
+          "release": {
+            "source": "readme",
+            "title": {"ru": "Быстрый перезапуск", "en": "Faster restarts"},
+            "kind": "perf",
+            "heading": "",
+            "body": {"ru": "После перезапуска Ouroboros возвращается за секунды.", "en": "Ouroboros is back in seconds after a restart."}
+          }
+        },
+        {
+          "tag": "v{version}",
+          "aliases": [],
+          "version": "{version}",
+          "date": "2026-12-12T10:00:00Z",
+          "commit": "71477147714771477147714771477147",
+          "level": "patch",
+          "milestone": false,
+          "code_lines": 359400,
+          "bible_bytes": 41500,
+          "system_bytes": 31300,
+          "release": {
+            "source": "readme",
+            "title": {"ru": "Долгие задачи надёжнее", "en": "Steadier long tasks"},
+            "kind": "fix",
+            "heading": "",
+            "body": {"ru": "Долгая задача больше не обрывается на середине.", "en": "A long task no longer stops halfway."}
+          }
+        }
+      ],
+      "saved_at": "2026-12-16T08:00:00Z",
+      "refresh": {"state": "idle", "unmeasured": 0},
+      "install": {
+        "identity": {
+          "at_versions": [18200, 19900, 21800, 23600, 24700, 25300, 25900],
+          "first_at": "2026-09-01T10:00:00Z",
+          "latest": {"at": "2026-12-16T06:31:00Z", "chars": 26400}
+        },
+        "scratchpad": {
+          "at_versions": [6100, 8800, 7400, 9900, 8200, 9100, 9600],
+          "first_at": "2026-09-01T10:00:00Z",
+          "latest": {"at": "2026-12-16T08:11:00Z", "chars": 9900}
+        }
+      }
+    },
+    "/api/settings": {
+      "OUROBOROS_CONSCIOUSNESS_AUTONOMY": "act",
+      "OUROBOROS_BG_WAKEUP_MIN": 900,
+      "OUROBOROS_BG_WAKEUP_MAX": 3600,
+      "OUROBOROS_CONSCIOUSNESS_MAX_TASKS": 2,
+      "OUROBOROS_CONSCIOUSNESS_DAILY_USD": 15,
+      "TOTAL_BUDGET": 200,
+      "OUROBOROS_PER_TASK_COST_USD": 50,
+      "OUROBOROS_MODEL": "claudexor::codex=gpt-6.3-astra",
+      "OUROBOROS_UPDATE_CHANNEL": "stable",
+      "OUROBOROS_GC_RETENTION_DAYS": 7,
+      "OUROBOROS_RUNTIME_MODE": "advanced",
+      "OUROBOROS_POST_TASK_EVOLUTION_BUDGET_USD": 25,
+      "_meta": {}
+    },
+    "/api/update/status": {
+      "managed": true,
+      "check_ok": true,
+      "available": false,
+      "safe_to_apply": true,
+      "current_version": "{version}",
+      "latest_version": "{version}",
+      "current_short_sha": "e686f019",
+      "latest_short_sha": "e686f019",
+      "current_sha": "e686f0192a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a",
+      "running_sha": "e686f0192a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a",
+      "latest_sha": "e686f0192a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a",
+      "checked_target_sha": "e686f0192a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a",
+      "checked_at": "2026-12-16T08:12:00Z",
+      "update_channel": "stable",
+      "official_repo_url": "https://github.com/razzant/ouroboros",
+      "target_ref": "refs/ouroboros-managed/tags/v{version}",
+      "behind": 0,
+      "ahead": 0,
+      "local_changes": "none",
+      "dirty_count": 0,
+      "warnings": [],
+      "official_tags": [
+        {"tag": "v{next}", "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+        {"tag": "v{version}", "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+        {"tag": "v7.14.6", "sha": "cccccccccccccccccccccccccccccccccccccccc"}
+      ]
+    }
+  },
+  "screens": {
+    "evolution": {
+      "state": {"bg_consciousness_state": {"enabled": true, "level": "act", "status": "sleeping", "detail": "Waiting", "next_wake_at": "2026-12-16T08:46:00Z"}},
+      "do": [["nav"], ["tap", "[data-nav-page=\"dashboard\"]"], ["tap", "[data-dashboard-tab=\"evolution\"]"]]
+    },
+    "evolution-history": {
+      "state": {"bg_consciousness_state": {"enabled": true, "level": "act", "status": "sleeping", "detail": "Waiting", "next_wake_at": "2026-12-16T08:46:00Z"}},
+      "do": [["nav"], ["tap", "[data-nav-page=\"dashboard\"]"], ["tap", "[data-dashboard-tab=\"evolution\"]"], ["top", ".evo-story"]]
+    },
+    "logs": {
+      "state": {"bg_consciousness_state": {"enabled": true, "level": "act", "status": "waiting", "detail": "Waiting"}},
+      "answers": {
+        "/api/logs/events": {
+          "entries": [
+            {"type": "worker_boot", "ts": "2026-12-16T07:02:04Z", "pid": 4121},
+            {
+              "type": "task_received",
+              "ts": "2026-12-16T08:06:01Z",
+              "task_id": "fix",
+              "task": {
+                "type": "task",
+                "text": {"ru": "Возвраты иногда уходят дважды. Найди причину и исправь.", "en": "Some refunds go out twice. Find the cause and fix it."},
+                "text_len": 55
+              }
+            },
+            {"type": "context_building_finished", "ts": "2026-12-16T08:06:03Z", "task_id": "fix", "message_count": 24, "budget_remaining_usd": 162.4},
+            {
+              "type": "llm_round",
+              "ts": "2026-12-16T08:06:20Z",
+              "task_id": "fix",
+              "round": 1,
+              "model": "gpt-6.3-astra",
+              "prompt_tokens": 41200,
+              "completion_tokens": 620,
+              "cost": 0.14,
+              "response_kind": "tool_calls",
+              "tool_call_count": 2
+            },
+            {
+              "type": "tool_call_finished",
+              "ts": "2026-12-16T08:07:02Z",
+              "task_id": "fix",
+              "tool": "search_code",
+              "result_preview": "7 matches in 3 files",
+              "duration_sec": 1.2
+            },
+            {
+              "type": "tool_call_finished",
+              "ts": "2026-12-16T08:08:10Z",
+              "task_id": "fix",
+              "tool": "run_command",
+              "result_preview": "38 passed",
+              "duration_sec": 22.4
+            },
+            {
+              "type": "llm_round",
+              "ts": "2026-12-16T08:10:40Z",
+              "task_id": "fix",
+              "round": 2,
+              "model": "gpt-6.3-astra",
+              "prompt_tokens": 58800,
+              "completion_tokens": 1140,
+              "cost": 0.21,
+              "response_kind": "message"
+            },
+            {
+              "type": "task_done",
+              "ts": "2026-12-16T08:11:00Z",
+              "task_id": "fix",
+              "status": "completed",
+              "total_rounds": 2,
+              "cost_usd": 0.35,
+              "task_type": "task"
+            }
+          ],
+          "gaps": [],
+          "skipped_rows": 0
+        },
+        "/api/logs/tools": {"entries": [], "gaps": [], "skipped_rows": 0},
+        "/api/logs/progress": {"entries": [], "gaps": [], "skipped_rows": 0},
+        "/api/logs/supervisor": {
+          "entries": [
+            {"type": "startup_verification", "ts": "2026-12-16T07:02:00Z", "git_sha": "e686f0192a2a", "issues_count": 0},
+            {"type": "worker_spawn_start", "ts": "2026-12-16T07:02:02Z", "count": 4, "start_method": "spawn"},
+            {"type": "deps_sync_ok", "ts": "2026-12-16T07:02:01Z", "reason": "boot", "source": "lock"}
+          ],
+          "gaps": [],
+          "skipped_rows": 0
+        }
+      },
+      "do": [
+        ["nav"],
+        ["tap", "[data-nav-page=\"dashboard\"]"],
+        ["tap", "[data-dashboard-tab=\"logs\"]"],
+        ["tap", "#log-entries summary:has-text(\"Task\"), #log-entries [aria-expanded=\"false\"]:has-text(\"Task\")"]
+      ]
+    },
+    "storage": {
+      "state": {"bg_consciousness_state": {"enabled": true, "level": "act", "status": "waiting", "detail": "Waiting"}},
+      "answers": {
+        "/api/storage/free/items": {
+          "plan": "p1",
+          "view": "pool",
+          "items": [
+            {
+              "id": "a1",
+              "kind": "work_folder",
+              "name": {"ru": "Двойные возвраты", "en": "Double refunds"},
+              "path": "/Users/you/Ouroboros/data/state/work_folders/a1",
+              "bytes": 700000000,
+              "bytes_complete": true,
+              "eligible_after": "2026-12-12T08:00:00Z"
+            },
+            {
+              "id": "a2",
+              "kind": "work_folder",
+              "name": {"ru": "Дайджест недели", "en": "Weekly digest"},
+              "path": "/Users/you/Ouroboros/data/state/work_folders/a2",
+              "bytes": 400000000,
+              "bytes_complete": true,
+              "eligible_after": "2026-12-12T08:00:00Z"
+            },
+            {
+              "id": "b1",
+              "kind": "working_copy",
+              "name": {"ru": "Перенести биллинг в новую базу", "en": "Move billing to the new ledger"},
+              "path": "/Users/you/Ouroboros/data/state/working_copies/b1",
+              "bytes": 1200000000,
+              "bytes_complete": true,
+              "eligible_after": "2026-12-12T08:00:00Z"
+            },
+            {
+              "id": "b2",
+              "kind": "working_copy",
+              "name": {"ru": "Страница запуска", "en": "Launch page"},
+              "path": "/Users/you/Ouroboros/data/state/working_copies/b2",
+              "bytes": 400000000,
+              "bytes_complete": true,
+              "eligible_after": "2026-12-12T08:00:00Z"
+            }
+          ],
+          "total": 4,
+          "next_cursor": null,
+          "version": "",
+          "counts": {}
+        }
+      },
+      "do": [["nav"], ["tap", "[data-nav-page=\"dashboard\"]"], ["tap", "[data-dashboard-tab=\"storage\"]"]]
+    },
+    "updates": {
+      "state": {"bg_consciousness_state": {"enabled": true, "level": "act", "status": "waiting", "detail": "Waiting"}},
+      "answers": {
+        "/api/update/status": {
+          "managed": true,
+          "check_ok": true,
+          "available": true,
+          "safe_to_apply": true,
+          "current_version": "{version}",
+          "latest_version": "{next}",
+          "current_short_sha": "e686f019",
+          "latest_short_sha": "2cd211aa",
+          "current_sha": "e686f0192a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a",
+          "running_sha": "e686f0192a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a",
+          "latest_sha": "2cd211aa7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b",
+          "checked_target_sha": "2cd211aa7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b",
+          "checked_at": "2026-12-16T08:12:00Z",
+          "update_channel": "stable",
+          "official_repo_url": "https://github.com/razzant/ouroboros",
+          "target_ref": "refs/ouroboros-managed/tags/v{next}",
+          "behind": 6,
+          "ahead": 0,
+          "local_changes": "none",
+          "dirty_count": 0,
+          "warnings": [],
+          "official_tags": [
+            {"tag": "v{next}", "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+            {"tag": "v{version}", "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+            {"tag": "v7.14.6", "sha": "cccccccccccccccccccccccccccccccccccccccc"}
+          ],
+          "letter": {
+            "state": "ready",
+            "relation": "pending",
+            "description_current": true,
+            "author_version": "{version}",
+            "target_version": "{next}",
+            "written_at": "2026-12-16T07:20:00Z",
+            "error_kind": "",
+            "error_text": "",
+            "key": {"base_sha": "e686f0192a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a", "target_sha": "2cd211aa7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b"},
+            "checked_key": {
+              "base_sha": "e686f0192a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a",
+              "target_sha": "2cd211aa7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b",
+              "update_channel": "stable",
+              "target_ref": "refs/ouroboros-managed/tags/v{next}"
+            },
+            "text": {
+              "ru": "- **Долгие задачи не теряют место** после перезапуска и продолжают с того же шага.\n- **Голосовые звонки** начинаются быстрее.\n- Исправлено: готовая задача могла висеть в работе.",
+              "en": "- **Long tasks keep their place** after a restart and go on from the same step.\n- **Voice calls** start faster.\n- Fixed: a finished task could stay marked as working."
+            }
+          }
+        },
+        "/api/git/log": {
+          "branch": "ouroboros",
+          "sha": "e686f0192a",
+          "commits": [
+            {"sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "date": "2026-12-12T09:00:00Z", "message": "Release v{version}"},
+            {"sha": "cccccccccccccccccccccccccccccccccccccccc", "date": "2026-12-08T09:00:00Z", "message": "Release v7.14.6"},
+            {"sha": "dddddddddddddddddddddddddddddddddddddddd", "date": "2026-12-03T09:00:00Z", "message": "Release v7.14.5"}
+          ],
+          "tags": [
+            {"tag": "v{version}", "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+            {"tag": "v7.14.6", "sha": "cccccccccccccccccccccccccccccccccccccccc"},
+            {"tag": "v7.14.5", "sha": "dddddddddddddddddddddddddddddddddddddddd"}
+          ]
+        }
+      },
+      "do": [
+        ["nav"],
+        ["tap", "[data-nav-page=\"dashboard\"]"],
+        ["tap", "[data-dashboard-tab=\"updates\"]"],
+        ["tap", "[aria-label*=\"ismiss\"], [aria-label=\"Close\"]"]
+      ]
+    }
+  }
+}

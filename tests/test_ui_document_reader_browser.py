@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from devtools.benchmarks.common.server_runner import _api
+from tests._shell_navigation import close_place
 from tests.test_ui_smoke_playwright import direct_server_with_data  # noqa: F401 - pytest fixture import
 from tests.ui_chat_viewport_smoke import _CAPTURE_TEST_SOCKET
 
@@ -852,9 +853,7 @@ def test_reader_closes_when_its_chat_leaves_the_screen_and_staged_files_stay(dir
                 page.locator("#page-settings.active").wait_for(state="attached")
                 assert page.evaluate(SCREEN) == NOTHING_LEFT
                 page.screenshot(path=str(evidence / f"{engine}-{scheme}-page-change-no-reader.png"))
-                if viewport == NARROW:
-                    page.locator("#page-settings [data-mobile-nav-toggle]").click()
-                page.locator('[data-nav-page="chat"]').click()
+                close_place(page)
                 state = _open(page, "nav-notes.txt", ready=".document-reader-source")
                 assert state["source"] == NOTES
                 _close_with_escape(page)

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
 import { installDom, nextFrame, restoreDom, ElementStub, PREVIEW_SCOPE, toastMessages, walkCard } from './chat_dom_fixture.js';
+import { socketListeners } from './helpers/socket_listeners.js';
 import { previewEntryKey, PREVIEW_FAMILY, PREVIEW_KEY, PREVIEW_RECORD } from '../modules/chat_preview.js';
 import { roomSocket } from '../modules/room_retire.js';
 import { projection, room, work } from './work_fixture.js';
@@ -19,9 +20,9 @@ const page = (messages, cursor = 'page:recent', next = null) => ({
 
 // `seed` runs on the fresh document before the room exists (this origin's saved preview); a response may be a promise
 // the test settles, or `{ httpStatus, body }` for a refused read.
-function fixture(t, initial = page([]), fetchPage = null, { seed = null, canShowSavedProfile = () => true, chatId = 2 } = {}) {
+function fixture(t, initial = page([]), fetchPage = null, { seed = null, canShowSavedProfile = () => true, chatId = 2, dom, readTask } = {}) {
     let response = initial, revision = 0;
-    const calls = [], urls = [], handlers = new Map();
+    const calls = [], urls = [], handlers = socketListeners();
     const { prior, mount } = installDom(async (url, init) => {
         if (String(url).startsWith('/api/chat/history')) {
             const cursor = new URL(String(url), 'http://local').searchParams.get('cursor');
@@ -31,14 +32,15 @@ function fixture(t, initial = page([]), fetchPage = null, { seed = null, canShow
             if (data?.httpStatus) return { ok: false, status: data.httpStatus, json: async () => data.body };
             return { ok: true, json: async () => ({ profile_scope: PREVIEW_SCOPE, ...data }) };
         }
+        if (readTask && String(url).startsWith('/api/tasks/')) return readTask(String(url));
         return { ok: true, json: async () => ({ active_direct_turns: [] }) };
-    });
+    }, dom);
     seed?.();
     const priorSocket = globalThis.WebSocket;
     globalThis.WebSocket = { OPEN: 1 };
     const instance = createChatInstance({
         // The room's view of the page socket, as app.js gives Main and every Project (a bare page socket hid #4149's gap).
-        ws: roomSocket({ on(type, handler) { handlers.set(type, handler); return () => handlers.delete(type); },
+        ws: roomSocket({ on: handlers.on,
             isConnected: () => true, canShowSavedProfile, send() {} }),
         state: { activePage: 'chat', projectChatIds: new Set(), unreadCount: 0 },
         updateUnreadBadge() {}, stateSnapshots: { begin: () => ({ generation: 1, requestedAt: Date.now() }), gate() { return Promise.resolve(this.begin()); },
@@ -98,8 +100,8 @@ function offScreen(t) {
 }
 
 // The reader turned back into history: an upward wheel away from the top edge.
-function readUp(f) {
-    f.messages.scrollTop = 400;
+function readUp(f, top = 400) {
+    f.messages.scrollTop = top;
     for (const handler of f.messages.listeners.get('wheel')) handler({ type: 'wheel', deltaY: -1, target: f.messages, timeStamp: 0 });
 }
 
@@ -373,6 +375,265 @@ test('a Project final whose page was released mounts again with its Project refe
     f.emit({ ...final, content: final.text, history_id: undefined, ts: '2026-09-12T11:05:00.000Z' });
     assert.deepEqual(finals(), [again]);
     assert.equal(again.dataset.ts, String(Date.parse(final.ts)));
+});
+
+// #1698: the answer and the host's notice of one report lie in two sources, so the page budget can part them.
+for (const [selectTrace, cut, summaryFirst] of [[false, false], [true, false], [false, true], [true, true], [false, false, true]]) {
+test(`a report returns to the host's notice after its author's page is released${selectTrace ? ' and the trace selection ends' : ''}${cut ? ', enabling Show full in place' : ''}${summaryFirst ? ' with the status read first' : ''}`, async (t) => {
+    offScreen(t);
+    const child = { task_id: 'kid', subagent_task_id: 'kid', parent_task_id: 'root', root_task_id: 'root', delegation_role: 'subagent',
+        task_attempt: 1, narration: false }, delivery = 'final:kid:0123456789abcdef';
+    const answer = row('chat:800', 'KID_REPORT', { ...child, terminal_origin: 'model_final', delivery_id: delivery,
+        ts: '2026-09-12T11:00:00.000Z', row_address: 'row:2@2026-09-12T11:00:00.000Z#aaaaaaaaaaaa' });
+    const notice = row('progress:900', 'Subagent completed.', { ...child, role: 'system', system_type: 'subagent_terminal_notice', is_progress: true,
+        subagent_event: 'completed', status: 'completed', result: cut ? 'KID_REPO' : 'KID_REPORT', result_truncated: cut,
+        trace_summary: 'KID_TRACE', copied_final_delivery_id: delivery });
+    const summary = row('chat:801', 'Task summary', { ...child, role: 'system', system_type: 'task_summary',
+        task_terminal_status: 'completed', outcome_phase: 'done', outcome_final: true, ts: '2026-09-12T12:00:01.000Z' });
+    const root = row('progress:890', 'Root works', { task_id: 'root', is_progress: true });
+    const pages = [page([root, notice], 'page:recent', 'before:1'),
+        page([answer, summary], 'page:1', 'before:2'),
+        ...[2, 3, 4].map(index => page([row(`chat:${500 - index}`, `Older ${index}`)], `page:${index}`, index < 4 ? `before:${index + 1}` : null))];
+    const documentEvents = new EventTarget();
+    let readsFromStore = 0;
+    const f = fixture(t, pages[0], (cursor) => pages[Number(cursor.split(':')[1])], {
+        dom: { timelineText: true },
+        readTask(url) {
+            if (url !== '/api/tasks/kid') return { ok: false, status: 404, json: async () => ({}) };
+            ++readsFromStore;
+            return { ok: true, json: async () => ({ task_id: 'kid', task_attempt: 1, status: 'completed',
+                ...(!summaryFirst && { copied_final_delivery_id: delivery, result: 'KID_REPORT FULL_MIDDLE', trace_summary: 'KID_TRACE' }) }) };
+        },
+        seed() {
+            document.addEventListener = documentEvents.addEventListener.bind(documentEvents);
+            document.removeEventListener = documentEvents.removeEventListener.bind(documentEvents);
+        },
+    });
+    if (summaryFirst) {
+        await f.refresh(page([root, summary], 'page:prior', 'before:1'));
+        const prior = walkCard(f.messages, 'kid');
+        prior.querySelector('[data-live-disclosure]').listeners.get('click')[0]({ detail: 0 });
+        assert.equal(prior.querySelector('[data-live-timeline]').children[0].dataset.sourceHistoryId, summary.history_id);
+    }
+    await f.refresh(pages[0]);
+    const card = walkCard(f.messages, 'kid'), timeline = card.querySelector('[data-live-timeline]');
+    if (card.dataset.expanded !== '1') card.querySelector('[data-live-disclosure]').listeners.get('click')[0]({ detail: 0 });
+    const [host] = timeline.children;
+    const press = (line) => timeline.listeners.get('click')[0]({
+        target: { closest: selector => selector === '.chat-live-line.expandable' ? line : null }, stopPropagation() {} });
+    if (!cut) press(host);
+    const saying = () => [...timeline.children].filter(line => line.textContent.includes('KID_REPO'));
+    assert.deepEqual(saying(), [host], 'the notice alone says the report');
+    await scrollEdge(f);
+    const [authored] = saying();
+    if (cut) {
+        const before = readsFromStore;
+        press(host);
+        press(authored);
+        assert.equal(readsFromStore, before, 'the whole authored answer and the uncut trace satisfy the notice');
+    }
+    assert.deepEqual([saying().length, authored.dataset.rowAddress, authored.dataset.expanded], [1, answer.row_address, '1']);
+    assert.equal(host.dataset.sourceHistoryId, notice.history_id, 'a later status summary does not own the notice’s report or trace');
+    assert.match(host.textContent, /KID_TRACE/);
+    let trace, words;
+    if (selectTrace) {
+        const body = host.querySelector('.chat-live-line-body');
+        const texts = document.createTreeWalker(body, 4); // NodeFilter.SHOW_TEXT
+        do { trace = texts.nextNode(); } while (trace && !trace.nodeValue.includes('KID_TRACE'));
+        assert.ok(trace, 'select a mounted text node inside the expanded trace body');
+        const startOffset = trace.nodeValue.indexOf('KID_TRACE'), endOffset = startOffset + 'KID_TRACE'.length;
+        const range = { startContainer: trace, endContainer: trace, startOffset, endOffset, collapsed: false,
+            intersectsNode: node => node.contains(trace) };
+        const selection = { isCollapsed: false, rangeCount: 1, getRangeAt: () => range,
+            anchorNode: trace, anchorOffset: startOffset, focusNode: trace, focusOffset: endOffset,
+            setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset) {
+                Object.assign(this, { anchorNode, anchorOffset, focusNode, focusOffset });
+                Object.assign(range, { startContainer: anchorNode, startOffset: anchorOffset, endContainer: focusNode, endOffset: focusOffset });
+            } };
+        document.getSelection = window.getSelection = () => selection;
+        words = () => selection.anchorNode.nodeValue.slice(selection.anchorOffset, selection.focusOffset);
+        assert.equal(words(), 'KID_TRACE');
+    }
+    // The reader walks on, past the whole card.
+    for (const node of [card, ...card.querySelectorAll('*')]) {
+        node.getBoundingClientRect = () => ({ top: 1000, bottom: 1020, left: 0, right: 100, width: 100, height: 20 });
+    }
+    for (let n = 0; n < 3; n += 1) await scrollEdge(f);
+    assert.equal(authored.isConnected, false, 'four older pages released the page holding the answer');
+    if (selectTrace) {
+        assert.deepEqual(saying(), [], 'restoring the copy waits while its trace is selected');
+        assert.equal(trace.isConnected, true);
+        assert.ok(host.contains(trace), 'the selected text node remains under the mounted notice');
+        assert.equal(words(), 'KID_TRACE');
+        assert.equal(host.dataset.expanded, '1');
+        document.getSelection = window.getSelection = () => null;
+        const reads = f.calls.length;
+        documentEvents.dispatchEvent(new Event('selectionchange'));
+        await settle(() => saying().length > 0);
+        assert.equal(f.calls.length, reads, 'releasing the selection repaints without fetching another page');
+    }
+    assert.deepEqual(saying(), [host], 'and its report is still on the card, once');
+    assert.equal(host.dataset.expanded, '1');
+    assert.match(host.textContent, /KID_TRACE/);
+    if (cut) {
+        const before = readsFromStore, target = host.querySelector('[data-live-line-read]');
+        assert.ok(target, 'the already-open notice offers Show full for the remaining cut');
+        assert.doesNotMatch(host.textContent, /FULL_MIDDLE/);
+        timeline.listeners.get('click')[0]({ target, stopPropagation() {} });
+        await settle(() => host.textContent.includes('FULL_MIDDLE'));
+        assert.equal(readsFromStore, before + 1);
+        assert.equal(host.dataset.expanded, '1');
+        assert.equal(host.querySelector('[data-live-line-read]'), null);
+    }
+});
+}
+
+// A finished helper's rows as today's server saves them: its answer and saved ending are chat rows, its notice is a progress row, and a
+// page counts the two apart. `evidence` is no saved row: a page that shows none but the answer tells the outcome this way.
+function helperRows(attempt = 1) {
+    const child = { task_id: 'kid', subagent_task_id: 'kid', parent_task_id: 'root', root_task_id: 'root', delegation_role: 'subagent',
+        task_attempt: attempt, narration: false }, told = { ...child, role: 'system', task_terminal_status: 'completed', outcome_phase: 'done', outcome_final: true };
+    const record = { copied_final_delivery_id: 'final:kid:0123456789abcdef', result: 'KID_REPORT', trace_summary: 'KID_TRACE', status: 'completed' };
+    const started = row('progress:870', 'Subagent running.', { ...child, role: 'system', system_type: 'subagent_started', is_progress: true,
+        subagent_event: 'running', ts: '2026-09-12T10:55:00.000Z' });
+    return {
+        record: { ...child, ...record },
+        root: row('progress:890', 'Root works', { task_id: 'root', is_progress: true, ts: '2026-09-12T10:59:00.000Z' }),
+        answer: row('chat:800', 'KID_REPORT', { ...child, terminal_origin: 'model_final', delivery_id: record.copied_final_delivery_id,
+            ts: '2026-09-12T11:00:00.000Z', row_address: 'row:2@2026-09-12T11:00:00.000Z#aaaaaaaaaaaa' }),
+        evidence: { ...told, system_type: 'task_evidence', text: '', is_progress: false, ts: '2026-09-12T11:00:00.000Z' },
+        notice: row('progress:900', 'Subagent completed.', { ...child, ...record, role: 'system', system_type: 'subagent_terminal_notice',
+            is_progress: true, subagent_event: 'completed', ts: '2026-09-12T11:00:02.000Z' }),
+        summary: row('chat:801', 'Task summary', { ...told, system_type: 'task_summary', ts: '2026-09-12T11:00:03.000Z' }),
+        nested: row('progress:880', 'Subagent completed.', { ...child, task_id: 'grandkid', subagent_task_id: 'grandkid', parent_task_id: 'kid', role: 'system',
+            system_type: 'subagent_terminal_notice', is_progress: true, subagent_event: 'completed', status: 'completed', ts: '2026-09-12T10:59:30.000Z' }),
+        later: row('chat:950', 'Later talk'),
+        queued: row('progress:860', 'Scheduled subagent kid.', { ...told, task_attempt: undefined, system_type: 'task_scheduled', is_progress: true,
+            subagent_event: 'scheduled', accepted: true, ts: '2026-09-12T10:50:00.000Z' }),
+        interrupted: row('progress:865', 'Subagent interrupted.', { ...child, task_attempt: 1, role: 'system', system_type: 'subagent_terminal_notice',
+            is_progress: true, subagent_event: 'interrupted', status: 'interrupted', ts: '2026-09-12T10:52:00.000Z' }),
+        started, closing: { ...started, ...told },  // its last row on a page: the host tells the end there
+    };
+}
+
+/** What the helper's card says while its rows come and go: how many endings and traces, and which lines say its report. */
+async function helperCard(f) {
+    const card = walkCard(f.messages, 'kid'), timeline = card.querySelector('[data-live-timeline]');
+    const endings = () => [...timeline.children].filter((line) => line.dataset.liveLineKey !== 'terminal-subagent-result-kid');
+    const saying = (words) => [...timeline.children].filter((line) => line.textContent.includes(words));
+    card.querySelector('[data-live-disclosure]').listeners.get('click')[0]({ detail: 0 });
+    await settle(() => endings().length > 0);
+    const [ending] = endings();
+    timeline.listeners.get('click')[0]({ target: { closest: (selector) => (selector === '.chat-live-line.expandable' ? ending : null) }, stopPropagation() {} });
+    await settle(() => ending.textContent.includes('KID_TRACE'));
+    return () => (walkCard(f.messages, 'kid') === card ? [endings().length, saying('KID_TRACE').length,
+        ...saying('KID_REPORT').map((line) => (line.dataset.rowAddress ? 'the answer' : 'the ending'))] : 'left');
+}
+
+// #1698: a helper's ending has several tellers, and Details add to it. The page budget parts them: the ending stays as long as its card
+// does, whichever leaves first, and the card leaves with its last row or its own helper's card.
+for (const [name, last, order] of [
+    ['its saved ending\'s page leaves before its notice\'s', ['the ending', 'left'],
+        ({ later, answer, summary, root, notice }) => [[later], [answer, summary], [root, notice]]],
+    ['its notice\'s page leaves before its saved ending\'s', ['the answer', 'the answer'],
+        ({ answer, summary, root, notice }) => [[answer, summary], [root, notice]]],
+    ['its notice\'s page leaves before an answer whose page tells the outcome', ['the answer', 'the answer'],
+        ({ answer, evidence, root, notice }) => [[answer, evidence], [root, notice]]],
+    ['it failed and its saved ending\'s page leaves before its notice\'s', ['the ending', 'left'], ({ later, summary, root, notice, record }) => {
+        const failed = { status: 'failed', copied_final_delivery_id: undefined };
+        Object.assign(record, failed);
+        return [[later], [{ ...summary, task_terminal_status: 'failed', outcome_phase: 'error' }], [root, { ...notice, ...failed, subagent_event: 'failed' }]];
+    }],
+    ['every row of its own leaves before its helper\'s', ['the ending', 'left'],
+        ({ later, answer, summary, root, notice, nested }) => [[later], [root, notice, answer, summary], [nested, row('chat:600', 'Earlier talk')]]],
+]) test(`a helper's ending stays on its card when ${name}`, async (t) => {
+    offScreen(t);
+    const rows = helperRows(), told = order(rows);
+    const pages = [...told, ...[4, 5, 6].map((index) => [row(`chat:${500 - index}`, `Older ${index}`)])]
+        .map((messages, index, { length }) => page(messages, index ? `page:${index}` : 'page:recent', index + 1 < length ? `before:${index + 1}` : null));
+    const f = fixture(t, pages[0], (cursor) => pages[Number(cursor.split(':')[1])], { dom: { timelineText: true },
+        readTask: (url) => (url === '/api/tasks/kid' ? { ok: true, json: async () => rows.record } : { ok: false, status: 404, json: async () => ({}) }) });
+    await f.refresh();
+    if (told[0].includes(rows.later)) await scrollEdge(f);
+    const now = await helperCard(f), states = [now()], says = told.flat().includes(rows.answer) ? 'the answer' : 'the ending';
+    while (f.calls.length < pages.length) {
+        // The reader walks on, past every card.
+        for (const node of f.messages.querySelectorAll('*')) {
+            node.getBoundingClientRect = () => ({ top: 1000, bottom: 1020, left: 0, right: 100, width: 100, height: 20 });
+        }
+        const before = f.calls.length;
+        await scrollEdge(f);
+        assert.ok(f.calls.length > before, 'another page is read');
+        states.push(now());
+    }
+    assert.deepEqual(states, [says, says, says, ...last].map((line) => (line === 'left' ? line : [1, 1, line])));
+});
+
+// A saved reading place takes the line's page from its address: the row that tells the ending next gives it one, or the same row read again.
+for (const [room, saved, addresses] of [
+    ['a Project\'s room', true, ['progress:900', undefined, 'chat:801', 'chat:801']],
+    ['Main, which hides the saved ending', false, ['progress:900', undefined, undefined, 'progress:900']],
+]) test(`a helper's ending stays on its card when newer progress pushes its notice out of the newest page: ${room}`, async (t) => {
+    offScreen(t);
+    const { root, answer, notice, summary, later, record } = helperRows(), told = saved ? [summary] : [];
+    const f = fixture(t, page([root, answer, notice, ...told]), () => page([root, notice], 'page:1'), { dom: { timelineText: true },
+        readTask: (url) => (url === '/api/tasks/kid' ? { ok: true, json: async () => record } : { ok: false, status: 404, json: async () => ({}) }) });
+    await f.refresh();
+    const now = await helperCard(f), look = () => [...now(), [...walkCard(f.messages, 'kid').querySelector('[data-live-timeline]').children]
+        .find((line) => line.dataset.liveLineKey !== 'terminal-subagent-result-kid').dataset.sourceHistoryId];
+    const states = [look()];
+    for (const read of [...Array(2).fill(() => f.refresh(page([answer, ...told, later], 'page:recent', 'before:1'))), () => scrollEdge(f)]) {
+        for (const node of f.messages.querySelectorAll('*')) {
+            node.getBoundingClientRect = () => ({ top: 1000, bottom: 1020, left: 0, right: 100, width: 100, height: 20 });
+        }
+        await read();
+        states.push(look());
+    }
+    assert.deepEqual(states, addresses.map((address) => [1, 1, 'the answer', address]));
+});
+
+// A door to a helper opens history around its queue entry. If the store counted no tools there (before 21 December 2026, or a crash), the host
+// tells the task's end on that entry, by the entry's time, and names its attempt only by the clock, if it has one. The present then brings
+// the start and the other tellers of that one end; an interruption and other words stay lines of their own.
+for (const [name, clocked, attempt, faces, bring] of [
+    ['its start and notice', true, 1, ['done KID_REPORT'], ({ started, notice }) => [[started, notice]]],
+    ['its start, then its notice, the record without the time of its end', false, 1, ['done KID_REPORT'],
+        ({ started, notice }) => [[started], [started, notice]]],
+    ['its start, answer and saved ending', true, 1, ['answer KID_REPORT', 'done'], ({ started, answer, summary }) => [[started, answer, summary]]],
+    ['an interruption and the start of the next attempt', false, 2, ['done KID_REPORT', 'warn'],
+        ({ interrupted, started, notice }) => [[interrupted, started, notice]]],
+    ['its start, which bears that end alone, then its notice', true, 2, ['done KID_REPORT'], ({ closing, started, notice }) => [[closing], [started, notice]]],
+    ['the same, and a notice that says other words, which stay too', true, 2, ['done KID_OTHER', 'done KID_REPORT'], ({ closing, started, notice }) => [[closing],
+        [started, { ...notice, result: 'KID_OTHER', copied_final_delivery_id: undefined }]]],
+    ['its answer beside the evidence of its tools', true, 2, ['answer KID_REPORT', 'done'], ({ answer, evidence }) => [[answer, evidence]]],
+    ['its start, notice and saved ending, as a Project\'s room keeps them', true, 2, ['done KID_REPORT'],
+        ({ started, notice, summary }) => [[started, notice, summary]]],
+]) for (const opened of ['there', 'on the present']) test(`a helper's card opened at its queue entry tells its one end once: ${name}, Details opened ${opened}`, async (t) => {
+    offScreen(t);
+    const { later, record, ...rows } = helperRows(attempt), { queued, closing, evidence, summary } = rows;
+    if (clocked) for (const teller of [queued, closing, evidence, summary]) {
+        teller.terminal_time = { v: 1, source: 'executor_terminal', occurred_at: '2026-09-12T11:00:01.000Z', attempt: { task_attempt: attempt } };
+    }
+    const f = fixture(t, page([later]), null, { dom: { timelineText: true },
+        readTask: (url) => (url === '/api/tasks/kid' ? { ok: true, json: async () => record } : { ok: false, status: 404, json: async () => ({}) }) });
+    await f.refresh();
+    f.respond({ ...page([queued], 'page:around'), anchor: { state: 'found', task_id: 'kid', history_id: queued.history_id } });
+    assert.equal((await f.instance.revealSource('task:kid')).state, 'found');
+    const card = () => walkCard(f.messages, 'kid'), open = async () => {
+        card().querySelector('[data-live-disclosure]').listeners.get('click')[0]({ detail: 0 });
+        await settle(() => look().some((line) => line.includes('KID_REPORT')));
+    };
+    const look = () => [...card().querySelector('[data-live-timeline]').children].map((line) => [line.dataset.liveLineKey === 'terminal-subagent-result-kid' ? 'answer'
+        : line.className.split(' ')[1], ...['KID_REPORT', 'KID_OTHER', 'running'].filter((words) => line.textContent.includes(words))].join(' ')).sort();
+    if (opened === 'there') await open();
+    const pages = bring(rows);
+    for (const [index, messages] of [...pages, pages.at(-1)].entries()) {
+        await f.refresh(page([...messages, later]));
+        if (!index && opened !== 'there') await open();
+        assert.ok(look().length <= faces.length, `no line comes and goes: page ${index}, ${look()}`);
+        if (index >= pages.length - 1) assert.deepEqual(look(), faces, index < pages.length ? 'read' : 'read again');
+    }
+    assert.match(card().querySelector('[data-live-activity]').textContent, /^KID_/, 'the folded card says a report too');
 });
 
 test('a copy delivered before its answer\'s row was known learns the row from its saved row, in place', async (t) => {
@@ -917,9 +1178,9 @@ for (const phase of ['unknown', 'done', 'error', 'warn', 'cancelled']) {
     });
 }
 
-for (const [extraAxes, expected] of [[{}, 'Done'], [{ review: { status: 'degraded' } }, 'Done with warnings'],
-    [{ artifacts: { status: 'missing' } }, 'Failed']]) {
-    test(`history keeps the recorded ending through row and page ordering: ${expected}`, async t => {
+for (const [extraAxes, expected, by] of [[{}, 'Done', 'a delivered answer'], [{ review: { status: 'degraded' } }, 'Done with warnings', 'its review'],
+    [{ artifacts: { status: 'missing' } }, 'Done with warnings', 'lost files'], [{ review: { status: 'fail' } }, 'Failed', 'its review']]) {
+    test(`history keeps the recorded ending through row and page ordering: ${expected} by ${by}`, async t => {
         recordRenderedMarkup(t);
         const id = 'recovered-report';
         const outcome = { status: 'failed', terminal_origin: 'model_final',
@@ -1150,7 +1411,7 @@ for (const historyFirst of [true, false]) test(`a mounted skill Reply waits for 
     const receipt = { type: 'chat_row_saved', chat_id: chatId, ts: TS, pending_row: pending,
         row_address: address, stored_history_id: saved.history_id };
     let newest = page([]), revision = 0;
-    const handlers = new Map(), sends = [];
+    const handlers = socketListeners(), sends = [];
     const { prior, mount } = installDom(async (url) => ({ ok: true, json: async () => ({
         profile_scope: PREVIEW_SCOPE, ...(String(url).startsWith('/api/chat/history') ? newest : { active_direct_turns: [] }),
     }) }));
@@ -1158,7 +1419,7 @@ for (const historyFirst of [true, false]) test(`a mounted skill Reply waits for 
     const priorSocket = globalThis.WebSocket;
     globalThis.WebSocket = { OPEN: 1 };
     const instance = createChatInstance({
-        ws: roomSocket({ ws: { readyState: 1 }, on(type, handler) { handlers.set(type, handler); return () => handlers.delete(type); },
+        ws: roomSocket({ ws: { readyState: 1 }, on: handlers.on,
             isConnected: () => true, servingProfileScope: () => PREVIEW_SCOPE, send: (...args) => sends.push(args) }),
         state: { activePage: 'chat', projectChatIds: new Set(), unreadCount: 0 }, updateUnreadBadge() {},
         stateSnapshots: { begin: () => ({ generation: 1, requestedAt: Date.now() }), gate() { return Promise.resolve(this.begin()); },
@@ -2786,7 +3047,7 @@ for (const insideBox of [false, true]) test(`a shared catch-up updates rows afte
         Object.assign(box, { scrollTop: 200, scrollHeight: 1000, clientHeight: 400 });
         document.defaultView = { getComputedStyle: node => ({ overflowY: node === box ? 'auto' : 'visible' }) };
         for (const handler of f.messages.listeners.get('wheel')) handler({ type: 'wheel', deltaY: 1, target: box, timeStamp: 1000 });
-    } else readUp(f);
+    } else readUp(f, 200);  // within the shorter feed the present leaves
     const place = f.messages.scrollTop;
     recent.release(page(presentRows(905), 'page:fresh', 'before:1'));
     await drain();
@@ -2913,8 +3174,8 @@ const REGISTRY_REFUSAL = { httpStatus: 503, body: { reason_code: 'history_source
     project_registry: 'unavailable', detail: 'Project registry unavailable' } };
 
 function archiveRoom(t, initial, { asPanel = false, older = null, archive = null, onReadingLatest, seed } = {}) {
-    let response = initial;
-    const calls = [], sharedReads = [], handlers = new Map();
+    let response = initial, connected = true;
+    const calls = [], sharedReads = [], handlers = socketListeners();
     const { prior, mount } = installDom(async (url, init = {}) => {
         const address = new URL(String(url), 'http://local');
         calls.push(address);
@@ -2936,7 +3197,7 @@ function archiveRoom(t, initial, { asPanel = false, older = null, archive = null
     const priorSocket = globalThis.WebSocket;
     globalThis.WebSocket = { OPEN: 1 };
     const instance = createChatInstance({
-        ws: { on(type, handler) { handlers.set(type, handler); return () => handlers.delete(type); }, isConnected: () => true, send() {} },
+        ws: { on: handlers.on, isConnected: () => connected, send() {} },
         state: { activePage: 'chat', projectChatIds: new Set(asPanel ? [2] : []), unreadCount: 0 },
         updateUnreadBadge() {}, idPrefix: 'chat', mountEl: mount, chatId: asPanel ? 2 : 1, asPanel, onReadingLatest,
         stateSnapshots: { begin: () => ({ generation: 1, requestedAt: Date.now() }), gate() { return Promise.resolve(this.begin()); },
@@ -2952,8 +3213,9 @@ function archiveRoom(t, initial, { asPanel = false, older = null, archive = null
         note: () => [...[instance.page, edge()].flatMap(node => node?.querySelectorAll('.chat-load-older-note') || [])
             .map(node => node.textContent), ...toastMessages(doc.body)].join(' '),
         restored: () => toastMessages(doc.body).find(text => text.startsWith('Project list')),
-        reconnect: () => handlers.get('open')({ previouslyConnected: true }),
-        disconnect: () => handlers.get('close')(),
+        status: () => instance.page.querySelector('.status-badge').textContent,
+        reconnect: () => { connected = true; handlers.get('open')({ previouslyConnected: true }); },
+        disconnect: () => { connected = false; handlers.get('close')(); },
     };
 }
 
@@ -2994,6 +3256,7 @@ test('Load more history and reconnect route a new registry refusal to Main’s a
     assert.equal(f.calls.some(url => url.searchParams.get('cursor') === 'older-1'), true);
     assert.equal(f.door().hidden, false, 'Load more encountered the typed refusal');
     f.disconnect();
+    assert.equal(f.status(), 'Reconnecting…', 'the room heard its socket close');
     f.respond(page([row('chat:2', 'fresh')], 'page:new'));
     f.reconnect();
     await drain();
@@ -3189,7 +3452,11 @@ for (const mode of ['rechain', 'latest']) {
         const before = reads().length;
         let returning;
         if (mode === 'latest') returning = f.instance.showLatest({ reason: 'retry' });
-        else { f.disconnect(); f.reconnect(); }
+        else {
+            f.disconnect();
+            assert.equal(f.status(), 'Reconnecting…', 'the room heard its socket close');
+            f.reconnect();
+        }
         await settle(() => reads().length > before);
         await drain(3);  // let ↓ land at its retained end before the finger comes down
         assert.deepEqual(reads().slice(before).map(url => url.searchParams.get('cursor')), [null]);
@@ -3301,11 +3568,14 @@ test('the addressed work answers with a visible relay_reply under the owner repl
     await f.refresh();
     const [replyBubble] = userReplies(f);
     assert.equal(replyBubble.parentElement, f.messages);
-    f.emit({ ...workAnswer, content: workAnswer.text });
+    const delivered = { ...workAnswer, attachment_access: [{ n: 1, name: 'clip.mp4', kind: 'video', access: 'path' }] };
+    f.emit({ ...delivered, content: workAnswer.text });
     const answerOf = () => [...f.messages.querySelectorAll('.chat-bubble.assistant')]
         .find(node => node.dataset.rowAddress === workAnswer.row_address);
     const answer = answerOf();
     assert.ok(answer, 'the work answer is drawn');
+    const receipt = answer.querySelector('.msg-attachment-access');
+    assert.match(receipt?.firstElementChild?.dataset.access ?? '', /^clip\.mp4: not opened;/);
     assert.equal(answer.parentElement, f.messages, 'the answer is the feed\'s node, not tucked in the card');
     const quote = answer.querySelector('.chat-quote');
     assert.ok(quote, 'the answer carries the quote of the owner message');
@@ -3313,9 +3583,21 @@ test('the addressed work answers with a visible relay_reply under the owner repl
     const kids = [...f.messages.children];
     assert.ok(kids.indexOf(replyBubble) < kids.indexOf(answer), 'the answer stands after the owner reply');
     const count = f.messages.querySelectorAll('.chat-bubble.assistant').length;
-    await f.refresh(page([workCardHistory, localWorkReply, workAnswer]));
+    await f.refresh(page([workCardHistory, localWorkReply, delivered]));
     assert.equal(answerOf(), answer, 'replay keeps the one answer node');
+    assert.equal(answer.querySelector('.msg-attachment-access'), receipt);
     assert.equal(f.messages.querySelectorAll('.chat-bubble.assistant').length, count, 'no second answer');
+});
+
+test('history shows what a proactive answer received of the owner file', async t => {
+    const answer = row('chat:912', 'The PDF did not reach the model.', {
+        system_type: 'proactive_message', task_id: 'reply-work',
+        attachment_access: [{ n: 1, name: 'report.pdf', kind: 'pdf', access: 'omitted' }],
+    });
+    const f = fixture(t, page([answer]));
+    await f.refresh();
+    const receipt = f.bubbles()[0]?.querySelector('.msg-attachment-access');
+    assert.match(receipt?.firstElementChild?.dataset.access ?? '', /^report\.pdf: not shown to the model/);
 });
 
 test('authoritative history reconciles only derived_question quotes on mounted bubbles while preserving explicit Reply, focus and reading place', async t => {
@@ -3655,7 +3937,7 @@ test('an earlier episode stands alone with its own content when the newest episo
     assert.equal(walkCard(f.messages, 'A'), first, 'the same card, not a copy');
     assert.equal(first.dataset.episodeOf, undefined);
     assert.equal(first.querySelector('[data-live-timeline]'), own, 'with its original timeline');
-    assert.match(first.querySelector('[data-live-phase]').textContent, /Failed/, 'its own outcome redrawn');
+    assert.match(first.querySelector('[data-live-phase]').textContent, /Stopped/, 'its own outcome redrawn');
 });
 
 test('three episodes released newest first unfold one at a time, then nothing hidden is left', async (t) => {
@@ -3717,6 +3999,47 @@ test('a focused parent heading holds the earlier helper row that places it, even
     await f.clickOlder();
     assert.equal(parent.isConnected, false, 'after focus leaves, the last child and its parent retire normally');
     assert.equal(child.isConnected, false);
+});
+
+// The host's carrier names a helper no row of the newest page tells of and has no address of its own (CLIENT_CONTRACT §5).
+const quietHelper = (id, parent, ending = { task_phase: 'unfinished' }) => ({ task_id: id, ts: '', role: 'system', system_type: 'task_evidence', text: '',
+    is_progress: false, narration: false, delegation_role: 'subagent', subagent_task_id: id, parent_task_id: parent, root_task_id: 'A',
+    task_attempt: 1, last_line: `${id} said this`, last_line_at: '2026-09-12T11:00:00Z', ...ending });
+const quietPage = (rows, helpers, teams) => ({ ...page([...rows, ...helpers]), window: { complete: true, truncated_by: [], teams } });
+
+test('a helper only a carrier tells of leaves with the last row of its task\'s tree, and holds no card after that', async (t) => {
+    offScreenCards(t);
+    const said = (n) => row(`chat:${n}`, `A says ${n}`, { task_id: 'A', is_progress: true, narration: true });
+    const newest = (...rows) => quietPage(rows, [quietHelper('lead', 'A'), quietHelper('leaf', 'lead')], { A: ['lead'], lead: ['leaf'] });
+    const f = fixture(t, newest(said(10), said(11)));
+    await f.refresh();
+    const cards = ['A', 'lead', 'leaf'].map(id => walkCard(f.messages, id));
+    assert.ok(cards[0].contains(cards[1]) && cards[1].contains(cards[2]), 'each stands in its own lead\'s card');
+    await f.refresh(newest(said(11), said(12)));
+    assert.deepEqual(cards.map(card => card.isConnected), [true, true, true], 'its first row left: the task is still here');
+    await f.refresh(page([row('chat:20', 'The conversation went on')]));
+    assert.deepEqual(cards.map(card => card.isConnected), [false, false, false]);
+    assert.equal(liveCards(f).length, 0, 'no card of it stays behind');
+});
+
+test('a quiet helper stays while the page names it, though its working task has no row left there, and leaves with that page', async (t) => {
+    offScreenCards(t);
+    const done = { task_terminal_status: 'completed', outcome_phase: 'done', outcome_final: true };
+    const newest = (...rows) => quietPage(rows, [quietHelper('ended', 'A', done), quietHelper('open', 'A')], { A: ['ended', 'open'] });
+    // What such a page says of the task itself: evidence of its calls, with no address either.
+    const working = { task_id: 'A', ts: TS, role: 'system', system_type: 'task_evidence', text: '', is_progress: false, narration: false,
+        task_phase: 'unfinished', tool_evidence: { observations: [], coverage: { scope: 'task', complete: true } } };
+    const f = fixture(t, newest(row('chat:10', 'A says it hands out two checks', { task_id: 'A', is_progress: true, narration: true })));
+    await f.refresh();
+    f.instance.hydrateStateSnapshot({ supervisor_ready: true, active_chat_activities_complete: true,
+        active_chat_activities: [{ activity_id: 'A', chat_id: 2, kind: 'managed_task', phase: 'working' }] }, Infinity, 1);
+    const cards = ['ended', 'open'].map(id => walkCard(f.messages, id));
+    for (const n of [20, 21]) {
+        await f.refresh(newest(row(`chat:${n}`, 'Another talk goes on'), working));
+        assert.deepEqual(['ended', 'open'].map(id => walkCard(f.messages, id)), cards, 'the very cards');
+    }
+    await f.refresh(page([row('chat:30', 'And on')]));
+    assert.deepEqual(cards.map(card => card.isConnected), [false, false]);
 });
 
 test('the middle episode\'s page leaving takes only its Details; the loaded one stays folded, returned ones fold back', async (t) => {

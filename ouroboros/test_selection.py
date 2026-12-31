@@ -7,7 +7,7 @@ modules; the runners' lane exclusions still decide which of their tests execute.
 from __future__ import annotations
 
 import ast
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
 import os
@@ -35,8 +35,14 @@ FLOOR_TESTS = {
 
 SELECTION_RULE = ("floor + changed tests + direct importers of changed code, tests and test helpers "
                   "+ the interface's static witnesses when web/ changes + the book witnesses when a runtime book "
-                  "changes + the voice census when a runtime Python source changes + authored widening; "
+                  "changes + the voice census when a runtime Python source changes + the reason-code guard when one "
+                  "under ouroboros/ changes + authored widening; "
                   "Node: its floor, or every web test when the lane's inputs change")
+NOT_CHOSEN = "the selection can miss tests that import a changed file indirectly or read it as text"
+OFFICIAL_RULE = "changed = what this installation has apart from the official version, no file asking for the whole suite; "
+# An update's resolution becomes the running body with no candidate of its own between, and what would undo it starts with
+# the server: so one real start of the resolved server is proven with it, whatever the person's edits touch.
+BOOT_WITNESS = "tests/test_server_admission.py"
 # The interface's static witnesses read web/ as data, which no import traces: a stylesheet edited alone ran none
 # of them and left the target red (#3308, #3311). By name, with no dependency analysis: web/tests/ counts too,
 # since a witness runs a fixture from there in Node, and so does a numbered release, whose version carrier
@@ -54,7 +60,7 @@ DOMAIN_WITNESSES = ("tests/test_domain_manifest.py", "tests/test_domain_report.p
 _DOMAINS = "ouroboros/domains.toml"
 # The voice census (tests/test_host_message_voice.py) reads the runtime Python roots the same way — source
 # text, never imports (#5639): a chat/send site or host row can appear wherever a producer is added, edited
-# or removed, so any changed Python source under those roots selects it, alone beside the ordinary scope.
+# or removed, so any changed Python source under those roots selects it beside the ordinary scope.
 # A tree without it (a synthetic one) skips it; the selection tests pin these roots to the corpus the
 # census itself scans, so a census that starts scanning other roots turns its selector red.
 VOICE_CENSUS = "tests/test_host_message_voice.py"
@@ -65,15 +71,29 @@ def voice_census_input(path: str) -> bool:
     posix = PurePosixPath(path)
     return posix.suffix == ".py" and (path == "server.py"
                                       or bool(posix.parts) and posix.parts[0] in ("ouroboros", "supervisor"))
+
+
+# The reason-code guard reads the Python of ouroboros/ as text too: a new reason code without a recorded truncation
+# decision was red only after the merge (#6805). A narrower corpus than the census's, pinned to the guard's own.
+REASON_CODE_GUARD = "tests/test_benchmark_provenance_v6810.py"
+
+
+def reason_code_input(path: str) -> bool:
+    """A changed Python source the reason-code guard reads."""
+    posix = PurePosixPath(path)
+    return posix.suffix == ".py" and posix.parts[:1] == ("ouroboros",)
+
+
 # The Node lane (web/tests/*.test.js) is no import graph either. A selected run takes this floor, the web tests that
-# read Python sources as data (#5253: the whole lane took 404 of a selected run's 666 s on a loaded Mac). The lane's
-# own inputs (web/, skills/, tests/fixtures/, what picks its Node), a full tier, each-commit history, a deferred leg
-# and a floor member the tree lacks run every web test; a tree without the suite, none. A missing Node is never waived.
+# read files beyond the lane's inputs (#5253: the whole lane took 404 of a selected run's 666 s on a loaded Mac). The
+# inputs (web/, skills/, tests/fixtures/, what picks its Node), a full tier, each-commit history, a deferred leg and
+# a floor member the tree lacks run every web test; a tree without the suite, none. A missing Node is never waived.
 NODE_FLOOR_TESTS = {
     "tests/chat_preview.test.js": "ouroboros/server_auth.py",
     "tests/consciousness_settings.test.js": "ouroboros/gateway/safety_settings.py",
     "tests/host_notice_text.test.js": "host notices across ouroboros/, supervisor/ and server.py",
     "tests/reason_detail.test.js": "the loop's reasons in ouroboros/loop*.py and outcomes.py",
+    "tests/widget_card_example.test.js": "docs/examples/card_object/ and docs/CREATING_SKILLS.md",
     "tests/window_chrome_script.test.js": "ouroboros/launcher_window_chrome.py",
     "tests/wire_contract.test.js": "the gateway's wire contracts and the modules that build them",
 }
@@ -88,7 +108,8 @@ _APPARATUS = frozenset({
     "uv.lock", "requirements.txt", "requirements-runtime.lock",
     "web/package.json", "web/package-lock.json", "site/pnpm-lock.yaml",
     "ouroboros/preflight_runner.py", "ouroboros/preflight_probe.py", "ouroboros/preflight_node.py",
-    "ouroboros/preflight_case_facts.py", "ouroboros/preflight_diagnosis.py", "ouroboros/preflight_reading.py",
+    "ouroboros/preflight_case_facts.py", "ouroboros/preflight_diagnosis.py", "ouroboros/preflight_lanes.py",
+    "ouroboros/preflight_whose.py",
     "ouroboros/test_bytecode.py", "ouroboros/preflight_packages.py",
     "ouroboros/preflight_receipts.py", "ouroboros/commit_admission.py",
     "ouroboros/test_selection.py", "ouroboros/preflight_inventory.py",
@@ -97,7 +118,7 @@ _APPARATUS = frozenset({
     "ouroboros/process_containment.py", "ouroboros/process_lifeline.py",
     "ouroboros/process_overload.py", "ouroboros/test_parallelism.py", "ouroboros/host_memory.py",
     "tests/default_lane.py", "tests/browser_lane.py", "tests/ci_evidence.py", "tests/ci_verdicts.py",
-    "tests/ci_accepted.py", "tests/stack_samples.py", "tests/_test_folders.py",
+    "tests/ci_accepted.py", "tests/stack_samples.py", "tests/_test_folders.py", "tests/_own_signals.py",
 })
 # What switches, attests, boots and restores a body: a selected run cannot qualify
 # adopting a change to the machinery that adopts it. A minimum, not a risk classifier.
@@ -324,16 +345,26 @@ class TestSelection:
     full_tests: bool = False
     test_reason: str = ""
     node_tests: tuple[str, ...] | None = None  # web-relative; None: every web test, (): none in the tree (node_scope)
+    official: bool = False  # an official update's resolution: ``base`` is the version it merges (select_tests)
+
+    @property
+    def unstarted(self) -> bool:
+        """An official update's run without the named proof that the server it resolved starts."""
+        return self.official and BOOT_WITNESS not in self.files
 
     def scope(self) -> dict:
-        """The selection inputs a durable selected record binds beside its workload."""
+        """The selection inputs a durable selected record binds beside its workload; an official update's under a policy
+        of its own, which no adoption accepts."""
         return {"base": self.base, "policy": self.policy, "changed": list(self.changed),
                 "extra_tests": list(self.extra_tests), "full_tests": self.full_tests, "test_reason": self.test_reason}
 
     def record(self) -> dict:
         """What a run records of this selection, as its JSON copies read back (lists, never tuples)."""
-        record = json.loads(json.dumps({**asdict(self), "rule": SELECTION_RULE,
-                                        "omitted_files": self.available - len(self.files)}))
+        rule = SELECTION_RULE + ("" if self.tier == "full" else f"; {NOT_CHOSEN}")
+        if self.official:
+            rule = OFFICIAL_RULE + (f"NO proof that the server starts, for this tree lacks {BOOT_WITNESS}; "
+                                    if self.unstarted else "a real start of the server + ") + rule
+        record = json.loads(json.dumps({**asdict(self), "rule": rule, "omitted_files": self.available - len(self.files)}))
         # A full run would list every module; its count and the rule say the same far smaller.
         record["files"] = record["expected_files"] = list(self.files) if self.tier == "selected" else []
         record["file_count"] = len(self.files)
@@ -366,33 +397,36 @@ def node_scope(changed: Iterable[str], available: Iterable[str], *, whole: bool 
 
 
 def select_from_paths(repo: Path, paths: Iterable[str], *, base: str, extra_tests=(), full_tests=False,
-                      test_reason="", each_commit=False, whole_node=False) -> TestSelection:
+                      test_reason="", each_commit=False, whole_node=False, escalate=True) -> TestSelection:
     """Pure candidate scan seam, also used for historical shadow comparisons. ``whole_node`` asks for every web
-    test and changes nothing else (the CLI's --defer-full leg)."""
+    test and changes nothing else (the CLI's --defer-full leg). ``escalate=False``: what the paths select by themselves,
+    where a file that forces the whole suite is one more changed file and says so in the reasons, and a floor module the
+    base lacks too is not owed; only the author's ``full_tests`` still widens to the suite (an official update's
+    resolution, whose floor is the older version's; the CLI's --whose --defer-full)."""
     repo = Path(repo)
     extra = validate_widening(repo, extra_tests, full_tests, test_reason)
-    missing = [path for path in FLOOR_TESTS if not (repo / path).is_file()]
-    if missing:
-        raise ValueError("required gate floor is missing: " + ", ".join(missing))
     changed = tuple(sorted(set(paths)))
+    floor = {path: invariant for path, invariant in FLOOR_TESTS.items() if (repo / path).is_file()}
+    if missing := [path for path in FLOOR_TESTS if path not in floor and (escalate or path in changed)]:
+        raise ValueError("required gate floor is missing: " + ", ".join(missing))
     python = sorted(p.relative_to(repo).as_posix() for p in (repo / "tests").rglob("*.py"))
     files = tuple(path for path in python if is_test_module(path))
     sources = tuple(path for path in python if not is_test_module(path))
-    reasons = [(path, f"floor: {invariant}") for path, invariant in FLOOR_TESTS.items()]
+    reasons = [(path, "floor: " + floor.get(path, "neither here nor in the base, so not owed")) for path in FLOOR_TESTS]
     versions = _release_versions(repo, base) if _RELEASE_CARRIERS & set(changed) else set()
     apparatus = "verification apparatus changed"
-    full = [(p, apparatus) for p in changed if apparatus_change(p)
-            and not (p in _RELEASE_CARRIERS and _version_only_window(repo, base, p, versions, each_commit))]
-    full += [(p, "body cutover/recovery changed") for p in changed if p in _CUTOVER]
-    if full_tests:
-        full.append(("*", "author requested full: " + test_reason.strip()))
-    selected = set(FLOOR_TESTS)
+    full, spared = [("*", "author requested full: " + test_reason.strip())] if full_tests else [], []
+    forcing = full if escalate else spared
+    forcing += [(p, apparatus) for p in changed if apparatus_change(p)
+                and not (p in _RELEASE_CARRIERS and _version_only_window(repo, base, p, versions, each_commit))]
+    forcing += [(p, "body cutover/recovery changed") for p in changed if p in _CUTOVER]
+    selected = set(floor)
     # A changed test module or helper is imported like product code; a helper's importers answer for it,
     # unless pytest configuration loads it for every test or nothing traced imports it (a child script).
     modules = {_module(p) for p in changed if p.endswith(".py")}
     helpers = {p: _reaching_helper(repo, p, sources) for p in changed
                if not full and is_test_helper(p) and (repo / p).is_file()}
-    full += [(p, apparatus) for p, reached in helpers.items() if any(apparatus_change(r) for r in reached)]
+    forcing += [(p, apparatus) for p, reached in helpers.items() if any(apparatus_change(r) for r in reached)]
     modules.update(_module(r) for reached in helpers.values() for r in reached)
     imported: set[str] = set()
     for path in files:
@@ -406,7 +440,8 @@ def select_from_paths(repo: Path, paths: Iterable[str], *, base: str, extra_test
                 imported.update(bound)
                 reasons.append((path, "direct import: " + ", ".join(bound)))
     if not full:
-        full = [(p, apparatus) for p, reached in helpers.items() if not {_module(r) for r in reached} & imported]
+        forcing += [(p, apparatus) for p, reached in helpers.items() if not {_module(r) for r in reached} & imported]
+        reasons.extend((p, why + ", but does not ask for the whole suite here") for p, why in dict.fromkeys(spared))
     if not full and any(p.startswith("web/") and p.endswith(_INTERFACE_SOURCES) for p in changed):
         witnesses = [path for path in files if _STATIC_WITNESS.fullmatch(path)]
         selected.update(witnesses)
@@ -421,6 +456,9 @@ def select_from_paths(repo: Path, paths: Iterable[str], *, base: str, extra_test
     if not full and VOICE_CENSUS in files and any(voice_census_input(p) for p in changed):
         selected.add(VOICE_CENSUS)
         reasons.append((VOICE_CENSUS, "voice census: a scanned runtime Python source changed"))
+    if not full and REASON_CODE_GUARD in files and any(reason_code_input(p) for p in changed):
+        selected.add(REASON_CODE_GUARD)
+        reasons.append((REASON_CODE_GUARD, "reason-code guard: a Python source it reads changed"))
     reasons.extend((p, "author widening: " + test_reason.strip()) for p in extra)
     selected.update(extra)
     from ouroboros.preflight_node import candidate_node_tests
@@ -439,10 +477,26 @@ def policy_digest() -> str:
 
 
 def select_tests(repo: Path, *, base="HEAD", extra_tests=(), full_tests=False, test_reason="",
-                 each_commit=False, whole_node=False) -> TestSelection:
+                 each_commit=False, whole_node=False, official=False) -> TestSelection:
+    """``official``: ``base`` is the version an official update's resolution merges, tested where it was made. What this
+    installation has apart from it selects, beside the ``BOOT_WITNESS``, and no file of that asks for the whole suite
+    (owner's choice A, 23.12.2026: minutes for a few edits, a distant break may show only after the update)."""
     oid, paths = changed_paths(Path(repo), base, each_commit=each_commit)
-    return select_from_paths(Path(repo), paths, base=oid, extra_tests=extra_tests, full_tests=full_tests,
-                             test_reason=test_reason, each_commit=each_commit, whole_node=whole_node)
+    chosen = select_from_paths(Path(repo), paths, base=oid, extra_tests=extra_tests, full_tests=full_tests,
+                               test_reason=test_reason, each_commit=each_commit, whole_node=whole_node, escalate=not official)
+    if not official:
+        return chosen
+    boot = {BOOT_WITNESS} if (Path(repo) / BOOT_WITNESS).is_file() else set()
+    return replace(chosen, official=True, policy="official update " + chosen.policy,
+                   files=tuple(sorted({*chosen.files, *boot})),
+                   reasons=tuple(sorted({*chosen.reasons, *((path, "the resolved server really starts") for path in boot)})))
+
+
+def covers_request(selection, request) -> bool:
+    """Whether a run of SELECTION (None: of the whole suite) did all that REQUEST asks for beside the choice."""
+    request = request or {}
+    return selection is None or selection.tier == "full" or (
+        not request.get("full_tests") and set(request.get("extra_tests") or ()) <= set(selection.files))
 
 
 def inherit_widening(repo: Path, request: dict, earlier: dict) -> dict:
@@ -456,8 +510,8 @@ def inherit_widening(repo: Path, request: dict, earlier: dict) -> dict:
 
 
 def refresh_selection(repo: Path, selection: TestSelection) -> TestSelection:
-    return select_tests(repo, base=selection.base, extra_tests=selection.extra_tests,
-                        full_tests=selection.full_tests, test_reason=selection.test_reason)
+    return select_tests(repo, base=selection.base, extra_tests=selection.extra_tests, full_tests=selection.full_tests,
+                        test_reason=selection.test_reason, official=selection.official)
 
 
 def widening_properties() -> dict:
@@ -466,7 +520,7 @@ def widening_properties() -> dict:
         "extra_tests": {"type": "array", "items": {"type": "string"}, "default": [],
                         "description": "Add Python test modules (tests/test_*.py of this repository) for indirect/dynamic, prompt or skill consumers beyond the floor and direct imports; explain in test_reason. Other entries are skipped with a note."},
         "full_tests": {"type": "boolean", "default": False,
-                       "description": "Request the full battery for broad or unresolved impact; explain in test_reason. Managed updates and adoption/evolution publication require full; local adoption may use an exact whole-delta selection. See DEVELOPMENT: The tiered commit and CI gates for publication limits."},
+                       "description": "Request the full battery for broad or unresolved impact; explain in test_reason. Adoption/evolution publication requires full; local adoption may use an exact whole-delta selection; an official update's resolution tests what differs from the official version. See DEVELOPMENT: The tiered commit and CI gates for publication limits."},
         "test_reason": {"type": "string", "default": "",
                         "description": "Why extra_tests or full_tests widens verification, or why skip_tests is enough; retained with the commit's test evidence and shown to reviewers."},
     }
@@ -497,11 +551,15 @@ def commit_test_options(ctx, *, force=False, post_commit=False) -> dict:
 
     A bound body candidate stays selected even when forced (its evolution run): that proof
     can qualify only local adoption. Its post-commit run selects against the whole
-    serving→candidate delta, not ``HEAD~1``. The managed resolver is never bound.
+    serving→candidate delta, not ``HEAD~1``. An official update's resolution, which is never
+    bound, stays selected too: ``preflight_runner`` measures it from the official version.
     """
     from ouroboros import body_candidate
+    from ouroboros.tools.registry_guards import _authorized_managed_update_resolver
 
     request, bound = getattr(ctx, "_commit_test_request", None), body_candidate.is_bound(ctx)
+    if _authorized_managed_update_resolver(ctx):
+        return {"selected": True, **(request or {})}
     if request is None or (force and not bound):
         return {}
     return {"selected": True, **(body_candidate.qualification_request(ctx, request) if bound and post_commit

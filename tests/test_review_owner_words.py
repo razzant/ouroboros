@@ -23,8 +23,8 @@ import pytest
 
 from ouroboros import owner_words as ow
 from ouroboros.tools.review_helpers import build_goal_section
-from ouroboros.utils import append_jsonl
 from tests._review_substrate_shared import user_text
+from tests._seat_brief import seat_brief
 from tests.test_plan_task_tool import _call, _record, _write
 from tests.test_plan_task_tool import harness as _plan_task_harness
 from tests.review_pool_rosters import set_review_pool
@@ -155,12 +155,37 @@ def test_the_retrieving_triad_reads_the_words_in_its_session_task(tmp_path, monk
     assert ABSENT_CONSCIOUS in conscious and OWNER not in conscious
 
 
+@pytest.mark.parametrize("delivery", ["packet", "native"])
+def test_every_critic_of_the_change_reads_the_plan_of_its_work(tmp_path, monkeypatch, delivery):
+    """The plan rides the dynamic half after the owner's words; a work without one keeps its brief as it was."""
+    from tests.test_plan_packet import _planned_work
+
+    set_review_pool(monkeypatch, ["test/reviewer"], **({"delivery": "native"} if delivery == "native" else {}))
+    bare = _triad_prompt(tmp_path, monkeypatch, "root")
+    _planned_work(tmp_path, answered=(1,), task="root")
+    prompt, stable, task = _triad_prompt(tmp_path, monkeypatch, "root")
+    before, after = (bare[0], prompt) if delivery == "packet" else (bare[2], task)
+    title = "## The plan of the work that asks for this review"
+    assert title not in before and after.index(OWNER) < after.index(title) < after.index("one page")
+    assert delivery == "native" or after.index(title) > stable == bare[1]
+
+
+def test_a_packet_that_cannot_hold_the_plan_says_so_and_still_carries_the_change(tmp_path, monkeypatch):
+    from ouroboros.tools import review
+    from tests.test_plan_packet import _planned_work
+
+    set_review_pool(monkeypatch, ["test/reviewer"])
+    monkeypatch.setattr(review, "reviewer_context_window", lambda *_a, **_k: 128_000)
+    _planned_work(tmp_path, answered=(1,), task="root", prose="the plan's own line\n" * 20_000)
+    prompt, _stable, _task = _triad_prompt(tmp_path, monkeypatch, "root")
+    assert "+x = 1" in prompt and "characters do not fit this packet" in prompt and "the plan's own line" not in prompt
+
+
 # --- the two-part brief (Part 2 asks the coupling question) ---------------------------------------------
 
 def _two_part_brief(tmp_path, kind: str) -> tuple[str, str]:
-    """One real retrieving seat's two-part brief (``build_two_part_brief``) on a staged repository."""
+    """What the gate sends one retrieving seat on a staged repository, and the words it was to carry."""
     from ouroboros.tools.registry import ToolContext
-    from ouroboros.tools.review_admission import build_two_part_brief
     from ouroboros.tools.review_subject import ReviewSubjectSpec, freeze_subject
     from tests.test_review_session_scope_wiring import BRIEF_TASK_ID, _staged_subject
 
@@ -176,8 +201,7 @@ def _two_part_brief(tmp_path, kind: str) -> tuple[str, str]:
                                                    surface="commit_gate", layer="body"))
     seat = {"slot_id": "seat-native", "model": "fixture/model", "route": "api_chat", "retrieves": True}
     words = ow.owner_words_text(ctx)
-    built = build_two_part_brief(frozen, seat, goal="GOAL_SENTINEL", commit_message="fix: login timeout",
-                                 owner_words=words, drive_root=drive, task_id=BRIEF_TASK_ID)
+    built = seat_brief(frozen, seat, ctx=ctx, goal="GOAL_SENTINEL", commit_message="fix: login timeout")
     assert built["parts"] == ["change", "coupling"]
     return built["system"], words
 
@@ -254,12 +278,13 @@ def _participant_content(manifest):
 
 
 def test_the_plan_delivery_puts_the_words_after_the_objective_and_never_trims_them(harness):
+    from ouroboros import dialogue_store
     from ouroboros.tools.plan_dialogue import attach_own_dialogue, fit_dialogue_view
     from ouroboros.tools.plan_packet import plan_user_stable_len
 
     ctx = _plan_ctx(harness)
     for text in ("ROW_ONE", "ROW_TWO", "ROW_THREE"):
-        append_jsonl(harness.drive / "logs" / "chat.jsonl", {"direction": "in", "chat_id": 1, "text": text})
+        dialogue_store.append(harness.drive, "chat", {"direction": "in", "chat_id": 1, "text": text})
     manifest = attach_own_dialogue(ctx, harness.drive, {}, "plan-ask-task-1-a1", persist=True)
     words = ow.owner_words_text(ctx, audience="plan")
     assert manifest["owner_words"] == words and OWNER in words and "not the owner's" not in words
@@ -430,7 +455,7 @@ def test_the_result_review_reads_the_marks_in_force_with_author_and_date_and_nam
     assert (f"- [mark {theirs.record['id']} by child, task t9, marked {str(theirs.record['ts'])[:10]}; global; target task x] "
             "For everyone\n  ## and every room") in readings  # indented: never a heading of the ask
     assert (f"- [mark {august.record['id']} by child, task t9, marked 2026-11-11; global; target "
-            f"row:1@2026-08-14T09:30:00+00:00#{'ab' * 6}] His August rule\n  ## pinned later") in readings  # said in August
+            f"[speaker not read; row:1@2026-08-14T09:30:00+00:00#{'ab' * 6}]] His August rule\n  ## pinned later") in readings  # said in August
     assert (f"- [mark {incomplete.record['id']} by child, task t9, marked {str(incomplete.record['ts'])[:10]}; global; "
             "target ?] A row whose address lacks its chat") in readings  # an incomplete target hides no other reading
     assert "; target ?] A row whose address lacks its digest" in readings  # never a broken "row:1@…#"
@@ -495,6 +520,83 @@ def test_the_result_review_reads_the_marks_in_force_with_author_and_date_and_nam
     assert "objective: Deliver the thing" in broken and OWNER in broken
 
 
+def test_a_place_works_result_review_reads_the_marks_of_its_own_conversation(harness):
+    """Outside every Project a result ask reads the room the work's own memory view reads: a place turn's own
+    conversation with that conversation's late reviews, connected or not any more, never Main's or another person's; bound to a Project, the Project's; work from a transport chat that is no place turn, Main."""
+    from ouroboros import store_bindings
+    from ouroboros.artifacts import store_actor_source_bytes
+    from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.late_review_marks import publish_late_review
+    from ouroboros.projects_registry import RoomResolver, bind_task_to_project, create_project, project_chat_for_task
+    from ouroboros.review_evidence_sections import readings_lines, readings_words_material
+    from ouroboros.store import StoreBusy
+    from ouroboros.tools.review_result import _ask
+
+    store = ChronicleStore(harness.drive)
+    assert store.ensure_activated()["kind"] == "activation"
+    project = create_project(harness.drive, "quotas", name="Quotas")["chat_id"]
+    mind = {"kind": "mind", "task_id": "t9", "focus": {"role": "root", "task_id": "t9"}}
+    texts, late = {}, {}
+    for room in (1, 555, 777, project):
+        texts[room] = f"A reading of room {room}."
+        assert store.mark({"kind": "task", "task_id": "x"}, texts[room], mind, room_id=str(room)).ok
+        ref = store_actor_source_bytes(harness.drive, f"done-{room}", category="context_checkpoints",
+                                       source_id=f"late-{room}", data=b'{"review": "late"}', extension="json")
+        published = publish_late_review(harness.drive, {
+            "surface": "result", "task_id": f"done-{room}", "publication_id": f"late:{room}", "room_id": str(room),
+            "settled_at": "2026-10-14T05:00:00+00:00", "subject": {}, "source_ref": ref, "lines": ["A gap, said late."]})
+        assert published.status == "saved", published
+        late[room] = published.mark_id
+    assert store.mark({"kind": "task", "task_id": "x"}, "A reading for every room.", mind, room_id="777", scope="global").ok
+
+    place = {"presence": {"place_id": "gone"}, "wake_cause": "focus", "focus": {"place_id": "gone", "room_chat_id": 555}}
+    works = {
+        "place-turn": (555, place, 555, "conversation 555"),
+        "place-in-project": (555, place, project, f"Project room {project}"),
+        "transport-work": (777, {"root_task_id": ""}, 1, "Main"),
+    }
+    bind_task_to_project(harness.drive, "place-in-project", "quotas", project, origin={"absent": "system"})
+    # A neighbouring history row supplies a parent for its own display only.
+    assert RoomResolver(harness.drive)("transport-work", "place-in-project") == project
+    for task_id, (chat, metadata, room, name) in works.items():
+        ctx = _plan_ctx(harness, "root", task_id=task_id)
+        ctx.current_chat_id, ctx.task_metadata = chat, {**ctx.task_metadata, **metadata}
+        lines = readings_lines(ctx, task_id)
+        asked = "\n".join(lines)
+        assert [other for other in texts if texts[other] in asked] == [room], (task_id, asked)
+        assert [other for other in late if late[other] in asked] == [room], (task_id, asked)
+        assert "A reading for every room." in asked, task_id
+        heads = [line for line in lines if not line.startswith("- ")]
+        assert len(heads) == 2 and all(name in head for head in heads), (task_id, heads)
+        assert all(head.replace(str(room), "⟨room⟩") in readings_words_material() for head in heads if room != 1), heads
+
+    child = _plan_ctx(harness, "child", task_id="helper")
+    child.task_metadata["parent_task_id"] = "moving"
+    child.drive_root, child.budget_drive_root = harness.drive.parent / "execution", str(harness.drive)
+    child.drive_root.mkdir()
+    before = _ask(child)
+    bind_task_to_project(harness.drive, "moving", "quotas", project, origin={"absent": "system"})
+    assert project_chat_for_task(harness.drive, "moving") == project
+    assert "moving" not in store_bindings.last_known(harness.drive)  # only the individual read saw the move
+
+    def busy(*_args):
+        raise StoreBusy("busy", reason="contention")
+
+    with harness.monkeypatch.context() as fault:
+        fault.setattr(store_bindings, "_current", busy)
+        during = _ask(child)
+    assert "its task bindings cannot be read now" in during  # the owner's words still require a current read
+    assert texts[1] in before and late[1] in before and texts[project] not in before
+    assert "full source unavailable" in before and "task_results/artifacts/done-1/" not in before
+    assert "room unavailable" in during and "A reading for every room." in during
+    assert not any(words in during for words in (*texts.values(), *late.values()))
+    asked = _ask(child)
+    assert [room for room in texts if texts[room] in asked] == [project]
+    assert [room for room in late if late[room] in asked] == [project]
+    assert "A reading for every room." in asked and f"Late review feedback (host) of Project room {project}" in asked
+    assert "full source unavailable" in asked and f"task_results/artifacts/done-{project}/" not in asked
+
+
 # --- the mind's own reader of the same section ----------------------------------------------------------------
 
 def test_the_mind_reads_the_section_its_reviewers_get_whole_and_nothing_beside_it(harness):
@@ -532,3 +634,10 @@ def test_the_mind_reads_the_section_its_reviewers_get_whole_and_nothing_beside_i
     assert all(account in asked for account in ("Deliver the thing", "exactly 5 slides", "Their standing ask",
                                                 "SCHEDULE TEXT"))
     assert "TOOL_ARG_ERROR" in _memory_read(ctx, owner_words=True, room_id="1")  # one mode, this work's set
+    ctx.task_metadata["budget_drive_root"] = str(harness.drive)
+    ctx.drive_root = harness.drive.parent / "execution"
+    ctx.drive_root.mkdir()
+    assert "target [My human" in asked and asked[asked.index("Readings:"):] in _ask(ctx)
+    store.log_path.rename(store.log_path.with_suffix(".missing"))
+    broken = _ask(ctx)
+    assert "Readings: the marks in force could not be read here" in broken and OWNER in broken

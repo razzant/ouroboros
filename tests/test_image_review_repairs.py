@@ -87,9 +87,7 @@ def _registered_query(tmp_path, monkeypatch, client, tool, raw, model, *, real_c
 
     # Keep the registered handler and its waitable wrapper. Only the child transport
     # seam is in-process, so the real LLMClient and task wait controller are exercised.
-    def child(**kwargs):
-        kwargs.pop("child_timeout")
-        kwargs.pop("subscription")
+    def child(*, child_timeout, subscription, child_end_ts=None, **kwargs):
         return client.vision_query(**kwargs)
 
     if not real_child:
@@ -201,7 +199,8 @@ def test_vlm_and_caption_quota_switch_notes_and_no_text_only_generation(live_wai
             "stop_reason": "end_turn", "usage": {"input_tokens": 20, "output_tokens": 2}}).encode()
         return response
 
-    monkeypatch.setattr(requests.Session, "post", post)
+    monkeypatch.setattr(requests, "post", lambda *args, **kwargs: post(None, *args, **kwargs))
+    monkeypatch.setattr(requests.Session, "post", post)  # an address reached past a proxy
     raw = b"\x00\x00\x00\x18ftypheic" + bytes(64) if no_pixels else pixels("BMP", (9000, 24))
     # Explicitly exercise a recognized format without its optional local codec.
     if no_pixels:

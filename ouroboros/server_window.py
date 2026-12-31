@@ -220,12 +220,27 @@ def host_address(host: str):
     return getattr(address, "ipv4_mapped", None) or address
 
 
-def private_host(base_url: str) -> bool:
-    """Loopback, private-network, single-label (``ollama``, a compose/LAN name) or private-suffix hosts: the servers the
-    root readers are meant for. A public gateway is never asked for another product's paths. A numeric host is judged
-    by its address in whatever spelling it was written (``host_address``), before any rule about names."""
+def tailnet_host(base_url: str) -> bool:
+    """A Tailscale or Headscale node: an address in RFC 6598's 100.64.0.0/10 or a MagicDNS name under ``ts.net``."""
+    import ipaddress
     from urllib.parse import urlsplit
 
+    try:
+        host = (urlsplit(str(base_url or "").strip()).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    address = host_address(host)
+    return host.endswith(".ts.net") if address is None else address in ipaddress.ip_network("100.64.0.0/10")
+
+
+def private_host(base_url: str) -> bool:
+    """Loopback, private-network, tailnet, single-label (``ollama``, a compose/LAN name) or private-suffix hosts: the
+    servers the root readers are meant for. A public gateway is never asked for another product's paths. A numeric host
+    is judged by its address in whatever spelling it was written (``host_address``), before any rule about names."""
+    from urllib.parse import urlsplit
+
+    if tailnet_host(base_url):
+        return True
     try:
         host = (urlsplit(str(base_url or "").strip()).hostname or "").lower().rstrip(".")
     except ValueError:
@@ -528,7 +543,6 @@ def ollama_window_request(provider, model, base_url, *, api_key, headers, target
     """Bound native target and selected load. A cache-only reader never discovers a server."""
     from ouroboros.llm_ollama import _discoverable, _known, _identity, is_ollama
     from ouroboros.llm_routing import configured_window
-    from ouroboros.utils import transport_no_proxy
 
     if not _discoverable(target or dict(provider=provider, base_url=base_url)):
         return None
@@ -545,7 +559,7 @@ def ollama_window_request(provider, model, base_url, *, api_key, headers, target
     if allow_fetch:
         from ouroboros.llm_ollama_guard import UnidentifiedRouteWithheld
         try:
-            known = is_ollama(target, no_proxy=transport_no_proxy(), before_send=force)
+            known = is_ollama(target, before_send=force)
         except UnidentifiedRouteWithheld:
             known = False  # a window read asks no generation: what withholds a send leaves it to the server's listing
     else:
@@ -562,10 +576,9 @@ def read_ollama_window(target, requested):
     import httpx
     from ouroboros.llm_ollama import OllamaProgramChanged, OllamaRouteUnsettledError, _client_options, _drive, _load_window, _metadata_reader
     from ouroboros.llm_ollama_policy import note_planned_window
-    from ouroboros.utils import transport_no_proxy
 
     try:
-        with httpx.Client(**_client_options(target, transport_no_proxy(), READ_TIMEOUT_SEC)) as client:
+        with httpx.Client(**_client_options(target, READ_TIMEOUT_SEC)) as client:
             selected, loaded = _drive(_load_window(target, requested, sizing_only=True), _metadata_reader(client, target))
         if requested and not target.get("settings_test"):
             target["ollama_plan_baseline"] = note_planned_window(target, requested, selected)

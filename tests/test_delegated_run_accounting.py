@@ -511,6 +511,147 @@ def test_the_settled_envelope_tells_the_same_story_as_the_row(
     assert envelope["cost_final"] == row["cost_final"], "and one finality"
 
 
+def _wait_through(tmp_path, monkeypatch, replies):
+    """One ``delegate_wait`` read per engine reply; return each payload with the session rows and receipts so far."""
+    import ouroboros.tools.delegate as delegate
+    from ouroboros.gateways import claudexor as gw
+    from ouroboros.tools.registry import ToolContext
+
+    monkeypatch.setattr("ouroboros.config.DATA_DIR", tmp_path / "proj-data")
+    current = {}
+    class _Stub:
+        def handshake(self, **_kw): return {}
+        def get_run(self, rid, **_kw): return {"lastSeq": 9, **current}
+        def remove_project(self, pid): pass
+        def close(self): pass
+
+    monkeypatch.setattr(gw, "ClaudexorGateway", lambda *a, **k: _Stub())
+    delegate._CUSTODY.clear()
+    delegate._CUSTODY["run-1"] = delegate._RunCustody(run_id="run-1", task_id="t-a", root_task_id="t-a", route_id="r")
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path)
+    ctx.task_id, ctx.task_metadata = "t-a", {"root_task_id": "t-a"}
+    seen = []
+    for reply in replies:
+        current.clear()
+        current.update(reply)
+        payload = json.loads(delegate._read_run(ctx, "run-1"))
+        log = tmp_path / "logs" / "events.jsonl"
+        events = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+        seen.append((payload, [row for row in ledger_rows(tmp_path) if row.get("kind") == "subscription_session"],
+                     [event for event in events if event.get("type") == "delegate_run_settled"]))
+    delegate._CUSTODY.clear()
+    return seen
+
+
+@pytest.mark.parametrize("spend, estimated", [(4.10, False), (4.10, True), (0, False)], ids=["exact", "estimated", "zero"])
+def test_a_live_runs_unknown_cash_leaves_its_later_receipt_to_be_booked_once(tmp_path, monkeypatch, spend, estimated):
+    from tests.test_session_cost_coverage import cash_reply, unknown_cash_reply
+
+    receipt = cash_reply(spend, estimated=estimated, cashKnowledge="estimated" if estimated else "exact")
+    live, first, again, changed = _wait_through(tmp_path, monkeypatch, [
+        unknown_cash_reply("running"), receipt, receipt, unknown_cash_reply("succeeded")])
+    assert live[0]["status"] != "terminal" and "cost" not in live[0] and live[1] == live[2] == []
+    for payload, rows, receipts in (first, again, changed):
+        (row,), (envelope,) = rows, receipts
+        assert payload["cost"]["cost_usd"] == row["cost_usd"] == envelope["cost_usd"] == spend
+        assert payload["cost"]["cost_final"] is row["cost_final"] is envelope["cost_final"] is not estimated
+    assert ua.usage_projection(tmp_path, global_limit_usd=10)["remaining_known_usd"] == pytest.approx(10 - spend)
+
+
+def _retained_answer(root):
+    """The exact bytes custody keeps as this run's full answer, and the engine's own reply they were built from."""
+    from ouroboros import delegate_collection, delegate_custody_current as current
+
+    entry = current.run(root, "run-1")
+    return (delegate_collection.retained_payload(root, entry, require_complete=False),
+            delegate_collection._read_source(root, entry, entry.terminal_source))
+
+
+def _long_answer(reply, spilled):
+    from ouroboros.tools.delegate import tool_result_limit
+
+    text = "answer " * (tool_result_limit("delegate_wait") // 7 + 1) if spilled else "answer"
+    return {**reply, "primaryOutput": {"kind": "report", "text": text, "bytes": len(text), "truncated": False}}
+
+
+@pytest.mark.parametrize("spilled", [False, True], ids=["inline", "spilled"])
+@pytest.mark.parametrize("booked", [False, True])
+def test_a_run_of_unknown_cash_is_unknown_on_every_surface(tmp_path, monkeypatch, booked, spilled):
+    """``booked``: its row was written before a crash lost the custody mark, and the engine now names an amount."""
+    from tests.test_session_cost_coverage import cash_reply, unknown_cash_reply
+
+    if booked:
+        ua.record_subscription_session("run-1", drive_root=tmp_path, route="r", task_id="t-a", root_task_id="t-a",
+                                       budget=unknown_cash_reply()["budget"])
+    reply = _long_answer(cash_reply(5) if booked else unknown_cash_reply("succeeded"), spilled)
+    [(payload, (row,), (envelope,))] = _wait_through(tmp_path, monkeypatch, [reply])
+    full, engine = _retained_answer(tmp_path)
+    assert payload["output_delivery"]["inline_is_preview"] is spilled
+    assert payload["cost"]["cost_usd"] is full["cost"]["cost_usd"] is row["cost_usd"] is envelope["cost_usd"] is None
+    assert payload["cost"]["cost_final"] is full["cost"]["cost_final"] is row["cost_final"] is envelope["cost_final"] is False
+    assert envelope["spend_disclosed"] is envelope["spend_estimated"] is False
+    assert engine["summary"]["spendUsd"] == reply["summary"]["spendUsd"], "the engine's own figure stays as evidence"
+    assert full["primary_output"]["text"] == reply["primaryOutput"]["text"]
+
+
+@pytest.mark.parametrize("spilled", [False, True], ids=["inline", "spilled"])
+def test_an_unreadable_booked_row_withholds_the_price_and_never_the_answer(tmp_path, monkeypatch, spilled):
+    from ouroboros import usage_store
+    from ouroboros.store import StoreBusy
+    from tests.test_session_cost_coverage import cash_reply, unknown_cash_reply
+
+    ua.record_subscription_session("run-1", drive_root=tmp_path, route="r", task_id="t-a", root_task_id="t-a",
+                                   budget=unknown_cash_reply()["budget"])
+    reply = _long_answer(cash_reply(5), spilled)
+    booked, blocked = ledger_rows(tmp_path), []
+
+    def busy(*_args, **_kwargs):
+        blocked.append(True)
+        raise StoreBusy("synthetic ledger contention", reason="contention")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(usage_store, "read", busy)
+        patch.setattr("tests.test_delegated_run_accounting.ledger_rows", lambda _root: booked)
+        [(payload, _rows, receipts)] = _wait_through(tmp_path, monkeypatch, [reply])
+        assert blocked and receipts == [] and payload["settlement"]["settled"] is False
+    full, _engine = _retained_answer(tmp_path)
+    for told in (payload, full):
+        assert (told["cost"]["cost_usd"], told["cost"]["cost_final"]) == (None, False)
+    assert payload["status"] == "terminal" and full["primary_output"]["text"] == reply["primaryOutput"]["text"]
+    assert payload["output_delivery"]["complete"] is not spilled
+    [(again, (row,), (envelope,))] = _wait_through(tmp_path, monkeypatch, [reply])
+    assert again["settlement"]["settled"] is True
+    assert again["cost"]["cost_usd"] is row["cost_usd"] is envelope["cost_usd"] is None
+
+
+def test_a_crashed_runs_payment_is_told_as_a_known_part(tmp_path, monkeypatch):
+    """Its attempts were rebuilt from events and carry no processing, basis, programs or model."""
+    from tests.test_session_cost_coverage import crashed, unknown_cash_reply, usage_cost
+
+    reply = unknown_cash_reply(attempts=crashed(usage_cost(0, "exact"), usage_cost(2, "estimated", unknown=.5)))
+    seen = _wait_through(tmp_path, monkeypatch, [reply, reply])
+    assert seen[0][1:] == seen[1][1:]
+    for payload, (row,), (envelope,) in seen:
+        assert payload["cost"]["cost_usd"] == row["cost_usd"] == envelope["cost_usd"] == 2
+        assert payload["cost"]["cost_final"] is row["cost_final"] is envelope["cost_final"] is False
+        assert payload["cost"]["cost_partial"] is True and row["reservation_upper_bound_usd"] is None
+        assert row["attempt_execution"] == reply["attemptExecution"] and row["model"] == ""
+
+
+@pytest.mark.parametrize("attempt", ["ORDINARY", "PROVEN_ZERO"])
+def test_plan_work_under_an_unknown_total_is_never_told_as_an_exact_zero(tmp_path, monkeypatch, attempt):
+    from supervisor.state import reconstruct_task_cost
+    from tests import test_session_cost_coverage as samples
+
+    reply = samples.unknown_cash_reply("succeeded", source="decision", attempts=[getattr(samples, attempt)])
+    [(payload, (row,), (envelope,))] = _wait_through(tmp_path, monkeypatch, [reply])
+    assert payload["cost"]["cost_usd"] is row["cost_usd"] is envelope["cost_usd"] is None
+    assert payload["cost"]["cost_final"] is row["cost_final"] is envelope["cost_final"] is False
+    assert envelope["spend_disclosed"] is False
+    fields = reconstruct_task_cost("t-a", fields=True, drive_root=tmp_path)
+    assert fields["cost_final"] is False and fields["cost_presentation"]["has_unpriced"] is True
+
+
 def test_an_unreported_token_count_is_unknown_not_zero(tmp_path, monkeypatch):
     """The control schema: "null until a harness reported it — never render null as 0".
 

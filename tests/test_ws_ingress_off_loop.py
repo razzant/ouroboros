@@ -288,7 +288,12 @@ def _queued(bridge) -> list[str]:
         return [item["client_message_id"] or item["text"] for item in bridge._inbox.queue]
 
 
-def test_a_same_socket_panic_is_admitted_while_its_chat_acceptance_is_held(bridge, monkeypatch):
+@pytest.mark.parametrize("panic_frame", [
+    {"type": "command", "cmd": "/panic"},
+    {"type": "chat", "content": "/panic",
+     "reply_to": {"row_address": "row:1@now#123456789abc", "letter_part": "letter"}},
+])
+def test_a_same_socket_panic_is_admitted_while_its_chat_acceptance_is_held(bridge, monkeypatch, panic_frame):
     """Consumer regression (TZ-1 PR1 review F2): ``sendPanic`` uses the one
     SPA socket that also carries chat. With that socket's chat acceptance standing on
     a held ingress lock, its next frame — Panic — must still be received and admitted
@@ -317,7 +322,7 @@ def test_a_same_socket_panic_is_admitted_while_its_chat_acceptance_is_held(bridg
         with TestClient(app) as client, client.websocket_connect("/ws") as owner:
             owner.send_text(_chat_frame("held-1"))
             assert chat_entered.wait(5), "the chat frame never reached the bridge"
-            owner.send_text(_command_frame("/panic"))
+            owner.send_json(panic_frame)
             assert stopped.wait(3), (
                 "Panic waited behind this socket's held chat acceptance")
             assert not timed_out.is_set() and message_bus._INGRESS_LOCK.locked()

@@ -1,0 +1,16 @@
+{
+  "morning_q": ["Доброе утро. Что я пропустил?", "Morning. What did I miss?"],
+  "fix_q": [
+    "Возвраты иногда уходят дважды. Найди причину и исправь.",
+    "Some refunds go out twice. Find the cause and fix it."
+  ],
+  "cron_q": [
+    "Каждую пятницу в 9:00 собирай дайджест недели и сначала показывай мне.",
+    "Every Friday at 9:00, put together the week’s digest and show it to me first."
+  ],
+  "night_q": [
+    "Каждую ночь в 3:00 проверяй бэкап домашнего сервера. Если он не прошёл, разберись, почини и напиши мне утром.",
+    "Every night at 3:00, check the backup of my home server. If it failed, find out why, fix it and write to me in the morning."
+  ],
+  "spend_q": ["Покажи, сколько ушло на модели за неделю.", "Show me what we spent on models this week."]
+}

@@ -1,5 +1,6 @@
 import json
 import pathlib
+import subprocess
 import types
 
 import pytest
@@ -139,13 +140,50 @@ def test_check_uncommitted_changes_never_commits_outside_launcher(monkeypatch, t
     result, issues = startup_mod.check_uncommitted_changes(env)
 
     if incomplete:
-        assert (result, issues) == ({"status": "error", "error": warning}, 0)
+        assert (result, issues) == ({"status": "unchecked", "error": warning}, 0)
     else:
         assert issues == 1
         assert result["status"] == "warning" and result["files"] == [r"?? note-\xff"]
         assert result["auto_committed"] is False
         assert result["auto_rescue_skipped"] == "supervisor_side_rescue_owns_this"
     assert calls == [["git", "--no-optional-locks", "status", "--porcelain", "--untracked-files=normal"]]
+
+
+def test_a_check_that_could_not_look_says_so_and_counts_no_issue(tmp_path, monkeypatch):
+    """Git that does not answer, a version file or an extension record that cannot be read: neither a problem found nor
+    a clean start. What this system does not have, a history or a tool, is a skip with its reason at every start."""
+    env = types.SimpleNamespace(repo_dir=tmp_path, drive_root=tmp_path, repo_path=lambda rel: tmp_path / rel)
+    no_history = ({"status": "skipped", "reason": "no Git checkout"}, 0)
+    assert startup_mod.check_uncommitted_changes(env) == no_history
+    (tmp_path / ".git").mkdir()  # a checkout that Git refuses
+    unread, issues = startup_mod.check_uncommitted_changes(env)
+    assert (unread["status"], issues) == ("unchecked", 0) and "not a git repository" in unread["error"], unread
+
+    def silent(*args, **kwargs):
+        raise subprocess.TimeoutExpired("git", 10)
+
+    def missing(*args, **kwargs):
+        raise FileNotFoundError("pgrep")
+
+    monkeypatch.setattr(startup_mod.subprocess, "run", silent)
+    monkeypatch.setattr("ouroboros.extension_health.regressed_extensions", silent)
+    monkeypatch.setattr("ouroboros.platform_layer.IS_WINDOWS", False)
+    monkeypatch.setattr("os.getuid", lambda: 0, raising=False)
+    for check in (startup_mod.check_uncommitted_changes, startup_mod.check_version_sync,
+                  startup_mod.check_extension_health, startup_mod.check_stray_server_processes):
+        result, issues = check(env)
+        assert (result["status"], issues) == ("unchecked", 0) and result["error"], check.__name__
+    (tmp_path / "VERSION").write_text("4.7.0\n", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text('version = "4.6.0"\n', encoding="utf-8")
+    halfway, issues = startup_mod.check_version_sync(env)  # Git is asked last: the mismatch already found stays one
+    assert (halfway["status"], halfway["pyproject_version"], issues) == ("warning", "4.6.0", 1) and "timed out" in halfway["error"]
+    (tmp_path / "pyproject.toml").write_text('version = "4.7.0"\n', encoding="utf-8")
+    assert startup_mod.check_version_sync(env)[0]["status"] == "unchecked"
+    monkeypatch.setattr(startup_mod.subprocess, "run", missing)
+    assert startup_mod.check_stray_server_processes(env) == ({"status": "skipped", "reason": "no pgrep"}, 0)
+    (tmp_path / ".git").rmdir()
+    assert startup_mod.check_uncommitted_changes(env) == no_history
+    assert startup_mod.check_version_sync(env)[0]["status"] == "skipped"
 
 
 def test_check_uncommitted_changes_sees_new_files_hidden_by_display_settings(tmp_path, monkeypatch):

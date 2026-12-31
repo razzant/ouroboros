@@ -11,6 +11,7 @@ import pytest
 
 import ouroboros.openai_chat_dispatch as dispatch
 from ouroboros.context_fit import estimate_context_prompt_tokens
+from ouroboros.request_wire_refusal import read_wire_rejection
 from ouroboros.request_wire_receipts import (
     WireCandidateSpec,
     bind_wire_candidate,
@@ -96,26 +97,23 @@ def _initial_custom_candidate():
 
 def test_history_exception_cannot_advance_the_dialect_ladder():
     candidate = _initial_custom_candidate()
-    error = _HistoryError()
-    assert dispatch.exact_tool_dialect_rejection(error, candidate) is False
+    refusal = read_wire_rejection(_HistoryError())
+    assert dispatch.exact_tool_dialect_rejection(refusal, candidate) is False
     assert dispatch.plan_direct_openai_dialect_candidate(
         target=_target(),
         source_payload=_dispatch_source(),
         current=candidate,
-        error=error,
-        body_error=False,
+        refusal=refusal,
     ) is None
 
 
 def test_history_body_error_cannot_advance_the_dialect_ladder():
     candidate = _initial_custom_candidate()
-    error = _HistoryError().body["error"]
     assert dispatch.plan_direct_openai_dialect_candidate(
         target=_target(),
         source_payload=_dispatch_source(),
         current=candidate,
-        error=error,
-        body_error=True,
+        refusal=read_wire_rejection(_HistoryError().body["error"]),
     ) is None
 
 
@@ -233,10 +231,7 @@ def test_start_fit_before_loop_and_first_physical_send_agree(tmp_path, monkeypat
         assert forms[1][1] == sent["tools"]
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_nested_client_chat_does_not_inherit_the_callers_reader(tmp_path, monkeypatch, asynchronous):
-    import asyncio
-
+def test_nested_client_chat_does_not_inherit_the_callers_reader(tmp_path, monkeypatch):
     from ouroboros.llm import LLMClient
     from ouroboros.request_wire_recovery import current_wire_schema_reader, request_wire_call_scope
     from ouroboros.tools.tool_discovery import schema_reader_for
@@ -256,10 +251,7 @@ def test_nested_client_chat_does_not_inherit_the_callers_reader(tmp_path, monkey
 
         monkeypatch.setattr(client, "_chat_local", local)
         with request_wire_call_scope(reader):
-            if asynchronous:
-                result, _ = asyncio.run(client.chat_async(messages, "fixture", tools=offered, use_local=True))
-            else:
-                result, _ = client.chat(messages, "fixture", tools=offered, use_local=True)
+            result, _ = client.chat(messages, "fixture", tools=offered, use_local=True)
             assert result["content"] == "Done."
             assert current_wire_schema_reader() is reader
 

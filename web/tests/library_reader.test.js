@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Element } from './helpers/card_dom.js';
 import { mountLibraryReader } from '../modules/library_reader.js';
-import { findOffsets, readingRuns, presentText } from '../modules/library_reader_text.js';
+import { findOffsets as scanOffsets, readingRuns, presentText } from '../modules/library_reader_text.js';
 
 function fixture(t) {
     const prior = globalThis.ResizeObserver;
@@ -25,11 +25,11 @@ function pending() {
     return { calls, send };
 }
 
-test('Context: Cancel never requests even the private list', t => {
+for (const kind of ['context']) test(`${kind}: Cancel never requests even the private list`, t => {
     const { root, get } = fixture(t);
     let cancelled = 0;
     const service = pending();
-    const dispose = mountLibraryReader(root, 'context', { list: service.send, read: service.send, onCancel: () => { cancelled++; } });
+    const dispose = mountLibraryReader(root, kind, { list: service.send, read: service.send, onCancel: () => { cancelled++; } });
     assert.match(root.textContent, /private conversations/);
     get('[data-library-cancel]').onclick();
     dispose();
@@ -149,4 +149,20 @@ test('find offsets are literal, case insensitive and point to UTF-16 DOM positio
     assert.deepEqual(findOffsets(text, '[A+B]?'), [text.indexOf('['), text.lastIndexOf('[')]);
     assert.deepEqual(findOffsets(text, '.*'), []);
     assert.deepEqual(findOffsets(text, ''), []);
+});
+
+function findOffsets(text, query) {
+    const scan = scanOffsets(text, query);
+    const batch = scan.next();
+    assert.ok(batch.done);
+    return Array.from({ length: batch.value.length }, (_, i) => batch.value.offset(i));
+}
+
+test('frequent hits yield and are addressable in both directions across checkpoints', () => {
+    const scan = scanOffsets('x?'.repeat(50000), '?');
+    let batch = scan.next();
+    assert.equal(batch.done, false);
+    while (!batch.done) batch = scan.next();
+    assert.equal(batch.value.length, 50000);
+    for (const n of [49999, 8192, 256, 255, 0]) assert.equal(batch.value.offset(n), 2 * n + 1);
 });

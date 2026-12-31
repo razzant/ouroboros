@@ -49,6 +49,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 PREFIX = "review_continue_"
 WINDOW_SPENT = "continuation_window_spent"
 START_UNSENT = "continuation_start_unsent"
+RELEASED_REGISTRATIONS = frozenset({"retired", "removed", "gone_after_unknown"})
 _UNSENT_CAUSES = {
     WINDOW_SPENT: "the original review window ended before this continuation was sent",
     START_UNSENT: "its start was recorded by a call that never sent it; choose this seat again to start it "
@@ -62,16 +63,18 @@ _CLEARED_ROW_KEYS = (*_CLEARED_SEAT_KEYS, "raw_text", "text", "error", "response
                      "delegated_run_started", "provider_status_code", "physical_attempt_state", "coverage",
                      "parsed_items", "answers", "verdict", "semantic_verdict", "parse_status", "review_thread_id",
                      "error_event_logged", "error_event_unconfirmed")
+# What one choice starts, whoever offers it: each tool names its own offer before these words.
+CONTINUED_SEAT = (
+    "Each choice starts one successor run of the same seat in the same wave from the seat's original request (model, "
+    "effort, account choice, access, output contract) within the original remaining time and current limits; repeating "
+    "it rejoins that successor. Running, unknown or answered seats are refused at $0.")
 CONTINUE_SEATS_SCHEMA = {
     "type": "array", "minItems": 1,
     "items": {"type": "object", "additionalProperties": False, "required": ["seat_id", "operation_id"],
               "properties": {"seat_id": {"type": "string"}, "operation_id": {"type": "string"}}},
     "description": (
         "Continue stopped session reviewers of the referenced review, each named exactly as its continuable_seats "
-        "offer gives it. Each choice starts one successor run of the same seat in the same wave from the seat's "
-        "original request (model, effort, account choice, access, output contract) within the original "
-        "remaining time and current limits; repeating it rejoins that successor. Running, unknown or answered "
-        "seats are refused at $0; a fresh review stays a separate act."),
+        "offer gives it. " + CONTINUED_SEAT + " A fresh review stays a separate act."),
 }
 
 
@@ -143,6 +146,12 @@ class _Choice:
 def successor_operation_id(record_id: str, seat_id: str, named: str) -> str:
     digest = hashlib.sha256(f"{record_id}\0{seat_id}\0{named}".encode("utf-8")).hexdigest()[:24]
     return PREFIX + digest
+
+
+def successor_invocation_id(record_id: str, seat_id: str, operation: str) -> str:
+    from ouroboros.delegate_custody import idempotency_key
+
+    return idempotency_key("review_continue_decision", record_id, seat_id, operation)
 
 
 def parse_selections(value: Any) -> List[Tuple[str, str]]:
@@ -266,8 +275,6 @@ def record_with_continuation_candidates(ctx: Any, record_id: Any) -> Optional[Di
 
 def _checking_home(custody: Any, task_id: str, operation: str) -> Tuple[Dict[str, Any], Any, str]:
     """``(operation marker, the home that physically keeps its copy, "thread"|"held"|"own")``; ``{}`` = no copy."""
-    import json
-
     from ouroboros.review_checking import seat_dir
 
     try:
@@ -289,8 +296,6 @@ def _holder(physical: Dict[str, Any], kind: str) -> str:
 def checking_copy_holder(custody: Any, task_id: str, operation: str) -> Tuple[bool, str]:
     """Whether ``operation`` still holds a writable checking copy its explicit successor can take over. One whose only
     save was written is on its way out: an interrupted removal can have taken any of its files."""
-    import json
-
     from ouroboros.review_checking import _checking_area_present, _receipt
     from ouroboros.unindexed import unindexed
 
@@ -317,8 +322,6 @@ def transfer_checking_copy(custody: Any, task_id: str, source: str, successor: s
     Under the copy's home lock: the successor's marker is written first, then the holder flips, so a
     crash leaves the old holder in charge. A thread seat's home moves to the successor turn without
     rematerializing; a one-shot home records ``holder_operation_id`` and the successor names ``held_home``."""
-    import json
-
     from ouroboros.review_checking import CheckingAreaUnavailable, _checking_area_present, _receipt, _seat_locked, seat_dir
     from ouroboros.unindexed import unindexed
     from ouroboros.utils import atomic_write_json, utc_now_iso
@@ -368,6 +371,19 @@ def _window_end(custody: Any, invocation: Dict[str, Any]) -> str:
     return min(end, parse_deadline_ts(str(invocation.get("generation_end_at") or "")) or end).isoformat()
 
 
+def review_window_open(custody: Any, run: Any, *, at: Optional[datetime] = None) -> tuple[bool, bool]:
+    """Whether the original Continue window is open and finite, under the same clock as an offer."""
+    from ouroboros.deadline_utils import parse_deadline_ts, utc_now
+
+    try:
+        end = _window_end(custody, {**run.request_event, "run_id": run.run_id})
+    except ContinuationRefused as exc:
+        if exc.reason == "window_unknown":
+            return False, False
+        raise
+    return (not end or parse_deadline_ts(end) > (at or utc_now())), bool(end)
+
+
 def _window_closes(ctx: Any, window_end: str, *, remote: bool = False) -> Optional[datetime]:
     """The instant the original window closes for this call: ``window_end`` narrowed by the current owner deadline
     (less the finalization reserve) and task execution window, read now; ``None`` = none. A remote START also takes
@@ -409,6 +425,7 @@ def _remaining_seconds(ctx: Any, window_end: str, remote: bool = False) -> Optio
 def _checked_stopped_prerequisites(ctx: Any, custody: Any, invocation: Dict[str, Any], decision: Dict[str, Any],
                                   task_id: str, operation: str, original: Dict[str, Any]) -> Tuple[str, Optional[int]]:
     """Read the original window and, for writable seats, the named operation's checking copy."""
+    from ouroboros.delegate_custody_current import run
     from ouroboros.execution_domain import is_remote_ref, recorded_ref
 
     window_end = (str(decision.get("window_end") or "") if decision or invocation.get("state") != "started"
@@ -416,6 +433,10 @@ def _checked_stopped_prerequisites(ctx: Any, custody: Any, invocation: Dict[str,
     seconds = _remaining_seconds(ctx, window_end, is_remote_ref(recorded_ref(original)))
     if seconds is not None and seconds <= 0:
         raise ContinuationRefused("window_spent", "no original review time remains within the current deadline; start a fresh review instead")
+    target = str(invocation.get("run_id") or decision.get("continues_run") or "")
+    if (target and (entry := run(custody, target)) and entry.task_id == task_id
+            and entry.registration_outcome in RELEASED_REGISTRATIONS):
+        raise ContinuationRefused("registration_released", "the stopped review's registration was released; start a fresh review instead")
     writable = str(original["request"].get("access") or "readonly") in {"workspace_write", "full"}
     if writable:
         held, why = checking_copy_holder(custody, task_id, operation)
@@ -506,8 +527,6 @@ def _prepare(ctx: Any, custody: Any, record: Dict[str, Any], roster: Roster, sea
     window_end, seconds = _checked_stopped_prerequisites(ctx, custody, invocation, decision, roster.task_id, named, original_start)
     _readonly_restore(custody, record, original, original_start, str(ctx.task_id))
     successor = successor_operation_id(str(record.get("record_id") or ""), seat_id, named)
-    from ouroboros.delegate_custody import idempotency_key
-
     prompt = continuation_prompt(seat_id, target, offer["cause"], stop)
     body = {**copy.deepcopy(original), "prompt": prompt}
     body.pop("creditApproval", None)  # a successor does not inherit the stopped run's grant
@@ -518,7 +537,7 @@ def _prepare(ctx: Any, custody: Any, record: Dict[str, Any], roster: Roster, sea
         body["continueFrom"] = target
     entry = {"operation_id": successor, "supersedes": named, "continues_run": target, "predecessor_run": own_run,
              "thread_id": thread,
-             "invocation_id": idempotency_key("review_continue_decision", record.get("record_id"), seat_id, successor),
+             "invocation_id": successor_invocation_id(record.get("record_id"), seat_id, successor),
              "origin_invocation_id": origin, "predecessor_invocation_id": str(invocation.get("invocation_id") or ""),
              "surface": surface, "max_seconds": body.get("maxSeconds"), "window_end": window_end, "stop": stop,
              "decided_by_task": str(getattr(ctx, "task_id", "") or "")}
@@ -650,8 +669,8 @@ def checkout_reader_before_handoff(custody, record, seat, checkout) -> str:
     A choice without a START cannot be carried to a worker; only `unsent` can account for a registered preparer.
     To replace files, the caller holds the checkout's custody locks, shared with the successor's handoff write.
     """
-    from ouroboros.delegate_custody import idempotency_key, invocation_record
-    from ouroboros.delegate_invocation import HANDOFF_UNSENT
+    from ouroboros.delegate_custody import invocation_record
+    from ouroboros.delegate_invocation import never_entered
     from ouroboros.review_dispatch import invocation_mismatch
     from ouroboros.tools.review_subject import readonly_scope_root
 
@@ -664,14 +683,14 @@ def checkout_reader_before_handoff(custody, record, seat, checkout) -> str:
             or prior not in (seat.get("superseded_operation_ids") or ())
             or op != successor_operation_id(rid, sid, prior)):
         return ""
-    token = idempotency_key("review_continue_decision", rid, sid, op)
+    token = successor_invocation_id(rid, sid, op)
     if decision.get("invocation_id") != token:
         return ""
     start = invocation_record(custody, token)
     if start is None:  # the recorded decision exists; a readable modern store has not projected its START
         return "decided"
     expected = {"task_id": task, "slot_id": sid, "operation_id": op, "surface": surface}
-    if ((start.get("state"), start.get("handoff")) == ("pending", HANDOFF_UNSENT) and not start.get("run_id")
+    if (never_entered(start)
             and not invocation_mismatch(start, expected, set()) and readonly_scope_root(start.get("request") or {}) == checkout):
         return "unsent"
     return ""
@@ -840,6 +859,8 @@ def unsent_decisions(drive: Any, doc: Dict[str, Any], seats: List[Dict[str, Any]
         settlement.update(live_operations=live_ops, accept=accept, confirmed_seats=confirmed_seats)
     return [{"slot_id": sid, "operation_id": op, "operation_state": "not_dispatched", "status": "not_dispatched",
              "parts": list((rows_by_seat.get(sid) or {}).get("parts") or []), "late_result_pending": False,
+             # A stored row can still carry the predecessor's price. Only the local refusals prove a new zero.
+             "cost_usd": 0.0 if preview.get("failure_code") in _UNSENT_CAUSES else preview.get("cost_usd"),
              "failure_code": str(preview.get("failure_code") or START_UNSENT),
              **{key: str(preview.get(key) or "continuation decided, never sent") for key in ("reported_cause", "error")}}
             for (sid, op), preview in planned.items()]
@@ -961,8 +982,8 @@ def _start_requested(custody: Any, task_id: str, slot_id: str, decision: Dict[st
     first, so nothing was written. The START records that instant (``generation_end_at``, where the executor admits
     its POST and stops it generating) and asks the engine for no more than what remains of it once written. A
     read-only seat's released checkout is resolved from ``record`` into the START row's exact mapping (``RESTORE_KEY``)
-    and put back before the START is written; every POST puts it back again (``review_session_custody.prepare_continuation_send``). A failure
-    here is the choice's typed unsent refusal."""
+    and put back before the START is written, within that window; every POST puts it back again
+    (``review_session_custody.prepare_continuation_send``). A failure here is the choice's typed unsent refusal."""
     from ouroboros import delegate_custody as custody_module
     from ouroboros._usage_rows import REVIEW_ATTRIBUTION_KEYS
     from ouroboros.claudexor_credit_dispatch import add_session_approval, native_credit_route
@@ -987,17 +1008,25 @@ def _start_requested(custody: Any, task_id: str, slot_id: str, decision: Dict[st
             return None
     restore = _readonly_restore(custody, record, body, origin, str(decision.get("decided_by_task") or task_id))
     if restore:
+        from ouroboros.tools.review_checkout import CheckoutTimeOver, checkout_watch
         from ouroboros.tools.review_subject import restore_released_subject
+        from ouroboros.tools.shell_process import CommandStopped
 
         try:
-            restore_released_subject(custody, restore, record_task=task_id)
+            restore_released_subject(custody, restore, record_task=task_id,
+                                     watch=checkout_watch(custody, task_id, ctx, closes=closes))
+        except CheckoutTimeOver:  # ``closes``, or the task's own time that narrows it
+            return None
+        except CommandStopped as exc:
+            raise ContinuationRefused("stopped_or_paused", "the owning task was stopped while the reviewed copy was "
+                                      "being put back") from exc
         except ValueError as exc:
             raise ContinuationRefused("subject_unavailable", str(exc)) from exc
     from ouroboros.claudexor_daemon import ensure_owned_gateway
     from ouroboros.delegate_custody_current import run as custody_run
     from ouroboros.delegate_pending import replay_store_unproven
-    from ouroboros.delegate_registration_policy import continued_binding, engine_facts, resolve_for_start, retire_unstarted
-    from ouroboros.delegate_workspace_hold import prepare_workspace_use, start_workspace
+    from ouroboros.delegate_registration_policy import continued_binding, resolve_for_start, retire_unstarted
+    from ouroboros.delegate_workspace_hold import start_workspace
 
     stopped = custody_run(custody, str(decision["continues_run"])) if decision.get("continues_run") else None
     predecessor_store = str(getattr(stopped, "daemon_store_id", "") or "")
@@ -1021,10 +1050,8 @@ def _start_requested(custody: Any, task_id: str, slot_id: str, decision: Dict[st
             project_id, owned_id, persistent, _, registration_resolution = resolve_for_start(
                 custody, gateway, str(scope.get("root") or ""), "", str(body.get("access") or "readonly"),
                 task_id=task_id, invocation_id=token, preparation=registry_preparation,
-                used_workspace=workspace, bound_project_id=bound_project, bound_resolution=bound_binding)
+                bound_project_id=bound_project, bound_resolution=bound_binding)
             owned = bool(owned_id)
-        elif workspace:
-            prepare_workspace_use(custody, gateway, workspace, engine_facts(gateway), token, registry_preparation)
         if native_credit_route(body.get("primaryHarness", ""), gateway):
             from ouroboros.review_substrate import continuation_payer_scope
             from ouroboros.usage_accounting import usage_scope
@@ -1089,7 +1116,7 @@ def _settle_unsent(drive: Any, record: Dict[str, Any], unsent: Dict[str, Tuple[D
     from ouroboros.review_ledger import settle_from_collected
 
     raws = [{"slot_id": seat_id, "operation_id": decision["operation_id"], "status": "not_dispatched",
-             "operation_state": "not_dispatched", "failure_code": code, "reported_cause": _UNSENT_CAUSES[code]}
+             "operation_state": "not_dispatched", "cost_usd": 0.0, "failure_code": code, "reported_cause": _UNSENT_CAUSES[code]}
             for seat_id, (decision, code) in unsent.items()]
     return settle_from_collected(drive, str(record["record_id"]), raws) or record
 
@@ -1120,6 +1147,7 @@ def unsent_row(row: Dict[str, Any], decision: Dict[str, Any], binding: Dict[str,
     """The roster row of a successor settled as never sent: it names the successor and carries no token."""
     kept = {key: value for key, value in row.items() if key not in (*_CLEARED_ROW_KEYS, "pending_invocation_id", "usage")}
     return {**kept, "operation_id": decision["operation_id"], "operation_state": "not_dispatched", "status": "not_dispatched",
+            "cost_usd": 0.0, "cost_kind": "measured", "cost_estimate": None,
             "late_result_pending": False, "failure_code": code, "reported_cause": _UNSENT_CAUSES[code],
             "error": _UNSENT_CAUSES[code], "not_dispatched_reason": _UNSENT_CAUSES[code], "usage": {},
             "recovery_binding": {key: value for key, value in binding.items() if key != "pending_invocation_id"},

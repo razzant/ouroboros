@@ -14,8 +14,8 @@ judgement.
   indexed existence probes (``dialogue_store.owner_exchange``); a read that fails is unknown, never no.
 - ``consciousness``: on, off or unknown as the state stands now.
 - ``starter_skills``: the starter installer's outcome counts (``state/skill_starter.json``) where it ran.
-- ``startup_problems``: what the newest ``startup_verification`` row found wrong, from the events tail the health
-  block reads (one read serves both); present only while that row counted issues.
+- ``startup_problems``: what the newest ``startup_verification`` row found wrong or could not check, from the events
+  tail the health block reads (one read serves both); present only while that row has either.
 - ``first_meeting``: the one line that is not a reading: the approved first-meeting guidance
   (``prompts/FIRST_MEETING.md``), carried only while a press of Start is on record (the state's ``first_meeting``
   record, which only a state minted after a setup's Finish carries, in a state read that is the current one: a state
@@ -182,23 +182,29 @@ def _starter(root: pathlib.Path) -> str:
 
 
 def _startup_problems(root: pathlib.Path) -> str:
-    """The newest startup verification in the journal's bounded tail, when it counted issues; "" otherwise."""
+    """The newest startup verification in the journal's bounded tail, when it counted issues or could not make a
+    check; "" otherwise."""
+    from ouroboros.agent_startup_checks import UNCHECKED
     from ouroboros.context_health import _RECENT_LOG_BYTES
     from ouroboros.jsonl_tail import cached_tail_objects
 
     rows = cached_tail_objects(root / "logs" / "events.jsonl", _RECENT_LOG_BYTES)
     row = next((row for row in reversed(rows) if row.get("type") == "startup_verification"), None) or {}
     issues = row.get("issues_count")
-    if type(issues) is not int or issues <= 0:
-        return ""
-    found = []
+    issues = issues if type(issues) is int and issues > 0 else 0
+    found, unchecked = [], []
     for name, check in (row.get("checks") if isinstance(row.get("checks"), dict) else {}).items():
         status = check.get("status") if isinstance(check, dict) else None
-        if status is not None and status not in _QUIET:
+        if status == UNCHECKED:
+            unchecked.append(name)
+        elif status is not None and status not in _QUIET:
             found.append(f"{name} {status}")
         elif isinstance(check, dict) and status is None and name in _STATUSLESS and not check.get(_STATUSLESS[name]):
             found.append(f"{name} missing")
         elif isinstance(check, dict) and name == "model" and check.get("configured") == "(not set)":
             found.append("model not set")
-    named = f": {', '.join(found)}" if found else ""
+    if not issues and not unchecked:
+        return ""
+    named = f": {', '.join(found)}" if issues and found else ""
+    named += f"; not checked: {', '.join(unchecked)}" if unchecked else ""
     return f"{_minute(row.get('ts'))}, {issues} issue{'' if issues == 1 else 's'}{named} ({_STARTUP_READER})"

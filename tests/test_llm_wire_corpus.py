@@ -28,6 +28,7 @@ CHUNK_SIZES = (0, 1024, 7)  # whole body, 1 KiB, and 7-byte splits across UTF-8/
 # ``.sse`` in the corpus must have a row here (pinned below), so a new recording cannot
 # land without stating what its assembly should look like.
 EXPECTED = {
+    "zai/glm-5.4/tool_stream.sse": {"reasoning": [], "calls": ["lookup"], "args": [set()]},
     "openrouter/gemini-3.8-flash/tool_stream.sse": {
         "reasoning": ["reasoning.encrypted"], "calls": ["lookup"], "encrypted_id": "call_"},
     "openrouter/gemini-3.8-flash/tool_stream_longreasoning.sse": {

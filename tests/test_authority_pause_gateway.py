@@ -27,6 +27,14 @@ def test_resume_authority_refusal_is_conflict_not_missing_task(monkeypatch, kind
     assert "fix that cause" not in body["error"].lower()  # the owner cannot diagnose an unreadable record (#1911)
 
 
+# Said in words to the person at the card, never the code read out. What a code cannot prove stays unsaid:
+# ``task_not_pending`` also answers for an unknown id, ``task_not_budget_paused`` beside a Pause whose latch is pending,
+# ``resume_already_granted`` for a carrier already running.
+SAID = ("selection_observation_required", "custody_observation_required", "selection_authority_changed",
+        "root_still_paused", "resume_already_granted", "task_not_budget_paused", "task_not_pending")
+UNPROVEN_CLAIMS = ("it is running", "it is not paused", "starts when")
+
+
 @pytest.mark.parametrize("refusal,status", [
     ({"ok": False, "error": "pause_source_unreadable"}, 409),
     ({"ok": False, "error": "external_runs_unsettled", "runs": [{"run_id": "r1", "state": "running"}]}, 409),
@@ -35,9 +43,8 @@ def test_resume_authority_refusal_is_conflict_not_missing_task(monkeypatch, kind
     ({"ok": False, "error": "update_in_progress"}, 409),
     ({"ok": False, "error": "selection_owner_held"}, 409),
     ({"ok": False, "error": "stop_not_resumable"}, 409),
-    ({"ok": False, "error": "selection_observation_required"}, 409),
     ({"ok": False, "error": "root_hard_cap_exhausted"}, 409),
-    ({"ok": False, "error": "task_not_pending"}, 404),
+    *(({"ok": False, "error": code}, 404 if code == "task_not_pending" else 409) for code in SAID),
 ])
 def test_resume_preserves_the_same_ordinary_refusal_as_the_mind(monkeypatch, refusal, status):
     from ouroboros.work_stop import resume_outcome
@@ -52,6 +59,10 @@ def test_resume_preserves_the_same_ordinary_refusal_as_the_mind(monkeypatch, ref
     assert "resume_refused" not in response.json()
     if "blockers" in outcome:
         assert response.json()["blockers"] == outcome["blockers"]
+    if (code := refusal["error"]) in SAID:
+        sentence = outcome["message"].removeprefix("Resume refused: ")
+        assert sentence.endswith(".") and sentence.rstrip(".").lower() != code.replace("_", " "), sentence
+        assert not any(claim in sentence for claim in UNPROVEN_CLAIMS), sentence
 
 
 def test_the_http_resume_refusal_keeps_the_launch_evidence(monkeypatch):
@@ -124,6 +135,7 @@ def test_resume_runs_off_the_web_loop_with_the_owner_door_and_named_unknowns_bou
     "pause_record_unreadable", "owner_pause_custody_unreadable", "owner_pause_fence_unwritable",
     "accounting_unavailable", "root_accounting_unavailable",
     "cancellation_authority_unavailable", "monetary_authority_unavailable", "selection_authority_unavailable",
+    "selection_observation_unavailable",
 ])
 def test_resume_structural_refusal_is_a_marked_503_in_the_supervisors_words(monkeypatch, code):
     from ouroboros.work_stop import resume_outcome
@@ -136,6 +148,8 @@ def test_resume_structural_refusal_is_a_marked_503_in_the_supervisors_words(monk
     body = response.json()
     assert body["error"] == code and body["resume_refused"] is True
     assert body["message"] == outcome["message"]  # the real reason, not a substituted sentence
+    if code in {"owner_pause_custody_unreadable", "selection_authority_unavailable", "selection_observation_unavailable"}:
+        assert body["message"].endswith("could not be verified. Try again later.")  # one failed reading, one sentence
 
 
 def test_unreadable_control_resume_is_a_marked_503_from_the_supervisor(tmp_path, monkeypatch):

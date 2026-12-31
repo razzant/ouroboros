@@ -5,16 +5,101 @@ from __future__ import annotations
 import hashlib
 import logging
 import pathlib
-import subprocess
 from typing import Any, Dict, Optional
 
-from ouroboros.outcomes import normalize_outcome_axes
+from ouroboros import work_domain
+from ouroboros.evolution_fingerprint import canonical_objective_fingerprint
+from ouroboros.outcomes import AWAITING_PROJECTION, normalize_outcome_axes
 from ouroboros.utils import append_jsonl, utc_now_iso
 
 
 log = logging.getLogger(__name__)
 
 CHECKPOINTS_REL = pathlib.Path("state") / "evolution_checkpoints.jsonl"
+# What the normalizer fills in for a cycle that brought no axes. Both writers store it, so it is a gap, not a finding.
+_UNRECORDED_AXES = normalize_outcome_axes({})
+
+
+def own_objective(fingerprint: Any, *texts: Any) -> str:
+    """The first text that is the objective a cycle started with, by its ``objective_fp``; "" when none is. A campaign
+    can take a new objective while a cycle runs, so its current text alone does not name that cycle's work. A record
+    without a fingerprint is taken at its word."""
+    return next((str(text) for text in texts if text
+                 and (not fingerprint or canonical_objective_fingerprint(str(text)) == fingerprint)), "")
+
+
+def _said(value: Any, note: Any = "") -> str:
+    return f"{value or 'not recorded'}{f' ({note})' if note else ''}"
+
+
+def _commit_review(cycle: Dict[str, Any]) -> str:
+    """The reviewers' own answer and the version it is about, then the author's decision, which never stands for it. A
+    bare ``passed`` proves no review: old rows hold it for every commit."""
+    author = cycle["author_disposition"] if isinstance(cycle.get("author_disposition"), dict) else {}
+    delta = author["subject_delta"] if isinstance(author.get("subject_delta"), dict) else {}
+    status, decided = str(cycle.get("triad_scope_status") or ""), author.get("disposition")
+    answer, note = author.get("reviewer_signal"), {
+        "same": "of the committed version", "different": "of another version, not the committed one",
+    }.get(delta.get("relation"), "not known to be of the committed version")
+    if not answer:
+        answer = "" if status in {"pending", "unknown", "passed", "author_continued"} else status
+        note = "a bare 'passed' proves no review" if status == "passed" else ""
+    went_on = f"; author continued{f' (disposition: {decided})' if decided else ''}"
+    return _said(answer, note) + (went_on if decided or status == "author_continued" else "")
+
+
+def _run_facts(row: Dict[str, Any]) -> str:
+    """How a row says the run ended, its goal with who judged it and its result review; "" when it brought no axes. An
+    old ``result_status`` tells of the run alone."""
+    axes = normalize_outcome_axes(row)
+    if axes == _UNRECORDED_AXES:
+        return ""
+    execution, goal, review = axes["execution"], axes["objective"], axes["review"]
+    run, judge = f"execution: {_said(execution.get('status'), execution.get('reason_code'))}", goal.get("source")
+    if judge == "legacy_normalizer":
+        return f"{run}; goal and result review: not recorded"
+    over = review["author_finish_over"] if isinstance(review.get("author_finish_over"), dict) else {}
+    finish = " ".join(str(over[key]) for key in ("kind", "verdict") if over.get(key))
+    return "; ".join([
+        run,
+        "goal: " + _said(_said(goal.get("status")) + (f" by {judge}" if judge and judge != "none" else ""),
+                         goal.get("reason") or goal.get("outcome_tier")),
+        "result review: " + _said("pending when recorded" if review.get("status") == AWAITING_PROJECTION
+                                  else review.get("status"), finish and f"author finish: {finish}"),
+    ])
+
+
+def cycle_facts(cycle: Dict[str, Any]) -> str:
+    """A folded cycle's record in one line, each fact apart and as last recorded: what became of its code, its commit
+    review, how the run ended, its goal, its result review. None stands for another: an adopted commit does not say
+    the goal was met, a goal can be met without a commit, and ``author_acceptance`` is the author's own finish, never
+    a reviewer's pass. What the record does not hold is said to be not recorded."""
+    sha, outcome = str(cycle.get("commit_sha") or "")[:10], str(cycle.get("cycle_outcome") or "")
+    fate = {"absorbed": "adopted by a later start", "waiting_for_restart": "no start had adopted it when last recorded",
+            "abandoned": _said("given up", cycle.get("abandoned_reason")), "no_op": "",
+            "owner_stopped": "stopped by the owner"}.get(outcome, outcome or "outcome not recorded")
+    return "; ".join([
+        (f"commit {sha}" if sha else "no commit recorded") + (f": {fate}" if fate else ""),
+        *([f"commit review: {_commit_review(cycle)}"] if sha else []),
+        cycle.get("run") or "execution, goal and result review: not recorded",
+    ])
+
+
+def fold_cycle_row(cycle: Dict[str, Any], row: Dict[str, Any]) -> None:
+    """Join one row into its cycle's record, in whatever order the rows come. The task-done row tells of the run and
+    holds its transaction. A ``cycle_outcome`` tag tells what a start decided about the code, and there it wins; of
+    the rest it only fills a gap, because its axes can be the normalizer's defaults."""
+    tag = str(row.get("kind") or "") == "cycle_outcome"
+    code = row if tag else row.get("transaction") if isinstance(row.get("transaction"), dict) else {}
+    for key in ("cycle_outcome", "abandoned_reason", "commit_sha", "triad_scope_status", "author_disposition",
+                "objective_fp"):
+        if code.get(key) and (tag or not cycle.get(key)):
+            cycle[key] = code[key]
+    told, kept = (code.get("objective"), row.get("campaign_objective")), cycle.get("objective")
+    cycle["objective"] = own_objective(cycle.get("objective_fp"), *((kept, *told) if tag else (*told, kept)))
+    run = _run_facts(row)
+    if run and not (tag and cycle.get("run")):
+        cycle["run"] = run
 
 
 def _sha_file(path: pathlib.Path) -> str:
@@ -26,7 +111,7 @@ def _sha_file(path: pathlib.Path) -> str:
 
 def _git_value(repo_dir: pathlib.Path, args: list[str]) -> str:
     try:
-        proc = subprocess.run(["git", *args], cwd=str(repo_dir), capture_output=True, text=True, timeout=5)
+        proc = work_domain.run(["git", *args], cwd=str(repo_dir), capture_output=True, text=True, timeout=5)
         return proc.stdout.strip() if proc.returncode == 0 else ""
     except Exception:
         return ""
@@ -47,7 +132,8 @@ def append_cycle_outcome_checkpoint(
     boot reconcile) and previously never reached this ledger — the solve-
     capability history could not tell which objectives actually got absorbed.
     Append-only and schema-additive (``kind="cycle_outcome"``); join key with
-    the task-done row is ``task_id``.
+    the task-done row is ``task_id``. ``campaign_objective`` in both is the
+    cycle's own, "" once the record no longer has its text (``own_objective``).
     """
     tx = transaction if isinstance(transaction, dict) else {}
     entry = {
@@ -57,7 +143,9 @@ def append_cycle_outcome_checkpoint(
         "source": str(source or ""),
         "task_id": str(tx.get("task_id") or ""),
         "campaign_id": str((campaign or {}).get("id") or tx.get("campaign_id") or ""),
-        "campaign_objective": str((campaign or {}).get("objective") or ""),
+        "campaign_objective": own_objective(
+            tx.get("objective_fp"), tx.get("objective"), (campaign or {}).get("objective")),
+        "objective_fp": str(tx.get("objective_fp") or ""),
         "backlog_id": str(backlog_id or ""),
         "cycle_outcome": str(tx.get("cycle_outcome") or ""),
         "abandoned_reason": str(tx.get("abandoned_reason") or ""),
@@ -90,6 +178,15 @@ def append_cycle_outcome_tag(
         )
     except Exception:
         log.debug("Failed to append %s cycle-outcome checkpoint", source, exc_info=True)
+
+
+def checkpoint_lines(drive_root: pathlib.Path) -> list[str]:
+    """One capture for both chooser views. Unicode line separators inside an objective are JSON data."""
+    try:
+        text = (pathlib.Path(drive_root) / CHECKPOINTS_REL).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return []
+    return text.removesuffix("\n").split("\n") if text else []
 
 
 def backfill_missing_cycle_outcomes(
@@ -126,8 +223,7 @@ def backfill_missing_cycle_outcomes(
         }
         if not pending:
             return 0
-        path = pathlib.Path(drive_root) / CHECKPOINTS_REL
-        for line in path.read_text(encoding="utf-8").splitlines() if path.is_file() else []:
+        for line in checkpoint_lines(drive_root):
             try:
                 row = _json.loads(line)
             except Exception:
@@ -146,112 +242,81 @@ def backfill_missing_cycle_outcomes(
 
 
 def build_solve_capability_digest(
-    drive_root: pathlib.Path, *, max_entries: int = 200, whole_objectives: bool = False,
+    drive_root: pathlib.Path, *, max_entries: int = 200, whole_objectives: bool = False, max_chars: int = 0,
+    lines: Optional[list[str]] = None,
 ) -> str:
-    """Compact digest of which objectives actually improved the system.
+    """The newest cycles of the ledger as evidence for the next choice, with their rounds and cost.
 
-    Joins task-done checkpoints with later ``cycle_outcome`` tags (last wins
-    per task) and renders absorbed vs abandoned/no_op history. Returns "" when
-    there is no usable history. ``whole_objectives`` renders each objective
-    whole (the post-task chooser); otherwise an objective over 110 characters
-    is cut under an explicit marker (the manual evolution cycle's task text).
+    Joins task-done checkpoints with later ``cycle_outcome`` tags per task and lists the cycles in one order,
+    newest first, so no class of outcome crowds out another. Returns "" when there is no usable history.
+    ``whole_objectives`` renders each objective whole (the post-task chooser); otherwise an objective over 110
+    characters is cut under an explicit marker (the evolution cycle's task text). Past ``max_chars`` the oldest
+    listed cycles drop out whole, so what is listed keeps all its facts.
     """
     import json as _json
 
-    path = pathlib.Path(drive_root) / CHECKPOINTS_REL
     try:
-        all_lines = path.read_text(encoding="utf-8").splitlines()
-    except Exception:
+        all_lines = checkpoint_lines(drive_root) if lines is None else lines
+    except (OSError, UnicodeError):
         return ""
     omitted_lines = max(0, len(all_lines) - max_entries)
-    lines = all_lines[-max_entries:]
-    rows = []
-    for line in lines:
+    by_task: Dict[str, Dict[str, Any]] = {}  # in the order the cycles first appear
+    for line in all_lines[-max_entries:]:
         try:
             row = _json.loads(line)
         except Exception:
             continue
-        if isinstance(row, dict):
-            rows.append(row)
-    if not rows:
-        return ""
-
-    by_task: Dict[str, Dict[str, Any]] = {}
-    order: list[str] = []
-    for row in rows:
-        task_id = str(row.get("task_id") or "")
+        task_id = str(row.get("task_id") or "") if isinstance(row, dict) else ""
         if not task_id:
             continue
-        merged = by_task.setdefault(task_id, {})
-        if task_id not in order:
-            order.append(task_id)
-        if str(row.get("kind") or "") == "cycle_outcome":
-            merged["cycle_outcome"] = str(row.get("cycle_outcome") or merged.get("cycle_outcome") or "")
-            merged["abandoned_reason"] = str(row.get("abandoned_reason") or merged.get("abandoned_reason") or "")
-            merged.setdefault("objective", str(row.get("campaign_objective") or ""))
-            merged["commit_sha"] = str(row.get("commit_sha") or merged.get("commit_sha") or "")
-        else:
-            tx = row.get("transaction") if isinstance(row.get("transaction"), dict) else {}
-            # Task-done rows: a later cycle_outcome tag wins over the
-            # waiting_for_restart recorded at task end.
-            merged.setdefault("cycle_outcome", str(tx.get("cycle_outcome") or ""))
-            merged["objective"] = str(row.get("campaign_objective") or merged.get("objective") or "")
-            merged.setdefault("commit_sha", str(tx.get("commit_sha") or ""))
-            merged["rounds"] = int(row.get("rounds") or 0)
-            merged["cost_accounting_status"] = str(
-                row.get("cost_accounting_status") or "available"
-            )
-            merged["cost_usd"] = (
-                float(row.get("cost_usd")) if row.get("cost_usd") is not None else None
-            )
-            execution = (row.get("outcome_axes") or {}).get("execution") or {}
-            merged["execution"] = str(execution.get("status") or "")
+        info = by_task.setdefault(task_id, {})
+        fold_cycle_row(info, row)
+        if str(row.get("kind") or "") != "cycle_outcome":
+            info["rounds"] = row.get("rounds")
+            info["cost_accounting_status"] = str(row.get("cost_accounting_status") or "available")
+            try:
+                info["cost_usd"] = float(row.get("cost_usd")) if row.get("cost_usd") is not None else None
+            except (TypeError, ValueError, OverflowError):
+                info["cost_accounting_status"] = "unavailable"
+    if not by_task:
+        return ""
 
     counts: Dict[str, int] = {}
-    absorbed: list[str] = []
-    failed: list[str] = []
-    for task_id in reversed(order):  # newest first
-        info = by_task.get(task_id) or {}
+    shown: list[str] = []
+    for task_id, info in reversed(list(by_task.items())):  # newest first
         outcome = str(info.get("cycle_outcome") or "unknown")
         counts[outcome] = counts.get(outcome, 0) + 1
-        objective = str(info.get("objective") or "").strip().replace("\n", " ")
+        if len(shown) >= 12:
+            continue
+        objective = str(info.get("objective") or "").strip().replace("\n", " ") or "(objective unknown)"
         if len(objective) > 110 and not whole_objectives:
             # Explicit omission marker (no silent [:N] of cognitive artifacts);
             # the full objective stays in the ledger row.
             objective = objective[:110] + " …[truncated; full objective in the ledger]"
-        if outcome == "absorbed" and len(absorbed) < 8:
-            extras = []
-            if info.get("commit_sha"):
-                extras.append(str(info["commit_sha"])[:10])
-            if info.get("rounds"):
-                extras.append(f"rounds={info['rounds']}")
-            if info.get("cost_accounting_status") == "unavailable":
-                extras.append("cost=unavailable")
-            elif info.get("cost_usd"):
-                extras.append(f"cost=${info['cost_usd']:.2f}")
-            suffix = f" ({', '.join(extras)})" if extras else ""
-            absorbed.append(f"- ABSORBED: {objective or '(objective unknown)'}{suffix}")
-        elif outcome in {"abandoned", "no_op"} and len(failed) < 4:
-            reason = str(info.get("abandoned_reason") or "").strip()
-            suffix = f" — {reason}" if reason else ""
-            failed.append(f"- {outcome.upper()}: {objective or '(objective unknown)'}{suffix}")
-    if not counts:
-        return ""
+        facts = [f"task {task_id}", cycle_facts(info)]
+        if info.get("rounds"):
+            facts.append(f"rounds={info['rounds']}")
+        if info.get("cost_accounting_status") == "unavailable":
+            facts.append("cost=unavailable")
+        elif info.get("cost_usd"):
+            facts.append(f"cost=${info['cost_usd']:.2f}")
+        shown.append(f"- {outcome.upper()}: {objective}\n  {'; '.join(facts)}")
     summary = ", ".join(f"{name}={count}" for name, count in sorted(counts.items()))
-    parts = [f"Cycle outcomes ({len(by_task)} recent cycles): {summary}."]
+    parts = [f"Last recorded outcomes of {len(by_task)} recent cycles in {CHECKPOINTS_REL.as_posix()}: {summary}."]
     if omitted_lines:
         # P1: no silent truncation of cognitive history — disclose the window.
         parts.append(
             f"[OMISSION NOTE: digest covers the newest {max_entries} ledger rows; "
-            f"{omitted_lines} older rows omitted — full history in state/evolution_checkpoints.jsonl]"
+            f"{omitted_lines} older rows omitted — full history in the ledger]"
         )
-    if absorbed:
-        parts.append("Objectives that ACTUALLY got absorbed (reviewed commit survived restart):")
-        parts.extend(absorbed)
-    if failed:
-        parts.append("Recent cycles that did NOT land:")
-        parts.extend(failed)
-    return "\n".join(parts)
+    while True:
+        text = "\n".join([
+            *parts, f"The newest {len(shown)} of them. An adopted commit does not say that the goal was met, a goal "
+            "can be met without a commit, and author_acceptance is the author's own finish, never a reviewer's pass:",
+            *shown])
+        if not max_chars or len(text) <= max_chars or not shown:
+            return text
+        shown.pop()
 
 
 def append_evolution_checkpoint(
@@ -268,12 +333,14 @@ def append_evolution_checkpoint(
 ) -> None:
     """Persist a lightweight checkpoint after an evolution cycle."""
     memory = pathlib.Path(drive_root) / "memory"
+    tx = transaction if isinstance(transaction, dict) else {}
     entry = {
         "schema_version": 1,
         "ts": utc_now_iso(),
         "task_id": str(task_id or ""),
         "campaign_id": str((campaign or {}).get("id") or ""),
-        "campaign_objective": str((campaign or {}).get("objective") or ""),
+        "campaign_objective": own_objective(
+            tx.get("objective_fp"), tx.get("objective"), (campaign or {}).get("objective")),
         "git_sha": _git_value(pathlib.Path(repo_dir), ["rev-parse", "HEAD"]),
         "git_branch": _git_value(pathlib.Path(repo_dir), ["rev-parse", "--abbrev-ref", "HEAD"]),
         "identity_sha256": _sha_file(memory / "identity.md"),
@@ -290,6 +357,6 @@ def append_evolution_checkpoint(
         ),
         "rounds": int(rounds or 0),
     }
-    if isinstance(transaction, dict) and transaction:
-        entry["transaction"] = dict(transaction)
+    if tx:
+        entry["transaction"] = dict(tx)
     append_jsonl(pathlib.Path(drive_root) / CHECKPOINTS_REL, entry)

@@ -25,6 +25,7 @@ import pytest
 
 from ouroboros import remote_engines, remote_ssh
 from ouroboros.gateways import claudexor as wire
+from ouroboros.gateways import claudexor_start_claims as start_claims
 
 STORE = "store-remote-1"
 HOST_KEY = "SHA256:fakestandhostkey0123456789ABCDEFGHIJKLMNOPQ"  # the key the stand's session logs it verified
@@ -318,6 +319,8 @@ class _Engine(BaseHTTPRequestHandler):
             served = [{"method": "GET", "path": "/v2/task-groups/:id/runs"}] if state.get("task_groups", True) else []
             if state.get("run_lookup"):  # the noncreating read of an accepted start (``delegate_accepted``)
                 served.append({"method": "POST", "path": "/v2/runs/lookup"})
+            if state.get("start_claims"):  # advertise only; any actual claim request is still recorded in ``calls``
+                served += [{"method": method, "path": path} for method, path in start_claims.ROUTES]
             return self._reply(200, {"operations": served})
         if url.path == "/v2/runs/lookup" and method == "POST":
             # The engine's own contract (``tests/test_delegate_accepted_lookup.Engine``): the command the key holds,

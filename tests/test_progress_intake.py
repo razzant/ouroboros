@@ -479,6 +479,38 @@ def test_new_main_does_not_make_the_following_project_correction_wait_for_histor
         assert any("Use the new order" in str(row["content"]) for row in messages)
 
 
+@pytest.mark.parametrize("origin", [{"type": "hidden_user", "sender_user_name": "Quiet Writer"}, None], ids=["forwarded", "typed"])
+def test_an_accepted_forward_reaches_a_running_turn_and_opens_the_next_one_as_its_writers_words(readers, origin):
+    """(#6637) The whole seam: the real acceptance, the main loop and the owner router; first into the mail of the turn that
+    reads this chat, then, with no such turn, as a turn of its own. Typed, the same words stay the owner's on both ways."""
+    import server
+    from ouroboros.presence_message_facts import forwarded_text
+
+    bridge, ctx = readers
+    root, words, opened = ctx.DRIVE_ROOT, "Publish it today", []
+    ctx.handle_chat_direct = lambda _chat, _text, _image, **bits: opened.append(bits["task_metadata"])
+
+    def said(name):
+        row, _ = message_bus.accept_local_message(
+            bridge, root, words, chat_id=42, user_id=42, source="skill:telegram", client_message_id=name,
+            transport={"kind": "telegram", "conversation_id": "42", **({"message": {"forward_origin": origin}} if origin else {})})
+        server._process_bridge_updates(bridge, 0, ctx, timeout=0)
+        return forwarded_text(row) or words
+
+    told = said("tg:9:42:1")
+    worker, messages, _ = _worker_input(root, "telegram-reader", 42)
+    [directive] = worker._owner_directives
+    assert (directive["source"], directive["content"]) == ("owner_forward" if origin else "owner_mailbox", told)
+    [given] = [str(message["content"]) for message in messages if words in str(message["content"])]
+    assert told in given and ("[Message from my human]" in given) is (origin is None)
+    ctx.RUNNING.pop("telegram-reader")  # nobody reads this chat now
+    told = said("tg:9:42:2")
+    [metadata] = opened
+    opening = (metadata.get("origin_message_snapshot") or {}).get("input") or {}
+    assert (opening.get("source"), opening.get("content")) == (("owner_forward", told) if origin else (None, None))
+    assert metadata["origin_message_text"] == words
+
+
 def test_redispatch_uses_the_accepted_web_words_not_the_queue_spelling(readers, monkeypatch):
     import server
     from supervisor.message_ingress import obligation, recover_pending_dispatches

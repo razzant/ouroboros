@@ -44,7 +44,8 @@ def test_remote_reader_updates_a_proved_named_remote_with_non_ascii_output(tmp_p
 
     manifest = {"managed_remote_name": "с", "managed_remote_url": "https://example.invalid/remote"}
     boot._ensure_managed_remote(SimpleNamespace(hidden_run=run), tmp_path, manifest)
-    assert calls[:2] == [["remote"], ["remote", "set-url", "с", manifest["managed_remote_url"]]]
+    assert calls[:3] == [["config", "--local", "--list"], ["remote"],
+                         ["remote", "set-url", "с", manifest["managed_remote_url"]]]
 
 
 @pytest.mark.parametrize("read_head", [False, True])
@@ -79,6 +80,8 @@ def test_machine_output_is_strict_but_stderr_cannot_hide_it(tmp_path, monkeypatc
 @pytest.mark.parametrize("status,error", [(0, UnicodeDecodeError), (4, subprocess.CalledProcessError)])
 def test_unreadable_remote_names_stop_bootstrap_before_writes(tmp_path, status, error):
     def run(cmd, **kwargs):
+        if cmd[1:] == ["config", "--local", "--list"]:  # a read: another address is saved, so the names decide
+            return subprocess.CompletedProcess(cmd, 0, b"remote.managed.url=https://example.invalid/old\n", b"")
         assert cmd[1:] == ["remote"], "unreadable names must not select a mutation"
         result = subprocess.CompletedProcess(cmd, status, b"managed\x81\n", b"fatal \x81\n")
         if kwargs.get("check"):
@@ -88,6 +91,7 @@ def test_unreadable_remote_names_stop_bootstrap_before_writes(tmp_path, status, 
     manifest = {"managed_remote_name": "managed", "managed_remote_url": "https://example.invalid/remote"}
     with pytest.raises(error):
         boot._ensure_managed_remote(SimpleNamespace(hidden_run=run), tmp_path, manifest)
+    assert not list(tmp_path.iterdir()), "nor is the managed record written"
 
 
 @pytest.mark.parametrize("status", [0, 1])

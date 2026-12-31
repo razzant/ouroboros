@@ -162,14 +162,19 @@ def test_a_window_too_small_for_the_native_candidate_is_refused_before_any_conne
     skill, model_id, _facts = next(route for route in scale.call_routes() if route[0] == "grok_realtime")
     with pytest.raises(RealtimeSetupError) as raised:  # a connection attempt would fail the test instead
         adapter_start(tmp_path, monkeypatch, host_world, skill, model_id, window=40_000)
-    assert raised.value.code == "context_capacity"
+    # Refused for its size, by the call's own measure of its input, its reply's reserve and the route's window.
+    measured = raised.value.measured
+    needed = measured["estimated_input_tokens"] + measured["response_reserve_tokens"]
+    assert raised.value.code == "context_capacity" and measured["capacity_total_tokens"] == 40_000
+    assert measured["capacity_deficit_tokens"] == needed - 40_000 > 0
 
 
 # What each shipped call model's own start does with a mature install (``mature``) and the same install with its 39
 # running works and twelve MCP servers (``rich``), on the shipped catalogue windows: OpenAI's window measured 27.11.2026
-# holds both; Gemini's (both selections) and Grok's still refuse both, typed, before any socket. A route whose window
-# comes to hold an install moves to ``ADMITS`` in the change that makes it true.
-ADMITS = {"openai_realtime"}
+# holds both, and Gemini's (both selections) the mature one since my view names a row by its short id (26.12.2026; until
+# then it needed 109,293 of the 108,000 tokens its model takes). Gemini's still refuses the rich one and Grok's both,
+# typed, before any socket. What a window comes to hold moves to ``ADMITS`` in the change that makes it true.
+ADMITS = {("openai_realtime", "mature"), ("openai_realtime", "rich"), ("gemini_live", "mature")}
 
 
 def _selected_texts(session):
@@ -229,8 +234,8 @@ def test_each_shipped_adapter_admits_or_refuses_a_mature_start_at_its_own_sessio
 
     skill, model_id, facts = route
     guides, published_tools = {}, {}
-    if skill not in ADMITS:
-        with pytest.raises(fit.MinimumViewUnfit) as raised:  # a connection attempt would fail the test instead
+    if (skill, shape) not in ADMITS:
+        with pytest.raises(fit.MinimumViewUnfit) as raised:  # an attempt to connect fails the test
             adapter_start(tmp_path, monkeypatch, host_world, skill, model_id, shape=shape, published=guides)
         assert raised.value.window_tokens == facts.conversation_window_tokens and raised.value.deficit_tokens > 0
         assert len(guides) == (scale.MCP_SHAPE["servers"] if shape == "rich" else 0)

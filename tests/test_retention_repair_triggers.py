@@ -1,7 +1,10 @@
 """Immutable input custody and cheap retries of unchanged unavailable sources."""
 import gzip
+import hashlib
 import json
+import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -153,6 +156,138 @@ def _parent_reads_every_body(parent, task, payloads):
         assert observability.read_blob_ref(parent, manifest["full_payload_ref"]) == payload, call_id
 
 
+def test_a_carried_file_that_went_is_copied_again_or_lost_never_owed(tmp_path):
+    """The child still has its copy of a file that was carried and is gone: it stands there again, its row whole. One that
+    stood on the canonical side alone no walk of the child's folder brings back: the row says so, the member leaves the
+    set, and its folder goes. A later walk looks at it again, so a file put back by hand reads as itself."""
+    from ouroboros.obligations import members
+
+    parent, task = tmp_path / "canonical", "cleaned-by-hand"
+    child = headless.prepare_task_drive(parent, task, "empty")
+    source = child / "report.txt"
+    source.write_text("the answer's file", encoding="utf-8")
+    record = artifacts.copy_file_to_task_artifacts(SimpleNamespace(drive_root=child, task_id=task), source)
+    write_task_result(child, task, "completed", result="answer", artifact_status="ready", artifacts=[record])
+    write_task_result(parent, task, "running", headless_child_drive_root=str(child))
+    copied = headless.copy_child_task_result(parent, {"id": task, "drive_root": str(child)})
+    carried = Path(copied["artifacts"][0]["path"])
+    capture = carried.parent / "captures" / ("0" * 32) / "workspace_patch.json"
+    content = b"{}\n"
+    write_task_result(parent, task, "completed", artifacts=[*copied["artifacts"], {
+        "kind": "workspace_patch_manifest", "name": capture.name, "path": str(capture), "size": len(content),
+        "sha256": hashlib.sha256(content).hexdigest()}])
+    carried.unlink()
+
+    assert observability.retry_pending_child_ref_promotions(parent)["completed"] == [task]
+    row = load_task_result(parent, task)
+    assert carried.read_text(encoding="utf-8") == "the answer's file"
+    assert [item.get("copy_status") for item in row["artifacts"]] == [None, "failed"]
+    assert [fact["path"] for fact in row["child_ref_promotion"]["unavailable_refs"]] == [str(capture)]
+    assert task not in members(parent, "promotions")
+
+    capture.parent.mkdir(parents=True)
+    capture.write_bytes(content)
+    owed = {**row["child_ref_promotion"], "status": "incomplete", "pending_refs": [{"kind": "call_inventory"}]}
+    write_task_result(parent, task, "completed", child_ref_promotion=owed)
+    healed = headless.retry_child_task_refs(parent, child, task)
+    assert not any("copy_status" in item for item in healed["artifacts"])
+    assert not healed["child_ref_promotion"]["unavailable_refs"]
+    gone = headless.prune_headless_task_drives(parent, retention_days=1, now=4_000_000_000, live=lambda _task: False)
+    assert [item["task_id"] for item in gone["pruned"]] == [task], gone
+
+
+@pytest.mark.parametrize("why", ["other bytes", "linked folder", "linked inside"])
+def test_only_the_very_file_that_was_carried_comes_back(tmp_path, why):
+    """The row names the bytes that were carried. What else stands at that name in the child's folder, or is reached there
+    through a link, is not that file: it is lost, and the child's own stays for the removal of its folder to publish."""
+    parent, task = tmp_path / "canonical", "changed-since"
+    child = headless.prepare_task_drive(parent, task, "empty")
+    source = child / "report.txt"
+    source.write_text("the answer's file", encoding="utf-8")
+    record = artifacts.copy_file_to_task_artifacts(SimpleNamespace(drive_root=child, task_id=task), source)
+    write_task_result(child, task, "completed", result="answer", artifact_status="ready", artifacts=[record])
+    write_task_result(parent, task, "running", headless_child_drive_root=str(child))
+    copied = headless.copy_child_task_result(parent, {"id": task, "drive_root": str(child)})
+    carried, own = Path(copied["artifacts"][0]["path"]), Path(record["path"])
+    carried.unlink()
+    if why == "other bytes":
+        own.write_text("a later draft", encoding="utf-8")
+    else:
+        folder = own.parent.rename((child if why == "linked inside" else tmp_path) / "elsewhere")
+        own.parent.symlink_to(folder, target_is_directory=True)
+
+    observability.retry_pending_child_ref_promotions(parent)
+    row = load_task_result(parent, task)
+    assert not carried.exists() and row["artifacts"][0]["copy_status"] == "failed"
+    assert row["artifacts"][0]["sha256"] == copied["artifacts"][0]["sha256"]
+    assert str(carried) in {fact["path"] for fact in row["child_ref_promotion"]["unavailable_refs"]}
+
+
+@pytest.mark.parametrize("failure, lost", [
+    (FileNotFoundError(2, "gone"), True), (OSError("payload_release_pending"), False), (PermissionError(13, "denied"), False)])
+def test_only_a_file_that_is_gone_is_lost_every_other_failure_stays_owed(tmp_path, failure, lost):
+    from ouroboros.history_retention import record_failed_copy
+
+    canonical = tmp_path / "report.txt"
+    for stands in (False, True):
+        if stands:
+            canonical.write_text("here", encoding="utf-8")
+        promotion = {"pending_refs": [], "unavailable_refs": []}
+        record_failed_copy(promotion, {"copy_error": "why"}, failure, source=canonical, dest=canonical, canonical=canonical, mismatch=False)
+        kept = "unavailable_refs" if lost and not stands else "pending_refs"
+        assert {key for key, facts in promotion.items() if facts} == {kept}
+
+
+def test_a_lost_file_is_remembered_beside_another_refusal_until_it_returns(tmp_path):
+    parent, _child, task, _blob, _exact = _inventory(tmp_path, "missing")
+    capture = parent / "task_results" / "artifacts" / task / "captures" / ("0" * 32) / "workspace_patch.json"
+    content = b"{}\n"
+    write_task_result(parent, task, "completed", artifacts=[{
+        "kind": "workspace_patch_manifest", "name": capture.name, "path": str(capture), "size": len(content),
+        "sha256": hashlib.sha256(content).hexdigest()}])
+    assert observability.retry_pending_child_ref_promotions(parent)["pending"] == [task]
+    assert observability.retry_pending_child_ref_promotions(parent)["unchanged"] == [task], "no second walk for either"
+    capture.parent.mkdir(parents=True)
+    capture.write_bytes(content)
+    assert observability.retry_pending_child_ref_promotions(parent)["retried"] == [task]
+    assert "copy_status" not in load_task_result(parent, task)["artifacts"][0]
+
+
+def test_a_run_takes_untried_helpers_first_the_shortest_history_ahead(tmp_path, monkeypatch):
+    """Every restart cuts a run and the next begins anew: by id, or behind one long history, the rest would never come."""
+    parent = tmp_path / "canonical"
+    for task, calls in (("a-long", 3), ("b-tried", 0), ("c-shorter", 2), ("d-shortest", 1)):
+        child = headless.prepare_task_drive(parent, task, "empty")
+        for number in range(calls):
+            observability.persist_call(child, task_id=task, call_id=f"call-{number}", call_type="tool_call", payload={"n": number})
+        write_task_result(child, task, "completed", result="answer", artifact_status="ready")
+        headless.copy_child_task_result(parent, {"id": task, "drive_root": str(child)})
+    maintenance_jobs.record(parent, source_retention.MEMO_JOB, logged={"b-tried": "an earlier run's fact"})
+    met, real = [], child_promotion_retry._retry_pending_child_ref_promotion
+    monkeypatch.setattr(child_promotion_retry, "_retry_pending_child_ref_promotion",
+                        lambda parent_, child_, task_id, result, **kw: met.append(task_id) or real(parent_, child_, task_id, result, **kw))
+    cut = observability.retry_pending_child_ref_promotions(parent, stop=lambda: "c-shorter" in met)
+    assert met == ["d-shortest", "c-shorter"] and cut["completed"] == ["d-shortest"], cut
+    whole = observability.retry_pending_child_ref_promotions(parent)
+    assert met[2:] == whole["completed"] == ["c-shorter", "a-long", "b-tried"]
+
+
+def test_a_carried_manifest_is_written_once_and_published_by_one_rename(tmp_path, monkeypatch):
+    from ouroboros import utils
+
+    def second_rename(*_args, **_kwargs):
+        raise AssertionError("the staged manifest replaced nothing")
+
+    monkeypatch.setattr(utils, "replace_atomic", second_rename)
+    published = observability.write_call_manifest(tmp_path, task_id="task", call_id="call", manifest={"call_type": "tool_call"},
+                                                  create_only=True)
+    path = Path(published["path"])
+    assert json.loads(path.read_text(encoding="utf-8"))["call_id"] == "call" and path.read_bytes().endswith(b"}\n")
+    assert [entry.name for entry in path.parent.iterdir()] == ["call.json"]
+    if observability.posix_private_modes_supported():
+        assert path.stat().st_mode & 0o777 == 0o600
+
+
 @pytest.mark.parametrize("layout", ["container", "loose", "mixed"])
 def test_a_childs_call_bodies_reach_the_parent_from_its_call_container_loose_files_or_both(tmp_path, layout):
     from ouroboros import task_source_store as tss
@@ -164,10 +299,12 @@ def test_a_childs_call_bodies_reach_the_parent_from_its_call_container_loose_fil
     headless.copy_child_task_result(parent, {"id": task, "drive_root": str(child)})
     report = observability.retry_pending_child_ref_promotions(parent)  # the history walk runs off the copy
     assert report["completed"] == [task], (report, load_task_result(parent, task)["child_ref_promotion"])
-    rows = {row["path"] for row in tss.list_sources(parent, task, category=tss.OBSERVABILITY_BLOB_CATEGORY,
+    held = {row["path"] for row in tss.list_sources(parent, task, category=tss.OBSERVABILITY_BLOB_CATEGORY,
                                                      container_path=tss.call_container_path(parent, task))}
+    rows = {name for name in held if not name.endswith(".txt")}
+    assert held - rows and not list((parent / "observability/blobs").glob("*.txt.gz")), "the cards' versions are rows"
     if layout == "container":
-        loose = {path.name for path in (parent / "observability/blobs").glob("*.gz")}  # the manifests' versions
+        loose = {path.name for path in (parent / "observability/blobs").glob("*.gz")}
         assert rows and not {f"{name}.gz" for name in rows} & loose, "rows of the parent's call container, no file"
         assert any(name.endswith(".json.shared") for name in rows), "a view promoted as a skeleton stays one"
     elif layout == "loose":
@@ -176,6 +313,85 @@ def test_a_childs_call_bodies_reach_the_parent_from_its_call_container_loose_fil
         assert rows and any((parent / "observability/blobs").iterdir())
     assert task_custody.settle_child_drive(parent, task, child, live=lambda _: False)["status"] == "removed"
     _parent_reads_every_body(parent, task, payloads)
+
+
+def test_a_historys_card_versions_are_rows_of_one_transaction_and_outlive_the_child(tmp_path, monkeypatch):
+    from ouroboros import task_source_store as tss
+
+    parent, task = tmp_path / "canonical", "batched-versions"
+    child = headless.prepare_task_drive(parent, task, "empty")
+    refs = [observability.persist_call(child, task_id=task, call_id=f"call-{index}", call_type="tool_call",
+                                       payload={"result": f"exact {index}"})["manifest_ref"] for index in range(5)]
+    exact = {ref["sha256"]: Path(ref["path"]).read_bytes() for ref in refs}
+    batches, put = [], tss.put_sources
+
+    def counted(root, owner, rows, **kwargs):
+        if root == parent and (versions := [row["path"] for row in rows if row["path"].endswith(".txt")]):
+            batches.append(versions)
+        return put(root, owner, rows, **kwargs)
+
+    monkeypatch.setattr(tss, "put_sources", counted)
+    _, state = observability.promote_child_task_refs(parent, child, task, {})
+    assert state["status"] == "complete", state
+    assert [sorted(batch) for batch in batches] == [sorted(f"{digest}.txt" for digest in exact)], "one commit, not one a card"
+    # The history grows and is promoted again: what now stands at a card's address is a version before it is displaced.
+    projection = observability.call_manifest_path(parent, task, "call-0")
+    displaced = projection.read_bytes()
+    observability.update_call_manifest_metadata(child, task_id=task, call_id="call-0", metadata={"later": "fact"})
+    _, state = observability.promote_child_task_refs(parent, child, task, {})
+    assert state["status"] == "complete" and len(batches) == 2, (state, batches)
+    assert json.loads(projection.read_bytes())["later"] == "fact"
+    exact[hashlib.sha256(displaced).hexdigest()] = displaced
+    remove_store_tree(child)
+    assert not list((parent / "observability" / "blobs").glob("*.txt.gz"))
+    for digest, raw in exact.items():
+        ref = {"path": str(observability.call_manifest_path(parent, task, json.loads(raw)["call_id"])), "sha256": digest,
+               "call_id": json.loads(raw)["call_id"]}
+        assert observability.read_call_manifest_ref(parent, ref, task_id=task, with_raw=True)[0] == raw
+
+
+def test_a_card_is_not_displaced_while_its_version_does_not_read_back(tmp_path):
+    import contextlib
+    import sqlite3
+
+    from ouroboros import task_source_store as tss
+
+    parent, task = tmp_path / "canonical", "damaged-version"
+    child = headless.prepare_task_drive(parent, task, "empty")
+    observability.persist_call(child, task_id=task, call_id="call", call_type="tool_call", payload={"result": "exact"})
+    assert observability.promote_child_task_refs(parent, child, task, {})[1]["status"] == "complete"
+    projection = observability.call_manifest_path(parent, task, "call")
+    standing = projection.read_bytes()
+    row = observability.call_body_name(observability.write_blob_bytes(parent, standing, kind="txt", task_id=task)["sha256"], "txt")
+    with contextlib.closing(sqlite3.connect(tss.call_container_path(parent, task))) as conn, conn:
+        conn.execute("UPDATE piece SET payload = x'00' WHERE sha256 IN (SELECT piece_sha FROM span WHERE rel_path = ?)", (row,))
+    observability.update_call_manifest_metadata(child, task_id=task, call_id="call", metadata={"later": "fact"})
+    _, state = observability.promote_child_task_refs(parent, child, task, {})
+    assert state["status"] == "incomplete" and state["pending_refs"], state
+    assert projection.read_bytes() == standing, "its only good copy stays where it is"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a link asks for a privilege there")
+@pytest.mark.parametrize("linked", [".", "..", "../.."])
+def test_what_a_link_at_the_destination_leads_to_is_never_kept_as_a_version(tmp_path, linked):
+    """In the parent the card's file, its task's folder or every task's leads elsewhere."""
+    from ouroboros.evidence_packs import blob_bytes
+    from ouroboros.source_retention import manifest_version_ref
+
+    parent, task, bytes_there = tmp_path / "canonical", "linked-destination", b"another place's bytes"
+    child = headless.prepare_task_drive(parent, task, "empty")
+    observability.persist_call(child, task_id=task, call_id="call", call_type="tool_call", payload={"result": "exact"})
+    place = observability.call_manifest_path(parent, task, "call")
+    there = tmp_path / "elsewhere" / place.relative_to(parent)
+    there.parent.mkdir(parents=True)
+    there.write_bytes(bytes_there)
+    link, target = (Path(os.path.normpath(path / linked)) for path in (place, there))
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(target)
+    assert observability.promote_child_task_refs(parent, child, task, {})[1]["status"] != "complete"
+    with pytest.raises(FileNotFoundError):
+        blob_bytes(parent, manifest_version_ref(parent, hashlib.sha256(bytes_there).hexdigest()), expected_kind="txt", task_id=task)
+    assert there.read_bytes() == bytes_there
 
 
 @pytest.mark.parametrize("backing", ["container", "loose", "pack", "unindexed-pack"])
@@ -665,7 +881,8 @@ def test_exported_child_sqlite_view_carries_only_the_parent_own_only_part(tmp_pa
         observability.call_body_name(direct["sha256"], "json"),
         observability.call_body_name(ref["sha256"], "json", shared=True),
     }
-    assert {row["path"] for row in tss.list_sources(parent, task, container_path=container)} == (
+    assert {row["path"] for row in tss.list_sources(parent, task, container_path=container)
+            if not row["path"].endswith(".txt")} == (  # beside the cards' versions
         expected if indexed_own else expected | {name})
     assert tss.get_source_bytes(parent, task, name, container_path=container) == (
         None if indexed_own else only_own["data"])

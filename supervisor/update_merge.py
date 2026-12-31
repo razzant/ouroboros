@@ -45,19 +45,20 @@ from supervisor.update_candidate import (  # noqa: F401
     quarantine_corrupt_update_tx_marker, StashRestoreResult,
     RESOLVER_POOL, ensure_assisted_resolver_ready, refuse_unready_boot_resolver, resolver_slot_owed,
 )
-# Re-export the planner's three carrier insertion points through the same facade.
+# Re-export the planner, materializer and history comparison through the same facade.
 from supervisor.update_merge_plan import (  # noqa: F401
-    _build_clean_merge_commit, materialize_assisted_merge_live, plan_managed_update_merge,
+    _build_clean_merge_commit, detect_duplicate_local_commits, materialize_assisted_merge_live, plan_managed_update_merge,
 )
 from supervisor.update_recovery import (
     ABANDON_INTENT_CLEANUP as _ABANDON_INTENT_CLEANUP, boot_outcome_notice as boot_outcome_notice,
     cleanup_observed as _cleanup_observed, observed as _observed, rollback_incomplete as _rollback_incomplete,
-    ProjectionInventoryUnavailable, assisted_owner_control, observe_assisted_checkout as _observe_assisted_checkout,
+    ProjectionInventoryUnavailable, assisted_owner_control, assisted_start_count, observe_assisted_checkout as _observe_assisted_checkout,
     assisted_boot_merge_head as _assisted_boot_merge_head, assisted_head_state,
     assisted_authority_fingerprint as assisted_authority_fingerprint, assisted_hold_identity as _assisted_hold_identity,
     ASSISTED_AWAITS_DISPATCH, AssistedAdmission, assisted_boot, resolver_slot_ready,
     assisted_writer_gate_reason_from_metadata as assisted_writer_gate_reason_from_metadata,
     recorded_stash_note, reestablish_merge_head as reestablish_merge_head, stash_recovery_details, stash_restore_disclosure,
+    boot_rollback_disclosure, saved_rollback_disclosure, with_rollback_disclosure,
 )
 _assisted_head_state = assisted_head_state  # checkout observation calls back through this facade
 
@@ -587,9 +588,11 @@ def _finish_rollback(
 ) -> Tuple[bool, str]:
     """Finish the effect, retaining boot custody until the restored process starts.
     ``in_place``: the checkout was verified already at ``pre``; no rollback command rewrote it."""
-    stash_note = stash_recovery_details(tx, result.note)
+    disclosure = stash_restore_disclosure(tx, result)
+    stash_note = disclosure.pop("stash_note", "")
+    held = recorded_stash_note(str(tx.get("stash_sha") or ""), stash_note)  # every failed exit: facts, no command
     if not result.complete:
-        return False, stash_note
+        return False, held
     from supervisor.git_ops_reset import _record_checkout_facts
 
     # The next bootstrap preserves the handoff instead of checking out again.
@@ -607,7 +610,7 @@ def _finish_rollback(
                  "managed_update:replace_recovery" if tx.get("strategy") == "replace" else "managed_update:smart")
         handoff_repo_writer_admission(gate_reason, replacing=prior if reopen_writer_admission else "")
     except Exception:
-        return False, "rollback restored the repository but could not close writer admission; " + stash_note
+        return False, "rollback restored the repository but could not close writer admission; " + held
     rescue = tx.get("rollback_rescue") if isinstance(tx.get("rollback_rescue"), dict) else {}
     tx["rollback_outcome"] = "not_applied" if in_place and (tx.get("git_failure") or {}).get("before_tree_effects") else "rolled_back"
     if not _log_supervisor(
@@ -621,7 +624,7 @@ def _finish_rollback(
          **{f"rescue_{key}": rescue[key] for key in ("path", "ref", "ts") if rescue.get(key)},
          **({"rescue_error": tx["rollback_rescue_error"]} if tx.get("rollback_rescue_error") else {})},
     ):
-        return False, "rollback completed but its recovery event could not be saved; " + stash_note
+        return False, "rollback completed but its recovery event could not be saved; " + held
     if not reopen_writer_admission:
         # The effect and its evidence are complete. Old readers know this phase
         # means ONLY unlink, and their bootstrap refuses to reset over it. Keep
@@ -629,25 +632,26 @@ def _finish_rollback(
         handoff = {key: value for key, value in tx.items() if key != "stash_restore"}
         handoff.update(phase=MARKER_CLEANUP_RETRY_PHASE,
                        gate_blocked_reason="rollback_restart_pending",
-                       gate_blocked_detail=recorded_stash_note(str(tx.get("stash_sha") or ""), stash_note))
+                       gate_blocked_detail=held,
+                       stash_restore_status=disclosure.get("stash_restore_status", ""))
         try:
             write_update_tx(handoff)
         except Exception:
             _g.log.warning("rollback restart handoff could not be saved", exc_info=True)
-            return False, "rollback completed but its restart handoff could not be saved; " + stash_note
+            return False, "rollback completed but its restart handoff could not be saved; " + held
     elif (cleared := clear_update_tx()) is not True:
         return False, ("rollback restored the repository but another bootstrap transition is active; "
-                       "update marker remains; " + stash_note) if cleared is None else (
-                           "rollback restored the repository but could not clear update transaction; " + stash_note)
+                       "update marker remains; " + held) if cleared is None else (
+                           "rollback restored the repository but could not clear update transaction; " + held)
     if reopen_writer_admission:
         try:
             from supervisor.workers import open_repo_writer_admission_after_update_abort
 
             if not open_repo_writer_admission_after_update_abort(expected_reason=gate_reason):
-                return False, "rollback restored the repository; saved-work handoff remains held; " + stash_note
+                return False, "rollback restored the repository; saved-work handoff remains held; " + held
         except Exception:
             _g.log.warning("rollback restored the repository but could not reopen writer admission", exc_info=True)
-            return False, "rollback restored the repository but could not reopen writer admission; " + stash_note
+            return False, "rollback restored the repository but could not reopen writer admission; " + held
     message = (f"update not applied; checkout remains at {pre[:12]}" if in_place and
                (tx.get("git_failure") or {}).get("before_tree_effects") else f"rolled back to {pre[:12]}") + (
         "; the checkout already matched it and needed no reset/checkout" if in_place else "")
@@ -655,6 +659,7 @@ def _finish_rollback(
         message += f"; the attempt is preserved on branch {tx['failed_update_ref']}"
     if stash_note:
         message += f"; {stash_note}"
+    boot_rollback_disclosure.get({}).update(disclosure)  # read only by the boot finalizer
     return True, message
 
 
@@ -890,18 +895,18 @@ def _log_supervisor(payload: Dict[str, Any]) -> bool:
 def _complete_stash_recovery(
     tx: Dict[str, Any], context: str, result: Dict[str, Any], event: Dict[str, Any],
 ) -> Dict[str, Any]:
-    """The three boot completion paths share effect-checked transaction cleanup."""
+    """The three boot completion paths share effect-checked cleanup; only its cleared exit offers a command."""
     restored = restore_stash_with_marker(tx, context)
-    disclosure = stash_restore_disclosure(tx, restored)
+    held = stash_restore_disclosure(tx, restored.as_recorded(str(tx.get("stash_sha") or "")))
     if not restored.complete:
-        return {"finalized": False, "reason": "stash_recovery_incomplete", **disclosure}
+        return {"finalized": False, "reason": "stash_recovery_incomplete", **held}
     cleared = clear_update_tx()
     if cleared is None:
-        return {"finalized": False, "reason": "bootstrap transition busy; update marker retained", **disclosure}
+        return {"finalized": False, "reason": "bootstrap transition busy; update marker retained", **held}
     if not cleared:
         mark_update_tx_gate_blocked("stash_marker_cleanup_failed", cleanup_only=True)
-        return {"finalized": False, "reason": "could not clear update marker", **disclosure}
-    _log_supervisor({**event, **disclosure})
+        return {"finalized": False, "reason": "could not clear update marker", **held}
+    _log_supervisor({**event, **(disclosure := stash_restore_disclosure(tx, restored))})
     return {**result, **disclosure}
 
 
@@ -1087,7 +1092,7 @@ def _recover_assisted_on_boot(tx: Dict[str, Any], supervisor_ready: bool) -> Dic
             {"type": "managed_update_assisted_abandoned_diverged"},
         )
     if state == "in_progress":
-        attempts = int(tx.get("resolution_attempts") or 0) + 1
+        attempts = assisted_start_count(tx, worktree_snapshot_tree("HEAD")[0])
         if owner != "pause" and attempts > _ASSISTED_BOOT_ATTEMPT_CAP:
             ok, msg = rollback_managed_update_on_boot("assisted_resolution_expired")
             _log_supervisor({"type": "managed_update_assisted_expired", "ok": ok, "msg": msg})
@@ -1394,14 +1399,11 @@ def abort_orphaned_assisted_tx(
 
 
 def abandon_unapplied_replace(tx: Dict[str, Any], **event: Any) -> Dict[str, Any]:
-    """Disarm a replace that never moved HEAD off ``pre_update_sha`` (intent, then tx); earlier rescue/keep refs stay
-    and its attempt reads not_applied. A failed cleanup leaves the clear-only phase: bootstrap defers over it and boot
-    only retries the unlinks."""
+    """Keep rescue refs and disarm at the original HEAD, intent first. Boot retries only failed unlinks."""
     if not _g._clear_update_intent():
         mark_update_tx_gate_blocked(_ABANDON_INTENT_CLEANUP, cleanup_only=True)
         return {"finalized": False, "reason": "could not disarm replace replay"}
-    cleared = clear_update_tx()
-    if cleared is None:
+    if (cleared := clear_update_tx()) is None:
         return {"finalized": False, "reason": "bootstrap transition busy; replace marker retained"}
     if not cleared:
         mark_update_tx_gate_blocked("replace_abandon_tx_cleanup_failed", cleanup_only=True)
@@ -1412,8 +1414,7 @@ def abandon_unapplied_replace(tx: Dict[str, Any], **event: Any) -> Dict[str, Any
 
 def settle_replace_refusal(tx: dict, *, before_tree_effects: bool, cause: str, detail: str,
                            git_failure: Optional[dict] = None) -> Optional[dict]:
-    """Under the update lock (its door's or boot's), disarm only this replacement at its pinned base; held otherwise
-    (a reason, nothing touched). None leaves rollback in charge."""
+    """Under the update lock disarm only this attempt at its pinned base. None leaves rollback in charge."""
     status, live = read_update_tx_strict()
     keys = ("attempt_id", "pre_update_sha", "pre_update_branch", "target_sha", "strategy", "phase")
     if status != "valid" or any(not tx.get(key) or live.get(key) != tx[key] for key in keys):
@@ -1471,7 +1472,7 @@ def finalize_managed_update_on_boot(supervisor_ready: bool = True, *, boot_sourc
         if boot_source is not None and not _checkout.colab_boot_source_matches(*boot_source):
             _hold_assisted_boot({}, "The current Colab source did not match its launch witness", record=False)
             return {"finalized": False, "reason": "colab_boot_source_mismatch"}
-        result = _finalize_managed_update_locked(supervisor_ready)
+        result = with_rollback_disclosure(lambda: _finalize_managed_update_locked(supervisor_ready))
         if result.get("finalized") or result.get("reason") == "no pending update":
             _clear_assisted_hold({})
         if boot_source is not None and supervisor_ready:
@@ -1501,10 +1502,10 @@ def _finalize_managed_update_locked(supervisor_ready: bool) -> Dict[str, Any]:
             return {"finalized": False, "reason": "deferred_assisted_transaction_changed"}
     if status == "absent":
         return {"finalized": False, "reason": "no pending update"}
-    from ouroboros.deployment_policy import body_replacement_refusal
+    from ouroboros.deployment_policy import body_owner, body_replacement_refusal
 
-    if refusal := body_replacement_refusal():  # neither finalized nor rolled back here: the administrator's tree
-        return {"finalized": False, "reason": "managed_by_deployment", "message": refusal}
+    if refusal := body_replacement_refusal():  # neither finalized nor rolled back here: the body owner's tree
+        return {"finalized": False, "reason": body_owner(), "message": refusal}
     if status == "unreadable":
         _log_supervisor({"type": "managed_update_tx_corrupt_on_boot", "unreadable": True})
         return {"finalized": False, "reason": "unreadable tx marker — left for owner (fail closed)"}
@@ -1539,10 +1540,7 @@ def _finalize_managed_update_locked(supervisor_ready: bool) -> Dict[str, Any]:
             {"type": "managed_update_stash_recovered_on_boot"},
         )
     if phase == "stashing_local_work":
-        # Crash between the durable pre-stash marker and the merge apply:
-        # nothing was applied yet. Restore whatever the attempt stashed
-        # (the tx may predate the stash_sha write), then clear the marker —
-        # the owner simply retries the update.
+        # Nothing applied yet. Restore the stash even if the process died before writing its SHA.
         sha = str(tx.get("stash_sha") or "")
         if not sha:
             ok_lu, sha, _lu_error = lookup_update_stash(str(tx.get("attempt_id") or ""))
@@ -1559,9 +1557,16 @@ def _finalize_managed_update_locked(supervisor_ready: bool) -> Dict[str, Any]:
             {"finalized": False, "reason": "recovered pre-apply stash crash", **_observed(tx, "not_applied")},
             {"type": "managed_update_stash_recovered_on_boot"},
         )
-    from ouroboros.store_switch import refused_switch
-    if phase == "pending_boot_smoke" and refused_switch(_g.DRIVE_ROOT, "update_replace", tx.get("attempt_id")):
-        return settle_replace_refusal(tx, before_tree_effects=True, cause="switch_refused", detail="intent set aside unconsumed")
+    if phase in {"pending_boot_smoke", "applying_replace"} and tx.get("strategy") == "replace":
+        from ouroboros.store_switch import read_switch_intent, refused_switch
+        try:
+            refused = refused_switch(_g.DRIVE_ROOT, "update_replace", tx.get("attempt_id"), tx.get("target_sha"))
+            if not refused and read_switch_intent(_g.DRIVE_ROOT, strict=True) is not None:
+                return {"finalized": False, "reason": "replacement switch still pending"}
+        except (OSError, RecursionError) as exc:
+            return {"finalized": False, "reason": "could not verify replacement refusal or intent", "msg": str(exc)}
+        if refused:
+            return settle_replace_refusal(tx, before_tree_effects=True, cause="switch_refused", detail="intent set aside unconsumed")
     if phase == "pending_boot_smoke":
         return _rollback_incomplete(tx, _finalize_pending_boot_smoke(tx, supervisor_ready))
     if phase == "applying_replace":
@@ -1578,20 +1583,16 @@ def _finalize_managed_update_locked(supervisor_ready: bool) -> Dict[str, Any]:
         # This includes completed rollback crossing a process restart and a replace abandoned before
         # its tree (gate_blocked when 7.7 recorded it): bootstrap kept the files, so ONLY unlink
         # (that replace's intent first), never reset/reapply.
-        stash_note = (recorded_stash_note(str(tx.get("stash_sha") or ""), str(tx.get("gate_blocked_detail") or ""))
-                      if tx.get("gate_blocked_reason") == "rollback_restart_pending" else "")
+        saved = saved_rollback_disclosure(tx)
         cleared = clear_update_tx() if not abandoned_replace or _g._clear_update_intent() else False
         if cleared is True:
             _log_supervisor({"type": "managed_update_cleanup_retry_succeeded",
-                             "reason": str(tx.get("gate_blocked_reason") or ""), "stash_note": stash_note})
+                             "reason": str(tx.get("gate_blocked_reason") or ""), "stash_note": "", **saved})
             # Only a completed rollback's handoff means this restored process is the previous version.
-            return {"finalized": True, "reason": "marker cleanup retried",
-                    **({"stash_note": stash_note} if stash_note else {}),
-                    **_cleanup_observed(tx)}
+            return {"finalized": True, "reason": "marker cleanup retried", **saved, **_cleanup_observed(tx)}
         return {"finalized": False,
                 "reason": "bootstrap transition busy; marker cleanup deferred" if cleared is None
-                else "marker cleanup still failing",
-                **({"stash_note": stash_note} if stash_note else {})}
+                else "marker cleanup still failing", **saved}
     if phase == GATE_BLOCKED_PHASE:
         ok, msg = rollback_managed_update_on_boot(str(tx.get("gate_blocked_reason") or "boot_gate_recovery"))
         return _rollback_incomplete(tx, {"finalized": False, "rolled_back": ok, "msg": msg, "stash_note": msg})

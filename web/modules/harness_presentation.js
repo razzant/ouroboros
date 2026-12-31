@@ -14,6 +14,7 @@
 
 import { escapeHtmlAttr as escapeHtml, escapeHtmlText } from './utils.js';
 import { fmt, tx } from './i18n.js';
+import { errorWords } from './ui_primitives.js';
 
 export const HARNESS_MARKS = Object.freeze({
     codex: Object.freeze({
@@ -156,6 +157,28 @@ export const META_PART_SEPARATOR = ' \u00b7 ';
 
 export function joinMetaParts(parts) {
     return parts.filter(Boolean).join(META_PART_SEPARATOR);
+}
+
+/** Why something failed, as a value of a phrase (`fmt`): the server's sentence, marked as its, or the page's own words.
+ *  A line that holds nothing else is `errorWords` with its `authored` mark. */
+export const failureValue = (error) => {
+    const { text, authored } = errorWords(error, { authored: 'server' });
+    return { own: text, said: authored };
+};
+/** The same said now, for an outcome that carries its `message` as a plain string (settings_controls.js). */
+export const failureSentence = (error) => {
+    const { own, said } = failureValue(error);
+    return tx(own, '', { said });
+};
+
+/** `joinMetaParts` for a line where a part names an account, a key, an address or a model (`{ raw }`, shown as written):
+ *  one phrase, so the translation memory is asked for the page's words one by one and never for the names. A line of one
+ *  name alone is no phrase: the element that holds it is marked. `separator`: a space joins whole sentences the same way. */
+export function saidMetaParts(parts, separator = META_PART_SEPARATOR) {
+    const said = parts.filter((part) => (typeof part === 'string' ? part : part?.raw));
+    if (said.length < 2) return typeof said[0] === 'string' ? tx(said[0]) : said[0]?.raw || '';
+    return fmt(said.map((_, at) => `{part${at}}`).join(separator),
+        Object.fromEntries(said.map((part, at) => [`part${at}`, typeof part === 'string' ? { own: part } : part.raw])));
 }
 
 /** The source identity as elements: a static word stays translatable chrome, an owner's or product's
@@ -358,9 +381,21 @@ export function recordedCoordinator(evt) {
  *  never reflows when the card opens. Text-mode escaping keeps the markup equal to
  *  its serialization, which the meta line's no-op check compares, so a quote never
  *  forces a rebuild. `model` is the executor's own model fact (executorModelText),
- *  never the coordinating model: that one is a labelled row of the details. */
-export function executorIdentityMarkup(chip, { model = '' } = {}) {
+ *  never the coordinating model: that one is a labelled row of the details.
+ *  `face`: at the foot of a helper's own card (task_map_face.js) it reads as its row on the map does, the executor's mark
+ *  and the model less the word that mark says (`markedModel`), in the look a task's own model has. Who runs it in full,
+ *  `requested` and the whole identifier are its accessible name, its title and rows of the details; the label's phrase
+ *  (`last update`, `run failed`) changes what the owner may trust, so it follows the model. */
+export function executorIdentityMarkup(chip, { model = '', face = false } = {}) {
     if (!chip) return '';
+    if (face) {
+        const { label: name, path, viewBox } = harnessPresentation(chip.harness), said = escapeHtml(joinMetaParts([name, modelWords(model)]));
+        const head = name + META_PART_SEPARATOR, phrase = String(chip.label || '').startsWith(head) ? chip.label.slice(head.length) : '';
+        return joinMetaParts([`<span class="card-model-fact" role="img" aria-label="${said}" title="${said}"><span class="card-model-mark">`
+            + `<svg class="model-source-mark" viewBox="${viewBox}" fill="currentColor" aria-hidden="true" focusable="false"><path d="${path}"></path></svg></span>`
+            + `${escapeHtmlText(markedModel(model.model, name) || name)}</span>`,
+        phrase && `<span class="chat-live-meta-text">${escapeHtmlText(phrase)}</span>`]);
+    }
     const identity = `<span class="harness-chip chat-live-executor-chip" title="${escapeHtml(executorTitle(chip))}">`
         + harnessIdentityMarkup(chip.harness, { label: chip.label || '', className: 'chat-live-executor-identity' }) + '</span>';
     const words = modelWords(model);  // a fact with no model (`{model: ''}`) adds no part

@@ -126,7 +126,7 @@ def _work(name, room, task, *controls):
 
 def test_terminal_switches_rooms_uploads_bytes_and_replies_to_current_work(tmp_path):
     project = {"id": "notebook", "name": "Notebook", "chat_id": 53, "working_dir": "/synthetic/notebook",
-               "lifecycle": "active"}
+               "lifecycle": "active", "routing_generation": 7}
     with Gateway() as gateway:
         gateway.projects.append(project)
         gateway.row(1, "Main opening")
@@ -148,6 +148,8 @@ def test_terminal_switches_rooms_uploads_bytes_and_replies_to_current_work(tmp_p
             tty.send("1\r")
             connected = tty.expect(r"Connected to .*Project Notebook\.")
             tty.expect(r"›", after=connected)
+            assert _posts(gateway) == [("/api/projects/page", {"mode": "cli", "limit": 30})]
+            assert not any(path == "/api/projects?all=1" for _, path, _ in gateway.requests)
             assert "Ouroboros: Project opening" in tty.text
             assert "/synthetic/notebook" in tty.text
             gateway.push(gateway.live(gateway.row(1, "Main-only new arrival")))
@@ -363,5 +365,7 @@ def test_live_delivery_retires_the_active_retry_without_resending(tmp_path):
             _leave(tty)
     [(path, body)] = _posts(gateway)
     assert path == "/api/decisions" and body["decision_id"] == "quiz:answer-task:quiz-a" and body["comment"] == previous
-    assert sum(path == "/api/tasks/answer-task" for method, path, _ in gateway.requests if method == "GET") == 2
+    assert [path for method, path, _ in gateway.requests if method == "GET" and path.startswith("/api/tasks/")] == [
+        "/api/tasks/answer-task?quiz_id=quiz-a",
+    ] * 2
     assert not gateway.frames

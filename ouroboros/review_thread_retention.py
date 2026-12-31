@@ -359,10 +359,9 @@ def seat_threads(root: Any, document: Dict[str, Any], *, settled_only: bool = Fa
     """``review_threads`` and every thread a plan seat started in, and whether each start could be read. A session
     seat whose reply named no thread is looked up by its own operations (one keyed custody read each, its START holding
     the thread since before the POST), never by a scan. This names the task's material for this module and
-    ``owner_keep`` only: ``review_thread_id`` stays the reply's word that the thread answered, and only that word
-    continues into a next ask (``plan_delivery.last_answer_row``). An unreadable start is ``False``, never an absent
-    thread. ``settled_only`` leaves out a seat still pending: no pass can release its thread, and its settlement's
-    terminal write names the task again, so a seat whose custody was lost keeps nobody waiting."""
+    ``owner_keep`` only. ``review_thread_id`` names the answering thread; ``review_checking.next_turn_thread``
+    chooses the next ask. An unreadable start is ``False``, never an absent thread. ``settled_only`` skips pending
+    seats: no pass can release their threads, and settlement names the task again, so lost custody keeps nobody waiting."""
     from ouroboros.delegate_invocation import LEGACY_GAP, operation_record
 
     threads, complete = review_threads(document), True
@@ -453,19 +452,17 @@ def _queue_census(root: Any) -> Optional[set]:
 def _reviews_open(document: Dict[str, Any]) -> bool:
     """One member's own open review work: an operation pointer, or a plan participant pending or unresolved."""
     from ouroboros.obligations import review_collection_pending
-    from ouroboros.plan_record import collection_pending, unknown_outcome_asks
+    from ouroboros.plan_record import reply_pending
 
-    record = document.get("plan_record")
-    return bool(review_collection_pending(document) or collection_pending(record)
-                or (isinstance(record, dict) and unknown_outcome_asks(record)))
+    return review_collection_pending(document) or reply_pending(document.get("plan_record"))
 
 
 def _members_hold(root: Any, tree: str, task_id: str, document: Dict[str, Any]) -> str:
     """The whole tree, from its durable rows and the published queue (the cascade's own membership walk,
     strict): every member ended, a timeout-retried one through the retry its effective result follows, and
     none with open review work. Open review work is each row's derived collection facts, read for the whole
-    tree at once (``task_store.collection_flags``); only a row still underived is answered by its body. A row
-    that cannot be placed or read holds."""
+    tree at once (``task_store.collection_flags``); only a row still underived, or whose plan fact may be a
+    ledger debt alone, is answered by its body. A row that cannot be placed or read holds."""
     from ouroboros.task_status import SETTLED_STATUSES, load_effective_task_result
     from ouroboros.task_store import collection_flags, read_document
     from supervisor.terminal_delivery import _cascade_descendant_rows
@@ -486,10 +483,11 @@ def _members_hold(root: Any, tree: str, task_id: str, document: Dict[str, Any]) 
                 (load_effective_task_result(root, member, materialize_artifacts=False) or {}).get("status") or ""
         ) not in SETTLED_STATUSES:
             return "tree_unsettled"
-        if any(flags[member]):
+        review, plan = flags[member]
+        if review:
             return "review_open"
-        if None in flags[member]:  # underived: the body answers, as the derivation would
-            own = document if member == task_id else read_document(root, member)
+        if review is None or plan is not False:  # the body answers; a flagged row's is read again, DOCUMENT may be older
+            own = document if member == task_id and not plan else read_document(root, member)
             if not isinstance(own, dict) or not own:
                 return "tree_unresolved"
             if _reviews_open(own):

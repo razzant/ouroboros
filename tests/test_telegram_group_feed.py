@@ -918,39 +918,12 @@ def test_the_http_doors_carry_a_query_revision_and_a_local_server_s_absolute_pat
     assert [method for method, _form in server.calls].count("getFile") == 1
 
 
-class _Cursor:
-    def __init__(self):
-        self.offset, self.saved = 0, []
-
-    def is_replay(self, _update):
-        return False
-
-    def held_target(self, _update):
-        return None
-
-    def retire_target(self, _key):
-        pass
-
-    def remember_early(self, _update):
-        pass
-
-    def defer_group(self, _update, _period):
-        return False
-
-    def group_period(self, _update, period):
-        return period
-
-    def save(self, offset, handled):
-        self.offset = offset
-        self.saved.append((offset, list(handled)))
-
-
 class _Binding:
     def current(self, _generation):
         return True
 
 
-def test_a_group_update_bypasses_the_owner_authorizer_and_waits_in_the_early_phase(lib):
+def test_a_group_update_bypasses_the_owner_authorizer_and_waits_in_the_early_phase(lib, tmp_path):
     _feed, _api, poll = lib
     seen, authorized = [], []
 
@@ -964,14 +937,14 @@ def test_a_group_update_bypasses_the_owner_authorizer_and_waits_in_the_early_pha
     group_panic = _message("/panic", update_id=11)
     callback = {"update_id": 12, "callback_query": {"id": "q", "from": {"id": 77},
                                                     "message": {"chat": {"id": int(CHAT), "type": "supergroup"}}}}
-    cursor = _Cursor()
+    cursor = poll.PollCursor(tmp_path / "first.json", poll.CLOUD_BASE)
     _run(poll.handle_poll_batch(None, None, [_message(update_id=10), group_panic, callback], cursor, _Binding(), 1,
                                 "42", 20, "full_access", "en", authorize=authorize,
                                 is_panic=lambda update: "/panic" in json.dumps(update), on_message=None,
                                 on_callback=None, on_group=on_group))
     assert seen == [10, 11] and authorized == [12] and cursor.offset == 13
     seen.clear()
-    cursor = _Cursor()
+    cursor = poll.PollCursor(tmp_path / "second.json", poll.CLOUD_BASE)
     _run(poll.handle_poll_batch(None, None, [_message(update_id=20), group_panic], cursor, _Binding(), 1, "42", 0,
                                 "full_access", "en", authorize=authorize, is_panic=lambda update: True,
                                 on_message=None, on_callback=None, on_group=on_group))

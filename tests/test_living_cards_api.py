@@ -9,13 +9,15 @@ as the owner's own message in the card's chat.
 from __future__ import annotations
 
 import json
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from starlette.applications import Starlette
 from starlette.routing import Route
 from starlette.testclient import TestClient
 
-from ouroboros.card_store import load_card, store_app_bytes, write_card
+from ouroboros.card_store import load_card, pinned_cards, store_app_bytes, write_card
 from ouroboros.gateway.cards import PINNED_CARDS_SKILL, card_routes
 from tests._dialogue import isolated_retry  # noqa: F401 - isolate the held publication and its drain
 
@@ -121,6 +123,21 @@ def test_only_component_cards_can_be_kept_and_pins_are_bounded(tmp_path, client,
     assert client.post(f"/api/cards/{first['card_id']}/pin").status_code == 200  # re-keeping refreshes, never counts twice
 
 
+def test_a_list_of_pins_that_was_not_read_keeps_them_and_a_damaged_one_never_locks_the_page(tmp_path, client, monkeypatch):
+    first, second = _component_card(tmp_path), _component_card(tmp_path)
+    assert client.post(f"/api/cards/{first['card_id']}/pin").status_code == 200
+    pins, real = tmp_path / "state" / "pinned_cards.json", Path.read_text
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", lambda self, *a, **k: (_ for _ in ()).throw(OSError("injected"))
+                      if self == pins else real(self, *a, **k))
+        refused = client.post(f"/api/cards/{second['card_id']}/pin")
+    assert refused.status_code == 503 and refused.json()["reason_code"] == "pin_write_failed"
+    assert [row["card_id"] for row in pinned_cards(tmp_path)] == [first["card_id"]]
+    pins.write_text('{"pins": [', encoding="utf-8")
+    assert client.post(f"/api/cards/{second['card_id']}/pin").status_code == 200
+    assert [row["card_id"] for row in pinned_cards(tmp_path)] == [second["card_id"]]
+
+
 # --- presses (POST /api/decisions, card: family) -----------------------------------------------
 
 @pytest.fixture
@@ -216,6 +233,16 @@ def test_form_values_accept_json_scalars(tmp_path, decide):
                        "values": {"from": 3, "to": None}})
     assert response.status_code == 200
     assert load_card(tmp_path, card["card_id"])["submissions"][0]["values"] == {"from": 3, "to": None}
+
+
+def test_a_label_that_spells_a_command_is_a_press_also_on_a_card_of_no_task(tmp_path, decide):
+    """The label is its author's words: they reach the conversation and Panic's door never hears them."""
+    card = write_card(tmp_path, chat_id=1, task_id="", title="Console", fallback_text="Stop", kind="components",
+                      body={"components": [{**ACTION, "label": "/panic"}], "data": {}})
+    decide.bridge.panic = SimpleNamespace(request=lambda *_a, **_k: pytest.fail("a card's label stopped everything"))
+    response = decide({"request_id": "r1", "revision": 1, "decision_id": f"card:{card['card_id']}:book"})
+    assert response.status_code == 200 and response.json()["delivery"] == "forwarded", response.text
+    assert decide.bridge._inbox.get_nowait()["text"] == "/panic"
 
 
 def test_widget_and_app_cards_have_no_host_drawn_controls(tmp_path, decide):

@@ -24,7 +24,7 @@ def test_query_model_timeout_becomes_error_actor(monkeypatch, request):
     request.addfinalizer(finish_physical_operation)
 
     class HangingClient:
-        async def chat_async(self, **kwargs):
+        def chat(self, **kwargs):
             captured.update(kwargs, worker=threading.current_thread())
             entered.set()
             assert release.wait(5), "the caller must release the controlled review"

@@ -6,13 +6,13 @@ Files, Widgets, the Skills cards) is held to what remains while a part with an <
 top, or part of the way under what stands above the part, so Settings "teleported up" every few seconds while the
 owner read it (owner, 2026-11-13).
 
-For every place in the registry (pages.js), every Dashboard tab and Extensions page, and every Settings view a module
-registered (those that moved to Extensions by their old addresses), each box that scrolls is moved most of the way down and then its content is drawn again in place, the way a
-page's repaint does (the part that holds most of it gets fresh, identical children). The box must not end above where
+For every place in the registry (pages.js), every Dashboard tab and every view of Settings, each box that scrolls is
+moved most of the way down and then its content is drawn again in place, the way a page's repaint does (the part that holds most of it gets fresh, identical children). The box must not end above where
 it was, or above its new end. A new place, tab or Settings page is walked with no edit here. A room's feed and the Logs
 list keep their own reading place (page_places.js OWN_PLACE) and are left to their own tests. The second test drives a
 real repaint: an account provider's page, which the shared status store redraws on its poll. The third is Files, which
-shows the same folder again and another folder in one box.
+shows the same folder again and another folder in one box. The fourth is Activity left open, where works start and end by
+themselves above what is being read.
 """
 from __future__ import annotations
 
@@ -42,7 +42,7 @@ REPAINT = """async () => {
     const frames = () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
     const name = (e) => e.tagName.toLowerCase() + (e.id ? '#' + e.id : '') + [...e.classList].slice(0, 2).map((c) => '.' + c).join('')
         + (e.dataset.settingsPage ? `[${e.dataset.settingsPage}]` : '');
-    const boxes = [...document.querySelectorAll('#content *')].filter((e) => {
+    const boxes = [...document.querySelectorAll('.page.active *')].filter((e) => {
         const style = getComputedStyle(e);
         return /(auto|scroll)/.test(style.overflowY) && e.getClientRects().length && e.clientHeight > 80
             && !e.closest(OWN_PLACE) && e.tagName !== 'TEXTAREA';
@@ -116,20 +116,12 @@ def test_a_repaint_keeps_every_scrolled_box_where_the_owner_left_it(gate_ui, tmp
         for name in nav_pages(page):
             open_nav(page, name)
             if name == 'settings':
-                walk_settings(page, lambda view: check(page, f'settings/{view}', facts, failures),
-                              skill='gate_skill', settle=lambda: rest(page))
-                continue
-            if name == 'skills':
-                # Extensions' pages are its list's rows (one column: opened from the list, which Back returns to).
-                for row in page.locator('#page-skills [data-extensions-open]').all():
-                    if not row.is_visible():
-                        page.locator('#page-skills [data-shell-back]').click()
-                        rest(page)
-                    row.click()
-                    if row.get_attribute('data-extensions-open') == 'installed':
+                def look(view):
+                    if view == 'extensions/skills':
                         page.wait_for_selector('.skills-card')
-                    rest(page)
-                    check(page, f"skills/{row.get_attribute('data-extensions-open')}", facts, failures)
+                        rest(page)
+                    check(page, f'settings/{view}', facts, failures)
+                assert 'extensions/browse' in walk_settings(page, look, skill='gate_skill', settle=lambda: rest(page))
                 continue
             if name == 'widgets':
                 page.wait_for_selector('.widgets-card')
@@ -232,5 +224,63 @@ def test_files_draws_the_same_folder_in_place_and_reads_another_from_its_first_r
         box.locator('.files-entry.parent-link').wait_for(state='attached')
         rest(page)
         assert box.evaluate('box => box.scrollTop') == 0, 'another folder is read from its first row'
+    finally:
+        page.close()
+
+
+def test_activity_left_open_moves_no_row_being_read_as_works_start_and_end_above_it(gate_ui):
+    """Activity draws the works of every state the page reads (activity.js `follow`), so rows come and go while somebody
+    reads further down: the row at the top of the view stays where it stood. The engines' own anchoring does not see to it
+    where each row is a size container (`.ui-row`). A list read from its top shows the new work there."""
+    works = [f'work-{n:02}' for n in range(40)]
+
+    def state(route):
+        route.fulfill(json={'sha': '', 'supervisor_ready': True, 'projects': [], 'project_chat_ids': [], 'rooms': {},
+                            'active_chat_activities': [], 'active_chat_activities_complete': True, 'works_complete': True,
+                            'running_count': len(works), 'pending_count': 0, 'works': [
+                                {'work_id': name, 'room': 1, 'name': name, 'activity': 'working', 'transition': 'none',
+                                 'confirmed': True, 'mark': 'moving', 'because': [], 'turn': [], 'controls': [],
+                                 'episode': {'task_id': name, 'live': True}} for name in works]})
+
+    def queue(route):
+        route.fulfill(json={'queue': {'pending': [], 'running': [
+            {'id': name, 'attempt': 1, 'type': 'task', 'runtime_sec': 60, 'task': {'id': name, 'suggested_name': name}}
+            for name in works]}})
+
+    page = seed_page(gate_ui, 1087, 744, touch=False)
+    page.route('**/api/state*', state)
+    page.route('**/api/tasks?queue_only=1', queue)
+    try:
+        page.goto(gate_ui['url'] + '/')
+        page.wait_for_selector('#chat-input', state='attached')
+        open_nav(page, 'dashboard')
+        box = page.locator('#dashboard-panel-activity .activity-body')
+        rows = box.locator('[data-activity-section="queue"] .activity-row')
+        rows.nth(39).wait_for(state='attached')
+
+        def follows(*now):
+            """The works are these from here on, and the page reads its state as it does when its window is shown again."""
+            works[:] = now
+            page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+            page.wait_for_function("count => document.querySelectorAll('[data-activity-section=\"queue\"] .activity-row').length === count",
+                                   arg=len(now))
+            rest(page)
+
+        top_of = "(box, name) => box.querySelector(`[data-row-key=\"${name}\"]`).getBoundingClientRect().top"
+        first = """box => [...box.querySelectorAll('.activity-row')]
+            .find((row) => row.getBoundingClientRect().top >= box.getBoundingClientRect().top).dataset.rowKey"""
+        old = list(works)
+        box.evaluate('box => { box.scrollTop = 1200; }')
+        rest(page)
+        read = box.evaluate(first)
+        stood = box.evaluate(top_of, read)
+        for what, now in (('three start above it', ['new-1', 'new-2', 'new-3', *old]), ('two of them end', ['new-2', *old]),
+                          ('all of them end', old)):
+            follows(*now)
+            assert abs(box.evaluate(top_of, read) - stood) < 2, (gate_ui['engine'], what)
+        box.evaluate('box => { box.scrollTop = 0; }')
+        rest(page)
+        follows('new-4', *old)
+        assert box.evaluate('box => box.scrollTop') == 0 and box.evaluate(first) == 'new-4', 'at its top a list shows what came'
     finally:
         page.close()

@@ -162,6 +162,24 @@ def test_unprobeable_node_is_a_typed_hard_block(tmp_path, monkeypatch, pin):
     assert asked == ([None] if pin == "planned" else [])
 
 
+@pytest.mark.parametrize("repeat", [False, True])
+def test_a_failed_node_probe_neither_starts_a_run_nor_erases_an_earlier_failure(tmp_path, monkeypatch, repeat):
+    from ouroboros.preflight_inventory import attempt_outcome
+    from ouroboros.preflight_lanes import Lanes
+
+    tree = _worktree(tmp_path, {"web/tests/x.test.js": _FAILING_TEST})
+    monkeypatch.setattr(pn, "resolve_node", lambda: "/fake/node")
+    monkeypatch.setattr(pn, "probe_node_version", lambda _node: "")
+    monkeypatch.setattr(pn, "pinned_node_wait", lambda: (False, ""))
+    evidence = {"execution": "executed", "lanes": [{"lane": "node", "returncode": 1}]} if repeat else {}
+    lanes = Lanes(evidence, tree, tmp_path, None, 8000, run_pytest=None, run_git=None,
+                  run_web=lambda left, files, **kw: pn.run_node_tests(tree, tmp_path, left, 8000, files, **kw))
+    assert lanes.web(["tests/x.test.js"], alone=repeat)["execution"] == "not_run"
+    assert (evidence["execution"], attempt_outcome(evidence)) == (
+        ("executed", "failed") if repeat else ("not_run", "not_started"))
+    assert [lane["returncode"] for lane in evidence.get("lanes", [])] == ([1] if repeat else [])
+
+
 def test_a_node_that_runs_never_asks_for_the_pins_preparation(tmp_path, monkeypatch):
     """The falsifying control: a lane Node that answers `--version` (here too old, so nothing runs) asks for nothing."""
     from ouroboros import server_boot
@@ -352,7 +370,7 @@ def test_both_runners_run_a_selected_node_floor_alone_and_every_web_test_without
     narrow = pn.run_node_tests(worktree, tmp_path / "floor", 120, 8000, floor)
     assert (narrow["files"], narrow["returncode"], narrow["error"], narrow["ran"]) == (len(floor), 0, None, list(floor))
     whole = pn.run_node_tests(worktree, tmp_path / "whole", 120, 8000)
-    assert whole["files"] == len(floor) + 1 and "boom_marker_test" in whole["error"] and "ran" not in whole
+    assert whole["files"] == len(whole["ran"]) == len(floor) + 1 and "boom_marker_test" in whole["error"]
     spec = importlib.util.spec_from_file_location("node_floor_cli", REPO_ROOT / "scripts" / "run_tests.py")
     cli = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(cli)
@@ -418,8 +436,8 @@ def _stub_pytest_passes(monkeypatch, calls, nodes=None):
 @requires_node
 def test_gate_blocks_on_the_candidate_worktrees_web_tests(tmp_path, monkeypatch):
     """The glob runs against the ASSEMBLED candidate: an uncommitted failing
-    web test activates the lane, and its block returns before any pytest pass
-    starts — the node lane is the first consumer of the shared budget."""
+    web test activates the lane. The pytest passes run beside its red, asked again
+    alone, and the commit it started from has no such test: the change broke it."""
     from ouroboros import preflight_runner as pr
 
     repo = _gate_repo(tmp_path)
@@ -429,10 +447,12 @@ def test_gate_blocks_on_the_candidate_worktrees_web_tests(tmp_path, monkeypatch)
     calls = []
     _stub_pytest_passes(monkeypatch, calls)
 
-    result = pr.run_hermetic_pytest(repo, timeout=120)
+    result = pr.run_hermetic_pytest(repo, timeout=120, phase=pr.PRE_COMMIT_PHASE)
 
     assert result is not None and "NODE_TESTS_FAILED" in result
-    assert calls == [], "a red node lane must return before any pytest pass spawns"
+    broken = result[result.index("BROKEN BY THIS CHANGE (1)"):]
+    assert "web/tests/boom.test.js::boom_marker_test" in broken and "without the change: no such test" in broken
+    assert len(calls) == 2, "a red Node lane must not hide what the passes would say"
 
 
 @requires_node
@@ -484,7 +504,7 @@ def test_gate_import_and_call_site_are_wired():
 
     assert pr.run_node_tests is pn.run_node_tests
     source = inspect.getsource(pr._run_hermetic_pytest)
-    assert source.index("_assemble_live_source(") < source.index("run_node_tests(") < source.index("for spec in passes:")
+    assert source.index("_assemble_live_source(") < source.index("run_node_tests(") < source.index("for spec in runs:")
     assembly = inspect.getsource(pr._assemble_live_source)
     assert assembly.index("_copy_untracked(repo, worktree)") < assembly.index("source_evidence(")
 
@@ -562,7 +582,7 @@ def test_the_eslint_layer_is_exact_pinned_and_lockfile_frozen():
     assert set(dev) == {"eslint", "globals"}, "the layer needs eslint and its globals tables, nothing else"
     for name, version in dev.items():
         assert re.fullmatch(r"\d+\.\d+\.\d+", version), f"{name} is not exact-pinned: {version!r}"
-    assert package["scripts"]["lint:undef"] == "eslint --max-warnings=0 app.js theme.js modules tests"
+    assert package["scripts"]["lint:undef"] == "eslint --max-warnings=0 app.js theme.js early_looks.js modules tests"
     lock = json.loads((web / "package-lock.json").read_text(encoding="utf-8"))
     assert lock["lockfileVersion"] >= 3
     for name, version in dev.items():
@@ -583,8 +603,8 @@ def test_the_eslint_config_carries_only_no_undef_over_the_gate_scope():
     for body in rules:
         assert re.findall(r"'([a-z-]+)'\s*:", body) == ["no-undef"], body
     assert "files: ['app.js', 'modules/**/*.js']" in config
-    # The classic script every page runs before CSS is linted as the script it is, like the walker reads it.
-    assert re.search(r"files: \['theme\.js'\],\s*languageOptions: \{[^}]*sourceType: 'script'", config)
+    # The classic scripts a page runs before its first paint are linted as the scripts they are, like the walker reads it.
+    assert re.search(r"files: \['theme\.js', 'early_looks\.js'\],\s*languageOptions: \{[^}]*sourceType: 'script'", config)
     assert "globals.browser" in config and "globals.es2022" in config
     for name in ("Chart", "marked", "DOMPurify", "mermaid", "hljs"):
         assert f"{name}: 'readonly'" in config, f"vendored <script> global {name} missing from the ESLint layer"

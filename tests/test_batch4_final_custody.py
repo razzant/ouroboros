@@ -22,6 +22,7 @@ from tests.test_batch4_repair_compositions import _running
     ("knowledge_list", {"scope": "invalid"}),
     ("journal_read", {}),
     ("workpad_read", {}),
+    ("memory_read", {"room_id": "1", "rows": True, "from": "no address"}),
     ("get_task_result", {"task_id": "absent"}),
     ("peek_task", {"task_id": "absent", "view": "invalid"}),
 ])

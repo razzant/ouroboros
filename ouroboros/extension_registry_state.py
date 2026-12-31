@@ -22,6 +22,8 @@ from dataclasses import dataclass, field
 from types import ModuleType
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
+from ouroboros.skill_token import pinned_tool_settings
+
 log = logging.getLogger(__name__)
 
 
@@ -36,6 +38,8 @@ class _ExtensionRegistrations:
     settings_sections: List[str] = field(default_factory=list)
     realtime_providers: List[str] = field(default_factory=list)
     conversation_features: List[str] = field(default_factory=list)
+    model_routers: List[str] = field(default_factory=list)
+    search_adapters: List[str] = field(default_factory=list)
     unload_callbacks: List[Callable[[], Any]] = field(default_factory=list)
     event_subscriptions: List[str] = field(default_factory=list)
     companion_names: List[str] = field(default_factory=list)
@@ -145,6 +149,8 @@ class _StagedRegistrations:
     settings_sections: Dict[str, Any] = field(default_factory=dict)
     realtime_providers: Dict[str, Any] = field(default_factory=dict)
     conversation_features: Dict[str, Any] = field(default_factory=dict)
+    model_routers: Dict[str, Any] = field(default_factory=dict)
+    search_adapters: Dict[str, Any] = field(default_factory=dict)
     unload_callbacks: List[Callable[[], Any]] = field(default_factory=list)
     event_subscriptions: List["_StagedEventSubscription"] = field(default_factory=list)
     companion_names: List[str] = field(default_factory=list)
@@ -182,7 +188,6 @@ class _PluginAPIConfig:
     companion_processes: Sequence[Dict[str, Any]] | None = None
     skill_dir: pathlib.Path | None = None
     runtime_skill_dir: pathlib.Path | None = None
-    dependency_site_dirs_enabled: bool = False
     # ABI-1: negotiated PluginAPI generation served to this extension
     # ("" -> the loader's negotiation default for grandfathered payloads).
     plugin_api_generation: str = ""
@@ -207,6 +212,8 @@ _ui_tabs: Dict[str, Any] = {}          # {"<skill>:<tab_id>": tab_spec}
 _settings_sections: Dict[str, Any] = {}
 _realtime_providers: Dict[str, Any] = {}
 _conversation_features: Dict[str, Any] = {}
+_model_routers: Dict[str, Any] = {}    # {"<skill>:<name>": router_spec} (PluginAPI 2.8)
+_search_adapters: Dict[str, Any] = {}  # {tool name: the ``web_search_provider`` block's adapter}, in no tool list
 
 # The surface kinds, each naming the field that carries it on a staged
 # snapshot AND on a published bundle, its live registry, and the word used in
@@ -221,12 +228,15 @@ SURFACE_KINDS: Sequence[tuple[str, Dict[str, Any], str]] = (
     ("settings_sections", _settings_sections, "settings section"),
     ("realtime_providers", _realtime_providers, "realtime provider"),
     ("conversation_features", _conversation_features, "conversation feature"),
+    ("model_routers", _model_routers, "model router"),
+    ("search_adapters", _search_adapters, "tool"),
 )
 
 # Dispatch surfaces: a physical call arrives on these, so each descriptor is
 # stamped with the publication that owns it. UI kinds are read as a snapshot
 # and carry no per-surface provenance.
-DISPATCH_SURFACE_KINDS = frozenset({"tools", "routes", "ws_handlers", "realtime_providers", "conversation_features"})
+DISPATCH_SURFACE_KINDS = frozenset({"tools", "routes", "ws_handlers", "realtime_providers", "conversation_features",
+                                    "model_routers", "search_adapters"})
 
 
 def record_load_failure(name: str, skill: Any, error: str) -> None:
@@ -372,13 +382,19 @@ def live_widget_route_generation(skill: str, tab_id: str) -> Optional[str]:
         return str(bundle.generation_digest or "") or None
 
 
+def _public_contributions() -> List[Dict[str, Any]]:
+    """Caller holds ``_lock``. The published rows a UI may read: a skill's search row, with the address it declares,
+    stays with its internal readers (``extension_liveness.live_providers``)."""
+    return copy.deepcopy([
+        entry for name, bundle in sorted(_extensions.items()) if name not in _unloading
+        for entry in bundle.contributions if entry.get("provides") != "web_search"
+    ])
+
+
 def live_contribution_projection() -> List[Dict[str, Any]]:
     """Entries and revisions from the same publication, detached under one lock."""
     with _lock:
-        return copy.deepcopy([
-            entry for name, bundle in sorted(_extensions.items())
-            if name not in _unloading for entry in bundle.contributions
-        ])
+        return _public_contributions()
 
 
 def published_widget_titles() -> Dict[str, tuple[str, str, List[str]]]:
@@ -496,6 +512,14 @@ def reviewed_declaration_locked(name: str, bundle: Optional[_ExtensionRegistrati
                         "skill_dir": str(getattr(bundle, "skill_dir", "") or "")}}
 
 
+def _called_search_adapter(name: str) -> Optional[Dict[str, Any]]:
+    """A skill's search adapter exists only for the call built-in web_search makes to that skill (``pinned_settings``)
+    and in that call's child process; any other lookup answers as for an unknown tool."""
+    raw = _search_adapters.get(name)
+    child = os.environ.get("OUROBOROS_EXTENSION_PROCESS_CHILD") == "1"
+    return raw if raw and (child or pinned_tool_settings(name) is not None) else None
+
+
 def get_tool_with_generation(name: str) -> tuple[Optional[Dict[str, Any]], str]:
     """Detached tool descriptor plus the generation digest it dispatches
     against, read under ONE ``_lock`` hold (ABI-9).
@@ -509,10 +533,13 @@ def get_tool_with_generation(name: str) -> tuple[Optional[Dict[str, Any]], str]:
     later publication changes only later reads. Returns ``(None, "")`` for an
     unknown surface."""
     with _lock:
-        raw = _tools.get(str(name or ""))
+        adapter = _called_search_adapter(str(name or ""))
+        raw = _tools.get(str(name or "")) or adapter
         if not raw:
             return None, ""
         tool = dict(raw)
+        if raw is adapter:
+            tool["internal_search_adapter"] = True
         bundle = _extensions.get(str(tool.get("skill") or ""))
         digest = str(tool.get("extension_generation") or "")
         if not digest:
@@ -614,25 +641,27 @@ def live_call_work_lease(*specs: Dict[str, Any]):
     from ouroboros.contracts.realtime import RealtimeSetupError
     from ouroboros.skill_grant_follow import installation_token
 
+    changed = "{skill} changed before the call could start. Try again."
     publications = {}
     with _lock:
         for spec in specs:
             name, generation = spec["skill"], spec["extension_generation"]
             bundle = _extensions.get(name)
             if bundle is None or name in _unloading or bundle.generation_digest != generation:
-                raise RealtimeSetupError("skill_changed", f"{name} changed before the call could start. Try again.")
+                raise RealtimeSetupError.closed("skill_changed", changed, skill=name)
             if not bundle.api_instances:
-                raise RealtimeSetupError("live_coordination_unavailable", f"Cannot identify {name}'s installation.")
+                raise RealtimeSetupError.closed("live_coordination_unavailable", "Cannot identify {skill}'s installation.",
+                                                skill=name)
             publications[name] = (bundle.api_instances[0]._drive_root, bundle.skill_dir, bundle.installation)
     with ExitStack() as leases:
         for name, (drive, directory, installation) in publications.items():
             if refusal := leases.enter_context(skill_use_lease(drive, name)):
-                detail = (f"{name} is being replaced. Try again when the replacement finishes."
-                          if refusal == "skill_replacement_in_progress" else f"Cannot coordinate live work for {name}.")
-                raise RealtimeSetupError(refusal, detail)
+                template = ("{skill} is being replaced. Try again when the replacement finishes."
+                            if refusal == "skill_replacement_in_progress" else "Cannot coordinate live work for {skill}.")
+                raise RealtimeSetupError.closed(refusal, template, skill=name)
             # A worker may already have landed the new folder before the server sees its reconcile request.
             if installation and installation_token(drive, name, directory) != installation:
-                raise RealtimeSetupError("skill_changed", f"{name} changed before the call could start. Try again.")
+                raise RealtimeSetupError.closed("skill_changed", changed, skill=name)
         yield
 
 
@@ -682,14 +711,14 @@ def snapshot() -> Dict[str, Any]:
     """Return a read-only snapshot of live extension surfaces."""
     with _lock:
         return {
-            "contributions": [copy.deepcopy(entry) for name, bundle in sorted(_extensions.items())
-                              if name not in _unloading for entry in bundle.contributions],
+            "contributions": _public_contributions(),
             "extensions": sorted(_extensions.keys()),
             "tools": sorted(_tools.keys()),
             "routes": sorted(_routes.keys()),
             "ws_handlers": sorted(_ws_handlers.keys()),
             "realtime_providers": sorted(_realtime_providers.keys()),
             "conversation_features": sorted(_conversation_features.keys()),
+            "model_routers": sorted(_model_routers.keys()),
             "ui_tabs": [
                 dict(copy.deepcopy(value), key=key)
                 for key, value in sorted(_ui_tabs.items())

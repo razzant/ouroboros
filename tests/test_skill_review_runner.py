@@ -178,6 +178,76 @@ def test_blocking_review_lifecycle_uses_single_progress_card(tmp_path, monkeypat
     assert not any(kwargs.get("task_id") in {"skill_lifecycle_review", "api_skill_review"} for _args, kwargs in sent)
 
 
+@pytest.mark.parametrize("control", ["open", "pause", "end"])
+def test_skill_review_setup_keeps_the_callers_launch_gate(tmp_path, monkeypatch, control):
+    """A fresh catalog after package setup belongs to the tool, even on a reused verdict."""
+    from contextlib import nullcontext
+    from ouroboros import extension_process_runner as child, owner_pause, tool_custody
+    from ouroboros.skill_loader import save_enabled
+    from ouroboros.task_results import load_task_result, write_task_result
+    from ouroboros.tools.tool_context import ToolContext
+
+    _reset_queue()
+    skill = _build_extension(tmp_path / "checkout", "alpha")
+    digest = compute_content_hash(skill, manifest_entry="plugin.py")
+    save_enabled(tmp_path, "alpha", True)
+    save_review_state(tmp_path, "alpha", SkillReviewState(status="clean", content_hash=digest))
+    write_task_result(tmp_path, "root", "running")
+    write_task_result(tmp_path, "member", "running", root_task_id="root")
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path / "local", task_id="member", task_lifecycle_bound=True,
+                      task_metadata={"budget_drive_root": str(tmp_path), "root_task_id": "root"})
+    started, ended = [], None
+
+    def claims():
+        return load_task_result(tmp_path, "member", strict=True).get("launch_handoffs", {})
+
+    def review(_ctx, name):
+        assert not tool_custody.invocation_binding()
+        return SkillReviewOutcome(skill_name=name, status="clean", content_hash=digest, reused=True)
+
+    def dependencies(*args, **kwargs):
+        nonlocal ended
+        if control == "pause":
+            owner_pause.install_fence(tmp_path, "root", request_id="during-deps")
+        elif control == "end":
+            ended = "owner_end"
+        return "installed", ""
+
+    def reconcile(name, drive, *_args, **kwargs):
+        with child._child_process({"mode": "catalog", "skill_name": name}, skill_dir=skill,
+                                  drive_root=drive, repo_dir=tmp_path, env={}):
+            started.append((tool_custody.invocation_binding(), claims()))
+        return {"action": "extension_loaded"}
+
+    monkeypatch.setattr("supervisor.message_bus.send_with_budget", lambda *a, **kw: None)
+    monkeypatch.setattr("ouroboros.skill_dependencies.ensure_skill_dependencies", dependencies)
+    monkeypatch.setattr("ouroboros.extension_loader.reconcile_extension", reconcile)
+    monkeypatch.setattr(child, "tracked_start", lambda: nullcontext(lambda proc: None))
+    monkeypatch.setattr(child, "contained_popen", lambda *a, **kw: SimpleNamespace(
+        poll=lambda: 0, stdin=None, stdout=None, stderr=None))
+    monkeypatch.setattr(child, "retire_tracked", lambda *a, **kw: None)
+    monkeypatch.setattr(child, "_kill_process_group", lambda *a, **kw: pytest.fail("unexpected process cleanup"))
+
+    call = owner_pause.call_end_reader(ctx, lambda: ended) if control == "end" else nullcontext()
+    with call, owner_pause.tool_handoff(ctx, "skill_review"):
+        binding = tool_custody.invocation_binding()
+        result = owner_pause.run_tool_handler(ctx, run_skill_review_lifecycle_blocking, ctx, "alpha",
+                                              review_impl=review, repo_path=str(skill.parent))
+        assert result["deps_status"] == "installed" and result["status"] == "clean"
+        assert not claims()[binding["launch_operation_id"]].get("external_pending")
+    assert not claims()
+    if control == "open":
+        [(owner, live)] = started
+        assert owner == binding and result["extension_action"] == "extension_loaded"
+        assert list(live[binding["launch_operation_id"]]["external_pending"].values()) == ["extension_process"]
+    else:
+        assert not started
+        if control == "pause":
+            assert result["extension_load_error"] == "OwnerPauseRefused: owner_pause"
+        else:
+            assert "owner_end" in result["extension_load_error"]
+
+
 def test_review_lifecycle_installs_deps_after_warnings(tmp_path, monkeypatch):
     _reset_queue()
     deps_calls = []
@@ -996,6 +1066,58 @@ def test_skill_review_ui_projection_is_group_scoped_bounded_and_sanitized(tmp_pa
     # The ten-row window is a disclosed bound: 12 group rows minus 10 shown.
     # The foreign-group row must not count into the omitted number.
     assert projection["history_omitted"] == 2
+
+
+def test_a_review_job_record_that_was_not_read_starts_no_second_review_and_costs_only_its_own_skill(tmp_path, monkeypatch):
+    """Not read: another process may be paying for that very review. A damaged record names nobody, so a review can
+    still start; an end nobody could record says why; and the other skills' dead jobs are settled all the same."""
+    import json
+    from pathlib import Path
+
+    from ouroboros import skill_review_runner as runner
+    from ouroboros.skill_lifecycle_queue import LifecycleJob
+    from ouroboros.utils import atomic_write_json
+
+    monkeypatch.setattr(runner, "_pid_alive", lambda _pid: False)
+    paths = {skill: runner.review_job_state_path(tmp_path, skill) for skill in ("alpha", "beta")}
+    for skill, path in paths.items():
+        atomic_write_json(path, {"status": "running", "skill": skill, "content_hash": "h", "job_id": f"{skill}-dead", "pid": 1})
+    before, real = paths["alpha"].read_bytes(), Path.read_text
+    provenance = {"group_id": "manual:alpha", "source": "skills", "task_id": "t", "root_task_id": "", "chat_id": 0}
+    job, clock = LifecycleJob(id="new-job", kind="review", target="alpha"), {}
+    job.status = "running"
+
+    def events():
+        return [json.loads(line) for line in (tmp_path / "logs" / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+
+    def not_read(patch):
+        patch.setattr(Path, "read_text", lambda self, *a, **k: (_ for _ in ()).throw(OSError("injected"))
+                      if self == paths["alpha"] else real(self, *a, **k))
+
+    with monkeypatch.context() as patch:
+        not_read(patch)
+        with pytest.raises(OSError, match="injected"):
+            runner._on_started(tmp_path, "alpha", "h", clock, provenance)(job)
+        assert paths["alpha"].read_bytes() == before
+        runner.reconcile_stale_review_jobs(tmp_path)
+    assert json.loads(paths["beta"].read_bytes())["status"] == "interrupted"
+    paths["alpha"].write_text('{"status": "runn', encoding="utf-8")
+    runner._on_started(tmp_path, "alpha", "h", clock, provenance)(job)
+    assert json.loads(paths["alpha"].read_bytes())["job_id"] == "new-job"
+    assert runner._can_persist_review_outcome(tmp_path, "alpha", "h", expected_job_id="new-job")
+    with monkeypatch.context() as patch:
+        not_read(patch)  # another job may own these bytes by now: no verdict and no grant on a guess
+        assert not runner._can_persist_review_outcome(tmp_path, "alpha", "h", expected_job_id="new-job")
+    whole = paths["alpha"].read_bytes()
+    paths["alpha"].write_bytes(whole[:20])  # nor on a record that no longer says
+    assert not runner._can_persist_review_outcome(tmp_path, "alpha", "h", expected_job_id="new-job")
+    paths["alpha"].write_bytes(whole)
+    with monkeypatch.context() as patch:
+        not_read(patch)
+        job.status = "completed"
+        runner._on_finished(tmp_path, "alpha", "h", clock)(job, None, None)
+    said = [row["reason"] for row in events() if row["type"] == "skill_review_finish_skipped"]
+    assert len(said) == 1 and "could not be updated: injected" in said[0]
 
 
 def test_cancel_and_timeout_each_write_one_idempotent_terminal_row(tmp_path):

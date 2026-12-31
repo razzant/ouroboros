@@ -25,7 +25,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from ouroboros.project_dialogue import build_owner_message_ref
-from tests._task_map_shared import pick_on_map
+from tests._task_map_shared import pick_on_map, read_root
 from tests._work_projection_shared import with_work_fields
 from tests.ui_console_errors import PageErrors
 
@@ -88,10 +88,10 @@ def _log(task_id, kind, ts, **extra):
     return ("log", {"chat_id": 1, "data": {"type": kind, "task_id": task_id, "ts": ts, **extra}})
 
 
-def _done(task_id, ts, status="completed", **extra):
+def _done(task_id, ts, status="completed", axes=None, **extra):
     return _log(task_id, "task_done", ts, status=status, task_terminal_status=status,
-                outcome_axes={"lifecycle": {"status": status}, "execution": {"status": "ok" if status == "completed" else "failed"}},
-                **extra)
+                outcome_axes={"lifecycle": {"status": status},
+                              "execution": {"status": "ok" if status == "completed" else "failed"}, **(axes or {})}, **extra)
 
 
 def _ended(task_id, ts, **extra):
@@ -179,7 +179,7 @@ ROOT_FACTS = """id => {
     // The root's subagent map (task_map.js): on a wide card its open fork stands in the head beside the status row, the
     // words flowing around it, else under the foot; its Team door is the first of the root's commands. Its band stands
     // beside the fork as the words' column (`footBeside`) where the fork overhangs the head by more than that door.
-    const map = card.querySelector(':scope > .task-map, :scope > .chat-live-summary-button > .task-map');
+    const map = card.querySelector(`.task-map[data-map-for="${id}"]`);
     const door = card.querySelector(`[data-team="${id}"]`), row = head.querySelector(':scope > .chat-live-summary').getBoundingClientRect();
     const beside = card.dataset.taskMap === 'fork' && Boolean(map?.getClientRects().length) && map.parentElement === head
         && map.getBoundingClientRect().left >= row.right - 1;
@@ -491,8 +491,8 @@ def test_root_cards_compose_head_whole_text_and_one_foot_band(engine, theme, wid
         assert work["title"] == WORK_TITLE and work["line"] == WORK_LINE, work
         # Beside its open map the root's line keeps the work's facts; its money stands in its Details (below).
         assert work["meta"] == "model-bravo-5.5 · 12m 0s · 18 tool calls" and work["beside"] == (width > 600), work
-        # Children stand on the root's map and carry no root control and no clock of a root. Picked, a child is read
-        # under the map in its own card, which keeps a child's identity row, never past the card's edge (DESIGN §5).
+        # Children stand on the root's map and carry no root control and no clock of a root. Picked, a child is read in
+        # its own card in the root's place, its name on its own line under its state, never past the card's edge (DESIGN §5).
         assert [kid["role"] for kid in work["kids"]] == [LONG_ROLE, "Независимая проверка расчётов"], work
         assert work["map"]["open"] and set(work["map"]["nodes"]) >= {kid["id"] for kid in work["kids"]}, work["map"]
         for kid in work["kids"]:
@@ -500,7 +500,9 @@ def test_root_cards_compose_head_whole_text_and_one_foot_band(engine, theme, wid
             _pick(page, kid["id"])
             read = {each["id"]: each for each in room["facts"]("w-root")["kids"]}[kid["id"]]
             assert read["place"] == "plate" and read["sideBox"]["r"] <= read["box"]["r"] + 0.5, read
-            assert abs(read["titleBox"]["t"] - read["chipBox"]["t"]) <= 4 and read["titleBox"]["r"] <= read["box"]["r"], read
+            assert read["titleBox"]["t"] >= read["chipBox"]["b"] and read["titleBox"]["r"] <= read["box"]["r"], read
+        page.keyboard.press("Escape")   # the root's own words again
+        _settle(page)
         if coarse:  # before any screenshot: Chromium's element capture resets the touch emulation
             hits = page.evaluate(FINGER_TARGETS, "w-root")
             assert hits["coarse"] and hits["overlaps"] == [], hits
@@ -508,7 +510,7 @@ def test_root_cards_compose_head_whole_text_and_one_foot_band(engine, theme, wid
         if shot:
             page.locator('#chat-messages > .chat-live-card[data-task-id="w-root"]').screenshot(path=shot)
 
-        # Reviews and Details open independently, after the foot and before the children, moving no node.
+        # Reviews and Details open independently, after the foot, moving no node; at home no child's card takes room.
         card = page.locator('#chat-messages > .chat-live-card[data-task-id="w-root"]')
         page.evaluate("""() => { const card = document.querySelector('#chat-messages > .chat-live-card[data-task-id="w-root"]');
             [...card.querySelectorAll('*')].forEach((node, index) => { node.__b = index; }); }""")
@@ -519,14 +521,14 @@ def test_root_cards_compose_head_whole_text_and_one_foot_band(engine, theme, wid
             const r = (sel) => card.querySelector(sel)?.getBoundingClientRect();
             return {foot: r(':scope > .chat-live-foot').bottom, reviews: r(':scope > [data-live-reviews-host] [data-review-section]')?.top,
                 details: r(':scope > .chat-live-details')?.top, kids: r(':scope > .chat-subagents')?.top,
-                reviewsBottom: r(':scope > [data-live-reviews-host]')?.bottom, notesBottom: r(':scope > .chat-live-timeline')?.bottom,
+                reviewsBottom: r(':scope > [data-live-reviews-host]')?.bottom,
                 cost: [...card.querySelectorAll(':scope > .chat-live-details [data-live-facts] > .chat-live-fact')]
                     .find((fact) => fact.querySelector('dt')?.textContent === 'Cost')?.querySelector('dd')?.textContent || '',
                 // A fork standing in the head paints its own rows and curves.
                 kept: [...card.querySelectorAll(':scope > .chat-live-summary-button *, :scope > .chat-live-foot *')]
                     .every((node) => node.__b !== undefined || node.closest('.task-map'))}; }""")
         assert opened["reviews"] >= opened["foot"] - 1 and opened["details"] >= opened["reviewsBottom"] - 1, opened
-        assert opened["kids"] >= opened["notesBottom"] - 1 and opened["kept"] and opened["cost"] == "Tracked: $0.42", opened
+        assert opened["kids"] == 0 and opened["kept"] and opened["cost"] == "Tracked: $0.42", opened
         assert card.locator(":scope > .chat-live-summary-button [data-live-review-summary]").get_attribute("aria-expanded") == "true"
         assert card.get_attribute("data-expanded") == "1"
         shot = _evidence(f"work-open-{scene}.png")
@@ -926,14 +928,13 @@ CHEVRONS_STILL = """() => Promise.all([...document.querySelectorAll('#chat-messa
 @pytest.mark.parametrize("engine", ["webkit", "chromium"])
 def test_each_door_chevron_says_its_own_door_in_every_state(engine):
     """Reviews and Details open independently, so each chevron turns with its own door's `aria-expanded` alone, whichever
-    door opened first; a child's Details keeps its own state under its open parent."""
+    door opened first; a child's Details, read in its parent's place, keeps its own state whatever its parent's is."""
     playwright = _skip_without_smoke()
     state = {"supervisor_ready": True, "active_chat_activities_complete": True, "active_chat_activities": CENSUS[-1:]}
     with playwright.sync_playwright() as pw, card_room(pw, engine, "light", 1100, 750, state=state) as room:
         page = room["page"]
         room["emit"](WORK)
         _settle(page)
-        _pick(page, "w-kid-7c2e")  # the first child, read under its root's map
         card = page.locator('#chat-messages > .chat-live-card[data-task-id="w-root"]')
         reviews = card.locator(":scope > .chat-live-summary-button [data-live-review-summary]")
         details = card.locator(":scope > .chat-live-summary-button [data-live-disclosure]")
@@ -942,12 +943,17 @@ def test_each_door_chevron_says_its_own_door_in_every_state(engine):
         for door, reviews_open, details_open, kid_open in (
                 (None, False, False, False), (details, False, True, False), (kid, False, True, True), (kid, False, True, False),
                 (reviews, True, True, False), (details, True, False, False), (reviews, False, False, False)):
+            if door is kid:
+                _pick(page, "w-kid-7c2e")  # the first child
+            elif door:
+                read_root(card)
             if door:
                 door.click()
                 _settle(page)
                 page.evaluate(CHEVRONS_STILL)
-            facts = page.evaluate(DOORS, "w-root")
-            assert facts == {"reviews": [reviews_open] * 2, "details": [details_open] * 2, "kid": [kid_open] * 2}, facts
+            facts, reads = page.evaluate(DOORS, "w-root"), card.get_attribute("data-reading-helper")
+            want = {"kid": [kid_open] * 2} if reads else {"reviews": [reviews_open] * 2, "details": [details_open] * 2}
+            assert {door: facts[door] for door in want} == want, facts   # the doors of the card that shows
             if details_open and not reviews_open and not kid_open:
                 shot = _evidence(f"doors-details-open-reviews-closed-{engine}-light-1100.png")
                 if shot:
@@ -1370,8 +1376,9 @@ def test_long_root_title_and_line_are_whole_live_and_after_reload(engine):
         _settle(page)
         check(room, "live")
         _pick(page, "long-kid")
+        # Read in its root's place, a helper's line is as whole as a root's, its own cut to a card's words apart.
         kid = page.evaluate(LONG_TEXT, "long-kid")
-        assert kid["lineLines"] == 1 and kid["line"].endswith("…") and "UNIQUE_ROOT_TAIL" not in kid["line"], kid
+        assert kid["lineLines"] >= 2 and not kid["lineCut"] and "UNIQUE_ROOT_TAIL" not in kid["line"], kid
         shot = _evidence(f"long-text-live-{engine}-light-1100.png")
         if shot:
             page.screenshot(path=shot, full_page=True)
@@ -1497,8 +1504,7 @@ ORIGIN_HISTORY = [
     _born_end("named", suggested_name="Look at the export button report", place_origin=_origin(), wake_summary=FILED),
     # The host's admission title is the place's label: the line must not say the place again.
     _born("titled", "Reading the thread", suggested_name="GitHub · Tidepool", place_origin=TIDEPOOL),
-    _born_end("titled", suggested_name="GitHub · Tidepool", wake_silent=True, quiet_effective=True,
-              text="Done · no message", place_origin=TIDEPOOL),
+    _born_end("titled", suggested_name="GitHub · Tidepool", place_origin=TIDEPOOL),
     _born("long", "Reading the review request", suggested_name=REVIEWED, place_origin=LONG_ORIGIN),
     _born_end("long", suggested_name=REVIEWED, wake_summary=REVIEWED, place_origin=LONG_ORIGIN),
     # Work no place called: the card it always was.
@@ -1584,11 +1590,6 @@ def test_a_place_born_card_says_the_place_what_called_it_and_who_under_its_name(
         room["emit"]([("chat", _born("live", "Reading your message", suggested_name="Answer the direct message",
                                      place_origin=DIRECT))])
         page.locator('.chat-live-card[data-task-id="live"] .chat-live-origin').wait_for()
-        # Completed background cards in Main share a stack. Open it before measuring the cards behind the front.
-        assert page.locator('.chat-live-card[data-task-id="named"]').get_attribute("data-deck-tucked") == "1"
-        page.locator('.chat-live-card[data-deck="closed"] .chat-relay-act:visible').click()
-        page.locator('.chat-live-card[data-task-id="named"] .chat-live-origin').wait_for(state="visible")
-        page.locator(".chat-deck-pictures").wait_for(state="detached")  # the moving copy still has the front card's id
         seen = {task: page.evaluate(ORIGIN_CARD, task) for task in ("named", "titled", "long", "owner", "live")}
         assert seen["named"]["text"] == ORIGIN_SEP.join(["GitHub · Lanternworks", "new issue", "pike-meadow"]), seen["named"]
         assert seen["titled"]["title"] == "GitHub · Tidepool"

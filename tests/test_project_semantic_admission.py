@@ -15,6 +15,7 @@ import pytest
 
 from ouroboros import projects_registry as registry
 from ouroboros.task_results import load_task_result, write_task_result
+from supervisor import queue as queue_module
 from tests.test_schedule_occurrence import q, _row, _rows  # noqa: F401
 
 
@@ -102,7 +103,10 @@ def test_original_preparation_basis_rejects_semantic_changes(room, change):
     assert room.queue.reserve_task_admission("attempt", "ours", drive_root=room.root)["status"] == "reserved"
     refused = room.queue.enqueue_task(task(_admission_token="ours"), project_admission=basis)
     assert refused["_admission_blocked"] == ("project_routing_fence" if change == "delete" else "project_routing_fence_changed")
-    assert refused["_admission_detail"] and not room.pending
+    said = {"rebind": "routing_generation, working_dir", "missing": "it is no longer registered",
+            "reconstruct": "routing_incarnation, created_at"}[change]
+    assert refused["_admission_detail"] == f"The Project changed since this task was prepared: {said}."  # no values
+    assert not room.pending
     assert "attempt" not in room.queue.ADMISSION_RESERVATIONS
 
 
@@ -152,6 +156,49 @@ def test_unregistered_scope_cannot_be_claimed_by_a_new_room(room):
     registry.create_project(room.root, "scope-only")
     refused = room.queue.enqueue_task(task("second", project_id="scope-only"), project_admission=basis)
     assert refused["_admission_blocked"] == "project_routing_fence_changed"
+    assert refused["_admission_detail"] == "The Project changed since this task was prepared: it was not registered then."
+
+
+@pytest.mark.parametrize(("door", "since", "refusal"), [
+    ("restore", "registered", None),
+    ("crash_retry", "registered", None),
+    ("restore", "root moved into it", None),
+    ("restore", "deleting", ("project_routing_fence", "The Project no longer accepts new work: it is being deleted.")),
+    ("restore", "tombstoned", ("project_routing_fence", "The Project no longer accepts new work: it was deleted.")),
+    ("restore", "root's room lost", ("project_routing_fence_changed", "The registered Project is missing.")),
+])
+def test_work_admitted_before_its_project_was_registered_is_taken_back(room, door, since, refusal):
+    """The other side of the test above: the host takes back work it accepted on that absence. The Project of today
+    neither ends it nor adopts it, whichever incarnation it is; a deleted one, or a bound room the registry lost,
+    still refuses it."""
+    from contextlib import nullcontext
+
+    basis = registry.project_scope_admission(room.root, project_id="scope-only")
+    accepted = room.queue.enqueue_task(task("early", project_id="scope-only", root_task_id="root"), project_admission=basis)
+    assert accepted["_project_admission"]["project"] is None
+    room.pending.clear()
+    registry.create_project(room.root, "scope-only")
+    if since.startswith("root"):
+        registry.bind_task_to_project(room.root, "root", "scope-only", origin={"absent": "system"})
+    if since == "root's room lost":
+        data = json.loads(registry._registry_path(room.root).read_text(encoding="utf-8"))
+        data["projects"] = [row for row in data["projects"] if row["id"] != "scope-only"]
+        registry._save(room.root, data)
+    if since in ("deleting", "tombstoned"):
+        registry.begin_project_deletion(room.root, "scope-only")
+    if since == "tombstoned":
+        registry.complete_project_deletion(room.root, "scope-only")
+    with room.queue.host_readmission("early", door) if door == "crash_retry" else nullcontext():
+        back = room.queue.enqueue_task(accepted, restoring_snapshot=door == "restore")
+    if refusal:
+        assert (back["_admission_blocked"], back["_admission_detail"]) == refusal and not room.pending
+        return
+    assert not back.get("_admission_blocked"), back
+    with registry.project_admission_guard(room.root, accepted["_project_admission"], admitted=True) as project:
+        assert project is None  # its admission reads no model, helper mode or closure of that room
+    assert [row["id"] for row in room.pending] == ["early"]
+    kept = ("project_id", "chat_id", "_project_admission")
+    assert {key: back[key] for key in kept} == {key: accepted[key] for key in kept}  # no room, nothing recaptured
 
 
 def test_foreign_reservation_is_preserved(room):
@@ -374,6 +421,25 @@ def test_derived_scope_retains_realpath_matching_and_refuses_new_folder_claim(ro
     assert refused["_admission_blocked"] == "project_routing_fence_changed"
 
 
+def test_exact_folder_claims_include_closed_rooms_and_guard_their_registry_order(room, tmp_path):
+    (tmp_path / "shared").mkdir()
+    folder = str(tmp_path / "shared")
+    registry.update_project(room.root, "target", working_dir=folder,
+                            closed={"at": "2026-12-11T00:00:00Z", "by": "owner", "note": "done"})
+    registry.update_project(room.root, "other", working_dir=folder, last_active_at="2099-01-01T00:00:00Z")
+    basis = registry.project_scope_admission(room.root, workspace_root=folder)
+    assert basis["project_id"] == "target"
+    assert [claim[0] for claim in basis["workspace_claims"]["owners"]] == ["target", "other"]
+    with registry.project_admission_guard(room.root, basis) as current:
+        assert current["id"] == "target"
+    path = registry._registry_path(room.root)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["projects"].reverse()  # same rows and generations, a different first owner
+    path.write_text(json.dumps(data), encoding="utf-8")
+    refused = room.queue.enqueue_task(task(), project_admission=basis)
+    assert refused["_admission_blocked"] == "project_routing_fence_changed"
+
+
 def test_never_admitted_refusal_is_durable_but_not_a_late_project_completion(room, monkeypatch):
     from ouroboros.terminal_projection import reconcile_terminal_projections
     from supervisor.events_project_routing import _persist_promote_rejection
@@ -381,7 +447,8 @@ def test_never_admitted_refusal_is_durable_but_not_a_late_project_completion(roo
     registry.bind_task_to_project(room.root, "refused", "target", origin={"absent": "system"})
     _persist_promote_rejection(SimpleNamespace(DRIVE_ROOT=room.root),
                               {"task_id": "refused", "project_id": "target", "objective": "Never started"},
-                              {"task_id": "refused", "reason": "project_routing_fence_changed", "never_admitted": True})
+                              {"task_id": "refused", "reason": "project_routing_fence_changed", "never_admitted": True,
+                               "project_id": "target"})
     assert load_task_result(room.root, "refused")["admission_outcome"] == "never_admitted"
     queued = []
     monkeypatch.setattr("supervisor.terminal_delivery.enqueue_terminal_delivery", lambda *a, **kw: queued.append(a) or True)
@@ -528,6 +595,35 @@ def test_subagent_foreign_reservation_reason_never_becomes_acceptance_refusal():
     for reason in ("admission_reservation_owned", "admission_reservation_lost"):
         result = scheduled_admission_rejection({"_admission_blocked": reason}, project_id="target", root_task_id="root")
         assert result["reason_code"] == reason and result["persist_result"] is False
+
+
+@pytest.mark.parametrize("blocked, code, said", [
+    (queue_module._INTAKE_CLOSED, "restart_intake_closed", "not scheduled: a restart is under way"),
+    ({"_admission_blocked": "billing_authority_unavailable"}, "billing_authority_unavailable",
+     "not scheduled: the spending record could not be read"),
+    ({"_admission_blocked": "restart_admission_unconfirmed"}, "restart_admission_unconfirmed",
+     "not confirmed: the queue did not confirm that it saved it, and may still hold it"),
+    ({"_admission_blocked": "a_later_code", "_admission_detail": "the row left the queue"}, "a_later_code",
+     "not scheduled: the row left the queue"),
+    ({"_admission_blocked": "a_later_code"}, "a_later_code", "not scheduled: a_later_code"),
+])
+def test_a_refused_child_is_told_the_queues_own_reason_never_an_ending_of_its_root(blocked, code, said):
+    from supervisor.task_admission import scheduled_admission_rejection
+
+    result = scheduled_admission_rejection(blocked, project_id="", root_task_id="root")
+    assert result["reason_code"] == code and said in result["detail"] and result["persist_result"] is True
+    assert "closing" not in result["detail"] and result["extra_fields"] == {}
+
+
+def test_a_child_refused_by_its_roots_ending_keeps_the_fences_identity():
+    from supervisor.task_admission import scheduled_admission_rejection
+
+    result = scheduled_admission_rejection(
+        {"_admission_blocked": "task_acceptance_fence", "_acceptance_fence_token": "t", "_acceptance_fence_status": "sealed"},
+        project_id="", root_task_id="root")
+    assert result["detail"] == "Subagent not scheduled: the task tree is closing after its author stopped it."
+    assert result["reason_code"] == "task_acceptance_fence"
+    assert result["extra_fields"] == {"acceptance_fence_token": "t", "acceptance_fence_status": "sealed"}
 
 
 def corrupt_neighbor(root, **fields):
@@ -686,7 +782,7 @@ def test_named_project_consumers_keep_healthy_neighbor_available(room, tmp_path,
         ctx = SimpleNamespace(drive_root=room.root, task_id="caller", project_id="", task_metadata={},
                               event_queue=None, pending_events=events)
         answer = _start_task(ctx, "Separate work", title="Project work", project_id="target")
-        assert answer.startswith("Not confirmed yet:"), answer
+        assert answer.startswith("Queued to start: separate task"), answer
         assert len(events) == 1 and events[0]["project_id"] == "target"
     else:
         handler = {"create": projects.api_projects_create, "rename": projects.api_project_update,

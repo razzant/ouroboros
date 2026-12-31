@@ -2,8 +2,8 @@
 
 A locked Publish says why inside its open menu, with Open Settings only for the key the host names.
 A Sources count is a fact of a list read for that source: never 0 from an unread one; Built in counts what is installed.
-The switch and ⋮ stand on the name's line at the card's end at every width; the purpose folds to two lines only when it
-overflows, and Details then holds it whole.
+⋮ and the switch stand on the name's line at the card's end at every width, the switch where the folded row held it; the
+purpose folds to two lines only when it overflows, and Details then holds it whole.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from tests._skills_page_harness import (
     capture,
     fixture,
     no_overflow,
+    open_rows,
     open_skills,
     open_view,
     refresh,
@@ -44,6 +45,7 @@ def test_a_locked_publish_says_why_in_its_open_menu_and_opens_settings_for_the_n
                   "state": "hard_block", "reason": reason, "needs_key": "GITHUB_TOKEN"}
         skills = open_skills(page, extensions=[_row("weather", "Local forecast", submit_hub=locked)])
         page.goto(URL, wait_until="domcontentloaded")
+        open_rows(page)
         trigger = page.locator('.skills-card[data-skill="weather"] [data-skill-menu-trigger]')
         trigger.click()
         menu = page.locator("body > .skills-card-menu-dialog:not([data-leaving])")
@@ -106,6 +108,7 @@ def test_a_press_on_a_locked_publish_brings_its_reason_into_a_short_menus_view(s
                   "state": "hard_block", "reason": "Configure GITHUB_TOKEN in Settings → Accounts and keys", "needs_key": "GITHUB_TOKEN"}
         skills = open_skills(page, extensions=[_row("weather", "Local forecast", submit_hub=locked)])
         page.goto(URL, wait_until="domcontentloaded")
+        open_rows(page)
         page.locator('.skills-card[data-skill="weather"] [data-skill-menu-trigger]').click()
         menu = page.locator("body > .skills-card-menu-dialog:not([data-leaving])")
         menu.evaluate(SETTLED)  # grown in
@@ -169,6 +172,7 @@ def test_a_menu_note_widens_a_voice_menu_and_wraps_under_a_skill_menus_rows(skil
                   "state": "hard_block", "reason": "Configure GITHUB_TOKEN in Settings → Accounts and keys", "needs_key": "GITHUB_TOKEN"}
         skills = open_skills(page, extensions=[_row("weather", "Local forecast", submit_hub=locked)])
         page.goto(URL, wait_until="domcontentloaded")
+        open_rows(page)
         page.locator('.skills-card[data-skill="weather"] [data-skill-menu-trigger]').click()
         skill_menu = page.locator("body > .skills-card-menu-dialog:not([data-leaving])").evaluate(NOTE_WIDTH)
         # The skill's ⋮ is as wide as its rows: the reason asks no width and wraps under them.
@@ -312,7 +316,8 @@ def _geometry(page, name: str):
         const card = document.querySelector(`.skills-card[data-skill="${name}"]`);
         const box = (selector) => { const node = card.querySelector(selector); return node && node.getBoundingClientRect().toJSON(); };
         const purpose = card.querySelector('.skills-card-purpose');
-        return {row: box('.skills-card-head-row'), title: box('.skills-head-title'), chip: box('.skills-card-status .skills-chip'),
+        return {card: card.getBoundingClientRect().toJSON(), name: box('.skills-card-name'),
+            row: box('.skills-card-head-row'), title: box('.skills-head-title'), chip: box('.skills-card-status .skills-chip'),
             toggle: box('.ui-switch-track'), menu: box('.skills-card-menu-trigger'), purpose: box('.skills-card-purpose'),
             clipped: purpose?.hasAttribute('data-fold-clipped'), lines: purpose && purpose.clientHeight / parseFloat(getComputedStyle(purpose).lineHeight),
             whole: !card.querySelector('[data-skill-detail-purpose]')?.hidden};
@@ -324,7 +329,7 @@ def _middle(box):
 
 
 @pytest.mark.parametrize("browser_name,width", ENGINES)
-def test_switch_and_menu_close_the_name_line_and_a_purpose_folds_only_when_it_overflows(skills_browser, browser_name, width):
+def test_menu_and_switch_close_the_name_line_where_the_row_had_the_switch_and_a_purpose_folds_only_when_it_overflows(skills_browser, browser_name, width):
     browser = getattr(skills_browser, browser_name).launch(headless=True)
     skills = None
     try:
@@ -334,19 +339,23 @@ def test_switch_and_menu_close_the_name_line_and_a_purpose_folds_only_when_it_ov
             "id": "disable-notes", "target": "notes", "kind": "disable", "status": "running"}}
         page.goto(URL, wait_until="domcontentloaded")
         page.locator('.skills-card[data-skill="notes"] .skills-card-status .skills-chip').wait_for()
-        for name in ("weather", "notes"):
+        rows = {name: _geometry(page, name) for name in ("weather", "notes")}
+        open_rows(page)
+        for name, row in rows.items():
             facts = _geometry(page, name)
+            # The press that opens the card moves nothing of its first line but what stands in the page under it.
+            for part in ("name", "toggle"):
+                assert abs(facts[part]["left"] - row[part]["left"]) <= 0.5 and abs(
+                    (facts[part]["top"] - facts["card"]["top"]) - (row[part]["top"] - row["card"]["top"])) <= 0.5, (name, part, row, facts)
             for control in ("toggle", "menu"):
                 # On the name's line: its middle within the name's box, never a row of its own under the text.
                 assert facts["title"]["top"] - 1 <= _middle(facts[control]) <= facts["title"]["bottom"] + 1, (name, control, facts)
-            assert abs(facts["menu"]["right"] - facts["row"]["right"]) <= 1, ("⋮ closes the line at the card's end", facts)
+            assert abs(facts["toggle"]["right"] - facts["row"]["right"]) <= 1, ("the switch closes the line at the card's end", facts)
+            assert facts["menu"]["right"] <= facts["toggle"]["left"], ("⋮ before it", facts)
             assert facts["purpose"]["top"] >= max(facts["toggle"]["bottom"], facts["menu"]["bottom"]) - 1, facts
             assert abs(facts["purpose"]["width"] - facts["row"]["width"]) <= 1, ("the purpose runs the card's width", facts)
-        chip = _geometry(page, "notes")
-        if width < 600:  # a narrow card gives the chip its own line under the name's
-            assert chip["chip"]["top"] >= chip["title"]["bottom"] - 1, chip
-        else:
-            assert chip["title"]["top"] - 1 <= _middle(chip["chip"]) <= chip["title"]["bottom"] + 1, chip
+        chip = _geometry(page, "notes")  # a card is as narrow as its column at every width: its chip has a line of its own
+        assert chip["chip"]["top"] >= chip["title"]["bottom"] - 1, chip
         long, short = _geometry(page, "weather"), _geometry(page, "notes")
         assert long["clipped"] and round(long["lines"]) == 2, long
         assert not short["clipped"] and not short["whole"], short
@@ -380,6 +389,7 @@ def test_under_a_finger_a_wrapped_name_keeps_the_switch_and_menu_on_its_first_li
             _row("notes", "Keeps short notes.")])
         page.goto(URL, wait_until="domcontentloaded")
         page.locator('.skills-card[data-skill="notes"]').wait_for()
+        open_rows(page)
         line = """name => {
             const card = document.querySelector(`.skills-card[data-skill="${name}"]`);
             const box = (selector) => card.querySelector(selector).getBoundingClientRect();
@@ -445,6 +455,7 @@ def test_a_wrapped_name_starts_on_its_reading_side_with_its_arrow_after_it(skill
         skills = open_skills(page, extensions=[_row(f"door-{index}", "Keeps notes.", title=title) for index, title in enumerate(titles)])
         page.goto(URL, wait_until="domcontentloaded")
         page.locator(f'.skills-card[data-skill="door-{len(titles) - 1}"]').wait_for()
+        open_rows(page)  # the name of an open card leads to the skill's sheet and wears the sign; a row's opens the card
         for direction in ("ltr", "rtl"):
             seen, tight = 0, 0
             for index, title in enumerate(titles):

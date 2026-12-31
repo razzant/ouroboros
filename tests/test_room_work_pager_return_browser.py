@@ -286,12 +286,12 @@ def test_view_question_and_back_through_real_history_pages(direct_server_with_da
                     "the room's beginning is still ahead"
                 origin = _read_at(page, room["feed"], _filler_id(pages[-1], tag))
                 evidence.record("released_origin", origin)
-                detail_reads = sum(1 for method, u in log["requests"] if method == "GET" and u.endswith(f"/api/tasks/{task_id}"))
+                detail_reads = sum(1 for method, u in log["requests"] if method == "GET" and f"/api/tasks/{task_id}?quiz_id=" in u)
                 _view_question_by_keyboard(page, room, task_id, engine)
                 landed = _landed(page, room, card)
                 evidence.record("released_landed", landed)
                 assert sum(1 for method, u in log["requests"] if method == "GET"
-                           and u.endswith(f"/api/tasks/{task_id}")) > detail_reads, "the reveal read the real task detail"
+                           and f"/api/tasks/{task_id}?quiz_id=" in u) > detail_reads, "the reveal read the real question"
                 evidence.shot(page, "03-released-question")
                 after = _back_by_keyboard(page, room)
                 evidence.record("released_back", after)

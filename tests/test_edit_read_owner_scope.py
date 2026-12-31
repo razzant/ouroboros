@@ -83,7 +83,7 @@ def test_omitted_root_uses_absolute_home_target_without_widening_explicit_root(f
     target = home / "outside.txt"
     target.write_text("start\n")
     first = registry.execute("edit_text", {"path": str(target), "old_str": "start", "new_str": "middle"})
-    assert first.startswith("OK: edited"), first
+    assert first.startswith("✅ Replaced in user_files:"), first
     second = registry.execute("edit_batch", {"edits": [
         {"path": str(target), "old_str": "middle", "new_str": "next"}]})
     assert second.startswith("✅"), second
@@ -94,7 +94,7 @@ def test_omitted_root_uses_absolute_home_target_without_widening_explicit_root(f
                                               "old_str": "done", "new_str": "wrong"})
     assert "outside selected root" in explicit and target.read_text() == "done\n"
     direct = __import__("ouroboros.tools.core", fromlist=["_edit_text"])._edit_text
-    assert direct(ctx, str(target), "done", "direct").startswith("OK: edited")
+    assert direct(ctx, str(target), "done", "direct").startswith("✅ Replaced in user_files:")
     assert target.read_text() == "direct\n"
     assert not (workspace / target.relative_to(home)).exists()
 
@@ -632,7 +632,7 @@ def test_apply_patch_schema_and_add_file_warn_on_syntax_after_applying(file_tool
 
     registry, _, _, _, workspace, *_ = file_tools
     description = next(entry for entry in get_tools() if entry.name == "apply_patch").schema["description"]
-    assert "(Add File included) is reported as SYNTAX_WARNING after it is applied, never refused" in description
+    assert "Python or JSON that does not parse is still written, in a new file too, and the answer says so" in description
     result = registry.execute("apply_patch", {"patch": "*** Add File: broken.py\n+def broken(:\n"})
     assert result.startswith("✅") and "SYNTAX_WARNING" in result and "the edit WAS applied" in result, result
     assert (workspace / "broken.py").read_text() == "def broken(:\n"
@@ -732,7 +732,7 @@ def test_data_edit_keeps_existing_non_json_text_capability(file_tools, root, too
     else:
         arguments["patch"] = "*** Update File: config.json\n-old configuration\n+new configuration\n"
     result = registry.execute(tool, arguments)
-    assert result.startswith(("OK: edited", "✅")), result
+    assert result.startswith("✅"), result
     assert target.read_text() == "// comment\nnew configuration\n"
     assert "SYNTAX_WARNING" not in result
 
@@ -793,12 +793,12 @@ def test_exact_edit_shrink_refusal_asks_only_for_force(file_tools, monkeypatch, 
     assert landed.startswith(("OK", "✅")) and target.read_text() == "keep\n", landed
 
 
-def test_duplicate_occurrence_lines_use_reader_unicode_boundaries():
-    from ouroboros.tools.core import _str_match_replace
-
-    updated, error = _str_match_replace("first\u2028same\u2029third\nsame\n", "same", "new", "sample.txt", "EDIT_TEXT_ERROR")
-    assert updated is None
-    assert "Occurrences at: line 2, line 4" in error
+def test_duplicate_occurrence_lines_use_reader_unicode_boundaries(file_tools):
+    registry, _, _, _, workspace, *_ = file_tools
+    (workspace / "sample.txt").write_text("first\u2028same\u2029third\nsame\n", encoding="utf-8")
+    refused = registry.execute("edit_text", {"path": "sample.txt", "old_str": "same", "new_str": "new"})
+    assert "old_str occurs 2 time(s), expected 1 (at: line 2, line 4)" in refused, refused
+    assert "count in edits=[{old_str, new_str, count}]" in refused  # the lone form's way to replace them all
 
 
 @pytest.mark.parametrize(("tool", "own_body"), [
@@ -888,8 +888,6 @@ def test_numbered_read_maps_head_and_tail_without_crediting_prefixes_or_the_gap(
 
 
 def test_user_file_edit_reports_a_landed_write_when_registration_fails(file_tools, monkeypatch):
-    from ouroboros.tools import core
-
     registry, _, home, *_ = file_tools
     source = home / "notes.txt"
     source.write_text("alpha\n")
@@ -897,7 +895,7 @@ def test_user_file_edit_reports_a_landed_write_when_registration_fails(file_tool
     def failed(*_args, **_kwargs):
         raise OSError("artifact store unavailable")
 
-    monkeypatch.setattr(core, "copy_file_to_task_artifacts", failed)
+    monkeypatch.setattr("ouroboros.artifacts.copy_file_to_task_artifacts", failed)
     result = registry.execute("edit_text", {"path": str(source), "old_str": "alpha", "new_str": "beta"})
     assert "EDIT_OPS_PARTIAL_WRITE_FAILED" in result and "WAS written" in result, result
     assert "Do not repeat this call" in result and source.read_text() == "beta\n"

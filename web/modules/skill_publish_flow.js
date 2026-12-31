@@ -1,6 +1,7 @@
 import { createTask, skillPublishPreflight } from './api_client.js';
 import { openConfirmDialog } from './confirm_dialog.js';
-import { publicationDisclosure } from './skill_presentation.js';
+import { publicationDisclosure, quotingWords, repositoryName } from './skill_presentation.js';
+import { fmt, tx } from './i18n.js';
 
 export const SKILL_PUBLISH_STATES = Object.freeze([
     'ready',
@@ -98,22 +99,23 @@ function findingFact(finding) {
     return [location, identity, text(finding.reason)].filter(Boolean).join('\n');
 }
 
-/** Build the typed detail rows consumed by the shared escaped dialog. */
+/** Build the typed detail rows consumed by the shared escaped dialog: each label is said here (`composed`), and a name, a hash,
+ *  a path or a scanner's words (`authored`) stand as written. */
 export function skillPublishDetails(preflight = {}) {
     const rows = [];
     const state = text(preflight.state);
     const presentation = STATE_PRESENTATION[state];
     const target = targetFromPreflight(preflight);
-    rows.push({ label: 'State', value: presentation?.label || state || 'Unknown' });
-    if (target.skill) rows.push({ label: 'Skill', value: target.skill });
-    if (target.repository) rows.push({ label: 'Destination', value: target.repository });
+    rows.push({ label: tx('State'), value: presentation?.label || state || 'Unknown' });
+    if (target.skill) rows.push({ label: tx('Skill'), value: target.skill, authored: true });
+    if (target.repository) rows.push({ label: tx('Destination'), value: target.repository, authored: true });
     if (text(preflight.snapshot_hash)) {
-        rows.push({ label: 'Snapshot', value: text(preflight.snapshot_hash) });
+        rows.push({ label: tx('Snapshot'), value: text(preflight.snapshot_hash), authored: true });
     }
     const review = reviewFact(preflight.review);
-    if (review) rows.push({ label: 'Review', value: review });
+    if (review) rows.push({ label: tx('Review'), value: review });
     const scanner = scannerFact(preflight.scanner);
-    if (scanner) rows.push({ label: 'Scanner', value: scanner });
+    if (scanner) rows.push({ label: tx('Scanner'), value: scanner, authored: true });
 
     const counts = [
         ['Blocking findings', preflight.blocker_count],
@@ -122,23 +124,23 @@ export function skillPublishDetails(preflight = {}) {
     ];
     for (const [label, value] of counts) {
         const rendered = numericFact(value);
-        if (rendered) rows.push({ label, value: rendered });
+        if (rendered) rows.push({ label: tx(label), value: rendered });
     }
     if (text(preflight.reason_code)) {
-        rows.push({ label: 'Reason code', value: text(preflight.reason_code) });
+        rows.push({ label: tx('Reason code'), value: text(preflight.reason_code), authored: true });
     }
     if (text(preflight.repair_hint)) {
-        rows.push({ label: 'Repair hint', value: text(preflight.repair_hint) });
+        rows.push({ label: tx('Repair hint'), value: text(preflight.repair_hint) });
     }
 
     const findings = Array.isArray(preflight.findings) ? preflight.findings : [];
     findings.forEach((finding, index) => {
         const value = findingFact(finding);
-        if (value) rows.push({ label: `Finding ${index + 1}`, value });
+        if (value) rows.push({ label: tx(`Finding ${index + 1}`), value, authored: true });
     });
     const omitted = numericFact(preflight.omitted_count);
     if (omitted && omitted !== '0') {
-        rows.push({ label: 'Omitted findings', value: omitted });
+        rows.push({ label: tx('Omitted findings'), value: omitted });
     }
     return {
         summary: findings.length || Number(preflight.omitted_count || 0) > 0
@@ -165,24 +167,29 @@ export function skillPublishDialogModel(preflight = {}, { privateRepository } = 
             canStart: false,
             dialog: {
                 title: 'Publish preflight unavailable',
-                body: summary || 'The server did not return a complete canonical publish target and state. No task was created.',
+                composed: true,
+                body: summary || tx('The server did not return a complete canonical publish target and state. No task was created.'),
                 alert: true,
-                confirmLabel: 'OK',
+                confirmLabel: tx('OK'),
                 details: skillPublishDetails(preflight),
             },
         };
     }
 
-    const titleTarget = target.skill ? `: ${target.skill}` : '';
+    const disclosure = publicationDisclosure(privateRepository, target.repository);
+    // The host's sentences are its own closed ones, but a refused destination may name the source.
+    const said = [state === 'hard_block' ? summary : tx(summary), tx(presentation.body),
+        canStart ? quotingWords(disclosure, repositoryName(target.repository), 'repository') : ''];
 
     return {
         state,
         canStart,
         dialog: {
-            title: `${presentation.title}${titleTarget}`,
-            body: [summary, presentation.body, canStart ? publicationDisclosure(privateRepository, target.repository) : ''].filter(Boolean).join('\n\n'),
+            title: target.skill ? fmt('{state}: {skill}', { state: { own: presentation.title }, skill: target.skill }) : presentation.title,
+            composed: true,
+            body: said.filter(Boolean).join('\n\n'),
             alert: !canStart,
-            confirmLabel: presentation.confirmLabel,
+            confirmLabel: tx(presentation.confirmLabel),
             cancelLabel: 'Cancel',
             danger: canStart,
             details: skillPublishDetails(preflight),

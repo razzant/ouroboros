@@ -24,6 +24,7 @@ import math
 import re
 from typing import Any, Dict, Optional
 
+from ouroboros.ui_language import normalize_language_tag
 from ouroboros.utils import truncate_within_limit
 
 log = logging.getLogger(__name__)
@@ -94,6 +95,9 @@ def normalize_client_surface(value: Any) -> Optional[Dict[str, Any]]:
     timezone = normalize_timezone_name(value.get("timezone"))
     if timezone:
         fact["timezone"] = timezone
+    # Setup's Start alone sends it: the language of the page it was pressed on (``web/modules/client_surface.js``).
+    if isinstance(value.get("language"), str) and (language := normalize_language_tag(value["language"])):
+        fact["language"] = language
     return fact or None
 
 

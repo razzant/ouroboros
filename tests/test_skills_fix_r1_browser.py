@@ -5,7 +5,7 @@ import pytest
 
 from tests._skills_page_harness import (
     open_view,
-    URL, capture, fixture, no_overflow, open_skills, skills_browser as skills_browser,
+    URL, capture, fixture, no_overflow, open_rows, open_skills, skills_browser as skills_browser,
 )
 
 pytestmark = [pytest.mark.ui_browser]
@@ -34,6 +34,7 @@ def _open(browser, width, theme, browser_name):
     page.goto(URL, wait_until="networkidle")
     page.evaluate("theme => document.documentElement.dataset.theme = theme", theme)
     page.locator('[data-skill="update_rejected"].skills-card').wait_for()
+    open_rows(page)
     return page, skills, errors
 
 

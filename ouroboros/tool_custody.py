@@ -1,4 +1,6 @@
-"""Host projections of existing tool claims and physical custody, never results.
+"""Tells which calls and processes of a task may still act after the wait for them ended.
+
+Host projections of existing tool claims and physical custody, never results.
 
 An invocation that unwound cannot launch again. Its known executor or supervisor
 receipt can still be pending. These readers preserve that distinction for Pause,
@@ -9,7 +11,8 @@ remain the same disclosed gap as exit zero.
 """
 from __future__ import annotations
 
-from contextvars import copy_context
+from contextlib import contextmanager
+from contextvars import Context, ContextVar, copy_context
 import logging
 import os
 import threading
@@ -31,6 +34,24 @@ def invocation_binding() -> dict:
             "launch_operation_id": active[2].get("operation_id", "")}
 
 
+def carry_invocation(context: Context) -> None:
+    """Give nested work the same claim and closure, without lending it the tool's inputs.
+
+    The admission context owns the caller's controls until tool_handoff closes it.
+    Only the matching live call's key can travel beyond that, never its reader.
+    """
+    from types import SimpleNamespace
+    from ouroboros.owner_pause import _CALL_END, _TOOL_OPERATION
+
+    if active := _TOOL_OPERATION.get():
+        source, tool, outcome = active
+        member = SimpleNamespace(drive_root=outcome["claim_root"], root_task_id=outcome["root_task_id"],
+                                 task_id=outcome["task_id"], task_lifecycle_bound=outcome["task_lifecycle_bound"])
+        end = _CALL_END.get()
+        member._call_end_key = end[2] if end and end[0] is source else getattr(source, "_call_end_key", None)
+        context.run(_TOOL_OPERATION.set, (member, tool, outcome))
+
+
 def invocation_outcome(source: Any, name: str, operation_id: str = "", *, future_owned: bool = False) -> dict:
     """One invocation, shared by its real worker and settlement owners."""
     from ouroboros.owner_pause import _member_coordinates
@@ -42,7 +63,7 @@ def invocation_outcome(source: Any, name: str, operation_id: str = "", *, future
     bound = owner is not None and owner.task_id == task and not owner.closed
     return {"not_started": True, "operation_id": operation_id or uuid.uuid4().hex,
             "claim_root": root, "claim_task": task, "task_id": task, "root_task_id": tree,
-            "tool": name, "claimed_at": utc_now_iso(), "source": source,
+            "tool": name, "claimed_at": utc_now_iso(), "task_lifecycle_bound": getattr(source, "task_lifecycle_bound", None),
             "local_owner": ({"pid": os.getpid(), "process_birth": owner.answer_owner_birth,
                              "task_attempt": owner.attempt} if bound else {}),
             "owner_proof": owner_proof(),
@@ -77,6 +98,17 @@ def submit_tool_future(ctx: Any, operation_id: str, tool: str, submit: Any, func
 
 
 _OWNER_PROOF: dict = {}
+_VISION_SENDER = ContextVar("vision_sender", default=None)
+
+
+@contextmanager
+def vision_sender():
+    """The tracked Vision child's synchronous send, including any in-call repair."""
+    token = _VISION_SENDER.set(os.getpid())
+    try:
+        yield
+    finally:
+        _VISION_SENDER.reset(token)
 
 
 def owner_proof() -> dict:
@@ -97,7 +129,7 @@ def owner_proof() -> dict:
 
         _OWNER_PROOF = proof = {"pid": os.getpid(), "kernel_birth": process_kernel_birth(os.getpid()) or "",
                                 "session": current_custody_session_id()}
-    return dict(proof)
+    return {**proof, "vision_child": True} if _VISION_SENDER.get() == proof["pid"] else dict(proof)
 
 
 def written_by_this_image(proof: Any) -> bool:
@@ -137,7 +169,7 @@ def retain_invocation(outcome: dict, update=None) -> None:
                 holder = outcome["root_task_id"]
             outcome["claim_task"] = holder
             if not exists(root, holder):
-                if getattr(outcome["source"], "task_lifecycle_bound", None) is not False:
+                if outcome.get("task_lifecycle_bound") is not False:
                     raise OwnerPauseRefused("owner_pause_authority_unreadable")
                 return
         outcome["durable_attempted"] = True  # an unknown COMMIT still needs settlement
@@ -392,6 +424,8 @@ def claim_still_owns_effect(root: Any, claim: dict) -> bool:
     from ouroboros.routing_wait import wait_for_promotion_admission, wait_for_routing_annotation
 
     for receipt in claim.get("control_receipts") or []:
+        if claim.get("state") == "returned" and receipt.get("type") in {"promote_chat_to_task", "steer_task"}:
+            continue  # it answered "queued" and ended: the saved act answers for itself now (``control_events.send_act``)
         token = str(receipt.get("routing_token") or "")
         if not token:
             return True
@@ -404,12 +438,14 @@ def claim_still_owns_effect(root: Any, claim: dict) -> bool:
                                                    timeout_sec=0, source_chat_id=room if type(room) is int else None,
                                                    source_row_address=receipt.get("source_row_address", ""))
         # ``read`` follows the receiver's durable acknowledgement: delivered and acknowledged.
-        if observed.get("status") not in {"scheduled", "delivered", "read", "rejected", "needs_manual_target"}:
+        if observed.get("status") not in {"scheduled", "delivered", "read", "rejected", "needs_manual_target", "not_started"}:
             return True
     return False
 
 
-_EFFECT_WORDS = {"shell_process": "started process", "mcp_transport": "MCP request",
+_EFFECT_WORDS = {**dict.fromkeys(("shell_process", "workspace_process", "skill_process", "supervised_process",
+                                  "work_domain_process", "extension_process"), "started process"),
+                 "backend_service": "started service", "mcp_transport": "MCP request",
                  "promote_chat_to_task": "task promotion", "steer_task": "message to a task",
                  "tell_task": "message to a task", "ensure_project_scope": "project placement"}
 
@@ -461,7 +497,7 @@ def retained_tool_custody(root: Any, task_id: str, row: dict, *, excluding: str 
 
 
 def _retire_owned_claims(root: Any, holder: str, owned) -> List[str]:
-    """Turn the ``claimed`` rows ``owned`` selects into ``owner_dead``: effect unknown, never replayed.
+    """Turn the ``claimed`` rows ``owned(op, claim)`` selects into ``owner_dead``: effect unknown, never replayed.
 
     A known return stays ``returned`` and an already retired row is not rewritten:
     the death of a writer never erases what it had already reported. Returns the
@@ -481,7 +517,7 @@ def _retire_owned_claims(root: Any, holder: str, owned) -> List[str]:
         claims = dict(current.get("launch_handoffs") or {})
         retired = dict(current.get("retired_tool_invocations") or {})
         for op, claim in list(claims.items()):
-            if not isinstance(claim, dict) or claim.get("state") != "claimed" or not owned(claim):
+            if not isinstance(claim, dict) or claim.get("state") != "claimed" or not owned(op, claim):
                 continue
             fact = {**claim, "state": "owner_dead", "retired_at": utc_now_iso(),
                     "effect_outcome": "unknown", "replay_authorized": False}
@@ -517,12 +553,16 @@ def claim_owned_by_process(claim: dict, *, pid: int, process_birth: str, kernel_
     return bool(process_birth) and owner.get("pid") == pid and owner.get("process_birth") == process_birth
 
 
-def retire_process_invocations(root: Any, *, pid: int, process_birth: str, kernel_birth: str = "") -> List[str]:
+def retire_process_invocations(root: Any, *, pid: int, process_birth: str, kernel_birth: str = "",
+                               confirm: Any = None) -> List[str]:
     """The one claim retirement: every open claim the ended process wrote, across tasks and attempts.
 
     Called only with positive evidence that exact process ended (a joined
     retained Process, or ``local_custody_repair.owner_ended``); the open set is
-    the claimed rows, never task history. Returns the retired operation ids.
+    the claimed rows, never task history. Only claims read here are written: one
+    opened later is another process's, whatever number and birth it carries.
+    ``confirm`` is called in between, if any was read, and raises to keep them all.
+    Returns the retired operation ids.
     """
     import json
     import pathlib
@@ -532,23 +572,26 @@ def retire_process_invocations(root: Any, *, pid: int, process_birth: str, kerne
     def owned(claim):
         return claim_owned_by_process(claim, pid=pid, process_birth=process_birth, kernel_birth=kernel_birth)
     with open_store(pathlib.Path(root), write=False) as txn:
-        rows = txn.conn.execute("SELECT task_id, facts FROM task_handoffs "
+        rows = txn.conn.execute("SELECT task_id, op_id, facts FROM task_handoffs "
                                 "WHERE kind='launch_handoffs' AND state='claimed'").fetchall()
-    holders = set()
-    for row in rows:
+    holders: dict[str, set[str]] = {}
+    for holder, op, facts in rows:
         try:
-            claim = json.loads(row[1])
+            claim = json.loads(facts)
         except (TypeError, ValueError):
             continue  # an unreadable row is not this process's; it stays held
         if isinstance(claim, dict) and owned(claim):
-            holders.add(str(row[0]))
+            holders.setdefault(str(holder), set()).add(str(op))
+    if holders and confirm:
+        confirm()
     retired: List[str] = []
     refused: List[Exception] = []
     from ouroboros.store import StoreBusy
 
     for holder in sorted(holders):  # one refusing row never starves the others; the fact stays owed for it
+        read = holders[holder]
         try:
-            retired += _retire_owned_claims(root, holder, owned)
+            retired += _retire_owned_claims(root, holder, lambda op, claim, read=read: op in read and owned(claim))
         except StoreBusy:
             raise  # a busy store refuses every row alike: retry the whole fact later, not each row now
         except Exception as exc:
@@ -561,8 +604,8 @@ def retire_process_invocations(root: Any, *, pid: int, process_birth: str, kerne
 def task_process_blockers(drive_root: Any, task_ids: set[str]) -> list[dict]:
     """Strict read of existing canonical executor custody without backend I/O.
 
-    Kill identity (command hash/signalability) is not a completion predicate:
-    failed probes, access denial and exec must not hide a still-live process.
+    Kill identity (the recorded birth) is not a completion predicate: a failed
+    probe or a denied access must not hide a still-live process.
     Legacy unattributed records cannot prove a specific task's custody.
     """
     import pathlib
@@ -593,9 +636,9 @@ def task_process_blockers(drive_root: Any, task_ids: set[str]) -> list[dict]:
         if record.get("executor_type") == "local":
             if pid <= 0:
                 raise ValueError("workspace_executor_custody_invalid")
-            if pid_provably_gone(pid) or (record.get("record_type") == "foreground" and pid_is_zombie(pid)):
-                # A WNOWAIT leader has returned. This receipt describes the
-                # root; task scope and the live registry still own its tree.
+            if pid_provably_gone(pid) or pid_is_zombie(pid):
+                # A WNOWAIT leader (a command's or a service's) has returned. This receipt
+                # describes the root; task scope and the live registry still own its tree.
                 continue
         elif record.get("backend_completed") is True and (pid <= 0 or pid_provably_gone(pid)):
             continue

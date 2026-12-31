@@ -86,14 +86,13 @@ def test_promotion_preserves_requested_scope_unless_legacy_ceiling(focus, monkey
         parent["task_contract"]["capability_ceiling"] = presence_ceiling_payload(_admission().capability_ceiling)
     events = []
     monkeypatch.setattr(routing, "_promotion_pool_disabled_from_snapshot", lambda _: "")
-    monkeypatch.setattr(routing, "_emit_and_wait_for_routing", lambda _ctx, evt: (
-        events.append(evt) or "confirmed", {"status": "scheduled"}))
+    monkeypatch.setattr(routing, "send_act", lambda _ctx, evt, **_kw: events.append(evt) or {"status": "queued"})
     ctx = SimpleNamespace(task_id=parent["id"], task_metadata=parent["metadata"], task_contract=parent["task_contract"],
                           current_chat_id=parent["chat_id"], drive_root=root)
     requested = "" if no_folder else str(root / "requested")
     assert routing._start_task(ctx, "Build a report", title="Report", project_id="report-project", workspace_root=requested,
                                workspace="none" if no_folder else "", destination="place",
-                               source="https://example.invalid/report.git").startswith("OK: task")
+                               source="https://example.invalid/report.git").startswith("Queued to start: separate task")
     evt = events[0]
     assert (evt["project_id"], evt["workspace_root"], evt["source"]) == (
         ("", "", "") if legacy else ("report-project", requested, "https://example.invalid/report.git"))
@@ -156,11 +155,10 @@ def test_retained_place_tool_words_keep_the_same_behavior(focus, monkeypatch):
     assert _own_work_section(root, {}, task["id"]) == ""
 
 
-def test_legacy_presence_promotion_keeps_its_host_scope_and_records_handoff(tmp_path, monkeypatch):
+def test_legacy_presence_promotion_keeps_its_host_scope_and_records_handoff(tmp_path):
     from ouroboros.tools.control import _start_task
-    from tests.test_promote_chat_flow import _confirm_promote, _managed_swarm_ctx
+    from tests.test_promote_chat_flow import _managed_swarm_ctx
 
-    _confirm_promote(monkeypatch)
     presence = {"binding_id": "presence-binding"}
     ctx = _managed_swarm_ctx(tmp_path, project_id="alpha", task_metadata={"presence": presence})
     ctx.task_contract = {"capability_ceiling": {}}  # retained legacy work alone has a scope ceiling
@@ -169,10 +167,10 @@ def test_legacy_presence_promotion_keeps_its_host_scope_and_records_handoff(tmp_
         workspace_root="/tmp/foreign", workspace="none",
         source="https://example.invalid/repo.git", destination="place",
     )
-    assert out.startswith("OK: task")
+    assert out.startswith("Queued to start: separate task")
     evt = ctx.pending_events[0]
     assert evt["presence"] == presence
     assert evt["project_id"] == evt["project_name"] == evt["workspace_root"] == evt["workspace"] == evt["source"] == ""
     assert "force_plan" not in evt
-    assert ctx._swarm_handoff_attempt["status"] == "scheduled"
+    assert ctx._swarm_handoff_attempt["status"] == "queued"
     assert ctx._swarm_handoff_attempt["task_id"] == evt["task_id"]

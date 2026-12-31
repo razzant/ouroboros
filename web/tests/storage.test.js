@@ -14,6 +14,7 @@ import {
 } from '../modules/storage.js';
 import { NodeStub } from './dashboard_dom_fixture.js';
 import { removerLine } from '../modules/storage_removers.js';
+import { overlayPage } from './helpers/overlay_page.js';
 
 // renderStorage escapes text through document.createElement, as a browser's innerHTML does.
 globalThis.document = globalThis.document || {
@@ -97,11 +98,9 @@ test('places keep server order under their five groups; an absent place is omitt
     const engine = place('engine', 'engine', 146 * GB, { parts: [...ranked, { name: 'profiles', bytes: 59 * GB, files: 1 }, { name: 'projects', bytes: 76 * GB, files: 1 }] });
     assert.match(placeRows(count({ places: [engine] }), 7)[0].split, /^Run history 76 GB · Account data 59 GB · Engine files 11 GB$/);
     const groups = groupRows(rows);
-    assert.deepEqual(groups.map((group) => [group.id, group.bytes, group.growth]), [
-        ['records', 156 * GB, 20 * GB], ['engine', 146 * GB, 4 * GB], ['work', 64 * GB, 18 * GB],
-        ['temporary', 34 * GB, 7 * GB], ['other', 0.4 * GB, null],
+    assert.deepEqual(groups.map((group) => [group.id, group.bytes]), [
+        ['records', 156 * GB], ['engine', 146 * GB], ['work', 64 * GB], ['temporary', 34 * GB], ['other', 0.4 * GB],
     ]);
-    assert.equal(groups.find((group) => group.id === 'other').caveat, true, 'an unreadable member flags its group');
     assert.match(rows.find((row) => row.id === 'working_copies').why, /Removed 7 days after they were made, once their task has finished, their work is saved and you have not asked to keep them\.$/);
     // A group whose only member could not be listed has no size, never zero.
     const unknownOnly = groupRows(placeRows(count({ places: [place('app_state', 'other', null, { unreadable: 1 })] }), 7));
@@ -472,6 +471,13 @@ test('each place says who removes it and how its last pass or change ended, unkn
         'Compression: 3 files compressed', 'an unreported saving is left out, never zero');
     assert.equal(removerLine([{ id: 'record_compression', state: 'pending', at, compressed: 1204, saved_bytes: 2.1e9 }], NOW),
         'Compression: 1,204 files compressed, 2.1 GB saved, in progress', 'an unfinished pass is said as such');
+    // Finished tasks' call records: before the version that starts it, while it runs, and what it left as it was.
+    assert.equal(removerLine([{ id: 'call_records', state: 'never', at }], NOW), 'Compression: not run yet');
+    assert.equal(removerLine([{ id: 'call_records', state: 'pending', at, holds: [], held: 0, compressed: 1204, saved_bytes: 2.1e9 }], NOW),
+        'Compression: 1,204 finished tasks compressed, 2.1 GB saved, in progress');
+    assert.equal(removerLine([{ id: 'call_records', state: 'done', at, compressed: 1, saved_bytes: 2.1e9, held: 1, held_since: at,
+        holds: [{ class: 'record_unreadable', count: 1, since: at }] }], NOW),
+    `Compression: 1 finished task compressed, 2.1 GB saved · holding 1 since ${whenLabel(at, NOW)}: 1 the record could not be read`);
     // A job's shared words: an error is what its line says, never done; an unreadable record is unknown, never zero.
     assert.equal(removerLine([{ id: 'runtime_retirement', state: 'never', at: null }], NOW), 'Retirement: not run yet');
     assert.equal(removerLine([{ id: 'runtime_retirement', state: 'done', at, last_error: { class: 'OSError', at } }], NOW),
@@ -529,6 +535,8 @@ test('a retirer pass says what it released and what it holds, by typed reason si
     assert.match(removerLine(unknownClass, NOW), /holding 1 since .*: 1 some new reason$/, 'a class this client lacks words for is shown by its name');
     const withErrors = [{ id: 'engine_runtime_prune', state: 'done', at, released: 0, errors: 2, first_error: 'x' }];
     assert.equal(removerLine(withErrors, NOW), `Engine program copies: last change ${whenLabel(at, NOW)} · 0 released · 2 errors`);
+    const upkeep = [{ id: 'body_git', state: 'failed', at, released: 0, errors: 1, first_error: 'x' }];
+    assert.equal(removerLine(upkeep, NOW), `Git upkeep: last change ${whenLabel(at, NOW)} · 0 released · 1 error`);
     // A job that holds without counting what it released (the retirement job's closed gate, compression's log plane):
     // the count is said only where the fact carries it, never as a zero.
     // The gate keeps every task tree and service log unlisted: how many is unknown (`count: null`), said by its reason alone.
@@ -552,4 +560,16 @@ test('a retirer pass says what it released and what it holds, by typed reason si
     assert.equal(rows[0].label, 'Session scratch');
     assert.match(rows[0].why, /Released by the app once their task or reviewer seat is over/);
     assert.match(rows[0].remover, /^Scratch release: last change/);
+});
+
+test('the places a count found reach the translator as templates: no finished line, no part\'s name', (t) => {
+    const page = overlayPage(t, { entries: { 'Run history {size}': { text: 'История запусков {size}' } } });
+    const named = place('app_state', 'other', 9 * GB, { parts: [{ name: 'Settings', bytes: GB, files: 1 }, { name: 'quill-notes', bytes: GB, files: 1 }] });
+    const root = page.draw(renderStorage(response({ count: count({ places: [...count().places.slice(0, 2), named] }) }), { now: NOW }).places);
+    assert.match(root.textContent, /История запусков 76 GB · Account data 59 GB/);
+    assert.ok(root.querySelectorAll('.storage-parts-list span').length, 'its largest parts are drawn');
+    assert.match(root.textContent, /Settings/, 'a folder may be called Settings');
+    const asked = page.asked();
+    assert.deepEqual(asked.filter((key) => /quill|История/i.test(key)), []);
+    for (const words of ['Account data {size}', 'Largest parts', 'App state']) assert.ok(asked.includes(words), words);
 });

@@ -74,7 +74,7 @@ TURN_MARKER = "[STAND-TURN]"
 READ_WINDOW_SEC = 60.0  # a transport bound for one answer under load
 SETTLE_SEC = 300.0  # a transport bound for one turn to its end
 BOOT_SEC = 900.0  # a transport bound for the pool to take its first rows (a spawn takes up to a minute on a loaded Mac)
-QUIET_SEC = 5.0  # how long the worker ledger stays empty before no spawn in flight can still land in it
+QUIET_SEC = 5.0  # how long neither the worker ledger nor the server's own table names a live worker before no spawn in flight can still land
 DEGRADED = "inline_degraded"
 NO_CARRIER = ("blocked", "window")  # a refused spawn; an assisted update's conflict markers in the tree a spawn would import
 COGNITION_DOORS = {"handle_task", "build_llm_messages", "_context_facts", "render_wake_message", "observe_wake", "run_presence_turn"}
@@ -137,22 +137,25 @@ def _doors(path: pathlib.Path) -> List[Dict[str, Any]]:
     return rows
 
 
-def _worker_pids(data_root: pathlib.Path) -> Dict[str, int]:
-    """The pool's members, by the custody ledger: each worker is ledgered by measured birth."""
-    from ouroboros.platform_layer import pid_is_alive
-    from ouroboros.process_custody import ledger_path
+def _worker_rows(data_root: pathlib.Path) -> Dict[str, dict]:
+    from ouroboros.process_custody import _read_ledger, process_fingerprint_matches
 
-    pids: Dict[str, int] = {}
-    path = ledger_path(data_root)
-    for line in (path.read_text(encoding="utf-8", errors="replace").splitlines() if path.exists() else ()):
+    return {row["purpose"]: row for row in _read_ledger(data_root)
+            if str(row.get("purpose") or "").startswith("worker:") and process_fingerprint_matches(row, require_measured=True)}
+
+
+def _worker_pids(data_root: pathlib.Path) -> Dict[str, int]:
+    return {purpose: int(row["pid"]) for purpose, row in _worker_rows(data_root).items()}
+
+
+def _end_worker(row: dict) -> None:
+    from ouroboros.process_custody import process_fingerprint_matches
+
+    if process_fingerprint_matches(row, require_measured=True):
         try:
-            row = json.loads(line)
-        except ValueError:
-            continue
-        purpose, pid = str(row.get("purpose") or ""), int(row.get("pid") or 0)
-        if purpose.startswith("worker:") and pid and pid_is_alive(pid):
-            pids[purpose] = pid
-    return pids
+            os.kill(int(row["pid"]), signal.SIGKILL)
+        except ProcessLookupError:
+            pass
 
 
 def _carrier_pid(oracle: ArtifactOracle, data_root: pathlib.Path, task_id: str) -> int:
@@ -342,9 +345,9 @@ class _Run:
         killed task takes its one retry; no crash-storm fence freezes the pool (ARCHITECTURE §5)."""
         pids = [_carrier_pid(self.oracle, self.data_root, task_id) for task_id in self.at_work(STORM_WORKERS)]
         self.facts["storm_workers"] = sum(bool(pid) for pid in pids)
-        for pid in pids:
-            if pid:
-                os.kill(pid, signal.SIGKILL)
+        for row in _worker_rows(self.data_root).values():
+            if row["pid"] in pids:
+                _end_worker(row)
         dead_rows = wait_until(lambda: len(self.oracle.supervisor_rows("worker_dead_detected")) >= STORM_WORKERS
                                and self.oracle.supervisor_rows("worker_dead_detected"), SETTLE_SEC)
         hello = self.finished_turn("Hello after the storm: answer in one line.")
@@ -354,20 +357,21 @@ class _Run:
 
     def no_worker_left(self) -> None:
         """Every worker killed, and the one a spawn had in flight when the fact began (a turn may rightly take a carrier that came
-        through). Quiet for ``QUIET_SEC`` of the ledger means none is coming: the fact stands, and it forbids any new one."""
+        through). A child still booting has no ledger row yet, but its server counts it alive. Quiet for ``QUIET_SEC`` of both
+        means none is coming: the fact stands, and it forbids any new one."""
         quiet_since = None
         deadline = time.monotonic() + READ_WINDOW_SEC
         while time.monotonic() < deadline:
-            pids = list(_worker_pids(self.data_root).values())
-            for pid in pids:
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            quiet_since = None if pids else (quiet_since or time.monotonic())
+            rows = _worker_rows(self.data_root)
+            for row in rows.values():
+                _end_worker(row)
+            state = _call(self.server.port, "GET", "/api/state", timeout=READ_WINDOW_SEC)
+            quiet = not rows and state["status"] == 200 and state["body"].get("workers_alive") == 0
+            quiet_since = (quiet_since or time.monotonic()) if quiet else None
             if quiet_since and time.monotonic() - quiet_since >= QUIET_SEC:
                 return
             time.sleep(0.2)
+        pytest.fail("the stand could not confirm an empty pool")
 
     def no_carrier_can_start(self, flag: pathlib.Path, text: str) -> Dict[str, Any]:
         """E7: the physical fact holds and no process is left to take the turn: the owner is answered all the same, and told how."""
@@ -579,6 +583,8 @@ def test_s43_e7_a_degraded_turn_is_disclosed(scenario, step, surface):
 def test_s43_e7_nothing_spawns_in_a_marker_window(scenario):
     starts = [row for row in scenario["recovery"]["doors_seen"] if row["door"] == "spawn_in_marker_window"]
     assert not starts, sorted({row["caller"] for row in starts})
+    # The previous step's spawn refusal can still be remembered when this turn runs.
+    assert {row["reason"] for row in scenario["recovery"]["window"]["disclosed_row"]} == {"repo_writer_gate_closed"}
 
 
 # ---- E9: Stop and Panic ----------------------------------------------------------------------------------------------------

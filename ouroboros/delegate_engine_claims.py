@@ -19,13 +19,16 @@ from threading import Lock
 from typing import Any, Callable
 from uuid import uuid4
 
-from ouroboros.delegate_invocation import CLAIM, CLAIM_FAILURE, CLAIM_RETURNED, CLAIM_SENDER, HANDOFF_UNSENT, INVOCATIONS, MODE, RECEIPT
+from ouroboros.delegate_invocation import (CLAIM, CLAIM_FAILURE, CLAIM_RETURNED, CLAIM_SENDER, HANDOFF_ENTERED, HANDOFF_UNSENT,
+                                           INVOCATIONS, MODE, RECEIPT, sealed_later)
 from ouroboros.gateways import claudexor_start_claims as wire
 
 log = logging.getLogger(__name__)
 _TUPLE = ("claim_id", "store_id", "operation", "thread_id", "request_digest")
 _CLOSED = ("refused", "turn_sealed")
 _NO_HANDLE = ("accepted_unretained", "accepted_unavailable")
+# A continuation's own refusals that end its recorded start: known spend at a budget fence, its window closed.
+_ENDS_START = ("continuation_budget_insufficient", "continuation_window_ended")
 _SUBMISSION: ContextVar = ContextVar("delegate_engine_claim_submission", default=None)
 _ACTIVE: set = set()
 _LOCK = Lock()
@@ -37,13 +40,15 @@ class _Submission:
     create_checks: list = field(default_factory=list)
     prepare_create: Callable[[], None] | None = None  # one-time work, e.g. consent and the review stamp
     check_payment: Callable[[], None] | None = None  # a fresh read before each final admission attempt
+    before_issue: Callable[[], None] | None = None  # issue only, never the outcome read after create
     before_arm: Callable[[], None] | None = None  # nonwaiting controls and clocks only
     on_create: Callable[[], None] | None = None  # accounting only, after the final admission
     issue_entered: bool = False
     offered_claim: dict | None = None  # a receipt to compare on return, never a grant to create
     saved: bool = False
     failure: dict = field(default_factory=dict)
-    request_event_id: str = ""  # an ordinary first sender's exact START_REQUESTED event
+    request_event_id: str = ""  # the ordinary sender's own START_REQUESTED
+    handoff_sender: dict | None = None  # only this submission's confirmed START_HANDOFF
 
 
 @contextmanager
@@ -234,21 +239,26 @@ def _submit_claimed(root, key, task_id, history, raw, send, args, kwargs, ordina
     from ouroboros.review_operation import controller_identity
 
     state = ordinary if ordinary is not None else _Submission()
-    token = _SUBMISSION.set((key, state))
+    token = _SUBMISSION.set(((root, key, task_id), state))
     try:
         with wire.routing(key, partial(_send, root, key, task_id, state, history)):
             return send(*args, **kwargs)
     except Exception as exc:
         if (not state.issue_entered and getattr(exc, "engine_claim", "") != "unsent"
-                and _close_local_unsent(root, key, raw, exc, history)):
+                and _close_local_unsent(root, key, raw, exc, history, state.handoff_sender)):
             exc.engine_claim = "unsent"  # only after the exact empty row closed; no legacy lookup or replay
         elif not getattr(exc, "engine_claim", ""):
             exc.engine_claim = "unknown"
         raise
     finally:
         _SUBMISSION.reset(token)
-        if ordinary is None:  # the ordinary producer also owns exits before the operation entered this worker
+        if ordinary is None and (not first_handoff(raw) or state.handoff_sender or state.issue_entered):
             _record_return(root, key, task_id, raw["request"].get("event_id"), controller_identity(), state)
+
+
+def note_handoff(root, key, task_id, sender):
+    if sender and (current := _SUBMISSION.get()) and current[0] == (root, key, task_id):
+        current[1].handoff_sender = sender
 
 
 def _record_return(root, key, task_id, request_event_id, sender, state):
@@ -262,9 +272,10 @@ def _record_return(root, key, task_id, request_event_id, sender, state):
             if (not intact or not request_event_id or request.get("event_id") != request_event_id
                     or request.get("task_id") != task_id or first_handoff(raw) or raw.get(CLAIM_RETURNED)
                     or (raw.get(CLAIM_SENDER) or request.get(CLAIM_SENDER)) != sender
+                    or not (state.request_event_id or state.issue_entered or raw.get("remote_start_phase") == "posting"
+                            or state.handoff_sender == sender == raw.get(CLAIM_SENDER) and raw.get("handoff") == HANDOFF_ENTERED)
                     or raw[CLAIM] not in (None, state.offered_claim)
-                    or state.saved and raw[CLAIM] is None
-                    or not (state.request_event_id or state.issue_entered or raw.get("remote_start_phase") == "posting")):
+                    or state.saved and raw[CLAIM] is None):
                 return
             if not custody.emit(root, custody.ENGINE_CLAIM_RETURNED, {"invocation_id": key, "task_id": task_id,
                     "request_event_id": request_event_id, CLAIM: raw[CLAIM], CLAIM_RETURNED: True, CLAIM_SENDER: sender,
@@ -277,18 +288,19 @@ def _record_return(root, key, task_id, request_event_id, sender, state):
             return
         except Exception:
             continue
-    state = replace(state, checks=[], create_checks=[], prepare_create=None, check_payment=None, before_arm=None, on_create=None)
+    state = replace(state, checks=[], create_checks=[], prepare_create=None, check_payment=None,
+                    before_issue=None, before_arm=None, on_create=None)
     custody_owed.owe(("engine_claim_return", realpath(root), key, request_event_id), publish, label=key)
 
 
 def before_create(key: str, check=None, *, on_create=None, create_check=None, prepare_create=None,
-                  check_payment=None, before_arm=None) -> None:
+                  check_payment=None, before_arm=None, before_issue=None) -> None:
     """Bind egress checks and open-slot-only work to the exact submission.
 
     The scope read and payment gate follow the saved claim. Neither authorizes or prevents reading its outcome.
     """
     current = _SUBMISSION.get()
-    if current is not None and current[0] == key:
+    if current is not None and current[0][1] == key:
         if check is not None:
             current[1].checks.append(check)
         if create_check is not None:
@@ -297,6 +309,8 @@ def before_create(key: str, check=None, *, on_create=None, create_check=None, pr
             current[1].prepare_create = prepare_create
         if check_payment is not None:
             current[1].check_payment = check_payment
+        if before_issue is not None:
+            current[1].before_issue = before_issue
         if before_arm is not None:
             current[1].before_arm = before_arm
         if on_create is not None:
@@ -338,6 +352,8 @@ def _send(root, key, task_id, state, history, gateway, operation, thread_id, bod
     from ouroboros.subscription_census import note_limit_failure
 
     raw = _admit(root, key, task_id, None, gateway, state.checks)
+    if state.before_issue is not None:
+        state.before_issue()
     state.issue_entered = True
     try:
         issued = wire.issue(gateway, operation, thread_id, body, key)
@@ -521,14 +537,15 @@ def _transport_failure(error):
             **({"reset_at": reset} if (reset := getattr(error, "reset_at", "")) else {})}
 
 
-def _closing(gateway, key, reason, facts, receipt, history):
-    from ouroboros.delegate_registration_policy import engine_facts, registration_proof, review_owned_source
+def closing_facts(gateway, key, reason, facts, history=None):
+    """The definite end of one start that never ran, from its own saved facts: who it was, and the registration it owes."""
+    from ouroboros.delegate_registration_policy import engine_facts, record_persistent, registration_proof, review_owned_source
     from ouroboros.execution_domain import is_remote_ref, recorded_ref
     from ouroboros.remote_workspace import run_folder
     from ouroboros.subagent_history import session_request_facts
 
     resolution = facts.get("project_resolution") or {}
-    owed = (facts.get("project_id") and facts.get("project_owned") and facts.get("project_persistent") is not True
+    owed = (facts.get("project_id") and facts.get("project_owned") and not record_persistent(facts)
             and "creator_invocation" not in resolution)
     if history is None and not review_owned_source(facts.get("source")):
         history = session_request_facts(facts.get("request") or {}, selected_subagent_id=facts.get("selected_subagent_id", ""),
@@ -541,25 +558,25 @@ def _closing(gateway, key, reason, facts, receipt, history):
             "project_id": facts.get("project_id", ""), "project_retired": False, "reason": reason, "definite": True,
             **({"project_retention_reason": "retirement_owed", "registration_owed": {
                 **engine_facts(resolution or gateway or facts), **registration_proof(resolution)}} if owed else {}),
-            **({"remote_folder": folder} if folder else {}),
-            # A settlement does not say that the create crossed the transport.
-            **({RECEIPT: receipt} if receipt is not None else {"basis": "the intact claim slot was never filled"})}
+            **({"remote_folder": folder} if folder else {})}
 
 
-def _close_local_unsent(root, key, raw, error, history):
-    """An actual sender refused before issue may close its intact empty slot, not a reserved review handoff."""
-    if getattr(error, "code", "") == "remote_start_not_replayed":
+def _close_local_unsent(root, key, raw, error, history, handoff_sender):
+    """An actual sender refused before issue may close its intact empty slot. A review handoff still reserved closes only
+    on a refusal that ends the start; a hold, an unread control or an unproven record keeps it for its author."""
+    code = str(getattr(error, "code", "") or "")
+    if code == "remote_start_not_replayed":
         return False
-    return _close(root, None, key, raw, str(getattr(error, "code", "") or "engine_claim_not_issued"),
-                  history=history, sender_returned=True)
+    return _close(root, None, key, raw, code or "engine_claim_not_issued", history=history, sender_returned=True,
+                  ended=code in _ENDS_START, handoff_sender=handoff_sender)
 
 
 def _close(root, gateway, key, raw, reason, receipt=None, history=None, *, failure=None, reset=False,
-           sender_returned=False) -> bool:
+           sender_returned=False, ended=False, handoff_sender=None, wait=True) -> bool:
     from ouroboros import delegate_custody as custody, store
 
     try:
-        with custody.actor_decision_lock(root, raw["request"]["task_id"]):
+        with custody.actor_decision_lock(root, raw["request"]["task_id"], wait=wait):
             facts = custody.invocation_record(root, key) or {}
             with store.open_store(root, write=False) as txn:
                 prior = (txn.get_row("custody_refused", key) or {}).get("failure") or {}
@@ -567,11 +584,17 @@ def _close(root, gateway, key, raw, reason, receipt=None, history=None, *, failu
             same = (receipt is not None and prior.get(RECEIPT) == receipt
                     and facts.get("state") == "failed_definite")
             ours = intact and current["request"] == raw["request"]
-            safe = receipt is not None or (current.get(CLAIM, ...) is None and (reset or not first_handoff(current))
+            if first_handoff(current):
+                mine = reset or ended
+            else:  # entered since RAW was read, it is only its own controller's: the send lease is local to a process
+                mine = not reset and (not first_handoff(raw) or handoff_sender and current.get(CLAIM_SENDER) == handoff_sender)
+            safe = receipt is not None or (current.get(CLAIM, ...) is None and mine
                                            and not current.get("resume_decisions") and not current.get("containment_fault")
                                            and (not sender_returned or current.get("remote_start_phase") != "posting"))
             written = ours and safe and custody.emit(root, custody.START_UNSENT if receipt is None else custody.START_FAILED, {
-                **_closing(gateway, key, reason, facts, receipt, history),
+                **closing_facts(gateway, key, reason, facts, history),
+                # A settlement does not say that the create crossed the transport.
+                **({RECEIPT: receipt} if receipt is not None else {"basis": "the intact claim slot was never filled"}),
                 **({CLAIM_RETURNED: True} if sender_returned or reset or current.get(CLAIM_RETURNED) is True else {}),
                 **({CLAIM_FAILURE: failure} if failure else {})})
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
@@ -580,14 +603,22 @@ def _close(root, gateway, key, raw, reason, receipt=None, history=None, *, failu
     return bool(written or same)
 
 
-def reset_reserved_start(root, record):
-    """Only the post-stop Reset door may retire an unused reservation after the recorded controller died."""
+def retire_reserved_start(root, record, wait=True):
+    """Retire a reservation no sender entered, for a caller that proved nobody is left to use it: Reset's after the stops,
+    or an ended review's. A claimed one stays until its recorded controller died; one from before claims goes at once, for
+    its sender reads it again under the lock this closing takes. Without WAIT a lock that somebody holds keeps it: the
+    holder may be a Continue that uses the reservation after all."""
     from ouroboros.remote_stops import owed
     from ouroboros.review_operation import controller_state
 
     if owed(record):
         closed = close_stopped_empty(root, record, reset=True)
         return closed is not None and closed["action"] == "invocation_closed_unsent"
+    if not opted_in(record):
+        from ouroboros.delegate_accepted import close_unclaimed
+
+        return close_unclaimed(root, None, record, "continuation_start_unsent", unsent=True, wait=wait,
+                               basis="its handoff was never entered")["action"] == "invocation_closed"
     key = record["invocation_id"]
     with _send_lease(root, key) as held:
         try:
@@ -597,7 +628,8 @@ def reset_reserved_start(root, record):
         if held or not intact or not first_handoff(raw) or raw["request"]["task_id"] != record.get("task_id"):
             return False
         sender = raw.get(CLAIM_SENDER) or raw["request"].get(CLAIM_SENDER)
-        return controller_state(sender) == "dead" and _close(root, None, key, raw, "engine_claim_not_issued", reset=True)
+        return (controller_state(sender) == "dead"
+                and _close(root, None, key, raw, "engine_claim_not_issued", reset=True, wait=wait))
 
 
 def close_stopped_empty(root, record, *, reset=False):
@@ -843,8 +875,11 @@ def closed_result(record):
     if facts.get("status") in _CLOSED:
         reason = "engine_claim_turn_sealed" if facts["status"] == "turn_sealed" else "engine_claim_refused"
         failure = record.get(CLAIM_FAILURE) or {}
-        return {"reason": failure.get("code", reason), "detail": words({"claim_resolution": facts}),
-                "facts": {"definitely_unrun": True, "claim_resolution": facts,
+        late = sealed_later(record)
+        return {"reason": failure.get("code", reason), "detail": words({"claim_resolution": facts}) if not late else (
+                    "The engine held no work of this start and refused it. "
+                    "Whether it had forgotten an earlier run of it, and what that cost, is unknown."),
+                "facts": {**({} if late else {"definitely_unrun": True}), "claim_resolution": facts,
                           **{k: failure[k] for k in ("reset_at", "continuation_of", "superseded_by_head") if k in failure}}}
     return None
 
@@ -896,6 +931,14 @@ def admits(txn, event: dict) -> bool:
         return not stop_binding and not empty_stop
     raw, intact = _current(txn, iid, positive_only=stop_binding)
     if not opted_in(raw):
+        if RECEIPT in event and closing:  # ``delegate_accepted.decide_unclaimed``: a claim sealed for a plain create
+            from ouroboros.delegate_invocation import _read as addressed, bound_runs
+
+            bound, claim = bound_runs(txn, iid), _tuple(event[RECEIPT])
+            held = addressed(txn, iid, bound=bound) or {}
+            return (kind == c.START_FAILED and not bound and held.get("state") == "pending" and claim is not None
+                    and held["request"]["task_id"] == event.get("task_id")
+                    and claim["store_id"] == _recorded_store(held["request"]) and wire.valid_closure(event[RECEIPT], claim))
         return kind not in transitions and RECEIPT not in event and not (empty_stop or stop_binding)
     if not intact or raw["request"]["task_id"] != event.get("task_id"):
         return False

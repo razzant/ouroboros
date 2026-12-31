@@ -55,11 +55,27 @@ test('closing reports the layout once, after the closed fit, including the end o
     }
 });
 
+test('Escape closes an open capsule and is its own; under an open place it is the place\'s', () => {
+    const c = capsule();
+    c.press();
+    const escape = () => { const event = { key: 'Escape', defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+        c.doc.fire('keydown', event); return [event.defaultPrevented, c.control.isOpen()]; };
+    c.el.closest = (selector) => (selector === '[inert]' ? c.el : null);  // its room lies inert under the window
+    assert.deepEqual(escape(), [false, true]);
+    c.el.closest = () => null;
+    assert.deepEqual(escape(), [true, false]);
+    c.control.destroy();
+});
+
 test('a press on a part is a press in the capsule; a press anywhere else still closes it', () => {
     const c = capsule();
     c.press();
     c.down(c.inside);
     assert.equal(c.control.isOpen(), true, 'the part is the capsule\'s own');
+    c.el.closest = (selector) => (selector === '[data-covered]' ? c.el : null);
+    c.down(new ElementStub('div', c.doc));
+    assert.equal(c.control.isOpen(), true, 'a press in the window of a place that lies over its room');
+    c.el.closest = () => null;
     c.down(new ElementStub('div', c.doc));
     assert.equal(c.control.isOpen(), false);
     // Without the option the same node is outside, as it always was.

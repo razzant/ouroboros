@@ -45,8 +45,8 @@ def test_parser_reasons_reach_ledger_without_raw_text(verdict, text):
     row = _ledger_row(result.actor_records[0].to_dict())
     if text:
         assert text in row["reported_cause"]
-    else:
-        assert not row.get("reported_cause")
+    else:  # nothing was written, and the row says exactly that
+        assert row["reported_cause"] == "It returned an empty answer."
 
 
 def test_typed_causes_survive_and_success_has_no_failure_facts():

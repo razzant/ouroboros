@@ -572,6 +572,13 @@ function itemOf(target, id) {
 const LATIN = /^[a-z]$/i;
 const isMac = (win) => /Mac|iPhone|iPad/.test(String(win?.navigator?.platform || win?.navigator?.userAgent || ''));
 
+export function isFindShortcut(event, win) {
+    if (event.defaultPrevented || event.isComposing || event.altKey || event.shiftKey) return false;
+    if (isMac(win) ? !event.metaKey || event.ctrlKey : !event.ctrlKey || event.metaKey) return false;
+    const key = String(event.key || '');
+    return LATIN.test(key) ? key.toLowerCase() === 'f' : event.code === 'KeyF';
+}
+
 /**
  * Cmd+F on a Mac, Ctrl+F elsewhere (interface_size.js reads the platform the same way) opens the search of `room()`'s
  * room (the room in front, or null where the key stays the page's): the letter F of the layout, or the key in F's place
@@ -579,12 +586,8 @@ const isMac = (win) => /Mac|iPhone|iPad/.test(String(win?.navigator?.platform ||
  * menu or an inert part of the page keeps its own keys. Returns the disposer.
  */
 export function bindChatSearchKeys({ room, win = globalThis.window }) {
-    const mac = isMac(win);
     const onKeydown = (event) => {
-        if (event.defaultPrevented || event.isComposing || event.altKey || event.shiftKey) return;
-        if (mac ? !event.metaKey || event.ctrlKey : !event.ctrlKey || event.metaKey) return;
-        const key = String(event.key || '');
-        if (LATIN.test(key) ? key.toLowerCase() !== 'f' : event.code !== 'KeyF') return;
+        if (!isFindShortcut(event, win)) return;
         const doc = win.document;
         const at = doc.activeElement;
         if (at?.closest?.('[inert], dialog, [role="dialog"], [role="menu"], [aria-modal="true"]')) return;

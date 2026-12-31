@@ -12,7 +12,8 @@ from concurrent.futures import Future, ThreadPoolExecutor
 import pytest
 
 from ouroboros.model_wait import ModelWaitInterrupted
-from ouroboros.usage_accounting import BudgetExceeded, UsageAccountingError
+from ouroboros.usage_accounting import (BillingAuthorityUnavailable, BudgetExceeded, ControlAuthorityUnavailable,
+                                        UsageAccountingError)
 from tests._extension_loader_shared import _clear_loader_state  # noqa: F401
 from tests._live_world import host_world as host_world
 from tests.test_live_tool_continuity import invocation, is_request, saved, unit_at
@@ -581,10 +582,10 @@ def test_a_real_pool_lets_running_siblings_finish_and_records_them(host_world, m
 # --- the ordinary loop keeps its semantics ------------------------------------------------------------
 
 
-def ordinary_batch(host, calls):
+def ordinary_batch(host, calls, messages=None):
     from ouroboros.loop_tool_execution import handle_tool_calls
     return handle_tool_calls(calls, host.tools.copy_for(host.ctx), host.ctx.drive_root / 'logs', host.ctx.task_id,
-                             host.executor, [], host.trace, lambda _: None)
+                             host.executor, [] if messages is None else messages, host.trace, lambda _: None)
 
 
 def test_the_ordinary_sequential_loop_still_raises_at_once_and_starts_nothing_after(host_world, monkeypatch):
@@ -675,8 +676,8 @@ def test_a_group_runs_at_once_and_a_single_call_starts_only_after_everything_bef
     assert log[6:] == [('start', 'Written.'), ('end', 'Written.')], 'the write starts after the group ended'
 
 
-@pytest.mark.parametrize('control', [ModelWaitInterrupted('owner_stop'), BudgetExceeded('Synthetic spend limit reached')],
-                         ids=['stop', 'budget'])
+@pytest.mark.parametrize('control', [ModelWaitInterrupted('owner_stop'), BudgetExceeded('Synthetic spend limit reached'),
+                                     ModelWaitInterrupted('finalize_requested')], ids=['stop', 'budget', 'wrap-up'])
 def test_a_control_in_a_group_lets_started_members_finish_and_starts_nothing_after(host_world, monkeypatch, control):
     host = host_world.host
     raised_control = threading.Event()
@@ -697,8 +698,66 @@ def test_a_control_in_a_group_lets_started_members_finish_and_starts_nothing_aft
     assert rows['done'] == 'Member finished after the control.', 'a started member keeps its exact result'
     assert 'may' in rows['cut'] and 'NOT STARTED' not in rows['cut']
     assert 'NOT STARTED' in rows['left']
+    messages = []
     with pytest.raises(type(control)):
-        ordinary_batch(host, calls)
+        ordinary_batch(host, calls, messages)
+    # A spent limit pauses the work: after Resume it reads what was finished, and pays for it once. A Wrap up asks for one
+    # last answer, which reads it too; a provider refuses a request with an unanswered call. A Stop ends the work.
+    kept = {row['tool_call_id']: row['content'] for row in messages}
+    assert kept == ({} if getattr(control, 'control_reason', '') == 'owner_stop' else rows)
+
+
+@pytest.mark.parametrize('control', [BudgetExceeded('Synthetic spend limit reached'), ModelWaitInterrupted('owner_pause'), None],
+                         ids=['budget', 'pause', 'nothing'])
+def test_what_ended_an_ordinary_batch_ends_it_even_when_its_results_cannot_be_recorded(host_world, monkeypatch, control):
+    """A busy store at that moment must not turn a pause into a lost work: the pause goes on over calls closed as unknown.
+    Where nothing ended the batch, the failure stays itself."""
+    from ouroboros import loop_tool_execution
+
+    host = host_world.host
+    effects(monkeypatch, {'read_file': completed('Read.'), 'write_file': raising(control) if control else completed('Written.')})
+
+    def broken(*_args, **_kwargs):
+        raise OSError('Synthetic busy store')
+    monkeypatch.setattr(loop_tool_execution, 'process_tool_results', broken)
+    calls = [invocation('done', 'read_file', path='s'), invocation('cut', 'write_file', path='s', content='c')]
+    messages = [{'role': 'assistant', 'content': '', 'tool_calls': calls}]
+    with pytest.raises(type(control) if control else OSError) as raised:
+        ordinary_batch(host, calls, messages)
+    assert control is None or raised.value is control
+    assert [(row['tool_call_id'], 'UNKNOWN' in row['content']) for row in messages[1:]] == (
+        [('done', True), ('cut', True)] if control else [])
+
+
+@pytest.mark.parametrize('error,kept', [
+    (BudgetExceeded('Synthetic spend limit reached'), True), (BillingAuthorityUnavailable('Synthetic busy ledger'), True),
+    (ControlAuthorityUnavailable('Synthetic unread fence'), True),
+    (ModelWaitInterrupted('owner_launch_authority_unavailable'), True),
+    (BillingAuthorityUnavailable('Synthetic foreign lineage', kind='refused'), False)],
+    ids=['money', 'unread-ledger', 'unread-fence', 'unread-launch-lock', 'refused-for-good'])
+def test_a_pause_of_the_host_saves_the_finished_batch_before_it_waits(monkeypatch, error, kept):
+    """Such a pause waits for whatever still runs before it writes its own source. The worker can die in that wait, and
+    what it saved last must already hold the results that were paid for. An authority refused for good parks nothing:
+    its batch leaves before its results are closed."""
+    from types import SimpleNamespace
+
+    from ouroboros import loop
+    saved = []
+    limit = SimpleNamespace(messages=[], tool_schemas=[], drive_logs=None, task_id='t', llm_trace={}, emit_progress=None,
+                            accumulated_usage={}, round_idx=1)
+
+    def batch(*_args, **_kwargs):
+        limit.messages.append({'role': 'tool', 'tool_call_id': 'done', 'content': 'Paid answer.'})
+        raise error
+
+    def parks(_limit, control, **_kwargs):
+        raise control
+    monkeypatch.setattr(loop, 'handle_tool_calls', batch)
+    monkeypatch.setattr(loop, '_handle_model_wait_control', parks)
+    monkeypatch.setattr(loop.working_checkpoint, 'save_or_log', lambda ctx, boundary: saved.append((boundary, len(ctx.messages))))
+    with pytest.raises(type(error)) as raised:
+        loop._dispatch_tool_batch(limit, SimpleNamespace(_ctx=SimpleNamespace()), [], None, None)
+    assert raised.value is error and saved == [('post_batch', 1)] * kept
 
 
 @pytest.mark.parametrize('shape', ['mixed', 'older-reads', 'old-new', 'new-new'])

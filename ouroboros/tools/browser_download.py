@@ -761,7 +761,7 @@ def _utf8_decoder(content_type):
 
 def retain(ctx, path, candidate, suggested_name, deadline, is_current):
     """Transfer a completed browser file (a path, or a committed response's bytes) into source custody, once."""
-    from ouroboros.tools.media import _OCR_PDF_MAX_BYTES
+    from ouroboros.tools.media import _OCR_PDF_MAX_BYTES, _PDF_FILES_MAX_BYTES
 
     task_id = task_id_for_artifacts(ctx)
     canonical = canonical_data_root(ctx)
@@ -826,8 +826,14 @@ def retain(ctx, path, candidate, suggested_name, deadline, is_current):
     if pdf:
         if ref["size"] <= _OCR_PDF_MAX_BYTES:
             tool = "extract_pdf_text"
+        elif ref["size"] <= _PDF_FILES_MAX_BYTES:  # past the text layer's limit, pages still come as files
+            tool = "extract_pdf_text"
+            arguments.update(pages="1", output="images")
+            reader = (f"PDF retained whole; extract_pdf_text refuses the text layer of files over {_OCR_PDF_MAX_BYTES} "
+                      "bytes (FILE_TOO_LARGE). Page 1 as a picture:\n")
         else:
-            reader = f"PDF retained whole; extract_pdf_text refuses files over {_OCR_PDF_MAX_BYTES} bytes (FILE_TOO_LARGE)."
+            reader = (f"PDF retained whole; extract_pdf_text refuses files over {_PDF_FILES_MAX_BYTES} bytes "
+                      "(FILE_TOO_LARGE), for text and for pages.")
     elif archive or decoder is not None:
         arguments = {"root": "artifact_store", **arguments}
         tool = "read_archive" if archive else "read_file"
@@ -835,7 +841,7 @@ def retain(ctx, path, candidate, suggested_name, deadline, is_current):
         reader = "Text retained without conversion; read_file requires UTF-8."
     if tool:
         args_text = ", ".join(f"{key}={json.dumps(value)}" for key, value in arguments.items())
-        reader = f"{tool}({args_text})"
+        reader += f"{tool}({args_text})"
         ref["read"] = {"tool": tool, "arguments": arguments}
     else:
         ref.pop("read", None)

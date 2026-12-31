@@ -1,79 +1,308 @@
-"""The owner's Continue, queue side: one action identity, admitted once (Batch4 1A/3A).
+"""One successor per unfinished root. Its nonce identifies the retry (HTTP and mind, Batch4 1A/3A).
 
-``admit_continuation`` is the one transaction behind ``POST
-/api/tasks/{id}/continue``; its order is the protocol (data half:
-``ouroboros/owner_continue.py``):
+Replay checks the full binding even after the work ends. Before effects, owner_continue checks
+eligibility, sources and limits and freezes the Project room. A new claim alone takes the deletion
+interlock without waiting and rechecks the predecessor in its transaction. One publisher owns both
+queue writes and rollback. A stop before the receipt can preserve the first attempt for a retry.
+The mind task that claimed it reuses its nonce. Other presses learn the claimed id.
 
-1. REPLAY FIRST. The successor id is derived from ``(predecessor, nonce)``;
-   an existing successor row carrying the SAME full binding is returned as
-   the recorded admission at any status (still queued, held, running, ended).
-   A row under that id with another binding refuses. A queue row that exists
-   without its result row (a stop between the snapshot and the result write)
-   is recovered as the same admission, never admitted twice.
-2. CLAIM on the predecessor before any effect (``claim_on_predecessor``): eligibility,
-   complete owner sources, the author-stop money pre-check and binding (room from
-   the predecessor's canonical Project binding, ``continuation_room``) precede the claim.
-   The claim takes predecessor custody without waiting and re-reads the result there.
-   Scratch retirement holds that same lock while accepting release. A failed write refuses
-   with nothing done. The same nonce resumes its own claim and frozen room; another
-   nonce is answered with the accepted successor.
-3. ADMISSION through the existing reservation and durable enqueue (queue row
-   under the queue lock, its snapshot published outside it, then the result row
-   under the queue lock again, the row revalidated still queued). A
-   predecessor whose writers are not proven settled — a RUNNING or
-   dispatchable member of its tree, a delegated run its custody still holds
-   or cannot read — admits the SAME task under a typed non-dispatch hold
-   (``continuation_writer_unsettled``): no diagnostic successor, no second
-   writer, no timeout release. The owner's existing conversation and controls
-   diagnose; the hold releases only when a fresh check finds the writers
-   settled (an explicit Resume, a reconciliation at a tree member's terminal, or
-   the body cadence's re-check while the hold stands) and no newer
-   Stop/Pause/Restart hold has replaced it. Explicit Resume of a paused Continue
-   returns it here while its earlier writers observably run. An unknown start
-   still holds it unless the owner chooses that exact start after proof of
-   read-only access; the old request then stays lookup-only.
-   A damaged old record no link ties to the tree is no writer: the admission and its answer name it
-   (``membership_gaps``).
-
-A request that times out on the client is never "not admitted": the client
-retries with the same nonce and step 1 answers it.
+Running or dispatchable members and unsettled or unreadable delegated runs hold this successor
+without a timeout. Unlinked records count only as membership_gaps. Resume restores the wait for
+running writers. The owner can accept a read-only unknown start, leaving it lookup-only (§6.8).
 """
 
 from __future__ import annotations
 
 import logging
 import pathlib
+from contextlib import contextmanager
 from functools import partial
 from typing import Any, Callable, Dict, List, Optional
 
 from ouroboros.owner_continue import WORK_CHAIN_MAX_HOPS as _WORK_CHAIN_MAX_HOPS
-from ouroboros.project_naming import CONTINUE_TITLE_PREFIX
+from ouroboros.project_naming import CONTINUE_TITLE_PREFIX, work_shown_name as _work_name
+from ouroboros.store import StoreBusy, StoreError
 from ouroboros.task_store import patch_document
 from ouroboros.utils import append_jsonl, utc_now_iso
-
-log = logging.getLogger(__name__)
-
-from supervisor.events_budget import HOLD_CONTINUATION_WRITER  # noqa: E402 -- record writer
-from supervisor.tree_census import (  # noqa: E402, F401 -- the census's public names, read through this module too
+from ouroboros.work_stop import current_stop, hold_fact, writer_wait
+from supervisor.events_budget import HOLD_CONTINUATION_WRITER, hold_result_fields
+from supervisor.queue_publication import CONTINUE_PUBLICATIONS as _PUBLISHING, mark_dirty_locked
+from supervisor.restart_returns import (
+    pending_stop_projection, prepared_pause, prepared_stop_matches, projected_stop, retry_prepared_stop,
+)
+from supervisor.tree_census import (  # noqa: F401 -- the census's public names, read through this module too
     CONTINUE_PURPOSE, conflicting_writers, model_handoffs, only_running_writers,
     trees_model_handoffs, writer_facts, writers_unsettled_refusal,
 )
-from ouroboros.work_stop import writer_wait
-from ouroboros.store import StoreBusy, StoreError
+
+log = logging.getLogger(__name__)
 
 
-def _recorded_admission(result: Dict[str, Any], predecessor: str, nonce: str) -> Optional[Dict[str, Any]]:
+def _unconfirmed(successor, error="continuation_unconfirmed"):
+    return {"ok": False, "error": error, "successor_task_id": successor, "unconfirmed": True}
+
+
+def _claimed_binding(row, predecessor, nonce=None, successor=None):
+    """One proof for preparation, publication and the processing control that follows the link."""
+    from ouroboros.owner_continue import VERB, continued_by_binding
+
+    claim = row.get("continued_by") or {}
+    binding = continued_by_binding(row)
+    if (binding.get("verb") != VERB or binding.get("predecessor_task_id") != predecessor
+            or binding.get("action_nonce") != claim.get("action_nonce")
+            or claim.get("state") not in {"bound", "admitted"}
+            or nonce is not None and binding.get("action_nonce") != nonce
+            or successor is not None and binding.get("successor_task_id") != successor):
+        raise ContinueRefusal("continuation_identity_conflict")
+    return binding
+
+
+def _verified_receipt(admission, binding):
     from ouroboros.owner_continue import binding_sha
 
-    admission = result.get("continuation_admission") if isinstance(result.get("continuation_admission"), dict) else {}
-    binding = admission.get("binding") if isinstance(admission.get("binding"), dict) else {}
-    if not binding:
-        return None
-    if (str(binding.get("predecessor_task_id") or "") != predecessor
-            or str(binding.get("action_nonce") or "") != nonce
-            or str(admission.get("binding_sha256") or "") != binding_sha(binding)):
-        return {"mismatch": True}
+    if (not isinstance(admission, dict) or not binding or admission.get("binding") != binding
+            or admission.get("binding_sha256") != binding_sha(admission["binding"])):
+        raise ContinueRefusal(detail="unverified Continue admission")
     return admission
+
+
+_DISPATCH_EVIDENCE = {"started_at", "execution_owner", "_execution_owner", "admitted_dispatch_attempt",
+                      "admitted_dispatch_mark"}
+_OTHER_ADMISSION = {"api_admission", "host_admission", "promotion_admission", "schedule_admission",
+                    "delegation_admission", "admission_outcome", "_admission_refusal_token"}
+PREPARED_STOP_FIELDS = ("reason", "held_at", "release")
+
+
+def stopped_seed(row, hold):
+    """Keep the queue's billing group and route. Older readers take 'admission' as a receipt."""
+    from ouroboros.route_rules import APPROVAL_KEY
+    from supervisor.restart_retention import never_started
+
+    metadata = row.get("metadata")
+    link = metadata.get("continuation") if isinstance(metadata, dict) else None
+    hint = link.get("admission") if isinstance(link, dict) else None
+    marker = row.get("_continuation_prepared")
+    digest = marker.get("binding_sha256") if isinstance(marker, dict) else marker
+    if (not digest or not isinstance(hint, dict) or hint.get("binding_sha256") != digest
+            or not never_started(row) or row.get("parent_task_id") or row.keys() & _DISPATCH_EVIDENCE
+            or row.keys() & _OTHER_ADMISSION or row.keys() & {"continuation_admission", "continued_by"}):
+        return {}
+    # Without the group, task_billing_fields would read the shortened continuation below as its binding.
+    keys = ("lead", APPROVAL_KEY, "model_role", "processing", "billing_group")
+    kept = {key: metadata[key] for key in keys if key in metadata}
+    proof = {"binding": hint.get("binding"), "binding_sha256": digest, **{k: hold[k] for k in PREPARED_STOP_FIELDS}}
+    kept["continuation"] = {"predecessor_task_id": link.get("predecessor_task_id"), "prepared_stop": proof}
+    return {"metadata": kept, "root_task_id": row.get("root_task_id"), "task_attempt": row.get("_attempt"),
+            "_admission_owner_token": row.get("_admission_owner_token"), "admitted_dispatch": row["admitted_dispatch"]}
+
+
+def _linked_hint(row, binding, *, seed=False):
+    """A published work can recover a missing receipt from this link even after dispatch."""
+    metadata = row.get("metadata")
+    link = metadata.get("continuation") if isinstance(metadata, dict) else None
+    # Resume and the writer census address the outer link.
+    if (not isinstance(link, dict) or row.keys() & _OTHER_ADMISSION
+            or link.get("predecessor_task_id") != binding["predecessor_task_id"]):
+        raise ContinueRefusal("continuation_identity_conflict")
+    stopped = seed and "prepared_stop" in link
+    hint = _verified_receipt(link.get("prepared_stop" if stopped else "admission"), binding)
+    if stopped:
+        stop = row.get("resource_limit")  # card_stop checks the whole record
+        if ("admission" in link or "continuation_admission" in row or not isinstance(stop, dict)
+                or any(not hint.get(k) or hint[k] != stop.get(k) for k in PREPARED_STOP_FIELDS)):
+            raise ContinueRefusal("continuation_identity_conflict")
+    return hint
+
+
+def unissued_hint(row, binding=None, *, seed=False, receipted=False):
+    """The queue and each first card independently prove the same unissued first attempt."""
+    from ouroboros.owner_continue import VERB, successor_id, valid_nonce
+    from supervisor.restart_retention import never_started
+
+    if binding is None:  # Only the queue is available. Verify its own address without reading the claim.
+        binding = row["metadata"]["continuation"]["admission"]["binding"]
+        nonce = valid_nonce(binding["action_nonce"])
+        if binding["verb"] != VERB or successor_id(binding["predecessor_task_id"], nonce) != row["id"]:
+            raise ContinueRefusal("continuation_identity_conflict")
+    hint = _linked_hint(row, binding, seed=seed)
+    marker = row.get("_continuation_prepared")
+    task_id = row.get("task_id" if seed else "id")
+    attempt = row.get("task_attempt" if seed else "_attempt")
+    digest = marker.get("binding_sha256") if isinstance(marker, dict) else marker
+    fresh = row.get("status") == "scheduled" if seed else (
+        never_started(row) and (marker is None or digest == hint["binding_sha256"]))
+    if (task_id != binding["successor_task_id"] or row.get("root_task_id") != task_id or row.get("parent_task_id")
+            or row.get("original_task_id") or row.get("timeout_retry_from")
+            or not fresh or row.keys() & _DISPATCH_EVIDENCE or "continued_by" in row or not binding.get("admission_token")
+            or ("continuation_admission" in row) != receipted):
+        raise ContinueRefusal("continuation_identity_conflict")
+    if receipted:
+        _verified_receipt(row["continuation_admission"], binding)
+        # Only a control or stop seed has physical stamps before first dispatch.
+        if not row.keys() & {"task_attempt", "_attempt", "admitted_dispatch", "_admission_owner_token"}:
+            return hint
+    if (type(attempt) is not int or attempt != 1 or row.get("admitted_dispatch") != "none"
+            or row.get("_admission_owner_token") != binding["admission_token"]):
+        raise ContinueRefusal("continuation_identity_conflict")
+    return hint
+
+
+def card_stop(child, successor, *, prepared=None):
+    """Before moving a stop between the card and queue, verify both copies of the unissued attempt."""
+    if prepared is not None:
+        hint = unissued_hint(prepared)
+        unissued_hint(child, hint["binding"], seed=True, receipted="continuation_admission" in child)
+    return projected_stop(child, successor)
+
+
+def _prepared_card(child, binding, snapshot=None, latch=None, *, receipted=False) -> bool:
+    """Verify a first card against its preparation. Only a seed can stand alone before admission."""
+    from ouroboros.task_results import _INITIAL_CARD_FIELDS
+
+    successor = binding["successor_task_id"]
+    paused = prepared_pause(child, successor, latch)
+    if not child:
+        return False
+    # Opening and dispatch require their own proof. Notices and refused Resumes carry no such identity.
+    seed = bool((child.keys() - {"metadata"}) & {
+        *_INITIAL_CARD_FIELDS, *_DISPATCH_EVIDENCE, "root_task_id", "description", "task_attempt", "_attempt",
+        "admitted_dispatch", "_admission_owner_token", *_OTHER_ADMISSION, "continuation_admission", "continued_by"})
+    if seed:
+        unissued_hint(child, binding, seed=True, receipted=receipted)
+    _check_choices(child, successor, seed)
+    stop = card_stop(child, successor) if not seed or "resource_limit" in child else None
+    if stop and snapshot is not None and not prepared_stop_matches(snapshot, stop, paused=paused, seed=seed):
+        raise ContinueRefusal("continuation_identity_conflict")
+    return seed
+
+
+def _check_choices(child, successor, seed):
+    # Only a seed can already carry a lead with a media-only change and no model choice id.
+    metadata = child.get("metadata", {})
+    choices = set()
+    for key, field in (("owner_processing", "processing"), ("owner_model", "lead")):
+        if key in child and not (seed and key == "owner_model"):
+            control = child[key]
+            if not isinstance(control, dict) or not isinstance(control.get("receipts"), dict):
+                raise ContinueRefusal("continuation_identity_conflict")
+            request = control.get("request_id")
+            receipt = control["receipts"].get(request) if isinstance(request, str) and request else None
+            if (not isinstance(receipt, dict) or receipt.get("ok") is not True
+                    or receipt.get("task_id") != successor or receipt.get("applied") != "at_start"):
+                raise ContinueRefusal("continuation_identity_conflict")
+            choices.add(field)
+    if not seed and (not isinstance(metadata, dict) or metadata.keys() != choices
+                     or not all(isinstance(value, dict) and value for value in metadata.values())):
+        raise ContinueRefusal("continuation_identity_conflict")
+
+
+def unqueued_successor(q, predecessor):
+    """Under the predecessor's claim lock, before the write. Older retries can use a prepared
+    queue row without ever reading the predecessor's tier. Check both copies, even after withdrawal."""
+    from supervisor.queue_snapshot import saved_queue_undecided
+
+    claim = _stored_result(q.DRIVE_ROOT, predecessor).get("continued_by")
+    if not isinstance(claim, dict) or claim.get("state") != "bound":
+        return None
+    successor = claim.get("successor_task_id")
+    if not isinstance(successor, str):
+        return None
+    with q._queue_lock:
+        if saved_queue_undecided() or _PUBLISHING.get(successor) or _live_row(q, successor) is not None:
+            return None
+    return successor if _publication_unconfirmed(q.DRIVE_ROOT, {successor: {}}, require_absent=True) is False else None
+
+
+def processing_successor(txn, predecessor: str, row: dict, choice: dict, unqueued: str | None) -> dict | None:
+    """Inside the predecessor's write and claim lock. Correct a surviving seed in the same transaction."""
+    from ouroboros.obligations import pending_drive_rule
+    from ouroboros.owner_continue import continuation_eligibility
+    from ouroboros.task_results import require_writable_task_result_schema
+
+    if "continued_by" not in row:
+        verdict = continuation_eligibility(row, predecessor)
+        if not verdict["eligible"]:
+            raise ContinueRefusal(verdict["refusal"])
+        return None
+    claim = row["continued_by"]
+    binding = _claimed_binding(row, predecessor)
+    successor = binding["successor_task_id"]
+    child = txn.load(successor) or {}
+    if _durable_admission(row, child, predecessor):
+        return _checked_root(child, successor)
+    # A legacy stop alone identifies no seed. Conflicting evidence refuses just as in replay.
+    if (child and not _prepared_card(child, binding)) or claim["state"] != "bound" or successor != unqueued:
+        raise ContinueRefusal("continuation_unconfirmed")
+    if child and "owner_processing" not in child:
+        require_writable_task_result_schema(child)
+        updated = {**child, "metadata": {**child["metadata"], "processing": choice}}
+        txn.store_task(updated, current=child, pending_drive=pending_drive_rule(txn, child, updated))
+    return None
+
+
+@contextmanager
+def _receipt_source(q, predecessor):
+    """Refresh after preparation, outside Q. A restore either lands here or sees the successor's receipt."""
+    from ouroboros.owner_keep import claim_lock
+
+    with claim_lock(q.DRIVE_ROOT, predecessor) as locked:
+        try:
+            prior = _stored_result(q.DRIVE_ROOT, predecessor) if locked else None
+        except (OSError, ValueError, StoreError):
+            prior = None
+        yield prior
+
+
+def _inherited_tier(prior):
+    """A legacy root without a tier passes Default. Never ask the room again."""
+    from ouroboros.route_choice import DEFAULT_PROCESSING, PROCESSING_KEY, processing_snapshot
+
+    return processing_snapshot((prior.get("metadata") or {}).get(PROCESSING_KEY)) or dict(DEFAULT_PROCESSING)
+
+
+def _inherit_processing(q, prior, admission, row, snapshot):
+    """Inherit only at first admission. A later projection changes just the verified stop."""
+    choice = _inherited_tier(prior) if prior is not None else None
+
+    def apply(txn, current, document):
+        # preserve_carrier can keep a different primary, even when the caller supplied the right one.
+        if document.get("continuation_admission") != admission or document.keys() & _OTHER_ADMISSION:
+            raise ContinueRefusal("continuation_identity_conflict")
+        if row is not None and (document["status"] == "scheduled" or snapshot.get("_continuation_prepared")):
+            if not q._queue_lock.acquire(False):  # never wait on Q inside a store transaction
+                raise _ReceiptQueueBusy("continuation_unconfirmed")
+            try:
+                if (not any(item is row for item in q.PENDING)
+                        or row.get("_continuation_prepared") != snapshot.get("_continuation_prepared")
+                        or row.get("_budget_pause_hold") != snapshot.get("_budget_pause_hold")):
+                    raise ContinueRefusal("continuation_unconfirmed")
+                live = dict(row)
+                latch = q.BUDGET_ROOT_FENCES.get(row["id"])
+            finally:
+                q._queue_lock.release()
+            if live.get("_continuation_prepared"):
+                unissued_hint(live, admission["binding"])
+            _prepared_card(current, admission["binding"], live, latch, receipted=choice is None)
+            document.update(pending_stop_projection(live, document))
+        if choice is not None and "owner_processing" not in current and document["status"] == "scheduled":
+            document["metadata"] = {**document["metadata"], "processing": choice}
+        return document
+    return apply
+
+
+def _stage_release(row, stored):
+    """Under Q, all captures now show the release. Live readers keep the marker until publication succeeds."""
+    from ouroboros.owner_model import _mirror_route_metadata
+
+    # A crash can leave an older snapshot. A successor control may have committed since the off-Q receipt.
+    for key in ("owner_processing", "owner_model"):
+        live, saved = row.get(key) or {}, stored.get(key) or {}
+        if len(live.get("receipts") or {}) <= len(saved.get("receipts") or {}):
+            if saved:
+                row[key] = saved
+            if saved or key == "owner_processing":
+                _mirror_route_metadata(row, stored, tier=key == "owner_processing")
+    _PUBLISHING[row["id"]] = row
 
 
 def _admission_with_closure(admission: dict, prepared: Any) -> dict:
@@ -86,12 +315,24 @@ def _admission_with_closure(admission: dict, prepared: Any) -> dict:
     return admission
 
 
-def _publish_prepared(q: Any, row: dict, prepared: Any, stored: dict, admission: dict, *, reason: str) -> bool:
-    """Finish the first queue publication off Q. A failed barrier keeps its marker (and original closure)."""
-    if q.publish_queue_snapshot(reason=reason) is not True:
-        with q._queue_lock:
-            row.setdefault("_continuation_prepared", prepared)
+def _publish(q, reason):
+    try:
+        return q.publish_queue_snapshot(reason=reason) is True
+    except (OSError, ValueError, RuntimeError, StoreError):
+        log.warning("Continue queue publication failed (%s)", reason, exc_info=True)
         return False
+
+
+def _publish_prepared(q: Any, row: dict, prepared: Any, stored: dict, admission: dict, *, reason: str) -> bool:
+    """Never re-arm a markerless replay. Its earlier publication may already have allowed a launch."""
+    if not _publish(q, reason):
+        return False
+    if prepared:
+        with q._queue_lock:
+            if not any(item is row for item in q.PENDING) or row.get("_continuation_prepared") is not prepared:
+                raise ContinueRefusal("continuation_unconfirmed")
+            del row["_continuation_prepared"]
+            mark_dirty_locked(reason)
     if stored.get("status") == "scheduled" and stored.get("continuation_admission") == admission:
         from ouroboros.task_results import reopen_admitted_project
 
@@ -106,90 +347,144 @@ def _publish_prepared(q: Any, row: dict, prepared: Any, stored: dict, admission:
     return True
 
 
-def _replay(q: Any, predecessor: str, nonce: str, successor: str) -> Optional[Dict[str, Any]]:
-    """The recorded admission of the same nonce, at any status (module docstring, step 1); None when there is none.
+def _live_row(q, successor):
+    """With Q held."""
+    return next((row for row in q.PENDING if row.get("id") == successor),
+                (q.RUNNING.get(successor) or {}).get("task"))
 
-    The reads and decision run under Q, the final publication outside it. An uncertified snapshot may already
-    omit the marker. The still-bound claim and its exact successor receipt recover the enqueue closure only
-    once the successor is present in this process's queue.
-    """
-    from ouroboros.work_stop import hold_fact as budget_hold_fact
-    from ouroboros.owner_continue import binding_sha, carried_execution_fields, mark_claim_admitted
-    from ouroboros.task_results import load_task_result, write_task_result
+
+def _replay(q: Any, predecessor: str, nonce: str, successor: str, *, enqueued=None) -> Optional[Dict[str, Any]]:
+    """None permits preparation. The publisher hands over its exact row after the first barrier.
+    Recovery requires an owned queue. The claim lock orders corrections against the receipt.
+    Q guards only the row and marker."""
+    from ouroboros.owner_continue import carried_execution_fields, mark_claim_admitted
+    from ouroboros.task_results import write_task_result
+    from supervisor.owner_pause_control import complete_owner_pause_latch
+    from supervisor.queue_snapshot import saved_queue_undecided, saved_queue_unowned
 
     try:
-        prepared = None
+        # An empty replay for another nonce must leave the publisher's claim lock free.
+        # On the first write, the transaction itself checks any card a control just seeded.
+        stored = {} if enqueued is not None else _stored_result(q.DRIVE_ROOT, successor)
         with q._queue_lock:
-            stored = load_task_result(q.DRIVE_ROOT, successor, strict=True) or {}
-            row = next((item for item in q.PENDING if str(item.get("id") or "") == successor), None)
-            if row is None:
-                row = (q.RUNNING.get(successor) or {}).get("task")
-            if not stored and row is None:
-                return None
-            claim = (load_task_result(q.DRIVE_ROOT, predecessor, strict=True) or {}).get("continued_by") or {}
-            admission = _recorded_admission(stored, predecessor, nonce)
+            row = _live_row(q, successor)
+            snapshot = dict(row or {})
+            latch = q.BUDGET_ROOT_FENCES.get(successor)
+        marker = snapshot.get("_continuation_prepared")
+        if enqueued is not None and (row is not enqueued or not marker):
+            return _unconfirmed(successor)  # Stop took the row
+        if not stored and row is None:
+            return None
+        with _receipt_source(q, predecessor) as prior:
+            if prior is None:
+                return _unconfirmed(successor, "continuation_custody_busy")
+            binding = _claimed_binding(prior, predecessor, nonce, successor)
+            admission = _durable_admission(prior, _checked_root(stored, successor), predecessor)
+            hint = unissued_hint(snapshot, binding) if marker else None
             recovered = admission is None
-            if admission is None and row is not None:
-                admission = ((row.get("metadata") or {}).get("continuation") or {}).get("admission")
-            if admission is None:
-                admission = ((stored.get("metadata") or {}).get("continuation") or {}).get("admission")
-            binding = (admission or {}).get("binding") or {}
-            if (not binding or _recorded_admission({"continuation_admission": admission}, predecessor, nonce)
-                    in (None, {"mismatch": True}) or binding != claim.get("binding")
-                    or claim.get("binding_sha256") != binding_sha(binding)
-                    or binding.get("successor_task_id") != successor):
-                return {"ok": False, "error": "continuation_identity_conflict", "successor_task_id": successor}
-            closure_to_publish = admission.get("project_closure") if (
-                claim.get("state") == "bound" and stored.get("status") == "scheduled") else None
-            if closure_to_publish and row is None:
-                # The result write preceded the dispatch-release barrier. Even an owned queue
-                # proves nothing about that barrier if it does not yet contain this successor.
-                return {"ok": False, "error": "continuation_unconfirmed",
-                        "successor_task_id": successor, "unconfirmed": True}
+            bound = prior["continued_by"]["state"] == "bound"
+            awaiting_release = bound and stored.get("status") == "scheduled"
+            if awaiting_release and row is None:
+                if recovered and _prepared_card(stored, binding):
+                    if not saved_queue_undecided() and not saved_queue_unowned(receipts=True):
+                        return None
+                return _unconfirmed(successor)
+            if bound and row is not None and (saved_queue_undecided() or recovered and not marker):
+                return _unconfirmed(successor)
+            if marker and admission and (stored.get("status") != "scheduled" or stored.keys() & _DISPATCH_EVIDENCE
+                                         or stored.get("admitted_dispatch", "none") != "none"):
+                return _unconfirmed(successor)  # a stale preparation cannot authorize a second dispatch
+            if marker and enqueued is None:
+                with retry_prepared_stop(q, row, snapshot, stored, latch):
+                    _prepared_card(stored, binding, snapshot, latch, receipted=not recovered)
+                if recovered and not _publish(q, "owner_continue_admitted"):
+                    return _unconfirmed(successor, "queue_snapshot_persist_failed")
+            receipt = {}
             if recovered:
-                admission = _admission_with_closure(admission, (row or {}).get("_continuation_prepared"))
-                stored = write_task_result(q.DRIVE_ROOT, successor, stored.get("status") or "scheduled",
-                                           _admitted_closure=(), continuation_admission=admission,
-                                           metadata=(row or stored).get("metadata"),
-                                           root_task_id=successor, chat_id=binding.get("chat_id"),
-                                           project_id=binding.get("project_id") or "",
-                                           **{k: v for k, v in (row or {}).items() if k in _SUCCESSOR_ROW_KEYS and v},
-                                           **carried_execution_fields(binding))
-            if row is not None:
-                prepared = row.pop("_continuation_prepared", None)
-                if prepared is None and closure_to_publish:
-                    prepared = {"binding_sha256": admission["binding_sha256"], "closure": closure_to_publish}
-        if prepared is not None and not _publish_prepared(q, row, prepared, stored, admission,
-                                                          reason="owner_continue_binding_recovered"):
-            return {"ok": False, "error": "queue_snapshot_persist_failed",
-                    "successor_task_id": successor, "unconfirmed": True}
-        mark_claim_admitted(q.DRIVE_ROOT, predecessor, nonce)
-        with q._queue_lock:  # admission is historical; the live row may have released its hold
-            hold = budget_hold_fact(row) if row is not None else None
-        return {"ok": True, "replay": True, "recovered": recovered, "task_id": successor,
+                admission = _admission_with_closure(hint or _linked_hint(snapshot or stored, binding), marker)
+                fields = {k: v for k, v in snapshot.items() if k in _SUCCESSOR_ROW_KEYS and v}
+                if marker:
+                    fields.update({k: snapshot[k] for k in ("title", "suggested_name") if k in snapshot and k not in stored})
+                    if "result" not in stored:
+                        fields["result"] = ("Continue accepted; held until the previous attempt's own work is settled."
+                                            if writer_wait(snapshot) else "Continue accepted and durably scheduled.")
+                    if writer_wait(snapshot):
+                        fields.update(hold_result_fields(snapshot["_budget_pause_hold"], HOLD_CONTINUATION_WRITER))
+                receipt = dict(_admitted_closure=(), continuation_admission=admission,
+                               _last_word=_inherit_processing(q, prior, admission, row, snapshot),
+                               metadata=(snapshot or stored).get("metadata"),
+                               root_task_id=successor, chat_id=binding.get("chat_id"),
+                               project_id=binding.get("project_id") or "", **fields, **carried_execution_fields(binding))
+            elif marker and pending_stop_projection(snapshot, stored):
+                receipt = dict(_last_word=_inherit_processing(q, None, admission, row, snapshot))
+            if receipt:
+                try:
+                    stored = write_task_result(q.DRIVE_ROOT, successor, stored.get("status") or "scheduled", **receipt)
+                except _ReceiptQueueBusy:
+                    # No write reached the store. Let the holder finish outside the transaction,
+                    # then recheck the card, marker and stop in a fresh transaction once.
+                    with q._queue_lock:
+                        if _live_row(q, successor) is not row:
+                            return _unconfirmed(successor)
+                    stored = write_task_result(q.DRIVE_ROOT, successor, stored.get("status") or "scheduled", **receipt)
+                if (stored.get("continuation_admission") != admission
+                        or marker and (stored.get("status") != "scheduled" or pending_stop_projection(snapshot, stored))):
+                    return _unconfirmed(successor)
+            releasing = row is not None and (bool(marker) or awaiting_release)
+            if releasing:
+                with q._queue_lock:
+                    if (_live_row(q, successor) is not row or row.get("_continuation_prepared") is not marker
+                            or marker and row.get("_budget_pause_hold") != snapshot.get("_budget_pause_hold")):
+                        return _unconfirmed(successor)
+                    if marker:
+                        # Resume needs the card's exact Pause even if only the card survived.
+                        prepared_pause(stored, successor, q.BUDGET_ROOT_FENCES.get(successor))
+                        if owner := stored.get("owner_pause"):
+                            complete_owner_pause_latch(successor, owner)
+                        _stage_release(row, stored)
+        reason = "owner_continue_committed" if enqueued is not None else "owner_continue_binding_recovered"
+        if releasing and not _publish_prepared(q, row, marker, stored, admission, reason=reason):
+            return _unconfirmed(successor, "queue_snapshot_persist_failed")
+        if bound:
+            try:
+                mark_claim_admitted(q.DRIVE_ROOT, predecessor, nonce)
+            except (OSError, StoreError):
+                # A failed acknowledgement can follow the commit. Only that exact transition counts.
+                now = _stored_result(q.DRIVE_ROOT, predecessor)
+                if (_claimed_binding(now, predecessor, nonce, successor) != binding
+                        or now["continued_by"]["state"] != "admitted"):
+                    raise
+        status = str(stored.get("status") or "scheduled")
+        with q._queue_lock:  # A receipt remembers the original wait. Only the queue knows what holds it now.
+            row = None if saved_queue_undecided() else _live_row(q, successor)
+            hold = (current_stop(row, {"owner": stored.get("owner_pause"), "budget": q.BUDGET_ROOT_FENCES})
+                    or hold_fact(row)) if row is not None else None
+        observed = {"held": bool(hold)} if row is not None or status != "scheduled" else {}
+        blockers = list(hold.get("blockers") or []) if hold else []
+        if bound:  # announce the transition, including a recovered publication, never a settled replay
+            append_jsonl(q.DRIVE_ROOT / "logs" / "events.jsonl",
+                         {"ts": utc_now_iso(), "type": "owner_continue_admitted", "task_id": successor,
+                          "predecessor_task_id": predecessor, "cause": binding.get("cause"), **observed,
+                          "blockers": blockers, "owner_visible": True, "toast_once": f"{successor}:continue-admitted"})
+        return {"ok": True, "replay": enqueued is None, "task_id": successor,
+                **({"recovered": recovered} if enqueued is None else {}),
                 "successor_task_id": successor, "predecessor_task_id": predecessor,
-                "status": str(stored.get("status") or "scheduled"),
-                "held": bool(hold) if row is not None else bool(admission.get("held")),
-                **({"blockers": list(hold["blockers"])} if hold and "blockers" in hold else {}),
+                "status": status, **observed,
+                **({"blockers": blockers} if hold and "blockers" in hold else {}),
                 **({"membership_gaps": admission["membership_gaps"]} if admission.get("membership_gaps") else {})}
+    except ContinueRefusal as exc:
+        if getattr(exc, "reason", "") == "continuation_unconfirmed":
+            return _unconfirmed(successor)
+        return {"ok": False, "error": "continuation_identity_conflict", "successor_task_id": successor}
     except Exception as exc:
-        return {"ok": False, "error": "continuation_publication_unconfirmed",
-                "successor_task_id": successor, "unconfirmed": True, "detail": str(exc)[:200]}
+        return {**_unconfirmed(successor, "continuation_publication_unconfirmed"), "detail": str(exc)[:200]}
 
 
 def action_writers(q: Any, predecessor: str, *, drive_root: Any = None, owner_pause_fence_id: str = "",
                    purpose: str = "", gaps: Optional[List[Dict[str, str]]] = None) -> List[Dict[str, Any]]:
-    """An ADDRESSED action's census (Continue, Resume, held selection) of ``predecessor``.
-
-    It first retires the positively ended local owners of this tree only
-    (``local_custody_repair``: positive proof of the owner's end) and applies
-    the caller's named decision to go on past held calls of this tree whose
-    outcome is unknown (``control_actor.accepting_unknown``), then observes
-    exactly as ``conflicting_writers`` — which stays the passive, write-free
-    reader every census and GET uses (#1554). ``purpose`` and ``gaps`` are
-    passed through unchanged: only the owner's Continue and its held selection
-    name ``CONTINUE_PURPOSE``; Pause and Resume keep the default census.
-    """
+    """For this tree only, retire proven ended owners and apply named choices over unknown calls
+    before the passive census shared with GET (#1554). Only Continue and its held selection
+    use CONTINUE_PURPOSE. Pause and Resume keep the default census and all readers report gaps."""
     from ouroboros.control_actor import accepted_unknown
     from ouroboros.local_custody_repair import repair_ended_local_custody
 
@@ -247,6 +542,10 @@ class ContinueRefusal(ValueError):
         self.revision_covered = revision_covered
 
 
+class _ReceiptQueueBusy(ContinueRefusal):
+    """Only the nonblocking queue probe refused the receipt before its first write."""
+
+
 def _live_predecessor_hint(task_id: str) -> str:
     """The predecessor ``task_id``'s live queue row names, "" when none; Q's memory only, for a row with no result yet."""
     try:
@@ -262,9 +561,10 @@ def _live_predecessor_hint(task_id: str) -> str:
     return ""
 
 
-def _publication_unconfirmed(drive_root: Any, members: dict) -> bool | None:
+def _publication_unconfirmed(drive_root: Any, members: dict, *, require_absent=False) -> bool | None:
     """One snapshot read off Q; None means the read failed, not that a readable publication is pending."""
     from ouroboros.queue_observation import load_queue_document, queue_stamp
+    from supervisor import queue as q
 
     document = load_queue_document(drive_root)
     if document.get("_snapshot_invalid"):
@@ -276,13 +576,21 @@ def _publication_unconfirmed(drive_root: Any, members: dict) -> bool | None:
             tid = str(task.get("id") or member.get("id") or "")
             if tid not in members:
                 continue
-            if task.get("_continuation_prepared"):
+            if require_absent or task.get("_continuation_prepared"):
                 return True
             admission = members[tid].get("continuation_admission") or {}
-            if admission.get("project_closure") and not queue_stamp(document):
-                predecessor = admission["binding"]["predecessor_task_id"]
-                if (members[predecessor].get("continued_by") or {}).get("state") == "bound":
-                    return True
+            if not admission:
+                continue
+            predecessor = admission["binding"]["predecessor_task_id"]
+            if (members.get(predecessor, {}).get("continued_by") or {}).get("state") != "bound":
+                continue
+            if not queue_stamp(document):
+                return True
+            # A simultaneous save (e.g. Pause) can already show the proposed release.
+            if q.owns_live_queue(drive_root):
+                with q._queue_lock:
+                    if (_live_row(q, tid) or {}).get("_continuation_prepared"):
+                        return True
     return False
 
 
@@ -322,13 +630,12 @@ def _durable_admission(parent: Dict[str, Any], child: Dict[str, Any], predecesso
     """The child's recorded admission when it matches the parent's claim; None while it records none."""
     from ouroboros.owner_continue import continued_by_binding
 
-    claim = continued_by_binding(parent)
-    admission = _recorded_admission(child, predecessor, str(claim.get("action_nonce") or ""))
-    if admission is None:
+    if "continuation_admission" not in child:
         return None
-    if not claim or admission.get("binding") != claim:
+    binding = continued_by_binding(parent)
+    if binding.get("predecessor_task_id") != predecessor or child.keys() & _OTHER_ADMISSION:
         raise ContinueRefusal(detail="unverified Continue admission")
-    return admission
+    return _verified_receipt(child["continuation_admission"], binding)
 
 
 def continuation_ancestry(drive_root: Any, task_id: str, gaps: Optional[list] = None, *, on_read_error=None) -> tuple[str, ...]:
@@ -453,13 +760,6 @@ def verified_work_episodes(
         raise ContinueRefusal("continuation_pending", revision_covered=False if unconfirmed is True else None)
     # Dict insertion is [clicked, nearest predecessor, ..., first, nearest successor, ...].
     return (first, *(tid for tid in rows if tid != first))
-
-
-def _work_name(record: Dict[str, Any]) -> str:
-    """An episode's name as its card shows it (coined, else authored), without Continue prefixes."""
-    from ouroboros.project_naming import work_shown_name
-
-    return work_shown_name(record)
 
 
 def _work_identity(q: Any, predecessor: str, result: Dict[str, Any]) -> tuple[str, str, Dict[str, Any]]:
@@ -606,18 +906,23 @@ def _prepare_successor_drive(q: Any, successor: str, mode: str, project_id: str)
         raise ValueError("continuation_drive_unavailable") from exc
 
 
-def _release_unadmitted_drive(q: Any, successor: str, staged: Optional[List[Dict[str, Any]]] = None) -> None:
-    """Free what this attempt prepared once the successor's admission is PROVEN absent (a refused enqueue, a rollback
-    its snapshot recorded, a failed preparation or input copy): its own drive through the one deletion owner, else the
-    input copies it made (``staged``) while no reservation or live row holds the id; never after a durable or unknown
-    publication, whose accepted work keeps them."""
-    if staged is not None:
-        from ouroboros.artifacts import remove_staged_attachments
+@contextmanager
+def _reserve_files(q, successor, token):
+    """Exclude other ingress during off-Q staging or removal. Enqueue consumes this reservation."""
+    with q._queue_lock:
+        reserved = (successor not in q.ADMISSION_RESERVATIONS and successor not in q.RUNNING
+                    and _live_row(q, successor) is None)
+        if reserved:
+            q.ADMISSION_RESERVATIONS[successor] = token
+    try:
+        yield reserved
+    finally:
+        if reserved:
+            q.release_task_admission(successor, token)
 
-        with q._queue_lock:  # a retry reserves under this lock before it copies or reuses the same files
-            if successor not in q.ADMISSION_RESERVATIONS and q.task_settlement_liveness(successor) is False:
-                remove_staged_attachments(staged)
-        return
+
+def _release_unadmitted_drive(q: Any, successor: str) -> None:
+    """Free this successor's drive only after proven refusal or withdrawal."""
     from ouroboros.headless import remove_subagent_task_drive
 
     try:
@@ -688,7 +993,8 @@ def _author_stop_note(result: Dict[str, Any]) -> str:
 
 def _tree_note(q: Any, predecessor: str) -> str:
     """The predecessor's helper tree as one host fact: each member, its status and parent, and the reader of
-    its work order and final; its counters are not copied. A tree that cannot be read is named, never empty."""
+    its work order and final; its counters are not copied. A tree that cannot be read is named, never empty.
+    Without helpers of its own a predecessor that was a Continue itself names the task whose helpers it could decide."""
     from ouroboros.task_store import tree_facts
 
     try:
@@ -701,6 +1007,8 @@ def _tree_note(q: Any, predecessor: str) -> str:
              for tid, row in sorted(census.members.items()) if tid != predecessor]
     named += [f"{tid} (record unreadable)" for tid, gap in sorted(census.unresolved.items())
               if gap.get("linked") and tid not in census.members]
+    if not named and (earlier := continuation_ancestry(q.DRIVE_ROOT, predecessor)[1:]):
+        return f"It had no helpers of its own; task {earlier[0]}, which it continued, may have had some."
     return ("Its helper tree when this Continue was admitted (host facts, not owner instructions): "
             f"{', '.join(named)}. get_task_result(task_id=<id>) returns each one's final, and with "
             "include_work_order_source=True its work order.") if named else ""
@@ -794,15 +1102,11 @@ def _successor_task(q: Any, predecessor: str, result: Dict[str, Any], binding: D
     model_role = str(metadata.get("model_role") or "").strip()
     # The same work keeps its primary, a recorded follow included (route_choice),
     # never the room's newer choice.
-    from ouroboros.route_choice import (DEFAULT_PROCESSING, LEAD_KEY, MODEL_ROLE_SETTINGS, PROCESSING_KEY, lead_snapshot,
-                                        processing_snapshot)
+    from ouroboros.route_choice import LEAD_KEY, MODEL_ROLE_SETTINGS, PROCESSING_KEY, lead_snapshot
+    from ouroboros.route_rules import carried as routing_carried
 
     model_role = model_role if model_role in MODEL_ROLE_SETTINGS else ""
     lead = lead_snapshot(metadata.get(LEAD_KEY))
-    # Its tier too, as the stored row has it now: a tier returned to Default stays Default, never the room's newer one.
-    # Work admitted before tiers carries none and ran on the default resolution: its successor records that decided
-    # Default, so its admission does not read the room's tier as a new root's would.
-    processing = processing_snapshot(metadata.get(PROCESSING_KEY)) or dict(DEFAULT_PROCESSING)
     stored = metadata.get("task_contract") if isinstance(metadata.get("task_contract"), dict) else {}
     canonical = result.get("task_contract") if isinstance(result.get("task_contract"), dict) else {}
     contract = {**stored, **canonical}
@@ -838,7 +1142,10 @@ def _successor_task(q: Any, predecessor: str, result: Dict[str, Any], binding: D
             **({"project_id": binding["project_id"]} if binding.get("project_id") else {}),
             **({"model_role": model_role} if model_role else {}),
             **({LEAD_KEY: lead} if lead else {}),
-            PROCESSING_KEY: processing,
+            # Retain the router's revision and the chosen lead's recipient approval. Never route a successor
+            # again, even after an ask whose outcome is unknown (``route_rules.carried``).
+            **routing_carried(result),
+            PROCESSING_KEY: _inherited_tier(result),
             **({"resource_intent": dict(intent)} if isinstance(intent, dict) and intent.get("kind") else {}),
             # The same work's withheld tools, protected artifacts, resources, criteria, executor and teardown.
             **_recorded_work_limits(result, metadata, contract),
@@ -984,37 +1291,100 @@ def _prepare_project_room(q: Any, predecessor: str, task: Dict[str, Any]) -> Dic
 def admit_continuation(predecessor_task_id: str, *, action_nonce: str, declared_by: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Admit (or replay) Continue of one eligible root (module docstring). ``declared_by`` is an HTTP caller's own
     statement of who pressed, recorded as ``admission.by`` and never a permission; a mind's door binds ``control_actor``."""
+    from ouroboros.control_actor import control_actor
+    from ouroboros.owner_continue import successor_id, valid_nonce
+    from ouroboros.task_results import validate_task_id
+    from supervisor import queue as q
+
+    predecessor = validate_task_id(predecessor_task_id)
+    nonce = valid_nonce(action_nonce)
+    # control_mind derives a fresh nonce per tool call. Only the original mind task can
+    # rejoin its unfinished request this way. HTTP declarations never choose a nonce.
+    actor = control_actor()
+    if declared_by is None and actor.get("task_id") and actor.get("actor") == "ouroboros":
+        try:
+            prior = _stored_result(q.DRIVE_ROOT, predecessor)
+        except (OSError, ValueError, StoreError):
+            return {"ok": False, "error": "predecessor_record_unreadable"}
+        claim = prior.get("continued_by")
+        by = claim.get("by") if isinstance(claim, dict) and claim.get("state") == "bound" else None
+        if (isinstance(by, dict) and not by.get("declared") and by.get("actor") == "ouroboros"
+                and by.get("task_id") == actor["task_id"]):
+            try:
+                nonce = valid_nonce(claim.get("action_nonce"))
+                _claimed_binding(prior, predecessor, nonce, successor_id(predecessor, nonce))
+            except ValueError:
+                return {"ok": False, "error": "continuation_identity_conflict"}
+    successor = successor_id(predecessor, nonce)
+    with q._queue_lock:
+        if successor in _PUBLISHING:
+            return _unconfirmed(successor)
+        _PUBLISHING[successor] = False
+    try:
+        replay = _replay(q, predecessor, nonce, successor)
+        if replay is not None:
+            return replay
+        return _admit(q, predecessor, nonce, successor, declared_by)
+    finally:
+        with q._queue_lock:
+            staged = _PUBLISHING.pop(successor, None)
+            if isinstance(staged, dict) and staged.get("_continuation_prepared"):
+                mark_dirty_locked("owner_continue_held")  # a concurrent capture may have seen the proposed release
+
+
+def _withdraw_unstopped(q, admitted):
+    """Withdraw only a preparation with no card. Pause seeds it under Q before writing its fence.
+    Freeze that absence through removal. Any card keeps the row and files for a verified retry."""
+    from ouroboros.store import open_store
+
+    root = admitted.get("budget_drive_root") or q.DRIVE_ROOT
+    try:
+        with open_store(root, write=True, wait_sec=0, barrier=True, published_only=True) as txn:
+            if txn.row(admitted["id"], "task_id") is not None or not q._queue_lock.acquire(False):
+                return False
+            try:
+                if (not any(row is admitted for row in q.PENDING)
+                        or current_stop(admitted, {"budget": q.BUDGET_ROOT_FENCES})):
+                    return False
+                q.PENDING[:] = [row for row in q.PENDING if row is not admitted]
+                return True
+            finally:
+                q._queue_lock.release()
+    except (OSError, ValueError, StoreError):
+        return False
+
+
+def _admit(q, predecessor, nonce, successor, declared_by):
     from ouroboros.owner_continue import (
-        AUTHOR_STOP_CAUSE, VERB, BINDING_VERSION, binding_sha, carried_execution_fields, claim_on_predecessor, continuation_eligibility,
-        continuation_room, declared_inputs, execution_carry, owner_sources, recorded_task_type, successor_id, valid_nonce,
-    )
-    from ouroboros.task_results import (
-        STATUS_SCHEDULED, load_task_result, validate_task_id, write_task_result,
+        AUTHOR_STOP_CAUSE, VERB, BINDING_VERSION, binding_sha, claim_on_predecessor, continuation_eligibility,
+        continuation_room, declared_inputs, execution_carry, owner_sources, recorded_task_type,
     )
     from ouroboros.task_finalization import moved_presence_quota_project, promoted_project_work_id
     from ouroboros.extension_late_result import restricted_return
+    from supervisor.queue_snapshot import saved_queue_undecided, saved_queue_unowned
 
-    from supervisor import queue as q
-    predecessor = validate_task_id(predecessor_task_id)
-    nonce = valid_nonce(action_nonce)
-    successor = successor_id(predecessor, nonce)
-    replay = _replay(q, predecessor, nonce, successor)
-    if replay is not None:
-        return replay
-    from supervisor.queue_snapshot import saved_queue_unowned
-
-    if saved_queue_unowned(receipts=True):  # a successor published now would replace the saved queue (#1952)
+    # The custody reader keeps unreadable snapshots too. No parse error belongs to the caller's nonce.
+    if saved_queue_undecided() or saved_queue_unowned(receipts=True):
         return {"ok": False, "error": "queue_not_restored"}
     try:
-        result = load_task_result(q.DRIVE_ROOT, predecessor, strict=True) or {}
+        result = _stored_result(q.DRIVE_ROOT, predecessor)
     except Exception:
         return {"ok": False, "error": "predecessor_record_unreadable"}
     claim = result.get("continued_by") if isinstance(result.get("continued_by"), dict) else {}
+    if "continued_by" in result and not claim:
+        return {"ok": False, "error": "continuation_identity_conflict"}
     if claim and str(claim.get("action_nonce") or "") != nonce:
         return {"ok": False, "error": "already_continued",
                 "successor_task_id": str(claim.get("successor_task_id") or ""),
                 **({"state": "bound", "action_nonce": claim.get("action_nonce")}
                    if claim.get("state") == "bound" else {})}
+    if claim:
+        try:
+            _claimed_binding(result, predecessor, nonce, successor)
+        except ContinueRefusal:
+            return {"ok": False, "error": "continuation_identity_conflict"}
+        if claim.get("state") != "bound":
+            return _unconfirmed(successor)
     if claim and recorded_task_type(result) == "deep_self_review":  # an older bound claim never creates one now
         return {"ok": False, "error": "deep_review_restart_required", "cause": "deep_self_review"}
     verdict = continuation_eligibility(result, predecessor) if not claim or restricted_return(result) else {
@@ -1054,15 +1424,17 @@ def admit_continuation(predecessor_task_id: str, *, action_nonce: str, declared_
                                                    or (room and room == moved_presence_quota_project(result)))
            and (origin := promoted_project_work_id(result)) else {}),
     }
-    binding["admission_token"] = f"continue:{binding_sha({k: v for k, v in binding.items() if k != 'admission_token'})[:40]}"
     if not claim:
+        binding["admission_token"] = f"continue:{binding_sha(binding)[:40]}"
         try:
             claim, _created = claim_on_predecessor(q.DRIVE_ROOT, predecessor, nonce, binding, declared_by=declared_by)
         except ValueError as exc:
             text = str(exc)
+            if text == "continuation_custody_busy":
+                return _unconfirmed(successor, text)
             if text.startswith("already_continued:"):
                 try:
-                    other = (load_task_result(q.DRIVE_ROOT, predecessor, strict=True) or {}).get("continued_by") or {}
+                    other = _stored_result(q.DRIVE_ROOT, predecessor).get("continued_by") or {}
                     return {"ok": False, "error": "already_continued", "successor_task_id": other["successor_task_id"],
                             **({"state": "bound", "action_nonce": other["action_nonce"]}
                                if other.get("state") == "bound" else {})}
@@ -1094,122 +1466,85 @@ def admit_continuation(predecessor_task_id: str, *, action_nonce: str, declared_
 
             return {"ok": False, "error": exc.reason if isinstance(exc, ProjectAdmissionError)
                     else "project_routing_fence_lookup_failed", "successor_task_id": successor}
-    token = binding["admission_token"]
-    reservation = q.reserve_task_admission(successor, token)
-    if reservation.get("status") == "existing_same_token":
-        return _replay(q, predecessor, nonce, successor) or {"ok": False, "error": "continuation_unconfirmed"}
-    if reservation.get("status") not in {"reserved", "already_reserved"}:
-        return {"ok": False, "error": str(reservation.get("reason") or "admission_blocked"),
-                "successor_task_id": successor, "unconfirmed": True}
-    task["_admission_token"] = token
-    task["_continuation_prepared"] = admission["binding_sha256"]
-    try:  # file copies never run under the queue lock
-        if binding.get("memory_mode"):
-            _prepare_successor_drive(q, successor, binding["memory_mode"], str(task.get("project_id") or ""))
-        staged = _carry_inputs(q, task, predecessor, inputs)
-    except ValueError as exc:
-        q.release_task_admission(successor, token)
-        return {"ok": False, "error": str(exc), "successor_task_id": successor}
-    refused, unadmitted = None, False  # a proven absence frees the successor's drive or input copies after the lock
-    # Q spans memory only: the row is enqueued under Q, published outside it, its result row written under Q again
-    # with the row revalidated still queued (a ``_continuation_prepared`` row is never dispatched; only a Stop can
-    # take it meanwhile), and its final publication runs outside Q once more.
-    with q.capture_admitted_closure(task) as admitted_closure, q.prepared_root_billing(task), q._queue_lock:
-        admitted = q.enqueue_task(task, project_admission=project_basis, continuation=True, defer_barrier=True)
-        blocked = isinstance(admitted, dict) and admitted.get("_admission_blocked")
-        if blocked:
-            q.release_task_admission(successor, token)
-        elif admitted_closure:
-            admitted["_continuation_prepared"] = {"binding_sha256": admission["binding_sha256"],
-                                                   "closure": admitted_closure[0]}
-    if blocked:
-        refused, unadmitted = {"ok": False, "error": str(admitted["_admission_blocked"]),
-                               "successor_task_id": successor}, True
-    elif q.publish_queue_snapshot(reason="owner_continue_admitted") is not True:  # durable before ok
-        with q._queue_lock:
-            q.PENDING[:] = [row for row in q.PENDING if str(row.get("id") or "") != successor]
-        unadmitted = q.publish_queue_snapshot(reason="owner_continue_rollback") is True
-        q.release_task_admission(successor, token)
-        # The claim stays: the same nonce retries this admission, a new one is refused.
-        refused = {"ok": False, "error": "queue_snapshot_persist_failed", "successor_task_id": successor}
-    else:
-        with q._queue_lock:
-            if not any(row is admitted for row in q.PENDING):
-                # A Stop's custody took the row between the holds and settles it; the claim stays with the
-                # predecessor and the same nonce reads the recorded outcome (``_replay``).
-                q.release_task_admission(successor, token)
-                return {"ok": False, "error": "continuation_unconfirmed", "successor_task_id": successor,
-                        "unconfirmed": True, "detail": "the admitted row left the queue before its record was written"}
-            try:
-                admission = _admission_with_closure(admission, admitted.get("_continuation_prepared"))
-                stored = write_task_result(
-                    q.DRIVE_ROOT, successor, STATUS_SCHEDULED, _admitted_closure=(), continuation_admission=admission,
-                    chat_id=task.get("chat_id"), project_id=task.get("project_id") or "", title=task["title"],
-                    suggested_name=task["suggested_name"], root_task_id=successor, metadata=task["metadata"],
-                    # The binding a successor that never starts must still hand on to its own Continue.
-                    **{key: task[key] for key in _SUCCESSOR_ROW_KEYS if task.get(key)},
-                    **carried_execution_fields(binding),
-                    **({"reason_code": HOLD_CONTINUATION_WRITER,
-                        "resource_limit": {"status": "budget_hold", "auto_resume": False, "exact_continuation": False,
-                                           **task["_budget_pause_hold"]}} if blockers else {}),
-                    result=("Continue accepted; held until the previous attempt's own work is settled."
-                            if blockers else "Continue accepted and durably scheduled."))
-            except Exception as exc:  # the queue row and its snapshot are durable: the drive stays with them
-                return {"ok": False, "error": "continuation_publication_unconfirmed",
-                        "successor_task_id": successor, "unconfirmed": True, "detail": str(exc)[:200]}
-            prepared = admitted.pop("_continuation_prepared")
-        if not _publish_prepared(q, admitted, prepared, stored, admission, reason="owner_continue_committed"):
-            return {"ok": False, "error": "queue_snapshot_persist_failed",
-                    "successor_task_id": successor, "unconfirmed": True}
-        q.release_task_admission(successor, token)
-    if refused is not None:
-        if unadmitted and (binding.get("memory_mode") or staged):
-            _release_unadmitted_drive(q, successor, None if binding.get("memory_mode") else staged)
-        return refused
-    try:
-        from ouroboros.owner_continue import mark_claim_admitted
+    token = binding.get("admission_token")
+    if not isinstance(token, str) or not token.strip():
+        return {"ok": False, "error": "continuation_identity_conflict"}
+    # The generic ingress reservation rejects every existing card. Continue can instead
+    # rejoin its own control seed. Reserve first, then prove absence or ownership off Q.
+    with _reserve_files(q, successor, token) as reserved:
+        if not reserved:
+            return _unconfirmed(successor)
+        try:
+            seed = _stored_result(q.DRIVE_ROOT, successor)
+        except Exception:
+            return _unconfirmed(successor, "task_id_lookup_failed")
+        if seed:
+            from ouroboros.owner_model import preserve_carrier
 
-        mark_claim_admitted(q.DRIVE_ROOT, predecessor, nonce)
-    except Exception:
-        # Only the predecessor's mailbox release waits on this mark; a replay rewrites it.
-        log.warning("Continue of %s admitted but its claim mark was not written", predecessor, exc_info=True)
-    append_jsonl(q.DRIVE_ROOT / "logs" / "events.jsonl",
-                 {"ts": utc_now_iso(), "type": "owner_continue_admitted", "task_id": successor,
-                  "predecessor_task_id": predecessor, "cause": verdict["cause"], "held": bool(blockers),
-                  "blockers": blockers, "owner_visible": True,
-                  "toast_once": f"{successor}:continue-admitted"})
-    return {"ok": True, "replay": False, "task_id": successor, "successor_task_id": successor,
-            "predecessor_task_id": predecessor, "status": STATUS_SCHEDULED, "held": bool(blockers),
-            **({"blockers": blockers} if blockers else {}),
-            **({"membership_gaps": admission["membership_gaps"]} if gaps else {})}
+            try:
+                unissued_hint(seed, binding, seed=True)
+                if "resource_limit" in seed:
+                    task["_budget_pause_hold"] = card_stop(seed, successor)
+            except ContinueRefusal:
+                return {"ok": False, "error": "continuation_identity_conflict", "successor_task_id": successor}
+            task = preserve_carrier(seed, task)
+        task["_admission_token"] = token
+        task["_continuation_prepared"] = admission["binding_sha256"]
+        try:
+            if binding.get("memory_mode"):
+                _prepare_successor_drive(q, successor, binding["memory_mode"], str(task.get("project_id") or ""))
+            staged = _carry_inputs(q, task, predecessor, inputs)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc), "successor_task_id": successor}
+        # Files can take a long time. Refresh under the same short lock as a restore before ANY
+        # publisher (or a control seeding a card) can observe the new queue row.
+        with q.capture_admitted_closure(task) as admitted_closure, q.prepared_root_billing(task), \
+                _receipt_source(q, predecessor) as prior:
+            if prior is None:
+                return _unconfirmed(successor, "continuation_custody_busy")
+            if (prior.get("continued_by") or {}).get("binding") != binding:
+                return _unconfirmed(successor)
+            if "owner_processing" not in task:
+                task["metadata"]["processing"] = _inherited_tier(prior)
+            with q._queue_lock:
+                if q.ADMISSION_RESERVATIONS.get(successor) != token:
+                    return _unconfirmed(successor)
+                admitted = q.enqueue_task(task, project_admission=project_basis, continuation=True, defer_barrier=True)
+                _PUBLISHING[successor] = True
+                if not admitted.get("_admission_blocked") and admitted_closure:
+                    admitted["_continuation_prepared"] = {"binding_sha256": admission["binding_sha256"],
+                                                           "closure": admitted_closure[0]}
+    if admitted.get("_admission_blocked"):
+        error = str(admitted["_admission_blocked"])
+    elif not _publish(q, "owner_continue_admitted"):
+        error = "queue_snapshot_persist_failed"
+        if not _withdraw_unstopped(q, admitted):
+            _publish(q, "owner_continue_held")
+            return _unconfirmed(successor, error)
+        if not _publish(q, "owner_continue_rollback"):
+            return _unconfirmed(successor, error)
+    else:
+        return _replay(q, predecessor, nonce, successor, enqueued=admitted)
+    if binding.get("memory_mode"):
+        _release_unadmitted_drive(q, successor)
+    elif staged:
+        from ouroboros.artifacts import remove_staged_attachments
+
+        with _reserve_files(q, successor, token) as reserved:
+            if reserved and q.task_settlement_liveness(successor) is False:
+                remove_staged_attachments(staged)
+    return {"ok": False, "error": error, "successor_task_id": successor}
 
 
 def release_settled_continuations(tree_root: str) -> List[str]:
-    """Release Continues whose predecessor ``tree_root`` has no unsettled writer left.
-
-    The reconciliation half of the writer hold, called when a member of that
-    tree reaches its terminal and by ``recheck_held_continuations``. Only a row
-    still under ITS OWN continuation hold is released (a newer
-    Restart/Pause/Stop hold is never overridden), and the release is the
-    ordinary selection, which re-checks the writers itself. Once its writers
-    are observed settled, the selection's answer is the row's latest Resume
-    attempt (``work_stop.resume_asked``): a refusal for any other reason is
-    said in its own words in place of the wait's, dated, while the wait and
-    this re-check go on; the release that follows replaces it. While writers
-    remain, a published change to the same hold's evidence lets the work
-    card reflect their present blockers without reading custody itself. This is the
-    host's own act wherever it runs, a door's Resume of the predecessor
-    included (``budget_resume.resume_late_phase``): that door asked about
-    another task, so nothing here is its author, lifts an allowance for it or
-    goes on past a held call it named (``control_actor.host_control``).
-    """
+    """Recheck writer waits and newer stops on member exit and periodic sweeps. Once writers settle,
+    record any refusal as a dated Resume answer and keep checking. host_control excludes the
+    predecessor's Resume requester, allowance lift and accepted unknowns."""
     from ouroboros.control_actor import host_control
     from ouroboros.work_stop import resume_asked, resume_outcome
-    from supervisor.events_budget import (
-        BUDGET_HOLD_KEY, budget_hold_fact, observe_held_budget_selection, select_held_budget_row,
-    )
-
     from supervisor import queue as q
+    from supervisor.events_budget import BUDGET_HOLD_KEY, observe_held_budget_selection, select_held_budget_row
+
     released: List[str] = []
     with q._queue_lock:
         task_ids = [str(task.get("id") or "") for task in q.PENDING
@@ -1221,10 +1556,9 @@ def release_settled_continuations(tree_root: str) -> List[str]:
             answered = resume_asked(q, task_id, selected_by="reconciliation") if settled else None
             with q._queue_lock:
                 task = next((row for row in q.PENDING if str(row.get("id") or "") == task_id), None)
-                hold = budget_hold_fact(task)
-                if (task is None or not hold or not writer_wait(task)
-                        or held_continuation_predecessors([task]) != [tree_root]):
+                if held_continuation_predecessors([task]) != [tree_root]:
                     continue
+                hold = task[BUDGET_HOLD_KEY]
                 outcome = select_held_budget_row(q, task, hold, selected_by="reconciliation", observation=observation)
                 blockers = outcome.get("blockers")
                 # Only this refusal follows selection's successful same-row, same-hold and control checks.
@@ -1250,16 +1584,9 @@ def held_continuation_predecessors(pending: Any) -> List[str]:
 
 
 def recheck_held_continuations(*, stop_requested: Any = None) -> List[str]:
-    """The body cadence's re-check of every writer-held Continue (``server_maintenance``).
-
-    A writer can settle while no member reaches a terminal: a delegated run's
-    custody closes, a model or tool handoff resolves, an owned process exits,
-    a late phase ends. A writer hold installs no root fence, so the held rows
-    themselves schedule this pass, and each distinct predecessor gets one
-    ``release_settled_continuations``: its selection re-checks the writers and
-    selects a row once. It runs off the loop and outside every custody and
-    store transaction, never from a repair (whose census it would re-enter).
-    """
+    """Runs, handoffs, processes and late phases can settle without a member exit. The waiting
+    rows have no root fence and schedule one check per predecessor in server_maintenance,
+    off the loop and outside custody, store transactions and repairs to avoid census reentry."""
     from supervisor import queue as q
 
     with q._queue_lock:

@@ -1,46 +1,30 @@
-"""Managed-update merge planning and live materialization (P2), split out of
-``supervisor/update_merge.py`` (module-size discipline; the split is re-cut
-from the update-flow redesign's two-module form, not the pre-redesign shape).
+"""Plan and build a managed update in an isolated worktree, and stage a live assisted merge.
 
-Owns the isolated temp-worktree dry-run planner, the durable clean-plan merge
-commit builder, and the live assisted-merge materializer — the three insertion
-points of the carrier-aware span resolver (``supervisor/update_carriers.py``,
-owner-ratified spec §1.9-10 / v7next answers 5.12-5.14=A). The parent keeps the
-tx marker, lock, rollback and boot-recovery primitives and re-exports every
-name here, so ``supervisor.update_merge`` stays the one public surface.
-
-Binding discipline (the module-handle rule the git_ops split pinned): candidate
-primitives are read through the ``supervisor.update_candidate`` module object
-(``_uc.X``) and the parent's own members through the call-time ``_um()`` handle
-— never from-imports, which would freeze the binding this module saw at import
-time and silently kill the test surface that monkeypatches those names on their
-owner modules (e.g. ``update_merge.managed_update_constitution_present``,
-``update_candidate.worktree_snapshot_tree``)."""
+The planner and the live materializer apply the same carrier policy before writing a clean
+commit or pinning the mechanical review baseline. Read candidate and coordinator primitives
+through their owning modules so runtime bindings and test overrides stay effective."""
 
 from __future__ import annotations
 
 import os
 import stat
 import subprocess
+import time
+from collections import Counter
 from functools import cache
 from itertools import product
 from math import prod
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from ouroboros.git_observation import git_directory_scan_warning, local_git_objects, nul_git_rows
+from ouroboros.git_observation import TargetReadError, git_directory_scan_warning, local_git_objects, nul_git_rows, read_target_files
 from supervisor import git_ops as _g
 from supervisor import update_candidate as _uc
 from supervisor.update_carriers import resolve_carrier_conflicts
 
 
 def _um():
-    """The parent module, read at call time.
-
-    ``supervisor.update_merge`` owns ``managed_update_constitution_present``
-    and tests monkeypatch it on the parent. Reading it through the module keeps
-    one binding; a from-import here would freeze the value this module saw at
-    import time."""
+    """Read the coordinator's recovery probe at call time."""
     from supervisor import update_merge
 
     return update_merge
@@ -51,58 +35,9 @@ def _build_clean_merge_commit(
     base_sha: str,
     target_sha: str,
     *,
-    fast_forwardable: bool,
-    local_dirty_count: int,
     write_git: Callable[..., Tuple[int, str, str]],
 ) -> Tuple[str, Optional[Dict[str, Any]]]:
-    """Build the durable merge commit for a CLEAN plan inside the temp worktree.
-
-    Owner decision (2026-08, Q1=C): local dirty work NEVER enters committed
-    history on a clean auto-update. The commit merges the reviewed HEAD (base)
-    and the official target only; the apply path stashes dirty work and
-    restores it as uncommitted content after the update. clean(snapshot,
-    target) implies clean(base, target) for ordinary hunk overlaps, but
-    file/directory-type collisions CAN break the implication — a conflicting
-    base re-merge is returned as ``{"base_conflicts": [...]}`` so the caller
-    routes it to the assisted lane. Returns (merge_commit, failure|None). The planner
-    supplies its custody-aware Git writer, including for nested carrier writes."""
-    if local_dirty_count:
-        if fast_forwardable:
-            # Base is an ancestor of the target: pure official history,
-            # no merge commit needed at all.
-            return target_sha, None
-        rc_r, _ro, reset_error = write_git(["git", "-C", tmp_wt, "reset", "--hard", base_sha])
-        if rc_r != 0:
-            return "", {"error": reset_error or "could not reset plan worktree to base"}
-        rc_bm, _bo, base_merge_error = write_git(
-            ["git", *_uc._MERGE_NEUTRAL_FLAGS, "-C", tmp_wt, "merge", "--no-commit", "--no-ff", target_sha]
-        )
-        if rc_bm == 1:
-            rc_u, unmerged_out, _ue = _uc._git_run(
-                ["git", "-C", tmp_wt, "diff", "--name-only", "--diff-filter=U"]
-            )
-            base_conflicts = (
-                [ln.strip() for ln in unmerged_out.splitlines() if ln.strip()]
-                if rc_u == 0 else []
-            )
-            if not base_conflicts:
-                return "", {"error": base_merge_error or "base merge failed without an inventory"}
-            # Carrier engine insertion point 2 of 3 (spec §1.9-10, owner batch
-            # №8 answer 6=A): the base re-merge, applied BEFORE write-tree. A
-            # base conflict confined to declared version-carrier spans adopts
-            # the official side of the span and stays on the clean path;
-            # anything else routes to the assisted lane exactly as before.
-            resolution = resolve_carrier_conflicts(tmp_wt, base_conflicts, prefer="theirs", stage_git=write_git)
-            carrier_resolved = set(resolution["resolved"])
-            remaining = [path for path in base_conflicts if path not in carrier_resolved]
-            if remaining:
-                return "", {"base_conflicts": remaining}
-        elif rc_bm != 0:
-            return "", {"error": base_merge_error or "clean base merge unexpectedly failed"}
-    # Q8 is unconditional on BOTH lanes: project VERSION + mechanical carrier
-    # tokens inside the temp worktree before serializing the merge commit, so a
-    # clean divergence can never ship the fork's version token. Typed failure —
-    # never a silently half-projected commit.
+    """Commit the clean trial merge of the reviewed HEAD and target, with the target's version carriers."""
     ok_p, _p_note, p_error = _uc.project_version_carriers(target_sha, cwd=tmp_wt, write_git=write_git)
     if not ok_p:
         return "", {"error": f"carrier projection failed: {p_error}"}
@@ -392,6 +327,86 @@ def _ignored_merge_projection(tmp_wt: str, write_git) -> dict[str, Any]:
             "_ignored_displaced_paths": tuple(dict.fromkeys(displaced + unproved))}
 
 
+# A person waits for the preflight and stopped work for the resolver, so one deadline covers every Git call of a
+# comparison. The other bounds keep its answer readable in a dialog, in the transaction and in a prompt.
+_DUPLICATE_SCAN_SEC = 15.0
+_DUPLICATE_HISTORY_COMMITS = 50_000
+_DUPLICATE_MATCHES = 50
+_DUPLICATE_SUBJECT_CHARS = 200
+
+
+def detect_duplicate_local_commits(
+    base_sha: str, target_sha: str, *, cwd: Optional[str] = None
+) -> Dict[str, Any]:
+    """Local commits the official history may already hold: leads for whoever settles a conflicting update.
+
+    ``patch``: Git finds a matching patch on the official side (``git cherry``, which ignores whitespace and names no
+    counterpart). ``subject_time``: only the title and the author's time match, as after a review that reworked the
+    change. ``official_sha``, for either kind, is the official commit with that title and time, named only when they
+    occur once on each side. None of this says that the official version still holds the change, or that the local
+    commit may go.
+
+    Reads local objects only, under one deadline, and never raises. ``scan`` is ``ok`` after a complete comparison, so
+    an empty ``matches`` then means none was found; ``partial`` when a part of it is missing; ``unavailable`` when
+    nothing could be compared. ``omitted`` counts matches found but not listed."""
+    try:
+        with local_git_objects():
+            return _compare_histories(base_sha, target_sha, Path(cwd) if cwd else None)
+    except Exception:
+        _g.log.warning("The two histories of the update could not be compared", exc_info=True)
+        return {"scan": "unavailable", "matches": []}
+
+
+def _compare_histories(base_sha: str, target_sha: str, cwd: Optional[Path]) -> Dict[str, Any]:
+    deadline = time.monotonic() + _DUPLICATE_SCAN_SEC
+
+    def git(*args: str) -> Optional[bytes]:
+        if (left := deadline - time.monotonic()) <= 0:
+            return None
+        rc, out, err = _g._run_git_process_bounded(
+            ["git", *args], timeout=left, cwd=cwd, env=_g.host_git_env(), text=False)
+        if rc:
+            _g.log.warning("git %s ended with %s while comparing the histories of an update: %s",
+                           args[0], rc, err.decode("utf-8", "replace").strip()[:400])
+        return None if rc else out
+
+    def commits(span: str) -> Optional[Dict[str, bytes]]:
+        """``{commit: author time and title}``, newest first; None when unread or cut, so no title passes for unique."""
+        raw = git("log", "-z", "--no-merges", "--no-show-signature", "--encoding=UTF-8",
+                  f"--max-count={_DUPLICATE_HISTORY_COMMITS + 1}", "--format=%H %at %s", span, "--")
+        if raw is None:
+            return None
+        rows = [row.partition(b" ") for row in nul_git_rows(raw)]
+        return {sha.decode(): key for sha, _, key in rows} if len(rows) <= _DUPLICATE_HISTORY_COMMITS else None
+
+    # A shallow boundary hides possible twins and makes Git compare a boundary commit as a root patch.
+    if (git("rev-parse", "--is-shallow-repository") or b"").strip() != b"false":
+        return {"scan": "unavailable", "matches": []}
+    local = commits(f"{target_sha}..{base_sha}")
+    if not local:
+        return {"scan": "unavailable" if local is None else "ok", "matches": []}
+    official = commits(f"{base_sha}..{target_sha}")
+    cherry = git("cherry", target_sha, base_sha)
+    if official is None and cherry is None:
+        return {"scan": "unavailable", "matches": []}
+    same_change = {row[2:].decode() for row in (cherry or b"").splitlines() if row.startswith(b"- ")}
+    here, there = Counter(local.values()), Counter((official or {}).values())
+    twins = {key: sha for sha, key in (official or {}).items() if here[key] == there[key] == 1}
+    matches = []
+    for sha, key in local.items():
+        title = key.partition(b" ")[2].decode("utf-8", "replace")
+        twin = twins.get(key) if title else None
+        if sha not in same_change and not twin:
+            continue
+        if len(title) > _DUPLICATE_SUBJECT_CHARS:
+            title = title[:_DUPLICATE_SUBJECT_CHARS - 1] + "…"
+        matches.append({"sha": sha, "subject": title, "kind": "patch" if sha in same_change else "subject_time",
+                        **({"official_sha": twin} if twin else {})})
+    omitted = len(matches) - _DUPLICATE_MATCHES
+    return {"scan": "partial" if official is None or cherry is None else "ok", "matches": matches[:_DUPLICATE_MATCHES],
+            **({"omitted": omitted} if omitted > 0 else {})}
+
+
 def plan_managed_update_merge(
     fetch: bool = False, branch: Optional[str] = None, build: bool = False
 ) -> Dict[str, Any]:
@@ -405,9 +420,9 @@ def plan_managed_update_merge(
     merge commit (parents = [reviewed HEAD, target]; a fast-forwardable base lands the
     official target itself) whose sha is returned as ``merge_commit`` — a durable
     object in the shared DB that survives temp-worktree removal, ready for
-    ``apply_managed_merge_update`` to land on the live repo. Dirty local work is used
-    only to CLASSIFY conflicts (via the synthetic snapshot); it never enters the built
-    commit — the apply path stashes and restores it (owner decision Q1=C).
+    ``apply_managed_merge_update`` to land on the live repo. A dirty ``local_snapshot``
+    records uncommitted work separately. Both classification and build merge the same
+    two commits as Apply, which stashes that work first and restores it afterwards.
     A conflicting build returns private ``_ignored_merge_tree`` and ``_ignored_conflict_trees``
     for the pre-apply safety check; the materializer still owns the live M0."""
     import tempfile
@@ -485,7 +500,13 @@ def plan_managed_update_merge(
             "error": target_error or head_error or "could not resolve target/HEAD",
             **pins,
         }
-    if not _um().managed_update_constitution_present(target_sha):
+    try:
+        constitution = read_target_files(_g.current_repo_dir(), target_sha, ("BIBLE.md",))["BIBLE.md"]
+    except TargetReadError as exc:
+        _g.log.warning("Cannot verify the update's BIBLE.md: %s", exc)
+        return {"available": False, "kind": "unavailable", "reason": "target_unreadable",
+                "error": "Could not read the selected version locally. Check the server log before retrying.", **pins}
+    if not constitution:
         return {
             "available": False,
             "kind": "unavailable",
@@ -526,21 +547,6 @@ def plan_managed_update_merge(
     )
     if fast_forward_rc not in (0, 1):
         return unknown_offer(fast_forward_error or "could not compare HEAD with target")
-    if fast_forward_rc == 0 and local_dirty_count == 0:
-        return {
-            "available": True,
-            "kind": "clean",
-            "auto_mergeable": True,
-            "doc_conflict_paths": [],
-            "code_conflict_paths": [],
-            "hot_code_paths": [],
-            "local_snapshot": base_sha,
-            "merge_commit": target_sha if build else "",
-            "carrier_resolved_paths": [],
-            "recommended_strategy": "auto_merge",
-            **pins,
-        }
-
     tmp_wt, ended = None, False
 
     def write_git(cmd, **kwargs):
@@ -558,10 +564,8 @@ def plan_managed_update_merge(
         return result
 
     try:
-        # A clean, diverged branch can merge directly from HEAD. A synthetic
-        # snapshot commit is needed only when it is the sole durable carrier of
-        # dirty/untracked local work (the informational/preview path; the apply
-        # path stashes first and re-plans from a clean tree).
+        # Keep the dirty preview and its ignored-file guard even on a fast-forward.
+        # An edit can hide a conflict between commits or introduce one only on stash restore.
         local_snapshot = base_sha
         if local_dirty_count:
             if at_risk := ignored_transition_refusal(None):
@@ -576,12 +580,26 @@ def plan_managed_update_merge(
             if rc_ct != 0 or not local_snapshot:
                 return unknown_offer("commit-tree failed")
 
-        # 2. Isolated temp worktree at the snapshot; merge the target THERE (never live).
-        #    Use a NON-existent child path (git worktree add refuses an existing dir).
+        if fast_forward_rc == 0:
+            return {
+                "available": True,
+                "kind": "clean",
+                "auto_mergeable": True,
+                "doc_conflict_paths": [],
+                "code_conflict_paths": [],
+                "hot_code_paths": [],
+                "local_snapshot": local_snapshot,
+                "merge_commit": target_sha if build else "",
+                "carrier_resolved_paths": [],
+                "recommended_strategy": "auto_merge",
+                **pins,
+            }
+
+        # The detached HEAD is the reviewed base, including when local_snapshot differs.
         tmp_wt = os.path.join(tempfile.mkdtemp(prefix="ouro-update-wt-"), "wt")
         try:
             rc_add, _ao, add_err = _g.git_capture(
-                ["git", "worktree", "add", "--detach", tmp_wt, local_snapshot], require_settled=True)
+                ["git", "worktree", "add", "--detach", tmp_wt, base_sha], require_settled=True)
         except subprocess.SubprocessError as exc:
             ended = getattr(exc, "tree_ended", False) is True
             raise
@@ -595,21 +613,15 @@ def plan_managed_update_merge(
         if merge_rc not in (0, 1):
             return unknown_offer(merge_error or f"git merge failed with exit {merge_rc}")
         rc_u, unmerged_out, unmerged_error = _uc._git_run(
-            ["git", "-C", tmp_wt, "diff", "--name-only", "--diff-filter=U"]
+            ["git", "-C", tmp_wt, "diff", "--name-only", "--diff-filter=U", "-z"], text=False
         )
         if rc_u != 0:
             return unknown_offer(unmerged_error or "could not inspect merge conflicts")
-        unmerged = [ln.strip() for ln in unmerged_out.splitlines() if ln.strip()]
+        unmerged = [os.fsdecode(path) for path in nul_git_rows(unmerged_out)]
         if (merge_rc == 0 and unmerged) or (merge_rc == 1 and not unmerged):
             return unknown_offer("git merge result and conflict inventory disagree")
 
-        # Carrier engine insertion point 1 of 3 (spec §1.9-10, owner batch №8
-        # answer 6=A): the planner merge, applied BEFORE classification and
-        # write-tree — the same body serves the preview plan AND the stash-first
-        # authoritative build=True replan. Conflicts confined to declared
-        # version-carrier spans adopt the official side of the span (staged in
-        # the ISOLATED temp worktree) and leave the plan's conflict inventory;
-        # every other conflict classifies exactly as before.
+        # Take the official side of carrier-only conflicts before classification and write-tree.
         carrier_resolved: List[str] = []
         if unmerged:
             resolution = resolve_carrier_conflicts(tmp_wt, unmerged, prefer="theirs", stage_git=write_git)
@@ -622,20 +634,10 @@ def plan_managed_update_merge(
         merge_commit = ""
         if build and kind == "clean":
             ended = False  # an escaping synchronous builder also preserves its scratch
-            built, failure = _build_clean_merge_commit(
-                tmp_wt, base_sha, target_sha,
-                fast_forwardable=(fast_forward_rc == 0),
-                local_dirty_count=local_dirty_count,
-                write_git=write_git,
-            )
+            merge_commit, failure = _build_clean_merge_commit(tmp_wt, base_sha, target_sha, write_git=write_git)
             ended = True
             if failure is not None:
-                if not failure.get("base_conflicts"):
-                    return unknown_offer(failure.get("error") or "could not build merge commit")
-                # Dirty snapshot merged cleanly, but the base re-merge found a real conflict.
-                plan = classify_conflicts(failure["base_conflicts"])
-                kind = str(plan["kind"])
-            merge_commit = built
+                return unknown_offer(failure.get("error") or "could not build merge commit")
         projected = {}
         if build and kind == "conflicting":
             try:
@@ -714,9 +716,7 @@ def materialize_assisted_merge_live(
         if recovering:
             raise ValueError("The re-staged MERGE_HEAD does not belong to this update")
         return False, f"MERGE_HEAD {mh[:12]} != target {target_sha[:12]}", ""
-    # Carrier engine insertion point 3 of 3 (spec §1.9-10, owner batch №8
-    # answer 6=A): the live materializer, applied BEFORE the Q8 projection and
-    # the M0 pin (Ф-2=A). Version-carrier spans in the staged merge adopt the
+    # Before projection and the M0 pin, version-carrier spans in the staged merge adopt the
     # official side so the assisted resolver only faces real conflicts;
     # best-effort — whatever stays unresolved remains for the assisted lane
     # exactly as before.

@@ -2,7 +2,9 @@
 import atexit
 import json
 import sys
+import tempfile
 import threading
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -36,7 +38,7 @@ def _finish_quit():
 
 
 @pytest.mark.parametrize(("identity", "door"), [
-    ("ours", "tray"), ("foreign", "abort"), ("unknown", "setup_tray"),
+    ("ours", "tray"), ("foreign", "abort"), ("unknown", "notice_tray"),
     ("ours", "setup_options"), ("ours", "setup_head"),
 ])
 def test_startup_quit_only_cleans_owned_or_identity_proven_server(native_guard, monkeypatch, tmp_path, door, identity):
@@ -64,8 +66,8 @@ def test_startup_quit_only_cleans_owned_or_identity_proven_server(native_guard, 
         return instance
 
     def awaited(*args):
-        if door.startswith("setup_"):
-            return True, 8124
+        if door.startswith(("setup_", "notice_")):
+            return True, ("127.0.0.1", 8124)
         if door == "tray":
             owners[0].request_quit()  # returns at once; its body stops the owned server off this thread
             _finish_quit()
@@ -80,9 +82,9 @@ def test_startup_quit_only_cleans_owned_or_identity_proven_server(native_guard, 
     webview.windows = []
 
     def create_window(title, **kwargs):
-        assert door == "setup_tray", "a Quit accepted during a setup probe must not open a window"
-        assert title == "Ouroboros — Setup" and kwargs['url'] == 'http://127.0.0.1:8124/onboarding'
-        assert launcher._webview_window is None  # setup owns this window, not the main shell
+        assert door == "notice_tray", "a Quit accepted during a setup probe must not open a window"
+        assert title == "Ouroboros — Setup" and "Setup cannot open" in kwargs["html"]
+        assert launcher._webview_window is None  # the notice, not the main shell
         def destroy():
             events.append("setup window destroyed")
             webview.windows.remove(window)
@@ -93,22 +95,19 @@ def test_startup_quit_only_cleans_owned_or_identity_proven_server(native_guard, 
         return window
 
     def start(**kwargs):
-        assert door == "setup_tray" and len(webview.windows) == 1
-        assert kwargs == {'private_mode': False, 'menu': []}
+        assert door == "notice_tray" and len(webview.windows) == 1
+        assert kwargs == {'private_mode': False}
         webview.windows[0].events.shown.set()
         owners[0].request_quit()  # actual tray callback: it latches, and main's _on_closing runs off this thread
         assert shutdown.is_set() and owners[0].quit.is_set()
         _finish_quit()
-        assert webview.windows == [], 'Quit must release setup webview.start without an owner close'
+        assert webview.windows == [], 'Quit must release the notice\'s webview.start without an owner close'
         assert shutdown.is_set() and owners[0].quit.is_set() and not owners[0].panic.is_set()
         events.append("setup loop returned")
 
     webview.create_window, webview.start = create_window, start
     monkeypatch.setitem(sys.modules, "webview", webview)
-    monkeypatch.setattr(launcher_onboarding, 'NativeAppearance', lambda: SimpleNamespace(attach=lambda window: None))
     monkeypatch.setattr(launcher_onboarding, 'paint_room', lambda window: None)  # the macOS leaf; no events here
-    monkeypatch.setattr(launcher_onboarding, 'fit_to_work_area', lambda window: None)  # the same leaf, on Windows
-    monkeypatch.setattr(launcher_onboarding, 'setup_recovery_menu', lambda *a: [])
     def answer(_port, method, path):
         events.append((method, path))
         if (method, door) in {("OPTIONS", "setup_options"), ("HEAD", "setup_head")}:
@@ -116,8 +115,6 @@ def test_startup_quit_only_cleans_owned_or_identity_proven_server(native_guard, 
             owners[0].request_quit()
             _finish_quit()  # the close body has already seen no windows while the probe was in flight
             assert shutdown.is_set() and owners[0].quit.is_set()
-        if method == "OPTIONS":
-            return 405 if door == "setup_tray" else 404
         return 404
 
     monkeypatch.setattr(launcher_onboarding, '_answer', answer)
@@ -137,7 +134,7 @@ def test_startup_quit_only_cleans_owned_or_identity_proven_server(native_guard, 
         "stop_tray_before_exit": lambda release: release(),
         "remember_loaded_checkout": lambda *a, **kw: "", "check_git": lambda: True, "bootstrap_repo": lambda: True,
         "launcher_sources_changed": lambda *a, **kw: False,
-        "_prepare_first_run_settings": lambda: ({}, door.startswith("setup_")),
+        "_prepare_first_run_settings": lambda: ({}, door.startswith(("setup_", "notice_"))),
         "_requested_server_port": lambda: 0, "_await_server_ready": awaited,
         "stop_agent": lambda: events.append("owned server stop"), "_server_process_record_path": lambda: record,
         "_recorded_server_identity": lambda row: identity, "_retained_shared_daemon_pids": lambda bounded=False: set(),
@@ -159,7 +156,7 @@ def test_startup_quit_only_cleans_owned_or_identity_proven_server(native_guard, 
     assert json.loads((state_dir / "extension_companions.json").read_text()) == stale
     if door != "abort":
         assert "bootstrap stop" in events
-    if door == "setup_tray":
+    if door == "notice_tray":
         assert [e for e in events if isinstance(e, str) and e.startswith('setup')] == [
             "setup window open", "setup window destroyed", "setup loop returned"]
     if door in {"setup_options", "setup_head"}:
@@ -171,17 +168,15 @@ def test_startup_quit_only_cleans_owned_or_identity_proven_server(native_guard, 
 
 def test_true_panic_keeps_runtime_finalizer(native_guard, monkeypatch, tmp_path):
     import logging
-    from ouroboros import launcher_server_reaper, platform_layer
+    from ouroboros import launcher_server_reaper, process_custody
 
-    (tmp_path / "state").mkdir()
-    (tmp_path / "state/extension_companions.json").write_text(json.dumps({"companion": {"pid": 41, "ports": [8123]}}))
-    events = []
-    monkeypatch.setattr(platform_layer, "force_kill_pid", lambda pid: events.append(("pid", pid)))
-    monkeypatch.setattr(platform_layer, "kill_process_on_port", lambda port: events.append(("port", port)))
-    monkeypatch.setattr("multiprocessing.active_children", lambda: [])
-    launcher_server_reaper.kill_runtime_orphans(tmp_path, lambda reason: events.append(reason),
+    events, child = [], SimpleNamespace(pid=67, kill=lambda: events.append("own child"))
+    monkeypatch.setattr(process_custody, "stop_recorded_companions",
+                        lambda root, log, bounded: events.append(("companions", root, bounded)))
+    monkeypatch.setattr("multiprocessing.active_children", lambda: [child])
+    launcher_server_reaper.kill_runtime_orphans(tmp_path, lambda reason, bounded: events.append((reason, bounded)),
                                                reason="panic_stop", log=logging.getLogger(__name__))
-    assert events == ["panic_stop", ("pid", 41), ("port", 8123)]
+    assert events == [("panic_stop", False), ("companions", tmp_path, False), "own child"]
 
 
 @pytest.mark.parametrize(("window", "gesture", "kept", "stops"), [
@@ -298,23 +293,22 @@ def test_closing_a_window_that_ends_startup_is_the_owners_quit(native_guard, mon
 
 
 class _Halt(Exception):
-    """The flow reached the main window's boot: the setup window ended without any Quit."""
+    """The flow reached the main window: startup went on without any Quit."""
 
 
 @pytest.mark.parametrize(("window", "gesture", "stops"), [
-    ("git", "cmd_q", 1), ("setup", "cmd_q", 1), ("failed", "cmd_q", 1), ("notice", "cmd_q", 1),
-    ("git", "panic_then_cmd_q", 0), ("setup", "panic_then_cmd_q", 0), ("failed", "panic_then_cmd_q", 0),
-    ("notice", "panic_then_cmd_q", 0), ("setup", "completed", 0), ("setup", "close", 0),
-    ("notice", "close", 1), ("notice", "close_keep_running", 0),
+    ("git", "cmd_q", 1), ("failed", "cmd_q", 1), ("notice", "cmd_q", 1),
+    ("git", "panic_then_cmd_q", 0), ("failed", "panic_then_cmd_q", 0),
+    ("notice", "panic_then_cmd_q", 0), ("notice", "close", 1), ("notice", "close_keep_running", 0),
     ("notice", "fused", 0), ("notice", "close_before_handoff", 1),
-    ("notice", "fused_quit_gap", 1), ("notice", "fused_quit_published", 1), ("setup", "browser_restart", 0)])
+    ("notice", "fused_quit_gap", 1), ("notice", "fused_quit_published", 1)])
 def test_a_macos_app_quit_over_a_window_before_the_main_one_is_the_owners_quit(native_guard, monkeypatch, tmp_path,
                                                                                 window, gesture, stops):
     """Cmd+Q, Dock Quit or logout over a pre-main window reaches AppKit's delegate,
     installed at that window's ``before_show``. It answers ``NSTerminateLater`` (a logout is never cancelled), and
     the closer's exit answers AppKit: server stop, one engine stop, PID lock, exit, with no window destroyed first.
-    An accepted Panic decides nothing and waits for nothing. Completing/closing a working Setup continues startup;
-    closing the two-404 notice instead ends startup using the ordinary pre-main close policy."""
+    An accepted Panic decides nothing and waits for nothing. Closing the two-404 notice ends startup using the
+    ordinary pre-main close policy."""
     import launcher
     from ouroboros import claudexor_daemon, launcher_background as background, launcher_bootstrap as boot
     from ouroboros import launcher_onboarding, launcher_server_reaper, launcher_startup_failure
@@ -329,7 +323,6 @@ def test_a_macos_app_quit_over_a_window_before_the_main_one_is_the_owners_quit(n
     monkeypatch.setitem(sys.modules, "PyObjCTools", tools)
     shutdown = threading.Event()
     fuse = launcher_startup_failure.CrashFuse(launcher.APP_VERSION, tmp_path, launcher.CRASH_WINDOW_SEC)
-    native_origins = []
     quit_ = launcher_server_reaper.QuitEngineStop()
     real_stop_engine = quit_.stop_engine
     quit_.stop_engine = lambda **kw: decisions.append(kw) or real_stop_engine(**kw)
@@ -356,26 +349,15 @@ def test_a_macos_app_quit_over_a_window_before_the_main_one_is_the_owners_quit(n
     def create_window(title, **kwargs):
         if title == f"Ouroboros v{launcher.APP_VERSION}":
             assert gesture != "fused_quit_gap", "an accepted Quit must prevent Main publication"
-            if gesture in {"fused", "fused_quit_published"}:
-                assert "url" not in kwargs and "Ouroboros stopped" in kwargs["html"]
-                assert callable(kwargs["js_api"].open_logs_folder) and callable(kwargs["js_api"].panic_stop)
-            elif gesture == "browser_restart":
-                assert kwargs["url"] == "http://127.0.0.1:8125"
-                # Examine the real bridge resolver; don't start a download or write a file.
-                resolver, = (cell.cell_contents for cell in kwargs["js_api"].download_file_to_downloads.__closure__
-                             if getattr(cell.cell_contents, "__name__", None) == "_resolve_bridge_file_url")
-                assert resolver("/api/files/download") == "http://127.0.0.1:8125/api/files/download"
-                with pytest.raises(ValueError, match="port must match"):
-                    resolver("http://127.0.0.1:8124/api/files/download")
-            else:
-                assert (window, gesture) == ("setup", "close"), "no bare main page after dismissing the notice"
-                assert kwargs["url"] == "http://127.0.0.1:8124"
-            if gesture in {"browser_restart", "fused_quit_published"}:
+            assert gesture in {"fused", "fused_quit_published"}, "no bare main page after dismissing the notice"
+            assert "url" not in kwargs and "Ouroboros stopped" in kwargs["html"]
+            assert callable(kwargs["js_api"].open_logs_folder) and callable(kwargs["js_api"].panic_stop)
+            if gesture == "fused_quit_published":
                 return SimpleNamespace(**kwargs, events=SimpleNamespace(**{
                     name: _WindowEvent() for name in ("before_show", "shown", "closed")
                 }))  # publication does not start the native loop
             raise _Halt()
-        assert title == {"git": "Ouroboros — Setup Required", "setup": "Ouroboros — Setup",
+        assert title == {"git": "Ouroboros — Setup Required",
                          "notice": "Ouroboros — Setup", "failed": "Ouroboros — Startup Failed"}[window]
         if window == "notice":
             assert "url" not in kwargs and "js_api" not in kwargs
@@ -402,18 +384,10 @@ def test_a_macos_app_quit_over_a_window_before_the_main_one_is_the_owners_quit(n
         return made
 
     def start(**kwargs):
-        if "func" in kwargs:
-            assert gesture == "browser_restart", "Quit after publication must not enter a new native loop"
-            assert kwargs["menu"] == [(8125, launcher._agent_proc)]
-            raise _Halt()
+        assert "func" not in kwargs, "Quit after publication must not enter a new native loop"
         for shown in list(webview.windows):
             shown.events.before_show.set()  # on the main thread, pywebview's own delegate already set
             shown.events.shown.set()
-        if gesture == "completed":
-            assert created["js_api"].onboarding_finished({"ok": True, "restart_required": True}) == "ok"
-            (finish,) = ui_queue
-            finish()
-            return
         if gesture in {"fused", "fused_quit_gap", "fused_quit_published", "close_before_handoff"}:
             fuse.trip(None, 5, True)
             for thread in threading.enumerate():
@@ -423,11 +397,6 @@ def test_a_macos_app_quit_over_a_window_before_the_main_one_is_the_owners_quit(n
             if gesture == "close_before_handoff":
                 created["window"].dismiss()
             handoff()
-            return
-        if gesture == "browser_restart":
-            created["window"].dismiss()  # web setup never called the native bridge
-            launcher._agent_proc = SimpleNamespace(pid=43, poll=lambda: None)
-            launcher._generation_port = 8125
             return
         if gesture.startswith("close"):
             created["window"].dismiss()
@@ -445,23 +414,12 @@ def test_a_macos_app_quit_over_a_window_before_the_main_one_is_the_owners_quit(n
 
     webview.create_window, webview.start = create_window, start
     monkeypatch.setitem(sys.modules, "webview", webview)
-    monkeypatch.setattr(launcher_onboarding, 'NativeAppearance', lambda: SimpleNamespace(attach=lambda window: None))
     monkeypatch.setattr(launcher_onboarding, 'paint_room', lambda window: None)
-    monkeypatch.setattr(launcher_onboarding, 'setup_recovery_menu', lambda *a: [])
-    monkeypatch.setattr(launcher_onboarding, '_setup_page_status', lambda _port: 404 if window == "notice" else 405)
-    monkeypatch.setattr(launcher_onboarding, '_main_page_status', lambda _port: 404 if window == "notice" else 200)
-    monkeypatch.setattr(launcher.tempfile, "gettempdir", lambda: str(tmp_path))
-    awaited = []
-
-    def await_ready(*args, **kwargs):
-        awaited.append(kwargs)
-        if kwargs.get("after_setup"):
-            if gesture == "completed":
-                raise _Halt()  # the recycle's wait after a completed setup: startup goes on
-            if gesture == "browser_restart":
-                return real_await_ready(*args, **kwargs)
-            assert gesture == "close"
-        return (window != "failed", 8124)
+    monkeypatch.setattr(launcher_onboarding, '_answer', lambda *_: 404)
+    # What an earlier launcher's Open left in the system's temporary folder, by its own call: the person's changes may be in it.
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    earlier = Path(tempfile.mkdtemp(prefix="ouroboros-open-")) / "report.docx"
+    earlier.write_bytes(b"my words")
 
     def shell_facts():
         if gesture == "fused_quit_gap":
@@ -472,14 +430,10 @@ def test_a_macos_app_quit_over_a_window_before_the_main_one_is_the_owners_quit(n
         return {}
 
     def quote_origin(native, url):
-        if gesture == "fused_quit_published":
-            assert native is launcher._webview_window and url == ""
-            owners[0].request_quit()
-            _finish_quit()  # finish via leave (Main was published), not end_setup
-        else:
-            native_origins.append(("quote", url))
+        assert gesture == "fused_quit_published" and native is launcher._webview_window and url == ""
+        owners[0].request_quit()
+        _finish_quit()  # finish via leave (Main was published), not end_setup
 
-    real_await_ready = launcher._await_server_ready
     real_thread = threading.Thread
     monkeypatch.setattr(launcher.threading, "Thread", lambda **kw: real_thread(**kw)
                         if kw.get("name") in {"ouroboros-quit", "ouroboros-crash-fuse-page"}
@@ -490,53 +444,47 @@ def test_a_macos_app_quit_over_a_window_before_the_main_one_is_the_owners_quit(n
     for name, value in {
         "IS_WINDOWS": False, "IS_MACOS": True, "_headless": False, "_quit": quit_,
         "_crash_fuse": fuse,
-        "_agent_proc": SimpleNamespace(pid=42) if window in {"setup", "notice"} else None, "_agent_start": None,
+        "_agent_proc": SimpleNamespace(pid=42) if window == "notice" else None, "_agent_start": None,
         "_webview_window": None, "_shutdown_event": shutdown, "DATA_DIR": tmp_path, "Background": owner,
-        "_generation_port": None, "_generation_binding": None,
+        "_generation_at": None, "_generation_binding": None,
         "_detect_headless": lambda: None, "acquire_pid_lock": lambda: True,
         "release_pid_lock": lambda: events.append("lock released"), "automatic_launch_allowed": lambda *a: True,
         "stop_tray_before_exit": lambda release: release(), "paint_room": lambda window: None,
         "remember_loaded_checkout": lambda *a, **kw: "", "check_git": lambda: window != "git",
         "bootstrap_repo": lambda: True, "launcher_sources_changed": lambda *a, **kw: False,
-        "_prepare_first_run_settings": lambda: ({}, window in {"setup", "notice"}), "_requested_server_port": lambda: 0,
-        "_await_server_ready": await_ready, "_cleanup_recorded_server_process": lambda reason: False,
-        "_request_agent_restart": lambda: events.append("recycle"), "_shell_facts": shell_facts,
+        "_prepare_first_run_settings": lambda: ({}, window == "notice"), "_requested_server_port": lambda: 0,
+        "_await_server_ready": lambda *a: (window != "failed", ("127.0.0.1", 8124)), "_cleanup_recorded_server_process": lambda reason: False,
+        "_shell_facts": shell_facts,
         "enable_quote_menu": quote_origin,
         "stop_agent": lambda: events.append("owned server stop") or True, "_start_output": None,
     }.items():
         monkeypatch.setattr(launcher, name, value)
     if gesture == "fused_quit_published":
         monkeypatch.setattr(launcher, "_kill_orphaned_children",
-                            lambda *, reason, ports: events.append((reason, ports)))
+                            lambda *, reason, bounded: events.append((reason, bounded)))
         monkeypatch.setattr(background, "stop_tray_before_exit", lambda release: release())
-    if gesture in {"browser_restart", "fused_quit_published"}:
-        monkeypatch.setattr(launcher, "attach_media_permissions",
-                            lambda native, url: native_origins.append(("media", url)) or native)
+        monkeypatch.setattr(launcher, "attach_media_permissions", lambda native, url: native)
         monkeypatch.setattr(background.Background, "attach", lambda self, native: native)
-    if gesture == "browser_restart":
-        monkeypatch.setattr(launcher, "setup_recovery_menu", lambda native, read: [read()])
     try:
         launcher.main([])
     except SystemExit as exited:
         assert not gesture.startswith("close"), "ordinary Close must not look like a startup failure or AppKit Quit"
         assert exited.code in (0, 1, "process exited"), exited.code
     except _Halt:
-        assert events == (["window destroyed", "recycle"] if gesture == "completed" else ["window destroyed"])
-        assert (window, gesture) in {("setup", "completed"), ("setup", "close"), ("notice", "fused"),
-                                     ("setup", "browser_restart")}
+        assert events == ["window destroyed"] and (window, gesture) == ("notice", "fused")
     else:
-        assert gesture not in {"completed", "fused"}, "the programmatic close must reach the next startup step"
+        assert gesture != "fused", "the programmatic close must reach the next startup step"
         if gesture.startswith("close"):
-            assert window == "notice", "closing ordinary Setup must reach Main"
             assert shutdown.is_set() and not owners[0].quit.is_set()
             assert events[:2] == ["window destroyed", "owned server stop"] and events.count("owned server stop") == 1
         if gesture == "fused_quit_published":
-            assert ("stopped_window_close", False) in events and ("process exit", 0) in events
+            assert ("stopped_window_close", True) in events and ("process exit", 0) in events
         if gesture == "fused_quit_gap":
             assert not webview.windows and ("process exit", 0) not in events
     for finalizer in finalizers:  # atexit, after main
         finalizer()
     assert type(app.delegate()).__name__ == "OuroborosAppDelegate", "installed at the setup window's before_show"
+    assert earlier.read_bytes() == b"my words", "no start clears a copy an earlier launcher opened"
     assert events.count("engine stop") == stops
     if stops:
         assert events.index("engine stop") < events.index("lock released")
@@ -547,11 +495,6 @@ def test_a_macos_app_quit_over_a_window_before_the_main_one_is_the_owners_quit(n
     if gesture.startswith("panic"):
         assert not any(isinstance(event, tuple) for event in events), "Panic owns the exit: none from Quit"
         assert decisions == [] and quit_.disclosed is None, "an accepted Panic owns the exit: no new decision or wait"
-    if gesture == "completed":
-        assert not quit_.requested.is_set() and not owners[0].quit.is_set(), "a programmatic destroy is no Quit"
-    if gesture == "browser_restart":
-        assert awaited == [{}, {"after_setup": True}]
-        assert native_origins == [("quote", "http://127.0.0.1:8125"), ("media", "http://127.0.0.1:8125")]
 
 
 def test_the_windows_box_before_pywebview_names_the_real_launcher_log(native_guard, monkeypatch, caplog):

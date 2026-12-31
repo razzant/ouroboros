@@ -52,6 +52,17 @@ def test_measurement_uses_ordinary_scale_fitter_and_composition(tmp_path, monkey
     print('SCALE_COMPARISON ' + json.dumps({'before': before, 'after': result}, sort_keys=True))
 
 
+@pytest.mark.parametrize('window, form', [(400_000, 'accounts whole'), (103_000, 'first sentence')])
+def test_a_shortened_account_is_reported_by_the_form_it_stands_in(tmp_path, window, form):
+    from tests import _memory_view_synthetic as syn
+
+    account = dict(syn.placed_pages(1, 180_000)[0], kind='account', label='My account across rooms', selection='selected',
+                   sources=[], signer='root', written='2026-09-01')
+    result = measure_core(scale.core(tmp_path, syn.snapshot(story=[account], room_facts=syn.room())), scale.tools(),
+                          root=tmp_path, window=window, reserve=10_000, mode='max')
+    assert result['verdict'] == 'fits' and next(row for row in result['blocks'] if row['block'] == 'story')['forms'] == {form: 1}
+
+
 @pytest.mark.parametrize('mode', ['low', 'max'])
 def test_a_directly_required_handbook_is_reported_whole_in_every_mode(tmp_path, mode):
     """A task's own requirement puts the whole handbook in its own block, in every mode; without it no mode carries

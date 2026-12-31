@@ -1,4 +1,4 @@
-"""The post-merge check: base choice, book-growth mode, one retry, the size check, bisection to the
+"""The post-merge check: base choice, the owner's book-growth label, one retry, the size check, bisection to the
 culprit merge and the summary (the hand-over itself: tests/test_post_merge_routing.py).
 
 Deterministic: GitHub is a fake, test sessions are fakes that write tests/ci_evidence.py's files,
@@ -20,6 +20,7 @@ import pytest
 
 from scripts import post_merge_check as pmc
 from scripts.post_merge_bisect import PROTECTED
+from scripts.post_merge_routing import growth_allowed
 from ouroboros.update_qualification import CONTINUOUS_STEP, MEASURED_STEP, RANGE_TITLE
 from tests.ci_verdicts import write_json
 
@@ -462,48 +463,66 @@ def test_the_base_command_survives_an_api_error_and_publishes_its_choice(tmp_pat
 
 # --- growth ----------------------------------------------------------------------------------
 
-def test_each_merge_of_the_window_is_judged_as_its_own_push_and_one_approval_decides(tmp_path, monkeypatch):
-    asked = []
+def _label(event, login, name="book-growth"):
+    return {"event": event, "actor": {"login": login}, "label": {"name": name}}
 
-    def decide(environ):
-        asked.append(environ)
-        return "approved" if environ["SHA"] == "1" * 40 else "block"
 
-    environ = {"REPO": "razzant/ouroboros", "OWNER": "razzant", "GH_TOKEN": "t", "GITHUB_OUTPUT": "/dev/null",
-               "EVENT": "pull_request", "PR_NUMBER": "9"}
-    assert pmc.approved_merges(["2" * 40, "1" * 40], environ, decide) == ["1" * 40]
-    assert asked[0] == {"REPO": "razzant/ouroboros", "OWNER": "razzant", "GH_TOKEN": "t", "EVENT": "push",
-                        "REF": "refs/heads/ouroboros", "SHA": "2" * 40}  # nothing else of this job leaks in
+def _landed(number, sha="1" * 40, *, merged="2026-10-28T00:00:00Z", ref="ouroboros", repo="razzant/ouroboros"):
+    return {"number": number, "merged_at": merged, "merge_commit_sha": sha, "base": {"ref": ref, "repo": {"full_name": repo}}}
+
+
+class _Pages:
+    """The two lists the label is read from; a path in ``gone`` cannot be read."""
+
+    repo = "razzant/ouroboros"
+
+    def __init__(self, pulls, events, gone=""):
+        self.lists = {"commits/" + "1" * 40 + "/pulls": pulls, **{f"issues/{number}/events": rows for number, rows in events.items()}}
+        self.gone = gone
+
+    def pages(self, path):
+        if path == self.gone:
+            raise OSError("unavailable")
+        return self.lists.get(path, [])
+
+
+OWNER_ADDS = _label("labeled", "razzant")
+
+
+@pytest.mark.parametrize("pulls,events,allowed", [
+    ([_landed(7)], {7: [OWNER_ADDS]}, True),
+    ([_landed(7)], {7: []}, False),
+    ([_landed(7)], {7: [_label("labeled", "ouroboros-agent")]}, False),  # the agent's own token can add it too
+    ([_landed(7)], {7: [OWNER_ADDS, _label("unlabeled", "someone")]}, False),
+    ([_landed(7)], {7: [OWNER_ADDS, _label("unlabeled", "someone"), OWNER_ADDS, _label("labeled", "someone", "bug")]}, True),
+    ([_landed(7), _landed(8)], {8: [OWNER_ADDS]}, True),  # two pull requests can land as one commit
+    ([_landed(7, merged=None)], {7: [OWNER_ADDS]}, False),
+    ([_landed(7, "2" * 40)], {7: [OWNER_ADDS]}, False),
+    ([_landed(7, ref="main")], {7: [OWNER_ADDS]}, False),
+    ([_landed(7, repo="someone/fork")], {7: [OWNER_ADDS]}, False),
+])
+def test_only_the_owners_standing_label_on_what_landed_allows_a_growth(pulls, events, allowed):
+    assert growth_allowed(_Pages(pulls, events), "1" * 40, "razzant") is allowed
+    assert growth_allowed(_Pages(pulls, events), "1" * 40, "") is False  # an owner the run does not know
+
+
+def test_a_label_that_cannot_be_read_does_not_hide_the_one_beside_it(capsys):
+    landed = _Pages([_landed(7), _landed(8)], {8: [OWNER_ADDS]}, "issues/7/events")
+    assert growth_allowed(landed, "1" * 40, "razzant") is True
+    assert "label of #7 could not be read" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("gone,approved", [
+    ("", ["1" * 40]), ("commits/" + "1" * 40 + "/pulls", []), ("issues/7/events", []),
+])
+def test_one_labelled_merge_opens_its_window_and_an_unread_label_opens_nothing(tmp_path, monkeypatch, capsys, gone, approved):
     monkeypatch.setattr(pmc, "merges", lambda base, head: [("2" * 40, "Merge #2"), ("1" * 40, "Merge #1")])
     args = type("Args", (), {"evidence_dir": tmp_path, "base": "b" * 40, "head": HEAD})
-    for verdict, mode, approved in ((decide, "approved", ["1" * 40]), (lambda environ: "block", "block", [])):
-        assert pmc.command_growth(args, environ, verdict) == 0
-        assert json.loads((tmp_path / "growth.json").read_text(encoding="utf-8")) == {
-            "format": 1, "base": "b" * 40, "head": HEAD, "mode": mode, "merges": ["2" * 40, "1" * 40], "approved": approved}
-
-
-def test_the_growth_decision_is_book_growth_mode_for_one_push(monkeypatch):
-    """scripts/book_growth_mode.py itself decides each merge: the owner labelled its merged PR last."""
-    import io
-
-    from scripts import book_growth_mode
-
-    sha, events = "1" * 40, []
-    pages = {f"commits/{sha}/pulls": [{"number": 7, "state": "closed", "merged_at": "2026-10-28T00:00:00Z",
-                                       "merge_commit_sha": sha,
-                                       "base": {"ref": "ouroboros", "repo": {"full_name": "razzant/ouroboros"}}}],
-             "issues/7/events": events}
-
-    def urlopen(request, timeout):
-        response = io.BytesIO(json.dumps(pages[request.full_url.split("/razzant/ouroboros/")[1].split("?")[0]]).encode())
-        response.headers = {}
-        return response
-
-    monkeypatch.setattr(book_growth_mode.urllib.request, "urlopen", urlopen)
-    environ = {"REPO": "razzant/ouroboros", "OWNER": "razzant"}
-    assert pmc.approved_merges([sha], environ, pmc._book_growth_mode) == []
-    events.append({"event": "labeled", "actor": {"login": "razzant"}, "label": {"name": "book-growth"}})
-    assert pmc.approved_merges([sha], environ, pmc._book_growth_mode) == [sha]
+    assert pmc.command_growth(args, {"OWNER": "razzant"}, _Pages([_landed(7)], {7: [OWNER_ADDS]}, gone)) == 0
+    assert json.loads((tmp_path / "growth.json").read_text(encoding="utf-8")) == {
+        "format": 1, "base": "b" * 40, "head": HEAD, "mode": "approved" if approved else "block",
+        "merges": ["2" * 40, "1" * 40], "approved": approved}
+    assert ("could not be read" in capsys.readouterr().out) is bool(gone)
 
 
 # --- sessions --------------------------------------------------------------------------------
@@ -721,27 +740,27 @@ def test_one_retry_separates_failed_from_flaky(tmp_path):
     assert record["failed"][0]["pass"] == "serial" and record["problems"] == []
 
 
-def test_a_crashed_worker_stays_failed_when_its_retry_passes(tmp_path, monkeypatch):
-    """A test whose worker crashed (a timeout's kill among them) is handed over though its one retry passes: the row
-    keeps that pass as its retry, attribution bisects nothing that did not repeat, and the summary stays RED. A failed
-    call whose retry passes is still FLAKY (#4863)."""
+def test_a_test_whose_worker_crashed_is_failed_and_not_run_again(tmp_path, monkeypatch):
+    """A test whose worker crashed (a timeout's kill among them) is handed over without a retry, in whose one process it
+    would end the answers of all the others too: attribution bisects nothing that did not repeat, and the summary stays
+    RED. A failed call whose retry passes is still FLAKY (#4863)."""
     crashed, flaky = "tests/t.py::test_crashed", "tests/t.py::test_flaky"
     crash = {**_row(crashed, "failed", "crash"), "error_type": "WorkerCrash", "worker": "gw1", "timeout_callback_seconds": 300.0}
     _selection(tmp_path, parallel="failure", reports={"parallel": [
         _row(crashed, phase="setup"), crash, *_whole(flaky, _row(flaky, "failed")), *_whole("tests/t.py::test_fine")]})
-    record = pmc.classify(tmp_path, run=lambda ids, directory: _results(directory, [*_whole(crashed), *_whole(flaky)]),
+    record = pmc.classify(tmp_path, run=lambda ids, directory: _results(directory, [row for node in ids for row in _whole(node)]),
                           node=lambda: 0)
-    assert [(row["id"], row["why"], row["retry"]) for row in record["failed"]] == [(crashed, "its worker crashed", "passed")]
+    assert [(row["id"], row["why"], row["retry"]) for row in record["failed"]] == [(crashed, "its worker crashed", "not run, as it ends its process")]
     assert [(row["id"], row["retry"]) for row in record["flaky"]] == [(flaky, "passed")]
     assert record["complete"] and not record["selection_executed"]  # the pass a worker died in measured nothing
     (tmp_path / "classification.json").write_text(json.dumps(record), encoding="utf-8")
     monkeypatch.setattr(pmc, "first_parent_chain", lambda *_: pytest.fail("a red that did not repeat is not bisected"))
     assert pmc.main(["attribute", "--evidence-dir", str(tmp_path), "--base", "b" * 40, "--head", HEAD]) == 0
     assert json.loads((tmp_path / "attribution.json").read_text(encoding="utf-8"))["verdicts"] == [
-        {"id": crashed, "verdict": "unattributed", "why": "retry: passed"}]
+        {"id": crashed, "verdict": "unattributed", "why": "retry: not run, as it ends its process"}]
     text, red = pmc.render_summary(tmp_path, system="windows")
     flaky_section = text.split("### Flaky (1)")[1]
-    assert red and "its worker crashed (retry: passed)" in text and flaky in flaky_section and crashed not in flaky_section
+    assert red and "its worker crashed (retry: not run, as it ends its process)" in text and flaky in flaky_section and crashed not in flaky_section
 
 
 def test_a_module_that_does_not_collect_again_leaves_the_retry_complete_and_the_other_outcomes_kept(tmp_path):
@@ -1338,7 +1357,7 @@ def test_a_successful_retry_cannot_hide_an_unrun_selected_test(tmp_path, monkeyp
     ("all setup skip", {"parallel": 1}, "in setup before their call"),
     ("subtest only", {"parallel": 1}, "missing selected test reports"),
     ("collector skipped", {"parallel": 1}, "after a collector skipped"),
-    ("both empty", {"parallel": 0, "serial": 0}, "both selected passes collected zero tests"),
+    ("both empty", {"parallel": 0, "serial": 0}, "the selected passes collected zero tests"),
 ])
 def test_an_empty_pass_and_a_setup_skip_have_distinct_workflow_results(tmp_path, case, counts, problem):
     one, two = "tests/t.py::test_a", "tests/s.py::test_b"
@@ -1942,7 +1961,7 @@ def test_the_recheck_budget_leaves_a_whole_test_bound_inside_the_route_steps_lim
     import re
 
     text = (pmc.REPO_ROOT / ".github/workflows/post-merge.yml").read_text(encoding="utf-8")
-    step = text.split("- name: Hand each red to its author", 1)[1].split("- name:", 1)[0]
+    step = text.split("- name: Hand each red to Ouroboros", 1)[1].split("- name:", 1)[0]
     assert int(re.search(r"timeout-minutes: (\d+)", step).group(1)) * 60 == pmc.ROUTE_STEP_SECONDS
     assert f"--timeout={pmc.TEST_SECONDS}" in pmc.SESSION_FLAGS and "python scripts/post_merge_check.py route" in step
     assert 0 < pmc.RECHECK_SECONDS and pmc.RECHECK_SECONDS + pmc.TEST_SECONDS + 75 == pmc.ROUTE_STEP_SECONDS
@@ -2003,6 +2022,221 @@ def _identified(directory, reports, *, sha=HEAD, run_id="77", platform="Linux", 
 def _bound_inventory(label, ids, code, **changes):
     return {"session": label, "collection_reports": 1, "expected": ids, "executed": ids,
             "exitcode": code, **({} if ids else {"collectors": []}), **changes}
+
+
+@pytest.mark.parametrize("head", [HEAD, "c" * 40])
+def test_route_rechecks_listed_readers_after_a_json_only_deferral_behind_unfiled_reds(tmp_path, monkeypatch, head):
+    """#6031: changing only the fixture leaves its readers outside the Windows selection."""
+    import zlib
+
+    from ouroboros import test_selection
+    from scripts import run_tests
+    from tests._post_merge_github import FakeGitHub, tracking_issue
+
+    base, floor = "b" * 40, "tests/test_floor.py"
+    readers = [f"tests/test_{name}.py" for name in "abc"]
+    debt = f"{readers[-1]}::test_z_owed"  # a listed test sorts first in the very same module
+    for path in (*readers, floor):
+        (tmp_path / path).parent.mkdir(exist_ok=True)
+        (tmp_path / path).touch()
+    monkeypatch.setattr(test_selection, "FLOOR_TESTS", {floor: "always"})
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    full = test_selection.select_from_paths(tmp_path, ["tests/fixtures/versions.json"], base=base, each_commit=True)
+    assert full.tier == "full"
+    narrow = run_tests._defer_full(full)
+    assert narrow.files == (floor,)
+    ran, skipped = f"{floor}::test_ran", f"{floor}::test_skip"
+    _selection(tmp_path, inventory={"parallel": _bound_inventory("parallel", [ran, skipped], 0),
+                                    "serial": _bound_inventory("serial", [], 5)})
+    write_json(tmp_path / "selection.json", {**pmc._read_json(tmp_path / "selection.json"), **narrow.record(), "deferred_full": True})
+    _identified(tmp_path / "parallel", [*_whole(ran), _row(skipped, "skipped", "setup"), _row(skipped, phase="teardown")],
+                sha=head, platform="Windows", session="parallel")
+    _identified(tmp_path / "serial", [], selected=[], exit_code=5, sha=head, platform="Windows", session="serial")
+    owed = [{"head": head, "run": 60, "attempt": 2, "base": base, "ids": [debt]}]
+    write_json(tmp_path / "base.json", {"head": head, "base": base, "continuous": True,
+                                       "replay": {"awaiting_handoff": {"windows": owed}}})
+    args = ["--evidence-dir", str(tmp_path), "--head", head]
+    assert pmc.main(["classify", *args, "--base", base]) == 0
+    assert pmc._read_json(tmp_path / "classification.json")["selection_executed"]
+    fixed, other, pending = (f"{path}::test_reader" for path in readers)
+    unstarted = f"{readers[-1]}::test_second"
+    github = FakeGitHub(label=True, fail=[("PATCH", "issues/3")], issues=[
+        tracking_issue(1, {"os": "windows", "kind": "culprit", "culprit": base, "ids": [fixed, skipped]}, head=head),
+        tracking_issue(2, {"os": "windows", "kind": "pre-existing", "ids": [ran, other]}, head=head),
+        tracking_issue(3, {"os": "windows", "kind": "unattributed", "ids": [pending, unstarted]}, head=head)])
+    monkeypatch.setattr(pmc, "GitHub", lambda *_: github)
+    monkeypatch.setattr(pmc, "REPO_ROOT", tmp_path)
+    monkeypatch.setenv("GITHUB_RUN_ID", "77")
+    calls = []
+
+    def run(command, **kwargs):
+        assert pmc._read_json(tmp_path / "routing.json")["awaiting_handoff"] == owed
+        pos = command.index("--ci-evidence-dir")
+        directory = Path(command[pos + 1])
+        args = Path(command[2][1:]).read_text(encoding="ascii").splitlines() + command[3:pos]
+        listed = (directory / "listed.txt").read_text(encoding="utf-8").splitlines()
+        assert f"--ci-listed={directory / 'listed.txt'}" in args
+        assert [arg for arg in args if not arg.startswith("--")] == [listed[0].split("::")[0]]
+        calls.append((directory, listed))
+        if pending in listed:  # Windows hard exit before pytest can export even earlier passes
+            (directory / "events.jsonl").write_text(json.dumps({"event": "start", "nodeid": pending}), encoding="utf-8")
+            return 1
+        return _results(directory, [row for node in listed for row in _whole(node)], selected=listed)
+
+    monkeypatch.setattr(pmc.subprocess, "call", run)
+    assert pmc.main(["route", *args, "--run-url", "run/77", "--os", "windows"]) == 0
+    start = zlib.crc32(head.encode()) % len(readers)
+    groups = [[fixed], [other], [pending, unstarted]]
+    assert [listed for _, listed in calls] == [[debt], *groups[start:], *groups[:start]]
+    assert len({directory for directory, _ in calls}) == 4
+    record = pmc._read_json(tmp_path / "routing.json")
+    assert record["rechecked"] == {debt: "passed", fixed: "passed", other: "passed", pending: "failed", unstarted: "unknown"}
+    assert record["same_run"] == {ran: "passed", skipped: "kept"} and record["awaiting_handoff"] == []
+    assert record["narrowed"] == [{"issue": 1, "ids": [fixed]}] and record["closed"] == [2]
+
+
+def test_deferred_rechecks_share_one_start_deadline_and_never_reuse_an_export(tmp_path, monkeypatch):
+    group = "tests/a.py::test_param"
+    owed, next_id, last = group + "[1]", "tests/b.py::test_b", "tests/c.py::test_c"
+    ids = [owed, next_id, last]
+    options = dict(priority={owed}, read_source=lambda _: "", retire_xfail=True)
+    previous, calls = set(), []
+
+    def green(args, directory):
+        previous.add(directory)
+        [node] = (directory / "listed.txt").read_text(encoding="utf-8").splitlines()
+        return _results(directory, _whole(node), selected=[node])
+
+    assert pmc.recheck_ids(ids, tmp_path, run=green, **options) == dict.fromkeys(ids, "passed")
+    now = 90.0
+    monkeypatch.setattr(pmc, "monotonic", lambda: now)
+
+    def run(args, directory):
+        nonlocal now
+        assert directory not in previous
+        [node] = (directory / "listed.txt").read_text(encoding="utf-8").splitlines()
+        calls.append((node, float(args[-1].removeprefix("--session-timeout="))))
+        if node == owed:
+            now += 60.5
+            return 127  # launch failed in the same evidence root as the earlier green invocation
+        now += 164.5  # the budget ends exactly as this test finishes
+        return _results(directory, _whole(node), selected=[node])
+
+    # Collecting the whole parameter group here would try the owed ID twice.
+    assert pmc.recheck_ids([group, *ids], tmp_path, run=run, **options) == {
+        group: "unknown", owed: "unknown", next_id: "passed", last: "unknown"}
+    assert calls == [(owed, 225), (next_id, 164.5)]
+
+
+@pytest.mark.parametrize("case", ["failed retry", "carried pass", "carried pass with refused filing"])
+def test_deferred_route_uses_the_measured_window_even_with_a_failed_retry_or_carried_pass(tmp_path, monkeypatch, case):
+    from tests._post_merge_github import FakeGitHub, tracking_issue
+
+    failed = case == "failed retry"
+    refused = case == "carried pass with refused filing"
+    attempt = "1" if failed else "2"
+    floor = "tests/test_floor.py"
+    ran, skipped, current = (f"{floor}::test_{name}" for name in ("ran", "skip", "current"))
+    readers = ["tests/test_a.py::test_a", "tests/test_b.py::test_b"]
+    (tmp_path / "tests").mkdir()
+    for node in [ran, *readers]:
+        (tmp_path / node.split("::")[0]).touch()
+    _selection(tmp_path, serial="failure" if failed else "success",
+               inventory={"parallel": _bound_inventory("parallel", [ran, skipped], 0),
+                          "serial": _bound_inventory("serial", [current], int(failed))})
+    selection = pmc._read_json(tmp_path / "selection.json")
+    write_json(tmp_path / "selection.json", {**selection, "files": [floor], "file_count": 1, "deferred_full": True})
+    _identified(tmp_path / "parallel", [*_whole(ran), _row(skipped, "skipped", "setup"), _row(skipped, phase="teardown")],
+                platform="Windows", session="parallel", attempt="1")
+    _identified(tmp_path / "serial", _whole(current, _row(current, "failed" if failed else "passed")),
+                selected=[current], platform="Windows", session="serial", attempt=attempt)
+    window = {"head": HEAD, "base": selection["base"], "continuous": True}
+    if refused:
+        owed = [{"head": HEAD, "run": 60, "attempt": 1, "base": selection["base"], "ids": [ran]}]
+        window["replay"] = {"awaiting_handoff": {"windows": owed}}
+    write_json(tmp_path / "base.json", window)
+    args = ["--evidence-dir", str(tmp_path), "--head", HEAD]
+    monkeypatch.setattr(pmc.subprocess, "call", lambda *a, **kw: 1)  # retry left no export
+    assert pmc.main(["classify", *args]) == 0
+    record = pmc._read_json(tmp_path / "classification.json")
+    assert pmc._window_measured(window, record, "windows") and record["complete"] is not failed
+
+    # Refiling needs a separate unattributed issue, so a refused POST still lets the listed issue narrow.
+    github = FakeGitHub(fail=[("POST", "issues")] if refused else [], issues=[
+        tracking_issue(1, {"os": "windows", "kind": "pre-existing", "ids": [skipped, current, *readers]})])
+    pages = {"actions/runs/77/attempts/1/jobs?per_page=100&page=1": {"jobs": [], "total_count": 0},
+             "git/ref/heads/ouroboros": {"object": {"sha": HEAD}}}
+    monkeypatch.setattr(github, "get", pages.get)
+    monkeypatch.setattr(pmc, "GitHub", lambda *_: github)
+    monkeypatch.setattr(pmc, "REPO_ROOT", tmp_path)
+    monkeypatch.setenv("GITHUB_RUN_ID", "77")
+    expected = [ran, *readers] if refused else readers
+
+    def run(command, **kwargs):
+        directory = Path(command[command.index("--ci-evidence-dir") + 1])
+        [node] = (directory / "listed.txt").read_text(encoding="utf-8").splitlines()
+        assert node in expected  # separate modules even without unfiled IDs, never a reported skip or red
+        return _results(directory, _whole(node), selected=[node])
+
+    monkeypatch.setattr(pmc.subprocess, "call", run)
+    assert pmc.main(["route", *args, "--run-url", "run/77", "--os", "windows", "--attempt", attempt]) == 0
+    routed = pmc._read_json(tmp_path / "routing.json")
+    assert routed["rechecked"] == dict.fromkeys(expected, "passed")
+    if refused:
+        assert routed["handed"] == [{"ids": [ran], "pr": None, "issue": None}]
+        assert routed["awaiting_handoff"] == []
+    assert routed["same_run"][skipped] == "kept"
+    assert set(routed["narrowed"][0]["ids"]) == set(readers + ([] if failed else [current]))
+
+
+@pytest.mark.parametrize("case", ["Linux", "no deferral", "not boolean", "selected", "other head", "interrupted", "other base", "fallback"])
+def test_route_keeps_untouched_modules_without_a_confirmed_windows_omission(tmp_path, monkeypatch, case):
+    from tests._post_merge_github import FakeGitHub, tracking_issue
+
+    platform = "Linux" if case == "Linux" else "Windows"
+    module, floor = "tests/test_reader.py", "tests/test_floor.py"
+    reader, ran = f"{module}::test_reader", f"{floor}::test_ran"
+    _selection(tmp_path, inventory={"parallel": _bound_inventory("parallel", [ran], 0),
+                                    "serial": _bound_inventory("serial", [], 5)})
+    selection = pmc._read_json(tmp_path / "selection.json")
+    files = [floor, module] if case == "selected" else [floor]
+    selection.update(files=files, file_count=len(files), deferred_full=1 if case == "not boolean" else case != "no deferral")
+    if case == "fallback":
+        selection["selection_problem"] = "the other changes could not be selected"
+    write_json(tmp_path / "selection.json", selection)
+    if case != "interrupted":
+        _identified(tmp_path / "parallel", _whole(ran), session="parallel", platform=platform)
+    _identified(tmp_path / "serial", [], selected=[], exit_code=5, platform=platform, session="serial")
+    base = "c" * 40 if case == "other base" else selection["base"]
+    head = "a" * 40 if case == "other head" else HEAD
+    write_json(tmp_path / "base.json", {"head": head, "base": base, "continuous": True})
+    args = ["--evidence-dir", str(tmp_path), "--head", HEAD]
+    assert pmc.main(["classify", "--evidence-dir", str(tmp_path), "--head", head]) == 0
+    github = FakeGitHub(issues=[tracking_issue(1, {"os": platform.lower(), "kind": "unattributed", "ids": [reader]})])
+    monkeypatch.setattr(pmc, "GitHub", lambda *_: github)
+    monkeypatch.setattr(pmc, "working_source", lambda _: "")
+    monkeypatch.setattr(pmc, "recheck_ids", lambda *_, **kw: pytest.fail("no extra session"))
+    monkeypatch.setenv("GITHUB_RUN_ID", "77")
+    assert pmc.main(["route", *args, "--run-url", "run/77", "--os", platform.lower()]) == 0
+    assert pmc._read_json(tmp_path / "routing.json")["same_run"] == {reader: "kept"}
+
+
+def test_what_a_pass_saw_failing_before_it_ran_again_keeps_its_row(tmp_path):
+    """A pass that broke off on another machine ran again here (`cut`): its red is never settled by this run, also where the
+    repeat reports other ids, as after a module that did not collect."""
+    module, node = "tests/a.py", "tests/a.py::test_x"
+    _selection(tmp_path, inventory={"parallel": _bound_inventory("parallel", [node], 0), "serial": _bound_inventory("serial", [], 5)})
+    _identified(tmp_path / "parallel", _whole(node), collected=1, session="parallel")
+    _identified(tmp_path / "serial", [], selected=[], session="serial", exit_code=5)
+    ask = lambda: pmc.same_run_verdicts(tmp_path, [module, node], head=HEAD, system="linux", run_id="77", attempt="1")  # noqa: E731
+    assert ask() == {node: "passed"}
+    _identified(tmp_path / "cut", [], collection=[module])
+    record = json.loads((tmp_path / "selection.json").read_text(encoding="utf-8"))
+    (tmp_path / "selection.json").write_text(json.dumps({**record, "cut": {"cut": "parallel"}}), encoding="utf-8")
+    assert ask() == {module: "kept", node: "passed"}
+    again = lambda _ids, directory: _identified(directory, _whole(node), selected=[node])  # noqa: E731
+    assert [(row["id"], row["pass"]) for row in pmc.classify(tmp_path, run=again, node=lambda: 0)["flaky"] + pmc.classify(
+        tmp_path, run=again, node=lambda: 0)["failed"]] == [(module, "parallel")]
 
 
 def test_only_tests_this_run_passed_whole_at_its_head_on_its_system_spare_a_recheck(tmp_path):
@@ -2346,6 +2580,32 @@ def test_the_probe_budget_leaves_the_rest_unattributed():
     verdicts = pmc.bisect(CHAIN, ["a"], probe, max_probes=2)
     assert len(calls) == 2 and verdicts[0]["verdict"] == "unattributed"
     assert "probe budget (2)" in verdicts[0]["why"]
+
+
+def test_a_search_cut_at_its_limit_leaves_what_it_found(tmp_path, monkeypatch):
+    """The step's limit once lost what 15 probes had told of 42 reds: it was written down only at the end (#6252)."""
+    early, late, cut = "tests/t.py::test_early", "tests/t.py::test_late", []
+    (tmp_path / "classification.json").write_text(json.dumps({"failed": [{"id": n, "retry": "failed"} for n in (early, late)]}), encoding="utf-8")
+    probe, calls = _prober({early: "m3", late: "m6"})
+
+    class Limited:
+        def __init__(self, *_args, **_options):
+            self.records = []
+
+        def __call__(self, sha, ids):
+            if len(calls) == 5:  # a killed step runs nothing more: what counts is on disk by now
+                cut.append(json.loads((tmp_path / "attribution.json").read_text(encoding="utf-8")))
+                raise KeyboardInterrupt
+            self.records.append({"sha": sha, "dependencies_differ": sha == "m2"})
+            return probe(sha, ids)
+
+    monkeypatch.setattr(pmc, "Prober", Limited)
+    monkeypatch.setattr(pmc, "first_parent_chain", lambda *_: CHAIN)
+    with pytest.raises(KeyboardInterrupt):
+        pmc.main(["attribute", "--evidence-dir", str(tmp_path), "--base", "base", "--head", "m8", "--work-dir", str(tmp_path)])
+    assert [(row["id"], row.get("culprit"), row.get("why")) for row in cut[0]["verdicts"]] == [
+        (early, "m3", None), (late, None, "the attribution did not finish; first bad after m4, at or before m6")]
+    assert [row["sha"] for row in cut[0]["probes"]] == [sha for sha, _ids in calls] and "at m2:" in cut[0]["notes"][0]
 
 
 def test_a_probe_that_could_not_run_attributes_nothing():
@@ -2888,6 +3148,9 @@ def test_the_summary_is_red_only_for_failures_left_after_their_retry(tmp_path):
     (tmp_path / "attribution.json").write_text(json.dumps({"verdicts": [
         {"id": "tests/t.py::test_a", "verdict": "culprit", "culprit": "c" * 40, "last_good": "b" * 40}]}), encoding="utf-8")
     (tmp_path / "routing.json").write_text(json.dumps({
+        "comments": [], "handed": [{"ids": ["tests/t.py::test_a"], "pr": 2067, "issue": 100}]}), encoding="utf-8")
+    assert "| `bbbbbbbbbbbb` | issue #100 |" in pmc.render_summary(tmp_path)[0]  # the pull request was told nothing
+    (tmp_path / "routing.json").write_text(json.dumps({
         "comments": [2067], "created": [100], "updated": [], "closed": [5], "warnings": ["comment on #9: HTTP 403"],
         "handed": [{"ids": ["tests/t.py::test_a"], "pr": 2067, "issue": 100}]}), encoding="utf-8")
     text, red = pmc.render_summary(tmp_path)
@@ -2906,6 +3169,30 @@ def test_the_summary_is_red_only_for_failures_left_after_their_retry(tmp_path):
     assert red and "the retry did not finish" in text
 
 
+def test_summary_names_only_the_issue_confirmed_to_carry_each_red(tmp_path):
+    from scripts import post_merge_routing as routing
+    from tests._post_merge_github import FakeGitHub, tracking_issue
+
+    old, new, culprit, base = "tests/t.py::test_a", "tests/t.py::test_b", "c" * 40, "b" * 40
+    pr = {"number": 2067, "merge_commit_sha": culprit, "merged_at": "2026-10-21T00:00:00Z",
+          "base": {"ref": "ouroboros"}, "title": "Change"}
+    github = FakeGitHub(label=True, prs={culprit: [pr]}, fail=[("PATCH", "issues/5")], issues=[
+        tracking_issue(5, {"kind": "culprit", "pr": 2067, "culprit": culprit, "last_good": base, "ids": [old]}),
+        tracking_issue(6, {"kind": "unattributed", "ids": [new]})])
+    classification = {"complete": True, "failed": [{"id": node, "why": "failed in call"} for node in (old, new)]}
+    attribution = {"verdicts": [{"id": node, "verdict": "culprit", "culprit": culprit, "last_good": base}
+                                for node in (old, new)]}
+    record = routing.route(github, classification=classification, attribution=attribution, head=HEAD,
+                           run_url="https://example.invalid/run/7", recheck=lambda ids: {})
+    assert record["untracked"] == [] and record["comments"] == [2067] and not record["updated"]
+    for name, body in (("classification", classification), ("attribution", attribution), ("routing", record)):
+        (tmp_path / f"{name}.json").write_text(json.dumps(body), encoding="utf-8")
+    text, red = pmc.render_summary(tmp_path)
+    rows = {line.split("`")[1]: line for line in text.splitlines() if line.startswith("| `tests/t.py::")}
+    assert red and rows[old].endswith("| PR #2067, issue #5 |")
+    assert rows[new].endswith("| PR #2067, already tracked by an open issue |")
+
+
 def test_each_leg_names_its_system_and_the_gates_it_ran(tmp_path, monkeypatch, capsys):
     (tmp_path / "classification.json").write_text(json.dumps({
         "failed": [{"id": SIZED, "why": "failed in call", "pass": "size"}], "flaky": [], "problems": [],
@@ -2914,7 +3201,7 @@ def test_each_leg_names_its_system_and_the_gates_it_ran(tmp_path, monkeypatch, c
         "selection": {"tier": "selected", "file_count": 3, "available": 40, "node": "success"}}), encoding="utf-8")
     text, red = pmc.render_summary(tmp_path)
     assert red and text.startswith("## Post-merge check on Linux — RED")
-    assert "Gates: ruff F, the size check against `aaaaaaaaaaaa` (book growth: approved by the owner at `111111111111`)." in text
+    assert "Gates: ruff F, the size check against `aaaaaaaaaaaa` (growth: approved by the owner at `111111111111`)." in text
     (tmp_path / "classification.json").write_text(json.dumps({
         "failed": [], "flaky": [], "problems": [], "gates": [],
         "selection": {"tier": "selected", "file_count": 3, "available": 40, "node": "success", "deferred_full": True}}),
@@ -2929,7 +3216,7 @@ def test_each_leg_names_its_system_and_the_gates_it_ran(tmp_path, monkeypatch, c
         "failed": [{"id": "tests/t.py::test_a", "why": "failed in call", "pass": "serial"}], "flaky": [], "problems": [],
         "gates": ["size"], "size": {"base": "a" * 40, "mode": "block", "decided": False}, "selection": {}}), encoding="utf-8")
     text, _ = pmc.render_summary(tmp_path)
-    assert "book growth: block, as the merges' labels were not read) (unchecked)." in text  # the gate never ran
+    assert "(growth: block, as the merges' labels were not read) (unchecked)." in text  # the gate never ran
     assert "A full escalation" not in text and "none on this leg" not in text
     monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
     monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
@@ -3133,40 +3420,6 @@ def test_keep_going_never_lets_a_normal_red_hide_a_later_abnormal_exit(
     assert run_tests.main(["--selected", "--keep-going", "--evidence-dir", str(tmp_path)]) == exit_code
 
 
-# --- what a selected pass reported (counts) ---------------------------------------------------
-
-IDENTITY = {"sha": HEAD, "run_id": "7", "run_attempt": "1"}
-SESSION = "6f1c0de"
-
-
-def _export(directory, rows, *, exit_code=None, github=None, system="Linux", session=SESSION, **options):
-    """A pass's final export and its journal header as tests/ci_evidence.py writes them: one session, run and system."""
-    code = _results(directory, rows, exit_code=exit_code, github=IDENTITY if github is None else github, **options)
-    path = Path(directory) / "results.json"
-    path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "session": session,
-                                "environment": {"platform": system}}), encoding="utf-8")
-    (Path(directory) / "events.jsonl").write_text(json.dumps({"event": "session", "session": session}) + "\n", encoding="utf-8")
-    return code
-
-
-def _private(evidence, *rows, label="parallel"):
-    """inventory-<lane>.jsonl as the inventory plugin writes it: one JSON object per line."""
-    Path(evidence).mkdir(parents=True, exist_ok=True)
-    (Path(evidence) / f"inventory-{label}.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
-
-
-def _written(github=IDENTITY, system="linux", session=SESSION, label="parallel"):
-    """selection.json as run_tests.py leaves it: the run it wrote under (a legacy one names none) and each read pass's session."""
-    row = {"outcomes": {"parallel": "failure", "serial": "skipped"}, "inventory": {label: {"session": session}} if session else {}}
-    if github is not None:
-        row.update(github=github, system=system)
-    return row
-
-
-def _counts(evidence, written=None, *, whole=False, label="parallel"):
-    return pmc.pass_counts(evidence, label, _written() if written is None else written, identity=IDENTITY, system="linux", whole=whole)
-
-
 def test_unfinished_starts_are_counted_per_start_and_are_no_failed_report(tmp_path):
     shared, other, crashed = "tests/t.py::test_shared[masked]", "tests/t.py::test_other", "tests/t.py::test_crashed"
     events = [{"event": "start", "nodeid": shared}, {"event": "start", "nodeid": shared},  # two raw tests, one public id
@@ -3185,122 +3438,6 @@ def test_unfinished_starts_are_counted_per_start_and_are_no_failed_report(tmp_pa
                                            encoding="utf-8")
     session = pmc.read_session(exported)
     assert session["running"] == [other] and session["unfinished_starts"] == 1
-
-
-@pytest.mark.parametrize(("case", "exit_code", "whole", "failed", "complete", "any_red"), [
-    ("complete green", 0, True, False, True, False),
-    ("complete red", 1, True, True, True, True),
-    ("interrupted export", 2, True, False, False, None),  # an export that ended is not pass coverage
-    ("interrupted red", 2, True, True, False, True),  # its positive survives, no zero is asserted
-    ("abnormal release", 0, False, False, False, None),  # the pass did not validate (the runner's exit disagrees)
-    ("abnormal release red", 1, False, True, False, True),
-])
-def test_an_export_names_complete_counts_only_for_a_pass_that_ended_normally_and_validated(
-        tmp_path, case, exit_code, whole, failed, complete, any_red):
-    one = "tests/t.py::test_one"
-    _export(tmp_path / "parallel", _whole(one, _row(one, "failed") if failed else None), exit_code=exit_code)
-    seen = _counts(tmp_path, whole=whole)
-    assert seen["reports"] == {"source": "export", "complete": complete, "failed": {"setup": 0, "call": int(failed), "teardown": 0},
-                               "failed_subtests": 0, "crashed": 0, "unfinished_starts": 0}
-    assert seen["collectors"] == {"source": "export", "complete": complete, "failed": 0, "skipped": 0}
-    assert seen["any_red"] is any_red and pmc.valid_pass_counts(seen)
-
-
-def test_a_session_that_only_started_has_an_unfinished_start_and_no_failure(tmp_path):
-    directory = tmp_path / "parallel"
-    directory.mkdir()
-    events = [{"event": "session", "session": SESSION}, {"event": "start", "nodeid": "tests/t.py::test_slow"}]
-    (directory / "events.jsonl").write_text("".join(json.dumps(row) + "\n" for row in events), encoding="utf-8")
-    _private(tmp_path, {"event": "start"}, {"event": "evidence_session", "session": SESSION})
-    seen = _counts(tmp_path)
-    assert seen["reports"] == {"source": "journal", "complete": False, "failed": {"setup": 0, "call": 0, "teardown": 0},
-                               "failed_subtests": 0, "crashed": 0, "unfinished_starts": 1}
-    assert seen["collectors"] == {"source": "inventory", "complete": False, "failed": 0, "skipped": 0}
-    assert seen["any_red"] is None and pmc.valid_pass_counts(seen)  # nothing failed, and nothing proves it complete
-
-
-def test_a_reported_worker_crash_is_a_failure_and_an_unreported_start_is_not(tmp_path):
-    directory = tmp_path / "parallel"
-    directory.mkdir()
-    events = [{"event": "session", "session": SESSION}, {"event": "start", "nodeid": "tests/t.py::test_lost"},
-              {"event": "report", "nodeid": "tests/t.py::test_lost", "phase": "crash", "outcome": "failed"},
-              {"event": "start", "nodeid": "tests/t.py::test_slow"}]
-    (directory / "events.jsonl").write_text("".join(json.dumps(row) + "\n" for row in events), encoding="utf-8")
-    _private(tmp_path, {"event": "start"}, {"event": "evidence_session", "session": SESSION})
-    seen = _counts(tmp_path)
-    assert seen["reports"]["crashed"] == 1 and seen["reports"]["unfinished_starts"] == 1
-    assert seen["reports"]["failed"] == {"setup": 0, "call": 0, "teardown": 0}  # neither is a failed setup, call or teardown report
-    assert seen["any_red"] is True and seen["reports"]["complete"] is False and pmc.valid_pass_counts(seen)
-
-
-def test_two_raw_tests_with_one_public_id_keep_both_failed_reports(tmp_path):
-    masked = "tests/t.py::test_name[redacted]"
-    rows = [*_whole(masked, _row(masked, "failed")), *_whole(masked, _row(masked, "failed"))]
-    _export(tmp_path / "parallel", rows, exit_code=1, selected=[masked, masked])
-    assert list(pmc._failure_phases(pmc.read_session(tmp_path / "parallel", session_id=SESSION))) == [masked]  # the routing map names it once
-    seen = _counts(tmp_path, whole=True)
-    assert seen["reports"]["failed"] == {"setup": 0, "call": 2, "teardown": 0} and seen["any_red"] is True
-
-
-def test_collector_failures_survive_a_lost_public_journal_and_export_only_when_the_pass_binds(tmp_path):
-    clean = [{"event": "start"}, {"event": "evidence_session", "session": SESSION}, {"event": "collector", "outcome": "failed"},
-             {"event": "collector", "outcome": "skipped"}, {"event": "collector", "outcome": "failed"},
-             {"event": "finish", "exitcode": 1}]
-    _private(tmp_path, *clean)  # no pass directory at all: neither the public journal nor the export could be written
-    seen = _counts(tmp_path)
-    assert seen["collectors"] == {"source": "inventory", "complete": True, "failed": 2, "skipped": 1}
-    assert seen["reports"]["source"] == "none" and seen["reports"]["failed"] is None  # the reports stay unknown
-    assert seen["any_red"] is True and pmc.valid_pass_counts(seen)
-    # A torn tail loses only its own line: the positives stand, completeness does not.
-    (tmp_path / "inventory-parallel.jsonl").write_text("".join(json.dumps(row) + "\n" for row in clean[:4]) + '{"event": "coll',
-                                                       encoding="utf-8")
-    assert _counts(tmp_path)["collectors"] == {"source": "inventory", "complete": False, "failed": 1, "skipped": 1}
-    # What cannot be bound to this run, attempt and system, or names another session, is unknown.
-    _private(tmp_path, *clean)
-    for written in (_written(github=None),  # a legacy selection.json names no run
-                    _written(github={**IDENTITY, "run_attempt": "2"}),  # another attempt
-                    _written(system="windows"),  # another system
-                    _written(session="older")):  # the pass recorded another session
-        seen = _counts(tmp_path, written)
-        assert seen["collectors"]["source"] == "none" and seen["any_red"] is None and pmc.valid_pass_counts(seen)
-    # A public journal of an older session counts nothing; the private one still binds through this run's own record.
-    (tmp_path / "parallel").mkdir()
-    stale = [{"event": "session", "session": "older"}, {"event": "start", "nodeid": "tests/t.py::test_old"}]
-    (tmp_path / "parallel" / "events.jsonl").write_text("".join(json.dumps(row) + "\n" for row in stale), encoding="utf-8")
-    seen = _counts(tmp_path)
-    assert seen["reports"]["source"] == "none" and seen["collectors"]["failed"] == 2
-
-
-def test_a_foreign_export_counts_no_reports_but_leaves_the_private_collector_facts(tmp_path):
-    one = "tests/t.py::test_one"
-    _export(tmp_path / "parallel", _whole(one, _row(one, "failed")), exit_code=1, github={**IDENTITY, "run_attempt": "2"})
-    _private(tmp_path, {"event": "start"}, {"event": "evidence_session", "session": SESSION},
-             {"event": "collector", "outcome": "failed"}, {"event": "finish", "exitcode": 1})
-    seen = _counts(tmp_path, whole=True)
-    assert seen["reports"] == {"source": "none", "complete": False, "failed": None, "failed_subtests": None, "crashed": None,
-                               "unfinished_starts": None}  # an explicitly foreign final export is not relabelled a journal
-    assert seen["collectors"] == {"source": "inventory", "complete": True, "failed": 1, "skipped": 0} and seen["any_red"] is True
-
-
-def test_the_count_reader_refuses_what_pass_counts_never_writes(tmp_path):
-    import copy
-
-    _export(tmp_path / "parallel", _whole("tests/t.py::test_one"), exit_code=0)
-    seen = _counts(tmp_path, whole=True)
-    assert pmc.valid_pass_counts(seen) and seen["any_red"] is False
-    assert pmc.valid_pass_counts(pmc.pass_counts(tmp_path / "missing", "parallel", {}, identity=IDENTITY, system="linux"))
-
-    def refused(change):
-        value = copy.deepcopy(seen)
-        change(value)
-        return not pmc.valid_pass_counts(value)
-
-    assert refused(lambda v: v["reports"].update(unfinished_starts=1))  # complete counts with an unfinished start
-    assert refused(lambda v: v["reports"].update(source="journal"))  # a journal is never complete
-    assert refused(lambda v: v.update(any_red=None))  # a complete zero names no red: False, not unknown
-    assert refused(lambda v: v["reports"]["failed"].update(call=True))  # a bool is no count
-    assert refused(lambda v: v["collectors"].update(source="none"))  # unknown counts are all None
-    assert not pmc.valid_pass_counts(None) and not pmc.valid_pass_counts({})
 
 
 def test_a_deferral_that_selected_nothing_past_the_floor_is_a_problem_and_promotes_no_window(tmp_path):

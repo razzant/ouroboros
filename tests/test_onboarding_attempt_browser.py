@@ -17,6 +17,8 @@ import pathlib
 
 import pytest
 
+from tests._wizard_walk import press_step
+
 pytest_plugins = ("tests.test_ui_smoke_playwright",)
 pytestmark = [pytest.mark.ui_browser]
 
@@ -37,27 +39,22 @@ def _saved_attempt(data_dir: pathlib.Path) -> str:
 
 def _to_summary(page, *, pro: bool) -> None:
     page.wait_for_selector(".wizard-step", timeout=60_000)
-    steps = page.locator(".wizard-step").count()
-    # Accounts → Models → Review → (Consciousness, before a first state) → (Skills, while the starter list never ran)
-    # → Budget → Summary
-    assert steps == 5 + sum(page.locator(".wizard-step-title", has_text=title).count() for title in ("Consciousness", "Skills"))
-    for _ in range(steps - 1):
-        title = page.locator(".step-title").inner_text()
-        if pro and page.locator('[data-runtime-mode="pro"]').count():
-            page.locator('[data-runtime-mode="pro"]').click()
-        page.locator("#next-btn:not([disabled])").click(timeout=60_000)
-        page.wait_for_function("t => document.querySelector('.step-title')?.textContent !== t", arg=title, timeout=30_000)
-    page.wait_for_selector(".summary-card", timeout=30_000)
+    page.locator("#skip-btn:not([disabled])").wait_for(timeout=60_000)
+    if pro:
+        press_step(page, "budget")
+        page.locator('[data-runtime-mode="pro"]').click()
+    press_step(page, "summary")
 
 
-def _start(page, posts) -> None:
-    """Start once the wizard's own preview gate opens (it refuses to send while subagents update)."""
+def _start(page, posts, host=None) -> None:
+    """Press Start once; it waits by itself for what is still being read. ``host``: the page around a framed wizard,
+    whose frame may be gone a moment after the press."""
     sent = len(posts)
-    for _ in range(60):
-        page.locator("#next-btn:not([disabled])").click(timeout=30_000)
-        page.wait_for_timeout(500)
+    page.locator("#next-btn:not([disabled])").click(timeout=30_000)
+    for _ in range(120):
         if len(posts) > sent:
             return
+        (host or page).wait_for_timeout(500)
     raise AssertionError("the wizard never sent the completion")
 
 
@@ -98,8 +95,8 @@ def test_check_status_confirms_only_this_attempt_on_an_already_ready_install(dir
                     first = posts[0]["attempt_id"]
                     error = page.locator(".wizard-error")
                     expect(error).to_contain_text(UNKNOWN)
-                    expect(page.locator("#check-save-btn")).to_have_class("btn btn-primary")
-                    expect(page.locator(".footer-copy")).to_have_text("The last save did not return a confirmed result.")
+                    expect(page.locator("#check-save-btn")).to_be_visible()
+                    expect(page.locator("#next-btn")).to_have_class("btn sheet-go btn-default")
                     page.screenshot(path=str(evidence / f"682-{engine}-{theme}-{width}-unknown.png"))
 
                     page.locator("#check-save-btn").click()
@@ -137,8 +134,7 @@ def test_check_status_confirms_only_this_attempt_on_an_already_ready_install(dir
                     if reach == "pro":
                         expect(page.locator(".step-title")).to_have_text("Setup saved — restart to apply it")
                         # The restart screen names the chosen access level by its label (PR #3207).
-                        expect(page.locator(".panel-card h3")).to_have_text("Pro access applies from the next start")
-                        expect(page.locator(".panel-card h3")).to_be_visible()
+                        expect(page.locator(".step-copy")).to_contain_text("Pro access applies from the next start")
                         page.screenshot(path=str(evidence / f"682-{engine}-{theme}-{width}-restart.png"))
                     else:
                         page.wait_for_url(url + "/", timeout=30_000)

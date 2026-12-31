@@ -5,8 +5,9 @@ keep every legacy ``(gen, line)`` hint. SQL coordinates are optional hints for n
 rows. Stream positions count JSON objects outside A2A exactly as the old memory
 cursor did. Room reads probe room/task/origin indexes before applying the shared
 membership rule; the whole stream's newest rows in reading order come from
-``reading_tail`` without the rest, and its dated rows from ``dated_rows`` by their stamps
-before their bodies. The frozen JSONL archive belongs only to the importer.
+``reading_tail`` without the rest, its dated rows from ``dated_rows`` by their stamps
+before their bodies, and every row a search must decode from ``whole_stream``. The frozen
+JSONL archive belongs only to the importer.
 """
 from __future__ import annotations
 
@@ -16,11 +17,16 @@ import heapq
 import json
 import pathlib
 import re
+import threading
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import contextmanager, suppress
+from contextvars import copy_context
 from functools import cache
-from itertools import islice
+from itertools import islice, pairwise
 from typing import Any, Callable, Dict, Iterable, Iterator, Optional, Tuple
 
-from ouroboros import dialogue_store as ds, dialogue_positions as dp
+from ouroboros import dialogue_store as ds, dialogue_positions as dp, store
 from ouroboros.contracts.chat_id_policy import is_a2a_chat_id
 from ouroboros.deadline_utils import parse_deadline_ts
 from ouroboros.utils import json_dumps_utf8
@@ -28,15 +34,33 @@ from ouroboros.utils import json_dumps_utf8
 _TEXT_ADDRESS = re.compile(r"row:(-?\d+)@(.*)#([0-9a-f]{12,64})")
 _DIGEST = re.compile(r"[0-9a-f]{12,64}")
 _FULL_DIGEST = re.compile(r"[0-9a-f]{64}")
+_SHORT_IN_TEXT = re.compile(r"(?<![\w#])r([0-9]{1,18})#([0-9a-f]{4,64})(?![\w#])")
+_SHORT_ID = re.compile(_SHORT_IN_TEXT.pattern + r"(?: in chat -?\d+)?")  # as a view names a row it shows away from its chat
+# A short id's number is the row's byte position, so a mistyped one almost never names a row at all; its digest has to
+# catch another row's number. Four hex characters let one such mistake in 65,536 through, and each further character is
+# paid on every row a start shows.
+_SHORT_DIGEST = 4
 _HINT_FIELDS = ("task_id", "client_message_id", "type")
 _ADDRESS_PAGE = 500  # rows whose ordinals and legacy hints one read looks up (``dp.ordinals_of`` pages at 500)
 _FIRST_ROWS = 32  # a filtered read's first page of bodies and of addresses; each next one doubles
 _LINEAGE_FIELDS = ("task_id", "parent_task_id", "root_task_id")
 _PROBES = 200  # candidates one read takes (``dialogue_store.iter_probes``' batch)
+_STAMP_PAGE = 1600  # the most stamps one ordered read takes, doubled up from ``_PROBES``: a lease like the store's 500 bodies
+_WINDOW = 1 << 20  # coordinates of a ``whole_stream`` window: a row spans the bytes of its line as it was appended
+_AHEAD = 4  # windows or pages read at once: outside memory a lone reader waits for one disk page after another
+_WINDOW_PAGE = 2000  # the most rows of a window decoded at once: short lines fill one with hundreds of thousands
 _STAMPS = ("SELECT json_group_array(json_array(seq, ts)) FROM dialogue WHERE stream=? AND seq IN "
            "(SELECT value FROM json_each(?))")
+_AT_SLOTS = ("SELECT json_group_array(json_array(asked.key, d.seq)) FROM json_each(?) AS asked CROSS JOIN dialogue AS d "
+             "INDEXED BY dialogue_room_ts ON d.stream=? AND d.chat_id IS json_extract(asked.value, '$[0]') "
+             "AND d.ts=json_extract(asked.value, '$[1]')")
 _ORDERED_STAMPS = ("SELECT json_group_array(json_array(seq, ts, chat_id)) FROM (SELECT seq, ts, chat_id FROM dialogue "
                    "WHERE stream=? AND seq>=? AND seq<? ORDER BY seq LIMIT ?)")
+_DATED_ENDS = ("SELECT MIN(seq), MAX(seq) FROM dialogue INDEXED BY dialogue_room_ts WHERE stream='chat' AND (ts>=? AND ts<? "
+               "OR ts<>'' AND ts NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*')")
+_PAGE_END = "SELECT seq FROM dialogue WHERE stream='chat' AND seq>=? AND seq<? ORDER BY seq LIMIT 1 OFFSET ?"
+_TOUCHED = ("SELECT sum(length(CAST(body AS BLOB))) FROM dialogue "  # a body read whole, its size alone given back
+            "WHERE stream=? AND seq IN (SELECT value FROM json_each(?))")
 
 
 def retain_memory_source(context: Any, source_id: str, data: bytes, extension: str = "md") -> Dict[str, Any]:
@@ -103,10 +127,70 @@ def address_text(address: Any) -> str:
         return "?"
 
 
+def short_address(address: Any, seq: Any = None) -> str:
+    """``r<seq>#<first 4 hex of row_sha256>``: a chat row's short id, as my memory view prints it (``full_address`` reads
+    it back). ``address`` is a stored address, whose ``hint`` names its coordinate, or its text beside the captured
+    ``seq``; without a coordinate (a row imported from the old files) the full text stands. Progress rows are numbered
+    apart, so none is ever printed so."""
+    text = format_address(address) if isinstance(address, dict) else str(address)
+    seq = (address.get("hint") or {}).get("seq") if isinstance(address, dict) else seq
+    return f"r{seq}#{text.rpartition('#')[2][:_SHORT_DIGEST]}" if type(seq) is int else text
+
+
+def full_address(root: Any, text: str) -> str:
+    """The full text address of the chat row a short id names; any other text as it came. ``RowAddressError`` where no
+    row stands at that number (``row_missing``), or one with another digest (``row_mismatch``: another row's number, or
+    words revised since the id was printed); the row found there is never offered in its place."""
+    match = _SHORT_ID.fullmatch(text.strip())
+    if match is None:
+        return text
+    seq = int(match[1])
+    entry = ds.row_at(root, "chat", seq)
+    if entry is None:
+        ds.require_imported(root, "chat", lower=seq, upper=seq + 1)
+        raise RowAddressError({"status": "row_missing", "given": text})
+    address = row_address(entry.row)
+    if not address["row_sha256"].startswith(match[2]):
+        raise RowAddressError({"status": "row_mismatch", "given": text})
+    return format_address(address)
+
+
+def short_ids(text: str) -> str:
+    """``"all"`` for a text that is one short id, ``"some"`` for one that holds any, else ``""``."""
+    return "all" if _SHORT_ID.fullmatch(text.strip()) else "some" if _SHORT_IN_TEXT.search(text) else ""
+
+
+def full_addresses(root: Any, text: str) -> str:
+    """``text`` with each short id in it written out in full, so what is kept or sent outlives the numbering of one store;
+    an id that names no row now stays as it came."""
+    def full(match: "re.Match[str]") -> str:
+        try:
+            return full_address(root, match[0])
+        except (RowAddressError, OSError, ds.StoreError):
+            return match[0]
+
+    return _SHORT_IN_TEXT.sub(full, text)
+
+
+def written_out(ctx: Any, text: Any) -> Any:
+    """What the mind wrote for others to read, its short ids in full (``full_addresses``); the caller asks before anything
+    keeps, reviews, signs or sends those bytes."""
+    if isinstance(text, list):  # a provider's typed blocks
+        return [{**block, "text": written_out(ctx, block["text"])} if isinstance(block, dict) and "text" in block else block
+                for block in text]
+    if not isinstance(text, str) or not short_ids(text):
+        return text
+    from ouroboros.tool_access_paths import optional_canonical_data_root
+
+    root = optional_canonical_data_root(ctx)
+    return text if root is None else full_addresses(root, text)
+
+
 def parse_address(text: str) -> Dict[str, Any]:
     match = _TEXT_ADDRESS.fullmatch(str(text or "").strip())
     if match is None:
-        raise ValueError("a chat row address reads row:<chat_id>@<ts>#<first 12 hex of row_sha256>")
+        raise ValueError("a chat row address reads row:<chat_id>@<ts>#<first 12 hex of row_sha256>, copied whole as "
+                         "memory_read or owner_quote_handles prints it, or r<number>#<4 hex> alone, as my memory view does")
     return {"kind": "chat_row", "chat_id": int(match[1]), "ts": match[2], "row_sha256": match[3], "hint": {}}
 
 
@@ -199,6 +283,10 @@ def _hint_answers(row: Dict[str, Any], wanted: Dict[str, Any]) -> bool:
     return _same_row(row, wanted) and source_row_id(row).startswith(wanted["row_sha256"])
 
 
+def _slot_rooms(wanted: Dict[str, Any]) -> tuple:
+    return (1, None) if wanted["chat_id"] == 1 else (wanted["chat_id"],)  # ``row_slot``: no usable chat id reads as 1
+
+
 def resolve_row(root: Any, address: Any, *, stream: str = "chat") -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
     """Resolve a content identity, checking hints and then indexed chat/time candidates.
 
@@ -216,8 +304,7 @@ def resolve_row(root: Any, address: Any, *, stream: str = "chat") -> Tuple[Optio
     for entry in hinted:
         if _hint_answers(entry.row, wanted):
             return entry.row, _resolved(root, entry)
-    chat, stamp = wanted["chat_id"], wanted["ts"]
-    candidates = sorted((entry for room in ((chat, None) if chat == 1 else (chat,)) for key in indexed_stamps(stamp)
+    candidates = sorted((entry for room in _slot_rooms(wanted) for key in indexed_stamps(wanted["ts"])
                          for entry in ds.rows_by_identity(root, room, key, stream=stream)
                          if _same_row(entry.row, wanted)), key=lambda entry: entry.seq)
     matches = [entry for entry in candidates if source_row_id(entry.row).startswith(wanted["row_sha256"])]
@@ -283,34 +370,106 @@ def resolve_history_row(root, address, *, strict_transient=False):
 
 
 def rows_by_address(root: Any, addresses: Iterable[Any], *, stream: str = "chat") -> Dict[str, Dict[str, Any]]:
-    """``resolve_row``'s row for each address, keyed by its ``row_sha256`` (as given, or as normalized from
-    the text form); the hinted ones are read together (by SQL coordinate, or by legacy ``(gen, line)``)
-    and accepted on the same identity check, an address its hint does not answer is resolved alone, as
-    ``resolve_row`` goes on to do, and the first address of a key that resolves answers for it."""
+    """``read_by_address``' rows held together, keyed by ``row_sha256``."""
+    return dict(read_by_address(root, addresses, stream=stream))
+
+
+def read_by_address(root: Any, addresses: Iterable[Any], *, stream: str = "chat") -> Iterator[Tuple[str, Dict[str, Any]]]:
+    """``resolve_row``'s row for each address, with its ``row_sha256`` (as given, or as normalized from the text form);
+    they are read together (by SQL coordinate, which the chat and time of one without a hint find first, then by legacy
+    ``(gen, line)``) and accepted on the same identity check, an address no such row answers is resolved alone, as
+    ``resolve_row`` goes on to do, and the first address of a key that resolves answers for it.
+
+    The rows at coordinates are read before this returns, in one transaction, and parsed as their pairs are asked for:
+    a caller that prints a row and lets it go never holds the bodies of its selection together."""
     wanted: Dict[str, list] = {}
+    at: Dict[int, list] = {}  # a coordinate and the addresses its row may answer
+    slots: list = []  # ``row_slot`` keys the store may hold an address without a hint under, and that address
     for address in addresses:
         norm = _normalized(address)
         key = str(address["row_sha256"]) if isinstance(address, dict) and "row_sha256" in address else norm["row_sha256"]
         wanted.setdefault(key, []).append(norm)
-    norms = [norm for listed in wanted.values() for norm in listed]
-    coordinates = [norm["hint"]["seq"] for norm in norms if type(norm["hint"].get("seq")) is int]
-    pairs = [_legacy_hint(norm) for norm in norms if type(norm["hint"].get("seq")) is not int and stream == "chat"
-             and _legacy_hint(norm)]
-    at = ds.rows_at(root, stream, coordinates) if coordinates else {}
+        if type(norm["hint"].get("seq")) is int:
+            at.setdefault(norm["hint"]["seq"], []).append((key, norm))
+        elif not _legacy_hint(norm):
+            slots += [((room, stamp), key, norm) for room in _slot_rooms(norm) for stamp in indexed_stamps(norm["ts"])]
+    pages: list = []
+    if at or slots:
+        with ds.transaction(root, write=False) as conn:
+            if slots:
+                found = conn.execute(_AT_SLOTS, (json.dumps([slot for slot, *_named in slots]), stream)).fetchone()[0]
+                for index, seq in json.loads(found):
+                    at.setdefault(seq, []).append(slots[index][1:])
+            seqs = sorted(at)
+            with _fetched_ahead(root, conn, stream, seqs):
+                pages = ds._pages_at(conn, stream, seqs, _ADDRESS_PAGE)
+    return _answers(root, stream, wanted, at, pages)
+
+
+@contextmanager
+def _fetched_ahead(root: Any, conn: Any, stream: str, seqs: list) -> Iterator[None]:
+    """While the caller reads the rows at ``seqs`` in order in ``conn``'s read, ``_AHEAD`` threads read the pages past
+    its first one and throw them away, so it finds them in the system's memory. Nothing they read or fail at reaches the
+    caller: its own read answers, and never waits for the store on their account. They run beside it, not before it, as a
+    machine short of memory drops a page it does not need yet. Where all of it is in memory already they cost it time.
+    None for a few pages, nor for a store without WAL, where a commit waits for every read under way.
+
+    Plain threads and not a pool: ``submit`` takes a lock that a fork may hold while it waits for the caller's read."""
+    later = iter(range(_ADDRESS_PAGE, len(seqs), _ADDRESS_PAGE))  # shared: each thread takes the next page
+    over, threads = threading.Event(), []
+
+    def fetch() -> None:
+        for start in later:
+            if over.is_set():
+                return
+            with suppress(Exception), ds.transaction(root, write=False, existing_only=True, wait_sec=0) as own:
+                own.execute(_TOUCHED, (stream, json.dumps(seqs[start:start + _ADDRESS_PAGE]))).fetchone()
+
+    try:
+        if len(seqs) > _AHEAD * _ADDRESS_PAGE and conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal":
+            with suppress(RuntimeError):  # the system starts no more threads
+                for _ in range(_AHEAD):
+                    thread = threading.Thread(target=fetch, name="chat-ahead", daemon=True)
+                    thread.start()
+                    threads.append(thread)
+            if len(threads) < _AHEAD:
+                over.set()  # it gets the started ones back
+        yield
+    finally:
+        over.set()
+        for thread in threads:
+            thread.join()
+
+
+def _answers(root: Any, stream: str, wanted: Dict[str, list], at: Dict[int, list],
+             pages: list) -> Iterator[Tuple[str, Dict[str, Any]]]:
+    """``read_by_address``' pairs: first the keys whose one address its row answers, as the rows are parsed, then the
+    others in the order asked. A row is kept only for a key that several addresses name."""
+    kept: Dict[int, ds.Row] = {}
+    for record in ds._records(pages):
+        entry = ds._row(record)
+        for key, norm in at.pop(entry.seq):
+            if key not in wanted:
+                continue  # an equal row filed at the same chat and time answered it
+            if len(wanted[key]) > 1:
+                kept[entry.seq] = entry
+            elif _hint_answers(entry.row, norm):
+                del wanted[key]
+                yield key, entry.row
+    pairs = [_legacy_hint(norm) for listed in wanted.values() for norm in listed
+             if type(norm["hint"].get("seq")) is not int and stream == "chat" and _legacy_hint(norm)]
     legacy = ds.legacy_candidates_of(root, pairs) if pairs else {}
-    found: Dict[str, Dict[str, Any]] = {}
     for key, listed in wanted.items():
         for norm in listed:
             seq = norm["hint"].get("seq")
-            hinted = (([at[seq]] if seq in at else []) if type(seq) is int
+            hinted = (([kept[seq]] if seq in kept else []) if type(seq) is int
                       else legacy.get(_legacy_hint(norm), []) if stream == "chat" else [])
             row = next((entry.row for entry in hinted if _hint_answers(entry.row, norm)), None)
             if row is None:
                 row, _found = resolve_row(root, norm, stream=stream)
             if row is not None:
-                found[key] = row
+                yield key, row
                 break
-    return found
 
 
 def _legacy_hint(norm: Dict[str, Any]) -> Optional[Tuple[str, int]]:
@@ -439,6 +598,25 @@ def iter_stream(root: Any, *, lower: int, upper: int) -> Iterator[Tuple[ds.Row, 
     return paged_rows(root, ds.iter_rows(root, "chat", lower=lower, upper=upper))
 
 
+def lineage_positions(root: Any, rows: Iterable[dict], coordinates: Dict[int, int], *, stable: bool) -> Dict[int, int]:
+    """Positions for the rows already selected by ``Memory.read_chat_generations``, by the same
+    object ids. A missing position (-1) needs the task's own record to prove authorship, as in
+    ``dialogue_recall``. A failed page costs only its own positions."""
+    from ouroboros.dialogue_provenance import named_by_place
+
+    positions = {}
+    for page in _source_pages(rows, _ADDRESS_PAGE, _ADDRESS_PAGE):
+        wanted = {id(row): coordinates[id(row)] for row in page if named_by_place(row)}
+        try:
+            found = dp.ordinals_of(root, "chat", wanted.values()) if wanted and stable else {}
+        except (OSError, ds.StoreError):
+            found = {}
+        for key, seq in wanted.items():
+            ordinal = found.get(seq)
+            positions[key] = ordinal.pos if ordinal is not None and ordinal.pos is not None else -1
+    return positions
+
+
 _REACH = ("WITH RECURSIVE reach(id) AS (SELECT value FROM json_each(?) UNION "
           "SELECT task_id FROM tasks JOIN reach ON parent_task_id=reach.id UNION "
           "SELECT task_id FROM tasks JOIN reach ON root_task_id=reach.id) SELECT json_group_array(id) FROM reach")
@@ -453,6 +631,7 @@ ROOM_RULE_GAPS = {
     "rooms_unreadable_bindings": "One or more task bindings could not be placed",
     "rooms_unreadable_lineage": "Some room membership could not be checked against task lineage",
     "rooms_unreadable_opening": "A saved room opening could not be resolved",
+    "lineage_positions_unknown": "Some positions needed to identify chat authors could not be read",
 }
 
 
@@ -466,16 +645,16 @@ def _room_read(read, gaps, kind, default):
         return default
 
 
-def _checked_room_bindings(resolver, chat, gaps) -> dict:
-    return {tid: row for tid, row in resolver.bindings.items()
-            if _room_read(lambda: resolver.binding_chat(tid), gaps, "rooms_unreadable_bindings", None) == chat}
+def _binding_gap(resolver, gaps):
+    # Main may first ask for a binding while checking a row, after the probes were made.
+    if gaps is not None and not resolver.complete:
+        gaps.add("rooms_unreadable_bindings")
 
 
-def _checked_room_origins(root, chat, bindings, resolver, gaps):
-    from ouroboros.project_dialogue import _source_ref_identity, lens_bindings, owner_message_entries, projectable_ref
+def _checked_room_origins(root, bindings, gaps):
+    from ouroboros.project_dialogue import _source_ref_identity, owner_message_entries, projectable_ref
 
-    refs = [ref for row in lens_bindings(bindings, chat) if (ref := projectable_ref(row)) is not None
-            and _room_read(lambda: resolver.opening_chat(row), gaps, "rooms_unreadable_bindings", None) == chat]
+    refs = [ref for row in bindings if (ref := projectable_ref(row)) is not None]
     found = _room_read(lambda: owner_message_entries(root, refs), gaps, "rooms_unreadable_opening", {})
     confirmed = []
     for ref in refs:
@@ -508,45 +687,57 @@ def room_keys(root: Any, room_id: Any, *, stream: str = "chat", lower: int = 0, 
     """The canonical room rule's indexed candidates, including late task bindings: ``(probe keys, the rows a binding
     names by chat and time, whether a candidate row is the room's, the frozen upper)``. ``binding`` restricts the
     candidates to what that binding newly admits: its tree and origin. ``stamp_matches`` excludes other dated
-    openings before reading them; a reference saved without a time is still resolved. Word recall passes a checked
-    resolver and ``gaps``: unreadable membership is unknown per row, while the other indexed candidates still answer.
-    Gaps include Project appearances and, for checked Main reads, pending appearances that may supply its rows."""
-    from ouroboros.project_dialogue import owner_message_entries, room_membership, source_refs_for_project
-    from ouroboros.projects_registry import list_reserved_projects, project_task_bindings, RoomResolver
+    openings before reading them. A reference saved without a time is still resolved. Recall and room evidence
+    pass a current resolver and ``gaps`` so unreadable membership leaves the other indexed candidates available.
+    Gaps include Project appearances. Strict reservation readers also check pending appearances in Main."""
+    from ouroboros.project_dialogue import owner_message_entries, physical_origin_refs, room_membership
+    from ouroboros.projects_registry import RoomResolver
+    from ouroboros.room_membership import history_reservations
     from ouroboros.store import open_store, store_path
 
     chat = int(room_id)
-    checked = resolver is not None and strict and gaps is not None
-    registry = (list(resolver.reserved.values()) if resolver is not None and resolver.reserved is not None
-                else list_reserved_projects(root, strict=strict))
-    projects = {int(project["chat_id"]) for project in registry}
-    resolver = resolver if resolver is not None else RoomResolver(
-        root, strict=strict, reserved={str(row["id"]): row for row in registry} if strict else None)
-    checked_bindings = _checked_room_bindings(resolver, chat, gaps) if checked and chat in projects else {}
+    current = resolver is not None and (strict or resolver.current)
+    checked = current and gaps is not None
+    resolver = resolver if resolver is not None else RoomResolver(root, strict=strict, indexed=True)
+    index = resolver.index or history_reservations(root, resolver.reserved, strict)
+    projects = index.by_chat.keys()
+    selection = None
+    if chat in projects:
+        if binding is not None:
+            bound = {str(binding["task_id"]): binding}
+        elif checked and not strict:
+            # A capture can lose its binding probes and still prove direct rows and fixed appearances.
+            bound = _room_read(lambda: resolver.bindings, gaps, "rooms_unreadable_bindings", {})
+        else:
+            bound = resolver.bindings
+        selection = index.select(bound, chat, gaps=gaps)
+        if checked and selection.malformed:
+            gaps.add("rooms_unreadable_bindings")
 
     @cache
     def openings():
-        if chat not in projects:
+        if selection is None:
             return [], ()
-        bound = None if binding is None else {str(binding["task_id"]): binding}
-        if checked and bound is None:
-            bound = resolver.bindings  # openings use the read-side lens; task probes use checked_bindings
-        if stamp_matches is not None:
-            bound = _bindings_where(project_task_bindings(root) if bound is None else bound,
-                                    lambda ref: not ref.get("ts") or stamp_matches(str(ref["ts"])))
-        return (_checked_room_origins(root, chat, bound, resolver, gaps) if checked
-                else (source_refs_for_project(root, chat, bindings=bound), ()))
+        candidates = [row for row in selection.openings.values() if stamp_matches is None
+                      or not (ts := row["source_ref"].get("ts")) or stamp_matches(str(ts))]
+        return (_checked_room_origins(root, candidates, gaps) if checked
+                else ([ref for ref in physical_origin_refs(root, candidates) if ref], ()))
+
+    def unreadable(_exc):
+        # Progress reports a task it cannot place as a binding gap. A failed descendant probe
+        # below is a separate lineage gap, even when all the rows we did find can be placed.
+        gaps.add("rooms_unreadable_bindings" if stream == "progress" or not resolver.complete
+                 else "rooms_unreadable_lineage")
 
     refs = openings()[0] if include_origin_rows else lambda: openings()[0]
-    member = room_membership(chat, projects, refs, resolver,
-                             on_unreadable=(lambda _exc: gaps.add("rooms_unreadable_lineage")) if checked else None)
+    member = room_membership(chat, projects, refs, resolver, on_unreadable=unreadable if checked else None)
     keys = [] if binding is not None else [("chat_id", chat)]
     identities = {}
     upper = ds.stream_end(root, stream) if upper is None else upper
     if chat == 1 and chat not in projects:
         stored_rooms = ds.rooms(root)
         keys = main_chat_probes(stored_rooms, projects, chat_stream=stream == "chat")
-        if checked and stream == "chat":
+        if checked and strict and stream == "chat":
             # Only a Project's physical chat rows may be missed by Main's ordinary and inbound probes.
             last_collision = max((r["last_seq"] for r in stored_rooms
                                   if r["chat_id"] in projects and r["last_seq"] is not None), default=-1)
@@ -556,17 +747,14 @@ def room_keys(root: Any, room_id: Any, *, stream: str = "chat", lower: int = 0, 
 
                 if pending_below(root, collision_upper, lower):
                     gaps.add(APPEARANCES_DERIVING)
-    if chat in projects:
-        from ouroboros.projects_registry import _binding_chat
-
-        tasks = ({str(binding["task_id"])} if binding is not None else set(checked_bindings) if checked else
-                 {str(tid) for tid, bound in resolver.bindings.items() if _binding_chat(bound) == chat})
+    if selection is not None:
+        tasks = set(selection.tasks)
 
         def reached():
             with open_store(root, write=False) as txn:
                 return _reached(txn.conn, tasks)
 
-        if tasks and (checked or store_path(root).exists()):
+        if tasks and (current or store_path(root).exists()):
             tasks.update(_room_read(reached, gaps if checked else None, "rooms_unreadable_lineage", ()))
         keys.extend((field, tid) for tid in sorted(tasks) for field in _LINEAGE_FIELDS)
         if stream == "chat":  # rows written elsewhere this room also shows (``room_membership.appearance_keys``)
@@ -580,45 +768,49 @@ def room_keys(root: Any, room_id: Any, *, stream: str = "chat", lower: int = 0, 
                 for entry in openings()[1] if checked else owner_message_entries(root, refs).values():
                     if entry is not None and lower <= entry.seq < upper:
                         identities[entry.seq] = entry
+    _binding_gap(resolver, gaps)
+
     def admits(row):
-        return _room_read(lambda: member(_row_chat_id(row), row), gaps if checked else None,
-                          "rooms_unreadable_lineage", False)
+        result = _room_read(lambda: member(_row_chat_id(row), row), gaps,
+                            "rooms_unreadable_lineage", False)
+        _binding_gap(resolver, gaps)
+        return result
 
     return keys, identities, admits, upper
 
 
-def _bindings_where(bindings: Dict[Any, Any], accepts: Callable[[Dict[str, Any]], bool]) -> Dict[Any, Any]:
-    """The bindings whose own ``source_ref`` ``accepts`` takes, so that a narrowed read resolves no other origin."""
-    return {task: row for task, row in bindings.items() if isinstance(row.get("source_ref"), dict) and accepts(row["source_ref"])}
-
-
-def _opening_refs(root: Any, chat: int) -> dict:
+def _opening_refs(resolver: Any, chat: int, gaps=None, *, index=None) -> dict:
     """The openings the Project's bindings name, by identity, unresolved (a read resolves those it meets), from the
     bindings its ordinary read takes (``project_dialogue.lens_bindings``, ``projectable_ref``)."""
-    from ouroboros.project_dialogue import _source_ref_identity, lens_bindings, projectable_ref
-    from ouroboros.projects_registry import project_task_bindings
-
-    return {key: ref for row in lens_bindings(project_task_bindings(root), chat)
+    from ouroboros.project_dialogue import _source_ref_identity, projectable_ref
+    index = resolver.index if index is None else index
+    if chat not in index.by_chat:
+        return {}
+    selection = index.select(resolver.bindings, chat, gaps=gaps)
+    return {key: ref for row in selection.openings.values()
             if (ref := projectable_ref(row)) is not None and (key := _source_ref_identity(ref)) is not None}
 
 
 def room_holds(root: Any, room_id: Any, *, stream: str = "chat", keys: Optional[list] = None,
-               stamp_matches: Optional[Callable[[str], bool]] = None):
+               stamp_matches: Optional[Callable[[str], bool]] = None, resolver: Any = None, gaps: Optional[set] = None):
     """Filter rows from another index by the room's physical probes and membership.
     Only chat also admits the first stored occurrence of a qualifying bound opening outside those probes.
     When an opening's written stamp may differ from its stored stamp, resolve the room's references together."""
     from ouroboros.project_dialogue import _entry_source_identities, owner_message_entries
-    from ouroboros.projects_registry import list_reserved_projects, RoomResolver
-    from ouroboros.room_membership import binding_origin_allowed, room_membership
+    from ouroboros.projects_registry import RoomResolver
+    from ouroboros.room_membership import binding_origin_allowed, history_reservations, room_membership
 
     chat = int(room_id)
-    projects = {int(project["chat_id"]) for project in list_reserved_projects(root)}
-    by_rule = room_membership(chat, projects, [], RoomResolver(root))
+    resolver = resolver if resolver is not None else RoomResolver(root, indexed=True)
+    index = resolver.index or history_reservations(root, resolver.reserved, resolver.strict)
+    projects = index.by_chat.keys()
+    by_rule = room_membership(chat, projects, [], resolver, on_unreadable=(
+        (lambda _exc: gaps.add("rooms_unreadable_lineage")) if gaps is not None else None))
     first = {}
 
     @cache
     def bindings():
-        return _opening_refs(root, chat)
+        return _opening_refs(resolver, chat, gaps, index=index)
 
     @cache
     def jointly_resolved():
@@ -627,12 +819,13 @@ def room_holds(root: Any, room_id: Any, *, stream: str = "chat", keys: Optional[
             for _, _, stamp, *_ in bindings()
         ):
             return None
-        _, openings, admits, _ = room_keys(root, chat, stamp_matches=stamp_matches)
+        _, openings, admits, _ = room_keys(root, chat, stamp_matches=stamp_matches, resolver=resolver, gaps=gaps)
         return openings, admits
 
     @cache
     def own_keys():
-        return keys if keys is not None else room_keys(root, chat, stream=stream, include_origin_rows=False)[0]
+        return keys if keys is not None else room_keys(
+            root, chat, stream=stream, include_origin_rows=False, resolver=resolver, gaps=gaps)[0]
 
     def held(entries: Iterable[ds.Row], *, already_probed: bool = False) -> Iterator[ds.Row]:
         for page in _source_pages(entries, _FIRST_ROWS if stamp_matches is not None else _PROBES, _PROBES):
@@ -679,6 +872,7 @@ def room_holds(root: Any, room_id: Any, *, stream: str = "chat", keys: Optional[
             for seq, matches in openings.items():
                 if any(first[key] is not None and (seq in reached or first[key] == seq) for key in matches):
                     keep.add(seq)
+            _binding_gap(resolver, gaps)  # even an empty page may have lost hits
             yield from (entry for entry in page if entry.seq in keep)
 
     return held
@@ -686,24 +880,30 @@ def room_holds(root: Any, room_id: Any, *, stream: str = "chat", keys: Optional[
 
 def room_rows(root: Any, room_id: Any, *, stream: str = "chat", lower: int = 0,
               upper: Optional[int] = None, gaps: Optional[set] = None,
-              only_tasks: Optional[Iterable[str]] = None,
+              only_tasks: Optional[Iterable[str]] = None, resolver: Any = None,
               stamp_matches: Optional[Callable[[str], bool]] = None) -> Iterator[ds.Row]:
     """The room's rows by the canonical room rule (``room_keys``), oldest first. ``only_tasks`` reads those tasks' lineage
     candidates alone (#3742): the partial lineage indexes hold every row carrying one, wherever written, and
     ``room_holds`` intersects their coordinates with the room's probes and checks matching bindings.
     An empty set selects nothing. Gaps describe the whole room. A period tests stored stamps before fetching
-    bodies (``_timed_probes``, ``_bodies``) and openings by their references' times (``room_keys``)."""
+    bodies (``_timed_probes``, ``_bodies``) and openings by their references' times (``room_keys``). The rule walks
+    task lineage read a page at a time (``_with_lineage``). A current resolver checks the evidence
+    in both streams. Only chat probes for original rows, so progress can defer opening references."""
+    from ouroboros.projects_registry import RoomResolver
+
+    resolver = resolver if resolver is not None else RoomResolver(root, indexed=True)
     room_probes, identities, admits, upper = room_keys(
-        root, room_id, stream=stream, lower=lower, upper=upper, gaps=gaps,
-        include_origin_rows=only_tasks is None, stamp_matches=stamp_matches)
+        root, room_id, stream=stream, lower=lower, upper=upper, gaps=gaps, resolver=resolver,
+        include_origin_rows=only_tasks is None and (stream == "chat" or not resolver.current), stamp_matches=stamp_matches)
     keys = room_probes if only_tasks is None else [
         (field, tid) for tid in sorted({str(task) for task in only_tasks}) for field in _LINEAGE_FIELDS]
     candidates = (ds.iter_probes(root, stream, keys, lower=lower, upper=upper) if stamp_matches is None else _bodies(
         root, stream, _timed_probes(root, stream, keys, lower=lower, upper=upper, matches=stamp_matches), _FIRST_ROWS))
     if only_tasks is not None:
-        yield from room_holds(root, room_id, stream=stream, keys=room_probes,
+        yield from room_holds(root, room_id, stream=stream, keys=room_probes, resolver=resolver, gaps=gaps,
                               stamp_matches=stamp_matches)(candidates)
         return
+    candidates = _with_lineage(resolver, candidates, _PROBES if stamp_matches is None else _FIRST_ROWS)
     previous = None
     for entry in heapq.merge(candidates, sorted(identities.values(), key=lambda row: row.seq), key=lambda row: row.seq):
         if entry.seq == previous:
@@ -718,21 +918,26 @@ def _timed_probes(root: Any, stream: str, keys: list, *, lower: int, upper: int,
     """``dialogue_store.iter_probes`` for a period read: the coordinates, in order, of the candidates whose stored
     ``ts`` column ``matches`` accepts (the caller's parser, so zones, fractions and unreadable stamps keep its rules;
     the writer derives the column from the body). Main's physical keys include the chat-less rows. It walks the
-    primary key in bounded pages, probing other keys only for rows outside the set and Telegram keys only for
-    their physical chats.
-    A sparse page hands off to the indexed probes; a full indexed page lets Main sample density again. Both paths
-    stream completed pages in coordinate order, never a time-ranked prepass over the suffix."""
+    primary key in pages doubling up to ``_STAMP_PAGE``, so an early stop took little and a long run of other times
+    costs few reads. ``matches`` answers for any stored text and never raises (``iter_room_rows``' ``in_period``): it is
+    asked about every stamp of a page first, other rooms' and unreadable ones included. Other keys are probed only for
+    the period's rows outside the set, Telegram keys only for their physical chats.
+    A sparse page hands off to the indexed probes, whose stamps are a seek each and stay at ``_PROBES``; a full
+    indexed page lets Main sample density again. Both paths stream completed pages in coordinate order, never a
+    time-ranked prepass over the suffix."""
     chats = {value for column, value in keys if column == "chat_id"}
     main = ordered = None in chats
     if main:
         bridges = {value for column, value in keys if column == "telegram_inbound_chat"}
         other_keys = [key for key in keys if key[0] not in ("chat_id", "telegram_inbound_chat")]
+    size = _PROBES
     while lower < upper:
         if ordered:
             with ds.transaction(root, write=False) as conn:
-                raw = conn.execute(_ORDERED_STAMPS, (stream, lower, upper, _PROBES)).fetchone()[0]
+                raw = conn.execute(_ORDERED_STAMPS, (stream, lower, upper, size)).fetchone()[0]
             captured = sorted(json.loads(raw))
-            pending = {seq: chat for seq, _, chat in captured if chat not in chats}
+            timely = {seq: chat for seq, stamp, chat in captured if matches(stamp)}
+            pending = {seq: chat for seq, chat in timely.items() if chat not in chats}
             reached = ()
             if pending:
                 # Telegram probes constrain the written chat; appearances do not. Only captured coordinates
@@ -744,16 +949,18 @@ def _timed_probes(root: Any, stream: str, keys: list, *, lower: int, upper: int,
                         reached = ds._probe_seqs(conn, stream, page_keys, before=max(pending) + 1,
                                                  lower=min(pending), only=pending)
             seqs = [seq for seq, _, _ in captured]
-            stamps = [(seq, stamp) for seq, stamp, chat in captured if chat in chats or seq in reached]
-            ordered = len(stamps) * 2 >= len(captured)
+            found = [seq for seq, chat in timely.items() if chat in chats or seq in reached]
+            full, size = len(seqs) == size, min(size * 2, _STAMP_PAGE)
+            # The indexes take over where their page of candidates reaches further than the next page in order.
+            ordered = sum(chat in chats for _, _, chat in captured) * size >= len(captured) * _PROBES
         else:
             with ds.transaction(root, write=False) as conn:
                 seqs = heapq.nsmallest(_PROBES, ds._probe_seqs(conn, stream, keys, before=upper, lower=lower, limit=_PROBES))
                 raw = conn.execute(_STAMPS, (stream, json.dumps(seqs))).fetchone()[0] if seqs else "[]"
-            stamps = sorted(json.loads(raw))
-            ordered = main  # the next iteration, if any, follows a full indexed batch
-        yield from (seq for seq, stamp in stamps if matches(stamp))
-        if len(seqs) < _PROBES:
+            found = [seq for seq, stamp in sorted(json.loads(raw)) if matches(stamp)]
+            full, ordered = len(seqs) == _PROBES, main  # the next iteration, if any, follows a full indexed batch
+        yield from found
+        if not full:
             return
         lower = seqs[-1] + 1
 
@@ -774,6 +981,16 @@ def _source_pages(entries: Iterable[Any], size: int, cap: int) -> Iterator[list]
         if len(page) < size:
             return
         size = min(size * 2, cap)
+
+
+def _with_lineage(resolver: Any, entries: Iterable[ds.Row], size: int) -> Iterator[ds.Row]:
+    """The same rows, the lineage of the tasks a page names read together, once a generation (``RoomResolver.warm``),
+    before the room rule walks it row by row. What that read could not answer, the rule still asks for each row. A place
+    arrival is its room's whatever its task (``room_membership.row_rooms``), so its task is not asked for."""
+    for page in _source_pages(entries, size, _PROBES):
+        resolver.warm(entry.row.get(field) for entry in page if entry.row.get("type") != "place_arrival"
+                      for field in _LINEAGE_FIELDS)
+        yield from page
 
 
 def _bodies(root: Any, stream: str, seqs: Iterable[int], size: int, cap: int = _PROBES) -> Iterator[ds.Row]:
@@ -820,12 +1037,87 @@ def dated_rows(root: Any, *, upper: int, matches: Callable[[str], bool]) -> Iter
     yield from _bodies(root, "chat", chosen, 500, 500)  # ``dialogue_store.iter_rows``' page
 
 
-def _newest_first(root: Any, keys: list, upper: int) -> Iterator[list]:
+def _all_started(pool: ThreadPoolExecutor) -> bool:
+    """Whether each of ``pool``'s ``_AHEAD`` threads starts, settled before any window is asked for: ``submit`` queues
+    its work and only then starts a thread, so a window whose thread is refused (a PID-limited container) would stay
+    queued, for a running thread to read beside the caller."""
+    begun = threading.Event()
+    try:
+        for _ in range(_AHEAD):
+            pool.submit(begun.wait)  # none is idle yet, so each starts a thread
+    except RuntimeError:
+        return False
+    finally:
+        begun.set()
+    return True
+
+
+def _window_pages(conn: Any, lower: int, upper: int) -> list:
+    """The chat rows with ``lower <= seq < upper`` captured in ``conn``'s read, at most ``_WINDOW_PAGE`` to a page
+    (``dialogue_store.range_pages``), so what is decoded at once stays bounded however short the rows are."""
+    pages: list = []
+    while lower < upper:
+        past = conn.execute(_PAGE_END, (lower, upper, _WINDOW_PAGE)).fetchone()  # the next page's first row
+        end = upper if past is None else past[0]
+        pages += ds.range_pages(conn, "chat", lower, end)
+        lower = end
+    return pages
+
+
+def whole_stream(root: Any, *, upper: int) -> Iterator[ds.Row]:
+    """The chat rows below ``upper`` as ``dialogue_store.iter_rows`` gives them, for a filter or search that must decode
+    every body of a file mostly not in memory. Each window of coordinates is captured once, in one short read of its
+    own (``_window_pages``), and decoded here in its turn, where a failed one raises. ``_AHEAD`` threads capture
+    neighbouring windows at once. A window is asked for once the one before it has its snapshot, so none shows an older
+    state than a lower one, as with one reader; together they are no single snapshot. The caller captures them alone, one
+    after another, for a history of one window and for a store without WAL, both without a pool, and when one of the
+    pool's threads does not start, once the pool has ended. Without WAL a commit waits for every read under way and the
+    next read for that commit, a wait paid once a read however little it takes, so there a window is ``_AHEAD`` times as
+    wide."""
+    pooled = upper > _WINDOW and store.wal_file(ds.path(root))
+    width = _WINDOW if pooled else _AHEAD * _WINDOW
+    lowers = range(0, upper, width)
+
+    def window(lower: int, snapshot: Optional[Future] = None) -> list:
+        with ds.transaction(root, write=False) as conn:  # entered with its snapshot taken
+            if snapshot is not None:
+                snapshot.set_result(None)
+            return _window_pages(conn, lower, min(lower + width, upper))
+
+    def asked(pool: ThreadPoolExecutor) -> Iterator[Future]:
+        for lower in lowers:
+            snapshot: Future = Future()
+            read = pool.submit(copy_context().run, window, lower, snapshot)
+            yield read
+            wait((read, snapshot), return_when=FIRST_COMPLETED)
+            if not snapshot.done():
+                return  # it failed without one: it raises in its turn, and no window past it is read
+
+    def overlapped(pool: ThreadPoolExecutor) -> Iterator[list]:
+        reads = asked(pool)
+        ahead = deque(islice(reads, _AHEAD))
+        while ahead:
+            pages = ahead.popleft().result()
+            ahead.extend(islice(reads, 1))
+            yield pages
+
+    def decoded(captured: Iterable[list]) -> Iterator[ds.Row]:
+        return (ds._row(record) for pages in captured for record in ds._records(pages))
+
+    if pooled:
+        with ThreadPoolExecutor(_AHEAD, thread_name_prefix="chat-stream") as pool:
+            if _all_started(pool):
+                yield from decoded(overlapped(pool))
+                return
+    yield from decoded(map(window, lowers))
+
+
+def _newest_first(root: Any, keys: list, upper: int, **within: Any) -> Iterator[list]:
     """The keys' chat candidates below ``upper``, newest first: one, then batches that double, so a room whose newest
     candidate is its own decodes that one and a run of another room's rows costs few reads."""
     size = 1
     while True:
-        rows = ds.probe_rows(root, "chat", keys, before=upper, limit=size)
+        rows = ds.probe_rows(root, "chat", keys, before=upper, limit=size, **within)
         yield rows
         if len(rows) < size:
             return
@@ -861,13 +1153,15 @@ def last_room_position(root: Any, room_id: Any) -> int:
     from scalars (``_unwalked``), and only the ones past the position found are read. A non-empty opening time that
     may differ from the stored stamp uses the ordinary room's resolved openings and membership (``room_keys``)."""
     from ouroboros.project_dialogue import owner_message_entries
+    from ouroboros.projects_registry import RoomResolver
 
     upper = ds.stream_end(root, "chat")
     ds.require_imported(root, "chat", upper=upper)
-    named = _opening_refs(root, int(room_id))
+    resolver = RoomResolver(root, indexed=True)
+    named = _opening_refs(resolver, int(room_id))
     compound = any(key[2] and len(indexed_stamps(key[2])) > 1 for key in named)
-    keys, openings, admits, upper = room_keys(root, room_id, upper=upper, include_origin_rows=compound)
-    probed = None if compound else room_holds(root, room_id, keys=keys)
+    keys, openings, admits, upper = room_keys(root, room_id, upper=upper, include_origin_rows=compound, resolver=resolver)
+    probed = None if compound else room_holds(root, room_id, keys=keys, resolver=resolver)
 
     def held(entries, *, already_probed=False):
         if probed is None:
@@ -896,6 +1190,18 @@ def last_room_position(root: Any, room_id: Any) -> int:
     return found
 
 
+def last_reply_position(root: Any, room_id: Any, lineage: Dict[str, Any]) -> int:
+    """The position of my last spoken reply in the room, told or not (-1 for none): the newest of its outgoing rows that is
+    one (a shared account's sends arrive as incoming ones), read back from the end in stretches, each four times as long."""
+    from ouroboros.dialogue_provenance import row_class
+
+    keys, _openings, admits, upper = room_keys(root, room_id, include_origin_rows=False)
+    ends = [upper, *(upper - (4 ** n << 20) for n in range(32) if 4 ** n << 20 < upper), 0]
+    return next((pos for before, lower in pairwise(ends) for page in _newest_first(root, keys, before, lower=lower, direction="out")
+                 for _address, row, pos in addressed_rows(root, page) if admits(row)
+                 and (said := row_class(row, pos=pos, **lineage))["lane"] == 1 and said["author"]["kind"] == "ouroboros"), -1)
+
+
 def held_from(root: Any, room_id: Any, entries: Iterable[tuple], lower: int, *, start_pos: Optional[int] = None) -> set:
     """The ``row_sha256`` of ``entries`` (``(address, row, ...)``) of which the room holds a copy at or past coordinate
     ``lower`` (``room_holds``): the identities a room read from ``lower`` returns. Every copy of an identity is filed
@@ -919,8 +1225,10 @@ def held_from(root: Any, room_id: Any, entries: Iterable[tuple], lower: int, *, 
 def _period_bounds(period: Any) -> Tuple[Optional[_dt.datetime], Optional[_dt.datetime]]:
     if period is None:
         return None, None
-    if not isinstance(period, dict):
-        raise ValueError("period is {'from': <ISO time>, 'to': <ISO time>}")
+    strange = sorted(str(key) for key in period if key not in ("from", "to")) if isinstance(period, dict) else []
+    if strange or not isinstance(period, dict):  # a key passed over would read the room from its first row unsaid
+        raise ValueError("period is {'from': <ISO time>, 'to': <ISO time>}"
+                         + (f"; it takes no {', '.join(strange)}" if strange else ""))
     bounds = []
     for key in ("from", "to"):
         value = period.get(key)
@@ -929,6 +1237,19 @@ def _period_bounds(period: Any) -> Tuple[Optional[_dt.datetime], Optional[_dt.da
             raise ValueError(f"period.{key} must be an ISO-8601 timestamp")
         bounds.append(parsed)
     return bounds[0], bounds[1]
+
+
+def _dated_range(root: Any, after: Optional[_dt.datetime], before: Optional[_dt.datetime], lower: int, upper: int) -> Tuple[int, int]:
+    """``[lower, upper)`` cut to the coordinates that hold every row the period can take, in any chat: one pass over the
+    index of chats and times, whose pages hold no bodies (Main's walk reads the table itself: ``_timed_probes``). A row
+    stored late with an early time is between them. A date is its own zone's, less than a day off the UTC one, so a day
+    more on each side misses none; a time written any other way is always inside, for the parser to decide."""
+    day = _dt.timedelta(days=1)
+    first = (after - day).date().isoformat() if after and after.year > 1 else "0"
+    past = (before + 2 * day).date().isoformat() if before and before.year < 9999 else ":"
+    with ds.transaction(root, write=False) as conn:
+        least, most = conn.execute(_DATED_ENDS, (first, past)).fetchone()
+    return (lower, lower) if least is None else (max(lower, least), min(upper, most + 1))
 
 
 def iter_room_rows(root: Any, room_id: Any, *, from_addr: Any = None, to_addr: Any = None,
@@ -945,6 +1266,8 @@ def iter_room_rows(root: Any, room_id: Any, *, from_addr: Any = None, to_addr: A
     tasks = None if task_ids is None else {str(task) for task in task_ids}
     after, before = _period_bounds(period)
     dated = after is not None or before is not None
+    if dated and tasks is None and str(room_id) == "1":  # tasks are read by their own indexes
+        lower, upper = _dated_range(root, after, before, lower, upper)
 
     def in_period(stamp: Any) -> bool:
         moment = parse_deadline_ts(stamp)
@@ -1022,7 +1345,8 @@ def _scalars(text: Any) -> list:
     return [(time, order, int(seq)) for seq, time, order in json.loads(text or "[]")]
 
 
-def reading_tail(root: Any, *, upper: int, want: int, skip: int = 0) -> Optional[Tuple[list, int]]:
+def reading_tail(root: Any, *, upper: int, want: int, skip: int = 0, coordinates: Optional[Dict[int, int]] = None,
+                 ) -> Optional[Tuple[list, int]]:
     """``(rows, total)``: the last ``want`` rows of ``dialogue_provenance.in_reading_order`` over every chat row below
     ``upper`` outside A2A (an unfiltered ``chat_history`` page), oldest first, less their newest ``skip`` (an offset),
     and how many rows that order holds. A ``skip`` of at least ``min(want, total)`` leaves no row: ``([], total)``
@@ -1040,7 +1364,8 @@ def reading_tail(root: Any, *, upper: int, want: int, skip: int = 0) -> Optional
     once its next entry is older than the page; at worst it visits the untimed entries the count already does), so a run
     of timed rows behind them is not walked. Python fetches and decodes only the returned rows' bodies; SQL's ``keys``
     may evaluate body-derived fields, and the exact count visits every room-index entry. Times
-    and orders compare as the host writes them (text and integers)."""
+    and orders compare as the host writes them (text and integers). ``coordinates`` receives each returned row's
+    stored coordinate by its ``id``."""
     from ouroboros.place_arrivals import import_rooms_in
 
     sql = _tail_sql()
@@ -1060,9 +1385,11 @@ def reading_tail(root: Any, *, upper: int, want: int, skip: int = 0) -> Optional
         else:
             page = sorted(json.loads(conn.execute(sql["newest"], (upper, size)).fetchone()[0]))
         page = page[:max(0, len(page) - skip)]
-        coordinates = sorted(page)  # by coordinate: a page decodes at a time, its rows in the order they always did
-        pages = ds._pages_at(conn, "chat", coordinates)
+        # By coordinate: a page decodes at a time, its rows in the order they always did.
+        pages = ds._pages_at(conn, "chat", sorted(page))
     rows = {record["seq"]: ds._row(record).row for record in ds._records(pages)}
+    if coordinates is not None:
+        coordinates.update((id(rows[seq]), seq) for seq in page)
     return [rows[seq] for seq in page], total
 
 

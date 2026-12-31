@@ -18,10 +18,11 @@ import pathlib
 import time
 from typing import Any
 from ouroboros.observability import stamp_finalization_enqueue
-from ouroboros.utils import utc_now_iso
+from ouroboros.utils import error_fields, utc_now_iso
 from supervisor.log_addressing import task_event_queue
 
 log = logging.getLogger(__name__)
+WORKER_CUSTODY_FAILED = 74  # boot failed before readiness; the watcher bounds retries just as for a silent start
 
 
 # Log types the worker sink does NOT forward: each already reaches the dashboard
@@ -248,6 +249,7 @@ def _adopt_published_extensions(pool_drive_root: str) -> None:
 
 def spawn_worker_process(ctx, wid, in_q, out_q, repo_dir, drive_root, *, preload_base=""):
     """Bind a private emergency channel to this exact worker before it starts (``preload_base``: ``worker_main``)."""
+    import multiprocessing
     import socket
     import weakref
     from functools import partial
@@ -255,29 +257,44 @@ def spawn_worker_process(ctx, wid, in_q, out_q, repo_dir, drive_root, *, preload
     parent, child = socket.socketpair()
     try:
         parent.setblocking(False)
-        # The transport policy is the spawner's explicit fact, stated to EVERY child: a forked child
-        # avoids OS proxy lookup (the fork-safety rule); a spawned or forkserver child keeps the
-        # server's own policy, so a carried conversation reaches the model as the server would. An
-        # unstated child falls back to the legacy worker default (no proxy) in ``transport_no_proxy``.
+        # Only fork on macOS must avoid native proxy lookup. Tell every child its spawner's policy.
+        from ouroboros import platform_layer
         from ouroboros.utils import transport_no_proxy
         from ouroboros.settings_integrity import worker_launch_inputs
 
         start_method = getattr(ctx, "get_start_method", None)
-        no_proxy = str(start_method() if callable(start_method) else "") == "fork" or transport_no_proxy()
+        method = str(start_method() if callable(start_method) else "")
+        if method == "forkserver" and platform_layer.IS_LINUX and not platform_layer.can_hold_children():
+            log.warning("This Linux gives no process descriptors: worker %s starts by spawn", wid)
+            ctx = multiprocessing.get_context("spawn")
+        no_proxy = (method == "fork" and platform_layer.IS_MACOS) or transport_no_proxy()
         args = (wid, in_q, out_q, str(repo_dir), str(drive_root), _current_custody_session_id(), child, no_proxy)
         kwargs = {"launch_inputs": worker_launch_inputs()}
         if preload_base:  # only an assisted update's start names its base
             kwargs["preload_base"] = preload_base
         proc = ctx.Process(target=worker_main, args=args, kwargs=kwargs)
         proc.daemon = True
+        platform_layer.hold_child(proc, child, parent)
         proc.start()
+        if (launch := platform_layer.held_child(proc)) is not None and not launch.admit():
+            # The first child is still outside worker_main. Closing our end refuses admission, even if it
+            # hasn't finished importing yet. Only the new child can ever read this slot's queue.
+            parent.close()
+            child.close()
+            from ouroboros.server_control import panic_termination_requested
+
+            if panic_termination_requested():
+                raise RuntimeError("worker launch cancelled by Panic")
+            log.warning("Worker %s launch could not be held. Retrying by spawn", wid)
+            return spawn_worker_process(multiprocessing.get_context("spawn"), wid, in_q, out_q, repo_dir,
+                                        drive_root, preload_base=preload_base)
     except BaseException:
         parent.close()
         raise
     finally:
         child.close()
-    proc._ouroboros_stop_socket = parent
     proc._ouroboros_stop_request = partial(request_worker_stop, weakref.proxy(proc))
+    proc._ouroboros_stop_socket = parent  # last: a Panic that already lists this child calls the request once it sees it
     weakref.finalize(proc, parent.close)  # fallback for failed/abandoned pool installation
     return proc
 
@@ -285,9 +302,8 @@ def spawn_worker_process(ctx, wid, in_q, out_q, repo_dir, drive_root, *, preload
 def request_worker_stop(proc):
     """Ask the worker's owners first; force our native child to stop after a bound.
 
-    This Process still owns its native Popen. It is NOT an attached PID/watch:
-    Process.kill retains multiprocessing's native exited-child checks, including
-    on Darwin, and works before the child installs or can service its lifeline.
+    On Linux the native backstop uses the descriptor proved before admission or the unreaped direct child.
+    It works before the lifeline is installed, even if the worker hangs.
 
     Panic budget: local child owners get 250 ms (``request_worker_owned_stops``),
     the lifeline bounds its callback at 500 ms, and this backstop requests the
@@ -415,20 +431,48 @@ def _configure_worker_logging() -> None:
         configure_process_logging(drive_logs=None)
 
 
+def _register_own_process(wid: int, drive_root: str) -> None:
+    """Enter this pool child in the process ledger (``process_custody``) before it does any work.
+
+    It writes its own number while it runs, so the row can name nobody else. Its parent cannot promise that: a
+    forkserver frees an ended child's number before it tells the parent, and a ``waitpid`` on another thread hides
+    the end, so ``is_alive()`` may still say yes of a number that already belongs to another program. The row names
+    no group: the next start ends an orphan by its measured tree. ``worker_main`` run inside another process writes none.
+    """
+    import multiprocessing
+    import os
+
+    if multiprocessing.parent_process() is None:
+        return
+    from ouroboros.config import WORKER_READY_MAX_ATTEMPTS, WORKER_READY_WINDOW_SEC
+    from ouroboros.process_custody import record_process
+
+    # Leave time to boot even if the parent never saw worker_starting and grants no extension.
+    record_process(pathlib.Path(drive_root), pid=os.getpid(), cmd=f"ouroboros-worker-{wid}", purpose=f"worker:{wid}",
+                   scope="session", reap_process_group=False,
+                   lock_timeout_sec=WORKER_READY_WINDOW_SEC / WORKER_READY_MAX_ATTEMPTS)
+
+
 def worker_main(wid: int, in_q: Any, out_q: Any, repo_dir: str, drive_root: str,
                 custody_session_id: str = "", stop_socket=None, transport_no_proxy: Any = None,
                 preload_base: str = "", *, launch_inputs: dict[str, str] | None = None) -> None:
     import os as _os
     # Mark this process as a worker BEFORE importing the agent/LLM stack (a process fact:
     # ownership, lifelines, custody), and state the spawner's transport policy beside it
-    # (``utils.transport_no_proxy``): a forked child avoids OS proxy resolution (the
+    # (``utils.transport_no_proxy``): a child forked on macOS avoids OS proxy resolution (the
     # fork-safety guard: no _scproxy/SCDynamicStoreCopyProxies on the child side of fork);
-    # a spawned or forkserver carrier keeps the server's own policy (``spawn_worker_process``
+    # any other carrier keeps the server's own policy (``spawn_worker_process``
     # states it to every child). An entry called without it keeps the legacy worker default.
     _os.environ["OUROBOROS_IN_WORKER"] = "1"
     if transport_no_proxy is not None:
-        _os.environ["OUROBOROS_TRANSPORT_NO_PROXY"] = "1" if transport_no_proxy else "0"
+        _os.environ["OUROBOROS_PROXY_LOOKUP_FORBIDDEN"] = "1" if transport_no_proxy else "0"
+    if transport_no_proxy:  # no library here asks the system: Python does so only where the environment names nothing
+        for name, other in (("no_proxy", "NO_PROXY"), ("NO_PROXY", "no_proxy")):  # an empty first one hides the second
+            _os.environ[name] = _os.environ.get(name) or _os.environ.get(other) or "localhost"
     write_bytecode_to_prefix_only(drive_root)  # before the agent's import graph
+    from ouroboros import platform_darwin_abi
+
+    platform_darwin_abi.go_before_ordinary_work(platform_darwin_abi.BEHIND_THE_SERVER)  # its turns are waited for
     # The birth's own receipt on ``worker_ready``: wall and thread CPU of its steps (``import``,
     # ``reload_all``, ``make_agent``) and the work they counted (``context_timing``).
     import contextlib
@@ -473,25 +517,33 @@ def worker_main(wid: int, in_q: Any, out_q: Any, repo_dir: str, drive_root: str,
     # foreign to the server's reaper and gets killed at the next reap tick —
     # even a still-running task's services. Passed as an arg (not env) so it
     # cannot survive a server re-exec. See process_custody.adopt_session_id.
-    if custody_session_id:
-        try:
+    import traceback as _tb
+
+    try:
+        if custody_session_id:
             from ouroboros.process_custody import adopt_session_id
             adopt_session_id(custody_session_id)
+        elif stop_socket is not None:
+            raise RuntimeError("missing worker custody session")
+        # Lifeline: if the supervisor dies abruptly, this worker would keep running
+        # LLM rounds invisibly — group-suicide instead. It watches the spawner's
+        # parent sentinel, not the ppid: under forkserver the parent is the
+        # forkserver, which outlives a dead supervisor while any worker lives.
+        try:
+            from ouroboros.process_custody import start_parent_lifeline
+
+            start_parent_lifeline(label=f"worker-{wid}", stop_socket=stop_socket,
+                                  before_exit=lambda: request_worker_owned_stops(drive_root))
         except Exception:
             pass
+        # The ledger must know this child before it leaves the server's group (check_stray_server_processes).
+        _register_own_process(wid, drive_root)
+    except Exception as _e:
+        birth_window.close()
+        _log_worker_crash(wid, pathlib.Path(drive_root), "process_custody", _e, _tb.format_exc())
+        raise SystemExit(WORKER_CUSTODY_FAILED) from _e
     from ouroboros.platform_layer import create_new_session
     create_new_session()
-    # Lifeline: if the supervisor dies abruptly, this worker would keep running
-    # LLM rounds invisibly — group-suicide instead. It watches the spawner's
-    # parent sentinel, not the ppid: under forkserver the parent is the
-    # forkserver, which outlives a dead supervisor while any worker lives.
-    try:
-        from ouroboros.process_custody import start_parent_lifeline
-
-        start_parent_lifeline(label=f"worker-{wid}", stop_socket=stop_socket,
-                              before_exit=lambda: request_worker_owned_stops(drive_root))
-    except Exception:
-        pass
     # This worker's memory views are captured by short jobs (``memory_view_job``): a read that grows with the
     # installation's history stays in no process that outlives it. A module changed on disk from here on is another source.
     from ouroboros import memory_view_job
@@ -533,7 +585,6 @@ def worker_main(wid: int, in_q: Any, out_q: Any, repo_dir: str, drive_root: str,
     except Exception:
         pass
     import sys as _sys
-    import traceback as _tb
     import pathlib as _pathlib
     if not getattr(_sys, 'frozen', False):
         _sys.path.insert(0, repo_dir)
@@ -721,7 +772,7 @@ def run_worker_task(agent: Any, task: dict, *, wid: int, out_q: Any, repo_dir: s
         runner.tools = catalog.copy_for(catalog._ctx)
     from ouroboros import memory_view_job
 
-    memory_view_job.bind_turn(task.get("id"))
+    memory_view_job.bind_turn(task.get("id"), lambda: runner._emit_task_heartbeat(str(task.get("id") or ""), "running"))
     try:
         try:
             with store_timing.metered() as meter:
@@ -926,8 +977,7 @@ def _log_worker_crash(wid: int, drive_root: pathlib.Path, phase: str, exc: Excep
         "worker_id": wid,
         "pid": _os.getpid(),
         "phase": phase,
-        "error": repr(exc),
-        "traceback": str(tb)[:3000],
+        **error_fields(exc, str(tb), 3000),
     }
     try:
         if exc is not None:

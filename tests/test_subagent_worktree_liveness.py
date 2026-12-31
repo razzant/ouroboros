@@ -10,6 +10,7 @@ import pathlib
 import shutil
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -74,7 +75,7 @@ def _records_state(data):
 
 
 def _lock_held(path, data):
-    return bool(_lock_identity(sw._record_file(path, data).with_suffix(".lock")))
+    return bool(_lock_identity(sw._records_dir(data) / "locks" / sw._record_file(path, data).with_suffix(".lock").name))
 
 
 @pytest.mark.parametrize("retention_days", [7, 0])
@@ -668,6 +669,61 @@ def test_a_start_the_engine_accepted_keeps_its_helpers_copy_whichever_pass_runs_
     assert delegate_directory.live_direct_writers(data, task, path) == ["run accepted-run"]
     sm._prune_worktrees(threading.Event())
     assert path.is_dir() and late == [], "bound: the copy is its run's until the run settles"
+
+
+@pytest.mark.parametrize("ends", [True, False], ids=["the_session_ends", "the_session_does_not_end"])
+def test_a_stopped_parked_helpers_session_ends_before_its_folder_is_saved(world, qenv, monkeypatch, ends):  # noqa: F811
+    """A helper sleeps while its session edits its copy for hours. The Stop told that session to end only after looking at
+    the folder: the edits were in no result, and the look's record held the copy on disk for good. It is told first and
+    gets a few seconds. One that does not end leaves no record: the copy's own pass saves the work and frees the folder."""
+    from ouroboros import cancel_intents, claudexor_daemon, delegate_custody as custody, delegate_directory
+    from ouroboros.headless import task_artifacts_dir
+    from ouroboros.task_results import load_task_result
+    from supervisor import ended_work_helpers
+    from tests._delegated_transport_shared import _LiveRunStub
+    from tests.test_delegate_body_collection import terminal
+
+    class Engine(_LiveRunStub):
+        def get_run(self, rid, **_kwargs):
+            detail = terminal(rid)
+            return {**detail, "summary": {**detail["summary"], "state": self.state}}
+
+    repo, data, root = world
+    for name, value in (("DRIVE_ROOT", data), ("QUEUE_SNAPSHOT_PATH", data / "state" / "queue_snapshot.json"),
+                        ("INITIALIZED", True), ("_emit_cancel_task_done", lambda *_a, **_k: None)):
+        monkeypatch.setattr(qenv.q, name, value)
+    path, engine, slept = _copy(world, "acting"), Engine("its-session"), []
+
+    def sleep(seconds):  # the engine accepted the cancel; the process ends a moment later, with its last edit made
+        slept.append(seconds)
+        if ends:
+            (path / "last.txt").write_text("the session's last edit\n", encoding="utf-8")
+            engine.state = "cancelled"
+
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda: engine)
+    monkeypatch.setattr(ended_work_helpers, "time", SimpleNamespace(sleep=sleep))  # this wait alone
+    acting = dict(workspace_root=str(path), workspace_mode="self_worktree", parent_task_id="parent", root_task_id="parent",
+                  delegation_role="subagent",
+                  task_constraint=dict(mode="acting_subagent", surface="self_worktree", write_root=str(path),
+                                       base_sha=sw._records(data)[0]["base_sha"]))
+    write_task_result(data, "parent", "running")
+    write_task_result(data, "acting", "running", started_at="2026-12-24T10:00:00+00:00", **acting)
+    assert custody.record_started(data, custody.RunCustody(
+        run_id="its-session", task_id="acting", route_id="r", invocation_id="start", root_task_id="parent",
+        parent_task_id="parent", execution_root=str(path), target_root=str(path),
+        resource_ref=delegate_directory.in_place_ref()))
+    qenv.q.PENDING.append(dict(id="acting", _attempt=1, chat_id=0, admitted_dispatch="possible", **acting))
+    cancel_intents.request_cancel(data, "acting", source="owner", reason="Stop")
+    assert qenv.tl.cancel_task_custody("acting", deliver=False) == qenv.tl.CANCEL_CANCELLED
+    stored = load_task_result(data, "acting")
+    patch = "".join(file.read_text(encoding="utf-8") for file in task_artifacts_dir(data, "acting").rglob("*.patch"))
+    assert stored["status"] == "cancelled" and engine.cancels and not stored.get("native_capture_pending"), stored
+    if ends:
+        assert slept == [1.0] and stored["artifact_status"] == "ready_with_changes", stored
+        assert "the session's last edit" in patch
+    else:
+        assert sum(slept) <= 10 and stored["artifact_status"] == "missing" and not patch, stored
+        assert "a session could still be writing" in stored["artifact_error"]
 
 
 @pytest.mark.parametrize("case", [

@@ -4,7 +4,6 @@ off-loop; delegated-snapshot GC fails closed on an unreadable log."""
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import pathlib
@@ -22,23 +21,6 @@ from ouroboros.utils import utc_now_iso
 from supervisor import schedule_watch
 
 
-def _installed_skill_names():
-    """Disk-derived skill owners for companion reaping; unknown means KEEP.
-    Reload timing and failed discovery must never mass-reap live companions."""
-    try:
-        from ouroboros.config import get_skills_repo_path
-        from ouroboros.skill_loader import discover_skills
-
-        names = {s.name for s in discover_skills(DATA_DIR, repo_path=get_skills_repo_path())}
-        # An EMPTY result is None ("unknown"), NOT "everything uninstalled":
-        # discover_skills returns [] when the skills dir is momentarily unavailable,
-        # and an enforced reap over that would mass-kill live companions.
-        return names or None
-    except Exception:
-        log.debug("Could not compute installed skill names for custody reaper", exc_info=True)
-        return None
-
-
 _LAST_CANCEL_INTENT_SWEEP = [0.0]
 _CANCEL_INTENT_SWEEP_LOCK = threading.Lock()
 _DELIVERY_SWEEP_LOCK = threading.Lock()
@@ -48,6 +30,7 @@ _PAUSE_NOTICE_SWEEP_LOCK = threading.Lock()
 _USAGE_SWEEP_LOCK = threading.Lock()
 _SYNTHESIS_SWEEP_LOCK = threading.Lock()
 _WAL_CHECKPOINT_LOOK_LOCK = threading.Lock()  # the checkpoint lane's look (``store_checkpoint``)
+_STAY_AWAKE_LOCK = threading.Lock()
 _OWNER_PAUSE_SWEEP_LOCK = threading.Lock()
 _CONTINUATION_SWEEP_LOCK = threading.Lock()
 _ARCHIVE_RECOVERY_SWEEP_LOCK = threading.Lock()  # one pass across generations (``queue_snapshot.settle_archive_recovery``)
@@ -57,9 +40,10 @@ _CUSTODY_SWEEP_LOCK = threading.Lock()
 _RECONCILE_SWEEP_LOCK = threading.Lock()
 _SCHEDULE_SWEEP_LOCK = threading.Lock()
 _CENSUS_SWEEP_LOCK = threading.Lock()  # the subscription census duty (``subscription_census.dispatch``)
-_COPY_RETIREMENT_LOCKS = {"copy-retirement": threading.Lock(), "review-copy-retirement": threading.Lock()}  # by duty name
-_LAST_COPY_RETIREMENT = dict.fromkeys(_COPY_RETIREMENT_LOCKS, 0.0)  # each finished-copy pass's last dispatch
-CUSTODY_SWEEP_SEC = 600  # the custody block's and each finished-copy pass's cadence (each stamped at dispatch)
+_COPY_RETIREMENT_LOCKS = {name: threading.Lock() for name in (  # by duty name; the last: owned engine registrations
+    "copy-retirement", "review-copy-retirement", "registration-retirement")}
+_LAST_COPY_RETIREMENT = dict.fromkeys(_COPY_RETIREMENT_LOCKS, 0.0)  # each retirement pass's last dispatch
+CUSTODY_SWEEP_SEC = 600  # the custody block's and each retirement pass's cadence (each stamped at dispatch)
 RECONCILE_SWEEP_SEC = 300  # the reconcile block's cadence (stamped when its pass ends, issue #1230)
 
 
@@ -237,6 +221,9 @@ def _run_terminal_duty(drive_root: pathlib.Path, step: str, latch: Any,
         elif step == "wal_checkpoint_look":  # the lane's own look reads the WAL logs' backlog (store_checkpoint)
             from ouroboros.maintenance import child
             child.request(lane="checkpoint")
+        elif step == "stay_awake":
+            from supervisor import unfinished_work
+            unfinished_work.look(drive_root, lambda: _serving_generation(stop_event))
         elif step == "copy-retirement":  # in order; last, the engine's own pass as a row for the mind's fact
             for retire in (lambda: _prune_worktrees(stop_event), lambda: _prune_delegated_snapshots(stop_event),
                            _prune_engine_runtimes, lambda: _release_finished_scratch(stop_event), _record_engine_pass):
@@ -244,6 +231,14 @@ def _run_terminal_duty(drive_root: pathlib.Path, step: str, latch: Any,
                     retire()
         elif step == "review-copy-retirement":  # ended tasks' review copies, a crashed process's orphans
             _prune_review_checkouts(stop_event=stop_event)
+        elif step == "registration-retirement":  # one engine request per registration it lets go: nobody waits (#5845)
+            from ouroboros.delegate_custody_reconcile import delegate_wait_custody, retire_registrations
+
+            def look():  # the carriers before the live set, as the reconcile reads them: a task handed off between is seen
+                protected = delegate_wait_custody(drive_root)[0] if _serving_generation(stop_event) else ()
+                return (_live_task_ids(), protected) if _serving_generation(stop_event) else None
+
+            retire_registrations(drive_root, look)
         else:
             raise ValueError(f"unknown terminal duty: {step}")
         _step_recovered(step)
@@ -354,15 +349,16 @@ def _periodic_supervisor_maintenance(
     recovery while a queued row's archive read is owed, and owes the
     owner-Pause look (started by the tick that finds it owed, or that a member transition marked); every 600 s
     the custody block (reaping, delegated runs, the engine's route-health facts) and, each on its own stamp and
-    latch, the working copies' retirers and the review copies' retirer; every 300 s the reconcile
-    block (zombie heal, the age-only retirers, drive settlement, then the maintenance dispatcher). The 20 s and
+    latch, the working copies' retirers, the review copies' retirer and the owned engine registrations'; every 300 s the reconcile
+    block (zombie heal, the age-only retirers, settled mailboxes, then the maintenance dispatcher). The 20 s and
     600 s cadences stamp here before handing off; the reconcile pass stamps when it ENDS (issue #1230). A due cadence
     whose latch is still held journals the duty's stall once, with its thread's stack (``_duty_busy``).
     ``stop_event`` is the loop's per-generation token: the long passes stop mutating
     once it closes. History-sized work is the maintenance child's (``ouroboros/maintenance.py``):
     a process's first tick, or a job scheduled since (``owed``), reserves its slot here. Last, the
     display projections the loop's event context ``ctx`` marked, and the stall rows this tick queued,
-    go to their duty (``dispatch_display_projections``)."""
+    go to their duty (``dispatch_display_projections``), after the letters refused acts still owe
+    their senders (``steering.return_letters``)."""
     if _stop_requested(stop_event):
         return
     now = time.time()
@@ -434,7 +430,7 @@ def _periodic_supervisor_maintenance(
                                       (stop_event, latch))
         else:
             _duty_busy(latch, CUSTODY_SWEEP_SEC)
-    # Finished copies leave on their own stamps and latches, never behind the custody pass's delegated reconcile, nor
+    # Finished copies and registrations leave on their own stamps and latches, never behind the delegated reconcile, nor
     # helper copies behind review copies: each retirer reads custody fresh for what it judges and keeps what it cannot
     # prove, so a run the reconcile has not settled, or a start it has not bound, holds its copy until a later pass.
     for name, latch in _COPY_RETIREMENT_LOCKS.items():
@@ -463,6 +459,12 @@ def _periodic_supervisor_maintenance(
                 _start_maintenance_thread(duty.latch, duty.name, duty.run, (stop_event, duty.latch))
             else:
                 _duty_busy(duty.latch, stalled)
+    if ctx is not None:  # a refused note or start goes back to its sender; with nothing owed this reads no store
+        try:
+            from supervisor.steering import return_letters
+            return_letters(ctx)
+        except Exception:
+            logging.getLogger(__name__).warning("Refused notes and starts were not returned this tick", exc_info=True)
     dispatch_display_projections(ctx)
 
 
@@ -508,7 +510,6 @@ def _run_periodic_custody_sweep(stop_event: Any = None, latch: Any = None) -> No
 
             reap_orphaned_processes(
                 DATA_DIR, running_task_ids=_live_task_ids,
-                live_owner_skills=_installed_skill_names(),
                 retained_purposes={CUSTODY_PURPOSE},
             )
 
@@ -566,39 +567,13 @@ def _retry_latched_daemon_start() -> None:
         log.warning("Owned daemon retry after latch release failed unexpectedly", exc_info=True)
 
 
-def _delegate_wait_custody() -> tuple[set[tuple[str, str, str]], set[str]]:
-    """Protection and exclusions for the current sweep's already-read custody rows."""
-    from itertools import chain
-
-    from ouroboros.delegate_recovery import continuation_handles, owner_restart_in_progress, recoverable_handles
-    from ouroboros.delegate_restart_records import RestartLook
-    from ouroboros.owner_wait import restore_owner_wait_allowed
-    from supervisor.queue import PENDING, RUNNING, _queue_lock
-
-    with _queue_lock:
-        pending_waits = [dict(task) for task in PENDING if task.get("_owner_wait_resume")]
-        # The worker cannot act before the warm grant removes this exact handoff under Q, before
-        # put(resume_granted). Since the sweep read its candidates first, new starts after the grant
-        # cannot be in this selection. Never subtract these ids from the physical live census.
-        detached = {str(task["id"]) for task in chain(pending_waits, (m.get("task") or {} for m in RUNNING.values()))
-                    if task.get("id") and isinstance(wait := task.get("_owner_wait_resume"), dict)
-                    and wait.get("without_delegates") is True and wait.get("state") == "waiting"
-                    and wait.get("wait_id") and wait.get("source_ref") and wait.get("task_attempt") == task.get("_attempt", 1)}
-    # Share only the receipt look, not the boot's bypass of the live owner-Restart latch.
-    look = RestartLook(DATA_DIR)
-    continued = {str(task["id"]) for task in pending_waits
-                 if not owner_restart_in_progress(DATA_DIR) and restore_owner_wait_allowed(
-                     DATA_DIR, task, protect_delegates=True, boot_look=look)}
-    return recoverable_handles(DATA_DIR, look=look) | continuation_handles(DATA_DIR, continued), detached
-
-
 def _reconcile_delegated_runs(running_task_ids: Any, *, stop_event: Any = None) -> None:
     """Reconcile orphans and observe delegates left by a returned wait in the off-loop periodic step. A boot
     runs none; its generation's first pass, due on the first tick, follows readiness. A failure of the pass reaches
     that step's guard (a named row and its streak); one task's terminal-result refresh stays best effort."""
     from ouroboros.claudexor_daemon import ensure_owned_gateway, read_owned_gateway
     from ouroboros.delegate_custody import reconcile_orphaned_runs
-    from ouroboros.delegate_custody_reconcile import prepare_periodic_pause_claim_guard
+    from ouroboros.delegate_custody_reconcile import delegate_wait_custody, prepare_periodic_pause_claim_guard
 
     # Restart grace and Panic make this sweep attach-only before the stop events. Only the sweep replays ended
     # owners' starts; it observes live/paused owners. Recovery-only daemons wait for the next sweep (§9).
@@ -606,7 +581,7 @@ def _reconcile_delegated_runs(running_task_ids: Any, *, stop_event: Any = None) 
     outcomes = reconcile_orphaned_runs(
         DATA_DIR, running_task_ids=running_task_ids,
         gateway_factory=lambda: ensure_owned_gateway(admission_wait_sec=0) if running() else read_owned_gateway(),
-        owner_wait_custody=_delegate_wait_custody,
+        owner_wait_custody=lambda: delegate_wait_custody(DATA_DIR),
         replay_pending=running, observe_pending=running, attach_remote=running,
         pause_claim_guard=lambda task, tree, fence, member: prepare_periodic_pause_claim_guard(
             DATA_DIR, task, tree, fence, member, admitted=running),
@@ -868,21 +843,28 @@ def _retirer_threw(job: str, message: str, error: BaseException) -> None:
 
 
 def _prune_worktrees(stop_event: Any = None) -> None:
-    """Subagent working copies past the GC retention, on the copy-retirement pass: a plain copy goes only
-    when the supervisor's settlement probe proves its task not live (unknown keeps it); every copy kept
-    is a typed hold (the pass's own reason per copy). A generation closed (``stop_event``) ends it between copies."""
+    """Subagent working copies past the GC retention, on the copy-retirement pass, then the ready copies new ones start
+    from (``ready_copy``): a plain copy goes only when the supervisor's settlement probe proves its task not live (unknown
+    keeps it); every copy kept is a typed hold (the pass's own reason per copy). A generation closed (``stop_event``)
+    ends it between copies."""
     try:
-        from ouroboros import maintenance_jobs, subagent_worktrees
+        from functools import partial
+
+        from ouroboros import maintenance_jobs, ready_copy, subagent_worktrees
         from supervisor.queue import task_settlement_liveness
 
         reasons: Dict[str, str] = {}
-        report = subagent_worktrees.prune_orphans(live=task_settlement_liveness, reasons=reasons,
-                                                  stop=lambda: _stop_requested(stop_event))
+        stop = partial(_stop_requested, stop_event)
+        report = subagent_worktrees.prune_orphans(live=task_settlement_liveness, reasons=reasons, stop=stop)
+        ready_removed, ready_kept = ready_copy.retire_ready_copies(DATA_DIR, stop=stop)
         holds = maintenance_jobs.Holds()
-        for path, reason in sorted(reasons.items()):
+        for path, reason in sorted({**reasons, **ready_kept}.items()):
             holds.note(reason, path)
-        maintenance_jobs.record_pass(DATA_DIR, "copy_retirement", {**maintenance_jobs.pass_report(report.pop("removed"), holds),
-                                                                   **report}, event="subagent_worktree_prune")  # kept; partial or rested
+        report = {**maintenance_jobs.pass_report(report.pop("removed"), holds), **report}  # kept; partial or rested
+        report["released"] += ready_removed
+        if stop():  # it can have ended either walk: what that one did not reach is still held
+            report["partial" if report["released"] else "rested"] = True
+        maintenance_jobs.record_pass(DATA_DIR, "copy_retirement", report, event="subagent_worktree_prune")
     except Exception as exc:
         _retirer_threw("copy_retirement", "Subagent worktree prune failed", exc)
 
@@ -989,16 +971,17 @@ _PROCESS_STARTED = time.time()
 def _prune_review_checkouts(*, stop_event: Any = None) -> None:
     """Review checking copies live only as long as their review (owner 1A, 2026-10-12).
     Live ownership is asked again for every thread seat; when it cannot be read, nothing is
-    removed. The views pass stays owed to later passes until one completes."""
+    removed. The views pass stays owed to later passes until one completes. A pass judges copies for half its cadence:
+    its last copy and the lap's end take the rest."""
     try:
         from functools import partial
 
-        from ouroboros.review_checking_prune import prune_review_checkouts
+        from ouroboros.review_checking_prune import prune_in_turns
 
         live = partial(_startup_live_task_ids, DATA_DIR, include_pending=True)
         live()
-        report = prune_review_checkouts(
-            DATA_DIR, live, views_since=_PROCESS_STARTED if _REVIEW_VIEWS_OWED[0] else None,
+        report = prune_in_turns(
+            DATA_DIR, live, CUSTODY_SWEEP_SEC / 2, views_since=_PROCESS_STARTED if _REVIEW_VIEWS_OWED[0] else None,
             stop=lambda: _stop_requested(stop_event))
         if report.get("views_done"):
             _REVIEW_VIEWS_OWED[0] = False
@@ -1043,8 +1026,7 @@ def _startup_custody_sweep() -> None:
         from ouroboros.process_custody import reap_orphaned_processes
 
         reaped = reap_orphaned_processes(
-            DATA_DIR, live_owner_skills=_installed_skill_names(),
-            running_task_ids=_live_task_ids,
+            DATA_DIR, running_task_ids=_live_task_ids,
             retained_purposes={CUSTODY_PURPOSE},
         )
         if reaped:
@@ -1156,8 +1138,8 @@ def _prune_delegated_snapshots(stop_event: Any = None) -> None:
 def _run_periodic_reconcile_sweep(marker: list, stop_event: Any = None, latch: Any = None) -> None:
     """Off-loop 300 s heal of addressed work (orphans, preparations, the project registry, review
     collection, late reviews) and the age-only retirers (``_run_reconcile_prunes``), then the
-    drive-custody pass (bounded settlement under the queue lock), then the maintenance dispatcher
-    (history-sized jobs run in its child, never here).
+    settled mailboxes, then the maintenance dispatcher (history-sized jobs and the pass over
+    finished drives, ``drive_pass``, run in its children, never here).
     The marker is stamped when the pass ENDS, before its latch opens; the 20 s cancel cadence
     never waits on any walk and a slow pass never restarts (issue #1230). The generation token
     is asked before every step and, by the mutation owners, again before each publication commits."""
@@ -1178,14 +1160,15 @@ def _run_periodic_reconcile_sweep(marker: list, stop_event: Any = None, latch: A
         replay_owed_late_reviews(DATA_DIR, stop=lambda: _stop_requested(stop_event))  # owed rows, then held paid waves
         if _stop_requested(stop_event):
             return
-        try:
-            _run_drive_custody_pass(stop_event)
-        except Exception as exc:  # the drive retirer's own fact; the sweep step still records its failure
-            _retirer_threw("drive_settlement", "Drive custody pass failed", exc)
-            raise
+        from ouroboros.task_custody import sweep_custody_leftovers
+
+        sweep_custody_leftovers(pathlib.Path(DATA_DIR))  # staging a killed settlement left; its age wakes no pass
+        _sweep_settled_mailboxes(stop_event)
         if not _stop_requested(stop_event):  # history-sized named jobs: the maintenance children, never here
+            from ouroboros import drive_pass
             from ouroboros.maintenance import child
             child.request(retry=True)  # the lanes owe a look; trash retries unchanged entries atomically
+            drive_pass.request(lambda: _stop_requested(stop_event))  # terminal drives past retention: this cadence is the lane's
             _tick_maintenance_child()
         _step_recovered("reconcile_sweep")
     except Exception:
@@ -1234,6 +1217,7 @@ HOST_DUTIES: Tuple[HostDuty, ...] = (
     HostDuty("abandoned_usage_reconciliation", _USAGE_SWEEP_LOCK, _run_terminal_duty),
     HostDuty("post_task_synthesis_recovery", _SYNTHESIS_SWEEP_LOCK, _run_terminal_duty),
     HostDuty("wal_checkpoint_look", _WAL_CHECKPOINT_LOOK_LOCK, _run_terminal_duty),
+    HostDuty("stay_awake", _STAY_AWAKE_LOCK, _run_terminal_duty),
     HostDuty("held_continuation_recheck", _CONTINUATION_SWEEP_LOCK, _run_terminal_duty),
     HostDuty("archive_recovery", _ARCHIVE_RECOVERY_SWEEP_LOCK, _run_terminal_duty),
     HostDuty("owner_pause_settlement", _OWNER_PAUSE_SWEEP_LOCK, _run_terminal_duty),
@@ -1245,130 +1229,24 @@ HOST_DUTIES: Tuple[HostDuty, ...] = (
     HostDuty("subscription-census", _CENSUS_SWEEP_LOCK, _run_census_duty),
     HostDuty(display_projections.DUTY_NAME, display_projections.LATCH, display_projections.project),
     HostDuty("schedule-watch", schedule_watch.LATCH, schedule_watch.run_duty),
-    *(HostDuty(name, latch, _run_terminal_duty) for name, latch in _COPY_RETIREMENT_LOCKS.items()),  # finished copies
+    *(HostDuty(name, latch, _run_terminal_duty) for name, latch in _COPY_RETIREMENT_LOCKS.items()),
 )
-TWENTY_SECOND_DUTIES = HOST_DUTIES[:7]  # the one cadence stamped by _LAST_CANCEL_INTENT_SWEEP
+TWENTY_SECOND_DUTIES = HOST_DUTIES[:8]  # the one cadence stamped by _LAST_CANCEL_INTENT_SWEEP
 
 
 def host_duty(name: str) -> HostDuty:
     return next(duty for duty in HOST_DUTIES if duty.name == name)
 
 
-SETTLEMENT_VERDICTS = "drive_settlement_verdicts"  # meta: each retained drive's verdict with its basis (task_custody)
-
-
-def settlement_verdicts(root: pathlib.Path) -> Dict[str, Any]:
-    """The retained drives' durable verdicts (``task_custody.rested_verdict``): decoded by a settlement lap
-    that walks, never by a pass whose layouts rest."""
-    from ouroboros import store
-
-    with store.open_store(root, write=False) as txn:
-        value = txn.meta(SETTLEMENT_VERDICTS)
-    return {key: dict(item) for key, item in value.items() if isinstance(item, dict)} if isinstance(value, dict) else {}
-
-
-def _young_counted(report: Dict[str, Any]) -> Dict[str, Any]:
-    """A layout's prune report as the pass's event carries it: a copy with every field as returned, except that
-    the drives still inside the retention term (the rule, not a hold) leave ``skipped`` for
-    ``younger_than_retention_count``, so the row no longer grows with every young drive on every pass (#3237)."""
-    out = {**report, "younger_than_retention_count": 0}
-    if isinstance(report.get("skipped"), list):
-        out["skipped"] = [item for item in report["skipped"] if item.get("reason") != "younger_than_retention"]
-        out["younger_than_retention_count"] = len(report["skipped"]) - len(out["skipped"])
-    return out
-
-
-def _run_drive_custody_pass(stop_event: Any = None) -> None:
-    """The settled canonical mailboxes the loop thread's seam left (unread inputs to carry),
-    then settle terminal child and direct drives past retention (consider cancelled helpers early)
-    through ``task_custody.settle_child_drive`` with the supervisor's probe and
-    ownership interlock, at most ``DRIVE_SETTLEMENTS_PER_PASS`` attempts per layout and
-    pass, continuing from the previous pass's cursor; crashed-settlement staging is swept
-    first. Off the loop thread: each settlement may copy and hash a child store. It stays in
-    the server: the queue lock and the liveness probe are this process's. The cursor and each
-    layout's rest (``drive_pruning.layout_basis``: the layout directory, the terminal-write counter,
-    the server generation, the retention setting, the release, plus the earliest retention instant
-    of a drive left young) are the ``drive_settlement`` job row; the verdicts of retained drives are
-    the ``drive_settlement_verdicts`` meta row, decoded only by a lap that walks. Both are written
-    only when they move, so a restart neither restarts the lap nor re-hashes an unchanged retained
-    drive, a layout whose inputs stand is not even listed, a task completing elsewhere costs one
-    indexed read of the rows written terminal since, and a new drive its creator published
-    (``drive_pruning.record_drive_arrival``) one look at that drive, its row forgotten here. A drive
-    kept because its custody is not proven is material evidence in the event. The moved drives'
-    deletion and the pending child-ref promotions are the maintenance child's jobs."""
-    from ouroboros import maintenance_jobs, store
-    from ouroboros.headless import (DRIVE_SETTLEMENTS_PER_PASS, HEADLESS_TASKS_DIR, TASK_DRIVES_DIR,
-                                    prune_headless_task_drives, prune_task_drives)
+def _sweep_settled_mailboxes(stop_event: Any = None) -> None:
+    """The settled canonical mailboxes the loop thread's seam left because unread rows carry inputs to verify or copy:
+    carried and unlinked here, off the loop thread. This process serves the queue, so its live bus carries each receipt
+    the sweep moves (#5099; a process without one passes none and stays durable only)."""
     from ouroboros.owner_mailbox import sweep_settled_owner_mailboxes
-    from supervisor.message_bus import try_get_bridge  # #5099: a receipt this sweep moves reaches open surfaces live
-    from ouroboros.drive_pruning import forget_arrivals
-    from ouroboros.task_custody import sweep_custody_leftovers
-    from supervisor.queue import task_settlement_interlock, task_settlement_liveness
+    from supervisor.message_bus import try_get_bridge
 
-    def stop() -> bool:
-        return _stop_requested(stop_event)
-
-    root = pathlib.Path(DATA_DIR)
-    sweep_custody_leftovers(root)
-    # Canonical mailboxes the loop thread's seam left because unread rows carry inputs to
-    # verify or copy: carried and unlinked here, off the loop thread; this process serves the queue, so its live bus
-    # carries each receipt the sweep moves (a process without one passes none and stays durable only).
-    mailboxes = sweep_settled_owner_mailboxes(root, stop=stop, bridge=try_get_bridge())
-    row = maintenance_jobs.job(root, "drive_settlement") or {}
-    cursors = {key: str(value or "") for key, value in (row.get("cursor") or {}).items()}
-    rests = {key: dict(value) for key, value in (row.get("rest") or {}).items() if isinstance(value, dict)}
-    before = json.dumps([cursors, rests], sort_keys=True)
-    legacy = row.get("retained")  # an older body kept the verdicts on this row: they move to their own once
-    loaded: Dict[str, Any] = {"map": dict(legacy), "before": ""} if isinstance(legacy, dict) else {}
-
-    def rested() -> Dict[str, Any]:
-        if "map" not in loaded:
-            loaded["map"] = settlement_verdicts(root)
-            loaded["before"] = json.dumps(loaded["map"], sort_keys=True)
-        return loaded["map"]
-
-    reports, looked = {}, {}
-    layouts = (("headless", prune_headless_task_drives, HEADLESS_TASKS_DIR), ("direct", prune_task_drives, TASK_DRIVES_DIR))
-    for key, prune, base in layouts:
-        if stop():
-            return
-        reports[key] = prune(root, live=task_settlement_liveness, guard=lambda: task_settlement_interlock(stop=stop),
-                             stop=stop, budget=DRIVE_SETTLEMENTS_PER_PASS, after=cursors.get(key, ""), rested=rested,
-                             rest=rests.setdefault(key, {}))
-        cursors[key] = str(reports[key].get("cursor") or "")
-        looked[base.name] = list(reports[key].get("arrivals") or ())
-    moved_map = "map" in loaded and json.dumps(loaded["map"], sort_keys=True) != loaded["before"]
-    moved_row = json.dumps([cursors, rests], sort_keys=True) != before or "retained" in row
-    if moved_map or moved_row or any(looked.values()):
-        with store.open_store(root, write=True) as txn:  # one transaction: the lap's facts and its verdicts move together
-            if moved_map:
-                txn.set_meta(SETTLEMENT_VERDICTS, loaded["map"])
-            if "retained" in row:
-                maintenance_jobs.forget_in(txn, "drive_settlement", "retained")
-            maintenance_jobs.record_in(txn, "drive_settlement", cursor=cursors, rest=rests)
-            for base_name, task_ids in looked.items():
-                forget_arrivals(txn, base_name, task_ids)  # the published drives this lap looked at
-    # What the pass holds, as facts: every retained drive's durable verdict (the decoded map) and this pass's
-    # transient and not-yet-terminal skips; the term's wait and a rested verdict are not holds. A pass that
-    # decoded no verdicts (both layouts at rest, or nothing reached) and moved nothing writes nothing; one that
-    # is evidence all the same reads the verdicts first, so what it reports holding is never a part of them.
-    released = sum(len(report.get("pruned") or ()) for report in reports.values())
-    errors = [f"{row.get('task_id')}: {row.get('error')}" for report in reports.values() for row in report.get("errors") or ()]
-    if "map" in loaded or released or errors or mailboxes.get("removed") or "last_error" in row:
-        holds = maintenance_jobs.Holds()
-        for task_id, verdict in sorted(rested().items()):
-            holds.note(verdict.get("reason") or "other", task_id)
-        for report in reports.values():
-            for skipped in report.get("skipped") or ():
-                task_id = skipped.get("task_id")
-                if task_id in loaded["map"]:
-                    continue  # record_rest already put this drive in the durable map this pass
-                if skipped.get("reason") not in ("younger_than_retention", "custody_unchanged"):
-                    holds.note(skipped.get("reason"), task_id)
-        maintenance_jobs.record_pass(root, "drive_settlement", {**maintenance_jobs.pass_report(released, holds, errors),
-                                                                "headless": _young_counted(reports["headless"]),
-                                                                "direct": _young_counted(reports["direct"]),
-                                                                "mailboxes": mailboxes}, event="headless_task_drive_prune")
+    _prune_event("owner_mailbox_sweep", ("removed",), report=sweep_settled_owner_mailboxes(
+        pathlib.Path(DATA_DIR), stop=lambda: _stop_requested(stop_event), bridge=try_get_bridge()))
 
 
 def _periodic_zombie_reconcile(*, stop_event: Any = None) -> None:
@@ -1469,8 +1347,9 @@ def _startup_live_task_ids(drive_root: pathlib.Path, *, include_pending: bool = 
     return ids - {""}
 
 
-def _startup_worker_pids(drive_root: pathlib.Path) -> set[int] | None:
-    """Capture prior worker ownership from the process ledger before spawn.
+def _startup_worker_pids(drive_root: pathlib.Path) -> dict[int, dict] | None:
+    """Capture prior worker ownership from the process ledger before spawn: each number with its whole row,
+    which custody may strike before recovery asks whose the number is now.
 
     These observations only defer recovery; they grant no signal authority. An
     unconfirmed survivor or unreadable record never proves safe file capture.
@@ -1480,11 +1359,22 @@ def _startup_worker_pids(drive_root: pathlib.Path) -> set[int] | None:
         readable, entries = _read_ledger_strict(pathlib.Path(drive_root))
         if not readable:
             return None
-        pids = {int(row["pid"]) for row in entries if str(row.get("purpose") or "").startswith("worker:")}
-        return pids - {0, os.getpid()}
+        rows = {int(row["pid"]): row for row in entries if str(row.get("purpose") or "").startswith("worker:")}
+        if any(pid <= 0 for pid in rows):
+            return None
+        rows.pop(os.getpid(), None)
+        return rows
     except (OSError, ValueError, TypeError, KeyError):
         log.warning("Startup worker ownership is unreadable; file recovery is deferred", exc_info=True)
         return None
+
+
+def _prior_worker_ended(row: dict) -> bool:
+    """Another process measurably holds the recorded worker's number, or the worker's own exit is proven. What cannot
+    be told still holds recovery, and so does an exited leader whose threads run on."""
+    from ouroboros.process_custody import measured_identity_mismatch
+
+    return bool(measured_identity_mismatch(row)) or owned_shutdown._exit_proven(int(row["pid"]))
 
 
 def _recover_terminal_task_files(drive_root: pathlib.Path, protected: set[str]) -> dict:
@@ -1494,7 +1384,7 @@ def _recover_terminal_task_files(drive_root: pathlib.Path, protected: set[str]) 
 
 def _run_startup_task_recovery(
     drive_root: pathlib.Path, repo_dir: pathlib.Path, *, skip_live_data: bool,
-    prior_worker_pids: set[int] | None = None,
+    prior_worker_pids: dict[int, dict] | None = None,
     providerless_hold: Optional[Callable[[], bool]] = None,
 ) -> dict:
     """File recovery precedes the orphan reconcile and the caller's actual prune.
@@ -1511,7 +1401,6 @@ def _run_startup_task_recovery(
     report = {"recovered": [], "unresolved": [], "protected": [], "errors": []}
     if skip_live_data:
         return report
-    from ouroboros.platform_layer import pid_is_alive
     from ouroboros.store import StoreMigrating
     from ouroboros.store_switch import require_published
 
@@ -1527,7 +1416,7 @@ def _run_startup_task_recovery(
         report["errors"].append("store_not_published")
         log.warning("Startup task recovery deferred: %s", exc)
         return report
-    if prior_worker_pids is None or any(pid_is_alive(pid) for pid in prior_worker_pids):
+    if prior_worker_pids is None or not all(_prior_worker_ended(row) for row in prior_worker_pids.values()):
         report["errors"].append("prior_worker_ownership_unconfirmed")
         log.warning("Startup file/task recovery deferred: prior worker ownership is unconfirmed")
         keep_owed_stops()

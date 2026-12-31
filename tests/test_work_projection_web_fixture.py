@@ -91,6 +91,11 @@ CASES = {
         [_row("s", "budget_paused", pause_cause="budget", can_resume=True)],
         {"s": {"_budget_pause": {"reason": "budget"}}}, {}, {},
     ),
+    # The month's money stopped it, so it goes on by itself (``month_return.told_when``): no turn of the owner's.
+    "monthly_limit": (
+        [_row("ml", "budget_paused", pause_cause="budget", can_resume=True)],
+        {"ml": {"_budget_pause": {"reason": "budget", "returns_on": "2100-12-31T21:00:00+00:00"}}}, {}, {},
+    ),
     "model_access": (
         [_row("a", model_waits={"w1": {"state": "waiting", "task_attempt": 1, "revision": 1,
                                        "requires_owner_action": True}})],
@@ -122,8 +127,15 @@ CASES = {
         [_row("so", "budget_paused", pause_cause="owner", can_resume=False)], {}, {},
         {"so": ["run-s", {"run_id": "run-q", "invocation_id": "inv-q"}]},
     ),
+    # A settled word beside Finalizing…: a result that was checked and not accepted, and work that was only cut off,
+    # whose stored lifecycle is `failed` too.
     "finalizing_failed": (
-        [_row("f", "finalizing", status="failed", outcome_axes={"lifecycle": {"status": "failed"}})],
+        [_row("f", "finalizing", status="failed",
+              outcome_axes={"lifecycle": {"status": "failed"}, "review": {"status": "fail"}})],
+        {}, {}, {},
+    ),
+    "finalizing_cut_off": (
+        [_row("fc", "finalizing", status="failed", outcome_axes={"lifecycle": {"status": "failed"}})],
         {}, {}, {},
     ),
     "sleeping": (
@@ -290,6 +302,10 @@ FENCES = {"o": {"by": {"actor": "owner", "text": "", "at": _PRESSED}, "requested
              for task in ("pr", "wa", "so", "mh", "rr", "re", "tree-pause", "tree-lost")}}
 # The runs whose stop a task's live Pause could not confirm (its pause row's ``external_runs``).
 STOPS = {"so": ["run-s"]}
+# What two helpers have spent themselves (``gateway/member_usage.py``): one whole, one whose agent's session is open.
+_SPENT = {"scope": "own", "tracked_final": True, "has_rows": True}
+USAGE = {"h": {"total_tokens": 1_200_000, "cost_presentation": {**_SPENT, "tracked_amount": 4.1, "has_unpriced": False, "accounting_open": False}},
+         "sn-c": {"cost_presentation": {**_SPENT, "tracked_amount": 0.04, "has_unpriced": True, "accounting_open": True}}}
 # The latest Resume attempt each stored record keeps (``work_stop.attempt_record``), as its door wrote it: bound to
 # the control it answered about (``work_stop.control_identity``), the door's whole answer kept.
 _REFUSED_AT = "2026-10-17T15:05:00Z"
@@ -328,7 +344,7 @@ def project(name):
     return work_fields(owners, raw, results=stored, fences={k: {"state": "paused", **v} for k, v in FENCES.items()},
                        held=held, stops=STOPS, activities={("so", "run-q", "inv-q"): False},
                        models={"mh": [{"kind": "model_handoff", "attempt_id": "attempt-mh", "task_id": "mh"}]},
-                       attempts=ATTEMPTS)
+                       attempts=ATTEMPTS, usage=USAGE)
 
 
 def reason_sentences():

@@ -1,5 +1,4 @@
 """Effort constraints and evidence through the existing physical send drivers."""
-import asyncio
 import copy
 import json
 
@@ -56,43 +55,43 @@ def _exception(error):
     return rejected
 
 
-@pytest.mark.parametrize(("requested", "error", "applied", "body_error", "asynchronous"), [
-    pytest.param("ultra", _error(), "max", True, True, id='downward-True-True'),
+@pytest.mark.parametrize(("requested", "error", "applied", "body_error"), [
+    pytest.param("ultra", _error(), "max", True, id='downward'),
     pytest.param("none", _error(
         "Reasoning is mandatory and cannot be disabled", param="reasoning.effort",
-        enum=["high", "medium"]), "medium", True, True, id='mandatory-structured-True-True'),
+        enum=["high", "medium"]), "medium", True, id='mandatory-structured'),
     pytest.param("none", _error(
-        'reasoning.effort is mandatory: supported values are "high", "medium"'), "medium", False, False, id='mandatory-text-False-False'),
+        'reasoning.effort is mandatory: supported values are "high", "medium"'), "medium", False, id='mandatory-text'),
     pytest.param("low", _error(
-        "Invalid option", param="reasoning.effort", allowed_values=["high", "medium"]), "medium", True, True, id='all-higher-structured-True-True'),
-    pytest.param("low", _error('reasoning.effort: expected one of "high"|"medium"'), "medium", False, False, id='all-higher-text-False-False'),
+        "Invalid option", param="reasoning.effort", allowed_values=["high", "medium"]), "medium", True, id='all-higher-structured'),
+    pytest.param("low", _error('reasoning.effort: expected one of "high"|"medium"'), "medium", False, id='all-higher-text'),
     pytest.param("medium", _error(
-        "Invalid option", param="reasoning.effort", allowed_values=["minimal", "ultra"]), "minimal", True, True, id='advertised-minimal-below-True-True'),
+        "Invalid option", param="reasoning.effort", allowed_values=["minimal", "ultra"]), "minimal", True, id='advertised-minimal-below'),
     pytest.param("ultra", _error("reasoning.effort value 'ultra' is not supported. "
-                                 "Supported values are: 'low', 'medium', or 'high'."), "high", False, False, id='serial-or-conjunction-False-False'),
+                                 "Supported values are: 'low', 'medium', or 'high'."), "high", False, id='serial-or-conjunction'),
     pytest.param("ultra", _error("reasoning.effort value 'ultra' is not supported. "
-                                 "Supported values are: 'low', 'medium', and 'high'."), "high", True, True, id='serial-and-conjunction-True-True'),
+                                 "Supported values are: 'low', 'medium', and 'high'."), "high", True, id='serial-and-conjunction'),
     pytest.param("ultra", _error("reasoning.effort: Input should be 'low', 'medium' or 'high' "
-                                 "and xhigh requires a pro plan"), "high", False, False, id='conjunction-stops-at-prose-False-False'),
+                                 "and xhigh requires a pro plan"), "high", False, id='conjunction-stops-at-prose'),
     pytest.param("ultra", _error("reasoning.effort value 'ultra' is not supported. Supported values are "
-                                 "low, medium, or high and xhigh requires a pro plan"), "high", True, True, id='bare-second-conjunction-is-prose-True-True'),
+                                 "low, medium, or high and xhigh requires a pro plan"), "high", True, id='bare-second-conjunction-is-prose'),
     pytest.param("ultra", _error("reasoning.effort value 'ultra' is not supported. Supported values are "
-                                 "'low', 'medium', or 'high' and 'xhigh' is not supported"), "high", False, False, id='quoted-second-conjunction-is-prose-False-False'),
+                                 "'low', 'medium', or 'high' and 'xhigh' is not supported"), "high", False, id='quoted-second-conjunction-is-prose'),
     pytest.param("ultra", _error("reasoning.effort value 'ultra' is not supported. Supported values are "
-                                 "low, medium, high and xhigh is not supported"), "high", True, True, id='first-conjunction-negative-prose-True-True'),
+                                 "low, medium, high and xhigh is not supported"), "high", True, id='first-conjunction-negative-prose'),
     pytest.param("xhigh", _error("reasoning.effort value 'xhigh' is not supported. Supported values are "
-                                 "low, medium, high and xhigh is not supported"), "high", False, False, id='negative-prose-does-not-suppress-retry-False-False'),
+                                 "low, medium, high and xhigh is not supported"), "high", False, id='negative-prose-does-not-suppress-retry'),
     pytest.param("xhigh", _error("reasoning.effort value 'xhigh' is not supported. Supported values are "
-                                 "low, medium, high and xhigh is unsupported"), "high", True, True, id='copula-negative-prose-does-not-suppress-retry-True-True'),
+                                 "low, medium, high and xhigh is unsupported"), "high", True, id='copula-negative-prose-does-not-suppress-retry'),
     pytest.param("ultra", _error("reasoning.effort value 'ultra' is not supported. Supported values are "
-                                 "low, medium, high, xhigh requires a pro plan"), "high", False, False, id='bare-comma-negative-prose-False-False'),
+                                 "low, medium, high, xhigh requires a pro plan"), "high", False, id='bare-comma-negative-prose'),
     pytest.param("ultra", _error("reasoning.effort value 'ultra' is not supported. Supported values are "
-                                 "low or medium or high"), "high", False, False, id='chained-conjunctions-False-False'),
+                                 "low or medium or high"), "high", False, id='chained-conjunctions'),
     pytest.param("xhigh", _error("reasoning.effort value 'xhigh' is not supported. Supported values are "
-                                 "low, medium, or high and xhigh requires a pro plan"), "high", True, True, id='prose-tier-does-not-suppress-resend-True-True'),
+                                 "low, medium, or high and xhigh requires a pro plan"), "high", True, id='prose-tier-does-not-suppress-resend'),
 ])
 def test_enum_without_scalar_echo_reaches_driver_and_learns_only_after_success(
-    evidence_root, tmp_path, asynchronous, body_error, requested, error, applied,
+    evidence_root, tmp_path, body_error, requested, error, applied,
 ):
     target = {**_target(), "requested_reasoning_effort": requested}
     source = _value_payload("nested", target, requested)
@@ -112,21 +111,10 @@ def test_enum_without_scalar_echo_reaches_driver_and_learns_only_after_success(
                       "effort_resolution": {"observed": "ultra"}},
         })
 
-    async def send_async(**candidate):
-        return send(**candidate)
-
     client = LLMClient(api_key="unused")
-
-    async def call_async():
-        response = await client._create_chat_completion_with_retries_async(send_async, source, target)
-        return client._normalize_remote_response(response.model_dump(), target, skip_cost_fetch=True)
-
     with request_wire_call_scope(), ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="enum")):
-        if asynchronous:
-            _, usage = asyncio.run(call_async())
-        else:
-            response = client._create_chat_completion_with_retries(send, source, target)
-            _, usage = client._normalize_remote_response(response.model_dump(), target, skip_cost_fetch=True)
+        response = client._create_chat_completion_with_retries(send, source, target)
+        _, usage = client._normalize_remote_response(response.model_dump(), target, skip_cost_fetch=True)
     assert [payload_effort(p) for p in sent] == [requested, applied]
     assert all(p["extra_body"]["reasoning"]["exclude"] is False for p in sent)
     assert usage["effort"]["requested"] == requested
@@ -147,7 +135,6 @@ def test_enum_without_scalar_echo_reaches_driver_and_learns_only_after_success(
         assert payload_effort(prepare_wire_payload_for_send(changed_route, source, api_surface="chat.completions")) == requested
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("body_error", [False, True])
 @pytest.mark.parametrize("carrier,requested,error,applied", [
     pytest.param("nested", "none", _error("Reasoning is mandatory and cannot be disabled"),
@@ -174,7 +161,7 @@ def test_enum_without_scalar_echo_reaches_driver_and_learns_only_after_success(
     pytest.param("nested", "none", None, None, id="success"),
 ])
 def test_minimum_recovery_preserves_legacy_aliases_and_requires_positive_evidence(
-    evidence_root, tmp_path, asynchronous, body_error, carrier, requested, error, applied,
+    evidence_root, tmp_path, body_error, carrier, requested, error, applied,
 ):
     target = _target()
     source = _value_payload(carrier, target, requested)
@@ -188,20 +175,9 @@ def test_minimum_recovery_preserves_legacy_aliases_and_requires_positive_evidenc
             raise _exception(error)
         return _Response()
 
-    async def send_async(**candidate):
-        return send(**candidate)
-
     client = LLMClient(api_key="unused")
 
-    async def call_async():
-        response = await client._create_chat_completion_with_retries_async(send_async, source, target)
-        if applied or error is None:
-            client._normalize_remote_response(response.model_dump(), target, skip_cost_fetch=True)
-        return response
-
     def call():
-        if asynchronous:
-            return asyncio.run(call_async())
         response = client._create_chat_completion_with_retries(send, source, target)
         if applied or error is None:
             client._normalize_remote_response(response.model_dump(), target, skip_cost_fetch=True)
@@ -421,8 +397,8 @@ def test_logical_input_binding_survives_preparation_but_rejects_changed_input(ev
         assert payload_effort(retry) == "max"
 
 
-@pytest.mark.parametrize(("nano", "body_error", "asynchronous"), [(False, False, False), (True, True, True)])
-def test_real_driver_recovery_binds_timeout_capsule_and_clock(evidence_root, tmp_path, asynchronous, body_error, nano):
+@pytest.mark.parametrize(("nano", "body_error"), [(False, False), (True, True)])
+def test_real_driver_recovery_binds_timeout_capsule_and_clock(evidence_root, tmp_path, body_error, nano):
     from ouroboros.send_clock import MainSendClock, SendClockPolicy
 
     target = _target()
@@ -449,12 +425,7 @@ def test_real_driver_recovery_binds_timeout_capsule_and_clock(evidence_root, tmp
     client = LLMClient(api_key="unused")
     with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="binding")), MainSendClock(SendClockPolicy("UTC")).bound(), \
             ua.bind_physical_attempt_context(physical):
-        if asynchronous:
-            async def async_send(**candidate):
-                return send(**candidate)
-            asyncio.run(client._create_chat_completion_with_retries_async(async_send, source, target))
-        else:
-            client._create_chat_completion_with_retries(send, source, target)
+        client._create_chat_completion_with_retries(send, source, target)
     assert source == original
     assert [payload_effort(candidate) for candidate in sent] == ["ultra", "max"]
     assert all(candidate["timeout"] == 123 for candidate in sent)
@@ -617,9 +588,7 @@ def test_native_omission_is_recorded_without_inventing_provider_effort(tmp_path,
 
 
 @pytest.mark.parametrize("model_role", ["", "safety", "main"], ids=["unnamed-call", "service-call", "main-work"])
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_local_driver_retains_known_intent_and_sends_only_its_template_switch(tmp_path, monkeypatch, asynchronous,
-                                                                             model_role):
+def test_local_driver_retains_known_intent_and_sends_only_its_template_switch(tmp_path, monkeypatch, model_role):
     """The built-in server takes no effort field: the requested level stays the intent. Main's own work sends its
     template's switch, on for any effort but ``none``; any other call sends nothing for a positive effort, the
     template's own default (``llm_local.carry_template_effort``)."""
@@ -634,9 +603,8 @@ def test_local_driver_retains_known_intent_and_sends_only_its_template_switch(tm
     monkeypatch.setattr(client, "_get_local_client", lambda: SimpleNamespace(chat=SimpleNamespace(
         completions=SimpleNamespace(create=lambda **payload: sent.append(payload) or _Response()))))
     with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="local-intent")):
-        kwargs = dict(messages=[{"role": "user", "content": "hi"}], model="local", use_local=True,
-                      reasoning_effort="ultra", max_tokens=32, model_role=model_role)
-        _, usage = asyncio.run(client.chat_async(**kwargs)) if asynchronous else client.chat(**kwargs)
+        _, usage = client.chat(messages=[{"role": "user", "content": "hi"}], model="local", use_local=True,
+                               reasoning_effort="ultra", max_tokens=32, model_role=model_role)
     assert len(sent) == 1 and "reasoning_effort" not in sent[0] and "reasoning" not in sent[0]
     switch = {"enable_thinking": True} if model_role == "main" else None
     assert (sent[0].get("extra_body") or {}).get("chat_template_kwargs") == switch
@@ -739,10 +707,8 @@ def test_learned_drop_applicability_preserves_other_actions(evidence_root, carri
             assert "temperature" not in sent and "top_p" not in sent
 
 
-@pytest.mark.parametrize(("carrier", "body_error", "asynchronous"), [("nested", False, False), ("top", True, True)])
-def test_chat_driver_recovers_after_inapplicable_learned_drop(
-    evidence_root, tmp_path, asynchronous, body_error, carrier,
-):
+@pytest.mark.parametrize(("carrier", "body_error"), [("nested", False), ("top", True)])
+def test_chat_driver_recovers_after_inapplicable_learned_drop(evidence_root, tmp_path, body_error, carrier):
     target = {**_target("openrouter" if carrier == "nested" else "openai"),
               "requested_reasoning_effort": "ultra"}
     source = _value_payload(carrier, target, "ultra")
@@ -762,21 +728,10 @@ def test_chat_driver_recovers_after_inapplicable_learned_drop(
         return _Response({"choices": [{"message": {"role": "assistant", "content": "ok"}}],
                           "usage": {"cost": 0.125}})
 
-    async def send_async(**candidate):
-        return send(**candidate)
-
     client = LLMClient(api_key="unused")
-
-    async def call_async():
-        response = await client._create_chat_completion_with_retries_async(send_async, source, target)
-        return client._normalize_remote_response(response.model_dump(), target, skip_cost_fetch=True)
-
     with request_wire_call_scope(), ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="learned-drop")):
-        if asynchronous:
-            _, usage = asyncio.run(call_async())
-        else:
-            response = client._create_chat_completion_with_retries(send, source, target)
-            _, usage = client._normalize_remote_response(response.model_dump(), target, skip_cost_fetch=True)
+        response = client._create_chat_completion_with_retries(send, source, target)
+        _, usage = client._normalize_remote_response(response.model_dump(), target, skip_cost_fetch=True)
     assert source == original
     assert [payload_effort(candidate) for candidate in sent] == ["ultra", "max"]
     assert all("temperature" not in candidate for candidate in sent)
@@ -788,8 +743,7 @@ def test_chat_driver_recovers_after_inapplicable_learned_drop(
         assert payload_effort(prepare_wire_payload_for_send(target, source, api_surface="chat.completions")) == "max"
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_native_messages_recovers_after_inapplicable_learned_drop(evidence_root, tmp_path, monkeypatch, asynchronous):
+def test_native_messages_recovers_after_inapplicable_learned_drop(evidence_root, tmp_path, monkeypatch):
     import json
     import requests
 
@@ -816,8 +770,7 @@ def test_native_messages_recovers_after_inapplicable_learned_drop(evidence_root,
     monkeypatch.setattr(requests, "post", post)
     with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="native-learned-drop")):
         args = (target, messages, None, "ultra", 32, "auto")
-        message, usage = (asyncio.run(client._chat_anthropic_async(*args)) if asynchronous
-                          else client._chat_anthropic(*args))
+        message, usage = client._chat_anthropic(*args)
     assert message["content"] == "ok"
     assert [payload_effort(candidate) for candidate in sent] == ["ultra", "max"]
     assert all("temperature" not in candidate for candidate in sent)

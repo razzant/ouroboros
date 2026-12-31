@@ -147,7 +147,7 @@ def _mounted(page, port):
 def test_desktop_saves_declared_files_as_bytes_and_streams_routes(esm_server, engine, tmp_path, monkeypatch):
     from playwright.sync_api import sync_playwright
 
-    from tests.test_widget_stream_download_ui import native_file_api
+    from tests._desktop_bridge import native_file_api
 
     home = tmp_path / 'home'
     reads, calls = [], esm_server.state.launcher_calls

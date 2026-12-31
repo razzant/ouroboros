@@ -505,3 +505,55 @@ test('ready resolves when the parent accepts the channel', async () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.equal(ready, true);
 });
+
+test('input is a promise of its own: the card\'s object or null, settled before ready, which stays true', async () => {
+    const own = (value) => ({ ...value });
+    for (const [sent, seen] of [[{ input: { exhibit: 7 } }, { exhibit: 7 }], [{ input: {} }, {}], [{}, null], [{ input: null }, null],
+        [{ input: [1, 2] }, null], [{ input: 7 }, null], [{ input: 'seven' }, null], [{ input: true }, null]]) {
+        const { window, deliver, flush } = bridgeHarness();
+        const { input, ready } = window.OuroborosWidget;
+        const order = [];
+        ready.then((value) => order.push(['ready', value]));  // asked for first, and still second
+        input.then((value) => order.push(['input', value]));
+        await flush();
+        assert.deepEqual(order, [], 'both wait for the parent');
+        deliver({ type: 'ouro-widget-ready', routeBase: 'https://h/api/extensions/s/', ...sent });
+        await flush();
+        assert.deepEqual(order.map(([name, value]) => [name, value && typeof value === 'object' ? own(value) : value]),
+            [['input', seen], ['ready', true]]);
+        // A later message cannot change what the document was given.
+        deliver({ type: 'ouro-widget-ready', routeBase: 'https://h/api/extensions/s/', input: { exhibit: 8 } });
+        assert.deepEqual(await window.OuroborosWidget.input, seen);
+    }
+});
+
+test('a frame stopped before the parent accepted it settles neither input nor ready', async () => {
+    const { window, deliver, flush } = bridgeHarness();
+    const settled = [];
+    for (const name of ['input', 'ready']) window.OuroborosWidget[name].then(() => settled.push(name), () => settled.push(name));
+    deliver({ type: 'ouro-widget-dispose' });
+    await flush();
+    deliver({ type: 'ouro-widget-ready', routeBase: '', input: { exhibit: 7 } });
+    await flush();
+    assert.deepEqual(settled, []);
+});
+
+test('Escape and the Back shortcut the widget leaves unused are said to the app; one it used, or its own open dialog, are not', () => {
+    const { window, posted, listeners } = bridgeHarness();
+    let dialog = null;
+    window.document.querySelector = (selector) => (selector === 'dialog[open]' ? dialog : null);
+    const press = (fields, uses = false) => {
+        const event = { key: 'Escape', defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, ...fields };
+        const heard = listeners.get('keydown');
+        heard(event);
+        if (uses) event.preventDefault();
+        const last = listeners.get('keydown');  // added as the key goes down: it runs after every listener of the widget
+        if (last !== heard) last(event);
+        listeners.set('keydown', heard);
+        return posted.splice(0).filter(({ type }) => type === 'ouro-widget-back').map(({ reason }) => reason);
+    };
+    assert.deepEqual([press({}), press({ key: '[', metaKey: true }), press({ key: '[', ctrlKey: true })], [['escape'], ['shortcut'], ['shortcut']]);
+    assert.deepEqual([press({}, true), press({ key: '[' }), press({ key: 'a' }), press({ isComposing: true })], [[], [], [], []]);
+    dialog = {};
+    assert.deepEqual(press({}), []);
+});

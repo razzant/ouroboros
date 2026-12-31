@@ -1,15 +1,23 @@
 """Mail that ends a wait reaches the real loop once, as its sender's words from the round-top drain, ACKed after a
 saved state holds it; a wake carries only its loop controls, and wakes saved before keep their readers."""
+import errno
 import json
 import queue
 
 import pytest
 
-from tests._run_wait_shared import held_run, publish, scripted_reads
+from tests._run_wait_shared import (
+    _ended,
+    acknowledged_wakes,
+    disk_full,
+    held_run,
+    publish,
+    scripted_reads,
+    supervision_rows,
+)
 from tests._stub_delegate_engines import stub_delegate_engines as stub_delegate_engines
 from tests.test_configured_session_restore import InputReached
 from tests.test_delegate_run_wait import reads as reads
-
 
 
 @pytest.mark.parametrize("origin", ["owner", "parent", "relay"])
@@ -363,21 +371,22 @@ def test_an_answer_to_a_card_that_arrives_while_the_work_waits_becomes_the_owner
 _NANNY, _RUN, _TAIL, _WAKE_TAIL = "nanny", "run-1", "OWNER-MAIL-TAIL-7c1f", "WAKE-BODY-TAIL-3d9a"
 
 
-def _nanny(tmp_path, monkeypatch, observe, runs=(_RUN,)):
-    """The nanny's real ``delegate_wait``: its runs ended (the body recorded it), so each wait is ready at once;
-    only the one addressed read is scripted (``observe``)."""
+def _nanny(tmp_path, monkeypatch, observe, runs=(_RUN,), *, drive=None, ended="succeeded"):
+    """The nanny's real ``delegate_wait`` with recorded run custody; only the addressed read is scripted."""
     from ouroboros import delegate_output
     from ouroboros.task_results import write_task_result
     from tests.test_working_checkpoint import _registry
 
     write_task_result(tmp_path, _NANNY, "running")
-    registry = _registry(tmp_path, monkeypatch, _NANNY, 1)
+    execution = tmp_path if drive is None else drive
+    execution.mkdir(parents=True, exist_ok=True)
+    registry = _registry(execution, monkeypatch, _NANNY, 1)
     ctx = registry._ctx
     ctx.budget_drive_root, ctx.task_metadata = tmp_path, {"root_task_id": _NANNY}
     ctx._loop_mailbox_seen_ids = set()  # the loop's round-top drain and wake exposure share it
     (tmp_path / "logs").mkdir(exist_ok=True)
     for run_id in runs:
-        held_run(tmp_path, run_id, _NANNY, ended="succeeded")
+        held_run(tmp_path, run_id, _NANNY, ended=ended)
     scripted_reads(monkeypatch, observe)
     monkeypatch.setattr(delegate_output, "_READ_COVERAGE", {})  # a fresh worker's reading ledger
     return registry, ctx
@@ -492,53 +501,129 @@ def _page(ref, start, end):
 
 def _refused(root):
     """(wake id, reason, delivered wake ids) of each refused acknowledgement row."""
-    from ouroboros import delegate_custody as custody
-
-    rows = [json.loads(line) for line in custody.event_log_path(root).read_text(encoding="utf-8").splitlines()]
-    return [(row["wake_id"], row["reason"], row.get("delivered_wake_ids")) for row in rows
-            if row.get("type") == "delegate_supervision_wake_ack_refused"]
+    return [(row["wake_id"], row["reason"], row.get("delivered_wake_ids"))
+            for row in supervision_rows(root, "wake_ack_refused")]
 
 
-@pytest.mark.parametrize("shape", ["outer_cut", "inner_spill"])
-def test_a_cold_continuation_keeps_pending_wake_sources_and_their_read_coverage(tmp_path, monkeypatch, shape):
-    """A resumed worker completes the original source without waiting again, and the ranges the saved transcript
-    already holds ride with it (E3): the rest of the source completes it. No mailbox entry can hide a missing source
-    map by delivering the obligation through the round-top drain."""
-    from ouroboros import owner_wait
+@pytest.mark.parametrize("shape", ["outer_cut", "inner_spill", "owed_result"])
+@pytest.mark.parametrize("cold", [False, True], ids=["same_worker", "cold_return"])
+def test_a_wake_source_counts_through_its_own_reader_even_after_a_cold_return(tmp_path, monkeypatch, shape, cold):
+    """The wait in a tool batch, the producer's spill and the owed answer keep their sources on different drives.
+    Finishing the same source after a cold return requires the ranges from the actual ready checkpoint."""
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from ouroboros import budget_pause, loop, owner_wait
+    from ouroboros import delegate_supervision as ds
+    from ouroboros import working_checkpoint as wc
+    from ouroboros.artifacts import task_artifact_dir_path
+    from ouroboros.native_task_wait import deliver_owed
+    from ouroboros.tool_capabilities import tool_result_limit
+    from ouroboros.tool_result_delivery import RESULT_VIEW_MARKER
 
     polls = []
-    registry, ctx = _nanny(tmp_path, monkeypatch, _observer(tmp_path, polls))
-    ctx.task_contract = {"delegation_budget": {"intent_note": "x" * (30_000 if shape == "inner_spill" else 4_000)}}
-    fit, messages, trace = _wide() if shape == "inner_spill" else _crowded()
-    wake = _call(registry, tmp_path, "wait-before-cold", "delegate_wait", {"run_id": _RUN})
-    _shown(registry, wake, messages, trace, fit)
+    execution = tmp_path / "state" / "headless_tasks" / _NANNY / "data"
+    owed, spilled = shape == "owed_result", shape == "inner_spill"
+    registry, ctx = _nanny(tmp_path, monkeypatch, _observer(tmp_path, polls), drive=execution,
+                           ended="" if owed else "succeeded")
+    _intent(ctx, _spilled() if spilled else _cut())
+    fit, messages, trace = _wide() if spilled else _crowded()
+    if owed:
+        assert json.loads(ds.run_wait(ctx, _RUN).text)["reason"] == "sleep_armed"
+        _ended(tmp_path, _RUN)
+        ctx._model_sleep, ctx._owner_wait_requested = None, ""
+        monkeypatch.setattr(budget_pause, "_hold_control_reason", lambda _ctx: "cancelled")
+        monkeypatch.setattr(loop, "_measure_tool_result_batch", lambda _ctx, *a, **_kw: fit(*a))
+        assert deliver_owed(SimpleNamespace(tools=registry, messages=messages, llm_trace=trace, accumulated_usage={},
+                                            owner_msg_seen=set(), round_idx=1, tool_schemas=[]))
+        shown = messages[-1]["content"]
+    else:
+        wake = _call(registry, tmp_path, "wait-before-save", "delegate_wait", {"run_id": _RUN})
+        shown, _trace = _shown(registry, wake, messages, trace, fit)
+
     sources = dict(ctx._wake_sources)
-    assert len(sources) == 1
-    source = next(iter(sources.values()))
-    half, end = source["size"] // 2, source["size"] + 1
-    fit = _wide()[0]
-    _shown(registry, _call(registry, tmp_path, "read-before-cold", "read_file", _page(source, 0, half)),
-           messages, trace, fit)
+    (source,) = sources.values()
+    near, far = (tmp_path, execution) if owed else (execution, tmp_path)
+    kept = (task_artifact_dir_path(near, _NANNY, create=False) / source["path"]).resolve()
+    assert kept.is_file() and not (task_artifact_dir_path(far, _NANNY, create=False) / source["path"]).exists()
+    assert kept.name.startswith({"outer_cut": "wait-before-save", "inner_spill": "delegate-wake-",
+                                 "owed_result": "run-wait-"}[shape])
+    assert (source["size"] > tool_result_limit("delegate_wait")) is spilled
+    if spilled:
+        assert json.loads(wake["result"])["wake_delivery"]["complete"] is False
+        first, end = 0, len(kept.read_text(encoding="utf-8"))
+    else:
+        projection, _ = json.JSONDecoder().raw_decode(shown.split(RESULT_VIEW_MARKER, 1)[1])
+        (first, end), = projection["omitted_ranges"]
+    middle = (first + end) // 2
+    wide = _wide()[0]
+
+    def read_page(at, start, finish):
+        row = _call(registry, tmp_path, at, "read_file", _page(source, start, finish))
+        read_view = row["result_meta"]["tool_result_meta"]["read_view"]
+        assert Path(read_view["target"]).resolve() == kept
+        assert (read_view["source_start_char"], read_view["source_end_char"]) == (start, finish)
+        assert not _shown(registry, row, messages, trace, wide)[1].get("result_partial")
+
+    wake_id, ack = _wake_state(ctx)
+    assert wake_id and not ack and polls == [_RUN]
+    read_page("read-first-half", first, middle)
     _ready(registry, messages, trace)
-    assert _wake_state(ctx) == (_wake_id(wake), "")
-    state = json.loads(json.dumps(owner_wait.continuation_state(ctx, messages, trace, {}, 1, [], set())))
+    assert _wake_state(ctx) == (wake_id, "") and ctx._wake_sources == sources
+    replay = _call(registry, tmp_path, "wait-before-return", "delegate_wait", {"run_id": _RUN})
+    assert json.loads(replay["result"])["replay_of"]["fresh_observation"] is False and polls == [_RUN]
 
-    fresh, resumed = _nanny(tmp_path, monkeypatch, _observer(tmp_path, polls))
-    messages, trace = [], {}
-    owner_wait.restore_continuation_state(fresh, state, messages, trace, {}, set())
-    _shown(fresh, _call(fresh, tmp_path, "read-second-half", "read_file", _page(source, half, end)),
-           messages, trace, fit)
-    assert _wake_state(resumed) == (_wake_id(wake), ""), "a complete read still waits for checkpoint"
-    _ready(fresh, messages, trace)
-    assert _wake_state(resumed) == ("", _wake_id(wake)), "the restored coverage and the rest of the source complete it"
-    assert resumed._wake_sources == {}
-    _call(fresh, tmp_path, "wait-after-cold", "delegate_wait", {"run_id": _RUN})
-    assert len(polls) == 2, "one fresh poll, no duplicate run"
+    if cold:
+        _, state = wc.read_working(tmp_path, _NANNY, 1)
+        assert state["working"]["boundary"] == "ready" and state["wake_sources"] == sources
+        assert state["read_coverage"] and any(
+            row.get("tool_call_id") == "read-first-half" for row in state["messages"])
+        registry, ctx = _nanny(tmp_path, monkeypatch, _observer(tmp_path, polls), runs=(),
+                               drive=tmp_path / "task_drives" / _NANNY)
+        messages, trace = [], {}
+        owner_wait.restore_continuation_state(registry, state, messages, trace, {}, set())
+        assert ctx._wake_sources == sources and any(
+            row.get("tool_call_id") == "read-first-half" for row in messages)
 
-    resumed._wake_sources = {"stale": {}}
-    owner_wait.restore_continuation_state(fresh, {key: value for key, value in state.items() if key != "wake_sources"},
-                                         [], {}, {}, set())
-    assert resumed._wake_sources == {}, "a legacy state does not inherit another continuation's source map"
+    read_page("read-second-half", middle, end)
+    assert _wake_state(ctx) == (wake_id, ""), "a complete read still waits for checkpoint"
+    _ready(registry, messages, trace)
+    assert _wake_state(ctx) == ("", wake_id) and ctx._wake_sources == {}
+    again = _call(registry, tmp_path, "wait-after-read", "delegate_wait", {"run_id": _RUN})
+    assert "replay_of" not in json.loads(again["result"]) and polls == [_RUN, _RUN]
+
+    if cold:
+        ctx._wake_sources = {"stale": {}}
+        owner_wait.restore_continuation_state(registry, {k: v for k, v in state.items() if k != "wake_sources"},
+                                             [], {}, {}, set())
+        assert ctx._wake_sources == {}, "a legacy state does not inherit another continuation's source map"
+
+
+def test_an_ordinary_command_does_not_enumerate_pending_exact_sources(tmp_path):
+    from collections.abc import Mapping
+
+    from tests._tool_result_delivery_shared import deliver, delivery_ctx, measured_fit, result_row
+
+    visited = []
+
+    class PendingSource(Mapping):
+        def __len__(self):
+            return 1
+
+        def __iter__(self):
+            visited.append(self)
+            yield "pending"
+
+        def __getitem__(self, key):
+            assert key == "pending"
+            return {"path": "source_handles/tool_results/pending.txt", "sha256": "a" * 64}
+
+    ctx = delivery_ctx(tmp_path)
+    ctx._wake_sources, ctx._held_dependency_sources = PendingSource(), PendingSource()
+    rows = [result_row("command", "run_command", "ordinary command output", args={"cmd": ["echo", "ordinary"]})]
+    messages, _trace = deliver(ctx, rows, measured_fit(window=40_000))
+    assert messages[-1]["content"] == "ordinary command output"
+    assert visited == [], "a result with no source revision and target never walks either pending map"
 
 
 def test_a_crowded_frame_cuts_the_wake_and_only_its_source_read_whole_acknowledges_it(tmp_path, monkeypatch):
@@ -667,15 +752,15 @@ def test_a_spilled_wake_with_mail_and_a_question_counts_only_what_was_read_of_th
         "the wake's ACK leaves the mail to the drain"
 
 
-@pytest.mark.parametrize("saved", ["current", "legacy"])
+@pytest.mark.parametrize("saved,unwritten", [("current", "state"), ("legacy", "state"), ("legacy", "mail")])
 def test_a_refused_ack_after_the_source_read_is_recorded_and_the_replay_acknowledges_without_another_read(
-        tmp_path, monkeypatch, saved):
+        tmp_path, monkeypatch, saved, unwritten):
     """The read whole, its saved state, then an acknowledgement that does not land: the wake stays pending with a
-    typed diagnostic and no callback is kept. The replay names the same canonical source, already read in this
-    process, and acknowledges at the next saved state. A current wake owes only its acknowledgement row; a wake
-    saved before this contract (``legacy``, by hand, pending at the upgrade so the first wait replays it) also owes
-    the ACK of the short mail inside it, which the replay's acknowledgement then writes."""
-    from ouroboros import delegate_custody as custody
+    typed diagnostic, nothing claims it acknowledged and no callback is kept. The replay names the same canonical
+    source, already read in this process, and acknowledges at the next saved state; the wait after it observes the
+    run. A current wake owes only its saved run state; a wake saved before this contract (``legacy``, by hand,
+    pending at the upgrade so the first wait replays it) first owes the ACK of the short mail inside it."""
+    from ouroboros import delegate_supervision_state as checkpoints
     from ouroboros import owner_mailbox
 
     polls = []
@@ -691,22 +776,56 @@ def test_a_refused_ack_after_the_source_read_is_recorded_and_the_replay_acknowle
     _shown(registry, _call(registry, tmp_path, "read-1", "read_file", _page(source, 0, source["size"] + 1)),
            messages, trace, fit)
     with monkeypatch.context() as refusing:
-        if saved == "legacy":
+        if unwritten == "mail":
             refusing.setattr(owner_mailbox, "acknowledge_task_messages", lambda *_a, **_k: False)
         else:
-            emit = custody.emit
-            refusing.setattr(custody, "emit", lambda root, kind, payload, **kwargs: (
-                False if kind == "delegate_supervision_wake_acknowledged" else emit(root, kind, payload, **kwargs)))
+            refusing.setattr(checkpoints, "atomic_write_json", disk_full)
         _ready(registry, messages, trace)
     assert _wake_state(ctx) == (_wake_id(wake), "") and not getattr(ctx, "_pending_content_acks", None)
-    reason = "mailbox_acknowledgement_unwritten" if saved == "legacy" else "acknowledgement_row_unwritten"
-    assert _refused(tmp_path) == [(_wake_id(wake), reason, None)]
+    refusal, = supervision_rows(tmp_path, "wake_ack_refused")
+    assert (refusal["run_id"], refusal["wake_id"], refusal["attempt_key"]) == (_RUN, _wake_id(wake), "1")
+    assert (refusal["reason"], refusal.get("stage"), refusal.get("error_type"), refusal.get("errno")) == (
+        ("mailbox_acknowledgement_unwritten", None, None, None) if unwritten == "mail" else
+        ("acknowledgement_state_unsaved", "wake_acknowledgement", "OSError", errno.ENOSPC))
+    assert acknowledged_wakes(tmp_path) == [], "no row claims an acknowledgement that was not saved"
     replay = _call(registry, tmp_path, "wait-2", "delegate_wait", {"run_id": _RUN})
-    assert len(polls) == int(saved == "current") and json.loads(replay["result"])["wake_delivery"]["source"] == source
+    replayed = json.loads(replay["result"])
+    assert len(polls) == int(saved == "current") and replayed["wake_delivery"]["source"] == source
+    assert _wake_id(replay) == _wake_id(wake) and replayed["replay_of"]["fresh_observation"] is False
     _shown(registry, replay, messages, trace, fit)
     _ready(registry, messages, trace)
     assert _wake_state(ctx) == ("", _wake_id(wake)) and _unread(tmp_path, ctx) == []
+    assert acknowledged_wakes(tmp_path) == [_wake_id(wake)] and len(_refused(tmp_path)) == 1
     assert replay["result_meta"]["tool_result_meta"]["wake_source"] == source, "found without parsing the view"
+    fresh = _call(registry, tmp_path, "wait-3", "delegate_wait", {"run_id": _RUN})
+    assert len(polls) == int(saved == "current") + 1 and _wake_id(fresh) != _wake_id(wake), "the next wait observes"
+
+
+@pytest.mark.parametrize("saved", ["current", "legacy"])
+def test_an_acknowledgement_row_lost_after_the_save_neither_refuses_nor_replays_the_wake(
+        tmp_path, monkeypatch, saved):
+    """The opposite control: the run state was saved and only its report did not land. The saved state is the
+    acknowledgement, so the wake (and the mail an older one carried) stays acknowledged, nothing is refused and the
+    next wait observes the run."""
+    from ouroboros import delegate_custody as custody
+
+    polls = []
+    registry, ctx = _nanny(tmp_path, monkeypatch, _observer(tmp_path, polls))
+    if saved == "legacy":
+        _base_saved_wake(tmp_path, ctx, _RUN, "Short owner note " + _TAIL, status="terminal", state="succeeded",
+                         last_seq=1)
+    fit, messages, trace = _wide()
+    wake = _call(registry, tmp_path, "wait-1", "delegate_wait", {"run_id": _RUN})
+    _shown(registry, wake, messages, trace, fit)
+    with monkeypatch.context() as losing:
+        emit = custody.emit
+        losing.setattr(custody, "emit", lambda root, kind, payload, **kwargs: (
+            False if kind == "delegate_supervision_wake_acknowledged" else emit(root, kind, payload, **kwargs)))
+        _ready(registry, messages, trace)
+    assert _wake_state(ctx) == ("", _wake_id(wake)) and _unread(tmp_path, ctx) == []
+    assert acknowledged_wakes(tmp_path) == [] and _refused(tmp_path) == []
+    fresh = _call(registry, tmp_path, "wait-2", "delegate_wait", {"run_id": _RUN})
+    assert len(polls) == int(saved == "current") + 1 and _wake_id(fresh) != _wake_id(wake), "no replay of a read wake"
 
 
 def test_a_startup_receipt_carries_an_oversized_recovered_wake_whole_before_its_saved_acknowledgement(

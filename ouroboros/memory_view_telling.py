@@ -14,34 +14,37 @@ answers for the old records stay as they were). With a story, such a record leav
 one line names how many of the room's records my tellings and accounts tell (``told_heading``, ``held_in``); a
 storyless nanny keeps it, and its own room's tellings, on its page. A retold section a telling holds counts as
 folded (``memory_inventory.legacy_units``), as a part's member does: it is no story entry, the old memory's
-progress counts it, and its room's line still names the telling (``sections_under``, ``folded_here``). A room whose rows a telling homed elsewhere
-took names that telling (``rooms_of``, ``sealed_line``), as it names a conversation page another room holds.
+progress counts it, and its room's line still names the telling (``sections_under``, ``folded_here``). A room whose rows a telling
+or a conversation page homed elsewhere took names what stands over them now (``rooms_of``, ``sealed_line``).
 
-What changes below a telling after it froze a record shows beside it, as beside an account (``change_lines``):
-whole and as its lead; an address carries no change, as a part's address carries none.
+What changes below a telling after it froze a record shows beside it, as beside an account (``change_lines``): my
+acceptances as one count, the rest whole, and beside its lead what lies inside a nested source in that count too; an
+address carries no change, as a part's address carries none.
 
 Where it stands is a fact its write recorded (``over.scope``, ``tools/chronicle_telling._scope``), read here and
 never guessed (``scope_of``): ``conversation`` when everything under it lies in one conversation, ``across``
-otherwise. Every doubt reads as ``across``, the scope whose telling keeps its words whole on every window.
+otherwise. Every doubt reads as ``across``, the scope whose telling never stands by its address alone.
 On a window too tight for the whole view (``memory_forms.list_elements``) a telling within one conversation takes
 the forms a page and a part take, by the same rungs and at the same stages: whole, then its lead, then its
-address, then the count; a telling across conversations has no shorter form, as a selected account has none,
-once it is the mind's own choice as that account is: one the mind wrote or accepted (``kept_whole``). A helper's
-telling still in draft steps down as a page does whatever its scope, so an undecided draft never holds a window
-that my own pages and my human's words must then yield. No rung, threshold or count is the telling's own.
+address, then the count. A telling across conversations that the mind wrote or accepted takes the first of those
+steps and no other, as a selected account does (``keeps_lead``): whole while it fits, then its first sentence with
+my human's quotes, its later changes and its address (owner, 22.12.2026), a helper that drafted it and a bad ending
+of that work named beside them (``ending_lines``). A helper's telling still in draft takes a page's every form
+whatever its scope. No rung, threshold or count is the telling's own.
 
 Only facts of the records. Nothing here reads a file, and nothing here imports ``memory_view``.
 """
 from __future__ import annotations
 
+import re
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Set
 
-from ouroboros.memory_view_account import _source_lines, source_entries
+from ouroboros.memory_view_account import change_lines, source_entries
 from ouroboros.memory_view_parts import mapping
 
 # The story's line about tellings: it follows the story's opening lines from the first telling on, and a story
 # without one says nothing (``status``).
-# What a telling across conversations is headed by: its own name, as an account across rooms has one, never
+# What a telling across conversations is headed by: its own name, as an account has one, never
 # the label of the one room it is homed in. A telling within one conversation keeps its home room's label.
 ACROSS_LABEL = "My telling across rooms"
 # The conversation key of the import's pseudo-room (``chronicle_import.LEGACY_ROOM_ID``): retellings whose rooms
@@ -68,11 +71,11 @@ def scope_of(record: Mapping[str, Any]) -> str:
     return "conversation" if alone else "across"
 
 
-def kept_whole(entry: Mapping[str, Any]) -> bool:
-    """Whether a story entry has no shorter form on any window: a telling across conversations that the mind
-    wrote or accepted. Its scope and its label stay the facts they are while it is a helper's undecided draft;
-    only its forms are a page's until I decide."""
-    return entry.get("scope") == "across" and entry.get("status") != "draft"
+def keeps_lead(entry: Mapping[str, Any]) -> bool:
+    """Whether a story entry goes no lower than its first sentence on any window, never to an address alone nor to a
+    count: a selected account, and a telling across conversations that the mind wrote or accepted. Its scope and its
+    label stay the facts they are while it is a helper's undecided draft; only its forms are a page's until I decide."""
+    return entry.get("kind") == "account" or entry.get("scope") == "across" and entry.get("status") != "draft"
 
 
 def facts(record: Mapping[str, Any], label: Callable[..., str], fixes: Mapping[str, List[Dict[str, Any]]],
@@ -80,7 +83,7 @@ def facts(record: Mapping[str, Any], label: Callable[..., str], fixes: Mapping[s
     """What a telling's story entry carries beside a page's keys (and, across conversations, in place of its home
     room's ``label``: ``ACROSS_LABEL``): its scope, the counts of what it stands in
     place of (rows and notes by the refs it recorded, the rooms they lie in, the records it holds and, when its
-    write recorded any, how many of the rows it took through a finished work's gist) and those
+    write recorded any, how many of the rows it took through a finished work's gist or as the host's facts of one) and those
     records as it froze them with what changed since (``sources``, as an account's:
     ``memory_view_account.source_entries`` over the story's ``fixes`` and ``acceptances``). {} for any other
     record, so an old record's entry keeps its keys."""
@@ -91,11 +94,12 @@ def facts(record: Mapping[str, Any], label: Callable[..., str], fixes: Mapping[s
     refs = [str(ref) for held in rooms.values() for ref in held]
     notes = sum(ref.startswith("note:") for ref in refs)
     scope = scope_of(record)
-    gist = mapping(over.get("through_gist")).get("count")  # rows taken through a finished work's gist, never read
+    through = mapping(over.get("through_gist"))  # rows taken with a finished work, never read
+    counts = {"through_gist": through.get("count"), "host_facts": mapping(through.get("host_facts")).get("count")}
     return {"scope": scope, **({"label": ACROSS_LABEL} if scope == "across" else {}),
             "holds": {"rows": len(refs) - notes, "notes": notes, "rooms": len(rooms),
                       "records": len(over.get("tellings") or ()),
-                      **({"through_gist": gist} if isinstance(gist, int) and gist > 0 else {})},
+                      **{name: n for name, n in counts.items() if isinstance(n, int) and n > 0}},
             "sources": source_entries(over.get("tellings"), label, fixes, acceptances)}
 
 
@@ -159,15 +163,15 @@ def room_words(facts: Mapping[str, Any]) -> str:
     return f"; tellings over its rows: {facts['tellings']}" if facts.get("tellings") else ""
 
 
-def kind_fact(record: Mapping[str, Any]) -> Dict[str, str]:
-    """``{"kind": "telling"}`` on a room's ``sealed_by`` item for a telling; a page's item keeps its keys."""
-    return {"kind": "telling"} if record.get("kind") == "telling" else {}
-
-
-def sealed_line(item: Mapping[str, Any]) -> str:
-    """A room's line for a record homed in another room that took rows here."""
-    how = "rows of this room stand under the telling" if item.get("kind") == "telling" else "sealed with the page"
-    return f"- {how} {item['id']} of {item['label']}: memory_read(node_id='{item['id']}')"
+def sealed_line(items: Iterable[Mapping[str, Any]], room_id: Any) -> str:
+    """A room's one line for what stands now over rows that records homed elsewhere took here (``memory_sealing.room_seals``;
+    a view saved before the kind was kept names a page): every id once, by kind, and the room's own reader of them."""
+    kinds: Dict[str, List[str]] = {}
+    for item in items:
+        kinds.setdefault(item.get("kind") or "page", []).append(item["id"])
+    named = "; ".join(f"{kind}{'s' if len(ids) > 1 else ''} {', '.join(ids)}" for kind, ids in kinds.items())
+    return (f"- rows of this room stand under {named}; memory_read(members=true, room_id='{room_id}') lists every record "
+            "that took rows here with its first words, memory_read(node_id='<id>') reads one whole")
 
 
 def told_heading(told: Iterable[Mapping[str, Any]]) -> str:
@@ -179,8 +183,8 @@ def told_heading(told: Iterable[Mapping[str, Any]]) -> str:
 
 def counted(entries: Iterable[Mapping[str, Any]]) -> str:
     """What a count of story records standing by address counts: pages and parts, and tellings where one is among
-    them (one within a single conversation, or still a helper's draft: it steps down as a page does; mine or one I
-    accepted across conversations never does)."""
+    them (one within a single conversation, or still a helper's draft; mine or one I accepted across conversations
+    keeps its first sentence, ``keeps_lead``)."""
     return "pages, parts and tellings" if any(entry.get("kind") == "telling" for entry in entries) else "pages and parts"
 
 
@@ -188,12 +192,12 @@ def _n(count: int, word: str) -> str:
     return f"{count} {word}{'' if count == 1 else 's'}"
 
 
-def change_lines(entry: Mapping[str, Any]) -> List[str]:
-    """What changed below a telling since it froze the records it holds, beside its words as beside an account's:
-    my later correction or rejection of one, a draft since accepted, changes inside what that record holds in
-    turn (``memory_view_account._source_lines``). The telling's own text is never rewritten. [] for any other entry
-    and for a telling nothing changed under."""
-    return _source_lines(entry, "telling") if entry.get("kind") == "telling" else []
+def ending_lines(entry: Mapping[str, Any]) -> List[str]:
+    """What stands beside the first sentence of a record that goes no lower (``keeps_lead``) of how its writer's work ended:
+    the linked terminal rows (``memory_sealing._terminal_line``: ``host summary (failed, final=true)``) that name anything
+    but a completed work, or no ending this reads. A sentence that reads well must not stand without them."""
+    return [line for line in entry.get("terminal_links") or () if keeps_lead(entry) and set(re.findall(
+        r"(?:host summary|task final report) \(([^,)]*)", line) or ["not read"]) - {"completed", "status not recorded"}]
 
 
 def lines(entry: Mapping[str, Any]) -> List[str]:
@@ -207,8 +211,9 @@ def lines(entry: Mapping[str, Any]) -> List[str]:
              _n(holds["records"], "record") if holds.get("records") else ""]
     named = [words for words in named if words]
     what = " and ".join([", ".join(named[:-1]), named[-1]] if len(named) > 1 else named) or "nothing it holds now"
-    if holds.get("through_gist"):  # a fact its write recorded: those rows were told from their work's gist, not read
-        what += f"; {holds['through_gist']} of the rows through the gist of their finished work"
+    for name, how in (("through_gist", "through the gist of their finished work"), ("host_facts", "the host's facts of finished work")):
+        if holds.get(name):  # a fact its write recorded: those rows were not read
+            what += f"; {holds[name]} of the rows {how}"
     return [f"- stands in place of {what}; each with its reader, one read below: "
             f"memory_read(members=true, node_id='{entry['id']}')",
             *change_lines(entry)]

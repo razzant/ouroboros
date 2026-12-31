@@ -34,6 +34,7 @@ The H1 line IS pinned here, because it is the release version carrier.
 
 import hashlib
 import pathlib
+import re
 import subprocess
 
 import pytest
@@ -70,6 +71,34 @@ OLD_MONOLITHS = {
         "h1": "# DEVELOPMENT.md — Development Principles & Module Guide",
     },
 }
+# The first lines that stand now: the handbook has another title than the monolith had.
+ENTRY_H1 = {"architecture": OLD_MONOLITHS["architecture"]["h1"], "development": "# DEVELOPMENT.md — Engineering Handbook"}
+
+
+# Architecture chapter 6 stood in these six parts when further ones began to be split off on branches of their own.
+SETTLED_PARTS = {("architecture", 6): 6}
+
+
+def _titled(title: str) -> tuple[int, ...]:
+    """``(6, 10)`` of ``6.10 Agent Core — …``, ``(7,)`` of ``7. Configuration``, ``()`` of a title without a number."""
+    found = re.match(r"(\d+)\.(\d+)? ", title)
+    return tuple(int(number) for number in found.groups() if number) if found else ()
+
+
+def _filed(path: str) -> tuple[int, ...]:
+    """``(6, 10)`` of ``…/06-10-….md`` and ``(7,)`` of ``…/07-….md``."""
+    return tuple(int(number) for number in re.match(r"(\d+)-(?:(\d+)-)?", path.rsplit("/", 1)[-1]).groups() if number)
+
+
+def _place(chapter) -> tuple[int, ...]:
+    """The chapter's number in its book: its title's, or its file's where titles carry none (Development)."""
+    return _titled(chapter.headings[0].title) or _filed(chapter.source_path)
+
+
+def _keeps(title: str, base: str, book_id: str) -> bool:
+    """Whether a chapter still bears its base title. A handbook chapter's may go on after a comma or a colon: the Body
+    Map shows its title alone, so the title says what the chapter holds. Architecture's shows an opening for that."""
+    return title == base or book_id == "development" and title.startswith((f"{base}, ", f"{base}: "))
 
 
 def _git(*args: str) -> bytes | None:
@@ -129,14 +158,25 @@ def test_the_migration_commit_reconstructs_the_base_monolith_byte_for_byte(book_
     assert moved == old[recorded["preamble_bytes"]:]
 
 
+@pytest.mark.parametrize("title,base,book_id,kept", [
+    ("Rules by change class: tools, skills", "Rules by change class", "development", True),
+    ("Naming and boundaries, prompts", "Naming and boundaries", "development", True),
+    ("Naming and borders", "Naming and boundaries", "development", False),
+    ("Naming and boundaries of prompts", "Naming and boundaries", "development", False),
+    ("5. Supervisor Loop: queues", "5. Supervisor Loop", "architecture", False),
+])
+def test_a_handbook_title_may_say_more_but_never_another_name(title, base, book_id, kept):
+    assert _keeps(title, base, book_id) is kept
+
+
 @pytest.mark.parametrize("book_id", sorted(BOOK_ENTRYPOINTS))
 def test_every_base_section_is_still_exactly_one_chapter(book_id):
-    """The structural half, unbounded in time: the base's `##` titles are the
-    chapters' H1 titles, in order, one each, or one base chapter `N. Title` is a
-    consecutive run of subject files `N.1 Title — …`, `N.2 Title — …` (chapter 6's
-    split), or a base chapter is followed by a listing moved out of it as `N.1 Title`
-    (chapter 1's module directory). A later edit to a chapter body cannot make this red, and a lost,
-    merged or re-titled chapter still can."""
+    """The structural half, unbounded in time: the base's `##` titles are the chapters' H1 titles, in order, one each.
+    A base chapter N may keep its file and be followed by parts moved out of it, N.1, N.2 (Architecture's module
+    directory), or be a run of parts that keep its name, `N.1 Title — …`, `N.2 Title — …` (Architecture's chapter 6).
+    Parts are split off on separate branches, so one may land before a smaller number; only those of ``SETTLED_PARTS``
+    stand without a gap. A later edit to a chapter body cannot make this red, nor words added to a handbook's title
+    (``_keeps``), and a lost, merged or re-titled chapter still can."""
     old = _git("show", f"{MIGRATION_BASE}:{BOOK_ENTRYPOINTS[book_id]}")
     if old is None:
         pytest.skip(f"base commit {MIGRATION_BASE} is unreachable in this checkout")
@@ -151,27 +191,25 @@ def test_every_base_section_is_still_exactly_one_chapter(book_id):
 
     book = load_reference_book(REPO, book_id)
     chapter_titles = [chapter.headings[0].title for chapter in book.chapters]
+    places = [_place(chapter) for chapter in book.chapters]
     regrouped, i = [], 0
     for title in base_titles:
-        number, _, name = title.partition(" ")
-        run = []
-        while i < len(chapter_titles) and chapter_titles[i] != title and chapter_titles[i] == (
-                f"{number[:-1]}.{len(run) + 1} {name} — " + chapter_titles[i].partition(" — ")[2]):
-            run.append(chapter_titles[i])
+        whole = i < len(chapter_titles) and _keeps(chapter_titles[i], title, book_id)
+        number, name = places[i] if whole else _titled(title), title.partition(" ")[2]
+        i += whole
+        parts = []
+        while number and i < len(chapter_titles) and places[i][:-1] == number:
+            assert whole or chapter_titles[i].partition(" ")[2].startswith(f"{name} — "), chapter_titles[i]
+            parts.append(places[i][-1])
             i += 1
-        if run:
+        if parts and not whole:
+            settled = SETTLED_PARTS.get((book_id, number[0]), 2)
+            assert parts[:settled] == list(range(1, settled + 1)), f"{title}: a part is lost, {parts}"
+        if whole or parts:
             regrouped.append(title)
-            # A shortened run is a lost chapter: every split file on disk must be in it.
-            on_disk = sorted((REPO / "docs" / book_id).glob(f"{int(number[:-1]):02d}-[0-9]-*.md"))
-            assert len(run) == len(on_disk) and len(run) > 1, (title, run, on_disk)
-        elif i < len(chapter_titles):
+        elif i < len(chapter_titles):  # a title the base does not know: the last assertion names it
             regrouped.append(chapter_titles[i])
             i += 1
-            # A listing moved out of the base chapter keeps the chapter and follows it as `N.1 Title`
-            # (chapter 1's module directory): one more chapter, never a lost one.
-            while i < len(chapter_titles) and number[:-1].isdigit() and chapter_titles[i].startswith(
-                    f"{number[:-1]}.") and " — " not in chapter_titles[i]:
-                i += 1
     assert regrouped == base_titles and i == len(chapter_titles), chapter_titles
 
 
@@ -184,16 +222,17 @@ def test_entrypoint_keeps_its_h1_line_and_carries_only_the_membership(book_id):
     # its version token on every bump): the whole line stays pinned, and only
     # that token follows VERSION instead of the split-time 7.0.0.
     version = (REPO / "VERSION").read_text(encoding="utf-8").strip()
-    assert lines[0] == OLD_MONOLITHS[book_id]["h1"].replace("v7.0.0", f"v{version}")
+    assert lines[0] == ENTRY_H1[book_id].replace("v7.0.0", f"v{version}")
     book = load_reference_book(REPO, book_id)
     # One `## Chapters` heading (and, for Architecture, the Reference Atlas of the
     # other books and specs) and nothing else: the entrypoint orients, the chapters
     # carry the book.
     atlas = ["Reference Atlas"] if book_id == "architecture" else []
     assert [h.title for h in book.entrypoint.headings] == [lines[0][2:], "Chapters", *atlas]
-    members = [chapter.source_path for chapter in book.chapters]
-    assert members == sorted(members), "membership order must be the reading order"
-    for chapter in book.chapters:
+    order = [_place(chapter) for chapter in book.chapters]
+    assert order == sorted(set(order)), "membership order must be the reading order"
+    for number, chapter in zip(order, book.chapters):
+        assert _filed(chapter.source_path) in (number, number[:1]), "a file is named by its chapter's number"
         assert chapter.source_path.startswith(f"docs/{book_id}/")
         assert f"]({chapter.source_path[len('docs/'):]})" in book.entrypoint.text
 

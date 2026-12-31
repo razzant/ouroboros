@@ -676,7 +676,8 @@ def test_a_turn_keeps_the_one_notice_it_sent_and_the_next_turn_pages_again():
             return pages_allowed(False)
 
     note_sent_form(sent("exec_z1a:round:1", {"message": 1, "pieces": [[1, 0, 10]]}))  # pages went: nothing to hold
-    note_sent_form(sent("exec_z1b:round:1", None))  # a cloud send carries no local notice
+    note_sent_form(sent("exec_z1b:round:1", None))  # a cloud send carries no notice
+    note_sent_form(sent("exec_z1b:round:1", {"message": 3, "part": "alone"}))  # or Gemini's, behind its closing turn
     note_sent_form(sent("", {"message": 1, "part": "lead"}))  # a helper's send names no turn
     assert allowed("exec_z1a:round:2") and allowed("exec_z1b:round:2")
     note_sent_form(sent("exec_z1a:round:2", {"message": 1, "part": "lead"}, route="go"))  # another server's one notice

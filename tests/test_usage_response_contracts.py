@@ -173,6 +173,43 @@ def test_explicit_error_finish_does_not_make_partial_text_a_usable_zero_bill():
     assert refusal_body_conflicts(body)  # Partial output still prevents a replay.
 
 
+@pytest.mark.parametrize("carrier", ["message", "detail", "error", "bare", "structured", "diagnostic"])
+def test_provider_answer_ignores_validator_input_in_refusal_text(carrier):
+    from ouroboros._usage_response import provider_answer
+
+    entry = {"type": "string_type", "loc": ["body", "messages", 3, "content", "str"],
+             "msg": "Input should be a valid string", "input": [{"text": json.dumps({"code": "invalid_api_key"})}]}
+    serialized = repr([{**entry, "loc": tuple(entry["loc"])}])
+    body = (serialized if carrier == "bare" else
+            {"detail": [entry]} if carrier == "structured" else {carrier: serialized})
+    if carrier == "detail":
+        body["code"] = "context_length_exceeded"
+    answer = provider_answer(body)
+    expected_codes = {"detail": ["context_length_exceeded"], "structured": ["string_type"],
+                      "diagnostic": ["invalid_api_key"]}
+    assert answer.walk_complete
+    assert answer.own_codes() == expected_codes.get(carrier, [])
+    assert answer.validator_echo is (carrier != "diagnostic")
+    if answer.validator_echo:
+        assert [sentence for _, sentence, _ in answer.said] == [entry["msg"]]
+
+
+@pytest.mark.parametrize("echo,conflicts", [
+    pytest.param({}, False, id="no-work"),
+    pytest.param({"usage": {"completion_tokens": 1}}, True, id="completion"),
+    pytest.param({"usage": {"cost": 0.03}}, True, id="cost"),
+])
+def test_refusal_body_conflicts_keeps_usage_inside_quoted_validator_input(echo, conflicts):
+    from ouroboros._usage_response import refusal_body_conflicts
+
+    entry = {"type": "string_type", "loc": ["body", "messages", 3, "content", "str"],
+             "msg": "Input should be a valid string", "input": echo}
+    rejection = {"code": 400, "type": "invalid_request_error"}
+    raw = json.dumps({"error": {**rejection, "detail": [entry]}})
+    body = {"error": {**rejection, "metadata": {"raw": raw}}}
+    assert refusal_body_conflicts(body, 400) is conflicts
+
+
 def test_r3_zero_full_bill_cannot_override_nested_byok_charge():
     body = {"total_cost_usd": 0, "usage": {"prompt_tokens": 10}, "error": {
         "code": 502, "usage": {"is_byok": True, "cost": 0.25},
@@ -386,6 +423,75 @@ def test_api_cost_extraction_rejects_untrustworthy_provider_amounts():
         {"usage": {"cost": True, "total_cost": 2.0}},
     )
     assert cost == 2.0 and final is True
+
+
+@pytest.mark.parametrize("usage,expected", [
+    pytest.param({"prompt_tokens": 12, "completion_tokens": 4, "cost_usd": 0.0042}, 0.0042, id="only-cost-usd"),
+    pytest.param({"cost": True, "cost_usd": "0.5"}, 0.5, id="after-a-rejected-cost"),
+    pytest.param({"cost": 0.01, "cost_usd": 0.02}, 0.01, id="cost-keeps-precedence"),
+    pytest.param({"cost_usd": 0.02, "cost_details": {"upstream_inference_cost": 0.25}}, 0.02,
+                 id="retail-price-without-byok"),
+    pytest.param({"cost_usd": 0}, 0.0, id="reported-zero"),
+    pytest.param({"cost": "pending", "cost_usd": 0}, None, id="alias-cannot-confirm-malformed-zero"),
+    pytest.param({"cost": "pending", "cost_usd": 0, "total_cost": 0}, 0.0, id="explicit-zero"),
+])
+def test_a_gateway_usage_cost_usd_is_priced_in_both_lanes(usage, expected):
+    """Some OpenAI-compatible gateways report the price in ``usage.cost_usd`` (#6483)."""
+    normalized, cost, final = ua.usage_from_response({"usage": copy.deepcopy(usage)})
+    loop = _loop_usage(usage)
+    assert (cost, final) == (loop["cost"], loop["cost_final"]) == (expected, expected is not None)
+    assert bool(normalized.get("cost_invalid")) is bool(loop.get("cost_invalid")) is (expected is None)
+
+
+@pytest.mark.parametrize("usage,outer,sdk", [
+    ({"total_cost": 0.17}, None, None), ({"total_cost_usd": 0.17}, None, None),
+    ({}, 0.17, None), ({}, None, 0.17),
+])
+def test_all_existing_totals_precede_the_gateway_alias(usage, outer, sdk):
+    from types import SimpleNamespace
+    from ouroboros.llm import LLMClient
+
+    body = {"choices": [{"message": {"role": "assistant", "content": "ok"}}],
+            "usage": {**usage, "cost_usd": 0}, "total_cost_usd": outer}
+    wire = SimpleNamespace(total_cost_usd=sdk, model_dump=lambda: body)
+    target = {"provider": "openai-compatible", "resolved_model": "m", "base_url": "https://gateway.test/v1"}
+    assert ua.usage_from_response(wire, provider=target["provider"])[1:] == (0.17, True)
+    _, loop = LLMClient()._normalize_remote_response(body, target, skip_cost_fetch=True, wire_completion=wire)
+    assert (loop["cost"], loop["cost_final"]) == (0.17, True)
+
+
+def test_a_streamed_cost_usd_is_one_price_report_not_a_counter():
+    """A later frame's unusable ``cost_usd`` cannot overwrite the priced one, as for ``cost``."""
+    from ouroboros._usage_response import merge_usage_reports
+
+    priced = merge_usage_reports({"prompt_tokens": 12}, {"completion_tokens": 4, "cost_usd": 0.0042})
+    merged = merge_usage_reports(priced, {"completion_tokens": 5, "cost_usd": "bad"})
+    assert merged["cost_usd"] == 0.0042 and merged["completion_tokens"] == 5
+    alias = {"cost_usd": 0.02}
+    for share in (0.25, 0, "bad"):
+        hint = {"cost_details": {"upstream_inference_cost": share}}
+        assert merge_usage_reports(hint, alias) == merge_usage_reports(alias, hint) == hint
+    for left, right in (({"cost": "bad"}, alias), (alias, {"cost": "bad"})):
+        assert merge_usage_reports(left, right) == alias
+
+
+def test_a_gateway_alias_supplies_neither_byok_share_and_cannot_replace_their_sum():
+    from ouroboros._usage_response import merge_usage_reports
+
+    split = {"is_byok": True, "cost": 0.125, "cost_details": {"upstream_inference_cost": 0.25}}
+    alias = {"cost_usd": 0.02}
+    for hint in ({"is_byok": True}, {"metadata": {"usage": {"is_byok": True}}}):
+        assert ua.usage_from_response({**hint, "usage": alias})[1:] == (None, False)
+    for missing in ("cost", "cost_details"):
+        partial = {key: value for key, value in split.items() if key != missing}
+        for fallback in (alias, {"is_byok": True, **alias}):
+            assert merge_usage_reports(partial, fallback) == merge_usage_reports(fallback, partial) == partial
+        assert ua.usage_from_response({"usage": {**partial, **alias}})[1:] == (None, False)
+        assert ua.usage_from_response({"usage": partial})[1:] == (None, False)
+    for raw in ({**split, **alias}, merge_usage_reports(split, alias), merge_usage_reports(alias, split)):
+        facts, cost, final = ua.usage_from_response({"usage": raw})
+        assert (cost, final, facts["cost_basis"]) == (0.375, True, BYOK_COST_BASIS)
+        assert _loop_usage(raw)["cost"] == cost
 
 
 @pytest.mark.parametrize("usage,expected", [(BYOK_TINY, 0.001196), (BYOK_BIG, 3.647972)])

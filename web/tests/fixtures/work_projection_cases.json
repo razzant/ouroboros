@@ -67,7 +67,18 @@
         "turn": [],
         "because": [],
         "tails": [],
-        "mark": "moving"
+        "mark": "moving",
+        "controls": [
+         {
+          "action": "wrap_up",
+          "target": "h0"
+         },
+         {
+          "action": "stop",
+          "target": "h0",
+          "scope": "cascade"
+         }
+        ]
        },
        "h1": {
         "activity": "working",
@@ -79,7 +90,18 @@
         "turn": [],
         "because": [],
         "tails": [],
-        "mark": "moving"
+        "mark": "moving",
+        "controls": [
+         {
+          "action": "wrap_up",
+          "target": "h1"
+         },
+         {
+          "action": "stop",
+          "target": "h1",
+          "scope": "cascade"
+         }
+        ]
        },
        "h2": {
         "activity": "working",
@@ -91,7 +113,18 @@
         "turn": [],
         "because": [],
         "tails": [],
-        "mark": "moving"
+        "mark": "moving",
+        "controls": [
+         {
+          "action": "wrap_up",
+          "target": "h2"
+         },
+         {
+          "action": "stop",
+          "target": "h2",
+          "scope": "cascade"
+         }
+        ]
        }
       }
      },
@@ -1025,6 +1058,114 @@
    "works_complete": true,
    "works_gaps": []
   },
+  "monthly_limit": {
+   "works": [
+    {
+     "work_id": "ml",
+     "room": 42,
+     "name": "",
+     "episode": {
+      "task_id": "ml",
+      "live": true
+     },
+     "activity": "paused",
+     "transition": "none",
+     "call": "",
+     "because": [
+      {
+       "code": "spending_limit",
+       "text": "Spending limit reached"
+      }
+     ],
+     "tails": [],
+     "live": false,
+     "turn": [],
+     "release": "mind",
+     "stop": {
+      "reason": "budget",
+      "returns_on": "2100-12-31T21:00:00+00:00",
+      "cause": "money",
+      "release": "resume",
+      "ui_code": "budget_paused",
+      "scope": "member"
+     },
+     "refusal": {},
+     "members": {
+      "ids": [
+       "ml"
+      ],
+      "states": {
+       "ml": {
+        "activity": "paused",
+        "transition": "none",
+        "call": "",
+        "live": false,
+        "release": "mind",
+        "confirmed": true,
+        "turn": [],
+        "because": [
+         {
+          "code": "spending_limit",
+          "text": "Spending limit reached"
+         }
+        ],
+        "tails": [],
+        "mark": "pause",
+        "returns_on": "2100-12-31T21:00:00+00:00"
+       }
+      }
+     },
+     "confirmed": true,
+     "mark": "pause",
+     "kind": "task",
+     "project_id": "",
+     "since": 100.0,
+     "controls": [
+      {
+       "action": "pause",
+       "target": "ml"
+      },
+      {
+       "action": "resume",
+       "target": "ml"
+      },
+      {
+       "action": "stop",
+       "target": "ml",
+       "scope": "cascade"
+      }
+     ],
+     "convertible_to_project": false
+    }
+   ],
+   "rooms": {
+    "42": {
+     "activity": "paused",
+     "transition": "none",
+     "call": "",
+     "turn": [],
+     "amber": false,
+     "mark": "pause",
+     "confirmed": true,
+     "works": [
+      "ml"
+     ]
+    }
+   },
+   "work_summary": {
+    "counts": {
+     "working": 0,
+     "queued": 0,
+     "waiting": 0,
+     "paused": 1,
+     "unknown": 0
+    },
+    "turn": 0,
+    "confirmed": true
+   },
+   "works_complete": true,
+   "works_gaps": []
+  },
   "model_access": {
    "works": [
     {
@@ -1440,7 +1581,15 @@
          }
         ],
         "tails": [],
-        "mark": "moving"
+        "mark": "moving",
+        "started_at": 100.0,
+        "controls": [
+         {
+          "action": "stop",
+          "target": "pc-run",
+          "scope": "cascade"
+         }
+        ]
        },
        "pc-new": {
         "activity": "paused",
@@ -1463,7 +1612,14 @@
          }
         ],
         "tails": [],
-        "mark": "pause"
+        "mark": "pause",
+        "controls": [
+         {
+          "action": "stop",
+          "target": "pc-new",
+          "scope": "cascade"
+         }
+        ]
        }
       }
      },
@@ -2049,6 +2205,101 @@
    "works_complete": true,
    "works_gaps": []
   },
+  "finalizing_cut_off": {
+   "works": [
+    {
+     "work_id": "fc",
+     "room": 42,
+     "name": "",
+     "episode": {
+      "task_id": "fc",
+      "live": true
+     },
+     "activity": "working",
+     "transition": "finalizing",
+     "call": "",
+     "because": [],
+     "tails": [],
+     "live": true,
+     "turn": [],
+     "release": "self",
+     "stop": {},
+     "refusal": {},
+     "members": {
+      "ids": [
+       "fc"
+      ],
+      "states": {
+       "fc": {
+        "activity": "working",
+        "transition": "finalizing",
+        "call": "",
+        "live": true,
+        "release": "self",
+        "confirmed": true,
+        "turn": [],
+        "because": [],
+        "tails": [],
+        "mark": "moving"
+       }
+      }
+     },
+     "confirmed": true,
+     "mark": "moving",
+     "outcome": "cancelled",
+     "kind": "task",
+     "project_id": "",
+     "since": 100.0,
+     "controls": [
+      {
+       "action": "wrap_up",
+       "target": "fc"
+      },
+      {
+       "action": "hurry",
+       "target": "fc"
+      },
+      {
+       "action": "pause",
+       "target": "fc"
+      },
+      {
+       "action": "stop",
+       "target": "fc",
+       "scope": "cascade"
+      }
+     ],
+     "convertible_to_project": false
+    }
+   ],
+   "rooms": {
+    "42": {
+     "activity": "working",
+     "transition": "finalizing",
+     "call": "",
+     "turn": [],
+     "amber": false,
+     "mark": "moving",
+     "confirmed": true,
+     "works": [
+      "fc"
+     ]
+    }
+   },
+   "work_summary": {
+    "counts": {
+     "working": 1,
+     "queued": 0,
+     "waiting": 0,
+     "paused": 0,
+     "unknown": 0
+    },
+    "turn": 0,
+    "confirmed": true
+   },
+   "works_complete": true,
+   "works_gaps": []
+  },
   "sleeping": {
    "works": [
     {
@@ -2238,7 +2489,14 @@
          }
         ],
         "tails": [],
-        "mark": "pause"
+        "mark": "pause",
+        "controls": [
+         {
+          "action": "stop",
+          "target": "sw-c",
+          "scope": "cascade"
+         }
+        ]
        }
       }
      },
@@ -2378,7 +2636,29 @@
         "turn": [],
         "because": [],
         "tails": [],
-        "mark": "moving"
+        "mark": "moving",
+        "started_at": 100.0,
+        "controls": [
+         {
+          "action": "wrap_up",
+          "target": "sn-c"
+         },
+         {
+          "action": "stop",
+          "target": "sn-c",
+          "scope": "cascade"
+         }
+        ],
+        "usage": {
+         "cost_presentation": {
+          "scope": "own",
+          "tracked_final": true,
+          "has_rows": true,
+          "tracked_amount": 0.04,
+          "has_unpriced": true,
+          "accounting_open": true
+         }
+        }
        }
       }
      },
@@ -3109,7 +3389,14 @@
          }
         ],
         "tails": [],
-        "mark": "still"
+        "mark": "still",
+        "controls": [
+         {
+          "action": "stop",
+          "target": "qk",
+          "scope": "cascade"
+         }
+        ]
        },
        "qh-r2": {
         "activity": "working",
@@ -3740,7 +4027,29 @@
         "turn": [],
         "because": [],
         "tails": [],
-        "mark": "moving"
+        "mark": "moving",
+        "controls": [
+         {
+          "action": "wrap_up",
+          "target": "h"
+         },
+         {
+          "action": "stop",
+          "target": "h",
+          "scope": "cascade"
+         }
+        ],
+        "usage": {
+         "total_tokens": 1200000,
+         "cost_presentation": {
+          "scope": "own",
+          "tracked_final": true,
+          "has_rows": true,
+          "tracked_amount": 4.1,
+          "has_unpriced": false,
+          "accounting_open": false
+         }
+        }
        }
       }
      },
@@ -3967,7 +4276,7 @@
      },
      "confirmed": true,
      "mark": "ring",
-     "outcome": "failed",
+     "outcome": "cancelled",
      "kind": "task",
      "project_id": "",
      "since": null,

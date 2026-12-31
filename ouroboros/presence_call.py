@@ -204,6 +204,7 @@ def open_presence_call(*, drive_root, repo_dir, skill_name, binding_id="", event
 
 def _settle_call_start_failure(root, task_id, identity, hub, failure, close_hub):
     from ouroboros.presence_recovery import record_call_start_failure
+    from ouroboros.realtime_setup import sheet_sentence
     from ouroboros.terminal_projection import settle_terminal_projection
 
     if hub.closed and not failure.stop_observed:
@@ -211,7 +212,7 @@ def _settle_call_start_failure(root, task_id, identity, hub, failure, close_hub)
     status, stop_seen = record_call_start_failure(root, task_id, identity, failure)
     if status == "failed" or (status == "unconfirmed" and stop_seen is False):
         # A witnessed failure can be reported on the open socket without claiming a saved result.
-        close_hub(failure.call_id, CALL_START_FAILED, detail=CALL_START_FAILED_DETAIL)
+        close_hub(failure.call_id, CALL_START_FAILED, **sheet_sentence(CALL_START_FAILED, CALL_START_FAILED_DETAIL))
     elif not hub.closed:
         close_hub(failure.call_id, "presence_ended")
     if status in {"failed", "cancelled"}:

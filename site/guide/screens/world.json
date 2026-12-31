@@ -1,0 +1,1317 @@
+{
+  "kept": {
+    "ouroboros.notifications": {"enabled": true, "needs_answer": true, "task_done": true, "important": true, "main_reply": false, "sound": true, "show_text": true}
+  },
+  "talk": {
+    "Morning. What did I miss?": {"you": {"ru": "Доброе утро. Что я пропустил?", "en": "Morning. What did I miss?"}, "at": "8:02"},
+    "Four days in Lisbon in March, two of us, up…": {
+      "you": {
+        "ru": "Лиссабон на четыре дня в марте, нас двое, до 900 €. Без ранних рейсов.",
+        "en": "Four days in Lisbon in March, two of us, up to €900. No early flights."
+      },
+      "at": "8:04"
+    },
+    "Some refunds go out twice. Find the cause…": {
+      "you": {"ru": "Возвраты иногда уходят дважды. Найди причину и исправь.", "en": "Some refunds go out twice. Find the cause and fix it."},
+      "at": "8:06"
+    },
+    "Fixed. A retried request skipped the lock…": {
+      "ouroboros": {
+        "ru": "**Исправлено.** Повторный запрос обходил блокировку, и деньги уходили дважды. Теперь второй запрос видит первый.\n\n| | Было | Стало |\n|---|---|---|\n| Двойных возвратов | 17 | 0 |\n| Проверено возвратов | – | 1 204 |\n\nИсправление лежит в папке проекта, на рабочий сервер ещё не выложено. Выложить?",
+        "en": "**Fixed.** A retried request skipped the lock, so the money went out twice. Now the second request sees the first one.\n\n| | Before | After |\n|---|---|---|\n| Double refunds | 17 | 0 |\n| Replayed from history | – | 1,204 |\n\nThe change is in the project folder. Nothing is deployed yet. Should I deploy it?"
+      },
+      "at": "8:11",
+      "task_id": "fix"
+    },
+    "Three things while you were away. The…": {
+      "ouroboros": {
+        "ru": "Три вещи, пока тебя не было. Тесты биллинга прошли. Дайджест уйдёт в пятницу в 9:00. И я ответил Майе в Slack про дату запуска. Один вопрос ждёт тебя.",
+        "en": "Three things while you were away. The billing tests pass. The digest goes out Friday at 9:00. And I answered Maya in Slack about the launch date. One question is waiting for you."
+      },
+      "at": "8:02:20"
+    },
+    "Reading last month’s refund log": {
+      "ouroboros": {"ru": "Читаю журнал возвратов за месяц", "en": "Reading last month’s refund log"},
+      "at": "8:06:15",
+      "task_id": "fix",
+      "is_progress": true,
+      "suggested_name": {"ru": "Двойные возвраты", "en": "Double refunds"},
+      "cancelable": false
+    },
+    "Reading last month’s refund log (2)": {
+      "ouroboros": {"ru": "Читаю журнал возвратов за месяц", "en": "Reading last month’s refund log"},
+      "at": "8:06:15",
+      "task_id": "fix",
+      "is_progress": true,
+      "suggested_name": {"ru": "Двойные возвраты", "en": "Double refunds"},
+      "cancelable": true
+    },
+    "Found it: a retried request skips the lock": {
+      "ouroboros": {"ru": "Нашёл: повторный запрос обходит блокировку", "en": "Found it: a retried request skips the lock"},
+      "at": "8:07:15",
+      "task_id": "fix",
+      "is_progress": true,
+      "suggested_name": {"ru": "Двойные возвраты", "en": "Double refunds"},
+      "cancelable": false
+    },
+    "Found it: a retried request skips the lock (2)": {
+      "ouroboros": {"ru": "Нашёл: повторный запрос обходит блокировку", "en": "Found it: a retried request skips the lock"},
+      "at": "8:07:15",
+      "task_id": "fix",
+      "is_progress": true,
+      "suggested_name": {"ru": "Двойные возвраты", "en": "Double refunds"},
+      "cancelable": true
+    },
+    "Fixing it and replaying 1,204 refunds": {
+      "ouroboros": {"ru": "Исправляю и проверяю на 1 204 возвратах", "en": "Fixing it and replaying 1,204 refunds"},
+      "at": "8:08:15",
+      "task_id": "fix",
+      "is_progress": true,
+      "suggested_name": {"ru": "Двойные возвраты", "en": "Double refunds"},
+      "cancelable": false
+    }
+  },
+  "state": {
+    "projects": [
+      {
+        "id": "p1",
+        "project_id": "p1",
+        "chat_id": 101,
+        "name": {"ru": "Миграция биллинга", "en": "Billing migration"},
+        "created_at": "2026-12-15T07:50:00Z",
+        "cognition": {"context_mode": "max", "subagents_mode": "auto", "effort_range": {"min": "low", "recommended": "medium", "max": "max"}},
+        "last_message_at": "2026-12-16T07:58:00Z",
+        "has_thread_activity": true,
+        "visible_revision": 0
+      },
+      {
+        "id": "p2",
+        "project_id": "p2",
+        "chat_id": 102,
+        "name": {"ru": "Страница запуска", "en": "Launch page"},
+        "created_at": "2026-12-15T07:49:00Z",
+        "cognition": {"context_mode": "max", "subagents_mode": "auto", "effort_range": {"min": "low", "recommended": "medium", "max": "max"}},
+        "last_message_at": "2026-12-16T07:55:00Z",
+        "has_thread_activity": true,
+        "visible_revision": 0
+      },
+      {
+        "id": "p3",
+        "project_id": "p3",
+        "chat_id": 103,
+        "name": {"ru": "Исследование: ИИ-агенты", "en": "Research: AI agents"},
+        "created_at": "2026-12-15T07:48:00Z",
+        "cognition": {"context_mode": "max", "subagents_mode": "auto", "effort_range": {"min": "low", "recommended": "medium", "max": "max"}},
+        "last_message_at": "2026-12-16T07:52:00Z",
+        "has_thread_activity": true,
+        "visible_revision": 0
+      },
+      {
+        "id": "p4",
+        "project_id": "p4",
+        "chat_id": 104,
+        "name": {"ru": "Дайджест недели", "en": "Weekly digest"},
+        "created_at": "2026-12-15T07:47:00Z",
+        "cognition": {"context_mode": "max", "subagents_mode": "auto", "effort_range": {"min": "low", "recommended": "medium", "max": "max"}},
+        "last_message_at": "2026-12-16T07:49:00Z",
+        "has_thread_activity": true,
+        "visible_revision": 0
+      },
+      {
+        "id": "p5",
+        "project_id": "p5",
+        "chat_id": 105,
+        "name": {"ru": "Поездка в Лиссабон", "en": "Trip to Lisbon"},
+        "created_at": "2026-12-15T07:46:00Z",
+        "cognition": {"context_mode": "max", "subagents_mode": "auto", "effort_range": {"min": "low", "recommended": "medium", "max": "max"}},
+        "last_message_at": "2026-12-16T07:46:00Z",
+        "has_thread_activity": true,
+        "visible_revision": 0
+      },
+      {
+        "id": "p6",
+        "project_id": "p6",
+        "chat_id": 106,
+        "name": {"ru": "Домашний сервер", "en": "Home server"},
+        "created_at": "2026-12-15T07:45:00Z",
+        "cognition": {"context_mode": "max", "subagents_mode": "auto", "effort_range": {"min": "low", "recommended": "medium", "max": "max"}},
+        "last_message_at": "2026-12-16T07:43:00Z",
+        "has_thread_activity": true,
+        "visible_revision": 0
+      },
+      {
+        "id": "p7",
+        "project_id": "p7",
+        "chat_id": 107,
+        "name": {"ru": "Что почитать", "en": "Reading list"},
+        "created_at": "2026-12-15T07:44:00Z",
+        "cognition": {"context_mode": "max", "subagents_mode": "auto", "effort_range": {"min": "low", "recommended": "medium", "max": "max"}},
+        "last_message_at": "2026-12-16T07:40:00Z",
+        "has_thread_activity": true,
+        "visible_revision": 0
+      }
+    ],
+    "project_chat_ids": [101, 102, 103, 104, 105, 106, 107],
+    "project_listable_count": 7,
+    "current_questions": [],
+    "current_questions_complete": true,
+    "works": [],
+    "works_complete": true,
+    "active_chat_activities": [],
+    "active_chat_activities_complete": true,
+    "main_attention": [],
+    "main_attention_complete": true,
+    "bg_consciousness_enabled": true,
+    "bg_consciousness_state": {"enabled": true, "level": "balanced", "status": "idle", "detail": ""},
+    "main_route": {"model": "claudexor::codex=gpt-6.3-astra", "use_local": false},
+    "context_mode": "max",
+    "subagents_mode": "auto",
+    "effort_range": {"min": "low", "recommended": "medium", "max": "max"},
+    "supervisor_ready": true,
+    "spent_usd": 38.0,
+    "budget_limit": 200.0,
+    "evolution_enabled": false,
+    "evolution_state": {"enabled": false, "status": "disabled", "campaign": {}}
+  },
+  "answers": {
+    "/api/claudexor/status": {
+      "daemon": {"state": "running", "engine_version": "5.1.0", "runtime": {"state": "ready"}},
+      "config_dir": "/Users/you/.claudexor",
+      "unified_accounts": true,
+      "reads": {"catalog": "ok", "accounts": "ok", "quota": "ok"},
+      "read_errors": {},
+      "harnesses": [
+        {"id": "codex", "display_name": "Codex", "status": "ok", "enabled": true},
+        {"id": "claude", "display_name": "Claude Code", "status": "ok", "enabled": true},
+        {"id": "cursor", "display_name": "Cursor", "status": "ok", "enabled": true},
+        {"id": "agy", "display_name": "Antigravity", "status": "ok", "enabled": true}
+      ],
+      "profiles": {
+        "profiles": [
+          {
+            "profile": {
+              "harness_id": "codex",
+              "profile_id": "personal",
+              "display_name": "alex@example.com",
+              "credential_kind": "config_dir_login",
+              "enabled": true
+            },
+            "status": {
+              "harness_id": "codex",
+              "profile_id": "personal",
+              "verification": "passed",
+              "verification_source": "vendor",
+              "availability": "available",
+              "last_verified_at": "2026-12-16T08:00:00Z"
+            },
+            "identity": {"email": "alex@example.com", "plan": "pro"}
+          },
+          {
+            "profile": {"harness_id": "codex", "profile_id": "work", "display_name": "work@acme.example", "credential_kind": "config_dir_login", "enabled": true},
+            "status": {
+              "harness_id": "codex",
+              "profile_id": "work",
+              "verification": "passed",
+              "verification_source": "vendor",
+              "availability": "available",
+              "last_verified_at": "2026-12-16T08:00:00Z"
+            },
+            "identity": {"email": "work@acme.example", "plan": "team"}
+          },
+          {
+            "profile": {
+              "harness_id": "claude",
+              "profile_id": "personal",
+              "display_name": "alex@example.com",
+              "credential_kind": "config_dir_login",
+              "enabled": true
+            },
+            "status": {
+              "harness_id": "claude",
+              "profile_id": "personal",
+              "verification": "passed",
+              "verification_source": "vendor",
+              "availability": "available",
+              "last_verified_at": "2026-12-16T08:00:00Z"
+            },
+            "identity": {"email": "alex@example.com", "plan": "max"}
+          },
+          {
+            "profile": {
+              "harness_id": "cursor",
+              "profile_id": "personal",
+              "display_name": "alex@example.com",
+              "credential_kind": "config_dir_login",
+              "enabled": true
+            },
+            "status": {
+              "harness_id": "cursor",
+              "profile_id": "personal",
+              "verification": "passed",
+              "verification_source": "vendor",
+              "availability": "available",
+              "last_verified_at": "2026-12-16T08:00:00Z"
+            },
+            "identity": {"email": "alex@example.com", "plan": "pro"}
+          },
+          {
+            "profile": {
+              "harness_id": "agy",
+              "profile_id": "personal",
+              "display_name": "alex@example.com",
+              "credential_kind": "config_dir_login",
+              "enabled": true
+            },
+            "status": {
+              "harness_id": "agy",
+              "profile_id": "personal",
+              "verification": "passed",
+              "verification_source": "vendor",
+              "availability": "available",
+              "last_verified_at": "2026-12-16T08:00:00Z"
+            },
+            "identity": {"email": "alex@example.com", "plan": "pro"}
+          }
+        ],
+        "harnessAccounts": [],
+        "accountPools": []
+      },
+      "quota": [
+        {
+          "subject": {"harness": "codex", "subject_id": "personal"},
+          "freshness": "fresh",
+          "observed_at": "2026-12-16T08:18:00Z",
+          "constraints": [
+            {"id": "5h", "label": "5-hour", "window_seconds": 18000, "used_ratio": 0.34, "resets_at": "2026-12-16T11:40:00Z"},
+            {"id": "week", "label": "Weekly", "window_seconds": 604800, "used_ratio": 0.41, "resets_at": "2026-12-19T09:00:00Z"}
+          ]
+        },
+        {
+          "subject": {"harness": "codex", "subject_id": "work"},
+          "freshness": "fresh",
+          "observed_at": "2026-12-16T08:18:00Z",
+          "constraints": [
+            {"id": "5h", "label": "5-hour", "window_seconds": 18000, "used_ratio": 0.12, "resets_at": "2026-12-16T11:40:00Z"},
+            {"id": "week", "label": "Weekly", "window_seconds": 604800, "used_ratio": 0.08, "resets_at": "2026-12-19T09:00:00Z"}
+          ]
+        },
+        {
+          "subject": {"harness": "claude", "subject_id": "personal"},
+          "freshness": "fresh",
+          "observed_at": "2026-12-16T08:18:00Z",
+          "constraints": [
+            {"id": "5h", "label": "5-hour", "window_seconds": 18000, "used_ratio": 0.52, "resets_at": "2026-12-16T11:40:00Z"},
+            {"id": "week", "label": "Weekly", "window_seconds": 604800, "used_ratio": 0.27, "resets_at": "2026-12-19T09:00:00Z"}
+          ]
+        },
+        {
+          "subject": {"harness": "cursor", "subject_id": "personal"},
+          "freshness": "fresh",
+          "observed_at": "2026-12-16T08:18:00Z",
+          "constraints": [{"id": "5h", "label": "5-hour", "window_seconds": 18000, "used_ratio": 0.18, "resets_at": "2026-12-16T11:40:00Z"}]
+        },
+        {
+          "subject": {"harness": "agy", "subject_id": "personal"},
+          "freshness": "fresh",
+          "observed_at": "2026-12-16T08:18:00Z",
+          "constraints": [{"id": "5h", "label": "5-hour", "window_seconds": 18000, "used_ratio": 0.09, "resets_at": "2026-12-16T11:40:00Z"}]
+        }
+      ],
+      "quota_absences": [],
+      "resource_capabilities_read": "ok",
+      "resource_capabilities": {}
+    },
+    "/api/desktop/autostart": {"state": "on"},
+    "/api/desktop/background": {"state": "on"},
+    "/api/engine-connections": {},
+    "/api/extensions": {
+      "skills": [
+        {
+          "name": "telegram",
+          "title": "Telegram",
+          "type": "extension",
+          "version": "1.6.14",
+          "description": "Owner-only Telegram text bridge and Mini App gateway for the existing Ouroboros interface.",
+          "enabled": true,
+          "source": "native",
+          "permissions": ["net", "inject_chat"],
+          "installed_at": "2026-12-12T10:00:00Z",
+          "content_hash": "b42745e0302a9acf827e7499ff12486e1473ef092f8f0d4c3b08da659522344c",
+          "removal": "uninstall",
+          "payload_root": "skills/native/telegram",
+          "review_status": "pending",
+          "review_stale": false,
+          "review_gate": {"executable_review": true, "blocking_reason": "trusted_source", "preflight_failed": false, "preflight_failed_stale": false},
+          "executable_review": true,
+          "live_loaded": true,
+          "dispatch_live": true,
+          "live_reason": "ready",
+          "grants": {"all_granted": true, "requested_keys": ["TELEGRAM_BOT_TOKEN"], "granted_keys": ["TELEGRAM_BOT_TOKEN"], "missing_keys": []},
+          "category": ["messaging"],
+          "install": {
+            "source": {"id": "builtin", "kind": "builtin", "name": "Built in"},
+            "official": true,
+            "release": {"version": "1.6.14", "digest": "b42745e0302a9acf827e7499ff12486e1473ef092f8f0d4c3b08da659522344c"},
+            "basis": "trusted",
+            "modified": false,
+            "turn_on_when_ready": true,
+            "installed_by": "owner",
+            "update_available": null,
+            "withdrawn": null,
+            "left_source": false,
+            "installed_at": "2026-12-12T10:00:00Z"
+          }
+        },
+        {
+          "name": "unix_computer_use",
+          "title": "Computer control",
+          "type": "extension",
+          "version": "1.3.2",
+          "description": "See the screen, click and type on this Mac when a task needs an app with no API.",
+          "enabled": true,
+          "source": "native",
+          "permissions": ["tool", "subprocess"],
+          "installed_at": "2026-12-09T10:00:00Z",
+          "content_hash": "996b3ad98ef6fba06602d8dc775bda55a216b8ddd49bdcd69529878a8c940022",
+          "removal": "uninstall",
+          "payload_root": "skills/native/unix_computer_use",
+          "review_status": "pending",
+          "review_stale": false,
+          "review_gate": {"executable_review": true, "blocking_reason": "trusted_source", "preflight_failed": false, "preflight_failed_stale": false},
+          "executable_review": true,
+          "live_loaded": true,
+          "dispatch_live": true,
+          "live_reason": "ready",
+          "grants": {"all_granted": true},
+          "category": ["computer"],
+          "install": {
+            "source": {"id": "builtin", "kind": "builtin", "name": "Built in"},
+            "official": true,
+            "release": {"version": "1.3.2", "digest": "996b3ad98ef6fba06602d8dc775bda55a216b8ddd49bdcd69529878a8c940022"},
+            "basis": "trusted",
+            "modified": false,
+            "turn_on_when_ready": true,
+            "installed_by": "owner",
+            "update_available": null,
+            "withdrawn": null,
+            "left_source": false,
+            "installed_at": "2026-12-09T10:00:00Z"
+          }
+        },
+        {
+          "name": "desktop_agents",
+          "title": "Desktop agents",
+          "type": "extension",
+          "version": "1.1.2",
+          "description": "Find your Claude Code, Codex, Cursor and Antigravity chats, read them and bring an answer back.",
+          "enabled": true,
+          "source": "native",
+          "permissions": ["tool", "subprocess", "net", "fs"],
+          "installed_at": "2026-12-06T10:00:00Z",
+          "content_hash": "a0a4b8895b8f3d0f38613cefc5ac12dd493a465114b97d3ba6bc530357a7fa08",
+          "removal": "uninstall",
+          "payload_root": "skills/native/desktop_agents",
+          "review_status": "pending",
+          "review_stale": false,
+          "review_gate": {"executable_review": true, "blocking_reason": "trusted_source", "preflight_failed": false, "preflight_failed_stale": false},
+          "executable_review": true,
+          "live_loaded": true,
+          "dispatch_live": true,
+          "live_reason": "ready",
+          "grants": {"all_granted": true},
+          "category": ["ouroboros"],
+          "install": {
+            "source": {"id": "builtin", "kind": "builtin", "name": "Built in"},
+            "official": true,
+            "release": {"version": "1.1.2", "digest": "a0a4b8895b8f3d0f38613cefc5ac12dd493a465114b97d3ba6bc530357a7fa08"},
+            "basis": "trusted",
+            "modified": false,
+            "turn_on_when_ready": true,
+            "installed_by": "owner",
+            "update_available": null,
+            "withdrawn": null,
+            "left_source": false,
+            "installed_at": "2026-12-06T10:00:00Z"
+          }
+        },
+        {
+          "name": "live_conversation",
+          "title": "Voice calls",
+          "type": "extension",
+          "version": "0.1.63",
+          "description": "Talk with Ouroboros using this room’s ordinary memory, tools and controls.",
+          "enabled": true,
+          "source": "native",
+          "permissions": ["route", "widget"],
+          "installed_at": "2026-11-28T10:00:00Z",
+          "content_hash": "00b811f6e86d1b12eafd7dd309989556e52c3d2d14424fe93e5a6968620980fe",
+          "removal": "uninstall",
+          "payload_root": "skills/native/live_conversation",
+          "review_status": "pending",
+          "review_stale": false,
+          "review_gate": {"executable_review": true, "blocking_reason": "trusted_source", "preflight_failed": false, "preflight_failed_stale": false},
+          "executable_review": true,
+          "live_loaded": true,
+          "dispatch_live": true,
+          "live_reason": "ready",
+          "grants": {"all_granted": true},
+          "category": ["messaging"],
+          "install": {
+            "source": {"id": "builtin", "kind": "builtin", "name": "Built in"},
+            "official": true,
+            "release": {"version": "0.1.63", "digest": "00b811f6e86d1b12eafd7dd309989556e52c3d2d14424fe93e5a6968620980fe"},
+            "basis": "trusted",
+            "modified": false,
+            "turn_on_when_ready": true,
+            "installed_by": "owner",
+            "update_available": null,
+            "withdrawn": null,
+            "left_source": false,
+            "installed_at": "2026-11-28T10:00:00Z"
+          }
+        },
+        {
+          "name": "gemini_live",
+          "title": "Gemini voice",
+          "type": "extension",
+          "version": "0.1.29",
+          "description": "Gemini native Live audio and image provider for voice calls.",
+          "enabled": true,
+          "source": "native",
+          "permissions": ["net", "read_settings"],
+          "installed_at": "2026-11-26T10:00:00Z",
+          "content_hash": "8ae035ba842c6949d0cb8c91ddf2abdf60740238743530306ff1d156547de3bc",
+          "removal": "uninstall",
+          "payload_root": "skills/native/gemini_live",
+          "review_status": "pending",
+          "review_stale": false,
+          "review_gate": {"executable_review": true, "blocking_reason": "trusted_source", "preflight_failed": false, "preflight_failed_stale": false},
+          "executable_review": true,
+          "live_loaded": true,
+          "dispatch_live": true,
+          "live_reason": "ready",
+          "grants": {"all_granted": true, "requested_keys": ["GEMINI_API_KEY"], "granted_keys": ["GEMINI_API_KEY"], "missing_keys": []},
+          "category": ["media"],
+          "install": {
+            "source": {"id": "builtin", "kind": "builtin", "name": "Built in"},
+            "official": true,
+            "release": {"version": "0.1.29", "digest": "8ae035ba842c6949d0cb8c91ddf2abdf60740238743530306ff1d156547de3bc"},
+            "basis": "trusted",
+            "modified": false,
+            "turn_on_when_ready": true,
+            "installed_by": "owner",
+            "update_available": null,
+            "withdrawn": null,
+            "left_source": false,
+            "installed_at": "2026-11-26T10:00:00Z"
+          }
+        },
+        {
+          "name": "ui_design",
+          "title": "Design help",
+          "type": "instruction",
+          "version": "2.0.12",
+          "description": "How to make a screen or a page that looks good and is easy to read.",
+          "enabled": true,
+          "source": "native",
+          "permissions": [],
+          "installed_at": "2026-11-24T10:00:00Z",
+          "content_hash": "9305f700331bae44c21753c0ea67150adf2c79447f36372f8e7b8444eb8ba4b3",
+          "removal": "uninstall",
+          "payload_root": "skills/native/ui_design",
+          "review_status": "pending",
+          "review_stale": false,
+          "review_gate": {"executable_review": true, "blocking_reason": "trusted_source", "preflight_failed": false, "preflight_failed_stale": false},
+          "executable_review": true,
+          "live_loaded": false,
+          "dispatch_live": false,
+          "live_reason": "ready",
+          "grants": {"all_granted": true},
+          "category": ["writing"],
+          "install": {
+            "source": {"id": "builtin", "kind": "builtin", "name": "Built in"},
+            "official": true,
+            "release": {"version": "2.0.12", "digest": "9305f700331bae44c21753c0ea67150adf2c79447f36372f8e7b8444eb8ba4b3"},
+            "basis": "trusted",
+            "modified": false,
+            "turn_on_when_ready": true,
+            "installed_by": "owner",
+            "update_available": null,
+            "withdrawn": null,
+            "left_source": false,
+            "installed_at": "2026-11-24T10:00:00Z"
+          }
+        },
+        {
+          "name": "consilium",
+          "title": "Council",
+          "type": "instruction",
+          "version": "1.0.0",
+          "description": "Asks other minds what is worth doing, and how: design, a text, research, any decision.",
+          "enabled": true,
+          "source": "native",
+          "permissions": [],
+          "installed_at": "2026-11-22T10:00:00Z",
+          "content_hash": "f1d4d9af187b093df30f3f3f20095b4ed5bcc322a4fd5ba4c3b9fd379e532ccf",
+          "removal": "uninstall",
+          "payload_root": "skills/native/consilium",
+          "review_status": "pending",
+          "review_stale": false,
+          "review_gate": {"executable_review": true, "blocking_reason": "trusted_source", "preflight_failed": false, "preflight_failed_stale": false},
+          "executable_review": true,
+          "live_loaded": false,
+          "dispatch_live": false,
+          "live_reason": "ready",
+          "grants": {"all_granted": true},
+          "category": ["writing"],
+          "install": {
+            "source": {"id": "builtin", "kind": "builtin", "name": "Built in"},
+            "official": true,
+            "release": {"version": "1.0.0", "digest": "f1d4d9af187b093df30f3f3f20095b4ed5bcc322a4fd5ba4c3b9fd379e532ccf"},
+            "basis": "trusted",
+            "modified": false,
+            "turn_on_when_ready": true,
+            "installed_by": "owner",
+            "update_available": null,
+            "withdrawn": null,
+            "left_source": false,
+            "installed_at": "2026-11-22T10:00:00Z"
+          }
+        },
+        {
+          "name": "memory_atlas",
+          "title": "Memory Atlas",
+          "type": "extension",
+          "version": "1.2.0",
+          "description": "A map of what Ouroboros remembers: topics, people and how they connect.",
+          "enabled": true,
+          "source": "ouroboroshub",
+          "permissions": ["widget"],
+          "installed_at": "2026-11-20T10:00:00Z",
+          "content_hash": "79db95d5d2066d4ee837af37f6cab240deef695199fa3a2e69fe17ee7c45285e",
+          "removal": "uninstall",
+          "payload_root": "skills/ouroboroshub/memory_atlas",
+          "review_status": "pending",
+          "review_stale": false,
+          "review_gate": {"executable_review": true, "blocking_reason": "trusted_source", "preflight_failed": false, "preflight_failed_stale": false},
+          "executable_review": true,
+          "live_loaded": true,
+          "dispatch_live": true,
+          "live_reason": "ready",
+          "grants": {"all_granted": true},
+          "category": ["ouroboros"],
+          "install": {
+            "source": {"id": "ouroboros", "kind": "hub", "name": "Ouroboros"},
+            "official": true,
+            "release": {"version": "1.2.0", "digest": "79db95d5d2066d4ee837af37f6cab240deef695199fa3a2e69fe17ee7c45285e"},
+            "basis": "trusted",
+            "modified": false,
+            "turn_on_when_ready": true,
+            "installed_by": "owner",
+            "update_available": null,
+            "withdrawn": null,
+            "left_source": false,
+            "installed_at": "2026-11-20T10:00:00Z"
+          }
+        },
+        {
+          "name": "pdf_tools",
+          "title": "PDF",
+          "type": "script",
+          "version": "2.1.0",
+          "description": "Read, merge, split and make PDF files.",
+          "enabled": true,
+          "source": "ouroboroshub",
+          "permissions": ["tool", "fs"],
+          "installed_at": "2026-11-18T10:00:00Z",
+          "content_hash": "7f53744bca0cbae1df9df4d635f148804258d17875117694a2554b062e8a9379",
+          "removal": "uninstall",
+          "payload_root": "skills/ouroboroshub/pdf_tools",
+          "review_status": "pending",
+          "review_stale": false,
+          "review_gate": {"executable_review": true, "blocking_reason": "trusted_source", "preflight_failed": false, "preflight_failed_stale": false},
+          "executable_review": true,
+          "live_loaded": false,
+          "dispatch_live": false,
+          "live_reason": "ready",
+          "grants": {"all_granted": true},
+          "category": ["documents"],
+          "install": {
+            "source": {"id": "ouroboros", "kind": "hub", "name": "Ouroboros"},
+            "official": true,
+            "release": {"version": "2.1.0", "digest": "7f53744bca0cbae1df9df4d635f148804258d17875117694a2554b062e8a9379"},
+            "basis": "trusted",
+            "modified": false,
+            "turn_on_when_ready": true,
+            "installed_by": "owner",
+            "update_available": null,
+            "withdrawn": null,
+            "left_source": false,
+            "installed_at": "2026-11-18T10:00:00Z"
+          }
+        },
+        {
+          "name": "docx_tools",
+          "title": "Word",
+          "type": "script",
+          "version": "1.4.0",
+          "description": "Write and edit Word documents with headings, tables and tracked changes.",
+          "enabled": true,
+          "source": "ouroboroshub",
+          "permissions": ["tool", "fs"],
+          "installed_at": "2026-11-16T10:00:00Z",
+          "content_hash": "1f4a7e338cb742c9e9ac0f7f571130dde3f093b8ebe7d3a7aa1b306642f0fbb2",
+          "removal": "uninstall",
+          "payload_root": "skills/ouroboroshub/docx_tools",
+          "review_status": "pending",
+          "review_stale": false,
+          "review_gate": {"executable_review": true, "blocking_reason": "trusted_source", "preflight_failed": false, "preflight_failed_stale": false},
+          "executable_review": true,
+          "live_loaded": false,
+          "dispatch_live": false,
+          "live_reason": "ready",
+          "grants": {"all_granted": true},
+          "category": ["documents"],
+          "install": {
+            "source": {"id": "ouroboros", "kind": "hub", "name": "Ouroboros"},
+            "official": true,
+            "release": {"version": "1.4.0", "digest": "1f4a7e338cb742c9e9ac0f7f571130dde3f093b8ebe7d3a7aa1b306642f0fbb2"},
+            "basis": "trusted",
+            "modified": false,
+            "turn_on_when_ready": true,
+            "installed_by": "owner",
+            "update_available": null,
+            "withdrawn": null,
+            "left_source": false,
+            "installed_at": "2026-11-16T10:00:00Z"
+          }
+        },
+        {
+          "name": "weather",
+          "title": "Weather",
+          "type": "extension",
+          "version": "0.3.2",
+          "description": "Current conditions and a compact forecast for your city, no API key needed.",
+          "enabled": false,
+          "source": "ouroboroshub",
+          "permissions": ["net", "widget", "route"],
+          "installed_at": "2026-11-14T10:00:00Z",
+          "content_hash": "07fc6afa2e7c1a45a727b1865207f40d1c7b1d41e8ebc39fbb4765f5474f997b",
+          "removal": "uninstall",
+          "payload_root": "skills/ouroboroshub/weather",
+          "review_status": "pending",
+          "review_stale": false,
+          "review_gate": {"executable_review": true, "blocking_reason": "trusted_source", "preflight_failed": false, "preflight_failed_stale": false},
+          "executable_review": true,
+          "live_loaded": false,
+          "dispatch_live": false,
+          "live_reason": "",
+          "grants": {"all_granted": true},
+          "category": ["city"],
+          "install": {
+            "source": {"id": "ouroboros", "kind": "hub", "name": "Ouroboros"},
+            "official": true,
+            "release": {"version": "0.3.2", "digest": "07fc6afa2e7c1a45a727b1865207f40d1c7b1d41e8ebc39fbb4765f5474f997b"},
+            "basis": "trusted",
+            "modified": false,
+            "turn_on_when_ready": false,
+            "installed_by": "owner",
+            "update_available": null,
+            "withdrawn": null,
+            "left_source": false,
+            "installed_at": "2026-11-14T10:00:00Z"
+          }
+        }
+      ],
+      "live": {
+        "ui_tabs": [{"skill": "memory_atlas"}, {"skill": "live_conversation"}],
+        "settings_sections": [
+          {"skill": "telegram", "key": "telegram:main", "title": "Telegram"},
+          {
+            "skill": "live_conversation",
+            "key": "live_conversation:conversation",
+            "title": "Calls (beta)",
+            "render": {
+              "components": [
+                {
+                  "type": "form",
+                  "id": "call",
+                  "route": "config",
+                  "fields": [
+                    {"name": "enabled", "type": "checkbox", "label": "Calls (beta)"},
+                    {
+                      "name": "provider",
+                      "type": "select",
+                      "label": "Engine",
+                      "options": [{"value": "gemini_live:gemini", "label": "Gemini · Google"}]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "/api/extensions/telegram-bot/owner_bot_status": {"v": 1, "enabled": false, "reason": "feed_off", "connect": null},
+    "/api/extensions/telegram-bot/status": {},
+    "/api/files/list": {},
+    "/api/health": {"app_version": "{version}", "runtime_version": "{version}"},
+    "/api/mcp/status": {
+      "enabled": true,
+      "sdk_available": true,
+      "weights": {"map_tokens": 520, "schema_tokens_from_task_start": 0},
+      "servers": [
+        {
+          "id": "linear",
+          "enabled": true,
+          "configured_count": 1,
+          "tool_count": 6,
+          "tools": [
+            {"name": "list_issues", "description": "List issues in a team or project."},
+            {"name": "create_issue", "description": "Create a new issue."},
+            {"name": "update_issue", "description": "Change an issue’s state, owner or text."},
+            {"name": "search_documents", "description": "Search project documents."},
+            {"name": "list_projects", "description": "List projects."},
+            {"name": "create_comment", "description": "Comment on an issue."}
+          ],
+          "listed_at": "2026-12-16T08:02:00Z",
+          "latest_attempt": {"ok": true, "partial": false, "at": "2026-12-16T08:02:00Z"},
+          "last_error": "",
+          "schema_tokens": 3400,
+          "sign_in": {"state": "signed_in", "reason": ""}
+        },
+        {
+          "id": "notion",
+          "enabled": true,
+          "configured_count": 1,
+          "tool_count": 4,
+          "tools": [
+            {"name": "search", "description": "Search pages and databases."},
+            {"name": "fetch", "description": "Read one page."},
+            {"name": "create_pages", "description": "Create pages."},
+            {"name": "update_page", "description": "Change a page."}
+          ],
+          "listed_at": "2026-12-16T08:02:00Z",
+          "latest_attempt": {"ok": true, "partial": false, "at": "2026-12-16T08:02:00Z"},
+          "last_error": "",
+          "schema_tokens": 2100,
+          "sign_in": {"state": "signed_in", "reason": ""}
+        }
+      ]
+    },
+    "/api/onboarding": null,
+    "/api/places": {"places": [{"place_id": "pl0"}, {"place_id": "pl1"}, {"place_id": "pl2"}]},
+    "/api/schedules": {
+      "tasks": [
+        {
+          "id": "cron-0",
+          "display_name": {"ru": "Дайджест недели", "en": "Weekly digest"},
+          "enabled": true,
+          "timezone": {"ru": "Europe/Moscow", "en": "Europe/London"},
+          "trigger": {"type": "cron", "expr": "0 9 * * 5"},
+          "task": {"text": {"ru": "Дайджест недели", "en": "Weekly digest"}},
+          "next_run_at": {"ru": "2026-12-18T06:00:00Z", "en": "2026-12-18T09:00:00Z"},
+          "followup_wait": "",
+          "relation": "independent",
+          "requires_consciousness": false,
+          "kind": "task",
+          "author": "owner",
+          "destination": {"chat_id": 1, "project_id": ""},
+          "cadence": "Fridays at 09:00",
+          "waiting_detail": {"reason": "", "detail": "", "followup_wait": ""},
+          "assignment_revision": "r1",
+          "status": "scheduled",
+          "followup_hold": null,
+          "billing_group": null,
+          "deadline_at": ""
+        },
+        {
+          "id": "cron-1",
+          "display_name": {"ru": "Утренняя сводка", "en": "Morning summary"},
+          "enabled": true,
+          "timezone": {"ru": "Europe/Moscow", "en": "Europe/London"},
+          "trigger": {"type": "cron", "expr": "0 8 * * *"},
+          "task": {"text": {"ru": "Утренняя сводка", "en": "Morning summary"}},
+          "next_run_at": {"ru": "2026-12-17T05:00:00Z", "en": "2026-12-17T08:00:00Z"},
+          "followup_wait": "",
+          "relation": "independent",
+          "requires_consciousness": false,
+          "kind": "task",
+          "author": "owner",
+          "destination": {"chat_id": 1, "project_id": ""},
+          "cadence": "Daily at 08:00",
+          "waiting_detail": {"reason": "", "detail": "", "followup_wait": ""},
+          "assignment_revision": "r1",
+          "status": "scheduled",
+          "followup_hold": null,
+          "billing_group": null,
+          "deadline_at": ""
+        },
+        {
+          "id": "cron-2",
+          "display_name": {"ru": "Проверка бэкапа сервера", "en": "Home server backup check"},
+          "enabled": true,
+          "timezone": {"ru": "Europe/Moscow", "en": "Europe/London"},
+          "trigger": {"type": "cron", "expr": "0 3 * * *"},
+          "task": {"text": {"ru": "Проверка бэкапа сервера", "en": "Home server backup check"}},
+          "next_run_at": {"ru": "2026-12-17T00:00:00Z", "en": "2026-12-17T03:00:00Z"},
+          "followup_wait": "",
+          "relation": "independent",
+          "requires_consciousness": false,
+          "kind": "task",
+          "author": "owner",
+          "destination": {"chat_id": 1, "project_id": ""},
+          "cadence": "Daily at 03:00",
+          "waiting_detail": {"reason": "", "detail": "", "followup_wait": ""},
+          "assignment_revision": "r1",
+          "status": "scheduled",
+          "followup_hold": null,
+          "billing_group": null,
+          "deadline_at": ""
+        }
+      ]
+    },
+    "/api/services/kept": {"services": [], "complete": true},
+    "/api/settings": {
+      "OPENROUTER_API_KEY": "••••••••",
+      "GITHUB_TOKEN": "",
+      "GITHUB_REPO": "",
+      "OUROBOROS_MODEL": "claudexor::codex=gpt-6.3-astra",
+      "OUROBOROS_MODEL_LIGHT": "claudexor::codex=gpt-6.2-sol",
+      "OUROBOROS_MODEL_SAFETY": "openrouter::anthropic/claude-sonnet-5-6",
+      "OUROBOROS_MODEL_VISION": "openrouter::google/gemini-4-neon",
+      "OUROBOROS_MODEL_CONSCIOUSNESS": "",
+      "OUROBOROS_MODEL_FALLBACKS": "claudexor::codex=gpt-6.2-sol,openrouter::anthropic/claude-opus-5-6",
+      "OUROBOROS_MODEL_ACCOUNTS": "{}",
+      "OUROBOROS_SUBAGENTS": {
+        "enabled": true,
+        "items": [
+          {
+            "subagent_id": "codex-builder",
+            "recommended_use": {"ru": "Пишет и переделывает код в репозитории.", "en": "Builds and refactors in the repository."},
+            "route": {"kind": "agent_session", "target_id": "codex=gpt-6.3-astra"},
+            "effort": "high",
+            "enabled": true
+          },
+          {
+            "subagent_id": "claude-critic",
+            "recommended_use": {"ru": "Второе мнение по дизайну и сложным багам.", "en": "Second opinion on design and hard bugs."},
+            "route": {"kind": "agent_session", "target_id": "claude=claude-opus-5-6"},
+            "effort": "high",
+            "enabled": true,
+            "review_eligible": true
+          },
+          {
+            "subagent_id": "cursor-hand",
+            "recommended_use": {"ru": "Быстрые правки и работа над интерфейсом.", "en": "Fast edits and interface work."},
+            "route": {"kind": "agent_session", "target_id": "cursor=grok-4.7"},
+            "effort": "medium",
+            "enabled": true
+          },
+          {
+            "subagent_id": "agy-reader",
+            "recommended_use": {"ru": "Длинный контекст: большие файлы и видео.", "en": "Long context: big files and video."},
+            "route": {"kind": "agent_session", "target_id": "agy=gemini-4-neon"},
+            "effort": "medium",
+            "enabled": true
+          },
+          {
+            "subagent_id": "scout",
+            "recommended_use": {"ru": "Дешёвый поиск и краткие выжимки.", "en": "Cheap searches and summaries."},
+            "route": {"kind": "api_model", "target_id": "openrouter::anthropic/claude-sonnet-5-6"},
+            "effort": "low",
+            "enabled": true
+          },
+          {
+            "subagent_id": "reviewer",
+            "recommended_use": {"ru": "Читает готовую работу раньше тебя.", "en": "Reads finished work before it reaches you."},
+            "route": {"kind": "api_model", "target_id": "openrouter::openai/gpt-6.2-sol"},
+            "effort": "medium",
+            "enabled": true,
+            "review_eligible": true,
+            "delivery": "packet"
+          }
+        ]
+      },
+      "OUROBOROS_CONNECTIONS": [],
+      "OUROBOROS_IMAGE_INPUT_MODE": "auto",
+      "OUROBOROS_RUNTIME_MODE": "advanced",
+      "OUROBOROS_SAFETY_MODE": "light",
+      "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "full",
+      "OUROBOROS_TASK_REVIEW_MODE": "auto",
+      "OUROBOROS_REVIEW_MAX_CYCLES": "3",
+      "OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS": true,
+      "OUROBOROS_SAFETY_OWNER_RULES": {
+        "ru": "Не отправляй письма и сообщения от моего имени без моего «да». Ничего не удаляй без вопроса.",
+        "en": "Never send mail or messages in my name without my yes. Ask before you delete anything."
+      },
+      "OUROBOROS_SERVER_HOST": "127.0.0.1",
+      "OUROBOROS_NETWORK_PASSWORD": "",
+      "OUROBOROS_DESKTOP_KEEP_RUNNING": true,
+      "TOTAL_BUDGET": 200,
+      "OUROBOROS_PER_TASK_COST_USD": 50,
+      "_meta": {
+        "setup_contract": {
+          "budgetFields": [
+            {
+              "min": "0.01",
+              "note": "Spending limits use known spend only: confirmed and estimated prices count toward the applicable limit; known $0 local calls are priced at $0 and do not use the limit. Unpriced calls stay without a price and are not counted as $0: they add nothing to known spend, so unpriced spending alone never triggers a limit. Open reservations and unresolved charges are not counted as spending. The Total Budget covers all work: once known spend reaches it, new paid calls are refused, API calls with an unknown price included (a call that sends an image or other media to a model whose tariff charges media separately among them), while known $0 calls and subscription or local calls on a route that has charged nothing continue; a route whose receipt shows a charge is refused from its next call, so a tariff that turns paid overshoots by one call. The Per-task Cost Cap covers one task's whole tree, subagents included: once that tree's known spend reaches it, every new model call of the tree is refused, known $0 and unpriced calls included. A resumable task pauses with its work saved; without a continuation it ends budget-exhausted. Calls already in flight settle normally and can overshoot the limit. Raising the cap does not resume a paused task; it must be resumed explicitly.",
+              "stateKey": "totalBudget",
+              "step": "any"
+            },
+            {
+              "min": "0.01",
+              "note": "Spending limits use known spend only: confirmed and estimated prices count toward the applicable limit; known $0 local calls are priced at $0 and do not use the limit. Unpriced calls stay without a price and are not counted as $0: they add nothing to known spend, so unpriced spending alone never triggers a limit. Open reservations and unresolved charges are not counted as spending. The Total Budget covers all work: once known spend reaches it, new paid calls are refused, API calls with an unknown price included (a call that sends an image or other media to a model whose tariff charges media separately among them), while known $0 calls and subscription or local calls on a route that has charged nothing continue; a route whose receipt shows a charge is refused from its next call, so a tariff that turns paid overshoots by one call. The Per-task Cost Cap covers one task's whole tree, subagents included: once that tree's known spend reaches it, every new model call of the tree is refused, known $0 and unpriced calls included. A resumable task pauses with its work saved; without a continuation it ends budget-exhausted. Calls already in flight settle normally and can overshoot the limit. Raising the cap does not resume a paused task; it must be resumed explicitly.",
+              "stateKey": "perTaskCostUsd",
+              "step": "any"
+            }
+          ],
+          "hostMode": "desktop",
+          "localRoutingModes": [{}, {}, {}],
+          "modelSlots": [
+            {"label": "Main Model", "settingKey": "OUROBOROS_MODEL", "settingsToggleId": "s-local-main", "slot": "main"},
+            {"label": "Light Model", "settingKey": "OUROBOROS_MODEL_LIGHT", "settingsToggleId": "s-local-light", "slot": "light"},
+            {"label": "Safety Supervisor", "settingKey": "OUROBOROS_MODEL_SAFETY", "settingsToggleId": "", "slot": "safety"},
+            {"label": "Vision Model", "settingKey": "OUROBOROS_MODEL_VISION", "settingsToggleId": "", "slot": "vision"},
+            {
+              "label": "Consciousness Model",
+              "settingKey": "OUROBOROS_MODEL_CONSCIOUSNESS",
+              "settingsToggleId": "s-local-consciousness",
+              "slot": "consciousness"
+            },
+            {"label": "Fallback Model", "settingKey": "OUROBOROS_MODEL_FALLBACKS", "settingsToggleId": "s-local-fallback", "slot": "fallback"}
+          ],
+          "nativeSessionAccountScope": "owned",
+          "providerFields": [{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}],
+          "providerProfiles": {
+            "aimlapi": {
+              "label": "AI/ML API",
+              "modelCopy": "AI/ML API-only setup detected. These defaults use anthropic/claude-sonnet-5.5 for main work and google/gemini-3.8-flash for the light lane.",
+              "providerCopy": "AI/ML API is present, so the next step prefills model ids from its catalog."
+            },
+            "anthropic": {
+              "label": "Anthropic",
+              "modelCopy": "Anthropic-only setup detected. These defaults are explicit and official.",
+              "providerCopy": "Anthropic is present, so the next step prefills Anthropic's own model ids."
+            },
+            "cloudru": {
+              "label": "Cloud.ru Foundation Models",
+              "modelCopy": "Cloud.ru-only setup detected. These defaults use Cloud.ru's own model ids.",
+              "providerCopy": "Cloud.ru is present, so the next step prefills Cloud.ru's own model ids."
+            },
+            "deepseek": {
+              "label": "DeepSeek",
+              "modelCopy": "DeepSeek-only setup detected. These defaults use deepseek-v4-pro for main work and deepseek-flash for the light lane.",
+              "providerCopy": "DeepSeek is present, so the next step prefills DeepSeek's own model ids."
+            },
+            "direct-multi": {
+              "label": "Direct multi-provider",
+              "modelCopy": "Multiple direct providers are configured. Start here, then split model slots across them if you want.",
+              "providerCopy": "Multiple direct providers are present, so the next step keeps your model values editable without forcing one provider family."
+            },
+            "gigachat": {
+              "label": "GigaChat",
+              "modelCopy": "GigaChat-only setup detected. These defaults use GigaChat's own model ids.",
+              "providerCopy": "GigaChat is present, so the next step prefills GigaChat's own model ids."
+            },
+            "local": {
+              "label": "Local-first",
+              "modelCopy": "Local-only setup detected. Review the model values and local routing before launch.",
+              "providerCopy": "No remote key is present yet, so local-only setup remains available below."
+            },
+            "minimax": {
+              "label": "MiniMax",
+              "modelCopy": "MiniMax-only setup detected. These defaults include MiniMax-M3 and MiniMax-M3.1-Flash.",
+              "providerCopy": "MiniMax is present, so the next step prefills MiniMax's own model ids."
+            },
+            "openai": {
+              "label": "OpenAI",
+              "modelCopy": "OpenAI-only setup detected. These defaults are explicit and official.",
+              "providerCopy": "OpenAI is present, so the next step prefills OpenAI's own model ids."
+            },
+            "openai-compatible": {
+              "label": "OpenAI-compatible endpoint",
+              "modelCopy": "OpenAI-compatible endpoint detected. Choose the OpenAI-compatible endpoint as the source and enter the model names your server exposes. The model list is whatever your server supports.",
+              "providerCopy": "An OpenAI-compatible base URL is configured. Enter the model names your server exposes in the next step."
+            },
+            "openrouter": {
+              "label": "OpenRouter",
+              "modelCopy": "OpenRouter-style routing remains active. OpenRouter stays the source for ids such as openai/gpt-5.6-terra or anthropic/claude-sonnet-5.",
+              "providerCopy": "OpenRouter is present, so the next step keeps router-style defaults while still saving any extra direct keys you paste here."
+            },
+            "zai": {
+              "label": "Z.ai (GLM)",
+              "modelCopy": "Z.ai-only setup detected. These defaults use glm-5.3 for main work and glm-5.3-flash for the light lane. The plan setting selects the pay-as-you-go or Coding Plan endpoint.",
+              "providerCopy": "Z.ai is present, so the next step prefills Z.ai's own GLM model ids."
+            }
+          },
+          "runtimeModes": [{}, {}, {}, {}],
+          "scopedModelCatalogs": true,
+          "steps": [{}, {}, {}, {}, {}, {}, {}],
+          "subscriptionFields": [{}, {}],
+          "version": 1
+        },
+        "reachability": "loopback_only",
+        "restart_state": {},
+        "custom_secret_keys": [],
+        "tokens": {},
+        "connections": [
+          {
+            "kind": "openrouter",
+            "name": "",
+            "builtin": true,
+            "configured": true,
+            "source": "settings",
+            "id": "openrouter",
+            "display": "OpenRouter",
+            "edit_revision": "openrouter#1",
+            "revision": "1"
+          },
+          {
+            "kind": "openai",
+            "name": "",
+            "builtin": true,
+            "configured": false,
+            "source": "none",
+            "id": "openai",
+            "display": "OpenAI",
+            "edit_revision": "openai#1",
+            "revision": "1"
+          },
+          {
+            "kind": "anthropic",
+            "name": "",
+            "builtin": true,
+            "configured": false,
+            "source": "none",
+            "id": "anthropic",
+            "display": "Anthropic",
+            "edit_revision": "anthropic#1",
+            "revision": "1"
+          },
+          {
+            "kind": "deepseek",
+            "name": "",
+            "builtin": true,
+            "configured": false,
+            "source": "none",
+            "id": "deepseek",
+            "display": "DeepSeek",
+            "edit_revision": "deepseek#1",
+            "revision": "1"
+          },
+          {
+            "kind": "zai",
+            "name": "",
+            "builtin": true,
+            "configured": false,
+            "source": "none",
+            "id": "zai",
+            "display": "Z.ai (GLM)",
+            "edit_revision": "zai#1",
+            "revision": "1"
+          },
+          {
+            "kind": "minimax",
+            "name": "",
+            "builtin": true,
+            "configured": false,
+            "source": "none",
+            "id": "minimax",
+            "display": "MiniMax",
+            "edit_revision": "minimax#1",
+            "revision": "1"
+          },
+          {
+            "kind": "cloudru",
+            "name": "",
+            "builtin": true,
+            "configured": false,
+            "source": "none",
+            "id": "cloudru",
+            "display": "Cloud.ru Foundation Models",
+            "edit_revision": "cloudru#1",
+            "revision": "1"
+          },
+          {
+            "kind": "gigachat",
+            "name": "",
+            "builtin": true,
+            "configured": false,
+            "source": "none",
+            "id": "gigachat",
+            "display": "GigaChat",
+            "edit_revision": "gigachat#1",
+            "revision": "1"
+          },
+          {
+            "kind": "openai-compatible",
+            "name": "",
+            "builtin": true,
+            "configured": false,
+            "source": "none",
+            "id": "openai-compatible",
+            "display": "OpenAI-compatible endpoint",
+            "edit_revision": "openai-compatible#1",
+            "revision": "1"
+          }
+        ],
+        "policy_state": {
+          "access": {"current_process": "advanced", "restart_required": false},
+          "supervisor": {"next_task": "light", "source": "saved"},
+          "consciousness_supervisor": {"next_task": "full", "source": "saved"}
+        }
+      }
+    },
+    "/api/sign-in/status": {"ok": true, "services": []},
+    "/api/skill-sources": {
+      "sources": [
+        {"id": "builtin", "name": "Built in", "kind": "builtin", "trust": "trusted", "confirmed": true},
+        {"id": "ouroboros", "name": "Ouroboros", "kind": "hub", "trust": "trusted", "confirmed": true},
+        {"id": "clawhub", "name": "ClawHub", "kind": "registry", "trust": "review", "confirmed": true}
+      ],
+      "problem": "",
+      "suggestions": []
+    },
+    "/api/skills/lifecycle-queue": {"events": [], "active": null},
+    "/api/storage": {
+      "count": {
+        "finished_at": "2026-12-16T08:10:00Z",
+        "duration_seconds": 41,
+        "basis": "allocated",
+        "bytes": 6200000000,
+        "unreadable": 0,
+        "places": [
+          {
+            "id": "model_calls",
+            "group": "records",
+            "roots": ["/Users/you/Ouroboros/data/model_calls"],
+            "present": true,
+            "same_volume": true,
+            "bytes": 1400000000,
+            "logical_bytes": 1400000000,
+            "files": 10,
+            "unreadable": 0,
+            "parts": [],
+            "rest": {"count": 0},
+            "growth_bytes": 200000000
+          },
+          {
+            "id": "engine",
+            "group": "engine",
+            "roots": ["/Users/you/Ouroboros/data/engine"],
+            "present": true,
+            "same_volume": true,
+            "bytes": 900000000,
+            "logical_bytes": 900000000,
+            "files": 10,
+            "unreadable": 0,
+            "parts": [{"name": "projects", "bytes": 400000000}, {"name": "profiles", "bytes": 300000000}],
+            "rest": {"count": 0},
+            "growth_bytes": 100000000
+          },
+          {
+            "id": "task_results",
+            "group": "work",
+            "roots": ["/Users/you/Ouroboros/data/task_results"],
+            "present": true,
+            "same_volume": true,
+            "bytes": 600000000,
+            "logical_bytes": 600000000,
+            "files": 10,
+            "unreadable": 0,
+            "parts": [],
+            "rest": {"count": 0},
+            "growth_bytes": 100000000
+          },
+          {
+            "id": "archives",
+            "group": "work",
+            "roots": ["/Users/you/Ouroboros/data/archives"],
+            "present": true,
+            "same_volume": true,
+            "bytes": 200000000,
+            "logical_bytes": 200000000,
+            "files": 10,
+            "unreadable": 0,
+            "parts": [],
+            "rest": {"count": 0},
+            "growth_bytes": 0
+          },
+          {
+            "id": "work_folders",
+            "group": "temporary",
+            "roots": ["/Users/you/Ouroboros/data/work_folders"],
+            "present": true,
+            "same_volume": true,
+            "bytes": 1100000000,
+            "logical_bytes": 1100000000,
+            "files": 10,
+            "unreadable": 0,
+            "parts": [],
+            "rest": {"count": 0},
+            "growth_bytes": 300000000
+          },
+          {
+            "id": "working_copies",
+            "group": "temporary",
+            "roots": ["/Users/you/Ouroboros/data/working_copies"],
+            "present": true,
+            "same_volume": true,
+            "bytes": 1600000000,
+            "logical_bytes": 1600000000,
+            "files": 10,
+            "unreadable": 0,
+            "parts": [],
+            "rest": {"count": 0},
+            "growth_bytes": 400000000
+          },
+          {
+            "id": "program",
+            "group": "other",
+            "roots": ["/Users/you/Ouroboros/data/program"],
+            "present": true,
+            "same_volume": true,
+            "bytes": 400000000,
+            "logical_bytes": 400000000,
+            "files": 10,
+            "unreadable": 0,
+            "parts": [],
+            "rest": {"count": 0},
+            "growth_bytes": 0
+          }
+        ],
+        "growth_bytes": 1100000000,
+        "growth_since": "2026-12-15T08:10:00Z"
+      },
+      "counting": null,
+      "error": null,
+      "volume": {"free_bytes": 212000000000, "total_bytes": 994000000000, "observed_at": "2026-12-16T08:00:00Z"},
+      "retention_days": 7,
+      "free": {
+        "state": "ready",
+        "plan": "p1",
+        "revision": 1,
+        "finished_at": "2026-12-16T08:15:00Z",
+        "groups": [{"id": "work_folders", "count": 2}, {"id": "working_copies", "count": 2}],
+        "pool": {"count": 4, "bytes": 2700000000, "bytes_complete": true, "kinds": {}, "excluded": []},
+        "run": null,
+        "error": null
+      }
+    },
+    "/api/tasks": {"queue": {"running": [], "pending": []}},
+    "/api/ui/contributions": {},
+    "/api/ui/i18n": {"english": true, "language": "en", "revision": 1, "languages": []},
+    "/api/ui/preferences": {},
+    "/api/update/status": {
+      "managed": true,
+      "check_ok": true,
+      "available": false,
+      "current_version": "{version}",
+      "latest_version": "{version}",
+      "checked_at": "2026-12-16T08:00:00Z"
+    },
+    "/api/windows-hosting/status": {"supported": false}
+  }
+}

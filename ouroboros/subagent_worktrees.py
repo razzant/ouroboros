@@ -5,9 +5,10 @@ task copy, an own-body candidate — is a linked ``git worktree`` under a root O
 ``data/``. A copy of the source's CURRENT files starts from a snapshot commit that git itself makes: a
 private index seeded from the source's real index stages the tracked files and every untracked file Git does
 not ignore, ``commit-tree`` records it and a ref under ``refs/ouroboros/delegated/`` pins it. ``git worktree
-add --detach --no-checkout`` plus ``reset --hard`` (no hooks) checks it out. A linked worktree shares the
-source's object database, so shallow and partial clones work, and a source edit after the snapshot cannot
-reach the copy. The copy shares the source repository's refs, stash, hooks and config.
+add --detach --no-checkout`` plus ``reset --hard`` (no hooks) checks it out, on macOS over a clone of a ready
+copy (``ready_copy``). A linked worktree shares the source's object database, so shallow and partial clones
+work, and a source edit after the snapshot cannot reach the copy. The copy shares the source repository's refs,
+stash, hooks and config.
 
 git has no automatic worktree garbage collection, so each copy has one durable
 record file ``data/state/private_copies/<name>.json``, written BEFORE the effect
@@ -16,8 +17,9 @@ a record is locked only while that one copy changes, and git serializes its own
 metadata (``worktree add`` marks a new worktree "initializing" against ``prune``).
 The legacy whole-file registry ``state/subagent_worktrees.json`` is imported at startup.
 
-Snapshot blobs live in the source's object database; once a pin goes they are
-ordinary unreachable objects that the repository's own ``git gc`` removes.
+Snapshot blobs live in the source's object database and outlive the copy and its pins: when they go is left to that
+repository's own ``git gc`` (for the app's own checkout ``body_git_store``). So a copy's record says what it took along
+that Git does not track (``workspace_copies``).
 """
 
 from __future__ import annotations
@@ -43,7 +45,7 @@ from ouroboros.utils import atomic_write_json, fsync_folder, utc_now_iso, write_
 from ouroboros.config import DATA_DIR, get_subagent_worktree_root
 from ouroboros.retention import age_cutoff, get_gc_retention_days
 from ouroboros.unindexed import copy_path  # new checkouts are born where desktop search skips them
-from ouroboros import git_observation, owner_keep, work_domain, worktree_removal
+from ouroboros import git_observation, owner_keep, ready_copy, work_domain, workspace_copies, workspace_file_outputs, worktree_removal
 
 log = logging.getLogger(__name__)
 
@@ -307,7 +309,8 @@ def _record_lock(path: Any, data_dir: Optional[Any] = None, *, op: str, task_id:
     never needed to create a different copy. The holder names itself, ``pid=``
     first, so a dead holder is evicted at once and a live one never is; a
     timeout is typed with the holder's facts. Not reentrant."""
-    lock_path = _record_file(path, data_dir).with_suffix(".lock")
+    # Not beside the records: a lock comes and goes at every look, and only a record may move their generation (``workspace_copies``).
+    lock_path = _records_dir(data_dir) / "locks" / _record_file(path, data_dir).with_suffix(".lock").name
     metadata = f"pid={os.getpid()} task={task_id or '-'} op={op} since={utc_now_iso()} target={path}"
     started = time.monotonic()
     fd = acquire_exclusive_file_lock(
@@ -523,6 +526,7 @@ class ExecutionSnapshotHandle:
     created_at: float
     entry_count: int = 0
     excluded_untracked: tuple = ()
+    untracked_files: Optional[Dict[str, Any]] = None  # what it took along that Git does not track (``workspace_copies``)
     # Standalone payload snapshots (R1): the snapshot owns its OWN .git (the
     # target is a non-Git skill payload), so cleanup touches no target-repo
     # worktree/ref command. ``payload_hash`` is the pre-copy skill-loader
@@ -535,9 +539,6 @@ class ExecutionSnapshotHandle:
     git_dir: str = ""  # Stable shared Git metadata survives deletion of a source worktree.
     copy_root: str = ""  # Set when the run starts below the root of this prepared copy.
     clean_dispatch: bool = False
-
-def _git_env_index(index_path: Path) -> Dict[str, str]:
-    return _host_env(GIT_INDEX_FILE=str(index_path))
 
 
 def _git_env(repo_dir: Path, *args: str, env: Dict[str, str], check: bool = True,
@@ -580,7 +581,8 @@ _SNAPSHOT_IDENTITY = {"GIT_AUTHOR_NAME": "Ouroboros", "GIT_AUTHOR_EMAIL": "ourob
 def snapshot_commit(source: Path, *, message: str, parent: str = "",
                     held_out: str = "", held_keep: frozenset = frozenset(), plan_reading: bool = False,
                     keep_out: Optional[Callable[[str], bool]] = None, run: Optional[Callable[..., Any]] = None,
-                    source_preimages: Optional[dict] = None) -> Tuple[str, str, str, List[Dict[str, Any]]]:
+                    source_preimages: Optional[dict] = None,
+                    untracked: Optional[Dict[str, int]] = None) -> Tuple[str, str, str, List[Dict[str, Any]]]:
     """Commit ``source``'s current files without touching its index, HEAD or files.
 
     A private index copied from the source's real index (its stat cache makes an
@@ -597,14 +599,14 @@ def snapshot_commit(source: Path, *, message: str, parent: str = "",
     named evidence is retained beside the capture, never hashed into the source's
     object database. ``plan_reading`` keeps recorded gitlinks (stage 2 for unmerged links, naming their stages);
     ``keep_out`` leaves out untracked paths for its caller to name. ``source_preimages`` receives native
-    file-return observations. ``run`` replaces ``work_domain.run``. Returns ``(commit, tree, head, excluded)``."""
+    file-return observations, ``untracked`` the size of every untracked file as it was read here. ``run`` replaces
+    ``work_domain.run``. Returns ``(commit, tree, head, excluded)``."""
     head_proc = _git(source, "rev-parse", "--verify", "HEAD", check=False, run=run)
     head = head_proc.stdout.strip() if head_proc.returncode == 0 else ""
-    located = Path(_git(source, "rev-parse", "--git-path", "index", run=run).stdout.strip())
-    real_index = located if located.is_absolute() else source / located
+    real_index = source / _git(source, "rev-parse", "--git-path", "index", run=run).stdout.strip()  # or an absolute path
     private = work_domain.private_dir(source, "ouroboros-snapshot-index-")  # never among the copies
     index = private / "index"
-    env = _git_env_index(index)
+    env = _host_env(GIT_INDEX_FILE=str(index))
     excluded: List[Dict[str, Any]] = []
     try:
         if work_domain.is_file(real_index):  # a work repository's index, scratch and files are the work domain's
@@ -655,19 +657,21 @@ def snapshot_commit(source: Path, *, message: str, parent: str = "",
                      map(_UNLISTABLE.match, listing.stderr.decode("utf-8", "surrogateescape").splitlines()) if found]
         for rel in _nul_paths(listing.stdout):
             try:
-                mode = work_domain.lstat(source / rel).st_mode
+                info = work_domain.lstat(source / rel)
             except FileNotFoundError:
                 continue  # removed while listed: not part of this snapshot
-            if stat.S_ISDIR(mode):
+            if stat.S_ISDIR(info.st_mode):
                 excluded.append({"path": rel.rstrip("/"), "reason": "nested_repository"})
             elif keep_out is not None and keep_out(rel):
                 continue  # beside outer-tracked files, an unregistered repository's own: the caller names its root
-            elif not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+            elif not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
                 excluded.append({"path": rel, "reason": "special_file"})
             elif work_domain.is_wal_index(source / rel):
                 excluded.append({"path": rel, "reason": "sqlite_wal_index"})
             elif not held(rel):
                 stage.append(rel)
+                if untracked is not None:
+                    untracked[rel] = info.st_size
         if prefix:
             excluded.append({"path": prefix.rstrip("/"), "reason": "named_evidence"})
         if dropped:
@@ -677,8 +681,7 @@ def snapshot_commit(source: Path, *, message: str, parent: str = "",
         base = parent or head
         unchanged = git_observation.raw_unchanged_paths(git, lambda rel: work_domain.lstat(source / rel), base, stage, whole_tree=True)
         if source_preimages is not None:
-            from ouroboros.workspace_file_outputs import observe_native_preimages
-            source_preimages["native"] = observe_native_preimages(source, git, head, stage, unchanged)
+            source_preimages["removed"] = workspace_file_outputs.staged_removal_sources(source, git, head, stage) if head else {}
         if stage := [rel for rel in stage if rel not in unchanged]:
             git("update-index", "-z", "--add", "--remove", "--stdin", stdin=_nul_input(stage))
         tree = git("write-tree").decode("utf-8").strip()
@@ -710,6 +713,7 @@ def _check_out(target: Path, wt_path: Path, commit: str, *, branch: str = "") ->
         _git(target, "worktree", "add", "--no-checkout", "--force", str(wt_path), branch)
     else:
         _git(target, "worktree", "add", "--detach", "--no-checkout", str(wt_path), commit)
+    ready_copy.start_from_ready(wt_path)  # macOS: then nearly nothing is left to write
     _git(wt_path, "reset", "--hard", "--quiet", "--no-recurse-submodules")
 
 
@@ -728,7 +732,6 @@ def _provision_git_copy(
 
     The pin is the delegated baseline ref or native child branch. Failure unwinds its own claim and checkout.
     """
-    from ouroboros.workspace_file_outputs import finish_native_preimages
     target = work_domain.settle(target_root, identical=True)  # a work repository's copy: Git names folders as here
     if not work_domain.exists(target / ".git"):
         raise ValueError(f"delegated execution snapshot target {target} is not a git working tree")
@@ -747,39 +750,41 @@ def _provision_git_copy(
     _assert_root_isolated(wt_path, target, data_root)
     branch = f"{_BRANCH_PREFIX}{_safe_name(task_id)}" if task_copy else ""
     baseline_ref = f"refs/heads/{branch}" if task_copy else f"{_BASELINE_REF_PREFIX}{safe_snap}"
-    common = Path(_git(target, "rev-parse", "--git-common-dir").stdout.strip())
-    git_dir = str(work_domain.settle(common if common.is_absolute() else target / common))
+    git_dir = str(work_domain.settle(target / _git(target, "rev-parse", "--git-common-dir").stdout.strip()))
     work_domain.make_dirs(root)
     _record_at(wt_path, data_dir, op="provision")  # an unreadable record of this copy refuses here
     # A stale checkout of the SAME copy (a crashed earlier attempt) is plain files;
     # its admin dir and pin are replaced below.
     if _deletable(wt_path, root) and work_domain.exists(wt_path):
         work_domain.remove_tree(wt_path, local=_force_rmtree)
-    observations, preimages = {}, {"received_git_preimages": {}}
+    observations, untracked, preimages = {}, {}, {"received_git_preimages": {}}
     baseline_sha, tree_sha, target_head, excluded = snapshot_commit(
-        target, message=f"ouroboros: delegated-run baseline {snap}", source_preimages=observations if task_copy else None)
+        target, message=f"ouroboros: delegated-run baseline {snap}",
+        source_preimages=observations if task_copy else None, untracked=untracked)
     manifest_raw = _git_env(target, "ls-tree", "-r", "-z", tree_sha, env=_host_env()).stdout
+    untracked_files = workspace_copies.weigh_untracked(untracked, manifest_raw)
     at_head, source_index_clean = git_observation.dispatch_basis(target, target_head, tree_sha, manifest_raw, _git)
     if task_copy and target_head and at_head:
         baseline_sha = target_head
 
-    def recorded(provisioning_sec: float) -> Tuple[Any, Dict[str, Any]]:
+    def recorded(provisioning_sec: Optional[float]) -> Tuple[Any, Dict[str, Any]]:
         if task_copy:
             owned = WorktreeHandle(
                 task_id=task, path=str(wt_path), branch=branch, base_sha=baseline_sha,
                 repo_dir=str(target), created_at=time.time(), parent_task_id=parent_task_id,
                 source_is_system_repo=source_is_system_repo, target_head=target_head,
                 source_index_clean=source_index_clean, git_dir=git_dir)
-            return owned, {**asdict(owned), "clean_dispatch": at_head and source_index_clean, **preimages}
+            return owned, {**asdict(owned), "clean_dispatch": at_head and source_index_clean, "untracked_files": untracked_files,
+                           **({} if provisioning_sec is None else {"provisioning_sec": provisioning_sec}), **preimages}
         handle = ExecutionSnapshotHandle(
             snapshot_id=snap, task_id=task, path=str(wt_path), target_root=str(target),
             baseline_ref=baseline_ref, baseline_sha=baseline_sha, baseline_tree=tree_sha,
             manifest_digest=hashlib.sha256(manifest_raw).hexdigest(), target_head=target_head, created_at=time.time(),
-            entry_count=manifest_raw.count(b"\0"), excluded_untracked=tuple(excluded),
-            provisioning_sec=provisioning_sec, git_dir=git_dir, clean_dispatch=at_head and source_index_clean)
+            entry_count=manifest_raw.count(b"\0"), excluded_untracked=tuple(excluded), untracked_files=untracked_files,
+            provisioning_sec=provisioning_sec or 0.0, git_dir=git_dir, clean_dispatch=at_head and source_index_clean)
         return handle, {**asdict(handle), "kind": _KIND_DELEGATED_EXEC}
 
-    _, row = recorded(0.0)
+    _, row = recorded(None)
     claimed = False
     try:
         _put_record(row, data_dir)  # claim before effect: everything after it is nameable by custody GC
@@ -787,7 +792,8 @@ def _provision_git_copy(
         _git(target, "update-ref", baseline_ref, baseline_sha)
         _check_out(target, wt_path, baseline_sha, branch=branch)
         if observations:
-            preimages = finish_native_preimages(target, wt_path, manifest_raw, observations["native"])
+            preimages = {"received_git_preimages":
+                         workspace_file_outputs.finish_staged_removal_sources(target, wt_path, observations["removed"])}
         handle, row = recorded(round(time.monotonic() - started, 3))
         _put_record(row, data_dir)
     except Exception:
@@ -1073,7 +1079,7 @@ def stage_raw_payload_inventory(
 
 
 @contextlib.contextmanager
-def payload_capture_git_env(exec_root: Path, *, objects: Optional[Path] = None):
+def payload_capture_git_env(exec_root: Path, *, objects: Optional[Path] = None, borrow: bool = True):
     """A PARENT-OWNED throwaway Git control dir over the child-writable snapshot.
 
     Yields a git env whose GIT_DIR, config, hooks template and GIT_INDEX_FILE
@@ -1087,22 +1093,22 @@ def payload_capture_git_env(exec_root: Path, *, objects: Optional[Path] = None):
     ``.git/config`` are never read and never written: an index-only blob forged
     by the child simply does not exist for this environment, and no
     child-controlled diff driver / filter / hook can execute in the parent.
+    ``borrow=False`` attaches no store: the snapshot's is gone, and Git may warn of it.
     """
     resolved = Path(exec_root).resolve()
     control = Path(tempfile.mkdtemp(prefix="obo-payload-capture-"))
     try:
         env = isolated_git_env()
         _git(control, "init", "--template=", env=env)
-        alternates = control / ".git" / "objects" / "info" / "alternates"
-        alternates.parent.mkdir(parents=True, exist_ok=True)
-        # Byte-exact: text mode would emit CRLF on Windows -> git seeks "objects\r".
-        source_objects = Path(objects).resolve() if objects else resolved / ".git" / "objects"
-        alternates.write_bytes((str(source_objects) + "\n").encode("utf-8"))
+        if borrow:
+            alternates = control / ".git" / "objects" / "info" / "alternates"
+            alternates.parent.mkdir(parents=True, exist_ok=True)
+            # Byte-exact: text mode would emit CRLF on Windows -> git seeks "objects\r".
+            source_objects = Path(objects).resolve() if objects else resolved / ".git" / "objects"
+            alternates.write_bytes((str(source_objects) + "\n").encode("utf-8"))
         index = control / "index"
         os.close(os.open(index, os.O_CREAT | os.O_WRONLY, 0o600))
-        env["GIT_DIR"] = str(control / ".git")
-        env["GIT_WORK_TREE"] = str(resolved)
-        env["GIT_INDEX_FILE"] = str(index)
+        env.update(GIT_DIR=str(control / ".git"), GIT_WORK_TREE=str(resolved), GIT_INDEX_FILE=str(index))
         yield env
     finally:
         _force_rmtree(control)  # the capture's git objects are read-only; a plain rmtree leaves them on Windows
@@ -1216,7 +1222,6 @@ def provision_payload_snapshot(
     if not snap:
         raise ValueError("snapshot_id is required for a delegated payload snapshot")
     safe_snap = _safe_name(snap)
-    task = str(task_id or "")
     started = time.monotonic()
     wt_path = copy_path(root, f"dlgp_{_safe_name(task_id)}_{safe_snap[:16]}").resolve()
     _record_at(wt_path, data_dir, op="provision_payload_snapshot")  # an unreadable record refuses before the copy
@@ -1258,7 +1263,7 @@ def provision_payload_snapshot(
                 "(another writer raced the copy); retry the delegation")
         handle = ExecutionSnapshotHandle(
             snapshot_id=snap,
-            task_id=task,
+            task_id=str(task_id or ""),
             path=str(wt_path),
             target_root=str(target),
             baseline_ref="",
@@ -1415,13 +1420,9 @@ def remove_worktree(
 ) -> bool:
     """Tear down a worktree by task_id or path and drop its record. Returns success."""
     want_path = str(work_domain.settle(path)) if path else ""
-    match: Optional[Dict[str, Any]] = None
-    for entry in _records(data_dir, op="remove_worktree"):
-        if entry.get("kind") in (_KIND_DELEGATED_EXEC, _KIND_BODY_CANDIDATE):
-            continue
-        if (task_id and entry.get("task_id") == str(task_id)) or (want_path and entry.get("path") == want_path):
-            match = entry
-            break
+    match = next((entry for entry in _records(data_dir, op="remove_worktree")
+                  if entry.get("kind") not in (_KIND_DELEGATED_EXEC, _KIND_BODY_CANDIDATE)
+                  and ((task_id and entry.get("task_id") == str(task_id)) or (want_path and entry.get("path") == want_path))), None)
     root = _resolve_root(worktree_root, match["path"] if match else want_path)
     if match is None:
         # Unrecorded path: best-effort directory removal, but ONLY inside the

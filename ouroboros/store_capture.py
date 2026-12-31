@@ -18,7 +18,8 @@ fails inside SQLite. A value with SQLite's JSON subtype (a JSON function's objec
 JSON: ``'' || <expr>`` keeps it text. SQLite promises no aggregate order below 3.44 (the store's floor
 is 3.24), so a caller that needs the SELECT's order restores it with ``key`` over columns that fix it.
 One answer is one SQLite string, below SQLite's length limit (1e9 bytes by default): a selection
-that can approach it (every body of a store) is captured in pages of its key (``task_store._fetch``).
+that can approach it (every body of a store) is captured in pages of its key (``task_store._fetch``),
+and a page that passes it all the same is taken again in halves (``in_halves``).
 """
 
 from __future__ import annotations
@@ -41,6 +42,18 @@ def can_split_capture(conn: sqlite3.Connection, exc: sqlite3.DataError) -> bool:
     if code is None:  # Python 3.10 supplies only the message.
         return conn.in_transaction and str(exc) == "string or blob too big"
     return conn.in_transaction and code == getattr(sqlite3, "SQLITE_TOOBIG", 18)
+
+
+def in_halves(conn: sqlite3.Connection, take: Callable[[Any], Any], span: Any) -> List[Any]:
+    """The captures ``take`` makes over ``span``, a list or a ``range`` of keys, in its order. One past SQLite's length
+    limit is taken again in halves in the same read; a single key past it fails the read."""
+    try:
+        return [take(span)]
+    except sqlite3.DataError as exc:
+        if len(span) <= 1 or not can_split_capture(conn, exc):
+            raise  # the store types it: never an answer without that row, nor from a second snapshot
+    half = (len(span) + 1) // 2
+    return in_halves(conn, take, span[:half]) + in_halves(conn, take, span[half:])
 
 
 def _refuse_real(literal: str) -> Any:

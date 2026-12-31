@@ -1,4 +1,7 @@
-"""Off-loop worker custody keeps supervisor ticks responsive (<100ms).
+"""Ends workers after a time limit or a crash and frees a slot only on proof of death. It never repeats a timed-out
+task and asks for no Stop.
+
+Off-loop worker custody keeps supervisor ticks responsive (<100ms).
 
 One background reaper owns kill/join (up to ~5s), service-log archive and respawn outside Q.
 The loop marks ``reaping`` to exclude assignment/crash detection and hands over a decided job. ``supervisor.queue`` re-exports ``_reap_queue``,
@@ -353,18 +356,19 @@ def _kill_and_confirm_worker_dead(proc: Any, worker_id: int, task_id: str) -> bo
     final hard kill is attempted if the first did not confirm death, and an is_alive() that raises is
     treated as still-alive (fail-closed) — the caller then holds the slot (``_hold_wedged_worker``)."""
     try:
-        from supervisor.worker_pool_lifecycle import kill_worker_tree
+        from supervisor.worker_pool_lifecycle import kill_worker_tree, remember_launch_groups
 
         # Spare deliberately-kept services so a timeout kill leaves verifier-facing services alive;
         # they reparent to init and the custody reaper governs them (daemon roots are always spared).
         if proc is not None:
             if getattr(proc, "pid", None):
-                kill_worker_tree(proc.pid, keep_services=True)
+                remember_launch_groups([proc])  # only a live worker still proves the group of a leader that exited
+                kill_worker_tree(proc.pid, proc=proc, keep_services=True)
             elif proc.is_alive():
                 proc.terminate()
             proc.join(timeout=5)
             if proc.is_alive() and getattr(proc, "pid", None):
-                kill_worker_tree(proc.pid, keep_services=True)
+                kill_worker_tree(proc.pid, proc=proc, keep_services=True)
                 proc.join(timeout=2)
     except Exception:
         log.warning("Reaper: failed to terminate worker %d for task %s", worker_id, task_id, exc_info=True)
@@ -378,7 +382,7 @@ def _kill_and_confirm_worker_dead(proc: Any, worker_id: int, task_id: str) -> bo
         return False  # cannot confirm -> fail closed (treat as still alive)
     try:
         if getattr(proc, "pid", None):
-            kill_worker_tree(proc.pid, keep_services=True)
+            kill_worker_tree(proc.pid, proc=proc, keep_services=True)
         proc.join(timeout=2)
         return not proc.is_alive()
     except Exception:
@@ -760,7 +764,10 @@ def reap_timed_out_task(job: Dict[str, Any]) -> None:
     deadline_reached = bool(job.get("deadline_reached"))
     ceiling_reached = bool(job.get("ceiling_reached"))
     incident_toast_once = str(job.get("incident_toast_once") or f"{task_id}:{terminal_reason}:{attempt}")
-    confirmed = _kill_and_confirm_worker_dead(proc, worker_id, task_id)
+    from supervisor.worker_health import observe_stopping_calls, _retire_dead_model_consumers
+
+    with observe_stopping_calls(_q.DRIVE_ROOT, {task_id: job.get("meta")} if proc else {}, process=proc) as interrupted:
+        confirmed = _kill_and_confirm_worker_dead(proc, worker_id, task_id)
     if not _timeout_job_is_current(job, _q, workers_mod):
         _recover_replaced_timeout_files(job, _q, workers_mod)
         return
@@ -769,9 +776,10 @@ def reap_timed_out_task(job: Dict[str, Any]) -> None:
                             _incident_chat_id(task, owner_chat_id, _q), task)
         return
 
+    if deadline_reached or ceiling_reached:
+        interrupted("host_timeout")
     workers_mod._reconcile_confirmed_dead_review_owner(int(getattr(proc, "pid", 0) or 0))
     with _q._queue_lock:
-        from supervisor.worker_health import _retire_dead_model_consumers
         _retire_dead_model_consumers(job)
 
     try:

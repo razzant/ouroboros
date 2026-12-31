@@ -1,0 +1,39 @@
+{
+  "screens": {
+    "night": {
+      "rooms": {
+        "1": [
+          {
+            "ouroboros": {
+              "ru": "В 3:12 упал бэкап домашнего сервера: кончилось место. Убрал старые копии и запустил ещё раз, всё сошлось. Будить не стал.",
+              "en": "At 3:12 the home server’s backup failed: the disk was full. I cleared the old copies and ran it again, everything matches. I didn’t wake you."
+            },
+            "at": "7:40"
+          }
+        ]
+      },
+      "do": [["end"]]
+    },
+    "set": {
+      "rooms": {
+        "1": [
+          {
+            "you": {
+              "ru": "Каждую пятницу в 9:00 собирай дайджест недели и сначала показывай мне.",
+              "en": "Every Friday at 9:00, put together the week’s digest and show it to me first."
+            },
+            "at": "8:15"
+          },
+          {
+            "ouroboros": {
+              "ru": "Готово: каждую пятницу в 9:00. Сначала пришлю черновик тебе, без твоего «да» он никуда не уйдёт.",
+              "en": "Done: every Friday at 9:00. You get the draft first; it goes nowhere without your yes."
+            },
+            "at": "8:15:20"
+          }
+        ]
+      },
+      "do": [["end"]]
+    }
+  }
+}

@@ -24,32 +24,15 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import skill_review
-from ouroboros import usage_accounting as ua
 from ouroboros.review_substrate import ReviewRequest, ReviewSlot, run_review_request
 from ouroboros.skill_review import SkillReviewOutcome
 from ouroboros.tools.review_helpers import emit_review_event, emit_review_usage
 from supervisor import workers
+from tests._extension_dispatch_harness import _make_client, _stop_patches
+from tests._skill_review_shared import _PhysicalSend, _until, server_bus as _server_bus, skill_door as _skill_door
 from tests._usage_store_testing import ledger_rows
-from tests.test_extensions_api import _make_client, _stop_patches
 
-
-class _PhysicalSend:
-    """A reviewer transport faked at the physical send: one settled ledger attempt per send."""
-
-    def __init__(self, *, content=None, gate=None):
-        self.content = content if content is not None else json.dumps({"verdict": "PASS", "findings": []})
-        self.gate, self.entered, self.attempts = gate, threading.Event(), []
-
-    def chat(self, **kwargs):
-        self.entered.set()
-        if self.gate is not None:
-            assert self.gate.wait(30), "the test never released the seat"
-        held = ua.reserve_attempt(ua.AttemptRequest(model=kwargs["model"], provider="fixture", reservation_usd=0.05))
-        ua.mark_dispatched(held)
-        ua.settle_attempt(held, {"prompt_tokens": 10, "completion_tokens": 5}, cost_usd=0.02, cost_final=True)
-        self.attempts.append(held.attempt_id)
-        return {"content": self.content}, {"prompt_tokens": 10, "completion_tokens": 5, "cached_tokens": 0,
-                                           "cost": 0.02, "provider": "fixture", "ledger_attempt_ids": [held.attempt_id]}
+server_bus, skill_door = _server_bus, _skill_door
 
 
 def _wave(ctx, skill_name, transport):
@@ -75,15 +58,6 @@ def _reviewer(transport, seen, *, leave=False, reused=False, verdict="clean"):
         return SkillReviewOutcome(skill_name=skill_name, status=verdict, paid=True,
                                   error="" if verdict == "clean" else "the seat returned no verdict")
     return review
-
-
-@pytest.fixture
-def server_bus(monkeypatch):
-    """The server process's attached event bus (``workers.get_event_q``'s process-lifetime queue)."""
-    bus = queue.Queue()
-    monkeypatch.setattr(workers, "_EVENT_Q", bus)
-    monkeypatch.setattr(workers, "_EVENT_Q_SHUTDOWN", False)
-    return bus
 
 
 @pytest.fixture
@@ -278,48 +252,6 @@ def test_without_a_working_server_bus_the_row_stays_on_the_carrier(tmp_path, mon
 
 # --- The shipped skill boundary: skill_review -> review_change(subject="skill") -> the coordinator's seats ---
 
-CLEAN_SKILL_ANSWER = "[]\nNO_FINDINGS"
-
-
-@pytest.fixture
-def skill_door(tmp_path, monkeypatch, server_bus):
-    """``POST /api/skills/weather/review`` over the shipped wave: a reviewable skill in the drive, the
-    installed body as its governance root and a review pool. Nothing names the skill to the seats or the
-    ledger by hand; only the provider send (``_PhysicalSend``) and, for a session seat, the engine are fakes."""
-    import server as srv
-
-    from tests import _contributor_packet_shared as shared
-    from tests.review_pool_rosters import FACTORY_MODELS, pool_roster, pool_seat, set_review_pool
-    from tests.test_skill_exec import _build_skill
-
-    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(tmp_path))
-    monkeypatch.setenv("OUROBOROS_REVIEW_ENFORCEMENT", "advisory")
-    monkeypatch.setenv("OUROBOROS_SKILLS_REPO_PATH", "")
-    monkeypatch.setenv("TOTAL_BUDGET", "1000")
-    monkeypatch.delenv("OUROBOROS_REVIEW_MAX_CYCLES", raising=False)
-    system = shared.init_installed_body(tmp_path / "ouroboros")["repo"]
-    drive = tmp_path / "ouroboros" / "data"
-    for sub in ("logs", "locks", "state"):
-        (drive / sub).mkdir(parents=True)
-    _build_skill(drive / "skills" / "external", "weather")
-    transport = _PhysicalSend(content=CLEAN_SKILL_ANSWER)
-    monkeypatch.setattr("ouroboros.tools.review.LLMClient", lambda: transport)
-    client, _unused, patches = _make_client(tmp_path, monkeypatch)
-    srv.app.app.state.drive_root, srv.app.app.state.repo_dir = drive, system
-
-    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture-review-key")
-
-    def pool(*session_rows, api=True):
-        api_rows = [pool_seat(f"review-{index}", model) for index, model in enumerate(FACTORY_MODELS[:2], start=1)]
-        set_review_pool(monkeypatch, pool_roster(*(api_rows if api else []), *session_rows))
-
-    pool()
-    try:
-        yield SimpleNamespace(client=client, drive=drive, transport=transport, bus=server_bus, pool=pool)
-    finally:
-        _stop_patches(patches)
-
-
 def _review_record(drive, record_id):
     from ouroboros import review_ledger
 
@@ -380,14 +312,6 @@ def _held_engine(tmp_path, monkeypatch):
     monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda: Engine())
     custody._CUSTODY.clear()
     return Engine
-
-
-def _until(predicate, timeout=60.0, what="the condition"):
-    deadline = time.monotonic() + timeout
-    while not (value := predicate()):
-        assert time.monotonic() < deadline, f"{what} did not happen in {timeout:g}s"
-        time.sleep(0.05)
-    return value
 
 
 def test_a_session_seat_that_settles_after_the_skills_page_answered_names_its_skill(skill_door, monkeypatch, tmp_path):

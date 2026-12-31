@@ -1136,6 +1136,29 @@ def test_restart_admission_refuses_enoent_if_the_receipt_is_still_present(tmp_pa
         server_entrypoint.release_admission_for_tests()
 
 
+def _restore_target(monkeypatch, *, legacy=False, deferred=False):
+    """The synthetic commit used by the Restore fixtures, including its restart receipt reader."""
+    from ouroboros import store_switch
+    from tests._workspace_git import stub_switch_target
+
+    changes = {}
+    if legacy:
+        changes["ouroboros/delegate_restart_records.py"] = None
+    if deferred:
+        changes["ouroboros/store.py"] = None
+    stub_switch_target(monkeypatch, changes)
+    read, probes = store_switch.read_target_files, []
+
+    def files(repo, sha, paths):
+        assert sha == "a" * 40
+        result = read(repo, sha, paths)
+        probes.extend(result)
+        return result
+
+    monkeypatch.setattr(store_switch, "read_target_files", files)
+    return probes
+
+
 @pytest.mark.parametrize("door", ["restore", "restore-after-abort", "restart", "inline-restore", "inline-owner-guard",
                                   "inline-unapplied", "inline-unknown", "inline-later-door", "inline-after-look"])
 def test_restore_does_not_lend_an_unspent_named_wait_or_delegated_handoff_to_its_successor(tmp_path, monkeypatch, door):
@@ -1207,7 +1230,7 @@ def test_restore_does_not_lend_an_unspent_named_wait_or_delegated_handoff_to_its
         monkeypatch.setattr(control, "_quiesce_repo_writers",
                             lambda reason: workers.close_repo_writer_admission(f"managed_update:{reason}") or [])
         monkeypatch.setattr(control, "_respawn_workers_after_failed_update", workers.open_repo_writer_admission)
-        monkeypatch.setattr(store_switch, "reset_profile_refusal", lambda *_a: "")
+        _restore_target(monkeypatch)
         monkeypatch.setattr(store_switch.HistoryHandoff, "resume_inline", lambda *_a: None)
 
         def switch(*_a, **_kw):
@@ -1347,21 +1370,21 @@ def test_saved_queue_can_finish_in_the_same_boot_after_the_restore_door_settles(
     monkeypatch.setattr(control, "_acquire_repo_mutation_lock", lambda: (None, None))
     monkeypatch.setattr(control, "_quiesce_repo_writers", lambda _reason: [])
     monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda: respawned.append(True))
-    monkeypatch.setattr(store_switch, "reset_profile_refusal", lambda *_: "")
-    monkeypatch.setattr(store_switch, "lacks_wake_chain_reader", lambda *_: False)
-    monkeypatch.setattr(store_switch, "lacks_bindings_reader", lambda *_: False)
-    monkeypatch.setattr(store_switch, "_target_kind", lambda *_: "current")
-    monkeypatch.setattr(store_switch, "export_sources_for_older_body", lambda *_a, **_kw: None)
+    _restore_target(monkeypatch, deferred=failure == "deferred")
     monkeypatch.setattr(store_switch.HistoryHandoff, "prepare", lambda *_: "")
     monkeypatch.setattr(store_switch, "_hand_off_stores", lambda *_: "")
     monkeypatch.setattr(store_switch, "_prepare_remote_switch", lambda *_: None)
 
-    def needs(*_):
-        with pytest.raises(OSError, match="Restore has not settled"):
-            dr.restart_receipt(tmp_path)
-        if failure == "probe-timeout":
-            raise subprocess.TimeoutExpired(["git", "cat-file"], 30)
-        return {"facts": failure == "deferred"}
+    qualify = store_switch.target_readers
+
+    def reset_probe(root, repo, sha, observed=None, **kwargs):
+        if observed is not None:  # only the recheck runs under the receipt hold
+            assert observed.sha == sha
+            with pytest.raises(OSError, match="Restore has not settled"):
+                dr.restart_receipt(tmp_path)
+            if failure == "probe-timeout":
+                raise subprocess.TimeoutExpired(["git", "cat-file"], 30)
+        return qualify(root, repo, sha, observed, **kwargs)
 
     def reset(*_a, **_kw):
         assert failure != "deferred", "the next generation owns this checkout"
@@ -1376,7 +1399,7 @@ def test_saved_queue_can_finish_in_the_same_boot_after_the_restore_door_settles(
         assert not dr.acknowledge_observed_restart_exit(tmp_path, supervisor_pid=os.getpid(), exit_code=42)
         return False
 
-    monkeypatch.setattr(store_switch, "switch_needs", needs)
+    monkeypatch.setattr(store_switch, "target_readers", reset_probe)
     monkeypatch.setattr(git_ops, "rollback_to_version", reset)
     if failure in {"probe-timeout", "reset-unknown"}:
         with pytest.raises(subprocess.TimeoutExpired if failure == "probe-timeout" else OSError):
@@ -1434,14 +1457,13 @@ def test_restore_receipt_fault_before_checkout_respects_writer_readmission(tmp_p
     prior_bytes = receipt.read_bytes()
 
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path)
-    monkeypatch.setattr(git_ops, "git_capture", lambda cmd: (1, "", "") if legacy and cmd[1] == "cat-file"
-                        else (0, "a" * 40, ""))
+    monkeypatch.setattr(git_ops, "git_capture", lambda cmd: (0, "a" * 40, ""))
+    _restore_target(monkeypatch, legacy=legacy)
     monkeypatch.setattr(control, "_body_refusal", lambda: {})
     monkeypatch.setattr(control, "_index_lock_precondition", lambda: None)
     monkeypatch.setattr(control, "boot_checkout_refusal", lambda _repo: "")
     monkeypatch.setattr("supervisor.git_ops_rescue.ignored_transition_refusal", lambda *_a, **_k: "")  # synthetic SHA, no real tree
     monkeypatch.setattr(control, "_acquire_repo_mutation_lock", lambda: (None, None))
-    monkeypatch.setattr(store_switch, "reset_profile_refusal", lambda *_: "")
     monkeypatch.setattr(store_switch, "switch_or_reset", lambda *_a, **_kw: pytest.fail("no checkout started"))
     monkeypatch.setattr(workers, "_repo_writer_gate_reason", "")
     monkeypatch.setattr(workers, "BOOT_POOL_STARTED", True)
@@ -1859,12 +1881,10 @@ def test_restore_fences_legacy_acks_referenced_by_saved_waits(tmp_path, monkeypa
     workers.PENDING.clear()  # providerless successor, no boot queue custody
 
     def git(cmd):
-        if cmd[1] == "cat-file":
-            assert cmd[-1] == "a" * 40 + ":ouroboros/delegate_restart_records.py"
-            return (0 if outcome == "modern-unreadable" else 1), "", ""
         assert cmd[1:3] == ["rev-parse", "--verify"]
         return 0, "a" * 40, ""
 
+    probes = _restore_target(monkeypatch, legacy=outcome != "modern-unreadable")
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path)
     monkeypatch.setattr(git_ops, "git_capture", git)
     monkeypatch.setattr(control, "_body_refusal", lambda: {})
@@ -1874,7 +1894,6 @@ def test_restore_fences_legacy_acks_referenced_by_saved_waits(tmp_path, monkeypa
     monkeypatch.setattr(control, "_acquire_repo_mutation_lock", lambda: (None, None))
     monkeypatch.setattr(control, "_quiesce_repo_writers", lambda _reason: [])
     monkeypatch.setattr(control, "_respawn_workers_after_failed_update", lambda: None)
-    monkeypatch.setattr(store_switch, "reset_profile_refusal", lambda *_args: "")
     calls = []
 
     def switch(*_args, **_kwargs):
@@ -1912,6 +1931,7 @@ def test_restore_fences_legacy_acks_referenced_by_saved_waits(tmp_path, monkeypa
             assert (payload.get("reason"), payload.get("outcome")) == {
                 "unapplied": ("restore_not_applied", "not_applied"),
                 "second-fence-fails": ("restore_restart_receipt_unavailable", "not_applied")}[outcome]
+    assert probes.count("ouroboros/delegate_restart_records.py") == 1
     assert calls == ([] if outcome == "second-fence-fails" else ["checkout"])
     for name, path in paths.items():
         assert (path.read_bytes() == original[name]) == (name == "unreferenced" or outcome not in {"applied", "unknown"})

@@ -89,10 +89,8 @@ def full_loop(tmp_path, monkeypatch):
 
 
 def select_completion(f, **selected):
-    """Main selects a completion, acknowledging the owner-source facts the host observed."""
-    subject = {"owner_source_sha256": f.ctx._acceptance_observation["owner_source_sha256"]}
-    arguments = {"action": "finish", **selected, "acceptance_subject": subject}
-    return {"content": None, "tool_calls": [call("finish_task", arguments, f"finish-{f.model_step}")]}
+    """Main selects a completion; the host acknowledges the input its request carried."""
+    return {"content": None, "tool_calls": [call("finish_task", {"action": "finish", **selected}, f"finish-{f.model_step}")]}
 
 
 # ---------------------------------------------------------------------------
@@ -319,9 +317,8 @@ def test_every_send_of_one_execution_extends_the_previous_send(full_loop, monkey
 
     assert result == ANSWER, (result, f.progress)
     assert len(f.model_inputs) >= 5, f.model_inputs
-    # The held completion left its control and the owner-source observation in the next send.
-    held = json.dumps(f.model_inputs[1], ensure_ascii=False)
-    assert "[DELIVERY_FINALIZATION_CONTROL]" in held and "[ACCEPTANCE_SUBJECT_OBSERVATION]" in held
+    held = json.dumps(f.model_inputs[1], ensure_ascii=False)  # the held completion left its control in the next send
+    assert "[DELIVERY_FINALIZATION_CONTROL]" in held and "owner_source_sha256" not in held
     _assert_prefix_chain(f.model_inputs)
     assert _prefix_breaks(f.events) == []
     assert "prompt_prefix_breaks" not in usage
@@ -421,38 +418,44 @@ def test_authored_compaction_is_recorded_as_a_sanctioned_break_on_its_round(full
 
 
 def test_predicted_pressure_keeps_the_append_only_prefix_without_automatic_reclaim(full_loop, monkeypatch):
-    f = full_loop
-    monkeypatch.setattr(loop, "call_llm_with_retry", _four_tool_rounds(f))
+    from ouroboros import loop_model_call
+    from ouroboros.context_budget import OWNER_LOW_TARGET_TOKENS as TARGET
+    from ouroboros.context_measurement import MainFitDisposition, MainFitMeasurement
+
+    f, received = full_loop, {}
+    model = _four_tool_rounds(f)
+
+    def main(*args, **kwargs):
+        received[args[8]] = kwargs["physical_context"]
+        return model(*args, **kwargs)
+
+    monkeypatch.setattr(loop, "call_llm_with_retry", main)
     def no_automatic_summary(*args, **kwargs):
         raise AssertionError("Prediction must not buy helper compaction")
     monkeypatch.setattr(loop, "compact_tool_history_llm", no_automatic_summary)
-    fired = []
 
     def measure(ctx, *, automatic_pass_used):
-        # The measurement reports pressure at round 3; it is a fact rather
-        # than authorization to rewrite the already-sent transcript.
-        if ctx.round_idx != 3 or fired or automatic_pass_used:
+        # Round 3 misses Low's input target inside a stated window, however often it is measured: a fact of the
+        # send, as ``measure_main_fit`` states it, and no permission to rewrite the already-sent transcript.
+        if ctx.round_idx != 3:
             return None
-        fired.append(True)
-        from ouroboros.context_fit import MainFitMeasurement
-
-        # A real measurement: only a positive deficit decides "reclaim_once", and the
-        # reclaim's low-water telemetry reads the deficit and boundary fields.
-        measurement = MainFitMeasurement(
+        disposition = MainFitDisposition(MainFitMeasurement(
             route_fp="fp", round_id="r3", profile="owner_low", rendered_mode="low",
-            estimated_input_tokens=200_000 - 65_536 + 100, response_reserve_tokens=65_536,
-            target_total_tokens=200_000, capacity_total_tokens=None,
+            estimated_input_tokens=TARGET + 100, response_reserve_tokens=65_536,
+            target_total_tokens=TARGET, target_input_tokens=TARGET, capacity_total_tokens=1_000_000,
             measurement_basis="cold_estimate", measurement_density=1.0,
-            target_deficit_tokens=100, capacity_deficit_tokens=None, reclaim_goal_tokens=100,
-        )
-        return SimpleNamespace(action="reclaim_once", measurement=measurement, automatic_pass_used=False)
+            target_deficit_tokens=100, capacity_deficit_tokens=0, reclaim_goal_tokens=0,
+        ), "send_target_miss", automatic_pass_used, False)
+        loop_model_call._remember_main_fit(ctx, disposition)
+        return disposition
 
     monkeypatch.setattr(loop, "_measure_round_main_fit", measure)
 
     result, usage, _trace = f.run()
 
     assert result == ANSWER, (result, f.progress)
-    assert fired, "the pressure measurement did not run"
+    assert [at for at, fit in received.items() if fit is not None] == [3], "only round 3 was measured"
+    assert received[3].context_target_miss and received[3].target_input_tokens == TARGET
     assert not _prefix_breaks(f.events)
     assert "prompt_prefix_breaks" not in usage
     _assert_prefix_chain(f.model_inputs)
@@ -612,8 +615,7 @@ def test_an_ordinary_cycle_appends_whatever_a_seam_calls_its_rewrite(installed_p
     assert _prefix_breaks(f.events) == []
     assert "prompt_prefix_breaks" not in usage
     final = json.dumps(f.model_inputs[-1])
-    for marker in ("[CONTEXT_FACTS]", "[ACCEPTANCE_SUBJECT_OBSERVATION]",
-                   "[DELIVERY_FINALIZATION_CONTROL]", "[INDEPENDENT_ROOTS]", "Owner follow-up"):
+    for marker in ("[CONTEXT_FACTS]", "[DELIVERY_FINALIZATION_CONTROL]", "[INDEPENDENT_ROOTS]", "Owner follow-up"):
         assert marker in final, marker
     snapshots = [m for m in f.model_inputs[-1] if m.get(HOST_CONTEXT_KIND_KEY) == skill_context_snapshot.SNAPSHOT_KIND]
     # A text that changes every round cannot multiply in the conversation: its full text once, then one
@@ -621,3 +623,17 @@ def test_an_ordinary_cycle_appends_whatever_a_seam_calls_its_rewrite(installed_p
     assert len(snapshots) == (2 if variant == "changing_snapshot" else 1)
     if variant == "changing_snapshot":
         assert '"state": "outdated"' in snapshots[-1]["content"] and '"text":' not in snapshots[-1]["content"]
+
+
+def test_new_words_merge_into_an_unsent_user_row_only():
+    from ouroboros.loop_messages import _append_or_merge_user_content
+    from ouroboros.transcript_prefix import observe_send
+
+    slot = SimpleNamespace()
+    messages = [{"role": "system", "content": "system"}]
+    observe_send(slot, messages, round_idx=1)
+    messages.append({"role": "user", "content": "first"})
+    _append_or_merge_user_content(messages, "second", slot=slot)
+
+    assert len(messages) == 2
+    assert messages[1]["content"] == "first\n\n---\n\nsecond"

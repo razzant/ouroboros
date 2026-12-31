@@ -22,8 +22,10 @@ def _stamp(seconds_ago: float = 0.0) -> str:
 
 
 def _slot(wid, *, lane="conversation", busy=None):
-    return SimpleNamespace(wid=wid, lane=lane, executor="worker", busy_task_id=busy,
-                           proc=SimpleNamespace(pid=1000 + wid))
+    from tests.worker_pool_support import affirm_ready
+
+    return affirm_ready(SimpleNamespace(wid=wid, lane=lane, executor="worker", busy_task_id=busy,
+                                        proc=SimpleNamespace(pid=1000 + wid, is_alive=lambda: True)))
 
 
 def test_a_carried_turns_heartbeat_reports_its_carriers_own_size_to_the_lane_census(tmp_path, monkeypatch):

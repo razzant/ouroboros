@@ -9,9 +9,11 @@ from __future__ import annotations
 
 from pathlib import Path
 import subprocess
-from typing import Any
+from typing import Any, Mapping
 
+from ouroboros.launch_roots import packaged_body
 from ouroboros.platform_layer import IS_WINDOWS
+from ouroboros.workspace_patch_rules import _PATCH_MAX_UNTRACKED_FILE_BYTES
 
 
 def copy_binding(value: Any) -> dict:
@@ -46,6 +48,8 @@ def source_is_system_repo(source: Any, system_repo: Any, *, require_known: bool 
     source, system = Path(source).resolve(), Path(system_repo).resolve()
     if same_directory(source, system):
         return True
+    if packaged_body(system):  # it has no repository, so no copies: the one its library lies in is its owner's project
+        return source.is_relative_to(system)
 
     def common(root, *, plain_install_ok=False):
         try:
@@ -107,6 +111,24 @@ def is_system_copy(ctx: Any) -> bool:
     return binding.get("source_is_system_repo") is not False
 
 
+def own_folder_wait(result: dict) -> dict:
+    """What a requested writer waits for, from the phase its preparation stored (``supervisor.workspace_preparation``)
+    and since when: its own folder not begun, being copied, or ready for admission; ``{}`` for any other row
+    (a copy about to be refused has no folder, an admission cut short by a crash stays unknown)."""
+    constraint, marker = result.get("task_constraint"), result.get("workspace_preparation")
+    if (str(result.get("status") or "") != "requested" or not isinstance(constraint, dict)
+            or constraint.get("surface") != "self_worktree"):
+        return {}
+    marker = marker if isinstance(marker, dict) else {}
+    phase = str(marker.get("phase") or "queued")
+    if phase == "queued":
+        return {"state": "waiting", "reason": "waiting_for_own_folder", "since": result.get("created_at")}
+    if phase == "copying" or phase == "ready" and marker.get("resource"):
+        return {"state": "waiting", "reason": "copying_own_folder" if phase == "copying" else "own_folder_ready",
+                "since": marker.get("updated_at")}
+    return {}
+
+
 def admitted_copy_metadata(write_root: str, data_dir: Any = None) -> dict:
     """Materialize the newly provisioned host registry fact in durable task state."""
     from ouroboros.subagent_worktrees import list_worktrees
@@ -119,10 +141,45 @@ def admitted_copy_metadata(write_root: str, data_dir: Any = None) -> dict:
             "source_is_system_repo": row.get("source_is_system_repo", True),
             "baseline_sha": row["base_sha"], "target_head": row.get("target_head", ""),
             "source_index_clean": row.get("source_index_clean", False),
-            **{key: row[key] for key in ("clean_dispatch", "received_git_preimages", "git_file_preimages") if key in row},
+            **{key: row[key] for key in ("clean_dispatch", "provisioning_sec", "received_git_preimages",
+                                         "untracked_files") if key in row},
             "file_baseline": row.get("file_baseline", {}),
         }
     raise ValueError("provisioned isolated child has no task-owned registry binding")
+
+
+_LARGEST_NAMED = 5
+_UNTRACKED_NOTE = (
+    "Git neither tracks nor ignores these files (paths from the repository root), so the copy has them. The repository's "
+    "own Git store keeps each version a copy took, once, also after the copies are gone. A Git ignore rule keeps out a "
+    "file that no helper needs; a helper then neither gets such a file nor returns a new one with its result.")
+
+
+def weigh_untracked(sizes: Mapping[str, int], manifest: bytes) -> dict:
+    """The files a copy took along that Git does not track, as its record keeps them: how many and their bytes, with the
+    largest named where one is over what a helper's patch carries of a single new file (``workspace_patch_rules``).
+    ``manifest``, the snapshot's ``ls-tree -r -z``, leaves out a file that went before it was staged. A size is the
+    file's own as the snapshot read it: a filter such as Git LFS puts the bytes elsewhere in the same ``.git``."""
+    if not sizes:
+        return {}
+    held = {row.partition(b"\t")[2] for row in manifest.split(b"\0")}
+    taken = [(size, name) for path, size in sizes.items() if (name := path.encode("utf-8", "surrogateescape")) in held]
+    large = sorted((row for row in taken if row[0] > _PATCH_MAX_UNTRACKED_FILE_BYTES), key=lambda row: (-row[0], row[1]))
+    weighed: dict = {"count": len(taken), "bytes": sum(size for size, _ in taken)} if taken else {}
+    if large:  # a name that is no UTF-8 is spelled with escapes: every reader has to be able to keep it
+        weighed["largest"] = [{"path": name.decode("utf-8", "backslashreplace"), "bytes": size}
+                              for size, name in large[:_LARGEST_NAMED]]
+    if len(large) > _LARGEST_NAMED:
+        weighed["largest_omitted"] = len(large) - _LARGEST_NAMED
+    return weighed
+
+
+def untracked_facts(weighed: Any) -> dict:
+    """``weigh_untracked``'s record as whoever ordered the copy reads it, on a run's start receipt and beside a helper's
+    result: the measure whenever there is one, and for a named file what became of it and what an ignore rule would do.
+    Small new files are mostly the work itself, which such a rule would hide from the next helper (#6854)."""
+    return {"untracked_files": weighed,
+            **({"untracked_files_note": _UNTRACKED_NOTE} if weighed.get("largest") else {})} if weighed else {}
 
 
 # Records folder -> (its generation, the data root's folds, the drive layouts its records' sources lie in).
@@ -153,8 +210,8 @@ def _layout(folds: set, root: set) -> str:
 
 
 def _generation(data_dir: Any, folder: Path) -> Any:
-    """The copy records' cheap identity, taken before they are read: the records folder's ``stat`` (a record or its
-    lock file written, replaced or removed, the folder's mode changed), ``"absent"`` before the first copy, or ``None``
+    """The copy records' cheap identity, taken before they are read: the records folder's ``stat`` (a record written,
+    replaced or removed, the folder's mode changed; a record's lock lies elsewhere), ``"absent"`` before the first copy, or ``None``
     while that is unknown: a legacy registry awaits its import (``private_copy_read``) or a ``stat`` failed."""
     from ouroboros.subagent_worktrees import _legacy_registry_path
 
@@ -302,6 +359,17 @@ def protected_write_admitted(runtime_mode: str, *, acting: bool, grant: bool) ->
 
     return mode_allows_protected_write(runtime_mode) and (
         not acting or grant or mode_has_unrestricted_agency(runtime_mode))
+
+
+def guarded_body_copy(ctx: Any) -> bool:
+    """Whether CTX's helper works in a copy of the body whose protected paths it may not write itself: what a run of its
+    own did to them is then checked only when it applies that run's private copy (``delegate_directory.placed_workspace``)."""
+    from ouroboros.contracts.task_constraint import normalize_task_constraint
+    from ouroboros.tools.subagent_integration import _integration_runtime_mode
+
+    constraint = normalize_task_constraint(getattr(ctx, "task_constraint", None))
+    return is_system_copy(ctx) and not protected_write_admitted(
+        _integration_runtime_mode(ctx), acting=True, grant=bool(constraint and constraint.protected_paths_grant))
 
 
 def protected_apply_refusal(*, path: str, runtime_mode: str, action: str, grant_ok: bool) -> str:

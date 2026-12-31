@@ -21,7 +21,7 @@ import { apiClient, apiFetch } from './api_client.js';
 import {
     apiConnections, connectionParts, MODEL_ACCOUNTS_KEY, MODEL_PROCESSING_PREFERENCES_KEY, tierPriced,
 } from './route_editor_primitives.js';
-import { MODEL_CATALOG_TIMEOUT_MS, catalogReadFailed, invalidateModelCatalogReads, mergeModelCatalog } from './settings_catalog.js';
+import { MODEL_CATALOG_TIMEOUT_MS, catalogReadFailed, invalidateModelCatalogReads, mergeModelCatalog, readModelSources } from './settings_catalog.js';
 import { buildModelIndex, normalizeRoute, routeKey, routeSource, sameRoute } from './chat_model_routes.js';
 import { readRemoteEngines } from './computers.js';
 
@@ -81,6 +81,14 @@ function mainOption(settings, key) {
     let roles = settings?.[key];
     try { roles = typeof roles === 'string' ? JSON.parse(roles) : roles; } catch { roles = null; }
     return String(roles?.main || '');
+}
+
+/** Main's saved tier as `/api/state` says it: blank while the settings document says its Fast or Ultrafast is withheld. */
+function mainTier(settings) {
+    const tier = mainOption(settings, MODEL_PROCESSING_PREFERENCES_KEY), meta = settings?._meta;
+    const withheld = tier === 'fast' ? Array.isArray(meta?.role_fast_withheld) && meta.role_fast_withheld.includes('main')
+        : tier === 'ultrafast' && meta?.main_ultrafast_withheld === true;
+    return withheld ? '' : tier;
 }
 
 const mainRoute = (settings) => normalizeRoute({ model: settings.OUROBOROS_MODEL,
@@ -144,7 +152,7 @@ export function createModelCatalogStore({ readCatalog = () => fetchCatalog(), re
     // it was sent.
     const state = { catalog: null, readAt: null, failed: false, reading: null, recents: [], recentsReading: null,
         recentsAgain: false, served: [], pins: [], pinning: new Map(), pinSeq: 0, pinOut: 0, pinWriting: null,
-        pinsWritten: 0, connections: null, connectionsReading: null, connectionsAgain: false,
+        pinsWritten: 0, connections: null, connectionsReading: null, connectionsAgain: false, connectionsUnconfirmed: false,
         index: null, tiers: null, cacheTier: null, readTier: null,
         mainAccount: null, mainAccountRoute: null, details: new Map(), processingSelector: null, processingProbe: null,
         generation: null, detailEpoch: 0, revisions: null,
@@ -160,6 +168,7 @@ export function createModelCatalogStore({ readCatalog = () => fetchCatalog(), re
         if (epoch === 0 && state.reading && hasTransport(data)) state.readAgain = true;
         return state.staleSources === null || state.staleSources.size ? dropTransport(data, state.staleSources) : data;
     };
+    let engineEpoch = 0, fullEngineEpoch = -1;
     const listeners = new Set();
     const notify = () => { state.index = null; listeners.forEach((listener) => listener()); };
 
@@ -178,9 +187,48 @@ export function createModelCatalogStore({ readCatalog = () => fetchCatalog(), re
     function applyOutcome(data, handed = false) {
         const said = handed ? namedTierFigures() : 0;
         state.catalog = mergeModelCatalog(state.catalog || {}, data);
+        fullEngineEpoch = state.catalog.current?.model_sources_complete === true && !data.partial ? engineEpoch : -1;
         // A stated failure, even with HTTP 200, is distinct from a successful empty or partial read.
         state.failed = catalogReadFailed(data);
         state.readAt = state.failed || staleForTier() || (handed && (otherTierHeld() || namedTierFigures() < said)) ? null : now();
+    }
+
+    const subscriptionOf = row => row.use_local ? '' : routeSource({ model: row.value || row.id, use_local: false });
+    const engineItem = row => subscriptionOf(row).startsWith('subscription:');
+    // A source descriptor never renews an account observation or an API read.
+    function adoptEngine(data) {
+        if (!data || fullEngineEpoch === engineEpoch) return;
+        const held = state.catalog || { read_state: 'not_read' };
+        const current = held.current || {};
+        let next = current;
+        let items = held.items || [];
+        let modelSources = held.model_sources || [];
+        let sourcesRead = held.sources_read_state;
+        if (data.source) {
+            const { source, read, store_id: storeId } = data;
+            if (!read || current.store_id !== storeId || (read.store_id && read.store_id !== storeId)
+                || !current.model_sources?.some(row => row.id === source)) return;
+            const belongs = (row) => subscriptionOf(row) === `subscription:${source}`;
+            const scoped = { ...read, items: (read.items || []).filter(belongs) };
+            const fresh = mergeModelCatalog({ items: items.filter(belongs) }, scoped).items;
+            items = [...items.filter(row => !belongs(row)), ...fresh];
+            const { account_catalogs: previous = [], ...rest } = current;
+            const accounts = [...previous.filter(row => row.source !== source),
+                ...(read.account_catalogs || []).filter(row => row.source === source)];
+            next = { ...rest, items: [...(current.items || []).filter(row => !belongs(row)), ...scoped.items],
+                ...(accounts.length ? { account_catalogs: accounts } : {}) };
+        } else {
+            if (data.model_sources_complete !== true) return;  // previous engine facts were already withdrawn
+            modelSources = data.model_sources;
+            sourcesRead = 'ok';
+            const offered = new Set(modelSources.map(row => `subscription:${row.id}`));
+            items = items.filter(row => !engineItem(row) || offered.has(subscriptionOf(row)));
+            next = { ...current, model_sources: modelSources, model_sources_complete: true, store_id: data.store_id };
+        }
+        state.catalog = { ...held, current: next, items, model_sources: modelSources, sources_read_state: sourcesRead,
+            model_sources_complete: next.model_sources_complete, account_catalogs: next.account_catalogs, store_id: next.store_id };
+        notify();
+        return state.catalog;
     }
 
     /** What the connected computers serve, read when a sheet reads its catalog (and after half a minute again); a
@@ -213,19 +261,21 @@ export function createModelCatalogStore({ readCatalog = () => fetchCatalog(), re
             state.readAgain = true;  // the one out may predate the change: wait for the read it queues
             return state.reading.then(() => state.reading);
         }
-        if (!force && state.catalog && !state.failed && state.readAt !== null && now() - state.readAt < CATALOG_FRESH_MS) {
+        if (!force && state.catalog && state.catalog.sources_read_state !== 'stale' && !state.failed
+            && state.readAt !== null && now() - state.readAt < CATALOG_FRESH_MS) {
             return Promise.resolve();
         }
         state.readTier = state.cacheTier;
         const epoch = state.sourceEpoch;
+        const engine = engineEpoch;
         state.reading = (async () => {
             try {
                 const data = await readCatalog();
                 // A failed read does not settle a changed source’s pending capability.
-                applyOutcome(fit(data, catalogReadFailed(data) ? -1 : epoch));
+                if (engine === engineEpoch) applyOutcome(fit(data, catalogReadFailed(data) ? -1 : epoch));
             } catch (error) {
                 // A failed read keeps what an earlier one listed, and says so.
-                applyOutcome({ read_state: 'transport', errors: [{ provider_id: 'catalog', error: String(error?.message || error) }] });
+                if (engine === engineEpoch) applyOutcome({ read_state: 'transport', errors: [{ provider_id: 'catalog', error: String(error?.message || error) }] });
             } finally {
                 state.reading = null;
                 notify();
@@ -326,6 +376,7 @@ export function createModelCatalogStore({ readCatalog = () => fetchCatalog(), re
     function adoptSettings(settings) {
         state.settingsSeen += 1;  // a read of the settings sent before this one is of an older document
         state.connections = apiConnections(settings, settings?._meta?.setup_contract?.providerProfiles || {});
+        state.connectionsUnconfirmed = false;
         // Another connection under the same routed value: what its endpoints and its transport said before is no longer
         // told (a late answer of the earlier one stands nowhere: readDetail), and the catalog is read again.
         const generation = connectionGeneration(settings);
@@ -352,10 +403,9 @@ export function createModelCatalogStore({ readCatalog = () => fetchCatalog(), re
             }
         }
         state.revisions = revisions;
-        adoptTiers({ main: mainOption(settings, MODEL_PROCESSING_PREFERENCES_KEY), default: '' });
+        adoptTiers({ main: mainTier(settings), default: '' });
         state.mainAccount = mainOption(settings, MODEL_ACCOUNTS_KEY);
         state.mainAccountRoute = Object.hasOwn(settings, 'USE_LOCAL_MAIN') ? mainRoute(settings) : null;
-        state.connectionsFailed = false;
         // The tier a call is sent with: another one than before makes the held catalog stale (the next opened capsule
         // reads that tier's figures), and a held figure of another tier is unsaid at once (`index`).
         const cacheTier = String(settings?.OUROBOROS_PROMPT_CACHE_TTL || '').trim().toLowerCase();
@@ -377,16 +427,22 @@ export function createModelCatalogStore({ readCatalog = () => fetchCatalog(), re
     const tierPricedFor = (role) => (state.tiers ? tierPriced(role === 'main' ? state.tiers.main || state.tiers.default
         : state.tiers.default) : true);
 
-    /** The settings document (connections, Main's pin and tiers). A fresh read sets aside the old pin at once.
+    /** The settings document (connections, Main's pin and tiers). A fresh read sets aside the old pin and payment
+     *  plans at once, keeping the previous connections for qualified display.
      *  If a GET is already out, it may predate this opening: one fresh GET follows it, without adopting its answer.
      *  A document applied while this read was out is the newer one: the read's late answer, or its failure, never
      *  stands over it (`settingsSeen` counts the documents; a confirmed Main write is one of them). */
     function readConnections({ fresh = false } = {}) {
+        const withdrawPlans = fresh && state.connections !== null && !state.connectionsUnconfirmed;
         if (fresh) {
             state.mainAccount = state.mainAccountRoute = null;
+            state.connectionsUnconfirmed = true;
             if (state.connectionsReading) state.connectionsAgain = true;
-        } else if (state.connections || state.connectionsFailed) return Promise.resolve();
-        if (state.connectionsReading) return state.connectionsReading;
+        } else if (state.connections || (state.connectionsUnconfirmed && !state.connectionsReading)) return Promise.resolve();
+        if (state.connectionsReading) {
+            if (withdrawPlans) notify();
+            return state.connectionsReading;
+        }
         let seen = state.settingsSeen;
         const superseded = () => state.connectionsAgain || state.settingsSeen !== seen;
         state.connectionsReading = Promise.resolve().then(async () => {
@@ -395,7 +451,7 @@ export function createModelCatalogStore({ readCatalog = () => fetchCatalog(), re
                     const settings = await readSettings();
                     if (!superseded()) adoptSettings(settings);
                 } catch {
-                    if (!superseded()) state.connectionsFailed = true;
+                    if (!superseded()) state.connectionsUnconfirmed = true;
                 }
                 if (!state.connectionsAgain) break;
                 state.connectionsAgain = false;
@@ -404,6 +460,7 @@ export function createModelCatalogStore({ readCatalog = () => fetchCatalog(), re
             state.connectionsReading = null;
             notify();
         });
+        if (withdrawPlans) notify();
         return state.connectionsReading;
     }
 
@@ -448,6 +505,7 @@ export function createModelCatalogStore({ readCatalog = () => fetchCatalog(), re
 
     return {
         read, readRecents, readConnections, setPinned, readDetail, readRemoteSources,
+        async readSources() { return adoptEngine(await readModelSources()); },
         /** How many times the held endpoint answers were dropped for another connection: a reader that asked under an
          *  earlier count asks again. */
         detailEpoch: () => state.detailEpoch,
@@ -467,6 +525,19 @@ export function createModelCatalogStore({ readCatalog = () => fetchCatalog(), re
          *  the rows for the chooser; only a body with no read at all is ignored. A failed read leaves the store
          *  failed, so the next opening reads again instead of showing an empty sheet forever. */
         adopt(data) { if (data && typeof data === 'object' && (Array.isArray(data.items) || data.read_state || data.error || Array.isArray(data.errors))) { applyOutcome(fit(data), true); notify(); } },
+        /** A changed engine retires even an earlier full read of the shared catalog. Keep only last-known suggestions. */
+        invalidateEngine() {
+            engineEpoch += 1;
+            if (!state.catalog) return;
+            const { account_catalogs: _accounts, store_id: _store, ...held } = state.catalog;
+            const { account_catalogs, store_id, model_sources, ...current } = held.current || {};
+            state.catalog = { ...held, model_sources_complete: false, sources_read_state: 'stale',
+                current: { ...current, items: current.items?.filter(row => !engineItem(row)), model_sources_complete: false },
+                items: (held.items || []).map(row => engineItem(row)
+                    ? { ...row, availability: null, max_context_window: null, context_window: null } : row) };
+            notify();
+        },
+        adoptEngine,
         /** The settings document Settings loaded or saved: a changed tier or key reaches the list without a read. */
         adoptSettings(settings) {
             if (settings && typeof settings === 'object') { adoptSettings(settings); notify(); }
@@ -480,11 +551,15 @@ export function createModelCatalogStore({ readCatalog = () => fetchCatalog(), re
         /** The index of the catalog as last read (chat_model_routes.js), built once per change. Each row keeps the
          *  catalog's own price; whoever says a row decides whether its context pays it (`describeRoute`'s tier). */
         index() { return state.index ||= buildModelIndex({ catalog: state.catalog || {}, connections: state.connections,
+            connectionPlansKnown: state.connections !== null && !state.connectionsUnconfirmed,
             cacheTier: state.cacheTier, remoteEngines: state.remote }); },
         /** The connected computers as last read for the sheet (`readRemoteEngines`), [] before any. */
         remoteEngines: () => state.remote,
         /** The configured API connections as last adopted from Settings, null before any. */
         connections: () => state.connections,
+        /** How many settings documents this window adopted: a reader that asked for a fresh one (`readConnections`)
+         *  knows a later one stands once the count passes the one it asked under. */
+        settingsSeen: () => state.settingsSeen,
         tierPriced: tierPricedFor,
         recents: () => state.recents,
         pins: () => state.pins,
@@ -522,6 +597,16 @@ export function watchModelCatalog(onChange, store = modelCatalog) {
 
 // A page that can be listened to: the module is also loaded where there is none (a reader of the work state).
 if (typeof globalThis.document?.addEventListener === 'function') {
-    document.addEventListener('settings-model-catalog:updated', (event) => modelCatalog.adopt(event?.detail));
+    const tellReaders = (detail) => {
+        if (detail) document.dispatchEvent(new CustomEvent('settings-model-catalog:updated', { detail }));
+    };
+    document.addEventListener('settings-model-catalog:invalidated', () => {
+        modelCatalog.invalidateEngine();
+        tellReaders(modelCatalog.catalog());
+    });
+    document.addEventListener('settings-engine-catalog:updated', (event) => tellReaders(modelCatalog.adoptEngine(event?.detail)));
+    document.addEventListener('settings-model-catalog:updated', (event) => {
+        if (event?.detail !== modelCatalog.catalog()) modelCatalog.adopt(event?.detail);
+    });
     document.addEventListener('settings-document:applied', (event) => modelCatalog.adoptSettings(event?.detail));
 }

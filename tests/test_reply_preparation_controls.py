@@ -116,3 +116,80 @@ def test_cascade_stop_of_a_waited_helper_fences_its_whole_subtree(world):  # noq
     assert _chats(world) == [3]
     assert _record_stop("working-child", cascade=True, stop_action_id="stop-child")
     assert _chats(world) == [], "a subtree Stop fences the helper before its RUNNING row disappears"
+
+
+def test_a_pass_over_many_awaited_roots_reads_the_stores_as_often_as_over_one(world, monkeypatch):  # noqa: F811
+    """The dots are renewed every few seconds while a reply is awaited: the fences, the answer facts and the rooms of
+    every root and helper come from one batch each, a retry's logical root (its Pause is that root's) included."""
+    from ouroboros import store_bindings, store_hot_facts
+    from ouroboros.task_results import write_task_result
+    from tests.test_reply_preparation import _pooled
+
+    reads = []
+    for module, name in ((store_hot_facts, "_read_rows"), (store_bindings, "_current")):
+        real = getattr(module, name)
+        monkeypatch.setattr(module, name, lambda *a, real=real, name=name: (reads.append(name), real(*a))[1])
+
+    def one_pass():
+        _chats(world)  # the first pass reads each new body once
+        reads.clear()
+        return _chats(world), sorted(reads)
+
+    _pooled(world, "root-0", chat_id=10)
+    chats, alone = one_pass()
+    assert chats == [10]
+    for n in (1, 2, 3):
+        _pooled(world, f"root-{n}", chat_id=10 + n)["owner_wait"] = {
+            "wait_id": "w", "state": "waiting", "task_attempt": 1, "reason": "owner", "source_ref": {"x": 1}}
+        _pooled(world, f"kid-{n}", chat_id=10 + n, parent=f"root-{n}")
+    write_task_result(world.root, "first-try", "failed", chat_id=20, root_task_id="first-try",
+                      superseded_by="retry", retry_task_id="retry", delegation_role="root")
+    lineage = {"root_task_id": "first-try", "original_task_id": "first-try", "timeout_retry_from": "first-try",
+               "supersedes_task_id": "first-try", "delegation_role": "root"}
+    _pooled(world, "retry", chat_id=20)["task"].update(lineage)
+    write_task_result(world.root, "retry", "running", chat_id=20, **lineage)
+    assert one_pass() == ([10, 11, 12, 13, 20], alone)
+
+
+def test_a_batch_the_store_refused_is_read_by_each_root_itself(world, monkeypatch):  # noqa: F811
+    """One busy read must not end every chat's dots: a connector's first look that finds none waits for the next event."""
+    from ouroboros import store_hot_facts
+    from ouroboros.gateway import reply_preparation as preparation
+    from ouroboros.store import StoreBusy
+    from tests.test_reply_preparation import _pooled
+
+    for n in (1, 2):
+        _pooled(world, f"root-{n}", chat_id=10 + n)
+    assert _chats(world) == [11, 12]
+    stopped, real, refused = preparation._stopped, store_hot_facts._read_rows, []
+
+    def after_the_census(root):
+        def once(txn, ids):
+            if not refused:
+                refused.append(sorted(ids))
+                raise StoreBusy("one busy read")
+            return real(txn, ids)
+        monkeypatch.setattr(store_hot_facts, "_read_rows", once)
+        return stopped(root)
+
+    monkeypatch.setattr(preparation, "_stopped", after_the_census)
+    assert _chats(world) == [11, 12] and refused == [["root-1", "root-2"]]
+
+
+def test_a_pause_pressed_after_the_census_still_ends_the_dots_of_that_pass(world, monkeypatch):  # noqa: F811
+    """The batch is its own read after the census, never the census's: an accepted press is seen as early as before."""
+    from ouroboros.gateway import state as census
+    from ouroboros.owner_pause import install_fence
+    from tests.test_reply_preparation import _pooled
+
+    _pooled(world, "root-p", chat_id=3)
+    assert _chats(world) == [3]
+    real = census._chat_activities_snapshot_safe
+
+    def then_pressed(*args, **kwargs):
+        rows = real(*args, **kwargs)
+        install_fence(world.root, "root-p", request_id="press")
+        return rows
+
+    monkeypatch.setattr(census, "_chat_activities_snapshot_safe", then_pressed)
+    assert _chats(world) == []

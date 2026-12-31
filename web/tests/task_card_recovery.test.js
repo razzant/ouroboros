@@ -3,6 +3,7 @@ import test from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
 import { fetchTaskDetailStrict } from '../modules/api_client.js';
 import { createReviewHydrator } from '../modules/review_presentation.js';
+import { TASK_CAUSE_PHRASES } from '../modules/task_reason_words.js';
 import { clock } from '../modules/work_status.js';
 import { ElementStub, installDom, PREVIEW_SCOPE, restoreDom, walkCard } from './chat_dom_fixture.js';
 import { projection, room, work } from './work_fixture.js';
@@ -1102,6 +1103,51 @@ test('a history step carrying Finalizing cannot place the later Done line ahead 
         assert.equal(findDescendant(card, '[data-cancel-run]'), null);
     } finally { fx.destroy(); }
 });
+
+// The outcome of a work is known before its wrap-up closes, and so is its cause: a calm Stopped beside Finalizing… never
+// stands over the work's last step as if that were why it ended (DESIGN "Status, owner action, and urgent notification").
+for (const road of ['live', 'replayed']) {
+    test(`a cut-off work says its cause while its wrap-up runs, a finished one keeps its last step (${road})`, async () => {
+        const step = { ...progress, task_attempt: 1, narration: true };
+        const ending = (status, facts) => ({ task_id: taskId, task_attempt: 1, status, ...facts,
+            outcome_axes: { lifecycle: { status }, execution: { status: status === 'failed' ? 'infra_failed' : 'ok' } } });
+        const cut = ending('failed', { reason_code: 'provider_unavailable' }), done = ending('completed', {});
+        const cause = TASK_CAUSE_PHRASES.provider_unavailable;
+        const said = (card) => [...['[data-live-phase]', '[data-live-phase-secondary]', '[data-live-activity]']
+            .map(part => card.querySelector(part).textContent), card.dataset.finished];
+        for (const [first, last, early, closed] of [
+            [cut, cut, ['Stopped', 'Finalizing…', cause, '0'], ['Stopped', '', cause, '1']],
+            [done, done, ['Done', 'Finalizing…', step.text, '0'], ['Done', '', step.text, '1']],
+            [cut, done, ['Stopped', 'Finalizing…', cause, '0'], ['Done', '', step.text, '1']],  // its cause left with it
+        ]) {
+            const fx = fixture([step]);
+            try {
+                fx.snapshot.active_chat_activities = [];
+                await fx.replay();
+                const { status, ...facts } = first, hold = { ...facts, task_phase: 'finalizing', outcome_final: false };
+                if (road === 'live') fx.send({ ...hold, chat_id: chatId, role: 'assistant', text: 'What it had by then.',
+                    task_terminal_status: status, ts: '2026-09-15T10:00:01Z' });
+                else {
+                    fx.data.rows = [{ ...step, ...hold }];
+                    await fx.replay();
+                }
+                assert.deepEqual(said(fx.card()), early);
+                fx.data.detail = last;
+                fx.send({ ...last, type: 'task_done', ts: '2026-09-15T10:00:03Z' }, 'log');
+                assert.deepEqual(said(fx.card()), closed);
+                // The next attempt is cut too, and the census says so before any frame says why: never the last one's cause.
+                fx.send({ task_id: taskId, task_attempt: 2, type: 'task_started', ts: '2026-09-15T10:00:04Z' }, 'log');
+                fx.snapshot.active_chat_activities = [{ activity_id: taskId, chat_id: chatId, kind: 'managed_task', task_attempt: 2,
+                    phase: 'finalizing', status: 'failed', outcome_axes: cut.outcome_axes }];
+                fx.hydrate();
+                fx.send({ ...step, history_id: undefined, task_attempt: 2, text: 'Reading it again', ts: '2026-09-15T10:00:05Z' });
+                await new Promise((resolve) => setImmediate(resolve));
+                const [word, beside, line] = said(fx.card());
+                assert.deepEqual([word, beside, line === cause], ['Stopped', 'Finalizing…', false]);
+            } finally { fx.destroy(); }
+        }
+    });
+}
 
 test('a stored row echoes its history line once on either channel; distinct stored ids never glue', async () => {
     const first = { ...progress, task_attempt: 7, narration: true, history_position: { source: 'progress', offset: 1 } };

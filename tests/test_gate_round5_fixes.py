@@ -132,7 +132,7 @@ def test_gr5_1_server_evolve_start_failure_restores_the_captured_flag():
     from supervisor.events_runtime_controls import owner_evolution_start
 
     src = (REPO_ROOT / "server.py").read_text(encoding="utf-8")
-    assert 'owner_evolution_start(objective, source="owner_chat")' in src
+    assert 'owner_evolution_start(command.words, source="owner_chat")' in src
     body = inspect.getsource(owner_evolution_start)
     capture_at = body.index('prior["known"], prior["value"] = control_value(live, "evolution_owner_stopped")')
     clear_at = body.index("update_state(_clear_owner_stop")

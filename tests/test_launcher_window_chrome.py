@@ -466,7 +466,7 @@ def test_the_leaf_is_inert_off_macos(monkeypatch):
     monkeypatch.setattr(wc, "host_palette", lambda: "")  # the room off macOS: test_launcher_appearance
     window = Window(NSWindow())
     wc.WindowChrome().attach(window)
-    wc.fit_to_work_area(window)  # the setup window's seam (launcher_onboarding)
+    wc.fit_to_work_area(window)
     assert not (window.events.before_show.handlers or window.events.before_load.handlers or window.events.closed.handlers)
 
 
@@ -938,7 +938,7 @@ def test_on_gtk_each_seam_paints_once_and_a_preserver_gets_no_windows_caption(gt
     main, setup, preserver = gtk_window(), gtk_window(), gtk_window()
     preserver.html = "<!DOCTYPE html>"
     wc.WindowChrome().attach(main)  # launcher_background: the window's caption owner, then this
-    wc.paint_room(setup)  # launcher_onboarding, after its caption owner
+    wc.paint_room(setup)  # launcher_onboarding's notice
     wc.paint_room(preserver)  # launcher.py's three windows shown before the server
     for window in (main, setup, preserver):
         assert len(window.events.before_show.handlers) == 1 and window.events.closed.handlers == []
@@ -2087,37 +2087,22 @@ def test_without_its_webview_the_window_stays_ordinary(mac, monkeypatch):
     assert native.appearances == []
 
 
-def desktop_windows(monkeypatch, native):
-    """The main window as ``Background`` attaches it, then the setup window as ``launcher_onboarding`` makes it, each
-    over its own ``native()``."""
-    from ouroboros import launcher_onboarding
-
+def main_window(monkeypatch, native):
+    """The main window as ``Background`` attaches it, over its own ``native()``."""
     monkeypatch.setattr(launcher_background, "indicator_class", lambda: None)
     background = launcher_background.Background(lambda: None, lambda: 1, threading.Event())
     main = Window(native())
     main.events.closing, main.events.shown = Hook(), Hook()
     background.attach(main)
-    fake, menu = types.ModuleType("webview"), types.ModuleType("webview.menu")
-    fake.windows = []
-    menu.Menu = lambda title, items: types.SimpleNamespace(title=title, items=items)
-    menu.MenuAction = lambda title, function: types.SimpleNamespace(title=title, function=function)
-
-    def create_window(title, url=None, js_api=None, **kwargs):
-        fake.windows.append(Window(native()))
-        return fake.windows[-1]
-
-    fake.create_window, fake.start = create_window, lambda *args, **kwargs: None
-    monkeypatch.setitem(sys.modules, "webview", fake)
-    monkeypatch.setitem(sys.modules, "webview.menu", menu)
-    monkeypatch.setattr(launcher_onboarding, "_setup_page_status", lambda _port: 405)  # no request to port 1
-    launcher_onboarding.present_first_run_onboarding({}, 1, open_external_url=lambda url: {"ok": False})
-    return background, main, fake.windows[0]
+    return background, main
 
 
 def test_only_the_main_window_gets_the_integrated_bar(mac, monkeypatch):
-    """``Background`` owns the main window; the first-run setup window keeps its ordinary bar and, like every
-    window, opens in the room colour of the Mac's appearance (its page then paints the saved choice)."""
-    background, main, setup = desktop_windows(monkeypatch, NSWindow)
+    """``Background`` owns the main window; a window that says why setup cannot open keeps its ordinary bar and, like
+    every window, opens in the room colour of the Mac's appearance."""
+    background, main = main_window(monkeypatch, NSWindow)
+    setup = Window(NSWindow())
+    wc.paint_room(setup)  # all that such a window gets (``launcher_onboarding.first_run_page``)
     assert background.chrome._before_show in main.events.before_show.handlers
     assert main.events.before_load.handlers == [background.chrome._navigation_finished]
     assert setup.events.before_load.handlers == []
@@ -2176,45 +2161,44 @@ def winforms(monkeypatch):
 
 def test_on_windows_a_window_larger_than_its_screen_is_fitted_and_one_that_fits_is_untouched(winforms, monkeypatch,
                                                                                              caplog):
-    """Both desktop windows through their own seams. pywebview asks for 1100×750 over a 800×500 minimum (main) and
-    980×780 over 840×640 (setup); WinForms scales both by the display and top-aligns a form taller than the area."""
-    def loaded(main, setup):
-        made = iter([main, setup])
-        _background, *windows = desktop_windows(monkeypatch, lambda: next(made))
-        for window in windows:
+    """The main window through its own seam. pywebview asks for 1100×750 over a 800×500 minimum; WinForms scales it by
+    the display and top-aligns a form taller than the area. A taller form (980×780 over 840×640) fits the same way."""
+    def loaded(main, taller):
+        for form in (main, taller):
+            _background, window = main_window(monkeypatch, lambda: form)
             window.events.before_show.fire()
             assert window.native.written == [] and len(window.native.Shown.handlers) == 1
             window.native.Load.fire(window.native, None)
-        return main, setup
+        return main, taller
 
     # A 1366×768 laptop at 150 %; its main window starts hidden (a quiet start).
-    main, setup = loaded(WinForm((1650, 1125), (1200, 750), (0, 0), visible=False),
+    main, taller = loaded(WinForm((1650, 1125), (1200, 750), (0, 0), visible=False),
                          WinForm((1470, 1170), (1260, 960), (0, 0)))
-    for form, least in ((main, Size(1200, 728)), (setup, Size(1260, 728))):
+    for form, least in ((main, Size(1200, 728)), (taller, Size(1260, 728))):
         assert (form.MinimumSize, form.Size, form.Location) == (least, Size(1366, 728), Point(0, 0))
         assert form.written == ["MinimumSize", "Size"]  # the minimum first, and no other property
     assert main.Visible is False
     # WinForms may scale by the display after Load instead: the first Shown fits again, then lets go of the form.
-    vars(setup).update(MinimumSize=Size(1260, 960), Size=Size(1470, 1170), written=[])
-    for form in (main, setup):
+    vars(taller).update(MinimumSize=Size(1260, 960), Size=Size(1470, 1170), written=[])
+    for form in (main, taller):
         form.Shown.fire(form, None)
         assert form.Shown.handlers == [], "a restore from the tray or the owner's own size is never fitted again"
-    assert (setup.MinimumSize, setup.Size) == (Size(1260, 728), Size(1366, 728))
+    assert (taller.MinimumSize, taller.Size) == (Size(1260, 728), Size(1366, 728))
     assert len(main.written) == 2, "already inside its screen: the second pass writes nothing"
 
     # The same laptop at 100 %, the windows on a second screen whose taskbar is on top: 22 and 52 pixels too tall.
     winforms.area = work_area(1920, 40, 1366, 728)
-    main, setup = loaded(WinForm((1100, 750), (800, 500), (2053, 29)), WinForm((980, 780), (840, 640), (2113, 40)))
-    assert (main.Size, main.Location, setup.Size, setup.Location) == (
+    main, taller = loaded(WinForm((1100, 750), (800, 500), (2053, 29)), WinForm((980, 780), (840, 640), (2113, 40)))
+    assert (main.Size, main.Location, taller.Size, taller.Location) == (
         Size(1100, 728), Point(2053, 40), Size(980, 728), Point(2113, 40))
-    assert (main.written, setup.written) == (["Size", "Location"], ["Size"])  # a minimum that fits stays the owner's floor
+    assert (main.written, taller.written) == (["Size", "Location"], ["Size"])  # a minimum that fits stays the owner's floor
     # A form of a fitting size that hangs over the taskbar (a display that scaled it after it was centred) is moved,
     # not resized.
     winforms.area = work_area(0, 0, 1920, 1040)
-    main, setup = loaded(WinForm((1375, 938), (1000, 625), (410, 145)), WinForm((1225, 975), (1050, 800), (470, 130)))
-    assert (main.Size, main.Location, setup.Size, setup.Location) == (
+    main, taller = loaded(WinForm((1375, 938), (1000, 625), (410, 145)), WinForm((1225, 975), (1050, 800), (470, 130)))
+    assert (main.Size, main.Location, taller.Size, taller.Location) == (
         Size(1375, 938), Point(410, 102), Size(1225, 975), Point(470, 65))
-    assert main.written == setup.written == ["Location"]
+    assert main.written == taller.written == ["Location"]
     # A first show that Windows itself maximized (a shortcut set to run maximized) reports bounds larger than the
     # area: it is whole already, and resizing it would leave a maximized window with gaps.
     maximized = WinForm((1936, 1056), (800, 500), (-8, -8))

@@ -18,12 +18,14 @@ from urllib.parse import quote
 from uuid import uuid4
 
 from ouroboros.artifacts import store_chat_media_bytes
+from ouroboros.card_store import is_card_press
 from ouroboros.config import SUPERVISOR_BRIDGE_STOP_CHECK_SEC
 from ouroboros.contracts.chat_id_policy import is_a2a_chat_id
 from ouroboros.event_bus import CHAT_DOCUMENT, CHAT_LINKS, CHAT_OUTBOUND, CHAT_PHOTO, CHAT_QUIZ, CHAT_QUIZ_STATE, CHAT_TYPING, CHAT_VIDEO, publish_event
 from ouroboros import dialogue_retry, dialogue_store as dialogue_store
 from ouroboros.dialogue_provenance import declared_author
-from ouroboros.store import StoreError, acquisition_budget
+from ouroboros.store import StoreError, acquisition_budget, published_transactions
+from ouroboros.terminal_outbox import TERMINAL_MESSAGE_ID
 from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
 from supervisor.event_observation import direct_activity_follows_placement
 from supervisor.state import load_state
@@ -354,8 +356,8 @@ class LocalChatBridge:
         if keeps_binding(msg):  # the host delivered the owner's Telegram act here: its binding stays
             return
         if isinstance(transport, dict) and transport and chat_id != 1:  # never the host's marks (chat_references)
-            self._chat_transports[chat_id] = {key: value for key, value in transport.items()
-                                              if key not in ("exact_reply", "host_address", "telegram_root")}
+            self._chat_transports[chat_id] = {key: value for key, value in transport.items()  # nor this message's own facts
+                                              if key not in ("exact_reply", "host_address", "telegram_root", "message")}
         else:
             self._chat_transports.pop(chat_id, None)
 
@@ -446,8 +448,8 @@ class LocalChatBridge:
         image_b64 = str(image_base64 or "").strip()
         if not clean_text and caption_text:
             clean_text = caption_text
-        # An agent's note is literal text, "/panic" included: only the owner's own command stops everything.
-        if not author and self.panic.request(clean_text, source=source, user_id=user_id, chat_id=chat_id):
+        # Only the owner's own words stop everything: never an agent's note, nor a card's label its author wrote.
+        if not (author or is_card_press(client_message_id)) and self.panic.request(clean_text, source=source, user_id=user_id, chat_id=chat_id):
             return
         if not clean_text and not image_b64 and not (task_metadata or {}).get("chat_attachment_uploads"):
             return  # nothing to say and nothing attached (a file-only message carries uploads)
@@ -1348,6 +1350,23 @@ def _offer_progress(offer, withdraw, row, text, meta, *, local_only, role, linea
     offer(row, publish, withdraw, lineage=lineage)
 
 
+def terminal_project_room(root, row, facts=None) -> tuple[int, dict]:
+    """One strict placement for a named send or Stop comparison. Only the sender needs the card's lineage."""
+    meta = row.get("progress_meta") if isinstance(row.get("progress_meta"), dict) else {}
+    task = row.get("task_id")
+    parent = meta.get("parent_task_id") or row.get("parent_task_id") or (facts or {}).get("parent_task_id")
+    root_id = meta.get("root_task_id") or row.get("root_task_id") or (facts or {}).get("root_task_id")
+    try:
+        with acquisition_budget(ACQUISITION_SLICE_SEC), published_transactions():
+            rooms = RoomResolver(root, strict=True)
+            bound = rooms(task, parent, root_id)
+            return bound, dict(rooms.lineage(task)) if facts is not None and not parent else {}
+    except StoreError:
+        raise
+    except Exception as exc:  # an unreadable reservation must never take the sender's display fallback
+        raise StoreError(f"the Project room of task {task} is unavailable") from exc
+
+
 def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
                      fmt: str = "",
                      is_progress: bool = False, task_id: str = "",
@@ -1359,7 +1378,8 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
                      ensure_record_boundary: bool = False,
                      replay_delivery_id: str = "",
                      *, local_only: bool = False, reply_attempt: Optional[int] = None, task_attempt: Optional[int] = None,
-                     offer_progress=None, withdraw_progress=None, progress_lineage=(), may_send=None) -> Dict[str, Any] | bool:
+                     offer_progress=None, withdraw_progress=None, progress_lineage=(), may_send=None,
+                     resolve_terminal=None) -> Dict[str, Any] | bool:
     """Send an owner-visible row with one voice and timestamp for history and live.
 
     Narration True means model speech, False host speech; absent legacy rows keep
@@ -1379,6 +1399,7 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
     ``reply_attempt``: the attempt that wrote these words, as their producer stamped the frame; the chat row alone.
     ``task_attempt``: the attempt whose answer this is (``source_task_attempt``): an answer's row and its owner's frame.
     ``progress_lineage``: extra ordering identities supplied by the bus, or None when its lineage is unknown.
+    ``resolve_terminal``: read the current room and card lineage, or return None if Stop bars this send.
     """
     answer_attempt = task_attempt if type(task_attempt) is int and task_attempt >= 0 and not is_progress and role != "system" else None
     producer_owned = require_write and not (progress_meta or {}).get("delivery_id")
@@ -1401,20 +1422,27 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
         route_known = bool(task_id and DATA_DIR)
         direct = meta.get("_is_direct_chat") is True
         follows_placement = direct_activity_follows_placement(chat_id, meta, is_progress)
-        if route_known and system_type not in ROOM_FIXED_ROW_TYPES and (not direct or follows_placement):
-            # The one room rule (A4) at the one send seam: a task-addressed host row
-            # lands in its task's Project room on the durable row, the WebSocket frame
-            # and every transport alike, whichever producer addressed it. A child row
-            # that reached here without its lineage borrows it from the same cached
-            # facts (never a result read), so its card nests it live and on replay.
-            # Every task-addressed send is an effect: its room by the room rule read now, strictly. A room the
-            # store cannot name now (or a damaged binding) raises for a durable row (its producer keeps it owed)
-            # and withholds a transient frame: never the producer's room as if the task were unbound.
+        final = TERMINAL_MESSAGE_ID.fullmatch(str(meta["delivery_id"])) if not is_progress and meta.get("delivery_id") else None
+        named = final is not None and final["task"] == task_id
+        if named:
+            for field in ("chat_id", "task_id", "user_id", "role", "type", "direction", "system_type", "is_progress",
+                          "project_thread", "logical_room_chat_id", "also_rooms", "room_revisions", "message_origin"):
+                meta.pop(field, None)  # the frame must not replace the selected address when it merges metadata
+        if route_known and system_type not in ROOM_FIXED_ROW_TYPES and (named or not direct or follows_placement):
+            # Resolve once here for history, transport and the child's card. The handler checks Stop
+            # against that same strict choice, even for a direct final.
             from ouroboros.store import StoreBusy
 
             try:
                 with acquisition_budget(ACQUISITION_SLICE_SEC):  # bounded: a busy store never holds a send its full wait
-                    if follows_placement:  # direct is the carrier, not the room after a move; no lineage walk
+                    if named and resolve_terminal is not None:
+                        if (room := resolve_terminal()) is None:
+                            return False
+                        chat_id, lineage = room
+                    elif named:
+                        bound, lineage = terminal_project_room(DATA_DIR, {"task_id": task_id}, meta)
+                        chat_id = bound or chat_id
+                    elif follows_placement:  # direct is the carrier, not the room after a move; no lineage walk
                         chat_id = project_chat_for_task(DATA_DIR, task_id, strict=True) or chat_id
                         lineage = {}
                     else:
@@ -1424,22 +1452,19 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
                 for key in ("parent_task_id", "root_task_id", "delegation_role"):
                     if lineage.get(key) and not meta.get(key):
                         meta[key] = lineage[key]
-            except (StoreError, ValueError) as exc:
+            except Exception as exc:
+                # A named lookup runs entirely before effects. No failure here can authorize a fallback.
+                unavailable = named or isinstance(exc, (StoreError, ValueError))
                 busy = isinstance(exc, StoreBusy)
-                if require_write or not is_progress:
+                if unavailable and (require_write or not is_progress):
                     detail = f"the room of task {task_id} cannot be read now"
                     refused = (StoreBusy(f"{detail}: {exc}", reason="contention") if busy
                                else StoreError(f"{detail} ({type(exc).__name__}: {exc})"))
                     refused.before_room_send = True  # no row, retry buffer or transport was touched
                     raise refused from exc
-                log.debug("progress frame of %s withheld: its room cannot be read now", task_id, exc_info=True)
-                withheld = {"chat_id": 0, "withheld": "task_room_unreadable"}
-                if busy:
-                    withheld["room_busy"] = True
-                return withheld
-            except Exception:
-                if is_progress and (meta.get("delegated_activity") or offer_progress is not None):
-                    return {"chat_id": 0, "withheld": "task_room_unreadable"}
+                if unavailable or (is_progress and (meta.get("delegated_activity") or offer_progress is not None)):
+                    log.debug("progress frame of %s withheld: its room cannot be read now", task_id, exc_info=True)
+                    return {"chat_id": 0, "withheld": "task_room_unreadable", **({"room_busy": True} if busy else {})}
                 route_known = False
                 log.debug("room rule failed for %s; the producer's address stands", task_id, exc_info=True)
 
@@ -1474,7 +1499,8 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
                 "role": str(role or "") or "assistant",
                 "system_type": str(system_type or ""),
             }
-            progress_record.update({k: v for k, v in meta.items() if k != "convertible_to_project"})
+            progress_record.update({k: v for k, v in meta.items()  # an address is the live frame's alone
+                                    if k not in ("convertible_to_project", "transport")})
             if progress_record.get("notice"):
                 from ouroboros.host_notice import stored as stored_notice
 
@@ -1524,6 +1550,9 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
 
         if not is_progress and stored:
             answer_attempt = answer_attempt if stored.get("task_attempt") == answer_attempt else None  # what its row keeps
+            if meta.get("terminal_origin") != stored.get("terminal_origin"):
+                # A child's final saved before its row named its author answers a replay as stored: name none, as its reload.
+                meta.pop("terminal_origin", None)
             rooms = frame_rooms(DATA_DIR, stored)
             meta.update(projection_fields(stored), **rooms, **frame_project(DATA_DIR, stored, rooms.get("also_rooms", [])))
         if _text.strip() in ("", "\u200b"):
@@ -1534,6 +1563,8 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
         local_only = _live_message_meta(get_bridge, chat_id, task_id, meta, role=role, system_type=system_type,
                                         local_only=local_only, is_progress=is_progress)
         _live_notice(meta, _text, role, system_type)
+        if named:
+            meta.pop("chat_id", None)  # a projection of an earlier stored row cannot redirect this transport
 
         transport = dict(ts=msg_ts, is_progress=is_progress, task_id=task_id, progress_meta=meta)
         if may_send is not None and not may_send():

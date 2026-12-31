@@ -1,0 +1,441 @@
+{
+  "answers": {
+    "/api/extensions": {
+      "skills": [
+        {"name": "telegram", "type": "extension", "enabled": true, "live_loaded": true},
+        {"name": "telegram-bot", "type": "extension", "enabled": true, "live_loaded": true, "live_reason": "ready"}
+      ],
+      "live": {}
+    },
+    "/api/extensions/telegram-bot/owner_bot_status": {
+      "v": 1,
+      "enabled": true,
+      "reason": "",
+      "account_id": "1000001",
+      "identity": {"sends_as": {"id": "1000001", "label": "@example_ouroboros_bot", "kind": "bot"}},
+      "invite_url": "https://t.me/example_ouroboros_bot?startgroup=true",
+      "connect": [{"account_id": "1000001", "conversation_id": "-100000000101", "label": {"ru": "Команда запуска", "en": "Launch crew"}}]
+    },
+    "/api/extensions/telegram/group_feed": {
+      "v": 1,
+      "state": "ready",
+      "owner_bound": true,
+      "capable": true,
+      "enabled": true,
+      "account_id": "1000001",
+      "consent_account_id": "1000001",
+      "identity": {"sends_as": {"id": "1000001", "label": "@example_ouroboros_bot", "kind": "bot"}},
+      "invite_url": "https://t.me/example_ouroboros_bot?startgroup=true",
+      "intake_ready": true
+    },
+    "/api/places": {
+      "places": [],
+      "circles": [
+        {
+          "circle_id": "studio",
+          "name": {"ru": "Работа", "en": "Work"},
+          "text": {
+            "ru": "Моя команда в Acme.\nОтвечай коротко. Даты сверяй с проектом. Про бюджеты клиентов ни слова.",
+            "en": "My team at Acme.\nBe brief. Check dates against the project. Never mention client budgets."
+          },
+          "text_author": "owner",
+          "text_at": "2026-12-01T09:00:00Z",
+          "revision": 3,
+          "model": ""
+        }
+      ],
+      "connectors": [
+        {
+          "connector": "telegram-bot",
+          "contribution_id": "place",
+          "connect_mode": "any",
+          "scope": "conversation_or_account",
+          "label": "Telegram",
+          "destination": "vendor:Telegram",
+          "icon": {
+            "kind": "svg",
+            "svg": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"m22 2-7 20-4-9-9-4Z\"/><path d=\"M22 2 11 13\"/></svg>"
+          },
+          "source": {"url": "/api/extensions/telegram-bot/status"},
+          "settings": "transport",
+          "readiness": {"text": "Connector on", "tone": "ok"},
+          "wakes": ["mention", "direct_message", "reply_to_me"],
+          "facts": ["mention", "direct_message", "reply_to_me"]
+        },
+        {
+          "connector": "telegram-bot",
+          "contribution_id": "owner_bot",
+          "connect_mode": "exact",
+          "scope": "conversation",
+          "label": "Telegram",
+          "destination": "vendor:Telegram",
+          "icon": {
+            "kind": "svg",
+            "svg": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"m22 2-7 20-4-9-9-4Z\"/><path d=\"M22 2 11 13\"/></svg>"
+          },
+          "source": {"url": "/api/extensions/telegram-bot/owner_bot_status"},
+          "settings": "",
+          "readiness": {"text": "Connector on", "tone": "ok"},
+          "wakes": ["mention", "reply_to_me"],
+          "facts": ["mention", "reply_to_me"]
+        }
+      ],
+      "connect_note": "",
+      "migration_problems": []
+    },
+    "/api/places/place-launch-crew/rooms": {"place_id": "place-launch-crew", "rooms": [], "coverage": {"discovery": "arrivals", "importing": false, "gaps": false}}
+  },
+  "screens": {
+    "active": {
+      "rooms": {"4242": [{"you": {"ru": "Когда запускаемся?", "en": "When do we launch?"}, "at": "8:19:10", "row_address": "row:4242:1"}]},
+      "answers": {
+        "/api/places": {
+          "places": [
+            {
+              "place_id": "place-launch-crew",
+              "connector": "telegram-bot",
+              "contribution_id": "owner_bot",
+              "provider": "telegram",
+              "label": {"ru": "Telegram · Команда запуска", "en": "Telegram · Launch crew"},
+              "account_id": "1000001",
+              "conversation_id": "-100000000101",
+              "scope": "conversation",
+              "state": "active",
+              "revision": 2,
+              "destination": "vendor:Telegram",
+              "icon": {
+                "kind": "svg",
+                "svg": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"m22 2-7 20-4-9-9-4Z\"/><path d=\"M22 2 11 13\"/></svg>"
+              },
+              "source": {"url": "/api/extensions/telegram-bot/owner_bot_status"},
+              "settings": "",
+              "readiness": {"text": "Connector on", "tone": "ok"},
+              "safety_mode": "light",
+              "wakes": [{"fact": "mention", "author": "connector"}, {"fact": "reply_to_me", "author": "connector"}],
+              "wake_suggestions": ["mention", "reply_to_me"],
+              "facts": ["mention", "reply_to_me"],
+              "labels": {},
+              "notes": [
+                {
+                  "note_id": "note-1",
+                  "text": {
+                    "ru": "Чат команды запуска. Отвечай, когда позовут, и следи, чтобы даты не путались.",
+                    "en": "Our launch chat. Answer when someone calls you, and keep the dates straight."
+                  },
+                  "author": "owner",
+                  "at": "2026-12-16T08:14:00Z"
+                }
+              ],
+              "description": {
+                "text": {"ru": "Готовим запуск вместе с командой", "en": "Launch planning with the crew"},
+                "author": "owner",
+                "at": "2026-12-16T08:14:00Z"
+              },
+              "circle": {"circle_id": "studio", "placed_by": "owner", "placed_at": "2026-12-16T08:14:00Z"},
+              "owner_accounts": [],
+              "shared_owner_accounts": [],
+              "account_candidates": [],
+              "working_folder": "",
+              "model": "",
+              "model_route": {"value": "", "layer": "consciousness", "local": false},
+              "unanswered": 0,
+              "spent_24h_usd": null,
+              "rooms": [{"room_chat_id": 4242}],
+              "last_activity_at": "2026-12-16T08:19:10Z"
+            }
+          ],
+          "circles": [
+            {
+              "circle_id": "studio",
+              "name": {"ru": "Работа", "en": "Work"},
+              "text": {
+                "ru": "Моя команда в Acme.\nОтвечай коротко. Даты сверяй с проектом. Про бюджеты клиентов ни слова.",
+                "en": "My team at Acme.\nBe brief. Check dates against the project. Never mention client budgets."
+              },
+              "text_author": "owner",
+              "text_at": "2026-12-01T09:00:00Z",
+              "revision": 3,
+              "model": ""
+            }
+          ],
+          "connectors": [
+            {
+              "connector": "telegram-bot",
+              "contribution_id": "place",
+              "connect_mode": "any",
+              "scope": "conversation_or_account",
+              "label": "Telegram",
+              "destination": "vendor:Telegram",
+              "icon": {
+                "kind": "svg",
+                "svg": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"m22 2-7 20-4-9-9-4Z\"/><path d=\"M22 2 11 13\"/></svg>"
+              },
+              "source": {"url": "/api/extensions/telegram-bot/status"},
+              "settings": "transport",
+              "readiness": {"text": "Connector on", "tone": "ok"},
+              "wakes": ["mention", "direct_message", "reply_to_me"],
+              "facts": ["mention", "direct_message", "reply_to_me"]
+            },
+            {
+              "connector": "telegram-bot",
+              "contribution_id": "owner_bot",
+              "connect_mode": "exact",
+              "scope": "conversation",
+              "label": "Telegram",
+              "destination": "vendor:Telegram",
+              "icon": {
+                "kind": "svg",
+                "svg": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"m22 2-7 20-4-9-9-4Z\"/><path d=\"M22 2 11 13\"/></svg>"
+              },
+              "source": {"url": "/api/extensions/telegram-bot/owner_bot_status"},
+              "settings": "",
+              "readiness": {"text": "Connector on", "tone": "ok"},
+              "wakes": ["mention", "reply_to_me"],
+              "facts": ["mention", "reply_to_me"]
+            }
+          ],
+          "connect_note": "",
+          "migration_problems": []
+        },
+        "/api/places/place-launch-crew/rooms": {
+          "place_id": "place-launch-crew",
+          "rooms": [
+            {
+              "room_chat_id": 4242,
+              "unanswered_count": 0,
+              "address": "telegram:-100000000101",
+              "label": {"ru": "Команда запуска", "en": "Launch crew"},
+              "last_at": "2026-12-16T08:19:10Z",
+              "conversation_id": "-100000000101",
+              "thread_id": ""
+            }
+          ],
+          "coverage": {"discovery": "arrivals", "importing": false, "gaps": false}
+        }
+      },
+      "do": [["nav"], ["tap", "[data-nav-page=\"circles\"]"], ["tap", "[data-place-open=\"place-launch-crew\"]"], ["top", "[data-place-section=\"state\"]"]]
+    },
+    "add-place": {
+      "answers": {"/api/extensions/telegram-bot/owner_bot_status": {"v": 1, "enabled": false, "reason": "feed_off", "connect": null}},
+      "do": [
+        ["nav"],
+        ["tap", "[data-nav-page=\"circles\"]"],
+        ["tap", "details.circle-fold[data-circle=\"studio\"] [data-circles-act=\"add-place\"]"],
+        [
+          "fill",
+          "dialog.place-connect [data-connect-draft=\"words\"]",
+          {
+            "ru": "Чат команды запуска. Отвечай, когда позовут, и следи, чтобы даты не путались.",
+            "en": "Our launch chat. Answer when someone calls you, and keep the dates straight."
+          }
+        ],
+        [
+          "fill",
+          "dialog.place-connect [data-connect-draft=\"description\"]",
+          {"ru": "Готовим запуск вместе с командой", "en": "Launch planning with the crew"}
+        ]
+      ]
+    },
+    "allow-groups": {
+      "answers": {
+        "/api/extensions/telegram-bot/owner_bot_status": {"v": 1, "enabled": false, "reason": "feed_off", "connect": null},
+        "/api/extensions/telegram/group_feed": {
+          "v": 1,
+          "state": "ready",
+          "owner_bound": true,
+          "capable": true,
+          "enabled": false,
+          "account_id": "1000001",
+          "consent_account_id": "",
+          "identity": {"sends_as": {"id": "1000001", "label": "@example_ouroboros_bot", "kind": "bot"}},
+          "invite_url": "https://t.me/example_ouroboros_bot?startgroup=true"
+        }
+      },
+      "do": [
+        ["nav"],
+        ["tap", "[data-nav-page=\"circles\"]"],
+        ["tap", "details.circle-fold[data-circle=\"studio\"] [data-circles-act=\"add-place\"]"],
+        [
+          "fill",
+          "dialog.place-connect [data-connect-draft=\"words\"]",
+          {
+            "ru": "Чат команды запуска. Отвечай, когда позовут, и следи, чтобы даты не путались.",
+            "en": "Our launch chat. Answer when someone calls you, and keep the dates straight."
+          }
+        ],
+        [
+          "fill",
+          "dialog.place-connect [data-connect-draft=\"description\"]",
+          {"ru": "Готовим запуск вместе с командой", "en": "Launch planning with the crew"}
+        ],
+        ["tap", "dialog.place-connect [data-connect-act=\"next\"]"],
+        ["tap", "dialog.place-connect [data-connector-entry=\"telegram-groups\"] [data-connect-act=\"open-tg-groups\"]"]
+      ]
+    },
+    "circles": {
+      "answers": {"/api/extensions/telegram-bot/owner_bot_status": {"v": 1, "enabled": false, "reason": "feed_off", "connect": null}},
+      "do": [["nav"], ["tap", "[data-nav-page=\"circles\"]"]]
+    },
+    "connected": {
+      "answers": {
+        "/api/places": {
+          "places": [
+            {
+              "place_id": "place-launch-crew",
+              "connector": "telegram-bot",
+              "contribution_id": "owner_bot",
+              "provider": "telegram",
+              "label": {"ru": "Telegram · Команда запуска", "en": "Telegram · Launch crew"},
+              "account_id": "1000001",
+              "conversation_id": "-100000000101",
+              "scope": "conversation",
+              "state": "silent",
+              "revision": 1,
+              "destination": "vendor:Telegram",
+              "icon": {
+                "kind": "svg",
+                "svg": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"m22 2-7 20-4-9-9-4Z\"/><path d=\"M22 2 11 13\"/></svg>"
+              },
+              "source": {"url": "/api/extensions/telegram-bot/owner_bot_status"},
+              "settings": "",
+              "readiness": {"text": "Connector on", "tone": "ok"},
+              "safety_mode": "light",
+              "wakes": [{"fact": "mention", "author": "connector"}, {"fact": "reply_to_me", "author": "connector"}],
+              "wake_suggestions": ["mention", "reply_to_me"],
+              "facts": ["mention", "reply_to_me"],
+              "labels": {},
+              "notes": [
+                {
+                  "note_id": "note-1",
+                  "text": {
+                    "ru": "Чат команды запуска. Отвечай, когда позовут, и следи, чтобы даты не путались.",
+                    "en": "Our launch chat. Answer when someone calls you, and keep the dates straight."
+                  },
+                  "author": "owner",
+                  "at": "2026-12-16T08:14:00Z"
+                }
+              ],
+              "description": {
+                "text": {"ru": "Готовим запуск вместе с командой", "en": "Launch planning with the crew"},
+                "author": "owner",
+                "at": "2026-12-16T08:14:00Z"
+              },
+              "circle": {"circle_id": "studio", "placed_by": "owner", "placed_at": "2026-12-16T08:14:00Z"},
+              "owner_accounts": [],
+              "shared_owner_accounts": [],
+              "account_candidates": [],
+              "working_folder": "",
+              "model": "",
+              "model_route": {"value": "", "layer": "consciousness", "local": false},
+              "unanswered": 0,
+              "spent_24h_usd": null,
+              "rooms": [],
+              "last_activity_at": ""
+            }
+          ],
+          "circles": [
+            {
+              "circle_id": "studio",
+              "name": {"ru": "Работа", "en": "Work"},
+              "text": {
+                "ru": "Моя команда в Acme.\nОтвечай коротко. Даты сверяй с проектом. Про бюджеты клиентов ни слова.",
+                "en": "My team at Acme.\nBe brief. Check dates against the project. Never mention client budgets."
+              },
+              "text_author": "owner",
+              "text_at": "2026-12-01T09:00:00Z",
+              "revision": 3,
+              "model": ""
+            }
+          ],
+          "connectors": [
+            {
+              "connector": "telegram-bot",
+              "contribution_id": "place",
+              "connect_mode": "any",
+              "scope": "conversation_or_account",
+              "label": "Telegram",
+              "destination": "vendor:Telegram",
+              "icon": {
+                "kind": "svg",
+                "svg": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"m22 2-7 20-4-9-9-4Z\"/><path d=\"M22 2 11 13\"/></svg>"
+              },
+              "source": {"url": "/api/extensions/telegram-bot/status"},
+              "settings": "transport",
+              "readiness": {"text": "Connector on", "tone": "ok"},
+              "wakes": ["mention", "direct_message", "reply_to_me"],
+              "facts": ["mention", "direct_message", "reply_to_me"]
+            },
+            {
+              "connector": "telegram-bot",
+              "contribution_id": "owner_bot",
+              "connect_mode": "exact",
+              "scope": "conversation",
+              "label": "Telegram",
+              "destination": "vendor:Telegram",
+              "icon": {
+                "kind": "svg",
+                "svg": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"m22 2-7 20-4-9-9-4Z\"/><path d=\"M22 2 11 13\"/></svg>"
+              },
+              "source": {"url": "/api/extensions/telegram-bot/owner_bot_status"},
+              "settings": "",
+              "readiness": {"text": "Connector on", "tone": "ok"},
+              "wakes": ["mention", "reply_to_me"],
+              "facts": ["mention", "reply_to_me"]
+            }
+          ],
+          "connect_note": "",
+          "migration_problems": []
+        }
+      },
+      "do": [["nav"], ["tap", "[data-nav-page=\"circles\"]"], ["tap", "[data-place-open=\"place-launch-crew\"]"]]
+    },
+    "group-found": {
+      "do": [
+        ["nav"],
+        ["tap", "[data-nav-page=\"circles\"]"],
+        ["tap", "details.circle-fold[data-circle=\"studio\"] [data-circles-act=\"add-place\"]"],
+        [
+          "fill",
+          "dialog.place-connect [data-connect-draft=\"words\"]",
+          {
+            "ru": "Чат команды запуска. Отвечай, когда позовут, и следи, чтобы даты не путались.",
+            "en": "Our launch chat. Answer when someone calls you, and keep the dates straight."
+          }
+        ],
+        [
+          "fill",
+          "dialog.place-connect [data-connect-draft=\"description\"]",
+          {"ru": "Готовим запуск вместе с командой", "en": "Launch planning with the crew"}
+        ],
+        ["tap", "dialog.place-connect [data-connect-act=\"next\"]"],
+        ["tap", "dialog.place-connect [data-connector-entry=\"telegram-groups\"] [data-connect-act=\"open-tg-groups\"]"]
+      ]
+    },
+    "silent": {
+      "like": "connected",
+      "do": [["nav"], ["tap", "[data-nav-page=\"circles\"]"], ["tap", "[data-place-open=\"place-launch-crew\"]"], ["top", "[data-place-section=\"state\"]"]]
+    },
+    "where": {
+      "answers": {"/api/extensions/telegram-bot/owner_bot_status": {"v": 1, "enabled": false, "reason": "feed_off", "connect": null}},
+      "do": [
+        ["nav"],
+        ["tap", "[data-nav-page=\"circles\"]"],
+        ["tap", "details.circle-fold[data-circle=\"studio\"] [data-circles-act=\"add-place\"]"],
+        [
+          "fill",
+          "dialog.place-connect [data-connect-draft=\"words\"]",
+          {
+            "ru": "Чат команды запуска. Отвечай, когда позовут, и следи, чтобы даты не путались.",
+            "en": "Our launch chat. Answer when someone calls you, and keep the dates straight."
+          }
+        ],
+        [
+          "fill",
+          "dialog.place-connect [data-connect-draft=\"description\"]",
+          {"ru": "Готовим запуск вместе с командой", "en": "Launch planning with the crew"}
+        ],
+        ["tap", "dialog.place-connect [data-connect-act=\"next\"]"]
+      ]
+    }
+  }
+}

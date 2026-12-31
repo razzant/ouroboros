@@ -54,7 +54,7 @@ EXCEPTIONS = {
     ("supervisor/terminal_delivery.py", "replay_pending_deliveries", "envelope"): (1, "Replays the exact stored envelope, including legacy terminal notices (#1010)."),
     ("supervisor/terminal_delivery.py", "build_completed_result_event", "envelope"): (1, "Model final or legacy result; project_terminal_result_event owns terminal provenance (#1010 unchanged)."),
     ("ouroboros/agent_task_pipeline.py", "emit_task_results", "envelope"): (1, "Final model output; prepare_terminal_send_event applies host terminal provenance separately."),
-    ("ouroboros/agent.py", "OuroborosAgent._emit_progress", "envelope"): (1, "Explicit narration fact selects model versus host; end-to-end voice test pins both branches."),
+    ("ouroboros/subagent_messages.py", "TaskProgress.__call__", "envelope"): (1, "Explicit narration fact selects model versus host; end-to-end voice test pins both branches."),
     ("ouroboros/tools/control_runtime.py", "_send_user_message", "envelope"): (1, "The model authors this nonterminal reply; proactive_message is not a System voice."),
     ("ouroboros/presence_owner_contact.py", "send_main_message", "envelope"): (1, "The model authors the private Main report; the host source signature attributes it without changing its voice."),
     ("ouroboros/owner_relay.py", "publish_relay", "call"): (1, "One relay row, drawn as a note card: the teller's own note and summary under the owner's host-held quoted words; no host-authored text."),
@@ -63,13 +63,16 @@ EXCEPTIONS = {
 
 # --- #5639: a host row the reader can see in its language ---------------------------------------
 # Recognize the existing carrier shapes rather than require one spelling of a send.
-META_CALLS = {"fields", "notice_meta", "evolution_light_notice", "owner_evolution_start"}
+META_CALLS = {"fields", "notice_meta", "evolution_block_notice", "owner_evolution_start", "lines_fields"}
 KWARG_CALLS = {"with_notice", "boot_outcome_notice"}
 NOTICE_PAIRS = {"phrase", "composed", "owed_notice_parts", "_hold_notice", "settings_change_notice", "lifecycle_progress_notice",
                 "routing_refusal_notice", "_restart_intake_refusal", "environment_review_notice", "boot_notice",
-                "restart_notice"}
+                "restart_notice", "nano_notice"}
 TEMPLATE_CARRIERS = {"notice": None, "fields": None, "notice_meta": None, "with_notice": None,
-                     "phrase": 1, "command_line": 3, "ConversationRefusal": 1, "composed": None}
+                     "phrase": 1, "command_line": 3, "ConversationRefusal": 1, "composed": None, "clause": 0}
+# A clause of a notice's lines (host_notice.clause) is checked like a composed part: a mark or a slot holding a
+# sentence as written may stand alone, an unresolved computed fragment may not.
+PART_CARRIERS = {"clause"}
 NOTICE_MODULE = "ouroboros.host_notice"
 REFUSAL_MODULE = "supervisor.worker_chat_lane"
 # (path, qualified function, unresolved fragment): (number of template sites, source of fixed words)
@@ -78,12 +81,21 @@ TEMPLATE_FRAGMENTS = {
         1, "Fixed input-limit or context-window clause; the measured limit is a slot."),
     ("ouroboros/agent_dispatch.py", "_context_capacity_terminal", "subject"): (
         1, "Closed opening for a start with or without the handbook or an input reference."),
+    ("ouroboros/consciousness_view.py", "describe_consciousness_state", "counted"): (1, "Two fixed clauses of the spent allowance; its amounts are slots."),
+    ("ouroboros/consciousness_view.py", "describe_consciousness_state", "limit"): (1, "Closed: its or a spending limit."),
+    ("ouroboros/consciousness_view.py", "describe_consciousness_state", "outcome"): (1, "Closed: paused or pausing, the branch's own condition."),
+    ("ouroboros/consciousness_view.py", "describe_consciousness_state", "then"): (1, "Closed: due or next check."),
     ("ouroboros/context_view_facts.py", "_low_start_notice", "book"): (1, "Fixed required-book suffix or empty."),
     ("ouroboros/context_view_facts.py", "_low_start_notice", "why"): (1, "Closed _LOW_START_WHY causes; model is a slot."),
     ("ouroboros/context_view_facts.py", "_low_start_notice", "why.replace('{model}', 'this route')"): (
         1, "Static fallback for the same closed causes when the model slot has no value."),
     ("ouroboros/gateway/owner_settings.py", "settings_change_notice", "actor"): (
         1, "The fixed _ROW_ACTORS entry or the outside-the-app fallback, never the declared actor itself."),
+    ("ouroboros/owner_stop_receipt.py", "_facts", "words"): (
+        1, "A closed fact of a stopped run; its count, task, path or amount is a slot."),
+    ("ouroboros/owner_stop_receipt.py", "_owner_run", "prefix"): (1, "The fixed lead of the task's own or a subtask's run."),
+    ("ouroboros/owner_stop_receipt.py", "_owner_run", "_RUN_WORDS.get(run.get('state'), 'ended')"): (
+        1, "Closed run endings; an unlisted state only ended."),
     ("ouroboros/pause_notices.py", "authority_interruption_notice", "failed"): (
         1, "Fixed Safety and authority clauses; an unfamiliar subject is a slot."),
     ("ouroboros/pause_notices.py", "_pause_notice", "head"): (1, "Fixed Pause actor and head variants; the actor's words remain a slot."),
@@ -107,7 +119,7 @@ TEMPLATE_FRAGMENTS = {
     ("supervisor/task_reaper.py", "request_finalization_grace", "cause"): (1, "TASK_CAUSE_PHRASES or fixed fallback; the raw reason is Details."),
     ("supervisor/task_reaper.py", "reap_timed_out_task", "cause"): (1, "TASK_CAUSE_PHRASES or fixed fallback; timeout and raw reason stay out of the key."),
 }
-# The turn's own progress channel (Agent._emit_progress: model narration or host card row).
+# The turn's own progress channel (TaskProgress: model narration or host card row).
 PROGRESS_CHANNEL = frozenset({"emit_progress", "emit_progress_fn", "_emit_progress"})
 
 # Stamped System rows whose words are not host prose: the signer's, the owner's action, or a
@@ -123,7 +135,6 @@ AUTHORED_HOST_TEXT = {
     ("supervisor/events_runtime_controls.py", "_handle_free_storage.notify", "call"): (1, "storage_free_notice: the str-only aggregate receipt built by storage_free_receipts.request_sentence."),
     ("supervisor/events_runtime_controls.py", "_handle_toggle_consciousness", "call"): (1, "consciousness_notice: the str-only start/stop result over compound shared state."),
     ("ouroboros/gateway/control.py", "api_command", "envelope"): (1, "skill_repair receipt: visible_text arrives in the request body with the owner's Repair press, not host prose."),
-    ("supervisor/terminal_delivery.py", "build_unreviewed_salvage_event", "envelope"): (1, "cancel_receipt salvage: preserves the task's own answer bytes and structured receipt lines; never templated."),
 }
 
 # Stamped rows whose progress_meta the scan cannot tie to a notice here: forwarders. The
@@ -165,10 +176,11 @@ TYPED_ROW_CARRIERS = {
     ("ouroboros/gateway/history.py", "_origin_fallback_rows", "typed_row"): (1, "read-side omission pointer with no prose; the phrase-built origin rows carry the notice."),
     ("ouroboros/gateway/history.py", "_annotate_terminal_task_truth", "typed_row"): (1, "read-side annotation of stored terminal facts; no new words."),
     ("ouroboros/gateway/history.py", "_active_lifecycle_row", "typed_row"): (1, "read-side projection forwarding the stored skill-lifecycle row's own text."),
+    ("ouroboros/gateway/history_lineage.py", "_row", "typed_row"): (1, "read-side evidence row of a helper, without text: its ending is stored typed facts, its last line the helper's own words."),
     ("supervisor/events_chat_delivery.py", "bundled_rows._row", "typed_row"): (1, "bundled custody rows carry the bundler's text and row facts; the answer's notice stays with the answer row."),
     ("ouroboros/project_dialogue.py", "project_question_pointer", "typed_row"): (1, "pointer to the model's question; its wording stays authored."),
     ("ouroboros/owner_pause.py", "wait_member_fence.publish", "typed_row"): (1, "control-store wait checkpoint; the checkpoint's kind and phase drive the card."),
-    ("ouroboros/_usage_wait.py", "_hold", "typed_row"): (1, "accounting wait checkpoint; its kind and phase drive the card."),
+    ("ouroboros/_usage_wait.py", "_hold", "typed_row"): (1, "Admission wait checkpoint. Its kind and phase drive the card."),
     ("ouroboros/safety_records.py", "safety_check_wait.say", "typed_row"): (1, "Safety wait checkpoint; its kind and phase drive the card."),
     ("ouroboros/tools/service_stop.py", "publish_stop", "typed_row"): (1, "service stop checkpoint; the card displays its custody payload."),
 }
@@ -177,7 +189,7 @@ TYPED_ROW_CARRIERS = {
 # (card rows, not room prose). A new direct call is red until placed here with its reason, so
 # it is a placement decision, not an accident.
 PROGRESS_SITES = {
-    "ouroboros/agent.py": (2, "the task-bound progress wrapper and the deep self-review start line; _emit_progress itself selects the voice"),
+    "ouroboros/agent.py": (2, "the live progress wrapper and the deep self-review start line; TaskProgress selects the voice"),
     "ouroboros/deep_self_review.py": (2, "host narration lines with dynamic counts"),
     "ouroboros/delegate_hold.py": (2, "hold round-top host notes"),
     "ouroboros/delegate_plan.py": (1, "plan implementation authorization on the initiating task's timeline"),
@@ -185,17 +197,19 @@ PROGRESS_SITES = {
     "ouroboros/density_probe.py": (5, "raw probe outcome lines"),
     "ouroboros/failure_classification.py": (1, "the fallback announcer's typed attempt line"),
     "ouroboros/live_context_view.py": (1, "the work-room shortfall evidence line"),
-    "ouroboros/loop_delivery.py": (4, "delivery/review outcome lines, frozen str"),
+    "ouroboros/loop.py": (1, "host reason for closing a helper's retry at admission after its work finished"),
+    "ouroboros/loop_budget.py": (1, "the host's lost-answer count and cost notice on a no-call ending"),
+    "ouroboros/loop_delivery.py": (1, "an owner follow-up reopened the sealed task, frozen str"),
     "ouroboros/loop_forced_finalization.py": (1, "the plan-review gate line, frozen str"),
     "ouroboros/loop_messages.py": (2, "the model's own round narration and reasoning display (narration=True)"),
     "ouroboros/loop_model_call.py": (6, "fallback and unsent route notes, frozen str with route names and refusal reasons"),
-    "ouroboros/loop_nudges.py": (1, "the nudge note"),
     "ouroboros/loop_output_exhaustion.py": (1, "the output-exhaustion notice"),
     "ouroboros/loop_round_limits.py": (4, "context-view-kept notes, frozen str"),
-    "ouroboros/loop_transport.py": (13, "connection/redial/wait notes, frozen str with dynamic times"),
+    "ouroboros/loop_transport.py": (8, "connection/redial/wait and lost-answer notes, frozen str with dynamic times and counts; those the asking chat may hear go through reply_wait.say"),
     "ouroboros/peer_letters.py": (2, "a warning without the Safety audit and a refusal when the place holds delivery"),
     "ouroboros/place_projection.py": (1, "thread card's delivery and custody facts; line for text-only readers"),
-    "ouroboros/preflight_runner.py": (1, "preflight admission wait for the task that asked, with caller-specific observations"),
+    "ouroboros/preflight_runner.py": (2, "preflight admission wait for the task that asked, with caller-specific observations; the repeats of red tests, why the gate takes longer, frozen str"),
+    "ouroboros/reply_wait.py": (2, "what an awaited reply waits for, a typed notice for the chat that asked, and say, which carries the outage notes that chat may hear"),
     "ouroboros/review_custody.py": (1, "seat execution phase projected onto the review's work card"),
     "ouroboros/review_seat_outcome.py": (1, "the seat produced bytes; the verdict is not inferred"),
     "ouroboros/transcript_prefix.py": (1, "per-task history retirement counts, stable card row identity"),
@@ -205,7 +219,7 @@ PROGRESS_SITES = {
     "ouroboros/tools/plan_ask.py": (1, "plan ask progress line"),
     "ouroboros/tools/review_admission.py": (1, "review admission probe lines"),
     "ouroboros/tools/review_collection.py": (1, "review collection progress line"),
-    "ouroboros/tools/search.py": (4, "web search progress lines"),
+    "ouroboros/tools/search.py": (1, "_search_progress, which carries every start, attempt, fallback and outcome line"),
     "ouroboros/tools/services.py": (1, "service advice progress line"),
     "ouroboros/tools/shell_outputs.py": (1, "output baseline warning line"),
     "ouroboros/tools/skill_publish.py": (2, "skill publish progress lines"),
@@ -219,7 +233,7 @@ WRAPPER_SENDERS = {
     ("ouroboros/server_restart.py", "reply"): (1, "said", 2),
     ("supervisor/events_runtime_controls.py", "_notify"): (7, "said", 1),
     ("ouroboros/llm_substitution.py", "_enqueue_owner_route_notice"): (2, "notice_fields", None),
-    ("ouroboros/gateway/ws.py", "_initialization_notice"): (4, "said", None),
+    ("ouroboros/gateway/ws.py", "_initialization_notice"): (5, "said", None),  # includes a malformed letter Reply
     ("supervisor/events_subagent_admission.py", "_send_subagent_rejection"): (1, "said", None),
     ("supervisor/task_reaper.py", "request_finalization_grace"): (2, "toast", None),
 }
@@ -234,7 +248,7 @@ BARE_WRAPPER_CALLS = {
 
 UPGRADE_PRODUCERS = {
     "optional_bounds_notice", "command_timeout_notice", "review_enforcement_notice",
-    "processing_preference_retired_notice", "model_cap_notice", "subagent_cap_notice",
+    "processing_preference_retired_notice", "model_cap_notice", "subagent_cap_notice", "wake_max_notice",
     "fileless_coverage_notice", "legacy_memory_notice", "light_local_notice", "subscription_roles_notice",
 }
 UPGRADE_PATH = "ouroboros/upgrade_notices.py"
@@ -603,7 +617,7 @@ def scan_file(source):
                     parts = self.local_choices.get(parts.id)
                 clauses = [(item, True) for item in _part_templates(parts)]
                 if template is not None:
-                    clauses.append((template, False))
+                    clauses.append((template, carrier in PART_CARRIERS))
                 if clauses:
                     locals_ = self.local_choices if self.scope else {}
                     choices = {**constants, **{key: _local_choices(value) for key, value in locals_.items()}}
@@ -1015,6 +1029,24 @@ def test_default_finalization_toast_and_exception_report_are_callee_owned():
     assert _fixture_notices(source) == []
 
 
+def test_the_stop_receipt_carries_its_lines_and_is_bare_without_them():
+    """The cancel_receipt producer is no counted exception: its envelope carries the receipt's lines
+    (``lines_fields``), and the same live source without them, or with a literal ``progress_meta``, is red."""
+    path, function = "supervisor/terminal_delivery.py", "build_unreviewed_salvage_event"
+    assert not any((path, function, "envelope") in table for table in (
+        EXCEPTIONS, AUTHORED_HOST_TEXT, DYNAMIC_META_CARRIERS, TYPED_ROW_CARRIERS))
+    source = (REPO / path).read_text(encoding="utf-8")
+    carrier = '"progress_meta": lines_fields("cancel_receipt", lines)'
+    assert source.count(carrier) == 1
+    own = {name: {key: value for key, value in table.items() if key[0] == path} for name, table in (
+        ("authored", AUTHORED_HOST_TEXT), ("dynamic", DYNAMIC_META_CARRIERS), ("typed", TYPED_ROW_CARRIERS),
+        ("exceptions", EXCEPTIONS))}
+    assert _fixture_notices(source, path=path, **own) == []
+    for bare in ('"progress_meta": {}', '"progress_meta": {"initiator": "owner"}', ""):
+        found = _fixture_notices(source.replace(carrier, bare), path=path, **own)
+        assert len(found) == 1 and f" {function} (envelope) ['cancel_receipt']: bare host prose" in found[0], found
+
+
 def test_a_direct_frame_loses_its_notice_if_the_row_update_is_removed():
     source = ('def emit():\n    text, said = phrase("init", "Waiting")\n'
               '    row: dict = {"type": "chat", "role": "system", "system_type": "initialization_notice"}\n')
@@ -1059,6 +1091,12 @@ def test_no_live_template_uses_unclassified_computation_or_only_slots():
     ('phrase("c", f"Saved {{n}} row{\'s\' if many else \'\'}.", n=3)', False),
     ('notice("c", template="{n} saved", n=3)', False),
     ('host_notice.phrase("c", "Done.", )', False),
+    # A clause of a notice's lines: fixed words with literal values; a mark or a sentence-holding slot may stand alone.
+    ('clause(f"Task {tid} was stopped.")', True),
+    ('clause("Stopped: " + str(exc))', True),
+    ('clause("Task {task} was stopped.", task=tid)', False),
+    ('clause("⚠️")', False),
+    ('clause("{lead}", lead=sentence)', False),
 ])
 def test_only_fixed_host_words_with_values_outside_the_key(call, red):
     assert bool(scan_file("def emit():\n    x = " + call + "\n")[3]) is red
@@ -1209,8 +1247,8 @@ HOST_ROW_CLASSES = {
     "historical_retirement_notice": ("runtime_state", 1),  # old reviewer sessions and minted registrations, once
     "host_progress": ("card_row", 2),  # a task's own host progress: merge receipts + the body's delegated-run feed (delegate_feed.publisher)
     "initialization_notice": ("not_started", 1),
-    "low_start_notice": ("runtime_state", 1),  # once per Low episode of memory-lowered starts (owner A, 07.11; was 1B)
-    "managed_update_notice": ("runtime_state", 3),  # boot stash, repo-writer hold, and the Resume-after-restart admission notice (budget_resume, getattr-resolved)
+    "low_start_notice": ("runtime_state", 2),  # once per Low episode of memory-lowered starts (owner A, 07.11; was 1B); once per window's Nano (owner, 23.12)
+    "managed_update_notice": ("runtime_state", 2),  # boot stash and repo-writer hold; a refused Resume answers its own door
     "model_capability_notice": ("runtime_state", 1),
     "owner_pause_notice": ("card_row", 1),
     "project_completion_summary": ("main_lifecycle", 1),

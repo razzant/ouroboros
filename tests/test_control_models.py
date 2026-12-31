@@ -76,7 +76,7 @@ def test_cited_model_only_command_does_not_transfer_main_ultrafast(model_start, 
     path.write_text(json.dumps({**initial, "OUROBOROS_MODEL_PROCESSING_PREFERENCES": '{"main":"fast"}'}))
     assert '"ok": true' in command()
     assert len(recents) == 1
-    saved = json.loads(path.read_text())
+    saved = config.role_tier_document(json.loads(path.read_text()))
     assert saved["OUROBOROS_MODEL"] == "vendor/new" and json.loads(saved["OUROBOROS_MODEL_PROCESSING_PREFERENCES"])["main"] == "fast"
 
 
@@ -89,8 +89,8 @@ def model_start(tmp_path, monkeypatch):
     ctx._owner_directives = [{"source": "initial_user", "content": "Please use the other one, then keep the report complete."}]
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "pro")
     events = []
-    monkeypatch.setattr(control_routing, "_emit_and_wait_for_routing",
-                        lambda _ctx, event: (events.append(event) or "live", {"status": "scheduled"}))
+    monkeypatch.setattr(control_routing, "send_act",
+                        lambda _ctx, event, **_kw: events.append(event) or {"status": "queued"})
     monkeypatch.setattr(control_routing, "_promotion_pool_disabled_from_snapshot", lambda _ctx: "")
     from ouroboros.tools.tool_result import _install_tool_result_sidecar, _restore_tool_result_sidecar
     token = _install_tool_result_sidecar(ctx, object())
@@ -244,7 +244,7 @@ def room_start(configured_model_start, tmp_path, monkeypatch):
     ({"project_name": "Orchard Plans"}, "orchard-plans"), ({"project_id": "orchard"}, "orchard"), ({"source": "folder"}, "")])
 def test_a_start_names_its_model_for_the_room_it_will_register(room_start, named, event_room, cited, scope):
     """A room no Project holds yet is the start's destination, whichever argument names it: nothing there binds and the
-    work keeps its own basis. The room begins on the same model, and it is my human's choice there only where the start
+    work keeps its own basis. The room begins on the same model, and the cited choice binds there only where the start
     says the words it cites are about the new room; ``work`` gives the room nothing, and an empty scope is none. Nothing
     is registered before the supervisor admits the start."""
     ctx, start = room_start
@@ -255,8 +255,8 @@ def test_a_start_names_its_model_for_the_room_it_will_register(room_start, named
     first = {"model_choice": FAST_ONE, **({} if chosen else {"model_choice_copied": True})}
     assert event["metadata"] == {"lead": _lead(cited), **({} if scope == "work" else {"room_choice": first})}
     assert event["project_id"] == event_room and event.get("model_scope") == (scope or None)
-    assert ("keeps this model as your human's choice" in text) is chosen
-    assert ("which your human has not chosen there" in text) is (scope != "work" and not chosen)
+    assert ("your cited choice binds the room too" in text) is chosen
+    assert ("without a binding choice" in text) is (scope != "work" and not chosen)
     assert ("Only this work takes this model" in text) is (scope == "work")
     assert not (ctx.drive_root / "state/projects.json").exists()
 
@@ -329,9 +329,10 @@ def test_a_model_scope_that_names_nothing_is_a_typed_argument_error_before_any_e
 
 
 def test_the_start_tool_lead_says_what_a_named_model_is_for_beside_the_schema_prose():
-    """Direct OpenAI gets this tool's lead plus the schema the host judges arguments by, field descriptions included
-    when both fit (`openai_chat_custom._description_with_schema`). The lead alone tells words for this work from a
-    choice for the room it creates; an explicit empty scope is a call like the one that leaves it out."""
+    """Direct OpenAI gets this tool's lead plus the schema the host judges arguments by, and of the field descriptions
+    the shorter ones that still fit (`openai_chat_custom._description_with_schema`). The lead alone tells words for this
+    work from a choice for the room it creates, and is short enough to push out no price of the handbook; an explicit
+    empty scope is a call like the one that leaves it out."""
     import inspect
     import re
 
@@ -347,10 +348,11 @@ def test_the_start_tool_lead_says_what_a_named_model_is_for_beside_the_schema_pr
     lead = wire.partition("\n")[0]
     assert offered["model"]["description"] not in lead and offered["model_scope"]["description"] not in lead
     clauses = re.split(r"[.;] ", lead)
-    for mode, meaning in (("model_scope omitted or ''", "begins on it too, but not as your human's choice, even when you cite them"),
-                          ("'work'", "to this work"), ("'new_room'", "about that room, which keeps it as their choice"),
-                          ("existing room", "keeps its own: switch_model(scope='room')")):
+    for mode, meaning in (("room this start creates", "begins on the model I name too, unless model_scope='work'"),
+                          ("'new_room'", "for that room, so my cited choice binds there too"),
+                          ("room that exists", "keeps its own")):
         assert any(mode in clause and meaning in clause for clause in clauses), mode
+    assert offered["context_requires_development"]["description"] in wire
     for scope in ({}, {"model_scope": ""}, {"model_scope": "work"}, {"model_scope": "new_room"}):
         call = {"objective": "Do it", "title": "It", "model": "vendor/fast-one", **scope}
         assert _schema_validation_error(catalog.schema_binding("start_task").schema(), call, "start_task") == ("", "")
@@ -592,6 +594,161 @@ def test_role_words_are_refused_as_ids_but_their_routes_remain_usable(local_mode
     assert (ctx.active_model_override, ctx.active_use_local_override) == routes[role]
 
 
+@pytest.mark.parametrize("role", ["main", "light", "subagent:synthetic"])
+@pytest.mark.parametrize("different_source", [False, True])
+def test_tactical_subscription_switch_checks_the_destination_before_applying(
+        model_start, monkeypatch, role, different_source):
+    from ouroboros.tools.control_runtime import _switch_model
+    from ouroboros.tools.tool_result import _published_tool_result
+
+    ctx, events = model_start
+    codex = "claudexor::codex=synthetic-original"
+    claude = "claudexor::claude=synthetic-light"
+    original = claude if role == "light" else codex
+    source = original.partition("::")[2].partition("=")[0]
+    if different_source:
+        source = "codex" if source == "claude" else "claude"
+    target = f"claudexor::{source}=synthetic-next"
+    settings = {"OUROBOROS_MODEL": codex, "OUROBOROS_MODEL_LIGHT": claude,
+                "OUROBOROS_MODEL_ACCOUNTS": '{"main":"main-test","light":"light-test"}'}
+    monkeypatch.setattr("ouroboros.config.runtime_settings", lambda: settings.copy())
+    monkeypatch.setattr("ouroboros.model_slots.runtime_setting", settings.get)
+    monkeypatch.setattr("ouroboros.route_choice.following_route", lambda role, **_: (claude if role == "light" else codex, False))
+    monkeypatch.setattr("ouroboros.llm.LLMClient.available_models", lambda _self: [target])
+    route_options_writes = []
+    monkeypatch.setattr("ouroboros.tools.control_route_options.commit_route_options",
+                        lambda *_args, **_kwargs: route_options_writes.append(True) or ("", ""))
+    if role.startswith("subagent:"):
+        ctx.task_metadata = {"delegation_role": "subagent",
+            "configured_subagent": {"selected_subagent_id": "synthetic", "route": {"kind": "agent_session"}},
+            "parent_cognitive_route": {"schema": 2, "model": codex, "use_local_model": False, "effort": "high",
+                                       "source_role": "main", "follows_role": "main", "credential_profile_id": "",
+                                       "processing_preference": "", "chosen_by": "inherited"}}
+    ctx.active_model = original
+    ctx.primary_route = {"model": original, "use_local": False, "role": role}
+    before = vars(ctx).copy()
+    reply = _switch_model(ctx, model=target, effort="low", **({"route_options": {}} if different_source else {}))
+    if different_source:
+        result = _published_tool_result(ctx, None)
+        assert result.code == "TOOL_ARG_ERROR"
+        assert "account pinned on another source" in reply and "Nothing was switched" in reply
+        assert vars(ctx) == before and not events and not route_options_writes
+    else:
+        assert reply.startswith(f"OK: switching to model={target}")
+        assert ctx.active_model_override == target and ctx._switch_role == role
+
+
+@pytest.mark.parametrize("frozen", ["row", "supervisor"])
+@pytest.mark.parametrize(("target", "card", "refusal"), [
+    ("claudexor::codex=synthetic-next", None, ""),
+    ("claudexor::claude=synthetic-next", None, "account pinned on another source"),
+    ("claudexor::claude=synthetic-next", "chosen-test", ""),
+    ("claudexor::claude=synthetic-next", "", ""),
+], ids=["same-source", "other-source", "card-pin", "card-auto"])
+def test_a_frozen_executor_pin_is_judged_before_its_switch(model_start, monkeypatch, frozen, target, card, refusal):
+    """An assigned executor's captured account names one subscription: its own switch elsewhere is refused before
+    anything moves (never sent as Auto), while my human's wait-card choice for that route stands."""
+    from types import SimpleNamespace
+
+    from ouroboros.tools.control_runtime import _switch_model
+    from ouroboros.tools.tool_result import _published_tool_result
+
+    ctx, events = model_start
+    codex = "claudexor::codex=synthetic-original"
+    settings = {"OUROBOROS_MODEL": codex, "OUROBOROS_MODEL_ACCOUNTS": '{"main":"main-test"}'}
+    monkeypatch.setattr("ouroboros.config.runtime_settings", lambda: settings.copy())
+    monkeypatch.setattr("ouroboros.model_slots.runtime_setting", settings.get)
+    monkeypatch.setattr("ouroboros.route_choice.following_route", lambda role, **_: (codex, False))
+    monkeypatch.setattr("ouroboros.llm.LLMClient.available_models", lambda _self: [target])
+    role = "subagent:synthetic"
+    route = ({"kind": "api_model", "target_id": codex, "credential_profile_id": "frozen-test"} if frozen == "row"
+             else {"kind": "agent_session"})
+    ctx.task_metadata = {"delegation_role": "subagent",
+                         "configured_subagent": {"selected_subagent_id": "synthetic", "route": route}}
+    if frozen == "supervisor":
+        ctx.task_metadata["parent_cognitive_route"] = {
+            "schema": 2, "model": codex, "use_local_model": False, "effort": "high", "source_role": "main",
+            "follows_role": "", "credential_profile_id": "frozen-test", "processing_preference": "",
+            "chosen_by": "parent_switch"}
+    if card is not None:
+        ctx.model_wait_context = SimpleNamespace(
+            overrides={role: {"model": target, "use_local": False, "model_account_override": card}})
+    ctx.active_model = codex
+    ctx.primary_route = {"model": codex, "use_local": False, "role": role}
+    before = vars(ctx).copy()
+    reply = _switch_model(ctx, model=target, effort="low")
+    if refusal:
+        assert _published_tool_result(ctx, None).code == "TOOL_ARG_ERROR"
+        assert refusal in reply and "Nothing was switched" in reply
+        assert vars(ctx) == before and not events
+    else:
+        assert reply.startswith(f"OK: switching to model={target}")
+        assert ctx.active_model_override == target and ctx._switch_role == role
+
+
+@pytest.mark.parametrize("action", ["return", "wait"])
+def test_a_frozen_executor_returns_to_its_route_with_its_captured_pin(model_start, monkeypatch, action):
+    from ouroboros.model_slots import task_model_binding
+    from ouroboros.tools.control_runtime import _switch_model
+
+    ctx, _ = model_start
+    codex, away = "claudexor::codex=synthetic-original", "openai::synthetic-away"
+    monkeypatch.setattr("ouroboros.config.runtime_settings", lambda: {"OUROBOROS_MODEL": codex})
+    monkeypatch.setattr("ouroboros.llm.LLMClient.available_models", lambda _self: [codex, away])
+    role = "subagent:synthetic"
+    ctx.task_metadata = {"delegation_role": "subagent", "configured_subagent": {"selected_subagent_id": "synthetic",
+        "route": {"kind": "api_model", "target_id": codex, "credential_profile_id": "frozen-test"}}}
+    ctx.active_model = away
+    ctx.primary_route = {"model": codex, "use_local": False, "role": role}
+    assert _switch_model(ctx, primary=action).startswith("OK:")
+    assert (ctx.active_model_override, ctx.active_role_override) == (codex, role)
+    assert ctx.route_wait_on_primary is (action == "wait")
+    assert task_model_binding({"model_role": role, "task_metadata": ctx.task_metadata},
+                              send_route=(codex, False)) == (role, "frozen-test")
+
+
+@pytest.mark.parametrize("action", ["switch", "return", "wait"])
+@pytest.mark.parametrize("account", ["", "chosen-test"], ids=["auto", "pin"])
+def test_tactical_subscription_switch_carries_exact_wait_choice_into_fit(model_start, monkeypatch, action, account):
+    from types import SimpleNamespace
+
+    from ouroboros import loop, loop_routes
+    from ouroboros.capability_evidence import model_account_options
+    from ouroboros.tools.control_runtime import _switch_model
+
+    ctx, _ = model_start
+    original = "claudexor::codex=synthetic-original"
+    target = "claudexor::claude=synthetic-next"
+    settings = {"OUROBOROS_MODEL": original, "OUROBOROS_MODEL_ACCOUNTS": '{"main":"old-test"}'}
+    monkeypatch.setattr("ouroboros.config.runtime_settings", lambda: settings.copy())
+    monkeypatch.setattr("ouroboros.model_slots.runtime_setting", settings.get)
+    monkeypatch.setattr("ouroboros.route_choice.round_route", lambda *_: None)
+    monkeypatch.setattr("ouroboros.llm.LLMClient.available_models", lambda _self: [original, target])
+    monkeypatch.setattr("ouroboros.primary_route_observation.record_primary_return_request", lambda *_: None)
+    ctx.active_model = original
+    ctx.primary_route = {"model": original, "role": "main", "use_local": False}
+    ctx.model_wait_context = SimpleNamespace(overrides={
+        "main": {"model": target, "use_local": False, "model_account_override": account}})
+    monkeypatch.setattr("ouroboros.model_wait.current_model_wait", lambda: ctx.model_wait_context)
+    fits = []
+
+    def fit(*_, model, model_role, **kwargs):
+        fits.append(model_account_options(model, role=model_role, settings=settings,
+                                          credential_profile_id=kwargs.get("credential_profile_id")))
+        return SimpleNamespace(model_role=model_role), "max"
+
+    monkeypatch.setattr(loop, "_rebind_context_fit_plan", fit)
+    if action == "switch":
+        before = vars(ctx).copy()
+        assert "belongs to a different route" in _switch_model(ctx, model=original)
+        assert vars(ctx) == before
+    assert _switch_model(ctx, **({"model": target} if action == "switch" else {"primary": action})).startswith("OK:")
+    model, local, _, _, _ = loop_routes._apply_round_route_overrides(
+        ctx, SimpleNamespace(_ctx=ctx), [], (original, False, "high"), None, "max", "max", [])
+    assert (model, local) == (target, False)
+    assert fits == [{"source_id": "claude", "credential_profile_id": account}]
+
+
 def test_main_role_cannot_be_saved_as_a_route_but_room_follow_main_remains(configured_model_start, monkeypatch):
     from ouroboros.tools.control_runtime import _switch_model
 
@@ -608,6 +765,34 @@ def test_main_role_cannot_be_saved_as_a_route_but_room_follow_main_remains(confi
     assert writes.pop()["model"] == "vendor/fast-one"
     _switch_model(ctx, model="main", scope="room", project_id="alpha", owner_words="use the other one")
     assert writes == [{"kind": "main"}]
+
+
+@pytest.mark.parametrize("caller", ["the id of its folder", "a Project", "a store that is busy"])
+def test_a_room_switch_that_names_no_project_reaches_only_a_project_the_caller_has(configured_model_start, monkeypatch, caller):
+    from ouroboros.composer_cognition import read_model_choice
+    from ouroboros.projects_registry import create_project, list_projects
+    from ouroboros.store import StoreBusy
+    from ouroboros.tools.control_runtime import _switch_model
+    from ouroboros.tools.tool_result import _published_tool_result
+
+    ctx, _events = configured_model_start
+    monkeypatch.setattr("ouroboros.gateway.ui_preferences.record_model_recent", lambda *a: None)
+    create_project(ctx.drive_root, "orchard")
+    before = read_model_choice(ctx.drive_root, "orchard")["model"]
+    ctx.project_id = "proj_0123456789ab" if caller == "the id of its folder" else "orchard"
+    if caller == "a store that is busy":
+        def busy(*_args, **_kwargs):
+            raise StoreBusy("reading the bindings")
+
+        monkeypatch.setattr("ouroboros.project_admission.lineage_project", busy)
+    text = _switch_model(ctx, model="vendor/fast-one", scope="room", owner_words="use the other one")
+    said = {"the id of its folder": "This work has no room.", "a Project": '"project_id": "orchard"',
+            "a store that is busy": "room could not be read (StoreBusy: "}[caller]
+    assert said in text
+    result = _published_tool_result(ctx, None)
+    assert caller == "a Project" or (result.status, result.meta["operation_outcome"]) == ("error", "completed_no_effect")
+    assert read_model_choice(ctx.drive_root, "orchard")["model"] == ("vendor/fast-one" if caller == "a Project" else before)
+    assert [row["id"] for row in list_projects(ctx.drive_root)] == ["orchard"]
 
 
 def test_words_about_everything_new_reach_the_main_chats_own_writer_and_never_mains_role(model_start, tmp_path, monkeypatch):
@@ -628,7 +813,7 @@ def test_words_about_everything_new_reach_the_main_chats_own_writer_and_never_ma
     monkeypatch.setattr("ouroboros.gateway.owner_effort.record_settings_change", lambda *a, **kw: None)
 
     def saved():
-        return json.loads(path.read_text(encoding="utf-8"))
+        return config.role_tier_document(json.loads(path.read_text(encoding="utf-8")))
 
     chosen = {"kind": "model", "model": "vendor/chosen", "use_local": False}
     text = cited_switch(ctx, model="vendor/chosen", owner_words="Please use the other one", scope="new",
@@ -645,7 +830,7 @@ def test_words_about_everything_new_reach_the_main_chats_own_writer_and_never_ma
     assert saved()["OUROBOROS_MAIN_CHAT_MODEL"] == "" and {key: saved()[key] for key in role} == role
     copied_model = {"model_choice": {"kind": "model", "model": "vendor/system", "use_local": False},
                     "model_choice_copied": True}
-    assert new_room_choice() == {**copied_model, "processing_choice": "fast", "processing_choice_copied": True}
+    assert new_room_choice() == copied_model  # no saved API connection to prove a Fast seed
     assert new_room_choice({**saved(), "OUROBOROS_MODEL_PROCESSING_PREFERENCES": '{"main":"ultrafast"}'}) == copied_model
 
 
@@ -836,3 +1021,42 @@ def test_route_options_check_the_lane_the_switch_resolves_and_say_an_unconfirmed
     text = _switch_model(ctx, model="vendor/fast-two", **ask)
     assert "route_options not saved: whether the model choice was saved is not confirmed" in text
     assert "did not apply" not in text and work_route_state(ctx).choice("openrouter::vendor/fast-two") is None
+
+
+@pytest.fixture
+def two_near(model_start, monkeypatch):
+    """Main and Light, one more configured route and a name of the cached catalogue."""
+    from ouroboros.tools import control_models
+
+    monkeypatch.setenv("OUROBOROS_MODEL", "vendor/main-a")
+    monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", "vendor/light-b")
+    monkeypatch.setattr(control_models, "known_models", lambda: [
+        {"model": "vendor/main-a", "use_local": False, "source": "local configuration"},
+        {"model": "vendor/helper-c", "use_local": False, "source": "configured subagent row"},
+        {"model": "openrouter::public/x", "use_local": False, "source": "host's cached OpenRouter catalogue (observed 2026-12-24)"}])
+    return model_start[0]
+
+
+@pytest.mark.parametrize(("asked", "said"), [
+    ("", "These are not all it can run on"), ("Main", "Main and Light are roles"),
+    ("vendor/helper-c", "Route found in configured subagent row"), ("helper", "- vendor/helper-c [configured subagent row]"),
+    ("nowhere/none", "which says nothing against it")])
+def test_the_models_of_main_and_light_are_never_told_as_the_whole_list(two_near, asked, said):
+    """A mind once read the two names as a ban and told its human that it could not change the model at all."""
+    from ouroboros.tools.control_runtime import _switch_model
+
+    told = _switch_model(two_near, model=asked)
+    assert said in told and "vendor/main-a, vendor/light-b" in told and "Available" not in told and "Unknown" not in told
+    for road in ("Your choice of another model binds like your human's", "words or press in owner_words",
+                 "'room' for its room", "primary='set'", "Each call checks permission"):
+        assert road in told
+    assert told.startswith("⚠️ Nothing was switched") is bool(asked) and two_near.active_model_override is None
+
+
+def test_a_missing_connection_is_named_only_where_none_serves(two_near, monkeypatch):
+    from ouroboros.tools.control_runtime import _switch_model
+
+    monkeypatch.setattr("ouroboros.provider_connections.configured_connections", lambda: [("openrouter", "")])
+    assert "Accounts and keys" not in _switch_model(two_near, model="vendor/helper-c")
+    assert "No openai connection serves here now: Settings → Accounts and keys adds one." in _switch_model(
+        two_near, model="openai::gpt-x")

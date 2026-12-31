@@ -756,6 +756,12 @@ def test_relay_quotes_the_owners_words_and_files_above_the_note_verbatim(bridge)
                             "Your message in Alpha:\nAttached: config.json\n\nApply this constraint.")
     assert not data.get("parse_mode"), "his words are sent verbatim, never re-read as markup"
     bridge.calls.clear()
+    passed = [{**first, "input_source": "owner_forward", "forwarded_from": name} for name in ("Vera", "")]  # another's words
+    asyncio.run(bridge.plugin._make_outbound(bridge.api)({**event, "relay": {"relay_id": "r3", **passed[0], "quotes": passed}}))
+    [(_method, data)] = bridge.calls
+    assert data["text"] == ("The message from Vera you forwarded in Main:\nPlease deploy *now*\n\n"
+                            "The message you forwarded in Main:\nPlease deploy *now*\n\nApply this constraint.")
+    bridge.calls.clear()
     asyncio.run(bridge.plugin._make_outbound(bridge.api)({**event, "relay": {"relay_id": "r2", "text": "", "quotes": []}}))
     assert not bridge.calls, "a note between works without his words stays in its room, off the phone"
 
@@ -856,25 +862,22 @@ def test_a_reply_to_a_card_only_the_card_index_still_names_reaches_its_helper(br
     assert "bot_id" not in facts and b.calls == []  # a token naming no bot
 
 
-def test_panic_names_what_the_map_holds_and_never_waits_on_the_store(bridge, monkeypatch):
-    """Panic's own door keeps its reading: a Reply on it is what this bot's map names, read without the store."""
-    from ouroboros import dialogue_retry
-
-    b = bridge
-    state = _state(b.plugin)
-    state._remember_message(b.api, "", 42, 10, {"direction": "in", "chat_id": 42, "kind": "message",
-                                                "client_message_id": "tg:42:10"})
+def test_panic_reaches_the_host_before_this_bridge_reads_or_writes_anything_about_it(bridge, monkeypatch):
+    """A Reply on it included: neither the message map nor the dialogue store stands before the stop."""
+    b, posted = bridge, []
     monkeypatch.setattr("supervisor.message_bus.accepted_chat_message",
                         lambda *_args, **_kwargs: pytest.fail("Panic reads no accepted row"))
-    panic = {"message_id": 11, "text": "/panic", "chat": {"id": 42}, "from": {"id": 42},
-             "reply_to_message": {"message_id": 10, "from": {"id": 42}}}
-    assert state._owner_ingress_fields(b.api, "", 42, panic, 5) == {"client_message_id": "tg:42:11"}
-    state._remember_message(b.api, "", 42, 101, {"chat_id": 1, "kind": "message", "task_id": "work-1",
-                                                 "pending_row": _PENDING_ROW})
-    monkeypatch.setattr(dialogue_retry, "resolve_pending", lambda *_args: pytest.fail("Panic resolves no pending row"),
-                        raising=False)
-    panic["reply_to_message"] = {"message_id": 101, "from": {"id": 123, "is_bot": True}}
-    assert state._owner_ingress_fields(b.api, "", 42, panic, 5) == {"client_message_id": "tg:42:11"}
+    monkeypatch.setattr(_state(b.plugin), "_reference_state", lambda *_args: pytest.fail("Panic waits for no message map"))
+
+    async def post(_api, path, payload):
+        posted.append((path, payload["text"], payload["client_message_id"]))
+        return 202, {"ok": True}
+
+    monkeypatch.setattr(b.plugin, "_host_post", post)
+    panic = {"update_id": 5, "message": {"message_id": 11, "date": 2_000_000_000, "text": "/panic", "chat": {"id": 42},
+             "from": {"id": 42}, "reply_to_message": {"message_id": 10, "from": {"id": 42}}}}
+    assert asyncio.run(b.plugin._handle_owner_message(b.api, SimpleNamespace(bot_id=""), panic, 5, "full_access", "en")) is True
+    assert posted == [("/chat/inject", "/panic", "tg:42:11")]
 
 
 # --- the owner bot's exact Reply: its Project's own turn, its strict anchor, its refusals ---------------------------
@@ -959,23 +962,23 @@ def owner_bot(tmp_path, monkeypatch, request):
 
     async def inject(_api, payload):  # /chat/inject's named acceptance; the chat is bound as the supervisor's update does
         bus.activate_update_transport({"chat_id": payload["chat_id"], "transport": payload["transport"]})
+        metadata = {key: payload[key] for key in ("reply_to", "reply_excerpt") if payload.get(key)}
         row, _ = message_bus.accept_local_message(
             receiver, data, payload["text"], chat_id=payload["chat_id"], user_id=payload["user_id"],
             source="skill:telegram", sender_label=payload["sender_label"], transport=payload["transport"],
-            client_message_id=payload["client_message_id"],
-            **({"task_metadata": {"reply_to": payload["reply_to"]}} if payload.get("reply_to") else {}))
+            client_message_id=payload["client_message_id"], **({"task_metadata": metadata} if metadata else {}))
         accepted.append(row)
 
     monkeypatch.setattr(plugin, "_inject", inject)
 
-    def says(mid, text, *, reply=0):
-        """One owner message in chat 42, a Reply to bot message ``reply`` when given; its accepted row or None."""
+    def says(mid, text, *, reply=0, mode="full_access", **fields):
+        """One owner message in chat 42, a Reply to bot message ``reply`` when given, with more of Telegram's ``fields``;
+        its accepted row or None."""
         message = {"message_id": mid, "date": 2_000_000_000, "chat": {"id": 42, "type": "private"},
                    "from": {"id": 42, "first_name": "Owner"}, "text": text,
-                   **({"reply_to_message": {"message_id": reply, "from": {"id": 123, "is_bot": True}}} if reply else {})}
+                   **({"reply_to_message": {"message_id": reply, "from": {"id": 123, "is_bot": True}}} if reply else {}), **fields}
         before = len(accepted)
-        asyncio.run(plugin._handle_owner_message(api, plugin._telegram_client(api), {"message": message}, mid,
-                                                 "full_access", "en"))
+        asyncio.run(plugin._handle_owner_message(api, plugin._telegram_client(api), {"message": message}, mid, mode, "en"))
         return accepted[-1] if len(accepted) > before else None
 
     project = pr.create_project(data, "export-room", name="Export room")
@@ -1502,12 +1505,82 @@ def test_a_reply_to_ordinary_words_stays_this_chats_turn_with_its_usual_quote(ow
     assert method == "sendMessage" and "reply_to_message_id" not in form  # his latest message: answered unquoted
 
 
+# --- what his message says besides its words: a forward's origin, a passage, another chat's message, links (#6637) -----
+
+_VERA = {"type": "user", "date": 1_790_000_000, "sender_user": {"id": 7700, "is_bot": False, "first_name": "Vera"}}
+one_mirror = pytest.mark.parametrize("owner_bot", ["all"], indirect=True)
+
+
+@one_mirror
+def test_a_forward_reaches_the_host_word_for_word_with_its_origin_and_runs_no_command(owner_bot):
+    chain, mid = owner_bot, 60
+    before = len(chain.calls)
+    for mode in ("full_access", "safe_commands", "strict"):
+        for text in ("/menu", "/help", "/language Quenya", "/start 7f3a", "/status", "/restart", "Yes, publish it"):
+            row = chain.says(mid := mid + 1, text, mode=mode, forward_origin=_VERA)
+            assert (row["text"], row["transport"]["message"]) == (text, {"forward_origin": _VERA}), mode
+    assert len(chain.calls) == before, "the bridge answered none of them itself"
+    assert "message" not in chain.bus.chat_transport(42), "one message's facts never join the chat's reply route"
+    for text in ("/menu", "/help", "/start 7f3a"):  # typed, they are the bridge's own
+        assert chain.says(mid := mid + 1, text) is None and len(chain.calls) == (before := before + 1)
+    typed = chain.says(mid := mid + 1, "/status", mode="safe_commands")
+    assert typed["text"] == "/status" and "message" not in typed["transport"]
+    assert chain.says(mid := mid + 1, "/status", mode="strict") is None and len(chain.calls) == before + 1
+    assert chain.says(mid + 1, "/panic", mode="strict", forward_origin=_VERA)["text"] == "/panic", "whoever wrote it, it stops"
+
+
+@one_mirror
+def test_a_passage_he_selected_of_a_held_message_is_his_replys_excerpt_and_costs_no_message(owner_bot):
+    from ouroboros import dialogue_store
+    from ouroboros.chat_references import reply_target
+    from supervisor.message_bus import send_with_budget
+
+    chain = owner_bot
+    send_with_budget(42, "Here is the plan. Print it **twice**.", task_id="main-turn")
+    plan = chain.calls[-1][2]
+    paragraphs = [["Print ", {"type": "italic", "text": "it"}], {"type": "bold", "text": ["tw", "ice"]}]
+    for mid, quote, passage in ((61, {"text": "the plan", "position": 8, "is_manual": True}, "the plan"),
+                                (62, {"text": "", "is_manual": True, "rich_texts": paragraphs}, "Print it\ntwice"),
+                                (63, {"text": "the plan", "position": 8}, None)):  # Telegram added this one itself
+        row = chain.says(mid, "Why?", reply=plan, quote=quote)
+        assert row["reply_to"].get("excerpt") == (passage and {"text": passage, "start_utf16": None})
+        assert row["reply_to"]["snippet"].startswith("Here is the plan") and "message" not in row["transport"]
+    send_with_budget(42, "Restarted after the update.", role="system", system_type="restart_notice")
+    row = chain.says(64, "Which update?", reply=chain.calls[-1][2], quote={"text": "the update", "is_manual": True})
+    assert (row["text"], row["reply_to"]["role"], row["reply_to"]["excerpt"]["text"]) == ("Which update?", "system", "the update")
+    step, target = _mirror_pending(chain, chain.project["chat_id"], stream="progress", text="Checking the harbor logs now.")
+    dialogue_store.append(chain.data, "progress", step, idempotent=True)
+    plain, picked = (chain.says(mid, "Why?", reply=target, **more)["reply_to"] for mid, more in (
+        (65, {}), (66, {"quote": {"text": "harbor logs", "is_manual": True}})))
+    assert picked == {**plain, "excerpt": {"text": "harbor logs", "start_utf16": None}}, "the same Reply, with the passage beside it"
+    assert reply_target(chain.data, picked, with_source=True)["text"] == step["text"]
+
+
+@one_mirror
+def test_another_chats_message_and_links_behind_words_travel_in_telegrams_own_fields(owner_bot):
+    from ouroboros.presence_message_facts import door_message_facts
+
+    chain = owner_bot
+    garden = {"id": -1007, "type": "supergroup", "title": "Garden club"}
+    row = chain.says(61, "What do you think?", quote={"text": "Publish it?", "position": 0}, external_reply={
+        "origin": _VERA, "chat": garden, "message_id": 5, "link_preview_options": {"is_disabled": True}})
+    assert row["transport"]["message"] == {"external_reply": {"origin": _VERA, "chat": garden, "message_id": 5},
+                                           "quote": {"text": "Publish it?"}} and not row.get("reply_to")
+    link = {"type": "text_link", "offset": 10, "length": 4, "url": "https://example.org/plan"}
+    early = {**link, "offset": 0, "url": "https://example.org/leaf"}  # begins in the blanks the stored text no longer has
+    linked = chain.says(62, "  \U0001f33f see  plan  ", entities=[{"type": "bold", "offset": 5, "length": 3}, link, early])
+    facts = door_message_facts(linked)
+    assert linked["text"] == "\U0001f33f see  plan" and 'Link behind "plan": "https://example.org/plan"' in facts
+    assert 'Link behind "\U0001f33f": "https://example.org/leaf"' in facts
+    assert "message" not in chain.says(63, "plan", entities=[{"type": "bold", "offset": 0, "length": 4}])["transport"]
+
+
 def _mirror_pending(chain, room, *, stream="chat", task="project-root", physical_chat=42, kind="", shown=(), child=False,
-                    transport=None):
+                    transport=None, **fields):
     from ouroboros import dialogue_retry
 
     row = {"ts": "2026-01-01T00:00:00Z", "chat_id": room, "task_id": task,
-           "direction": "out", "text": "Delayed note", "role": "assistant"}
+           "direction": "out", "text": "Delayed note", "role": "assistant", **fields}
     if kind:
         row["type"] = kind
     if stream == "progress":
@@ -1526,6 +1599,29 @@ def _mirror_pending(chain, room, *, stream="chat", task="project-root", physical
     method, _form, target = chain.calls[-1]
     assert method == "sendMessage" and target
     return row, target
+
+
+def test_a_native_reply_to_a_mirrored_letter_status_keeps_the_ordinary_row_source(owner_bot, monkeypatch):
+    from ouroboros import dialogue_store
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.chat_references import reply_target
+
+    chain, status = owner_bot, "Letter to Sample Peer: done"
+    room = chain.project["chat_id"]
+    row, target = _mirror_pending(chain, room, stream="progress", role="system", text=status,
+        peer_letter_card={"letter_id": "sample-letter", "to": "Sample Peer", "state": "done", "reply": "given",
+                          "text": "Separate original words.", "answer": "Separate peer words."})
+    saved = dialogue_store.append(chain.data, "progress", row, idempotent=True).row
+    reply = chain.says(60, "What does that status mean?", reply=target)
+    ref = reply["reply_to"]
+    assert (ref["address"], ref["kind"], ref["telegram_room_chat_id"]) == (
+        format_address(row_address(saved)), "system", room)
+    assert ref["snippet"] == status and "letter_part" not in ref
+    quoted = reply_target(chain.data, ref, with_source=True)
+    assert quoted["text"] == status and quoted["source_available"] is True
+    assert chain.says(60, "What does that status mean?", reply=target) == reply
+    [(args, _kwargs)], _source = _dispatch(chain, reply, monkeypatch)
+    assert args[0] == room
 
 
 @pytest.mark.parametrize("stream", ["chat", "progress"])
@@ -1819,8 +1915,7 @@ async def _deliver_reply_batch(chain, cursor_path, *updates, on_group=None, mode
     deferred, _lang = await plugin.handle_poll_batch(
         chain.api, client, updates, cursor, binding, client.generation, "42", 20, mode, "en",
         authorize=plugin._authorized_owner, is_panic=plugin._panic_update, panic_is_current=plugin._panic_is_current,
-        on_message=plugin._handle_owner_message, on_callback=plugin._handle_poll_callback,
-        starts_work=plugin._starts_owner_work, on_group=on_group,
+        on_message=plugin._handle_owner_message, on_callback=plugin._handle_poll_callback, on_group=on_group,
     )
     return deferred, cursor
 
@@ -2074,7 +2169,7 @@ def test_global_control_replies_follow_command_mode_without_an_unproved_project(
 
 
 @pytest.mark.parametrize("hard_exit", [False, True], ids=["cursor-saved", "exit-before-cursor-save"])
-def test_received_owner_panic_bypasses_pending_reply_lookup_and_retires_earlier_starts(owner_bot, monkeypatch, hard_exit):
+def test_received_owner_panic_waits_for_nothing_and_what_stood_before_it_starts_nothing(owner_bot, monkeypatch, hard_exit):
     from supervisor import message_bus
 
     chain = owner_bot
@@ -2101,7 +2196,7 @@ def test_received_owner_panic_bypasses_pending_reply_lookup_and_retires_earlier_
     lookup = message_bus.accepted_chat_message
 
     def accepted(*args):
-        assert sent == ["/panic"]
+        assert sent[1:], "neither the stop nor what it overtook asks the store"
         return lookup(*args)
 
     monkeypatch.setattr(chain.plugin, "_inject", inject)
@@ -2120,19 +2215,18 @@ def test_received_owner_panic_bypasses_pending_reply_lookup_and_retires_earlier_
 
     group = {**_owner(58, "A group message"), "chat": {"id": -1001500, "type": "supergroup"}}
     batch = [update(msg, when) for msg in (group, *messages)]
-    waiting = ("info", "A Telegram update is waiting to be delivered again.")
     chain.api.logs.clear()
-    if hard_exit:
-        with pytest.raises(ImmediateExit):
-            asyncio.run(_deliver_reply_batch(chain, path, *batch, on_group=on_group))
-        assert sent == ["/panic"] and not path.exists() and logged_before_panic == [[]]
+    with pytest.raises(ImmediateExit if hard_exit else chain.plugin.HostStopping):
+        asyncio.run(_deliver_reply_batch(chain, path, *batch, on_group=on_group))
+    assert sent == ["/panic"] and logged_before_panic == [[]] and len(chain.calls) == 1
+    if hard_exit:  # the process ended before the answer: no file says what became of the Panic
+        path.unlink()
         monkeypatch.setattr(chain.plugin, "_POLL_GENERATION_STARTED", when + 1)
-    else:
-        deferred, cursor = asyncio.run(_deliver_reply_batch(chain, path, *batch, on_group=on_group))
-        assert deferred and sent == ["/panic"] and cursor.offset == 0
-        assert logged_before_panic == [[]] and chain.api.logs.count(waiting) == 1
     deferred, cursor = asyncio.run(_deliver_reply_batch(chain, path, *batch, on_group=on_group))
-    assert not deferred and sent == ["/panic", "Read the earlier note"] and cursor.offset == 67 and spooled == [58]
+    assert not deferred and sent == ["/panic"] and cursor.offset == 67 and spooled == [58]
+    words = chain.plugin._LOCALIZED_TEXTS["en"]
+    assert [(form.get("reply_to_message_id"), form["text"]) for _method, form, _mid in chain.calls[1:]] == [
+        (66, words["before_panic"]), *([(None, words["panic_earlier"])] if hard_exit else [])]
     asyncio.run(_deliver_reply_batch(chain, path, update(_owner(67, "/bg start"), when + 1)))
     assert sent[-1] == "/bg start"  # a later explicit Start still enters the host normally
 

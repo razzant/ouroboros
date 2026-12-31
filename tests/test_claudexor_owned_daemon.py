@@ -7,6 +7,7 @@ phase acceptance run, not by unit tests.
 import json
 import pathlib
 import shlex
+import threading
 
 import pytest
 
@@ -2884,9 +2885,11 @@ def test_first_spawn_loser_attaches_to_the_winners_endpoint(monkeypatch, tmp_pat
     assert manager.stop() is False
 
 
+@pytest.mark.parametrize("allowance", [None, 2700.0])  # the default window, and a caller's long one
 def test_exited_spawn_times_out_cleanly_with_bounded_liveness_probes(
-        monkeypatch, tmp_path):
-    """An exited child is forgotten only after the shared startup window."""
+        monkeypatch, tmp_path, allowance):
+    """An exited child whose election nobody of this installation won is forgotten at the second look, whatever time
+    the caller brought."""
     from ouroboros import claudexor_runtime as runtime
     from ouroboros.gateways import claudexor as gateway_mod
     from ouroboros.gateways.claudexor import (
@@ -2969,16 +2972,15 @@ def test_exited_spawn_times_out_cleanly_with_bounded_liveness_probes(
 
     manager = owned.OwnedClaudexorDaemon()
     with pytest.raises(ClaudexorUnavailable) as err:
-        manager.ensure_running()
+        manager.ensure_running(startup_wait_sec=allowance)
 
     assert err.value.code == "daemon_spawn_failed"
     assert "poll=1" in str(err.value)
     assert "startup log interval=0..18 bytes" in str(err.value)
     assert handshake_bounds
-    assert clock.now == pytest.approx(owned._SPAWN_WAIT_SEC)
-    assert all(started < owned._SPAWN_WAIT_SEC for started, _bound in handshake_bounds)
+    assert clock.now == pytest.approx(owned._SPAWN_POLL_SEC)
     assert all(
-        0 < bound <= min(owned._SPAWN_WAIT_SEC - started, SHORT_POLL_TIMEOUT_SEC)
+        0 < bound <= min((allowance or owned._SPAWN_WAIT_SEC) - started, SHORT_POLL_TIMEOUT_SEC)
         for started, bound in handshake_bounds
     )
     assert child.terminated == 0
@@ -2986,6 +2988,44 @@ def test_exited_spawn_times_out_cleanly_with_bounded_liveness_probes(
 
     manager._classify_liveness()
     assert handshake_bounds[-1] == (clock.now, None)
+
+
+@pytest.mark.parametrize(("own_until", "peer_until", "read_at"), [
+    (50.0, 0.0, [50.0, 50.5, 50.5]),  # our own child: its handle tells, the ledger is read once it has exited
+    (0.0, 50.0, [0.0, 20.0, 40.0, 60.0, 60.5, 60.5]),  # a peer's start: the ledger is read once a window
+])
+def test_a_start_is_waited_for_while_it_lives_and_no_longer(monkeypatch, own_until, peer_until, read_at):
+    from types import SimpleNamespace
+
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(owned, "time", SimpleNamespace(
+        monotonic=lambda: clock.now, sleep=lambda seconds: setattr(clock, "now", clock.now + seconds)))
+    monkeypatch.setattr(owned, "_SPAWN_WAIT_SEC", 20.0)
+    monkeypatch.setattr(owned, "_SPAWN_POLL_SEC", 0.5)
+    manager, reads = owned.OwnedClaudexorDaemon(), []
+    if own_until:
+        manager._proc = SimpleNamespace(pid=7, poll=lambda: None if clock.now < own_until else 1)
+    monkeypatch.setattr(manager, "_startup_pids", lambda: (
+        reads.append(clock.now), {8} if clock.now < peer_until else set())[1])
+    monkeypatch.setattr(manager, "_alive_endpoint", lambda **_kw: None)
+    monkeypatch.setattr(manager, "_startup_diagnostic", lambda _pids: "fixture")
+    monkeypatch.setattr(manager, "_settle_exited_child", lambda **_kw: None)
+    with pytest.raises(ClaudexorUnavailable, match=f"after {read_at[-1]:.1f}s; fixture") as err:
+        manager._wait_for_start(manager._generation, 2700.0)
+    assert err.value.code == "daemon_spawn_failed" and reads == read_at
+
+    def unreadable():  # a ledger that cannot be read names no dead start: the caller's own time ends the wait
+        reads.append(clock.now)
+        raise ClaudexorUnavailable("daemon_startup_unknown", "fixture", status_code=503)
+
+    clock.now, manager._proc = 0.0, None
+    reads.clear()
+    monkeypatch.setattr(manager, "_startup_pids", unreadable)
+    with pytest.raises(ClaudexorUnavailable) as err:
+        manager._wait_for_start(manager._generation, 30.0)
+    assert err.value.code == "daemon_startup_unknown" and reads == [0.0, 20.0, 30.0]
 
 
 def test_dead_owned_daemon_is_restarted_and_reconciled(monkeypatch, tmp_path):
@@ -3126,6 +3166,118 @@ def test_foreign_responder_on_stale_port_is_disclosed_not_killed(monkeypatch, tm
         assert manager.stop() is False
     finally:
         foreign.shutdown()
+
+
+@pytest.mark.parametrize("cause, silent", [
+    ("ReadTimeout", True), ("ConnectTimeout", True), ("PoolTimeout", False), ("ConnectError", False), ("RemoteProtocolError", False)])
+def test_an_engine_another_process_started_is_silent_past_the_time_limit_and_gone_when_refused(
+        monkeypatch, tmp_path, cause, silent):
+    """An engine that outlived a restart has no child of this process to prove it alive. Its check past the time limit says
+    that it did not answer; a refused connection says that nobody listens. Both keep the liveness state ``stale``."""
+    import httpx
+
+    data_dir = tmp_path / "data"
+    config_dir = data_dir / "claudexor"
+    _point_owned_home(monkeypatch, config_dir, data_dir)
+    _stale_home(config_dir, marker_data_dir=str(data_dir.resolve()))
+    client = httpx.Client
+
+    def fail(request):
+        raise getattr(httpx, cause)("simulated", request=request)
+
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: client(**{**kwargs, "transport": httpx.MockTransport(fail)}))
+    manager = owned.OwnedClaudexorDaemon()
+    status = manager.status_dict()
+    assert (status["state"], status["self_started"], status["silent"]) == ("stale", False, silent)
+    (config_dir / "daemon" / "control-api.json").unlink()
+    assert manager.status_dict()["silent"] is False  # the last check's fact alone
+
+
+@pytest.mark.parametrize("cause, silent", [("ReadTimeout", True), ("ConnectError", False)])
+def test_each_status_reports_the_time_limit_of_its_own_check(monkeypatch, tmp_path, cause, silent):
+    """An engine another process started answers the liveness check and then not the status read's own handshake: past the
+    time limit that one says ``silent`` as the first does, a refused connection does not. Between a check and its report
+    another thread's check may end the other way: neither overwrites the other's outcome."""
+    import httpx
+
+    from ouroboros.gateway.claudexor_accounts import _read_status_payload
+    from ouroboros.gateways import claudexor as gateways
+
+    data_dir = tmp_path / "data"
+    config_dir = data_dir / "claudexor"
+    _point_owned_home(monkeypatch, config_dir, data_dir)
+    _stale_home(config_dir, marker_data_dir=str(data_dir.resolve()))
+    client, other = httpx.Client, "ConnectError" if silent else "ReadTimeout"
+    answers = [None, cause]
+
+    def answer(request):
+        if not request.url.path.endswith("/handshake"):
+            return httpx.Response(503, json={})
+        if (failure := answers.pop(0)) is not None:
+            raise getattr(httpx, failure)("simulated", request=request)
+        return httpx.Response(200, json={"compatible": True, "protocolMajor": gateways.CLAUDEXOR_PROTOCOL_MAJOR,
+                                         "engine": {"version": gateways.CLAUDEXOR_MIN_VERSION, "sha": "a" * 40}})
+
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: client(**{**kwargs, "transport": httpx.MockTransport(answer)}))
+    manager = owned.OwnedClaudexorDaemon()
+    monkeypatch.setattr(owned, "get_owned_daemon", lambda: manager)
+    daemon = _read_status_payload(include_models=False)["daemon"]
+    assert (daemon["state"], daemon["self_started"], daemon["silent"]) == ("unreachable", False, silent) and not answers
+
+    answers[:] = [cause, other]
+    check, reports = manager._classify_liveness, []
+
+    def then_another_thread_checks(**kwargs):
+        outcome = check(**kwargs)
+        if len(answers) == 1:
+            thread = threading.Thread(target=lambda: reports.append(manager.status_dict()["silent"]))
+            thread.start()
+            thread.join(30)
+        return outcome
+
+    monkeypatch.setattr(manager, "_classify_liveness", then_another_thread_checks)
+    assert manager.status_dict()["silent"] is silent and reports == [not silent]
+
+
+@pytest.mark.parametrize("status_code, cause, expected_silent", [
+    (401, "ReadTimeout", False),
+    (403, "ReadTimeout", False),
+    (0, "PoolTimeout", False),
+    (0, "ReadTimeout", True),
+])
+def test_second_handshake_http_refusal_body_timeout_and_pool_timeout_are_not_silent(
+        monkeypatch, tmp_path, status_code, cause, expected_silent):
+    """A 401/403 whose body read times out and a local httpx.PoolTimeout are never marked silent."""
+    import httpx
+
+    from ouroboros.gateway.claudexor_accounts import _read_status_payload
+    from ouroboros.gateways import claudexor as gateways
+
+    data_dir = tmp_path / "data"
+    config_dir = data_dir / "claudexor"
+    _point_owned_home(monkeypatch, config_dir, data_dir)
+    _stale_home(config_dir, marker_data_dir=str(data_dir.resolve()))
+    client = httpx.Client
+    calls = {"n": 0}
+
+    class _SlowErrorStream(httpx.SyncByteStream):
+        def __iter__(self):
+            raise httpx.ReadTimeout("body timed out")
+
+    def answer(request):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(200, json={"compatible": True, "protocolMajor": gateways.CLAUDEXOR_PROTOCOL_MAJOR,
+                                             "engine": {"version": gateways.CLAUDEXOR_MIN_VERSION, "sha": "a" * 40}})
+        if status_code:
+            return httpx.Response(status_code, stream=_SlowErrorStream(), request=request)
+        raise getattr(httpx, cause)("simulated", request=request)
+
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: client(**{**kwargs, "transport": httpx.MockTransport(answer)}))
+    manager = owned.OwnedClaudexorDaemon()
+    monkeypatch.setattr(owned, "get_owned_daemon", lambda: manager)
+    daemon = _read_status_payload(include_models=False)["daemon"]
+    assert daemon["state"] == "unreachable" and daemon["silent"] is expected_silent
 
 
 def _exact_runtime_pin(runtime_mod):
@@ -4041,6 +4193,7 @@ def test_wake_endpoint_discloses_a_typed_refusal_instead_of_a_generic_error(monk
 
     assert response.status_code == 503
     assert "claudexord_not_installed" in json.loads(response.body)["error"]
+    assert json.loads(response.body)["code"] == "claudexord_not_installed"  # the page reads the code, not the words
 
 
 # ---------------------------------------------------------------------------

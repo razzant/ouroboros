@@ -18,6 +18,7 @@ import { apiFetch } from './api_client.js';
 import { fmtInto } from './i18n.js';
 import { disposeNotices, showToast } from './toast.js';
 import { bindDialogFocus } from './ui_interactions.js';
+import { bindDialogLayer } from './layers.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { SHELL_ICONS } from './page_icons.js';
 import { destroyChatMarkdown, enhanceChatMarkdown, mountChatMarkdown } from './chat_markdown.js';
@@ -611,7 +612,9 @@ export function createDocumentReader({ actions = {}, formatSize = (bytes) => `${
             // The labelled heading is hidden with the chrome. Keep the dialog
             // named for assistive technology while the body remains focused.
             current.dialog.removeAttribute('aria-labelledby');
-            current.dialog.setAttribute('aria-label', current.file.title || current.file.filename || 'Image');
+            const name = current.file.title || current.file.filename;
+            if (name) current.dialog.dataset.i18nSkipAttrs = '';  // its label is the file's name; the words inside it translate
+            current.dialog.setAttribute('aria-label', name || 'Image');
             current.body.focus({ preventScroll: true });
         }
     }
@@ -794,8 +797,8 @@ export function createDocumentReader({ actions = {}, formatSize = (bytes) => `${
         // The page behind a modal is inert, so what an action answers is this dialog's own notice and leaves with it. An
         // answer that outlives this opening (a native close included, its event still queued) is the page's, never a
         // later reader's.
-        const notice = (message, tone) => showToast(message, tone,
-            session === current && dialog.open ? { host: dialog } : {});
+        const notice = (message, tone, options = {}) => showToast(message, tone,
+            { ...options, ...(session === current && dialog.open ? { host: dialog } : {}) });
         current.disposers.push(() => disposeNotices(dialog));
         listen(doc.defaultView, 'resize', () => {
             if (current.kind !== 'image') return;
@@ -833,6 +836,7 @@ export function createDocumentReader({ actions = {}, formatSize = (bytes) => `${
         listen(dialog, 'cancel', (event) => { event.preventDefault(); close(); });
         current.body.classList.toggle('is-quiet-focus', pointer);
         listen(dialog, 'keydown', (event) => {
+            if (event.target.closest?.('[aria-modal="true"]') !== dialog) return;  // a question over the document has its own keys
             current.body.classList.remove('is-quiet-focus');
             if (current.kind === 'image' && !current.sceneChromeVisible && event.key !== 'Escape') setSceneChrome(current, true);
             // The plain keys move the picture; with ⌘, Ctrl or Alt they are the window's (its size, a browser's zoom), and
@@ -853,6 +857,7 @@ export function createDocumentReader({ actions = {}, formatSize = (bytes) => `${
         current.disposeFocus = bindDialogFocus(dialog, {
             initialFocus: current.body, returnFocus, onEscape: () => close(), preventScroll: true,
         });
+        current.disposers.push(bindDialogLayer(dialog, close));
         void load(current);
         return true;
     }

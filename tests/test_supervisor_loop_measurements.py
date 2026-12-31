@@ -217,7 +217,7 @@ def test_loop_thread_cpu_separates_a_burning_thread_from_a_blocked_one(monkeypat
 def test_the_loop_publishes_one_monotonic_stamp_per_tick_phase():
     """Source pin of the PRODUCER (the behavioural tests feed hand-built stamps).
 
-    Three coarse phases, one stamp each, every stamp taken on ``time.monotonic()``
+    Three coarse phases, one stamp each and one more before a second events pass, every stamp taken on ``time.monotonic()``
     (OB-03: a wall-clock jump must never fabricate or mask a stall), and the drain
     itself observes the worker-event lag it reports. Startup names the usage
     store's one-time import as its own sub-phase, then returns to "startup".
@@ -245,6 +245,7 @@ def test_the_loop_publishes_one_monotonic_stamp_per_tick_phase():
     assert bound and re.search(r"_drain_foreground\(\s*event_q, _event_ctx, _loop_liveness,", tick), source
     foreground = inspect.getsource(server_liveness.drain_foreground)
     assert re.search(r"drain_worker_events\(\s*event_q, ctx, liveness,", foreground), foreground
+    assert re.findall(r'loop_phase_facts\(liveness, "(\w+)"\), time\.(\w+)\(\)', foreground) == [("events", "monotonic")]
 
 
 def _run_custody_tick(monkeypatch, *, failing_step=None):
@@ -274,7 +275,6 @@ def _run_custody_tick(monkeypatch, *, failing_step=None):
 
     monkeypatch.setattr(sm, "_LAST_CANCEL_INTENT_SWEEP", [time.time()])  # 20s cadence stays quiet
     monkeypatch.setattr(sm, "_LAST_COPY_RETIREMENT", dict.fromkeys(sm._LAST_COPY_RETIREMENT, float("inf")))  # so do the finished-copy passes
-    monkeypatch.setattr(sm, "_installed_skill_names", lambda: None)
     monkeypatch.setattr(pc, "reap_orphaned_processes", _step("reap_orphaned_processes"))
     monkeypatch.setattr(sm, "_reconcile_delegated_runs", _step("reconcile_delegated_runs"))
     monkeypatch.setattr(sm, "_cursor_refresh_settled_terminals", _step("cursor_refresh_settled_terminals"))
@@ -346,7 +346,7 @@ def test_failed_init_is_not_ready_on_the_state_api_while_boot_waiters_still_sett
     monkeypatch.setattr(server, "_consciousness", None)
     monkeypatch.setattr(server, "_apply_settings_to_env", lambda _settings: None)
     monkeypatch.setattr(server, "_start_supervisor_liveness_watchdog", lambda *_a, **_k: None)
-    monkeypatch.setattr(server, "_startup_worker_pids", lambda _root: set())
+    monkeypatch.setattr(server, "_startup_worker_pids", lambda _root: {})
     monkeypatch.setattr(server, "_run_startup_task_recovery", lambda *_a, **_k: None)
     migrate = usage_store.migrate_from_journal
     monkeypatch.setattr("ouroboros.usage_store.migrate_from_journal",
@@ -540,7 +540,7 @@ def test_watchdog_start_failure_publishes_init_failure_without_running_recovery_
     monkeypatch.setattr(server, "_supervisor_error", None)
     monkeypatch.setattr(server, "_consciousness", None)
     monkeypatch.setattr(server, "_apply_settings_to_env", lambda _settings: None)
-    monkeypatch.setattr(server, "_startup_worker_pids", lambda _root: set())
+    monkeypatch.setattr(server, "_startup_worker_pids", lambda _root: {})
     monkeypatch.setattr(server, "_run_startup_task_recovery", lambda *_a, **_k: recovery.append(True))
     monkeypatch.setattr(server, "_start_supervisor_liveness_watchdog", lambda *_a: (_ for _ in ()).throw(RuntimeError("watchdog start refused")))
     server._run_supervisor({})

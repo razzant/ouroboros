@@ -122,7 +122,7 @@ async def tool_batch(host, calls):
 
 
 async def _effect(host, fresh, cached, silent):
-    from ouroboros.live_context_view import project_call_tool_results
+    from ouroboros.live_context_view import project_call_tool_results, serving_delivery_fits
     from ouroboros.llm_attempt import PhysicalDispatchInterrupted
     from ouroboros.loop import _append_or_merge_user_content, _measure_tool_result_batch, _resolve_loop_max_rounds
     from ouroboros.loop_tool_execution import process_tool_results
@@ -187,7 +187,8 @@ async def _effect(host, fresh, cached, silent):
                 await joined(asyncio.to_thread(process_tool_results, reached, host.messages, host.trace,
                     host.ctx.emit_progress_fn, tools=host.tools, tool_schemas=host.schemas,
                     project_results=functools.partial(project_call_tool_results, host), fit_candidate=functools.partial(
-                        _measure_tool_result_batch, host.ctx, round_id=host.ctx.task_id + ":call-tools")))
+                        _measure_tool_result_batch, host.ctx, round_id=host.ctx.task_id + ":call-tools"),
+                    rows_fit=lambda rows: serving_delivery_fits(host, rows, host.schemas)))
             for i in unreached:  # no attempt, so no result: answered in request order, never a trace row
                 host.messages.insert(start + i, _unreached(results[i]["tool_call_id"], results[i]["result"],
                                                            results[i]["result_meta"]))

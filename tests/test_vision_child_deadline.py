@@ -1,12 +1,10 @@
 """#572: the window the VLM tool selects from its task deadline also bounds the send its tracked child makes.
 
-The real tool body and parent arithmetic, the real tracked child process and its IPC, and in the child the real
-``LLMClient.vision_query``, recovery driver, accounting and OpenAI SDK. Only the child's network transport (in
-memory, sockets refused) or engine gateway, its wall clock and its price lookup are fixtures. The child is a separate
-process: no parent context reaches it except its serialized payload.
+The real tool body and parent arithmetic, child IPC, ``LLMClient.vision_query``, recovery driver, accounting and
+OpenAI SDK. The tracked-process cases run a separate interpreter with a synthetic clock and transport.
+The execution and control cases exercise the same IPC in a fresh context or simulate a tracked command ending.
 """
 import contextlib
-import itertools
 import json
 import queue
 import time
@@ -72,8 +70,17 @@ def _install_child(spec_path):
         return result
 
     observability.persist_physical_candidate = recorded
-    if spec["control"]:  # a readable control refuses the send, as an owner Pause's fence does
-        model_wait.dispatch_control_reason = lambda *a, **k: spec["control"]
+    if spec["control"] == "owner_pause":
+        from ouroboros.owner_pause import install_fence
+
+        mark_dispatched = ua.mark_dispatched
+
+        def pause_before_claim(reservation, **kwargs):
+            # Preparation (including any upload) is complete. The real claim must now refuse the send.
+            install_fence(reservation.drive_root, reservation.scope.root_task_id, request_id="pause-before-claim")
+            return mark_dispatched(reservation, **kwargs)
+
+        ua.mark_dispatched = pause_before_claim
     if spec["gateway"]:
         publish = vision_process._private_json
 
@@ -112,6 +119,14 @@ def _install_child(spec_path):
 
     def respond(request):
         event("http", path=request.url.path, timeout=dict(request.extensions["timeout"]))
+        if spec["control"] == "stop":
+            from tests._task_controls import ask_to_stop
+
+            ask_to_stop(ua.current_usage_scope().drive_root, "image-task")
+            time.sleep(10)  # guard for a broken parent: only the tracked Stop should end this send
+        if spec.get("viewing_sec"):
+            now[0] += spec["viewing_sec"]
+            event("answered")
         return httpx.Response(200, json={
             "id": "generation", "object": "chat.completion", "created": 1, "model": "vision-fixture",
             "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "one pixel"}}],
@@ -138,6 +153,7 @@ def _events(path):
 
 @pytest.fixture
 def vlm(tmp_path, monkeypatch):
+    from ouroboros.task_results import write_task_result
     from ouroboros.tools import shell
 
     data, events, spec = tmp_path / "data", tmp_path / "events.jsonl", tmp_path / "child.json"
@@ -157,7 +173,7 @@ def vlm(tmp_path, monkeypatch):
 
     monkeypatch.setattr(shell, "_tracked_subprocess_run", run)
     monkeypatch.setattr(deadline_utils, "utc_now", lambda: datetime.fromtimestamp(NOW, timezone.utc))
-    monkeypatch.setattr(deadline_utils, "time", SimpleNamespace(time=lambda: NOW))
+    monkeypatch.setattr(deadline_utils, "time", SimpleNamespace(time=lambda: NOW, monotonic=time.monotonic))
     for key, value in {"OUROBOROS_DATA_DIR": str(data), "OUROBOROS_SETTINGS_PATH": str(data / "settings.json"),
                        "TOTAL_BUDGET": "100", "OUROBOROS_PER_TASK_COST_USD": "100",
                        "OUROBOROS_FINALIZATION_GRACE_SEC": "120", "OUROBOROS_VISION_CAPTION_TIMEOUT_SEC": "300",
@@ -170,11 +186,15 @@ def vlm(tmp_path, monkeypatch):
                                     "gateway": model == SUBSCRIPTION, "mode": "success", "claim_sec": 0, "create_sec": 0,
                                     "control": "", "failure": "", **child}), encoding="utf-8")
 
-    def call(*, deadline=None, model=MODEL, tool=vision._vlm_query, **child):
+    def call(*, deadline=None, model=MODEL, tool=vision._vlm_query, execution=None, **child):
+        write_task_result(data, "image-task", "running", root_task_id="image-task")
         prepare_child(model=model, **child)
         ctx = SimpleNamespace(task_id="image-task", task_metadata={"deadline_at": at(deadline)} if deadline else {},
+                              model_wait_context=model_wait.current_model_wait(),
                               event_queue=None, task_attempt=None, _accumulated_usage=None, current_task_type="task",
                               browser_state=SimpleNamespace(last_screenshot_b64=PNG))
+        if execution:
+            ctx.task_metadata["execution_timeout_sec"] = execution
         arguments = {} if tool is vision._analyze_screenshot else {"image_base64": PNG}
         with ua.usage_scope(ua.UsageScope(drive_root=data, task_id="image-task", root_task_id="image-task")):
             return tool(ctx, "Describe this pixel", model=model, **arguments)
@@ -213,10 +233,162 @@ def test_an_ordinary_child_keeps_its_plain_failure_for_any_refusal(vlm):
     assert vlm.state["terminals"][0]["kind"] == "error"
 
 
-def test_without_a_deadline_the_socket_timeout_never_becomes_a_lifetime(vlm):
-    assert "one pixel" in vlm.call(child_start=NOW + 5, recording_sec=10_000)
-    assert [timeout["read"] for timeout in sent(vlm)] == [300.0]
+def test_without_a_deadline_the_socket_timeout_never_becomes_a_lifetime(vlm, monkeypatch):
+    monkeypatch.setenv("OUROBOROS_VISION_CAPTION_TIMEOUT_SEC", "90")
+    monkeypatch.setenv("OUROBOROS_LLM_TRANSPORT_READ_TIMEOUT_SEC", "900")
+    assert "one pixel" in vlm.call(child_start=NOW + 100, recording_sec=10_000, viewing_sec=720)
+    assert [timeout["read"] for timeout in sent(vlm)] == [900.0]
+    assert vlm.state["child_timeouts"] == [None]
     assert "caller_dispatch_deadline_ts" not in vlm.state["payloads"][0]
+    assert _events(vlm.events)[-1]["now"] == NOW + 100 + 10_000 + 720
+    assert ledger_states(vlm) == ["settled"]
+
+
+def test_explicit_execution_reserves_both_margins_and_finalization_before_admission(vlm):
+    assert "one pixel" in vlm.call(execution=300, child_start=NOW + 5, recording_sec=10)
+    assert [timeout["read"] for timeout in sent(vlm)] == [105.0]
+    assert vlm.state["child_timeouts"] == [150.0]
+    assert "window exhausted" in vlm.call(execution=180)
+    assert len(vlm.state["payloads"]) == 1
+
+
+@pytest.mark.parametrize("model", [MODEL, SUBSCRIPTION])
+@pytest.mark.parametrize("explicit", [True, False], ids=["task", "installation"])
+def test_suspension_spends_the_window_but_recorded_pauses_do_not(vlm, monkeypatch, model, explicit):
+    from ouroboros import config
+    from ouroboros.tools import vision_process
+
+    clock = SimpleNamespace(wall=NOW + 50, mono=5000.)
+    times = SimpleNamespace(time=lambda: clock.wall, monotonic=lambda: clock.mono)
+    monkeypatch.setattr(model_wait, "time", times)
+    monkeypatch.setattr(deadline_utils, "time", times)
+    monkeypatch.setattr(deadline_utils, "utc_now", lambda: datetime.fromtimestamp(clock.wall, timezone.utc))
+    monkeypatch.setattr(config, "get_task_abs_ceiling_sec", lambda: 900)
+    calls = []
+    monkeypatch.setattr(vision_process, "run_vision_child", lambda **kw: calls.append(kw) or ("ok", {}))
+    task = {"id": "image-task", "_execution_consumed_sec": 15}
+    if explicit:
+        task["execution_timeout_sec"] = 600
+    with model_wait.task_model_wait_scope(task=task, drive_root=vlm.data,
+                                          event_queue=None, worker_slot_held=False) as frame:
+        frame.tool_context = SimpleNamespace(task_started_at=NOW, task_metadata=task)
+        frame.restore_continuation({"quota_clock": {"elapsed_sec": 10}}, started_at=NOW, budget_paused_sec=20)
+        clock.wall += 90
+        clock.mono += 60  # 30 s of system sleep
+        assert vlm.call(model=model, execution=task.get("execution_timeout_sec")) == "ok"
+        end = NOW + (600 - 180 if explicit else 900) - 15 + 10 + 20
+        assert calls[0]["caller_dispatch_deadline_ts"] == end
+        assert calls[0]["child_timeout"] == end - clock.wall + 30
+        assert calls[0]["child_end_ts"] == end + 30
+        clock.wall = end  # sleep through the rest, with monotonic unchanged
+        assert "window exhausted" in vlm.call(model=model, execution=task.get("execution_timeout_sec"))
+        assert len(calls) == 1
+
+
+@pytest.mark.parametrize("model", [MODEL, SUBSCRIPTION])
+def test_sleep_in_a_running_child_spends_the_process_margin_too(vlm, monkeypatch, model):
+    from ouroboros.tools import shell
+    from ouroboros.tools.shell_process import CommandStopped
+
+    clock = [NOW]
+    monkeypatch.setattr(deadline_utils, "time", SimpleNamespace(time=lambda: clock[0]))
+
+    def run(argv, *, stop, timeout, **kwargs):
+        assert timeout == 150
+        clock[0] += 149
+        assert not stop()  # the send deadline has passed, the process can still settle
+        clock[0] += 1
+        assert stop()
+        raise CommandStopped(argv, "", "", exit_observed=True)
+
+    monkeypatch.setattr(shell, "_tracked_subprocess_run", run)
+    if model == SUBSCRIPTION:
+        with pytest.raises(ClaudexorModelError) as caught:
+            vlm.call(model=model, execution=300)
+        assert caught.value.code == "model_outcome_unknown"
+    else:
+        assert "did not settle" in vlm.call(model=model, execution=300)
+
+
+def test_a_switch_recomputes_the_transport_and_stop_path_for_the_next_attempt(vlm, monkeypatch):
+    from ouroboros.tools import vision_process
+
+    seen = []
+
+    def attempt(**kwargs):
+        seen.append((kwargs["model"], kwargs["timeout"], kwargs["child_timeout"], callable(kwargs.get("stop"))))
+        if kwargs["subscription"]:
+            refusal = ClaudexorModelNotDispatched({"code": "subscription_window_exhausted"}, model_role="vision")
+            refusal.physical_attempt_capture = ua.PhysicalAttemptCapture("first", SUBSCRIPTION, "claudexor", "released", "opaque")
+            raise refusal
+        return "second route", {}
+
+    monkeypatch.setattr(vision_process, "run_vision_child", attempt)
+    monkeypatch.setenv("OUROBOROS_LLM_TRANSPORT_READ_TIMEOUT_SEC", "900")
+    with model_wait.task_model_wait_scope(task={"id": "image-task"}, drive_root=vlm.data,
+                                          event_queue=None, worker_slot_held=False) as owner:
+        def switch(_client, error, values):
+            assert error.code == "subscription_window_exhausted"
+            owner.overrides["vision"] = {"model": "anthropic::fixture", "use_local": False, "model_account_override": ""}
+            return {**values, **owner.overrides["vision"]}
+
+        monkeypatch.setattr(owner, "wait", switch)
+        assert vlm.call(model=SUBSCRIPTION) == "second route"
+    assert seen == [(SUBSCRIPTION, 900, None, False), ("anthropic::fixture", 120, None, True)]
+
+
+@pytest.mark.parametrize("pooled", [False, True], ids=["direct-chat", "pooled-presence"])
+def test_stop_reaches_one_live_api_child_and_only_its_dispatched_attempt(vlm, monkeypatch, pooled):
+    from ouroboros.tools.shell_process import CommandStopped
+
+    task = {"id": "image-task", "_is_direct_chat": not pooled, "_presence_turn": pooled,
+            "_execution_owner": {"lane": "conversation", "kind": "presence" if pooled else "direct"}}
+    monkeypatch.setenv("OUROBOROS_TASK_ABS_CEILING_SEC", "900")
+    with model_wait.task_model_wait_scope(task=task, drive_root=vlm.data, event_queue=None, worker_slot_held=pooled):
+        with pytest.raises(ModelWaitInterrupted) as stopped:
+            vlm.call(control="stop", tool=vision._analyze_screenshot if pooled else vision._vlm_query)
+    assert stopped.value.control_reason == "cancelled"
+    assert isinstance(stopped.value.previous_error, CommandStopped) and stopped.value.previous_error.exit_observed
+    assert vlm.state["child_timeouts"] == [None] and len(sent(vlm)) == 1
+    [attempt] = ledger_rows(vlm.data)
+    assert attempt["state"] == "dispatched"
+    assert attempt["interruption_cause"] == "cancelled"
+    pending = ua.AttemptReservation(attempt["attempt_id"], vlm.data, attempt["model"], attempt["provider"], None)
+    ua.settle_attempt(pending, {"prompt_tokens": 2, "completion_tokens": 1}, cost_usd=.25, cost_final=True)
+    [late] = ledger_rows(vlm.data)
+    assert late["state"] == "settled" and float(late["cost_usd"]) == .25
+
+
+@pytest.mark.parametrize("state", ["dispatched", "settled", "unbound"])
+def test_host_timeout_needs_the_same_child_and_an_open_attempt(tmp_path, monkeypatch, state):
+    import subprocess
+    from ouroboros import usage_store
+    from ouroboros.tools import shell, vision_process
+
+    evidence = []
+    row = {"task_id": "vision-task", "state": "settled" if state == "settled" else "dispatched", "revision": 7}
+
+    def hold(root, *, timeout_sec, migrate):
+        assert root == tmp_path and timeout_sec == 0 and not migrate
+        return contextlib.nullcontext(SimpleNamespace(
+            commit=lambda *, wait_sec: evidence.append(wait_sec),
+            attempt=lambda aid: row if aid == "one" else None,
+            record_evidence=lambda aid, fields, *, expected_revision: evidence.append((aid, fields, expected_revision))))
+
+    def expire(argv, **kwargs):
+        path = Path(argv[-1])
+        receipt_id = json.loads(path.read_text(encoding="utf-8"))["_receipt_id"]
+        capture = ua.PhysicalAttemptCapture("one", MODEL, "fixture", "dispatched", "opaque")
+        vision_process._private_json(path.with_name("receipt.json"), {
+            "receipt_id": "another" if state == "unbound" else receipt_id, "custody": None, "capture": asdict(capture)})
+        raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+    monkeypatch.setattr(usage_store, "hold", hold)
+    monkeypatch.setattr(shell, "_tracked_subprocess_run", expire)
+    with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="vision-task")), pytest.raises(TimeoutError):
+        vision_process.run_vision_child(child_timeout=10, subscription=False)
+    assert evidence == ([("one", {"interruption_cause": "host_timeout"}, 7), 0] if state == "dispatched"
+                        else [0] if state == "settled" else [])
 
 
 def gateway_calls(env):
@@ -235,13 +407,155 @@ def test_an_unbounded_subscription_call_still_gets_no_bound(vlm):
     assert gateway_calls(vlm) == ["upload", "create", "generation", "ack"]
 
 
-@pytest.mark.parametrize("deadline,bound", [(None, None), (DEADLINE, 1120.0)])
-def test_the_pause_adjusted_execution_window_stays_with_the_parent(vlm, monkeypatch, deadline, bound):
-    """It narrows the parent's own wait; only the wall-clock deadline window ever crosses as an absolute bound."""
+@pytest.mark.parametrize("deadline,bound", [(None, NOW + 50), (DEADLINE, NOW + 50), (NOW + 200, NOW + 20)])
+def test_the_tighter_window_reaches_the_subscription_child(vlm, monkeypatch, deadline, bound):
+    from ouroboros.tools import vision_process
+
+    calls = []
     monkeypatch.setattr(vision, "_vision_execution_window", lambda: 50.0)
-    assert "pixels read exactly once" in vlm.call(model=SUBSCRIPTION, deadline=deadline, child_start=NOW + 5)
-    assert vlm.state["child_timeouts"] == [50.0 + 30]
-    assert vlm.state["payloads"][0].get("caller_dispatch_deadline_ts") == bound
+    monkeypatch.setattr(vision_process, "run_vision_child", lambda **kw: calls.append(kw) or ("ok", {}))
+    assert vlm.call(model=SUBSCRIPTION, deadline=deadline) == "ok"
+    assert calls[0]["child_timeout"] == bound - NOW + 30
+    assert calls[0]["caller_dispatch_deadline_ts"] == bound
+
+
+@pytest.fixture
+def subscription_engine(vlm, monkeypatch):
+    """Keep the child IPC and a fresh context, with an in-memory engine on the other end."""
+    from ouroboros import llm_capability_policy, llm_claudexor, pricing
+    from tests._native_model_testing import Gateway
+    from tests._vision_media_fixtures import own_vision_process
+
+    engine = Gateway()
+    monkeypatch.setattr(llm_claudexor, "ensure_owned_gateway", lambda **kw: engine)
+    monkeypatch.setattr(llm_capability_policy, "read_owned_gateway", lambda **kw: engine)
+    monkeypatch.setattr(llm_claudexor.config, "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC", 0.001)
+    monkeypatch.setattr(pricing, "_fetch_live_rows", lambda *_: pytest.fail("no live prices"))
+    own_vision_process(monkeypatch)
+    return engine
+
+
+@pytest.mark.parametrize("mode", ["late-start", "rejoin", "poll"])
+def test_subscription_execution_cutoff_only_binds_first_create(vlm, subscription_engine, monkeypatch, mode):
+    from ouroboros.tools import shell
+    from tests._native_model_testing import MODEL as native
+
+    engine = subscription_engine
+    run, create = shell._tracked_subprocess_run, engine.create_model_operation
+    clock = [NOW]
+    monkeypatch.setattr(deadline_utils, "utc_now", lambda: datetime.fromtimestamp(clock[0], timezone.utc))
+    monkeypatch.setattr(deadline_utils, "time", SimpleNamespace(time=lambda: clock[0]))
+
+    def start(argv, **kwargs):
+        assert kwargs["timeout"] == 35
+        clock[0] += 10 if mode == "late-start" else 1
+        return run(argv, **kwargs)
+
+    def accepted(*args, **kwargs):
+        try:
+            return create(*args, **kwargs)
+        finally:
+            clock[0] += 10
+            engine.pending = False
+
+    engine.lose_create, engine.pending = mode == "rejoin", mode == "poll"
+    monkeypatch.setattr(engine, "create_model_operation", accepted)
+    monkeypatch.setattr(shell, "_tracked_subprocess_run", start)
+    text = vlm.call(model=native, execution=185)
+    if mode == "late-start":
+        assert "VLM_QUERY_FAILED" in text and "deadline" in text
+        assert not engine.uploads and not engine.creates and not ledger_rows(vlm.data)
+    else:
+        assert len(engine.creates) == (2 if mode == "rejoin" else 1) and len(set(engine.creates)) == 1
+        if mode == "poll":
+            assert engine.reads == ["op-0"]
+        assert engine.acks and not engine.cancels and ledger_states(vlm) == ["settled"]
+
+
+@pytest.mark.parametrize("letter,cause", [("owner_requested_finalization", "cancelled"), ("deadline", "host_timeout"),
+                                          ("absolute_ceiling", "host_timeout"), ("deadline in prose", None)])
+def test_finalization_keeps_its_control_and_records_only_the_observed_cause(
+        vlm, subscription_engine, monkeypatch, letter, cause):
+    from ouroboros import cancel_intents, owner_mailbox
+    from supervisor.owner_stop import owner_stop_control_id
+    from tests._native_model_testing import MODEL as native
+
+    engine = subscription_engine
+    engine.pending = True
+    poll = engine.get_model_operation
+
+    def read(*args, **kwargs):
+        if not engine.reads:
+            mid = "finalize"
+            if letter == "owner_requested_finalization":
+                intent = cancel_intents.request_cancel(vlm.data, "image-task",
+                                                      requested_stop_policy=cancel_intents.STOP_POLICY_FINALIZE)
+                mid = owner_stop_control_id(intent)
+            assert owner_mailbox.write_owner_message(vlm.data, letter, "image-task", msg_id=mid,
+                                                    kind=owner_mailbox.KIND_FINALIZE_NOW)
+        assert len(engine.reads) < 500
+        return poll(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "get_model_operation", read)
+    with model_wait.task_model_wait_scope(task={"id": "image-task"}, drive_root=vlm.data,
+                                          event_queue=None, worker_slot_held=False):
+        with pytest.raises(ModelWaitInterrupted) as stopped:
+            vlm.call(model=native)
+    assert stopped.value.control_reason == "finalize_requested"
+    assert engine.cancels == [("op-0", "host_cancelled")] and len(engine.creates) == 1
+    [row] = ledger_rows(vlm.data)
+    assert row["state"] == "unresolved" and row.get("cost_usd") is None
+    assert row.get("interruption_cause") == cause
+
+
+@pytest.mark.parametrize("source,cause", [("owner_restart", "app_restart"), ("owner", "cancelled")])
+@pytest.mark.parametrize("subscription", [False, True], ids=["api", "subscription"])
+def test_inline_stop_retains_the_origin_that_interrupted_vision(
+        vlm, subscription_engine, monkeypatch, source, cause, subscription):
+    from ouroboros import cancel_intents
+    from ouroboros.tools import shell, vision_process
+    from ouroboros.tools.shell_process import CommandStopped
+    from tests._native_model_testing import MODEL as native
+
+    def stop_turn():
+        cancel_intents.request_cancel(vlm.data, "image-task", source=source, reason="same words")
+
+    if subscription:
+        engine = subscription_engine
+        engine.pending = True
+        poll = engine.get_model_operation
+
+        def read(*args, **kwargs):
+            if not engine.reads:
+                stop_turn()
+            assert len(engine.reads) < 500  # fail a missing control instead of polling forever
+            return poll(*args, **kwargs)
+
+        monkeypatch.setattr(engine, "get_model_operation", read)
+    else:
+        def run(argv, *, stop, **kwargs):
+            path = Path(argv[-1])
+            reservation = ua.reserve_attempt(ua.AttemptRequest(model=MODEL, provider="fixture", reservation_usd=1))
+            ua.mark_dispatched(reservation)
+            capture = ua.PhysicalAttemptCapture(reservation.attempt_id, MODEL, "fixture", "dispatched", "opaque")
+            vision_process._private_json(path.with_name("receipt.json"), {
+                "receipt_id": json.loads(path.read_text())["_receipt_id"], "custody": None, "capture": asdict(capture)})
+            stop_turn()
+            assert stop() is True
+            raise CommandStopped(argv, "", "", exit_observed=True)
+
+        monkeypatch.setattr(shell, "_tracked_subprocess_run", run)
+
+    with model_wait.task_model_wait_scope(task={"id": "image-task"}, drive_root=vlm.data,
+                                          event_queue=None, worker_slot_held=False):
+        with pytest.raises(ModelWaitInterrupted) as stopped:
+            vlm.call(model=native if subscription else MODEL)
+    assert stopped.value.control_reason == "cancelled"
+    if subscription:
+        assert engine.cancels == [("op-0", "host_cancelled")] and len(engine.creates) == 1
+    [row] = ledger_rows(vlm.data)
+    assert row["state"] == ("unresolved" if subscription else "dispatched")
+    assert row["interruption_cause"] == cause
 
 
 def test_a_subscription_call_with_time_left_runs_and_its_window_never_cancels_it(vlm):
@@ -257,17 +571,20 @@ def test_a_subscription_call_with_time_left_runs_and_its_window_never_cancels_it
 
 
 @pytest.fixture
-def slow_parent(monkeypatch):
-    """The parent's clock moves 3 s at every read, and its execution-window lookup takes 3 s more."""
+def slow_parent(monkeypatch, vlm):
+    """Spend 3 s per read and per execution-window lookup during preparation only.
+    Once the payload crosses, polling the subprocess must not advance this fake clock."""
     clock = [NOW]
 
     def read():
-        clock[0] += 3
-        return clock[0] - 3
+        now = clock[0]
+        if not vlm.state["payloads"]:
+            clock[0] += 3
+        return now
 
     monkeypatch.setattr(deadline_utils, "utc_now", lambda: datetime.fromtimestamp(read(), timezone.utc))
     monkeypatch.setattr(deadline_utils, "time", SimpleNamespace(time=read))
-    monkeypatch.setattr(vision, "_vision_execution_window", lambda: clock.__setitem__(0, clock[0] + 3) or 50.0)
+    monkeypatch.setattr(vision, "_vision_execution_window", lambda: clock.__setitem__(0, clock[0] + 3) or 500.0)
     return clock
 
 
@@ -293,8 +610,8 @@ def test_a_child_starting_just_past_that_window_sends_nothing(vlm, slow_parent, 
 @pytest.mark.parametrize("owned,spent,capture,ledger,gateway", [
     # Start-up alone outlasts the window: nothing is reserved or uploaded.
     (False, {"child_start": NOW + 130}, None, [], []),
-    # Recording its candidate spends the rest: the claim refuses and the reservation is released.
-    (False, {"child_start": NOW + 5, "recording_sec": 120}, "released", ["released"], ["upload"]),
+    # Recording its candidate spends the rest: nothing is uploaded any more and the reservation is released.
+    (False, {"child_start": NOW + 5, "recording_sec": 120}, "released", ["released"], []),
     # The owner boundary is a separate witness; after the claim the custody receipt spends the window.
     (True, {"child_start": NOW + 5, "claim_sec": 120}, "released", ["released"], ["upload"]),
 ], ids=["startup-bare", "recording-bare", "before-create-owner"])
@@ -398,10 +715,18 @@ def on_the_task_rail(error, root, monkeypatch):
 
 def test_the_task_owners_own_deadline_control_keeps_its_rail(vlm, monkeypatch):
     """Same word, other owner: the task's deadline reaches the child as its parent's control and ends the task there."""
-    with model_wait.task_model_wait_scope(task={"id": "image-task"}, drive_root=vlm.data, event_queue=None,
-                                          worker_slot_held=False) as owner:
-        reads = itertools.count()  # the waiter's first read admits the call; its watcher's next one sees the deadline
-        monkeypatch.setattr(owner, "control_reason", lambda **_k: None if next(reads) == 0 else "deadline")
+    from ouroboros.tools import vision_process
+
+    run_child = vision_process.run_vision_child
+
+    def start_at_deadline(**kwargs):
+        # The parent admitted the call. Its watcher sees the task deadline while the child still has time.
+        monkeypatch.setattr(deadline_utils, "utc_now", lambda: datetime.fromtimestamp(DEADLINE, timezone.utc))
+        return run_child(**kwargs)
+
+    monkeypatch.setattr(vision_process, "run_vision_child", start_at_deadline)
+    with model_wait.task_model_wait_scope(task={"id": "image-task", "deadline_at": at(DEADLINE)},
+                                          drive_root=vlm.data, event_queue=None, worker_slot_held=False):
         with pytest.raises(ModelWaitInterrupted) as interrupted:
             vlm.call(model=SUBSCRIPTION, deadline=DEADLINE, child_start=NOW + 5)
     terminal = vlm.state["terminals"][0]
@@ -413,7 +738,7 @@ def test_the_task_owners_own_deadline_control_keeps_its_rail(vlm, monkeypatch):
 
 
 def test_another_typed_refusal_crosses_with_its_own_reason(vlm):
-    """With no bound or wait owner its reservation takes no control check: the claim refuses, then releases it."""
+    """Pause after the upload refuses the claim. The child releases its reservation and reports the control."""
     with pytest.raises(ModelWaitInterrupted) as refused:
         vlm.call(model=SUBSCRIPTION, control="owner_pause")
     assert refused.value.control_reason == "owner_pause" and vlm.state["terminals"][0]["kind"] == "interrupted"

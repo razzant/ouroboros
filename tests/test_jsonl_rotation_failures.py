@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros.utils import append_jsonl, iter_jsonl_chain_objects, machine_json
+from ouroboros.utils import append_jsonl, jsonl_chain_handles, machine_json
 from supervisor import state
 from tests.test_jsonl_rotation import ROTATED_LOG_NAMES
 from tests.test_server_shutdown import _run, _supervisor_harness
@@ -36,6 +36,11 @@ def _append(path, event):
     return (machine_json({"event": event}) + "\n").encode()
 
 
+def _chain_lines(path):
+    with jsonl_chain_handles(path) as handles:
+        return b"".join(handle.read() for _segment, handle in handles)
+
+
 def _recover(root, path, expected):
     state.rotate_jsonl_log_if_needed(root, path.name, path.stem, max_bytes=1)
     archives = sorted((root / "archive").glob(f"{path.stem}_*.jsonl"))
@@ -43,7 +48,7 @@ def _recover(root, path, expected):
     assert path.read_bytes() == b""
     expected += _append(path, "after recovery")
     assert b"".join(segment.read_bytes() for segment in archives) + path.read_bytes() == expected
-    assert list(iter_jsonl_chain_objects(path)) == [json.loads(line) for line in expected.splitlines()]
+    assert _chain_lines(path) == expected
 
 
 @pytest.mark.parametrize(("name", "prefix"), ROTATED_LOG_NAMES)
@@ -289,7 +294,7 @@ def test_rotation_oserror_keeps_real_supervisor_dispatching(
     import logging
 
     import server
-    from ouroboros.utils import append_jsonl, iter_jsonl_chain_objects
+    from ouroboros.utils import append_jsonl
     from supervisor import state, workers
 
     rotate = state.rotate_jsonl_log_if_needed
@@ -357,7 +362,7 @@ def test_rotation_oserror_keeps_real_supervisor_dispatching(
     assert path.read_bytes() == b""
     expected += _append(path, "recovered")
     assert archives[0].read_bytes() + path.read_bytes() == expected
-    assert list(iter_jsonl_chain_objects(path)) == [json.loads(line) for line in expected.splitlines()]
+    assert _chain_lines(path) == expected
 
 
 @pytest.mark.parametrize("failure", ["rotation_programming", "worker_health"])

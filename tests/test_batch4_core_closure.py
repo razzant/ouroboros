@@ -1,6 +1,5 @@
 """Bounded recovery: exact consumer death, retained unknowns and tree membership."""
 
-import asyncio
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -16,8 +15,7 @@ from tests._store_shared import seed_result
 
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_retired_local_answer_owner_releases_same_continue_without_settling_money(tmp_path, monkeypatch, asynchronous):
+def test_retired_local_answer_owner_releases_same_continue_without_settling_money(tmp_path, monkeypatch):
     from ouroboros import platform_layer, usage_accounting as ua
     from supervisor.continuation_admission import admit_continuation
     from supervisor.queue_transitions import resume_budget_paused_task
@@ -31,17 +29,11 @@ def test_retired_local_answer_owner_releases_same_continue_without_settling_mone
     def failed_send():
         raise RuntimeError("transport result unknown")
 
-    async def failed_async_send():
-        return failed_send()
-
     from ouroboros.model_wait import TaskModelWait, operation_wait_scope
     consumer = TaskModelWait(task={"id": "pred-1"}, drive_root=tmp_path,
                              event_queue=None, worker_slot_held=True)
     with operation_wait_scope(consumer), pytest.raises(RuntimeError, match="transport result unknown"):
-        if asynchronous:
-            asyncio.run(ua.execute_physical_attempt_async(request, failed_async_send))
-        else:
-            ua.execute_physical_attempt(request, failed_send)
+        ua.execute_physical_attempt(request, failed_send)
     before = ledger_rows(tmp_path)
     final = before[-1]
     assert final["state"] == "unresolved"

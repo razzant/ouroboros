@@ -63,7 +63,7 @@ def test_the_deep_task_inlines_the_review_protocol_and_navigates_the_books(tmp_p
     assert _facts["required_sources"][0]["coverage_basis"] == "delivered_inline"
     assert "Governance navigation (read on demand)" in task
     assert 'read_file(root="system_repo"' in task
-    assert "Source: `docs/architecture/flow.md`" in task
+    assert "Flow: docs/architecture/flow.md\n" in task
     assert "Exact architecture flow contract body." not in task      # the map is never whole
     # Order: the standing rules and the map precede the change-relative body.
     assert task.index("STANDING DISCLOSURE") < task.index("## Memory")
@@ -78,8 +78,8 @@ def test_retrieving_book_navigation_uses_only_physical_chapter_addresses(tmp_pat
     # the legacy monolith mapper is no longer imported here at all.
     assert not hasattr(deep, "generate_doc_nav_map")
     task, _facts = deep._retrieving_task(repo, data)
-    assert "Source: `docs/architecture/flow.md`" in task
-    assert "Source: `docs/development/state.md`" in task
+    assert "Flow: docs/architecture/flow.md\n" in task
+    assert "State: docs/development/state.md\n" in task
     assert "Introduction to architecture state." in task
     assert "Exact architecture state contract body." not in task
     assert "file you open" in task

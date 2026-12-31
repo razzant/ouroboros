@@ -534,7 +534,6 @@ def test_read_archive_reaches_every_actor_that_extract_pdf_text_reaches(tmp_path
     for folder in (system, work):
         _zip(folder / "a.zip", [("x.txt", "x")])
     registry = ToolRegistry(repo_dir=system, drive_root=data)
-    monkeypatch.setattr(tool_discovery, "_registry", registry)
 
     def compiled(ctx, mode="max", schema_names=None):
         registry.set_context(ctx)
@@ -545,7 +544,7 @@ def test_read_archive_reaches_every_actor_that_extract_pdf_text_reaches(tmp_path
     all_main = {schema["function"]["name"] for schema in registry.schemas()}
     assert {"read_archive", "extract_pdf_text"} <= all_main
     assert "read_archive" not in compiled(main, "nano")  # not in Nano standing seed
-    assert "read_archive" in registry.execute("enable_tools", {"tools": "read_archive"})
+    assert "read_archive" in tool_discovery.enable_tools(registry, main, "read_archive", None)
     assert "read_archive" in compiled(main, "nano", ["read_archive"])
 
     monkeypatch.setattr("ouroboros.presence_admission.focus_enabled", lambda _root: True)

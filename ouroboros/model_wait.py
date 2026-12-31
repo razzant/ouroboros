@@ -1,13 +1,7 @@
-"""Task-local custody of model quota/auth waits and role-specific continuation.
-
-The existing task owns its worker, writer lane, mailbox and durable result.
-This module keeps only the live call's wait and role overrides. It neither
-schedules work nor records physical attempts: every resumed call still goes
-through LLMClient and the ordinary physical-attempt ledger.
-
-Resource recovery tries Auto rotation, configured routes, then the owner (a held primary can wait first).
-``ResourceDeferral`` binds the question to the refused send. Nothing sleeps to a reset;
-an inline Presence turn never waits for a resource or the owner.
+"""Task-local model waits and role overrides. The task keeps its worker, writer lane, mailbox
+and durable result. Resumed calls use LLMClient and its ledger. Auto rotation precedes configured
+routes and the owner (a held primary can wait first). ResourceDeferral binds the question to the
+refused send. Nothing sleeps to a reset. Inline Presence never waits for resources or the owner.
 
 It also owns the one execution clock (#939) every finite execution bound reads:
 the narrower of the global ceiling and a task's API/CLI ``execution_timeout_sec``
@@ -26,33 +20,21 @@ moves the supervisor's RUNNING clock.
 
 from __future__ import annotations
 
-import contextlib
-import contextvars
-import concurrent.futures
-import copy
-import functools
-import inspect
-import math
-import pathlib
-import threading
-import time
-import uuid
+import concurrent.futures, contextlib, contextvars, copy, functools, inspect, logging, math, pathlib, threading, time, uuid, weakref
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, Callable, Iterator
 
-from ouroboros.usage_accounting import BillingAuthorityUnavailable, ControlAuthorityUnavailable, current_usage_scope
+from ouroboros.usage_accounting import (BillingAuthorityUnavailable, ControlAuthorityUnavailable,
+                                       POSITIVE_PHYSICAL_ATTEMPT_STATES, current_usage_scope)
+from ouroboros.reply_wait import ReplyWait
 from ouroboros.task_store import patch_handoff, put_handoffs
 from ouroboros.utils import utc_now_iso
-
-
 # A granted same-request repeat yielded to unread owner words: the round start drains and rebuilds (``loop_llm_call``).
 OWNER_WORDS_WAITING = "owner_words_waiting"
-
-
+_SWITCH_PUBLISH_HOOK: contextvars.ContextVar[tuple[str, str, Callable[[dict], None]] | None] = contextvars.ContextVar("switch_publish_hook", default=None)
 class ModelWaitInterrupted(RuntimeError):
     """A live model wait ended on the task's existing control/deadline rail."""
-
     code = "model_operation_interrupted"
 
     def __init__(self, reason: str, *, role: str = "", cause: Exception | None = None):
@@ -81,11 +63,12 @@ def pause_control_kind(error: BaseException | None) -> str:
 
 def propagate_model_control(error: Exception, *, role: str = "") -> None:
     """One typed host interruption, whether raised by the live wait or transport."""
-    if isinstance(error, ModelWaitInterrupted):
-        raise error
+    if isinstance(error, ModelWaitInterrupted): raise error
+    if isinstance(cause := getattr(error, "__cause__", None), ModelWaitInterrupted):
+        if getattr(cause, "physical_attempt_capture", None) is None and getattr(error, "physical_attempt_capture", None) is not None: cause.physical_attempt_capture = error.physical_attempt_capture
+        raise cause
     if getattr(error, "code", "") == "model_operation_interrupted" and getattr(error, "control_reason", ""):
-        raise ModelWaitInterrupted(error.control_reason, role=getattr(error, "model_role", "") or role,
-                                   cause=error) from error
+        raise ModelWaitInterrupted(error.control_reason, role=getattr(error, "model_role", "") or role, cause=error) from error
 
 
 def typed_model_control(error: Any) -> Any:
@@ -352,7 +335,6 @@ def record_execution_close(drive_root: Any, task_id: str, task: dict, meta: dict
     try:
         patch_document(pathlib.Path(task.get("budget_drive_root") or drive_root), str(task_id), update)
     except Exception:
-        import logging
         logging.getLogger(__name__).warning("Execution total of %s not recorded; its Continue reads it as unknown",
                                             task_id, exc_info=True)
 
@@ -479,9 +461,13 @@ _LOGICAL: contextvars.ContextVar[tuple[tuple[float, str], ...]] = contextvars.Co
 # A helper's send window: it refuses sends like a calendar bound, never the wait for an operation it admitted.
 _DISPATCH: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar(
     "ouroboros_model_wait_dispatch", default=())
+# The Stop and the time limit a call's caller set, for what its preparation asks an engine before a send exists.
+CALLER_BOUNDS: contextvars.ContextVar[dict] = contextvars.ContextVar("ouroboros_model_wait_caller_bounds", default={})
 # One call's own scope, like its physical capture: never copied into a helper's context.
 _DEFERRED: contextvars.ContextVar[tuple["ResourceDeferral", ...]] = contextvars.ContextVar(
     "ouroboros_model_wait_deferred", default=())
+# What one waitable call keeps from before a wait for after it, when no turn's usage does (``llm_substitution``).
+WAITED_CALL: contextvars.ContextVar[dict | None] = contextvars.ContextVar("ouroboros_waited_call", default=None)
 
 
 def copy_wait_context() -> contextvars.Context:
@@ -581,6 +567,7 @@ class ResourceDeferral:
 
     def __init__(self, role: str, *, defer_allowed: bool = True):
         self.role, self.defer_allowed = role, defer_allowed
+        self.defer_key_limit = defer_allowed
         self.fact: dict = {}
         self._retained: tuple | None = None
         self.after_wait = False  # a subsequent refusal belongs to the send that followed an in-call wait
@@ -606,6 +593,11 @@ class ResourceDeferral:
 
 def _deferral(role: str) -> ResourceDeferral | None:
     return next((item for item in reversed(_DEFERRED.get()) if item.role == role), None)
+
+
+def read_waits(root: Any, task_id: str) -> dict:
+    from ouroboros.task_results import load_task_result
+    return (load_task_result(root, task_id, strict=True) or {}).get("model_waits", {})
 
 
 def mutate_wait(root: Any, task_id: str, wait_id: str, transform: Callable) -> dict:
@@ -657,14 +649,16 @@ class TaskModelWait:
         self.worker_slot_held = worker_slot_held
         self.row_mutator, self.rows_reader, self.owner_control = row_mutator, rows_reader, owner_control
         self.owner_id = str(task.get("model_wait_owner_id") or "")
-        self.tool_context = None
+        self._tool_context = None
         self.lock = threading.RLock()
+        self.clock_lock = threading.Lock()  # quota arithmetic only, inside ``lock``: a clock read awaits no row write
         self.closed = False
         self.answer_consumer_id = uuid.uuid4().hex
         self.answer_consumer_bound = False
         self.answer_owner_birth = process_start_time(os.getpid())  # outside the dispatch/launch locks
         self.overrides: dict[str, dict] = {}
         self.recipients: dict[str, dict] = {}  # a switch's server recipient the owner consented to, this work only
+        self._override_revisions: dict[str, int] = {}
         self.waits: dict[str, dict] = {}
         self.clocks: dict[str, _QuotaClock] = {"": _QuotaClock()}
         self.started_monotonic = time.monotonic()
@@ -684,6 +678,15 @@ class TaskModelWait:
         # Public facts every new row of this owner carries (a review operation
         # names its exact controller); the waiting slot is stamped per row.
         self.row_facts: dict[str, dict] = {}
+        self.reply_wait = ReplyWait(self)  # what the chat that asked was told of this work's waits, an outage's too
+
+    def _set_tool_context(self, value: Any) -> None:
+        self._tool_context = value
+        if value is not None:
+            try: value._owning_model_wait = weakref.ref(self)
+            except Exception: pass
+
+    tool_context = property(lambda self: self._tool_context, _set_tool_context)
 
     @property
     def waits_allowed(self) -> bool:
@@ -708,10 +711,7 @@ class TaskModelWait:
         return mutate_wait(self.canonical_root, self.task_id, wait_id, transform)
 
     def read_rows(self) -> dict:
-        if self.rows_reader is not None:
-            return self.rows_reader()
-        from ouroboros.task_results import load_task_result
-        return (load_task_result(self.canonical_root, self.task_id, strict=True) or {}).get("model_waits", {})
+        return self.rows_reader() if self.rows_reader is not None else read_waits(self.canonical_root, self.task_id)
 
     def snapshot(self) -> dict:
         """Content-free live projection; internal controls never become UI state."""
@@ -760,10 +760,11 @@ class TaskModelWait:
         lifetime it already spent (F5). Live waiters are never carried.
         """
         with self.lock:
+            from ouroboros.compatible_profiles import serialize_waiter_exclusions
             return {"overrides": copy.deepcopy(self.overrides), "recipients": copy.deepcopy(self.recipients),
-                    "auto_continue": dict(self.auto_continue),
-                    "budget_paused_sec": self.budget_paused_sec,
-                    "quota_clock": {**self.quota_clock_snapshot(), "active": False}}
+                    "auto_continue": dict(self.auto_continue), "budget_paused_sec": self.budget_paused_sec,
+                    "quota_clock": {**self.quota_clock_snapshot(), "active": False},
+                    **({"carried_excluded_pins": cep} if (cep := serialize_waiter_exclusions(self)) else {})}
 
     def restore_continuation(self, saved: dict, *, started_at: float | None,
                              budget_paused_sec: float | None = None) -> None:
@@ -774,17 +775,16 @@ class TaskModelWait:
         separately (#1196) and is subtracted by every finite-lifetime read.
         ``None`` keeps whatever the task row already supplied.
         """
+        from ouroboros.compatible_profiles import restore_waiter_exclusions
         from ouroboros.deployment_policy import managed_model_roles
-
         with self.lock:
             # A deployment's checker route is its policy's: a switch saved before it was managed never returns.
-            self.overrides = {role: override for role, override in copy.deepcopy(saved.get("overrides") or {}).items()
-                              if role not in managed_model_roles()}
-            self.recipients = {role: value for role, value in copy.deepcopy(saved.get("recipients") or {}).items()
-                               if role in self.overrides}
-            self.auto_continue = dict(saved.get("auto_continue") or {})
+            self.overrides = {role: override for role, override in copy.deepcopy(saved.get("overrides") or {}).items() if role not in managed_model_roles()}
+            self.recipients = {role: value for role, value in copy.deepcopy(saved.get("recipients") or {}).items() if role in self.overrides}
+            self.auto_continue = dict(saved.get("auto_continue") or {}); restore_waiter_exclusions(self, saved.get("carried_excluded_pins"))
             clock = saved.get("quota_clock") or {}
             self.revision = int(clock.get("revision") or 0)
+            self._override_revisions = {role: self.revision for role in self.overrides}
             elapsed = quota_waited_seconds({"model_wait_quota_clock": clock}, time.time())
             self.clocks = {"": _QuotaClock(elapsed=elapsed)}
             if budget_paused_sec is None:
@@ -823,18 +823,18 @@ class TaskModelWait:
             _DEFERRED.reset(token)
 
     def paused_seconds(self, slot_id: str = "", *, now: float | None = None) -> float:
-        with self.lock:
+        with self.clock_lock:
             clock = self.clocks.get(slot_id)
             return clock.duration(time.monotonic() if now is None else now) if clock is not None else 0.0
 
     def quota_enter(self, wait_id: str, slot_id: str, *, now: float | None = None) -> None:
-        with self.lock:
+        with self.lock, self.clock_lock:
             stamp = time.monotonic() if now is None else now
             for key in dict.fromkeys(("", slot_id)):
                 self.clocks.setdefault(key, _QuotaClock()).enter(wait_id, stamp)
 
     def quota_leave(self, wait_id: str, slot_id: str, *, now: float | None = None) -> None:
-        with self.lock:
+        with self.lock, self.clock_lock:
             stamp = time.monotonic() if now is None else now
             for key in dict.fromkeys(("", slot_id)):
                 clock = self.clocks.get(key)
@@ -843,15 +843,21 @@ class TaskModelWait:
 
     def reprepare(self, role: str, kwargs: dict) -> dict | PreparedModelCall:
         """A route change must rebind any already-prepared Main fit authority."""
+        from ouroboros.llm_route_options import _helper_call_follows_settings, refresh_retry_kwargs
         binding = (_REPREPARE.get() or {}).get(role)
-        callback = binding[0] if binding else None
-        if callback is not None:
-            return callback(copy.deepcopy(kwargs))
+        if binding and binding[0] is not None:
+            try:
+                if not binding[2] and kwargs.get("follow_settings_slot", True) and getattr(kwargs.get("model_account_override"), "follow_settings", True) and _helper_call_follows_settings(self, role, round_wake=False):
+                    kwargs = refresh_retry_kwargs(self, role, kwargs)
+                return binding[0]({k: (v if k in ("_execution_ctx", "_turn_stop", "stop", "model_poll_control", "model_operation_observer", "model_turn_state", "schema_reader") else copy.deepcopy(v)) for k, v in kwargs.items()})
+            except Exception as error:
+                from ouroboros.failure_classification import raise_following_moved
+                raise_following_moved(error, getattr(self, "tool_context", None), role, round_wake=bool(binding[2]))
+                raise
         from ouroboros.usage_accounting import current_physical_attempt_context
-
         if current_physical_attempt_context() is not None:
             raise ModelWaitInterrupted("model_wait_reprepare_required", role=role)
-        return kwargs
+        return refresh_retry_kwargs(self, role, kwargs) if (kwargs.get("follow_settings_slot", True) and getattr(kwargs.get("model_account_override"), "follow_settings", True)) else kwargs
 
     def control_reason(self, *, strict_current: bool = False) -> str | None:
         from ouroboros.store import acquisition_budget
@@ -932,7 +938,7 @@ class TaskModelWait:
     def _publish(self, row: dict, *, applied_request_id: str = "", resolution: str = "",
                  passive_claim: dict | None = None) -> dict | None:
         """Publish once; a passive close (even with an empty claim) returns the canonical row if refused."""
-        from ouroboros.owner_mailbox import with_model_wait_letter_absence
+        from ouroboros import compatible_profiles; from ouroboros.owner_mailbox import with_model_wait_letter_absence
 
         with self.lock:
             wait_id = row["wait_id"]
@@ -946,11 +952,11 @@ class TaskModelWait:
                 or not row.get("source") or row.get("_unproven_account")))
             if applied_request_id:
                 snapshot["applied_request_id"] = applied_request_id
-            published = False
+            published, prior_snapshot = False, None
 
             def write(absent=False):
                 def update(previous):
-                    nonlocal published
+                    nonlocal published, prior_snapshot
                     prior = previous or {}
                     if prior and (not self._owns_wait(prior) or prior.get("state") != "waiting"):
                         return None
@@ -961,6 +967,7 @@ class TaskModelWait:
                                     and prior.get("_mail_write_unconfirmed") == pending["request_id"]))):
                         return None  # acceptance may have followed the last mail read
                     value = {**prior, **copy.deepcopy(snapshot), "revision": max(self.revision, prior.get("revision") or 0) + 1}
+                    if resolution and not applied_request_id: prior_snapshot = compatible_profiles.stamp_resolved_exclusion(value, prior, str(prior.get("role") or row.get("role") or ""), resolution)
                     if applied_request_id or resolution:
                         value.pop("pending_action", None)
                         value.pop("_mail_write_unconfirmed", None)
@@ -974,11 +981,15 @@ class TaskModelWait:
             if not published:
                 return stored
             self.revision = stored["revision"]
+            if prior_snapshot is not None: row["_resolved_prior"] = prior_snapshot
             if resolution:
                 self.quota_leave(wait_id, row.get("_slot_id", ""))
-            if "pending_action" not in stored:
-                row.pop("pending_action", None)
+            for transient in ("pending_action", "_main_settings_save_request_id", "_main_settings_save_binding"):
+                if transient not in stored:
+                    row.pop(transient, None)
             row.update(stored)
+            if wait_id in (getattr(self, "_tracking_publish_ids", None) or ()): self.__dict__.setdefault("_canonical_published_ids", set()).add(wait_id)
+            if (hook := _SWITCH_PUBLISH_HOOK.get()) is not None and resolution == "model_switched" and stored.get("resolution") == "model_switched" and stored.get("wait_id") == hook[0] and applied_request_id and stored.get("applied_request_id") == applied_request_id == hook[1]: hook[2](stored)
             event = {"type": "task_model_wait", "ts": utc_now_iso(), "task_id": self.task_id,
                      **{key: copy.deepcopy(value) for key, value in row.items() if not key.startswith("_")},
                      "quota_clock": self.quota_clock_snapshot(), "is_progress": False}
@@ -988,16 +999,18 @@ class TaskModelWait:
             from ouroboros import dialogue_store
 
             dialogue_store.append_quietly(pathlib.Path(self.canonical_root), "progress", event)
-        return None
 
     def _drain_controls(self) -> None:
+        from ouroboros.llm_route_options import publish_unless_busy, read_canonical_rows
         from ouroboros.owner_mailbox import read_model_wait_letters
 
         with self.lock:
             seen = set(self.seen_controls)
             actions, stamp = read_model_wait_letters(pathlib.Path(self.drive_root), self.task_id,
                                                      self.mailbox_stamp, seen, self.attempt)
-            stored = self.read_rows() if actions else {}
+            stored, busy = read_canonical_rows(self) if actions else ({}, False)
+            if busy:
+                return
             for control in actions:
                 action = dict(control)
                 wait_id = str(action.pop("wait_id", ""))
@@ -1007,8 +1020,11 @@ class TaskModelWait:
                         or not self._owns_wait(canonical) or canonical.get("pending_action") != action):
                     continue
                 if action.get("action") == "auto_continue":
-                    row["auto_continue"] = row["_check_now"] = self.auto_continue[row["role"]] = action["auto_continue"]
-                    self._publish(row, applied_request_id=action["request_id"])
+                    staged = dict(row, auto_continue=action["auto_continue"])
+                    if publish_unless_busy(self._publish, staged, applied_request_id=action["request_id"])[1]:
+                        return
+                    row.update(staged)
+                    row["_check_now"] = self.auto_continue[row["role"]] = action["auto_continue"]
                 elif action.get("action") in {"switch", "retry"}:
                     row["_action"] = action
             if stamp is not None:
@@ -1019,27 +1035,32 @@ class TaskModelWait:
         with self.lock:
             return {str(row.get("_slot_id") or "") for row in self.waits.values() if row.get("state") == "waiting"}
 
-    def wait(self, llm: Any, error: Exception, kwargs: dict,
-             caller_cancel: threading.Event | None = None, *, after_fallback_walk: bool = False) -> dict:
-        """Hold this call's live stack; metadata checks never generate an answer."""
-        from ouroboros import config, failure_classification, route_health
-        from ouroboros.gateways.claudexor import ClaudexorUnavailable
-        from ouroboros.kimi_code import PROFILE
-        from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, apply_wait_rebind, model_role_option, saved_model_role_binding
-        from ouroboros.owner_model import waiting_wake
-        from ouroboros.provider_connections import api_connection_for_model, model_connection_profile
-        from ouroboros.provider_models import claudexor_engine_kwargs, parse_claudexor_model
-        from ouroboros.route_choice import (
-            CONNECTION_UPDATED_WAKE, ROUTE_MOVED_WAKE, wait_watch_change, wait_watch_entry,
-        )
+    def author_call_awaited(self) -> bool:
+        """The author's own call whose answer the owner awaits: a reviewer's or a review operation's is its panel's."""
+        return bool(self.tool_context is not None and not self.row_facts
+                    and not getattr(current_usage_scope(), "review_slot_id", "")
+                    and owner_awaits_current_call(any_root=True))
 
-        role = kwargs["model_role"]
-        binding = (_REPREPARE.get() or {}).get(role)
-        owner_model_wake = bool(binding and binding[2])
-        watch_state = wait_watch_entry(self, role, kwargs["model"], bool(kwargs.get("use_local")), round_wake=owner_model_wake,
-                                       after_fallback_walk=after_fallback_walk, refused=error)
+    def wait(self, llm: Any, error: Exception, kwargs: dict, *, after_fallback_walk: bool = False) -> dict:
+        """Hold this call's live stack; metadata checks never generate an answer."""
+        from ouroboros import config, failure_classification, kimi_code, kimi_payg, llm_route_options, route_health
+        from ouroboros.gateways.claudexor import ClaudexorUnavailable
+        from ouroboros.model_slots import apply_wait_rebind
+        from ouroboros.provider_connections import api_connection_for_model, model_connection_profile
+        from ouroboros.provider_models import claudexor_engine_kwargs, parse_claudexor_model, parse_model_route
+        from ouroboros.route_choice import CONNECTION_UPDATED_WAKE, ROUTE_MOVED_WAKE, wait_watch_entry
+
+        role, binding = kwargs["model_role"], (_REPREPARE.get() or {}).get(kwargs["model_role"])
+        owner_model_wake, acting_round = bool(binding and binding[2]), llm_route_options.is_acting_round_call(role)
+        follow_settings = bool(kwargs.get("follow_settings_slot", True) and getattr(kwargs.get("model_account_override"), "follow_settings", True))
+        watch_state = wait_watch_entry(self, role, kwargs["model"], bool(kwargs.get("use_local")), round_wake=acting_round,
+                                       after_fallback_walk=after_fallback_walk, refused=error, follow_settings=follow_settings)
         conn_id = api_connection_for_model(kwargs["model"], bool(kwargs.get("use_local")))
-        member = model_connection_profile(kwargs["model"], use_local=bool(kwargs.get("use_local"))) == PROFILE
+        capture = getattr(error, "physical_attempt_capture", None)
+        profile = getattr(capture, "connection_profile", None)
+        if (profile is None or not conn_id or getattr(capture, "state", "") not in POSITIVE_PHYSICAL_ATTEMPT_STATES
+                or parse_model_route(capture.model, use_local=False) != parse_model_route(kwargs["model"], use_local=False)):
+            profile = model_connection_profile(kwargs["model"], use_local=bool(kwargs.get("use_local")))
         try:  # a call on the local runtime has no subscription access to observe, whatever its model text names
             source, native_model = parse_claudexor_model("" if kwargs.get("use_local") else kwargs["model"])
         except ValueError:
@@ -1047,10 +1068,23 @@ class TaskModelWait:
         engine = claudexor_engine_kwargs(kwargs["model"]) if source else {}
         route = getattr(error, "route", {}) or {}
         problem_context = (getattr(error, "problem", {}) or {}).get("context") or {}
-        account_intent = kwargs.get("model_account_override")
-        if account_intent is None:
-            account_intent = model_role_option(MODEL_ACCOUNTS_KEY, role, model=kwargs["model"],
-                                                    use_local=bool(kwargs.get("use_local")))
+        given = kwargs.get("model_account_override")
+        inherited_role, from_settings, settings_origin = llm_route_options.wait_pin_origin(self, role, kwargs, error)
+        watched_role, account_intent, ignored_slot = inherited_role or role, "", (getattr(given, "ignored_slot", ()) if from_settings else ())
+
+        def pin_now() -> tuple:  # ``()``: saved since for another source, so no send of this call can go on it
+            return llm_route_options.wait_poll_pin(watched_role, from_settings, kwargs["model"], bool(kwargs.get("use_local")), given, account_intent, ignored_slot, **({"adopted": True} if llm_route_options.is_adopted_fallback(self.tool_context, role, kwargs["model"], bool(kwargs.get("use_local"))) else {}))
+        cx_usage = (getattr(error, "usage", None) or {}).get("claudexor") or {}
+        sent_pin = cx_usage.get("requested_profile", getattr(error, "requested_profile", None))
+        role_route = getattr(error, "model_role_route", None)
+        account_intent = (str(sent_pin or "") if sent_pin is not None
+                          else str(role_route.get("credential_profile_id") or "")
+                          if isinstance(role_route, dict) and role_route.get("credential_profile_id") is not None
+                          else str(given or "") if given is not None else (pin_now() or ("",))[0])
+        if from_settings:
+            llm_route_options.align_wait_watch_entry(watch_state, role, inherited_role or role, (kwargs["model"], bool(kwargs.get("use_local")), account_intent), settings_origin)
+        llm_route_options.validate_wait_entry_fallback(self, role, watched_role, kwargs, watch_state, from_settings, account_intent, ignored_slot, error, round_wake=acting_round)
+        slot_followed = llm_route_options.wait_slot_followed(self, role, kwargs["model"], bool(kwargs.get("use_local")), watch_state, settings_origin, round_wake=acting_round, follow_settings=follow_settings)
         wait_id = uuid.uuid4().hex
         slot_id = str(getattr(current_usage_scope(), "review_slot_id", "") or "")
         reason = model_wait_reason(error)
@@ -1063,9 +1097,11 @@ class TaskModelWait:
         row = {"wait_id": wait_id, "task_attempt": self.attempt, "role": role,
                "_slot_id": slot_id,
                "model": kwargs["model"], "source": source,
-               **({"connection": conn_id} if conn_id else {}), **({"connection_profile": PROFILE} if member else {}),
-               **({"refusal_code": api_reason} if api_reason else {"refusal_code": "subscription_window_exhausted"} if member and failure_classification.confirmed_subscription_refusal(
-                   error, model=kwargs["model"], use_local=bool(kwargs.get("use_local"))) else {}),
+               **({"connection": conn_id} if conn_id else {}),
+               **({"connection_profile": profile} if profile in {kimi_code.PROFILE, kimi_payg.PROFILE} else {}),
+               **({"refusal_code": api_reason, "refusal_words": route_health.extract_provider_words(exc=error)} if api_reason else {"refusal_code": "subscription_window_exhausted"}
+                   if profile == kimi_code.PROFILE and failure_classification.confirmed_subscription_refusal(
+                       error, model=kwargs["model"], use_local=bool(kwargs.get("use_local"))) else {}),
                # The tier this call captured before waiting, which its continuation pays (the picker's catalog price).
                "processing_preference": str(kwargs.get("processing_preference") or ""),
                "credential_profile_id": "" if reason == "auth_quota" else str(route.get("credentialProfileId") or problem_context.get("credentialProfileId") or account_intent or ""),
@@ -1074,114 +1110,101 @@ class TaskModelWait:
                "auto_continue": bool(source) and self.auto_continue.get(role, True), "state": "waiting",
                **({"access_reason": access_reason} if source else {"availability_observation": "unavailable"}),
                "worker_slot_held": self.worker_slot_held, "started_at": utc_now_iso()}
-        if self.owner_id:
-            row["model_wait_owner_id"] = self.owner_id
-        if source == "codex" and quota_wait and account_intent and not engine:
-            row["pinned_credential_profile_id"] = account_intent
+        if self.owner_id: row["model_wait_owner_id"] = self.owner_id
+        if source == "codex" and quota_wait and account_intent and not engine: row["pinned_credential_profile_id"] = account_intent
         row.update({key: {**copy.deepcopy(value), "slot_id": slot_id} for key, value in self.row_facts.items()})
-        if getattr(error, "account_rotation", None):
-            row["account_rotation"] = copy.deepcopy(error.account_rotation)
-        # A vendor refusal with no reset evidence gives the engine no cooldown for that
-        # Auto account, so its catalog choosing the same account again proves nothing.
+        if getattr(error, "account_rotation", None): row["account_rotation"] = copy.deepcopy(error.account_rotation)
+        # A vendor refusal with no reset evidence gives the engine no cooldown for that Auto account.
         unproven = str(route.get("credentialProfileId") or "") if (
             reason == "quota" and not account_intent and getattr(error, "status_code", 0)
-            and getattr(getattr(error, "physical_attempt_capture", None), "state", None) == "settled"
+            and getattr(capture, "state", None) == "settled"
             and not (problem_context.get("resetsAt") or problem_context.get("retryAfterMs"))) else ""
         row["_unproven_account"] = unproven
         with self.lock:
             self.waits[wait_id] = row
-            if quota_wait:
-                self.quota_enter(wait_id, slot_id)
-        resolution = "task_ended"
-        unconfirmed, ignored_slot = {}, ()
+            if quota_wait: self.quota_enter(wait_id, slot_id)
+        resolution, unconfirmed = "task_ended", {}
         backoff, next_check = float(config.NETWORK_WAIT_BACKOFF_START_SEC), 0.0
-        callback = kwargs.get("model_poll_control")
+        awaited, callback = not api_reason and self.author_call_awaited(), kwargs.get("model_poll_control")
 
-        def check_control():
+        def check_control() -> bool:
             nonlocal resolution
-            control = ("caller_cancelled" if caller_cancel is not None and caller_cancel.is_set()
-                       else self.control_reason() or self.pre_dispatch_pause()
-                       or (waiting_wake(self) if owner_model_wake else None) or (callback() if callback else None))
+            control, busy = llm_route_options.poll_wait_control(self, role, error, owner_model_wake, callback)
             if control:
                 resolution = control
                 raise ModelWaitInterrupted(control, role=role, cause=error)
-
+            return busy
         try:
-            if api_reason:
-                route_health.announce_api_key_wait(self, error, kwargs["model"], api_reason)
-            self._publish(row)
+            llm_route_options.publish_wait_entry(self, row, check_control, before_retry=lambda: llm_route_options.validate_wait_entry_fallback(self, role, watched_role, kwargs, watch_state, from_settings, account_intent, ignored_slot, error, round_wake=acting_round, fresh=True))  # its card first; retry StoreBusy without escaping task_ended
+            if api_reason: route_health.announce_api_key_wait(self, error, kwargs["model"], api_reason)
             while True:
-                check_control()
+                if check_control(): time.sleep(config.CLAUDEXOR_MODEL_POLL_INTERVAL_SEC); continue
                 self._drain_controls()
-                with self.lock:
-                    action = row.pop("_action", None)
-                if action:
-                    check_control()
-                    switched = action["action"] == "switch"
-                    applied = "model_switched" if switched else "retry_requested"
-                    if (current := self._publish(row, resolution=applied, applied_request_id=action["request_id"])) is not None:
-                        if self._owns_wait(current) and current.get("state") == "waiting":
-                            continue  # the accepted recipient ceased to stand before the switch took effect
-                        raise ModelWaitInterrupted("task_ended", role=role, cause=error)
-                    resolution = applied
-                    if switched:
-                        model, local, account = selected = action["model"], action["use_local"], action["credential_profile_id"]
-                        self.overrides[role] = {"model": model, "use_local": local, "model_account_override": account}
-                        self.recipients[role] = dict(action.get("recipient") or {})  # remote_recipients.admit_send
-                        return apply_wait_rebind(kwargs, selected, explicit=True)
-                    return kwargs
-                passive, rebind = wait_watch_change(self, watch_state, ignored_slot=ignored_slot)
-                now = time.monotonic()
-                next_check = 0.0 if row.pop("_check_now", False) else next_check
+                if row.get("_action"):
+                    applied, updated_kw, busy = (("", None, True) if check_control() else llm_route_options.apply_wait_action(
+                        self, row, role, watched_role, from_settings, kwargs, account_intent, ignored_slot, error, slot_followed=slot_followed, watch_state=watch_state))
+                    if updated_kw is not None: resolution = applied; return updated_kw
+                    if busy: time.sleep(config.CLAUDEXOR_MODEL_POLL_INTERVAL_SEC)
+                    continue
+                passive, rebind, keep_verified, admitted_pin = *llm_route_options.wait_watch_with_save_guard(self, wait_id, role, watch_state, ignored_slot=ignored_slot, from_settings=from_settings), False, account_intent
+                if (passive == CONNECTION_UPDATED_WAKE and getattr(capture, "refused_key", "")
+                        and route_health.same_refused_key(capture.refused_key, capture.attempt_id, kwargs["model"], llm)):
+                    passive = ""  # editing routing alone cannot repair this key
+                now, next_check = time.monotonic(), (0.0 if row.pop("_check_now", False) else next_check)
                 if not passive and source and now >= next_check:
                     try:
                         if not row["credential_harness"]:
                             sources = llm.claudexor_model_sources(**engine)
-                            if harness := next((item.get("credentialHarness") for item in sources.get("sources", [])
-                                                if item.get("id") == source), None):
+                            if harness := next((item.get("credentialHarness") for item in sources.get("sources", []) if item.get("id") == source), None):
                                 row["credential_harness"] = str(harness)
-                                self._publish(row)
-                        with self.lock:
-                            automatic = row["auto_continue"]
-                        if automatic:
+                                if llm_route_options.publish_unless_busy(self._publish, row)[1]: row["credential_harness"] = ""
+                        with self.lock: automatic = row["auto_continue"]
+                        live = llm_route_options.select_poll_pin(self, wait_id, role, watched_role, from_settings, kwargs["model"], bool(kwargs.get("use_local")), given, account_intent, unconfirmed, ignored_slot) if automatic else None
+                        if live is not None: unconfirmed, ignored_slot, live = live
+                        if automatic and live:
                             from ouroboros.llm_claudexor import catalog_admits_model
-
-                            catalog = llm.claudexor_model_catalog(source, account_intent or None,
-                                                                 requested_model=native_model, **engine)
-                            if (catalog.get("source") == source
-                                    and (not account_intent or catalog.get("credentialProfileId") == account_intent)
-                                    and not (unproven and catalog.get("credentialProfileId") == unproven)
-                                    and catalog_admits_model(catalog, native_model)):
-                                passive = "resource_available"
+                            live_pin = live[0]
+                            catalog = llm.claudexor_model_catalog(source, live_pin or None, requested_model=native_model, **engine)
+                            if (catalog.get("source") == source and (not live_pin or catalog.get("credentialProfileId") == live_pin)
+                                    and not (unproven and not live_pin and catalog.get("credentialProfileId") == unproven) and catalog_admits_model(catalog, native_model)):
+                                passive, rebind, unconfirmed, ignored_slot, keep_verified = llm_route_options.confirm_catalog_retry(self, wait_id, role, watch_state, watched_role, from_settings, kwargs["model"], bool(kwargs.get("use_local")), live_pin, account_intent=account_intent, unconfirmed=unconfirmed, ignored_slot=ignored_slot)
+                                admitted_pin = live_pin
                     except ClaudexorUnavailable:
                         pass  # catalog absence is no failed generation or logout: the typed refusal stands
-                    next_check = now + backoff
-                    backoff = min(backoff * 2, config.NETWORK_WAIT_BACKOFF_MAX_SEC)
+                    next_check, backoff = now + backoff, min(backoff * 2, config.NETWORK_WAIT_BACKOFF_MAX_SEC)
+                if awaited: self.reply_wait.on_access(row, checked=not passive)  # also when the look ends this wait
                 if passive:
-                    check_control()
+                    if check_control(): time.sleep(config.CLAUDEXOR_MODEL_POLL_INTERVAL_SEC); continue
                     with self.lock:  # A sibling can apply Off while the catalog is in flight.
-                        if passive == "resource_available" and not row["auto_continue"]:
+                        if passive == "resource_available" and not row["auto_continue"]: continue
+                        clear_staged = llm_route_options.stage_passive_exit(self, wait_id, role, from_settings, kwargs, account_intent, passive, round_wake=acting_round)
+                        current, busy = llm_route_options.publish_unless_busy(self._publish, row, resolution=passive, passive_claim=unconfirmed)
+                        if busy or current is not None: clear_staged()
+                    if not busy and current is None:
+                        try:
+                            resolution, excluded = passive, llm_route_options.reconcile_exclusion(role, row, ignored_slot)
+                            if passive == ROUTE_MOVED_WAKE and rebind is None:
+                                llm_route_options.carry_wait_exclusion(self, role, from_settings, kwargs, account_intent, excluded, round_wake=acting_round)
+                                raise ModelWaitInterrupted(passive, role=role, cause=error)
+                            if (passive == CONNECTION_UPDATED_WAKE and from_settings and slot_followed and not excluded
+                                    and kwargs.get("processing_preference") == "fast" and kwargs.get("processing_connection")):
+                                rebind = (kwargs["model"], False, account_intent)
+                            if rebind is not None:
+                                llm_route_options.carry_wait_exclusion(self, role, from_settings, {**kwargs, "model": rebind[0], "use_local": bool(rebind[1])}, str(rebind[2]), excluded, round_wake=acting_round)
+                                return apply_wait_rebind(kwargs, rebind, ignored_slot=excluded)
+                            keep_v = passive in {"resource_available", CONNECTION_UPDATED_WAKE} and (keep_verified or llm_route_options.keep_verified_retry(watched_role, kwargs["model"], bool(kwargs.get("use_local")), excluded))
+                            return llm_route_options.finish_wait_retry(self, role, from_settings, kwargs, admitted_pin, keep_v, excluded, slot_followed, round_wake=acting_round)
+                        finally: clear_staged()
+                    if not busy:
+                        if not self._owns_wait(current) or current.get("state") != "waiting": raise ModelWaitInterrupted("task_ended", role=role, cause=error)
+                        next_unconfirmed, next_ignored, _ = llm_route_options.unconfirmed_switch_state(self, wait_id, role, unconfirmed, ignored_slot, current=current)
+                        if next_unconfirmed != unconfirmed:
+                            unconfirmed, ignored_slot, next_check = next_unconfirmed, next_ignored, (0.0 if passive == "resource_available" else next_check)
                             continue
-                        current = self._publish(row, resolution=passive, passive_claim=unconfirmed)
-                    if current is None:
-                        resolution = passive
-                        if passive == ROUTE_MOVED_WAKE and rebind is None:
-                            raise ModelWaitInterrupted(passive, role=role, cause=error)
-                        return kwargs if rebind is None else apply_wait_rebind(kwargs, rebind)
-                    if not self._owns_wait(current) or current.get("state") != "waiting":
-                        raise ModelWaitInterrupted("task_ended", role=role, cause=error)
-                    owed = current["pending_action"]
-                    if current.get("_mail_write_unconfirmed") == owed["request_id"] and owed != unconfirmed:
-                        unconfirmed = owed  # reobserve immediately, excluding only this switch's Settings move
-                        next_check = 0.0 if passive == "resource_available" else next_check
-                        if owed["action"] == "switch" and current.get("saved_request_id") == owed["request_id"]:
-                            ignored_slot = (role, *saved_model_role_binding(
-                                role, owed["model"], owed["use_local"], owed["credential_profile_id"]),
-                                tuple(current.get("_saved_fallback_connection") or ()) or None)
-                        continue
-                (caller_cancel.wait if caller_cancel is not None else time.sleep)(config.CLAUDEXOR_MODEL_POLL_INTERVAL_SEC)
+                time.sleep(config.CLAUDEXOR_MODEL_POLL_INTERVAL_SEC)
         finally:
-            if row["state"] != "resolved" and self._publish(row, resolution=resolution) is not None:
+            self.reply_wait.left(wait_id)
+            if row["state"] != "resolved" and llm_route_options.resolve_wait_exit(self, wait_id, row, role, from_settings, kwargs, account_intent, ignored_slot, resolution, round_wake=acting_round) is not None:
                 self.quota_leave(wait_id, slot_id)  # custody was lost, but this call no longer waits
             if resolution in {"resource_available", "model_switched", "retry_requested",
                               ROUTE_MOVED_WAKE, CONNECTION_UPDATED_WAKE} and (
@@ -1200,7 +1223,6 @@ class TaskModelWait:
                 raise _PhysicalSendNotStarted("cancelled")
             self.answer_consumer_bound = True
             from ouroboros.tool_custody import owner_proof
-
             return {"local_answer_consumer_id": self.answer_consumer_id,
                     "local_answer_task_attempt": self.attempt,
                     "local_answer_owner_birth": self.answer_owner_birth,
@@ -1219,63 +1241,49 @@ class TaskModelWait:
             self.answer_consumer_id = uuid.uuid4().hex
             self.answer_consumer_bound = False
         if bound:
-            try:
-                retire_model_consumers(self.canonical_root, self.task_id, {old: self.attempt})
-            except Exception:
-                import logging
-                logging.getLogger(__name__).warning("Abandoned model consumer retirement owed for %s",
-                                                    self.task_id, exc_info=True)
-                _owe_consumer_retirement(self.canonical_root, self.task_id, {old: self.attempt})
+            _retire_or_owe(self.canonical_root, self.task_id, {old: self.attempt})
 
     def close(self) -> None:
+        from ouroboros.deadline_utils import task_wall_origin
         with self.lock:
-            self.closed = True
-            bound = self.answer_consumer_bound
+            self.closed, bound = True, self.answer_consumer_bound
+            self.started_wall = task_wall_origin(self)
+            self.tool_context = self.reply_wait.emit_progress = None
         from ouroboros.budget_pause import forget_tool_scope
         # Native review scopes may never enter loop cleanup. Use THIS frozen
         # owner even when close is called under a different current context.
         forget_tool_scope(SimpleNamespace(drive_root=self.canonical_root, task_id=self.task_id),
                           attempt=self.attempt)
         from ouroboros import custody_owed
-
         if custody_owed.pending():
             custody_owed.drain()  # scope close: one bounded attempt for what this process owes
-        if not bound:
-            return
-        # Positive retirement of THIS consumer, not terminal task status, PID
-        # absence or the pool's current assignment. Cash and remote custody stay.
-        try:
-            retire_model_consumers(self.canonical_root, self.task_id, {self.answer_consumer_id: self.attempt})
-        except Exception:
-            import logging
-            logging.getLogger(__name__).warning("Model consumer retirement owed for %s", self.task_id,
-                                                exc_info=True)
-            # The receiver IS closed on a live host: this process owes that positive
-            # fact and writes it later (custody_owed); never a second census or a PID test.
-            _owe_consumer_retirement(self.canonical_root, self.task_id, {self.answer_consumer_id: self.attempt})
+        if bound:
+            _retire_or_owe(self.canonical_root, self.task_id, {self.answer_consumer_id: self.attempt})
 
 
-def _owe_consumer_retirement(root: Any, task_id: str, consumers: dict[str, int]) -> None:
-    """A positive receiver closure whose durable retirement failed: this process owes the
-    SAME write (``custody_owed``) instead of leaving the receiver open for a later inference."""
+def _retire_or_owe(root: Any, task_id: str, consumers: dict[str, int]) -> None:
+    """Positive retirement of a receiver this live host closed: not terminal task status, PID absence or the
+    pool's current assignment. Cash and remote custody stay. When that durable write fails, this process owes
+    the SAME write and makes it later (``custody_owed``), never a second census or a PID test, instead of
+    leaving the receiver open for a later inference."""
     from ouroboros import custody_owed
-
-    consumers = dict(consumers)
 
     def write():
         from ouroboros.store import acquisition_budget
         from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
-
         try:
             with acquisition_budget(ACQUISITION_SLICE_SEC):  # a driver's attempt never waits a full store budget
                 retire_model_consumers(root, task_id, consumers)
         except ValueError as exc:
             if type(exc.__cause__) is not LookupError:  # only "the task's row is gone" is done
                 raise
-            import logging
             logging.getLogger(__name__).warning("Owed receiver retirement dropped: task %s is gone", task_id)
-    custody_owed.owe(("consumers", str(root), str(task_id), tuple(sorted(consumers))), write,
-                     label=f"consumers:{task_id}")
+    try:
+        retire_model_consumers(root, task_id, consumers)
+    except Exception:
+        logging.getLogger(__name__).warning("Model consumer retirement owed for %s", task_id, exc_info=True)
+        custody_owed.owe(("consumers", str(root), str(task_id), tuple(sorted(consumers))), write,
+                         label=f"consumers:{task_id}")
 
 
 def retire_model_consumers(root: Any, task_id: str, consumers: dict[str, int], *, record: dict | None = None) -> None:
@@ -1312,7 +1320,6 @@ def dispatch_control_reason(owner, *, handed_off=False, before_task_start=False)
     """Resolve readable controls before surfacing a storage gap; Pause applies only before handoff."""
     from ouroboros.owner_pause import RAIL_OWNER_PAUSE, scope_fence, read_fence, fence_closed
     from ouroboros.store import StoreBusy
-
     gap = None
     try:
         reason = owner.control_reason(strict_current=not handed_off) if owner is not None else None
@@ -1349,6 +1356,22 @@ def dispatch_control_reason(owner, *, handed_off=False, before_task_start=False)
     return None
 
 
+def pre_dispatch_control_reason(owner, *, poll=None, raise_busy=False) -> str | None:
+    """Read launch authority before the soft send cutoff, keeping hard deadlines in force.
+
+    An accounting wait that already handles contention can keep the original StoreBusy.
+    """
+    from ouroboros.store import StoreBusy
+    poll = getattr(poll, "_model_wait_original", poll)  # the task controls are read once, strictly, below
+    try:
+        with accepted_operation_scope():
+            return dispatch_control_reason(owner) or (poll() if poll is not None else None)
+    except StoreBusy:
+        if raise_busy:
+            raise
+        return "owner_launch_authority_unavailable"
+
+
 def current_model_wait() -> TaskModelWait | None:
     return _CURRENT.get()
 
@@ -1362,23 +1385,20 @@ def answer_owner_fields(task_id: Any, *, task_receiver: bool = True) -> dict:
     if task_receiver and owner is not None and owner.task_id == task_id:
         return owner.bind_answer_consumer()
     from ouroboros.tool_custody import owner_proof
-
     return {"local_answer_owner_proof": owner_proof()}
 
 
 _AFTER_THE_REPLY = frozenset({"post_task", "consolidation"})  # the post-task worker's usage categories
 
 
-def owner_awaits_current_call() -> bool:
-    """Whether this call prepares the reply of a direct turn the owner awaits (Main, a project room, a call): the
-    model queue lets it ahead of background calls that have not started (``model_concurrency``). The same turn's
-    work after its answer (synthesis, memory drafts, scratchpad consolidation) queues as background."""
+def owner_awaits_current_call(*, any_root: bool = False) -> bool:
+    """Whether this call prepares the reply of a direct turn the owner awaits (Main, a project room, a call): the model
+    queue lets it ahead of waiting background calls (``model_concurrency``), that turn's own work after its answer among
+    them. ``any_root``: work it promoted, continued or retried counts too, as for Telegram's typing; a helper never."""
     task = getattr(_CURRENT.get(), "task", None)
-    if not isinstance(task, dict) or not task.get("_is_direct_chat"):
+    if not isinstance(task, dict) or not (task.get("_is_direct_chat") or any_root and not task.get("parent_task_id")):
         return False
-    from ouroboros.usage_accounting import current_usage_scope
     from supervisor.active_activity import reply_expected
-
     return getattr(current_usage_scope(), "category", "") not in _AFTER_THE_REPLY and reply_expected(task)
 
 
@@ -1421,26 +1441,16 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
         if "processing_preference" in signature.parameters:
             from ouroboros.model_slots import resolve_processing_preference
 
-            # Capture before the logical retry loop, including callers without
-            # a task owner. Re-entering after a quota wait never rereads settings.
+            # Capture once, including calls without a task. Only a followed slot can rebind after a wait.
             values["processing_preference"] = resolve_processing_preference(str(values.get("model_role") or ""),
-                override=values.get("processing_preference"), model=str(values.get("model") or "") or None, use_local=values.get("use_local", values.get("use_local_model")))
+                options=values if "processing_connection" in signature.parameters else None,
+                override=values.get("processing_preference"), model=str(values.get("model") or ""), use_local=values.get("use_local", values.get("use_local_model")))
         return receiver, values
 
-    def prepare(context, values):
-        role = str(values.get("model_role") or "")
-        override = context.overrides.get(role)
-        if override and any(values.get(key) != value for key, value in override.items()):
-            return context.reprepare(role, {**values, **override})
-        return values
-
     def with_control(context, values):
-        original = values.get("model_poll_control")
-        original = getattr(original, "_model_wait_original", original)
-
-        def poll():
-            return context.control_reason() or (original() if original is not None else None)
-
+        from ouroboros import custody_owed
+        original = getattr(values.get("model_poll_control"), "_model_wait_original", values.get("model_poll_control"))
+        def poll(): return context.control_reason() or (original() if original is not None else None) or (custody_owed.drain() and None if custody_owed.pending() else None)
         poll._model_wait_original = original
         return {**values, "model_poll_control": poll}
 
@@ -1460,7 +1470,8 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
             return False  # the skill seat keeps a sign-in or connection refusal; its lifecycle job never parks
         allowed = owner_wait_allowed(context, model_wait_reason(error, caller_reason=False), caller_reason=reason)
         if (deferral := _deferral(role)) is not None:
-            if deferral.defer_allowed or not allowed:
+            key_limit = getattr(getattr(error, "physical_attempt_capture", None), "refused_key", "")
+            if not allowed or (deferral.defer_key_limit if key_limit else deferral.defer_allowed):
                 deferral.retain(receiver, error, values)
                 return False
             deferral.after_wait = True
@@ -1469,104 +1480,98 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
     def merged(result, attempts):
         result[1]["ledger_attempt_ids"] = list(dict.fromkeys([*attempts, *result[1].get("ledger_attempt_ids", [])]))
         return result
+    def route_projection(context, values):
+        from ouroboros.compatible_profiles import _slots_differ; from ouroboros.provider_models import provider_for_model
+        from ouroboros.llm_route_options import is_acting_round_call, route_projection_pin, settings_pin
+        role, prev, follow = str(values.get("model_role") or ""), values.get("model_account_override"), bool(values.get("follow_settings_slot", True) and getattr(values.get("model_account_override"), "follow_settings", True))
+        pin, origin = route_projection_pin(context, role, values["model"], bool(values.get("use_local")), prev, round_wake=is_acting_round_call(role), follow_settings=follow)
+        if getattr(prev, "unsettled_provisional", False) or getattr(pin, "unsettled_provisional", False) or (getattr(pin, "ignored_slot", ()) and _slots_differ(getattr(pin, "ignored_slot", ()), getattr(prev, "ignored_slot", ()))):
+            if getattr(prev, "unsettled_provisional", False) and not getattr(pin, "unsettled_provisional", False) and getattr(pin, "settings_binding", None) is None and origin is not None:
+                pin = settings_pin(pin, origin, restore_none=bool(getattr(prev, "restore_none", False)), ignored_slot=getattr(pin, "ignored_slot", ()) or getattr(prev, "ignored_slot", ()), follow_settings=follow, acting_pin=getattr(prev, "acting_pin", is_acting_round_call(role)))
+            values = {**values, "model_account_override": pin}
+        elif prev is None and origin is not None and (pin or provider_for_model(values["model"], use_local=bool(values.get("use_local"))) == "claudexor"):
+            values = {**values, "model_account_override": settings_pin(pin, origin, restore_none=True, follow_settings=follow, acting_pin=is_acting_round_call(role))}
+        elif getattr(prev, "verified_retry", False) and getattr(prev, "settings_binding", None) is not None and not getattr(pin, "verified_retry", False):
+            values = {**values, "model_account_override": settings_pin(pin, origin or (values["model"], bool(values.get("use_local")), str(pin)), restore_none=bool(getattr(prev, "restore_none", False)), ignored_slot=getattr(prev, "ignored_slot", ()), follow_settings=follow, acting_pin=getattr(prev, "acting_pin", is_acting_round_call(role)))}
+        tier = {k: values[k] for k in ("processing_preference", "processing_connection") if k in values and values[k] is not None} if role == "safety" else {}
+        return values, {"role": role, "model": values["model"], "use_local": bool(values.get("use_local")), **tier, "credential_profile_id": str(pin)}, origin
 
-    def route_projection(values, *, before_send=False):
-        from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
-
-        role = str(values.get("model_role") or "")
-        account = values.get("model_account_override")
-        route = {"role": role, "model": values["model"], "use_local": bool(values.get("use_local")),
-                 **({"processing_preference": values.get("processing_preference")} if role == "safety" else {}),
-                 "credential_profile_id": account if account is not None else model_role_option(
-                     MODEL_ACCOUNTS_KEY, role, model=values["model"], use_local=bool(values.get("use_local")))}
-        if before_send and (control := values["model_poll_control"]()):
-            raise ModelWaitInterrupted(control, role=values["model_role"])
-        return route
-
-    def begin_wait(context, receiver, error, values, attempts, quota_ids, *, check_api_key_refusal=False):
-        error.model_role_route = route_projection(values)
+    def begin_wait(context, receiver, error, values, route, origin, attempts, quota_ids):
+        if attempts and not getattr(error, "receiver_abandoned", False):  # an abandoned call names only what may still run
+            error.ledger_attempt_ids = list(dict.fromkeys([*attempts, *(getattr(error, "ledger_attempt_ids", None) or ())]))
+        from ouroboros.llm_route_options import reconcile_route_pin
+        route, origin = reconcile_route_pin(route, origin, error=error)
+        if route is not None: error.model_role_route = route  # as sent, a control's interrupt too
+        if origin is not None: error._settings_binding = origin
         propagate_model_control(error)
-        if check_api_key_refusal:
-            api_key_refusal(values, error=error)
+        from ouroboros.failure_classification import is_pin_mismatch, raise_following_moved
+        if route is None or is_pin_mismatch(error):
+            from ouroboros.compatible_profiles import is_acting_round_call
+            role = str(values.get("model_role") or "")
+            raise_following_moved(error, getattr(context, "tool_context", None), role, round_wake=is_acting_round_call(role)); raise
+        api_key_refusal(values, error=error)
         current_ids = getattr(error, "unstarted_quota_attempt_ids", None)
-        quota_ids = (*quota_ids, *current_ids) if quota_ids is not None and current_ids else None
-        error.unstarted_quota_attempt_ids = quota_ids
-        if not can_wait(context, receiver, error, values):
-            raise
-        attempts.extend(getattr(error, "ledger_attempt_ids", []))
-        attempt_id = getattr(getattr(error, "physical_attempt_capture", None), "attempt_id", "")
-        if attempt_id:
-            attempts.append(attempt_id)
+        error.unstarted_quota_attempt_ids = quota_ids = ((*quota_ids, *current_ids) if quota_ids is not None and current_ids else None)
+        if not can_wait(context, receiver, error, values): raise
+        last = getattr(getattr(error, "physical_attempt_capture", None), "attempt_id", "")
+        attempts[:] = dict.fromkeys(filter(None, [*attempts, *(getattr(error, "ledger_attempt_ids", None) or ()), last]))
         return quota_ids
 
     def api_key_refusal(values, **outcome):
-        from ouroboros import failure_classification, transport_custody
-
+        from ouroboros import route_health, transport_custody
         binding = (_REPREPARE.get() or {}).get(values.get("model_role"))
         if binding and binding[1] and values.get("wait_for_resources", True) and not values.get("use_local", False):
             read = getattr(transport_custody.physical_attempt_tracker(), "api_key_refusal", None)
-            if read and (error := read(**outcome)) is not None:
-                if reason := failure_classification.confirmed_api_key_refusal(error, model=values["model"], use_local=False):
-                    error.task_resource_wait_reason = reason
-                    return error
+            if read and (error := read(**outcome)) is not None and (reason := route_health.received_resource_wait_reason(error, model=values["model"])):
+                error.task_resource_wait_reason = reason
+                return error
 
-    if inspect.iscoroutinefunction(function):
-        @functools.wraps(function)
-        async def asynchronous(*args, **kwargs):
-            import asyncio
-
-            receiver, values = bind(args, kwargs)
-            context = current_model_wait()
-            if context is None:
-                return await function(**{client_parameter: receiver, **values})
-            attempts = []
-            quota_ids = ()
-            preparation = prepare(context, values)
+    @functools.wraps(function)
+    def waitable(*args, **kwargs):
+        receiver, values = bind(args, kwargs)
+        from ouroboros import compatible_profiles
+        if (context := current_model_wait()) is None:
+            compatible_profiles.reject_incompatible_pin(values.get("model"), values.get("model_account_override"))
+            return function(**{client_parameter: receiver, **values})
+        from ouroboros._usage_wait import awaited_control_reason; from ouroboros.llm_route_options import finish_chat_route, helper_call_scope
+        from ouroboros.model_slots import WaitTier
+        with helper_call_scope(context, values):
+            attempts, kept, quota_ids, preparation, held = [], {}, (), values, None
+            role = str(values.get("model_role") or "")
+            if (choice := context.overrides.get(role)) and any(values.get(k) != v for k, v in choice.items()):
+                held = WaitTier(values)
+                preparation = context.reprepare(role, held.on({**values, **choice}))
             while True:
+                waited, route, origin = WAITED_CALL.set(kept), None, None
                 try:
                     with prepared_call_scope(preparation) as values:
                         values = with_control(context, values)
-                        route = route_projection(values, before_send=True)
-                        result = await function(**{client_parameter: receiver, **values})
-                        result[1]["model_role_route"] = route
+                        values, route, origin = route_projection(context, values)
+                        if control := (awaited_control_reason(poll=values["model_poll_control"]) or ("deadline" if dispatch_deadline_remaining_sec() == 0.0 else None)):
+                            from ouroboros.llm_attempt import _PhysicalSendNotStarted
+                            raise ModelWaitInterrupted(control, role=values["model_role"], cause=_PhysicalSendNotStarted(control))
+                        result = function(**{client_parameter: receiver, **values})
+                        if refusal := api_key_refusal(values, usage=result[1]): raise refusal
+                        finish_chat_route(context, values, route, result[1])
                         return merged(result, attempts)
                 except Exception as error:
-                    quota_ids = begin_wait(context, receiver, error, values, attempts, quota_ids)
-                    cancelled = threading.Event()
-                    waiter = asyncio.create_task(asyncio.to_thread(context.wait, receiver, error, values, cancelled))
-                    try:
-                        values = await asyncio.shield(waiter)
-                    except asyncio.CancelledError:
-                        cancelled.set()
-                        waiter.add_done_callback(lambda done: None if done.cancelled() else done.exception())
-                        raise
-                    preparation = context.reprepare(values["model_role"], values)
-        return asynchronous
-
-    @functools.wraps(function)
-    def synchronous(*args, **kwargs):
-        receiver, values = bind(args, kwargs)
-        context = current_model_wait()
-        if context is None:
-            return function(**{client_parameter: receiver, **values})
-        attempts = []
-        quota_ids = ()
-        preparation = prepare(context, values)
-        while True:
-            try:
-                with prepared_call_scope(preparation) as values:
-                    values = with_control(context, values)
-                    route = route_projection(values, before_send=True)
-                    result = function(**{client_parameter: receiver, **values})
-                    if refusal := api_key_refusal(values, usage=result[1]):
-                        raise refusal
-                    result[1]["model_role_route"] = route
-                    return merged(result, attempts)
-            except Exception as error:
-                quota_ids = begin_wait(context, receiver, error, values, attempts, quota_ids, check_api_key_refusal=True)
-                values = context.wait(receiver, error, values)
-                preparation = context.reprepare(values["model_role"], values)
-    return synchronous
+                    rebound = compatible_profiles.reprepare_helper_rebind(context, values, error, attempts)
+                    if rebound is None:
+                        quota_ids = begin_wait(context, receiver, error, values, route, origin, attempts, quota_ids)
+                        captured = (held or WaitTier(values)).refused(error)
+                        def _after_wait(refusal=error):
+                            nonlocal held
+                            resumed = context.wait(receiver, refusal, values)
+                            held = captured if context.overrides.get(role) else None
+                            return captured.on(resumed, passive=held is None)
+                        try: values, preparation = compatible_profiles.reprepare_wait_call(context, _after_wait, error, attempts)
+                        except ModelWaitInterrupted as interrupted:
+                            rebound = compatible_profiles.reprepare_helper_rebind(context, values, interrupted, attempts)
+                            if rebound is None: raise
+                    if rebound is not None:
+                        (values, preparation), held = rebound, None
+                finally: WAITED_CALL.reset(waited)
+    return waitable
 
 
 def monotonic_now(review_slot_id: str | None = None) -> float:
@@ -1575,10 +1580,8 @@ def monotonic_now(review_slot_id: str | None = None) -> float:
     ISO/calendar deadlines must keep their wall clock. A reviewer reads its
     own slot's union; ordinary task/tool execution reads the task-wide union.
     """
-    now = time.monotonic()
-    context = current_model_wait()
-    if context is None:
-        return now
+    now, context = time.monotonic(), current_model_wait()
+    if context is None: return now
     scope = current_usage_scope()
     slot = review_slot_id if review_slot_id is not None else str(getattr(scope, "review_slot_id", "") or "")
     return now - context.paused_seconds(slot, now=now)
@@ -1587,13 +1590,11 @@ def monotonic_now(review_slot_id: str | None = None) -> float:
 def future_result(future: Any, timeout: float | None) -> Any:
     """Keep the existing Future and its execution budget across a quota pause. ``None`` is
     no budget: a long-lived handler that observes its owner's controls is waited for itself."""
-    if timeout is None or current_model_wait() is None:
-        return future.result(timeout=timeout)
+    if timeout is None or current_model_wait() is None: return future.result(timeout=timeout)
     deadline = monotonic_now() + timeout
     while True:
         remaining = max(0.0, deadline - monotonic_now())
         try:
             return future.result(timeout=remaining)
         except (TimeoutError, concurrent.futures.TimeoutError):
-            if future.done() or monotonic_now() >= deadline:
-                raise
+            if future.done() or monotonic_now() >= deadline: raise

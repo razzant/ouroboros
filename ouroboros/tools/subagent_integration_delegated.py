@@ -227,9 +227,9 @@ def _delegated_disposition_refusal(status: str, entry: Any, rid: str,
     from ouroboros.delegate_directory import is_directory_run, is_in_place_run
     if is_in_place_run(entry):
         return (
-            f"⚠️ INTEGRATE_DELEGATED_NOT_ISOLATED: run {rid} worked directly in {entry.target_root} by its "
-            "starter's choice (workspace='in_place'); its edits are already there. There is nothing to apply "
-            "or reject: inspect them with vcs_read diff and undo through git."
+            f"⚠️ INTEGRATE_DELEGATED_NOT_ISOLATED: run {rid} worked directly in {entry.target_root} "
+            "(workspace='in_place'); its edits are already there. There is nothing to apply "
+            "or reject: inspect them with vcs_read diff; to undo, put the old text back from Git (`git show HEAD:<path>`)."
         )
     if not entry.execution_root and not is_directory_run(entry):
         return (
@@ -636,6 +636,11 @@ def _locked_apply(
     result = dict(proc=None, drifted=[], drift_error="", unindexed=[], staging_failure="", reverted=False)
     exact = {row["path"] for row in file_changes or ()}
     patch_names = [p for p in ordered_touched if p not in exact]
+
+    def edited(paths):  # the question the patch's own paths are asked
+        base, disk, _ = _si()._baseline_drifted_paths(target, baseline_sha, paths, baseline_entries)
+        return [p for p in paths if disk.get(p) != base.get(p)]
+
     try:
         lock = _acquire_git_lock(ctx, repo_dir=target)
     except Exception as exc:
@@ -663,7 +668,7 @@ def _locked_apply(
                 try:
                     prepared = temporary.enter_context(prepare_file_outputs(
                         file_changes, target, baseline_sha=baseline_sha, file_baseline=file_baseline,
-                        source_preimages=source_preimages, baseline_entries=baseline_entries))
+                        source_preimages=source_preimages, baseline_entries=baseline_entries, edited=edited))
                 except Exception as exc:
                     return {**result, "drift_error": f"file results could not be prepared: {type(exc).__name__}: {exc}"}
             try:

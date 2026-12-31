@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from urllib.request import urlopen
 
 import pytest
+from tests._shell_navigation import close_place, open_nav
 from tests.settings_browser_helpers import open_settings
 
 from tests.candidate_checkout import candidate_checkout
@@ -24,13 +25,7 @@ pytestmark = [pytest.mark.ui_browser]
 
 
 def navigate(page, name):
-    if page.viewport_size["width"] < 720:
-        toggle = page.locator(".page.active [data-mobile-nav-toggle]")
-        while not toggle.is_visible():
-            page.locator(".page.active > .app-page-header .shell-back:visible").click()
-        toggle.click()
-    page.locator(f'#primary-sidebar [data-nav-page="{name}"]').click()
-    page.locator(f"#page-{name}.active").wait_for()
+    close_place(page) if name == "chat" else open_nav(page, name)
 
 
 @pytest.fixture

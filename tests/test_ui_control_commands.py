@@ -104,6 +104,62 @@ def test_a_ws_press_writes_no_owner_row_while_the_composer_s_slash_text_does(hos
     assert not any("/bg stop" in str(row.get("text")) for row in rows), "a refused press runs nothing"
 
 
+def test_ws_letter_reply_accepts_path_text_and_refuses_commands_before_acceptance(host, monkeypatch):
+    from threading import Event
+
+    from starlette.routing import WebSocketRoute
+    from ouroboros import dialogue_store
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.gateway import ws
+    from tests._dialogue import confirm_first_use
+
+    confirm_first_use(host.root)
+    card = {
+        "ts": "2026-12-21T10:11:12.001000+00:00", "chat_id": 1, "task_id": "letter-producer",
+        "direction": "out", "type": "send_message", "is_progress": True, "role": "system",
+        "_is_direct_chat": True, "text": "Letter status",
+        "peer_letter_card": {"letter_id": "sample-letter", "place_id": "sample-place", "to": "Ouroboros",
+                             "state": "accepted_running", "text": "Where should the report go?"},
+    }
+    dialogue_store.append(host.root, "progress", card)
+    target = {"row_address": format_address(row_address(card)), "letter_part": "letter"}
+    submitted = {"type": "chat", "chat_id": 1, "client_message_id": "letter-reply", "reply_to": target}
+    published = Event()
+
+    def echo(frame):
+        host.live.append(frame)
+        published.set()
+
+    host.bridge._broadcast_fn = echo
+    client = _app(WebSocketRoute("/ws", ws.ws_endpoint))
+    with client.websocket_connect("/ws") as socket:
+        for command in ({"type": "command", "cmd": "/status", "reply_to": target},
+                        {**submitted, "content": "/status"},
+                        {**submitted, "content": "/review fable"}):
+            socket.send_json(command)
+            notice = socket.receive_json()
+            assert notice["system_type"] == "initialization_notice" and notice["chat_id"] == 1
+            assert notice["reason_code"] == notice["notice"]["code"] == "peer_letter_reply_command"
+            assert notice["content"] == "Commands cannot reply to a letter part. Clear the quote to send the command."
+            assert notice.get("client_message_id") == command.get("client_message_id")
+            assert host.bridge.get_updates(0, timeout=0) == [] and host.live == []
+        socket.send_json({**submitted, "content": "The file.", "reply_to": {**target, "letter_part": "status"}})
+        invalid = socket.receive_json()
+        assert invalid["reason_code"] == invalid["notice"]["code"] == "peer_letter_reply_invalid"
+        assert invalid["client_message_id"] == submitted["client_message_id"]
+        socket.send_json({**submitted, "content": "/status/report.txt"})  # a path, not the command it begins like
+        assert published.wait(5), "the literal path never received its saved-row echo"
+    [accepted] = host.live
+    assert accepted["content"] == "/status/report.txt" and accepted["ingress_accepted"] is True
+    assert accepted["reply_to"]["row_address"] == target["row_address"]
+    assert accepted["reply_to"]["letter_part"] == "letter"
+    routed = []
+    monkeypatch.setattr(server, "_route_owner_message", lambda _bridge, _ctx, message: routed.append(message))
+    _drain(host)
+    assert [message["text"] for message in routed] == ["/status/report.txt"]
+    assert routed[0]["task_metadata"]["reply_reference"]["address"] == accepted["reply_to"]["address"]
+
+
 def test_the_objective_typed_into_evolution_stays_my_human_s_exact_words(host, monkeypatch):
     from starlette.routing import Route
     from ouroboros.gateway import control
@@ -129,9 +185,9 @@ def test_the_objective_typed_into_evolution_stays_my_human_s_exact_words(host, m
 
 
 def test_a_malformed_press_is_refused_and_panic_still_goes_first(host, monkeypatch):
-    from starlette.routing import Route
+    from starlette.routing import Route, WebSocketRoute
     from ouroboros import server_control
-    from ouroboros.gateway import control
+    from ouroboros.gateway import control, ws
 
     asked: list = []
     monkeypatch.setattr(server_control, "request_panic", lambda bridge, text, **_kw: asked.append(text) or True)
@@ -145,7 +201,20 @@ def test_a_malformed_press_is_refused_and_panic_still_goes_first(host, monkeypat
     assert refused.status_code == 400 and refused.json()["accepted"] is False
     assert host.bridge.get_updates(0, timeout=0) == [], "nothing was queued"
     assert client.post("/api/command", json={"cmd": "/panic", "ui_control": "toggle"}).status_code == 200
-    assert asked == ["/panic"], "Panic is answered before any other field is read"
+    letter = {"row_address": "row:1@now#123456789abc", "letter_part": "letter"}
+    for target in (letter, "letter:letter:row:1@now#" + "a" * 64):
+        refused = client.post("/api/command", json={"cmd": "/status", "reply_to": target, "if_boot": ""})
+        assert refused.status_code == 400 and refused.json()["accepted"] is False
+        assert refused.json()["code"] == "peer_letter_reply_command"
+        assert client.post("/api/command", json={"cmd": "/panic", "reply_to": target, "if_boot": ""}).status_code == 200
+    assert host.bridge.get_updates(0, timeout=0) == [], "no refused command entered the queue"
+    assert asked == ["/panic"] * 3, "Panic outranks the Reply and boot checks"
+    with _app(WebSocketRoute("/ws", ws.ws_endpoint)).websocket_connect("/ws") as socket:
+        # Panic with words after it reaches the independent stop too, before quote validation.
+        socket.send_json({"type": "chat", "content": "/panic now", "reply_to": letter})
+        assert socket.receive_json() == {"type": "panic_accepted", "persisted": True}
+    assert asked == ["/panic"] * 3 + ["/panic now"]
+    assert not host.live and host.bridge.get_updates(0, timeout=0) == []
 
 
 def test_a_skill_s_inline_button_press_writes_no_owner_row(host, monkeypatch):

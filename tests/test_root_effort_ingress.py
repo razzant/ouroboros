@@ -81,7 +81,7 @@ def _promoted(tmp_path, monkeypatch, *, folder=None, chat_id=7, **promote_kwargs
     sup = _supervisor_ctx(tmp_path, workers)
     out = _start_task(_tool_ctx(tmp_path, sup, chat_id=chat_id), "Research the market", title="Market research",
                       **({"workspace": "none"} if folder is None else {"workspace_root": str(folder)}), **promote_kwargs)
-    assert out.startswith("OK: task"), out
+    assert out.startswith("Queued to start: separate task"), out
     [task] = workers.PENDING
     return task, load_task_result(tmp_path, task["id"]), workers
 

@@ -1,4 +1,4 @@
-"""Bounded reads of one Claudexor run's own event journal (``GET /v2/runs/:id/events``).
+"""One Claudexor run's own event journal as it is written (``GET /v2/runs/:id/events``).
 
 Transport only, beside ``gateways/claudexor.py`` (docs/DEVELOPMENT.md "Gateway Boundary
 Pattern"). The engine serves every persisted run event with its durable ``seq`` as the SSE
@@ -7,14 +7,17 @@ line as ``data``; it resumes after ``Last-Event-ID`` and ends the stream at a te
 event. The run detail's ``timeline`` is a projection of the same journal WITHOUT that
 identity, which is why a caller that must say exactly which events it showed reads here.
 
-One call is one bounded read inside an existing wait: it opens the stream at a cursor, reads
-to a caller-given ``seq`` fence, the stream's own end, the engine's refusal, a byte bound or
-a wall-clock bound, and closes it. It never subscribes, retries or polls. A line ends only at
-CR, LF or CRLF, so U+0085, U+2028 and U+2029 inside a served JSON line stay text. Only whole
-frames count as read, so ``through_seq`` is always a cursor the next read can resume from
-exactly. The refusal is the stream's own ``event: error`` frame, sent without an ``id`` just
-before the engine closes the stream (``run-events-stream.ts``); the journal has no event
-type ``error``, so its name alone marks it. It ends the read as ``problem`` (``code``,
+One call (``receive_run_events``) is one opening of the stream: it appends every whole frame to
+the caller's read as it arrives, until the journal's own end, the engine's refusal, a byte
+bound or a break, and closes it. No time ends it: a silent engine is not a dead one, whose
+socket its computer closes (a remote engine's: the SSH tunnel's own keepalive), and only
+``event: end`` ends the journal. It never retries or polls; a caller that needs it no more cuts
+it (``cut_run_events``). A line ends only at CR, LF or CRLF, so U+0085, U+2028 and U+2029
+inside a served JSON line stay text. Only whole frames count as read, so ``through_seq`` is
+always a cursor the next opening can resume from exactly. The refusal is the stream's own
+``event: error`` frame, sent without an ``id`` just before the engine closes the stream
+(``run-events-stream.ts``); the journal has no event type ``error``, so its name alone marks
+it. It ends the read as ``problem`` (``code``,
 ``retryable``, ``required_actions``) after every whole frame read before it. Only
 ``retryable: false`` says reconnecting cannot deliver the rest, as when retention reclaimed
 the journal; an unreadable refusal is unknown, so it counts as retryable.
@@ -24,11 +27,12 @@ optional route.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import socket
 import threading
-import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, FrozenSet, Iterable, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Optional, Tuple
 
 import httpx
 
@@ -36,8 +40,8 @@ from ouroboros.gateways.claudexor import ClaudexorUnavailable
 from ouroboros.gateways.claudexor_metadata import routes_listed
 
 RUN_EVENTS_OPERATION = ("GET", "/v2/runs/:id/events")
-# One wait poll's worth of journal is far below this; a read that reaches it stops at the
-# last whole frame and says so, and the next read resumes from that cursor.
+# What one opening may bring into memory. It stops at the whole frame that reaches this; once its
+# events are handed over the next opening resumes from that cursor.
 MAX_READ_BYTES = 8 * 1024 * 1024
 # The catalog per exact engine identity (version, build sha): a route cannot appear or vanish
 # without the engine changing, so one catalog read per identity per process, shared by every
@@ -58,14 +62,12 @@ class RunEvent:
 
 @dataclass
 class RunEventsRead:
-    """What one bounded read obtained. ``through_seq`` is the last WHOLE event read;
-    ``problem`` is the engine's refusal that ended it (``stop == "error"``)."""
+    """What a stream brought and its reader has not taken away yet. ``through_seq`` is the last
+    WHOLE event read; ``ended`` is the journal's own end, ``problem`` the engine's refusal."""
 
     events: List[RunEvent] = field(default_factory=list)
     through_seq: int = 0
     ended: bool = False
-    stop: str = "time"  # fence | end | error | bytes | time
-    bytes_read: int = 0
     problem: Optional[Dict[str, Any]] = None  # {"code", "retryable", "required_actions"}
 
 
@@ -131,17 +133,6 @@ def declared_live_input(gateway: Any, route: str, *, timeout_sec: Optional[float
     return known.get(route)
 
 
-def run_events_supported(gateway: Any, *, timeout_sec: float) -> bool:
-    """Does the handshaken engine behind ``gateway`` list the run event stream?
-
-    An unhandshaken transport, or one without the stream seam (an older client or a test
-    double), is answered ``False`` without a request: the caller keeps its window view.
-    """
-    if not getattr(gateway, "engine_version", "") or not callable(getattr(gateway, "open_run_events", None)):
-        return False
-    return route_listed(gateway, RUN_EVENTS_OPERATION, timeout_sec=timeout_sec)
-
-
 def _refusal(response: Any) -> ClaudexorUnavailable:
     try:
         body = json.loads(response.read() or b"{}")
@@ -154,52 +145,51 @@ def _refusal(response: Any) -> ClaudexorUnavailable:
                                 status_code=response.status_code)
 
 
-def read_run_events(gateway: Any, run_id: str, *, after_seq: int, through_seq: Optional[int],
-                    timeout_sec: float, max_bytes: int = MAX_READ_BYTES) -> RunEventsRead:
-    """Read the run's journal after ``after_seq``, up to ``through_seq`` when given.
+def receive_run_events(gateway: Any, run_id: str, read: RunEventsRead, *,
+                       opened: Callable[[Any], None] = lambda _response: None,
+                       max_bytes: int = MAX_READ_BYTES) -> RunEventsRead:
+    """Append the run's journal after ``read.through_seq`` to ``read``, event by event, until the stream stops.
+    ``opened`` gets the response once its headers are here, a refusal's too, for ``cut_run_events`` from another thread.
 
     A refusal or a transport failure before the stream opened raises the gateway's typed
-    ``ClaudexorUnavailable``. Once the stream is open, running out of time or bytes is not
-    a failure: the read returns what it holds with ``stop`` naming the bound, and the
-    engine's refusal inside the stream returns it with ``problem``, never raised.
-    Zero allowance opens nothing; a positive one sets HTTPX phase timeouts and a deadline
-    checked between lines. A recv already in flight can finish past that deadline.
+    ``ClaudexorUnavailable``. An open stream that breaks, or closes without the journal's end, is no failure:
+    what was read stands, and the engine's refusal inside the stream is ``read.problem``, never raised.
     """
-    result = RunEventsRead(through_seq=int(after_seq))
-    bound = float(timeout_sec)
-    if bound <= 0:
-        return result
-    deadline = time.monotonic() + bound
-    opened = False
+    read.problem, is_open, received = None, False, 0
     try:
-        with gateway.open_run_events(run_id, int(after_seq), bound) as response:
+        with gateway.open_run_events(run_id, read.through_seq) as response:
+            opened(response)  # before a refusal's body is read: that can stand still too
             if response.status_code >= 400:
                 raise _refusal(response)
-            opened = True
+            is_open = True
             frame: Dict[str, str] = {}
             for line in _lines(response.iter_text()):
-                result.bytes_read += len(line) + 1
+                received += len(line.encode("utf-8")) + 1
                 if line:
                     if not line.startswith(":"):
                         name, _, value = line.partition(":")
                         value = value[1:] if value.startswith(" ") else value
                         frame[name] = frame[name] + "\n" + value if name == "data" and name in frame else value
                 elif frame:
-                    if _dispatch(frame, result, through_seq):
-                        return result
+                    if _dispatch(frame, read) or received > max_bytes:  # only whole: one above the bound still passes
+                        break
                     frame = {}
-                if result.bytes_read > max_bytes:
-                    result.stop = "bytes"
-                    return result
-                if time.monotonic() >= deadline:
-                    return result
     except httpx.HTTPError as exc:
-        if opened:
-            return result  # an open stream that went quiet or broke: what was read stands
-        raise ClaudexorUnavailable(
-            "daemon_unreachable", f"Claudexor run event stream unreachable: {type(exc).__name__}: {exc}",
-        ) from exc
-    return result
+        if not is_open:
+            raise ClaudexorUnavailable(
+                "daemon_unreachable", f"Claudexor run event stream unreachable: {type(exc).__name__}: {exc}",
+            ) from exc
+    return read
+
+
+def cut_run_events(response: Any) -> None:
+    """End an open stream from another thread. A close does not wake the receive blocked on its socket everywhere
+    (Linux); a shutdown does, and where it does not (Windows) the engine closes its side in answer."""
+    stream = response.extensions.get("network_stream")
+    sock = stream.get_extra_info("socket") if stream is not None else None
+    if sock is not None:
+        with contextlib.suppress(OSError):  # the stream ended first
+            sock.shutdown(socket.SHUT_RDWR)
 
 
 def _lines(chunks: Iterable[str]) -> Iterator[str]:
@@ -244,13 +234,13 @@ def _problem(data: str) -> Dict[str, Any]:
             "required_actions": [a for a in actions if isinstance(a, str)] if isinstance(actions, list) else []}
 
 
-def _dispatch(frame: Dict[str, str], result: RunEventsRead, through_seq: Optional[int]) -> bool:
-    """Take one whole SSE frame; answer whether the read is complete."""
+def _dispatch(frame: Dict[str, str], result: RunEventsRead) -> bool:
+    """Take one whole SSE frame; answer whether it ended the stream."""
     if frame.get("event") == "end":
-        result.ended, result.stop = True, "end"
+        result.ended = True
         return True
     if frame.get("event") == "error":  # with or without an ``id``: never a journal event, never a cursor
-        result.problem, result.stop = _problem(frame.get("data", "")), "error"
+        result.problem = _problem(frame.get("data", ""))
         return True
     raw_id = frame.get("id", "")
     if not raw_id.isdigit() or "data" not in frame:
@@ -265,7 +255,4 @@ def _dispatch(frame: Dict[str, str], result: RunEventsRead, through_seq: Optiona
     result.events.append(RunEvent(seq=seq, type=frame.get("event", ""), data=frame["data"],
                                   value=value if isinstance(value, dict) else None))
     result.through_seq = seq
-    if through_seq is not None and seq >= int(through_seq):
-        result.stop = "fence"
-        return True
     return False

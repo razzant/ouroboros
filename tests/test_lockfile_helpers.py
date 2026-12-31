@@ -4,18 +4,21 @@ import inspect
 import os
 import pathlib
 import re
+import sys
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import platform_layer
+from ouroboros import platform_layer, platform_lock_stamp
 from ouroboros.platform_layer import (
     acquire_exclusive_file_lock,
     refresh_exclusive_file_lock,
     release_exclusive_file_lock,
     unlink_lockfile,
 )
+from ouroboros.process_identity import process_kernel_birth
 
 
 def _steal(lock_path, text="pid=1 ts=stolen\n"):
@@ -84,11 +87,11 @@ def test_stale_eviction_never_removes_a_lock_re_created_under_it(tmp_path, monke
     lock_path.write_text("pid=424242 ts=0\n", encoding="utf-8")
     os.utime(lock_path, (0.0, 0.0))  # ancient: judged abandoned
 
-    def racing_alive(pid):
+    def racing_gone(pid):
         _steal(lock_path, "pid=999 ts=fresh\n")
-        return False  # the judged owner really is gone
+        return True  # the judged owner really is gone
 
-    monkeypatch.setattr(platform_layer, "pid_is_alive", racing_alive)
+    monkeypatch.setattr(platform_layer, "pid_provably_gone", racing_gone)
     fd = acquire_exclusive_file_lock(
         lock_path, timeout_sec=0.3, stale_sec=1.0, poll_sec=0.02,
         owner_aware_stale=True,
@@ -96,7 +99,7 @@ def test_stale_eviction_never_removes_a_lock_re_created_under_it(tmp_path, monke
 
     assert fd is None  # the lock was not ours to take
     assert lock_path.read_text(encoding="utf-8") == "pid=999 ts=fresh\n"
-    monkeypatch.setattr(platform_layer, "pid_is_alive", lambda pid: False)  # nobody replaces it now
+    monkeypatch.setattr(platform_layer, "pid_provably_gone", lambda pid: True)  # nobody replaces it now
     fd = acquire_exclusive_file_lock(lock_path, timeout_sec=0.0, stale_sec=1.0, owner_aware_stale=True)
     assert fd is not None  # our own eviction is retried past the zero deadline
     release_exclusive_file_lock(lock_path, fd)
@@ -106,7 +109,7 @@ def test_stale_eviction_still_reclaims_a_genuinely_abandoned_lock(tmp_path, monk
     lock_path = tmp_path / "state.lock"
     lock_path.write_text("pid=424242 ts=0\n", encoding="utf-8")
     os.utime(lock_path, (0.0, 0.0))
-    monkeypatch.setattr(platform_layer, "pid_is_alive", lambda pid: False)
+    monkeypatch.setattr(platform_layer, "pid_provably_gone", lambda pid: True)
 
     fd = acquire_exclusive_file_lock(
         lock_path, timeout_sec=1.0, stale_sec=1.0, poll_sec=0.02,
@@ -120,7 +123,7 @@ def test_stale_eviction_still_reclaims_a_genuinely_abandoned_lock(tmp_path, monk
 @pytest.mark.skipif(platform_layer.IS_WINDOWS, reason="recovery unlinks under the POSIX flock")
 def test_owner_aware_lock_recovers_after_its_descriptor_is_released(tmp_path, monkeypatch):
     path = tmp_path / "state.lock"
-    monkeypatch.setattr(platform_layer, "pid_is_alive", lambda pid: True)
+    monkeypatch.setattr(platform_layer, "pid_provably_gone", lambda pid: False)
     options = dict(timeout_sec=0, stale_sec=600, owner_aware_stale=True)
     metadata = f"pid={os.getpid()} op=test\n"
     flock = platform_layer.file_lock_exclusive_nb
@@ -229,7 +232,7 @@ def test_store_name_lock_recovers_a_released_sidecar_on_a_writable_only_volume(t
 def test_owner_aware_lock_keeps_unproven_live_pid_on_both_tiers(tmp_path, monkeypatch):
     path = tmp_path / "state.lock"
     metadata = f"pid={os.getpid()} op=test\n"  # Also the last state a pre-lock creator can publish.
-    monkeypatch.setattr(platform_layer, "pid_is_alive", lambda pid: True)
+    monkeypatch.setattr(platform_layer, "pid_provably_gone", lambda pid: False)
     options = dict(timeout_sec=0, stale_sec=1, owner_aware_stale=True)
     for enforced in (True, False):
         _tier(monkeypatch, enforced)
@@ -245,14 +248,17 @@ def test_owner_aware_lock_keeps_unproven_live_pid_on_both_tiers(tmp_path, monkey
     pytest.param(True, True, id="windows-owner-aware", marks=pytest.mark.skipif(
         not platform_layer.IS_WINDOWS, reason="native Windows lock")),
 ])
-def test_other_lock_modes_keep_their_stamp_format(tmp_path, monkeypatch, owner_aware, enforced):
+def test_lock_stamp_keeps_birth_before_the_windows_marker(tmp_path, monkeypatch, owner_aware, enforced):
+    """The name tier gets no marker. Windows keeps birth second for readers that only know that field."""
     path = tmp_path / "state.lock"
     _tier(monkeypatch, enforced)
-    metadata = f"pid={os.getpid()} op=test\n"
-    fd = acquire_exclusive_file_lock(path, metadata=metadata, owner_aware_stale=owner_aware, timeout_sec=0)
+    pid, rest = f"pid={os.getpid()}", " op=test\n"
+    fd = acquire_exclusive_file_lock(path, metadata=pid + rest, owner_aware_stale=owner_aware, timeout_sec=0)
     assert fd is not None
     try:
-        assert path.read_text(encoding="utf-8") == metadata
+        birth = f" birth={process_kernel_birth(os.getpid())}" if owner_aware and not sys.platform.startswith("linux") else ""
+        marker = " ouroboros_lockfileex=won" if owner_aware and enforced else ""
+        assert path.read_text(encoding="utf-8") == pid + birth + marker + rest
     finally:
         release_exclusive_file_lock(path, fd)
 
@@ -264,7 +270,7 @@ def test_the_marker_keeps_pid_first_and_the_legacy_target_tail_exact(tmp_path, m
     512-byte head — and recovery still finds the marker inside that bounded head."""
     from ouroboros.subagent_worktrees import _lock_holder
 
-    monkeypatch.setattr(platform_layer, "pid_is_alive", lambda pid: True)
+    monkeypatch.setattr(platform_layer, "pid_provably_gone", lambda pid: False)
     target = " ".join(["kept tail with spaces"] * 40)  # a target far longer than the probe head
     metadata = f"pid={os.getpid()} task=t op=recreate since=2026-11-30 target={target}\n"
     lock_path = tmp_path / "state" / "record.lock"
@@ -298,11 +304,11 @@ def test_legacy_owner_pid_comes_from_header_not_target(tmp_path, monkeypatch):
     os.utime(path, (0.0, 0.0))
     seen = []
 
-    def alive(observed_pid):
+    def gone(observed_pid):
         seen.append(observed_pid)
-        return True
+        return False
 
-    monkeypatch.setattr(platform_layer, "pid_is_alive", alive)
+    monkeypatch.setattr(platform_layer, "pid_provably_gone", gone)
     assert acquire_exclusive_file_lock(path, owner_aware_stale=True, timeout_sec=0) is None
     assert seen == [pid]
     assert path.read_text(encoding="utf-8") == stamp
@@ -386,7 +392,7 @@ def test_a_refused_or_short_marker_fill_leaves_the_lock_held_but_unmarked(tmp_pa
     ``won``, so a live reused PID keeps holding the lock exactly like an unmarked one — the
     fill's failure never claims the acquisition a future reclaimer would trust."""
     real_pwrite = os.pwrite
-    monkeypatch.setattr(platform_layer, "pid_is_alive", lambda pid: True)
+    monkeypatch.setattr(platform_layer, "pid_provably_gone", lambda pid: False)
 
     def refused(fd, data, offset):
         raise OSError(errno.EIO, "marker fill refused")
@@ -500,7 +506,7 @@ def test_two_racing_reclaimers_never_yield_two_holders(tmp_path, monkeypatch):
     lock_path = tmp_path / "state.lock"
     lock_path.write_text("pid=424242 ts=0\n", encoding="utf-8")
     os.utime(lock_path, (0.0, 0.0))  # ancient: judged abandoned by age
-    monkeypatch.setattr(platform_layer, "pid_is_alive", lambda pid: False)
+    monkeypatch.setattr(platform_layer, "pid_provably_gone", lambda pid: True)
     stale_ident = platform_layer._lock_identity(lock_path)
     barrier = threading.Barrier(2)
     arrival_lock = threading.Lock()
@@ -622,7 +628,7 @@ def test_a_stale_lock_is_never_evicted_without_the_kernel_hold(tmp_path, monkeyp
     lock_path = tmp_path / "state.lock"
     lock_path.write_text("pid=424242 ts=0\n", encoding="utf-8")
     os.utime(lock_path, (0.0, 0.0))
-    monkeypatch.setattr(platform_layer, "pid_is_alive", lambda pid: False)
+    monkeypatch.setattr(platform_layer, "pid_provably_gone", lambda pid: True)
     _tier(monkeypatch, True)
     monkeypatch.setattr(platform_layer, "file_lock_exclusive_nb", _refusing(errno.EIO))
 
@@ -652,7 +658,7 @@ def test_the_name_tier_is_chosen_by_the_predicate_not_by_a_refusal(tmp_path, mon
 
     lock_path.write_text("pid=424242 ts=0\n", encoding="utf-8")
     os.utime(lock_path, (0.0, 0.0))
-    monkeypatch.setattr(platform_layer, "pid_is_alive", lambda pid: False)
+    monkeypatch.setattr(platform_layer, "pid_provably_gone", lambda pid: True)
     fd = acquire_exclusive_file_lock(
         lock_path, timeout_sec=1.0, stale_sec=1.0, poll_sec=0.01, owner_aware_stale=True,
     )
@@ -826,9 +832,8 @@ def test_a_lock_whose_identity_cannot_be_read_is_never_a_hold(tmp_path, monkeypa
     unreadable sides are not a match: comparing them raw makes ``() == ()``
     vacuously true and hands back a descriptor for an inode the path no longer
     names (a reclaimer unlinked it inside its own re-contend window), i.e. a
-    second holder of one monetary lock. Unprovable is not owned: the
-    acquisition answers None — and the file it stamped with its own LIVE pid
-    goes with it, or no owner-aware reclaimer may ever remove it again."""
+    second holder of one monetary lock. A stamp earned under the kernel
+    lock lets the next caller recover even if this writer cannot unlink."""
     lock_path = tmp_path / "state.lock"
     monkeypatch.setattr(platform_layer, "_KERNEL_LOCK_TIER", {})
     assert platform_layer.kernel_file_locks_enforced(lock_path) is True  # decided before the hooks
@@ -848,15 +853,15 @@ def test_a_lock_whose_identity_cannot_be_read_is_never_a_hold(tmp_path, monkeypa
     assert acquire_exclusive_file_lock(lock_path, timeout_sec=0.3, poll_sec=0.01) is None
 
     monkeypatch.setattr(platform_layer, "file_lock_exclusive_nb", real_flock)
-    assert acquire_exclusive_file_lock(lock_path, timeout_sec=0.3, poll_sec=0.01) is None
-    assert not lock_path.exists(), "a live pid was stamped on a lock nobody may reclaim"
+    assert acquire_exclusive_file_lock(lock_path, timeout_sec=0, owner_aware_stale=True) is None
+    assert b"ouroboros_flock=won" in lock_path.read_bytes()
 
     # The heartbeat has the same blind spots. A renewal is an ownership verdict:
     # a renewal the kernel refuses is no renewal, our own identity unreadable
     # with the path absent is not a match of two empty answers, and a stranger's
     # file at the path is not ours either.
     monkeypatch.setattr(platform_layer, "_lock_identity", real_identity)
-    fd = acquire_exclusive_file_lock(lock_path, timeout_sec=0.3, poll_sec=0.01)
+    fd = acquire_exclusive_file_lock(lock_path, timeout_sec=0, owner_aware_stale=True)
     assert fd is not None and refresh_exclusive_file_lock(lock_path, fd) is True
     real_utime = os.utime
     monkeypatch.setattr(os, "utime", lambda *a, **k: (_ for _ in ()).throw(OSError(errno.EIO, "utime refused")))
@@ -870,15 +875,40 @@ def test_a_lock_whose_identity_cannot_be_read_is_never_a_hold(tmp_path, monkeypa
     os.close(fd)
 
 
-def test_pid_is_signalable_is_the_kill_question():
-    """Liveness and ownership are different questions: a pid another user owns
-    (pid 1 on a non-root POSIX host) is ALIVE for a lock owner but NOT signalable,
-    so a cleanup must not try to kill it; our own pid is both; a vanished pid is neither."""
-    assert platform_layer.pid_is_signalable(os.getpid()) is True
-    assert platform_layer.pid_is_signalable(0) is False
-    if not platform_layer.IS_WINDOWS and getattr(os, "geteuid", lambda: 1)() != 0:
-        assert platform_layer.pid_is_alive(1) is True
-        assert platform_layer.pid_is_signalable(1) is False
+def test_unadmitted_name_only_writer_leaves_no_live_pid(tmp_path, monkeypatch):
+    path = tmp_path / "state.lock"
+    _tier(monkeypatch, False)
+    identity = platform_layer._lock_identity
+    options = dict(timeout_sec=0, owner_aware_stale=True)
+    with monkeypatch.context() as fault:
+        fault.setattr(platform_layer, "_lock_identity", lambda x: () if isinstance(x, int) else identity(x))
+        assert acquire_exclusive_file_lock(path, **options) is None
+    assert path.read_bytes() == b""
+    assert acquire_exclusive_file_lock(path, **options) is None  # ordinary grace still applies
+    os.utime(path, (0, 0))
+    fd = acquire_exclusive_file_lock(path, **options)
+    assert fd is not None
+    release_exclusive_file_lock(path, fd)
+
+
+@pytest.mark.skipif(platform_layer.IS_WINDOWS, reason="Windows protects the open name")
+def test_unreadable_creator_never_unlinks_a_successor_with_identical_text(tmp_path, monkeypatch):
+    path = tmp_path / "state.lock"
+    assert platform_layer.kernel_file_locks_enforced(path)
+    identity = platform_layer._lock_identity
+    successor = []
+
+    def blind(target):
+        if isinstance(target, int):
+            if not successor:
+                _steal(path, path.read_text(encoding="utf-8"))
+                successor.append(identity(path))
+            return ()
+        return identity(target)
+
+    monkeypatch.setattr(platform_layer, "_lock_identity", blind)
+    assert acquire_exclusive_file_lock(path, timeout_sec=0) is None
+    assert identity(path) == successor[0]
 
 
 def _windows_kernel_tier(monkeypatch):
@@ -908,6 +938,124 @@ def _windows_kernel_tier(monkeypatch):
     monkeypatch.setattr(platform_layer, "_win32_lock", win32_lock)
     monkeypatch.setattr(platform_layer, "_win32_unlock", win32_unlock)
     return ranges
+
+
+@pytest.mark.parametrize("enforced", [False, True])
+@pytest.mark.parametrize("error,code,birth,taken", [
+    (6, None, "", False),  # unexplained OpenProcess failure
+    (5, None, "", False),  # access denied
+    (0, None, "", False),  # opened, exit unknown
+    (0, 259, "win-filetime:1", False),
+    (0, 259, "win-filetime:2", True),  # same PID, different process
+    (87, None, "", True),  # no such PID
+    (0, 0, "", True),  # exited
+])
+def test_unmarked_windows_owner_needs_positive_evidence(tmp_path, monkeypatch, enforced, error, code, birth, taken):
+    _windows_kernel_tier(monkeypatch)
+    _tier(monkeypatch, enforced)
+    monkeypatch.setattr(platform_layer, "_windows_query", lambda pid, read: (error, code))
+    monkeypatch.setattr(platform_layer, "_birth", lambda pid: birth)
+    path = tmp_path / "state.lock"
+    stamp = b"pid=424242 birth=win-filetime:1 ouroboros_lockfileex=...\n"
+    path.write_bytes(stamp)
+    os.utime(path, (0, 0))
+    outcome = {}
+    fd = acquire_exclusive_file_lock(path, timeout_sec=0, owner_aware_stale=True, outcome=outcome)
+    try:
+        assert (fd is not None) is taken
+        if not taken:
+            assert outcome["reason"] == "contention" and path.read_bytes() == stamp
+    finally:
+        release_exclusive_file_lock(path, fd)
+
+
+@pytest.mark.parametrize("failure", ["gone", "stat", "unlink"])
+def test_release_warns_only_if_the_unidentified_name_remains(tmp_path, monkeypatch, caplog, failure):
+    _windows_kernel_tier(monkeypatch)
+    path = tmp_path / "state.lock"
+    fd = acquire_exclusive_file_lock(path, owner_aware_stale=True)
+    assert fd is not None
+    original = os.unlink if failure == "unlink" else pathlib.Path.stat
+
+    def fail(target, *args, **kwargs):
+        if pathlib.Path(target) == path:
+            if failure == "gone":
+                path.unlink()  # A contender already removed the file after close.
+            else:
+                error = OSError(errno.EIO, "unavailable")
+                error.winerror = 1117
+                raise error
+        return original(target, *args, **kwargs)
+
+    with monkeypatch.context() as fault:
+        if failure == "unlink":
+            fault.setattr(os, "unlink", fail)
+        else:
+            fault.setattr(pathlib.Path, "stat", fail)
+        release_exclusive_file_lock(path, fd)
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING" and path.name in r.getMessage()]
+    assert path.exists() == (failure != "gone")
+    if failure == "gone":
+        assert not warnings
+    else:
+        [warning] = warnings
+        assert failure in warning.split() and "winerror 1117" in warning and f"errno {errno.EIO}" in warning
+
+
+@pytest.mark.parametrize("tail", ["", "\n", " target=путь\udcff\n"])
+def test_windows_kernel_win_survives_failed_identity_check(tmp_path, monkeypatch, tail):
+    _windows_kernel_tier(monkeypatch)
+    path = tmp_path / "state.lock"
+    assert platform_layer.kernel_file_locks_enforced(path)
+    pid = f"pid={os.getpid()}"
+    identity, write = platform_layer._lock_identity, os.write
+    outcome = {}
+    with monkeypatch.context() as fault:
+        fault.setattr(platform_layer, "_lock_identity", lambda target: () if isinstance(target, int) else identity(target))
+        fault.setattr(os, "write", lambda fd, data: write(fd, data[:2]))
+        assert acquire_exclusive_file_lock(path, timeout_sec=0, owner_aware_stale=True,
+                                           metadata=pid + tail, outcome=outcome) is None
+    assert outcome["reason"] == "identity_unreadable"
+    stamp = path.read_bytes().decode("utf-8")
+    assert stamp.startswith(pid + " ") and stamp.endswith("ouroboros_lockfileex=won" + tail.encode(
+        "utf-8", "backslashreplace").decode("utf-8"))
+    fd = acquire_exclusive_file_lock(path, timeout_sec=0, owner_aware_stale=True)
+    assert fd is not None
+    release_exclusive_file_lock(path, fd)
+
+
+@pytest.mark.skipif(not platform_layer.IS_WINDOWS, reason="native Windows delete sharing")
+@pytest.mark.parametrize("reaper,enforced", [(False, False), (False, True), (True, True)])
+def test_windows_successor_holds_the_name_between_stat_and_unlink(tmp_path, monkeypatch, reaper, enforced):
+    _tier(monkeypatch, enforced)
+    path = tmp_path / "state.lock"
+    options = dict(timeout_sec=0, owner_aware_stale=True)
+    fd = acquire_exclusive_file_lock(path, **options)
+    assert fd is not None
+    unlink, successor = (pathlib.Path.unlink if reaper else os.unlink), []
+
+    def race(name, *args, **kwargs):
+        if pathlib.Path(name) == path and not successor:
+            unlink(name)
+            successor.append(acquire_exclusive_file_lock(path, **options))
+        return unlink(name, *args, **kwargs)  # the new open handle denies deletion
+
+    try:
+        with monkeypatch.context() as gap:
+            gap.setattr(pathlib.Path if reaper else os, "unlink", race)
+            if reaper:
+                platform_layer.file_unlock(fd)
+                os.close(fd)
+                assert acquire_exclusive_file_lock(path, **options) is None
+            else:
+                release_exclusive_file_lock(path, fd)
+        assert successor and successor[0] is not None
+        assert path.read_bytes().startswith(f"pid={os.getpid()} ".encode())
+        assert refresh_exclusive_file_lock(path, successor[0])
+        assert acquire_exclusive_file_lock(path, **options) is None
+    finally:
+        if successor:
+            release_exclusive_file_lock(path, successor[0])
 
 
 def test_the_windows_lock_range_lies_beyond_every_owner_stamp():
@@ -954,7 +1102,7 @@ def test_windows_evicts_a_stale_lock_only_under_the_probe_hold(tmp_path, monkeyp
     because it deletes no open file.  A stale-looking lock somebody actually holds
     is therefore never evicted (the hold refuses the probe); an abandoned one is."""
     _windows_kernel_tier(monkeypatch)
-    monkeypatch.setattr(platform_layer, "pid_is_alive", lambda pid: False)
+    monkeypatch.setattr(platform_layer, "pid_provably_gone", lambda pid: True)
     lock_path = tmp_path / "state.lock"
     lock_path.write_text("pid=424242 ts=0\n", encoding="utf-8")
     os.utime(lock_path, (0.0, 0.0))  # ancient: judged abandoned by age
@@ -1051,21 +1199,154 @@ def test_windows_release_retries_a_contenders_transient_sharing_refusal(tmp_path
     assert not lock_path.exists()
 
 
+@pytest.mark.parametrize("owner_aware,recover_released", [(True, False), (False, True), (False, False)])
+def test_windows_name_only_release_blocked_by_reader(tmp_path, monkeypatch, owner_aware, recover_released):
+    _windows_kernel_tier(monkeypatch)
+    _tier(monkeypatch, False)
+    monkeypatch.setattr(platform_layer, "pid_provably_gone", lambda pid: False)
+    path = tmp_path / "state.lock"
+    options = dict(timeout_sec=0, stale_sec=90, owner_aware_stale=owner_aware, recover_released=recover_released)
+    fd = acquire_exclusive_file_lock(path, **options)
+    assert fd is not None
+    stamp = path.read_bytes()
+    assert stamp.startswith(f"pid={os.getpid()} ".encode())
+    if owner_aware:
+        assert acquire_exclusive_file_lock(path, **{**options, "stale_sec": -1}) is None
+        assert path.read_bytes() == stamp
+    with path.open("rb") as reader, monkeypatch.context() as busy:
+        if sys.platform != "win32":
+            _refusing_unlink(busy, path, refusals=None)
+        busy.setattr(platform_layer, "time", SimpleNamespace(monotonic=iter((0, 3)).__next__))
+        release_exclusive_file_lock(path, fd)
+        assert reader.read() == (b"" if owner_aware else stamp)
+    assert path.exists() and not _fd_open(fd)
+    assert acquire_exclusive_file_lock(path, **options) is None  # the usual grace still applies
+    os.utime(path, (0, 0))
+    recovered = acquire_exclusive_file_lock(path, **options)
+    assert recovered is not None
+    release_exclusive_file_lock(path, recovered)
+
+
+def test_windows_name_only_release_still_closes_and_unlinks_if_truncate_fails(tmp_path, monkeypatch):
+    _windows_kernel_tier(monkeypatch)
+    _tier(monkeypatch, False)
+    path = tmp_path / "state.lock"
+    fd = acquire_exclusive_file_lock(path, timeout_sec=0, owner_aware_stale=True)
+    assert fd is not None
+
+    def refuse(target, size):
+        assert (target, size) == (fd, 0)
+        raise OSError(errno.EIO, "cannot truncate")
+
+    monkeypatch.setattr(os, "ftruncate", refuse)
+    release_exclusive_file_lock(path, fd)
+    assert not _fd_open(fd) and not path.exists()
+
+
 def test_windows_release_gives_up_a_refusal_that_never_clears(tmp_path, monkeypatch):
     """The retry is bounded: a handle that never closes (an indexer, a foreign
     reader) cannot pin the releasing writer forever — it logs and returns
     within the window, leaving the file it could not remove."""
     _windows_kernel_tier(monkeypatch)
     lock_path = tmp_path / "state.lock"
-    fd = acquire_exclusive_file_lock(lock_path)
+    options = dict(timeout_sec=0, owner_aware_stale=True)
+    fd = acquire_exclusive_file_lock(lock_path, **options)
     assert fd is not None
-    attempts = _refusing_unlink(monkeypatch, lock_path, refusals=None)
-    started = time.monotonic()
-
-    release_exclusive_file_lock(lock_path, fd)
+    with monkeypatch.context() as busy:
+        attempts = _refusing_unlink(busy, lock_path, refusals=None)
+        started = time.monotonic()
+        release_exclusive_file_lock(lock_path, fd)
 
     assert 1.5 < time.monotonic() - started < 6.0 and len(attempts) > 10
-    assert lock_path.exists()
+    stamp = lock_path.read_bytes()
+    with monkeypatch.context() as name_only:
+        _tier(name_only, False)
+        name_only.setattr(platform_layer, "pid_provably_gone", lambda pid: pid != os.getpid())
+        outcome = {}
+        assert acquire_exclusive_file_lock(lock_path, outcome=outcome, **options) is None
+        assert outcome["reason"] == "contention"
+    with monkeypatch.context() as refused:
+        refused.setattr(platform_layer, "file_lock_exclusive_nb", _refusing(errno.EIO))
+        outcome = {}
+        assert acquire_exclusive_file_lock(lock_path, outcome=outcome, **options) is None
+        assert outcome == {"reason": "kernel_refused", "errno": errno.EIO}
+    assert lock_path.read_bytes() == stamp
+    recovered = acquire_exclusive_file_lock(lock_path, **options)
+    assert recovered is not None
+    release_exclusive_file_lock(lock_path, recovered)
+
+
+@pytest.mark.parametrize("code,reason", [(errno.EIO, "kernel_refused"), (errno.EAGAIN, "contention")])
+def test_windows_failed_creator_does_not_pin_its_pid_behind_a_reader(tmp_path, monkeypatch, code, reason):
+    _windows_kernel_tier(monkeypatch)
+    _tier(monkeypatch, True)
+    path = tmp_path / "launch.lock"
+    options = dict(timeout_sec=0, owner_aware_stale=True)
+    outcome = {}
+    with contextlib.ExitStack() as readers, monkeypatch.context() as busy:
+        def refuse(fd):
+            reader = readers.enter_context(path.open("rb"))
+            pid, _, marked = platform_lock_stamp.read(reader.read(), windows=True)
+            assert pid == os.getpid() and not marked
+            raise OSError(code, "kernel refused creation")
+
+        busy.setattr(platform_layer, "file_lock_exclusive_nb", refuse)
+        if sys.platform != "win32":
+            _refusing_unlink(busy, path, refusals=None)
+        busy.setattr(platform_layer, "time", SimpleNamespace(time=time.time, monotonic=iter((0, 0, 3)).__next__))
+        assert acquire_exclusive_file_lock(path, **options, outcome=outcome) is None
+        assert outcome["reason"] == reason
+    assert path.read_bytes() == b""
+    assert acquire_exclusive_file_lock(path, **options) is None
+    os.utime(path, (0, 0))
+    recovered = acquire_exclusive_file_lock(path, **options)
+    assert recovered is not None
+    release_exclusive_file_lock(path, recovered)
+
+
+@pytest.mark.parametrize("orderly", [False, True])
+def test_windows_incomplete_acquisition_never_authorizes_a_probe_of_a_live_owner(tmp_path, monkeypatch, orderly):
+    _windows_kernel_tier(monkeypatch)
+    path = tmp_path / "state.lock"
+    assert platform_layer.kernel_file_locks_enforced(path)
+    options = dict(timeout_sec=0, owner_aware_stale=True)
+    real_lock, write = platform_layer.file_lock_exclusive_nb, os.write
+    before = []
+
+    def taking(fd):
+        before.append(path.read_bytes())
+        real_lock(fd)
+
+    def short_fill(fd, data):
+        return write(fd, data[:-1] if before else data)
+
+    with monkeypatch.context() as short:
+        short.setattr(platform_layer, "file_lock_exclusive_nb", taking)
+        short.setattr(os, "write", short_fill)
+        fd = acquire_exclusive_file_lock(path, metadata=f"pid={os.getpid()} target=x ouroboros_lockfileex=won", **options)
+    assert fd is not None
+    assert b"ouroboros_lockfileex=... " in before[0]
+    assert b"ouroboros_lockfileex=wo. " in path.read_bytes()
+    if orderly:
+        with path.open("rb"), monkeypatch.context() as busy:
+            if sys.platform != "win32":
+                _refusing_unlink(busy, path, refusals=None)
+            busy.setattr(platform_layer, "time", SimpleNamespace(monotonic=iter((0, 3)).__next__))
+            release_exclusive_file_lock(path, fd)
+        assert path.read_bytes() == b""
+        assert acquire_exclusive_file_lock(path, **options) is None
+        os.utime(path, (0, 0))
+        recovered = acquire_exclusive_file_lock(path, **options)
+        assert recovered is not None
+        release_exclusive_file_lock(path, recovered)
+        return
+    platform_layer.file_unlock(fd)
+    os.close(fd)
+    monkeypatch.setattr(platform_layer, "file_lock_exclusive_nb", lambda _: pytest.fail("unearned probe"))
+    monkeypatch.setattr(platform_layer, "pid_provably_gone", lambda pid: pid != os.getpid())
+    outcome = {}
+    assert acquire_exclusive_file_lock(path, outcome=outcome, **options) is None
+    assert outcome["reason"] == "contention"
 
 
 @pytest.mark.skipif(platform_layer.IS_WINDOWS, reason="POSIX release order under test: with IS_WINDOWS patched False the enforced-tier probe imports fcntl, which Windows lacks")

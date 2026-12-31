@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import config, subagent_runtime as runtime
+from ouroboros.route_choice import processing_carrier
 from ouroboros.composer_cognition import update_project_cognition
 from ouroboros.projects_registry import create_project
 from ouroboros.settings_integrity import live_subagents_mode, task_settings_scope
@@ -79,10 +80,11 @@ def test_live_off_refuses_schedule_and_session_but_same_task_review_runs(monkeyp
         assert len(started) == 3
 
 
-@pytest.mark.parametrize("own_tier,expected_tier", [("", "fast"), ("standard", "standard")])
+@pytest.mark.parametrize("own_tier,expected_tier", [("", "standard"), ("economy", "economy")])
 def test_a_failed_catalog_read_is_unknown_at_both_admission_consumers_then_recovers(monkeypatch, own_tier, expected_tier):
+    from ouroboros import supervisor_route
     from ouroboros.settings_integrity import actor_settings_snapshot
-    from ouroboros.tools import control_scheduling, delegate
+    from ouroboros.tools import delegate
     from ouroboros.tools.registry import ToolContext, ToolRegistry
 
     values = configured()
@@ -103,7 +105,7 @@ def test_a_failed_catalog_read_is_unknown_at_both_admission_consumers_then_recov
     failed = actor_settings_snapshot(runtime.apply_task_start_settings_or_disclose(
         "broken", lambda *a, **k: None), task, config.DATA_DIR)
     ctx = ToolContext(repo_dir=config.REPO_DIR, drive_root=config.DATA_DIR, task_id="parent")
-    ctx.task_metadata = {"project_id": "alpha", "processing": {"source": "owner", "tier": "fast"}}
+    ctx.task_metadata = {"project_id": "alpha", "processing": processing_carrier("owner", "standard")}
     registry = ToolRegistry(repo_dir=config.REPO_DIR, drive_root=config.DATA_DIR)
     registry.set_context(ctx)
     monkeypatch.setattr(delegate, "_delegate_start", lambda *a, **k: pytest.fail("no physical start in this probe"))
@@ -122,22 +124,79 @@ def test_a_failed_catalog_read_is_unknown_at_both_admission_consumers_then_recov
     values["OUROBOROS_SUBAGENTS"] = json.dumps(recovered)
     config.SETTINGS_PATH.write_text(json.dumps(values))  # a repair restores a readable document
     selected = []
-    real_select = runtime.select_subagent_snapshot
+    placed = supervisor_route.with_work_tier
 
-    def observe(settings, **kwargs):
-        chosen = real_select(settings, **kwargs)[0]
+    def observe(acting, snapshot, settings, *args):
+        chosen = placed(acting, snapshot, settings, *args)
         assert len(json.loads(settings["OUROBOROS_SUBAGENTS"])["items"]) == 50
         assert runtime.run_processing(chosen) == expected_tier
         selected.append(chosen["route"]["target_id"])
         raise runtime.SubagentSelectionError("probe_stopped_after_selection", "No dispatch")
 
-    monkeypatch.setattr(runtime, "select_subagent_snapshot", observe)
-    monkeypatch.setattr(control_scheduling, "select_subagent_snapshot", observe)
+    monkeypatch.setattr(supervisor_route, "with_work_tier", observe)
     for view, suffix in ((failed, "-recovered"), (frozen, "")):
         with task_settings_scope(view):
             for text in admissions():
                 assert "probe_stopped_after_selection" in text
         assert selected[-2:] == ["codex=gpt-5.6-sol" + suffix, "openai::old" + suffix]
+
+
+def test_a_frozen_agent_cannot_pay_fast_with_a_later_key_or_computer():
+    from ouroboros.gateway.owner_settings import (
+        DecidedSettings, _owner_write_settings, connection_revision, setting_tokens, settings_read_view,
+    )
+    from ouroboros.remote_placement import AGENT_FAST, COMPUTERS_KEY, agent_fast_status, place_delegated
+    from ouroboros.settings_integrity import _TASK_SETTINGS, actor_settings_snapshot, task_settings_snapshot
+    from ouroboros.supervisor_route import with_work_tier
+
+    values = configured()
+    key = "OUROBOROS_SUBAGENTS"
+    catalog = json.loads(values[key])
+    for row in catalog["items"]:
+        row["processing_preference"] = "fast"
+    _owner_write_settings(DecidedSettings({key: json.dumps(catalog), COMPUTERS_KEY: '{"session":"local"}'}))
+    task = {"id": "parent", "project_id": "alpha"}
+    old = snapshot(task)
+    assert agent_fast_status(old.settings) == {"critic": "unbound", "session": "unbound"}
+    for name in ("critic", "session"):
+        shown, stored = settings_read_view()
+        condition = setting_tokens(stored, (key,), effective=shown)
+        if name == "critic":
+            condition["connection"] = connection_revision(stored, "openai")
+        _owner_write_settings(DecidedSettings({key: shown[key]}), if_unchanged=condition, agent_fast=name)
+    base = runtime.apply_task_start_settings()
+    base.answers["probe"] = "held"
+    frozen = actor_settings_snapshot(base, task, config.DATA_DIR)
+
+    def selected(name):
+        settings = runtime.runtime_subagent_settings()
+        chosen, _ = runtime.select_subagent_snapshot(settings, subagent_id=name)
+        return with_work_tier(None, place_delegated(None, chosen), settings)
+
+    with task_settings_scope(old):
+        assert runtime.run_processing(selected("critic")) == runtime.run_processing(selected("session")) == ""
+    # No roster survived the failed task-start read. Recover both halves from the repaired file.
+    with task_settings_scope(task_settings_snapshot({}, {})):
+        assert runtime.runtime_subagent_settings()[AGENT_FAST] == base.settings[AGENT_FAST]
+        assert runtime.run_processing(selected("critic")) == runtime.run_processing(selected("session")) == "fast"
+    with task_settings_scope(frozen):
+        assert _TASK_SETTINGS.get().answers is base.answers and base.answers["probe"] == "held"
+        assert runtime.runtime_subagent_settings()[AGENT_FAST] == base.settings[AGENT_FAST]
+        first = selected("critic")
+        assert runtime.run_processing(first) == runtime.run_processing(selected("session")) == "fast"
+        assert "test-key-old" not in json.dumps(first)
+    _owner_write_settings(DecidedSettings({"OPENAI_API_KEY": "synthetic-replacement", COMPUTERS_KEY: '{"session":"other"}'}))
+    with task_settings_scope(frozen):
+        assert runtime.run_processing(first) == ""
+        for name in ("critic", "session"):
+            placed = selected(name)
+            assert placed["processing_preference"] == "fast" and runtime.run_processing(placed) == ""
+        assert placed["route"]["engine"] == "other"
+    saved = config.load_settings()
+    assert all(row["processing_preference"] == "" for row in json.loads(saved[key])["items"])
+    assert agent_fast_status(saved) == {"critic": "held", "session": "held"}
+    _owner_write_settings(DecidedSettings({COMPUTERS_KEY: '{"session":"local"}'}))
+    assert agent_fast_status(config.load_settings()) == {"critic": "held", "session": "active"}
 
 
 @pytest.mark.parametrize("task", [

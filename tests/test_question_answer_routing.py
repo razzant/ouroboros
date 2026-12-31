@@ -99,6 +99,27 @@ def test_only_admitted_successor_can_receive_an_answer(tmp_path, monkeypatch):
     assert debt(tmp_path)["state"] == "delivered"
 
 
+@pytest.mark.parametrize("judged_for", ["successor", "asker"])
+def test_a_continue_reads_an_answers_file_with_the_recipient_recorded_for_it_alone(tmp_path, monkeypatch, judged_for):
+    """The recipient of the original belongs to the reader it was judged for. A Continue that held the question's mail
+    when the answer won keeps it; one that took over since reads the same words and file without any."""
+    from ouroboros.chat_uploads import store_upload
+    from ouroboros.owner_mailbox import drain_owner_entries
+    from ouroboros.owner_quiz import record_answered
+    from ouroboros.question_answers import deliver_answer
+    _app, _bridge, q, task = runtime(tmp_path, monkeypatch, running=False)
+    continue_to(tmp_path)
+    q.RUNNING["successor"] = {"task": {**task, "id": "successor"}}
+    pin = {"model": "m", "key": "k", "task_id": judged_for}
+    block = record_answered(tmp_path, "asker", quiz_id="q", option_index=None, request_id="r", comment="exact answer",
+                            attachments=[store_upload(b"synthetic clip", "clip.mp4", data_dir=tmp_path)[1]],
+                            attachment_route=pin)["block"]
+    deliver_answer(tmp_path, "asker", "q", block, td._mail_holder, td._forward_late_quiz_answer)
+    [letter] = drain_owner_entries(tmp_path, "successor")
+    assert "exact answer" in letter["text"] and [row["status"] for row in letter["attachment_manifest"]] == ["staged"]
+    assert letter.get("_attachment_route") == (pin if judged_for == "successor" else None)
+
+
 def test_bound_claim_and_unrelated_room_reader_cannot_take_the_answer(tmp_path, monkeypatch):
     app, bridge, q, task = runtime(tmp_path, monkeypatch, running=False)
     continue_to(tmp_path, "bound")
@@ -320,11 +341,10 @@ ANSWERS = {"press": {"option_index": 1}, "words": {"comment": "use duckdb"},
 def test_a_member_of_the_askers_tree_reads_an_answer_carried_at_receipt_as_its_session_does(
         tmp_path, monkeypatch, custody, shape):
     """The words a helper of the asking work reads of an answer carried at receipt (its mail, at its drain) are, byte
-    for byte, the frame its open session receives on the wire. Each shows the question; a press, with or without words,
-    names the asking task as its label's author; free words name no asking task; and the card's assumption line is the
-    frame's own "You continued…": a member's copy is rendered with no reader, so what an answer frame tells a reader
-    other than its asker stays as it was before this carriage (a question of its own). The helper's Safety check lists
-    the answer as carried owner input with the card it answers."""
+    for byte, the frame its open session receives on the wire. Each shows the question and the task that asked it; a
+    press, with or without words, names that task as its label's author too; and the card's assumption line says that
+    the asking task went on, never "You continued…": the reader is another task. The helper's Safety check lists the
+    answer as carried owner input with the card it answers."""
     import json
     import queue as queues
 
@@ -357,10 +377,13 @@ def test_a_member_of_the_askers_tree_reads_an_answer_carried_at_receipt_as_its_s
                             f"{press} («postgres», {wording}) and wrote words beside it. {ANSWER_WORDS_ABOVE}"),
     }[shape]
     head = f"[{heading}; {row['ts']}; Main; carried to this work by the host (reached this work); handle {owner_row_address(row)}]"
-    assert frame == "\n".join([
-        head, words, "[Host question frame]", f"[Owner quiz answer] quiz q — asked {asked}, answered {answered}.",
-        "Question was: Which database?", act,
-        "You continued under the assumption: sqlite — judge yourself whether work has moved past the answered fork."])
+    *told, went_on = frame.split("\n")
+    assert told == [
+        head, words, "[Host question frame]",
+        f"[Owner quiz answer] quiz q of task asker — asked {asked}, answered {answered}.",
+        "Question was: Which database?", act]
+    # The facts, in whatever words: which task went on and under what, with nothing said to "you".
+    assert went_on.startswith("Task asker ") and "sqlite" in went_on and "you" not in went_on.lower()
     assert "\n".join(str(message["content"]) for message in messages) == frame
     [source] = [item for item in safety_sources(helper) if item.get("msg_id") == owner_row_address(row)]
     assert source["carried"] is True and source["reply_to"]["address"] == "quiz q of task asker", "Safety: the card"

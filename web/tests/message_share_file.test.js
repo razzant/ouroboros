@@ -82,7 +82,7 @@ test('a chart’s data table keeps every value: points by series, x, y and r; a 
     assert.equal(renderChartDataTable({ data: { labels: ['Museum', 'Cafe'], datasets: [{ label: 'Euro', data: [24, null] }] } }, 'Budget', true),
         '<details class="widget-chart-data" open><summary>View Budget data</summary>'
         + '<div class="widget-table-wrap scroll-fade-x" data-widget-scroll-region="Budget"><table class="widget-table">'
-        + '<thead><tr><th>Label</th><th>Euro</th></tr></thead><tbody><tr><th scope="row">Museum</th><td data-label="Euro">24</td></tr>'
+        + '<thead><tr><th>Label</th><th data-i18n-authored>Euro</th></tr></thead><tbody data-i18n-authored><tr><th scope="row">Museum</th><td data-label="Euro">24</td></tr>'
         + '<tr><th scope="row">Cafe</th><td data-label="Euro">—</td></tr></tbody></table></div></details>', 'labelled numbers read as before');
     assert.doesNotMatch(renderChartDataTable({ data: { labels: [], datasets: [] } }, 'chart', false), /Series/, 'an empty chart keeps its labelled head');
 });
@@ -120,7 +120,7 @@ const drawnFacts = (chart) => chart.data.datasets.map((dataset, index) => {
             parsed._custom ? `${parsed._custom.start} – ${parsed._custom.end}` : parsed[vScale.axis]];
     });
 });
-const tableHead = (html) => [...html.match(/<thead><tr>(.*?)<\/tr><\/thead>/)[1].matchAll(/<th>(.*?)<\/th>/g)].map(([, cell]) => cell);
+const tableHead = (html) => [...html.match(/<thead><tr>(.*?)<\/tr><\/thead>/)[1].matchAll(/<th(?: data-i18n-authored)?>(.*?)<\/th>/g)].map(([, cell]) => cell);
 const bars = (options, data, datasets = [{ label: 'Hours', data: [[8, 12], [13, 17]] }]) => ({ type: 'bar', options, data: { ...data, datasets } });
 const lines = (options, data, datasets) => ({ type: 'line', options, data: { ...data, datasets } });
 
@@ -503,10 +503,11 @@ test('a card is read once from its own body: components and an app become their 
 
 test('a card that cannot be read says why, and a sheet closed meanwhile has nothing made for it', async () => {
     const calls = [];
-    const gone = Object.assign(new Error('card not found'), { status: 404 });
-    assert.deepEqual(await cardFile({ id: 'x' }, { readCard: async () => { throw gone; }, pages: pages(calls) }), { refused: 'gone', reason: 'card not found' });
-    assert.deepEqual(await cardFile({ id: 'x' }, { readCard: async () => { throw new Error('HTTP 503'); }, pages: pages(calls) }),
-        { refused: 'unreadable', reason: 'HTTP 503' });
+    const refusal = (status, error) => Object.assign(new Error(error), { status, body: { error } });
+    const gone = refusal(404, 'card not found');
+    assert.deepEqual(await cardFile({ id: 'x' }, { readCard: async () => { throw gone; }, pages: pages(calls) }), { refused: 'gone', reason: 'Card not found.' });
+    assert.deepEqual(await cardFile({ id: 'x' }, { readCard: async () => { throw refusal(503, 'the task store is importing'); }, pages: pages(calls) }),
+        { refused: 'unreadable', reason: 'The task store is importing.' });
     const app = { card_id: 'river', kind: 'app', app: { url: '/u', sha256: 's' } };
     assert.deepEqual(await cardFile({ id: 'river' }, { readCard: async () => app, readApp: async () => { throw new Error('HTTP 404'); }, pages: pages(calls) }),
         { refused: 'unreadable', reason: 'HTTP 404' });
@@ -517,6 +518,13 @@ test('a card that cannot be read says why, and a sheet closed meanwhile has noth
     const late = cardFile({ id: 'river' }, { readCard: async () => app, readApp: async () => { open = false; return 'APP'; }, alive: () => open, pages: pages(calls) });
     assert.deepEqual(await late, { refused: 'closed' });
     assert.deepEqual(calls, [], 'nothing is drawn for a sheet that is gone');
+});
+
+test('a card whose answer was cut on its way says so in the words the card itself would', async (t) => {
+    const { fetch } = globalThis;
+    t.after(() => { globalThis.fetch = fetch; });
+    globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError('Unexpected end of JSON input'); } });
+    assert.deepEqual(await cardFile({ id: 'cut_on_its_way' }), { refused: 'unreadable', reason: 'Didn\'t work.' });
 });
 
 function bubble(role, address = 'row:1@2026-11-10T10:00:00Z#cccccccccccc') {

@@ -136,6 +136,17 @@ def test_child_reads_the_root_tasks_artifact(geometry):
     assert out.startswith("# artifact_store:"), out
 
 
+def test_the_address_of_an_inherited_file_opens_it_again(geometry):
+    """``task_drive:notes.md`` names the child's own folder: a file of its parent is shown by its whole path."""
+    registry, _ctx = child_registry(geometry)
+    folder = geometry.parent_drive / "source"
+    read = registry.execute("read_file", {"root": "task_drive", "path": str(folder / "ouroboros" / "update_letter.py")})
+    found = registry.execute("search_code", {"root": "task_drive", "path": str(folder), "query": "PARENT_DRIVE_BYTES"})
+    for shown in (read.splitlines()[0].removeprefix("# ").split(" — ")[0], found.splitlines()[-1].rsplit(":1:", 1)[0]):
+        root, _, path = shown.partition(":")
+        assert "PARENT_DRIVE_BYTES" in registry.execute("read_file", {"root": root, "path": path}), shown
+
+
 def test_single_drive_child_reads_the_parent_drive_too(geometry):
     registry, _ctx = child_registry(geometry, drive=geometry.canonical)
     out = registry.execute(

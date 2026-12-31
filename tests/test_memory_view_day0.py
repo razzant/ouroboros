@@ -8,7 +8,28 @@ texts for Main, a Project room, a delegated child and a storyless nanny; every f
 forms and the view at each stage of the ladder; the fits of Max, Low and Nano in a tight frame; the inventory; the
 ``memory_read`` listings (story, members, rooms, every record); the extensions' reader; what the Light fallback
 would consider. The digests were taken on the view as it stood before it learned to draw a telling: a change to
-any byte an old journal gets moves one of them, and the section's name says where.
+any byte an old journal gets moves one of them, and the section's name says where. The captures, the elements, the tight
+fits, the inventory and the extensions' reader were taken again on 23.12.2026, compared field by field with those before:
+a story record yields by its newest row, not by the first of its period (pages and parts too), a record of one sentence has
+no first-sentence form, a corrected account keeps the length of its own words, one without the lead mark is counted so,
+and the facts that name these forms and this order moved with them. No text of a view, of a stage of the ladder, of a
+room or of a reader's page did. Two sections moved on 24.12.2026, compared line by line, since my human's messages stand
+until I tell them: the floor note says how theirs in other rooms leave (``alpha.fit.max.max``), and the listing of
+conversations no longer counts them among the words that await a page (``read.rooms``). With them, field by field against
+the development branch: the version of the forms and the order of the elements in each tight fit's receipt, and in Main's
+captured room the number of its last told reply (``replied``). No text of a view did. The twelve tight fits moved once more
+when the floor note lost its ledger of what holds the room: that line and the fact ``holding`` are gone, and where something
+of mine stands by less than my telling the note names the call that weighs my memory. Compared field by field, nothing else moved.
+The 39 sections that hold my story moved on 26.12.2026, when an account came to stand over one room or many and its heading,
+label and count lost the words "across rooms": with those words put back every section gave the digest it had before. With
+them, the two captures that hold what waits (``main.snapshot``, ``alpha.snapshot``) gained the size of all open rows there.
+One section moved once more that day, compared line by line: where Low cuts for the window, my last reply stands whole in
+the room kept for the work instead of in a range line (``main.fit.low.max``). The 42 sections that hold a mark or a page
+moved last, compared line by line: a mark names its target in words before who placed it, the marks stand under a heading
+that says whose words they stand on, and a page's own fact names the marks it met (``coverage_facts.mark_ids``) where it
+counted them. Nothing else moved. Three moved after them, compared line by line: in a frame without any room one message of
+my human's from another room stands in words, since a line on how to read its address would cost more than it saves
+(``alpha.fit.low.max``, ``alpha.fit.low.low``, ``alpha.fit.nano.nano``).
 """
 from __future__ import annotations
 
@@ -30,35 +51,40 @@ from tests.test_memory_view_room import MAIN_TASK, _addr, _install, _ts, _view
 MIND = shared.MIND
 LIGHT = {"kind": "helper", "writer": "fallback_page", "route": {"model": "configured-light"},
          "attribution": "helper draft, not lived"}
-# section name -> the first 20 hex of the sha256 of its canonical JSON, taken before the view knew a telling
+# section name -> the first 20 hex of the sha256 of its canonical JSON, taken before the view knew a telling. The 30 of
+# Main's and Alpha's room text (snapshot, text, elements, stages and fits; no story, child, nanny or reader) were taken
+# again when a row's head and a task's line came to name rows by short ids, once per block instead of once per line.
+# Forms version 6 moved Main's elements and every fit's facts; of the texts, only those a window cut short. The
+# fits' facts also say since when their conversation stands whole.
 DAY0 = {
-    "main.snapshot": "c201ec2b25868b316a2a", "main.story": "b883e480420a4fe14e02",
-    "main.room": "322396e1799e59cb6668", "alpha.snapshot": "2edad7eb3efd05454d23",
-    "alpha.story": "b883e480420a4fe14e02", "alpha.room": "5211eefb0cc3e9644117",
-    "child.snapshot": "778829c53f73ef268885", "child.story": "b883e480420a4fe14e02",
-    "child.room": "ae1b02f8233eb78f6198", "nanny.snapshot": "f57a4edb5d14eac7377c",
-    "nanny.story": "12ae32cb1ec02d01eda3", "nanny.room": "db9bffcea6c7c1c718f5",
-    "nanny.alpha.snapshot": "f58a1c186c23d61e71eb", "nanny.alpha.story": "12ae32cb1ec02d01eda3",
-    "nanny.alpha.room": "5e9bec40f90871c2eb94", "child.sources": "5fb12005b5dc1afb156d",
-    "main.elements": "50f4e8b13bc80664e72f", "main.at.task_facts": "7c6f55b7df50f6c019c6",
-    "main.at.work_progress": "f649d5480dd887ca3a60", "main.at.story_ordinary": "62c06ee0384c7f70e613",
-    "main.at.story_openings": "a054f2e7e59c342a7dd6", "main.at.protected_replies": "c660b816ccd28d8b6a27",
-    "main.at.story_count": "23169a9df237cad1b2b4", "main.at.room_ranges": "855617f258a0470bc425",
-    "main.at.owner": "3e6688dffdf6a886a647", "main.fit.max.max": "bd1f6fc342710c15bfb6",
-    "main.fit.low.max": "e42d422bddf0af191e2d", "main.fit.low.low": "a40d97f9f5e269339ca5",
-    "main.fit.nano.nano": "05588943dbe6bb87f5ea", "alpha.elements": "4ec4efa71ddfd9421304",
-    "alpha.at.remote_told": "242010961b86880a1439", "alpha.at.remote_gists": "1587cfe054a74a5d60d4",
-    "alpha.at.remote_all": "2cb4bc7233a30290dc72", "alpha.at.remote_last": "fc98fd3b1367278953fc",
-    "alpha.at.story_openings": "72ca300c6e3deadb55b1", "alpha.at.remote_count": "9315cc095490e1d1f470",
-    "alpha.at.story_count": "ff6c0d0b7f2684650737", "alpha.at.owner": "94e9cb0119392d68fdc5",
-    "alpha.fit.max.max": "b1370b2b61bbc12c9a87", "alpha.fit.low.max": "a67649c0806d3ac92770",
-    "alpha.fit.low.low": "00ffaccfabcce05f818f", "alpha.fit.nano.nano": "45c2efb22c1d97f904f7",
-    "child.elements": "3fb2ec740dff4239bd5c", "child.at.story_ordinary": "03c30bea90dd12d024ae",
-    "child.at.story_openings": "e0ba550042dbce9dcf27", "child.at.story_count": "d8c071b1617c2459ecf5",
-    "child.fit.max.max": "46229d4e76bc535ae9cb", "child.fit.low.max": "e79e695e476e18b6f9db",
-    "child.fit.low.low": "dba488f8b880ac84d8f6", "child.fit.nano.nano": "84f0cbbe0f672e820fe9",
-    "inventory": "4632f45f81ec07324cde", "read.story": "d6e6cd137a5bd5ad34e3", "read.rooms": "697888990b08f1ae6920",
-    "read.members": "6301e440c1c012a5a6b8", "read.nodes": "2bad9ee16a9a12588f77", "reader": "15dc8a801f28264fca1f",
+    "main.snapshot": "fd2134299927f1709690", "main.story": "897a1345a114a8bd1900",
+    "main.room": "85d4beba16e604a4b722", "alpha.snapshot": "a11ef7859c47f80c34a3",
+    "alpha.story": "897a1345a114a8bd1900", "alpha.room": "cd211b385c84f3a67850",
+    "child.snapshot": "b0ea71abb9c788b38669", "child.story": "897a1345a114a8bd1900",
+    "child.room": "8e2e1eac55f7a1a89cc8", "nanny.snapshot": "578ea37660a6a805603e",
+    "nanny.story": "12ae32cb1ec02d01eda3", "nanny.room": "4bc65bf911a5f03375ee",
+    "nanny.alpha.snapshot": "f88b11cc62b165c3857a", "nanny.alpha.story": "12ae32cb1ec02d01eda3",
+    "nanny.alpha.room": "bf4d9aa80fc81b01b3ad", "child.sources": "5fb12005b5dc1afb156d",
+    "main.elements": "c4ebcc9595a77fd11e55", "main.at.task_facts": "8d7bf474962e56fa06e0",
+    "main.at.work_progress": "21fbf0fa3979710139c9", "main.at.story_ordinary": "d2f58509e0a6f2b7ff7d",
+    "main.at.story_openings": "c99b76c675af0006211a", "main.at.protected_replies": "07788add47dcdc656ffc",
+    "main.at.story_count": "381bc077a12d7cb698ed", "main.at.room_ranges": "755cbda6be3c65ac1710",
+    "main.at.physical_rows": "ab8d5dbde5a091dbcec8",
+    "main.at.owner": "80f8159d3bc8c685cbb3", "main.fit.max.max": "d3bc821b3afda6c6a374",
+    "main.fit.low.max": "6fb1765e6ad1c882b831", "main.fit.low.low": "ca2c0673fdf960c03748",
+    "main.fit.nano.nano": "875d5969815be0f0d585", "alpha.elements": "b8217acc4793a3eddfd5",
+    "alpha.at.remote_told": "547c692b1a6c22d114ed", "alpha.at.remote_gists": "47fe8b7532c0288e4d3d",
+    "alpha.at.remote_all": "c8f73d4cc500e72174d1", "alpha.at.remote_last": "83f3e580cab7a8df6249",
+    "alpha.at.story_openings": "49babf98f3e52425adb6", "alpha.at.remote_count": "39a6cb3f3adb382728f1",
+    "alpha.at.story_count": "f638cf4dc96cd93f9f41", "alpha.at.owner": "1f039f37af03329efab5",
+    "alpha.fit.max.max": "f752dd40430d22fa2d4f", "alpha.fit.low.max": "3d303093a8aeebb82be7",
+    "alpha.fit.low.low": "b1e4af764561f82bac48", "alpha.fit.nano.nano": "84954596391a1b382c86",
+    "child.elements": "3182d3a42494b3a86de4", "child.at.story_ordinary": "8191259cf7419b0d5d00",
+    "child.at.story_openings": "84cbce369598c9310a35", "child.at.story_count": "b6ed5b542f738e2ec8b4",
+    "child.fit.max.max": "dac1e7d7d11e8aa90b24", "child.fit.low.max": "0be13efa9d21acebd453",
+    "child.fit.low.low": "d962baf0ac45c26c8c86", "child.fit.nano.nano": "701b6a848cabfa38f6cc",
+    "inventory": "7a84d0cb4b9d665ae60e", "read.story": "036c04527c07635d2421", "read.rooms": "356c4d3613d447c91031",
+    "read.members": "6301e440c1c012a5a6b8", "read.nodes": "2bad9ee16a9a12588f77", "reader": "7b5ed1a0edd8bb796739",
     "fallback": "acc607121f29c5c89ddc",
 }
 
@@ -259,7 +285,14 @@ def test_a_journal_without_a_telling_keeps_every_byte_of_its_view(tmp_path, monk
     main = mv.snapshot_from_json(found["main.snapshot"])
     kinds = {entry["kind"] for entry in main.story}
     assert kinds >= {"legacy", "page", "part", "account"} and any(entry.get("told_by") for entry in main.story)
-    assert main.waiting and {step for step, *_ in found["main.elements"]} >= {"F1", "F2", "F5l", "F5", "F5a", "F7", "F8"}
+    assert main.waiting and {step for step, *_ in found["main.elements"]} >= {"F1", "F2", "F5", "F5a", "F7", "F8"}
+    # A first sentence is a form only where it leaves words out, and no standing record here has room for one: a helper's two
+    # one-sentence pages had it before, so its bytes for them are pinned as they were drawn, with a second sentence given.
+    for name, attribution in (("draft", " (draft by Light, not yet accepted)"), ("beta", "")):
+        entry = next(entry for entry in main.story if entry["id"] == named[name])
+        assert mv._page_short(dict(entry, text=entry["text"] + " And more."), lead=True) == (
+            f"- {entry['label']}; {entry['period']}; page; memory_read(node_id='{entry['id']}'){attribution}"
+            f" (record opening, no lead)\n  {entry['text']}")
     assert found["main.fit.low.low"][3] and found["main.fit.nano.nano"][3] and found["child.fit.nano.nano"][3]  # tight frames
     assert not ChronicleStore(tmp_path).records(kinds=("telling",))
     got = digests(found)

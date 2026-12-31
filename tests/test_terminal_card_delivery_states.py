@@ -27,7 +27,7 @@ from ouroboros.terminal_projection import (
 from ouroboros.utils import append_jsonl
 from supervisor import events_chat_delivery as delivery
 from supervisor import terminal_delivery as td
-from tests._cancel_intents_shared import _LiveProc, _seed_llm_response  # noqa: F401 - autouse reaper
+from tests._cancel_intents_shared import _LiveProc, _reap_spawned_live_procs, _seed_llm_response  # noqa: F401 - autouse reaper
 from tests._cancel_intents_shared import qenv as _qenv
 
 # The fixture is requested by name as a test parameter, so it is re-bound through a
@@ -342,7 +342,7 @@ def test_pending_deadline_expiry_owes_the_salvage_before_its_terminal_row(host, 
     rows = _chat_rows(host.root)
     (card,) = _terminal_rows(host.root, "pending")
     assert rows.index(card) > rows.index(next(row for row in rows if row.get("text") == owed["text"]))
-    assert card["outcome_phase"] == "error"
+    assert card["outcome_phase"] == "cancelled"
 
 
 def test_no_debt_and_no_readiness_settles_nothing(tmp_path):

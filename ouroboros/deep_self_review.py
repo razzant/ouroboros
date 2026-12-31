@@ -44,7 +44,7 @@ from ouroboros.tools.review_helpers import (  # noqa: E402
     load_governance_doc,
 )
 from ouroboros.shell_parse import is_absolute_path_text  # noqa: E402
-from ouroboros.utils import emit_cognitive_operation_event, utc_now_iso  # noqa: E402
+from ouroboros.utils import emit_cognitive_operation_event, sha256_text, utc_now_iso  # noqa: E402
 from ouroboros.provider_models import legacy_openai_base, provider_for_model, provider_has_credentials  # noqa: E402
 from ouroboros.reviewer_slot_config import (  # noqa: E402
     ROUTE_KIND_API,
@@ -144,13 +144,10 @@ class SystemReviewAsk:
     def brief_section(self) -> str:
         """The caller's addition to the task text: its goal when it set one, then its
         questions numbered as asked; ``""`` when the call asked nothing of its own."""
-        parts = []
-        if self.goal.strip():
-            parts.append(f"The caller's goal for this review (beside the standing review above): {self.goal.strip()}")
+        goal = self.goal.strip()
+        intro = f"The caller's goal for this review (beside the standing review above): {goal}" if goal else ""
         questions = author_questions_block(self.author_questions, note="after your own questionnaire")
-        if questions:
-            parts.append(questions)
-        return "\n\n".join(parts)
+        return "\n\n".join(part for part in (intro, questions) if part)
 
 
 # ---------------------------------------------------------------------------
@@ -416,12 +413,10 @@ def _header_value(value: Any) -> str:
 def _delivery_incomplete(delivery: str, usage: Dict[str, Any]) -> str:
     """An interrupted report remains incomplete; measured reading coverage is
     a separate diagnostic and cannot make a finished report unfinished."""
-    if delivery == "native_tool_rounds":
-        reported = str(usage.get("native_incomplete") or "")
-        if reported == "required_source_coverage_incomplete":
-            reported = ""
-        return reported or "none"
-    return "unobserved"
+    if delivery != "native_tool_rounds":
+        return "unobserved"
+    reported = str(usage.get("native_incomplete") or "")
+    return "none" if reported in ("", "required_source_coverage_incomplete") else reported
 
 
 def _provenance_header(delivery: str, model: str, usage: Dict[str, Any], memory: Dict[str, Any],
@@ -578,16 +573,13 @@ def _retrieving_task(repo_dir: pathlib.Path, drive_root: pathlib.Path, *,
         try:
             if not full_path.is_file():
                 dispositions[rel_mem] = "missing"
-                continue
-            if full_path.stat().st_size > _MAX_FULL_REPO_FILE_BYTES:
+            elif full_path.stat().st_size > _MAX_FULL_REPO_FILE_BYTES:
                 dispositions[rel_mem] = "oversized"
-                continue
-            content = full_path.read_text(encoding="utf-8", errors="replace")
-            if not content.strip():
+            elif not (content := full_path.read_text(encoding="utf-8", errors="replace")).strip():
                 dispositions[rel_mem] = "empty"
-                continue
-            memory_parts.append(f"## FILE: drive/{rel_mem}\n{content}\n")
-            dispositions[rel_mem] = "inlined"
+            else:
+                memory_parts.append(f"## FILE: drive/{rel_mem}\n{content}\n")
+                dispositions[rel_mem] = "inlined"
         except Exception:
             dispositions[rel_mem] = "read_error"
             log.debug("memory whitelist entry unreadable: %s", rel_mem, exc_info=True)
@@ -678,17 +670,19 @@ def _run_retrieving_review(
     the caller's goal and questions, in the request's goal and the task text."""
     from dataclasses import asdict
 
-    from ouroboros.config import get_finalization_grace_sec
+    from ouroboros.config import get_finalization_grace_sec, review_model_uses_local
     from ouroboros.deadline_utils import review_operation_timeout_sec
     from ouroboros.observability import persist_call
-    from ouroboros.review_execution import ReviewAssignment, _review_route_executor
+    from ouroboros.review_execution import ReviewAssignment, ReviewRouteKind, _review_route_executor
     from ouroboros.review_native_episode import review_native_transcript_bound
+    from ouroboros.review_records import ReviewRequest, ReviewSlot, review_processing
     from ouroboros.review_session_preparation import first_start_closes_at, review_first_start_window
-    from ouroboros.review_substrate import ReviewRequest
     from ouroboros.reviewer_window import reviewer_window_binding
     from ouroboros.usage_accounting import UsageScope, current_usage_scope, usage_scope
 
     sendable = str(model or row.target_id)
+    local = not row.is_session and (row.use_local if row.use_local is not None else review_model_uses_local(sendable))
+    processing = review_processing(row, sendable, local)
     # Governance tiers use a layout hint derived from the route's window and
     # output reserve, converted to the tier builder's 4-chars/token scale.
     # Unknown windows use sizing fallback only; the hint never admits or stops
@@ -699,9 +693,6 @@ def _run_retrieving_review(
         usable_window_tokens=review_native_transcript_bound(
             sendable, output_reserve=_DEEP_MAX_OUTPUT_TOKENS, **reviewer_window_binding(row)) // 4,
         ask=ask)
-    policy = {"output_contract": _REPORT_CONTRACT, "native_data_root": str(drive_root)}
-    policy.update(native_required_sources=task_facts["required_sources"],
-                  native_required_sources_ref=required_sources_ref or {})
     request = ReviewRequest(
         surface="deep_self_review",
         goal=ask.effective_goal,
@@ -713,7 +704,9 @@ def _run_retrieving_review(
         # REAL runtime root (R5), readable by the reviewer's own tools; memory
         # coverage itself is the inline whitelist in the task (byte-exact,
         # disposition-disclosed) — never receipts.
-        policy=policy,
+        policy={"output_contract": _REPORT_CONTRACT, "native_data_root": str(drive_root),
+                "native_required_sources": task_facts["required_sources"],
+                "native_required_sources_ref": required_sources_ref or {}},
         deadline_at=deadline_at,
     )
     # The logical window: what truly bounds either retrieving delivery — an explicit review
@@ -725,19 +718,15 @@ def _run_retrieving_review(
     opened_at, calendar = time.monotonic(), {"deadline_at": deadline_at, "reserve_sec": get_finalization_grace_sec()}
     closes_at = first_start_closes_at(calendar)
     window = review_operation_timeout_sec(retrieves=True, **calendar)
-    from ouroboros.config import review_model_uses_local
-    from ouroboros.review_execution import ReviewRouteKind
-    from ouroboros.review_substrate import ReviewSlot
-
     slot = ReviewSlot(
         slot_id=row.slot_id, model=sendable, effort=row_effort(row),
         timeout_sec=window, max_tokens=_DEEP_MAX_OUTPUT_TOKENS,
         role_hint="deep self-reviewer",
-        use_local=not row.is_session and (row.use_local if row.use_local is not None else review_model_uses_local(sendable)),
+        use_local=local,
         route=ReviewRouteKind.AGENT_SESSION if row.is_session else ReviewRouteKind.API_CHAT,
         session_target=row.session_target, session_profile=row.profile_id,
         session_access=row.access if row.is_session else "", engine=row.engine if row.is_session else "",
-        subagent_id=row.subagent_id, processing_preference=row.processing_preference,
+        subagent_id=row.subagent_id, **processing,
     )
     from ouroboros.review_checking import wave_checking_source
     from ouroboros.observability import new_call_id
@@ -760,6 +749,7 @@ def _run_retrieving_review(
 
         executor = NativeToolRoundReviewExecutor(assignment, llm=llm)
     executor._logical_deadline_monotonic = None if window is None else opened_at + window
+    executor.progress_observer = emit_progress
     delivery = "agent_session" if row.is_session else "native_tool_rounds"
     emit_progress(
         f"Deep self-review via {delivery} on {sendable}: {_memory_line(task_facts['memory'])}, "
@@ -767,13 +757,35 @@ def _run_retrieving_review(
         + ("no logical window..." if window is None else f"window {window:.0f}s...")
     )
     prompt_ref: Dict[str, Any] = {}
+    from ouroboros.review_dispatch import review_operation_binding
+    from ouroboros.review_seat_outcome import keep_system_review_report, system_report_failure
+
+    binding = review_operation_binding(request, slot, assignment.call_id)
+    record_root = session_root if row.is_session else pathlib.Path(drive_root)
+    record_task = task_id or ("review" if row.is_session else "deep_self_review")
+    manifest = {"surface": "deep_self_review", "slot_id": slot.slot_id, "model": slot.model}
+    prompt_body = None
+
+    def keep_prompt():
+        nonlocal prompt_ref, prompt_body
+        if not prompt_ref:
+            if prompt_body is None:
+                prompt_body = {"request": asdict(request), "slot": asdict(slot), **executor.prompt_payload()}
+            prompt_ref = persist_call(record_root, task_id=record_task, call_id=f"{assignment.call_id}_prompt",
+                call_type="deep_self_review_prompt", payload=prompt_body, keep_raw=False if row.is_session else None,
+                manifest={**manifest, "review_operation_binding": binding, **({"session_prompt_sha256": sha256_text(sent)}
+                          if isinstance(sent := prompt_body.get("session_prompt"), str) else {})} if row.is_session else manifest)
+
+    def keep_response(message, usage, *, failed=False):
+        try:
+            return keep_system_review_report(persist_call, record_root, record_task, manifest, binding,
+                                             message, usage, session=row.is_session, prompt=keep_prompt, failed=failed)
+        except Exception:
+            log.debug("deep self-review response custody write failed", exc_info=True)
+            return None
+
     try:
-        prompt_ref = persist_call(
-            pathlib.Path(drive_root), task_id=task_id or "deep_self_review",
-            call_id=f"{assignment.call_id}_prompt", call_type="deep_self_review_prompt",
-            payload={"request": asdict(request), "slot": asdict(slot), **executor.prompt_payload()},
-            manifest={"surface": "deep_self_review", "slot_id": slot.slot_id, "model": slot.model},
-        )
+        keep_prompt()
     except Exception:
         log.debug("deep self-review prompt custody write failed", exc_info=True)
     scope = _review_usage_scope(current_usage_scope() or UsageScope(), request)
@@ -800,6 +812,8 @@ def _run_retrieving_review(
         # execution stays visible). BudgetExceeded is recorded, then propagates
         # to the agent's budget rail like every other budget refusal.
         custody = {**executor.failure_custody(), "deep_review_memory": memory}
+        if row.is_session and custody.get("delegated_run_id"):
+            keep_response(system_report_failure(exc), custody, failed=True)
         _record_execution(slot, custody, status="error", error=f"{type(exc).__name__}: {exc}", keep_on=usage_ctx)
         from ouroboros.triad_review import emit_review_execution_error
 
@@ -825,20 +839,6 @@ def _run_retrieving_review(
     text = str(attempt.raw_text or "")
     earlier = attempt.message.get("earlier_assistant_output") or {}
 
-    def keep_response() -> Any:
-        try:
-            from ouroboros.anthropic_native_custody import public_custody_projection
-
-            return persist_call(
-                pathlib.Path(drive_root), task_id=task_id or "deep_self_review",
-                call_id=f"{assignment.call_id}_response", call_type="deep_self_review_response",
-                payload={"message": public_custody_projection(attempt.message), "usage": usage},
-                manifest={"surface": "deep_self_review", "slot_id": slot.slot_id, "model": slot.model},
-            )
-        except Exception:
-            log.debug("deep self-review response custody write failed", exc_info=True)
-            return None
-
     if not text.strip():
         # An empty product is an ERROR row in «Выполняется как» — never recorded as a responded review. A report the
         # engine never served whole keeps its earlier report addressable as evidence, never as the report.
@@ -849,10 +849,11 @@ def _run_retrieving_review(
         from ouroboros.triad_review import emit_review_execution_error
 
         emit_review_execution_error(usage_ctx, assignment, error, usage=usage, prompt_ref=prompt_ref)
+        response_ref = keep_response(attempt.message, usage, failed=True) if row.is_session or gap else None
         if gap:
             from ouroboros.review_verdict_extraction import earlier_session_report_hint
 
-            hint = earlier_session_report_hint(keep_response() if earlier.get("text") else None,
+            hint = earlier_session_report_hint(response_ref if earlier.get("text") else None,
                                                gap=str(earlier.get("unavailable") or earlier.get("unknown") or ""))
             return _failed(f"⚠️ Deep self-review: {error}.{hint}", reason_code="deep_self_review_error", usage=usage,
                            phrase=fixed_source("deep_self_review_error", 1), details=error)
@@ -882,7 +883,7 @@ def _run_retrieving_review(
         coverage = {source["path"]: ("delivered_inline" if source.get("coverage_basis") == "delivered_inline"
                                     else "unobserved") for source in task_facts["required_sources"]}
     _record_execution(slot, usage, status="responded", keep_on=usage_ctx)
-    response_ref = keep_response()
+    response_ref = keep_response(attempt.message, usage)
     if not usage.get("capability_delta"):
         usage.pop("capability_delta", None)  # an empty list is not a disclosure
     # A family or context request names no model that ran: what ran stays unreported until the engine observes it.

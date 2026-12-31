@@ -8,14 +8,14 @@
   {
     "id": "test_degraded_outcomes_render_with_typed_severity",
     "path": "web/modules/log_events.js",
-    "kind": "contains",
-    "value": "const presentation = taskPresentation(terminal || outcome === 'error' ? outcome : 'working',"
+    "kind": "regex",
+    "value": "const failed = FELL_SHORT\\.includes\\(outcome\\) \\|\\| outcome === ARTIFACT_FAILURE_CAUSE;[^\\n]*\\n\\s*const presentation = taskPresentation\\(terminal \\|\\| failed \\? taskTerminalPhase\\(evt\\) : 'working',"
   },
   {
     "id": "test_degraded_outcomes_render_with_typed_severity",
     "path": "web/modules/log_events.js",
     "kind": "contains",
-    "value": "((lifecycle === 'failed' && !deliveredAnswerCause(record) || execution === 'failed') && !unanswered)\n        || (execution === 'infra_failed' && !deliveredAnswerCause(record))"
+    "value": "const delivered = Boolean(deliveredAnswerCause(record));  // only the lifecycle and infrastructure legs yield to it\n    if (execution === 'failed' || (!delivered && (lifecycle === 'failed' || execution === 'infra_failed'))) {\n        return ending ? 'cancelled' : 'cut';"
   },
   {
     "id": "test_degraded_outcomes_render_with_typed_severity",
@@ -88,12 +88,6 @@
     "path": "web/modules/chat.js",
     "kind": "contains",
     "value": "withRemoteActivity(() => updateLiveCardFromLogEvent({ ...rowReceipts.complete(evt), _live_tool_frame: !evt._historical }));"
-  },
-  {
-    "id": "test_chat_progress_updates_route_into_live_card",
-    "path": "web/modules/chat.js",
-    "kind": "contains",
-    "value": "hideTypingIndicatorOnly();"
   },
   {
     "id": "test_chat_progress_updates_route_into_live_card",
@@ -495,7 +489,7 @@
     "id": "test_live_card_timeline_body_renders_markdown",
     "path": "web/modules/chat_activity.js",
     "kind": "regex",
-    "value": "plainBody\\s*\\?\\s*escapeHtml\\(displayBody\\)\\s*:\\s*markdownPart\\(item, 'body', displayBody\\)"
+    "value": "plainBody\\s*\\?\\s*escapeHtml\\(displayBody\\)\\s*:\\s*markdownPart\\(line, 'body', displayBody\\)"
   },
   {
     "id": "test_live_card_timeline_headline_renders_markdown_for_progress",
@@ -507,7 +501,7 @@
     "id": "test_live_card_timeline_headline_renders_markdown_for_progress",
     "path": "web/modules/chat_activity.js",
     "kind": "contains",
-    "value": "richTitle ? markdownPart(item, 'title', displayHeadline) : escapeHtml(displayHeadline)"
+    "value": "richTitle ? markdownPart(line, 'title', displayHeadline) : escapeHtml(displayHeadline)"
   },
   {
     "id": "test_live_card_timeline_headline_renders_markdown_for_progress",
@@ -531,7 +525,7 @@
     "id": "test_chat_history_replays_failed_task_summaries",
     "path": "web/modules/chat.js",
     "kind": "contains",
-    "value": "else appendTaskSummaryToLiveCard(msg, { suppressDomInsert: true });"
+    "value": "else appendTaskSummaryToLiveCard(msg);"
   },
   {
     "id": "test_chat_history_replays_task_summaries_into_live_cards",
@@ -975,7 +969,7 @@
     "id": "test_history_replay_preserves_failed_task_summary_phase",
     "path": "web/modules/log_events.js",
     "kind": "contains",
-    "value": "terminal || outcome === 'error' ? outcome : 'working'"
+    "value": "terminal || failed ? taskTerminalPhase(evt) : 'working'"
   },
   {
     "id": "test_chat_messages_rows_keep_height_no_flex_shrink",
@@ -1083,7 +1077,7 @@
     "id": "test_inflight_keyed_final_scoped_conclusion",
     "path": "web/modules/chat.js",
     "kind": "contains",
-    "value": "if (finished?.clientMessageId) {"
+    "value": "if (finished?.clientMessageId) pendingSubmissions.delete(finished.clientMessageId);"
   },
   {
     "id": "test_inflight_history_annotation_retires_pending",
@@ -1125,11 +1119,11 @@
     "id": "test_inflight_queue_eviction_retires_pending",
     "path": "web/modules/chat.js",
     "kind": "contains",
-    "value": "markPendingDropped(cid);"
+    "value": "ownerSends.dropped(cid);"
   },
   {
     "id": "test_inflight_queue_eviction_retires_pending",
-    "path": "web/modules/chat.js",
+    "path": "web/modules/chat_send_receipts.js",
     "kind": "contains",
     "value": "Not delivered — send again"
   },

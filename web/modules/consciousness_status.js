@@ -16,7 +16,7 @@
  * list material and gestures (room_work.js): it hangs under the bar's capsules; an outside press, Escape or focus leaving
  * it close it. The facts are the `/api/state` snapshot the room already reads.
  */
-import { coverageText, headlineView, wakeGroupEmpty, wakeGroupTitle, wakeOutcomeDetail } from './consciousness_dashboard.js';
+import { coverageText, headlineView, wakeGroupEmpty, wakeGroupTitle, composedDetail } from './consciousness_dashboard.js';
 import { switchActionWords, switchReadingWords, turnConsciousness } from './consciousness_switch.js';
 import { failureText, normalizeConsciousness, readConsciousness, readPlaces } from './consciousness_api.js';
 import { allowanceText, clockText, consciousnessMark, costsMove, deadlineWords, splitWakes, wakePhaseText } from './consciousness_words.js';
@@ -71,7 +71,7 @@ export function activityConsciousnessHtml(data, { canTurn = false, canOpen = fal
     const bg = normalizeConsciousness(data?.bg_consciousness_state, { enabled: data?.bg_consciousness_enabled });
     const on = bg.enabled;
     const position = bg.position || (on === null ? 'Consciousness state unavailable' : on ? 'enabled' : 'disabled');
-    const outcome = wakeOutcomeDetail(bg);
+    const outcome = composedDetail(bg);
     const detail = (outcome?.text ?? bg.detail).replace(/\.$/, '');
     const inert = (value) => `<span data-i18n-skip>${esc(value)}</span>`;
     const label = (value) => value ? `<span>${esc(value)}</span>` : '';
@@ -313,7 +313,7 @@ export function createConsciousnessStatus({ bar, ws = null, openDashboardTab = n
                     door.type = 'button';
                     door.setAttribute('aria-label', doorName(row));
                     door.append(time, text, outcome);
-                    door.addEventListener('click', () => { close({ restoreFocus: false }); openTask(row.taskId); });
+                    door.addEventListener('click', () => { close({ restoreFocus: false }); openTask(row.taskId, undefined, door); });
                     item.append(door);
                     return item;
                 }

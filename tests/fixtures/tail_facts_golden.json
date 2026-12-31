@@ -1,0 +1,1185 @@
+{
+ "version": 17,
+ "rows": [
+  {
+   "name": "my human's words in Main",
+   "row": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:00+00:00",
+    "direction": "in",
+    "text": "Ship it",
+    "source": "web",
+    "client_message_id": "m1"
+   },
+   "meta": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:00+00:00",
+    "direction": "in",
+    "client_message_id": "m1",
+    "source": "web",
+    "text_chars": 7,
+    "text_sha256": "2c8d1fbaf0f6d4624aec53356e2fdec79a3dfe8ffb13d8ab9c2f82438fbe421f",
+    "source_keys": [
+     [
+      1,
+      "",
+      "",
+      "2c8d1fbaf0f6d4624aec53356e2fdec79a3dfe8ffb13d8ab9c2f82438fbe421f"
+     ],
+     [
+      1,
+      "",
+      "2026-12-26T10:00:00+00:00",
+      "2c8d1fbaf0f6d4624aec53356e2fdec79a3dfe8ffb13d8ab9c2f82438fbe421f"
+     ],
+     [
+      1,
+      "m1",
+      "",
+      "2c8d1fbaf0f6d4624aec53356e2fdec79a3dfe8ffb13d8ab9c2f82438fbe421f"
+     ],
+     [
+      1,
+      "m1",
+      "2026-12-26T10:00:00+00:00",
+      "2c8d1fbaf0f6d4624aec53356e2fdec79a3dfe8ffb13d8ab9c2f82438fbe421f"
+     ],
+     [
+      1,
+      "m1",
+      "2026-12-26T10:00:00+00:00",
+      "2c8d1fbaf0f6d4624aec53356e2fdec79a3dfe8ffb13d8ab9c2f82438fbe421f",
+      "71dda4f596bc1ed560deb04a0687fbf61e1ce191255c75ca0302c1e7810d5217"
+     ]
+    ]
+   },
+   "terminal": null
+  },
+  {
+   "name": "words through the API door",
+   "row": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:01+00:00",
+    "direction": "in",
+    "text": "Ship it",
+    "client_message_id": "m2",
+    "client_surface": {
+     "channel": "api_command",
+     "ua": "a script"
+    }
+   },
+   "meta": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:01+00:00",
+    "direction": "in",
+    "client_message_id": "m2",
+    "text_chars": 7,
+    "client_surface": {
+     "channel": "api_command"
+    },
+    "text_sha256": "2c8d1fbaf0f6d4624aec53356e2fdec79a3dfe8ffb13d8ab9c2f82438fbe421f",
+    "source_keys": [
+     [
+      1,
+      "",
+      "",
+      "2c8d1fbaf0f6d4624aec53356e2fdec79a3dfe8ffb13d8ab9c2f82438fbe421f"
+     ],
+     [
+      1,
+      "",
+      "2026-12-26T10:00:01+00:00",
+      "2c8d1fbaf0f6d4624aec53356e2fdec79a3dfe8ffb13d8ab9c2f82438fbe421f"
+     ],
+     [
+      1,
+      "m2",
+      "",
+      "2c8d1fbaf0f6d4624aec53356e2fdec79a3dfe8ffb13d8ab9c2f82438fbe421f"
+     ],
+     [
+      1,
+      "m2",
+      "2026-12-26T10:00:01+00:00",
+      "2c8d1fbaf0f6d4624aec53356e2fdec79a3dfe8ffb13d8ab9c2f82438fbe421f"
+     ],
+     [
+      1,
+      "m2",
+      "2026-12-26T10:00:01+00:00",
+      "2c8d1fbaf0f6d4624aec53356e2fdec79a3dfe8ffb13d8ab9c2f82438fbe421f",
+      "37e9ef8306d4870ee0bb96a2953e2c90dd1f5950d933fbbf4c17e1bc012c0985"
+     ]
+    ]
+   },
+   "terminal": null
+  },
+  {
+   "name": "a web echo the host stamped",
+   "row": {
+    "chat_id": 7,
+    "ts": "2026-12-26T10:00:02+00:00",
+    "direction": "in",
+    "text": "From the Project",
+    "kind": "room_echo",
+    "source": "web"
+   },
+   "meta": {
+    "chat_id": 7,
+    "ts": "2026-12-26T10:00:02+00:00",
+    "kind": "room_echo",
+    "direction": "in",
+    "source": "web",
+    "text_chars": 16,
+    "text_sha256": "e9c3bb3d2c2a2d1dd34537b71c91b91f29244796bdc2c68f2927b328bed567ac",
+    "source_keys": [
+     [
+      7,
+      "",
+      "",
+      "e9c3bb3d2c2a2d1dd34537b71c91b91f29244796bdc2c68f2927b328bed567ac"
+     ],
+     [
+      7,
+      "",
+      "2026-12-26T10:00:02+00:00",
+      "e9c3bb3d2c2a2d1dd34537b71c91b91f29244796bdc2c68f2927b328bed567ac"
+     ],
+     [
+      7,
+      "",
+      "2026-12-26T10:00:02+00:00",
+      "e9c3bb3d2c2a2d1dd34537b71c91b91f29244796bdc2c68f2927b328bed567ac",
+      "04e08ee11c4db301bd0310c1e1508bb1a1f01120d369b6d2ae18c7afd93d02d2"
+     ]
+    ]
+   },
+   "terminal": null
+  },
+  {
+   "name": "a Reply from the bundled bridge",
+   "row": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:03+00:00",
+    "direction": "in",
+    "text": "Yes",
+    "source": "telegram",
+    "reply_to": {
+     "address": "row:1@2026-12-26T09:00:00+00:00#0123456789ab",
+     "chat_id": 1,
+     "task_id": "t0",
+     "telegram_room_chat_id": 7,
+     "text": "left out"
+    }
+   },
+   "meta": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:03+00:00",
+    "direction": "in",
+    "source": "telegram",
+    "text_chars": 3,
+    "reply_to": {
+     "address": "row:1@2026-12-26T09:00:00+00:00#0123456789ab",
+     "chat_id": 1,
+     "task_id": "t0",
+     "telegram_room_chat_id": 7
+    },
+    "text_sha256": "85a39ab345d672ff8ca9b9c6876f3adcacf45ee7c1e2dbd2408fd338bd55e07e",
+    "source_keys": [
+     [
+      1,
+      "",
+      "",
+      "85a39ab345d672ff8ca9b9c6876f3adcacf45ee7c1e2dbd2408fd338bd55e07e"
+     ],
+     [
+      1,
+      "",
+      "2026-12-26T10:00:03+00:00",
+      "85a39ab345d672ff8ca9b9c6876f3adcacf45ee7c1e2dbd2408fd338bd55e07e"
+     ],
+     [
+      1,
+      "",
+      "2026-12-26T10:00:03+00:00",
+      "85a39ab345d672ff8ca9b9c6876f3adcacf45ee7c1e2dbd2408fd338bd55e07e",
+      "072faa85642573c996ec9cc0ed9bfbc710f5d913d1414cfd6e394d2da2fd92a4"
+     ]
+    ]
+   },
+   "terminal": null
+  },
+  {
+   "name": "a person in a connected place",
+   "row": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:04+00:00",
+    "direction": "in",
+    "text": "Hello",
+    "source": "slack",
+    "transport": {
+     "provider": "slack",
+     "account_id": "T1",
+     "conversation_id": "C1",
+     "thread_id": "",
+     "conversation": {
+      "title": "ops",
+      "is_im": false,
+      "visibility": "private",
+      "thread_history": [
+       "left out"
+      ]
+     },
+     "actor": {
+      "display_name": "Ann",
+      "platform_actor_id": "U1",
+      "kind": "human",
+      "authenticated": true,
+      "is_bot": false,
+      "avatar": "left out"
+     },
+     "message": {
+      "message_id": "100.1",
+      "text": "left out"
+     }
+    }
+   },
+   "meta": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:04+00:00",
+    "direction": "in",
+    "source": "slack",
+    "transport": {
+     "provider": "slack",
+     "account_id": "T1",
+     "conversation_id": "C1",
+     "thread_id": "",
+     "conversation": {
+      "title": "ops",
+      "is_im": false,
+      "visibility": "private"
+     },
+     "actor": {
+      "display_name": "Ann",
+      "platform_actor_id": "U1",
+      "kind": "human",
+      "authenticated": true,
+      "is_bot": false
+     },
+     "message": {
+      "message_id": "100.1"
+     }
+    },
+    "text_chars": 5,
+    "text_sha256": "185f8db32271fe25f561a6fc938b2e264306ec304eda518007d1764826381969",
+    "source_keys": [
+     [
+      1,
+      "",
+      "",
+      "185f8db32271fe25f561a6fc938b2e264306ec304eda518007d1764826381969"
+     ],
+     [
+      1,
+      "",
+      "2026-12-26T10:00:04+00:00",
+      "185f8db32271fe25f561a6fc938b2e264306ec304eda518007d1764826381969"
+     ],
+     [
+      1,
+      "",
+      "2026-12-26T10:00:04+00:00",
+      "185f8db32271fe25f561a6fc938b2e264306ec304eda518007d1764826381969",
+      "4bb6ff2e9398fcdf450ccea7a962bb90fc439f308e8afab1576d4373117465a2"
+     ]
+    ]
+   },
+   "terminal": null
+  },
+  {
+   "name": "words a person forwarded",
+   "row": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:05+00:00",
+    "direction": "in",
+    "text": "Hello",
+    "source": "slack",
+    "transport": {
+     "provider": "slack",
+     "account_id": "T1",
+     "conversation_id": "C1",
+     "thread_id": "",
+     "conversation": {
+      "title": "ops",
+      "is_im": false,
+      "visibility": "private",
+      "thread_history": [
+       "left out"
+      ]
+     },
+     "actor": {
+      "display_name": "Ann",
+      "platform_actor_id": "U1",
+      "kind": "human"
+     },
+     "message": {
+      "message_id": "100.2",
+      "forward_origin": {
+       "name": "Bob"
+      }
+     }
+    }
+   },
+   "meta": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:05+00:00",
+    "direction": "in",
+    "source": "slack",
+    "transport": {
+     "provider": "slack",
+     "account_id": "T1",
+     "conversation_id": "C1",
+     "thread_id": "",
+     "conversation": {
+      "title": "ops",
+      "is_im": false,
+      "visibility": "private"
+     },
+     "actor": {
+      "display_name": "Ann",
+      "platform_actor_id": "U1",
+      "kind": "human"
+     },
+     "message": {
+      "message_id": "100.2",
+      "forward_origin": {
+       "name": "Bob"
+      }
+     }
+    },
+    "text_chars": 5,
+    "text_sha256": "185f8db32271fe25f561a6fc938b2e264306ec304eda518007d1764826381969",
+    "source_keys": [
+     [
+      1,
+      "",
+      "",
+      "185f8db32271fe25f561a6fc938b2e264306ec304eda518007d1764826381969"
+     ],
+     [
+      1,
+      "",
+      "2026-12-26T10:00:05+00:00",
+      "185f8db32271fe25f561a6fc938b2e264306ec304eda518007d1764826381969"
+     ],
+     [
+      1,
+      "",
+      "2026-12-26T10:00:05+00:00",
+      "185f8db32271fe25f561a6fc938b2e264306ec304eda518007d1764826381969",
+      "1e38a00b7be522aed4060e5eca82050a16cecb6c9c5648ed7a012987a6b350f5"
+     ]
+    ]
+   },
+   "terminal": null
+  },
+  {
+   "name": "a machine in a connected place",
+   "row": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:06+00:00",
+    "direction": "in",
+    "text": "Build failed",
+    "source": "slack",
+    "transport": {
+     "provider": "slack",
+     "account_id": "T1",
+     "conversation_id": "C1",
+     "thread_id": "",
+     "conversation": {
+      "title": "ops",
+      "is_im": false,
+      "visibility": "private",
+      "thread_history": [
+       "left out"
+      ]
+     },
+     "actor": {
+      "display_name": "CI",
+      "id": "B1",
+      "origin": "machine",
+      "is_bot": true
+     }
+    }
+   },
+   "meta": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:06+00:00",
+    "direction": "in",
+    "source": "slack",
+    "transport": {
+     "provider": "slack",
+     "account_id": "T1",
+     "conversation_id": "C1",
+     "thread_id": "",
+     "conversation": {
+      "title": "ops",
+      "is_im": false,
+      "visibility": "private"
+     },
+     "actor": {
+      "display_name": "CI",
+      "id": "B1",
+      "is_bot": true,
+      "origin": "machine"
+     }
+    },
+    "text_chars": 12,
+    "text_sha256": "5bbaec596a8363e28a2efcd577ca4030ad239090cdfa2cfd56c6404d224bf126",
+    "source_keys": [
+     [
+      1,
+      "",
+      "",
+      "5bbaec596a8363e28a2efcd577ca4030ad239090cdfa2cfd56c6404d224bf126"
+     ],
+     [
+      1,
+      "",
+      "2026-12-26T10:00:06+00:00",
+      "5bbaec596a8363e28a2efcd577ca4030ad239090cdfa2cfd56c6404d224bf126"
+     ],
+     [
+      1,
+      "",
+      "2026-12-26T10:00:06+00:00",
+      "5bbaec596a8363e28a2efcd577ca4030ad239090cdfa2cfd56c6404d224bf126",
+      "5f472c051c501a29b9bb97b420219ac771b9b077ba7d71657c31b8db9b05fdbc"
+     ]
+    ]
+   },
+   "terminal": null
+  },
+  {
+   "name": "a wordless reaction",
+   "row": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:07+00:00",
+    "direction": "in",
+    "text": "",
+    "source": "slack",
+    "transport": {
+     "provider": "slack",
+     "account_id": "T1",
+     "conversation_id": "C1",
+     "thread_id": "",
+     "conversation": {
+      "title": "ops",
+      "is_im": false,
+      "visibility": "private",
+      "thread_history": [
+       "left out"
+      ]
+     },
+     "actor": {
+      "display_name": "Ann",
+      "platform_actor_id": "U1",
+      "kind": "human"
+     },
+     "message": {
+      "message_id": "100.3",
+      "reaction": {
+       "emoji": "thumbsup",
+       "target": {
+        "message_id": "100.1"
+       }
+      }
+     }
+    }
+   },
+   "meta": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:07+00:00",
+    "direction": "in",
+    "source": "slack",
+    "transport": {
+     "provider": "slack",
+     "account_id": "T1",
+     "conversation_id": "C1",
+     "thread_id": "",
+     "conversation": {
+      "title": "ops",
+      "is_im": false,
+      "visibility": "private"
+     },
+     "actor": {
+      "display_name": "Ann",
+      "platform_actor_id": "U1",
+      "kind": "human"
+     },
+     "message": {
+      "reaction": {
+       "emoji": "thumbsup",
+       "target": {
+        "message_id": "100.1"
+       }
+      },
+      "message_id": "100.3"
+     }
+    },
+    "text_chars": 0,
+    "text_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "source_keys": [
+     [
+      1,
+      "",
+      "",
+      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+     ],
+     [
+      1,
+      "",
+      "2026-12-26T10:00:07+00:00",
+      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+     ],
+     [
+      1,
+      "",
+      "2026-12-26T10:00:07+00:00",
+      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "7206f50efac800552187f1c1eea27062b5dda7625218efc1362bd9487bd1fcdd"
+     ]
+    ]
+   },
+   "terminal": null
+  },
+  {
+   "name": "my message delivered to a place",
+   "row": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:08+00:00",
+    "direction": "out",
+    "type": "presence_delivery",
+    "text": "Done",
+    "task_id": "t1",
+    "transport": {
+     "provider": "slack",
+     "account_id": "T1",
+     "conversation_id": "C1",
+     "thread_id": "",
+     "conversation": {
+      "title": "ops",
+      "is_im": false,
+      "visibility": "private",
+      "thread_history": [
+       "left out"
+      ]
+     },
+     "identity": {
+      "sends_as": "me"
+     },
+     "delivery": {
+      "state": "delivered",
+      "detail": "left out"
+     },
+     "origin": {
+      "kind": "task",
+      "task_id": "t1"
+     }
+    }
+   },
+   "meta": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:08+00:00",
+    "type": "presence_delivery",
+    "direction": "out",
+    "task_id": "t1",
+    "transport": {
+     "provider": "slack",
+     "account_id": "T1",
+     "conversation_id": "C1",
+     "thread_id": "",
+     "conversation": {
+      "title": "ops",
+      "is_im": false,
+      "visibility": "private"
+     },
+     "identity": {
+      "sends_as": "me"
+     },
+     "delivery": {
+      "state": "delivered"
+     },
+     "origin": {
+      "kind": "task",
+      "task_id": "t1"
+     }
+    },
+    "text_chars": 4
+   },
+   "terminal": null
+  },
+  {
+   "name": "an agent's note",
+   "row": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:09+00:00",
+    "direction": "in",
+    "text": "Agent note received",
+    "client_message_id": "n1",
+    "declared_author": {
+     "kind": "agent",
+     "label": "Claude Code",
+     "basis": "self_declared"
+    },
+    "system_type": "agent_note_received",
+    "agent_note_text": "The build is green again"
+   },
+   "meta": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:09+00:00",
+    "direction": "in",
+    "client_message_id": "n1",
+    "declared_author": {
+     "kind": "agent",
+     "label": "Claude Code",
+     "basis": "self_declared"
+    },
+    "text_chars": 24,
+    "text_sha256": "95cb0f0e2bad6537a381283dcde10857e1b7b3cb070baedebe3504466b739b3b"
+   },
+   "terminal": null
+  },
+  {
+   "name": "a Project's notice",
+   "row": {
+    "chat_id": 7,
+    "ts": "2026-12-26T10:00:10+00:00",
+    "direction": "system",
+    "role": "system",
+    "type": "project_notice",
+    "source": "weather",
+    "client_message_id": "project-notice:1",
+    "text": "Notice · weather"
+   },
+   "meta": {
+    "chat_id": 7,
+    "ts": "2026-12-26T10:00:10+00:00",
+    "type": "project_notice",
+    "direction": "system",
+    "role": "system",
+    "client_message_id": "project-notice:1",
+    "source": "weather",
+    "text_chars": 0
+   },
+   "terminal": null
+  },
+  {
+   "name": "a card kept as a row",
+   "row": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:11+00:00",
+    "direction": "out",
+    "role": "system",
+    "card_row": true,
+    "card_row_id": "c1",
+    "text": "Card"
+   },
+   "meta": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:11+00:00",
+    "direction": "out",
+    "role": "system",
+    "card_row": true,
+    "text_chars": 4
+   },
+   "terminal": null
+  },
+  {
+   "name": "an answered question",
+   "row": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:12+00:00",
+    "direction": "system",
+    "type": "quiz_answer",
+    "text": "",
+    "client_message_id": "q1",
+    "quiz": {
+     "quiz_id": "q1",
+     "state": "answered",
+     "question": "Which?",
+     "options": [
+      {
+       "label": "A"
+      },
+      {
+       "label": "B"
+      }
+     ],
+     "answered_index": 0,
+     "comment": "but only today"
+    },
+    "source": "owner_quiz_answer"
+   },
+   "meta": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:12+00:00",
+    "type": "quiz_answer",
+    "direction": "system",
+    "client_message_id": "q1",
+    "source": "owner_quiz_answer",
+    "text_chars": 0,
+    "source_keys": [
+     [
+      1,
+      "q1",
+      "",
+      "2fc21f280068c6109188792eeabc786aeb7ef7dc569df3a5111c30760293e987"
+     ],
+     [
+      1,
+      "q1",
+      "2026-12-26T10:00:12+00:00",
+      "2fc21f280068c6109188792eeabc786aeb7ef7dc569df3a5111c30760293e987"
+     ],
+     [
+      1,
+      "q1",
+      "2026-12-26T10:00:12+00:00",
+      "2fc21f280068c6109188792eeabc786aeb7ef7dc569df3a5111c30760293e987",
+      "9825ebe07f52514e4c725b22dc01fdff2cfd84a4cd7dd159cc388c9f37c000a6"
+     ]
+    ]
+   },
+   "terminal": null
+  },
+  {
+   "name": "a question my human closed",
+   "row": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:13+00:00",
+    "direction": "system",
+    "type": "quiz_closed",
+    "text": "",
+    "quiz": {
+     "quiz_id": "q2",
+     "closed_actor": "owner"
+    }
+   },
+   "meta": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:13+00:00",
+    "type": "quiz_closed",
+    "direction": "system",
+    "text_chars": 0,
+    "quiz": {
+     "closed_actor": "owner"
+    }
+   },
+   "terminal": null
+  },
+  {
+   "name": "a form for a secret",
+   "row": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:14+00:00",
+    "direction": "system",
+    "type": "quiz",
+    "text": "",
+    "quiz": {
+     "secret_request": {
+      "plugin_name": "mail",
+      "reason": "left out"
+     },
+     "secret_outcome": {
+      "event": "saved",
+      "pluginName": "mail",
+      "fields": [
+       "token"
+      ],
+      "value": "left out"
+     }
+    }
+   },
+   "meta": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:14+00:00",
+    "type": "quiz",
+    "direction": "system",
+    "text_chars": 0,
+    "quiz": {
+     "secret_request": {
+      "plugin_name": "mail"
+     },
+     "secret_outcome": {
+      "event": "saved",
+      "pluginName": "mail",
+      "fields": [
+       "token"
+      ]
+     }
+    }
+   },
+   "terminal": null
+  },
+  {
+   "name": "a private contact's row",
+   "row": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:15+00:00",
+    "direction": "system",
+    "type": "quiz",
+    "text": "May I?",
+    "presence_contact": {
+     "binding": "b1"
+    }
+   },
+   "meta": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:15+00:00",
+    "type": "quiz",
+    "direction": "system",
+    "text_chars": 6,
+    "presence_contact": {
+     "binding": "b1"
+    }
+   },
+   "terminal": null
+  },
+  {
+   "name": "a finished root's own sentence",
+   "row": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:16+00:00",
+    "direction": "system",
+    "type": "task_summary",
+    "task_id": "t2",
+    "root_task_id": "t2",
+    "status": "completed",
+    "text": "Finished",
+    "wake_silent": true,
+    "wake_summary": "I fixed the build.",
+    "wake_summary_own": true,
+    "fold_read": true,
+    "terminal_time": {
+     "attempt": {
+      "task_id": "t2",
+      "task_attempt": 2
+     }
+    }
+   },
+   "meta": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:16+00:00",
+    "type": "task_summary",
+    "direction": "system",
+    "task_id": "t2",
+    "root_task_id": "t2",
+    "status": "completed",
+    "wake_summary": "I fixed the build.",
+    "fold_read": true,
+    "wake_summary_own": true,
+    "text_chars": 8,
+    "quiet_finish": true,
+    "finish_attempt": 2
+   },
+   "terminal": "completed"
+  },
+  {
+   "name": "a schedule's report",
+   "row": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:17+00:00",
+    "direction": "system",
+    "type": "task_summary",
+    "task_id": "t3",
+    "status": "completed",
+    "schedule_report_only": true,
+    "text": "Report"
+   },
+   "meta": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:17+00:00",
+    "type": "task_summary",
+    "schedule_report_only": true,
+    "direction": "system",
+    "task_id": "t3",
+    "status": "completed",
+    "text_chars": 6
+   },
+   "terminal": "completed"
+  },
+  {
+   "name": "a Main reply of a Project's work",
+   "row": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:18+00:00",
+    "direction": "out",
+    "task_id": "t4",
+    "root_task_id": "t4",
+    "logical_room_chat_id": 1,
+    "text": "Here it is",
+    "terminal_origin": "model",
+    "task_terminal_status": "completed"
+   },
+   "meta": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:18+00:00",
+    "logical_room_chat_id": 1,
+    "direction": "out",
+    "task_id": "t4",
+    "root_task_id": "t4",
+    "terminal_origin": "model",
+    "text_chars": 10
+   },
+   "terminal": "completed"
+  },
+  {
+   "name": "a helper's own report",
+   "row": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:19+00:00",
+    "direction": "out",
+    "task_id": "t5",
+    "parent_task_id": "t4",
+    "root_task_id": "t4",
+    "delegation_role": "subagent",
+    "terminal_origin": "model",
+    "text": "My part is done"
+   },
+   "meta": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:19+00:00",
+    "direction": "out",
+    "task_id": "t5",
+    "parent_task_id": "t4",
+    "root_task_id": "t4",
+    "delegation_role": "subagent",
+    "terminal_origin": "model",
+    "text_chars": 15
+   },
+   "terminal": null
+  },
+  {
+   "name": "a final answer still being written",
+   "row": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:20+00:00",
+    "direction": "out",
+    "task_id": "t6",
+    "task_phase": "finalizing",
+    "text": "Almost"
+   },
+   "meta": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:20+00:00",
+    "direction": "out",
+    "task_id": "t6",
+    "text_chars": 6
+   },
+   "terminal": ""
+  },
+  {
+   "name": "a later version of words in a call",
+   "row": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:21+00:00",
+    "direction": "out",
+    "source": "live_call",
+    "text": "Hello again",
+    "version_of": {
+     "address": "row:1@2026-12-26T09:59:00+00:00#abcdefabcdef",
+     "version": 2
+    }
+   },
+   "meta": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:21+00:00",
+    "direction": "out",
+    "source": "live_call",
+    "text_chars": 11,
+    "version_of": {
+     "address": "row:1@2026-12-26T09:59:00+00:00#abcdefabcdef"
+    }
+   },
+   "terminal": null
+  },
+  {
+   "name": "a closed Project's page",
+   "row": {
+    "chat_id": 7,
+    "ts": "2026-12-26T10:00:22+00:00",
+    "direction": "system",
+    "type": "project_closure",
+    "delivery_id": "d1",
+    "text": "Closed"
+   },
+   "meta": {
+    "chat_id": 7,
+    "ts": "2026-12-26T10:00:22+00:00",
+    "type": "project_closure",
+    "direction": "system",
+    "text_chars": 6,
+    "delivery_id": "d1"
+   },
+   "terminal": null
+  },
+  {
+   "name": "a task row with every host fact",
+   "row": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:23+00:00",
+    "direction": "system",
+    "type": "task_summary",
+    "task_id": "t7",
+    "parent_task_id": "t1",
+    "root_task_id": "t1",
+    "subagent_task_id": "t7",
+    "subagent_role": "critic",
+    "delegation_role": "subagent",
+    "initiator": "owner",
+    "summary_kind": "host_task_facts",
+    "status": "failed",
+    "outcome": "failed",
+    "outcome_phase": "final",
+    "reason_code": "budget",
+    "outcome_final": true,
+    "outcome_authority": "host",
+    "result_ref": {
+     "task_id": "t7"
+    },
+    "host_fact": {
+     "kind": "restart"
+    },
+    "source_order": 3,
+    "read_spans": [
+     [
+      "1",
+      10,
+      20
+     ]
+    ],
+    "text": "Stopped",
+    "review_projection": {
+     "left": "out"
+    }
+   },
+   "meta": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:23+00:00",
+    "type": "task_summary",
+    "direction": "system",
+    "task_id": "t7",
+    "parent_task_id": "t1",
+    "root_task_id": "t1",
+    "subagent_task_id": "t7",
+    "delegation_role": "subagent",
+    "subagent_role": "critic",
+    "initiator": "owner",
+    "summary_kind": "host_task_facts",
+    "status": "failed",
+    "outcome": "failed",
+    "outcome_phase": "final",
+    "reason_code": "budget",
+    "outcome_final": true,
+    "outcome_authority": "host",
+    "result_ref": {
+     "task_id": "t7"
+    },
+    "host_fact": {
+     "kind": "restart"
+    },
+    "source_order": 3,
+    "read_spans": [
+     [
+      "1",
+      10,
+      20
+     ]
+    ],
+    "text_chars": 7
+   },
+   "terminal": "failed"
+  },
+  {
+   "name": "an earlier message a place brought",
+   "row": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:24+00:00",
+    "direction": "in",
+    "source": "telegram",
+    "username": "ann",
+    "sender_label": "Ann",
+    "author": "Ann",
+    "presence": {
+     "binding": "b1"
+    },
+    "presence_provenance": {
+     "provider": "telegram"
+    },
+    "historical_import": {
+     "authorship": "platform_account"
+    },
+    "text": "From last year",
+    "transport": {
+     "provider": "telegram",
+     "conversation_id": "9",
+     "conversation": {
+      "chat_type": "private",
+      "username": "ann"
+     }
+    }
+   },
+   "meta": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:00:24+00:00",
+    "direction": "in",
+    "sender_label": "Ann",
+    "username": "ann",
+    "author": "Ann",
+    "source": "telegram",
+    "transport": {
+     "provider": "telegram",
+     "conversation_id": "9",
+     "conversation": {
+      "username": "ann",
+      "chat_type": "private"
+     }
+    },
+    "presence": {
+     "binding": "b1"
+    },
+    "presence_provenance": {
+     "provider": "telegram"
+    },
+    "historical_import": {
+     "authorship": "platform_account"
+    },
+    "text_chars": 14,
+    "text_sha256": "a887700f2bb36c61472306c0a4013242caa5f7cbe781318f009dbe9d2e8f0aab",
+    "source_keys": [
+     [
+      1,
+      "",
+      "",
+      "a887700f2bb36c61472306c0a4013242caa5f7cbe781318f009dbe9d2e8f0aab"
+     ],
+     [
+      1,
+      "",
+      "2026-12-26T10:00:24+00:00",
+      "a887700f2bb36c61472306c0a4013242caa5f7cbe781318f009dbe9d2e8f0aab"
+     ],
+     [
+      1,
+      "",
+      "2026-12-26T10:00:24+00:00",
+      "a887700f2bb36c61472306c0a4013242caa5f7cbe781318f009dbe9d2e8f0aab",
+      "f7063b434e8061e366e705aee712311f61a8da6de58d6926eef9c098de0337ca"
+     ]
+    ]
+   },
+   "terminal": null
+  }
+ ]
+}

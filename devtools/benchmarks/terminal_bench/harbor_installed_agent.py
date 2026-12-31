@@ -15,6 +15,7 @@ import os
 import re
 import shlex
 import shutil
+import sys
 import tempfile
 import textwrap
 import time
@@ -25,8 +26,12 @@ from pathlib import Path
 from typing import Any
 
 from devtools.benchmarks.common.manifests import openrouter_key_remaining, repo_provenance, write_json
-from devtools.benchmarks.common.model_slots import container_subagents_setting
+from devtools.benchmarks.common.model_slots import (
+    container_subagents_setting, pin_single_model, read_benchmark_settings, review_pool_projection,
+)
 from devtools.benchmarks.common.result_index import RUNTIME_TRUNCATION_REASON_CODES
+from devtools.benchmarks.common.run_profile import NO_WEB_TOOLS, task_receipt
+from devtools.benchmarks.terminal_bench import container_profile
 
 try:  # Harbor is an optional benchmark dependency.
     from harbor.agents.installed.base import BaseInstalledAgent
@@ -54,19 +59,7 @@ _CONTAINER_PIP_CACHE = "/opt/ouro-pip-cache"
 _CONTAINER_DATA = "/logs/agent/ouroboros-data"
 _CONTAINER_WORKSPACE = "/app"
 _SERVER_URL = "http://127.0.0.1:8765"
-_CONTAINER_SECRET_OPT_IN = "OUROBOROS_BENCH_ALLOW_CONTAINER_SECRETS"
-_SECRET_ENV_KEYS = frozenset({
-    "ANTHROPIC_API_KEY",
-    "CLOUDRU_FOUNDATION_MODELS_API_KEY",
-    "GIGACHAT_CREDENTIALS",
-    "GIGACHAT_PASSWORD",
-    "GIGACHAT_USER",
-    "DEEPSEEK_API_KEY",
-    "MINIMAX_API_KEY",
-    "OPENAI_API_KEY",
-    "OPENAI_COMPATIBLE_API_KEY",
-    "OPENROUTER_API_KEY",
-})
+_SECRET_ENV_KEYS = container_profile.SECRET_KEYS
 log = logging.getLogger(__name__)
 
 
@@ -238,6 +231,9 @@ class OuroborosTerminalBenchAgent(BaseInstalledAgent):
     ) -> None:
         workspace_dir = str(kwargs.pop("workspace_dir", _CONTAINER_WORKSPACE))
         host_settings_path = str(kwargs.pop("host_settings_path", ""))
+        # Absent in a job config written before this kwarg existed: that job was built from the whole file.
+        named = kwargs.pop("host_settings_named", bool(host_settings_path))
+        self.host_settings_named = str(named).strip().lower() in ("1", "true", "yes", "on")
         install_timeout_sec = int(kwargs.pop("install_timeout_sec", 900))
         server_start_timeout_sec = int(kwargs.pop("server_start_timeout_sec", 180))
         task_timeout_sec = kwargs.pop("task_timeout_sec", None)
@@ -268,6 +264,12 @@ class OuroborosTerminalBenchAgent(BaseInstalledAgent):
         ouroboros_model = str(kwargs.pop("ouroboros_model", ""))
         raw_light = str(kwargs.pop("ouroboros_light_model", "") or "")
         ouroboros_light_model = raw_light or ouroboros_model or "google/gemini-3.5-flash"
+        self._roster_sha256 = kwargs.pop("container_roster_sha256", "")
+        delivery = kwargs.pop("fixed_review_delivery", "")
+        self._fixed_slots = pin_single_model(
+            ouroboros_model, target={}, light_model=ouroboros_light_model, review_delivery=delivery,
+            review_slots=int(kwargs.pop("fixed_review_slots", 1)), review_effort=kwargs.pop("fixed_review_effort", ""),
+        ) if delivery else {}
         leave_server_running_for_verifier = bool(kwargs.pop("leave_server_running_for_verifier", True))
         reasoning_effort = str(kwargs.pop("reasoning_effort", "") or "").strip().lower() or None
         try:
@@ -305,6 +307,8 @@ class OuroborosTerminalBenchAgent(BaseInstalledAgent):
         self.leave_server_running_for_verifier = bool(leave_server_running_for_verifier)
         self.reasoning_effort = reasoning_effort
         self._run_summary: dict[str, Any] = {}
+        self._origins: dict[str, str] = {}
+        self._server_observation: dict[str, Any] = {"available": False, "reason": "server_not_started"}
         self._run_started_monotonic: float | None = None
         self._task_timeout_source = "kwarg" if self.task_timeout_sec is not None else ""
         self._task_timeout_manifest_sec: float | None = None
@@ -323,22 +327,18 @@ class OuroborosTerminalBenchAgent(BaseInstalledAgent):
     def _host_settings(self) -> dict[str, Any]:
         from ouroboros.context_mode_compat import normalize_context_mode_compat
 
-        return normalize_context_mode_compat(_json_object(self.host_settings_path))
+        return normalize_context_mode_compat(container_profile.lent_settings(
+            read_benchmark_settings(self.host_settings_path), named=self.host_settings_named))
 
     def _container_secret_injection_allowed(self, settings: dict[str, Any]) -> bool:
-        value = os.environ.get(_CONTAINER_SECRET_OPT_IN)
-        if value is None:
-            value = settings.get(_CONTAINER_SECRET_OPT_IN)
-        return str(value or "").strip().lower() in {"1", "true", "yes", "allow"}
+        return container_profile.allows_container_secrets(settings, os.environ)
 
     def _available_host_secret_keys(self, settings: dict[str, Any]) -> list[str]:
-        keys: list[str] = []
-        for key in sorted(_SECRET_ENV_KEYS):
-            if str(os.environ.get(key) or settings.get(key) or "").strip():
-                keys.append(key)
-        return keys
+        sources = (getattr(self, "_extra_env", None) or {}, os.environ, settings)
+        return [key for key in sorted(_SECRET_ENV_KEYS)
+                if str(next((source[key] for source in sources if source.get(key) is not None), "")).strip()]
 
-    def _openrouter_credit_preflight(self, settings: dict[str, Any]) -> None:
+    def _openrouter_credit_preflight(self, env: dict[str, str]) -> None:
         """Refuse to start a trial on a key that cannot pay for it.
 
         Reads the shared ``openrouter_key_remaining`` helper, i.e. the authoritative
@@ -348,13 +348,19 @@ class OuroborosTerminalBenchAgent(BaseInstalledAgent):
         is gone rather than kept as a fallback. An UNCAPPED key (``limit: null`` → None) has
         no threshold to fail. Transport failures stay non-blocking (the trial would surface
         provider errors anyway and the log is preserved); an unauthorized key still refuses."""
-        key = str(os.environ.get("OPENROUTER_API_KEY") or settings.get("OPENROUTER_API_KEY") or "").strip()
+        key = env.get("OPENROUTER_API_KEY", "").strip()
         if not key:
+            return
+        from ouroboros.openrouter_attribution import PUBLIC_OPENROUTER_BASE_URL
+
+        record = self.logs_dir / "openrouter-credit-preflight.json"
+        endpoint = env.get("OPENROUTER_BASE_URL", "").strip().rstrip("/")
+        if endpoint and endpoint != PUBLIC_OPENROUTER_BASE_URL:
+            write_json(record, {"skipped": "custom_openrouter_endpoint"})
             return
         threshold = max(0.0, float(self.openrouter_min_credit_usd or 0.0))
         if threshold <= 0:
             return
-        record = self.logs_dir / "openrouter-credit-preflight.json"
         try:
             remaining = openrouter_key_remaining(key)
         except urllib.error.HTTPError as exc:
@@ -405,51 +411,30 @@ class OuroborosTerminalBenchAgent(BaseInstalledAgent):
 
     def _container_env(self) -> dict[str, str]:
         settings = self._host_settings()
-        allow_secrets = self._container_secret_injection_allowed(settings)
-        keys = [
-            "OPENROUTER_BASE_URL",
-            "OPENAI_BASE_URL",
-            "OPENAI_COMPATIBLE_BASE_URL",
-            "CLOUDRU_FOUNDATION_MODELS_BASE_URL",
-            "GIGACHAT_SCOPE",
-            "GIGACHAT_BASE_URL",
-            "GIGACHAT_VERIFY_SSL_CERTS",
-            "GIGACHAT_PROFANITY_CHECK",
-            "MINIMAX_REGION",
-            "OUROBOROS_OR_PROVIDER",
-            "OUROBOROS_MODEL",
-            "OUROBOROS_MODEL_LIGHT",
-            "OUROBOROS_SUBAGENTS",
-            "USE_LOCAL_MAIN",
-            "USE_LOCAL_LIGHT",
-            "USE_LOCAL_FALLBACK",
-            "USE_LOCAL_CONSCIOUSNESS",
-            "OUROBOROS_WEBSEARCH_MODEL",
-            "OUROBOROS_EFFORT_TASK",
-            "OUROBOROS_EFFORT_MIN",
-            "OUROBOROS_EFFORT_MAX",
-            "OUROBOROS_RETURN_REASONING",
-            "OUROBOROS_REVIEW_MAX_CYCLES",
-            "OUROBOROS_CONTEXT_MODE",
-            "OUROBOROS_CONTEXT_MODE_AUTO_LOW",
-            "OUROBOROS_BENCH_SEED_WINDOW_TOKENS",
-            "OUROBOROS_BENCH_SEED_MAX_OUTPUT_TOKENS",
-            "TOTAL_BUDGET",
-            "OUROBOROS_PER_TASK_COST_USD",
-            "OUROBOROS_TOOL_TIMEOUT_SEC",
-        ]
-        if allow_secrets:
-            keys.extend(sorted(_SECRET_ENV_KEYS))
+        agent_env = getattr(self, "_extra_env", None) or {}
+        # First source that names a key wins, and the record says which one did.
+        sources = (
+            (self._fixed_slots, "one measured model and its own reviewers (--all-model)"),
+            (agent_env, "--agent-env"),
+            (os.environ, "the launch environment"),
+            (settings, "the settings file this run names" if self.host_settings_named
+             else "the installation's connection, limits and reviewers"),
+        )
         env: dict[str, str] = {}
-        for key in keys:
-            value = os.environ.get(key)
-            if value is None:
-                value = settings.get(key)
+        origins: dict[str, str] = {}
+        for key in (key for key in container_profile.FORWARDED_KEYS if key not in container_profile.CONNECTION_INPUTS):
+            value, why = next(((source[key], why) for source, why in sources if source.get(key) is not None), (None, ""))
             if value not in (None, ""):
-                env[key] = str(value)
-        marker_key = "OUROBOROS_CONTEXT_MODE_AUTO_LOW"
-        mode_from_env = "OUROBOROS_CONTEXT_MODE" in os.environ
-        marker_source = os.environ.get(marker_key) if mode_from_env else settings.get(marker_key)
+                env[key] = json.dumps(value) if key == "OUROBOROS_SUBAGENTS" and not isinstance(value, str) else str(value)
+                origins[key] = why
+        connections = container_profile.forwarded_connection_settings(settings, os.environ, agent_env, report_agent_env=False)
+        for key, (value, i) in connections.items():
+            if value not in (None, ""):
+                env[key], origins[key] = str(value), sources[i + 1][1]
+        forwarded = dict(env)
+        marker_key, mode_key = "OUROBOROS_CONTEXT_MODE_AUTO_LOW", "OUROBOROS_CONTEXT_MODE"
+        # The marker belongs to the mode beside it, so it is read where the mode was.
+        marker_source = next((source for source in (agent_env, os.environ) if mode_key in source), settings).get(marker_key)
         marker = str(marker_source or "").strip().lower()
         if marker in {"0", "false", "off"}:
             env[marker_key] = "false"
@@ -464,18 +449,15 @@ class OuroborosTerminalBenchAgent(BaseInstalledAgent):
 
         if self.ouroboros_model:
             env["OUROBOROS_MODEL"] = self.ouroboros_model
-            env["OUROBOROS_SUBAGENTS"] = container_subagents_setting(
-                self.ouroboros_model, env.get("OUROBOROS_SUBAGENTS"),
-            )
+            roster = container_subagents_setting(self.ouroboros_model, env.get("OUROBOROS_SUBAGENTS"))
+            if self._roster_sha256 and sha256(roster.encode("utf-8")).hexdigest() != self._roster_sha256:
+                raise ValueError("OUROBOROS_SUBAGENTS changed: restore the original API review pool or start a new job")
+            env["OUROBOROS_SUBAGENTS"] = roster
         if self.ouroboros_light_model:
             env["OUROBOROS_MODEL_LIGHT"] = self.ouroboros_light_model
         if self.reasoning_effort:
             env["OUROBOROS_EFFORT_TASK"] = self.reasoning_effort
             env["OUROBOROS_EFFORT_MIN"] = env["OUROBOROS_EFFORT_MAX"] = self.reasoning_effort
-        cap_key = "OUROBOROS_REVIEW_MAX_CYCLES"
-        agent_env = getattr(self, "_extra_env", None) or {}
-        if cap_key in agent_env:
-            env[cap_key] = str(agent_env[cap_key])
 
         fallback_pin = self.ouroboros_model or env.get("OUROBOROS_MODEL", "")
         if not fallback_pin:
@@ -526,9 +508,27 @@ class OuroborosTerminalBenchAgent(BaseInstalledAgent):
             env["OUROBOROS_STARTER_SKILLS"] = "[]"
         elif self.websearch_backend == "ddgs":
             env["OUROBOROS_STARTER_SKILLS"] = '["ouroboros/keenable"]'
+        if self.disable_agent_web:
+            env["MCP_ENABLED"] = "false"
         for extra_k, extra_v in agent_env.items():
-            if extra_k not in env and extra_v is not None:
+            if extra_k not in env and extra_k not in container_profile.CONNECTION_INPUTS and extra_v is not None:
                 env[extra_k] = str(extra_v)
+                origins[extra_k] = "--agent-env"
+            if extra_v is None or env.get(extra_k) == str(extra_v):
+                continue
+            if extra_k == "OUROBOROS_CONNECTIONS":
+                reason = "named connections are not exported to the container"
+            elif extra_k in container_profile.CONNECTION_INPUTS and not str(extra_v).strip():
+                reason = "blank connection input"
+            elif extra_k in _SECRET_ENV_KEYS and not self._container_secret_injection_allowed(settings):
+                reason = "provider credential opt-in is off"
+            elif extra_k in container_profile.CONNECTION_INPUTS:
+                reason = "connection inputs do not match the selected endpoint"
+            else:
+                reason = "set by the container profile"
+            print(f"not used: {extra_k}: {reason}", file=sys.stderr)
+        container_profile.require_container_routes(env, web=not self.disable_agent_web)
+        self._origins = {key: why for key, why in origins.items() if env.get(key) == forwarded.get(key, env.get(key))}
         return env
 
     async def _append_log(self, environment: BaseEnvironment, message: str) -> None:
@@ -708,46 +708,40 @@ PY
         if result.return_code != 0:
             raise RuntimeError(f"failed to start Ouroboros server: {result.stdout}\n{result.stderr}")
 
-        wait_cmd = textwrap.dedent(
-            f"""
-            {_CONTAINER_VENV}/bin/python - <<'PY'
-            import json
-            import pathlib
-            import sys
-            import time
-            import urllib.request
+        await self._observe_server(environment, env)
 
-            deadline = time.time() + {self.server_start_timeout_sec}
-            last_error = ""
-            while time.time() < deadline:
-                try:
-                    with urllib.request.urlopen("{_SERVER_URL}/api/state", timeout=5) as resp:
-                        data = json.loads(resp.read().decode("utf-8"))
-                    pathlib.Path("/logs/agent/ouroboros-state.json").write_text(
-                        json.dumps(data, ensure_ascii=False, indent=2),
-                        encoding="utf-8",
-                    )
-                    if data.get("supervisor_ready"):
-                        print(json.dumps({{"ready": True, "state": data}}, ensure_ascii=False))
-                        sys.exit(0)
-                    last_error = "server responded but supervisor_ready=false"
-                except Exception as exc:
-                    last_error = repr(exc)
-                time.sleep(2)
-            print(json.dumps({{"ready": False, "error": last_error}}, ensure_ascii=False))
-            sys.exit(1)
-            PY
-            """
-        ).strip()
-        result = await environment.exec(command=wait_cmd, env=env, timeout_sec=self.server_start_timeout_sec + 20)
-        if result.return_code != 0:
-            raise RuntimeError(f"Ouroboros server did not become ready: {result.stdout}\n{result.stderr}")
+    async def _observe_server(self, environment: BaseEnvironment, env: dict[str, str]) -> None:
+        """Wait for readiness, then hold the server to this trial's settings before any task is sent.
+
+        One process does both, so its imports run while the server boots instead of on the task's clock."""
+        plan = container_profile.observation_plan(
+            env, url=_SERVER_URL, data_root=_CONTAINER_DATA, wait_sec=self.server_start_timeout_sec,
+            no_web=self._disabled_tools() if self.disable_agent_web else None,
+        )
+        result = await environment.exec(
+            command=f"cd {_CONTAINER_SRC} && {_CONTAINER_VENV}/bin/python -m "
+                    "devtools.benchmarks.terminal_bench.container_profile",
+            env={"PYTHONPATH": _CONTAINER_SRC, container_profile.PLAN_ENV: json.dumps(plan),
+                 **{key: env[key] for key in ("OUROBOROS_REPO_DIR", "OUROBOROS_DATA_DIR", "OUROBOROS_SETTINGS_PATH")}},
+            timeout_sec=self.server_start_timeout_sec + 60,
+        )
+        answer = container_profile.read_answer(result.stdout or "")
+        self._server_observation = answer.get("server_observation") or {
+            "available": False, "reason": "server_not_ready" if answer else "reading_failed"}
+        if not answer.get("ready"):
+            raise RuntimeError(f"Ouroboros server did not become ready: {answer.get('error') or result.stderr}")
+        refuse = self._server_observation.get("refuse")
+        if refuse or not self._server_observation.get("available"):
+            raise RuntimeError("the container's server does not run this trial's settings; no task was sent: "
+                               + (", ".join(refuse or []) or "server_not_observed"))
 
     async def _network_preflight(self, environment: BaseEnvironment, env: dict[str, str]) -> None:
         provider_url = ""
         provider_name = ""
         if env.get("OPENROUTER_API_KEY"):
-            or_base = str(env.get("OPENROUTER_BASE_URL") or "https://openrouter.ai/api/v1").strip()
+            from ouroboros.openrouter_attribution import openrouter_base_url
+
+            or_base = str(env.get("OPENROUTER_BASE_URL") or openrouter_base_url()).strip()
             provider_url = or_base.rstrip("/") + "/models"
             provider_name = "openrouter"
         elif env.get("OPENAI_COMPATIBLE_API_KEY"):
@@ -762,7 +756,7 @@ PY
                 )
                 raise RuntimeError("OPENAI_COMPATIBLE_API_KEY requires OPENAI_COMPATIBLE_BASE_URL for container preflight")
         elif env.get("OPENAI_API_KEY"):
-            provider_url = "https://api.openai.com/v1/models"
+            provider_url = str(env.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").strip().rstrip("/") + "/models"
             provider_name = "openai"
         elif env.get("ANTHROPIC_API_KEY"):
             provider_url = "https://api.anthropic.com/v1/models"
@@ -821,10 +815,8 @@ PY
         # (every task.toml declares allow_internet=true; tasks like build-cython-ext/caffe-cifar-10
         # require `git clone`), so we must NOT block shell egress. We only withhold the agent's OWN
         # LLM-powered web/search/browser/VLM tools (which a reference shell agent wouldn't have) via
-        # the declarative `disabled_tools` tool-policy. This leaves allowed_resources at its permissive
-        # default (network/git/pip available) and never trips the web<->network cross-implication in
-        # the registry resource gate. (Previously this set allowed_resources.network=false, which
-        # wrongly blocked `git clone` even though the container had working network.)
+        # `disabled_tools` and allowed_resources.web=false. Leave `network` alone: setting it to
+        # false would also block git and pip, even when the task container allows them.
         # The web group mirrors the registry's `_WEB_TOOLS` set (web_search/
         # browse_page/browser_action/youtube_transcript — the transcript tool joined
         # `_WEB_TOOLS` in v6.52.1 and the adapter's list had silently drifted until
@@ -845,9 +837,13 @@ PY
         # traces as `delegation_role=subagent`. Since the 2026-08-15 spec-gate redesign plan
         # review runs NO scouts: with this tool withheld a run spawns no subagents at all, and
         # a submission may say so — check the traces of the run you are actually disclosing.
+        # NO_WEB_TOOLS adds what the mirror does not name: `github_read` and the tools that could
+        # install a networked skill. With no starter skill and no MCP server (`_container_env`) this
+        # closes the agent's own web tools; a shell command's network stays the task's.
         disabled = ["claude_code_edit"] + ([] if getattr(self, "allow_subagents", False) else ["schedule_subagent"])
         if getattr(self, "disable_agent_web", True):
-            disabled = list(self._WEB_TOOLS_MIRROR) + list(self._DELEGATED_VISION_TOOLS) + disabled
+            disabled = list(dict.fromkeys([*self._WEB_TOOLS_MIRROR, *self._DELEGATED_VISION_TOOLS, *NO_WEB_TOOLS,
+                                           *disabled]))
         return disabled
 
     async def _run_ouroboros_task(self, environment: BaseEnvironment, env: dict[str, str]) -> dict[str, Any]:
@@ -858,6 +854,7 @@ PY
         harbor_left = self._harbor_phase_left_sec()
         runner_cfg = {
             "workspace_dir": self.workspace_dir,
+            "disable_agent_web": self.disable_agent_web,
             "disabled_tools": self._disabled_tools(),
             "task_timeout": int(self._effective_task_timeout_sec()),
             "harbor_left": round(harbor_left, 3),
@@ -1222,13 +1219,17 @@ PY
         (self.logs_dir / "instruction.txt").write_text(instruction, encoding="utf-8")
         await environment.upload_file(self.logs_dir / "instruction.txt", "/logs/agent/instruction.txt")
 
-        env = self._container_env()
-        audit["forwarded_settings"] = {key: env.get(key, "") for key in self._RECORDED_FORWARDS}
-        context.metadata = {**(getattr(context, "metadata", None) or {}), **audit}
+        env: dict[str, str] = {}
         reached_terminal_result = False
         try:
+            env = self._container_env()
+            audit["forwarded_settings"] = {key: env.get(key, "") for key in self._RECORDED_FORWARDS}
+            # Forwarded seats, not evidence that review ran or retrieved a file.
+            audit["review_pool"] = review_pool_projection(env.get("OUROBOROS_SUBAGENTS"))
+            audit["settings_source"] = container_profile.settings_source(env, self._origins)
+            context.metadata = {**(getattr(context, "metadata", None) or {}), **audit}
             self._enforce_container_secret_policy(env)
-            self._openrouter_credit_preflight(self._host_settings())
+            self._openrouter_credit_preflight(env)
             await self._network_preflight(environment, env)
             await self._resolve_workspace_dir(environment)
             await self._ensure_workspace_git_root(environment)
@@ -1236,6 +1237,8 @@ PY
             self._run_summary = await self._run_ouroboros_task(environment, env)
             reached_terminal_result = True
         finally:
+            audit["server_observation"] = self._server_observation
+            context.metadata = {**(getattr(context, "metadata", None) or {}), **audit}
             settle = asyncio.create_task(self._settle_trial(environment, env, reached_terminal_result))
             budget = self._SETTLE_AFTER_CANCEL_SEC
             cleanup_started = time.monotonic()
@@ -1260,6 +1263,11 @@ PY
                             await asyncio.wait_for(self._stop_server(environment), timeout=20)
                         except Exception as exc:
                             (getattr(self, "logger", None) or log).warning("Failed to stop Ouroboros: %s", exc)
+                audit["task_receipt"] = task_receipt(
+                    _json_load(self.logs_dir / "ouroboros-task-result.json"),
+                    model=self.ouroboros_model, withheld_tools=self._disabled_tools(), no_web=self.disable_agent_web,
+                )
+                context.metadata = {**context.metadata, **audit}
 
         cost = self._run_summary.get("cost_usd")
         prompt_tokens = self._run_summary.get("prompt_tokens")

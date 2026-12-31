@@ -1,4 +1,6 @@
-"""Atomic custody and zero-run decisions before delegated transport."""
+"""Saves a delegated start before it is sent, sets its time limit and has the owner confirm a named computer.
+
+Atomic custody and zero-run decisions before delegated transport."""
 
 from __future__ import annotations
 
@@ -242,6 +244,43 @@ def claim_refusal_fields(refusal: Dict[str, Any], replay_token: str, recorded: A
     return reason, detail, facts
 
 
+def _authority_refusal(exc: Any) -> Dict[str, Any]:
+    """Refused before any START row or POST; not a budget limit."""
+    return {"reason": "billing_authority_unavailable", "billing_authority": exc.kind, "detail": (
+        f"{exc}. No delegated session was started. "
+        + ("This task's billing lineage is missing or not its own; neither waiting nor a budget change repairs it."
+           if exc.kind == "refused" else
+           "The authority could not be read; a later start rereads it once the cause is fixed."))}
+
+
+def spent_work_refusal(drive: pathlib.Path, task_id: str) -> Dict[str, Any]:
+    """The first question of a fresh start, before it prepares anything: what a reservation asks for every model call
+    of the tree, since a subscription session reserves no money and nothing else asked it. ``BudgetExceeded`` leaves
+    for a work whose own limit is spent, so the caller rests as on its next model call. The installation's total pays
+    for no subscription and is not read. A ledger that cannot be read is the refusal returned here, never room. A
+    replay, a lookup and an adoption start nothing new and do not ask."""
+    from ouroboros import usage_accounting as ua, usage_store
+    from ouroboros._usage_wait import retry_presend
+    from ouroboros.usage_admission import authority_unavailable, raise_work_refusal
+    from ouroboros.usage_ledger import BillingAuthorityUnavailable, UsageAccountingError
+
+    def ask() -> None:
+        _request, scope = ua._merge_scope(ua.AttemptRequest(model="", provider="", task_id=task_id, drive_root=drive))
+        with usage_store.read(ua._drive_root(scope.drive_root)) as view:
+            raise_work_refusal(view, scope, stash=False)
+
+    try:
+        retry_presend(ask, check=False)
+    except ua.BudgetExceeded as spent:
+        spent.effect_not_started = True  # the calls beside it in one response keep their results (``batch_member_text``)
+        raise
+    except BillingAuthorityUnavailable as exc:
+        return _authority_refusal(exc)
+    except UsageAccountingError as exc:
+        return _authority_refusal(authority_unavailable("unreadable", task_id, f"read_failed:{type(exc).__name__}"))
+    return {}
+
+
 def claimed_start_request(
     drive: pathlib.Path, *, actor_ctx: Any = None, initial_bootstrap: bool = False,
     after_initial_refusal: str = "",
@@ -264,8 +303,8 @@ def claimed_start_request(
     claim refusal; a stale competing claim never writes START_REQUESTED.
     With the start's ``gateway`` the row is claimed while the registration it
     adopted is held (``delegate_registration_policy.registration_held``), inside
-    that disposition lock and outside the actor's decision lock; ``first_start`` names the caller's own new start
-    (never a replay), so that registration's refusal is its definite nonstart (``_first_start_fate``).
+    that disposition lock and outside the actor's decision lock; ``first_start`` names the caller's own new start,
+    never a replay to deny (``_replay_denied``).
     """
     from ouroboros.delegate_registration_policy import registration_held
     from ouroboros.execution_domain import is_work_ref, request_paths_refusal
@@ -292,17 +331,11 @@ def claimed_start_request(
                 from ouroboros.delegate_continuation import snapshot_handover
                 if refusal := locks.enter_context(snapshot_handover(drive, request_row)):
                     return False, refusal
-            if refusal := locks.enter_context(registration_held(drive, gateway, request_row, registration_resolution,
-                                                                first_start)):
+            if refusal := locks.enter_context(registration_held(drive, gateway, request_row, registration_resolution)):
                 return False, refusal
             return _claimed(drive, actor_ctx, initial_bootstrap, request_row, serving_store_id, after_initial_refusal)
     except BillingAuthorityUnavailable as exc:
-        # Refused before any START row or POST; not a budget limit.
-        return False, {"reason": "billing_authority_unavailable", "billing_authority": exc.kind, "detail": (
-            f"{exc}. No delegated session was started. "
-            + ("This task's billing lineage is missing or not its own; neither waiting nor a budget change repairs it."
-               if exc.kind == "refused" else
-               "The authority could not be read; a later start rereads it once the cause is fixed."))}
+        return False, _authority_refusal(exc)
 
 
 def _replay_denied(drive: pathlib.Path, gateway: Any, row: Dict[str, Any], serving_store_id: Any) -> Dict[str, Any]:
@@ -568,7 +601,7 @@ def _choice_context(ctx: Any) -> tuple[str, int]:
 
 
 def confirm_computer(ctx: Any, snapshot: Mapping[str, Any], label: str, *, door: str,
-                     args: Mapping[str, Any], geometry: Any) -> Optional[ComputerChoice]:
+                     args: Mapping[str, Any], geometry: Any, supervisor: Optional[Mapping] = None) -> Optional[ComputerChoice]:
     """Open/read one ordinary host quiz. Actual admission is a separate, later claim."""
     from ouroboros.owner_quiz import ComputerOffer
     from ouroboros.presence_owner_contact import contact_identity
@@ -581,9 +614,12 @@ def confirm_computer(ctx: Any, snapshot: Mapping[str, Any], label: str, *, door:
         return None
     task, chat = _choice_context(ctx)
     raw = {key: value for key, value in args.items() if key not in {"computer_confirmation", "_resolved_binding"}}
-    # The card names the call and its recipient: host-captured context (when it was selected, the delegating
-    # work's level a queued Auto leaf starts from) is not part of either, so a repeat is the same card.
+    # A change to the payer or the tier since this card was issued needs a new answer.
     selected = {key: value for key, value in snapshot.items() if key not in ("selected_at", "work_effort")}
+    if supervisor:
+        from ouroboros.supervisor_route import processing_source
+
+        selected["supervisor_processing"] = {**processing_source(supervisor), "tier": supervisor.get("processing_preference")}
     fingerprint = _digest([door, task, chat, getattr(ctx, "project_id", "") or "", geometry, raw, selected])
     key = f"one-computer:{fingerprint}"
     quiz, _ = contact_identity(task, "quiz", {}, key)
@@ -665,10 +701,12 @@ def check_computer_model_gateway(gateway: Any, role: str, waiter: Any) -> None:
     check_computer_gateway(gateway, _native_computer_actor(role, waiter).get("placement"))
 
 
-def place_start(ctx: Any, snapshot: Any, options: Dict[str, Any], *, request: Optional[Mapping[str, Any]] = None) -> Tuple[Any, Any]:
+def place_start(ctx: Any, snapshot: Any, options: Dict[str, Any], *, request: Optional[Mapping[str, Any]] = None,
+                prior: Any = None, settings: Optional[dict] = None) -> Tuple[Any, Any]:
     """Place an explicit delegate_start; the admitted choice crosses only the private call stack."""
-    from ouroboros.delegate_shared import _fail
-    from ouroboros.remote_placement import place_delegated
+    from ouroboros.delegate_shared import SubagentSelectionError, _fail
+    from ouroboros.remote_placement import place_continuation, place_delegated
+    from ouroboros.supervisor_route import with_work_tier
 
     args = dict(request if request is not None else options)
     options.pop("computer", None)
@@ -678,8 +716,12 @@ def place_start(ctx: Any, snapshot: Any, options: Dict[str, Any], *, request: Op
             if any(args.get(key) is not None for key in ("computer", "computer_confirmation")):
                 raise ComputerRefusal("computer_continuation_conflict", "Continue keeps the predecessor’s computer.",
                                       definitely_unrun=True)
-            return place_delegated(ctx, snapshot, options["continue_from"]), None
-        placed, label = computer_candidate(ctx, snapshot, args)
+            placed = (place_continuation(snapshot, prior) if prior is not None
+                      else place_delegated(ctx, snapshot, options["continue_from"]))
+            label = ""
+        else:
+            placed, label = computer_candidate(ctx, snapshot, args)
+        placed = with_work_tier(ctx, placed, settings, prior)
         if label:
             if placed["route"]["kind"] != "agent_session":
                 return None, _fail("delegate_start", "api_actor_requires_schedule_subagent",
@@ -699,6 +741,8 @@ def place_start(ctx: Any, snapshot: Any, options: Dict[str, Any], *, request: Op
         return placed, None
     except ComputerRefusal as exc:
         return None, exc.delegate_result()
+    except SubagentSelectionError:
+        raise
     except ValueError as exc:
         return None, _fail("delegate_start", "computer_invalid", str(exc), definitely_unrun=True)
 

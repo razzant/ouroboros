@@ -35,9 +35,12 @@ from scripts.run_external_review import (
     _write_contributor_packet,
 )
 from tests import _contributor_packet_shared as shared
+from tests._review_registration_shared import _review_once, registered_review as __registered_review
+from tests._review_session_route_shared import fake_route as __fake_route
 from tests._socket_seal import block_network_except_socketpair
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+fake_route, registered_review = __fake_route, __registered_review  # fixtures named by test parameters, without an F811
 
 
 @pytest.fixture(autouse=True)
@@ -80,9 +83,7 @@ def test_contributor_mixed_panel_keeps_packet_limit():
 
 
 def test_contributor_trust_boundary_covers_functional_review_dependencies():
-    from ouroboros.tools.review_helpers import CANONICAL_GOVERNANCE_DOCS
-
-    assert set(CANONICAL_GOVERNANCE_DOCS) <= _REVIEW_SUBSTRATE_PATHS and "docs/DESIGN.md" in CANONICAL_GOVERNANCE_DOCS
+    assert {"BIBLE.md", "docs/DEVELOPMENT.md", "docs/DESIGN.md", "docs/CHECKLISTS.md"} <= _REVIEW_SUBSTRATE_PATHS
     assert {
         "docs/ARCHITECTURE.md",
         "ouroboros/capability_evidence.py",
@@ -97,6 +98,7 @@ def test_contributor_trust_boundary_covers_functional_review_dependencies():
         "ouroboros/outcomes.py",
         "ouroboros/openrouter_attribution.py",
         "ouroboros/platform_layer.py",
+        "ouroboros/platform_lock_stamp.py",
         "ouroboros/pricing.py",
         # The v6.87.21 seam split moved route vocabulary, transport dispatch and
         # api_chat prompt rendering BELOW the substrate into review_execution.py;
@@ -760,8 +762,6 @@ def test_a_pinned_fifty_row_panel_rides_no_environment_and_runs_as_it_was_resolv
 @pytest.mark.parametrize("source", ["environment", "keys_file", "mirrored", "saved", "mirrored_fallback",
                                     "saved_mirror", "saved_unhealthy", "missing"])
 def test_pinned_contributor_launch_keeps_operator_keys_but_not_cleared_mirrors(tmp_path, monkeypatch, source):
-    import asyncio
-
     import scripts.run_external_review as module
     from ouroboros import config as cfg
     from ouroboros.llm import LLMClient
@@ -811,7 +811,7 @@ def test_pinned_contributor_launch_keeps_operator_keys_but_not_cleared_mirrors(t
         raise StubTransportReached
 
     monkeypatch.setattr(module, "_openrouter_key_health", health)
-    monkeypatch.setattr(LLMClient, "_make_no_proxy_async_client", transport)
+    monkeypatch.setattr(LLMClient, "_make_no_proxy_client", transport)
     block_network_except_socketpair(monkeypatch, lambda *_a, **_kw: pytest.fail("unexpected network call"))
     args = SimpleNamespace(contributor=True, drive_root="", run_cap_usd=5, attach_host_engine=False,
                            base_ref="base", head_ref="proposal")
@@ -834,8 +834,7 @@ def test_pinned_contributor_launch_keeps_operator_keys_but_not_cleared_mirrors(t
     with task_settings_scope(launch), settings_read_environ(launch.environ), fresh_wave():
         assert probed == ([broken, backup] if expected == backup else [expected])
         with pytest.raises(StubTransportReached):
-            asyncio.run(LLMClient().chat_async(model=model, messages=[{"role": "user", "content": "fixture"}],
-                                               no_proxy=True))
+            LLMClient().chat(model=model, messages=[{"role": "user", "content": "fixture"}], no_proxy=True)
         assert sent == [("openrouter", "vendor/model-fixture", expected)]
         settings.write_text(json.dumps({key: "must-not-be-used-after-pin-drift"}), encoding="utf-8")
         assert runtime_setting(key, "") == ""  # an invalidated pin still refuses a credential at the live read
@@ -922,6 +921,32 @@ def test_the_operator_lane_keeps_its_panel_choice_without_exporting_it(tmp_path,
     settings.write_text(json.dumps({}))
     factory = [row.slot_id for row in review_pool_rows()]  # what the runtime reviews with: the factory rows
     assert factory and [row["slot_id"] for row in _resolved_review_config()["pool_slots"]] == factory
+
+
+def test_review_validates_the_catalog_from_the_admitted_read(tmp_path, monkeypatch):
+    from unittest.mock import patch
+
+    import scripts.run_external_review as module
+    from ouroboros import config, settings_integrity
+    from tests.review_pool_rosters import pool_roster, pool_seat
+
+    path = tmp_path / "settings.json"
+    monkeypatch.setattr(config, "SETTINGS_PATH", path)
+    monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(path))
+    monkeypatch.delenv("OUROBOROS_SETTINGS_SHA256", raising=False)
+    monkeypatch.delenv("OUROBOROS_SUBAGENTS", raising=False)
+    path.write_text(json.dumps({"OUROBOROS_SUBAGENTS": []}))  # only items: [] is an empty roster
+    with patch.object(settings_integrity, "_settings_bytes", wraps=settings_integrity._settings_bytes) as read:
+        view = module._review_view()
+    read.assert_called_once()
+    with pytest.raises(ValueError, match="OUROBOROS_SUBAGENTS"):
+        _resolved_review_config(view=view)
+
+    monkeypatch.setenv("OUROBOROS_SUBAGENTS", pool_roster(pool_seat("env", "vendor/env")))
+    assert [row["slot_id"] for row in _resolved_review_config()["pool_slots"]] == ["env"]
+    monkeypatch.setenv("OUROBOROS_SETTINGS_SHA256", hashlib.sha256(path.read_bytes()).hexdigest())
+    with pytest.raises(ValueError, match="OUROBOROS_SUBAGENTS"):
+        _resolved_review_config(profile=module._CONTRIBUTOR_PROFILE, operator_env={})
 
 
 @pytest.mark.parametrize("contents", [b"{broken", b"null", b"[]", b"\xff", None])
@@ -1359,6 +1384,26 @@ def test_packet_seats_carry_each_seats_one_saved_text(tmp_path, monkeypatch):
     answers = {seat["seat_id"]: seat["answer"] for seat in _seat_records(record, tmp_path)}
     assert answers == {"ok": "Received answer\nEND", "refused": refusal, "open": "Still running."}
     assert len(reads) == 3  # one selected text per seat, nothing else read
+
+
+def test_the_wrapper_ends_a_missed_registration_from_the_looks_saved_record(tmp_path, registered_review):
+    """The real hand-off: the record the wrapper reads back from the ledger is what its cleanup releases by."""
+    from ouroboros import review_ledger as ledger
+    from ouroboros.delegate_custody_usage import project_preparation
+    from ouroboros.delegate_registration_policy import engine_facts
+    from ouroboros.tools.review_multi_model import review_request_task_id
+    from scripts.run_external_review import _review_checkout_ctx, _write_preflight_record
+
+    engine = registered_review
+    with project_preparation(tmp_path, "proj-new", engine_facts(engine), "neighbour"):  # no release at the save itself
+        _, _, actor = _review_once(tmp_path, review_request_task_id(None))
+    look = ledger.build_wave_record({"triad_raw": [actor]}, surface="preflight", drive_root=tmp_path)
+    ledger.write_record(tmp_path, look)
+    assert actor["quorum_contribution"] and not engine.removals
+    ctx = _review_checkout_ctx(tmp_path, tmp_path)
+    ctx._commit_preflight = {"status": "performed", "record_id": look.record_id}
+    assert engine.final in _write_preflight_record(tmp_path, ctx, tmp_path)
+    assert engine.removals == ["proj-new"] and len(engine.start_requests) == 1
 
 
 @pytest.mark.parametrize(("cost", "status"), [(0.01, "pending"), (0.0, "responded"), (None, "pending")])

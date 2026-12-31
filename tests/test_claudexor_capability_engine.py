@@ -6,7 +6,6 @@ CAPABILITY_CAPTURE_DIR retains exact JSON for the ordinary replay tests.
 """
 from __future__ import annotations
 
-import asyncio
 from collections import deque
 import json
 import os
@@ -122,9 +121,8 @@ def real_engine(request, tmp_path, monkeypatch):
                          (str(home), f"/tmp/cx-capability/{scenario}")])
 
 
-def call(fixture, asynchronous=False, **kwargs):
-    values = {"messages": [{"role": "user", "content": "hello"}], "model": MODEL, **kwargs}
-    return asyncio.run(fixture.client.chat_async(**values)) if asynchronous else fixture.client.chat(**values)
+def call(fixture, **kwargs):
+    return fixture.client.chat(**{"messages": [{"role": "user", "content": "hello"}], "model": MODEL, **kwargs})
 
 
 def notices(fixture, monkeypatch):
@@ -168,18 +166,17 @@ def correlated(fixture, first=0):
 
 
 @pytest.mark.parametrize("real_engine", ["serve", "both", "pin", "no_alternative"], indirect=True)
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-def test_model_capability(real_engine, asynchronous, monkeypatch):
+def test_model_capability(real_engine, monkeypatch):
     f = real_engine
     scenario = f.scenario
     kwargs = {"model_account_override": "a"} if scenario == "pin" else {}
     if scenario == "serve":
-        answer, usage = call(f, asynchronous, **kwargs)
+        answer, usage = call(f, **kwargs)
         assert answer["content"] == "served by b"
         assert len(usage["ledger_attempt_ids"]) == 2
     else:
         with pytest.raises(transport.ClaudexorModelError) as raised:
-            call(f, asynchronous, **kwargs)
+            call(f, **kwargs)
         error = raised.value
         assert error.code == "model_capability_refused"
         assert "gpt-6.1-sol" in error.display_message and "a:" in error.display_message

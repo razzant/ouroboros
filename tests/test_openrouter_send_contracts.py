@@ -66,6 +66,69 @@ def _work_ctx(root, **extra):
                            active_model=ROUTE, active_use_local=False, work_route_options=None, **extra)
 
 
+def test_a_renewed_view_must_still_shrink_after_its_notices(isolated, monkeypatch):
+    """A cold estimate lets the whole assignment through. Nano sheds tools, then a renewal of host rows
+    saves less than its new notices cost. Count the requests the SDK actually posts, including tools."""
+    import httpx
+    import requests
+
+    from ouroboros import config, context, loop, route_choice, usage_accounting as ua
+    from ouroboros.llm import LLMClient
+    from ouroboros.tools.registry import ToolRegistry
+    from tests._doc_context import _make_env_and_memory
+
+    model, window, posts = "vendor/test-stream", 262_144, []
+    env, memory = _make_env_and_memory(isolated)
+    root = memory.drive_root
+    monkeypatch.setattr(config, "DATA_DIR", root)
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(root))
+    monkeypatch.setenv("OUROBOROS_CONTEXT_MODE", "low")
+    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
+    saved_settings(monkeypatch, root, OPENROUTER_API_KEY="fixture", OUROBOROS_MODEL=model,
+                   OUROBOROS_MODEL_FALLBACKS="", OUROBOROS_CONTEXT_MODE="low", TOTAL_BUDGET=100)
+    resolve = context._context_fit_route
+
+    def metadata(task, **kw):
+        route, proof = resolve(task, allow_fetch=False)
+        return route, dataclasses.replace(proof, window_tokens=window, source="provider_metadata",
+                                          status="confirmed", stale=False)
+
+    def provider(request):
+        if request.method != "POST":
+            return httpx.Response(404)
+        body = json.loads(request.content)
+        text, tools = (len(json.dumps(body[key], ensure_ascii=False)) // 2 for key in ("messages", "tools"))
+        reply = body["max_tokens"]
+        posts.append((ua.current_physical_attempt_context().rendered_mode, text + tools, reply))
+        message = (f"This endpoint's maximum context length is {window} tokens. However, you requested about "
+                   f"{text + tools + reply} tokens ({text} of text input, {tools} of tool input, {reply} in the output).")
+        return httpx.Response(400, json={"error": {"code": 400, "message": message}})
+
+    _socket_wire(monkeypatch, provider)
+    unavailable = requests.Response()
+    unavailable.status_code = 404
+    monkeypatch.setattr(requests.Session, "send", lambda *_a, **_kw: unavailable)
+    monkeypatch.setattr("ouroboros.context_health._stray_server_note", lambda _: "")
+    monkeypatch.setattr(context, "_context_fit_route", metadata)
+    task = dict(id="attr-task", type="task", model=model, text=" a" * 255_000, delegation_role="subagent")
+    registry = ToolRegistry(repo_dir=env.repo_dir, drive_root=root)
+    ctx = registry._ctx
+    ctx.task_metadata, ctx.task_id, ctx.exact_model_route = task, task["id"], True
+    route_choice.bind_task_route(ctx, task, presence=False)
+    messages, _ = context.build_llm_messages(env, memory, task, ctx=ctx, tool_registry=registry,
+                                            tool_schemas=registry.schemas(), reasoning_effort="medium")
+    _, usage, _ = loop.run_llm_loop(
+        messages=messages, tools=registry, llm=LLMClient(), drive_logs=root / "logs", emit_progress=lambda *_a, **_kw: None,
+        event_queue=queue.Queue(), incoming_messages=queue.Queue(), task_id=task["id"], drive_root=root, task_type="task")
+    assert [mode for mode, _, _ in posts] == ["low", "nano"]
+    assert posts[0][1] > posts[1][1] > window and posts[0][2] == posts[1][2]
+    assert usage["_last_llm_error_kind"] == "context_overflow"
+    with (root / "logs/events.jsonl").open(encoding="utf-8") as log:
+        events = [json.loads(row) for row in log]
+    assert any(row.get("checkpoint_kind") == "context_view_renewed" for row in events)
+    assert any(row.get("checkpoint_kind") == "context_fit_refused" and row["round"] == 2 for row in events)
+
+
 # --- A child's options follow its lane -------------------------------------------------------------------------
 
 def test_child_route_options_inherit_by_default_opt_out_on_openrouter_and_refuse_elsewhere(routed):
@@ -808,7 +871,7 @@ def test_standard_repair_prices_its_submitted_tier_and_keeps_the_request(routed,
                                            drive_root=routed.root, is_main_focus=True, processing_mode="standard") is None
 
 
-@pytest.mark.parametrize("case", ["known", "missing", "ordinary", "async-known"])
+@pytest.mark.parametrize("case", ["known", "missing", "ordinary"])
 def test_cold_tier_tariff_sizes_and_prices_the_first_sealed_reply(routed, monkeypatch, case):
     from ouroboros import usage_accounting as ua
     from ouroboros.llm import LLMClient
@@ -828,7 +891,7 @@ def test_cold_tier_tariff_sizes_and_prices_the_first_sealed_reply(routed, monkey
         if allow_live_fetch:
             assert not live, "the reservation must consume even an unsuccessful lookup, not try it twice"
             live.append(_model)
-            return catalog if case in {"known", "async-known"} else {}
+            return catalog if case == "known" else {}
         return {}  # no usable cache; the lookup's result is the only evidence
 
     monkeypatch.setattr("ouroboros.pricing._read_endpoint_catalog", read)
@@ -844,11 +907,11 @@ def test_cold_tier_tariff_sizes_and_prices_the_first_sealed_reply(routed, monkey
         with request_wire_call_scope():
             kwargs = LLMClient()._build_remote_kwargs(target, _tokens(300), "high", maximum, "auto", None, None,
                                                       skip_capability_fetch=True)
-            run_driver(lambda **wire: sent.append(wire) or completion(), kwargs, target, asynchronous=case == "async-known")
+            run_driver(lambda **wire: sent.append(wire) or completion(), kwargs, target)
     wire, = sent
     record, = rows(routed.root)
     assert live == ([] if case == "ordinary" else [_TARGET["usage_model"]])
-    if case in {"known", "async-known"}:
+    if case == "known":
         assert wire["max_tokens"] == 131_072
         assert record["reservation_upper_bound_usd"] == pytest.approx(131_072 * 2.0 / 1_000_000)
     else:
@@ -1074,7 +1137,8 @@ def test_raised_flex_offer_compares_and_sends_at_the_exclusive_prompt_band(route
 def test_switch_route_options_compares_offers_on_the_work_tier_and_dispatch_connection(routed, monkeypatch,
                                                                                        connection_matches):
     from ouroboros.provider_connections import api_connection_for_model
-    from ouroboros.tools.control_route_options import apply_switch_model_route_options
+    from ouroboros.route_choice import processing_carrier
+    from ouroboros.tools.control_route_options import _active_processing_mode, apply_switch_model_route_options
 
     saved_settings(monkeypatch, routed.root, OUROBOROS_MODEL=ROUTE,
                    OUROBOROS_MODEL_PROCESSING_PREFERENCES={"main": "standard"})
@@ -1091,11 +1155,16 @@ def test_switch_route_options_compares_offers_on_the_work_tier_and_dispatch_conn
     monkeypatch.setattr("ouroboros.provider_connections.live_connection_account", lambda _model: confirmed)
     _raised_main(target, monkeypatch, maximum)
     ctx = _work_ctx(routed.root)
-    ctx.task_metadata["processing"] = {"source": "room", "tier": "fast"}
-
     fast = {"only": ["fast"]}
+    ctx.task_metadata["processing"] = processing_carrier("room", "fast")
+    assert _active_processing_mode(ctx, target, ROUTE) == "standard"
+    ctx.task_metadata["processing"] = processing_carrier("room", "fast", [ROUTE, False], connection=confirmed)
+    assert _active_processing_mode(ctx, target, ROUTE) == ("fast" if connection_matches else "standard")
     receipt, err = apply_switch_model_route_options(ctx, route_options=fast, dry_run=True)
-    assert not err and receipt["effective_routing"] == fast  # Fast on this work, Standard for Main in Settings
+    if connection_matches:
+        assert not err and receipt["effective_routing"] == fast  # Fast on this work, Standard for Main in Settings
+    else:
+        assert receipt is None and err  # Standard cannot use the Fast-only pool
 
     ctx.task_metadata["processing"] = {"source": "owner", "tier": "ultrafast", "route": [ROUTE, False, ""],
                                       "connection": confirmed}

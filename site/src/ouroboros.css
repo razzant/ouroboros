@@ -506,7 +506,7 @@ figcaption span:first-child { color: var(--text-secondary); }
 .text-document-wide { width: min(100% - 40px, 1160px); }
 .text-document h1 { max-width: 1000px; margin: 18px 0 30px; font-size: clamp(46px,7vw,78px); line-height: 1.02; }
 .text-document h2 { margin: 64px 0 18px; font-size: clamp(28px,4vw,40px); }
-.text-document p, .text-document li { color: var(--text-secondary); font-size: 17px; line-height: 1.75; }
+.text-document p, .text-document li { color: var(--text-secondary); font-size: 17px; line-height: 1.75; overflow-wrap: break-word; }
 .text-document a { color: var(--accent-light); text-underline-offset: 4px; }
 .text-document code { font-family: var(--mono); font-size: .9em; color: var(--text); }
 .text-document pre { margin: 24px 0; padding: 22px; overflow-x: auto; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); color: var(--text); font: 13px/1.7 var(--mono); }

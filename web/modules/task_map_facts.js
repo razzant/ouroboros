@@ -1,17 +1,28 @@
 /**
- * What a token on the subagent map says (docs/DESIGN.md §5 "The subagent map"), read from the member's own record: its
+ * What a member of the subagent map says (docs/DESIGN.md §5 "The subagent map"), read from its own record: its
  * chip's state mark and word, its executor and the model its card names (`requested …` while only the request
- * does), its settled spend; and the states a team's count says. task_map.js draws the tokens.
+ * does), its settled spend, what it said last and why it stands; and the states a team's count says. task_map_rows.js
+ * and task_map_roster.js draw them.
  */
 import { lineModelFact, liveCardModel } from './chat_activity.js';
 import { compactModel, harnessPresentation, markedModel, modelWords } from './harness_presentation.js';
 import { statusMarkHtml } from './status_mark.js';
-import { fmt, tr } from './i18n.js';
+import { chipWord } from './task_phase_chip.js';
+import { fullText } from './text_fit.js';
+import { fmt, tr, tx } from './i18n.js';
 import { escapeHtmlAttr, escapeHtmlText } from './utils.js';
 
 const GENERIC = /^(root|subagent)$/i;
 const UNKNOWN_MARK = '<svg class="task-map-mark" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="5.2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-dasharray="2.4 2.3"></circle></svg>';
 const RING = '<svg class="task-map-ring" viewBox="0 0 32 32" aria-hidden="true" focusable="false"><circle cx="16" cy="16" r="15.25"></circle></svg>';
+
+/** What a member says in words, which change while its state, its model and its place do not: its card's own line, whole
+ *  (`fullText`: the line drawn there is fitted), and why it stands (its work's reason, else the second fact its chip says). */
+export function wordsOf(record) {
+    const beside = record?.phaseSecondaryEl;
+    return { said: String(fullText(record?.activityEl)).trim(),
+        cause: record?.standingCause || (beside && !beside.hidden ? beside.textContent.trim() : '') };
+}
 
 /** What the map shows of one record, from its own parts and facts. `agentModel(record)` is the model the card's own line
  *  reads (chat.js renderLiveCardMeta), so a token and its card never name different models; the line's sentence for an
@@ -20,17 +31,22 @@ const RING = '<svg class="task-map-ring" viewBox="0 0 32 32" aria-hidden="true" 
  *  card's fact names (card_model.js), the acting one after a fallback and in the card's own word for it, then once that
  *  fact is gone what its own record says; an executor session its run started is its tool, never its model, whatever
  *  chip that session brings to its line. A member is named as its card's
- *  head names it, a twin's short id included (chat.js childTitle). */
+ *  head names it, a twin's short id included (child_lineage.js childTitle): `tail`, the end that tells namesakes apart. `sig` is
+ *  what a token, the list and the rows' choice depend on: its words (wordsOf) are in none of them. */
 export function factsOf(record, agentModel = (r) => r?.agentModel || '', rootName = '') {
     const phase = record?.phaseEl;
     const mark = phase?.querySelector?.(':scope > .status-mark');
     const view = !phase || phase.hidden || !mark || mark.hidden ? { shape: 'none', hue: 'ink' }
         : { shape: mark.dataset.shape || 'none', hue: mark.dataset.hue || 'ink' };
-    const word = phase && !phase.hidden ? phase.textContent.trim() : '';
+    // A card nobody confirms now puts its chip away and says so on its own line (chat_activity.js renderLiveCardMeta).
+    const word = phase && !phase.hidden ? phase.textContent.trim()
+        : record?.historicalUnavailable ? tx('Outcome unavailable') : record?.historicalUnconfirmed ? chipWord('unconfirmed') : '';
     // A Pause still ending its work: the chip's typed transition (task_phase_chip.js), never its word; its typed phase
     // tells a plain Done from Done with warnings (`warn`), which share their mark.
     const pausing = Boolean(phase && !phase.hidden && phase.dataset?.transition === 'pausing');
     const typed = phase && !phase.hidden ? String(phase.dataset?.phase || '') : '';
+    // Work on its way out moves as work does: a Stop pressed on it, its wrap-up (the facts its chip says them by, recordPhase).
+    const ending = Boolean(record?.cancelPendingPolicy || record?.finalizingHold || record?.workView?.finalizing);
     // What the chip says after its word to a screen reader (the owner's move, a second fact: task_phase_chip.js), so a
     // token and its Team row are heard as the card's chip is.
     const said = phase && !phase.hidden ? String(phase.getAttribute('aria-label') || '') : '';
@@ -67,24 +83,24 @@ export function factsOf(record, agentModel = (r) => r?.agentModel || '', rootNam
     const name = rootName || (record?.isSubagent ? title || role : role && !GENERIC.test(role) ? role : title)
         || String(record?.groupId || '');
     const basis = !fact.model ? 'unknown' : fact.requested ? 'requested' : 'known';
-    const live = record?.root?.dataset?.finished !== '1';
+    const live = record?.root?.dataset?.finished !== '1', twin = ` (${String(record?.groupId || '').slice(0, 8)})`;
     // The model's words: the card line's own (harness_presentation.modelWords), with its settled spend; what a fork row
-    // says beside its executor's mark (markedModel), a request as one (`req. …`) and no spend (the root's Details say it).
+    // says beside its executor's mark (markedModel), a name alone: that nobody confirmed it is in its token's ring, its
+    // accessible name, the list and its card.
     const told = !fact.model
         ? live ? tr('task.map.model_unconfirmed', 'model not confirmed yet') : tr('task.map.model_unrecorded', 'model not recorded')
         : fact.requested ? modelWords({ model: fact.model, requested: true }) : spend ? `${fact.model} · ${spend}` : fact.model;
-    const brief = fact.model ? markedModel(fact.model, presentation?.label || '') : '';
-    const named = !brief ? '' : fact.requested ? fmt('req. {model}', { model: brief }) : brief;
     const who = harnessWords || presentation?.label || '';
     return {
-        name, title, live, view, pausing, phase: typed, word, heard, basis, presentation, spend, modelWords: told, model: named,
-        harnessName: presentation?.label || '', harnessWords: who,
+        name, tail: record?.isSubagent && name.endsWith(twin) ? twin : '', title, live, view, pausing, ending, phase: typed, word, heard,
+        basis, presentation, spend, modelWords: told, model: fact.model ? markedModel(fact.model, presentation?.label || '') : '',
+        harnessName: presentation?.label || '', harnessWords: who, ...wordsOf(record),
         sig: [view.shape, view.hue, pausing ? 1 : 0, heard, basis, presentation?.id || '', who, told, name, title, live ? 1 : 0].join('|'),
     };
 }
 
-/** A row's line under its name, its parts (a state, an executor, a model) each kept whole on a line while it fits, so an
- *  identifier breaks inside only where it alone is wider than the row. */
+/** The line under a name in the list, its parts (a state, an executor, a model) each kept whole on a line while it fits,
+ *  so an identifier breaks inside only where it alone is wider than the row. */
 export const metaHtml = (parts) => (parts.length
     ? `<span class="task-map-meta">${parts.map((p) => `<span>${escapeHtmlText(p)}</span>`).join(' · ')}</span>` : '');
 
@@ -109,12 +125,14 @@ export function teamCounts(members) {
     for (const n of members) { const s = stateOf(n.view, n.pausing); if (s) tally.set(s, (tally.get(s) || 0) + 1); }
     return STATES.filter(([k]) => tally.has(k)).map(([key, view, words]) => ({ key, view, n: tally.get(key), words: fmt(words, { n: tally.get(key) }) }));
 }
+/** Who in a counted team needs attention: the owner's move, else a failure. */
+export const urgentOf = (counts) => counts.find((c) => c.key === 'owner' || c.key === 'failed');
 
-/** A row of a team's list says what its token says: the state (`heard`: as its chip says it to a screen reader, the
- *  owner's move included), the executor (its logo is decorative) and the model, whole, and how many it leads in `T`. */
-export function memberLine(n, T, heard = false) {
-    const kids = T.kids(n.id).length;
-    return [heard ? n.heard : n.word, n.harnessWords, n.modelWords, kids ? fmt(kids === 1 ? '{n} subagent' : '{n} subagents', { n: kids }) : '']
+/** A member as a screen reader hears it: its state (`heard`: as its chip says it, the owner's move included), what a row
+ *  shows of its words (`said`), the executor (its logo is decorative) and the model, whole, and how many it leads in `T`. */
+export function memberLine(n, T, said = '') {
+    const kids = T.count(n.id);
+    return [n.heard, said, n.harnessWords, n.modelWords, kids ? fmt(kids === 1 ? '{n} subagent' : '{n} subagents', { n: kids }) : '']
         .filter(Boolean).join(' · ');
 }
 
@@ -125,6 +143,8 @@ export function memberLine(n, T, heard = false) {
 export function tokenHtml(n, badge = true) {
     const p = n.presentation;
     const mark = p ? `<svg class="task-map-mark" viewBox="${escapeHtmlAttr(p.viewBox)}" aria-hidden="true" focusable="false"><path d="${escapeHtmlAttr(p.path)}"></path></svg>` : UNKNOWN_MARK;
-    const state = !badge || n.view.shape === 'none' ? '' : `<span class="task-map-badge">${statusMarkHtml('', n.view)}</span>`;
-    return `<span class="task-map-token" data-key="${escapeHtmlAttr(n.id)}" data-model="${n.basis}">${mark}${RING}${state}</span>`;
+    return `<span class="task-map-token" data-key="${escapeHtmlAttr(n.id)}" data-model="${n.basis}">${mark}${RING}${badge ? badgeHtml(n.view) : ''}</span>`;
 }
+/** The token of the `n` members a fork does not name, marked by who among them needs attention (`view`). */
+export const restTokenHtml = (n, view) => `<span class="task-map-token task-map-rest" data-key="more"><span>+${n}</span>${view ? badgeHtml(view) : ''}</span>`;
+const badgeHtml = (view) => (view.shape === 'none' ? '' : `<span class="task-map-badge">${statusMarkHtml('', view)}</span>`);

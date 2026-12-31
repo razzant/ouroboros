@@ -9,7 +9,8 @@ from ouroboros.task_results import load_task_result, write_task_result
 from ouroboros.usage_accounting import UsageScope, usage_scope
 from tests._bindings import save_bindings
 from tests.test_remote_recipients import (  # noqa: F401
-    CIRRUS, ENGINE, HERE, OTHER, THERE, THERE_TOO, _admitted, _answer, _grant, _settings, _who, _write, save_owner,
+    CIRRUS, ENGINE, HERE, OTHER, STORE_AGAIN, THERE, THERE_TOO, _admitted, _answer, _grant, _settings, _target, _who,
+    _write, save_owner,
     composer as composer, isolated_runtime as isolated_runtime,  # explicit re-export of the real fixtures
 )
 
@@ -99,11 +100,13 @@ def test_work_card_return_wait_keep_and_apply_current(isolated_runtime, monkeypa
     assert saved["metadata"]["lead"]["recipient"] == {**_who(), "purpose": "work"}
     assert (saved["metadata"]["lead"]["model"], saved["metadata"]["lead"]["use_local"]) == (THERE, False)  # its own model
 
-    # verify_work_recipient rejects purpose=='safety' and use_local=True on remote receipts.
+    # A receipt for Safety's checks, or beside a model of This Mac's lane, confirms no work there: neither on the card
+    # act nor in a lead already saved.
     assert recipients.verify_work_recipient({**_who(), "purpose": "safety"}, THERE) is None
     assert recipients.verify_work_recipient({**_who(), "purpose": "work"}, THERE, use_local=True) is None
-    assert recipients.verify_work_recipient({"source": "owner", "model": THERE, "use_local": False, "recipient": {**_who(), "purpose": "safety"}}) is None
-    assert recipients.verify_work_recipient({"source": "owner", "model": THERE, "use_local": True, "recipient": {**_who(), "purpose": "work"}}) is None
+    for local, purpose in ((False, "safety"), (True, "work")):
+        held = {"source": "owner", "model": THERE, "use_local": local, "recipient": {**_who(), "purpose": purpose}}
+        assert recipients.kept_consents(held, None, held) == ({}, False)
 
     # Unreadable settings on return refuses and creates no authorizing fact (scoped context keeps isolated_runtime).
     with monkeypatch.context() as mp:
@@ -215,6 +218,41 @@ def test_unavailable_remote_engine_refused_in_room_work_and_start_choice(compose
     assert lead["lead"]["model"] == THERE
     local_lead, _ = start_choice(ctx, HERE, basis, "")
     assert local_lead["lead"]["model"] == HERE
+
+
+def test_a_places_start_is_judged_on_the_model_its_project_will_run_it_on(isolated_runtime):
+    """A messenger's start names no model: consent is asked of the route the work takes, its Project's own model (behind
+    the routing rules, the ordinary one), else Main's. Where only the Project's server engine is not confirmed for it, a
+    new Project's among them, the work runs on Main and its receipt says so; nothing is refused that Main may take."""
+    from ouroboros.composer_cognition import _update_room
+    from ouroboros.tools.control_models import start_choice
+
+    root = isolated_runtime
+    _write(_settings())
+    for pid, name in (("garden", "Garden Room"), ("atlas", "Atlas Room")):
+        projects.create_project(root, pid, name=name, origin="owner_ui")
+    ctx = types.SimpleNamespace(drive_root=root, budget_drive_root=root, task_metadata={}, task_contract={})
+
+    def start(project_id):
+        return start_choice(ctx, "", None, project_id, presence_carrier=True)
+
+    assert start("") == start("atlas") == start("not-registered-yet") == ({}, "")  # local routes ask nothing
+    _update_room(root, "garden", lambda row: row.update(
+        {"model_choice": {"kind": "model", "model": THERE, "use_local": False}, recipients.ROOM_KEY: [_who()]}))
+    server = {"kind": "model", "model": THERE, "use_local": False}
+    for choice in (server, {"kind": "rules", "fallback": server}):
+        _update_room(root, "garden", lambda row: row.update({"model_choice": choice}))
+        carried, said = start("garden")  # the room is confirmed, the place's talk is not
+        assert carried == {"lead": {"source": "main"}} and "for work from a messenger: this work runs on Main" in said
+    _write({**_settings(), "OUROBOROS_MAIN_CHAT_MODEL": THERE})  # a new room copies it and holds no consent yet
+    assert start("not-registered-yet")[0] == {"lead": {"source": "main"}}
+    _write(_settings(THERE))
+    assert route_choice.following_route("main") == (THERE, False)
+    with pytest.raises(ValueError, match="not confirmed for it"):  # Main's engine is not confirmed for it either
+        start("garden")
+    _write(_settings(THERE, grants=[_grant("main"), _grant("consciousness")]))
+    assert start("garden") == ({}, "")
+    assert start("atlas") == ({}, ""), "a Project on its own local model asks nothing of the server Main moved to"
 
 
 def test_a_start_stamp_speaks_for_its_work_only_in_the_room_it_started_in(isolated_runtime):
@@ -410,8 +448,7 @@ def _host(monkeypatch, settings, records, rooms):
     monkeypatch.setattr(recipients, "_task_record", lambda _root, task_id, *_a, **_kw: records.get(task_id))
     monkeypatch.setattr(recipients, "_room_now", lambda _root, task_id, _record, root_id="": rooms[root_id or task_id])
     monkeypatch.setattr(recipients, "_room_row", lambda _root, project_id: rooms.get(project_id) if project_id else None)
-    monkeypatch.setattr(recipients, "_card_consent", lambda _root, task_id: recipients._card_recipient(
-        ((records.get(task_id) or {}).get("metadata") or {}).get("lead")))
+    monkeypatch.setattr("ouroboros.task_results.load_task_result", lambda _root, task_id, **_kw: records.get(task_id))
     return host
 
 
@@ -641,7 +678,7 @@ def test_a_works_own_card_confirmation_stays_with_a_new_choice_of_that_very_reci
         owner_model.admit(task_id, {"request_id": "key-1", "action": "set", "model": "openai::eye-small", "use_local": False})
     assert lead() == {"source": "owner", "model": "openai::eye-small", "use_local": False}, "no card follows it there"
     owner_model.admit(task_id, {"request_id": "follow-1", "action": "follow"})
-    assert lead() == {"source": "main"} and not sent(THERE), "following Main is another choice: the card stays behind"
+    assert lead() == {"source": "main", "chosen": True} and not sent(THERE), "following Main is another choice: the card stays behind"
 
 
 def test_choosing_again_the_recipient_a_works_own_stamp_speaks_for_keeps_that_stamp_and_follow_clears_it_everywhere(
@@ -671,6 +708,212 @@ def test_choosing_again_the_recipient_a_works_own_stamp_speaks_for_keeps_that_st
     assert recipients.STARTED_KEY not in _actor(isolated_runtime, task_id), "document, mirror and actor clear it alike"
 
 
+def _work_in_a_confirmed_room(monkeypatch, root, task_id, **held):
+    """A running work on its room's own server model, which that room confirmed for words and images alone; ``held`` is
+    what its saved lead already keeps beside the model. The other room stays on This Mac and confirmed no server.
+    Returns the lead without ``held`` and the start stamp."""
+    from ouroboros.composer_cognition import update_project_model_choice
+
+    _write(_settings(HERE))
+    projects.create_project(root, "has-text-permission")
+    projects.create_project(root, "no-remote-permission")
+    choice = {"model": THERE, "use_local": False}
+    room_choice = {"kind": "model", **choice}
+    with recipients.owner_answer(recipients.normalize_answer({"preview": True})):
+        with pytest.raises(recipients.RecipientPreview) as shown:
+            update_project_model_choice(root, "has-text-permission", room_choice)
+    with recipients.owner_answer(recipients.normalize_answer({"fingerprint": shown.value.view["fingerprint"]})):
+        update_project_model_choice(root, "has-text-permission", room_choice)
+    update_project_model_choice(root, "no-remote-permission", {"kind": "model", "model": HERE, "use_local": False})
+    base = {"source": "room", **choice}
+    stamp = _stamp(task_id, scope="room", room="has-text-permission")
+    _live_work(monkeypatch, root, task_id, {"lead": {**base, **held}, recipients.STARTED_KEY: stamp})
+    _place(root, {task_id: "has-text-permission"})
+    return base, stamp
+
+
+def test_media_only_on_a_cited_lead_keeps_the_model_act_and_sends_no_wake(isolated_runtime, monkeypatch):
+    from supervisor import queue as q
+
+    root, tid = isolated_runtime, "cited-media"
+    _work_in_a_confirmed_room(monkeypatch, root, tid)
+    pick = {"action": "set", "model": THERE, "use_local": False}
+    owner_model.admit(tid, {**pick, "request_id": "picked", "cited": "take it"}, source="owner_words")
+    lead = {"model": THERE, "use_local": False, "basis": "owner_words", "cited": {"text": "take it", "clipped": False}}
+    q.RUNNING[tid].update(_lead_request_id="picked", lead=lead)
+    monkeypatch.setattr("ouroboros.owner_mailbox.write_owner_message", lambda *_a, **_k: pytest.fail("unexpected wake"))
+    media = {**pick, "request_id": "files", "_media_on_existing_model": True,
+             "recipient": {**_who(), "purpose": "work", "media": True, "media_only": True}}
+    receipt = owner_model.request(tid, media)
+    assert receipt["lead"] == lead and owner_model.request(tid, media) == receipt
+    row = load_task_result(root, tid)
+    assert row["owner_model"]["request_id"] == "picked" and row["owner_model"]["receipts"]["files"]["_media_only"]
+    assert row["metadata"]["lead"]["source"] == "owner_words" and row["metadata"]["lead"]["cited"] == "take it"
+
+
+def test_a_media_only_card_preserves_the_primary_reply_recipient_before_and_after_a_mind_choice(
+        isolated_runtime, monkeypatch):
+    from ouroboros import route_rules, routing_policy, task_store
+    from ouroboros.chat_uploads import store_upload
+    from ouroboros.tools.vision_media_recipient import addressed_media_route, media_route_key
+    from tests._vision_media_fixtures import MP4
+    from supervisor import queue as q
+
+    root, task_id = isolated_runtime, "reply-media-choice"
+    ordinary, stamp = _work_in_a_confirmed_room(monkeypatch, root, task_id)
+    lead = {**ordinary, "source": route_rules.SOURCE}
+    rules_result = {"status": "selected", "model": THERE, "reason": "fixture"}
+    task_store.patch_document(root, task_id, lambda row: {
+        **row, route_rules.RESULT_KEY: rules_result, "metadata": {**row["metadata"], "lead": lead,
+        route_rules.INTENT_KEY: {"revision": "fixture", "room": "has-text-permission", "decided": "selected"},
+        route_rules.APPROVAL_KEY: "approval"}})
+    calls = []
+    monkeypatch.setattr(routing_policy, "lead_approval", lambda choice: calls.append(choice["model"]) or "approval")
+    work = q.RUNNING[task_id]["task"]
+    ref = store_upload(MP4, "clip.mp4", data_dir=root)[1]
+
+    def pin(model):
+        found = addressed_media_route(work, task_id, [ref], root)
+        assert found == {"model": model, "task_id": task_id, "key": media_route_key(model, role="lead", account="")}
+        assert found["key"]
+        return found
+
+    def extend(model, request):
+        result, _, _ = owner_model.admit(task_id, {"action": "set", "request_id": request, "model": model,
+            "use_local": False, "_media_on_existing_model": True,
+            "recipient": {**_who(), "purpose": "work", "media": True, "media_only": True}})
+        assert result["_media_only"] is True
+        return load_task_result(root, task_id)
+
+    old_pin = pin(THERE)
+    saved = extend(THERE, "media-on-ruled")
+    assert saved["metadata"][route_rules.APPROVAL_KEY] == "approval" and not route_rules.owner_act(saved)
+    assert saved["metadata"][recipients.STARTED_KEY] == stamp and pin(THERE) == old_pin
+    assert calls == [THERE, THERE]
+
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
+    owner_model.admit(task_id, {"action": "set", "request_id": "mine", "model": THERE_TOO, "use_local": False},
+                      source="mind")
+    accepted = pin(THERE_TOO)  # the queue display still names the ruled route; the durable lead is already mine
+    assert old_pin["key"] != accepted["key"]
+    saved = extend(THERE_TOO, "media-on-mind")
+    assert saved["owner_model"]["request_id"] == "mine" and saved["owner_model"]["own"] is True
+    assert not route_rules.owner_act(saved) and saved[route_rules.RESULT_KEY] == rules_result
+    assert route_rules.APPROVAL_KEY not in saved["metadata"] and saved["metadata"][recipients.STARTED_KEY] == stamp
+    assert pin(THERE_TOO) == accepted and calls == [THERE, THERE]
+
+
+@pytest.mark.parametrize("move_while_enabled", [False, True])
+def test_media_only_work_card_cannot_take_a_room_s_text_grant_with_it(isolated_runtime, monkeypatch, move_while_enabled):
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+    from ouroboros.gateway.task_model import api_task_model
+
+    root, task_id = isolated_runtime, "work-media-1"
+    base, stamp = _work_in_a_confirmed_room(monkeypatch, root, task_id)
+    app = Starlette(routes=[Route("/api/tasks/{task_id}/model", api_task_model, methods=["POST"])])
+    app.state.drive_root = root
+    client = TestClient(app)
+    url = f"/api/tasks/{task_id}/model"
+
+    def toggle(request_id, enabled):
+        body = {"request_id": request_id, "action": "set", "model": THERE, "use_local": False}
+        flag = recipients.CONFIRMATION_FIELD
+        preview = client.post(url, json={**body, flag: {"preview": True, "media_scope": "work"}})
+        assert preview.status_code == 409, preview.text
+        view = preview.json()["recipients"]
+        send, = view["recipients"][0]["sends"]
+        assert send["media"] is enabled
+        if enabled:
+            assert "memory" not in send["carries"]  # only original media was shown
+        confirm = {**body, flag: {"fingerprint": view["fingerprint"], "media_scope": "work"}}
+        first, repeated = (client.post(url, json=confirm) for _ in range(2))
+        assert first.status_code == repeated.status_code == 200, (first.text, repeated.text)
+        meta = load_task_result(root, task_id)["metadata"]
+        assert meta["lead"] == ({**base, recipients.WORK_MEDIA_KEY: _who()} if enabled else base)
+        assert meta[recipients.STARTED_KEY] == stamp
+
+    with usage_scope(UsageScope(drive_root=root, task_id=task_id, root_task_id=task_id)):
+        toggle("extend", True)
+        assert _admitted(THERE, "lead") and not recipients.media_refusal(_target(THERE), "lead")
+        if not move_while_enabled:
+            toggle("withdraw", False)
+            assert _admitted(THERE, "lead") and recipients.media_refusal(_target(THERE), "lead")
+        _place(root, {task_id: "no-remote-permission"})
+        assert not _admitted(THERE, "lead") and recipients.media_refusal(_target(THERE), "lead")
+
+
+def test_a_files_switch_without_the_words_permission_is_refused_and_leaves_the_rules_choice(isolated_runtime, monkeypatch):
+    """The rules chose a server model whose permission then ended. Confirming the files would have confirmed the words
+    with them, as a choice of a model does: the owner's own, in place of the rules'."""
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+    from ouroboros import route_rules, task_store
+    from ouroboros.gateway.task_model import api_task_model
+
+    root, task_id = isolated_runtime, "ruled-without-permission"
+    base, _stamped = _work_in_a_confirmed_room(monkeypatch, root, task_id)
+    lead = {**base, "source": route_rules.SOURCE}
+    task_store.patch_document(root, task_id, lambda row: {**row, "metadata": {
+        **row["metadata"], "lead": lead, route_rules.APPROVAL_KEY: "an approval Settings no longer give"}})
+    app = Starlette(routes=[Route("/api/tasks/{task_id}/model", api_task_model, methods=["POST"])])
+    app.state.drive_root = root
+    before = load_task_result(root, task_id)
+    body = {"request_id": "files", "action": "set", "model": THERE, "use_local": False}
+    for answer in ({"preview": True}, {"fingerprint": "a" * 32}):
+        said = TestClient(app).post(f"/api/tasks/{task_id}/model", json={
+            **body, recipients.CONFIRMATION_FIELD: {**answer, "media_scope": "work"}})
+        assert said.status_code == 409 and "Choose the model again" in said.json()["error"], said.text
+        assert said.json()["recipients"]["fingerprint"] == ""  # nothing to confirm here
+    assert load_task_result(root, task_id) == before
+
+
+@pytest.mark.parametrize("action", ["return", "wait"])
+def test_return_and_wait_after_a_fallback_keep_a_works_media_extension_which_still_grants_nothing_alone(
+        isolated_runtime, monkeypatch, action):
+    from supervisor import queue as q
+
+    root, task_id = isolated_runtime, "work-media-2"
+    base, stamp = _work_in_a_confirmed_room(monkeypatch, root, task_id, **{recipients.WORK_MEDIA_KEY: _who()})
+    extended = {**base, recipients.WORK_MEDIA_KEY: _who()}
+
+    def act(request_id):  # another model answered meanwhile; the owner puts the work back on its own choice
+        q.RUNNING[task_id]["lead"] = {"basis": "fallback", "model": CIRRUS, "use_local": False}
+        owner_model.admit(task_id, {"request_id": request_id, "action": action})
+
+    def lead():
+        meta = load_task_result(root, task_id)["metadata"]
+        assert meta[recipients.STARTED_KEY] == stamp
+        return meta["lead"]
+
+    def sends():  # its words, its original media
+        with usage_scope(UsageScope(drive_root=root, task_id=task_id, root_task_id=task_id)):
+            return _admitted(THERE, "lead"), not recipients.media_refusal(_target(THERE), "lead")
+
+    act("first")
+    assert lead() == extended == q.RUNNING[task_id]["task"]["metadata"]["lead"] and sends() == (True, True)
+    with monkeypatch.context() as unreadable:
+        unreadable.setattr(route_choice, "route_settings_view", lambda: None)
+        with pytest.raises(RuntimeError):
+            act("unreadable")
+    _place(root, {task_id: "no-remote-permission"})
+    assert sends() == (False, False), "it extends its room's grant: where nothing was confirmed, nothing goes"
+    with pytest.raises(recipients.RecipientsUnconfirmed):
+        act("moved")
+    assert lead() == extended, "a refused act changes nothing"
+    _place(root, {task_id: "has-text-permission"})
+    # The owner withdraws it on the card (its media answer, as ``gateway/task_model.py`` hands it over): it stays gone.
+    owner_model.admit(task_id, {"request_id": "withdrawn", "action": "set", "model": THERE, "use_local": False,
+                                "recipient": {**_who(), "purpose": "work", "media_only": True},
+                                "_media_on_existing_model": True})
+    act("after-withdrawal")
+    assert lead() == base and sends() == (True, False)
+    _write(_settings(HERE, trust=STORE_AGAIN))  # the same engine, trusted again as another store: another recipient
+    assert recipients.kept_consents(extended, None, base) == ({}, False)
+
+
 def test_an_ordinary_root_speaking_for_a_place_is_stamped_for_the_role_it_sends_in_and_keeps_only_that(monkeypatch):
     records, rooms = {}, {}
     on = [_grant("main"), _grant("consciousness")]
@@ -697,6 +940,16 @@ def test_an_ordinary_root_speaking_for_a_place_is_stamped_for_the_role_it_sends_
     own = admitted("placed-4", project=_CONFIRMED, metadata=bound)
     assert own[recipients.STARTED_KEY] == _stamp("placed-4", scope="room", room="confirmed", place=True), "the room's grant"
     assert recipients.STARTED_KEY not in admitted("placed-5", project=_OWN, metadata=bound), "its room never confirmed it"
+    fell = admitted("placed-8", project={**_OWN, "processing_choice": "ultrafast"}, metadata={**bound, "lead": {"source": "main"}})
+    assert recipients.STARTED_KEY not in fell, "following Main there borrows no consent of Main's for that room"
+    assert route_choice.PROCESSING_KEY not in fell, "nor the tier chosen for the room's own model"
+    named = admitted("placed-9", project={**_FOLLOWS, recipients.ROOM_KEY: [_who()]}, metadata={
+        **bound, "lead": {"source": "owner_words", "model": THERE, "use_local": False, "cited": "that one"}})
+    assert named[recipients.STARTED_KEY] == _stamp("placed-9", scope="room", room="follows", place=True), (
+        "a model named for this work is judged by its room's own grant, though the room follows Main")
+    for later in ({"_attempt": 2}, {"metadata": {**bound, "continuation": {"predecessor": "placed-0"}}}):
+        assert "lead" not in admitted("placed-0", project=_CONFIRMED, **{"metadata": bound, **later}), (
+            "work begun on Main before its Project's model reached a place's work stays there")
     assert recipients.STARTED_KEY not in admitted("turn-9", _presence_turn=True, metadata={"presence": _PLACE})
     assert recipients.STARTED_KEY not in admitted("wake-9", metadata={"model_role": "consciousness", "presence": _PLACE})
     records.update({"placed-1": {"metadata": owner}, "placed-2": {"metadata": mind},
@@ -734,7 +987,7 @@ def test_an_ordinary_switch_sends_in_the_role_it_was_judged_in_and_requests_no_r
     monkeypatch.setattr(loop_mod, "_rebind_context_fit_plan", lambda plan, *_a, **kw: rebinds.append(kw) or (
         types.SimpleNamespace(model_role=kw.get("model_role") or plan.model_role), "max"))  # its role rule, inert
     ctx = types.SimpleNamespace(primary_route={"model": HERE, "use_local": False, "role": "main"}, model_wait_context=None,
-                                active_model_override=None, active_use_local_override=None, active_effort_override=None)
+                                task_metadata={}, active_model_override=None, active_use_local_override=None, active_effort_override=None)
     held = types.SimpleNamespace(model_role="fallback:0")  # the plan a walk left: it answered on a fallback
 
     def next_send(**switch):

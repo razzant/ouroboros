@@ -1,6 +1,8 @@
 import './fixtures/call_modules.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { installDomDouble } from './dom_double.js';
+import { applyPayload } from '../modules/i18n.js';
 const { callSettingsHtml, mountCallSettings, scheduleSave, autosaves } = await import('../../skills/live_conversation/ui/call_settings.js');
 
 const catalog = { id:'fixture:voice', label:'Fixture engine', privacy:'Synthetic audio stays here.', models:[
@@ -140,4 +142,134 @@ test('Calls keeps the host lock and locks its own placeholders until the catalog
         assert.equal(save.disabled, true);
         assert.match(status.textContent, /Open this page again to retry/);
     } finally { waiting.dispose(); }
+});
+
+// --- The mounted form on the DOM double, with no overlay over it: what the page says itself, and in which nodes. ---------
+function callsHarness() {
+    const dom = installDomDouble();
+    dom.doc.parseHtml = true;
+    const env = Object.assign(dom.doc.defaultView, { setTimeout: () => 0, clearTimeout() {}, requestAnimationFrame: () => 0,
+        cancelAnimationFrame() {}, localStorage: { getItem: () => null, setItem() {} },
+        navigator: { mediaDevices: { enumerateDevices: async () => [] } } });
+    const form = dom.doc.createElement('form');
+    form.innerHTML = '<div class="form-grid two"><input name="provider"></div>'
+        + '<div class="settings-extension-actions"><button type="submit">Save</button></div>'
+        + '<p class="settings-inline-note" data-extension-settings-status role="status"></p>';
+    form.elements = { namedItem: name => form.querySelector(`[name="${name}"]`) };
+    dom.doc.body.append(form);
+    return { doc: dom.doc, env, form, $: selector => form.querySelector(selector), done: dom.restore };
+}
+async function mountCalls(h, catalogs) {
+    const calls = mountCallSettings(h.form, { env: h.env,
+        read: async () => structuredClone({ provider: catalog.id, catalogs, enabled: true, model: '', voice: '' }) });
+    await calls.ready;
+    await new Promise(resolve => setImmediate(resolve));  // the device list
+    return calls;
+}
+const ENGLISH = { language: 'en', english: true, entries: {} };
+// Another language takes effect with no document, so no overlay runs over the form: only what the page says again.
+function speak(h, payload) {
+    const { document } = globalThis;
+    globalThis.document = undefined;
+    try { applyPayload(payload); } finally { globalThis.document = document; }
+    h.env.emit('ouro:language-changed', {});
+}
+
+test('Calls describes the engine by the help and the note as they stand, a fresh catalog included', async () => {
+    const h = callsHarness();
+    let calls;
+    try {
+        calls = await mountCalls(h, [catalog]);
+        const engine = h.form.elements.namedItem('provider'), help = engine.nextElementSibling;
+        // What a screen reader reads is what the engine points at; a copy drawn once into the field would go stale.
+        const described = () => engine.getAttribute('aria-describedby').split(' ').map(id => h.doc.getElementById(id).textContent).join(' ');
+        assert.equal(help.textContent, 'Synthetic audio stays here.');
+        assert.equal(engine.getAttribute('aria-description'), null);
+        assert.equal(described(), 'Synthetic audio stays here.');
+
+        // A fresh catalog: another declaration and a refused credential, said at once in the nodes already there.
+        const issue = { code: 'credential_source', detail: 'Fix the source in Accounts and keys.' };
+        calls.refreshAvailability([{ ...catalog, privacy: 'A newer declaration.', credential_issue: issue }]);
+        assert.equal(engine.nextElementSibling, help);
+        assert.equal(help.textContent, 'A newer declaration.');
+        assert.equal(engine.getAttribute('aria-description'), null);
+        assert.equal(described(), 'A newer declaration. Fix the source in Accounts and keys.');
+
+        // It no longer declares: the sentence this page composes around the engine's name takes its place, and is this page's to say.
+        calls.refreshAvailability([{ ...catalog, privacy: '' }]);
+        assert.match(help.textContent, /^Fixture engine receives call audio and the call’s context, including the Ouroboros memory/);
+        assert.equal(help.hasAttribute('data-i18n-fmt'), true);
+        assert.equal(described(), help.textContent);
+
+        // Declared again: the engine's own words, which the overlay reads.
+        calls.refreshAvailability([catalog]);
+        assert.equal(help.textContent, 'Synthetic audio stays here.');
+        assert.equal(help.hasAttribute('data-i18n-fmt'), false);
+        assert.equal(engine.nextElementSibling, help);
+
+        calls.refreshAvailability([]);
+        assert.equal(engine.nextElementSibling, null, 'the removed engine no longer describes the selection');
+        assert.equal(engine.getAttribute('aria-describedby'), null);
+        assert.equal(h.$('[data-call-engine-absent]').hidden, false);
+        calls.refreshAvailability([catalog]);
+        assert.equal(h.form.elements.namedItem('provider'), engine);
+        assert.equal(h.$('[data-call-engine-absent]').hidden, true);
+        assert.equal(described(), 'Synthetic audio stays here.');
+    } finally { calls?.dispose(); h.done(); }
+});
+
+test('a language change says the newest catalog, in the nodes the form already has', async () => {
+    const h = callsHarness();
+    let calls;
+    try {
+        calls = await mountCalls(h, [catalog]);
+        const engine = h.form.elements.namedItem('provider'), help = engine.nextElementSibling;
+        const sentence = () => h.$('[data-call-memory-words]');
+        const source = () => h.$('[data-call-memory]').querySelector('[data-i18n-skip]')?.textContent;
+        assert.equal(sentence().textContent, 'Fixture engine: a declared window of about 12,345 tokens.');
+        assert.equal(source(), 'Measured synthetic route.');
+
+        // The catalog read again: another name, window and source, and no declaration of the engine's own.
+        const measured = { conversation_window_tokens: 54321, basis: 'provider' };
+        const fresh = { ...catalog, label: 'Newer engine', privacy: '', models: [
+            { ...catalog.models[0], facts: { ...measured, source: 'A newer measurement.' } }, catalog.models[1]] };
+        Object.defineProperty(engine, 'options', { get: () => engine.querySelectorAll('option') });
+        const currentOption = () => engine.querySelector('option');
+        const option = currentOption();
+        option.value = option.getAttribute('value');
+        engine.value = option.value;
+        engine.focus();
+        const provider = engine.value;
+        calls.refreshAvailability([fresh]);
+        assert.equal(currentOption(), option);
+        assert.equal(option.textContent, 'Newer engine');
+        assert.equal(engine.value, provider);
+        assert.equal(engine.ownerDocument.activeElement, engine);
+        assert.equal(sentence().textContent, 'Newer engine: a declared window of about 54,321 provider tokens.');
+        assert.equal(source(), 'A newer measurement.');
+        assert.match(help.textContent, /^Newer engine receives call audio/);
+
+        // The words follow the catalog as it stands now, not the one the form was drawn from, and nothing is drawn again.
+        const composed = help.textContent.replace('Newer engine', '{engine}');  // the help's template is its key
+        speak(h, { language: 'ru', entries: {
+            '{engine}: a declared window of about {tokens} provider tokens.': { text: '{engine}: заявленное окно около {tokens} токенов провайдера.' },
+            [composed]: { text: '{engine} получает звук звонка.' } } });
+        const said = sentence();
+        assert.match(said.textContent, /^Newer engine: заявленное окно около 54\s321 токенов провайдера\.$/u);
+        assert.equal(source(), 'A newer measurement.');
+        assert.equal(help.textContent, 'Newer engine получает звук звонка.');
+        assert.equal(help.hasAttribute('data-i18n-fmt'), true);
+        assert.equal(engine.nextElementSibling, help);
+        speak(h, ENGLISH);
+        assert.equal(sentence(), said);
+        assert.equal(said.textContent, 'Newer engine: a declared window of about 54,321 provider tokens.');
+        assert.match(help.textContent, /^Newer engine receives call audio/);
+
+        // A measurement that names no source leaves none beside the sentence; one that names it again brings it back.
+        calls.refreshAvailability([{ ...fresh, models: [{ ...fresh.models[0], facts: measured }, catalog.models[1]] }]);
+        assert.equal(source(), undefined);
+        assert.equal(sentence().textContent, 'Newer engine: a declared window of about 54,321 provider tokens.');
+        calls.refreshAvailability([fresh]);
+        assert.equal(source(), 'A newer measurement.');
+    } finally { speak(h, ENGLISH); calls?.dispose(); h.done(); }
 });

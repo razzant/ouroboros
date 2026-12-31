@@ -15,8 +15,8 @@ nested repository named to the session; it streams as one tar over SSH (the engi
 to a run; it has no operation that makes a project tree, so SSH is the only channel for a workspace, as for the
 engine's own runtime). Typed host sources (``_host_inputs``) travel beside it under ``inputs/`` and ``refs/``:
 a file whole or a folder with every entry (internal links as links); missing, unreadable, special or escaping
-entries refuse. Paths merely mentioned do not travel. For result reviews (``_result_source``), only named retained
-sources come from the task store; the workspace omits nested stores and reserved review views, and a No Folder
+entries refuse. Paths merely mentioned do not travel. For result and package reviews (``_result_source``), only named
+retained sources come from the task store; the workspace omits nested stores and reserved review views, and a No Folder
 seat's neutral root sends nothing. Digest-bound inputs are read confined once into one seekable spool; their offsets
 bind the Git blobs and tar members to the same bytes. Documents use the engine import API (``delegate_documents``).
 Its size on a small install: every remote run and every writable remote reviewer seat keeps one full copy of its
@@ -93,6 +93,8 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from ouroboros import remote_collector as collector
 from ouroboros.gateways.claudexor import ClaudexorUnavailable
+from ouroboros.launch_roots import packaged_body
+from ouroboros.workspace_admission import has_git_metadata, package_git_env
 
 log = logging.getLogger(__name__)
 
@@ -125,16 +127,16 @@ def run_folder(remote_root: str, key: str) -> str:
     return posixpath.join(remote_root, installation_id(), safe)
 
 
-def _git_out(root: pathlib.Path, *args: str) -> bytes:
-    return subprocess.run([*_GIT, "-C", str(root), *args], capture_output=True, check=True, timeout=300).stdout
+def _git(root: pathlib.Path, *args: str, env: Any = None, **options: Any) -> subprocess.CompletedProcess:
+    return subprocess.run([*_GIT, "-C", str(root), *args], capture_output=True, env=package_git_env(root, env), **options)
 
 
 def _toplevel(path: pathlib.Path) -> Optional[pathlib.Path]:
+    if packaged_body(path):  # a project may hold the library it lies in; that repository lists none of its files
+        return None
     try:
-        top = _git_out(path, "rev-parse", "--show-toplevel").decode("utf-8", "surrogateescape").strip()
+        top = os.fsdecode(_git(path, "rev-parse", "--show-toplevel", check=True, timeout=300).stdout).strip()
     except (OSError, subprocess.SubprocessError) as exc:
-        from ouroboros.workspace_admission import has_git_metadata
-
         if has_git_metadata(path):
             raise _unavailable("remote_git_unreadable", "Git could not resolve the selected repository; it will not "
                                "be carried as an ordinary folder without its ignore rules.") from exc
@@ -158,8 +160,7 @@ def _readable(path: pathlib.Path, rel: str) -> None:
 
 def _git_list(root: pathlib.Path, *args: str) -> List[str]:
     try:
-        res = subprocess.run([*_GIT, "-C", str(root), "ls-files", "-z", *args], capture_output=True,
-                             check=True, timeout=300, env={**os.environ, "LC_ALL": "C", "LANGUAGE": "C"})
+        res = _git(root, "ls-files", "-z", *args, check=True, timeout=300, env={**os.environ, "LC_ALL": "C", "LANGUAGE": "C"})
     except (OSError, subprocess.SubprocessError) as exc:
         raise _unavailable("remote_source_unreadable", "Git could not list the selected files; nothing was sent.") from exc
     if any(line.startswith(b"warning: could not open directory ") for line in res.stderr.splitlines()):
@@ -276,7 +277,7 @@ def _review_exclusions(root: pathlib.Path, original: pathlib.Path, source: dict)
 def _expected_index(root: pathlib.Path, files: List[str], *, git: bool) -> bytes:
     """The index the host's ``git add`` must record for ``files`` of ``root``, as ``git ls-files -s -z`` prints it:
     mode (link, executable or plain), blob id and path, byte-sorted. Blobs of regular files are hashed by Git itself
-    under the tree's own attributes (``--no-filters`` outside a repository), a link's blob is its target."""
+    under the tree's own attributes (without ``git`` by their bytes alone, ``_raw_blob``), a link's blob is its target."""
     regular, entries = [], []
     for rel in files:
         info, target = _leaf(root, rel)
@@ -291,7 +292,7 @@ def _expected_index(root: pathlib.Path, files: List[str], *, git: bool) -> bytes
                                    "the staged copy's content check cannot name; nothing was sent.")
             regular.append(rel)
     if regular:
-        blobs = _hash_blobs(root, regular if git else [str(root / rel) for rel in regular], filters=git)
+        blobs = _hash_blobs(root, regular) if git else [_raw_blob(root, rel.split("/")) for rel in regular]
         for rel, blob in zip(regular, blobs):
             mode = "100755" if os.stat(root / rel).st_mode & 0o100 else "100644"
             entries.append((rel, mode, blob))
@@ -300,16 +301,30 @@ def _expected_index(root: pathlib.Path, files: List[str], *, git: bool) -> bytes
                     for rel, mode, blob in entries)
 
 
-def _hash_blobs(cwd: pathlib.Path, paths: List[str], *, filters: bool) -> List[str]:
-    """Git blob ids of ``paths`` (relative to ``cwd`` or absolute), in order; a failure refuses before sending."""
-    hashed = subprocess.run([*_GIT, *_NEUTRAL, "-C", str(cwd), "hash-object", *(() if filters else ("--no-filters",)),
-                             "--stdin-paths"], input="\n".join(paths).encode("utf-8", "surrogateescape"),
-                            capture_output=True, timeout=600)
+def _hash_blobs(root: pathlib.Path, paths: List[str]) -> List[str]:
+    """Git blob ids of ``paths`` below ``root``, in order; a failure refuses before sending."""
+    hashed = _git(root, *_NEUTRAL, "hash-object", "--stdin-paths", timeout=600,
+                  input="\n".join(paths).encode("utf-8", "surrogateescape"))
     blobs = hashed.stdout.decode("ascii", "replace").split()
     if hashed.returncode != 0 or len(blobs) != len(paths):
         raise _unavailable("remote_stage_unhashed", "The staged copy's files could not be hashed here "
                            f"({hashed.stderr.decode('utf-8', 'replace')[-300:]}); nothing was sent.")
     return blobs
+
+
+def _raw_blob(root: pathlib.Path, parts: Iterable[str]) -> str:
+    """The Git blob id of one file's own bytes, read confined below ``root``: no Git runs for it."""
+    from ouroboros.confined_files import open_confined_file
+
+    try:
+        handle, info = open_confined_file(root, parts)
+        with handle:
+            digest = hashlib.sha1(b"blob %d\0" % info.st_size)
+            while chunk := handle.read(1 << 20):
+                digest.update(chunk)
+            return digest.hexdigest()
+    except OSError as exc:
+        _unreadable(exc)
 
 
 def _filter_refusal(root: pathlib.Path, files: List[str]) -> Optional[ClaudexorUnavailable]:
@@ -322,9 +337,8 @@ def _filter_refusal(root: pathlib.Path, files: List[str]) -> Optional[ClaudexorU
     unread = _unavailable("remote_stage_unhashed", "The staged copy's Git attributes could not be read here; nothing "
                           "was sent.")
     try:
-        read = subprocess.run([*_GIT, "-C", str(root), "check-attr", "-z", "--stdin", "filter"], capture_output=True,
-                              input=b"".join(rel.encode("utf-8", "surrogateescape") + b"\0" for rel in regular),
-                              timeout=600)
+        read = _git(root, "check-attr", "-z", "--stdin", "filter", timeout=600,
+                    input=b"".join(rel.encode("utf-8", "surrogateescape") + b"\0" for rel in regular))
         fields = read.stdout.split(b"\0")
         if read.returncode != 0 or len(fields) < 3 * len(regular):
             return unread
@@ -346,7 +360,7 @@ def _filter_refusal(root: pathlib.Path, files: List[str]) -> Optional[ClaudexorU
 def _git_config(root: pathlib.Path, key: str) -> str:
     """The value Git here reads for ``key``, "" when it has none (Git's exit 1); any other end raises, so a setting
     that could not be read is never taken for an absent one."""
-    found = subprocess.run([*_GIT, "-C", str(root), "config", "--get", key], capture_output=True, timeout=60)
+    found = _git(root, "config", "--get", key, timeout=60)
     if found.returncode not in (0, 1):
         raise subprocess.SubprocessError(f"git config --get ended {found.returncode}")
     return found.stdout.decode("utf-8", "replace").strip() if found.returncode == 0 else ""
@@ -549,18 +563,7 @@ def _inputs_meta(entries: List[Tuple[str, str, Any]]) -> Dict[str, bytes]:
     order = lambda value: value.encode("utf-8", "surrogateescape")  # noqa: E731 - one byte order on both sides
     files = sorted((row for row in entries if row[1] == "file"), key=lambda row: order(row[0]))
     links = sorted((row for row in entries if row[1] == "link"), key=lambda row: order(row[0]))
-    from ouroboros.confined_files import open_confined_file
-    blobs = []
-    for _, _, source in files:
-        if len(source) > 2:
-            blobs.append(source[2].blob)
-            continue
-        handle, info = open_confined_file(*source)
-        with handle:
-            digest = hashlib.sha1(b"blob %d\0" % info.st_size)
-            while chunk := handle.read(1 << 20):
-                digest.update(chunk)
-        blobs.append(digest.hexdigest())
+    blobs = [source[2].blob if len(source) > 2 else _raw_blob(*source) for _, _, source in files]
     return {"inputs_files": lines([row[0] for row in files]), "inputs_blobs": lines(blobs),
             "inputs_links": lines([f"{row[0]}\t{row[2]}" for row in links]),
             "inputs_entries": lines(sorted([row[0] for row in (*files, *links)], key=order))}
@@ -964,8 +967,7 @@ def _bytes_of(root: pathlib.Path, files: List[str]) -> int:
 # --- the way back -------------------------------------------------------------------------------------------
 
 def _apply(root: pathlib.Path, patch: pathlib.Path, *extra: str) -> subprocess.CompletedProcess:
-    return subprocess.run([*_GIT, "-C", str(root), "apply", "--binary", *extra, str(patch)],
-                          capture_output=True, timeout=600)
+    return _git(root, "apply", "--binary", *extra, str(patch), timeout=600)
 
 
 def _patch_path_error(root: pathlib.Path, patch: pathlib.Path,
@@ -980,8 +982,7 @@ def _patch_path_error(root: pathlib.Path, patch: pathlib.Path,
     from ouroboros import remote_returns as returns
     from ouroboros.delegate_start_instructions import EVIDENCE_DIRNAME
 
-    listed = subprocess.run([*_GIT, "-C", str(root), "apply", "--numstat", "-z", *flags, str(patch)],
-                            capture_output=True, timeout=600)
+    listed = _git(root, "apply", "--numstat", "-z", *flags, str(patch), timeout=600)
     if listed.returncode != 0:
         return "unreadable: " + listed.stderr.decode("utf-8", "replace")[-300:]
     names: List[str] = []
@@ -1022,8 +1023,7 @@ def _start_folder_names(host: Mapping[str, Any], way: Any, baseline: str, held: 
     probe: Optional[subprocess.CompletedProcess] = None
     if all(returns.plain_relative(name) for name in names):
         try:
-            probe = subprocess.run([*_GIT, "-C", str(top), "check-ignore", "-z", "--stdin"],
-                                   input=b"".join(path + b"\0" for path in asked), capture_output=True, timeout=600)
+            probe = _git(top, "check-ignore", "-z", "--stdin", input=b"".join(path + b"\0" for path in asked), timeout=600)
         except (OSError, subprocess.SubprocessError):
             probe = None
     if probe is None or probe.returncode not in (0, 1):

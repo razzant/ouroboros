@@ -104,6 +104,27 @@ def test_call_result_refits_whole_then_falls_back_without_repeating_effect(
     asyncio.run(host.session(consume,LiveOptions()))
 
 
+@pytest.mark.parametrize('left,fits', [(1_200, False), (30_000, True)], ids=['full-connection', 'room'])
+def test_a_live_batch_asks_its_open_connection_whether_a_servers_guide_fits(host_world, monkeypatch, left, fits):
+    """The text measure knows no audio the connection holds, so a call's own room decides whether the guide of a server
+    joins its answer (``tool_connections.guides_beside``)."""
+    from ouroboros import tool_connections
+    from ouroboros.tools.tool_result import ToolResult
+    host, asked = host_world.host, []
+    monkeypatch.setattr(host.tools, 'execute_result', lambda *_a: ToolResult(status='ok', code='OK', text='Short answer.'))
+    monkeypatch.setattr(tool_connections, 'met_servers', lambda _ctx, results: {'fixture': [(0, results[0]['fn_name'])]})
+    def beside(_met, _registry, shown, _messages, fits):
+        asked.append(fits([{**shown[0], 'content': shown[0]['content'] + '\n\n' + 'A long guide. ' * 3_000}]))
+        return {}
+    monkeypatch.setattr(tool_connections, 'guides_beside', beside)
+    async def consume(_session):
+        host._held_input = host._renewal_window.total_equivalent - host._renewal_window.reserve - left
+        host._history_at_receipt = host._history_estimate()
+        await host.tool_batch([{'id': 'one', 'type': 'function', 'function': {'name': 'list_available_tools', 'arguments': '{}'}}])
+    asyncio.run(host.session(consume, LiveOptions()))
+    assert asked == [fits]
+
+
 @pytest.mark.parametrize('whole', [False, True])
 @pytest.mark.parametrize('queued', [False, True])
 def test_successful_send_retires_only_the_whole_result_fallback(host_world, whole, queued):

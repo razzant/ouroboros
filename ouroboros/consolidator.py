@@ -1,4 +1,4 @@
-"""Light memory operations: the Light transport.
+"""Sends the prompt of `memory_fallback.py` to the Light model and returns the answer.
 
 ``_call_consolidation_llm`` sends one complete prompt, without tools, on the
 configured Light route and account: a request the route's known window cannot hold
@@ -47,20 +47,26 @@ def _light_dispatch_binding() -> Dict[str, Any]:
     on another engine is refused typed before any send. This is exactly what
     ``_call_consolidation_llm`` sends, so a key derived here changes whenever
     the physical dispatch would."""
+    from ouroboros.llm_route_options import settings_pin
     from ouroboros.model_slots import route_binding
     from ouroboros.model_wait import current_model_wait
     from ouroboros.provider_models import credentialed_slot
+    from ouroboros.route_choice import live_route_scope
 
-    waiter = current_model_wait()
-    chosen = waiter.overrides.get("light") if waiter else None
-    model, use_local = _consolidation_route()
-    role = "light"
-    if not (use_local or chosen):
-        pinned = route_binding(model, use_local, role)[2]
-        model, slot = credentialed_slot(model, role)
-        role = role if pinned else slot
-    model, use_local, account = route_binding(model, use_local, role, overrides={role: chosen})
-    return {"model": model, "use_local": use_local, "model_account_override": account}
+    with live_route_scope():
+        waiter = current_model_wait()
+        chosen = waiter.overrides.get("light") if waiter else None
+        model, use_local = _consolidation_route()
+        role, stand_in = "light", False
+        if not (use_local or chosen):
+            pinned = route_binding(model, use_local, role)[2]
+            next_model, slot = credentialed_slot(model, role)
+            stand_in = (next_model, slot) != (model, role)
+            model, role = next_model, (role if pinned else slot)
+        model, use_local, account = route_binding(model, use_local, role, overrides={role: chosen})
+        if not (chosen or stand_in):
+            account = settings_pin(account, (model, use_local, account))
+        return {"model": model, "use_local": use_local, "model_account_override": account}
 
 
 def _merge_consolidation_usage(*usages: Dict[str, Any]) -> Dict[str, Any]:

@@ -406,6 +406,23 @@ def test_p6_keeps_the_store_only_set_rows_and_moves_only_what_the_old_body_chang
         assert set(txn.set_rows("custody_open")) == {"run:r1", "invocation:new", "invocation:old"}
 
 
+def test_p6_neither_reads_nor_empties_a_retired_set(tmp_path):
+    """An earlier body's baseline may name a million rows of a retired set. A reconciliation leaves them to their paced
+    remover: it reads no such file, not even a broken one, and deletes no row in its own transaction."""
+    root = fixture_root(tmp_path)
+    ensure_current_store(root, with_children=False)
+    name = o.RETIRED_SETS[0]
+    with store.open_store(root, write=True) as txn:
+        txn.put_row(name, "left", {"by": "an earlier body"})
+        txn.set_meta("sets_baseline", {**txn.meta("sets_baseline"), name: {"left": "0" * 64}})
+    set_file_path(root, name).write_text("{", encoding="utf-8")
+    write_result(root, result("fresh2"))
+    report = reconcile_legacy(root)
+    assert report["status"] == "reconciled" and report["set_rows"] == 0, report
+    with store.open_store(root, write=False) as txn:
+        assert set(txn.set_rows(name)) == {"left"} and name not in txn.meta("sets_baseline")
+
+
 def test_cause_owned_unknowns_survive_export_and_legacy_set_edits(tmp_path):
     root = fixture_root(tmp_path)
     ensure_current_store(root, with_children=False)
@@ -451,6 +468,68 @@ def test_a_rebuild_does_not_readmit_a_pending_invocation_the_chain_has_since_bou
     assert c.invocation_record(root, "inv-refused")["state"] == "failed_definite"
 
 
+def test_a_start_stays_held_when_the_journal_lost_a_row_that_the_export_names(tmp_path, monkeypatch):
+    """The engine had said that it accepted this start, and the journal has lost that row since the export. The import
+    keeps the start's mark and the place of the row. Of the answer it keeps when that very request was made and its
+    row's effort, for a run found later, but not what was said or by which release. Where an earlier build's import kept
+    neither mark nor place, reading the history back still meets the gap, whatever was written since, and misses none
+    of the rows that are there."""
+    from ouroboros import delegate_custody as c, delegate_custody_current as current, delegate_invocation as inv
+    from ouroboros import delegate_pending, maintenance, maintenance_jobs
+    from ouroboros.store_switch import _retire
+
+    def request(data, identity):
+        assert c.emit(data, c.START_REQUESTED, {"invocation_id": identity, "task_id": "root1", "request": {"p": identity}})
+
+    root = fixture_root(tmp_path)
+    ensure_current_store(root, with_children=False)
+    request(root, "own")
+    shorter = c.event_log_path(root).read_bytes()
+    known = {"requested_at": "2026-01-02T00:00:00+00:00", "row_effort": ""}  # Auto is known too
+    assert c.emit(root, c.START_LOOKED_UP, {"invocation_id": "own", "task_id": "root1", "reason": "accepted_start_unbound",
+                                            "accepted_start_lookup": "found", "store_id": "store-1",
+                                            "engine_version": "9.9.9", "asked": "to_decide", **known})
+    export_facts(root)
+    c.event_log_path(root).write_bytes(shorter)
+    other = tmp_path / "another request"  # the export's answer is about a request that the journal does not name
+    shutil.copytree(root, other)
+    exported = json.loads(set_file_path(other, "custody_open").read_text(encoding="utf-8"))
+    exported["invocation:own"]["request"]["event_id"] = "another"
+    atomic_write_json(set_file_path(other, "custody_open"), exported)
+    for data, kept in ((root, known), (other, None)):
+        _retire(data)
+        assert ensure_current_store(data, with_children=False)["status"] == "completed"
+        [start] = c.pending_invocations(data)
+        assert start.get("start_lookup") == kept
+    for source, own, kept in (("", {"requested_at": "", "row_effort": ""}, known),  # the journal's own Auto stays
+                              ("review_substrate:seat", None, None)):  # any answer on it would say that it was asked
+        row = {"request": {"source": source}, **({"start_lookup": own} if own else {})}
+        held = {**row, "start_lookup": {**known, "row_effort": "low"}}
+        assert store_import._merge_open({"start": held}, {"start": row})["start"].get("start_lookup") == kept
+    with store.open_store(root, write=False) as txn:
+        record = txn.get_row(inv.INVOCATIONS, "own")
+        assert (record["request_ordinal"], record.get(inv.REPLAYED), txn.meta(inv.ORDINAL)) == (1, True, 2)
+    reduced = delegate_pending._reduced
+    for kept, written in ((True, "while it is read"), (False, "nothing"), (False, "before the ask"), (False, "while it is read")):
+        data = tmp_path / f"{kept} {written}"
+        shutil.copytree(root, data)
+        if not kept:
+            with store.open_store(data, write=True) as txn:
+                txn.put_row(inv.INVOCATIONS, "own", {key: fact for key, fact in record.items() if key != inv.REPLAYED})
+                txn.set_meta(inv.ORDINAL, 1)
+        if written == "before the ask":
+            request(data, "later")
+        delegate_pending.ask_replays(data, 1)
+        with monkeypatch.context() as racing:
+            if written == "while it is read":  # its row is indexed and still waits in the outbox
+                racing.setattr(current, "flush_outbox", lambda _root: 0)
+                racing.setattr(delegate_pending, "_reduced", lambda *args: (request(data, "later"), reduced(*args))[1])
+            assert maintenance.run_job(data, delegate_pending.JOB)["state"] == "done"
+        assert maintenance_jobs.job(data, delegate_pending.JOB)["replays"]["lost"] == 2, (kept, written)
+        with store.open_store(data, write=False) as txn:
+            assert not delegate_pending.replays_read(txn, 1)
+
+
 def test_export_overwrites_the_last_closed_registration_in_both_set_files(tmp_path):
     from ouroboros import delegate_custody as c, delegate_custody_current as current
     from ouroboros.store_switch import _retire
@@ -458,14 +537,12 @@ def test_export_overwrites_the_last_closed_registration_in_both_set_files(tmp_pa
     ensure_current_store(tmp_path, with_children=False)
     facts = {"daemon_store_id": "s"}
     current.mark_removal(tmp_path, "p", facts, "custody", creator={"task_id": "t"})
-    assert c.emit(tmp_path, c.START_REQUESTED, {"invocation_id": "i", "task_id": "t", "root_task_id": "t",
-                                                 "registration_links": [current.owed_key("p", facts)]})
     export_facts(tmp_path)
     files = [set_file_path(tmp_path, name) for name in current.REGISTRATION_SETS]
-    assert all(json.loads(path.read_bytes()) for path in files), "the duty, its removal mark and its linked use"
+    assert all(json.loads(path.read_bytes()) for path in files), "the duty and its removal mark"
     assert c.emit(tmp_path, c.PROJECT_RETIRED, {"project_id": "p", **facts, "removal_lane": ""})
     export_facts(tmp_path)
-    assert [json.loads(path.read_bytes()) for path in files] == [{}, {}, {}]
+    assert [json.loads(path.read_bytes()) for path in files] == [{}, {}]
     before = current.removal_status(tmp_path, "p", facts)
     _retire(tmp_path)
     assert ensure_current_store(tmp_path, with_children=False)["status"] == "completed"
@@ -473,30 +550,32 @@ def test_export_overwrites_the_last_closed_registration_in_both_set_files(tmp_pa
     assert current.removal_status(tmp_path, "p", facts) == before and before[0] == ""
 
 
-def test_closed_historical_window_cannot_reappear_from_its_export(tmp_path):
-    from ouroboros import delegate_workspace_hold as hold
+def test_a_retired_sets_rows_leave_with_no_export_and_never_return(tmp_path):
+    """Rows of a set nothing reads any more (``obligations.RETIRED_SETS``), as an earlier body left them: an export
+    writes the set empty, over that body's own file too, and an import takes none of them from such a file."""
+    from ouroboros import obligations
     from ouroboros.store_switch import _retire
 
     ensure_current_store(tmp_path, with_children=False)
-    hold.HistoricalWindow("p").open(tmp_path, "/fixture/project", {"daemon_store_id": "s"}, [])
+    for name in obligations.RETIRED_SETS:
+        with store.open_store(tmp_path, write=True) as txn:
+            txn.put_row(name, "left", {"by": "an earlier body"})
+        path = set_file_path(tmp_path, name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"left": {"by": "its export"}}), encoding="utf-8")
     export_facts(tmp_path)
-    path = set_file_path(tmp_path, hold.HISTORICAL_WINDOWS)
-    assert set(json.loads(path.read_bytes())) == {"!p"}
-    _retire(tmp_path)
-    assert ensure_current_store(tmp_path, with_children=False)["status"] == "completed"
-    with store.open_store(tmp_path, write=True) as txn:
-        assert hold.close_window_in(txn, "p"), "the open window was recoverable"
-    export_facts(tmp_path)
-    assert json.loads(path.read_bytes()) == {}
+    assert all(json.loads(set_file_path(tmp_path, name).read_bytes()) == {} for name in obligations.RETIRED_SETS)
+    for name in obligations.RETIRED_SETS:
+        set_file_path(tmp_path, name).write_text(json.dumps({"left": {"by": "its export"}}), encoding="utf-8")
     _retire(tmp_path)
     assert ensure_current_store(tmp_path, with_children=False)["status"] == "completed"
     with store.open_store(tmp_path, write=False) as txn:
-        assert txn.set_rows(hold.HISTORICAL_WINDOWS) == {}
+        assert not {name for name in obligations.RETIRED_SETS if txn.set_rows(name)}
 
 
 @pytest.mark.parametrize("entry", ["boot", "first_touch"])
 def test_started_index_builds_once_and_indexes_old_writer_facts(tmp_path, monkeypatch, entry):
-    from ouroboros import delegate_workspace_hold as hold, store_hot_facts
+    from ouroboros import store_hot_facts
 
     ensure_current_store(tmp_path, with_children=False)
     names = ("custody_started_order", "custody_started_unordered")
@@ -544,7 +623,6 @@ def test_started_index_builds_once_and_indexes_old_writer_facts(tmp_path, monkey
         assert pages.count(",") == 1
         assert txn.meta("job:hot_facts") == job
         assert txn.custody_raw_rows() == rows
-        assert [row[1] for row in hold._start_page(txn, (2, "a"), 2)] == ["b", "c"]
         # Old SQL writers don't supply a new fact or column. Only a change to their unordered source stamps it.
         rev = store_hot_facts.CUSTODY_UNORDERED_REVISION
         assert txn.meta(rev) is None
@@ -553,7 +631,6 @@ def test_started_index_builds_once_and_indexes_old_writer_facts(tmp_path, monkey
         for rid, facts in (("older", "{}"), ("mine", '{"daemon_store_id":"s"}'), ("foreign", '{"daemon_store_id":"t"}')):
             txn.conn.execute("INSERT INTO custody_runs(run_id,task_id,project_id,invocation_id,state,facts,updated_at) "
                              "VALUES (?,'','','','closed',?,'')", (rid, facts))
-        assert [row[2] for row in hold._unordered(txn, {"daemon_store_id": "s"}, "q", 3)] == ["mine", "older"]
         before = txn.meta(rev)
         assert before
         txn.conn.execute("UPDATE custody_runs SET facts=facts WHERE run_id='older'")
@@ -678,7 +755,7 @@ def test_the_export_writes_the_whole_document_once_fields_live_in_rows(tmp_path)
         assert body["launch_handoffs"] == {} and body["model_waits"] == {}  # the keys keep their place, emptied
         assert txn.handoffs("done1") == {"launch_handoffs": {"op1": claim}, "model_waits": {},
                                          "retired_model_consumers": {}, "swarm_fanouts": {},
-                                         "mermaid_repairs": {}}
+                                         "mermaid_repairs": {}, "reply_waits": {}}
         assert txn.load("done1")["launch_handoffs"] == {"op1": claim}
         assert "retired_model_consumers" not in txn.load("done1")  # a key the file lacked stays absent
         assert "swarm_fanouts" not in txn.load("done1")

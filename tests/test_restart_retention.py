@@ -321,7 +321,7 @@ def test_panic_adds_no_prerequisite_before_the_kill(tmp_path, monkeypatch):
                         lambda *a, **k: order.append("park") or real_park(*a, **k))
     monkeypatch.setattr(workers, "kill_worker_tree", lambda pid, **_k: order.append("kill"))
     monkeypatch.setattr(workers, "_kill_survivors", lambda *_slots: None)
-    proc = SimpleNamespace(pid=4242, is_alive=lambda: False, join=lambda timeout=None: None,
+    proc = SimpleNamespace(pid=4242, is_alive=lambda: "kill" not in order, join=lambda timeout=None: None,
                            terminate=lambda: None)
     workers.WORKERS[0] = SimpleNamespace(wid=0, proc=proc, busy_task_id="t-run")
     workers.RUNNING["t-run"] = {"task": {"id": "t-run", "type": "task", "chat_id": 0}, "worker_id": 0,
@@ -351,14 +351,19 @@ def test_only_the_planned_restart_record_triggers_the_boot_auto_resume(tmp_path,
                            chat_turn_liveness=lambda: False)
     monkeypatch.setattr(worker_chat_lane, "_pool", lambda: pool)
     monkeypatch.setattr(worker_chat_lane.time, "sleep", lambda _s: None)
-    woke = threading.Event()
+    woke, gate = threading.Event(), [True]
     monkeypatch.setattr(worker_chat_lane, "handle_chat_direct",
                         lambda *_a, **_k: woke.set() or {"task": {"id": "resume-1"}})
+    monkeypatch.setattr(worker_chat_lane, "owner_conversation_gate_open", lambda: gate[0])
 
     worker_chat_lane.auto_resume_after_restart()
     assert not woke.wait(0.2), "a log-tail launcher line alone never auto-resumes"
 
     (tmp_path / "state" / "pending_restart_verify.json").write_text("{}", encoding="utf-8")
+    gate[0] = False
+    worker_chat_lane.auto_resume_after_restart()
+    assert not woke.wait(0.2), "a closed update door would save words nobody typed as my human's"
+    gate[0] = True
     worker_chat_lane.auto_resume_after_restart()
     assert woke.wait(5), "the planned restart's verify record works independently of scratchpad content"
     [row] = [row for row in _supervisor_rows(tmp_path) if row["type"] == "auto_resume_triggered"]
@@ -845,3 +850,91 @@ def test_an_unreadable_intent_store_records_no_cause_and_a_retried_write_keeps_t
     assert workers._settle_terminalization_retry_task(retained) is True
     retried = load_task_result(tmp_path, "retried-root")
     assert retried["status"] == "cancelled" and retried["cancel_origin"]["source"] == "owner_restart"
+
+
+@pytest.mark.parametrize("ending", ["resume", "stop", "panic"])
+def test_a_package_keeps_a_checkouts_started_evolution_cycles_for_that_checkout(tmp_path, monkeypatch, ending):
+    """#6067: checkout, then package, then checkout over one data folder. The package gives a worker none of the
+    checkout's cycles and ends only the one that never started; a paused one, one a restart returned to run and one
+    whose first launch was given back keep their ids, until the checkout goes on with them or a Stop ends them."""
+    from ouroboros import budget_pause, working_checkpoint
+    from ouroboros.gateway.state import _raw_work_facts
+    from ouroboros.gateway.work_status import CHECKOUT_WAIT, classify_member
+    from ouroboros.task_results import load_task_result, write_task_result
+    from ouroboros.work_stop import restored_row_class
+    from supervisor import evolution_lifecycle
+    from supervisor.restart_retention import prepare_restart_returns
+    from tests._budget_pause_exact_helpers import _idle_worker, _loop_ctx
+    from tests._restart_saved_work_helpers import _ack, _stop_and_boot
+    from tests._work_stop_helpers import live_panic
+
+    packaged = [False]
+    monkeypatch.setattr(evolution_lifecycle, "packaged_body", lambda *_a: packaged[0])
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "pro")
+    queue, state, workers = _install_queue(tmp_path, monkeypatch)
+    _pool_events(workers, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 5.0)
+    monkeypatch.setattr(workers, "_evolution_assignment_error", lambda _row: "")  # its campaign still stands
+    monkeypatch.setattr(workers, "repo_writer_task_allowed", lambda _task: True)
+    sent, kept = [], {"paused", "returned", "given-back"}
+    ids = lambda: {row["id"] for row in workers.PENDING}
+
+    _parked(tmp_path, monkeypatch, task_id="paused", extra={"type": "evolution", "admitted_dispatch": "possible"})
+    write_task_result(tmp_path, "returned", "running", chat_id=0, root_task_id="returned")
+    working_checkpoint.save_round(_loop_ctx(tmp_path, "returned")[1], "pre_effect")
+    workers.RUNNING["returned"] = {"task": _queued("returned", type="evolution", root_task_id="returned",
+                                                   admitted_dispatch="possible"), "worker_id": 1, "attempt": 1}
+    for task_id, fields in (("given-back", {"_attempt": 2}), ("unstarted", {})):
+        write_task_result(tmp_path, task_id, "scheduled", chat_id=0)
+        workers.PENDING.append(_queued(task_id, **{"type": "evolution", "root_task_id": task_id, **fields,
+                                                   "admitted_dispatch": "none"}))
+    prepare_restart_returns(tmp_path, workers.RUNNING, workers.PENDING, transaction_id="to-package")
+    _ack(tmp_path, "to-package")
+
+    packaged[0] = True
+    _stop_and_boot(queue, workers)
+    assert ids() == kept | {"unstarted"}
+    returned = next(row for row in workers.PENDING if row["id"] == "returned")
+    assert returned["_working_recovery"]["source_ref"] and "_budget_pause_hold" not in returned, "free to run, but here"
+    for _pass in range(2):
+        _idle_worker(workers, sent)
+        workers.assign_tasks()
+        assert ids() == kept and not sent and not workers.RUNNING
+    assert load_task_result(tmp_path, "unstarted")["status"] == "cancelled"
+    assert "cancelled" not in {load_task_result(tmp_path, task_id)["status"] for task_id in kept}
+    rows = {row["id"]: dict(row) for row in workers.PENDING}
+    assert {task_id: restored_row_class(tmp_path, row, queue.BUDGET_ROOT_FENCES) for task_id, row in rows.items()} == {
+        "paused": "paused", "returned": "not_starting", "given-back": "not_starting"}
+    [waits] = classify_member({"activity_id": "returned", "phase": "queued"},
+                              _raw_work_facts(rows["returned"], pending=True))["reasons"]
+    assert waits["text"] == CHECKOUT_WAIT
+    for task_id in sorted(kept):  # Resume here would answer yes and leave the cycle queued with no pause to lift
+        refused = queue.resume_budget_paused_task(task_id)
+        assert (refused["ok"], refused["error"]) == (False, "evolution_packaged_body"), task_id
+        assert "source checkout" in refused["message"]
+    assert {row["id"]: row for row in workers.PENDING} == rows
+    assert budget_pause.budget_pause_row(tmp_path, "paused")["state"] == budget_pause.STATE_PAUSED
+
+    if ending == "stop":
+        assert set(queue.stop_evolution_tasks("owner stop")["cancelled"]) == kept
+        queue.persist_queue_snapshot(reason="evolve_off")
+    workers.WORKERS.clear()
+    if ending == "panic":
+        live_panic(tmp_path, monkeypatch)
+        assert workers.kill_workers(force=True, stop_source="panic", archive_service_logs=False,
+                                    reconcile_delegate_custody=False, retain_saved_work=True)
+    packaged[0] = False
+    _stop_and_boot(queue, workers)
+    assert ids() == (set() if ending == "stop" else kept)
+    _idle_worker(workers, sent)
+    workers.assign_tasks()
+    assert not sent, "each waits for the Resume its last stop asks for"
+    if ending != "resume":
+        return
+    assert budget_pause.budget_pause_row(tmp_path, "paused")["state"] == budget_pause.STATE_PAUSED
+    for task_id in ("returned", "paused"):
+        assert queue.resume_budget_paused_task(task_id)["ok"], task_id
+        _idle_worker(workers, sent)
+        workers.assign_tasks()
+        assert sent.pop()["id"] == task_id and task_id in workers.RUNNING
+        workers.RUNNING.clear()

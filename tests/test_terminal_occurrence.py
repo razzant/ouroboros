@@ -59,14 +59,14 @@ def test_a_supervisor_cancel_is_an_observed_end_named_by_its_observer(tmp_path, 
     write_task_result(tmp_path, 'done', 'cancelled', _cancel_observed=True)  # natural completion wins a late cancel
     assert load_task_result(tmp_path, 'done')['terminal_time'] == done['terminal_time']
     assert done['terminal_time']['source'] == 'executor_terminal'
-    # Only live transitions claim the observation, including policy cancellation before assignment.
+    # Only live transitions claim the observation: a Stop's custody, and the two policy cancellations before assignment.
     # Restart reconciliation and the pool's emergency writer leave the time unknown.
     import pathlib
 
     claims = {path.name: path.read_text(encoding='utf-8').count('_cancel_observed=True')
               for path in (pathlib.Path(__file__).resolve().parents[1] / 'supervisor').glob('*.py')}
     assert {name: count for name, count in claims.items() if count} == {
-        'task_lifecycle.py': 2, 'workers.py': 1, 'worker_assignment.py': 2}
+        'task_lifecycle.py': 2, 'worker_assignment.py': 2}
 
 
 def test_only_the_executors_own_end_is_an_answer_time(tmp_path, monkeypatch):

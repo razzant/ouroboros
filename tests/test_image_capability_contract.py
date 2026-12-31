@@ -342,34 +342,6 @@ def test_unknown_model_image_reaches_the_vision_query_payload(cold, monkeypatch,
     assert cold.network == []
 
 
-@pytest.mark.parametrize("model", [
-    pytest.param(UNKNOWN, id="openrouter"),
-    pytest.param("openai-compatible::giga-osa-glm53/glm-5.3-flash", id="openai-compatible-incident"),
-    pytest.param("anthropic::acme-never-listed-1", id="direct-anthropic"),
-])
-def test_unknown_model_image_reaches_the_async_send_payload(cold, monkeypatch, model):
-    """The async lane is a send path of its own; it carries the image like the sync one.
-    ``no_proxy`` keeps it off the OpenRouter parameter fetch that predates this contract."""
-    import asyncio
-
-    from ouroboros.llm import LLMClient
-
-    original = LLMClient._normalize_payload_cache_ttl
-
-    def capture(self, target, payload):
-        original(self, target, payload)
-        raise _Captured(copy.deepcopy(payload))
-
-    monkeypatch.setattr(LLMClient, "_normalize_payload_cache_ttl", capture)
-    with pytest.raises(_Captured) as captured:
-        # conftest creates this loop before cold forbids network operations;
-        # constructing another Windows loop here would block its own self-pipe.
-        asyncio.get_event_loop().run_until_complete(
-            LLMClient().chat_async(_image_messages(), model=model, max_tokens=128, no_proxy=True))
-    assert _payload_images(model, captured.value.payload) == [_expected_image(model)]
-    assert cold.network == []
-
-
 _FRESH_PROCESS = r"""
 import copy, json, socket, sys
 attempts = []
@@ -853,6 +825,20 @@ def test_browser_screenshot_is_stored_and_attached_for_an_unknown_route(cold, tm
     assert IMAGE_URL in _image_urls(ctx.messages)
     assert list((tmp_path / "uploads" / "screenshots").glob("*.png"))
     assert _image_urls(_main_send_copy(UNKNOWN)) == [IMAGE_URL]
+
+
+def test_two_browser_screenshots_of_one_second_keep_a_file_and_a_caption_each(cold, monkeypatch, tmp_path):
+    """The path is what opens a picture again once its pixels left my view: a later capture must not stand behind it."""
+    from ouroboros.tools.browser import _inject_native_screenshot
+
+    monkeypatch.setattr("ouroboros.utils.utc_now_iso", lambda: "2026-12-26T19:10:11.250000+00:00")
+    pictures = [b"first pixels", b"second pixels"]
+    ctx = SimpleNamespace(active_model=UNKNOWN, task_metadata={}, drive_root=tmp_path, messages=[])
+    for picture in pictures:
+        assert _inject_native_screenshot(ctx, base64.b64encode(picture).decode())
+    blocks = [block for row in ctx.messages for block in row["content"] if block["type"] == "image_url"]
+    assert [pathlib.Path(block["_source_path"]).read_bytes() for block in blocks] == pictures
+    assert len({block["_caption"] for block in blocks}) == 2
 
 
 def test_browser_screenshot_stays_canonical_when_the_route_says_no(cold, monkeypatch, tmp_path):

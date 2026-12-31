@@ -210,7 +210,7 @@ def quiz_lab(direct_server_with_data, browser_engine, request):
             census['current_questions'] = [source]
             frame = {'type': 'quiz_state', 'task_id': source['task_id'], 'quiz_id': quiz, 'state': 'answered',
                      'answered_index': 1, 'comment': comment}
-            page.route(f'**/api/tasks/{source["task_id"]}', lambda route: route.fulfill(json={
+            page.route(f'**/api/tasks/{source["task_id"]}*', lambda route: route.fulfill(json={
                 'task_id': source['task_id'], 'project_id': 'reading-room',
                 'question_rooms': {quiz: {'state': 'known', 'chat_id': 12, 'project_id': 'reading-room'}},
                 'owner_quiz': {quiz: {**source, 'state': source['quiz_state'], 'asked_at': ts}}}))

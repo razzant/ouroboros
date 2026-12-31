@@ -347,7 +347,41 @@ def test_terminal_money_never_reaches_a_foreign_ledger_root(installs, monkeypatc
     assert [kw["drive_root"] for kw in calls] == [b]  # only this install's own ledger
     assert not current.run(b, "run-a").ledger_recorded
     assert current.run(b, "run-b").ledger_recorded
+    custody.emit(b, custody.LEDGER_RECORDED, {"run_id": "run-a", "task_id": "task-run-a", "route": "test"})
+    body.collect_terminal(b, "run-a", detail=detail)
+    assert not current.run(b, "run-a").settled  # a copied mark of booking does not open that ledger either
     assert not (a / "state" / "usage.sqlite").exists()
+
+
+@pytest.mark.parametrize("place", ["foreign", "foreign-without-a-ledger", "removed"])
+def test_a_booked_price_in_a_ledger_that_is_not_ours_to_open_is_unknown(installs, monkeypatch, place):
+    """Neither that ledger's amount nor custody's own copy is stated, and the foreign store is never opened."""
+    from ouroboros import delegate_custody as custody
+    from ouroboros import usage_accounting, usage_store
+    from ouroboros.delegate_evidence import task_execution_evidence
+    from ouroboros.owner_stop_receipt import capture_receipt
+
+    a, b = installs
+    ledger = b / "removed" if place == "removed" else a
+    if place == "foreign":
+        boot(monkeypatch, a)
+        usage_accounting.record_subscription_session("run-a", drive_root=a, route="test", task_id="task-a",
+                                                     root_task_id="task-a", spend_usd=1.25)
+        boot(monkeypatch, b)
+    write_task_result(b, "task-a", "running", root_task_id="task-a")
+    assert custody.record_started(b, custody.RunCustody(run_id="run-a", task_id="task-a", root_task_id="task-a",
+                                                        route_id="test", ledger_root=str(ledger)))
+    assert custody.emit(b, custody.LEDGER_RECORDED, {"run_id": "run-a", "task_id": "task-a"})
+    assert custody.emit(b, custody.SETTLED, {"run_id": "run-a", "task_id": "task-a", "state": "succeeded",
+                                             "cost_usd": 1.25, "cost_final": True, "spend_disclosed": True})
+    opened, read = [], usage_store.read
+    monkeypatch.setattr(usage_store, "read", lambda root, **kw: opened.append(pathlib.Path(root)) or read(root, **kw))
+    before = sorted(path for path in ledger.rglob("*"))
+    evidence = task_execution_evidence(b, "task-a")
+    [run] = capture_receipt(b, "task-a", {}, stop=("task-a", "ci_stop"))["owner_stop_children"]["runs"]
+    assert (evidence["subscription_cost_usd"], run["accounting"]["cost_usd"]) == (None, None)
+    assert evidence["subscription_cost_unread"] is run["accounting"]["cost_unread"] is True
+    assert ledger not in opened and sorted(path for path in ledger.rglob("*")) == before
 
 
 def test_a_restored_row_pointing_at_another_install_never_launches_and_says_why(installs, monkeypatch):

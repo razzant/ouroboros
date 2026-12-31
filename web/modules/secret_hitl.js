@@ -26,6 +26,7 @@
 // no such facts, so the form offers Save alone. The card then says the save, the allow and the switch apart.
 import { apiClient } from './api_client.js';
 import { bindDialogFocus } from './ui_interactions.js';
+import { bindDialogLayer } from './layers.js';
 import { bindSecretReveal } from './settings_secrets.js';
 import { fmt, tr } from './i18n.js';
 import { SHELL_ICONS } from './page_icons.js';
@@ -45,6 +46,7 @@ const REFUSAL = {
     secret_allow_stale: ['secret.error_allow_stale', "The skill's files or installation changed after the form read them, so nothing was saved or allowed. Review the form and choose again."],
     settings_busy: ['secret.error_busy', 'Settings are being saved elsewhere; nothing was saved. Try again.'],
     settings_locked: ['secret.error_busy', 'Settings are being saved elsewhere; nothing was saved. Try again.'],
+    processing_update_pending: ['secret.error_update_pending', 'This attempt saved no keys and granted no access. Try again after Update succeeds.'],
     secret_save_failed: ['secret.error_failed', 'Settings could not be written; nothing was saved. Try again.'],
     settings_unreadable: ['secret.error_unreadable', 'Settings exist but could not be read, so nothing was saved or overwritten. Repair the settings file, then check status.'],
     secret_request_settled: ['secret.error_settled', 'This request was already saved or cancelled; nothing was saved now.'],
@@ -463,7 +465,7 @@ export function createSecretRequestForms({ apiFetch, accept = () => {}, showToas
         panel.append(head, body, footer);
         backdrop.append(panel);
         form.dialog = { backdrop, panel, inputs, helps, readersTitle, readers, late, warning, error, check, ok, close,
-            dismiss, allow, allowLabel, allowNote, release: null, reveals: [], errorText: '', errorTone: 'danger',
+            dismiss, allow, allowLabel, allowNote, release: null, leave: null, reveals: [], errorText: '', errorTone: 'danger',
             loading: true, read: null, timers: new Set() };
         form.facts = null;  // an earlier form's read is not Settings now: only this form's own read decides
         // Every way out waits for a save in flight: its reply settles this form (a reopened one stayed loading).
@@ -480,6 +482,7 @@ export function createSecretRequestForms({ apiFetch, accept = () => {}, showToas
         form.dialog.reveals = reveals.map(({ input, show }) => bindReveal(input, show, { copy }));
         // Focus returns to the request's current card (a re-rendered card is a new node), never a stale one.
         form.dialog.release = bindFocus(panel, { initialFocus: inputs[0], returnFocus: null, onEscape: hide });
+        form.dialog.leave = bindDialogLayer(panel, hide);
         form.opener = views.get(card)?.open || null;
         renderDialog(form);
         if (!form.pending) refreshStatus(form);  // a save of this window in flight settles the form itself
@@ -642,6 +645,7 @@ export function createSecretRequestForms({ apiFetch, accept = () => {}, showToas
         form.requestId = '';
         [...dialog.timers].forEach((stop) => stop());  // its own waits end with it
         // Hiding the form clears its values, never an in-flight or unknown save's status.
+        dialog.leave?.();
         dialog.release?.({ restoreFocus: false });
         dialog.backdrop.remove();
         if (restoreFocus && owned) (openButton(form) || form.opener)?.focus?.({ preventScroll: true });

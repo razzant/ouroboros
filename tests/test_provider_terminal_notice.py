@@ -391,7 +391,7 @@ def test_real_mailbox_wait_exit_carries_the_control_cause_without_another_call(t
 def test_deadline_text_does_not_hide_an_existing_unknown_attempt():
     usage = {"_last_llm_error_kind": "provider_outcome_unknown"}
     text = loop_transport.provider_terminal_fallback_text(usage, is_context_overflow=False,
-        is_transport_wait=False, waited_sec=0.0, interactive=False, is_deadline_exhausted=True)
+        is_transport_wait=False, waited_sec=0.0, is_deadline_exhausted=True)
     assert "owner deadline" in text and "no terminal provider outcome" in text
     assert "no retry or paid fallback was sent" in text
 
@@ -400,7 +400,7 @@ def test_provider_terminal_text_claims_only_recorded_recovery_facts():
     ordinary = loop_transport.provider_terminal_fallback_text(
         {"_last_llm_error_kind": "provider_transient", "_last_llm_error": "HTTP 503"},
         is_context_overflow=False, is_transport_wait=False, waited_sec=0.0,
-        interactive=False, is_deadline_exhausted=False,
+        is_deadline_exhausted=False,
     )
     assert "provider returned no usable response" in ordinary
     assert "same-model reroute" not in ordinary
@@ -408,7 +408,7 @@ def test_provider_terminal_text_claims_only_recorded_recovery_facts():
     unknown = loop_transport.provider_terminal_fallback_text(
         {"_last_llm_error_kind": "provider_outcome_unknown"},
         is_context_overflow=False, is_transport_wait=False, waited_sec=0.0,
-        interactive=False, is_deadline_exhausted=False,
+        is_deadline_exhausted=False,
     )
     assert unknown.count("dispatched request has no terminal provider outcome") == 1
     assert "same-model reroute" not in unknown
@@ -594,7 +594,7 @@ def test_a_waited_out_delivery_failure_names_its_typed_code(code):
     text = provider_terminal_fallback_text(
         {"_last_llm_error_kind": "transport_unavailable", "_last_llm_provider_code": code},
         is_context_overflow=False, is_transport_wait=True, waited_sec=300.0, is_deadline_exhausted=False)
-    assert text.startswith("⚠️ The request did not reach the provider; the task waited and redialed for 5.0 min")
+    assert text.startswith("⚠️ The request did not reach the provider; the work waited and redialed for 5.0 min")
     assert text.endswith(f" Last reported code: {code}.")
     assert "Could not establish" not in text and "provider outage" not in text
 
@@ -951,9 +951,8 @@ def test_stream_403_reaches_stored_result_and_card(tmp_path, monkeypatch, marked
         loop._replace_delivery_candidate(registry, ctx, trace, RAW, control="selected")
 
     marker = "synthetic-private-frame-marker"
-    metadata = {"flagged_input": marker}
-    if marked:
-        metadata["error_type"] = "content_policy_violation"
+    # ``flagged_input`` alone says moderation too (OpenRouter documents it for nothing else).
+    metadata = {"flagged_input": marker, "error_type": "content_policy_violation"} if marked else {"raw": marker}
     frames = ({"choices": [{"index": 0, "delta": {"content": "part"}}]},
               {"error": {"code": 403, "message": marker, "metadata": metadata}})
     body = "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames)
@@ -1019,6 +1018,43 @@ def test_a_local_template_that_refused_the_tool_exchange_ends_the_turn_in_its_wo
                                    "template may be unable to read these messages.") and "only converse" not in text
     other = provider_terminal_fallback_text({**usage, "_last_llm_provider_code": "invalid_request_error"}, **flags)
     assert TOOL_EXCHANGE_WORDS.strip() not in other and "rejected as invalid for this route" in other
+
+
+def test_a_refused_tool_exchange_beside_a_skipped_spare_model_is_diagnosed_once():
+    from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY
+    from ouroboros.local_role_order import TOOL_EXCHANGE_WORDS
+
+    def notice(code):
+        return _terminal_views({"execution_id": "exec", "llm_call_refs": [{**_FIELD, "provider_code": code}],
+                                FALLBACK_PRESEND_SIZE_KEY: {"skipped": [{"route": "fb/one", "words": "no key."}]}})[0]
+
+    refused = notice("tool_exchange_refused")
+    assert TOOL_EXCHANGE_WORDS.strip() in refused and refused.count("a rejected request") == 1
+    assert "A model request ended with a rejected request." in notice("unsupported_parameter")
+
+
+def test_an_unavailable_pool_keeps_what_was_tried_and_promises_no_cure():
+    refusal = {"reason": "unavailable", "reset_at": "2026-12-26T08:00:00Z",
+               "account_rotation": {"stop": "pinned_account"}, "fallbacks_tried": ["a/one", "b/two"]}
+    hint = loop_transport.provider_recovery_hint(
+        {"resource_refusal": refusal, "_last_llm_reset_at": "another attempt's"}, kind="subscription_window_exhausted")
+    assert "quota exhaustion was not established" in hint and "waiting cures" not in hint
+    assert "a reset time of 2026-12-26T08:00:00Z; availability remains unconfirmed" in hint and "another" not in hint
+    assert "This route asked no further account: it is pinned to one account." in hint
+    assert "without an answer: a/one, b/two." in hint
+    refusal["account_rotation"] = {"stop": "a_code_without_words"}
+    assert " This route asked no further account. Configured" in loop_transport.provider_recovery_hint({"resource_refusal": refusal})
+    # A bare reason says no more, and the record of another refusal lends it nothing.
+    for other in ({}, {"resource_refusal": {**refusal, "reason": "quota"}}):
+        usage = {"_last_llm_resource_refusal": "unavailable", **other}
+        assert loop_transport.provider_recovery_hint(usage).endswith("quota exhaustion was not established.")
+
+
+@pytest.mark.parametrize("error", ["not enough memory for prefill", "provider returned incomplete response (finish_reason=null)"])
+def test_a_word_inside_an_error_is_no_diagnosis(error):
+    assert loop_transport.provider_recovery_hint({"_last_llm_error_kind": "provider_transient", "_last_llm_error": error}) == ""
+    typed = {"_last_llm_error_kind": "bad_request", "_last_llm_error": "conversation must end with a user message"}
+    assert "rejected as invalid for this route" in loop_transport.provider_recovery_hint(typed)
 
 
 def test_a_later_refusal_without_a_code_keeps_no_earlier_code(monkeypatch):

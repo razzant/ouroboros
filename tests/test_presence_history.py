@@ -65,7 +65,7 @@ def room(tmp_path, monkeypatch, lone_host_world):  # its Hosts serve alone over 
                         lambda _root: {"status": "available", "remaining_usd": 2})
     monkeypatch.setattr("ouroboros.presence_context._own_work_section", lambda *_args: "")
 
-    async def authenticated(*_args, allow_watch_sign_in=False):
+    async def authenticated(*_args, allow_watch_sign_in=False, intake=False):
         return "bridge", {}
     monkeypatch.setattr(host_service, "_authenticated", authenticated)
     runs = []
@@ -182,7 +182,7 @@ def test_history_leaves_import_pending_and_retry_of_a_heard_dm_stays_silent(tmp_
     monkeypatch.setattr("ouroboros.extension_registry_state.live_contribution_projection", lambda: published)
     monkeypatch.setattr("ouroboros.presence_admission.focus_enabled", lambda _root: True)
 
-    async def authenticated(*_args):
+    async def authenticated(*_args, intake=False):
         return place.connector, {}
 
     focused = []
@@ -935,7 +935,7 @@ def test_a_live_capture_under_an_earlier_binding_is_judged_by_its_frozen_identit
     migrated, = p.load_places(tmp_path)
     assert (migrated.place_id, migrated.legacy_binding_ids) == (binding, (binding,))
 
-    async def authenticated(*_args):
+    async def authenticated(*_args, intake=False):
         return "bridge", {}
     monkeypatch.setattr(host_service, "_authenticated", authenticated)
     monkeypatch.setattr("ouroboros.presence_admission.focus_enabled", lambda _root: True)
@@ -1120,28 +1120,41 @@ def test_a_page_around_work_that_only_narrated_reads_again_and_continues(room):
         assert older.json()["messages"] and "only narration" not in json.dumps(older.json()["messages"])
 
 
+def test_both_doors_store_an_arrival_among_the_numbers_of_place_rooms(room):
+    """Main's history, cards and round facts tell a place room by its number alone (``dialogue_store.PLACE_ROOMS``, above
+    every room of ``OWNER_ROOMS``): neither a live event nor an imported message can make a place room count as Main's."""
+    assert live(room, 1).status_code == 200
+    assert room.http.post("/presence/history", json=body(record(2))).status_code == 200
+    arrivals = {row["text"]: row["chat_id"] for row in rows(room.root) if row.get("type") == "place_arrival"}
+    assert set(arrivals) == {"message 1", "message 2"} and ds.PLACE_ROOMS[0] > ds.OWNER_ROOMS[1], arrivals
+    assert all(ds.PLACE_ROOMS[0] <= chat <= ds.PLACE_ROOMS[1] for chat in arrivals.values()), arrivals
+
+
 def test_main_keeps_its_own_newest_page_after_a_bulk_import_into_a_place_room(tmp_path, monkeypatch):
     """DESIGN "History edges": a page counts the room's own messages, never other rooms' traffic. Main never shows
-    a place arrival, so its conversation probes leave rooms holding them out: 11,000 imported rows stored after
+    a place arrival, so its conversation probes leave place rooms out: 11,000 imported rows stored after
     Main's own leave Main's newest page whole, at the cost a 2,000-row import leaves. What Main shows from
-    elsewhere stays: a chat-less legacy row, another non-Project room's row, a private Main contact and a focus's
-    narration stored under the place room. Finding those rooms (one statement after the index check) and listing
-    the store's rooms (one row) cost the same whatever the places and rooms: forty more captured rooms in five
-    more places add no statement and no row handed to Python, where a statement per place and a row per room each
-    waited for the interpreter lock on the owner's busy server (#3399)."""
+    elsewhere stays: a chat-less legacy row, my human's rows in the rooms numbered next to the place rooms on both sides
+    (a connector's own chat numbers can be larger), a private Main contact and a focus's narration stored under the
+    place room. A place room is known by its number, with no walk of
+    the arrivals' index, whose length was that of every room a stranger ever wrote in; listing the store's rooms is
+    one row, so forty more captured rooms in five more places add no statement and no row handed to Python, where a
+    row per room waited for the interpreter lock on the owner's busy server (#3399)."""
     import math
 
     from ouroboros.gateway import history
     from ouroboros.place_arrivals import _dialogue_indexes
     from tests._dialogue import confirm_first_use
+    from tests.place_history_scenario import watch_transactions
     measured = {}
     for size, places in ((2_000, 0), (11_000, 0), (2_000, 5)):
         root = tmp_path / f"main{size}-{places}" / "data"
         main = [{"ts": f"2026-10-25T09:{n:02d}:00+00:00", "direction": "in", "chat_id": 1, "text": f"main {n}",
                  "client_message_id": f"owner-{n}"} for n in range(30)]
         elsewhere = [{"ts": "2026-10-25T08:00:00+00:00", "direction": "in", "text": "legacy without a room"},
-                     {"ts": "2026-10-25T08:01:00+00:00", "direction": "in", "chat_id": 777, "text": "another room's row",
-                      "transport": {"provider": "telegram", "actor": {"display_name": "Ann"}}},
+                     *({"ts": "2026-10-25T08:01:00+00:00", "direction": "in", "chat_id": chat, "text": text,
+                        "transport": {"provider": "telegram", "actor": {"display_name": "Ann"}}}
+                       for chat, text in ((ds.PLACE_ROOMS[0] - 1, "a room below"), (ds.PLACE_ROOMS[1] + 1, "a room above"))),
                      {"ts": "2026-10-25T08:02:00+00:00", "direction": "out", "chat_id": 1, "task_id": "focus",
                       "text": "a private word for the owner", "presence_contact": {
                           "task_id": "focus", "binding_id": "place", "source_event_id": "chat:a:r:0:1"}}]
@@ -1166,9 +1179,13 @@ def test_main_keeps_its_own_newest_page_after_a_bulk_import_into_a_place_room(tm
             return json.loads(history._assemble_history_response(root, 1, 150, 60))
         read()  # one-time index builds are no read's cost
         cost, page = _metered(monkeypatch, read)
+        with monkeypatch.context() as patch:
+            watch = watch_transactions(patch)
+            read()
+        assert watch.statements and not any("INDEXED BY dialogue_place_rooms" in sql for sql in watch.statements)
         shown = [str(row.get("text") or row.get("content") or "") for row in page["messages"]]
         assert [text for text in shown if text.startswith("main ")] == [f"main {n}" for n in range(30)], shown[:5]
-        assert {"legacy without a room", "another room's row", "a private word for the owner",
+        assert {"legacy without a room", "a room below", "a room above", "a private word for the owner",
                 "focus narration under the place room"} <= set(shown), shown
         assert not any(text.startswith("old ") for text in shown) and page["has_more"] is False
         measured[size, places] = cost
@@ -1737,26 +1754,39 @@ def test_memory_rows_keep_and_name_their_stored_order_in_a_room_read_by_time(roo
     other = _a_room_without_imports(room)
     assert _room_texts(room.root, CHAT) == ["LIVE-100", "LIVE-EDIT-100", "ARCHIVE-101", "LIVE-102"]  # the room's order
     ctx = ToolContext(repo_dir=room.root, drive_root=room.root, task_id="reader", current_chat_id=1)
-    whole = chronicle._memory_read(ctx, room_id=str(CHAT), rows=True).split("\n")
-    assert whole[:2] == [f"room {CHAT}; rows", "complete: no further rows (stored order)"], whole
-    widest = max(len(line) for line in whole[2:])  # a page holds the head with its from= bound and a whole row
-    monkeypatch.setattr(chronicle, "tool_result_limit", lambda _tool: len(whole[0]) + 242 + widest)
+    done = "complete: no further rows (stored order)"
+
+    def split_rows(text):  # The edit's later-version note belongs to that row, even across a blank line.
+        return re.split(r"\n(?=\[[^\n]*; row:)", text)
+
+    def said(printed):
+        return [row.split("] ", 1)[1] for row in printed]
+
+    head, ending, body = chronicle._memory_read(ctx, room_id=str(CHAT), rows=True).split("\n", 2)
+    assert (head, ending) == (f"room {CHAT}; rows", done)
+    whole = split_rows(body)
+    first, last, edit, archive = said(whole)
+    words, note = edit.split("\n\n")
+    assert [first, last, words, archive] == ["LIVE-100", "LIVE-102", "LIVE-EDIT-100", "ARCHIVE-101"]
+    assert note.startswith("[A later version of") and SECOND.isoformat() in note and len(note.splitlines()) == 1
+    widest = max(map(len, whole))  # a page holds the head with its from= bound and a whole row
+    monkeypatch.setattr(chronicle, "tool_result_limit", lambda _tool: len(head) + 242 + widest)
 
     def paged(chat):
         seen, start, pages = [], {}, 0
         while True:
-            page = chronicle._memory_read(ctx, room_id=str(chat), rows=True, **start).split("\n")
+            page = chronicle._memory_read(ctx, room_id=str(chat), rows=True, **start).split("\n", 2)
             pages += 1
-            assert len(page) > 2 and "(chars " not in page[2], page  # whole rows, never a character window
-            seen += [line.split("] ", 1)[1] for line in page[2:]]
-            if page[1] == "complete: no further rows (stored order)":
+            assert len(page) == 3 and "(chars " not in page[2], page  # whole rows, never a character window
+            seen += split_rows(page[2])
+            if page[1] == done:
                 return seen, pages
             found = re.fullmatch(r"next: from=(\S+) \(same room and filters; stored order\)", page[1])
             assert found, page
             start = {"from": found.group(1)}
-    texts, pages = paged(CHAT)
-    assert texts == ["LIVE-100", "LIVE-102", "LIVE-EDIT-100", "ARCHIVE-101"] and pages > 1
-    assert paged(other)[0] == ["OTHER-1", "OTHER-2"]
+    printed, pages = paged(CHAT)
+    assert printed == whole and pages > 1  # every header, message and note, once and intact
+    assert said(paged(other)[0]) == ["OTHER-1", "OTHER-2"]
     schema = next(entry.schema for entry in chronicle.chronicle_tools() if entry.name == "memory_read")
     rows_doc = schema["parameters"]["properties"]["rows"]["description"]
-    assert "stored order" in schema["description"] and "stored order" in rows_doc and "chat_history" in rows_doc
+    assert "stored order" in rows_doc and "chat_history" in rows_doc  # said where rows are asked for

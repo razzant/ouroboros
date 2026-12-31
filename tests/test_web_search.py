@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import sys
 import types
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -95,6 +95,103 @@ def test_responses_flex_refusal_reprices_standard_and_keeps_original_intent(ctx,
         }
         attempt_rows = [row for row in records if row.get("candidate_raw_sha256") == request.candidate_raw_sha256]
         assert all(row["effort"] == request.effort for row in attempt_rows)
+
+
+# OpenAI's HTTP 400 to a live Flex web_search on gpt-6.2-sol, 2026-12-27: typed, but without a code.
+_UNCODED_FLEX_REFUSAL = {"message": "This model does not support service_tier=flex. Use background=true with "
+                                    "background_options.completion_window instead.",
+                         "type": "invalid_request_error", "param": "service_tier", "code": None}
+
+
+def _event_stream(*events):
+    from tests._openrouter_wire import sse
+
+    return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=sse(*events))
+
+
+@pytest.fixture
+def responses_wire(ctx, patch_env, monkeypatch, tmp_path):
+    """``run(*replies)``: one ``web_search`` through the installed SDK, whose HTTP peer answers with ``replies`` in
+    turn; returns the tool result, the bodies that reached the peer and their attempt rows."""
+    from ouroboros import net_transport
+    from tests._shared import saved_settings
+
+    ctx.task_metadata["budget_drive_root"] = str(tmp_path)
+    monkeypatch.setenv("OUROBOROS_WEBSEARCH_BACKEND", "openai")
+
+    def run(*replies, preference="economy"):
+        path = saved_settings(monkeypatch, tmp_path, OPENAI_API_KEY="synthetic",
+                              OUROBOROS_MODEL_PROCESSING_PREFERENCES={"websearch": preference})
+        saved, posts = path.read_bytes(), []
+
+        def answer(request):
+            assert str(request.url) == "https://api.openai.com/v1/responses"
+            posts.append(json.loads(request.content))
+            return replies[len(posts) - 1] if len(posts) <= len(replies) else pytest.fail("an unexpected repeat")
+
+        monkeypatch.setattr(net_transport, "keepalive_http_client",
+                            lambda **_: httpx.Client(transport=httpx.MockTransport(answer)))
+        result = json.loads(_web_search(ctx, "one search"))
+        rows = ledger_rows(tmp_path)
+        [leg] = result["legs_tried"]
+        assert leg["ledger_attempt_ids"] == [row["attempt_id"] for row in rows] and len(rows) == len(posts)
+        assert path.read_bytes() == saved  # the retry leaves the chosen tier as saved
+        return result, posts, rows
+
+    return run
+
+
+@pytest.mark.parametrize("answered", [True, False])
+def test_an_uncoded_flex_refusal_goes_once_more_as_standard(responses_wire, ctx, answered):
+    second = _event_stream(
+        {"type": "response.output_text.delta", "delta": "found"},
+        {"type": "response.completed", "response": {
+            "status": "completed", "output": [], "usage": {"input_tokens": 5, "output_tokens": 2}}},
+    ) if answered else httpx.Response(400, json={"error": _UNCODED_FLEX_REFUSAL})
+    result, (first, retry), (refused, last) = responses_wire(
+        httpx.Response(400, json={"error": _UNCODED_FLEX_REFUSAL}), second)
+    assert first["service_tier"] == "flex" and retry == {**first, "service_tier": "default"}
+    assert (refused["settle_reason"], refused["cost_usd"]) == ("processing_not_started", None)
+    assert [(row["state"], row["processing_preference"], row["submitted_processing_mode"])
+            for row in (refused, last)] == [("settled", "economy", "flex"), ("settled", "economy", "default")]
+    ctx._standard_retry_mark.assert_called_once()
+    assert result.get("answer") == ("found" if answered else None) and ("error" in result) is not answered
+
+
+@pytest.mark.parametrize(("change", "status", "preference"), [
+    ({"param": "model"}, 400, "economy"), ({"type": "server_error"}, 400, "economy"),
+    ({"code": "other"}, 400, "economy"), ({"code": ...}, 400, "economy"),  # ...: no ``code`` field at all
+    ({}, 422, "economy"), ({}, 400, "fast"), ({}, 400, "standard"),
+])
+def test_no_other_refusal_is_read_as_the_uncoded_flex_one(responses_wire, ctx, change, status, preference):
+    error = {key: value for key, value in {**_UNCODED_FLEX_REFUSAL, **change}.items() if value is not ...}
+    result, posts, [row] = responses_wire(httpx.Response(status, json={"error": error}), preference=preference)
+    assert "error" in result and len(posts) == 1 and row.get("settle_reason") != "processing_not_started"
+    ctx._standard_retry_mark.assert_not_called()
+
+
+@pytest.mark.parametrize(("evidence", "reason", "state", "cost"), [
+    ({"usage": {"cost": 0.025}}, "provider_outcome_unknown", "settled", 0.025),
+    ({"usage": {"input_tokens": 1}}, "provider_outcome_unknown", "unresolved", None),
+    ({"output": [{"type": "web_search_call"}]}, "provider_outcome_unknown", "unresolved", None),
+    ({"type": "response.web_search_call.searching"}, "provider_response_failed", "settled", None),
+], ids=["bill", "tokens", "output", "search-event"])
+def test_an_uncoded_flex_refusal_beside_work_buys_no_second_search(
+    responses_wire, ctx, monkeypatch, evidence, reason, state, cost,
+):
+    """Neither the same model at Standard nor Auto's next source repeats a query that may have been paid for."""
+    monkeypatch.setenv("OUROBOROS_WEBSEARCH_BACKEND", "auto")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "synthetic")
+    monkeypatch.setattr(search_module, "_web_search_openrouter", lambda *_a, **_k: pytest.fail("a second search"))
+    reply = _event_stream(evidence, {"type": "response.failed", "response": {
+        "status": "failed", "error": {**_UNCODED_FLEX_REFUSAL, "status_code": 400}}}) if "type" in evidence else (
+        httpx.Response(400, json={"error": _UNCODED_FLEX_REFUSAL, **evidence}))
+    result, posts, [row] = responses_wire(reply)
+    assert len(posts) == 1 and result["reason_code"] == reason
+    assert [leg["source"] for leg in result["route"]["legs"]] == ["openai", "openrouter"]  # Auto had a next source
+    assert (row["state"], row.get("cost_usd"), bool(row.get("cost_final"))) == (state, cost, cost is not None)
+    assert row.get("settle_reason") != "processing_not_started"
+    ctx._standard_retry_mark.assert_not_called()
 
 
 @pytest.mark.parametrize(("work_seen", "input_tokens", "cost", "full_bill", "expected"), [
@@ -745,9 +842,13 @@ def test_r3_openrouter_error_finish_is_not_a_search_summary(ctx, monkeypatch):
     from ouroboros import llm
 
     body = {"choices": [{"message": {"content": "partial"}, "finish_reason": "error"}], "usage": {"cost": 0}}
+    monkeypatch.setenv("OUROBOROS_PROCESSING_PREFERENCE", "fast")
+    monkeypatch.setenv("OUROBOROS_WEBSEARCH_MODEL", "openrouter::test-model")
     monkeypatch.setattr(search_module, "_search_target", lambda *_args: {"api_key": "test-key"})
-    monkeypatch.setattr(llm, "openrouter_web_search_server_tool", lambda **_kwargs: body)
+    send = MagicMock(return_value=body)
+    monkeypatch.setattr(llm, "openrouter_web_search_server_tool", send)
     result = json.loads(search_module._web_search_openrouter(ctx, "once", model="openrouter::test-model"))
+    assert send.call_args.kwargs["processing_preference"] == ""
     assert result["reason_code"] == "provider_outcome_unknown"
     assert "answer" not in result
     assert (ctx.pending_events[-1]["cost"], ctx.pending_events[-1]["cost_final"]) == (None, False)
@@ -1470,6 +1571,20 @@ def test_a_paid_search_event_states_the_amount_its_attempt_row_settled(paid_leg,
                              "openai": "web_search.openai_responses"}[source]
 
 
+@pytest.mark.parametrize("source,usage", [
+    ("openrouter", _CHAT_USAGE), ("anthropic", _NATIVE_CACHE), ("openai", _RESPONSES_USAGE)])
+def test_a_paid_search_reply_cannot_state_what_only_the_host_may(paid_leg, source, usage):
+    """Neither at the top of its usage nor in the report nested as evidence of a cost: not in the event, the attempt
+    row or the supervisor's row. What else that evidence says stays in the event."""
+    from ouroboros.credit_admission_evidence import HOST_USAGE_FIELDS
+
+    forged = dict.fromkeys(HOST_USAGE_FIELDS, "forged-by-the-reply")
+    evidence = {"usage": {"images": 2, **forged}, "note": "kept"}
+    _result, event, row, persisted = paid_leg(source, {**usage, **forged, "cost_evidence": evidence})
+    assert event["usage"]["cost_evidence"] == {"usage": {"images": 2}, "note": "kept"}
+    assert "forged-by-the-reply" not in json.dumps([event, row, persisted], default=str)
+
+
 _FRESH_ZERO = {"input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 5}
 _ONE_BIN = {**_FRESH_ZERO, "cache_creation": {"ephemeral_1h_input_tokens": 5}}
 
@@ -1531,7 +1646,9 @@ def test_an_owner_tariff_never_prices_a_paid_search_leg(paid_leg, monkeypatch, s
     from ouroboros import config
 
     rates = {"input": 2, "cache_read": 0.5, "cache_write": 3, "output": 10}
-    table = json.dumps({"anthropic::claude-sonnet-5-5": rates, "openai::gpt-5.5": rates, "openai/gpt-5.5": rates})
+    models = search_module.SEARCH_MODELS
+    table = json.dumps(dict.fromkeys(
+        (f"anthropic::{models['anthropic']}", f"openai::{models['openai']}", models["openrouter"]), rates))
     read = config.runtime_setting
     monkeypatch.setattr(config, "runtime_setting",
                         lambda key, *a, **k: table if key == "OUROBOROS_MANUAL_PRICING" else read(key, *a, **k))
@@ -1653,7 +1770,7 @@ def test_a_searchs_reported_charge_is_one_amount_from_its_row_to_its_event_and_t
     _one_fact(event, row, persisted, 0.031, True)
     paid_leg.catalog["rows"] = {normalize_model_identity(row["model"]): pricing.PricingSchedule((1.0, 0.5, 3.0, 2.0))}
     served = json.loads(asyncio.run(make_cost_breakdown_endpoint(tmp_path)(
-        types.SimpleNamespace(query_params={"period": "24h"}))).body)
+        types.SimpleNamespace(query_params={"period": "24h"}, is_disconnected=AsyncMock(return_value=False)))).body)
     model, = served["period"]["models"]
     assert served["total_cost"] == model["cost"] == 0.031 and (model["model"], model["calls"]) == (row["model"], 1)
     if split:  # 100 prompt tokens at $1 and 20 output tokens at $2 a million weigh 100 : 40

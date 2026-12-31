@@ -421,6 +421,38 @@ def test_a_manifest_write_that_failed_is_written_by_the_same_contexts_next_save(
     assert {sha for _kind, sha, _size in legacy._manifest_refs(tmp_path, "pause-task")} == listed, "the packer's walk sees every part"
 
 
+def freezes_the_file_itself(monkeypatch):
+    """The recovery writer of a later body (#4507): the frozen copy is the rolling file, its parts where they are."""
+    def the_file(root, task_id, attempt, **_options):
+        path = wc.checkpoint_path(root, task_id, attempt)
+        data = path.read_bytes() if path.exists() else b""
+        return data, json.loads(data)["state"] if data else {}
+
+    monkeypatch.setattr(wc, "_recovery_bytes", the_file)
+
+
+def test_a_later_bodys_copy_of_the_file_itself_continues_the_same_state(tmp_path, monkeypatch):
+    """#4507, what a rollback meets: the copy names the task's parts. The start reads the same state out of it as out of
+    this body's expanded copy, and the queue's check of it opens none of them."""
+    _ctx, limit_ctx = _state_fixture(tmp_path, rounds=8)
+    write_task_result(tmp_path, "pause-task", "running")
+    assert wc.save_round(limit_ctx, "post_batch") is True
+    expanded = {"id": "pause-task", "_attempt": 2}
+    assert wc.attach_recovery(tmp_path, expanded, source_task_id="pause-task", from_attempt=1, cause="restart")
+    freezes_the_file_itself(monkeypatch)
+    later = {"id": "pause-task", "_attempt": 2}
+    assert wc.attach_recovery(tmp_path, later, source_task_id="pause-task", from_attempt=1, cause="restart")
+    consumer = SimpleNamespace(task_id="pause-task", task_attempt=2, drive_root=tmp_path, budget_drive_root=tmp_path)
+    states = [wc.load_recovery(consumer, task["_working_recovery"]) for task in (expanded, later)]
+    refs = [state.pop("_working_handoff").pop("source_ref") for state in states]
+    assert refs[1]["size"] == _file(tmp_path).stat().st_size < refs[0]["size"]
+    assert json.dumps(states[1], ensure_ascii=False) == json.dumps(states[0], ensure_ascii=False)
+    assert states[1]["messages"] == limit_ctx.messages and states[1]["trace"] == limit_ctx.llm_trace
+    monkeypatch.setattr(wc, "expand_working", lambda *_a, **_k: pytest.fail("the queue opened a part"))
+    assert wc.recovery_source_for_task(tmp_path, later)["task_attempt"] == 1
+    assert not wc.recovery_source_for_task(tmp_path, {**later, "_attempt": 3})
+
+
 def test_an_older_body_refuses_the_shared_form_typed_and_a_missing_part_is_typed(tmp_path):
     ctx, limit_ctx = _state_fixture(tmp_path, rounds=2)
     write_task_result(tmp_path, "pause-task", "running")

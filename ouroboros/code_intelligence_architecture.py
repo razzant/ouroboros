@@ -76,14 +76,12 @@ class DomainManifest:
     references: Dict[str, Tuple[str, ...]] = field(default_factory=dict)  # domain or path prefix -> manuals
 
     def manuals_for(self, path: str) -> Tuple[str, ...]:
-        """The manuals ``[references]`` declares for one repository path: its module domain's, else the longest
-        path key that names it or a folder above it; ``()`` where the manifest declares no owner."""
-        domain = self.modules.get(path)
-        if domain:
-            return self.references.get(domain, ())
-        owners = [key for key in self.references if key not in self.domains
-                  and (path == key or path.startswith(key if key.endswith("/") else key + "/"))]
-        return self.references[max(owners, key=len)] if owners else ()
+        """The manuals ``[references]`` declares for one repository path: the row that names the file itself, else its
+        module domain's, else the longest folder's above it; ``()`` where the manifest declares no owner."""
+        rows = [key for key in self.references
+                if key not in self.domains and f"{path}/".startswith(key.rstrip("/") + "/")]
+        nearest, domain = max(rows, key=len, default=""), self.modules.get(path)
+        return self.references.get(domain if domain in self.references and nearest != path else nearest, ())
 
 
 def _read_carrier(repo_root: pathlib.Path, relpath: str) -> str:

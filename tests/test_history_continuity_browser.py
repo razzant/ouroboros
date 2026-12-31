@@ -8,7 +8,7 @@ import re
 import pytest
 
 from tests._feed_sessions import READING_LINE
-from tests._task_map_shared import pick_on_map
+from tests._task_map_shared import pick_on_map, read_root
 from tests.test_chat_history_paging_browser import (
     MAIN, _append, _assert_at_newest, _evidence_dir, _open, _open_project, _step, _idle, _result, _screenshot, _FRAMES,
 )
@@ -176,8 +176,10 @@ def test_deep_reopen_delay_retry_and_live_arrival(direct_server_with_data, brows
 @pytest.mark.parametrize("browser_engine", ["chromium", "webkit"])
 def test_terminal_publication_timing_and_answer_copy(direct_server_with_data, browser_engine, tmp_path, monkeypatch):
     from tests.test_terminal_occurrence import published_terminal_fixture
+    from ouroboros.project_dialogue import TASK_CAUSE_PHRASES
     from playwright.sync_api import sync_playwright
 
+    CUT_OFF = TASK_CAUSE_PHRASES['cause_unrecorded']
     root = direct_server_with_data['data_dir']
     direct_server_with_data['stop_server']()
     published_terminal_fixture(root, monkeypatch)
@@ -193,7 +195,7 @@ def test_terminal_publication_timing_and_answer_copy(direct_server_with_data, br
                 assert rows.locator('.message').all_inner_texts() == ['NEW_TASK_ANSWER', 'OLD_TASK_ANSWER', 'LEGACY_TASK_ANSWER']
                 # One compact limitation beside each non-clean final; the clean one stays unadorned.
                 assert [row.locator('.project-answer-limitation').all_inner_texts() for row in rows.all()] == [
-                    [], ['Failed'], ['Failed']]
+                    [], [CUT_OFF], [CUT_OFF]]  # failed records that name no cause
                 # One compact time line (owner 17.10, Q7 A): the row's own time also says when its task ended, both
                 # facts only when their minutes differ; the full instants are its title and spoken text, no second note.
                 times = rows.locator(':scope > .msg-time').evaluate_all("""ns => ns.map(n => [
@@ -760,7 +762,7 @@ def _open_nested_full_output(page, url, project):
     child = page.locator(f'{feed} .chat-live-card[data-task-id="nested-child"]')
     for card in (parent, child):
         card.wait_for(state='attached')
-        if card is child:  # a helper is read under its root's map once picked there
+        if card is child:  # a helper is read on its root's map once picked there
             pick_on_map(page, 'nested-child', within=feed)
         if card.get_attribute('data-expanded') != '1':
             card.locator(':scope > [data-live-summary-button] [data-live-disclosure]').click()
@@ -790,7 +792,7 @@ def test_wheel_inside_full_output_neither_pages_nor_follows_until_its_edge(direc
     with sync_playwright() as pw:
         browser = getattr(pw, browser_engine).launch(headless=True)
         try:
-            # The helper's card stands under its root's map: a room this tall shows its output above the composer that
+            # The helper's card stands on its root's map: a room this tall shows its output above the composer that
             # floats over the feed's foot while the feed stands at its top.
             page = browser.new_page(viewport={'width': 1280, 'height': 1000})
             feed, _child, _line, body = _open_nested_full_output(page, direct_server_with_data['url'], project)
@@ -997,13 +999,18 @@ def test_wheel_aimed_at_a_card_moves_the_feed_unless_a_scroller_there_consumes_i
                         check(f'{task} {"expanded" if expanded else "collapsed"} {name} {sign * dy}',
                               _wheel_over(page, feed, card(task).locator(selector).first, sign * dy), step[sign])
 
-            # A child's card lives in its parent's; a collapsed parent hides it, so the child goes first.
-            for task in ('nested-child', 'nested-parent'):
-                _toggle_card(page, card(task), True)
-                over_card_parts(task, True)
-            for task in ('nested-child', 'nested-parent'):
-                _toggle_card(page, card(task), False)
-                over_card_parts(task, False)
+            # A child's card is read in place of its parent's words: the child first, then the parent, brought back.
+            def show_card_of(task):
+                if task == 'nested-child':
+                    pick_on_map(page, task, within=feed)
+                else:
+                    read_root(card(task))
+
+            for expanded in (True, False):
+                for task in ('nested-child', 'nested-parent'):
+                    show_card_of(task)
+                    _toggle_card(page, card(task), expanded)
+                    over_card_parts(task, expanded)
 
             # A bounded scroller under the pointer, at mid-range, takes the wheel and the feed stays: the
             # child's full output, a box inside the child card inside its parent.
@@ -1210,7 +1217,7 @@ def test_scrollbar_drag_released_away_stays_when_last_question_copy_remains_visi
                 route.fulfill(response=response, json={**response.json(), **census})
 
             page.route(lambda url: urlsplit(url).path == '/api/state', state_read)
-            page.route('**/api/tasks/retire-task', lambda route: route.fulfill(json={
+            page.route('**/api/tasks/retire-task*', lambda route: route.fulfill(json={
                 'task_id': 'retire-task', 'project_id': 'retire-room',
                 'question_rooms': {'retire-q': {'state': 'known', 'chat_id': 12, 'project_id': 'retire-room'}},
                 'owner_quiz': {'retire-q': {**question, 'state': 'open', 'asked_at': question['ts']}}}))

@@ -169,20 +169,23 @@ test('a failed task_done settles the headline; a late tool frame stays a timelin
     await logs.settled;
     logs.push({ type: 'task_started', task_type: 'task', task_text: 'work' });
     logs.push({ type: 'task_done', status: 'failed', reason_code: 'tool_failure', ts: '2026-10-15T00:00:01+00:00' });
-    assert.equal(logs.failure(), 'Failed', 'a failed task says the outcome\'s word');
-    assert.equal(logs.headline(), '', 'once: its chip is its name, its line repeats nothing');
+    assert.equal(logs.failure(), 'Stopped', 'a task cut off says the outcome\'s word');
+    assert.equal(logs.card().querySelector('.log-failure').getAttribute('data-chip-tone'), 'neutral', 'in the outcome\'s own calm tone');
+    assert.equal(logs.card().dataset.category, 'errors', 'and is a failure still: the Errors filter keeps it');
+    const cause = 'A tool this task used failed and nothing recovered it';
+    assert.equal(logs.headline(), cause, 'once: its chip is its name, its line says why, as its card does');
     logs.push({ type: 'tool_call_finished', tool: 'read_file', is_error: false, ts: '2026-10-15T00:00:02+00:00' });
-    assert.deepEqual([logs.headline(), logs.failure()], ['', 'Failed'], 'the late done frame does not rewrite the card');
+    assert.deepEqual([logs.headline(), logs.failure()], [cause, 'Stopped'], 'the late done frame does not rewrite the card');
     logs.push({ type: 'task_heartbeat', phase: 'running', runtime_sec: 20, ts: '2026-10-15T00:00:03+00:00' });
-    assert.deepEqual([logs.headline(), logs.failure()], ['', 'Failed'], 'nor does a late heartbeat reopen it');
+    assert.deepEqual([logs.headline(), logs.failure()], [cause, 'Stopped'], 'nor does a late heartbeat reopen it');
     assert.equal(logs.timelineRows(), 4, 'late frames remain in the detail list');
     // A later typed terminal frame may still settle it again (a retry's own outcome).
     logs.push({ type: 'task_done', status: 'completed', ts: '2026-10-15T00:00:04+00:00' });
     assert.deepEqual([logs.headline(), logs.failure()], ['Done', ''], 'its own later outcome takes the failure back');
 });
 
-// Only a failure is coloured (Logs, owner 14.11): a settled task says its outcome in words, and only Failed takes the
-// shared failure chip; a warning worth reading before it is its words, never a hue of its own.
+// Only a failure has the shared chip (Logs, owner 14.11): a settled task says its outcome in words, and only a failure (a
+// rejected result, a task cut off, files lost) takes the chip; a warning worth reading before it is its words, never a hue of its own.
 test('a settled task says its outcome in words; only a failed one takes the failure chip', async (t) => {
     const logs = setup(t);
     await logs.settled;
@@ -192,8 +195,10 @@ test('a settled task says its outcome in words; only a failed one takes the fail
     for (const [second, done, words, failure] of [
         [2, { status: 'cancelled' }, 'Stopped', ''],
         [3, { status: 'completed', outcome_axes: { execution: { status: 'degraded' } } }, 'Done with warnings', ''],
-        [4, { status: 'failed' }, '', 'Failed'],  // said once, by the chip
-        [5, { status: 'completed' }, 'Done', ''],
+        [4, { status: 'failed' }, 'The task was cut off before it could finish, and no cause was recorded.', 'Stopped'],  // the word once, by the chip
+        [5, { status: 'completed', outcome_axes: { review: { status: 'fail' } } }, '', 'Failed'],
+        [6, { status: 'completed', artifact_status: 'failed' }, 'Some result files are missing or could not be preserved.', 'Done with warnings'],
+        [7, { status: 'completed' }, 'Done', ''],
     ]) {
         logs.push({ type: 'task_done', ...done, ts: `2026-10-15T00:00:0${second}+00:00` });
         assert.deepEqual([logs.headline(), logs.failure()], [words, failure], JSON.stringify(done));

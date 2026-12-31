@@ -24,13 +24,13 @@ def test_closed_objective_before_old_horizon_reaches_chooser(tmp_path, monkeypat
 
     state = tmp_path / "state"
     state.mkdir(parents=True)
-    old_objective = "OLD CLOSED OBJECTIVE MUST NOT BE PROMOTED AGAIN"
+    old_objective = "OLD CLOSED OBJECTIVE\u2028MUST NOT BE PROMOTED AGAIN"
     rows = [{"task_id": "old", "kind": "cycle_outcome", "cycle_outcome": "absorbed",
              "campaign_objective": old_objective}]
     rows.extend({"task_id": f"new-{i}", "kind": "cycle_outcome", "cycle_outcome": "absorbed",
                  "campaign_objective": f"new objective {i}"} for i in range(230))
     (state / "evolution_checkpoints.jsonl").write_text(
-        "\n".join(json.dumps(row) for row in rows), encoding="utf-8",
+        "\n".join(json.dumps(row, ensure_ascii=False) for row in rows), encoding="utf-8",
     )
     captured = {}
 
@@ -39,7 +39,6 @@ def test_closed_objective_before_old_horizon_reaches_chooser(tmp_path, monkeypat
         return ({"content": '{"promote": false, "objective": ""}'}, {})
 
     monkeypatch.setattr("ouroboros.llm_observability.chat_observed", fake_chat)
-    monkeypatch.setattr(pte, "_active_campaign_objective", lambda: "")
     env = type("Env", (), {"drive_root": tmp_path})()
     decision = pte._decide_promotion(env, {"id": "root"}, None, object())
     assert decision and decision["promote"] is False
@@ -179,11 +178,11 @@ def test_wake_context_discloses_a_durable_dialogue_gap(tmp_path):
     assert "memory_read(node_id='legacy-b00-rlegacy')" in _story(context)
 
 
-def test_wake_context_lists_every_enabled_standing_schedule_and_discloses_an_omitted_count(tmp_path):
-    """Nine standing schedules all stand, past the bound the one-shots keep; the one-shot past it is counted."""
+def test_wake_context_lists_every_live_schedule(tmp_path):
+    """Nine recurring schedules and nine one-time ones all stand: no bound hides a promise that is still to come."""
     _write_schedules(tmp_path, 9, one_shots=9)
     context = _wake_context(tmp_path)
     runtime = json.loads(context.split("## Runtime context\n\n", 1)[1].split("\n\n## ", 1)[0])
     schedules = runtime["scheduled_tasks"]
     assert [entry["id"] for entry in schedules["standing"]] == [f"schedule-{idx}" for idx in range(9)]
-    assert len(schedules["one_shots"]) == 8 and schedules["omitted_count"] == 1
+    assert [entry["id"] for entry in schedules["one_shots"]] == [f"once-{idx}" for idx in range(9)]

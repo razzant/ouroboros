@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import hashlib
 from hashlib import sha256
+import logging
 import os
 import pathlib
 import stat
+import time
 from typing import List
 
 from ouroboros import work_domain
@@ -27,7 +29,9 @@ from ouroboros.tool_access import (
     path_is_relative_to,
 )
 from ouroboros.utils import safe_relpath
-from ouroboros.git_observation import host_git_env
+from ouroboros.tree_reading import changed_tree, last_unread
+
+_COMMAND_LOOK_SEC = 8.0  # one look at the command's work tree, before it and after it
 
 
 def _resolve_git_root(path: pathlib.Path) -> pathlib.Path | None:
@@ -58,10 +62,22 @@ def _resolve_git_root(path: pathlib.Path) -> pathlib.Path | None:
         return None
 
 
-def _status_snapshot(repo_dir: pathlib.Path | None) -> list[str]:
+def _status_snapshot(repo_dir: pathlib.Path | None, listed: set[str] | None = None) -> list[str] | None:
+    """The sorted paths that may have changed, which freshness and notices compare; ``listed`` receives those Git did
+    list as changed, the only ones that prove a repository output was generated."""
     if repo_dir is None:
         return []
-    return sorted(_get_changed_files(repo_dir))
+    changed = _get_changed_files(repo_dir, listed)
+    return None if changed is None else sorted(changed)
+
+
+def _tree_may_have_changed(before: list[str] | None, after: list[str] | None) -> bool:
+    """Whether the two looks differ, or one of them could not be taken: unknown is never "nothing changed"."""
+    return before is None or after is None or before != after
+
+
+UNLISTED_NOTE = ("\n\n⚠️ CHANGED_FILES_UNKNOWN: Git did not list this folder's changed files, so whether the "
+                 "command changed any of them is unknown.")
 
 
 def _shallow_listing(work_dir: pathlib.Path, cap: int = 5000) -> dict:
@@ -99,8 +115,8 @@ def _shallow_listing(work_dir: pathlib.Path, cap: int = 5000) -> dict:
 
 
 def _user_files_run_had_effect(
-    before_changed: list[str],
-    after_changed: list[str],
+    before_changed: list[str] | None,
+    after_changed: list[str] | None,
     before_listing: dict | None,
     work_dir: pathlib.Path,
 ) -> bool:
@@ -109,7 +125,10 @@ def _user_files_run_had_effect(
     because it ran in a user_files cwd. Git-tracked cwd (e.g. dig-direct /app) →
     a status delta (modified or new untracked file). Non-git cwd → a bounded
     shallow immediate-children snapshot delta. A read-only command (ls/cat/grep)
-    changes neither and is no longer falsely flagged."""
+    changes neither and is no longer falsely flagged; neither is one whose look failed,
+    which says so itself (``UNLISTED_NOTE``)."""
+    if before_changed is None or after_changed is None:
+        return False
     if after_changed != before_changed:
         return True
     if before_listing is not None:
@@ -235,25 +254,24 @@ def _record_scratch_fingerprints(ctx: ToolContext, scratch_abs: list[pathlib.Pat
         record_task_scratch(ctx, fingerprints)
 
 
-def _get_changed_files(repo_dir: pathlib.Path) -> list:
+def _get_changed_files(repo_dir: pathlib.Path, listed: set[str] | None = None) -> list | None:
     """The paths ``git status`` lists as changed, each as Git names it, one per record field: NUL-delimited records
     carry no C-quoting, and a rename's or copy's source rides beside its destination, so a deletion Git pairs into a
     rename still reads as a change, and a copy's source that also changed is named twice, so the before/after
     comparison sees a record that changes. Untracked files follow the repository's own ``status.showUntrackedFiles``.
-    [] when the read fails or times out."""
-    from ouroboros.tools.review_file_pack import parse_changed_paths_from_porcelain_z  # D05->D06 stays lazy-only
-
+    A file nobody could read in time is among them, as one that may have changed, but not added to ``listed``; one that
+    was silent a moment ago is not waited for again. ``None`` when there is no list, whatever the reason: unknown, not
+    empty. A look is no part of the command: its failure neither keeps one from starting nor replaces what one that has
+    ended returned."""
     try:
-        res = work_domain.run(
-            ["git", "status", "--porcelain=v1", "-z"],
-            cwd=str(repo_dir), capture_output=True, timeout=5,
-            env=host_git_env(),
-        )
-        if res.returncode == 0:
-            return parse_changed_paths_from_porcelain_z(res.stdout, include_sources_for_renames=True)
+        look = changed_tree(repo_dir, deadline=time.monotonic() + _COMMAND_LOOK_SEC, options=(),
+                            known=last_unread(repo_dir), attributing=False)
     except Exception:
-        pass
-    return []
+        logging.getLogger(__name__).debug("the changed files of %s are unknown", repo_dir, exc_info=True)
+        return None
+    if listed is not None:
+        listed.update(look.names)
+    return [*look.names, *look.unread]
 
 
 def _pre_spawn_refusal(ctx, text: str, *, tool: str = "run_command") -> str:

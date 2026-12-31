@@ -9,6 +9,7 @@ from ouroboros import context_fit as cf, memory_floor as mf, memory_view as mv, 
 from ouroboros import usage_accounting as ua
 from ouroboros.context_budget import ContextReclaimRequest, WHOLE_CATEGORY
 from ouroboros import context_compaction as cc
+from ouroboros.artifacts import read_actor_source_bytes
 from ouroboros.context_source_view import emergency_address_view
 from ouroboros.context_renewal import renewal_seed
 from tests import _memory_view_synthetic as syn
@@ -171,13 +172,18 @@ def test_final_send_prices_the_reserved_reply_even_when_the_wire_omits_it(size, 
         assert result["response_reserve_tokens"] == 65_536
 
 
-@pytest.mark.parametrize("note", ["", "The owner's earlier constraint still governs the planned implementation."])
-def test_owner_memory_selection_requires_and_retains_the_minds_account(tmp_path, monkeypatch, note):
-    plan, snap = lever_plan()
+@pytest.mark.parametrize(("note", "said"), [
+    ("", ""), ("The owner's earlier constraint still governs the planned implementation.", ""),
+    ("The owner's logo stays embedded in the page.", " Keep url(data:image/png;base64,iVBORw0KGgo=) in the page."),
+], ids=["no-note", "account", "words-that-quote-an-embedded-image"])
+def test_owner_memory_selection_requires_and_retains_the_minds_account(tmp_path, monkeypatch, note, said):
+    plan, _snap = lever_plan()
+    words = plan.core.memory_view.room["lane1"][0]
+    words["line"] += said
     ctx = SimpleNamespace(context_fit_plan=plan, active_context_mode="max")
     messages, schemas = plan.messages_for("max"), []
     record_context_view(ctx, messages, schemas)
-    address = "F7:" + snap.room["lane1"][0]["address"]
+    address = "F7:" + words["address"]
     answer = _compact_context(ctx, view_address=[address], working_note=note)
     if not note:
         assert "require an authored working_note" in answer or "require" in answer
@@ -187,7 +193,10 @@ def test_owner_memory_selection_requires_and_retains_the_minds_account(tmp_path,
         result = _run_round_compaction(messages, _context(tmp_path, ctx, schemas, monkeypatch,
             lambda m, t: {"accepted": True, "input_tokens": mf.view_tokens(json.dumps(m))}))
         assert ctx._context_view_receipt["status"] == "applied"
-        assert note in json.dumps(result) and snap.room["lane1"][0]["line"] not in json.dumps(result[0])
+        assert note in json.dumps(result) and words["line"] not in json.dumps(result[0])
+        kept = next(meta for row in result if (meta := cc._capsule_metadata(row)[1]) and meta["unit_id"].startswith("unit:"))
+        source = json.loads(read_actor_source_bytes(tmp_path, "view-task", kept["checkpoint_ref"]))
+        assert source["messages"] == [{"role": "user", "content": words["line"]}]  # their exact words, one read away
         seed, _left = renewal_seed(result)
         assert note in json.dumps(seed)
 

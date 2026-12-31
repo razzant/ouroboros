@@ -1,13 +1,17 @@
-"""An existing folder's preparation never waits behind another task's workspace copy.
+"""An existing folder's preparation never waits behind another task's workspace copy, nor a copy behind another
+while fewer than ``COPIES_AT_ONCE`` are being made.
 
-Copies and new projects keep one FIFO lane of the preparation generation; an
-``external_workspace`` claim, whose resolver only validates the folder and pins
-its HEAD, runs on the second lane. Admission, controls, generation close,
+Copies and new projects share one lane of the preparation generation, a few at
+once; an ``external_workspace`` claim, whose resolver
+only validates the folder and pins its HEAD, runs on the second lane, one at a
+time with every final admission step. Admission, controls, generation close,
 recovery and cleanup keep their meaning on both. Real dispatch, queue maps,
 reservations, receipts and real copies held at their snapshot step.
 """
 from __future__ import annotations
 
+import collections
+import contextlib
 import os
 import pathlib
 import threading
@@ -75,6 +79,133 @@ def test_existing_folder_is_admitted_while_another_task_copy_waits(env, monkeypa
     assert queue.ADMISSION_RESERVATIONS == {} and not prep._LIVE
 
 
+def held_copies(monkeypatch):
+    """Hold each task's copy where it starts until its own gate opens; ``started`` lists them in that order."""
+    started, gates, real = [], collections.defaultdict(threading.Event), trees.provision_worktree
+
+    def provision(**kwargs):
+        started.append(kwargs["task_id"])
+        assert gates[kwargs["task_id"]].wait(_WAIT_SEC), "a held copy was never released"
+        return real(**kwargs)
+
+    monkeypatch.setattr(trees, "provision_worktree", provision)
+    return started, gates
+
+
+def test_copies_run_side_by_side_up_to_the_limit_and_the_rest_wait_in_arrival_order(env, monkeypatch):
+    """A limit of two, four orders: two copies at once, then the third order as the first copy ends, the fourth last.
+    A Stop, a Pause and a refusal meanwhile reach only their own copy; each other child is admitted once."""
+    from ouroboros import cancel_intents
+    from supervisor import workers
+    from supervisor.events_budget import _set_root_budget_pause_locked
+
+    env.gen._width[prep.COPY_LANE] = 2
+    monkeypatch.setattr(workers, "WORKERS", {})
+    started, gates = held_copies(monkeypatch)
+    try:
+        for tid in ("one", "two", "three", "four"):
+            assert env.dispatch_returns(env.request(tid, root=f"r-{tid}"))
+        wait_for(lambda: len(started) == 2, "two copies at once")
+        assert sorted(started) == ["one", "two"] and env.phase("three") is None and env.phase("four") is None
+        cancel_intents.request_cancel(env.data, "one", reason="owner Stop", source="test")
+        queue.cancel_task_custody("one")
+        with queue._queue_lock:
+            _set_root_budget_pause_locked("r-two", {"cause": "owner_pause", "fence_id": "pause-1"})
+        gates["one"].set()
+        wait_for(lambda: len(started) == 3, "the third order to take the freed place")
+        assert started[2] == "three" and env.phase("four") is None
+        gates["three"].set()
+        wait_for(lambda: len(started) == 4, "the fourth order")
+        gates["two"].set()
+    finally:
+        for tid in ("one", "two", "three", "four"):
+            gates[tid].set()
+    assert env.gen.wait_idle(_WAIT_SEC)
+    assert env.row("one")["status"] == "cancelled" and env.row("two")["reason_code"] == "root_owner_paused"
+    assert sorted(env.pending_ids()) == ["four", "three"] and queue.ADMISSION_RESERVATIONS == {} and not prep._LIVE
+    assert sorted(entry["task_id"] for entry in trees.list_worktrees()) == ["four", "three"]
+
+
+def test_closing_while_copies_run_side_by_side_lets_them_return_and_admits_nothing(env, monkeypatch):
+    env.gen._width[prep.COPY_LANE] = 2
+    started, gates = held_copies(monkeypatch)
+    try:
+        for tid in ("one", "two", "three"):
+            assert env.dispatch_returns(env.request(tid, root=f"r-{tid}"))
+        wait_for(lambda: len(started) == 2, "two copies at once")
+        prep.close_generation(env.gen)
+    finally:
+        for tid in ("one", "two", "three"):
+            gates[tid].set()
+    assert env.gen.wait_idle(_WAIT_SEC)
+    assert sorted(started) == ["one", "two"] and env.pending_ids() == [] and not trees.list_worktrees()
+    assert {env.row(tid)["reason_code"] for tid in ("one", "two", "three")} == {prep.INTERRUPTED_BY_GENERATION_EXIT}
+
+
+def test_a_copy_thread_that_cannot_start_beside_a_running_one_leaves_the_order_to_it(env, monkeypatch):
+    real_start, starts = threading.Thread.start, []
+
+    def start(thread):
+        if thread.name == _COPY_THREAD:
+            starts.append(thread)
+            if len(starts) == 2:
+                raise OSError("thread start failed")
+        return real_start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    env.gen._width[prep.COPY_LANE] = 2
+    started, gates = held_copies(monkeypatch)
+    try:
+        assert env.dispatch_returns(env.request("one", root="r1")) and env.dispatch_returns(env.request("two", root="r2"))
+        gates["one"].set()
+        wait_for(lambda: started == ["one", "two"], "the running thread to take the second order")
+    finally:
+        gates["one"].set(), gates["two"].set()
+    assert env.gen.wait_idle(_WAIT_SEC)
+    assert sorted(env.pending_ids()) == ["one", "two"]
+
+
+@pytest.mark.parametrize("admission_thread", ["runs", "cannot_start"])
+def test_two_copies_ending_together_share_out_one_child_slot(env, monkeypatch, admission_thread):
+    """The parent may have one child and two copies end at once: one is admitted, the other is refused and only its own
+    copy goes, also when the admission lane's thread cannot start and each copy's thread runs its own final step."""
+    from ouroboros.contracts.task_contract import build_task_contract
+    from ouroboros.task_results import write_task_result
+    from supervisor import events_schedule_task as schedule
+
+    write_task_result(env.data, "parent", "running", delegation_role="root", root_task_id="root",
+                      task_contract=build_task_contract({"delegation_budget": {"max_children": 1}}))
+    if admission_thread == "cannot_start":
+        real_start = threading.Thread.start
+
+        def start(thread):
+            if thread.name == _VALIDATION_THREAD:
+                raise OSError("thread start failed")
+            return real_start(thread)
+
+        monkeypatch.setattr(threading.Thread, "start", start)
+    counted, both, real_count = [], threading.Barrier(2), schedule._direct_child_count
+
+    def count(*args, **kwargs):
+        found = real_count(*args, **kwargs)
+        counted.append(found)
+        with contextlib.suppress(threading.BrokenBarrierError):  # each early count, then each final one, together
+            both.wait(_WAIT_SEC if len(counted) <= 2 else 1)
+        return found
+
+    monkeypatch.setattr(schedule, "_direct_child_count", count)
+    env.gen._width[prep.COPY_LANE] = 2
+    assert env.dispatch_returns(env.request("one")) and env.dispatch_returns(env.request("two"))
+    assert env.gen.wait_idle(_WAIT_SEC)
+    assert counted[:2] == [0, 0], "both copies passed the early check"
+    [admitted] = env.pending_ids()
+    [refused] = {"one", "two"} - {admitted}
+    assert env.row(refused)["reason_code"] == "delegation_rights_max_children"
+    assert env.row(refused)["admission_outcome"] == "never_admitted"
+    assert [entry["task_id"] for entry in trees.list_worktrees()] == [admitted]
+    assert pathlib.Path(env.row(admitted)["workspace_root"]).is_dir()
+
+
 def test_each_surface_runs_on_its_lane(env, monkeypatch):
     seen = {}
     real = prep._transition
@@ -99,6 +230,7 @@ def test_each_surface_runs_on_its_lane(env, monkeypatch):
 
 
 def test_closing_the_generation_settles_both_lanes_and_admits_nothing(env, monkeypatch):
+    env.gen._width[prep.COPY_LANE] = 1  # one copy at a time: the next order waits its turn
     calls = spy_provisions(monkeypatch)
     reached, release, executors = held_validation(monkeypatch, env)
     try:
@@ -263,6 +395,9 @@ def test_a_worktree_child_copies_from_its_works_own_task_drive_and_other_writers
     assert (error, mode) == ("", "self_worktree") and (pathlib.Path(folder) / "a.txt").read_bytes() == b"base\n"
     assert not pathlib.Path(folder).resolve().is_relative_to(data.resolve())  # the child writes outside runtime data
     assert state() == before
+    (copy_ / "part").mkdir()  # a folder of that clone is refused with the clone's root, admitted above as a source
+    inner = admit("self_worktree", str(copy_ / "part"))[3]
+    assert f"workspace_root={copy_.resolve()}, with the subfolder named" in inner and "no writing child takes it" not in inner
     forked = seeded_repository(prepared / "task_drives" / "forked" / "candidate", {"a.txt": b"base\n"})
     assert admit("self_worktree", str(forked), parent="forked")[3] == ""  # its own drive, as its tools address it
     counterpart = seeded_repository(data / "task_drives" / "forked" / "candidate", {"a.txt": b"base\n"})

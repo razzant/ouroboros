@@ -1,6 +1,6 @@
 """Project notices carry the skill's words as program data. Ordinary reading and folding preserve the original row."""
 from ouroboros import consciousness_wake as wake, memory_reading as reading, memory_view as mv
-from ouroboros.chat_chain import resolve_row
+from ouroboros.chat_chain import full_address, resolve_row
 from ouroboros.chronicle_store import ChronicleStore
 from ouroboros.dialogue_provenance import row_author
 from ouroboros.memory_view_work import PROGRAM_HISTORY_HEAD, model_room
@@ -50,7 +50,7 @@ def test_unread_notice_is_the_skills_data_shown_whole_and_owes_nothing(tmp_path)
     system, data = _seen(snapshot)
     assert "Supplier moved the delivery" not in system  # never the system view's own words
     assert data.startswith(PROGRAM_HISTORY_HEAD) and f'Program "{SKILL}" (host-signed skill)' in data
-    assert f"{_addr(notice)}] Supplier moved the delivery to Friday." in data
+    assert f"; {shared.short(tmp_path, notice)} in chat {room}] Supplier moved the delivery to Friday." in data
     assert room not in _owed_rooms(snapshot)  # a notice nobody here considered awaits no page
 
 
@@ -61,9 +61,9 @@ def test_its_own_project_turn_reads_the_signed_skill_data_and_the_address_reads_
     _append(tmp_path, notice)
     system, data = _seen(_own(tmp_path, room)[0])
     assert words not in system and "[host; " not in system  # no host fact, no instruction
-    [line] = [line for line in data.splitlines() if line.startswith(HEAD)]
-    assert data.startswith(PROGRAM_HISTORY_HEAD) and line.endswith(f"] {words}")
-    row, _ = resolve_row(tmp_path, line.removeprefix(HEAD).split("]", 1)[0])
+    [line] = [line for line in data.splitlines() if line.startswith("[09-05 10:20; " + HEAD[1:])]
+    assert data.startswith(PROGRAM_HISTORY_HEAD) and line.endswith(f" in chat {room}] {words}")
+    row, _ = resolve_row(tmp_path, full_address(tmp_path, line.split(HEAD[1:], 1)[1].split(" in chat ", 1)[0]))
     assert (row["direction"], row["type"], row["source"], row["text"], row["agent_note_text"]) == (
         "system", "project_notice", SKILL, f"Notice · {SKILL}", words)
 

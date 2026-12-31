@@ -527,7 +527,7 @@ def test_a_kept_late_result_list_survives_a_matching_replicas_old_copy(tmp_path)
 
 def test_owner_word_copies_do_not_return_while_the_terminal_replica_is_still_readable(tmp_path):
     from ouroboros.agent_startup_checks import task_result_authority_projection
-    from ouroboros.owner_words import FIELD, ROOM_FIELD
+    from ouroboros.owner_words import FIELD, ROOM_FIELD, ROOM_GAPS_FIELD
     from ouroboros.subagent_work_order import compile_external_work_order, work_order_fingerprint
     from ouroboros.task_status import load_effective_task_result
 
@@ -535,7 +535,8 @@ def test_owner_word_copies_do_not_return_while_the_terminal_replica_is_still_rea
     tid = task["id"]
     lineage = {"task_attempt": 1, "delegation_role": "subagent", "parent_task_id": "parent", "root_task_id": "parent"}
     words = {FIELD: [{"source": "origin_message", "text": "Tree instruction", "task_id": "parent", "ref": "chat 1 / m1"}],
-             ROOM_FIELD: [{"source": "origin_message", "text": "Room instruction", "task_id": "other", "ref": "chat 2 / m2"}]}
+             ROOM_FIELD: [{"source": "origin_message", "text": "Room instruction", "task_id": "other", "ref": "chat 2 / m2"}],
+             ROOM_GAPS_FIELD: ["[Host fact: a mark could not be read here (OSError).]"]}
     write_task_result(parent, tid, "running", child_drive_root=str(child), objective="Check the result", **lineage, **words)
     write_task_result(child, tid, "completed", result="from the worker", metadata={**words, "worker_fact": 1}, **lineage)
     assert all(read_result(child, tid)["metadata"][key] == value for key, value in words.items())
@@ -546,7 +547,7 @@ def test_owner_word_copies_do_not_return_while_the_terminal_replica_is_still_rea
     def check(row, *, room_copy=None):
         assert row["result"] == "from the worker"
         assert row["metadata"]["worker_fact"] in (1, 2)
-        assert FIELD not in row["metadata"]
+        assert not {FIELD, ROOM_GAPS_FIELD} & row["metadata"].keys()
         if room_copy is None:
             assert ROOM_FIELD not in row["metadata"]
         else:

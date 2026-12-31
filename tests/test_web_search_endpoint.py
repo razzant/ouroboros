@@ -87,7 +87,7 @@ def test_one_owner_binds_chat_search_readiness_catalog_and_usage(monkeypatch, ba
     assert target["base_url"] == base_url
     assert target["supports_generation_cost"] is public_api
     assert provider_reported_cost_only(target) is not public_api
-    _, (message, _usage) = _chat(route, "sync", client)
+    _, (message, _usage) = _chat(route, client=client)
     assert message["content"] == "ok"
     search_result = _query(route)
     assert search_result["answer"] == _ANSWER
@@ -141,8 +141,8 @@ def test_builtin_and_named_openrouter_keys_remain_bound_to_their_origins(monkeyp
     _keepalive_wire(monkeypatch, handle)
     _socket_wire(monkeypatch, handle)
     client = LLMClient()
-    assert _chat(builtin, "sync", client)[1][0]["content"] == "ok"
-    assert _chat(named, "sync", client)[1][0]["content"] == "ok"
+    assert _chat(builtin, client=client)[1][0]["content"] == "ok"
+    assert _chat(named, client=client)[1][0]["content"] == "ok"
     assert _query(named)["answer"] == "ok"
     assert client.probe_provider_readiness(named, settings=settings)["ok"]
     loaded = _catalog(settings, provider_id=None)  # Actual all-connections enumeration.
@@ -168,7 +168,7 @@ def test_dedicated_chat_and_search_never_follow_a_redirect(monkeypatch, base_url
     redirect_to = _OR + "/other/chat/completions"
     _keepalive_wire(monkeypatch, _peer(sent, redirect_from=redirect_from, location=redirect_to))
     with pytest.raises(APIStatusError) as refusal:
-        _chat(route, "sync")
+        _chat(route)
     assert refusal.value.response.status_code == 307
     assert "answer" not in _query(route)
     assert [str(request.url) for request in sent] == [base_url + "/chat/completions"] * 2

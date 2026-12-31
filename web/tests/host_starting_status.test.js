@@ -7,11 +7,32 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createStateSnapshotSequencer } from '../modules/chat_activity.js';
 import { createChatInstance } from '../modules/chat.js';
-import { bootPhase, startFailureCause, startingStatus, supervisorReady } from '../modules/host_starting_status.js';
+import { bootPhase, createStartFailure, startFailureCause, startingStatus, supervisorReady } from '../modules/host_starting_status.js';
+import { applyPayload } from '../modules/i18n.js';
 import { createRoomRetirement, roomSocket } from '../modules/room_retire.js';
 import { emptyWorkState, roomStatusView } from '../modules/work_status.js';
 import { installDom, restoreDom } from './chat_dom_fixture.js';
+import { socketListeners } from './helpers/socket_listeners.js';
 import { projection, room, work } from './work_fixture.js';
+
+test('a held start says its plain words beside Restart and keeps the technical cause behind Details', (t) => {
+    applyPayload({ language: 'ru', english: false, entries: { 'The file is gone.': { text: 'Файла нет.' } } });
+    t.after(() => applyPayload({ language: '', english: true, entries: {} }));
+    const { prior } = installDom();
+    t.after(() => restoreDom(prior));
+    const { el, paint } = createStartFailure(globalThis.document, { restart: () => {} });
+    const shown = () => ({ lead: el.querySelector('.rw-failure-lead').textContent, folded: el.querySelector('details').hidden,
+        cause: el.querySelector('pre').textContent });
+    paint('The file is damaged. Repair it.\nExpecting value: line 1 column 2', true);
+    assert.deepEqual(shown(), { lead: 'The file is damaged. Repair it.', folded: false, cause: 'Expecting value: line 1 column 2' });
+    paint('The file is empty.', true);
+    assert.deepEqual(shown(), { lead: 'The file is empty.', folded: true, cause: '' });
+    paint('The file is gone.\n[Errno 2]', true);
+    assert.deepEqual(shown(), { lead: 'Файла нет.', folded: false, cause: '[Errno 2]' }, 'in the language of the page');
+    paint('No space left on device', false);
+    assert.equal(shown().cause, 'No space left on device', 'another failed start keeps its cause behind Details');
+    assert.notEqual(shown().lead, 'No space left on device');
+});
 
 test('the room says Starting… only where it would say Online', () => {
     const idle = emptyWorkState();
@@ -74,11 +95,11 @@ function mountChat({ asPanel = false, chatId = asPanel ? 7 : 1, latest = null, c
     const env = installDom(async (url) => ({ ok: true, json: async () =>
         String(url).startsWith('/api/chat/history') ? { messages: [], window: { complete: true } }
             : { active_chat_activities: [], active_chat_activities_complete: true } }));
-    const handlers = new Map();
+    const handlers = socketListeners();
     let generation = 0;
     let isConnected = connected;
     const instance = createChatInstance({
-        ws: ws || { on(type, fn) { handlers.set(type, fn); return () => handlers.delete(type); },
+        ws: ws || { on: handlers.on,
             isConnected: () => isConnected, send() {} },
         state: { activePage: 'chat', projectChatIds: new Set(asPanel ? [chatId] : []), unreadCount: 0 },
         updateUnreadBadge() {},
@@ -339,6 +360,17 @@ test('Main: the header paints the phase from the snapshot and forgets it on disc
         assert.ok(Object.hasOwn(restart.dataset, 'primary'), 'the one action of the line');
         assert.equal(failure.querySelector('.ui-result-details').textContent, FAILED.error);
         assert.notEqual(page.querySelector('.rw-note').textContent, 'Ouroboros is starting…');
+        // Held for its owner: Restart alone cures nothing, so the sentence that says what to do is the line itself.
+        const reason = 'Ouroboros could not read settings.json (Permission denied). Repair it, then restart Ouroboros.';
+        chat.snapshot({ supervisor_ready: false, boot: { ...FAILED, error: reason, steps: [{ name: 'settings', state: 'failed', error: reason }] } });
+        await chat.settle();
+        assert.equal(failure.querySelector('.rw-failure-lead').textContent, reason);
+        assert.equal(failure.querySelector('.ui-disclosure').hidden, true, 'said once');
+        // Any other failed start keeps its own line, also where a step says the whole error word for word: a Restart may help.
+        chat.snapshot({ supervisor_ready: false, boot: { ...FAILED, steps: [{ name: 'supervisor', state: 'failed', error: FAILED.error }] } });
+        await chat.settle();
+        assert.notEqual(failure.querySelector('.rw-failure-lead').textContent, FAILED.error);
+        assert.equal(failure.querySelector('.ui-disclosure').hidden, false, 'its cause stands behind Details');
         chat.snapshot({ supervisor_ready: true, boot: { ...CHAT_READY, phase: 'ready', tasks_ready: true } });
         assert.equal(chat.status(), 'Online');
         assert.equal(globalThis.document.byId.get('chat-status').title, '');
@@ -522,6 +554,7 @@ test('a queue restore waiting for the saved queue is the step said first and the
         ['damaged', /damaged.*Emergency Stop could not be confirmed/],
         ['ambiguous', /unresolved reference/],
         ['unreported', /exact copy.*kept.*warning/],
+        ['saved_work', /saved before the restart.*tries again/],
         ['unpreserved', /copy could not be kept.*retries/],
         ['newer', /newer version.*until Ouroboros is updated/],
         ['a-later-cause', /waits for the saved task queue/],
@@ -568,6 +601,10 @@ test('a wait for the restart records or a managed newer queue says its own cause
     assert.equal(managed.step, 'waiting for the saved queue');
     assert.match(managed.detail, /newer version.*Ask the administrator of this deployment for a newer version/);
     assert.doesNotMatch(managed.detail, /until Ouroboros is updated|working backup/);
+    const packaged = startingStatus({ ...CHAT_READY, steps: [
+        { name: 'startup:queue_restore', state: 'running', wait: { code: 'newer', step: 'upgrade_ouroboros_package' } }] });
+    assert.match(packaged.detail, /newer version.*run uv tool upgrade ouroboros/);
+    assert.doesNotMatch(packaged.detail, /until Ouroboros is updated|administrator/);
     const ended = startingStatus({ ...CHAT_READY, steps: [
         { name: 'startup:delegate_pre_adopt', state: 'done', wait: { code: 'restart_record' } },
         { name: 'startup:custody', state: 'running' }] });

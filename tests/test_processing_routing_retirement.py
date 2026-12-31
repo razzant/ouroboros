@@ -20,7 +20,7 @@ from ouroboros.model_slots import (
     model_role_option,
     resolve_processing_preference,
 )
-from tests._task_settings_helpers import isolated_runtime, save_owner  # noqa: F401
+from tests._task_settings_helpers import isolated_runtime, save_owner, save_role_choices  # noqa: F401
 
 MAIN_MODEL = "openrouter::google/gemini-4-neon"
 OTHER_MODEL = "anthropic::claude-opus-5-5"
@@ -172,13 +172,15 @@ def test_migrate_retired_processing_preference_keeps_existing_tiers_and_leaves_i
 
 def test_startup_project_room_migration_runs_once_for_concrete_active_rooms(isolated_runtime):  # noqa: F811
     root = isolated_runtime
-    save_owner({"OUROBOROS_MODEL": MAIN_MODEL})
+    save_owner({"OUROBOROS_MODEL": MAIN_MODEL, "OPENROUTER_API_KEY": "fictional-key"})
     # Create concrete, following, explicit-tier, and deleting rooms.
     projects.create_project(root, "concrete-blank", origin="owner_ui")
     projects.create_project(root, "concrete-explicit", origin="owner_ui")
     projects.create_project(root, "following-main", origin="owner_ui")
     projects.create_project(root, "closing-room", origin="owner_ui")
-    composer_cognition.update_project_processing_choice(root, "concrete-explicit", "fast")
+    shown = composer_cognition.project_processing_fields(projects.get_project(root, "concrete-explicit"))
+    composer_cognition.update_project_processing_choice(root, "concrete-explicit", "fast",
+                                                         if_target=shown["processing_target"])
     composer_cognition.update_project_model_choice(root, "following-main", composer_cognition.MAIN_REFERENCE)
     projects.begin_project_deletion(root, "closing-room")
     # Simulate an upgrading install's on-disk settings.json still holding the retired global key.
@@ -190,7 +192,8 @@ def test_startup_project_room_migration_runs_once_for_concrete_active_rooms(isol
     assert migrated == 1
     rows = {r["id"]: r for r in json.loads((root / "state/projects.json").read_text(encoding="utf-8"))["projects"]}
     assert rows["concrete-blank"]["processing_choice"] == "economy"
-    assert rows["concrete-explicit"]["processing_choice"] == "fast"
+    assert rows["concrete-explicit"]["processing_choice"] == ""
+    assert rows["concrete-explicit"]["processing_accelerated"]["tier"] == "fast"
     assert "processing_choice" not in rows["following-main"]
     assert "processing_choice" not in rows["closing-room"]
     stamp = json.loads((root / "state/migrations.json").read_text(encoding="utf-8"))
@@ -377,13 +380,17 @@ def test_room_migration_guards_wrong_root_unreadable_settings_and_write_prologue
 
     # Recovery via write prologue: if startup migration had not stamped yet, save_settings migrates rooms first.
     config.SETTINGS_PATH.write_text(json.dumps({"OUROBOROS_MODEL": MAIN_MODEL, GLOBAL: "economy"}), encoding="utf-8")
-    row = projects.create_project(isolated_runtime, "pending-room", origin="owner_ui")
-    composer_cognition.update_project_processing_choice(isolated_runtime, row["id"], "")
+    for pid in ("pending-room", "chose-model"):
+        projects.create_project(isolated_runtime, pid, origin="owner_ui", settings={"OUROBOROS_MODEL": MAIN_MODEL})
+    composer_cognition.update_project_model_choice(isolated_runtime, "chose-model", {"kind": "model", "model": OTHER_MODEL})
+    projects.create_project(isolated_runtime, "cleared", origin="owner_ui")
+    composer_cognition.update_project_processing_choice(isolated_runtime, "cleared", "")
     assert not watermarks(isolated_runtime).get("retired_global_processing_rooms_v1")
     config.save_settings({**config.load_settings(), "OWNER_NOTE": "triggers-prologue"})
     assert watermarks(isolated_runtime).get("retired_global_processing_rooms_v1") == 1
-    migrated_row = projects.get_project(isolated_runtime, row["id"])
-    assert migrated_row["processing_choice"] == "economy"
+    for pid in ("pending-room", "chose-model"):
+        assert projects.get_project(isolated_runtime, pid)["processing_choice"] == "economy"
+    assert not projects.get_project(isolated_runtime, "cleared").get("processing_choice")
 
 
 def test_main_chat_explicit_tier_seed_drops_on_room_model_switch_and_summary_projects_copied(isolated_runtime):  # noqa: F811
@@ -391,9 +398,14 @@ def test_main_chat_explicit_tier_seed_drops_on_room_model_switch_and_summary_pro
     projects_summary, and drops when switching models or rejoining Main; same-route assignment copies Main's tier."""
     from ouroboros import composer_cognition, projects_registry as projects
 
-    save_owner({"OUROBOROS_MODEL": MAIN_MODEL, "OUROBOROS_MAIN_CHAT_PROCESSING": "fast"})
+    from ouroboros.gateway.owner_effort import write_main_chat_processing
+
+    save_owner({"OUROBOROS_MODEL": MAIN_MODEL, "OPENROUTER_API_KEY": "synthetic"})
+    shown = composer_cognition.main_chat_choice(withheld=True)
+    write_main_chat_processing(None, "fast", if_target=shown["processing_target"])
     created = projects.create_project(isolated_runtime, "from-chat-fast", origin="owner_ui")
-    assert created["processing_choice"] == "fast" and created.get("processing_choice_copied") is True
+    assert created["processing_choice"] == "" and created.get("processing_choice_copied") is True
+    assert created["processing_accelerated"]["chosen_on"] == [MAIN_MODEL, False]
     summary = {r["id"]: r for r in projects.projects_summary(isolated_runtime, limit=10)}[created["id"]]
     assert summary["processing_choice"] == "fast" and summary.get("processing_choice_copied") is True
     # Switching model drops the copied Fast seed.
@@ -442,11 +454,14 @@ def test_stateless_env_fallback_reaches_named_api_review_seat_and_headless_notic
 def test_inherited_vision_tier_and_window_do_not_leak_onto_other_physical_route(isolated_runtime):  # noqa: F811
     """Blank Vision inherits Main's Fast tier & manual window on Main's route, never onto a different direct model."""
     save_owner({
+        "OPENROUTER_API_KEY": "sk-or-test",
         "OUROBOROS_MODEL": MAIN_MODEL,
         "OUROBOROS_MODEL_VISION": "",
         ROLES: json.dumps({"main": "fast"}),
         WINDOWS: json.dumps({"main": 200000}),
     })
+    assert model_slots.resolve_processing_preference("vision", model=MAIN_MODEL, use_local=False) == ""
+    save_role_choices({"main": (MAIN_MODEL, False)})
     # On Main's route: inherits both Fast and 200000.
     assert model_slots.resolve_processing_preference("vision", model=MAIN_MODEL, use_local=False) == "fast"
     assert model_slots.model_role_option(WINDOWS, "vision", model=MAIN_MODEL, use_local=False) == 200000
@@ -489,6 +504,7 @@ def test_model_waitable_reads_use_local_lane_for_local_main_follower(isolated_ru
         "USE_LOCAL_LIGHT": True,
         ROLES: json.dumps({"main": "fast"}),
     })
+    save_role_choices({"main": ("local-qwen", True)})
     seen = {}
 
     class DummyClient:
@@ -723,13 +739,33 @@ def _tiers(settings=None, roles=("main", "light", "consciousness")):
 
 
 def _on_disk():
-    return json.loads(config.SETTINGS_PATH.read_text(encoding="utf-8"))
+    from ouroboros.settings_integrity import read_settings_json_strict
+
+    return read_settings_json_strict(config.SETTINGS_PATH)
 
 
 def _notice_links(text, *labels):
     """Look for associated labels in one clause without requiring the notice's verbs or word order."""
     return any(all(re.search(rf"\b{re.escape(label)}\b", clause, re.IGNORECASE) for label in labels)
                for clause in re.split(r"[.;:!?\n]", text))
+
+
+@pytest.mark.usefixtures("isolated_runtime")
+def test_retired_fast_notice_names_inactive_choices_and_how_to_use_fast_again(monkeypatch):
+    document = _pair("fast", OUROBOROS_MODEL_VISION=OTHER_MODEL)
+    settings = config.load_settings()
+    text, meta = upgrade_notices.processing_preference_retired_notice(document, settings, {}, said=True)
+    assert _notice_links(text, "Main", "Light", "Vision", "Fast", "inactive")
+    assert "kept Fast" not in text and "Main (Fast)" not in text and "Light (Fast)" not in text
+    assert "connection" in text and "Settings → Models" in text
+    assert meta["notice"]["code"] == "processing_preference_retired_notice"
+    assert any("inactive" in part["template"] for part in meta["notice"]["parts"])
+    assert upgrade_notices.processing_preference_retired_notice(document, settings, {}) == text
+
+    # An equal per-role launch choice already supplies Main. Only the old global tier is inactive.
+    monkeypatch.setenv(ROLES, '{"main":"fast"}')
+    text = upgrade_notices.processing_preference_retired_notice(document, config.load_settings(), {})
+    assert _notice_links(text, "Light", "Vision", "inactive") and not _notice_links(text, "Main", "inactive")
 
 
 @pytest.mark.parametrize("legacy,launch", [("fast", "standard"), ("standard", "fast")])
@@ -739,6 +775,8 @@ def test_launch_map_beats_a_retained_tier_through_projection_sends_and_children(
     import os
 
     from ouroboros import settings_integrity as si
+    from ouroboros.model_slots import launch_fast_roles
+    from ouroboros.route_choice import role_fast_from_launch
     from ouroboros.transport_custody import apply_processing_preference
 
     document = _pair(legacy)
@@ -749,6 +787,10 @@ def test_launch_map_beats_a_retained_tier_through_projection_sends_and_children(
     assert _tiers(effective) == expected
     config.apply_settings_to_env(effective)  # the server's projection: our mirror now shadows the operator's map
     assert os.environ[ROLES] != launch_map
+    assert launch_fast_roles(document) == ({"main"} if launch == "fast" else set())
+    assert not role_fast_from_launch("light")
+    assert resolve_processing_preference("main", model=MAIN_MODEL, use_local=False) == launch
+    assert resolve_processing_preference("light", model=OTHER_MODEL, use_local=False) == ("" if legacy == "fast" else legacy)
     for read in (config.load_settings(), si.skill_settings(), None):  # plain reload, a skill's view, a live send
         assert _tiers(read) == expected
     payload: dict = {}
@@ -945,7 +987,7 @@ def test_settings_regenerates_the_automatic_catalog_on_the_final_tiers(isolated_
     roster = "OUROBOROS_SUBAGENTS"
     _pair("fast", OPENROUTER_API_KEY="sk-or-test", OUROBOROS_MODEL_LIGHT=MAIN_MODEL,
           OUROBOROS_MODEL_SAFETY=MAIN_MODEL)  # independently pinned Safety keeps Fast throughout
-    monkeypatch.setenv(ROLES, '{"main": "standard"}')
+    monkeypatch.setenv(ROLES, '{"main": "economy"}')  # Light's held Fast makes a default row, distinct from Economy.
     assert "fast-scout" in {row["subagent_id"] for row in json.loads(config.load_settings()[roster])["items"]}
 
     reply, projected = _settings_post(monkeypatch, {"OUROBOROS_MODEL_LIGHT": ""})
@@ -1289,14 +1331,15 @@ def test_keeping_the_checker_beside_a_retained_tier_writes_no_role_map(isolated_
 
     document = _pair("fast")  # Safety follows Light, whose Fast is the old tier's
     # Kept only where the pinned checker reads the tier it has now: the launch map is never frozen into the document.
-    for launch, kept in ((None, True), ('{"light": "standard"}', False),
+    for launch, kept in ((None, True), ('{"safety": "fast"}', True), ('{"light": "standard"}', False),
                          ('{"light": "standard", "safety": "standard"}', True)):
         if launch is None:
             monkeypatch.delenv(ROLES, raising=False)
         else:
             monkeypatch.setenv(ROLES, launch)
         prepared = dict(document)
-        assert remote_recipients._keep_checker(prepared, remote_recipients._effective(document), set()) is kept, launch
+        before = remote_recipients._effective(document)
+        assert remote_recipients._keep_checker(prepared, before, set(), stored=document) is kept, launch
         assert ROLES not in prepared and prepared[GLOBAL] == "fast", launch
 
 

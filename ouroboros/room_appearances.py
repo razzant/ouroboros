@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import logging
 import pathlib
+from itertools import islice
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from ouroboros import room_messages
@@ -43,6 +44,15 @@ def _candidate(row: Mapping[str, Any]) -> bool:
         row.get("direction") == "in" and isinstance(row.get("reply_to"), dict))
 
 
+def _main_stamp(row: Mapping[str, Any]) -> bool:
+    return row.get("direction") == "out" and row.get("logical_room_chat_id") == 1
+
+
+def import_speakers(rows: Iterable[Mapping[str, Any]]) -> set[str]:
+    """Only these rows can need their work's room when importing appearance keys."""
+    return room_messages.placement_tasks(row for row in rows if not _main_stamp(row) and _candidate(row))
+
+
 def write_facts(root: Any, row: Mapping[str, Any]) -> Tuple[Optional[List[str]], List[int]]:
     """``(index keys, other Projects that show it)`` for one chat row about to be written.
 
@@ -50,7 +60,7 @@ def write_facts(root: Any, row: Mapping[str, Any]) -> Tuple[Optional[List[str]],
     store's mark for the job, never recorded as needing none."""
     if not _candidate(row):
         return [], []
-    if row.get("direction") == "out" and row.get("logical_room_chat_id") == 1:
+    if _main_stamp(row):
         return (["room:1"] if row.get("chat_id", 1) != 1 else []), []
     from ouroboros.room_membership import appearance_keys, row_rooms
 
@@ -134,11 +144,17 @@ def _older_imports(root: Any) -> List[Tuple[int, int, int]]:
     from ouroboros import dialogue_store as ds
 
     with ds.transaction(root, write=False) as conn:
-        awaiting = ds._meta(conn, ds.APPEARANCES_AWAITING) or []
-        if not awaiting:
-            return []
-        records = conn.execute(f"SELECT id, base, size FROM import_ledger WHERE id IN ({','.join('?' * len(awaiting))}) "
-                               "AND state='done'", [int(entry) for entry in awaiting]).fetchall()
+        return _older_imports_in(conn)
+
+
+def _older_imports_in(conn: Any) -> List[Tuple[int, int, int]]:
+    from ouroboros import dialogue_store as ds
+
+    awaiting = ds._meta(conn, ds.APPEARANCES_AWAITING) or []
+    if not awaiting:
+        return []
+    records = conn.execute(f"SELECT id, base, size FROM import_ledger WHERE id IN ({','.join('?' * len(awaiting))}) "
+                           "AND state='done'", [int(entry) for entry in awaiting]).fetchall()
     return [(int(record["id"]), int(record["base"]), int(record["base"]) + int(record["size"])) for record in records]
 
 
@@ -169,24 +185,34 @@ def pending_below(root: Any, upper: int, lower: int = 0) -> bool:
     from ouroboros import dialogue_store as ds
 
     try:
-        below, contact, covered = (mark(root), ds.meta(root, ds.APPEARANCES_CONTACT_REPLIES),
-                                   ds.meta(root, ds.APPEARANCES_COVERED))
-        start, stop = (contact["next"], contact["upper"]) if isinstance(contact, dict) else (0, below or 0)
-        covered = covered if type(covered) is int else stop
-        return (below is None or below < upper or any(base < upper for _id, base, _end in _older_imports(root))
-                or any(first < last and lower < last and first < upper
-                       for first, last in ((start, stop), (covered, below))))
+        with ds.transaction(root, write=False) as conn:
+            return pending_in(conn, upper, lower)
     except Exception:
         log.debug("appearance derivation facts unreadable; reported pending", exc_info=True)
         return True
 
 
-def unknown_targets(root: Any, keys: Iterable[str], lower: int, upper: int, *, chat: Optional[int] = None) -> bool:
+def pending_in(conn: Any, upper: int, lower: int = 0) -> bool:
+    """Check the mark and both sides of a Reply pass handover in the caller's snapshot."""
+    from ouroboros import dialogue_store as ds
+
+    below = ds._meta(conn, ds.APPEARANCES_MARK)
+    if type(below) is not int or below < upper or any(base < upper for _id, base, _end in _older_imports_in(conn)):
+        return True
+    contact = ds._meta(conn, ds.APPEARANCES_CONTACT_REPLIES)
+    start, stop = (contact["next"], contact["upper"]) if isinstance(contact, dict) else (0, below)
+    covered = ds._meta(conn, ds.APPEARANCES_COVERED)
+    covered = covered if type(covered) is int else stop
+    return any(first < last and lower < last and first < upper for first, last in ((start, stop), (covered, below)))
+
+
+def unknown_targets(root: Any, keys: Iterable[str], lower: int, upper: int, *, chat: Optional[int] = None,
+                    strict: bool = False) -> bool:
     """Whether a Reply in ``[lower, upper)`` could join a room with these appearance keys (``chat``, or any
     room they reach) but its saved target cannot be read (``room_membership.TARGET_UNKNOWN``): one seek per
     key and gap prefix (this rule's, and the one an older body may have erased) finds the rows derived so,
     and each is decided again, so a target an import or a repair made readable closes its gap at once; an
-    unreadable fact is a gap too."""
+    unreadable fact is a gap too. A strict reader needs the read failure itself to retry."""
     from ouroboros import dialogue_store as ds
     from ouroboros.room_membership import GAP_KEYS, unknown_target_rooms
 
@@ -206,12 +232,16 @@ def unknown_targets(root: Any, keys: Iterable[str], lower: int, upper: int, *, c
         rows, (projects, rooms) = ds.rows_at(root, "chat", seqs), _rule(root)
         for seq in seqs:
             if seq not in rows:  # a row the index names that the store does not give: unknown
+                if strict:
+                    raise ds.StoreLost("An indexed Reply is missing")
                 return True
             could = unknown_target_rooms(rows[seq].row, projects, rooms)
             if chat in could if chat is not None else could:
                 return True
         return False
     except Exception:
+        if strict:
+            raise
         log.debug("appearance gap facts unreadable; reported as a gap", exc_info=True)
         return True
 
@@ -294,10 +324,12 @@ def run(root: pathlib.Path, should_stop: Callable[[], bool]) -> Dict[str, Any]:
         return {"state": "pending", "items": items}
     for segment, base, upper in _older_imports(root):  # exactly the rows an older body imported below the mark
         keys, dated = [], []
-        for entry in ds.iter_rows(root, "chat", lower=base, upper=upper, batch=_BATCH):
-            keys.extend((key, "chat", entry.seq) for key in (appearance_keys(entry.row, projects, rooms)
-                                                             if _candidate(entry.row) else ()))
-            dated.extend(room_messages.shown([entry], projects, rooms))
+        entries = ds.iter_rows(root, "chat", lower=base, upper=upper, batch=_BATCH)
+        # Share the reads of a page, keep each row's own role and settle only a complete segment.
+        while page := list(islice(entries, _BATCH)):
+            dated.extend(room_messages.shown(page, projects, rooms, share_roles=False))
+            keys.extend((key, "chat", entry.seq) for entry in page if _candidate(entry.row)
+                        for key in appearance_keys(entry.row, projects, rooms))
         with ds.transaction(root, write=True) as conn:
             conn.execute(ds.APPEARANCES_DDL)
             conn.executemany("INSERT OR IGNORE INTO room_appearances (key, stream, seq) VALUES (?, ?, ?)", keys)

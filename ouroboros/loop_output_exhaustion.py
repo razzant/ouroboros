@@ -72,13 +72,31 @@ def _owner_revision(ctx: Any) -> int:
     return owner_input_revision(ctx.tools._ctx)
 
 
-def binding(ctx: Any) -> list:
-    from ouroboros.model_slots import route_binding
+def binding(ctx: Any, *, failed_call: Mapping[str, Any] | None = None) -> list:
+    from ouroboros.lead_fact import named_route_binding
     from ouroboros.model_wait import current_model_wait
+    from ouroboros.provider_models import provider_for_model
     waiter = current_model_wait()
     role = ctx.model_role or getattr(ctx.context_fit_plan, "model_role", "") or "main"
-    return list(route_binding(ctx.active_model, ctx.active_use_local, role,
-                              overrides=waiter.overrides if waiter else None))
+    model, use_local = str(ctx.active_model or ""), bool(ctx.active_use_local)
+    if failed_call is not None and not use_local and provider_for_model(model, use_local=False) == "claudexor":
+        from ouroboros.compatible_profiles import _same_route_dest
+        req = None
+        if (isinstance(failed_call, Mapping) and isinstance(failed_call.get("requested_profile"), str)
+                and (not failed_call.get("model") or _same_route_dest((failed_call.get("model"), bool(failed_call.get("use_local"))), (model, False)))):
+            req = failed_call["requested_profile"].strip()
+        if req is None and (chk := getattr(ctx, "checked_account", None)) is not None and not getattr(chk, "unresolved_hold", False):
+            req = str(chk).strip()
+        if (req is None and (failed_call is not None or role.startswith("fallback:"))
+                and (plan := getattr(ctx, "context_fit_plan", None)) is not None
+                and hasattr(plan, "account_pin") and plan.account_pin is not None and not getattr(plan, "account_pin_unverified", False)
+                and (not getattr(plan, "model", "") or _same_route_dest((plan.model, False), (model, False)))
+                and (not getattr(plan, "model_role", "") or plan.model_role == role)):
+            req = str(plan.account_pin).strip()
+        if req is not None:
+            return [model, False, req]
+    return list(named_route_binding(ctx.active_model, ctx.active_use_local, role,
+                              overrides=waiter.overrides if waiter else None, tool_ctx=ctx.tools._ctx))
 
 
 def response_facts(tool_ctx: Any) -> dict:
@@ -298,10 +316,9 @@ def kept_assistant_fields(msg: dict, *, cut_calls: bool = False) -> dict:
     its whole calls does: each send's lane and a route switch (``sanitize_reasoning_on_model_switch``) decide where it
     goes, never a source view or progress. Other held replies leave it in the raw record, as before."""
     from ouroboros.anthropic_native_custody import custody_private_key
-    from ouroboros.kimi_code import ECHO_OWNER_KEY
-    from ouroboros.llm_messages import DISPLAY_KEY
+    from ouroboros.llm_messages import DISPLAY_KEY, ECHO_OWNER_KEY
     kept = ("reasoning_details", "reasoning_content", DISPLAY_KEY) + (("reasoning",) if cut_calls else ())
-    if msg.get("reasoning_content"):
+    if "reasoning_content" in msg:
         kept += (ECHO_OWNER_KEY,)  # the retained reasoning keeps the same replay binding as the received reply
     return {key: value for key, value in msg.items() if key in kept or custody_private_key(key)}
 
@@ -401,13 +418,14 @@ def latch_final_marker(ctx: Any, msg: dict) -> None:
     """Latch this round's FINAL ANSWER marker (``loop_messages._latch_final_answer_marker``) from a tool round or a
     reply the loop could deliver as final; a commentary or a cut, one with calls included, latches (and withdraws)
     nothing, since a deadline, budget end or Stop would publish the latched words as the answer."""
+    from ouroboros.chat_chain import written_out
     from ouroboros.llm_messages import shown_content
     from ouroboros.loop_messages import _visible_round_text
 
     tool_ctx = ctx.tools._ctx
     if not (_intermediate(tool_ctx, msg) or unfinished_finish(tool_ctx, msg) or _cut_call_finish(tool_ctx, msg)):
         shown = shown_content({"role": "assistant", **msg})
-        _loop()._latch_final_answer_marker(ctx.llm_trace, _visible_round_text(shown, strip=False))
+        _loop()._latch_final_answer_marker(ctx.llm_trace, written_out(tool_ctx, _visible_round_text(shown, strip=False)))
 
 
 def intermediate_reply(ctx: Any, msg: dict, emit_progress: Any) -> Any:
@@ -439,7 +457,7 @@ def intermediate_reply(ctx: Any, msg: dict, emit_progress: Any) -> Any:
             omitted_tail = f" {omitted} incomplete or ambiguous tool-call {noun} omitted from working history{ref_part}."
         base_notice = (
             f"[HOST NOTICE] NOT STARTED: the provider ended this reply {_unfinished_cause(finish)}, so none of its "
-            "tool calls ran. Split or shorten the requests to fit, then repeat what is still needed."
+            "tool calls ran. Fewer or shorter calls fit into one reply."
         )
         append_ordinary_tool_reply(ctx.tools._ctx, ctx.messages, dict(msg, tool_calls=whole))
         for index, call in enumerate(whole):
@@ -633,7 +651,7 @@ def call(ctx: Any, ordinary_call: Any) -> tuple:
     if record is None:
         first_call = usage.get("_last_llm_failure") or {}
         usage[KEY] = {"stage": "informed", "owner_revision": _owner_revision(ctx),
-                      "tried": [binding(ctx)], "first": dict(usage.get("_last_llm_output_exhausted") or {}),
+                      "tried": [binding(ctx, failed_call=first_call)], "first": dict(usage.get("_last_llm_output_exhausted") or {}),
                       "first_call": {name: first_call.get(name) for name in ("llm_call_id", "physical_attempt_id")}}
         _loop()._append_or_merge_user_message(ctx.messages, _loop()._output_exhausted_notice(usage[KEY]["first"]))
         _save_step(ctx)  # facts and allowance are one saved transition

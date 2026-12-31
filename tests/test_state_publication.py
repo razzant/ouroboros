@@ -8,6 +8,7 @@ import asyncio
 import json
 import pathlib
 import threading
+import time
 import types
 
 import pytest
@@ -17,7 +18,10 @@ from ouroboros import store, task_store, usage_store
 from ouroboros.gateway import state as gateway_state, state_publication as publication
 from tests._bindings import save_bindings
 from tests._budget_pause_exact_helpers import _install_queue
+from tests._queue_state import add_panic_hold as _held, gateway as _gateway
 from tests.test_hot_facts import _task
+
+gateway = _gateway
 
 # The StateResponse fields /api/state answered before the publication (gateway/state.py at 1d88f843b).
 STATE_FIELDS = {
@@ -32,7 +36,7 @@ STATE_FIELDS = {
     "active_chat_activities_complete", "current_questions", "current_questions_complete", "current_questions_gaps",
     "main_attention", "main_attention_complete", "main_attention_gaps", "works", "rooms", "work_summary",
     "works_complete", "works_gaps", "served_ui",
-} | {"main_route", "processing_tiers", "main_chat", "media_recipients", "panic_recovery", "panic_recovery_complete", "panic_recovery_reason"}
+} | {"main_route", "processing_tiers", "main_chat", "model_routing", "media_recipients", "main_account", "panic_recovery", "panic_recovery_complete", "panic_recovery_reason"}
 
 
 @pytest.fixture
@@ -112,6 +116,33 @@ def test_the_answer_keeps_the_client_shape_and_names_its_generation(serving):
     assert float(response.headers[publication.AGE_HEADER]) >= 0.0
     assert isinstance(payload["task_bindings"], dict) and payload["task_bindings_unchanged"] is False
     assert payload["boot"]["phase"] in {"starting", "serving", "ready", "failed"}
+
+
+def test_state_get_distinguishes_posix_bytes_from_literal_escapes_in_questions(gateway):
+    from ouroboros.owner_quiz import record_asked, record_publication
+    from ouroboros.task_results import write_task_result
+
+    questions = {"names": b"Keep file-\xff or file-\\udcff?", "other": "Export résumé?".encode("utf-8")}
+    for task_id, raw in questions.items():
+        write_task_result(gateway.root, task_id, "running", chat_id=1)
+        record_asked(gateway.root, task_id, quiz_id="q", question=raw.decode("utf-8", "surrogateescape"),
+                     options=["Yes", "No"], chat_id=1)
+        record_publication(gateway.root, task_id, "q", 1)
+
+    response = gateway.client.get("/api/state")
+    assert response.status_code == 200, response.text
+    wire = response.content.decode("utf-8")
+    assert '"question":"Export résumé?"' in wire
+    payload = json.loads(wire)
+    assert payload["current_questions_complete"] is True and payload["current_questions_gaps"] == []
+    assert {row["task_id"]: row["question"].encode("utf-8", "surrogateescape")
+            for row in payload["current_questions"]} == questions
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_state_encoding_rejects_nonfinite_numbers(value):
+    with pytest.raises(ValueError):
+        publication.encode({"spent_usd": value})
 
 
 def test_clock_startup_changes_the_publication_even_without_a_panic_queue(tmp_path, monkeypatch):
@@ -228,26 +259,27 @@ def test_a_whole_census_on_a_ready_host_names_no_reason(serving, monkeypatch):
     assert payload["panic_recovery_complete"] is True and payload["panic_recovery_reason"] is None
 
 
-def _fails_until_healed(monkeypatch, target, name, when=lambda *args, **kwargs: True):
-    """A real failed read: ``target.name`` raises OSError where ``when`` holds, until the returned heal is called."""
+def _fails_until_healed(monkeypatch, target, name, when=lambda *args, **kwargs: True, *, error=OSError):
+    """Fail matching reads with the given exception until the returned heal is called."""
     real, failing = getattr(target, name), threading.Event()
     failing.set()
 
     def flaky(*args, **kwargs):
         if failing.is_set() and when(*args, **kwargs):
-            raise OSError("temporary read failure")
+            raise error("temporary read failure")
         return real(*args, **kwargs)
 
     monkeypatch.setattr(target, name, flaky)
     return failing.clear
 
 
-def _strict_read_fails(monkeypatch, task_id):
+def _strict_read_fails(monkeypatch, task_id, *, error=OSError):
     """``task_id``'s strict result read fails (``_fails_until_healed``)."""
     from ouroboros import task_results
 
     return _fails_until_healed(monkeypatch, task_results, "load_task_result",
-                               lambda _root, tid, *args, **kwargs: kwargs.get("strict") and str(tid) == task_id)
+                               lambda _root, tid, *args, **kwargs: kwargs.get("strict") and str(tid) == task_id,
+                               error=error)
 
 
 def _census_world(serving, monkeypatch, failure=None, gap=None):
@@ -331,7 +363,7 @@ def test_retry_after_a_failed_census_read_reads_what_is_true_now(serving, monkey
 
 
 def _failed_work_observation(serving, monkeypatch, failure):
-    from ouroboros import budget_pause, place_arrivals
+    from ouroboros import budget_pause, project_admission, projects_registry
     from ouroboros.task_results import write_task_result
     from supervisor import tree_census
     from tests._budget_pause_exact_helpers import _parked
@@ -341,7 +373,7 @@ def _failed_work_observation(serving, monkeypatch, failure):
     affected_chat = 1 if custody else 12
     origin = {}
     if failure == "telegram-collision":
-        from ouroboros import dialogue_store, project_dialogue, projects_registry
+        from ouroboros import dialogue_store, project_dialogue
 
         project = projects_registry.create_project(serving.root, "colliding-room", name="Colliding Room",
                                                   origin="owner_ui")
@@ -351,7 +383,7 @@ def _failed_work_observation(serving, monkeypatch, failure):
         dialogue_store.append(serving.root, "chat", {**identity, "direction": "in", "source": "skill:telegram"},
                               emit_live=False)
         ref = project_dialogue.build_owner_message_ref(**identity)
-        # The task carries the opening ref, not the Telegram metadata: after both room sets read successfully,
+        # The task carries the opening ref, not the Telegram metadata: after the Project rooms read successfully,
         # resolving this exact row is the only way to tell the DM from the Project with the same id.
         origin = {"origin_message_ref": ref}
         heal_collision = _fails_until_healed(monkeypatch, project_dialogue, "resolve_owner_message_source",
@@ -378,7 +410,9 @@ def _failed_work_observation(serving, monkeypatch, failure):
                                   lambda attempt, *_: attempt["attempt_id"] == "lost-send")
     if failure == "telegram-collision":
         return heal_collision
-    return _fails_until_healed(monkeypatch, place_arrivals, "place_room_chats")
+    # Conversion and owner actions have different readers but depend on this same strict source.
+    return _fails_until_healed(monkeypatch, project_admission, "_registry_snapshot",
+                              lambda _root, **kwargs: kwargs.get("require_known_absence"))
 
 
 def _assert_paused_controls(work, task_id):
@@ -414,8 +448,10 @@ def test_failed_work_observation_retries_at_the_same_revision(serving, monkeypat
         return response.headers[publication.GENERATION_HEADER], body, works
 
     before, body, works = read()
-    gap = {"reason": "attempt_custody_unreadable" if custody else "conversion_rooms_unavailable", "task_id": "affected"}
-    assert body["works_complete"] is False and body["works_gaps"] == [gap]
+    gaps = [{"reason": "attempt_custody_unreadable" if custody else "conversion_rooms_unavailable", "task_id": "affected"}]
+    if failure == "conversion_rooms_unavailable":  # the same unread registry proves no owner action's room either
+        gaps.append({"reason": "owner_action_unconfirmed", "task_id": "healthy"})
+    assert body["works_complete"] is False and body["works_gaps"] == gaps
     assert "temporary read failure" not in json.dumps(body)
     if custody:
         assert [t["ids"] for t in works["affected"]["tails"] if t["kind"] == "model"] == [["known-send"]]
@@ -425,7 +461,7 @@ def test_failed_work_observation_retries_at_the_same_revision(serving, monkeypat
         assert works["healthy"]["convertible_to_project"] is True
 
     repeated, body, _ = read()
-    assert repeated != before and body["works_gaps"] == [gap]
+    assert repeated != before and body["works_gaps"] == gaps
     heal()  # no task, queue, usage or room revision changes
     fresh, body, works = read()
     assert fresh != repeated and body["works_complete"] is True and body["works_gaps"] == []
@@ -434,6 +470,83 @@ def test_failed_work_observation_retries_at_the_same_revision(serving, monkeypat
     else:
         assert works["affected"]["convertible_to_project"] is True
     assert read()[0] == fresh and keys == [keys[0]] * 4
+
+
+@pytest.mark.parametrize("payer", [False, True], ids=["own", "payers"])
+@pytest.mark.parametrize("damage", ["undecodable", "another-task", None], ids=lambda damage: damage or "failed-read")
+def test_a_parked_roots_unreadable_record_is_a_gap_and_only_a_failed_read_is_repeated(
+        serving, monkeypatch, damage, payer):
+    """The row and the work say that the record is unknown, whatever made it so; a payer's own copy is read only for the
+    work's Resume attempt. A damaged record reads the same until a write, so its publication is reused; a read that
+    failed is repeated at the same revision."""
+    from ouroboros.task_results import write_task_result
+    from tests._budget_pause_exact_helpers import _parked
+
+    _ready_boot(serving, monkeypatch)
+    drive, task = serving.root, {"chat_id": 1, "title": "Saved work", "delegation_role": "root"}
+    write_task_result(drive, "parked", "scheduled", root_task_id="parked", **task)
+    if payer:
+        drive = serving.root / "payer"
+        (drive / "state").mkdir(parents=True)
+        usage_store.migrate_from_journal(drive)
+        write_task_result(drive, "parked", "scheduled", root_task_id="parked", **task)
+        task["budget_drive_root"] = str(drive)
+    _parked(serving.root, monkeypatch, task_id="parked", extra=task)
+
+    def store_body(change):
+        with store.open_store(drive, write=True) as txn:
+            saved = txn.body_text("parked")
+            txn.conn.execute("UPDATE task_bodies SET body=? WHERE task_id='parked'", (change(saved),))
+        return saved
+
+    if damage:
+        saved = store_body(lambda text: "{broken" if damage == "undecodable" else text.replace('"parked"', '"other"'))
+    else:
+        heal = _fails_until_healed(monkeypatch, task_store, "read_document",
+                                   lambda root, tid, **_: (pathlib.Path(root), tid) == (drive, "parked"))
+
+    def read():
+        response = _get(serving.app)
+        payload = _payload(response)
+        [row] = payload["active_chat_activities"]
+        assert row["phase"] == "budget_paused"
+        return response.headers[publication.GENERATION_HEADER], row.get("required_question_unavailable", False), (
+            {"reason": "resume_attempt_unavailable", "task_id": "parked"} in payload["works_gaps"])
+
+    read()  # the first body names the payer's store, which every later key holds
+    first, second = read(), read()
+    assert first[1:] == second[1:] == (not payer, True)
+    assert (first[0] == second[0]) is bool(damage)
+    store_body(lambda _text: saved) if damage else heal()
+    readable = read()
+    assert readable[1:] == (False, False) and read() == readable
+
+
+def test_a_json_error_before_document_decode_cannot_hide_a_wait_at_the_same_revision(serving, monkeypatch):
+    """A failure while capturing the row says nothing about the JSON stored in it."""
+    _ready_boot(serving, monkeypatch)
+    with store.open_store(serving.root, write=True) as txn:
+        _task(txn, "waiting", chat_id=1, owner_wait={"quiz_id": "format", "state": "waiting"},
+              owner_quiz={"format": {"quiz_id": "format", "state": "open", "question": "Which format?"}})
+    serving.workers.RUNNING["waiting"] = {"task": {"id": "waiting", "chat_id": 1}, "attempt": 1}
+    raw = store.Txn.raw
+
+    def fail_once(txn, task_id):
+        if task_id == "waiting":
+            monkeypatch.setattr(store.Txn, "raw", raw)
+            raise json.JSONDecodeError("temporary metadata error", "{", 1)
+        return raw(txn, task_id)
+
+    monkeypatch.setattr(store.Txn, "raw", fail_once)
+    first = _get(serving.app)
+    [row] = _payload(first)["active_chat_activities"]
+    assert row["required_question_unavailable"] and "owner_wait" not in row
+    key = serving.app.state.state_publication.held.key
+    second = _get(serving.app)
+    [row] = _payload(second)["active_chat_activities"]
+    assert row["owner_wait"]["quiz_id"] == "format"
+    assert serving.app.state.state_publication.held.key == key
+    assert _get(serving.app).headers[publication.GENERATION_HEADER] == second.headers[publication.GENERATION_HEADER]
 
 
 @pytest.mark.parametrize("later", [False, True], ids=["single-episode", "earlier-episode"])
@@ -798,7 +911,7 @@ def test_foreign_metadata_payer_is_not_read_registered_or_probed(serving, monkey
     assert all(pathlib.Path(call[0]) != foreign for call in batches + usage_probes + store_probes)
 
 
-def _paused_direct_episode(serving, monkeypatch):
+def _paused_direct_episode(serving, monkeypatch, *, error=OSError):
     from ouroboros import task_results
 
     task_id = "direct-with-payer"
@@ -810,12 +923,13 @@ def _paused_direct_episode(serving, monkeypatch):
     serving.workers.RUNNING[task_id] = {
         "task": {"id": task_id, "metadata": {"budget_drive_root": str(serving.root)}}}
     return task_id, _fails_until_healed(monkeypatch, task_results, "load_task_result",
-                                       lambda _root, tid, **kw: tid == task_id and not kw.get("strict"))
+                                       lambda _root, tid, **kw: tid == task_id and not kw.get("strict"), error=error)
 
 
-def test_the_running_direct_rows_stored_identity_recovers_without_a_revision_change(serving, monkeypatch):
+@pytest.mark.parametrize("error", [OSError, AttributeError])
+def test_the_running_direct_rows_stored_identity_recovers_without_a_revision_change(serving, monkeypatch, error):
     _ready_boot(serving, monkeypatch)
-    task_id, heal = _paused_direct_episode(serving, monkeypatch)
+    task_id, heal = _paused_direct_episode(serving, monkeypatch, error=error)
 
     def read():
         response = _get(serving.app)
@@ -1019,6 +1133,8 @@ def _unconfirmed_close(monkeypatch, failure, root):
 
     if failure in {"observation-raises", "tree-unread"}:
         return _fails_until_healed(monkeypatch, epc, "observe" if failure == "observation-raises" else "_tails_hold")
+    if failure == "observation-value-error":
+        return _fails_until_healed(monkeypatch, epc, "observe", error=ValueError)
     if failure == "review-controller-unknown":
         return _review_controller(monkeypatch, root, alive=False)
     unhealed = [True]
@@ -1036,13 +1152,12 @@ def _unconfirmed_close(monkeypatch, failure, root):
 
 @pytest.mark.parametrize("gap", [None, "preparing-presence"])
 @pytest.mark.parametrize("failure", [
-    "observation-raises", "tree-unread", "owner-unconfirmed", "review-controller-unknown", "member-control-unknown"])
+    "observation-raises", "observation-value-error", "tree-unread", "owner-unconfirmed", "review-controller-unknown",
+    "member-control-unknown"])
 def test_retry_reads_an_expired_panic_holds_unconfirmed_close_again_until_it_shows(serving, monkeypatch, failure, gap):
     """#4788: an expired Panic hold whose Close the census could neither offer nor withhold for a confirmed reason is
     no Resume choice and no proof the list is whole; Main keeps its deadline row and Stop. Alone or beside a gap the
     revision covers (a Presence turn before its first write), Retry reads it again and shows the Close once it reads."""
-    from tests.test_panic_recovery_selection import _held
-
     _ready_boot(serving, monkeypatch)
     _census_world(serving, monkeypatch, gap=gap)
     world = types.SimpleNamespace(root=serving.root, pending=serving.workers.PENDING)
@@ -1074,7 +1189,6 @@ def test_an_expired_panic_holds_confirmed_blocker_is_no_doubt_and_is_reused(serv
     from ouroboros import review_operation
     from ouroboros.task_results import write_task_result
     from supervisor import queue_transitions
-    from tests.test_panic_recovery_selection import _held
 
     _ready_boot(serving, monkeypatch)
     world = types.SimpleNamespace(root=serving.root, pending=serving.workers.PENDING)
@@ -1100,8 +1214,84 @@ def test_an_expired_panic_holds_confirmed_blocker_is_no_doubt_and_is_reused(serv
     assert productions == [] and probes == [], "a confirmed blocker is reused like any whole reading"
 
 
+@pytest.mark.parametrize("damaged", ["expired-root", "member"])
+def test_a_damaged_record_leaves_an_expired_panic_holds_close_unconfirmed_until_a_write(serving, monkeypatch, damaged):
+    """A record that is no task document, the hold's own or that of a member its Close takes, confirms no Close: the
+    list is not whole and Main keeps the deadline row. Only a write can change that, so its revision is reused."""
+    _ready_boot(serving, monkeypatch)
+    world = types.SimpleNamespace(root=serving.root, pending=serving.workers.PENDING)
+    _held(world, "expired-root")["deadline_at"] = "2026-01-01T00:00:00Z"
+    _held(world, "member", parent="expired-root")
+    with store.open_store(serving.root, write=True) as txn:
+        saved = txn.body_text(damaged)
+        txn.conn.execute("UPDATE task_bodies SET body='{broken' WHERE task_id=?", (damaged,))
+    first = _payload(_get(serving.app))
+    assert (first["panic_recovery_complete"], first["panic_recovery_reason"]) == (False, "read_failed")
+    assert "expired-root" not in {row["task_id"] for row in first["panic_recovery"]}
+    [row] = [row for row in first["main_attention"] if row["task_id"] == "expired-root"]
+    assert row["attention_reason"] == "deadline_expired" and "close_expired" not in row
+    productions = _counting(monkeypatch, gateway_state, "_state_snapshot")
+    _get(serving.app)
+    assert productions == []
+    with store.open_store(serving.root, write=True) as txn:
+        txn.conn.execute("UPDATE task_bodies SET body=? WHERE task_id=?", (saved, damaged))
+    repaired = _payload(_get(serving.app))
+    assert repaired["panic_recovery_complete"] is True
+    assert {row["task_id"]: row for row in repaired["panic_recovery"]}["expired-root"]["close_expired"]
+
+
+@pytest.mark.parametrize("damage", ["undecodable", "no-body"])
+@pytest.mark.parametrize("state", ["requested", "paused"])
+def test_an_answered_roots_damaged_record_is_its_own_gap_and_hides_no_failed_read(serving, monkeypatch, state, damage):
+    """Two answered roots under the owner's Pause, the first one's record damaged: the other keeps its row, and an
+    unchanged revision is reused. An accepted Pause still shows the damaged root; a requested one cannot be told without
+    the reviews its text names and is a census gap. A missing body names none and has no deadline: a read of it that
+    failed, for those reviews or for its Close, is repeated. So is a failed read of the fence, whatever the body is."""
+    from ouroboros import owner_pause
+    from supervisor import expired_park_close
+
+    _ready_boot(serving, monkeypatch)
+    with store.open_store(serving.root, write=True) as txn:
+        for tid in ("damaged", "healthy"):
+            fence = {"fence_id": f"f-{tid}", "root_task_id": tid}
+            _task(txn, tid, status="completed", chat_id=1, root_task_id=tid, delegation_role="root",
+                  owner_pause={"state": state, **fence})
+            serving.queue.BUDGET_ROOT_FENCES[tid] = {"cause": "owner_pause", "status": "paused", **fence}
+        txn.conn.execute("DELETE FROM task_bodies WHERE task_id='damaged'" if damage == "no-body" else
+                         "UPDATE task_bodies SET body='{broken' WHERE task_id='damaged'")
+
+    def read():
+        response = _get(serving.app)
+        payload = _payload(response)
+        return response.headers[publication.GENERATION_HEADER], payload["active_chat_activities_complete"], {
+            row["activity_id"]: row.get("required_question_unavailable", False)
+            for row in payload["active_chat_activities"]}
+
+    heal = _fails_until_healed(monkeypatch, owner_pause, "member_fence",
+                               lambda source, **_: source.task_id == "damaged")
+    failed, complete, shown = read()
+    assert (complete, shown) == (False, {"healthy": False})
+    heal()  # nothing else changed, here and below
+    if damage == "no-body":
+        for error in (TypeError, OSError):  # A missing body cannot explain a failure of the strict read itself.
+            if state == "requested":
+                heal = _strict_read_fails(monkeypatch, "damaged", error=error)
+            else:
+                heal = _fails_until_healed(monkeypatch, expired_park_close, "load_task_result",
+                                           lambda _root, tid, **_: tid == "damaged", error=error)
+            repeated, complete, shown = read()
+            assert repeated != failed and (complete, "damaged" in shown) == ((state == "paused"),) * 2
+            assert shown["healthy"] is False
+            failed = repeated
+            heal()
+    answer = read()
+    told = (state, damage) != ("requested", "undecodable")
+    assert answer[0] != failed and answer[1:] == (told, {**({"damaged": True} if told else {}), "healthy": False})
+    assert read() == answer
+
+
 @pytest.mark.parametrize("heals", [True, False], ids=["recovered", "persistent"])
-@pytest.mark.parametrize("failure", ["census", "saved-queue", "work-conversion", "work-identity"])
+@pytest.mark.parametrize("failure", ["census", "saved-queue", "work-conversion", "work-identity", "dialogue", "questions"])
 def test_readers_who_meet_an_already_started_failed_read_share_one_later_check(serving, monkeypatch, failure, heals):
     """Retry pressed while another reader's flight is already reading: its failed read (a census read, or the saved
     queue's, which its key holds) may predate the press, so the readers who joined it after its reads began get one
@@ -1116,6 +1306,16 @@ def test_readers_who_meet_an_already_started_failed_read_share_one_later_check(s
         heal = _failed_work_observation(serving, monkeypatch, "conversion_rooms_unavailable")
     elif failure == "work-identity":
         _task_id, heal = _paused_direct_episode(serving, monkeypatch)
+    elif failure == "dialogue":
+        from ouroboros import dialogue_store as ds
+
+        ds.ensure(serving.root)
+        heal = _fails_until_healed(monkeypatch, ds, "_meta", lambda conn, key: key == "created_at")
+    elif failure == "questions":
+        from ouroboros import obligations
+
+        heal = _fails_until_healed(monkeypatch, obligations, "members_in",
+                                   lambda txn, name, **kwargs: name == "owner_questions")
     else:
         heal, _hidden = _census_world(serving, monkeypatch, "presence-row")
     checks = _counting(monkeypatch, publication.Publisher, "refresh")
@@ -1148,12 +1348,16 @@ def test_readers_who_meet_an_already_started_failed_read_share_one_later_check(s
 
     before, after = asyncio.run(scenario())
     work_only = failure in {"work-conversion", "work-identity"}
-    assert _payload(before)["panic_recovery_reason"] == (None if work_only else "read_failed")
+    panic_failed = failure in {"census", "saved-queue"}
+    assert _payload(before)["panic_recovery_reason"] == ("read_failed" if panic_failed else None)
     assert len(checks) == 2, "the late readers share one later check, never one each or a loop"
     # A failed census read proves nothing of the next; the queue's is in the key, which a persistent one keeps.
     assert len(productions) == (1 if failure == "saved-queue" and not heals else 2)
     assert {_payload(response)["panic_recovery_reason"] for response in after} == {
-        None if heals or work_only else "read_failed"}
+        "read_failed" if panic_failed and not heals else None}
+    if failure == "questions":
+        assert _payload(before)["current_questions_complete"] is False
+        assert {_payload(response)["current_questions_complete"] for response in after} == {heals}
     if work_only:
         assert _payload(before)["works_complete"] is False
         assert {_payload(response)["works_complete"] for response in after} == {heals}
@@ -1390,6 +1594,60 @@ def test_an_unchanged_revision_serves_the_held_publication_without_reading_a_tas
     assert len(productions) == 1 and third.headers[publication.GENERATION_HEADER] == "2"
 
 
+def test_warm_state_tracks_the_live_model_catalog_without_a_settings_write(serving, monkeypatch):
+    from ouroboros import extension_registry_state as registry, extension_routing
+
+    routers, extensions, unloading = {}, {}, set()
+    monkeypatch.setattr(registry, "_model_routers", routers)
+    monkeypatch.setattr(registry, "_extensions", extensions)
+    monkeypatch.setattr(registry, "_unloading", unloading)
+    reads = _counting(monkeypatch, extension_routing, "model_routing_catalog")
+    productions = _counting(monkeypatch, gateway_state, "_state_snapshot")
+    skill = "tide"
+    router = f"{skill}:choose"
+    spec = extension_routing.router_descriptor(skill, "choose", title="Tide", description="Picks a model.")
+    tool = registry._ExtensionRegistrations(
+        tools=["fixture"], api_instances=[types.SimpleNamespace(_permissions={"ask_model"}, _granted_upper=frozenset())])
+    revision = _payload(_get(serving.app))["model_routing"]["revision"]
+
+    def expect(generation, available=None, *, tools=()):
+        before = len(reads)
+        response = _get(serving.app)
+        model_routing = _payload(response)["model_routing"]
+        assert response.headers[publication.GENERATION_HEADER] == str(generation)
+        assert model_routing["revision"] == revision  # the saved policy has not changed
+        assert model_routing["routers"] == ([] if available is None else [{"id": router, "title": "Tide",
+            "description": "Picks a model.", "available": available,
+            "reason": "" if available else "its extension is unloading"}])
+        assert model_routing["tools"] == [{"skill": name, "title": name} for name in tools]
+        assert len(productions) == generation and len(reads) == before + 1
+
+    expect(1)
+    with registry._lock:
+        extensions[skill] = tool  # tools alone must move the publication
+    expect(2, tools=(skill,))
+    with registry._lock:
+        routers[router] = spec
+    expect(3, True, tools=(skill,))
+    expect(3, True, tools=(skill,))
+    with registry._lock:
+        unloading.add(skill)
+
+    snapshot = gateway_state._state_snapshot
+
+    def unload_during_production(request, **observed):
+        with registry._lock:
+            del routers[router], extensions[skill]
+            unloading.remove(skill)
+        return snapshot(request, **observed)
+
+    with monkeypatch.context() as raced:
+        raced.setattr(gateway_state, "_state_snapshot", unload_during_production)
+        expect(4, False)  # the key and this body still agree about the recorded unloading observation
+    expect(5)
+    expect(5)
+
+
 @pytest.mark.parametrize("subject", ["root", "helper"])
 def test_a_confirmed_park_crosses_the_hard_deadline_in_the_published_state(serving, monkeypatch, subject):
     """No Resume attempt, queue write, or supervisor tick is needed to retire the now-dead offer."""
@@ -1548,7 +1806,7 @@ def test_publication_reprobes_an_effective_child_root_after_it_changes(serving, 
     def fake_probe(_root, roots=frozenset(), **_kwargs):
         return (tuple(sorted(roots)), revision[0])
 
-    def produce(_direct, _checkout, _authors, _folder_waits):
+    def produce(_direct, _checkout, _authors, _folder_waits, _model_catalog):
         productions.append(1)
         return {"fields": {}, "task_bindings": {}, "roots": [child], "jobs": {}}
 
@@ -1624,6 +1882,137 @@ def test_bindings_the_client_holds_are_not_sent_again(serving):
     assert again.headers[publication.GENERATION_HEADER] == "1"
     stale = _payload(_get(serving.app, b"bindings_since=other"))
     assert stale["task_bindings"] == first["task_bindings"] and stale["task_bindings_unchanged"] is False
+
+
+def test_progress_below_the_latest_activity_refreshes_the_sidebar(serving):
+    from ouroboros import dialogue_store as ds, projects_registry as registry, room_messages
+
+    root = serving.root
+    chat = registry.create_project(root, "quiet", name="Quiet")["chat_id"]
+    ds.mark_room_read(root, chat, 0)
+    ds.append(root, "progress", {"chat_id": 1, "ts": "2099-01-01T00:00:00Z", "text": "Latest"})
+    room_messages.run(root, lambda: False)
+    before = _payload(_get(serving.app))
+    assert not before["projects"][0]["has_thread_activity"]
+    held = serving.app.state.state_publication.held
+    _get(serving.app)
+    assert serving.app.state.state_publication.held is held
+    for ts in ("", "2098-01-01T00:00:00Z"):
+        ds.append(root, "progress", {"chat_id": chat, "ts": ts, "text": "Step"})
+        after = _payload(_get(serving.app))
+        [project] = after["projects"]
+        assert project["has_thread_activity"] and project["visible_revision"] == 0
+        assert project["last_active_at"] == (ts or before["projects"][0]["last_active_at"])
+        assert after["project_messages_revision"] == before["project_messages_revision"]
+
+
+def test_passive_state_reuses_empty_dialogue_and_never_migrates_old_files(serving, monkeypatch):
+    from ouroboros import dialogue_import, dialogue_store as ds, projects_registry as registry
+    from tests._dialogue import seed
+
+    root = serving.root
+    registry.create_project(root, "quiet", name="Quiet")
+    calls = _counting(monkeypatch, dialogue_import, "cutover")
+    assert _payload(_get(serving.app))["main_visible_revision"] == 0
+    held = serving.app.state.state_publication.held
+    _get(serving.app)
+    assert serving.app.state.state_publication.held is held and not ds.present(root)
+    seed(root, live={"chat": [{"chat_id": 1, "text": "Before cutover"}]})
+    assert publication._dialogue_revision(root) is None
+    assert _payload(_get(serving.app))["main_visible_revision"] is None
+    assert not serving.app.state.state_publication.held.census_reusable
+    assert not calls and not ds.present(root) and (root / "logs/chat.jsonl").is_file()
+    ds.ensure(root)
+    assert len(calls) == 1 and ds.present(root)
+
+
+def test_passive_state_reads_a_store_whose_cutover_stopped_as_importing(serving, monkeypatch):
+    """A cutover that failed after ``create`` leaves a store file without its plan while the server serves on:
+    its rooms are unknown to the display, never empty, until the first stored row finishes the plan."""
+    from ouroboros import dialogue_import, dialogue_store as ds, projects_registry as registry, store
+    from ouroboros.store_access import published_dialogue_reads
+    from tests._dialogue import seed
+
+    root = serving.root
+    registry.create_project(root, "quiet", name="Quiet")
+    assert publication._dialogue_revision(root) == () and _payload(_get(serving.app))["main_visible_revision"] == 0
+    seed(root, live={"chat": [{"chat_id": 1, "ts": "2026-10-01T00:00:00Z", "direction": "in", "text": "Before cutover"}]})
+
+    def append_lock_held(*_args):
+        raise ds.StoreBusy("the append lock of logs/chat.jsonl is held", reason="contention")
+
+    with monkeypatch.context() as failing:
+        failing.setattr(dialogue_import, "rotate_final", append_lock_held)
+        with pytest.raises(ds.StoreBusy):
+            ds.ensure(root)
+    assert ds.present(root) and ds.meta(root, "cutover") is None
+    opened, real = [], store.transaction
+    with monkeypatch.context() as watched:
+        watched.setattr(store, "transaction", lambda *a, **k: opened.append(k.get("write")) or real(*a, **k))
+        with published_dialogue_reads(), pytest.raises(ds.StoreMigrating):
+            ds.rooms(root)
+    assert opened == [False], "the plan's mark and the rows are one read"
+    body = _payload(_get(serving.app))
+    assert body["main_visible_revision"] is None and body["project_listable_count"] is None
+    publisher = serving.app.state.state_publication
+    assert ("dialogue", None) in publisher.held.key and not publisher.held.census_reusable
+    assert ds.meta(root, "cutover") is None, "a display read plans nothing"
+    ds.append(root, "chat", {"chat_id": 1, "ts": "2026-10-02T00:00:00Z", "direction": "out", "text": "After"}, feed=True)
+    body = _payload(_get(serving.app))
+    assert body["main_visible_revision"] == ds.room(root, 1)["revision"] > 0 and body["project_listable_count"] == 1
+    held = publisher.held
+    assert held.census_reusable
+    _get(serving.app)
+    assert publisher.held is held
+
+
+def test_passive_state_reports_a_dangling_dialogue_store_as_unavailable(serving):
+    from ouroboros import dialogue_store as ds, projects_registry as registry
+
+    registry.create_project(serving.root, "quiet", name="Quiet")
+    link = ds.path(serving.root)
+    try:
+        link.symlink_to(serving.root / "missing")
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("creating symlinks requires a privilege on this Windows host")
+        raise
+    assert publication._dialogue_revision(serving.root) is None
+    body = _payload(_get(serving.app))
+    assert body["main_visible_revision"] is None and body["project_listable_count"] is None
+    assert not serving.app.state.state_publication.held.census_reusable
+    assert link.is_symlink() and not link.exists()
+
+
+@pytest.mark.parametrize("failed", ["main", "feed", "sidebar", "rooms"])
+def test_dialogue_body_read_retries_under_the_same_stamp(serving, monkeypatch, failed):
+    from ouroboros import dialogue_store as ds, projects_registry as registry, room_messages
+
+    ds.ensure(serving.root)
+    if failed == "main":
+        heal = _fails_until_healed(monkeypatch, ds, "room")
+    elif failed == "feed":
+        heal = _fails_until_healed(monkeypatch, room_messages, "read")
+    elif failed == "sidebar":
+        heal = _fails_until_healed(monkeypatch, registry, "list_sidebar_projects")
+    else:  # readable_rooms catches the read error and returns None
+        heal = _fails_until_healed(monkeypatch, registry, "display_registry_snapshot",
+                                   lambda *args, **kwargs: kwargs.get("require_known_absence"))
+    before = _payload(_get(serving.app))
+    assert before["project_chat_ids"] == (None if failed == "rooms" else [])
+    assert before["main_visible_revision" if failed == "main" else "project_listable_count"] is None
+    publisher = serving.app.state.state_publication
+    first = publisher.held
+    assert not first.census_reusable
+    heal()
+    after = _payload(_get(serving.app))
+    assert after["main_visible_revision"] == after["project_listable_count"] == 0
+    assert after["project_messages_revision"] is None and after["project_chat_ids"] == []
+    assert before["task_bindings_revision"] and after["task_bindings_revision"] == before["task_bindings_revision"]
+    recovered = publisher.held
+    assert recovered.key == first.key and recovered.census_reusable
+    _get(serving.app)
+    assert publisher.held is recovered
 
 
 def test_only_project_times_move_the_public_message_revision(serving):
@@ -1717,6 +2106,117 @@ def test_a_recorded_stop_and_the_presence_author_census_move_the_revision(servin
     gap = publication._presence_authors(str(serving.root))
     monkeypatch.setattr(conversation_lease, "live_presence_roots", lambda root: {"roots": [], "complete": True})
     assert publication._presence_authors(str(serving.root)) != gap
+
+
+DAY = 24 * 3600
+
+
+@pytest.fixture
+def alarm(serving, monkeypatch):
+    """The real clock over the real ledger behind the published state line, at the instant ``now``; nothing is written
+    unless the test does. ``polls(at)``: the generation, dollars and verdict one poll at ``now + at`` answers with, once
+    the read it may have left behind has landed."""
+    from ouroboros import consciousness
+    from ouroboros.consciousness_view import describe_consciousness_state
+    from supervisor import panic_choice
+    from tests.fixtures_usage_store import _settle
+
+    monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_DAILY_USD", "10")
+    clock = consciousness.BackgroundConsciousness(serving.root, serving.root.parent / "repo", lambda: 1)
+    now, passed = float(int(time.time())), [0.0]
+    monkeypatch.setattr(consciousness, "time", types.SimpleNamespace(time=lambda: now + passed[0], monotonic=time.monotonic))
+    monkeypatch.setattr(panic_choice, "bound_clock", lambda: clock)
+    serving.app.state.describe_bg_consciousness_state = lambda on: describe_consciousness_state(
+        clock.status_snapshot(behind=True), on)
+
+    def spend(usd, at, task="wake-1"):
+        with monkeypatch.context() as patch:
+            patch.setattr(usage_store, "utc_now_iso", lambda: consciousness._iso(now + at))
+            _settle(serving.root, cost=usd, cost_final=True, task_id=task, root_task_id=task, category="consciousness")
+
+    def polls(at):
+        passed[0] = at
+        response = _get(serving.app)
+        for thread in threading.enumerate():
+            if thread.name == "consciousness-allowance":
+                thread.join(10)
+                assert not thread.is_alive()
+        line = _payload(response)["bg_consciousness_state"]
+        return int(response.headers[publication.GENERATION_HEADER]), line["spent_24h_usd"], line["allowance_status"]
+
+    return types.SimpleNamespace(clock=clock, spend=spend, polls=polls, now=now)
+
+
+def test_a_quiet_pages_sum_is_read_again_each_minute_and_only_new_numbers_make_a_body(alarm):
+    alarm.spend(5.0, 30 - DAY)  # leaves the window in 30 s
+    alarm.spend(4.0, -60)
+    assert [alarm.polls(at) for at in (0, 59)] == [(1, 9.0, "available")] * 2
+    assert alarm.polls(61) == (1, 9.0, "available"), "the last numbers at once, from the held body"
+    assert [alarm.polls(at) for at in (62, 63, 130, 131)] == [(2, 4.0, "available")] * 4, \
+        "that poll began a read; the read of 130 found the same numbers"
+
+
+def test_a_wake_that_spent_to_its_limit_reaches_a_quiet_page_without_another_write(alarm, serving):
+    from ouroboros.task_results import write_task_result
+
+    alarm.spend(9.0, -60, "earlier")
+    assert alarm.polls(0)[1:] == (9.0, "available")
+    alarm.clock._read_allowance(alarm.now + 1, admits=True)  # the wake's own check
+    alarm.clock._own_wake = {"task_id": "wake-1", "wake_cause": "own_clock", "initiator": "consciousness", "finished": False}
+    alarm.spend(1.0, 5)
+    write_task_result(serving.root, "wake-1", "cancelled", reason_code="budget_exhausted")
+    alarm.clock._wake_finished("wake-1", False, pooled=True)
+    assert alarm.clock._last_wake_outcome == "stopped:budget"
+    assert alarm.clock._allowance_view(alarm.now + 9, behind=True)["settled_usd"] == 9.0, "the last sum, at once"
+    alarm.polls(10)
+    first, then = alarm.polls(11), alarm.polls(12)
+    assert first == then and first[1:] == (10.0, "exhausted")
+
+
+def test_a_spent_days_returned_room_and_a_failed_reads_retry_reach_a_quiet_page_in_their_own_answer(alarm, monkeypatch):
+    alarm.spend(6.0, 300 - DAY)  # leaves the window in 300 s, and room returns with it
+    alarm.spend(5.0, -60)
+    assert [alarm.polls(at)[1:] for at in (0, 250, 299)] == [(11.0, "exhausted")] * 3
+    assert alarm.polls(301)[1:] == (5.0, "available")
+    with monkeypatch.context() as patch:
+        patch.setattr("ouroboros.consciousness.allowance_window", lambda *_a, **_k: {
+            "status": "allowance_unknown", "limit_usd": 10.0, "settled_usd": None})
+        alarm.polls(362)
+        assert alarm.polls(363)[1:] == alarm.polls(420)[1:] == (None, "allowance_unknown")
+    assert alarm.polls(424)[1:] == (5.0, "available")
+
+
+def test_a_read_that_lands_while_a_body_is_built_never_stays_under_the_sum_it_was_asked_with(alarm, serving, monkeypatch):
+    """The probe names 9.0; the read it left behind fails before the body is built, which says so. A minute later the
+    ledger answers 9.0 again: the key is the old one, the body is not."""
+    from tests.fixtures_usage_store import _settle
+
+    alarm.spend(9.0, -60)
+    assert alarm.polls(0)[1:] == (9.0, "available")
+    describe = serving.app.state.describe_bg_consciousness_state
+
+    def after_the_read(on):
+        for thread in threading.enumerate():
+            if thread.name == "consciousness-allowance":
+                thread.join(10)
+        return describe(on)
+
+    serving.app.state.describe_bg_consciousness_state = after_the_read
+    _settle(serving.root, cost=1.0, cost_final=True, task_id="other", root_task_id="other", category="task")
+    with monkeypatch.context() as patch:
+        patch.setattr("ouroboros.consciousness.allowance_window", lambda *_a, **_k: {
+            "status": "allowance_unknown", "limit_usd": 10.0, "settled_usd": None})
+        assert alarm.polls(61)[1:] == (None, "allowance_unknown")
+    assert alarm.polls(125)[1:] == (9.0, "available")
+
+
+def test_a_clock_answers_only_for_its_own_installation(alarm, serving, tmp_path):
+    def shown(root):
+        return next(part[1] for part in publication.probe(str(root)) if part[0] == "consciousness_allowance")
+
+    alarm.spend(4.0, -60)
+    alarm.polls(0)
+    assert shown(serving.root)["settled_usd"] == 4.0 and shown(tmp_path / "other") is None
 
 
 def test_an_unprovable_source_is_never_reused(serving, monkeypatch):
@@ -1880,7 +2380,8 @@ def test_continue_queue_publication_pending_is_not_an_invalid_snapshot(serving, 
 
 def test_continue_tapped_read_failure_does_not_use_an_older_revision(serving, monkeypatch):
     from ouroboros.owner_continue import binding_sha
-    from ouroboros.task_results import write_task_result
+    from ouroboros.task_results import load_task_result, write_task_result
+    from ouroboros.task_store import patch_document
     from supervisor import continuation_admission
     from tests._budget_pause_exact_helpers import _parked
 
@@ -1903,8 +2404,11 @@ def test_continue_tapped_read_failure_does_not_use_an_older_revision(serving, mo
         return work["convertible_to_project"]
 
     assert convertible() is True  # warm the previous proof and result memo
+    # Ordinary result writes preserve the admission. Damage only the stored receipt in the next revision.
+    damaged = {**admission, "binding_sha256": "bad"}
+    patch_document(serving.root, current, lambda row: {**row, "continuation_admission": damaged})
+    assert load_task_result(serving.root, current, strict=True)["continuation_admission"] == damaged
     heal = _fails_until_healed(monkeypatch, continuation_admission, "_stored_result", lambda _root, tid: tid == current)
-    write_task_result(serving.root, current, "scheduled", continuation_admission={**admission, "binding_sha256": "bad"})
     assert convertible() is False
     assert not serving.app.state.state_publication.held.census_reusable
     heal()

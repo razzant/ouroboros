@@ -107,23 +107,27 @@ def units_since_note(messages: Sequence[Dict[str, Any]], observation: Any, *, us
     rule), also one the mind may not fold (an image its viewing call attached before the results), by the same
     positional, hash-bound address as a unit. The facts are ``context_source_view._unit_facts`` without error texts
     (the physical floor stays lean; each reader keeps them one read away); exposure is the usable-send evidence
-    (``_exposed_units``); unknown exposure reads as never shown.
+    (``_exposed_units``); unknown exposure reads as never shown. Behind them each picture whose pixels leave with the
+    view, one before that note too, by the line that stands for a removed picture (``image_placeholder``), so its
+    original opens again.
     """
+    from ouroboros.context_images import image_placeholder
     from ouroboros.context_source_view import _exposed_units, _unit_facts, chosen_read_rows
 
     newest = _newest_note(messages)
     spans = {start: end for start, end in _protocol_spans(messages).items() if start > newest}
-    kept = chosen_read_rows(messages, spans, usable_input=usable_input, density=density)
+    kept = chosen_read_rows(messages, _whole_exchanges(messages), usable_input=usable_input, density=density)
     units = [_exchange_unit(messages, start, end) for start, end in spans.items() if start not in kept]
     shown = _exposed_units(list(messages), units, observation if isinstance(observation, dict) else {})
-    return "\n".join(f"{_unit_facts(messages, unit, error_text=False)}\n  {'shown to me' if unit.unit_id in shown else 'never shown to me'}"
-                     for unit in units)
+    pictures = [image_placeholder(block)["text"] for i, row in enumerate(messages) if i not in kept
+                and _image_attachment(row) for block in row["content"] if block["type"] in ("image_url", "image")]
+    return "\n".join([*(f"{_unit_facts(messages, unit, error_text=False)}\n  {'shown to me' if unit.unit_id in shown else 'never shown to me'}"
+                        for unit in units), *pictures])
 
 
 def _exchange_unit(messages, start, end):
     """The exchange from call row ``start`` to ``end`` as a unit (``context_units`` builds the same one when the mind
-    may fold it); an image without a textual descriptor or embedded image data keeps the address without a source
-    projection."""
+    may fold it); an image without a textual descriptor keeps the address without a source projection."""
     from ouroboros import context_compaction as compaction
     from ouroboros.context_budget import _AtomicUnit
 
@@ -140,10 +144,10 @@ def _exchange_unit(messages, start, end):
 
 
 def _image_attachment(row):
-    """An image the viewing tool attached while its batch ran (``tools/vision.attach_local_image_to_context``): an
+    """An image a tool of a batch attached (``tools/vision.attach_local_image_to_context``): an
     untyped user row of image blocks (or their exact ``context_images.image_placeholder`` forms, in either reader
-    rendering), each beside the caption block it records itself (``_caption``). Any other key, block or text makes it a
-    row of its own that stays: a notice the host writes before closing an interrupted call
+    rendering), each beside the caption block it records itself (``_caption``). Any other key than a send's cache mark,
+    any other block or text makes it a row of its own that stays: a notice the host writes before closing an interrupted call
     (a Resume's ``budget_pause._resume_disclosure``), a reply merged into the row, a row of another producer, an altered
     placeholder."""
     from ouroboros.context_images import image_placeholder
@@ -154,7 +158,7 @@ def _image_attachment(row):
         return any(block == image_placeholder(block, reader_available=available) for available in (True, False))
 
     content = row.get("content")
-    if row.get("role") != "user" or set(row) != {"role", "content"} or not isinstance(content, list):
+    if row.get("role") != "user" or set(row) - {"cache_control"} != {"role", "content"} or not isinstance(content, list):
         return False
     images = [block for block in content if isinstance(block, dict) and block.get("type") in ("image_url", "image")]
     placeholders = [block for block in content if _floor_placeholder(block)]
@@ -168,8 +172,8 @@ def _image_attachment(row):
 def renewal_seed(messages: Sequence[Dict[str, Any]], *, usable_input: Any = None,
                  density: float = 1.0) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
     """``(kept rows in order, counts of the rows that leave the view)``; pure, no I/O. A chosen read stays when it fits
-    known usable input alone (every chosen read when that is unknown), as at the address rungs. From inside a leaving
-    exchange only the image its viewing call attached leaves with it (``_image_attachment``); any other row stays."""
+    known usable input alone (every chosen read when that is unknown), as at the address rungs. The images tools
+    attached leave unless their exchange stays (``_whole_exchanges``); any other row inside or behind one stays."""
     from ouroboros.anthropic_native_custody import custody_private_key
     from ouroboros.context_budget import host_row_intact
     from ouroboros.context_compaction import _capsule_metadata
@@ -181,10 +185,8 @@ def renewal_seed(messages: Sequence[Dict[str, Any]], *, usable_input: Any = None
     from ouroboros.context_view_facts import CONTEXT_FACTS_NAME
     from ouroboros.send_clock import CLOCK_ROW_NAME
 
-    spans = _protocol_spans(messages)
+    spans = _whole_exchanges(messages)
     keep_read = chosen_read_rows(messages, spans, usable_input=usable_input, density=density)
-    attached = {i for start, end in spans.items() if start not in keep_read for i in range(start + 1, end)
-                if _image_attachment(messages[i])}
     resent = _restated_host_kinds() | {CONTEXT_FACTS_NAME, CLOCK_ROW_NAME, RENEWAL_RECORD_NAME}
 
     note = _is_note
@@ -215,8 +217,8 @@ def renewal_seed(messages: Sequence[Dict[str, Any]], *, usable_input: Any = None
             left["host_rows"] += 1  # older addresses, superseded review copies, state the host sends afresh
         elif role == "assistant" and i <= newest_note:
             left["covered_replies"] += 1
-        elif i in attached:
-            left["tool_rows"] += 1  # the image a leaving batch's viewing call attached before its results
+        elif _image_attachment(row):
+            left["tool_rows"] += 1  # its exchange leaves here, or an earlier pass or fold took it
         else:
             kept.append(row)  # every delivered message and my replies since my newest note
     return kept, left
@@ -247,8 +249,15 @@ def notes_as_input(ctx: Any) -> int:
     final's, which a resumed work may send first) before it is fitted, sealed and observed: only the working copy's
     role changes (text, metadata, ``view:`` id and visible hash stay; the positional ``unit:`` id moves as it must),
     published as any rewrite is, so the next send's prefix record names it; no stored checkpoint, artifact or chat row
-    is rewritten."""
+    is rewritten.
+
+    A batch saved with its picture between the call and the answers takes the order every send gives it anyway, so a
+    provider sees the same words. Left so, the picture would fold alone, and the note in its place would keep the call
+    and its answers apart for the rest of the work."""
+    from ouroboros.llm_messages import _MessageShapingMixin
+
     rows = [{**row, "role": "user"} if row.get("role") == "assistant" and _is_note(row) else row for row in ctx.messages]
+    rows = _MessageShapingMixin._order_complete_tool_episodes(rows)
     if moved := sum(new is not old for new, old in zip(rows, ctx.messages)):
         publish_reclaimed_transcript(ctx, rows, by="notes_as_input")
     return moved
@@ -323,15 +332,10 @@ def _own_unsent_refusal(usage: Any, round_idx: Any, plan: Any, own: Dict[str, An
 
 def _next_round_admission(trial: Any, rows: Any, *, schemas: Any, shape: Dict[str, Any], clock: int, held: int,
                           count: Any, with_book: bool = False) -> Optional[_Admission]:
-    """The next round's admission of ``rows``, as that round prepares and checks its send: its sealed rows with a fresh
-    facts row, measured on its own basis in the window it resolves (``loop_round_limits._measure_trial_candidate``),
-    then ``llm_attempt.main_context_fit_refusal`` of that request: its rows as its send carries them
-    (``vision_routing.priced_as_sent``) with the clock line it stamps, the reply it asks (no less than this round's
-    refused request was charged, ``held``) charged as that check charges it. A directly required handbook is left out
-    of the request unless ``with_book``. ``count(rows)`` is the built-in server's ``(tokens, window)`` of the rows a
-    send carries, ``(0, window)`` where none is taken (``rows=None``: none asked), ``window`` the one it last answered
-    in, 0 where it answered none: a count replaces the estimate in its own window, and an estimate it did not count is
-    judged in the window it answered last. None where that round cannot be prepared here."""
+    """Price the next send's sealed rows, fresh facts and clock, including any shrink a measured refusal still
+    requires after notices. Hold at least the refused reply (``held``). Omit a required handbook unless ``with_book``.
+    ``count(rows)`` returns the built-in server's exact tokens or zero (None requests no count) and its last
+    answered window or zero. That window also judges uncounted estimates. Return None if preparation fails."""
     from ouroboros.context_fit import estimate_context_prompt_tokens
     from ouroboros.context_measurement import (_ordinary_rows, _physical_context_for_fit, measured_book_placement,
                                                required_book_addition)
@@ -357,19 +361,21 @@ def _next_round_admission(trial: Any, rows: Any, *, schemas: Any, shape: Dict[st
                  - (required_book_addition(plan, measured.rendered_mode) if book and placement is None else 0))
     tokens, window = count(sent if placement is not None or not book else None)
     physical = _physical_context_for_fit(fit, plan)
+    size = tokens or math.ceil(estimated * (physical.measurement_density or 1.0))
+    if trial.retry_input_limit is not None and not tokens and estimated > trial.retry_input_limit:
+        return _Admission(size, False, False, physical.capacity_total_tokens, True)
     if not (window or physical.capacity_total_tokens):
-        return _Admission(math.ceil(estimated * (physical.measurement_density or 1.0)), None, False, None, True)
+        return _Admission(size, None, False, None, True)
     refusal = main_context_fit_refusal(AttemptRequest(
         plan.model, plan.provider, physical_context=physical, candidate_measurement_kind="canonical_json_v1",
         max_completion_tokens=max(int(measured.reply_allowance_tokens or 0), held),
         prompt_tokens_bounded_estimate=estimated, prompt_tokens_exact=tokens or None,
         context_window_tokens_exact=window or None))
     inferred = bool(refusal) and not window and _inferred_alone(getattr(physical, "window_record", None), refusal)
-    return _Admission(tokens or math.ceil(estimated * (physical.measurement_density or 1.0)), refusal is None,
-                      bool(tokens), window or physical.capacity_total_tokens, True, inferred)
+    return _Admission(size, refusal is None, bool(tokens), window or physical.capacity_total_tokens, True, inferred)
 
 
-def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
+def renew_after_refusal(limit_ctx: Any, tools: Any, *, before_nano: bool = False) -> bool:
     """Publish the renewal seed for a round that ended in a size refusal; False when renewal cannot help.
 
     The next round's own admission decides what goes out (``_next_round_admission``): the round that would send the
@@ -462,6 +468,7 @@ def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
     usable = capacity - reserve if capacity is not None else None
     refusal = size_refusal(usage, limit_ctx.round_idx) or {}
     refusal = refusal if plan is not None and refusal.get("route_fp") == plan.route_fp else {}  # this route's own
+    trial.retry_input_limit = refusal.get("retry_input_limit")
     held = max(int(refusal.get("reserve") or 0), int(refusal.get("reply_limit") or 0))  # the reply it was charged
     refused_window = int(refusal.get("local_window") or 0) or capacity  # the window that refused this view, with the
     refused_reply = held if refusal.get("local_window") and held else reserve  # reply it charged there (else ours)
@@ -496,6 +503,10 @@ def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
             bound = getattr(plan, "window_witness_bound", True)
             cell.append(plan and resolve_window(plan, reserve, bound=bound, publish=False))
         return cell[0]
+
+    if before_nano:  # which may hold whole a read I chose that Low cannot
+        from ouroboros.window_learning import nano_room
+        usable = nano_room(standing())
 
     def guessed_alone(size, reply):  # this round's own price refused only by a numberless refusal's size
         return _inferred_alone(standing(), {"estimated_input_tokens": size, "response_reserve_tokens": reply})
@@ -577,7 +588,7 @@ def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
     kept, verdict = [(checkpoint, (record or {}).get("source"))], []  # the cut's own verdict of the whole view
     # One direct cut of host rows, early words or addresses alone may buy a round between two usable answers of this
     # execution; until the next one, a direct cut spends my work (``HOST_CUT_KEY``).
-    host_cut, redial, paid = False, False, []
+    host_cut, redial, paid = False, before_nano, []  # a round's last step costs none
     if not record or admission(seed).fits is False:  # a view nothing renews is judged only where a cut could shrink it
         from ouroboros.context_input_selection import _send_pointer_start, helper_owner_rows_in_system, unconsumed_input
 
@@ -588,6 +599,8 @@ def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
             readers=actor_readers(tools._ctx), fine=ordinary_fine, admission=admission,
             judge=None if record else lambda rows: verdict.append(refused_view(rows)) or verdict[-1],
             standing=words, spent=spent, paid=paid)
+        if cut and before_nano and any(_cut_tier(accounts, (i,), ()) == 5 for i in cut["positions"]):
+            return False  # no word of my human leaves a view while Nano, the round's last step, may still hold them all
         if cut:
             host_cut = not record and paid == [False]
             # The first such cut of an unread owner-Nano start the serving instance refused before sending goes out in
@@ -595,7 +608,7 @@ def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
             # its send's own count judges it; refused there, the round still has its pointer (``project_start_input``).
             # A second local route's refusal before sending, after this route's, keeps it (``_own_unsent_refusal``).
             projection = getattr(plan, "projection", None) if mode else None
-            redial = (host_cut and not spent and _own_unsent_refusal(
+            redial = redial or (host_cut and not spent and _own_unsent_refusal(
                 usage, limit_ctx.round_idx, plan, refusal).get("basis") == "exact_local_count"
                       and unconsumed_input(messages, plan, usage, tools._ctx) is not None and _send_pointer_start(
                           plan, getattr(projection and projection(mode), "memory_facts", None), True))
@@ -698,7 +711,8 @@ def _current_feedback_positions(messages):
 def _cut_tier(messages, group, superseded, listed=()):
     """The order a physical cut spends a whole unit in, by who produced it as far as typed metadata its producer can
     still vouch for shows (never text): superseded host copies, then host rows still bound to their text and address
-    records with valid metadata, then tool exchanges and recorded review disputes bound to their source, then a
+    records with valid metadata, then tool exchanges, the images tools attached, also one whose exchange left earlier,
+    and recorded review disputes bound to their source, then a
     concluded record's review part (``listed``: it stays, shown as its decision list; owner 1A, 28.11), then the mind's
     prose, and outward dialogue with the owner's and principals' words last, together with any delivered row whose
     provenance cannot rule out human words: an untyped row, a typed row whose text no longer matches its binding (an
@@ -722,7 +736,7 @@ def _cut_tier(messages, group, superseded, listed=()):
     capsule, meta = _capsule_metadata(head)
     if capsule:  # a host address record (the mind's notes and restored reads are protected)
         return 1 if meta is not None else 5
-    if any(row.get('role') == 'tool' or row.get('tool_calls') for row in rows):
+    if any(row.get('role') == 'tool' or row.get('tool_calls') or _image_attachment(row) for row in rows):
         return 2
     if head.get(REVIEW_HISTORY_MESSAGE_KEY):
         return 2 if _review_source_ref(head) is not None else 5
@@ -732,7 +746,7 @@ def _cut_tier(messages, group, superseded, listed=()):
 
 
 def _restated_host_kinds():
-    """Host state its producer appends again unchanged whenever no visible copy states it: the roster chain and skill
+    """Host state its producer appends again unchanged whenever no visible copy states it: roster notes and skill
     snapshots. The facts row and the clock are sampled afresh for every request instead."""
     from ouroboros.peer_roster import ROSTER_SNAPSHOT_NAME, ROSTER_UPDATE_NAME
     from ouroboros.skill_context_snapshot import SNAPSHOT_KIND
@@ -742,9 +756,9 @@ def _restated_host_kinds():
 
 def _protocol_spans(messages):
     """``{call row: last result row}``: an assistant row with tool calls through the last tool row before the next
-    assistant row, complete or not, with what the host delivered between them (an image a viewing call attached while
-    the batch ran; the wire moves such rows after the results, ``llm_messages._order_complete_tool_episodes``), whether
-    or not the mind may fold it (``context_units`` lists only foldable, contiguous ones)."""
+    assistant row, complete or not, with what the host delivered between them (in an earlier history an image a viewing
+    call attached; every send moves such rows after the results, ``llm_messages._order_complete_tool_episodes``),
+    whether or not the mind may fold it (``context_units`` lists only foldable, contiguous ones)."""
     spans, i = {}, 0
     while i < len(messages):
         calls = messages[i].get('tool_calls')
@@ -756,6 +770,17 @@ def _protocol_spans(messages):
                 cursor += 1
             spans[i] = end
         i = end + 1
+    return spans
+
+
+def _whole_exchanges(messages):
+    """``_protocol_spans``, each through the pictures its tools attached: they stand right behind its answers
+    (``loop_tool_execution.process_tool_results``) and leave or stay with it."""
+    spans = _protocol_spans(messages)
+    for start, end in spans.items():
+        while end + 1 < len(messages) and _image_attachment(messages[end + 1]):
+            end += 1
+        spans[start] = end
     return spans
 
 
@@ -942,20 +967,21 @@ def _cut_units(messages, *, usable_input=None, density=1.0, standing=()):
 
     Protected: the core and assignment, the mind's and a predecessor's notes, chosen reads with their whole exchange
     (when they fit known usable input alone) and restored reads, current review decisions and feedback, current host
-    state its producer would send again unchanged (the roster chain, skill snapshots, mark changes, the newest list of
+    state its producer would send again unchanged (roster notes, skill snapshots, mark changes, the newest list of
     held quote handles and a return's row no later row states anew: cutting them frees nothing; an earlier facts row,
     clock or list pays, each request samples its own facts and clock),
     earlier cut records (folded into the new one), the newest owner turn with the citation and return context beside
     it, the newest exchange (the span holding the mind's last reply or tool result, or the batch the host's bound
     record of an outward message closed) and every row after that act, a batch nobody answered yet even when the owner
     spoke after it; before any act, every row after the newest owner turn (with no owner turn either, the last row).
-    A call and all its results, complete or not, are one unit (``_protocol_spans``), and an exchange whose native
-    replay is still unconsumed stays whole wherever it sits. Work after the newest owner turn is not protected for its
-    position: hours of later tool traffic leave before the owner's earlier words do. The standing review part of a
-    record whose change the task accounts name concluded (``review_resident_rows.concluded_parts``), outside any
-    exchange, is a unit of its own that never leaves: spent, it is shown as its decision list; the third value maps
-    each such unit to its record and how it ended. The fourth holds the units of my work (tiers 2 to 4: exchanges,
-    disputes, such lists, my prose), which no later round writes again and which are no human's words."""
+    A call and all its results, complete or not, with the images its tools attached are one unit (``_whole_exchanges``),
+    and an exchange whose native replay is still unconsumed stays whole wherever it sits. Work after the newest owner
+    turn is not protected for its position: hours of later tool traffic leave before the owner's earlier words do. The
+    standing review part of a record whose change the task accounts name concluded
+    (``review_resident_rows.concluded_parts``), outside any exchange, is a unit of its own that never leaves: spent, it
+    is shown as its decision list; the third value maps each such unit to its record and how it ended. The fourth holds
+    the units of my work (tiers 2 to 4: exchanges, disputes, such lists, my prose), which no later round writes again
+    and which are no human's words."""
     from ouroboros.anthropic_native_custody import native_tool_unit_active
     from ouroboros.context_budget import (HOST_TEXT_SHA_KEY, OWNER_INPUT_STAMP_KEY, OWNER_WORDS_KIND, REPLY_CITATION_KIND,
                                          QUOTE_HANDLES_KIND, REPLY_SOURCE_SHA_KEY, RETURN_FACTS_KIND, host_row_intact)
@@ -979,7 +1005,7 @@ def _cut_units(messages, *, usable_input=None, density=1.0, standing=()):
         turn = set(range(start, newest + 1))
     obsolete = set(obsolete_review_index_positions(messages))
     feedback = _current_feedback_positions(messages)
-    spans = _protocol_spans(messages)
+    spans = _whole_exchanges(messages)
     inside = {i for start, end in spans.items() for i in range(start, end + 1)}
     listed = {i: ended for i, ended in concluded_parts(messages).items() if i not in inside}
     # The newest exchange: the span of the mind's last reply or call when it acted after the newest owner turn (else

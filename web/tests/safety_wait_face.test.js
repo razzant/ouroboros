@@ -75,6 +75,9 @@ test('a finished card never shows the line; other host waits never reach the fac
     const other = card();
     deliver(other.record, frame('u', 'entered', 0, 'usage_lock_wait'));
     deliver(other.record, frame('c', 'entered', 0, 'control_store_wait'));
+    for (const kind of ['launch_lock_wait', 'model_control_wait', 'actor_decision_wait']) {
+        deliver(other.record, frame(kind, 'entered', 0, kind));
+    }
     assert.equal(other.inserted.length, 0);
     assert.equal(syncWaitFace({ items: [] }), false, 'a record without a card is a pure fold');
 });

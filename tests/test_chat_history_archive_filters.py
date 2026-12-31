@@ -93,7 +93,7 @@ def test_chat_history_old_call_keeps_search_offset_count_result(tmp_path):
     legacy = Memory(tmp_path).chat_history(count=1, offset=1, search="MATCH")
     assert "Showing 1 of 3 messages; 1 older remain." in legacy
     assert "live offset" in legacy and "shift" in legacy
-    assert "← [2026-08-21T09:02] [User] match two" in legacy
+    assert "@2026-08-21T09:02:00Z#" in legacy and " · User\n  match two" in legacy
     exhausted = Memory(tmp_path).chat_history(count=1, offset=99, search="MATCH")
     assert exhausted.startswith("Showing 0 of 3 messages; matching history is exhausted at offset=99.")
     assert "no messages matching query" not in exhausted
@@ -170,7 +170,7 @@ def test_a_search_snapshot_binds_the_words_and_order_of_its_matches(tmp_path):
     assert memory.chat_history(count=2, offset=2, search="needle", snapshot=_token(first)).startswith(
         "CHAT_HISTORY_SNAPSHOT_CHANGED:")
     rest = memory.chat_history(count=2, offset=2, search="needle", snapshot=_token(again))
-    assert "needle a\n[Context recorded with this event" in rest
+    assert "needle a\n  [Context recorded with this event" in rest
 
     retain_focus_source(tmp_path, "arrival-1")
     first = memory.chat_history(count=1, search="context recorded")
@@ -228,7 +228,7 @@ def test_a_search_pages_a_row_that_keeps_a_posix_name_byte(tmp_path):
 
     found = memory.chat_history(count=5, search="\udcff")
     label = "[JSON literal] "
-    line = found.split("\n\n", 1)[1]
+    line = found.split("\n\n", 1)[1].split("\n", 1)[1]  # under its row's heading
     assert found.startswith("Showing 1 of 1 messages;") and line.startswith(label)
     assert json.loads(line[len(label):]).endswith(byte_text)
     plain = memory.chat_history(count=5, search=r"\udcff")
@@ -237,7 +237,7 @@ def test_a_search_pages_a_row_that_keeps_a_posix_name_byte(tmp_path):
     first = memory.chat_history(count=2, search="needle")
     assert first.endswith(literal_text) and label not in first
     older = memory.chat_history(count=2, offset=2, search="needle", snapshot=_token(first))
-    assert _token(older) == _token(first) and older.split("\n\n", 1)[1] == line
+    assert _token(older) == _token(first) and older.split("\n\n", 1)[1].split("\n", 1)[1] == line
 
 
 def test_a_matching_card_press_shows_the_words_its_search_read(tmp_path, monkeypatch):

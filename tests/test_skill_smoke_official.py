@@ -15,10 +15,9 @@
 # Command smoke deliberately uses direct plugin.py registration against a fake
 # PluginAPI (the tests/test_unix_computer_use_skill.py pattern) instead of the
 # full extension_loader/enable chain (owner decision). weather/backlog_manager
-# are the no-dependency class production also imports in-process; duckduckgo
-# carries isolated deps (production dispatches it out-of-process) — the
-# in-process call here is a smoke-level deviation accepted for CI simplicity
-# on disposable runners over sha256-verified official payloads.
+# are the no-dependency class production also imports in-process. duckduckgo
+# carries isolated deps: only a per-call child holds a skill's packages, so its
+# command runs through the loader and that child, as in production.
 
 from __future__ import annotations
 
@@ -36,7 +35,6 @@ import pytest
 
 from ouroboros.config import DATA_DIR
 from ouroboros.contracts.skill_manifest import parse_skill_manifest_text
-from ouroboros.extension_isolated_deps import isolated_site_dirs_scope
 from ouroboros.marketplace.install_specs import install_specs_hash
 from ouroboros.marketplace.isolated_deps import (
     install_isolated_dependencies,
@@ -399,13 +397,14 @@ def test_non_deps_skills_declare_no_auto_specs(install_skill):
 
 
 # ---------------------------------------------------------------------------
-# Tier 5 — command smoke for the keyless skills (direct plugin registration).
+# Tier 5 — command smoke for the keyless skills (direct plugin registration;
+# a skill with packages of its own runs in its child process).
 # ---------------------------------------------------------------------------
 
 
 class _FakePluginAPI:
     """Minimal recording PluginAPI stand-in (tests/test_unix_computer_use_skill.py
-    pattern). Only the surfaces these three plugins actually use exist —
+    pattern). Only the surfaces these two plugins actually use exist —
     an unexpected call fails loudly with AttributeError instead of silently
     no-opping."""
 
@@ -459,23 +458,35 @@ def _tool_handler(api: _FakePluginAPI, slug: str, name: str):
 
 
 @pytest.mark.timeout(120)
-def test_duckduckgo_search_returns_results(ensure_deps, tmp_path):
+def test_duckduckgo_search_returns_results(ensure_deps):
+    """The loader sends a skill with packages to its child, which has the Tier-4 venv's packages first on its import
+    path (ddgs is also a core dependency); neither the plugin nor those packages enter this process."""
+    from ouroboros import extension_loader
+    from ouroboros.extension_process_runner import dispatch_extension_tool_subprocess
+
     ensure_deps("duckduckgo")
-    skill_dir = _skill_dir("duckduckgo")
-    # isolated_site_dirs_scope is the production sys.path bridge over the
-    # Tier-4 venv (ddgs is also a core dependency, so this doubles as a check
-    # that the bridge itself does not break plugin imports). On exit the scope
-    # purges venv-resident modules from sys.modules and removes the injected
-    # sys.path entries, so nothing leaks past this test.
-    with isolated_site_dirs_scope(skill_dir, enabled=True):
-        api = _register_plugin("duckduckgo", tmp_path)
-        handler = _tool_handler(api, "duckduckgo", "search")
-        payload = json.loads(handler(query="python programming language", max_results=5))
+    name = _sanitize_skill_name("duckduckgo")
+    save_enabled(DATA_DIR, name, True)
+    try:
+        err = extension_loader.load_extension(find_skill(DATA_DIR, name), lambda: {}, drive_root=DATA_DIR)
+        assert err is None, err
+        tool = extension_loader.get_tool(extension_loader.extension_surface_name(name, "search"))
+        assert tool is not None and tool["out_of_process"] is True, extension_loader.snapshot()["tools"]
+
+        def search():
+            return json.loads(dispatch_extension_tool_subprocess(
+                tool, ToolContext(repo_dir=REPO_ROOT, drive_root=DATA_DIR),
+                {"query": "python programming language", "max_results": 5}))
+
+        payload = search()
         if "error" in payload:
             # DDG rate-limits shared CI runner IPs; one retry, then honest red.
             print(f"duckduckgo first attempt error: {payload['error']}; retrying once")
             time.sleep(_TRANSIENT_RETRY_SLEEP_SEC)
-            payload = json.loads(handler(query="python programming language", max_results=5))
+            payload = search()
+    finally:
+        extension_loader.unload_extension(name)
+        save_enabled(DATA_DIR, name, False)
     assert "error" not in payload, f"duckduckgo search failed: {payload}"
     assert payload["count"] >= 1, payload
     assert all(str(r.get("url", "")).startswith("http") for r in payload["results"]), payload

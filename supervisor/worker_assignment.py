@@ -8,6 +8,7 @@ while the writer gate is closed.
 
 from __future__ import annotations
 
+import copy
 import functools
 import hashlib
 import logging
@@ -86,6 +87,12 @@ def _tick_parked_work(queue: Any) -> None:
         wake_ready_sleepers(queue)
     except Exception:
         log.warning("Sleep-wake pass failed; sleepers keep sleeping", exc_info=True)
+    try:
+        from supervisor import month_return
+
+        month_return.tick(queue)
+    except Exception:
+        log.warning("Works the monthly limit stopped keep waiting this pass", exc_info=True)
     # External stop/readback belongs to the generation's off-loop maintenance
     # owner. Assignment only advances source-backed sleep readiness here.
 
@@ -164,7 +171,8 @@ def _mirror_assigned_running_status(task: Dict[str, Any], *, defer: bool = False
         from supervisor.conversation_lane import resumes_on_lane
 
         root = task.get("budget_drive_root") or _pool().DRIVE_ROOT
-        task["_execution_owner"] = ({**execution_owner_record(root, task, "direct"), "lane": LANE_CONVERSATION,
+        origin = "presence" if task.get("_presence_turn") else "direct"
+        task["_execution_owner"] = ({**execution_owner_record(root, task, origin), "lane": LANE_CONVERSATION,
                                      "executor": EXECUTOR_WORKER} if resumes_on_lane(task)
                                     else execution_owner_record(root, task, "pooled"))
         if not str(task.get("drive_root") or ""):
@@ -414,6 +422,44 @@ def _unsent(candidate) -> Optional[Dict[str, Any]]:
             and witness["attempt"] == candidate.get("_attempt") else None)
 
 
+def restart_holds_root(candidate: dict) -> bool:
+    """Under Q, a committed launch still owed its put is already past the new-root gate."""
+    from ouroboros.server_restart import agent_restart_root_hold
+
+    return bool(agent_restart_root_hold(candidate) and _unsent(candidate) is None)
+
+
+def pending_return_source(task: dict) -> dict | None:
+    """Under Q, freeze just the dispatch evidence for checking a queued return outside Q.
+
+    Resume can replace a hold or locator in place. A newer park supersedes any retained working source.
+    """
+    from ouroboros.work_stop import SELECTION_KEY, current_stop
+    from supervisor.restart_retention import exact_pause_row, never_started
+    from supervisor.task_admission import SEED_RETURN, governing_continuation
+
+    carrier = governing_continuation(task)
+    if exact_pause_row(task) or carrier in ("owner_wait", "exact_pause"):
+        # A first park can shed the lane owner that distinguished physical attempt 0 from 1.
+        if task.get("_attempt") != 1:
+            return None
+        keys = ("id", "_attempt", "_execution_owner", "_budget_pause", "_budget_pause_resume", "_owner_wait_resume")
+        return copy.deepcopy({key: task[key] for key in keys if key in task})
+    hold = task.get("_budget_pause_hold")
+    saved_hold = hold and current_stop(task).get("cause") in {"app_stop", "panic"}
+    paused = hold or task.get("_budget_pause") or SELECTION_KEY in task or task.get("budget_resumed_at")
+    possible = task.get("admitted_dispatch") == "possible" or task.get("_is_direct_chat") and "admitted_dispatch" not in task
+    if not (carrier or saved_hold or SEED_RETURN in task or possible and paused):
+        return None
+    keys = ("id", "_attempt", "_working_recovery", "_budget_pause_hold", "_budget_pause", SEED_RETURN,
+            "original_task_id", "timeout_retry_from", "budget_drive_root", SELECTION_KEY, "budget_resumed_at",
+            "_is_direct_chat", "_project_scope_none", "project_id", "_project_admission", "admitted_dispatch")
+    saved = copy.deepcopy({key: task[key] for key in keys if key in task})
+    saved["unstarted"] = (not carrier and SEED_RETURN not in task and never_started(task)
+                          and not task.get("_budget_pause") and not task.get("_execution_owner"))
+    return saved
+
+
 def _forget_departed_launches(pending) -> None:
     """Under Q: a witness lives only while its own row is still queued."""
     live = {id(row) for row in pending}
@@ -551,8 +597,6 @@ def _claim_worker_launch(queue, candidate, worker, *, deferred: Optional[set] = 
             if outcome is None and deferred is not None:  # unresolved: retried here, still demand
                 deferred.add(str(candidate.get("id") or ""))
             return bool(outcome)
-    except OwnerPauseRefused:
-        return False
     except Exception as exc:
         from supervisor.schedule_occurrence import contention
 
@@ -560,7 +604,7 @@ def _claim_worker_launch(queue, candidate, worker, *, deferred: Optional[set] = 
             if deferred is not None:
                 deferred.add(str(candidate.get("id") or ""))
             log.info("Worker start of %s deferred: a schedule, control or store lock is busy", candidate.get("id"))
-        else:
+        elif not isinstance(exc, OwnerPauseRefused):
             log.exception("Scheduled worker start refused; authority or persistence unavailable")
         return False
     if generation.launches_closed():
@@ -953,8 +997,8 @@ def _price_queue_at_limit(remaining: float) -> bool:
     return True
 
 
-def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), refused=(), holders=None,
-                          unresolved_invalid_id_set=(), own_claim: str = "", stat: bool = True) -> bool:
+def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), holders=None,
+                          unresolved_invalid_id_set=(), own_claim: str = "", stat: bool = True, ancestry=None) -> bool:
     """The chooser's memory gates over one queued row, cheapest first, then the few stat reads a row they admitted
     pays (``stat``; the store gates are ``dispatch_choice``'s, read outside Q); also the launch's revalidation under Q
     (``own_claim``: the revalidating launch's own token, the one claim that does not exclude the row). Side-effect free
@@ -963,6 +1007,7 @@ def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), 
     from ouroboros.project_placement import placement_blocked, refresh_pending_placement
     from ouroboros.config import get_max_active_subagents_per_root
     from supervisor.conversation_lane import resumes_on_lane
+    from supervisor.evolution_lifecycle import evolution_block_reason
     from supervisor.pool_admission import acting_children
     from supervisor.task_lifecycle import root_cancellation_fenced
     from supervisor.consciousness_carriers import autonomous_work_enabled
@@ -970,14 +1015,18 @@ def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), 
     task_id = str(candidate.get("id") or "")
     root_task_id = str(candidate.get("root_task_id") or "").strip()
     claim = candidate.get(_LAUNCH_CLAIM) or {}
-    if (task_id in refused or task_id in selected or placement_blocked(queue.DRIVE_ROOT, candidate)
+    if (task_id in selected or task_id in _pool().STOP_OWED
+            or placement_blocked(queue.DRIVE_ROOT, candidate)
             or candidate.get("_owner_hold")
             or candidate.get("_project_admission_restore_hold") or candidate.get(ADMISSION_RECEIPT_HOLD)
             or isinstance(expiry := candidate.get("_terminalization_retry"), dict) and expiry.get("unsubmitted_launch")
-            or claim and claim.get("token") != own_claim):
+            or claim and claim.get("token") != own_claim
+            or not own_claim and restart_holds_root(candidate)):
         return True
     if _pool()._invalid_depth_deferred(candidate, unresolved_invalid_id_set):
         return True
+    if str(candidate.get("type") or "") == "evolution" and evolution_block_reason():
+        return True  # it cannot run here: queued until its cancel is saved, or kept for its checkout
     from ouroboros.deployment_extensions import queue_held
 
     if queue_held():  # a deployment's hold: queued work waits for its required extensions; the carrier rechecks
@@ -993,7 +1042,8 @@ def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), 
             # One member explicitly selected against THIS fence is admitted; the latch stays up for the rest (Q9).
             and not budget_fence_selected(candidate, queue.BUDGET_ROOT_FENCES.get(root_task_id))):
         return True
-    if root_cancellation_fenced(candidate, root_task_id or task_id) or _direct_actor_still_registered(task_id):
+    if (root_cancellation_fenced(candidate, root_task_id or task_id, ancestry)
+            or _direct_actor_still_registered(task_id)):
         # A cancelled ancestor, or the direct actor that parked this id has not released its registry entry yet:
         # no second live actor for one id.
         return True
@@ -1030,32 +1080,20 @@ def _assign_returned_turns(queue, remaining, unresolved_invalid_id_set) -> bool:
     placement, the launch's store gates, C2 and its repair), the launch and its revalidation, without what binds the
     project pool alone: its fence, the owner's cap and the folder lane. A dispatchable turn left without an idle
     carrier is the lane's to start one for. False: the chooser blocked. The caller holds no lock."""
-    from supervisor.conversation_lane import note_returns_waiting, ready_idle_carrier, resumes_on_lane
+    from supervisor.conversation_lane import note_returns_waiting, owner_turn, ready_idle_carrier
     from supervisor.dispatch_choice import choose
 
-    waiting, refused, deferred = set(), set(), set()
-    while True:
-        with _queue_lock:
-            if not any(resumes_on_lane(task) for task in _pool().PENDING):
-                break  # none queued: queued work keeps its one pass
-        chosen = choose(queue, remaining, unresolved_invalid_id_set, excluded=waiting | refused, lane=LANE_CONVERSATION)
-        if chosen is None:
-            return False
-        if not chosen:
-            break
-        [task] = chosen
-        with ExitStack() as off_q, queue.bindings_before_q(), _queue_lock:
-            if not any(row is task for row in _pool().PENDING):
-                continue  # settled since the choice: the next look decides
-            carrier = ready_idle_carrier(for_owner=True)
-            if carrier is None:
-                waiting.add(str(task.get("id") or ""))
-                continue
-            outcome = _claim_worker_launch(queue, task, carrier, deferred=deferred, off_q=off_q)
-            if outcome is False:
-                refused.add(str(task.get("id") or ""))
-            elif outcome is True:  # the inline path put it; bind it here under the same Q hold
-                _bind_running(queue, task, carrier)
+    waiting = set()
+
+    def offer(task, off_q):
+        carrier = ready_idle_carrier(for_owner=owner_turn(task))
+        if carrier is None:
+            waiting.add(str(task.get("id") or ""))
+        elif _claim_worker_launch(queue, task, carrier, off_q=off_q) is True:
+            _bind_running(queue, task, carrier)
+
+    if choose(queue, remaining, unresolved_invalid_id_set, offer_turn=offer) is None:
+        return False
     with _queue_lock:
         note_returns_waiting(len(waiting))
     return True
@@ -1086,6 +1124,44 @@ def assign_tasks() -> None:
             reconcile_worker_capacity(*passed)
     finally:
         _WORKER_LIFECYCLE_LOCK.release()
+
+
+def _a_stop_ends_it(task: Dict[str, Any]) -> bool:
+    """Whether a Stop owns a queued row's end: the row's own, or a cascade over the tree above it that has not reached the
+    row yet (a Wrap up's too: it stops the helpers at once). Its custody saves what the work left, which nobody does
+    after an end. A Stop that cannot be read now counts as one: the row waits for the next pass."""
+    from ouroboros.cancel_intents import ancestor_stop_pending, read_active_intents, strict_parent_reader
+
+    task_id, parent = str(task.get("id") or ""), str(task.get("parent_task_id") or "").strip()
+    (intents, unseen), stored = read_active_intents(_pool().DRIVE_ROOT), strict_parent_reader(_pool().DRIVE_ROOT)
+    try:
+        return task_id in intents or task_id in _pool().STOP_OWED or ancestor_stop_pending(
+            task_id, str(task.get("root_task_id") or task_id), intents, unseen,
+            lambda above: parent if above == task_id else stored(above), wrap_up=True)
+    except Exception:
+        log.debug("Whether a Stop covers queued task %s cannot be read now", task_id, exc_info=True)
+        return True
+
+
+def _end_unless_stopped(task: Dict[str, Any], result_root: pathlib.Path, status: str, *,
+                        _field_projector: Callable = lambda _current, end: end, **fields: Any) -> bool:
+    """Write a queued row's end, and nothing where a Stop owns it. The look and the write hold the Stops' own lock, so
+    none is accepted between them; a lock or a store that is busy raises and leaves the row to the next pass."""
+    from ouroboros.cancel_intents import cancellation_projection_lock
+    from ouroboros.store import acquisition_budget
+    from ouroboros.task_results import write_task_result
+
+    stopped = [True]
+
+    def publish(write, *args, wait, **kwargs):
+        with cancellation_projection_lock(_pool().DRIVE_ROOT, wait=False), acquisition_budget(0):
+            stopped[0] = _a_stop_ends_it(task)
+            return write(*args, **kwargs)
+
+    write_task_result(result_root, str(task.get("id") or ""), status, _publication=publish,
+                      _field_projector=lambda current, end: None if stopped[0] else _field_projector(current, end),
+                      **fields)
+    return not stopped[0]
 
 
 def _assign_before_capacity():
@@ -1140,7 +1216,8 @@ def _assign_before_capacity():
             for task in _pool().PENDING:
                 if fenced and not resumes_on_lane(task) or _pool()._invalid_depth_deferred(task, unresolved_invalid_id_set):
                     continue  # (a fenced pool's own rows wait for Restart)
-                if not _asked(task, remaining) or _PAID_AT_LIMIT.get(str(task.get("id") or "")) is not True:
+                task_id = str(task.get("id") or "")
+                if not _asked(task, remaining) or _PAID_AT_LIMIT.get(task_id) is not True:
                     continue  # owner 2A: $0 work is neither paused nor stripped of its grant; undecided waits a tick
                 if isinstance(task.get("_budget_pause_resume"), dict):
                     # Money vanished between the grant and this dispatch: the
@@ -1151,20 +1228,25 @@ def _assign_before_capacity():
                     revoke_exact_budget_resume(task, "budget_exhausted_before_dispatch")
                     queue.persist_queue_snapshot(reason="budget_exact_resume_revoked")
                     continue
-                task_id = str(task.get("id") or "")
                 cost_fields = _pool().reconstruct_task_cost(task_id, fields=True, drive_root=_payer(task))
                 if cost_fields.get("cost_accounting_status") != "available":
                     log.error("Budget pause blocked: task attempt history unavailable for %s", task_id)
                     return None
                 from supervisor.restart_retention import returned_before_body
+                from supervisor.restart_returns import its_places_alone
 
-                seed = bool((returned_before_body(task) or {}).get("seed_return"))  # D5: its given-back attempt never put
+                returned = returned_before_body(task)
+                if returned is None:
+                    continue  # unreadable this once: it proves nothing, and the row waits for the next pass
+                seed = bool(returned.get("seed_return"))  # D5: its given-back attempt never put
                 retry_lineage = bool(
                     int(task.get("_attempt") or 1) > 1 and not seed
                     or task.get("original_task_id") or task.get("timeout_retry_from")
                 )
-                replay_safe = (
-                    (task.get("admitted_dispatch") == "none" or _unsent(task) is not None or seed)  # never put here
+                ends = its_places_alone(task, _pool().DRIVE_ROOT)  # nobody could press Resume there: it ends, as at its start
+                replay_safe = not ends and (
+                    (task.get("admitted_dispatch") == "none" or _unsent(task) is not None or seed  # never put here
+                     or "dispatch_mark" in returned)  # or its one body called no model before the limit
                     and int(cost_fields.get("total_rounds") or 0) == 0
                     and not bool(cost_fields.get("ledger_integrity_degraded"))
                     and not retry_lineage
@@ -1172,7 +1254,7 @@ def _assign_before_capacity():
                 # Owner 4A: a row that already dispatched is HELD, nonterminal, when it carries saved work to
                 # continue (its Resume and launch revalidate that source). Holding grants no replay: a row with
                 # nothing saved keeps the honest terminal below.
-                held = not replay_safe and "_working_recovery" in task
+                held = not ends and not replay_safe and "_working_recovery" in task
                 pause = {
                     "status": "paused_before_dispatch" if replay_safe or held else "resource_limited",
                     "scope": "global",
@@ -1206,13 +1288,9 @@ def _assign_before_capacity():
                                     "explicit Resume continues the same task."),
                             **cost_fields,
                         )
-                    else:
-                        write_task_result(
-                            result_root, task_id, STATUS_FAILED,
-                            reason_code="budget_exhausted", resource_limit=pause,
-                            result="Budget exhausted after prior dispatch; cancel or start a new run.",
-                            **cost_fields,
-                        )
+                    elif _end_unless_stopped(
+                            task, result_root, STATUS_FAILED, reason_code="budget_exhausted", resource_limit=pause,
+                            result="Budget exhausted after prior dispatch; cancel or start a new run.", **cost_fields):
                         _pool()._emit_task_done_terminal(
                             task, task_id, "failed", reason_code="budget_exhausted",
                             cost_fields=cost_fields,
@@ -1238,35 +1316,50 @@ def _assign_before_capacity():
                 )
                 if st.get("owner_chat_id"):
                     from ouroboros.host_notice import phrase
-                    text, said = phrase(
-                        "dispatch_budget_pause", "Model budget reached. Queued tasks that need paid model calls are paused before "
-                        "dispatch; work whose next call can still run free continues. Raising the limit does not "
-                        "resume them automatically: Resume continues each one.")
+                    from supervisor.month_return import paused_words
+                    text, said = phrase("dispatch_budget_pause", paused_words())
                     _pool().send_with_budget(
                         int(st["owner_chat_id"]), f"🚫 {text}", progress_meta=said,
                         role="system", system_type="budget_notice")
                 queue.persist_queue_snapshot(reason="budget_paused_before_dispatch")
             # Selection still runs (and repairs stale grants); capacity upkeep stays possible at zero money.
 
-        # Evolution is hard-blocked in light runtime mode here too: a restored or pre-switch row never runs.
-        from supervisor.evolution_lifecycle import evolution_block_reason, evolution_light_notice
+        # Evolution is hard-blocked in light runtime mode and in an installed package here too: a restored or
+        # pre-switch row never runs. It leaves the queue once its cancel is saved: until then no launch takes it
+        # (``_candidate_ineligible``) and the next pass writes it again; a Stop on it ends it itself.
+        # In a package that end is for a cycle that never started. One that ran or saved work is its checkout's: it
+        # stays queued under its own id and that same gate until the checkout returns or a Stop ends it.
+        from supervisor.evolution_lifecycle import evolution_block_reason, evolution_block_notice
+        from supervisor.restart_retention import never_started
+        evo_block = "" if fenced else evolution_block_reason()
+        # An installed package's cause is its own sentence: no light-mode policy refused it.
+        light = bool(evo_block) and evolution_block_notice()["notice"]["code"] == "evolution_light_mode"
         # Its own cause, never a budget pause the row still carries; its other axes stay.
         def light_mode_cancel(row, fields):
             return {**fields, "outcome_axes": observed_cancel_axes(
                 row.get("outcome_axes"), status=STATUS_CANCELLED, reason_code=STATUS_CANCELLED,
-                cancel_policy_reason="evolution_disabled_in_light_mode")}
-        evo_block = "" if fenced else evolution_block_reason()
-        blocked_ids = _pool()._drop_assignable_evolution_tasks(unresolved_invalid_id_set) if evo_block else []
-        if blocked_ids:
-            for tid in blocked_ids:
-                try:
-                    write_task_result(_pool().DRIVE_ROOT, tid, STATUS_CANCELLED, _cancel_observed=True,
-                                      reason_code=STATUS_CANCELLED, _field_projector=light_mode_cancel,
-                                      result="Evolution is disabled in light runtime mode.")
-                except Exception:
-                    log.debug("Failed to cancel light-mode evolution task %s", tid, exc_info=True)
+                **({"cancel_policy_reason": "evolution_disabled_in_light_mode"} if light else {}))}
+        kept_ids = set(unresolved_invalid_id_set)
+        for task in list(_pool().PENDING) if evo_block else ():
+            if str(task.get("type") or "") != "evolution" or _pool()._invalid_depth_deferred(task, kept_ids):
+                continue
+            task_id = str(task.get("id") or "").strip() or "<missing-task-id>"
+            if not light and (int(task.get("_attempt") or 1) > 1 or not never_started(task)):
+                kept_ids.add(task_id)  # a later attempt ran before, even if its launch came back
+                continue
+            try:
+                if not _end_unless_stopped(task, _pool().DRIVE_ROOT, STATUS_CANCELLED, _cancel_observed=True,
+                                           reason_code=STATUS_CANCELLED, _field_projector=light_mode_cancel,
+                                           result="Evolution is off while Access is Light." if light
+                                           else evo_block.removeprefix("🧬 ")):
+                    kept_ids.add(task_id)
+            except Exception:
+                kept_ids.add(task_id)
+                log.warning("Evolution task %s stays queued and unstarted: its cancel is not saved yet", task_id,
+                            exc_info=True)
+        if evo_block and _pool()._drop_assignable_evolution_tasks(kept_ids):
             if st.get("owner_chat_id"):
-                _pool().send_with_budget(int(st["owner_chat_id"]), evo_block, progress_meta=evolution_light_notice(),
+                _pool().send_with_budget(int(st["owner_chat_id"]), evo_block, progress_meta=evolution_block_notice(),
                                          role="system", system_type="evolution_notice")
             queue.persist_queue_snapshot(reason="evolution_blocked_light")
 

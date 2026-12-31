@@ -5,9 +5,9 @@ import { coordinatorLine, harnessIdentityMarkup } from './harness_presentation.j
 import { executorChip } from './executor_card_facts.js';
 import { selectionInside as selectionWithin } from './chat_activity.js';
 import {
-    ERROR_LOG_PHASES as FAILED_PHASES,
     LOG_CATEGORIES,
     categorizeLogEvent,
+    logRowFailed,
     duplicateLogEventKey,
     formatReviewProjection,
     getLogTaskGroupId,
@@ -16,12 +16,13 @@ import {
     serviceOutputLinksHtml,
     taskPresentation,
 } from './log_events.js';
-import { markView, statusMarkHtml } from './status_mark.js';
+import { markView, paintStatusMark, statusMarkHtml } from './status_mark.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { revealStripChoice } from './page_header.js';
 import { createLogRaw, logRawHtml } from './logs_raw.js';
 import { stopEpisode } from './cancel_presentation.js';
 import { bindLocalContextReport } from './context_report_host.js';
+import { bindLibrary } from './library_pages.js';
 import { fmt, tr, tx, withPassiveLookups } from './i18n.js';
 
 /** Dashboard › Logs (docs/ARCHITECTURE.md §3 "Dashboard"). The panel's entries are data first: every live frame and
@@ -34,7 +35,7 @@ import { fmt, tr, tx, withPassiveLookups } from './i18n.js';
  * keeps their place across hide and show: following the newest entry, or on the entry they were reading. The compact
  * history says what it left out: the fields a row's view omits (in its record) and the damaged records a read skipped
  * (in the status line). The panel is one Dashboard tab body, its scroller; an event is one tray of the list's one card
- * (U026-U035). Only a failure is coloured: the shared outcome chip, beside the failure's own words. */
+ * (U026-U035). Only a failure has a chip: the shared outcome's word and tone, beside the failure's own words. */
 
 // The kinds of damaged record a compact read skips (`gaps`, ouroboros/gateway/logs.py); an unknown kind is shown as named.
 const GAP_WORDS = { malformed_jsonl: 'malformed line', incomplete_live_line: 'unfinished live line', torn_archive_line: 'torn archive line' };
@@ -112,7 +113,9 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
     page.innerHTML = `
         <div class="logs-filters"><div class="logs-kinds app-tab-strip scroll-fade-x" id="log-filters" role="group" aria-label="Show" data-scroll-x>${
             Object.entries({ '': 'All', ...LOG_CATEGORIES }).map(([key, label]) => `<button type="button" class="filter-chip" data-log-kind="${key}"><span class="filter-chip-label">${label}</span><span class="filter-count"></span></button>`).join('')
-        }</div><div class="logs-local-report" data-local-context-report hidden></div><button type="button" class="btn btn-default logs-clear-list" id="btn-clear-logs">Clear</button></div>
+        }</div><div class="logs-local-report" data-local-context-report hidden></div>
+        <div class="logs-actions"><button type="button" class="btn btn-default" data-open-library aria-haspopup="dialog">Library</button>
+        <button type="button" class="btn btn-default logs-clear-list" id="btn-clear-logs">Clear</button></div></div>
         <section class="ui-card logs-card">
             <div class="ui-status logs-history-status" role="status"></div>
             <p class="logs-empty" data-log-empty data-i18n-skip hidden><span data-log-empty-words></span><button type="button" class="btn btn-ghost btn-sm" data-log-show-all hidden></button></p>
@@ -123,6 +126,7 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
     bindScrollFade(page);  // the Logs panel is mounted after the app-wide pass; its newest end is hidden at first paint
 
     const filtersDiv = page.querySelector('#log-filters');
+    const disposeLibrary = bindLibrary(page.querySelector('[data-open-library]'));
     bindScrollFade(filtersDiv, { axis: 'x' });  // a phone's one scrolling line fades where chips hide
     const { dispose: disposeLocalReport, retry: retryLocalReport } = bindLocalContextReport(page.querySelector('[data-local-context-report]'));
     const logEntries = page.querySelector('#log-entries');
@@ -390,16 +394,16 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
         if (stop ? ownsStopWords : settles || (!record.terminal && !behind)) {
             record.said = evt;
             sayCard(record, view);
-            if (stop) Object.assign(record, { saidPosition: position, saidPriority: stop.priority, failed: settles && view.phase === 'error' });
+            if (stop) Object.assign(record, { saidPosition: position, saidPriority: stop.priority, failed: settles && view.phase === 'error' ? view.phase : '' });
         }
         // A new reason can update our knowledge; claim bookkeeping cannot. A witnessed end wins regardless of coverage.
         if (stop && (settles || (record.stopObservation && freshStopEvidence && ownsStopWords && stop.priority > 0
             && isoMicros(ts) > record.stopObservation.position))) record.stopObservation = null;
         if (settles) {
             record.terminal = true;
-            if (!stop) record.failed = view.phase === 'error';
+            if (!stop) record.failed = logRowFailed(view) ? view.phase : '';
         }
-        const failed = FAILED_PHASES.has(view.phase);
+        const failed = logRowFailed(view);
         if (failed && !settles) record.failures = (record.failures || 0) + 1;
         if (!stop && failed && at >= (record.failure?.at || 0)) record.failure = { at, evt, words: failureWords(view, settles) };
         const execution = executorChip(evt), review = formatReviewProjection(evt.review_projection);
@@ -446,7 +450,7 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
     const HEAD_HTML = '<summary class="log-head"><span class="log-title"><span class="log-name"></span>'
         + '<span class="log-task" hidden></span><span class="log-count" hidden></span></span><time class="log-ts"></time>'
         + '<span class="log-line" hidden><span class="chat-live-phase log-failure" data-chip-tone="failed" hidden>'
-        + `${statusMarkHtml('', markView({ outcome: 'error' }))}<span class="log-failure-word"></span></span>`
+        + `${statusMarkHtml('log-failure-mark', markView({ outcome: 'error' }))}<span class="log-failure-word"></span></span>`
         + '<span class="log-words"></span></span></summary>'
         + '<div class="log-facts" hidden></div><div class="log-note log-executor-detail" hidden></div>';
     const recordHtml = () => `<div class="log-note" data-log-omitted hidden></div>${logRawHtml()}`;
@@ -462,6 +466,7 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
         const find = (selector) => node.querySelector(selector);
         partsOf.set(node, { ts: find('.log-ts'), title: find('.log-title'), name: find('.log-name'), task: find('.log-task'),
             count: find('.log-count'), line: find('.log-line'), failure: find('.log-failure'), failureWord: find('.log-failure-word'),
+            failureMark: find('.log-failure-mark'),
             words: find('.log-words'), facts: find('.log-facts'), detail: find('.log-executor-detail'), omitted: find('[data-log-omitted]') });
         return node;
     }
@@ -474,7 +479,8 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
 
     // An event's own head and fold: its name, a failure's chip (the outcome family's word), its words, and its facts
     // after the exact moment, its task's id last.
-    const eventParts = (view, ts, subject = '') => ({ ts, name: view.headline, failure: FAILED_PHASES.has(view.phase) ? taskPresentation(view.phase).headline : '',
+    const eventParts = (view, ts, subject = '') => ({ ts, name: view.headline, failure: logRowFailed(view) ? taskPresentation(view.phase).headline : '',
+        outcome: view.phase,
         words: wordsOf(view, view.body), whole: wordsOf(view, view.full), facts: [timeOf(ts).exact, ...view.meta, taskFact(subject)],
         serviceStop: view.serviceStop });
 
@@ -508,7 +514,7 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
 
     // An event's parts, each written only when it changed. A delegated executor is a quiet chip among its facts, and its
     // detail sentence is text in the fold (#360 A).
-    function paintEvent(node, { ts = '', name = '', task = '', failure = '', count = '', words = '', whole = '', facts = [],
+    function paintEvent(node, { ts = '', name = '', task = '', failure = '', outcome = 'error', count = '', words = '', whole = '', facts = [],
         execution = null, omitted = '', serviceStop = null }) {
         const parts = partsOf.get(node), time = timeOf(ts);
         setText(parts.ts, time.short);
@@ -522,6 +528,11 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
         parts.title.hidden = !name && !task && !count;
         setText(parts.failureWord, failure);
         parts.failure.hidden = !failure;
+        if (failure) {  // a cut-off task is a failure in a calm chip (Stopped)
+            const mark = markView({ outcome });
+            paintStatusMark(parts.failureMark, mark);
+            setAttr(parts.failure, 'data-chip-tone', mark.hue);
+        }
         wordsOfNode.set(node, { words, whole, failure: Boolean(failure) });
         showWords(node);
         // The sentence keeps the supervising agent's route and billing beside the executor's, as the card's Coordinator row says them.
@@ -577,14 +588,14 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
         setAttr(node, 'data-log-time', String(entry.at));
         // A task that failed says the outcome's word; one that holds failed steps while it works says how many, never
         // Failed (DESIGN §4: a local failure does not relabel a working task). Its count is its events, not repeats.
-        const failed = entry.failed ? taskPresentation('error').headline
+        const failed = entry.failed ? taskPresentation(entry.failed).headline
             : !entry.stop && entry.failures ? `${plural(entry.failures, 'step')} failed` : '';
         // Its work's name takes the generic Task's place; a wake or a typed run keeps its origin (Consciousness, Review)
         // and says the name beside it.
         const typed = entry.stop || entry.wake || (Boolean(entry.taskType) && entry.taskType !== 'task');
         const name = entry.stopObservation ? fmt('Last observed: {state}', { state: entry.name }) : (!typed && entry.title) || entry.name;
         const ts = entry.stopObservation ? entry.said?.ts || entry.said?.timestamp || entry.ts : entry.ts;
-        paintEvent(node, { ts, name, task: typed ? entry.title : '', failure: failed,
+        paintEvent(node, { ts, name, task: typed ? entry.title : '', failure: failed, outcome: entry.failed || 'error',
             facts: [taskFact(entry.subject || entry.groupId)], count: plural(entry.events, 'event'),
             words: failed && !entry.stop ? entry.failure.words : entry.words, execution: entry.execution });
         // The task's review sentence opens with its timeline.
@@ -969,7 +980,7 @@ export function initLogs({ ws, state, mount, setControls, setBeforePageLeave, st
         if (!event?.persisted) {
             offLog?.(); offClose?.(); offOpen?.();
             window.removeEventListener('ouro:language-changed', languageChanged);
-            disposeLocalReport(); unwatchTaskNames?.();
+            disposeLibrary(); disposeLocalReport(); unwatchTaskNames?.();
         }
     });
     document.addEventListener('visibilitychange', show);

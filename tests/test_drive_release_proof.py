@@ -8,6 +8,7 @@ import pytest
 
 from ouroboros import drive_use, headless, launch_custody, owned_shutdown, process_census, process_custody, task_custody
 from ouroboros.task_results import write_task_result
+from ouroboros.utils import append_jsonl
 from tests._child_drive_fixtures import TASK, _drive, _pending_foreground, _settle, not_live
 from tests._store_shared import seed_old_task
 
@@ -243,6 +244,27 @@ def test_retried_physical_child_can_stop_holding_a_neighbour_but_its_own_row_sti
     assert _settle(root, drive)["status"] == ("removed" if verified else "retained")
 
 
+@pytest.mark.parametrize("owner", [TASK, "sibling"])
+def test_a_plan_reply_still_due_holds_the_drive_and_a_ledger_debt_alone_does_not(tmp_path, owner):
+    """A seat whose reply may still arrive keeps its ended task's drive and a relative's. Once settled it can owe only
+    the intention ledger a write that may never land: selected for the free repair, it keeps neither."""
+    from ouroboros import task_store
+    from tests.test_plan_record import _participant, _record
+
+    root = tmp_path / "data"
+    drive, _sibling, _other = _family(root)
+
+    def seat(**facts):
+        plan = _record([{**_participant("s1"), **facts}])
+        task_store.patch_document(root, owner, lambda row: {**row, "plan_record": plan})
+
+    seat()
+    assert _settle(root, drive)["reason"] == ("post_work_open" if owner == TASK else drive_use.RELATED_ACTIVE)
+    seat(status="answered", ledger_owed=True)
+    assert list(task_store.plan_collection_candidates(root)) == [owner]
+    assert _settle(root, drive)["status"] == "removed"
+
+
 def test_addressed_corrupt_unlinked_member_is_a_named_wait_not_a_move_race(tmp_path, monkeypatch):
     from ouroboros import drive_pruning, store
 
@@ -338,6 +360,134 @@ def _denied_sibling():
     pid, birth = 7_455_321, "Fri Nov 22 15:00:00 2019"
     return pid, birth, {"marker_role": "task", "settled": True,
                        "unverified": [{"pid": pid, "birth": birth, "reason": UNVERIFIED_DENIED}]}
+
+
+@contextmanager
+def _last_check(before=lambda: None):
+    """The supervisor's interlock around a move's last check; ``before()`` runs between the proof and it."""
+    from supervisor import queue
+
+    before()
+    with queue.task_settlement_interlock() as allowed:
+        yield allowed
+
+
+def _with_stores(root, *more):
+    """``_family`` with further members, each drive holding a store of its own."""
+    drive, sibling, _other = _family(root)
+    drives = {"sibling": sibling, **{task: _drive(root, "task_drives", task) for task in more}}
+    for task, path in drives.items():
+        write_task_result(root, task, "completed", parent_task_id="lead", root_task_id="lead", child_drive_root=str(path))
+        write_task_result(path, task, "completed")
+    return {TASK: drive, **drives}
+
+
+def test_the_moves_of_a_pass_read_an_execution_address_again_only_once_a_stamp_there_moved(tmp_path, monkeypatch):
+    """Every drive of a family is proven against all its members, hundreds of them in a large work. What an execution
+    address holds is read once for however many of the family's drives a pass moves. A scope marker that comes to one
+    between two moves keeps the next drive, at that move's last check or read anew before it."""
+    from ouroboros import process_scope
+
+    root = tmp_path / "data"
+    drives, real, read = _with_stores(root, "third", "fourth", "last"), drive_use.DriveUse._execution_processes, Counter()
+    use, last = drive_use.DriveUse(root, not_live, before_publish=True), drives["last"]
+
+    def execution(self, address, *args, **kwargs):
+        read.update([address.name] if self.moving else [])
+        return real(self, address, *args, **kwargs)
+
+    monkeypatch.setattr(drive_use.DriveUse, "_execution_processes", execution)
+
+    def settle(task, before=lambda: None):
+        read.clear()
+        return task_custody.settle_child_drive(root, task, drives[task], live=not_live, use=use, guard=lambda: _last_check(before))
+
+    assert settle(TASK)["status"] == "removed" and read == {TASK: 2, "sibling": 1, "third": 1, "fourth": 1, "last": 1}
+    assert settle("sibling")["status"] == "removed" and read == {"sibling": 1}, "its own, for what its move writes there"
+    assert settle("third")["status"] == "removed" and read == {"third": 1}, "one that left is not thought to stand"
+    held = settle("fourth", lambda: process_scope.task_scope_marker(last, "last"))
+    assert held["reason"] == drive_use.PROCESS_PENDING and read == {"fourth": 1} and drives["fourth"].is_dir()
+    assert settle("fourth")["reason"] == drive_use.PROCESS_PENDING and read["last"] == 1
+    marker = process_scope.task_scope_record(last, "last")["marker"]
+    assert process_scope._retire_record(process_scope.task_scope_path(last, "last"), marker)
+    assert settle("fourth")["status"] == "removed"
+
+
+def test_a_relative_that_another_prune_moved_does_not_stop_the_rest_of_the_pass(tmp_path, monkeypatch):
+    """Storage -> Free takes a folder of the family between two moves of a pass. Its ended launch is still in the
+    installation's set, which names the ledger that left with it: what the pass remembers of that address is read anew,
+    not held against each drive that follows."""
+    root = tmp_path / "data"
+    drives = _with_stores(root, "third")
+    monkeypatch.setattr(process_custody, "IS_WINDOWS", False)
+    monkeypatch.setattr(process_census, "read_identities", lambda _pids: {})
+    monkeypatch.setattr(launch_custody, "_exit_proven", lambda _pid: True)
+    ended = {"pid": 7_455_321, "owner_task": "sibling", "purpose": "query_data", "scope": "task", "fingerprint": {"start_time": "born"}}
+    assert append_jsonl(process_custody.ledger_path(drives["sibling"]), ended)
+    assert owned_shutdown.record_ledgered_process(drives["sibling"], ended)
+    use = drive_use.DriveUse(root, not_live, before_publish=True)
+
+    assert _settle(root, drives[TASK], use=use)["status"] == "removed"
+    assert task_custody.settle_child_drive(root, "sibling", drives["sibling"], live=not_live)["status"] == "removed"
+    assert owned_shutdown.owned_records(root), "the record outlives the drive"
+    assert task_custody.settle_child_drive(root, "third", drives["third"], live=not_live, use=use)["status"] == "removed"
+
+
+@pytest.mark.parametrize("returned", ["before the move's proof", "at the guard"])
+def test_what_comes_to_stand_at_a_gone_relatives_address_keeps_the_drive(tmp_path, returned):
+    """A relative whose drive left is asked one thing: whether something stands at its recorded address. A folder that
+    stands there again with a launch still open is read by the move's own proof when it came after the pass's selection,
+    and moves that proof when it came later. With nothing there the drive goes."""
+    from ouroboros import process_scope
+
+    root = tmp_path / "data"
+    drive, sibling, _other = _family(root)
+    away = sibling.rename(tmp_path / "away")
+    process_scope.task_scope_marker(away, "sibling")
+    use = drive_use.DriveUse(root, not_live, before_publish=True)
+    assert not use.observe(drive, [TASK]).reason
+
+    @contextmanager
+    def guard():
+        if away.exists():
+            away.rename(sibling)
+        yield True
+
+    if returned != "at the guard":
+        away.rename(sibling)
+    held = task_custody.settle_child_drive(root, TASK, drive, live=not_live, use=use, guard=guard)
+    assert (held["status"], held["reason"]) == ("retained", drive_use.PROCESS_PENDING) and drive.is_dir()
+    sibling.rename(tmp_path / "gone")
+    assert _settle(root, drive)["status"] == "removed"
+
+
+def test_a_relatives_address_is_followed_before_it_counts_as_gone(tmp_path):
+    """An address whose way in broke still names the folder it stood for, and a launch recorded there holds the family's
+    drives. One outside the installation's own layouts names no relative's drive, whatever stands or comes to stand there."""
+    from ouroboros import process_scope
+
+    root, outside = tmp_path / "data", tmp_path / "former"
+    drive, sibling, _other = _family(root)
+    process_scope.task_scope_marker(sibling, "sibling")
+    broken = root / "task_drives" / "gone" / ".." / "sibling"
+
+    def settled(address, guard=None):
+        write_task_result(root, "sibling", "completed", child_drive_root=str(address))
+        outcome = task_custody.settle_child_drive(root, TASK, drive, live=not_live, guard=guard)
+        return outcome["status"], outcome["reason"]
+
+    @contextmanager
+    def comes_to_stand():
+        outside.mkdir()
+        yield True
+
+    assert settled(broken) == ("retained", drive_use.PROCESS_PENDING)
+    outside.write_text("a file where a data root was", encoding="utf-8")
+    use = drive_use.DriveUse(root, not_live, before_publish=True)
+    write_task_result(root, "sibling", "completed", child_drive_root=str(outside / "task_drives" / "sibling"))
+    assert not use.observe(drive, [TASK]).reason
+    outside.unlink()
+    assert settled(outside, comes_to_stand) == ("removed", "")
 
 
 def test_a_sibling_marker_then_its_local_denied_birth_hold_only_known_execution_addresses(tmp_path, monkeypatch):

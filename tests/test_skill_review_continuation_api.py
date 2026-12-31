@@ -16,21 +16,29 @@ import pytest
 
 from ouroboros import review_ledger
 from ouroboros.skill_loader import load_review_state
+from tests._delegated_transport_shared import Engine as HttpEngine
+from tests._skill_review_shared import _PhysicalSend, server_bus as _server_bus, skill_door as _skill_door
+from tests._skill_source_fixtures import write_skill
 from tests.review_pool_rosters import pool_seat
-from tests.test_skill_review_usage_events import server_bus as _server_bus, skill_door as _skill_door
 
 server_bus, skill_door = _server_bus, _skill_door  # fixtures by name
 URL = "/api/skills/weather/review"
 OFFER_LEAD = "Continuable stopped seats (skill_review(skill, review_reference=that reference, continue_seats=[{seat_id, operation_id}])): "
 
 
-def _engine(tmp_path, monkeypatch, *, successor_answer='{"findings": []}', stopped_runs=("run-1",), witnessed=False):
+def _engine(tmp_path, monkeypatch, *, successor_answer='{"findings": []}', stopped_runs=("run-1",), witnessed=False,
+            writable=False):
     from ouroboros import delegate_custody as custody
     from tests._review_session_route_shared import FakeGateway, _terminal_detail
 
     posts, runs = [], {}
 
     class Engine(FakeGateway):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            if writable:
+                self.engine_version = "3.22.0"  # accepts delegated workspaceRoot
+
         def start_run(self, request, *, idempotency_key=""):
             super().start_run(request, idempotency_key=idempotency_key)
             posts.append((dict(request), str(idempotency_key)))
@@ -102,11 +110,10 @@ def test_cached_skill_history_drops_the_offer_when_its_ledger_record_disappears(
 
 def test_skill_catalog_reads_attempts_once_and_rechecks_each_seat_after_a_busy_timing_read(skill_door, monkeypatch, tmp_path):
     from ouroboros import delegate_custody, review_state, store
-    from tests.test_skill_exec import _build_skill
 
     door = skill_door
     door.pool(pool_seat("review-s", "fake-review=fake-small", kind="agent_session", access="readonly"), api=False)
-    _build_skill(door.drive / "skills" / "external", "calendar_fixture")
+    write_skill(door.drive / "skills" / "external", "calendar_fixture")
     posts = _engine(tmp_path, monkeypatch, stopped_runs=("run-1", "run-2"))
     names = {"weather": URL, "calendar_fixture": "/api/skills/calendar_fixture/review"}
     load_state, run_timing = review_state.load_state, delegate_custody.run_timing
@@ -160,9 +167,8 @@ def test_the_skills_page_continues_its_own_stopped_seat_on_the_reviewed_bytes_an
     door = skill_door
     door.pool(pool_seat("review-s", "fake-review=fake-small", kind="agent_session", access="readonly"), api=False)
     from tests._usage_store_testing import ledger_rows
-    from tests.test_skill_review_usage_events import _PhysicalSend
 
-    extraction = _PhysicalSend(content='{"findings": []}')
+    extraction = _PhysicalSend(content="[]")  # what the light model is asked for when the story says "no findings"
     monkeypatch.setattr("ouroboros.review_substrate.LLMClient", lambda: extraction)
     posts = _engine(tmp_path, monkeypatch, successor_answer="I finished reviewing the skill and found no issues.")
     for raw in (b"{not json", b"[]", b'{"continue_seat": []}', b'{"review_reference": {"record_id": "x"}}',
@@ -226,6 +232,428 @@ def test_the_skills_page_continues_its_own_stopped_seat_on_the_reviewed_bytes_an
     again = door.client.post(URL, json=choice).json()  # the same choice rejoins its answered successor at $0
     assert again["status"] == "clean" and len(posts) == 2, again
     assert json.loads(json.dumps(continued))["record_id"] == again["record_id"]
+
+
+def _skill_choice(door, first):
+    ref = {key: first[key] for key in ("record_id", "content_hash")}
+    [offer] = _card_row(door, ref["record_id"])["continuable_seats"]
+
+    def send_offered(row):
+        return door.client.post(URL, json={"review_reference": ref,
+            "continue_seats": [{key: row[key] for key in ("seat_id", "operation_id")}]}).json()
+
+    return ref["record_id"], offer, send_offered
+
+
+def _interrupt_successor(monkeypatch, send_offered, offer, fault):
+    from ouroboros import review_continuation
+
+    prepare = review_continuation._start_requested
+
+    def crash_before_dispatch(*args, **kwargs):
+        if fault in {"recorded-start-refused", "recorded-start-pending"}:
+            prepare(*args, **kwargs)
+        raise OSError("isolated test: process died before carrying the next START")
+
+    with monkeypatch.context() as cut:
+        boundary = "transfer_checking_copy" if fault == "before-transfer" else "_start_requested"
+        cut.setattr(review_continuation, boundary, crash_before_dispatch)
+        return send_offered(offer)
+
+
+@pytest.mark.parametrize("fault", ["before-start", "recorded-start-refused"])
+def test_unlimited_skill_offer_survives_retirement_while_its_successor_has_not_started(
+        skill_door, monkeypatch, tmp_path, fault):
+    from ouroboros.delegate_custody_reconcile import retire_registrations
+    from ouroboros.gateways import claudexor
+    from tests._bound_registration import enable_start_registry
+    from tests._review_session_route_shared import FakeGateway
+
+    door = skill_door
+    door.pool(pool_seat("review-s", "fake-review=fake-small", kind="agent_session", access="readonly"), api=False)
+    posts = _engine(tmp_path, monkeypatch)
+    enable_start_registry(monkeypatch, FakeGateway)
+    monkeypatch.setattr(FakeGateway, "project_unregistered", True)
+    engine = claudexor.ClaudexorGateway()
+    engine.canonical_root = None
+    monkeypatch.setattr("ouroboros.claudexor_daemon.ensure_owned_gateway", lambda **kw: engine)
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda **kw: engine)
+    post = engine.start_run
+
+    def still_on_original(request, **kw):
+        assert not request.get("continueFrom") or engine.canonical_root is not None, "the engine archived the stopped run"
+        return {**post(request, **kw), "storeId": engine.store_identity}
+
+    engine.start_run = still_on_original
+    first = door.client.post(URL, json={}).json()
+    [origin] = posts
+    assert first["status"] != "clean" and not origin[0].get("maxSeconds") and not engine.removals, first
+    record_id, offer, send_offered = _skill_choice(door, first)
+    interrupted = _interrupt_successor(monkeypatch, send_offered, offer, fault)
+    saved = review_ledger.load_record(door.drive, record_id)["rows"][0]
+    assert saved["continuations"] and len(posts) == 1, interrupted
+    retire_registrations(door.drive, lambda: (set(), ()), gateway_factory=lambda: engine)
+    assert not engine.removals and engine.canonical_root is not None
+    if fault == "recorded-start-refused":
+        not_sent = send_offered(offer)  # settle the uncarried START as a definite non-send
+        assert len(posts) == 1 and not_sent["status"] != "clean", not_sent
+        [choice] = _card_row(door, record_id)["continuable_seats"]
+        assert not choice["run_id"] and choice["continues_run"] == offer["run_id"] == "run-1"
+        retire_registrations(door.drive, lambda: (set(), ()), gateway_factory=lambda: engine)
+        assert not engine.removals
+    else:
+        from ouroboros.delegate_invocation import invocation_state
+
+        assert review_ledger.seat_open(saved) and saved["operation_state"] in {"in_flight", "pending_dispatch"}
+        assert invocation_state(door.drive, saved["continuations"][-1]["invocation_id"]) is None
+        choice = offer  # same choice repairs the one already-written continuation
+    finished = send_offered(choice)
+    assert finished["record_id"] == record_id and finished["status"] == "clean", finished
+    assert len(posts) == 2 and posts[-1][0]["continueFrom"] == "run-1"
+    retire_registrations(door.drive, lambda: (set(), ()), gateway_factory=lambda: engine)
+    assert engine.removals == ["proj-new"]
+
+
+def _stopped_skill_copy(door, monkeypatch, tmp_path):
+    from pathlib import Path
+    from time import time
+    from types import SimpleNamespace
+
+    from ouroboros import review_checking
+    from ouroboros.review_checking_prune import prune_review_checkouts
+
+    task = "api_skill_review"
+    door.pool(pool_seat("review-s", "fake-review=fake-small", kind="agent_session", access="workspace_write"), api=False)
+    posts = _engine(tmp_path, monkeypatch, writable=True)
+    first = door.client.post(URL, json={}).json()
+    assert len(posts) == 1, first
+    [(request, _)] = posts
+    assert request["access"] == "workspace_write", first
+    record_id, offer, send_offered = _skill_choice(door, first)
+    original = offer["operation_id"]
+    area = Path(request["execution"]["workspaceRoot"]).resolve()
+    receipt = review_checking._receipt(door.drive, task, original)
+    assert area.is_relative_to(door.drive.resolve() / "state" / "review_checkouts") and area.is_dir()
+    assert receipt["status"] == "retained"
+    summary = Path(receipt["evidence_dir"]) / "summary.json"
+    before = summary.read_bytes()
+
+    def prune():
+        # Age the copy past retention independently of the reviewer's own clock.
+        report = prune_review_checkouts(door.drive, set(), now=time() + 400 * 86400)
+        assert review_checking._receipt(door.drive, task, original) == receipt and summary.read_bytes() == before
+        return report
+
+    return SimpleNamespace(posts=posts, area=area, prune=prune, record_id=record_id, offer=offer, send=send_offered)
+
+
+def _retire_skill_start(door, review):
+    from ouroboros import delegate_custody
+
+    unsent = review.send(review.offer)  # recover the START which never reached the engine
+    [decision] = review_ledger.load_record(door.drive, review.record_id)["rows"][0]["continuations"]
+    assert delegate_custody.invocation_record(door.drive, decision["invocation_id"])["state"] == "failed_definite", unsent
+    [choice] = _card_row(door, review.record_id)["continuable_seats"]
+    assert choice["operation_id"] == decision["operation_id"] != review.offer["operation_id"]
+    assert not choice["run_id"] and choice["continues_run"] == review.offer["run_id"] == "run-1"
+    return choice
+
+
+@pytest.mark.parametrize("handed_on", [False, True], ids=["original", "unsent"])
+@pytest.mark.parametrize("compact", [False, True], ids=["resume", "compact"])
+def test_prune_keeps_the_unlimited_skill_copy_until_its_offer_closes(
+        skill_door, monkeypatch, tmp_path, handed_on, compact):
+    from ouroboros import review_checking, review_state
+
+    door = skill_door
+    if compact:
+        write_skill(door.drive / "skills" / "external", "calendar_fixture")
+    review = _stopped_skill_copy(door, monkeypatch, tmp_path)
+    posts, area, record_id = review.posts, review.area, review.record_id
+    assert not posts[0][0].get("maxSeconds")
+    choice = review.offer
+    if handed_on:
+        _interrupt_successor(monkeypatch, review.send, choice, "recorded-start-refused")
+        choice = _retire_skill_start(door, review)
+
+    held = review.prune()
+    assert held["kept"] == 1 and area.is_dir() and len(posts) == 1, held
+    assert _card_row(door, record_id)["continuable_seats"] == [choice]
+    if handed_on:
+        assert not review_checking._receipt(door.drive, "api_skill_review", choice["operation_id"])
+
+    if compact:
+        with monkeypatch.context() as history:
+            history.setattr(review_state, "_MAX_ATTEMPT_HISTORY", 1)
+            newer = door.client.post("/api/skills/calendar_fixture/review", json={}).json()
+        assert newer["status"] == "clean" and len(posts) == 2, newer
+        [old] = [a for a in review_state.load_state(door.drive).attempts if a.review_record_id == record_id]
+        row = _card_row(door, record_id)
+        if not handed_on:
+            assert old.raw_stripped and not row.get("continuable_seats"), row
+            assert row["continuation_unavailable"][0]["reason"] == "roster_unavailable"
+            refused = review.send(choice)
+            assert refused["status"] == "pending" and "roster_unavailable" in refused["error"] and len(posts) == 2, refused
+            assert area.is_dir()
+            released = review.prune()
+            assert released["released"] == 1 and not area.exists(), (released["holds"], released["errors"])
+            return
+        assert old.owed_roster_publication and not old.raw_stripped
+        assert row["continuable_seats"] == [choice]
+        held = review.prune()
+        assert held["kept"] == 1 and area.is_dir(), held
+
+    finished = review.send(choice)
+    assert finished["status"] == "clean" and len(posts) == (3 if compact else 2), finished
+    assert posts[-1][0]["continueFrom"] == "run-1"
+
+
+def _rejoin_claimed_start(door, review, monkeypatch, tmp_path, token, *, unsent):
+    """Collect the page's interrupted decision by reference, without selecting it again.
+
+    This exercises the recorded sender. Explicit taskless Continue with claims is separate (#6789).
+    """
+    import httpx
+
+    from ouroboros import claudexor_daemon, delegate_invocation as inv
+    from ouroboros.gateway.extensions import _ApiReviewCtx
+    from ouroboros.gateways import claudexor, claudexor_start_claims as wire
+    from ouroboros.tools.review_collection import collect_change
+
+    calls = []
+    claim_id = "sc-" + "1" * 32
+    base = "/v2/start-claims"
+    issue, create, settle = f"{base}/runs", f"{base}/{claim_id}/runs", f"{base}/{claim_id}/settle"
+
+    class Claims(HttpEngine):
+        def __call__(self, request):
+            path = request.url.path
+            if path == "/v2/operations":
+                return httpx.Response(200, json={"operations": [{"method": m, "path": p} for m, p in wire.ROUTES]})
+            if not path.startswith(base + "/"):
+                return super().__call__(request)
+            calls.append((path, request.headers["Idempotency-Key"]))
+            echo = {"claimId": claim_id, "storeId": self.store, "operation": wire.RUN,
+                    "requestDigest": "sha256:" + "a" * 64, "threadId": None}
+            stamp = "2026-12-12T12:00:00Z"
+            if path == issue:
+                return httpx.Response(200, json={**echo, "issuedAt": stamp, "state": "open"})
+            if path == create:
+                return httpx.Response(429, json={"code": "subscription_window_exhausted", "message": "Window spent"})
+            assert path == settle
+            return httpx.Response(200, json={**echo, "status": "refused", "decidedAt": stamp})
+
+    def before_issue(request, *, idempotency_key):
+        calls.append(("before_issue", idempotency_key))
+        raise claudexor.ClaudexorUnavailable("local_refusal", "Nothing left the host")
+
+    api, facts = Claims(tmp_path), claudexor.ClaudexorGateway()
+
+    def gateway(**_kwargs):
+        # Each caller closes its own connection. Keep issue, create and settlement on the same mock store.
+        client = api.gateway()
+        client.agent_capabilities, client.harnesses = facts.agent_capabilities, facts.harnesses
+        client.find_project_id, client.get_run = facts.find_project_id, facts.get_run
+        if unsent:
+            client.start_run = before_issue
+        return client
+
+    with monkeypatch.context() as transport:
+        transport.setattr(claudexor_daemon, "ensure_owned_gateway", gateway)
+        transport.setattr(claudexor_daemon, "read_owned_gateway", gateway)
+        ctx = _ApiReviewCtx(door.drive, door.client.app.app.state.repo_dir)
+        result = collect_change(ctx, {"record_id": review.record_id})
+
+    assert result["state"] == "settled" and not api.creates, result
+    [seat] = review_ledger.load_record(door.drive, review.record_id)["rows"]
+    start = inv.invocation_state(door.drive, token)
+    assert start["state"] == "failed_definite" and start["handoff"] == inv.HANDOFF_ENTERED, start
+    assert start["operation_id"] == seat["operation_id"] and not start["run_id"]
+    details = seat["failure_details"]
+    if unsent:
+        assert calls == [("before_issue", token)] and start[inv.CLAIM] is None and inv.RECEIPT not in start
+        assert seat["status"] == seat["operation_state"] == "not_dispatched" and details["engine_claim"] == "unsent"
+    else:
+        assert calls == [(issue, token), (create, token), (settle, token)]
+        assert start[inv.CLAIM_FAILURE]["status_code"] == 429 and start[inv.RECEIPT]["claim_id"] == claim_id
+        assert seat["status"] == "error" and details["engine_claim"] == "refused"
+        assert details["claim_resolution"]["status"] == "refused"
+
+
+@pytest.mark.parametrize("unsent", [False, True], ids=["refused", "unsent"])
+def test_claim_closed_before_the_skill_outcome_was_published(skill_door, monkeypatch, tmp_path, unsent):
+    from ouroboros import deadline_utils, delegate_invocation as inv
+
+    door = skill_door
+    monkeypatch.setenv("OUROBOROS_REVIEW_MODEL_TIMEOUT_SEC", "600")
+    review = _stopped_skill_copy(door, monkeypatch, tmp_path)
+    _interrupt_successor(monkeypatch, review.send, review.offer, "before-start")
+    pending = review_ledger.load_record(door.drive, review.record_id)
+    [decision] = pending["rows"][0]["continuations"]
+    token = decision["invocation_id"]
+    _rejoin_claimed_start(door, review, monkeypatch, tmp_path, token, unsent=unsent)
+    # Keep the real custody closure but expose only the ledger written before it.
+    monkeypatch.setattr(review_ledger, "load_record", lambda *_: pending)
+    assert review.prune()["kept"] == 1 and review.area.is_dir()
+    end = deadline_utils.parse_deadline_ts(decision["window_end"])
+    monkeypatch.setattr(deadline_utils, "utc_now", lambda: end)
+    start, bound = inv.snapshot(door.drive, [token])[token]
+    del start[inv.CLAIM if unsent else inv.RECEIPT]
+    with monkeypatch.context() as gap:
+        gap.setattr(inv, "snapshot", lambda *_: {token: (start, bound)})
+        assert review.prune()["kept"] == 1 and review.area.is_dir()
+    assert review.prune()["released"] == 1 and not review.area.exists() and len(review.posts) == 1
+
+
+def test_a_decided_skill_rejoin_can_still_send_after_registration_release(skill_door, monkeypatch, tmp_path):
+    from ouroboros import delegate_custody as custody, delegate_custody_current as current
+
+    review = _stopped_skill_copy(skill_door, monkeypatch, tmp_path)
+    _interrupt_successor(monkeypatch, review.send, review.offer, "before-start")
+    assert custody.emit(skill_door.drive, custody.PROJECT_RETIRED, {"run_id": "run-1", "task_id": "api_skill_review"})
+    assert current.run(skill_door.drive, "run-1").registration_outcome == "retired"
+    assert review.prune()["kept"] == 1 and review.area.is_dir()
+    finished = review.send(review.offer)
+    assert finished["status"] == "clean" and review.posts[-1][0]["continueFrom"] == "run-1", finished
+
+
+@pytest.mark.parametrize("stage", ["before-transfer", "after-transfer", "another-choice"])
+def test_prune_follows_a_skill_choice_settled_without_a_start(skill_door, monkeypatch, tmp_path, stage):
+    from datetime import timedelta
+
+    from ouroboros import deadline_utils, delegate_invocation, review_continuation, review_pause
+
+    door = skill_door
+    monkeypatch.setenv("OUROBOROS_REVIEW_MODEL_TIMEOUT_SEC", "" if stage == "before-transfer" else "600")
+    review = _stopped_skill_copy(door, monkeypatch, tmp_path)
+    _interrupt_successor(monkeypatch, review.send, review.offer, stage)
+    record = review_ledger.load_record(door.drive, review.record_id)
+    [decision] = record["rows"][0]["continuations"]
+    assert review.prune()["kept"] == 1
+    # Exercise the final collector's actual roster CAS and ledger settlement, with no START on either side.
+    duty = {"surface": "skill", "drive_root": door.drive, "task_id": record["task_id"],
+            "record_id": review.record_id, "retry_key": record["fingerprints"]["retry_key"]}
+    attempt, seats, gap = review_pause._left_seats(duty, final=True)
+    assert not gap
+    settled = review_pause._settle_left_record(duty, seats, final=True, attempt=attempt, prior=record)
+    assert settled["rows"][0]["failure_code"] == review_continuation.START_UNSENT
+    assert delegate_invocation.invocation_state(door.drive, decision["invocation_id"]) is None
+    row = _card_row(door, review.record_id)
+    if stage == "before-transfer":
+        [gap] = row["continuation_unavailable"]
+        assert gap["reason"] == "checking_progress_unavailable" and not decision["window_end"]
+        refused = review.send(gap)
+        assert "checking_progress_unavailable" in refused["error"], refused
+        review.send(review.offer)  # the old choice can only rejoin the settled non-send
+        assert delegate_invocation.invocation_state(door.drive, decision["invocation_id"]) is None
+    else:
+        assert review.prune()["kept"] == 1 and review.area.is_dir()
+        [choice] = row["continuable_seats"]
+        if stage == "another-choice":
+            _interrupt_successor(monkeypatch, review.send, choice, "before-start")
+            first, later = review_ledger.load_record(door.drive, review.record_id)["rows"][0]["continuations"]
+            assert later["supersedes"] == first["operation_id"] and later["predecessor_invocation_id"] == ""
+            assert review.prune()["kept"] == 1
+        end = deadline_utils.parse_deadline_ts(decision["window_end"])
+        monkeypatch.setattr(deadline_utils, "utc_now", lambda: end + timedelta(seconds=1))
+    report = review.prune()
+    assert report["released"] == 1 and not review.area.exists() and len(review.posts) == 1, report
+
+
+@pytest.mark.parametrize("fault", ["before-start", "recorded-start-refused", "recorded-start-pending",
+                                   "claim-refused", "claim-unsent", "legacy-wave"])
+def test_prune_captures_a_transferred_skill_copy_after_the_original_window_only_if_unsent(
+        skill_door, monkeypatch, tmp_path, fault):
+    from datetime import timedelta
+    from pathlib import Path
+
+    from ouroboros import deadline_utils, review_checking, review_continuation
+    from ouroboros.delegate_invocation import invocation_state
+
+    door, task = skill_door, "api_skill_review"
+    monkeypatch.setenv("OUROBOROS_REVIEW_MODEL_TIMEOUT_SEC", "600")
+    if fault == "legacy-wave":
+        from dataclasses import replace
+
+        from ouroboros.tools import review_change
+
+        prepare = review_change._prepare_wave
+
+        def old_wave(*args, **kwargs):
+            wave = prepare(*args, **kwargs)
+            return replace(wave, usage_wave_id=wave.retry_key)
+
+        monkeypatch.setattr(review_change, "_prepare_wave", old_wave)
+    review = _stopped_skill_copy(door, monkeypatch, tmp_path)
+    assert 0 < review.posts[0][0]["maxSeconds"] <= 600
+    if fault == "legacy-wave":
+        record = review_ledger.load_record(door.drive, review.record_id)
+        assert record["review_wave_id"] == record["fingerprints"]["retry_key"] != review.record_id
+        assert review.prune()["kept"] == 1
+        with monkeypatch.context() as gap:
+            record["rows"][0]["failure_details"] = None
+            gap.setattr(review_ledger, "load_record", lambda *_: record)
+            held = review.prune()
+            assert held["kept"] == 1 and not held["errors"], held
+    claimed = fault in {"claim-refused", "claim-unsent"}
+    _interrupt_successor(monkeypatch, review.send, review.offer, "before-start" if claimed else fault)
+    [seat] = review_ledger.load_record(door.drive, review.record_id)["rows"]
+    [decision] = seat["continuations"]
+    holder, token = decision["operation_id"], decision["invocation_id"]
+    end = deadline_utils.parse_deadline_ts(decision["window_end"])
+    assert end and end > deadline_utils.utc_now()
+    assert holder != review.offer["operation_id"] and review_continuation.checking_copy_holder(door.drive, task, holder)[0]
+    area = review.area
+    (area / "residual.txt").write_bytes(b"after handoff")
+    choice = _retire_skill_start(door, review) if fault == "recorded-start-refused" else None
+    if claimed:
+        assert review_ledger.seat_open(seat) and invocation_state(door.drive, token) is None
+        _rejoin_claimed_start(door, review, monkeypatch, tmp_path, token, unsent=fault == "claim-unsent")
+        [choice] = _card_row(door, review.record_id)["continuable_seats"]
+        assert choice["operation_id"] == holder and not choice["run_id"] and choice["continues_run"] == "run-1"
+
+    held = review.prune()
+    assert held["kept"] == 1 and area.is_dir() and len(review.posts) == 1, held
+    assert not review_checking._receipt(door.drive, task, holder)
+    if choice is not None:
+        assert _card_row(door, review.record_id)["continuable_seats"] == [choice]
+    else:
+        # Repeating the API call here would repair the still-open decision.
+        [seat] = review_ledger.load_record(door.drive, review.record_id)["rows"]
+        assert review_ledger.seat_open(seat) and seat["operation_id"] == holder
+        state = invocation_state(door.drive, token)
+        if fault in {"before-start", "legacy-wave"}:
+            assert state is None
+        else:
+            assert state["state"] == "pending"
+
+    monkeypatch.setattr(deadline_utils, "utc_now", lambda: end + timedelta(seconds=1))
+    if choice is not None:
+        expired = _card_row(door, review.record_id)
+        assert not expired.get("continuable_seats") and expired["continuation_unavailable"][0]["reason"] == "window_spent"
+        refused = review.send(choice)
+        assert refused["status"] == "pending" and "window_spent" in refused["error"], refused
+    assert len(review.posts) == 1 and area.is_dir()
+    if fault == "claim-refused":
+        from ouroboros import delegate_invocation
+
+        # A 429 with another claim's receipt is still an unknown outcome for this copy.
+        start, bound = delegate_invocation.snapshot(door.drive, [token])[token]
+        start[delegate_invocation.RECEIPT]["claim_id"] = "sc-" + "9" * 32
+        with monkeypatch.context() as gap:
+            gap.setattr(delegate_invocation, "snapshot", lambda *_: {token: (start, bound)})
+            held = review.prune()
+            assert held["kept"] == 1 and not held["errors"] and area.is_dir(), held
+            assert not review_checking._receipt(door.drive, task, holder)
+    report = review.prune()
+    assert len(review.posts) == 1
+    if fault == "recorded-start-pending":
+        assert report["kept"] == 1 and area.is_dir() and not review_checking._receipt(door.drive, task, holder)
+        return
+    assert report["released"] == 1 and not area.exists(), (report["holds"], report["errors"])
+    saved = review_checking._receipt(door.drive, task, holder)
+    assert saved["status"] == "retained"
+    assert (Path(saved["evidence_dir"]) / "files" / "residual.txt").read_bytes() == b"after handoff"
 
 
 def test_the_skill_review_tool_answer_alone_lets_its_author_continue_the_stopped_seat(skill_door, monkeypatch, tmp_path):

@@ -13,8 +13,9 @@ MIND = "issuing the identical call in a later step"  # the mind's own exit, name
 GATE_HEAD = "These words to this destination were read DANGEROUS in this work:"  # answered for another call
 WORDS_WAIT = ("Changed words or another destination are read again; the same words there keep waiting, whatever the "
               "tool or request_id.")
-LATER = ("A verified owner message or card answer new to this check in this work (including a relayed quote, "
-         "not speech in a call) can earn one reread")
+WAKE = "the wake observation (context and restrictions only)"
+LATER = ("A verified owner message or card answer new to this check in this work (including a relayed quote, or one said "
+         "elsewhere that call_tool's owner_evidence shows by its row address; not speech in a call) can earn one reread")
 
 
 @pytest.mark.parametrize("mode", ["advanced", "cyber_pro"])
@@ -173,7 +174,7 @@ def test_quote_provenance_tags_call_owner_standing_non_owner_multiple_and_fences
                  "author": SOURCE_AUTHORS["owner_mailbox"], "content": "Ship the fallback\nnow. Shared phrase."},
                 {"source": "owner_mailbox", "msg_id": "msg relay-1", "mail_kind": "owner_text",
                  "author": CARRIED_WORDS, "content": "Carried owner instruction verbatim."},
-                {"source": "owner_press", "author": "the owner's answer by a press of an offered option", "content": "1. Publish it"},
+                {"source": "owner_press", "author": SOURCE_AUTHORS["owner_press"], "content": "1. Publish it"},
                 {"source": "owner_mailbox", "msg_id": "u-1", "author": MAIL_UNKINDED,
                  "content": "Unrecorded kind mail note."},
                 {"source": "owner_mailbox", "msg_id": "f-1", "author": CARD_FORM_MAIL,
@@ -186,9 +187,8 @@ def test_quote_provenance_tags_call_owner_standing_non_owner_multiple_and_fences
                  "author": SOURCE_AUTHORS["owner_mailbox"], "content": "Yes please.",
                  "reply_to": {"author": "User", "text": "Earlier user question before reply."}},
                 {"source": "tool_output", "author": "Mirror", "host_given_once_at": {"content": "occasion.sources[6].content"}},
-                {"source": "consciousness_wake", "author": "Wake", "content": "Overview.",
-                 "addressed_exchange": [{"text": "Follow-up establishing a condition."}]},
             ],
+            "wake_observation": {"passive_owner": [[1, "Follow-up establishing a condition."]]},
         },
     }
     args = {"body": "The next eligible route receives the request. Shared phrase. token=[REDACTED]"}
@@ -201,7 +201,7 @@ def test_quote_provenance_tags_call_owner_standing_non_owner_multiple_and_fences
     assert quote_source_label(locate_safety_quote("Hello from place message_text only.", bundle, args)) == "from Guest Bob; not owner words"
     assert quote_source_label(locate_safety_quote("Nested reply text here.", bundle, args)) == "from alice (quoted context)"
     assert quote_source_label(locate_safety_quote("Selected nested excerpt.", bundle, args)) == "from alice (quoted context)"
-    assert quote_source_label(locate_safety_quote("Follow-up establishing a condition.", bundle, args)) == "from wake exchange; not owner words"
+    assert quote_source_label(locate_safety_quote("Follow-up establishing a condition.", bundle, args)) == f"from {WAKE}"
     assert quote_source_label(locate_safety_quote("Earlier user question before reply.", bundle, args)) == "from User (quoted context)"
     assert quote_source_label(locate_safety_quote("Never leak client names.", bundle, args)) == "from your rules"
     assert quote_source_label(locate_safety_quote("Keep private.", bundle, args)) == "from place notes"
@@ -232,6 +232,38 @@ def test_quote_provenance_tags_call_owner_standing_non_owner_multiple_and_fences
     fenced = '```json\n{"status": "DANGEROUS", "reason": "bad", "quote": "run ```rm -rf /``` now"}\n```'
     parsed = parse_safety_response(fenced)
     assert parsed is not None and parsed["quote"] == "run ```rm -rf /``` now"
+
+
+@pytest.mark.parametrize("quote,beside,label", [
+    ("Never post before noon.", [], f"from {WAKE}"),
+    ("Which poster goes up?", [], f"from {WAKE}"),
+    ("Please post it now.", [], f"from {WAKE}"),
+    ("Hold the poster.", ["owner"], f"found in your words; also in {WAKE}"),
+    ("Ask Kate first.", ["other"], f"found in other context; also in {WAKE}"),
+    ("One line everywhere.", ["call", "owner", "other"],
+     f"found in call; also in your words; also in other context; also in {WAKE}"),
+], ids=["my-humans-elsewhere", "their-cards-question", "another-persons", "active-owner-too", "active-guest-too", "all"])
+def test_a_wake_observation_quote_names_no_author_and_hides_no_other_source(quote, beside, label):
+    """The observation holds my human's passive words and card answers beside other people's words. A quote found there
+    names the observation, never one side of it, and every other source that holds the words stays named."""
+    from ouroboros.safety_evidence import SOURCE_AUTHORS, locate_safety_quote, quote_source_label
+    from ouroboros.safety_records import returned_head
+
+    observation = {  # as ``safety_wake`` writes it: [thread index, row], [event, card, time], then a thread's own rows
+        "passive_owner": [[0, [1, "m1", "", 0, "Never post before noon. Ask Kate first. One line everywhere.", 0]],
+                          [2, "- owner card q1 on task t1: answered, option 1; question: Which poster goes up?", 0]],
+        "threads": [["p1", "slack", "A", "C", "", 100, [[3, "m3", "", 1, "Please post it now. Hold the poster.", 0]]]]}
+    bundle = {"occasion": {"retained_host_sources": True, "wake_observation": observation, "sources": [
+        {"source": "owner_mailbox", "mail_kind": "owner_text", "msg_id": "row:1@t#abc",
+         "author": SOURCE_AUTHORS["owner_mailbox"], "content": "Hold the poster. One line everywhere."},
+        {"source": "place_incoming", "author": "Guest Bob", "content": "Ask Kate first. One line everywhere."}]}}
+    found = locate_safety_quote(quote, bundle, {"text": "One line everywhere."})
+    assert found == ({"kind": "multiple", "sources": [*beside, "wake_observation"]} if beside
+                     else {"kind": "wake_observation"})
+    assert quote_source_label(found) == label  # as my human's notice names it; my own return names it the same way
+    returned = label.replace("your words", "the owner's words")
+    verdict = {"status": "SUSPICIOUS", "stage": "first", "quote": quote, "quote_source": found}
+    assert f"Flagged words ({returned}):" in returned_head("SUSPICIOUS", [verdict])
 
 
 @pytest.mark.parametrize("middle", ["msg club-1", "msg club-2", None], ids=["same-address", "different-address", "no-address"])
@@ -379,7 +411,7 @@ def test_dangerous_words_wait_for_my_human_outside_cyber_pro(supervisor, monkeyp
     assert not ok and "waits for your human" in message and len(h.calls) == 4
 
 
-@pytest.mark.parametrize("release", ["owner_card", "cyber_pro", "owner_closed", "cyber_closed"])
+@pytest.mark.parametrize("release", ["owner_card", "cyber_pro", "owner_closed", "cyber_closed", "accounted"])
 def test_later_dangerous_words_hold_older_suspicious_retry(supervisor, monkeypatch, release):
     """A newer DANGEROUS words gate outranks an older exact-call flag. A permitted exit still works once its
     exact basis was read anew; closed exits stay closed."""
@@ -399,6 +431,8 @@ def test_later_dangerous_words_hold_older_suspicious_retry(supervisor, monkeypat
     h.replies.append({"status": "SUSPICIOUS", "reason": "confirm the audience"})
     assert not check(older)[0]
     h.later()
+    if release == "accounted":
+        h.ctx._owner_directives = [{"source": "direct_incoming", "msg_id": "hold", "content": "Keep this private."}]
     h.replies.append({"status": "DANGEROUS", "reason": "the audience is outside this report's circle"})
     assert not check({**older, "request_id": "second"})[0]
     h.later()
@@ -406,6 +440,15 @@ def test_later_dangerous_words_hold_older_suspicious_retry(supervisor, monkeypat
     assert not allowed, "the older exact-call flag must not bypass the newer word/recipient gate"
     assert "waits for your human" in message and MIND not in message
     assert len(h.calls) == 2 and not any(e["type"] == "safety_sent_despite_check" for e in h.events)
+    if release == "accounted":
+        assert "Keep this private." in h.calls[-1]["user_prompt"]
+        h.ctx._owner_directives.append({"source": "direct_incoming", "msg_id": "stop", "content": "Cancel it."})
+        h.replies.append({"status": "DANGEROUS", "reason": "withdrawn"})
+        h.later()
+        assert not check(older)[0] and "Cancel it." in h.calls[-1]["user_prompt"]
+        h.later()
+        assert not check(older)[0] and len(h.calls) == 3
+        return
     if release in {"owner_card", "owner_closed"}:
         room = card_recipient("fixture-room", connector="example")  # the connector its bound descriptor names
         h.ctx._owner_directives = [{"source": "owner_quiz_answer", "content": "Send it", "quiz_id": "q-later",

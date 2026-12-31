@@ -2,6 +2,7 @@
 // The real browser lane is tests/test_chat_media_recovery_browser.py.
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { applyPayload, pendingMisses, setMissTransport, tx } from '../modules/i18n.js';
 import { fixture } from './helpers/media_dom.js';
 
 function player(t) {
@@ -93,6 +94,17 @@ test('healthy pause/resume and Repeat use the same source; Repeat starts at zero
     await button('repeat').click();
     assert.equal(media.currentTime, 0);
     assert.deepEqual(calls, ['play', 'play', 'play']);
+});
+
+test('a failed play asks the translator for its words, never for the player\'s reason', async (t) => {
+    setMissTransport(() => Promise.resolve(null));
+    applyPayload({ language: 'ru', english: false, revision: 1, entries: {} });
+    const fx = player(t);
+    t.after(() => applyPayload({ language: '', english: true, entries: {} }));  // once the player's document is gone
+    fx.media.play = () => Promise.reject(new Error('Quill 3.mp4 is gone'));
+    await fx.button('play').click();
+    assert.deepEqual(fx.feedback().toasts.map((words) => tx(words)), ['Could not play media: Quill 3.mp4 is gone']);
+    assert.deepEqual(pendingMisses().filter((key) => /quill|^could not/i.test(key)), ['Could not play media: {reason}']);
 });
 
 test('a permanently failed source gives one honest toast per intentional attempt and never retries itself', async (t) => {

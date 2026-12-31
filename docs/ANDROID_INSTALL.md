@@ -343,7 +343,9 @@ fixed and checked on the phone, including an unbounded mock response that inflat
 test memory. A complete passing preflight and self-edit → review → commit → restart
 proof remain required; those focused checks do not substitute for them.
 
-Panic is a full stop; the native **Stop agent** action invokes it too.
+Panic is a full stop; the native **Stop agent** action invokes it too. That action saves the stop before it
+asks the core, so it also ends one that is still starting or does not answer, usually within ten seconds, and
+nothing starts until **Start core**.
 Automatic entry must keep it stopped; use the explicit Start action when you want
 to resume. Reopening the interface or rebooting is not permission to silently
 resume stopped work.

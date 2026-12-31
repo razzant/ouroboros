@@ -30,8 +30,6 @@ CLAUDEXOR_STOP_EXIT_WAIT_SEC = 5.0
 # Phone-native source compilation exceeds ten minutes; one contained platform
 # preparation may run for an hour, independently of ordinary tool/harness calls.
 EXTERNAL_PLATFORM_UPDATE_TIMEOUT_SEC = 3600.0
-# Transport bound for one optional ditto process; expiry leaves the original patch intact.
-ARTIFACT_COMPRESSION_TIMEOUT_SEC = 120.0
 # Kill-and-reap bound for one captured local Git read (vcs_read history/identity); it sits
 # inside the default ToolEntry envelope so the reader reports and reaps before the loop abandons.
 GIT_READ_CAPTURE_TIMEOUT_SEC = 300.0
@@ -60,6 +58,9 @@ LAUNCHER_STOP_GRACE_SEC = 10.0
 # it only delays a refusal. Panic and Quit never wait for it.
 MACOS_HANDOFF_FULLSCREEN_WAIT_SEC = 10.0
 SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_SEC = 3.0
+# Boot rollback waits only for connector-local writes; short slices let Stop end the wait.
+RESTART_NOTICE_SAVE_WAIT_SEC = 5.0
+RESTART_NOTICE_SAVE_POLL_SEC = 0.05
 # A process-ending stop waits at most this long for launches and Resumes already writing their marks to hand
 # over to the still-running pool before it names returns and retires the pool (``pause_admission``). On Quit
 # it follows the supervisor join and precedes the custody write: at most this much more of the launcher wait above.
@@ -82,7 +83,7 @@ SERVER_SWITCH_INTERVAL_SEC = 0.001
 # ``server_entrypoint``). The older generations keep CPython's thresholds. No setting.
 SERVER_GC_THRESHOLD0 = 20_000
 NESTED_SETTLEMENT_MARGIN_SEC = 30  # Structural ordering margin, not a cognition timeout.
-# Owner-note cadence while a task waits out a provider-connection outage; the effective interval is min(this, idle_timeout/2) so the notes also keep the idle rail alive.
+# The longest slice of a transport wait: between two of its durable rows and two renewals of its lease (``loop_transport``).
 NETWORK_WAIT_NOTE_INTERVAL_SEC = 300
 # First free-redial pause of a transport-wait episode; doubles per wait iteration up to the existing 60s transient backoff cap (Q10: an existing bound, not a new knob).
 NETWORK_WAIT_BACKOFF_START_SEC = 4.0
@@ -187,8 +188,8 @@ def get_max_workers() -> Optional[int]:
 def get_task_idle_timeout_sec() -> int:
     """Silence window: a managed task with no REAL progress (its own last_progress_at)
     AND no progressing subtree for this long gets dated attention, never a stop (#1376).
-    It also bounds a direct-chat turn's outage and accounting waits. The periodic 30s
-    process heartbeat is liveness, NOT progress."""
+    A call's unopened replacement connection also waits for accounting no longer than this.
+    The periodic 30s process heartbeat is liveness, NOT progress."""
     return _clamped_number_setting("OUROBOROS_TASK_IDLE_TIMEOUT_SEC", low=60, cast=int)
 
 
@@ -336,10 +337,11 @@ def get_acceptance_fence_ack_wait_sec() -> float:
 CHILD_RESUME_CONFIRM_WAIT_SEC = 10.0
 
 
-# How long a routing verb waits for the supervisor's DURABLE admission receipt before it
-# reports an unconfirmed promote/route. Short by design: the cure for a busy supervisor is
-# the reconciliation read of the emitted admission, never a longer wait. Structural, not a
-# settings key; the tool layer and the gateway dispatcher share this one bound.
+# How long an act whose next step depends on its outcome looks for the supervisor's DURABLE
+# receipt: my own move, model switch and restart, and my human's click on a routing card. A note
+# or a start to another work never waits: it is answered as queued, and a refusal comes back
+# (``supervisor.steering``). Short by design: a busy supervisor is cured by a later read of the
+# same receipt, never by a longer wait. Structural, not a settings key.
 PROMOTE_CONFIRM_WAIT_SEC = 15.0
 
 
@@ -383,7 +385,7 @@ def get_post_task_evolution_budget_usd() -> float:
 
 # Share of a reviewer's USABLE window that CHANGE-CLASS governance may occupy
 # inline (`tools/governance_context.py` tiers 2 and 3 together): the handbook
-# chapters the change activates and, for a packet row, the architecture sections
+# sections the change activates and, for a packet row, the architecture sections
 # that name a touched file. The rest of both books arrives as navigation the
 # reviewer reads on demand, so a 272K-token governance corpus can never crowd
 # out the change itself. Structural, not a settings key.
@@ -414,12 +416,14 @@ def get_max_subagent_depth() -> int:
     )
 
 
-# Consciousness wake-ups. The interval between wakes is the MODEL's choice (``set_next_wakeup``),
-# clamped to [``get_bg_wakeup_min_sec``, ``get_bg_wakeup_max_sec``]; WAKE_DEFAULT_SEC is the interval
-# used when it has chosen none — 55 minutes, just under the default ``OUROBOROS_PROMPT_CACHE_TTL``
-# of 1 h, so the shared prefix is still warm on TTL-metered routes when the next wake lands. SSOT
-# for the alarm; ``consciousness.py`` adopts these readers in P2.
+# Consciousness wake-ups. The interval between wakes is the MODEL's choice (``set_next_wakeup``), never below
+# ``get_bg_wakeup_min_sec`` nor above the longest wait the owner gave, if any (``get_bg_wakeup_max_sec``);
+# WAKE_DEFAULT_SEC is the interval used when it has chosen none — 55 minutes, just under the default
+# ``OUROBOROS_PROMPT_CACHE_TTL`` of 1 h, so the shared prefix is still warm on TTL-metered routes when the next
+# wake lands. A wake that did not happen (it failed or was refused) is tried again within WAKE_RETRY_MAX_SEC,
+# however long a sleep was chosen. SSOT for the alarm; ``consciousness.py`` adopts these readers in P2.
 WAKE_DEFAULT_SEC = 3300
+WAKE_RETRY_MAX_SEC = 14400
 CONSCIOUSNESS_AUTONOMY_LEVELS = ("observe", "act", "full")
 # A DISPLAY reader of the usage store (heartbeat cost fields, the ``llm_usage`` budget
 # refresh, loop-thread budget pre-checks, ``/api/state``, the cost views) waits at most
@@ -462,11 +466,12 @@ def get_bg_wakeup_min_sec() -> int:
     return _clamped_number_setting("OUROBOROS_BG_WAKEUP_MIN", low=60, cast=int)
 
 
-def get_bg_wakeup_max_sec() -> int:
-    """Upper bound of the wake-up interval; never below the lower bound, so an inverted pair
-    collapses to a fixed interval instead of an empty range."""
-    return _clamped_number_setting(
-        "OUROBOROS_BG_WAKEUP_MAX", low=get_bg_wakeup_min_sec(), cast=int)
+def get_bg_wakeup_max_sec() -> Optional[int]:
+    """The owner's longest wait between wake-ups; ``None`` is no number, the mind's own choice (a typo reads finite,
+    ``settings_scales.optional_bound_value``). Never below the lower bound, so an inverted pair collapses to a
+    fixed interval instead of an empty range."""
+    value = optional_bound_value("OUROBOROS_BG_WAKEUP_MAX", runtime_setting("OUROBOROS_BG_WAKEUP_MAX"))
+    return None if value is None else max(get_bg_wakeup_min_sec(), value)
 
 
 HELPER_INPUT_RESERVE_KEY = "OUROBOROS_HELPER_INPUT_RESERVE_BYTES"

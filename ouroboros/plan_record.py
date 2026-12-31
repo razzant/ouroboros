@@ -15,8 +15,8 @@ One intention, one record, three kinds of fact the mind writes through ``plan_ta
 
 Everything else is derived here and never stored: the open objections (a fold over
 EACH SEAT'S OWN replies to stored revisions — an objection stands until the same seat
-lists it under ``withdrawn``; omission keeps it and flags ``not_adjudicated``; an
-unparseable reply changes nothing; a reading's reply is advice and moves no objection),
+lists it under ``withdrawn``; omission keeps it and flags ``not_adjudicated``; a reply
+whose object is broken withdraws nothing; a reading's reply is advice and moves no objection),
 who last saw which revision, the gate projection
 (``gate_projection``), the claims view (``acceptance_view``) and the review
 history the context views read (``record_history``). There is no cycle counter, no
@@ -40,7 +40,7 @@ import re
 from hashlib import sha256
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
 
-from ouroboros.review_execution_projection import plan_reply_model, plan_request_model
+from ouroboros.review_execution_projection import plan_reply_model, plan_request_model, seat_marks
 from ouroboros.store import StoreError
 from ouroboros.task_result_schema import require_writable_task_result_schema, stamp_task_result_schema
 from ouroboros.task_store import patch_document, read_document
@@ -196,44 +196,103 @@ def validate_record(value: Any) -> Dict[str, Any]:
 
 _REPLY_KEYS = ("prose", "objections", "withdrawn")
 _LONE_SURROGATE = re.compile(r"[\ud800-\udfff]")
+_REPLY_START = re.compile(r'\{\s*"(?:prose|objections|withdrawn)"\s*:')
+_OBJECTIONS = re.compile(r'"objections"\s*:')
+_FENCE_AND_BLANKS = "` \r\n\t"  # what may follow the reply object
+_UNSAID = re.compile(r"\A\s*# Answer\s|```\w*")  # around the reply object and no words of its author: the engine's heading, a fence
 
 
-def _reply_object(text: str) -> Optional[Dict[str, Any]]:
-    """The reply object in a participant's text: scanning every ``{``, the first JSON object
-    that carries at least one of ``prose`` / ``objections`` / ``withdrawn``. A quoted
-    ``done_when`` row, a fenced example or any other object in a preamble is not a reply;
-    nesting deeper than the decoder can follow is no object either, never a crash."""
-    raw = str(text or "")
-    decoder = json.JSONDecoder()
-    start = raw.find("{")
+def _reply_object(text: str) -> tuple[Optional[Dict[str, Any]], List[Dict[str, Any]], bool]:
+    """The reply object in a participant's text, the different ones that stand before it, and whether the participant
+    wrote any words around: scanning every ``{``, the last JSON object that carries at least one of ``prose`` /
+    ``objections`` / ``withdrawn`` (the contract: nothing after it). A quoted ``done_when`` row, a fenced example or
+    any other object is not a reply; nesting deeper than the decoder can follow is no object either, never a crash.
+    Once a reply object has broken, only one that ends the text is the reply: any other may be a quote inside it."""
+    raw, decoder = str(text or ""), json.JSONDecoder()
+    start, broken, found, around, read_to = raw.find("{"), False, [], "", 0
     while start >= 0:
         try:
-            value, _end = decoder.raw_decode(raw, start)
+            value, end = decoder.raw_decode(raw, start)
         except (ValueError, RecursionError):
-            value = None
+            value, end, broken = None, start, broken or bool(_REPLY_START.match(raw, start))
         if isinstance(value, dict) and any(key in value for key in _REPLY_KEYS):
-            return value
+            found.append(value)
+            around, read_to = around + raw[read_to:start], end
+            start = end - 1  # an object inside a reply is a part of it
         start = raw.find("{", start + 1)
-    return None
+    if not found or (broken and raw[read_to:].strip(_FENCE_AND_BLANKS)):
+        return None, [], False
+    return found[-1], [value for value in found if value != found[-1]], bool(_UNSAID.sub("", around + raw[read_to:]).strip())
 
 
-def _normalized_id(value: Any) -> str:
-    """An LLM-written id made addressable: whitespace trimmed and collapsed to ``_`` so the
-    same seat's later withdrawal of the same id matches; empty when nothing usable remains."""
-    text = "_".join(_as_text(value).split())
-    return text if _ID_RE.fullmatch(text) else ""
+def _own_id(value: Any) -> str:
+    """A participant's id for its objection as it wrote it, outer blanks off and inner ones one space: two ids it
+    wrote differently are two objections, in any alphabet; empty when it wrote none."""
+    return " ".join(_as_text(value).split())
 
 
 def parse_reply(text: str) -> tuple[Optional[Dict[str, Any]], str]:
     """A participant's reply → ``({prose, objections[{id,text}], withdrawn[{id,why}]}, "")``
-    or ``(None, error)``. A missing list is an empty list (an omitted ``withdrawn`` keeps
-    every objection). A malformed ITEM — not an object, no usable id, a body that is not
+    or ``(None, error)``: no reply object at all. One it began and broke is still read (``_damaged_reply``). Of
+    several different ones the host cannot tell the reply from a quote or a draft: everybody reads the whole text,
+    every objection in it stands (of one id the last wording) and nothing in it withdraws one. Words around the one
+    object reach everybody too, in the text as written; without any prose of its own it may be a quoted sample there,
+    and it withdraws nothing."""
+    raw = str(text or "")
+    payload, others, words = _reply_object(raw)
+    if others:  # before the last one is checked: a list it mistyped costs no objection that stands beside it
+        listed = [item for value in (*others, payload) if isinstance(value.get("objections"), list) for item in value["objections"]]
+        return _told_whole(raw, listed, ["withdrawn"], "the text holds several reply objects; read it")
+    reply, error = _read_reply(payload) if payload is not None else (
+        None, "no reply object found (no JSON object carrying prose, objections or withdrawn)")
+    if reply is None:
+        return _damaged_reply(raw, error)
+    if words:
+        if reply["withdrawn"] and not reply["prose"].strip():
+            reply.update(withdrawn=[], ignored=[*reply.get("ignored", []), {"key": "withdrawn", "index": "all", "id": "", "reason": (
+                "the object stands among other words and has none of its own; read them")}])
+        reply["prose"] = raw.encode("utf-8", "replace").decode("utf-8")
+    return reply, ""
+
+
+def _told_whole(raw: str, listed: Any, lost: List[str], reason: str) -> tuple[Dict[str, Any], str]:
+    """The text itself as the prose, the objections that stand, and what of the reply was not taken, with why."""
+    reply, _ = _read_reply({"prose": raw.encode("utf-8", "replace").decode("utf-8"), "objections": listed})
+    return {**reply, "ignored": [*reply.get("ignored", []), *(
+        {"key": key, "index": "all", "id": "", "reason": reason} for key in lost)]}, ""
+
+
+def _damaged_reply(text: str, error: str) -> tuple[Optional[Dict[str, Any]], str]:
+    """One bare quote in a long prose breaks the object around it. Everybody still reads the text, whole and as
+    written. Its objections stand when the text from their key to its end still reads as the rest of the object, so
+    a list the prose quotes raises nothing. Nothing in it withdraws an objection. ``ignored`` names what was not taken."""
+    raw = text.encode("utf-8", "replace").decode("utf-8")
+    if not (start := _REPLY_START.search(raw)):
+        return None, error
+    listed, lost = None, ["objections", "withdrawn"]
+    for key in _OBJECTIONS.finditer(raw, start.start()):
+        rest = "{" + raw[key.start():]
+        try:
+            value, end = json.JSONDecoder(strict=False).raw_decode(rest)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(value["objections"], (list, type(None))) and not rest[end:].strip(_FENCE_AND_BLANKS):
+            listed, lost = value["objections"], ["withdrawn"]
+            break
+    return _told_whole(raw, listed, lost, "the reply object is broken; read its text")
+
+
+def not_taken(reply: Any) -> List[str]:
+    """What a reply said and the record did not take, each with its reason."""
+    return [f"{i.get('key')}[{i.get('index')}]: {i.get('reason')}" for i in (reply or {}).get("ignored") or []]
+
+
+def _read_reply(payload: Mapping[str, Any]) -> tuple[Optional[Dict[str, Any]], str]:
+    """The reply object by its contract. A missing list is an empty list (an omitted ``withdrawn`` keeps
+    every objection). A malformed ITEM — not an object, no id, a body that is not
     text — is skipped and NAMED under ``ignored`` while the valid items act: one bad id never
     voids the withdrawal beside it. A list that is not a list, or prose that is not text, is
-    still an error for the whole reply. Ids are normalized (``_normalized_id``)."""
-    payload = _reply_object(text)
-    if payload is None:
-        return None, "no reply object found (no JSON object carrying prose, objections or withdrawn)"
+    an error for the whole object. An id stays its writer's (``_own_id``)."""
     prose = payload.get("prose", "")
     if prose is not None and not isinstance(prose, str):
         return None, "prose must be text"
@@ -253,11 +312,11 @@ def parse_reply(text: str) -> tuple[Optional[Dict[str, Any]], str]:
                 ignored.append({"key": key, "index": index, "id": "", "reason": "not an object"})
                 continue
             raw_id, body = _as_text(item.get("id")), item.get(text_key, "")
-            item_id = _normalized_id(raw_id)
+            item_id = _own_id(raw_id)
             if _LONE_SURROGATE.search(raw_id):
                 ignored.append({"key": key, "index": index, "id": "", "reason": "id is not valid Unicode text"})
             elif not item_id:
-                ignored.append({"key": key, "index": index, "id": raw_id, "reason": "no usable id"})
+                ignored.append({"key": key, "index": index, "id": raw_id, "reason": "no id"})
             elif body is not None and not isinstance(body, str):
                 ignored.append({"key": key, "index": index, "id": item_id, "reason": f"{text_key} must be text"})
             elif _LONE_SURROGATE.search(body or ""):
@@ -337,7 +396,7 @@ def open_objections(record: Mapping[str, Any], legacy: Optional[Mapping[str, Any
 
 def participant_views(record: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
     """Per seat: its last offered revision (the newest ask marked dispatched), the ask
-    it last answered, and its latest prose."""
+    it last answered, and its latest prose (``reply_ref`` names its exact source once ``_fit`` moved it out)."""
     views: Dict[str, Dict[str, Any]] = {}
     for ask in record.get("asks") or []:
         for participant in ask.get("participants") or []:
@@ -345,7 +404,7 @@ def participant_views(record: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
             view = views.setdefault(seat, {"seat_id": seat, "model": str(participant.get("model") or ""),
                                            "owner_marked": bool(participant.get("owner_marked")),
                                            "last_seen_revision": None, "last_seen_ask": "", "last_answered_ask": "",
-                                           "latest_prose": "", "status": ""})
+                                           "latest_prose": "", "prose_inline": True, "reply_ref": None, "status": ""})
             view["model"] = str(participant.get("model") or view["model"])
             view["request_model"] = plan_request_model(participant)
             view["status"] = str(participant.get("status") or "")
@@ -354,6 +413,7 @@ def participant_views(record: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
             if participant.get("status") == "answered" and isinstance(participant.get("reply"), dict):
                 view["last_answered_ask"] = str(ask.get("ask_id") or "")
                 view["latest_prose"] = str(participant["reply"].get("prose") or "")
+                view["prose_inline"], view["reply_ref"] = participant["reply"].get("prose_inline", True), participant.get("reply_ref")
                 view["reply_model"] = plan_reply_model(participant.get("route"), participant)
     return views
 
@@ -618,14 +678,14 @@ def read_view(record: Mapping[str, Any], legacy: Optional[Mapping[str, Any]] = N
                                                                "owner_marked", "status", "dispatched", "executions",
                                                                "not_dispatched_reason", "error", "parse_error",
                                                                "failure_code", "reported_cause", "reset_at", "unresolved",
-                                                               "room_delivery", "room_read_coverage")},
+                                                               "room_delivery", "room_read_coverage", "books_left_out")},
                                     "request_model": plan_request_model(p),
-                                    "awaits_dispatch": awaits_dispatch(p),
+                                    "awaits_dispatch": awaits_dispatch(p), **seat_marks(p),
                                     **({HELD_BEFORE_SEND: True, "repeats_choice": (p.get("superseded_operation_ids") or [None])[-1]}
                                        if recorded_send_hold(p) else {}),
                                     **({"settlement_deferred": True} if p.get("settlement_deferred") else {}),
                                     **({"earlier_report_hint": hint} if (hint := earlier_report_hint(p)) else {}),
-                                    "ignored_items": len((p.get("reply") or {}).get("ignored") or []) if isinstance(p.get("reply"), dict) else 0}
+                                    "ignored_items": not_taken(p.get("reply"))}
                                    for p in a.get("participants") or []],
                   "record_id": a.get("record_id")} for a in record.get("asks") or []],
         "participants": views,
@@ -950,10 +1010,22 @@ def participant_patch(participant: Mapping[str, Any], facts: Mapping[str, Any]) 
     room = _paged_room(participant, facts.get("prompt_paged"))
     same_operation = bool(facts.get("operation_id")) and facts["operation_id"] == participant.get("operation_id")
     room_observation = {"prompt_paged": True, **room} if room and same_operation else {}
+    pending = facts.get("status") == "pending"
+    if "cost" in facts and (not pending or facts.get("delivery_only")):
+        from ouroboros.review_session_usage import plan_seat_cash
+
+        cash = plan_seat_cash(facts, route=str(participant.get("route") or ""),
+                              model=plan_request_model(participant), prior=participant)
+        facts = {**facts, "cost": cash["cost_usd"], "cost_kind": cash["cost_kind"],
+                 "cost_incomplete": cash["cost_usd"] is None and facts.get("cost_incomplete") is True}
     if facts.get("delivery_only"):
         if not same_operation or participant["status"] != "pending":
             return {}
         if run := facts.get("delegated_run_id"):
+            if not observes_bound_run(participant, run):
+                return {}
+            room_observation.update({k: facts[k] for k in ("cost", "cost_kind", "cost_incomplete")
+                                     if k in facts and (k not in participant or facts[k] != participant[k])})
             if unbound_choice(participant) and not (participant.get("delegated_run_id") or participant.get("settlement_deferred")):
                 return {**room_observation, "delegated_run_id": run, "operation_state": "in_flight",
                         "late_result_pending": True, "unresolved": False, "error": "", "failure_code": ""}
@@ -965,7 +1037,6 @@ def participant_patch(participant: Mapping[str, Any], facts: Mapping[str, Any]) 
         return room_observation
     if room:
         facts = {**facts, **room}
-    pending = facts.get("status") == "pending"
     if pending or facts.get("continuation_return_lost"):
         from ouroboros.review_seat_outcome import UNREAD_OUTCOME
 
@@ -989,13 +1060,6 @@ def participant_patch(participant: Mapping[str, Any], facts: Mapping[str, Any]) 
         facts = {**facts, **{key: participant[key] for key in ("http_status", "transport_status")
                             if participant.get(key) and not facts.get(key)}}
     if not pending:
-        from ouroboros.review_session_usage import plan_seat_cash
-
-        if "cost" in facts:
-            cash = plan_seat_cash(facts, route=str(participant.get("route") or ""),
-                                  model=plan_request_model(participant), prior=participant)
-            facts = {**facts, "cost": cash["cost_usd"], "cost_kind": cash["cost_kind"],
-                     "cost_incomplete": cash["cost_usd"] is None and facts.get("cost_incomplete") is True}
         return {**facts, "settlement_deferred": False} if participant.get("settlement_deferred") else facts
     observed = {k: v for k, v in facts.items() if v or k not in _PARTICIPANT_ADDRESS}
     return observed if any(participant.get(k) != v for k, v in observed.items()) else {}
@@ -1030,7 +1094,8 @@ def update_participant(root: Any, task_id: str, *, ask_id: str, seat_id: str, fa
         if (ref := updates.get("reply_ref")) and ref == participant.get("reply_ref"):
             updates = {k: v for k, v in updates.items() if k != "answered_at"}  # one acceptance date for the same source
         accepted = bool(on_reply is not None and participant["status"] == "pending" and updates.get("reply_ref"))
-        participant.update(copy.deepcopy(dict(updates)))
+        # cost_unread qualifies this observation only. The row keeps the resulting price and kind.
+        participant.update(copy.deepcopy({key: value for key, value in updates.items() if key != "cost_unread"}))
         _ask_panel_outcomes(ask)
         return record
 
@@ -1048,7 +1113,7 @@ _STOPPED_FACT_KEYS = ("reply", "parse_error", "error", "failure_code", "reset_at
                       "model", "resolved_model", "reported_model", "execution", "executions", "prompt_ref", "operation_state",
                       "applied_profile", "auth_route_receipt", "profile_continuity_receipt", "room_read_coverage",
                       "host_file_read_attestation", "capability_delta", "continuation_return_lost", "settlement_deferred",
-                      "review_turn_id", "review_thread_receipt", HELD_BEFORE_SEND)
+                      "review_turn_id", "review_thread_receipt", "ledger_owed", HELD_BEFORE_SEND)
 
 
 def reopen_participant(root: Any, task_id: str, *, ask_id: str, seat_id: str, supersedes: str,
@@ -1166,10 +1231,10 @@ def release_ask_completion(root: Any, task_id: str, ask_id: str, retry_key: str 
     _update_plan_record(root, task_id, release)
 
 
-def collection_pending(value: Any) -> bool:
-    """Body-only collection selector, not a plan verdict or a loose-reader proof.
-    Unknown record/participant shapes stay selectable. No sources or liveness are
-    read here: the collector validates the record and checks its task's end."""
+def reply_pending(value: Any) -> bool:
+    """A seat's reply may still arrive: what holds an ended task's drive and reviewer threads.
+    Unknown record/participant shapes count. Body-only, not a plan verdict or a loose-reader
+    proof: no sources or liveness are read here."""
     if value is None or value == {}:
         return False
     if not isinstance(value, dict) or value.get("schema_version") != PLAN_RECORD_VERSION:
@@ -1182,9 +1247,23 @@ def collection_pending(value: Any) -> bool:
     )
 
 
+def collection_pending(value: Any) -> bool:
+    """Body-only collection selector: a reply still pending, or a revision owed to the intention ledger
+    (``ledger_owed``). That debt alone holds no resource: its repair needs only this row, and a ledger
+    without the ask's record may never take it. The collector validates the record and checks its task's end."""
+    return reply_pending(value) or any(owed_participants(value or {}))
+
+
 def pending_participants(record: Mapping[str, Any]) -> Iterable[tuple[Dict[str, Any], Dict[str, Any]]]:
     """``(ask, participant)`` pairs still pending, oldest first."""
     for ask in record.get("asks") or []:
         for participant in ask.get("participants") or []:
             if participant.get("status") == "pending":
                 yield ask, participant
+
+
+def owed_participants(record: Mapping[str, Any]) -> Iterable[tuple[Dict[str, Any], Dict[str, Any]]]:
+    """``(ask, participant)`` pairs a free collection still has work for, oldest first: a pending seat, or a settled one
+    whose outcome the intention ledger refused (``ledger_owed``)."""
+    return ((ask, p) for ask in record.get("asks") or [] for p in ask.get("participants") or []
+            if p.get("status") == "pending" or p.get("ledger_owed"))

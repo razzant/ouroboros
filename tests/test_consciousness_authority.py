@@ -14,6 +14,7 @@ tool (В12); a Full-level campaign stays inside the consciousness tree.
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import types
 
@@ -221,6 +222,8 @@ def test_act_and_observe_cannot_touch_the_repo_in_any_install_mode(subtests, tmp
                     result = reg.execute(tool_name, dict(args))
                     expected = "RESOURCE_CONSTRAINT_BLOCKED" if level == "observe" and tool_name != "commit_reviewed" else "LIGHT_MODE_BLOCKED"
                     assert expected in result, (mode, level, tool_name, result[:300])
+                    if (level, tool_name) == ("act", "write_file"):  # no installation mode would let it through
+                        assert "holds it to light in every installation mode" in result and "Switch to" not in result, result
                     assert not (tmp_path / "repo" / "x.py").exists()
                     assert (tmp_path / "repo" / "README.md").read_text(encoding="utf-8") == "ok\n"
 
@@ -237,36 +240,93 @@ def test_full_follows_the_install_mode(tmp_path, monkeypatch, mode):
 def test_full_in_a_light_install_is_still_light(tmp_path, monkeypatch):
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "light")
     reg = _registry(tmp_path, _wake_task("full")["metadata"])
-    assert "LIGHT_MODE_BLOCKED" in reg.execute("write_file", {"path": "README.md", "content": "x"})
+    refused = reg.execute("write_file", {"path": "README.md", "content": "x"})
+    assert "LIGHT_MODE_BLOCKED" in refused and "Switch to advanced/pro only for reviewed" in refused, refused
 
 
-@pytest.mark.parametrize(("level", "expected"), [("act", "LIGHT_MODE_BLOCKED"),
-                                                 ("observe", "RESOURCE_CONSTRAINT_BLOCKED")])
-def test_a_repo_path_reached_through_user_files_is_still_light_blocked(tmp_path, monkeypatch, level, expected):
-    """The P3 residual: a cyber_pro install resolves ``user_files`` to a base that
-    CONTAINS the repo, so the ROOT NAME alone cannot decide the light gate — the
-    resolved target must. A light-capped wake writing a repository path under
-    that root is refused; Observe never reaches the gate (the tool is withheld)."""
+def _change(tool, path):
+    """One call of a writing tool that turns the line ``held`` of a ``user_files`` target into ``taken``."""
+    return {"write_file": {"path": path, "content": "taken\n"},
+            "edit_text": {"path": path, "old_str": "held", "new_str": "taken"},
+            "edit_batch": {"edits": [{"path": path, "old_str": "held", "new_str": "taken"}]},
+            "apply_patch": {"patch": f"*** Update File: {path}\n-held\n+taken\n"}}[tool]
+
+
+@pytest.mark.parametrize("level", ["act", "full"])
+def test_the_acts_limit_holds_for_every_file_tool(tmp_path, monkeypatch, level):
+    """A cyber_pro install resolves ``user_files`` to a base that CONTAINS the repository and the data drive, so the
+    ROOT NAME alone cannot decide: at Acts settings, memory and state were one ordinary file write away. The resolved
+    target decides, in any letter case and under any name of the settings file. Full writes them all, and a file of
+    the person's stays writable at both."""
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
     monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(tmp_path))
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *args, **kwargs: (True, ""))
+    settings = tmp_path / "elsewhere" / "settings.json"  # outside the data drive: its identity decides, not its folder
+    monkeypatch.setattr("ouroboros.config.SETTINGS_PATH", settings)
     reg = _registry(tmp_path, _wake_task(level)["metadata"])
-    target = tmp_path / "repo" / "x.py"
-    result = reg.execute("write_file", {"root": "user_files", "path": "repo/x.py", "content": "print(1)\n"})
-    assert expected in result, (level, result[:300])
-    assert not target.exists()
-    if level == "act":
-        # The same root still writes a genuine user file outside the repo (an ordinary user_files write skips the check).
-        assert "OK: wrote" in reg.execute(
-            "write_file", {"root": "user_files", "path": "notes.txt", "content": "kept\n"})
+    own = ["repo/x.py", "drive/settings.json", "drive/memory/identity.md", "drive/state/skills/demo/grants.json",
+           "elsewhere/settings.json"]
+    for rel in (*own, "notes.txt"):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text("held\n", encoding="utf-8")
+    os.link(settings, tmp_path / "linked.json")
+    own.append("linked.json")
+    if (tmp_path / "REPO" / "x.py").exists():  # one file under another letter case
+        own.append("REPO/x.py")
+    for tool in ("write_file", "edit_text", "edit_batch", "apply_patch"):
+        for rel in (*own, "notes.txt"):
+            result = reg.execute(tool, {"root": "user_files", **_change(tool, rel)})
+            taken = (tmp_path / rel).read_text(encoding="utf-8") == "taken\n"
+            assert taken is (level == "full" or rel == "notes.txt"), (tool, rel, result[:300])
+            assert taken or "BLOCKED" in result, (tool, rel, result[:300])
+            (tmp_path / rel).write_text("held\n", encoding="utf-8")
 
 
-def test_full_may_still_write_a_repo_path_through_user_files(tmp_path, monkeypatch):
+def test_the_acts_limit_is_the_light_installs_own_answer(tmp_path, monkeypatch):
+    """The write rule reads one mode, the running work's: at Acts on Cyber Pro it gives, for each of its reasons, the
+    very words a Light install gives, and at Full none of them."""
+    from ouroboros.tool_access import build_resolved_resource_binding
+    from ouroboros.tools.core_secret_paths import write_block_reason
+
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(tmp_path))
+    settings = tmp_path / "drive" / "settings.json"
+    monkeypatch.setattr("ouroboros.config.SETTINGS_PATH", settings)
+    ctx = _registry(tmp_path)._ctx
+    for name in ("external/demo", "native/seeded"):
+        (tmp_path / "drive" / "skills" / name).mkdir(parents=True)
+    (tmp_path / "drive" / "skills" / "native" / "seeded" / ".seed-origin").write_text("{}", encoding="utf-8")
+
+    def reason(mode, level, binding, path):
+        monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", mode)
+        ctx.task_metadata = _wake_task(level)["metadata"] if level else {}
+        return write_block_reason(ctx, binding, path)
+
+    for root, path in (("runtime_data", "state/skills/demo/grants.json"),
+                       ("runtime_data", "state/peer_links.json"), ("runtime_data", "projects/p1/facts.json"),
+                       ("runtime_data", "state/workspace_executor_processes/p.json"),
+                       ("runtime_data", "skills/external/demo/.clawhub.json"),
+                       ("runtime_data", "skills/native/seeded/plugin.py"), ("artifact_store", ".artifact_manifest.json"),
+                       ("system_repo", "BIBLE.md")):
+        monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
+        ctx.task_metadata = {}
+        binding = build_resolved_resource_binding(ctx, root=root, operation="write", path=path)
+        light = reason("light", "", binding, path)
+        assert light and reason("cyber_pro", "act", binding, path) == light, (root, path, light)
+        assert reason("cyber_pro", "full", binding, path) == "" == reason("cyber_pro", "", binding, path), (root, path)
+    binding = build_resolved_resource_binding(ctx, root="runtime_data", operation="write", path="settings.json")
+    assert "/api/settings" in reason("light", "", binding, "settings.json")
+    capped = reason("cyber_pro", "act", binding, "settings.json")
+    assert capped and "/api/settings" not in capped, capped  # that route does not ask this work's limit
+    assert reason("cyber_pro", "full", binding, "settings.json") == ""
+
+
+def test_observe_writes_no_repo_path_through_user_files(tmp_path, monkeypatch):
+    """Observe never reaches the gate: the tool is withheld on this root."""
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
     monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(tmp_path))
-    reg = _registry(tmp_path, _wake_task("full")["metadata"])
-    assert "LIGHT_MODE_BLOCKED" not in reg.execute(
-        "write_file", {"root": "user_files", "path": "repo/x.py", "content": "print(1)\n"})
-    assert (tmp_path / "repo" / "x.py").read_text(encoding="utf-8") == "print(1)\n"
+    reg = _registry(tmp_path, _wake_task("observe")["metadata"])
+    result = reg.execute("write_file", {"root": "user_files", "path": "repo/x.py", "content": "print(1)\n"})
+    assert "RESOURCE_CONSTRAINT_BLOCKED" in result and not (tmp_path / "repo" / "x.py").exists(), result[:300]
 
 
 def test_act_keeps_the_light_positive_paths(tmp_path, monkeypatch):
@@ -336,14 +396,14 @@ def test_tell_from_a_wake_carries_context_without_owner_authority(tmp_path, monk
     from ouroboros.tools import control_relay, control_routing
 
     sent = []
-    monkeypatch.setattr(control_routing, "_emit_and_wait_for_routing",
-                        lambda ctx, event: (sent.append(event) or "confirmed", {"status": "delivered"}))
+    monkeypatch.setattr(control_routing, "send_act",
+                        lambda ctx, event, **_kw: sent.append(event) or {"status": "queued"})
     ctx = types.SimpleNamespace(
         pending_events=[], event_queue=None, current_chat_id=1, drive_root=tmp_path,
         task_id="wake-1", is_direct_chat=True, last_owner_delivery=None,
         task_metadata=dict(_wake_task("act")["metadata"]),
     )
-    assert "Message written" in control_relay._tell_task(ctx, task_id="r-1", note="please also check X")
+    assert "Queued for" in control_relay._tell_task(ctx, task_id="r-1", note="please also check X")
     assert sent[0]["issuer"] == {"kind": "task", "task_id": "wake-1", "root_task_id": "wake-1"}
     assert sent[0]["message"] == "please also check X" and sent[0]["quotes"] == []
     assert sent[0]["type"] == "steer_task"
@@ -396,7 +456,7 @@ def test_promote_from_a_wake_mints_a_consciousness_root_through_the_real_admissi
             put_nowait=lambda event: (captured.update(event), _handle_promote_chat_to_task(event, supervisor))),
     )
     out = _start_task(ctx, "audit the logs", title="Log audit", workspace="none")
-    assert out.startswith("OK: task"), out
+    assert out.startswith("Queued to start: separate task"), out
     # The event carries the origin by value and nothing the wake asked for is stripped.
     assert captured["initiator"] == "consciousness" and captured["consciousness_autonomy"] == "act"
     assert captured["usage_category"] == "consciousness_task" and captured["workspace"] == "none"
@@ -764,7 +824,7 @@ def test_campaign_keeps_the_origin_and_its_cycle_tasks_inherit_it(tmp_path, monk
     queue.enqueue_evolution_task_if_needed()
     assert pending == [] and state.load_state()["evolution_cycle"] == 1
     paused = evolution_lifecycle._read_evolution_campaign()
-    assert paused["status"] == "paused" and paused["pause_reason"] == "admission_refused:consciousness_allowance_exhausted"
+    assert paused["status"] == "paused" and paused["pause_reason"] == "consciousness_allowance_exhausted"
     assert len(sent) == 1 and sent[0] == "Evolution is paused: its next cycle was not admitted."  # the code: its notice
     assert not state.load_state().get("evolution_mode_enabled")
 
@@ -805,10 +865,10 @@ def test_the_owners_start_adopts_a_paused_consciousness_campaign(tmp_path):
     queue.init(tmp_path)
     origin = {"initiator": "consciousness", "usage_category": "consciousness_task", "consciousness_autonomy": "full"}
     campaign = evolution_lifecycle.start_evolution_campaign("Improve", source="agent_tool", origin=origin)
-    campaign["status"], campaign["pause_reason"] = "paused", "admission_refused:consciousness_allowance_exhausted"
+    campaign.update(status="paused", pause_reason="consciousness_allowance_exhausted", pause_detail="")
     assert evolution_lifecycle._write_evolution_campaign(campaign) is True
     adopted = evolution_lifecycle.start_evolution_campaign("", source="owner_chat")
-    assert adopted["status"] == "active" and adopted["adopted_by_owner_at"] and "pause_reason" not in adopted
+    assert adopted["status"] == "active" and adopted["adopted_by_owner_at"] and not {"pause_reason", "pause_detail"} & set(adopted)
     assert not any(key in adopted for key in origin)
     assert ca.consciousness_origin_metadata(adopted) == {"work_kind": "owner"}
     # The function's own default source is the owner too (grok round 4).

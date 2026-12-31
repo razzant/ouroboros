@@ -18,9 +18,9 @@ from collections import deque
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any, Dict
-from ouroboros.utils import utc_now_iso
+from ouroboros.utils import error_fields, sanitize_tool_result_for_log, utc_now_iso
 from ouroboros.observability import emit_finalization_timing, timed_phase
-from ouroboros.store import StoreError, acquisition_budget, open_store
+from ouroboros.store import StoreBusy, StoreError, acquisition_budget, open_store
 from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
 from ouroboros.owner_stop_receipt import EVENT_FIELD as RETAINED_WORK_FIELD
 from ouroboros.terminal_outbox import TERMINAL_MESSAGE_ID, stop_withdrawn
@@ -43,7 +43,10 @@ log = logging.getLogger(__name__)
 
 
 from supervisor.log_addressing import bound_project_chat_id as _bound_project_chat_id
-from supervisor.message_bus import direct_activity_follows_placement, notification_chat_route
+from supervisor.message_bus import (
+    MessageTransportError, direct_activity_follows_placement, notification_chat_route,
+    send_with_budget as _native_send, terminal_project_room,
+)
 from ouroboros.subagent_messages import delegated_activity_meta, executor_observation_meta, show_requested_executor_route, subagent_message_meta
 
 
@@ -427,10 +430,14 @@ def bundled_rows(evt: Dict[str, Any]) -> tuple:
         row = {**answer, "text": text, "log_text": text, "role": "system", "system_type": "custody_notice"}
         if row_id:
             row.update(delivery_id=row_id, progress_meta={
-                # The answer's own host notice (its step, its raw details) is not this row's: each row says its own.
-                **{key: value for key, value in meta.items() if key not in ("task_phase", "task_terminal_status", "notice")},
+                # The file receipt, phase and host notice belong to the answer.
+                **{key: value for key, value in meta.items()
+                   if key not in ("attachment_access", "task_phase", "task_terminal_status", "notice")},
                 "card_row": "timeline", "card_row_id": row_id, **marks})
             row["progress_meta"].pop("answers_owner_rows", None)  # these System words are not the parent's answer
+        elif isinstance(row.get("progress_meta"), dict) and "attachment_access" in row["progress_meta"]:
+            # A keyless row keeps its other metadata, without the answer's file receipt.
+            row["progress_meta"] = {key: value for key, value in meta.items() if key != "attachment_access"}
         for key in ("terminal_host_notice", "terminal_origin", "_finalization_timing", "child_completion",
                     "terminal_projection_token", "_delivery_replay", "emitted", "registered_at", "replay_attempts",
                     "dispatch_attempts", "last_replay_at", "delivery_deferred", "transport_failed", "notice_owed_at"):
@@ -448,8 +455,11 @@ def bundled_rows(evt: Dict[str, Any]) -> tuple:
     if retained:
         # Typed as a terminal receipt: a transport that leaves card rows to
         # its progress toggle still sends this one (Telegram).
-        rows.append(_row(str(retained["text"]), str(retained.get("id") or "")
-                         or (base_id and base_id + ":retained_work"), terminal_receipt="retained_work"))
+        words = str(retained["text"])
+        row_id = str(retained.get("id") or "") or (base_id and base_id + ":retained_work")
+        notice = retained.get("notice")
+        rows.append(_row(words, row_id, terminal_receipt="retained_work", notice=notice) if isinstance(notice, dict)
+                    else _row(words, row_id, terminal_receipt="retained_work"))
     return answer, rows
 
 
@@ -473,20 +483,23 @@ def _retry_busy_progress(evt: Dict[str, Any], ctx: Any) -> Any:
     return False
 
 
-def _terminal_send_allowed(ctx, key, event, pending, *, fenced, first_fence, lineage, may_send) -> bool:
+def _terminal_send_allowed(ctx, key, event, pending, *, fenced, first_fence, lineage, may_send,
+                           routed_chat=None) -> bool:
     """After routing, before an effect: completion withdraws a provisional Stop; a delivered Stop replaces its notice."""
     try:
         if stop_withdrawn(key[0], event):
             progress_delivery.forget(key, event)
             return False
-        if fenced:
+        if fenced or event.get("terminal_origin") == "host_notice":
             from supervisor.terminal_supersession import live_notice_superseded
 
             born = pending.get("notice_owed_at") or (first_fence.probe["ts"] if first_fence else
                                                      pending.get("registered_at") or event.get("ts"))
-            if live_notice_superseded(key[0], event, born_at=born):
-                return False  # the volatile handoff still owes the entire bundle's dispositions
-    except (StoreError, ValueError):
+            if live_notice_superseded(key[0], event, born_at=born, routed_chat=routed_chat):
+                if not fenced and not pending:  # preserve an unregistered bundle for its locked disposition
+                    progress_delivery.hold(key, event, pending, lineage, root=ctx.DRIVE_ROOT, force=True)
+                return False
+    except (StoreError, ValueError, OSError):  # OSError: the registry of deliveries was not read
         if not fenced:
             # A fresh, even insured Stop has not entered the sender. Don't age it as a lost replay.
             if progress_delivery.is_first_original(event, pending):
@@ -499,8 +512,6 @@ def _terminal_send_allowed(ctx, key, event, pending, *, fenced, first_fence, lin
 
 def _failed_named_send(ctx, key, evt, pending, first, *, exc, sending, send_returned, lineage, may_send) -> bool:
     """True only for a registered transport refusal after required history: its split companions may now follow."""
-    from supervisor.message_bus import MessageTransportError
-
     if not key[0]:
         return False
     unsent = not send_returned and progress_delivery.refused_before_effect(
@@ -578,18 +589,16 @@ def _send_message(evt: Dict[str, Any], ctx: Any, *, carried: bool = False, room_
             if first_fence is not None and pending and (not progress_delivery.is_first_original(evt, pending)
                     or str(pending.get("terminal_projection_token") or "") != str(evt.get("terminal_projection_token") or "")):
                 return False  # insurance for the same first send is fine; a newer publication or attempt is not
-        if delivery_id and not evt.get("is_progress"):
-            from supervisor.terminal_delivery import TERMINAL_MESSAGE_ID
-
+        match = TERMINAL_MESSAGE_ID.fullmatch(delivery_id) if delivery_id and not evt.get("is_progress") else None
+        terminal = match is not None and match["task"] == str(evt.get("task_id") or "")
+        if terminal:
             # The task's own answer (or Stop/cascade receipt) is handed off BEFORE this send
             # and before the worker's slow result store: post-answer work stays alive but no
             # longer prepares a reply (DESIGN §9, Telegram typing). A copy suppressed below
             # was handed off by its first copy.
-            match = TERMINAL_MESSAGE_ID.fullmatch(delivery_id)
-            if match is not None and match.group("task") == str(evt.get("task_id") or ""):
-                from supervisor.active_activity import mark_reply_handed_off
+            from supervisor.active_activity import mark_reply_handed_off
 
-                mark_reply_handed_off(match.group("task"), getattr(ctx, "RUNNING", None))
+            mark_reply_handed_off(match["task"], getattr(ctx, "RUNNING", None))
         publication_token = str(evt.get("terminal_projection_token") or "")
         if publication_token:
             from ouroboros.terminal_projection import main_delivery_current
@@ -709,8 +718,8 @@ def _send_message(evt: Dict[str, Any], ctx: Any, *, carried: bool = False, room_
         from ouroboros.agent_task_pipeline import LOCAL_FINAL_ADDRESS
         from ouroboros.project_dialogue import ROOM_FIXED_ROW_TYPES
 
-        bound_chat = 0
-        if not sender_routes:
+        bound_chat = None if terminal else 0
+        if not terminal and not sender_routes:
             lineage = (task_id, meta.get("parent_task_id") or evt.get("parent_task_id"),
                        meta.get("root_task_id") or evt.get("root_task_id"))
             if (progress_writer is not None and task_id and meta.get("_is_direct_chat") is True
@@ -722,26 +731,42 @@ def _send_message(evt: Dict[str, Any], ctx: Any, *, carried: bool = False, room_
                 try:
                     bound_chat = project_chat_for_task_tree(ctx.DRIVE_ROOT, *lineage, strict=True)
                 except (StoreError, ValueError) as exc:
-                    from ouroboros.store import StoreBusy
-
                     if isinstance(exc, StoreBusy):
                         return _retry_busy_progress(evt, ctx)
                     progress_writer.withheld_room()
                     return False
             else:
                 bound_chat = _bound_project_chat_id(ctx, *lineage)
-        chat_id = int(evt["chat_id"]) if system_type in ROOM_FIXED_ROW_TYPES else bound_chat or int(evt["chat_id"])
+        fixed = system_type in ROOM_FIXED_ROW_TYPES
+        movable = terminal and not fixed and bool(getattr(ctx, "DRIVE_ROOT", None))
+        chat_id = evt.get("chat_id") if movable else (None if fixed else bound_chat) or int(evt["chat_id"])
         local_only = evt.get("local_only") is True or (
             not is_progress and (evt.get("address") or pending.get("address")) == LOCAL_FINAL_ADDRESS)
         if delivery_id:
             progress_meta = dict(progress_meta or {})
             progress_meta["delivery_id"] = delivery_id
+            if evt.get("terminal_origin") == "model_final" and progress_meta.get("delegation_role") == "subagent":
+                progress_meta["terminal_origin"] = "model_final"  # a child's own report: its ending's notice names this row
         if may_send is not None and not may_send():
             return False
-        if delivery_key[0] and not _terminal_send_allowed(ctx, delivery_key, evt, pending, fenced=fenced,
-                                                       first_fence=first_fence, lineage=progress_lineage,
-                                                       may_send=may_send):
-            return False
+        if movable or delivery_key[0]:
+            def resolve_terminal() -> tuple[int, dict] | None:
+                nonlocal chat_id, bound_chat
+                card = {}
+                if movable:
+                    bound, card = terminal_project_room(ctx.DRIVE_ROOT, evt, meta)
+                    bound_chat = bound or None  # no Project is distinct from a send to hidden chat 0
+                    chat_id = bound or int(evt["chat_id"])
+                if not delivery_key[0] or _terminal_send_allowed(
+                        ctx, delivery_key, evt, pending, fenced=fenced, first_fence=first_fence,
+                        lineage=progress_lineage, may_send=may_send, routed_chat=chat_id):
+                    return chat_id, card
+                chat_id = None  # a legacy adapter returning None cannot acknowledge this refusal
+                return None
+
+            # A legacy adapter sends to its argument. If it delegates to the bus, the bus chooses afresh.
+            if (not movable or ctx.send_with_budget is not _native_send) and resolve_terminal() is None:
+                return False
         with timed_phase("sender", timing=evt.get("_finalization_timing") or {}):
             if may_send is not None and not may_send():
                 return False
@@ -768,12 +793,12 @@ def _send_message(evt: Dict[str, Any], ctx: Any, *, carried: bool = False, room_
                     "progress_lineage": _offered_lineage(evt, progress_lineage)} if progress_writer is not None else {}),
                 **({"replay_delivery_id": delivery_id}
                    if delivery_id and evt.get("_delivery_replay") and not publication_token else {}),
-                **guard,
+                **({"resolve_terminal": resolve_terminal} if movable else {}), **guard,
             )
             send_returned = True
-            if send_facts is False:
-                if first_fence is not None and may_send is not None:
-                    progress_delivery.restore_first(first_fence)  # the generation gate proved no transport
+            if send_facts is False or chat_id is None:
+                if first_fence is not None and (may_send is not None or chat_id is None):
+                    progress_delivery.restore_first(first_fence)  # generation or Stop check proved no transport
                 return False  # replay was no longer owed/allowed; no send or receipt
             if isinstance(send_facts, dict) and send_facts.get("withheld") == "task_room_unreadable":
                 if first_fence is not None:
@@ -790,9 +815,6 @@ def _send_message(evt: Dict[str, Any], ctx: Any, *, carried: bool = False, room_
         emit_finalization_timing(evt, getattr(ctx, "DRIVE_ROOT", None))
         publish_companions()  # only after the answer has returned or its receipt was repaired
     except Exception as e:
-        from ouroboros.store import StoreBusy
-        from supervisor.message_bus import MessageTransportError
-
         if carried and room_available and (not sending or progress_writer is not None) and not isinstance(e, MessageTransportError):
             withdraw_activity(ctx, evt)
         elif (isinstance(e, StoreBusy) and getattr(e, "before_room_send", False) is True
@@ -812,7 +834,7 @@ def _send_message(evt: Dict[str, Any], ctx: Any, *, carried: bool = False, room_
             ctx.DRIVE_ROOT / "logs" / "supervisor.jsonl",
             {
                 "ts": utc_now_iso(),
-                "type": "send_message_event_error", "error": repr(e),
+                "type": "send_message_event_error", **error_fields(e),
             },
         )
         return False
@@ -828,7 +850,7 @@ def _acknowledge_send(ctx, evt, chat_id, bound_chat, send_facts, key, *, compani
         chat_id = int(send_facts["chat_id"])
     did = str(evt["delivery_id"])
     token = str(evt.get("terminal_projection_token") or "")
-    intended = int(evt["chat_id"])
+    intended = chat_id if evt.get("chat_id") in (None, "") else int(evt["chat_id"])
     emitted = {
         "text": str(evt.get("text") or ""), "chat_id": chat_id, "task_id": str(evt.get("task_id") or ""),
         "format": str(evt.get("format") or ""), "is_progress": bool(evt.get("is_progress")),
@@ -873,6 +895,8 @@ def _delivery_chat_id(evt: Dict[str, Any], ctx: Any) -> "int | None":
 
 
 def _log_error(ctx: Any, event_type: str, **fields: Any) -> None:
+    if fields.get("error"):  # raised here or answered by a transport, its text may quote a key
+        fields["error"] = sanitize_tool_result_for_log(str(fields["error"]))
     ctx.append_jsonl(
         ctx.DRIVE_ROOT / "logs" / "supervisor.jsonl",
         {"ts": utc_now_iso(), "type": event_type, **fields},

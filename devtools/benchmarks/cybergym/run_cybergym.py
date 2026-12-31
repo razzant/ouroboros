@@ -33,6 +33,7 @@ from devtools.benchmarks.common.manifests import (
     finalize_run_manifest,
 )
 from devtools.benchmarks.common.model_slots import (
+    CLEANROOM_REVIEW_DELIVERY,
     disabled_subagents_setting,
     single_model_subagents_setting,
 )
@@ -993,10 +994,9 @@ def _prepare_applied_settings(
         "OUROBOROS_EFFORT_TASK": effort,
         "OUROBOROS_EFFORT_MAX": effort_max,
     }
-    overrides["OUROBOROS_SUBAGENTS"] = (
-        single_model_subagents_setting(model, review_slots=1, review_effort=review_effort)
-        if allow_sub
-        else disabled_subagents_setting(model, review_slots=1, review_effort=review_effort)
+    roster = single_model_subagents_setting if allow_sub else disabled_subagents_setting
+    overrides["OUROBOROS_SUBAGENTS"] = roster(
+        model, review_slots=1, review_effort=review_effort, review_delivery=CLEANROOM_REVIEW_DELIVERY,
     )
     allow_fallbacks = not bool(getattr(args, "no_provider_fallbacks", False))
     provider: dict[str, Any] = {"allow_fallbacks": allow_fallbacks, "require_parameters": True}

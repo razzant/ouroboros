@@ -162,7 +162,8 @@ class TestAliasProducerFanOutSweep:
     physical usage-ledger rows, llm/usage observability events (converted to
     the honest name at the /api/logs projection boundary on replay),
     review/evidence receipt schemas, evolution checkpoint records, custody
-    settlement events, reflection/consciousness records. ``outcomes.py``
+    settlement events, reflection/consciousness records, and the PluginAPI
+    ``ask_model`` answer (a plugin contract of its own). ``outcomes.py``
     (loop-outcome usage snapshot) and the subagent envelope are deliberately
     GONE from this list (fix-round-2), and the evolution campaign HISTORY
     row producer is gone since fix-round-3 (it reaches /api/state, so it
@@ -185,13 +186,14 @@ class TestAliasProducerFanOutSweep:
         ("ouroboros/openrouter_cost.py", "cost_usd", "parse_generation_receipt"): ("private provider-price receipt, never a gateway cost projection", 1),
         ("ouroboros/terminal_cost_reconciliation.py", "cost_usd", "reconcile_abandoned_usage"): ("existing ledger settlement call for the original recovered model operation", 1),
         ("ouroboros/usage_accounting.py", "cost_usd", "_terminalize_failed_attempt"): ("ledger-only settlements for a processing refusal, a priced receipt, or a proved router rejection; a measured failure frame passes no reported amount to the ledger for a possible non-final estimate", 4),
-        ("ouroboros/usage_accounting.py", "cost_usd", "_account_response"): ("ledger settlement call shared by sync and async received responses", 1),
+        ("ouroboros/usage_accounting.py", "cost_usd", "_account_response"): ("ledger settlement call of a received response", 1),
         ("ouroboros/_usage_settlement.py", "cost_usd", "settlement_fields"): ("ledger settlement fields shared by text responses (usage_accounting) and live responses (live_usage)", 1),
         ("ouroboros/_usage_settlement.py", "cost_usd", "yielded_settlement"): ("ledger settlement fields of a send the host cut to give a local engine to a turn the owner awaits (usage_accounting._terminalize_failed_attempt writes them as the attempt row)", 1),
         ("ouroboros/live_usage.py", "cost_usd", "settle_live_response"): ("ledger settlement call for a priced live (voice) response", 1),
         ("ouroboros/live_usage.py", "cost_usd", "record_refused_live_response"): ("ledger row for a live response the budget refused after the provider started it", 1),
         ("ouroboros/live_usage.py", "cost_usd", "settle_connection_usage"): ("ledger row for spent live connection time", 1),
         ("ouroboros/live_usage.py", "cost_usd", "observe_live_usage"): ("private ledger receipt for the call's separately billed input transcription; never a gateway cost projection", 1),
+        ("ouroboros/usage_days.py", "cost_usd", "_count_calls"): ("ledger row put together from one day's calls to be summed into that day, kept and sent nowhere", 1),
         ("ouroboros/usage_journal.py", "cost_usd", "legacy_candidates"): ("legacy usage telemetry import rows (the store's one-time migration)", 2),
         ("ouroboros/tools/imagegen.py", "cost_usd", "_recover_image"): ("original physical-attempt ledger settlement; public image receipts use actual_cost_usd/estimated_cost_usd", 1),
         ("ouroboros/video_order_receipts.py", "cost_usd", "reply"): ("private video receipt in CAS pins the first verified price with its basis", 1),
@@ -222,10 +224,13 @@ class TestAliasProducerFanOutSweep:
         ("ouroboros/tools/review_change.py", "cost_usd", "run_system_review"): ("system review seat receipt, the ledger's triad_raw input; the record stores usd", 1),
         # The seat receipt of a recorded wave (#3418), in the attempt row (review state) or on its way into the ledger, whose
         # reducer stores it as the row's usd; the review card shows cost {kind, usd} (review_session_usage.seat_operation_cost).
+        ("ouroboros/review_continuation.py", "cost_usd", "unsent_decisions"): ("ledger settlement input for an ended holder: zero for a local refusal, otherwise the attempt's recorded price", 1),
+        ("ouroboros/review_continuation.py", "cost_usd", "_settle_unsent"): ("ledger settlement input for a successor no roster carried: no send, measured zero", 1),
+        ("ouroboros/review_continuation.py", "cost_usd", "unsent_row"): ("internal roster receipt for an unsent successor: zero for this operation only", 1),
         ("ouroboros/review_operation.py", "cost_usd", "collect_recorded_review_actor"): ("collected seat of an unreached or proven unsent reservation keeps its own attempt row's reported cost, an absent one stays absent", 1),
         ("ouroboros/review_owner_custody.py", "cost_usd", "_settle_lost_rows"): ("dead owner's attempt row before the paid stamp: a known $0 only where no cost was reported", 1),
         ("ouroboros/tools/review_change_custody.py", "cost_usd", "_withdraw"): ("withdrawn reservation's attempt row: no worker started, a known $0", 1),
-        ("ouroboros/tools/review_change_custody.py", "cost_usd", "custody_closed_seats"): ("internal attempt row: a closed claim clears the provisional seat cost; diagnostic cost remains unknown", 1),
+        ("ouroboros/tools/review_change_custody.py", "cost_usd", "custody_closed_seats"): ("internal attempt repair: a closed claim keeps its diagnostic cost unknown, a proven non-send records zero", 2),
         ("ouroboros/tools/review_collection.py", "cost_usd", "_recorded_producers"): ("saved producer's measured cost (None when not measured), the ledger reducer's input only", 1),
         ("ouroboros/review_session_usage.py", "cost_usd", "review_cost_facts"): ("reviewer seat cost receipt (the triad record's cost_usd + cost_kind pair) on ledger, plan, skill-review and slot-execution seats; /api/review-pool converts it at its boundary to the review card's cost {kind, usd} (public_slot_executions), while plan-record ask participants (GET /api/tasks, /api/tasks/{id}) and the skill-review response's raw_actor_records pass it through as nested review receipts (outcomes.py pass-through)", 1),
         ("ouroboros/review_state_model.py", "cost_usd", "reconcile_process_local_review_custody_after_owner_loss"): ("dead review owner's internal attempt row after the exact prepaid start is proven unsent and closed; a known $0, not a gateway cost projection", 1),
@@ -233,9 +238,16 @@ class TestAliasProducerFanOutSweep:
         # the campaign HISTORY row producer left this list in fix-round-3)
         ("ouroboros/evolution_checkpoints.py", "cost_usd", "build_solve_capability_digest"): ("evolution capability digest", 1),
         ("ouroboros/evolution_checkpoints.py", "cost_usd", "append_evolution_checkpoint"): ("evolution checkpoint records", 1),
+        # the answer PluginAPI 2.8 ask_model hands the calling extension (contracts/plugin_api.py names usage.cost_usd);
+        # the send itself settles the money on the usage ledger, and no gateway projection reads this dict
+        ("ouroboros/extension_routing.py", "cost_usd", "_answer"): ("PluginAPI ask_model usage returned to the calling extension", 1),
         # custody settlement events
         ("ouroboros/delegate_collection.py", "cost_usd", "record_terminal_money"): ("custody SETTLED event row; the peer-billed row stamps cost_usd=None (booked by the receiving Ouroboros, never zero)", 2),
         ("ouroboros/delegate_custody_usage.py", "cost_usd", "disclosed_cost"): ("one delegated run's disclosed cash facts, read field by field by the ledger session writer, custody collection, review session usage and the delegate terminal evidence row; never a gateway cost projection", 1),
+        ("ouroboros/delegate_custody_usage.py", "cost_usd", "_recorded_session_costs"): ("the same facts read back from the booked ledger rows for the same readers; never a gateway cost projection", 1),
+        # The cost fields of a ledger row whose session was booked at an estimate and is now unknown (USAGE_STORE.md §9).
+        ("ouroboros/usage_ledger.py", "cost_usd", "<module>"): ("the ledger row's own field, cleared by the explicit correction", 1),
+        ("ouroboros/owner_stop_receipt.py", "cost_usd", "_stated_cost"): ("the frozen receipt below as the run's ledger row states it", 1),
         ("ouroboros/owner_stop_receipt.py", "cost_usd", "retained_run_facts"): ("frozen per-run custody accounting receipt (disclosed spend + finality), passed through as evidence; not the task's ledger upper bound", 1),
     }
 
@@ -557,7 +569,8 @@ class TestRetainedWorkAccountingPlane:
         assert public["accounted_upper_bound_usd"] == 9.0 and "cost_usd" not in public
         receipt = public["delegate_terminal_reconciliation"]["owner_stop_children"]["runs"][0]
         assert receipt["accounting"] == {"settled": False, "ledger_recorded": False,
-                                          "cost_usd": expected, "cost_final": disclosed and not estimated}
+                                          "cost_usd": expected, "cost_final": disclosed and not estimated,
+                                          **({"cost_estimated": True} if estimated else {})}
         assert public["delegate_terminal_reconciliation"] == evidence
 
 

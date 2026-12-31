@@ -12,19 +12,18 @@ prove nothing. Validated kinds:
 - ``<ticks>.<32-hex boot_id>`` and ``<ticks>``/``<ticks>.``: Linux start ticks,
   boot-qualified or boot-relative.
 
-``ps -o lstart=`` text (the macOS ``platform_layer.process_start_time``) renders
-the start in the writer's timezone and locale, so two readings of one living
-process can differ: it is never a kind. ``process_kernel_birth`` is additive
-evidence beside ``process_start_time``, whose token and ledger fields stay as
-they are. Worker ready/quiescent rows and review controller identities carry it
-as ``kernel_birth``; their comparators let ``same_birth`` decide first. A worker
-record without a comparable one keeps the older spelling comparison, so processes
-of an older release keep agreeing with this one; a review controller's differing
-spelling proves its end only as one validated kind, otherwise it is unknown.
+``ps -o lstart=`` text renders the start in the asker's timezone and locale, so
+two readings of one living process can differ: it is never a kind. Every release
+before ``platform_layer.process_start_time`` minted the kernel's own start on macOS
+recorded that text there; whoever meets such a record answers "cannot tell" unless
+other evidence settles it (``process_custody._recorded_identity``). Worker
+ready/quiescent rows and review controller identities carry ``kernel_birth`` beside
+the older field; their comparators let ``same_birth`` decide first.
 """
 
 from __future__ import annotations
 
+import os
 import re
 
 from ouroboros import platform_darwin_abi
@@ -68,8 +67,7 @@ def process_kernel_birth(pid: int) -> str | None:
     existing ``process_start_time`` token counts only when it parses as a kind.
     """
     if platform_darwin_abi.IS_DARWIN:
-        birth = platform_darwin_abi.kernel_birth(pid)
-        return f"darwin-start:{birth[0]}.{birth[1]:06d}" if birth else None
+        return platform_darwin_abi.start_token(pid) or None
     from ouroboros.platform_layer import process_start_time
 
     try:
@@ -77,6 +75,19 @@ def process_kernel_birth(pid: int) -> str | None:
     except Exception:
         return None  # unknown evidence holds; it must never abort a custody sweep
     return token if birth_identity(token) else None
+
+
+_OWN = (0, "")  # this process's number and birth, once the system has answered
+
+
+def own_kernel_birth() -> str:
+    """This process's own birth, "" while the system does not tell it. It never changes, so an answer is kept (a fork
+    asks for its own): on Windows every lock stamps it."""
+    global _OWN
+    own, pid = _OWN, os.getpid()
+    if own[0] != pid and (born := process_kernel_birth(pid)):
+        own = _OWN = (pid, born)
+    return own[1] if own[0] == pid else ""
 
 
 def process_zombie(pid: int) -> bool | None:

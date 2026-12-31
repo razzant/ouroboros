@@ -1062,17 +1062,24 @@ def test_undisposed_capture_allows_an_independent_actor_selection(monkeypatch, t
     ("standard", "fast", "standard"),  # a row with one keeps it
     ("", "", ""),  # nothing to inherit: the row's resolution (none here)
 ])
-def test_the_prepared_session_actor_asks_the_tier_its_start_selected(tmp_path, own, work_tier, expected):
+def test_the_prepared_session_actor_asks_the_tier_its_start_selected(tmp_path, monkeypatch, own, work_tier, expected):
     """``prepare_delegate_start_actor`` is the one hop from the start's selection to the run's request."""
     import ouroboros.subagent_runtime as runtime
+    from ouroboros import supervisor_route
     from ouroboros.subagent_history import execution_identity
     from ouroboros.tools.registry import ToolContext
 
     row = _session_row()
     if own:
         row["processing_preference"] = own
-    snapshot = runtime.select_subagent_snapshot(_settings(row), subagent_id="session-builder", work_tier=work_tier)[0]
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="child1")
+    monkeypatch.setenv("OUROBOROS_PROCESSING_PREFERENCE", "")
+    monkeypatch.setenv("OUROBOROS_MODEL_PROCESSING_PREFERENCES", "{}")
+    if work_tier:
+        from ouroboros.route_choice import processing_carrier
+
+        ctx.task_metadata = {"processing": processing_carrier("owner", work_tier, ["claudexor::codex=original", False])}
+    snapshot = supervisor_route.with_work_tier(ctx, _snapshot(_settings(row), "session-builder"), _settings(row))
     token = runtime._EXACT_START_SELECTION.set({"snapshot": snapshot})
     try:
         actor, refusal = runtime.prepare_delegate_start_actor(ctx, tmp_path, recovering=False, invocation_id="",

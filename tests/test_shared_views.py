@@ -917,7 +917,8 @@ def test_a_part_with_keys_of_mixed_types_is_redacted_as_the_whole_walk(tmp_path,
 def test_shared_publication_prepares_directories_once_per_operation(tmp_path, monkeypatch, count, umask):
     """Actual mkdir/chmod traffic stays constant and every part ends private, whatever the install's umask: a new
     file is moded at most once, an existing private one only checked
-    (POSIX), and an existing file of any other mode repaired."""
+    (POSIX), and an existing file of any other mode repaired. The two folders likewise: setting a mode they already
+    have would lock every other work out of the one folder of loose bodies, once for each body."""
     mkdir, chmod = pathlib.Path.mkdir, obs.os.chmod
     directories, modes = [], []
 
@@ -929,8 +930,10 @@ def test_shared_publication_prepares_directories_once_per_operation(tmp_path, mo
         modes.append((pathlib.Path(path), mode))
         return chmod(path, mode, *args, **kwargs)
 
-    # Precreate the test root so recursive mkdir setup does not enter the comparison.
+    # Precreate the test root so recursive mkdir setup does not enter the comparison; wide, whatever umask runs the test.
     (tmp_path / "observability" / "blobs").mkdir(parents=True)
+    for folder in ("observability", "observability/blobs"):
+        chmod(tmp_path / folder, 0o755)
     monkeypatch.setattr(pathlib.Path, "mkdir", make_directory)
     monkeypatch.setattr(obs.os, "chmod", private_mode)
     payload = {"messages": [{"role": "user", "content": f"message {i} Ω"} for i in range(count)]}
@@ -945,7 +948,10 @@ def test_shared_publication_prepares_directories_once_per_operation(tmp_path, mo
             parts = {}
             ref = obs.write_shared_blob(tmp_path, payload, parts)
             assert len(directories) == 2, directories
-            assert sum(mode == obs._PRIVATE_DIR_MODE for _path, mode in modes) == 2
+            folders = 2 if publication == "new" or not obs.posix_private_modes_supported() else 0
+            assert sum(mode == obs._PRIVATE_DIR_MODE for _path, mode in modes) == folders, "a private folder is only checked"
+            assert all(stat.S_IMODE(path.stat().st_mode) == obs._PRIVATE_DIR_MODE or
+                       not obs.posix_private_modes_supported() for path in (blobs, blobs.parent))
             assert len(parts) == count
             moded = [path.name for path, mode in modes if mode == obs._PRIVATE_FILE_MODE and path.parent == blobs]
             if not obs.posix_private_modes_supported():

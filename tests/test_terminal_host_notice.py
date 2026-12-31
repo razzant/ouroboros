@@ -33,20 +33,18 @@ ADVISORY_PLAN_DECISION = {
 }
 
 
-@pytest.mark.parametrize("change", ["generation", "released"])
-def test_equal_evidence_fields_cannot_revive_changed_owner_authority(tmp_path, monkeypatch, change):
+def test_equal_evidence_fields_cannot_revive_changed_owner_authority(tmp_path, monkeypatch):
     _loop, tools, ctx, trace = _forced_test_context(tmp_path)
     old = loop._replace_delivery_candidate(tools, ctx, trace, ANSWER, control="candidate")
     _bind_host_pass(loop, tools, trace, old)
     before = old.evidence_revision, old.evidence_fingerprint
-    if change == "generation":
-        tools._ctx._task_acceptance_owner_generation = 1
-        tools._ctx.owner_message_admission_agent = SimpleNamespace(_owner_message_generation=2)
-    else:
-        # The release notification follows real ingress; it is no longer a
-        # declaration that the task's meaning changed by itself.
-        tools._ctx._owner_directives = [{"content": "Use the newly supplied source."}]
-        loop._release_for_owner_followup(tools._ctx, trace)
+    # A counter the seal left behind says only that some message was admitted: a drain shows it, and its words decide.
+    tools._ctx._task_acceptance_owner_generation = 1
+    tools._ctx.owner_message_admission_agent = SimpleNamespace(_owner_message_generation=2)
+    assert loop._current_delivery_candidate(ctx, trace) is old
+    # The release notification follows real ingress; it is no longer a declaration that the task's meaning changed by itself.
+    tools._ctx._owner_directives = [{"content": "Use the newly supplied source."}]
+    loop._release_for_owner_followup(tools._ctx, trace)
     assert loop._current_delivery_candidate(ctx, trace) is None
     assert (old.evidence_revision, old.evidence_fingerprint) == before
     monkeypatch.setattr(loop, "call_llm_with_retry", lambda *_a, **_kw: (None, 0.0))
@@ -57,7 +55,7 @@ def test_equal_evidence_fields_cannot_revive_changed_owner_authority(tmp_path, m
     assert text == ANSWER and current is not old
     assert current.acceptance_binding["authoritative"] is False
     assert current.acceptance_binding["stale_evidence"] is True
-    assert "STALE-EVIDENCE NOTICE" in usage["terminal_host_notice"]
+    assert "may be out of date" in usage["terminal_host_notice"]
 
 
 @pytest.mark.parametrize("answer", [ANSWER, " \n"])
@@ -170,7 +168,7 @@ def test_unreadable_exact_child_decision_stays_unknown_beside_the_answer(tmp_pat
         ctx.accumulated_usage.update(execution_status="failed", reason_code="round_limit")
         text, usage, returned = loop_mod._forced_fallback_result(ctx, trace, ANSWER, "round_limit", host_words=False)
         assert returned["forced_finalization"]["evidence_current"] is False
-        assert "STALE-EVIDENCE NOTICE" in usage["terminal_host_notice"]
+        assert "may be out of date" in usage["terminal_host_notice"]
     else:
         text, usage, returned = loop_mod._no_tool_final_answer(
             ANSWER, ctx, trace, registry, queue.Queue(), set(), lambda _text: None, explicit_candidate=rail == "stop")

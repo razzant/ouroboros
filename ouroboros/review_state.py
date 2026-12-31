@@ -1,7 +1,7 @@
 """Durable advisory/review state with full compact atomic encoding.
 Shallow mappings retain raw evidence and normalization. Conditional saves strictly
 load and prepare under lock; only equal payloads skip replacement. Acquisition
-failures retain platform causes without changing timeout or stale-lock policy.
+keeps the platform cause on failure. Only proven kernel release shortens the stale age.
 """
 
 from __future__ import annotations
@@ -357,7 +357,7 @@ def acquire_review_state_lock(
     lock_path = drive_root / _LOCK_RELPATH
     started = time.monotonic()
     lock_fd = acquire_exclusive_file_lock(
-        lock_path, timeout_sec=timeout_sec, stale_sec=stale_sec,
+        lock_path, timeout_sec=timeout_sec, stale_sec=stale_sec, recover_released=True,
         metadata=f"pid={os.getpid()} ts={_utc_now()}\n", outcome=outcome,
     )
     if outcome is not None:
@@ -377,13 +377,18 @@ _SNAPSHOT_EXCLUDE_PATHS = frozenset({
 
 
 def discover_repo_root(path: pathlib.Path) -> pathlib.Path:
-    """Return nearest directory containing .git, else resolved input path."""
+    """Return nearest directory containing .git, else resolved input path. In an installed package's library and data
+    the search ends where Git's own does (``package_git_ceiling``)."""
+    from ouroboros.workspace_admission import package_git_ceiling
+    from ouroboros.workspace_copies import same_directory
+
     resolved = path.resolve()
     current = resolved if resolved.is_dir() else resolved.parent
+    ceiling = package_git_ceiling(current)
     while True:
         if (current / ".git").exists():
             return current
-        if current.parent == current:
+        if current.parent == current or (ceiling and same_directory(current.parent, ceiling)):
             return resolved if resolved.is_dir() else resolved.parent
         current = current.parent
 
@@ -784,11 +789,11 @@ def format_status_section(state: AdvisoryReviewState, repo_dir: Optional[pathlib
     last_attempt = state.latest_attempt_for(repo_key=repo_key) if repo_key is not None else state.latest_attempt()
 
     if last_attempt is None:
-        return "## Advisory Pre-Review Status\n\nNo reviewed attempts recorded yet."
+        return "### Historical review ledger\n\nNo reviewed attempts recorded yet."
 
     lines = [
-        "## Advisory Pre-Review Status",
-        "(Historical — run `review_status` for gate-accurate live freshness)",
+        "### Historical review ledger",
+        "(`review_status` reads the live state)",
     ]
 
     # Cap the historical ledger with EXPLICIT omission notes (the continuation
@@ -817,7 +822,7 @@ def format_status_section(state: AdvisoryReviewState, repo_dir: Optional[pathlib
             facts = [f"status={item.status}", f"phase={phase}", f"blocked={'yes' if item.blocked else 'no'}"]
             if item.commit_message:
                 facts.append(
-                    "commit="
+                    "subject="
                     + _truncate_review_artifact(str(item.commit_message or ""), limit=_COMMIT_MSG_CAP).replace("\n", " ")
                 )
             if item.late_result_pending:
@@ -838,9 +843,9 @@ def format_status_section(state: AdvisoryReviewState, repo_dir: Optional[pathlib
     ca = last_attempt
     if ca and ca.status in ("blocked", "failed"):
         icon = "🚫" if ca.status == "blocked" else "❌"
-        lines.append(f"\n{icon} **Last commit {ca.status.upper()}** | {ca.ts}")
+        lines.append(f"\n{icon} **Last {attempt_kind(ca)} {ca.status.upper()}** | {ca.ts}")
         lines.append(
-            "   Commit: "
+            "   Subject: "
             + _truncate_review_artifact(str(ca.commit_message or ""), limit=_COMMIT_MSG_CAP).replace("\n", " ")
         )
         lines.append(f"   Tool: {ca.tool_name or _DEFAULT_TOOL_NAME}")
@@ -942,6 +947,7 @@ from ouroboros.review_state_records import (  # noqa: E402, F401 -- intentional 
     _normalize_findings,
     _parse_iso_ts,
     _utc_now,
+    attempt_kind,
     infer_review_phase,
 )
 

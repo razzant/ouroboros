@@ -16,7 +16,7 @@ import pytest
 import ouroboros.loop_transport as loop_transport
 from ouroboros import model_concurrency as mc
 from tests.test_loop_transport_wait import _FakeClock
-from tests.test_loop_transport_wait_interactive import _ctx, _enter, _NoteRecorder, _run_until_terminal
+from tests.test_transport_wait_origin import _ctx, _enter, _NoteRecorder, _step
 
 # Real file locks, as in test_model_concurrency.
 
@@ -62,16 +62,15 @@ def refused_usage(monkeypatch, tmp_path):
             "_last_llm_attempt_custody": "released"}
 
 
-@pytest.mark.parametrize("interactive,waited", [(True, 180.0), (False, 180.0), (True, 0.0)])
-def test_the_terminal_names_local_capacity_and_the_unsent_last_request(refused_usage, interactive, waited):
-    text = loop_transport.provider_terminal_fallback_text(refused_usage, waited_sec=waited, interactive=interactive,
-                                                          **TERMINAL)
+@pytest.mark.parametrize("waited", [180.0, 0.0])
+def test_the_terminal_names_local_capacity_and_the_unsent_last_request(refused_usage, waited):
+    text = loop_transport.provider_terminal_fallback_text(refused_usage, waited_sec=waited, **TERMINAL)
 
     assert text.startswith("⚠️ The queue under Requests at once per model could not start ")
     assert "Requests at once per model" in text and "so it was not sent" in text
     assert "outage" not in text and "did not reach the provider" not in text
     assert text.endswith("Last reported code: model_capacity_unavailable.")
-    assert ("this turn" in text) == interactive and ("3.0 min" in text) == bool(waited)
+    assert "the work ended" in text and ("3.0 min" in text) == bool(waited)
 
 
 def test_a_full_own_queue_never_opens_the_fallback_list(refused_usage):
@@ -104,15 +103,42 @@ def test_a_queued_send_tells_its_work_that_it_waits_and_keeps_its_model():
     assert usage == {loop_transport.SLOT_WAITED_KEY: 780.0}
 
 
+def test_a_call_for_its_engine_tells_of_a_start_and_of_a_silence_after_an_interval_until_a_pause(monkeypatch):
+    from ouroboros import owner_pause
+    from ouroboros.llm_attempt import _PhysicalSendNotStarted
+
+    clock, said = SimpleNamespace(now=1.0), []
+    monkeypatch.setattr(mc, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    with mc.slot_wait_notes(loop_transport.slot_wait_note(said.append)):
+        noted = mc.engine_wait_turn(0.0, None, "daemon_unreachable")
+        assert noted is None and not said  # a moment's silence is not worth a line
+        noted = mc.engine_wait_turn(0.0, noted, "daemon_starting")
+        assert mc.engine_wait_turn(0.0, noted, "daemon_starting") == noted == 1.0
+        clock.now = 420.0
+        mc.engine_wait_turn(0.0, noted, "daemon_not_answering")
+        mc.engine_wait_turn(0.0, None, "daemon_recovery_only", "atlas")
+        for fence, reason in (({"state": "closed"}, "owner_pause"), ({"state": "unknown", "reason": "gap"}, "gap")):
+            monkeypatch.setattr(owner_pause, "scope_fence", lambda fence=fence: fence)
+            with pytest.raises(_PhysicalSendNotStarted) as ended:
+                mc.engine_wait_turn(0.0, None, "daemon_starting")
+            assert ended.value.control_reason == reason
+    assert said == [
+        "🌐 The local Claudexor engine is still starting; this request waits for it (nothing sent, $0) and keeps its model.",
+        "🌐 The local Claudexor engine is not answering; this request waits for it (7 min so far; nothing sent, $0) and "
+        "keeps its model.",
+        "🌐 The Claudexor engine on atlas is still starting; this request waits for it (7 min so far; nothing sent, $0) and "
+        "keeps its model."]
+
+
 def test_another_released_failure_and_an_unknown_outcome_keep_their_own_words(refused_usage):
     from ouroboros.loop_llm_call import RESTORED_UNKNOWN_ROUND_KEY
 
     connect = {**refused_usage, "_last_llm_provider_code": "connect_error"}
     assert "ended as an outage" in loop_transport.provider_terminal_fallback_text(
-        connect, waited_sec=60.0, interactive=True, **TERMINAL)
+        connect, waited_sec=60.0, **TERMINAL)
     # An earlier attempt with no known outcome: nothing claims that no request was sent.
     unknown = {**refused_usage, RESTORED_UNKNOWN_ROUND_KEY: {"attempt-1": {}}}
-    text = loop_transport.provider_terminal_fallback_text(unknown, waited_sec=60.0, interactive=True, **TERMINAL)
+    text = loop_transport.provider_terminal_fallback_text(unknown, waited_sec=60.0, **TERMINAL)
     assert text.startswith("⚠️ The saved round has no confirmed provider outcome.")
     assert "not sent" not in text and "The queue under" not in text
     assert "No further retry or paid fallback was sent" in text
@@ -122,26 +148,25 @@ def test_another_released_failure_and_an_unknown_outcome_keep_their_own_words(re
 
 
 def test_the_wait_notes_follow_the_latest_attempt(refused_usage, tmp_path, monkeypatch):
-    clock = _FakeClock(monkeypatch)
-    monkeypatch.setattr(loop_transport, "get_task_idle_timeout_sec", lambda: 60)
+    _FakeClock(monkeypatch)
     usage = dict(refused_usage)
     ctx = _ctx(is_direct_chat=True, _accumulated_usage=usage)
     notes = _NoteRecorder()
 
     episode = _enter(tmp_path, ctx, notes)
-    episode.last_note_monotonic = clock.now - 10_000.0  # force a periodic note
-    _run_until_terminal(episode, tmp_path, SimpleNamespace(_ctx=ctx), notes)
+    episode.note_due = True
+    assert _step(episode, tmp_path, SimpleNamespace(_ctx=ctx), notes)
 
-    assert notes.texts[0].startswith("🌐 The model queue could not start this request. It was not sent.")
-    assert any(text.startswith("🌐 Still waiting for the model queue") and "latest request was not sent"
-               in text for text in notes.texts[1:-1])
-    assert notes.texts[-1].startswith("🌐 Stopped waiting for the model queue")
+    entry, still = notes.texts
+    assert entry.startswith("🌐 The model queue could not start this request. It was not sent.")
+    assert still.startswith("🌐 Still waiting for the model queue") and "latest request was not sent" in still
     assert not any("outage" in text or "provider connection" in text for text in notes.texts)
 
     # A later attempt that got a slot and then could not connect is a connection wait again.
     usage["_last_llm_provider_code"] = "connect_error"
     again = _NoteRecorder()
     episode = _enter(tmp_path, ctx, again, task_id="t-connect")
-    _run_until_terminal(episode, tmp_path, SimpleNamespace(_ctx=ctx), again, task_id="t-connect")
+    episode.note_due = True
+    assert _step(episode, tmp_path, SimpleNamespace(_ctx=ctx), again, task_id="t-connect")
     assert "waiting and redialing automatically" in again.texts[0]
-    assert "this turn ends as an outage" in again.texts[-1]
+    assert again.texts[-1].startswith("🌐 Still waiting for a provider connection")

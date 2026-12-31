@@ -51,7 +51,7 @@ def test_child_lookup_selects_only_the_lineage_rows_on_every_call(tmp_path, monk
     assert decoded == [1, 1]
 
 
-def test_swarm_rollup_reads_one_event_and_resolves_depth_once(tmp_path, monkeypatch):
+def test_swarm_rollup_reads_one_event_and_no_child_row(tmp_path, monkeypatch):
     append_jsonl(tmp_path / "logs/events.jsonl", {"type": "swarm_fanout", "parent_task_id": "parent", "task_ids": ["child"]})
     decode = Mock(wraps=json.loads)
     children = Mock(wraps=task_status.find_child_tasks)
@@ -60,8 +60,7 @@ def test_swarm_rollup_reads_one_event_and_resolves_depth_once(tmp_path, monkeypa
     rollup = build_swarm_efficiency(SimpleNamespace(drive_root=tmp_path), {"id": "parent"})
     assert rollup["subagent_count"] == 1
     assert decode.call_count == 1
-    children.assert_called_once_with(tmp_path, parent_task_id="parent", root_task_id="parent",
-                                     scope="subtree", materialize_artifacts=False)
+    children.assert_not_called()
 
 
 def test_reader_failure_propagates_and_next_call_succeeds(tmp_path, monkeypatch):

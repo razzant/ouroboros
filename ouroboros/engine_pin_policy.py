@@ -152,19 +152,23 @@ def unchecked_lines(reason: str, *, main: bool | None = None) -> list:
 
 
 def main_on_owned_engine() -> bool | None:
-    """Whether new work in the Main chat runs on this computer's own Claudexor engine, as admission binds it
-    (``route_choice.capture_lead``): the chat's own model choice when it names one (the composer's), else Main's
-    followed route, both from one strict read of the settings; read by the one route grammar, a valid ``claudexor``
-    route naming no remote engine. ``None`` when unreadable: a saved document that cannot be read or decoded is
-    unknown, never the launch configuration's guess; with no saved document the launch configuration is the route."""
+    """Whether new Main chat work is configured to start on this computer's Claudexor engine.
+
+    Read the ordinary carrier exactly as admission does from one strict settings snapshot: the chat's own model
+    or Main's followed route. A saved policy under Rules can decide another lead or withhold dispatch, so it gives
+    no definite dependence here. Unreadable settings stay unknown; only absent settings use launch defaults."""
     from ouroboros import config
-    from ouroboros.composer_cognition import main_chat_choice
+    from ouroboros.composer_cognition import main_chat_choice, ordinary_model_choice
     from ouroboros.provider_models import parse_model_route
     from ouroboros.route_choice import following_route
+    from ouroboros.routing_policy import saved_profile
 
     try:
         settings = config.load_settings(strict=True)
         choice = main_chat_choice(settings)["model_choice"]
+        if choice["kind"] == "rules" and saved_profile(settings)["policy"] is not None:
+            return None
+        choice = ordinary_model_choice(choice)
         model, local = ((choice["model"], bool(choice["use_local"])) if choice.get("kind") == "model"
                         else following_route("main", read=settings.get))
         route = parse_model_route(model, use_local=local)
@@ -193,7 +197,7 @@ def engine_floor_notice(record: dict, *, wanted: bool = True):
             from ouroboros.claudexor_served_runtime import read_served
             from ouroboros.claudexor_startup_failure import start_failure_detail
             from ouroboros.config import DATA_DIR
-            from ouroboros.deployment_policy import body_replacement_refusal
+            from ouroboros.deployment_policy import newer_version_step
             from ouroboros.host_notice import phrase
             from supervisor import worker_chat_lane
             from supervisor.schedule_notes import owner_chat_id
@@ -202,7 +206,7 @@ def engine_floor_notice(record: dict, *, wanted: bool = True):
             served = read_served()
             text, said = phrase("engine_floor_notice", "Main cannot answer: Claudexor {version}, the engine this version "
                                 "of Ouroboros starts, cannot open data a newer Claudexor already used.",
-                                step="deploy_newer_ouroboros" if body_replacement_refusal() else "update_ouroboros",
+                                step=newer_version_step(),
                                 details=start_failure_detail(record), version=record["pin_version"])
             delivery_id = (f"engine_floor:{record['pin_version']}:{str(record['pin_build'])[:12]}:"
                            f"{served['version'] if served else 'none'}")

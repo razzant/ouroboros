@@ -1,6 +1,6 @@
-"""Cost law L4: a heartbeat is an in-memory liveness stamp and one frame; it reads no store.
+"""Cost law L4: a warm heartbeat stamps liveness and reads at most one bindings revision for its frame.
 
-E3 (FINAL_PLAN): handling a heartbeat opens no store transaction — no ``current.sqlite``
+E3 (FINAL_PLAN): handling a heartbeat opens no other transaction — no ``current.sqlite``
 custody snapshot, no ``usage.sqlite`` read, no path resolution — and stamps liveness from
 the beat's own source time, so a drained backlog never makes a task look freshly alive.
 The root's cost figure on the frame is the one ``LIVE_ROOT_COSTS`` holds; a pass of the
@@ -83,7 +83,7 @@ class _Reads:
             self.armed = False
         assert (len(self.breakdowns), len(self.snapshots)) == before, "a heartbeat read money or custody"
         assert self.resolves == [], "a heartbeat resolved a path"
-        assert len(states) <= 1 and rows == [], f"a beat reads one bindings revision and no binding row: {states}, {rows}"
+        assert len(states) <= 1 and rows == [], f"a beat reads at most one bindings revision and no binding row: {states}, {rows}"
         metered = store_timing.snapshot(meter)
         assert metered.get("current.read", 0) == len(states), f"a store read beside the bindings revision: {metered}"
         return {key: value for key, value in metered.items() if not key.startswith("current.read")}
@@ -106,8 +106,8 @@ def test_root_heartbeats_read_no_store_and_the_flush_reads_only_a_changed_root(d
     write_task_result(data_root, "root", STATUS_RUNNING, root_task_id="root", chat_id=1)
     write_task_result(data_root, "child", STATUS_RUNNING, root_task_id="root", parent_task_id="root",
                       delegation_role="subagent", chat_id=1)
-    # The room address every frame of a task shares (heartbeats, sends, logs) is resolved once per
-    # task per bindings revision by the routing seam; an earlier frame of these tasks paid it.
+    # Earlier frames paid for the task lineage. No registry exists on this installation.
+    assert not (data_root / "state/projects.json").exists()
     project_chat_for_task_tree(data_root, "root", "", "root")
     project_chat_for_task_tree(data_root, "child", "root", "root")
     started = time.time() - 60

@@ -50,9 +50,9 @@ def _card_path(root: Any, card_id: str) -> pathlib.Path:
     return pathlib.Path(root) / CARDS_DIR / f"{card_id}.json"
 
 
-def _update(path: pathlib.Path, mutate: Any) -> Dict[str, Any]:
+def _update(path: pathlib.Path, mutate: Any, *, strict: bool = True) -> Dict[str, Any]:
     path.parent.mkdir(parents=True, exist_ok=True)  # the sidecar lock lives beside the file
-    return update_json_locked(path, mutate)
+    return update_json_locked(path, mutate, strict_existing_dict=strict)
 
 
 def load_card(root: Any, card_id: Any) -> Optional[Dict[str, Any]]:
@@ -410,6 +410,12 @@ def resolve_press_snapshot(embedded: Any, stored: Any) -> Optional[Dict[str, Any
                            if k in exact and (k not in embedded or k == "title" and not embedded[k])}}
 
 
+def is_card_press(client_message_id: Any) -> bool:
+    """Whether an owner message is a press on a card: its words are the label the card's author wrote, not typed ones
+    (``card_decision`` names each ``card_input:<card>:<request>``, a card of no task included)."""
+    return str(client_message_id or "").startswith("card_input:")
+
+
 def late_press_ref(value: Any) -> Optional[Dict[str, Any]]:
     """Typed provenance of a press whose card's author no longer holds it: ``{task_id, card_id, request_id}``."""
     if not isinstance(value, dict):
@@ -503,7 +509,7 @@ def pin_card(root: Any, card_id: str) -> Dict[str, Any]:
             raise CardStoreError("pins_full", f"at most {MAX_PINS} cards can be kept; remove one first")
         return {"pins": [*pins, pin]}
 
-    _update(pathlib.Path(root) / PINS_FILE, mutate)
+    _update(pathlib.Path(root) / PINS_FILE, mutate, strict=False)  # a damaged list of pins starts anew
     return pin
 
 
@@ -519,7 +525,7 @@ def unpin_card(root: Any, card_id: str) -> bool:
         removed.append(True)
         return {"pins": kept}
 
-    _update(pathlib.Path(root) / PINS_FILE, mutate)
+    _update(pathlib.Path(root) / PINS_FILE, mutate, strict=False)  # a damaged list of pins starts anew
     return bool(removed)
 
 

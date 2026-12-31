@@ -346,7 +346,7 @@ def enroll_observed(drive: pathlib.Path, *, recorded: Optional[dict] = None) -> 
     sidecars its meta rows record unread (``recorded``) as their witness (``recorded_witness``), in the child's record
     or, on the main root, the job's ``retry``. The main root's own owed index is its mark, a stat the job reads.
     Never waits: a store held now records nothing, and the next read that meets the same debt records it (a child's
-    mark also by the next boot, ``owe_child_index``). Never derives the writable root from the reader's path."""
+    mark also by a boot that walks the drives, ``owe_child_index``). Never derives the writable root from the reader's path."""
     from ouroboros import evidence_packs as packs, maintenance_jobs
     from ouroboros.confined_files import physical_path, root_spellings
     from ouroboros.install_identity import canonical_root

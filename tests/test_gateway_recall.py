@@ -314,6 +314,20 @@ def _answered_card(root, ts="2026-11-01T12:00:00Z"):
                  "answered_index": 1, "comment": "archive it now"}})
 
 
+def test_a_place_room_is_named_by_the_rows_own_facts(tmp_path):
+    """A conversation in which only I have written has no inbound row to name it: the row served names its room itself."""
+    from ouroboros.presence_bindings import conversation_key
+    from ouroboros.presence_runner import presence_chat_id
+    from tests.test_place_owner_author import _place_row
+
+    row = {**_place_row("p1"), "direction": "out", "task_id": "t1", "text": "The invoice is sent.",
+           "chat_id": presence_chat_id(conversation_key("chat", "qa", "design"))}
+    ds.append(tmp_path, "chat", row)
+    [found] = _search(tmp_path, "invoice")["rows"]
+    assert found["room_id"] == str(row["chat_id"]) and found["room"].endswith(f"[chat_id={row['chat_id']}]")
+    assert "Unknown room" not in found["room"]
+
+
 def test_outward_field_speakers_name_the_owner_never_my_human(tmp_path):
     _answered_card(tmp_path)
     from ouroboros.memory import Memory
@@ -394,6 +408,12 @@ def test_a_row_from_before_the_lineage_epoch_reopens_with_the_author_its_search_
         reopened = _ok(tmp_path, *_run(found["reopen"]))["row"]
         assert found["speaker"] == "outgoing, author not recorded"
         assert reopened["speaker"] == found["speaker"] and reopened["fields"] == found["fields"]
+    from ouroboros.memory import Memory
+
+    _say(tmp_path, ts, "Archive my own memo.", direction="out", task_id="root0001")  # the same time, written after the epoch
+    for page in (Memory(tmp_path).chat_history(count=2), Memory(tmp_path).chat_history(count=2, search="memo.")):
+        heads = [line for line in page.splitlines() if line.startswith("row:1@")]
+        assert [head.rpartition(" · ")[2] for head in heads] == ["outgoing, author not recorded", "Ouroboros (task root0001)"], page
 
 
 def test_unreadable_owner_accounts_are_noted_on_search_and_reopen(tmp_path, monkeypatch):
@@ -772,8 +792,10 @@ def test_a_read_scoped_to_a_room_never_certifies_an_absence_it_could_not_check(t
 
 
 
-def test_one_strict_registry_read_however_many_bound_tasks_the_hits_hold(tmp_path, monkeypatch):
-    from ouroboros import projects_registry
+def test_one_strict_registry_read_however_many_bound_tasks_the_hits_hold(tmp_path):
+    from unittest.mock import patch
+
+    from ouroboros import project_admission
     from ouroboros.projects_registry import create_project
 
     project = create_project(tmp_path, "alpha", name="Alpha")
@@ -785,18 +807,14 @@ def test_one_strict_registry_read_however_many_bound_tasks_the_hits_hold(tmp_pat
         for n in range(many):
             _say(tmp_path, f"2026-11-0{many}T10:0{n}:00Z", f"archive{many} bound {n}", chat_id=0, direction="out",
                  task_id=f"task{n}")
-        real, counted = projects_registry._load, [0]
-
-        def load(root, *args, strict=False, **kwargs):
-            counted[0] += bool(strict)
-            return real(root, *args, strict=strict, **kwargs)
-
-        monkeypatch.setattr(projects_registry, "_load", load)
-        found = _search(tmp_path, f"archive{many}", count=100)
-        monkeypatch.setattr(projects_registry, "_load", real)
+        # Both lists and addressed lookups validate here. Count all parses too, including display labels.
+        with (patch.object(project_admission, "validated_registry", wraps=project_admission.validated_registry) as strict,
+              patch.object(project_admission, "read_document", wraps=project_admission.read_document) as parsed):
+            found = _search(tmp_path, f"archive{many}", count=100)
         assert found["total"] == many
-        reads[many] = counted[0]
-    assert reads[8] == reads[2], reads  # never one registry read per bound task
+        strict.assert_called_once()
+        reads[many] = parsed.call_count
+    assert reads[8] == reads[2] > 0, reads  # never one registry read per bound task
 
 
 @pytest.mark.parametrize("damage", ["lineage", "null_binding"])
@@ -829,12 +847,12 @@ def test_scoped_words_distinguish_readable_matches_and_an_unknown_absence(tmp_pa
     if damage == "lineage":
         real = projects_registry._read_lineage
 
-        def busy(root, ids, *, strict=False):
+        def busy(root, ids, *, strict=False, local=None):
             if "other-child" in ids:
                 if strict:
                     raise StoreBusy("Synthetic task-lineage read timed out")
                 return None
-            return real(root, ids, strict=strict)
+            return real(root, ids, strict=strict, local=local)
 
         monkeypatch.setattr(projects_registry, "_read_lineage", busy)
         hidden_words, partial_count = "heirloom", 2

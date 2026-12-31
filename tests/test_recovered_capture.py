@@ -117,7 +117,6 @@ def quiet_custody(root, monkeypatch, engine):
     monkeypatch.setattr(maintenance, "DATA_DIR", root)
     monkeypatch.setattr(maintenance, "_supervisor_stop", threading.Event())
     monkeypatch.setattr(maintenance, "_restart_requested", threading.Event())
-    monkeypatch.setattr(maintenance, "_installed_skill_names", lambda: set())
     monkeypatch.setattr(claudexor_daemon, "ensure_owned_gateway", lambda **kw: engine)
     monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda: engine)
     monkeypatch.setattr(claudexor_daemon, "get_owned_daemon", lambda: SimpleNamespace(
@@ -179,7 +178,7 @@ def test_required_unknown_or_missing_basis_never_becomes_unborn(tmp_path, monkey
             return run(cmd, **kw)
         with monkeypatch.context() as patch:
             patch.setattr(subprocess, "run", timed_out)
-            git = preflight._git_snapshot(repo)
+            git = preflight.collect_workspace_preflight(repo)["git"]
         assert git["head_state"] == "unknown"
     elif basis == "missing_field":
         git = {}
@@ -281,7 +280,7 @@ def test_supervisor_reaches_ready_and_real_assignment_while_both_captures_are_bl
     _queue, _state, workers = _install_queue(root, monkeypatch)
     monkeypatch.setattr(server, "_startup_custody_sweep", maintenance._startup_custody_sweep)
     monkeypatch.setattr(server, "_periodic_supervisor_maintenance", maintenance._periodic_supervisor_maintenance)
-    monkeypatch.setattr(server, "_startup_worker_pids", lambda root: set())
+    monkeypatch.setattr(server, "_startup_worker_pids", lambda root: {})
     monkeypatch.setattr(workers, "assign_tasks", worker_assignment.assign_tasks)
     monkeypatch.setattr(state, "budget_remaining", lambda *a, **kw: 100)
     monkeypatch.setattr(workers, "repo_writer_task_allowed", lambda task: True)

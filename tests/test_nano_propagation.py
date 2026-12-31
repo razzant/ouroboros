@@ -42,7 +42,7 @@ def test_usage_ledger_rejects_an_impossible_measurement_density(density):
 
 
 def test_the_physical_context_of_a_main_fit_carries_its_density():
-    from ouroboros.context_fit import MainFitDisposition, MainFitMeasurement
+    from ouroboros.context_measurement import MainFitDisposition, MainFitMeasurement
     from ouroboros.loop_model_call import _physical_context_for_fit
 
     measurement = MainFitMeasurement(
@@ -64,5 +64,5 @@ def test_the_mode_reaches_the_send_only_through_the_bound_physical_context():
     from ouroboros.llm import LLMClient
     from ouroboros.llm_local import _LocalLaneMixin
 
-    for function in (LLMClient.chat, LLMClient.chat_async, _LocalLaneMixin._chat_local, _LocalLaneMixin._build_local_candidate):
+    for function in (LLMClient.chat, _LocalLaneMixin._chat_local, _LocalLaneMixin._build_local_candidate):
         assert "context_mode" not in inspect.signature(function).parameters, function.__qualname__

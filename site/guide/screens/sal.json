@@ -1,0 +1,54 @@
+{
+  "answers": {
+    "/api/cards/sales": {
+      "kind": "components",
+      "title": {"ru": "Продажи по неделям", "en": "Sales by week"},
+      "revision": 1,
+      "pinned": false,
+      "data": {},
+      "components": [
+        {
+          "type": "group",
+          "layout": "grid",
+          "columns": 3,
+          "components": [
+            {"type": "metric", "label": {"ru": "Ноябрь", "en": "November"}, "value": {"ru": "$228 тыс.", "en": "$228K"}},
+            {"type": "metric", "label": {"ru": "К октябрю", "en": "vs October"}, "value": "+23%"},
+            {"type": "metric", "label": {"ru": "Лучшая неделя", "en": "Best week"}, "value": {"ru": "4-я", "en": "Week 4"}}
+          ]
+        },
+        {
+          "type": "chart",
+          "chart_type": "bar",
+          "label": {"ru": "Продажи, тыс. $", "en": "Sales, $K"},
+          "labels": [
+            {"ru": "1-я неделя", "en": "Week 1"},
+            {"ru": "2-я неделя", "en": "Week 2"},
+            {"ru": "3-я неделя", "en": "Week 3"},
+            {"ru": "4-я неделя", "en": "Week 4"}
+          ],
+          "datasets": [
+            {"label": {"ru": "Октябрь", "en": "October"}, "data": [42, 45, 47, 51]},
+            {"label": {"ru": "Ноябрь", "en": "November"}, "data": [48, 53, 58, 69]}
+          ]
+        }
+      ]
+    }
+  },
+  "screens": {
+    "chart": {
+      "rooms": {
+        "1": [
+          {"you": {"ru": "Покажи продажи по неделям на графике.", "en": "Show sales by week on a chart."}, "at": "8:19"},
+          {
+            "ouroboros": {"ru": "Продажи по неделям", "en": "Sales by week"},
+            "at": "8:19:30",
+            "msg_type": "card",
+            "card": {"card_id": "sales", "kind": "components", "title": {"ru": "Продажи по неделям", "en": "Sales by week"}, "revision": 1}
+          }
+        ]
+      },
+      "do": [["end"]]
+    }
+  }
+}

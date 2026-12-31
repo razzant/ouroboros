@@ -19,7 +19,7 @@ STOP_VIEW_KEYS = frozenset({
     "state", "status", "rail", "settlement", "auto_resume", "deadline",
     "fence_id", "pause_id", "pause_generation", "generation",
     "grant_id", "root_grant_id", "root_resume_generation", "request_id",
-    "held_at", "paused_at", "requested_at",
+    "held_at", "paused_at", "requested_at", "returns_on",
     "detail", "reason_text",
 })
 

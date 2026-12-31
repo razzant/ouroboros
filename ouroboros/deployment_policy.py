@@ -69,6 +69,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
+from ouroboros.launch_roots import packaged_body
 from ouroboros.model_slots import (
     MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY, normalize_model_role_options,
 )
@@ -86,6 +87,7 @@ SCHEMA_VERSION = 1
 MAX_POLICY_BYTES = 256 * 1024
 MAX_RULES_BYTES = 64_000  # the owner rules' own bound
 MAX_FALLBACKS = 8
+MANAGED_BODY, PACKAGED_BODY = "managed_by_deployment", "packaged_installation"  # ``body_owner``'s answers, on the wire
 ACCESS_KEY = "OUROBOROS_RUNTIME_MODE"
 COVERAGE_KEYS = ("OUROBOROS_SAFETY_MODE", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE")
 CHECKER_KEY = "OUROBOROS_MODEL_SAFETY"
@@ -117,6 +119,10 @@ class DeploymentPolicyError(SettingsIntegrityError):
 
 class DeploymentPolicyRefusal(PermissionError):
     """A write would change a choice the deployment policy manages; nothing was written."""
+
+
+class PackagedInstallationRefusal(DeploymentPolicyRefusal):
+    """A write would choose an update channel where a package installer updates the program; nothing was written."""
 
 
 @dataclass(frozen=True)
@@ -533,16 +539,48 @@ def safety_exit_open(name: str) -> bool:
 BODY_STATUS = ("This installation runs the program its organization deployed, which enforces its deployment policy: "
                "only its administrator replaces it, outside Ouroboros.")
 BODY_REFUSAL = f"{BODY_STATUS} Nothing was changed."
+PACKAGED_STATUS = ("This installation runs Ouroboros from a Python package, and the package installer owns its files. To "
+                   "update, stop Ouroboros and upgrade the package. If you used uv, run uv tool upgrade ouroboros in a "
+                   "terminal. Then start Ouroboros again. To change Ouroboros itself, work in a separate source checkout.")
+PACKAGED_REFUSAL = f"{PACKAGED_STATUS} Nothing was changed."
+BODY_REFUSALS = {MANAGED_BODY: BODY_REFUSAL, PACKAGED_BODY: PACKAGED_REFUSAL}
+
+
+def body_owner() -> str:
+    """Who alone replaces the program this installation serves: ``MANAGED_BODY``, the administrator of a deployment
+    policy; ``PACKAGED_BODY``, the installer of a Python package (``launch_roots.packaged_body``); "" for a checkout,
+    which Ouroboros updates and changes itself."""
+    if current() is not None:
+        return MANAGED_BODY
+    return PACKAGED_BODY if packaged_body() else ""
+
+
+def interpreter_refusal() -> str:
+    """Why a managed deployment adds no optional package (a browser driver, the local model runtime) to the interpreter
+    it serves from; "" elsewhere, an installed package included: such a package replaces nothing of the program."""
+    return BODY_REFUSAL if current() is not None else ""
+
+
+def newer_version_step() -> str:
+    """The owner's step (``host_notice.STEPS``) that brings a newer version of the program here."""
+    return {MANAGED_BODY: "deploy_newer_ouroboros", PACKAGED_BODY: "upgrade_ouroboros_package"}.get(
+        body_owner(), "update_ouroboros")
+
+
+def body_status() -> str:
+    """The owner's standing words of ``body_owner``, without a door's outcome; "" for a checkout."""
+    return {MANAGED_BODY: BODY_STATUS, PACKAGED_BODY: PACKAGED_STATUS}.get(body_owner(), "")
 
 
 def body_replacement_refusal() -> str:
-    """Why a managed deployment refuses an in-band request to replace the program it serves; "" unmanaged.
+    """Why this installation refuses an in-band request to replace the program it serves; "" for its own checkout.
 
-    The serving source and dependencies enforce this policy, so they change only by the administrator's own
-    deployment (an image, package or checkout outside Ouroboros), never at an employee's or agent's request:
-    every supported door that would update, switch, restore, roll back, promote, recover or adopt them refuses
-    before any write, pause or restart, whoever asks. A restart of the same program, Stop and Panic stay."""
-    return BODY_REFUSAL if current() is not None else ""
+    A managed deployment's serving source and dependencies enforce its policy, so they change only by the
+    administrator's own deployment (an image, package or checkout outside Ouroboros), never at an employee's or
+    agent's request; an installed package's files are its installer's, without Git to update or return them. Every
+    supported door that would update, switch, restore, roll back, promote, recover or adopt them refuses before any
+    Git, write, pause or restart, whoever asks. A restart of the same program, Stop and Panic stay."""
+    return BODY_REFUSALS.get(body_owner(), "")
 
 
 # --- readers -------------------------------------------------------------------------------------------
@@ -805,23 +843,29 @@ def prepare_write(proposed: dict, read_document: Callable[[], Mapping], environ:
                   finalize: Optional[Callable[[dict], dict]] = None) -> dict:
     """The deployment's step of every persisting write, before any receipt or byte; returns what may be written.
 
-    ``read_document`` answers the normalized settings document on disk ({} when absent); an unmanaged process
-    never calls it. A managed value the write carries back unchanged, or as the effective view showed it, keeps
-    the document's own raw choice (absent where the document had none). Any other value of a managed choice must
-    be one the policy allows, the update channel and every checker route's target (``_checker_targets``) must read
-    as before and no new row may take the second check: otherwise the whole write is refused with
-    ``DeploymentPolicyRefusal``. A flat field a checker route reads, carried back as shown, blank over nothing
-    saved or not at all, keeps the document's raw value too (``_keep_raw_field``), as does an extension's fixed
-    setting carried back unchanged or masked (``_keep_raw_fixed``). The writer's side-effect-free ``finalize`` makes
-    the actual document after raw echo handling, so the deciding read includes any intentional removals. Every write
-    validates the global processing tier."""
+    ``read_document`` answers the normalized settings document on disk ({} when absent); an unmanaged checkout
+    never calls it. An installed package has one rule here: no write moves its update channel, which its installer
+    does not follow (``PackagedInstallationRefusal``). A managed value the write carries back unchanged, or as the
+    effective view showed it, keeps the document's own raw choice (absent where the document had none). Any other
+    value of a managed choice must be one the policy allows, the update channel and every checker route's target
+    (``_checker_targets``) must read as before and no new row may take the second check: otherwise the whole write is
+    refused with ``DeploymentPolicyRefusal``. A flat field a checker route reads, carried back as shown, blank over
+    nothing saved or not at all, keeps the document's raw value too (``_keep_raw_field``), as does an extension's
+    fixed setting carried back unchanged or masked (``_keep_raw_fixed``). The writer's side-effect-free ``finalize``
+    makes the actual document after raw echo handling, so the deciding read includes any intentional removals. Every
+    write validates the global processing tier."""
     from ouroboros.model_slots import PROCESSING_PREFERENCE_KEY, normalize_processing_preference
 
     if PROCESSING_PREFERENCE_KEY in proposed:
         normalize_processing_preference(proposed.get(PROCESSING_PREFERENCE_KEY))
     policy = current()
     if policy is None:
-        return finalize(proposed) if finalize is not None else proposed
+        written = finalize(proposed) if finalize is not None else proposed
+        if packaged_body() and _served(read_document())[0].get(UPDATE_CHANNEL_KEY) != _served(written)[0].get(UPDATE_CHANNEL_KEY):
+            raise PackagedInstallationRefusal(
+                f"{UPDATE_CHANNEL_KEY} has no effect in an installed Python package; nothing was saved. uv tool upgrade "
+                "follows the reference the package was installed from: for another branch or tag, install it again with that one.")
+        return written
     document, environ = read_document(), os.environ if environ is None else environ
     written = dict(proposed)
     for key in sorted(policy.managed - set(ROLE_OPTION_KEYS)):

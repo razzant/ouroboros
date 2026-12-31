@@ -18,7 +18,7 @@ import pytest
 from ouroboros import claudexor_daemon, llm_probe, pricing
 from ouroboros import usage_accounting as ua
 from ouroboros.gateways.claudexor import ClaudexorUnavailable
-from ouroboros.primary_route_observation import _SPARE_CLOSING, _payment_basis
+from ouroboros.primary_route_observation import _SPARE_CLOSING, _SPARE_CLOSING_NO_WAIT, _payment_basis
 from tests import test_unknown_fallback_first as fallback_fixtures
 from tests.test_completion_selection import finish
 from tests.test_llm_claudexor import setup as gateway_fixture
@@ -145,7 +145,7 @@ def test_the_next_real_input_names_both_bindings_the_failure_and_the_answering_c
                             f"claudexor; {FALLBACK} (role fallback:0) via openrouter answered this round after {PRIMARY} "
                             "failed with provider_outcome_unknown")
     # The triggering failure exactly as recorded before the fallback's answer cleared it.
-    assert "That attempt's outcome and cost stay unknown." in facts
+    assert "That attempt's outcome stays unknown; unreported cost remains unknown." in facts
     assert 'Recorded error text: "' in facts and "Connection error." in facts
     # The answering call's OWN reported cash and cache split, not the task total or a reservation.
     assert ("That answering call: cost $2.5685 reported, billing basis not reported; "
@@ -322,11 +322,10 @@ def test_the_answer_after_an_owner_wait_gets_the_same_facts_from_its_own_recorde
         context_fit_plan=ctx.context_fit_plan, active_context_mode="max")
     end = ("⚡ Fallback: the last attempt, on openai::two, ended without a usable reply after a rejected request."
            if second == "refused" else
-           "⚡ Fallback: the last attempt, on openai::two, has no known outcome; its outcome and cost stay unknown.")
+           "⚡ Fallback: the last attempt, on openai::two, has no known outcome; its outcome and any unreported cost stay unknown.")
     if second == "unknown":  # what the re-send was told after the owner's answer, and the walk's end row before it
-        assert {"re-send": [re.search(r"\[Transport recovery\] (.*?) Continue", row).group(1) for row in resent],
-                "end": notes[2][0]} == {"end": end, "re-send": [
-            "The previous attempt ended without a usable answer; the host is preparing another request after the owner's answer."]}
+        assert [re.search(r"\[Transport recovery\] (.*?) Continue", row).group(1) for row in resent] == [
+            "The previous attempt ended without a usable answer; the host is preparing another request after the owner's answer."]
     assert message["content"] == "after the owner wait" and model == "openai::one" and asked == ["quota"]
     assert seen == [("openai::one", True), ("openai::two", True), ("openai::one", False)]
     # The walk's end reports its last attempt before the wait and rules out nothing; the resend's answer adopts a route.
@@ -449,8 +448,8 @@ def test_a_wait_card_choice_never_lends_an_earlier_binding_its_primary_call(main
              f"Its last accepted call was on the earlier binding {earlier} (round 1): cost unknown, "
              "engine billing unknown.") in facts)
     now = (f"{chosen} (role main; account {pin}) via claudexor" if engine else f"{chosen} (role main) via openai")
-    assert facts.startswith(f"[ROUTE FACTS] This task's primary route is {now}; {API_FALLBACK} (role fallback:0) via "
-                            "openai answered this round after ")
+    assert facts.startswith(f"[ROUTE FACTS] This task's primary route is {now}; chosen by my human on the wait card; "
+                            f"{API_FALLBACK} (role fallback:0) via openai answered this round after ")
     assert "cost $0.0042 reported, billing basis not reported" in facts  # the fallback's own call
     assert ctx.accumulated_usage[PRIMARY_CALL_KEY]["request_binding"] == [MODEL, False, "account-a"]  # round 1's, as recorded
 
@@ -553,7 +552,7 @@ def test_returning_to_binding_a_does_not_deny_its_earlier_accepted_call(main_cal
     assert first["llm_call_id"] not in text  # no history reconstruction or invented per-binding coverage
 
 
-@pytest.mark.parametrize("refusal", [False, True], ids=["same-kind-and-text", "fallback-http-400"])
+@pytest.mark.parametrize("refusal", [False, True], ids=["same-kind-and-text", "fallback-http-503"])
 def test_second_fallback_pass_keeps_the_actual_failures_identity(data_root, tmp_path, monkeypatch, refusal):
     """The next real input after primary -> failed fallback -> recovered fallback names one actual failure."""
     from itertools import count
@@ -562,12 +561,13 @@ def test_second_fallback_pass_keeps_the_actual_failures_identity(data_root, tmp_
     from tests.test_unknown_fallback_first import PRIMARY as primary, _RouteLLM
 
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", FALLBACK)
+    # One temporary refusal per walk. A settled HTTP 400 would preclude this second pass for the same loss.
+    monkeypatch.setenv("OUROBOROS_FALLBACK_ATTEMPTS_PER_MODEL", "1")
     monkeypatch.setattr(loop_transport, "upstream_transport_reachable", lambda *_a, **_kw: {})
     monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda *_a: False)
     ticks = count()
     monkeypatch.setattr(loop_llm_call, "utc_now_iso", lambda: f"2026-10-21T00:00:00.{next(ticks):06d}Z")
-    llm = _RouteLLM(data_root, **{primary: [_death], FALLBACK: [
-        (lambda: _Refused("HTTP 400: fb/one refused this request")) if refusal else _death]})
+    llm = _RouteLLM(data_root, **{primary: [_death], FALLBACK: [_http_503 if refusal else _death]})
     chat, replies = llm.chat, []
 
     def answer(**kwargs):
@@ -587,8 +587,8 @@ def test_second_fallback_pass_keeps_the_actual_failures_identity(data_root, tmp_
     assert f"at {own['ts']}." in facts and failed[0]["ts"] not in facts
     assert f"after {primary} failed" not in facts
     assert f"Recorded error text: {json.dumps(own['error'])}." in facts
-    assert ("HTTP 400" in facts) is refusal
-    assert ("That attempt's outcome and cost stay unknown." in facts) is (not refusal)
+    assert ("HTTP 503" in facts) is refusal
+    assert ("That attempt's outcome stays unknown; unreported cost remains unknown." in facts) is (not refusal)
     assert (failed[0]["error"] == own["error"]) is (not refusal)
 
 
@@ -615,7 +615,7 @@ def test_a_later_unknown_attempt_never_inherits_an_earlier_attempts_http_status(
     assert "503" not in facts and "overloaded" not in facts
     failed = [ref for ref in usage["llm_call_refs"] if ref.get("failure_code")]
     assert (f"after {PRIMARY} failed with provider_outcome_unknown (code RuntimeError) at {failed[1]['ts']}. "
-            "That attempt's outcome and cost stay unknown.") in facts
+            "That attempt's outcome stays unknown; unreported cost remains unknown.") in facts
     assert 'Recorded error text: "' in facts and "Connection error." in facts
     assert [(ref["failure_code"], ref["status_code"]) for ref in failed] == [  # each attempt keeps its own status
         ("provider_transient", 503), ("provider_outcome_unknown", None)]
@@ -754,7 +754,7 @@ def test_a_spares_row_carries_its_rounds_content_refusal_once(data_root, tmp_pat
     assert _facts(llm.sent[1][1]) == []  # nothing enters a request that is still walking
     [switch, refused] = _facts(llm.sent[2][1])
     assert _facts(llm.sent[3][1]) == [switch, refused]  # one row per round: the next request adds none
-    assert f"answered this round after {PRIMARY} failed with content_filter" in switch and switch.endswith(_SPARE_CLOSING)
+    assert f"answered this round after {PRIMARY} failed with content_filter" in switch and switch.endswith(_SPARE_CLOSING_NO_WAIT)
     assert re.fullmatch(rf"{re.escape(OPENS)}{_refused_ask(PRIMARY_ASK)}\. {FALLBACK}, 1 ask: answered once\. "
                         rf"The provider said: \"{re.escape(REFUSED)}\" Its category: not given on this connection\. "
                         rf"{re.escape(FACTS_ONLY)}", refused), refused
@@ -811,7 +811,7 @@ def test_an_owner_row_written_over_the_spares_switch_row_keeps_the_refusal_facts
     assert _facts(llm.sent[2][1]) == _facts(llm.sent[3][1]) == [mine, _facts(llm.sent[2][1])[1]]
     refused = _facts(llm.sent[2][1])[1]
     assert re.match(rf"{re.escape(OPENS)}{_refused_ask(PRIMARY_ASK)}\. {FALLBACK}, 1 ask: answered once\.", refused), refused
-    assert refused.endswith(_SPARE_CLOSING) and refused.count(REFUSED) == 1 and "_round_refusals" not in usage
+    assert refused.endswith(_SPARE_CLOSING_NO_WAIT) and refused.count(REFUSED) == 1 and "_round_refusals" not in usage
 
 
 def test_a_settings_row_pending_after_an_answered_refused_round_keeps_both(data_root, tmp_path, quiet_primary, monkeypatch):

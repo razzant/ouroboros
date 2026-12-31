@@ -15,7 +15,7 @@ def project(tmp_path):
     return repo, data, ToolRegistry(repo_dir=repo, drive_root=data)
 
 
-def test_unchanged_inventory_skips_serialization_but_edits_and_head_publish(project, monkeypatch):
+def test_unchanged_inventory_skips_serialization_but_edits_publish(project, monkeypatch):
     repo, data, _registry = project
     source = repo / "module.py"
     source.write_text("def original(): pass\n", encoding="utf-8")
@@ -34,9 +34,10 @@ def test_unchanged_inventory_skips_serialization_but_edits_and_head_publish(proj
     changed = json.loads(path.read_text(encoding="utf-8"))
     assert changed["created_at"] == "later build"
     assert changed["files"][0]["symbols"][0]["name"] == "edited"
+    # A new head alone changes no fact, and nobody reads the stored one: the answer names it, the map stays.
+    stored = path.read_bytes()
     monkeypatch.setattr(ci, "_git_head", lambda root: "new-head")
-    ci.build_code_inventory(repo, drive_root=data)
-    assert ci.load_cached_inventory(repo, data).git_head == "new-head"
+    assert ci.build_code_inventory(repo, drive_root=data).git_head == "new-head" and path.read_bytes() == stored
 
 
 @pytest.mark.parametrize("extension,language", [
@@ -92,6 +93,16 @@ def test_cached_old_extension_facts_rebuild_without_a_source_edit(project, exten
     assert refreshed is not None and refreshed.files[0].language == language
     assert [symbol.name for symbol in refreshed.files[0].symbols] == ["visible"]
     assert refreshed.files[0].sha256 == stale["files"][0]["sha256"]
+
+
+def test_a_map_made_without_a_grammar_gains_its_outlines_with_it(project, monkeypatch):
+    repo, data, registry = project
+    (repo / "module.js").write_text("function visible() {}\n", encoding="utf-8")
+    with monkeypatch.context() as missing:
+        missing.setattr(ci, "_ts_parser", lambda grammar: None)
+        assert "structural_unavailable:javascript: 1" in registry.execute("query_code", {"op": "digest"})
+    assert "module.js:1 function" in registry.execute("query_code", {"op": "symbols"})
+    assert ci.load_cached_inventory(repo, data).files[0].disposition == "indexed"
 
 
 @pytest.mark.parametrize("path,language", [("settings.cfg", "cfg"), ("NOTES", "text")])

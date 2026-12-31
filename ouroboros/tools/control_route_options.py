@@ -71,11 +71,11 @@ def _consciousness_autonomy_is_full(ctx: Any) -> bool:
 def _active_processing_mode(ctx: Any, target: Mapping[str, Any], model: str, *, role: str = "") -> str:
     """The work's dispatch tier on this exact OpenRouter connection, not a flat metadata hint."""
     from ouroboros.model_slots import (acting_model_role, processing_on_target, send_processing_options,
-                                      task_model_binding)
+                                      task_model_role)
     from ouroboros.transport_custody import processing_transport_modes
 
     meta = getattr(ctx, "task_metadata", None)
-    role = acting_model_role(ctx, model_role=role) or task_model_binding({"task_metadata": meta})[0]
+    role = acting_model_role(ctx, model_role=role) or task_model_role({"task_metadata": meta})
     options = send_processing_options(meta, model, False, role)
     tier = processing_on_target(target, options["processing_preference"], options.get("processing_connection"))
     return tier if tier and tier in (processing_transport_modes(target) or ()) else ""
@@ -250,7 +250,7 @@ def apply_switch_model_route_options(
     if str(owner_words or "").strip():
         basis, err = cited_owner_basis(ctx, owner_words, call_speech=True)
         if err or not basis:
-            return None, "⚠️ owner_words_unverified: cite your human's exact words to record an owner_words route preference."
+            return None, f"⚠️ owner_words_unverified: {err}"
         verified_owner = True
         verified_basis = dict(basis) if isinstance(basis, Mapping) else None
 
@@ -285,7 +285,10 @@ def apply_switch_model_route_options(
         return None, f"⚠️ route_unavailable: could not resolve '{effective_route}': {exc}"
 
     owner_floor = _resolve_or_provider(target.get("provider_routing"))
-    existing_owner_words, existing_standing = resolve_standing_layers(canonical, drive_root=drive_root)
+    try:
+        existing_owner_words, existing_standing = resolve_standing_layers(canonical, drive_root=drive_root)
+    except RouteOptionsError as exc:
+        return None, f"⚠️ {exc.code}: {exc.message}"
     if scope_norm == "standing" and existing_owner_words and not verified_owner:
         return None, (
             f"⚠️ owner_words_protected: standing preference on '{canonical}' was set from owner_words; "
@@ -558,11 +561,11 @@ def validate_subagent_route_options(
         return None, "", {}, f"⚠️ route_unavailable: could not resolve child route '{target_id}': {exc}"
     drive_root = canonical_data_root(ctx) if getattr(ctx, "drive_root", None) else None
     owner_floor = _resolve_or_provider(target.get("provider_routing"))
-    owner_words_opts, _standing = resolve_standing_layers(canonical, drive_root=drive_root)
     catalog, _obs = read_openrouter_endpoint_catalog(target_id, allow_live_fetch=False)
     host_pins = openrouter_host_pins(target_id, [])
     proc_mode = _active_processing_mode(ctx, target, target_id) if processing_mode is None else str(processing_mode).strip()
     try:
+        owner_words_opts, _standing = resolve_standing_layers(canonical, drive_root=drive_root)
         composed = compose_openrouter_routing(
             model=target_id,
             host_pins=host_pins,

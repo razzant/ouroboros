@@ -27,16 +27,17 @@ def _selection(body: dict) -> bool:
     fields = body.keys() - {'kind', 'acknowledged'}
     if 'id' in fields:
         return fields == {'id'} and isinstance(body['id'], str) and 0 < len(body['id']) <= 8192
-    return fields <= {'query', 'cursor'} and all(
-        isinstance(body[key], str) and len(body[key]) <= 8192 for key in fields)
+    limits = {'query': 512, 'cursor': 4096}
+    return fields <= limits.keys() and all(
+        isinstance(body[key], str) and len(body[key]) <= limits[key] for key in fields)
 
 
 def _read(drive: Path, body: dict) -> JSONResponse:
     from ouroboros import reader_context as source
 
     try:
-        result = (source.read_item(drive, body['id']) if 'id' in body else
-                  source.list_items(drive, query=body.get('query', ''), cursor=body.get('cursor', '')))
+        options = {key: body[key] for key in ('query', 'cursor') if key in body}
+        result = source.read_item(drive, body['id']) if 'id' in body else source.list_items(drive, **options)
         return JSONResponse(result, headers=_HEADERS)
     except FileNotFoundError:
         return _problem(404, 'library_missing', 'This saved document is not available.')

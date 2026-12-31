@@ -31,7 +31,7 @@ def _paths():
 def test_workflow_filters_cover_the_lane_and_request_builders():
     text = (ROOT / ".github/workflows/context-gate.yml").read_text()
     workflow = yaml.load(text, Loader=yaml.BaseLoader)
-    assert set(workflow["on"]) == {"pull_request", "workflow_dispatch"}
+    assert set(workflow["on"]) == {"pull_request", "push", "workflow_dispatch"}
     paths = _paths()
     for path in (*(node.split("::", 1)[0] for node in gate.TESTS), "ouroboros/context.py", "ouroboros/llm_helper_window.py",
                  "ouroboros/tools/registry.py", "ouroboros/physical_attempt_context.py",
@@ -85,7 +85,7 @@ def test_workflow_filters_cover_the_lane_and_request_builders():
     def runs(job):
         return "\n".join(step.get("run", "") for step in jobs[job]["steps"])
 
-    assert "python scripts/context_gate.py" in runs("context") and "--workers 2" in runs("context")
+    assert "python scripts/context_gate.py" in runs("context") and "--workers 4" in runs("context")
     assert "nano_reference_capacity" not in runs("context") and "context_gate.py" not in runs("capacity")
     # The Nano capacity lane: pinned public tokenizer wheels by hash.
     assert "python scripts/nano_reference_capacity.py --cache" in runs("capacity") and "--fetch" in runs("capacity")
@@ -102,6 +102,9 @@ def test_workflow_filters_cover_the_lane_and_request_builders():
                if "tests/test_nano_call_memory_capacity.py" in step.get("run", "")]
     assert calls["if"] == "${{ !cancelled() }}" and 'PYTHONPATH="$RUNNER_TEMP/nano-reference-wheels"' in calls["run"]
     assert calls["env"] == {"OUROBOROS_NANO_REFERENCE_ASSETS": "${{ runner.temp }}/nano-reference-assets"}
+    [meter] = [step for step in jobs["capacity"]["steps"] if "tests/test_memory_budget.py::" in step.get("run", "")]
+    assert "tests/test_memory_budget_counter.py::" in meter["run"] and meter["if"] == "${{ !cancelled() }}"
+    assert meter["env"]["NANO_METER_REFERENCE_ASSETS"] == "${{ runner.temp }}/nano-reference-assets"
     [kept] = [step for step in jobs["capacity"]["steps"] if "actions/upload-artifact@" in step.get("uses", "")]
     assert kept["if"] == "${{ always() }}" and kept["with"]["path"] == "${{ runner.temp }}/nano-capacity-frame/"
     general = yaml.load((ROOT / ".github/workflows/ci.yml").read_text(), Loader=yaml.BaseLoader)

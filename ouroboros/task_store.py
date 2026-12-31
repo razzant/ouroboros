@@ -33,6 +33,58 @@ def _newest(column: str) -> Callable[[Dict[str, Any]], tuple]:
     return lambda record: (record[column] is not None, record[column] or "", record["task_id"])
 
 
+def _control_revisions(root: Any, task_ids: Iterable[str]) -> tuple:
+    """The binding generation and task stamps at one SQLite snapshot, including a newly bound Main task."""
+    from ouroboros import store_bindings
+
+    with open_store(root, write=False) as txn:
+        return store_bindings._state(txn), signatures(root, task_ids, txn=txn)
+
+
+def check_revisions(root: Any, check: Callable[[dict], Any]) -> Any:
+    """Validate a read-only decision at the final read transaction. The control files are atomically
+    replaced. A replacement, even a Stop arriving and retiring to the task body, invalidates the read.
+    Keep all file IO and decision work outside both transactions. Never retry an effect."""
+    import time
+    from ouroboros.cancel_intents import _intents_path_read
+    from ouroboros.launch_roots import witness_path
+    from ouroboros.project_registry_recovery import registry_path
+    from ouroboros.store_access import acquisition_until
+    from ouroboros.utils import file_identity
+
+    paths = _intents_path_read(root), registry_path(root), witness_path(root)
+
+    def identity(path):
+        try:
+            return file_identity(path.stat())
+        except FileNotFoundError:
+            return None
+
+    until = time.monotonic() + store.bounded_wait(store.STORE_WAIT_SEC)
+    with acquisition_until(until):
+        while True:
+            before = tuple(map(identity, paths))
+            bindings, _ = _control_revisions(root, ())
+            stamps = {}
+            result = check(stamps)
+            if stamps and _control_revisions(root, stamps) == (bindings, stamps) and tuple(map(identity, paths)) == before:
+                return result
+            if time.monotonic() >= until:
+                raise store.StoreBusy("task revisions did not settle")
+
+
+def signed_body(root: Any, task_id: str) -> tuple:
+    """For control decisions only. No operation history or card fields are part of task authority."""
+    with open_store(root, write=False) as txn:
+        stamp = signature(root, task_id, txn=txn)
+        body = txn.body_text(task_id)
+    return (json.loads(body) if body is not None else None), stamp
+
+
+class TaskDocumentDecodeError(json.JSONDecodeError):
+    """Malformed JSON in a captured task body or handoff. Only a write can change those bytes."""
+
+
 def read_document(root: Any, task_id: str, *, txn: Optional[Txn] = None, signed: bool = False) -> Any:
     """One coherent document; implicit reads decode only after releasing the store.
 
@@ -48,7 +100,11 @@ def read_document(root: Any, task_id: str, *, txn: Optional[Txn] = None, signed:
     with open_store(root, write=False) as txn:
         stamp = signature(root, task_id, txn=txn) if signed else None
         raw = txn.raw(task_id)
-    document = store.materialize(task_id, *raw)
+    try:
+        document = store.materialize(task_id, *raw)
+    except json.JSONDecodeError as exc:
+        # A decode failure during acquisition (e.g. store metadata) says nothing about this document.
+        raise TaskDocumentDecodeError(exc.msg, exc.doc, exc.pos) from exc
     return (document, stamp) if signed else document
 
 
@@ -79,6 +135,17 @@ def receipt_anchor(root: Any, task_id: str) -> Optional[Tuple[str, bool, Optiona
     if receipt is None or receipt["kind"] in (None, "null"):
         return root_id, False, None
     return root_id, True, receipt["revision"]
+
+
+def receipt_closed(root: Any, task_id: str) -> bool:
+    """Whether the receipt of this task's tree says ``closed``: addressed as ``receipt_anchor`` is, no body decoded."""
+    anchor = receipt_anchor(root, task_id)
+    if not anchor or not anchor[1]:
+        return False
+    with open_store(root, write=False) as txn:
+        row = txn.conn.execute("SELECT json_extract(body, '$.swarm_receipt.state') FROM task_bodies WHERE task_id = ?",
+                               (anchor[0],)).fetchone()
+    return row is not None and row[0] == "closed"
 
 
 def result_text_at(root: Any, task_id: str, write_seq: int) -> Optional[str]:
@@ -160,10 +227,13 @@ def terminal_write_page(root: Any, since: int, through: int, limit: int) -> List
     return sorted(page.tuples(), key=lambda row: row[1], reverse=True)
 
 
-def delete_document(root: Any, task_id: str) -> bool:
-    """Remove one task's row and body (a scheduling refusal undoing its own requested row)."""
+def delete_document(root: Any, task_id: str, *, when: Optional[Callable[[Dict[str, Any]], bool]] = None) -> bool:
+    """Remove one task's row and body (a scheduling refusal undoing its own requested row); with ``when``, only a
+    row whose current document satisfies it, decided inside the same write."""
     with open_store(root, write=True) as txn:
         present = txn.row(str(task_id), "task_id") is not None
+        if present and when is not None and not when(store.materialize(str(task_id), *txn.raw(str(task_id))) or {}):
+            return False
         txn.delete_task(str(task_id))
         return present
 
@@ -363,14 +433,18 @@ def owing_documents(root: Any, statuses: Iterable[str], owes: Callable[[Dict[str
     return [(stamp, copy.deepcopy(document)) for _, (stamp, document) in sorted(kept.items()) if document is not None]
 
 
-def filtered_list_candidates(root: Any, statuses: Iterable[str], limit: Optional[int]) -> List[Dict[str, Any]]:
-    """Full documents only for the stable page and rows needing an effective overlay.
+def filtered_list_candidates(root: Any, statuses: Iterable[str], limit: Optional[int]) -> Iterator[List[Dict[str, Any]]]:
+    """Full documents only for the stable page and rows needing an effective overlay, a page of ``_PAGE`` at a time.
 
-    A stable row's status/ts cannot change in that overlay (``task_status`` owns
-    the writer's predicate). Its first N matches therefore suffice for a global
-    top N, even when every uncertain row sorts ahead of them. Those other rows
-    still run through the complete effective reader before filtering/limiting.
-    Read selection and bodies in one transaction; preserve task-id tie order.
+    A stable row's status cannot change in that overlay (``task_status`` owns
+    the writer's predicate), so the first N matches by their stored ``ts`` are the
+    page, even when every uncertain row sorts ahead of them. A completion its drive
+    dates otherwise is placed by the stored time until copy-back, as in the list
+    without a status. The uncertain rows run through the complete effective reader
+    before filtering/limiting.
+    The caller keeps what it answers and lets each page go: a store whose rows are not derived yet can hold
+    thousands of uncertain ones, tens of GB decoded together. Selected in one read, each page's bodies in its own;
+    task-id tie order is preserved.
     Old schemas/NULLs fall back per row, without GET writes. Maintenance's
     existing hot_facts job derives legacy NULLs under the body's write_seq CAS.
     """
@@ -378,18 +452,66 @@ def filtered_list_candidates(root: Any, statuses: Iterable[str], limit: Optional
 
     wanted = sorted(set(statuses))
     if not wanted:
-        return []
+        return
     with open_store(root, write=False) as txn:
-        if int(txn.meta("schema_version") or 1) < LIST_VERSION:
-            fetched = _fetch(txn)
-        else:
+        where, params = "1", ()
+        if int(txn.meta("schema_version") or 1) >= LIST_VERSION:
             bound = "" if limit is None else " LIMIT ?"
             params = (*wanted,) if limit is None else (*wanted, int(limit))
             selected = ("SELECT task_id FROM tasks WHERE list_stable=1 "
                         f"AND status IN ({','.join('?' * len(wanted))}) "
                         f"ORDER BY ts DESC, task_id ASC{bound}")
-            fetched = _fetch(txn, f"t.list_stable IS NULL OR t.list_stable=0 OR t.task_id IN ({selected})", params)
-    return _decode(fetched)
+            where = f"t.list_stable IS NULL OR t.list_stable=0 OR t.task_id IN ({selected})"
+        selection = capture(txn.conn, f"SELECT t.task_id FROM tasks AS t WHERE {where}", params, ("task_id",))
+    ids = sorted(row[0] for row in selection.tuples())
+    for start in range(0, len(ids), _PAGE):
+        yield list(documents_by_ids(root, ids[start:start + _PAGE]).values())
+
+
+def _ended_uncertain(txn: Txn, limit: str = "") -> List[str]:
+    """Ended rows held uncertain with no retry pointer: an earlier rule left every ended child here for naming its
+    drive, the present one only a row whose workspace capture is unfinished."""
+    from ouroboros.store_hot_facts import LIST_VERSION
+    from ouroboros.task_status import FINAL_STATUSES
+
+    if int(txn.meta("schema_version") or 1) < LIST_VERSION:
+        return []
+    ended = sorted(FINAL_STATUSES)
+    return [row[0] for row in capture(
+        txn.conn, "SELECT task_id FROM tasks INDEXED BY tasks_list_stable WHERE list_stable=0 AND "
+        f"status IN ({','.join('?' * len(ended))}) AND superseded_by IS NULL AND retry_task_id IS NULL{limit}",
+        ended, ("task_id",)).tuples()]
+
+
+def list_order_due(root: Any, row: Dict[str, Any], _facts: Any, child: bool) -> bool:
+    """One pass over the rows an earlier rule derived (``settle_list_order``); a root without them owes none."""
+    if row.get("state") in ("done", "failed"):  # a failed pass waits for the child to run for another reason
+        return child and row["state"] == "failed"
+    with open_store(root, write=False) as txn:
+        return bool(_ended_uncertain(txn, " LIMIT 1"))
+
+
+def settle_list_order(root: Any, should_stop: Callable[[], bool]) -> Dict[str, Any]:
+    """Derive ``list_stable`` again for those rows, in the maintenance child. No body or ``write_seq`` changes, a
+    racing body writer wins, and a settled row is not selected again: a stopped pass goes on where it stood."""
+    from ouroboros.store_hot_facts import own_document
+    from ouroboros.task_status import stored_list_order_is_final
+
+    with open_store(root, write=False) as txn:
+        ids = _ended_uncertain(txn)
+    items = 0
+    for start in range(0, len(ids), _PAGE // 4):
+        if should_stop():
+            return {"state": "pending", "items": items}
+        with open_store(root, write=False) as txn:
+            page = [(txn.row(task_id, "write_seq"), task_id, txn.body_text(task_id)) for task_id in ids[start:start + _PAGE // 4]]
+        settled = [(seq, task_id) for seq, task_id, body in page
+                   if (document := own_document(task_id, body)[0]) and stored_list_order_is_final(document)]
+        if settled:
+            with open_store(root, write=True) as txn:
+                items += txn.conn.executemany("UPDATE tasks SET list_stable=1 WHERE write_seq=? AND task_id=? "
+                                              "AND list_stable=0", settled).rowcount
+    return {"state": "done", "items": items}
 
 
 def lineage_where(parent: str, root_id: str, *, direct_only: bool,
@@ -462,6 +584,35 @@ def task_facts(root: Any, *, where: str = "", params: Iterable[Any] = ()) -> Dic
     return facts
 
 
+def presence_task_rows(root: Any, queue_ids: Iterable[str], *, binding: Optional[str] = None) -> Dict[str, dict]:
+    """Capture the binding's result candidates and exact queue keys, newest write first, without bodies.
+
+    A queue key must see its canonical row even when that row records a different or empty binding.
+    Without a binding, the running header only needs the addressed queue keys.
+    """
+    columns = ("task_id", "status", "delegation_role", "parent_task_id", "presence_binding_id",
+               "presence_authority_recorded", "write_seq", "updated_at")
+    select = "SELECT " + ",".join(f"t.{name}" for name in columns)
+    ids = sorted(set(queue_ids))
+    if binding is None and not ids:
+        return {}
+    # Make the small queue the outer loop even on stores with planner statistics.
+    by_id = f"{select} FROM json_each(?) AS q CROSS JOIN tasks AS t ON t.task_id=q.value"
+    with open_store(root, write=False) as txn:
+        sql, params = by_id, (json.dumps(ids),)
+        if binding is not None:
+            # The partial index covers settled rows too. Before the additive schema upgrade the same
+            # query still gives the exact result, without write-on-read; boot prepares the index.
+            index = (" INDEXED BY tasks_presence_binding"
+                     if int(txn.meta("schema_version") or 1) >= store.PRESENCE_BINDING_VERSION else "")
+            sql = (f"{select} FROM tasks AS t{index} WHERE t.presence_binding_id=? UNION ALL "
+                   f"{by_id} WHERE t.presence_binding_id IS NOT ?")
+            params = (binding, *params, binding)
+        captured = capture(txn.conn, sql, params, columns)
+    return {row["task_id"]: row for row in captured.rows(key=_newest("updated_at") if binding is not None else None,
+                                                        reverse=True)}
+
+
 def newest_ids(root: Any, limit: Optional[int] = None, *, where: str = "", params: Iterable[Any] = ()) -> List[str]:
     """Task ids newest first by the stored ``ts`` (a row without one sorts oldest), ties by id."""
     clause = f"WHERE {where} " if where else ""
@@ -514,41 +665,110 @@ def documents_by_ids(root: Any, task_ids: Iterable[str]) -> Dict[str, Dict[str, 
 
 
 _NOTE_KEYS = ("task_id", "status", "working_notes")
+_QUESTION_KEYS = ("task_id", "status", "owner_quiz", "owner_wait")
 
 
 def working_note_documents(root: Any, task_ids: Iterable[str]) -> Dict[str, Dict[str, Any]]:
-    """Only identity, status and the working-notes pointer, from one current-body snapshot.
-
-    JSON1 selects inside SQLite; Python receives no result text, handoffs or card overlays.
-    Multi-path extraction preserves JSON types. A TEXT body SQLite does not take as RFC 8259
-    JSON (``json_valid`` 0, on every supported SQLite: the NaN/Infinity ``machine_json`` writes,
-    or a damaged body) travels whole and ``json.loads`` reads it as the full reader does, so a
-    non-finite value keeps its pointer and an undecodable body refuses only its own row.
-    Existing rows with missing, undecodable or non-object bodies remain empty documents for
-    strict admission to refuse, rather than disappearing as absent.
-    """
+    """Only identity, status and the working-notes pointer, from one current-body snapshot."""
     ids = sorted({str(task_id) for task_id in task_ids})
     if not ids:
         return {}
-    select = """SELECT t.task_id, CASE WHEN json_valid(b.body) THEN
-        CASE WHEN json_type(b.body) = 'object' THEN
-            '' || json_extract(b.body, '$.task_id', '$.status', '$.working_notes')
-        END END AS view, CASE WHEN typeof(b.body) = 'text' AND NOT json_valid(b.body) THEN b.body END AS raw
-        FROM tasks AS t LEFT JOIN task_bodies AS b ON b.task_id = t.task_id
-        WHERE t.task_id IN (SELECT value FROM json_each(?))"""
     with open_store(root, write=False) as txn:
-        pages = [rows for _page, rows in _pages(txn, ids, select, ("task_id", "view", "raw"))]
-    return {row["task_id"]: _note_document(row["view"], row["raw"]) for page in pages for row in page.rows()}
+        pages = _field_pages(txn, ids, _NOTE_KEYS)
+    return _field_documents(pages, _NOTE_KEYS)
 
 
-def _note_document(view: Optional[str], raw: Optional[str]) -> Dict[str, Any]:
-    if view is not None:
-        return dict(zip(_NOTE_KEYS, json.loads(view)))
+class QuestionIndexUnavailable(RuntimeError):
+    """The owner_questions set could not be read inside the task snapshot."""
+
+
+def question_documents(root: Any, task_ids: Optional[Iterable[str]] = None) -> Dict[str, Dict[str, Any]]:
+    """Body identity, status, questions and wait, keyed by stored id for the caller to admit.
+
+    With no ids, capture owner_questions members and tasks whose flag boot has yet to derive
+    in the same snapshot as their fields. Only the quiz blocks say which questions are current.
+    Even a member without a task row gets {}. An explicit id can still read its body if the
+    index row was lost. Only an id missing from both tables is omitted. A missing or unreadable
+    body gives {}. Only membership failures raise QuestionIndexUnavailable.
+    """
+    from ouroboros import obligations
+
+    if task_ids is not None:
+        ids = sorted({str(task_id) for task_id in task_ids})
+        if not ids:
+            return {}
+    with open_store(root, write=False) as txn:
+        if task_ids is None:
+            try:
+                members = obligations.members_in(txn, "owner_questions")
+                # A separate probe uses tasks_underived_flags. OR with the 1s would walk all tasks.
+                underived = txn.conn.execute("SELECT task_id FROM tasks WHERE has_owner_questions IS NULL")
+                ids = list(members)
+                ids.extend(tid for (tid,) in underived if tid not in members)
+            except Exception as exc:
+                raise QuestionIndexUnavailable("could not read owner_questions") from exc
+        pages = _field_pages(txn, ids, _QUESTION_KEYS, include_unindexed=task_ids is not None)
+    return _field_documents(pages, _QUESTION_KEYS, required=ids if task_ids is None else ())
+
+
+def _field_pages(txn: Txn, ids: List[str], keys: Tuple[str, ...], *, include_unindexed: bool = False) -> List[Captured]:
+    """Capture named body fields together for decoding after the snapshot closes.
+
+    Multi-path extraction preserves JSON types. TEXT outside strict JSON (including the
+    NaN/Infinity ``machine_json`` writes) travels whole. Even a string that passes json_valid
+    can contain invalid UTF-8. Carry question fields in hex to isolate damage to one row,
+    keeping the compact text encoding of working-note pointers.
+    """
+    paths = ", ".join(f"'$.{key}'" for key in keys)
+    extract = f"json_extract(b.body, {paths})"
+    view = f"'' || {extract}"
+    if keys == _QUESTION_KEYS:
+        # A quiz can precede the first status. Neither field, when written, may be JSON null.
+        view = f"""CASE WHEN typeof(b.body) = 'text' AND json_type(b.body, '$.owner_quiz') IS NOT 'null'
+                      AND json_type(b.body, '$.status') IS NOT 'null' THEN hex({extract}) END"""
+    if include_unindexed:
+        # Seek both halves by the requested id. The body's own id still has to pass admission.
+        identity, source = "ids.value", """FROM json_each(?) AS ids
+            LEFT JOIN tasks AS t ON t.task_id = ids.value
+            LEFT JOIN task_bodies AS b ON b.task_id = ids.value
+            WHERE t.task_id IS NOT NULL OR b.task_id IS NOT NULL"""
+    else:
+        identity, source = "t.task_id", """FROM tasks AS t LEFT JOIN task_bodies AS b ON b.task_id = t.task_id
+            WHERE t.task_id IN (SELECT value FROM json_each(?))"""
+    select = f"""SELECT {identity} AS task_id, CASE WHEN json_valid(b.body) THEN
+        CASE WHEN json_type(b.body) = 'object' THEN {view} END END AS view,
+        CASE WHEN typeof(b.body) = 'text' AND NOT json_valid(b.body) THEN hex(b.body) END AS raw
+        {source}"""
+    return [rows for _page, rows in _pages(txn, ids, select, ("task_id", "view", "raw"))]
+
+
+def _field_documents(pages: List[Captured], keys: Tuple[str, ...], *,
+                     required: Iterable[str] = ()) -> Dict[str, Dict[str, Any]]:
+    documents = {task_id: {} for task_id in required}
+    for page in pages:
+        for task_id, view, raw in page.tuples():
+            documents[task_id] = _field_document(keys, view, raw)
+    return documents
+
+
+def _field_document(keys: Tuple[str, ...], view: Optional[str], raw: Optional[str]) -> Dict[str, Any]:
     try:
-        document = json.loads(raw) if raw is not None else None
+        if view is not None:
+            if keys == _QUESTION_KEYS:
+                view = bytes.fromhex(view).decode("utf-8")
+            fields = dict(zip(keys, json.loads(view)))
+        else:
+            document = json.loads(bytes.fromhex(raw).decode("utf-8")) if raw is not None else None
+            if not isinstance(document, dict):
+                return {}
+            if keys == _QUESTION_KEYS and any(document.get(k, False) is None for k in ("status", "owner_quiz")):
+                return {}
+            fields = {key: document.get(key) for key in keys}
     except (ValueError, RecursionError):
         return {}
-    return {key: document.get(key) for key in _NOTE_KEYS} if isinstance(document, dict) else {}
+    if keys == _QUESTION_KEYS and all(value is None for value in fields.values()):
+        return {}
+    return fields
 
 
 def origin_documents(root: Any, origin: str) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, str]]:
@@ -595,17 +815,17 @@ def origin_documents(root: Any, origin: str) -> Tuple[Dict[str, Dict[str, Any]],
 # builds a page from display views and from full documents and requires the same page.
 DISPLAY_DROPPED: Tuple[str, ...] = (
     "trace_refs", "review_evidence", "artifacts", "result", "trace_summary", "governing_owner_words",
-    "governing_schedule_text", "work_order_room_words", "park_task", "swarm_receipt", "promotion_intent", "held_owner_messages",
-    "_update_quiz_post_answer",
+    "governing_schedule_text", "work_order_room_words", "work_order_room_gaps", "park_task", "swarm_receipt",
+    "promotion_intent", "held_owner_messages", "_update_quiz_post_answer", "governing_owner_words_gaps",
     "verification_ledger", "plan_review_state", "acceptance_debt", "mutation_evidence", "context",
     "continuation_narrative", "origin_message_text", "owner_mailbox", "subagent_availability", "plan_record",
     "review_status", "schedule_admission", "task_acceptance_review_accounting", "review_thread_releases",
     "delegated_result_taken", "payload_release", "read_spans", "admitted_opening_ref",  # the wake reads it whole
     *(f"metadata.{key}" for key in (
-        "task_contract", "main_routing_manifest", "governing_owner_words", "work_order_room_words", "routing_contract",
-        "project_routing_manifest", "subagent_envelope", "owner_corpus", "origin_message_text", "wake_observation",
+        "task_contract", "main_routing_manifest", "governing_owner_words", "work_order_room_words", "work_order_room_gaps",
+        "routing_contract", "project_routing_manifest", "subagent_envelope", "owner_corpus", "origin_message_text", "wake_observation",
         "project_last_task_result", "current_chat", "workspace_preflight", "workspace_copy", "late_answer",
-        "governing_schedule_text")),
+        "governing_schedule_text", "governing_owner_words_gaps")),
 )
 DISPLAY_KEPT: Dict[str, Tuple[str, ...]] = {
     "artifact_bundle": ("status",), "task_contract": ("deadline_at", "capability_ceiling"),
@@ -785,7 +1005,7 @@ def collection_flags(root: Any, task_ids: Iterable[str]) -> Dict[str, Tuple[Opti
 def stable_finals(root: Any, task_ids: Iterable[str]) -> Dict[str, Optional[bool]]:
     """Each stored task's derived ``list_stable`` in ONE read, no body decoded: whether its writer found the stored
     status final with no overlay of the effective reader able to change it (``task_status.stored_list_order_is_final``:
-    no retry or supersession pointer, no effective child overlay, workspace finalization settled). A fact about the
+    no retry or supersession pointer, workspace finalization settled; a child drive changes neither). A fact about the
     row its writer committed with the body, not a fresh read of that body. ``None`` while the row is underived; ``{}``
     below the schema that holds the column. An id the store does not hold with a body, or not a valid id as given,
     is absent."""
@@ -1070,11 +1290,11 @@ def drive_retention_facts(root: Any, task_ids: Iterable[str], *,
 
         upgrade_current_schema(root)
     with open_store(root, write=False) as txn:
-        captured = capture(txn.conn, "SELECT t.task_id, t.status, t.delegation_role, t.drive_retention_at, "
+        captured = capture(txn.conn, "SELECT t.task_id, t.root_task_id, t.status, t.delegation_role, t.drive_retention_at, "
                            "b.task_id IS NOT NULL AS body_present FROM tasks AS t "
                            "LEFT JOIN task_bodies AS b ON b.task_id=t.task_id "
                            f"WHERE t.task_id IN ({','.join('?' * len(ids))})", ids,
-                           ("task_id", "status", "delegation_role", "drive_retention_at", "body_present"))
+                           ("task_id", "root_task_id", "status", "delegation_role", "drive_retention_at", "body_present"))
     facts = {row["task_id"]: row for row in captured.rows(key=lambda row: row["task_id"])}
     classified = []
     for task_id, row in facts.items():

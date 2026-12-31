@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import unicodedata
 from collections import Counter
 from collections.abc import Mapping
 from pathlib import Path
@@ -11,6 +10,7 @@ from typing import Any, Callable, Collection, Iterable, List, Literal, Tuple
 
 from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID, WEB_UI_CHAT_ID
 from ouroboros.host_notice import mind_text as notice_text, project_notice_skill, project_notice_words, standalone_host_row
+from ouroboros.utils import one_line
 
 # A recorded author who is not my human (#3873), written only by ``recorded_author``, the host's one constructor:
 # on the canonical row (``declared_author``) and on the turn that row starts (the task's top-level
@@ -24,11 +24,9 @@ PROGRAM_REPLY_SOURCES = ("agent_note", "late_result", "place_machine")
 
 
 def recorded_author(label: Any, *, basis: str = SELF_DECLARED, key_id: str = "") -> dict[str, str]:
-    """The one constructor of a non-owner author record: ``label`` with control and format characters (line breaks,
-    bidirectional overrides) made spaces and runs collapsed, 1 to ``AUTHOR_LABEL_MAX`` characters; ValueError
-    otherwise, never a cut label."""
-    clean = " ".join("".join(" " if unicodedata.category(char)[0] == "C" else char for char in label).split()) \
-        if isinstance(label, str) else ""
+    """The one constructor of a non-owner author record: ``label`` as ``one_line`` has it, 1 to ``AUTHOR_LABEL_MAX``
+    characters; ValueError otherwise, never a cut label."""
+    clean = one_line(label) if isinstance(label, str) else ""
     if not 0 < len(clean) <= AUTHOR_LABEL_MAX:
         raise ValueError(f"author.label must be text of 1 to {AUTHOR_LABEL_MAX} characters")
     if basis not in (SELF_DECLARED, LINK_KEY) or (basis == LINK_KEY) != bool(key_id):
@@ -179,7 +177,7 @@ def presence_metadata_relation(metadata: Any) -> str | None:
     """``None`` without Presence provenance; otherwise the binding whose work this is (may be empty).
 
     Every carrier relates its record: a speaker, work acting for it and the owner's related
-    work. Whose work a record is (read, cancel, steer target, listing) is this; what its run
+    work. Whose work a record is (read, cancel, listing) is this; what its run
     may do is ``presence_metadata_binding``.
     """
     found = _presence_carrier(metadata)
@@ -332,16 +330,6 @@ def presence_root_relation(source: Any) -> dict[str, Any]:
     if private_main_contact(block, late.get("task_id")):
         return {PRESENCE_BINDING_RELATION_KEY: {"binding_id": block["presence_contact"]["binding_id"]}}
     return {}
-
-
-def presence_sender_origin(ctx: Any) -> dict[str, str]:
-    """Where a Presence caller's run started (its ``run_origin`` room/event facts).
-
-    It names the sending run's origin only: later arrivals in that turn may have
-    been written by other people, so it never claims authorship of quoted words.
-    """
-    metadata = getattr(ctx, "task_metadata", None)
-    return dict(run_origin({"metadata": metadata if isinstance(metadata, Mapping) else {}}).get("presence") or {})
 
 
 def presence_queue_task(drive_root: Any, task_id: str) -> dict[str, Any] | None:
@@ -779,6 +767,7 @@ def dialogue_text(entry: Mapping[str, Any], *, model_reply: bool = False, reacti
         return _host_facts_text(entry)
     from ouroboros.answer_facts import card_answer_row  # D15->D09 is lazy-only
     from ouroboros.chat_uploads import attachment_ref_delivery_block
+    from ouroboros.presence_message_facts import place_row_notes
 
     entry = card_answer_row(entry, root=root)
     delivery = attachment_ref_delivery_block(entry.get("attachments")) if entry.get("source") == "skill:telegram" else ""
@@ -795,7 +784,7 @@ def dialogue_text(entry: Mapping[str, Any], *, model_reply: bool = False, reacti
     message = _mapping(transport.get("message"))
     if entry.get("type") == "presence_delivery" and message:
         text += "\n[Delivery details: " + json.dumps(dict(message), ensure_ascii=False, sort_keys=True) + "]"
-    elif facts := place_message_facts(entry, parent_reader=parent_reader):
+    elif facts := "\n\n".join(filter(None, (place_row_notes(entry), place_message_facts(entry, parent_reader=parent_reader)))):
         text += ("\n\n" if text else "") + facts
     evidence = entry.get("late_evidence")  # an old task-acceptance late-settlement row; nothing writes one now
     if entry.get("type") == "acceptance_late_settlement" and isinstance(evidence, Mapping):
@@ -810,11 +799,11 @@ def dialogue_text(entry: Mapping[str, Any], *, model_reply: bool = False, reacti
 
 
 def place_message_facts(entry: Mapping[str, Any], *, parent_reader: str = "") -> str:
-    """Show connector facts beside an inbound place row's words, otherwise ``""``.
+    """Show the connector's facts beside an inbound row's words, a place's or Main's, otherwise ``""``.
     Call utterances keep their opening's facts (``presence_call.call_utterance``).
     A cut names the whole recorded context (``chat_chain.context_address``).
     A wake's ``parent_reader`` links to a proved reply parent shown above."""
-    if not (entry.get("direction") == "in" and row_provenance(entry) == "place"):
+    if entry.get("direction") != "in":
         return ""
     from ouroboros.presence_call import call_utterance
     from ouroboros.presence_message_facts import connector_facts, cut
@@ -872,11 +861,12 @@ def relay_quotes(entry: Mapping[str, Any]) -> List[Mapping[str, Any]]:
 def excerpt_citation(ref: Mapping[str, Any]) -> str:
     """Label the sender's complete citation independently of source speech and newly typed words."""
     excerpt = _mapping(ref.get("excerpt"))
-    if not isinstance(excerpt.get("text"), str) or type(excerpt.get("start_utf16")) is not int or not ref.get("address"):
+    at = excerpt.get("start_utf16", "")  # None: a chat gave the passage, and where it stands is not known
+    if not isinstance(excerpt.get("text"), str) or not (at is None or type(at) is int) or not ref.get("address"):
         return ""
     author = ref.get("author") or ref.get("author_label") or "author not recorded"
     return (f"[Sender-selected passage of {author} at {ref['address']}; client-reported rendered text, "
-            f"UTF-16 offset {excerpt['start_utf16']}, citation only] "
+            f"UTF-16 offset {'unknown' if at is None else at}, citation only] "
             + json.dumps(excerpt["text"], ensure_ascii=False))
 
 
@@ -922,12 +912,15 @@ def program_reply_text(target: Mapping[str, Any], *, root: Any = None,
 
 
 def relation_text(entry: Mapping[str, Any], *, model: bool = False) -> str:
-    """Show Reply targets and relayed inputs at their original addresses; keep form fields and card
-    frames separate from entered words."""
-    from ouroboros.answer_facts import OWNER_CARD_INPUT, OWNER_PRESS, entry_unrecorded, shown_words, submitted_fields_line
+    """Show Reply targets and relayed inputs at their original addresses; keep form fields and card frames separate
+    from entered words. Beside a quiz answer's kept frame, written to the task that asked, say whom it calls "you"."""
+    from ouroboros.answer_facts import OWNER_CARD_INPUT, OWNER_FORWARD, OWNER_PRESS, entry_unrecorded, shown_words, submitted_fields_line
+    from ouroboros.owner_quiz import answer_row_reader, relayed_answer_reader
+    from ouroboros.presence_message_facts import writer_named
 
     def reference(ref: Mapping[str, Any]) -> str:
         from ouroboros.chat_uploads import attachment_ref_delivery_block
+        from ouroboros.peer_letter_reply import is_key, locator
 
         if ref.get("address") and (ref.get("project_notice") is True
                                    or model and ref.get("program_source") in PROGRAM_REPLY_SOURCES):
@@ -937,37 +930,39 @@ def relation_text(entry: Mapping[str, Any], *, model: bool = False) -> str:
         if citation := excerpt_citation(ref):
             return citation + suffix
         if ref.get("unresolved"):
-            return f"[Reply to {_text(ref.get('address'))}: not resolved]"
+            return f"[Reply to {_text(locator(ref))}: not resolved]"
         chars = ref.get("chars")  # a cut preview's whole length: the model reads how much the address holds
         size = f" [{chars} chars in full]" if isinstance(chars, int) and not isinstance(chars, bool) and chars else ""
-        return (f"[Reply to {_text(ref.get('author_label')) or 'a message'} {_text(ref.get('address'))}"
-                f" ({_text(ref.get('kind')) or 'message'}): {_text(ref.get('snippet'))}{size}]" + suffix)
+        line = (f"[Reply to {_text(ref.get('author_label')) or 'a message'} {_text(locator(ref))}"
+                f" ({_text(ref.get('kind')) or 'message'}): {_text(ref.get('snippet'))}{size}]")
+        return (" ".join(line.splitlines()) if is_key(ref.get("address")) else line) + suffix
 
     lines = [reference(ref)] if (ref := _mapping(entry.get("reply_to"))) else []
-    for quote in relay_quotes(entry):
+    quotes = relay["quotes"] if isinstance((relay := _mapping(entry.get("relay"))).get("quotes"), list) else [relay]
+    for quote in (q for q in map(_mapping, quotes) if _text(q.get("text")) or q.get("question_frame") and not q.get("card_id")):
         place = _mapping(quote.get("source"))
         location = f"{_text(place.get('label')) or 'a chat'} {_text(place.get('address'))}"
         text, frame = str(quote.get("text") or ""), str(quote.get("question_frame") or "")
-        source = quote.get("input_source")
+        source = _text(text) and quote.get("input_source")
         if entry_unrecorded(source, quote):
             text = shown_words(source, quote, text)
             if frame and (source == OWNER_PRESS or not source):
                 frame = "[Retained card frame; which fields were typed is not recorded]\n" + frame
             source = OWNER_CARD_INPUT
-        # Older quiz envelopes kept the host question frame without a separate act/words type.
+        forward = f"forward, written by {writer_named(quote.get('forwarded_from'))}," if source == OWNER_FORWARD else ""
+        label = "card input" if source == OWNER_CARD_INPUT else forward or "words quoted"
+        # Files sent alone hold no words, and older quiz envelopes kept the frame without a separate act/words type.
         if source == OWNER_PRESS or (frame and not source):
+            location += relayed_answer_reader(quote, place.get("client_message_id"))
             label, text, frame = "card answer", frame or text, ""  # the frame is the act; show it only once
-        else:
-            label = "card input" if source == OWNER_CARD_INPUT else "words quoted"
         lines.append(f"[Owner {label} from {location}]\n{text}")
-        # Keep named values (even empty fields) and the question separate from the quoted words.
-        if fields := submitted_fields_line(quote):
+        if fields := submitted_fields_line(quote):  # named values, even empty ones, stay apart from the quoted words
             lines.append(fields)
         if frame and quote.get("card_id"):
             lines.append(f"[Host question frame]\n{frame}")
         if ref := _mapping(quote.get("reply_to")):
             lines.append(reference(ref))
-    return "".join("\n" + line for line in lines)
+    return answer_row_reader(entry) + "".join("\n" + line for line in lines)
 
 
 # Source attribution of one canonical chat row: who wrote it is read from the row's
@@ -995,17 +990,22 @@ def _with_transport(label: str, row: Mapping[str, Any]) -> str:
     return f"{label} [{provenance}]" if provenance else label
 
 
+def _sending_work(row: Mapping[str, Any]) -> str:
+    """The work an outward row was sent by: its task, else its delivery's ``transport.origin``."""
+    return _text(row.get("task_id")) or _text(_mapping(_mapping(row.get("transport")).get("origin")).get("task_id"))
+
+
 def _ouroboros_author(row: Mapping[str, Any], **extra: str) -> dict[str, Any]:
-    """My own outward row, under the work that sent it (its task, else its delivery's ``transport.origin``); private
-    Presence contact names its audience in the label every header prints. An arrival from my own account has no
-    recorded sending work (its ``task_id`` is the turn it woke) and never reaches here."""
-    work = _text(row.get("task_id")) or _text(_mapping(_mapping(row.get("transport")).get("origin")).get("task_id"))
-    label = _with_transport("Ouroboros" + (f" (task {work})" if work else ""), row) + (
+    """My own outward row, under the work that sent it (``_sending_work``) and, for a
+    turn of my consciousness, that focus; private Presence contact names its audience in the label every header prints.
+    An arrival from my own account has no recorded sending work (its ``task_id`` is the turn it woke) and never reaches
+    here."""
+    work = _sending_work(row)
+    focus = {"focus": "consciousness"} if _text(row.get("initiator")) == "consciousness" else {}
+    under = ", ".join([*focus.values(), *([f"task {work}"] if work else [])])
+    label = _with_transport("Ouroboros" + (f" ({under})" if under else ""), row) + (
         ", privately to the owner" if private_contact(row) else "")
-    author: dict[str, Any] = {"kind": "ouroboros", "label": label, **extra}
-    if _text(row.get("initiator")) == "consciousness":
-        author["focus"] = "consciousness"
-    return author
+    return {"kind": "ouroboros", "label": label, **focus, **extra}
 
 
 def _child_author(task_id: Any, parent: Any, root: Any, role: Any = "", **extra: str) -> dict[str, Any]:
@@ -1021,7 +1021,7 @@ def _child_author(task_id: Any, parent: Any, root: Any, role: Any = "", **extra:
 
 def _pre_epoch_author(row: Mapping[str, Any], lineage_lookup: Any) -> dict[str, Any]:
     """An outgoing row written before lineage was recorded: the task result decides, never the text."""
-    task_id = _text(row.get("task_id"))
+    task_id = _sending_work(row)
     facts = lineage_lookup(task_id) if lineage_lookup is not None and task_id else None
     facts = _mapping(facts)
     if facts.get("is_root_task"):
@@ -1078,7 +1078,7 @@ def row_author(row: Mapping[str, Any], *, pos: int | None = None, lineage_epoch:
     """
     if author := declared_author(row):  # a program's note is its declared author's data, whichever role/direction it is stored under
         return {"kind": AGENT_AUTHOR, "label": author_words(author), "basis": author["basis"]}
-    if (kind := _mapping(row.get("host_fact")).get("kind")) in {"call_open", "call_transcript_revision"}:
+    if (kind := _text(_mapping(row.get("host_fact")).get("kind"))) in {"call_open", "call_transcript_revision"}:
         return {"kind": "host", "label": "host", "type": kind}
     if row.get("type") in {"quiz_answer", "quiz_closed"} and (quiz := _mapping(row.get("quiz"))).get("secret_request") and isinstance(quiz.get("secret_outcome"), Mapping):
         return {"kind": "host", "label": _with_transport("host", row), "type": row["type"], "via": "secret_request"}  # its form outcome, never anyone's words
@@ -1087,7 +1087,7 @@ def row_author(row: Mapping[str, Any], *, pos: int | None = None, lineage_epoch:
         return {"kind": "human", "label": "Owner", "via": "quiz"}
     direction = _direction(row)
     if direction == "in":
-        from ouroboros.places import forwarded_message  # D15->D20 is lazy-only
+        from ouroboros.presence_message_facts import forwarded_by  # D15->D20 is lazy-only
 
         transport = _mapping(row.get("transport"))
         actor = _mapping(transport.get("actor"))
@@ -1097,17 +1097,16 @@ def row_author(row: Mapping[str, Any], *, pos: int | None = None, lineage_epoch:
             return {"kind": "place_fact", "label": dialogue_author(row),
                     "actor_kind": AGENT_AUTHOR if machine else _text(actor.get("kind")), **bot}
         place = row_provenance(row) == "place"
-        # A forward keeps who sent it (my human's account stays confirmed); its words are another author's.
-        forward = {"forwarded": True} if place and forwarded_message(transport.get("message")) else {}
-        lead = "Forwarded by " if forward else ""
+        # A forward keeps who sent it (my human's account stays confirmed); its words are another author's, in Main named first.
+        writer = forwarded_by(row)
+        forward, lead = ({"forwarded": True}, "Forwarded by " if place else writer) if writer else ({}, "")
         if machine:
             return {"kind": AGENT_AUTHOR, "label": lead + dialogue_author(row), "via": "place_machine", **forward, **bot}
         fact = _place_speaker(row, owner_accounts) if place else ""
         if fact == "the account I send as" and owner_accounts is not None:  # my own account's event, no recorded
             return {"kind": "ouroboros", "label": f"{lead}{fact}: {dialogue_author(row)}", "via": "own_account",
                     **forward, **bot}  # sender work
-        label = dialogue_author(row)
-        return {"kind": "human", "label": lead + (f"{fact}: {label}" if fact else label),
+        return {"kind": "human", "label": lead + (f"{fact}: " if fact else "") + dialogue_author(row),
                 **({"owner_confirmed": True} if fact == "my human" else {}),  # no speaker recorded: no person either
                 **({"unattributed": True} if place and not recorded_speaker(row) else {}), **forward, **bot}
     if direction == "system":
@@ -1139,23 +1138,24 @@ def recorded_person(author: Mapping[str, Any]) -> bool:
     return author.get("kind") == "human" and not author.get("unattributed")
 
 
-def owner_speech(row: Mapping[str, Any], author: Mapping[str, Any]) -> bool:
+def owner_speech(row: Mapping[str, Any], author: Mapping[str, Any], *, forwards: bool = False) -> bool:
     """My human's own words, from ``row_author``'s answer for ``row``: a person's row outside places (Main, a
-    Project; a quiz answer), or a place row from an account its place confirms now (``owner_confirmed``) that
-    does not forward another author's words, never an agent's (``non_owner_author``). The one definition of my
-    human's words every view of my conversations reads."""
-    return (not non_owner_author(row) and recorded_person(author) and not author.get("forwarded")
-            and (row_provenance(row) != "place" or author.get("owner_confirmed") is True))
+    Project; a quiz answer), or a place row from an account its place confirms now (``owner_confirmed``), neither
+    forwarding another author's words, never an agent's (``non_owner_author``). The one definition of my human's
+    words every view of my conversations reads. ``forwards``: what they told me, a message they forwarded to Main too."""
+    place = row_provenance(row) == "place"
+    return (not non_owner_author(row) and recorded_person(author) and (not author.get("forwarded") or forwards and not place)
+            and (not place or author.get("owner_confirmed") is True))
 
 
 def row_class(row: Mapping[str, Any], **lineage: Any) -> dict[str, Any]:
     """``{"lane": 1|2, "author": row_author(...)}``: people, an agent's note, a room's reaction facts,
-    standalone host notices and my own words to them are lane 1, an inbound row with no recorded speaker too
+    standalone host notices, later recognitions of a call's speech and my own words are lane 1, an inbound row with no recorded speaker too
     (``unattributed: True``: shown whole, counted apart); children's reports, task/card host facts, the legacy
     retelling and outgoing rows with no recorded author are lane 2."""
     author = row_author(row, **lineage)
     spoken = ((author["kind"] in {"human", AGENT_AUTHOR, "ouroboros", "place_fact"} and row.get("type") not in _FACT_TYPES)
-              or standalone_host_row(row, author))
+              or standalone_host_row(row, author) or author.get("type") == "call_transcript_revision")  # beside what it corrects
     return {"lane": 1 if spoken else 2, "author": author}
 
 
@@ -1240,8 +1240,7 @@ def render_row_text(row: Mapping[str, Any], *, model_reply: bool = False, reacti
     kind, quiz = row.get("type"), row.get("quiz")
     if kind == "presence_delivery" and (message := _mapping(_mapping(row.get("transport")).get("message"))):
         return _with_reaction(row, str(row.get("text", ""))) + f"\n[Delivery details: {_detail_words(message, '; ')}]"
-    if ((kind in {"quiz", "quiz_answer", "quiz_closed"} and isinstance(quiz, dict))
-            or (addressed and row.get("late_answer"))):
+    if kind in {"quiz", "quiz_answer", "quiz_closed"} and isinstance(quiz, dict):
         from ouroboros.tools.plan_dialogue import _quiz_text  # D15->D06 is allowed only as a lazy import
 
         if text := _quiz_text(row, addressed=addressed):
@@ -1256,13 +1255,13 @@ def quote_parts(row: Mapping[str, Any], root: Any = None) -> tuple[str, ...]:
     """The words an exact quote may take from one chat row as its speaker's (``row_author``), one source per field,
     for ``chronicle_quotes`` (``tools.chronicle._quote_resolver``) and ``memory_mark`` (by address or by task).
 
-    A program's note or Project notice: its literal body (``agent_note_text``). My human's card input: only words
-    they typed (a form's fields, a quiz answer's comment); a press without words, a retired submission and a secret
-    request give ``()``: a pressed label is never the presser's words. A published quiz card: the asking task's
-    question and each label apart, ``()`` when host-written or unattributed (``answer_facts.question_parts``). A Reply, a
-    relay, an inbound Place row or a reaction: its own ``text``, not the words it references or relays. Otherwise
-    the ordinary rendering (``render_row_text``). Connector facts and delivery details around words are host labels."""
+    A program's note or Project notice: its literal body. My human's card input: only words they typed (a form's fields,
+    an answer's comment, why they closed a card); a press without words, a retired submission and a secret request give
+    ``()``: a pressed label is never the presser's words. A published quiz card: its question and each label apart, ``()``
+    when host-written or unattributed. A Reply, a relay, an inbound row with message facts or a reaction: its own ``text``, not what it
+    references or relays. Otherwise ``render_row_text``, whose facts and details around words are host labels."""
     from ouroboros.answer_facts import carried_form_reading, living_card_input, question_parts, word_spans
+    from ouroboros.quiz_input_facts import closing_words, is_late_answer_row
 
     if declared_author(row) or project_notice_skill(row):  # a program's literal body alone, even when it quotes another row
         return (agent_note_text(row),)
@@ -1272,11 +1271,10 @@ def quote_parts(row: Mapping[str, Any], root: Any = None) -> tuple[str, ...]:
         return word_spans(str(row.get("text") or ""), _mapping(carried.get("reply_to")))
     if living := living_card_input(row, row.get("_owner_source_root") or root):
         return word_spans(living["content"], living["reply_to"]) if living["source"] == "owner_mailbox" else ()
-    if row.get("type") == "quiz_answer" or row.get("late_answer"):
+    if row.get("type") == "quiz_answer" or is_late_answer_row(row):  # an old one's text is the host's frame, card and all
         from ouroboros.owner_words import answered_card_source
 
-        quiz, _ = answered_card_source(row, row.get("_owner_source_root") or root)
-        quiz = _mapping(quiz)
+        quiz = _mapping(answered_card_source(row, row.get("_owner_source_root") or root)[0])
         return () if quiz.get("secret_request") else (str(quiz.get("comment") or ""),)
     if row.get("type") == "quiz" and isinstance(row.get("quiz"), dict):
         return question_parts(row, root) or ()
@@ -1286,11 +1284,11 @@ def quote_parts(row: Mapping[str, Any], root: Any = None) -> tuple[str, ...]:
 
         if delivery_failures(row.get("attachments")) or reply.get("attachment_failures"):
             return () if row.get("text_placeholder") else (str(row.get("text") or ""),)
-    if (reply or relay_quotes(row)
-            or row.get("direction") == "in" and row_provenance(row) == "place"
+    if (reply or _mapping(row.get("relay"))
+            or row.get("direction") == "in" and (row_provenance(row) == "place" or _mapping(row.get("transport")).get("message"))
             or reaction_fact(_mapping(row.get("transport")).get("message"))):
         return (str(row.get("text") or ""),)
-    return (render_row_text(row),)
+    return (render_row_text(row),) if (closed := closing_words(row)) is None else (closed,) * bool(closed.strip())
 
 
 def quote_words(row: Mapping[str, Any], root: Any = None) -> str:
@@ -1299,36 +1297,38 @@ def quote_words(row: Mapping[str, Any], root: Any = None) -> str:
     return parts[0] if len(parts) == 1 else ""
 
 
-def memory_row_header(address: Mapping[str, Any], row: Mapping[str, Any], *, author: Mapping[str, Any]) -> str:
+def memory_row_header(address: Mapping[str, Any], row: Mapping[str, Any], *, author: Mapping[str, Any], named: tuple = ()) -> str:
     """The shared ``[<author label>; row:<chat_id>@<ts>#<sha12>]`` header for memory views,
     ``memory_read`` and page input. ``author`` is ``row_author``'s answer. The address prints time once at
     its original resolution. Lead with the row's recorded time if spelled differently from the address, or a
-    label when no time was recorded; a call's later version of earlier words names their first row (``version_of``)."""
+    label when no time was recorded; a call's later version of earlier words names their first row (``version_of``).
+    ``named``: the time and short id my memory view names the row by instead (``memory_view_rows.row_name``)."""
     from ouroboros.chat_chain import format_address
 
     label, address = _text(_mapping(author).get("label")) or "author not recorded", dict(address)
     stamp = "" if row.get("ts") is None else str(row["ts"])
-    when = "" if stamp and stamp == str(address.get("ts")) else f"{stamp or 'time not recorded'}; "
+    when, shown = named or ("" if stamp and stamp == str(address.get("ts")) else stamp or "time not recorded",
+                            format_address(address))
     first = _text(_mapping(row.get("version_of")).get("address"))
-    return f"[{when}{label}; {format_address(address)}{f'; later version of {first}' if first else ''}]"
+    return f"[{when}{'; ' if when else ''}{label}; {shown}{f'; later version of {first}' if first else ''}]"
 
 
 def render_memory_row(address: Mapping[str, Any], row: Mapping[str, Any], *, author: Mapping[str, Any],
                       indent: str = "", model_reply: bool = False, reaction_excerpt: bool = True,
-                      parent_reader: str = "", place_body: str | None = None, root: Any = None) -> str:
-    """Print the header, a space and ``render_row_text``; a model reply may link a late report.
+                      parent_reader: str = "", place_body: str | None = None, root: Any = None, named: tuple = ()) -> str:
+    """Print the header (``named``: its own), a space and ``render_row_text``; a model reply may link a late report.
     Pass through the wake's proved views and the reaction excerpt option to that renderer.
     ``indent`` keeps later ``## …`` lines from reading as view sections;
     ``memory_read`` prints them as recorded."""
     if model_reply and program_source(row) == "late_result":
         from ouroboros.chat_chain import format_address
 
-        return late_program_locator(format_address(dict(address)))
+        return late_program_locator("; ".join(named) or format_address(dict(address)))
     words = render_row_text(row, model_reply=model_reply, reaction_excerpt=reaction_excerpt,
                             parent_reader=parent_reader, place_body=place_body, root=root)
     if indent:
         words = words.replace("\n", "\n" + indent)
-    return memory_row_header(address, row, author=author) + " " + words
+    return memory_row_header(address, row, author=author, named=named) + " " + words
 
 
 def task_lineage_lookup(drive_root: Any):
@@ -1377,16 +1377,19 @@ def task_lineage_lookup(drive_root: Any):
     return lookup
 
 
+def named_by_place(row: Mapping[str, Any]) -> bool:
+    """An outgoing row without recorded lineage: its place beside the lineage epoch, then its task's record, says whose it is."""
+    return _direction(row) not in ("in", "system") and not any(_text(row.get(key)) for key in _LINEAGE_FIELDS)
+
+
 def warm_lineage(lineage: Mapping[str, Any], entries: Iterable[Tuple[Mapping[str, Any], Any]]) -> None:
     """Read at once the task results ``row_author`` will ask ``lineage_lookup`` about for these
-    ``(row, pos)``: the rows without lineage fields written before the epoch that are neither the owner's
-    (``in``) nor the host's (``system``), as ``row_author`` reaches ``_pre_epoch_author``."""
+    ``(row, pos)``: those ``named_by_place`` written before the epoch, as ``row_author`` reaches ``_pre_epoch_author``."""
     epoch, warm = lineage.get("lineage_epoch"), getattr(lineage.get("lineage_lookup"), "warm", None)
     if warm is None or not isinstance(epoch, Mapping) or type(epoch.get("pos")) is not int:
         return
-    warm({_text(row.get("task_id")) for row, pos in entries
-          if type(pos) is int and pos < epoch["pos"] and _direction(row) not in ("in", "system")
-          and not any(_text(row.get(key)) for key in _LINEAGE_FIELDS)})
+    warm({_sending_work(row) for row, pos in entries
+          if type(pos) is int and pos < epoch["pos"] and named_by_place(row)})
 
 
 class RoomLabelResolver:
@@ -1502,8 +1505,8 @@ class RoomLabelResolver:
         wanted = set()
         for value in chat_ids:
             chat_id, _unresolved = self._chat_id({"chat_id": value})
-            if chat_id is not None and chat_id not in self._named and chat_id not in self._inbound and chat_id not in (
-                    HIDDEN_CHAT_ID, WEB_UI_CHAT_ID) and chat_id not in self.project_chat_ids:
+            if (chat_id not in (None, HIDDEN_CHAT_ID, WEB_UI_CHAT_ID) and chat_id not in self._named
+                    and chat_id not in self._inbound and chat_id not in self._by_chat and chat_id not in self._ambiguous):
                 wanted.add(chat_id)
         if not wanted or self._root is None:
             return

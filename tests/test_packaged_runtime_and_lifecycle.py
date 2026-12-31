@@ -253,7 +253,7 @@ def test_a_restart_with_a_failed_dependency_install_pauses_and_discloses(
     )
     monkeypatch.setattr(launcher, "_update_server_process_record_port", lambda pid, port: None)
     monkeypatch.setattr(launcher, "_await_generation_endpoint", lambda *a, **kw: 52123)
-    monkeypatch.setattr(launcher, "_wait_for_server", lambda port, timeout=45, abort_event=None, proc=None: True)
+    monkeypatch.setattr(launcher, "_wait_for_server", lambda port, **kw: True)
     monkeypatch.setattr(launcher, "PORT_FILE", tmp_path / "port")
     monkeypatch.setattr(launcher, "sync_existing_repo_from_bundle", lambda ctx: None)
     monkeypatch.setattr("time.sleep", lambda seconds: None)
@@ -779,7 +779,7 @@ def test_provider_outage_root_terminal_notifies_owner_chat(tmp_path):
         },
     )
     assert not [t for _c, t in sent if "provider outage" in t]
-    assert [t for _c, t in sent if t == "Subagent failed."]
+    assert [t for _c, t in sent if t == "Subagent stopped."]
 
 
 def test_every_host_authored_progress_frame_declares_itself():
@@ -868,14 +868,16 @@ def test_cancel_and_timeout_paths_share_one_salvage_helper():
     delivery = (REPO_ROOT / "supervisor" / "terminal_delivery.py").read_text(encoding="utf-8")
     assert "salvaged_output_note" in reaper
     running = lifecycle.split("def _finish_captured_running", 1)[1].split("\ndef ", 1)[0]
-    # Phase A: the running kill path salvages through the shared delivery-seam
-    # helper (terminal_delivery.salvage_cancelled_output), which wraps the SAME
-    # underlying salvaged_output_note the reaper uses.
-    assert "_salvage_cancelled_output(" in running
+    # Phase A: the running kill path salvages through the one owner of what a stopped task left, over the shared
+    # delivery-seam helper (terminal_delivery.salvage_cancelled_output), which wraps the SAME underlying
+    # salvaged_output_note the reaper uses.
+    owner = (REPO_ROOT / "supervisor" / "ended_work_helpers.py").read_text(encoding="utf-8")
+    assert "_salvage_cancelled_output(" in owner.split("def save_before_stop", 1)[1].split("\ndef ", 1)[0]
+    assert "save_before_stop(" in running
     helper = delivery.split("def salvage_cancelled_output", 1)[1].split("\ndef ", 1)[0]
     assert "salvaged_output_note" in helper
     # The rescue must precede the write, which precedes the drive removal.
-    assert running.index("_salvage_cancelled_output(") < running.index("write_task_result(")
+    assert running.index("save_before_stop(") < running.index("write_task_result(")
 
 
 def test_cancelled_result_carries_the_salvaged_output(tmp_path, monkeypatch):
@@ -903,6 +905,7 @@ def test_cancelling_a_subagent_rescues_its_partial_result(monkeypatch, tmp_path)
     from ouroboros.task_results import load_task_result
     import supervisor.queue as q
     from supervisor import task_lifecycle, workers
+    from tests.worker_pool_support import double_tree_kill
 
     monkeypatch.setattr(q, "DRIVE_ROOT", tmp_path)
     monkeypatch.setattr(q, "PENDING", [])
@@ -918,10 +921,7 @@ def test_cancelling_a_subagent_rescues_its_partial_result(monkeypatch, tmp_path)
     worker = types.SimpleNamespace(wid=0, proc=proc, busy_task_id="live-salvage", reaping=False)
     monkeypatch.setattr(workers, "WORKERS", {0: worker}, raising=False)
     monkeypatch.setattr(workers, "respawn_worker", lambda wid, **_kwargs: None, raising=False)
-    monkeypatch.setattr(
-        "ouroboros.platform_layer.kill_pid_tree",
-        lambda *a, **k: state.__setitem__("alive", False),
-    )
+    double_tree_kill(monkeypatch, lambda *a, **k: state.__setitem__("alive", False))
     monkeypatch.setattr(q, "RUNNING", {
         "live-salvage": {
             "task": {"id": "live-salvage", "delegation_role": "subagent"}, "worker_id": 0,
@@ -1004,6 +1004,7 @@ def test_cancelling_a_subagent_preserves_the_full_output_on_the_canonical_drive(
     import supervisor.queue as q
     from supervisor import task_lifecycle, workers
     from tests._cancel_intents_shared import settled_off_loop, stub_worker_retirement
+    from tests.worker_pool_support import double_tree_kill
 
     monkeypatch.setattr(q, "DRIVE_ROOT", tmp_path)
     monkeypatch.setattr(q, "PENDING", [])
@@ -1026,10 +1027,7 @@ def test_cancelling_a_subagent_preserves_the_full_output_on_the_canonical_drive(
     worker = types.SimpleNamespace(wid=0, proc=proc, busy_task_id=task_id, reaping=False)
     monkeypatch.setattr(workers, "WORKERS", {0: worker}, raising=False)
     stub_worker_retirement(q, workers, monkeypatch)
-    monkeypatch.setattr(
-        "ouroboros.platform_layer.kill_pid_tree",
-        lambda *a, **k: state.__setitem__("alive", False),
-    )
+    double_tree_kill(monkeypatch, lambda *a, **k: state.__setitem__("alive", False))
     monkeypatch.setattr(q, "RUNNING", {
         task_id: {
             "task": {

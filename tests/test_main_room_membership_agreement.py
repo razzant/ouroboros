@@ -26,7 +26,7 @@ def test_native_question_census_agrees_with_current_detail(tmp_path, kind):
     assert snapshot['current_questions_gaps'] == []
     # Main's own card is its native history: the census names it in the detail's room, never a Project copy.
     assert snapshot['current_questions'] == [{'task_id': kind, 'quiz_id': 'q', 'chat_id': 1, 'native': True,
-                                              'quiz_state': 'open', 'ts': asked['asked_at']}]
+                                              'quiz_state': 'open', 'ts': asked['asked_at'], 'question': 'Which?'}]
 
 
 def test_unreadable_binding_is_unknown_in_both_readers(tmp_path):

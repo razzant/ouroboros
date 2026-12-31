@@ -81,6 +81,11 @@ def test_every_level_below_full_lists_skill_sources_and_changes_none(tmp_path, m
             refused = reg.execute("skill_sources", {"action": action, **extra})
             assert "RESOURCE_CONSTRAINT_BLOCKED" in refused and "Full" in refused, (level, action, refused[:200])
 
+    # The default root a model spells out is the omitted one; a payload root or a write access is refused as before.
+    observes = _wake_task("observe")["metadata"]
+    for arguments, admitted in (({}, True), ({"root": "active_workspace"}, True), ({"root": "active_workspace", "access": "readonly"}, True),
+                                ({"root": "skill_payload"}, False), ({"root": "active_workspace", "access": "workspace_write"}, False)):
+        assert (ca.observe_argument_refusal(observes, "delegate_start", arguments) == "") is admitted, arguments
     assert ca.observe_argument_refusal(_wake_task("full")["metadata"], "skill_sources", {"action": "add", "path": str(folder)}) == ""
     assert ca.observe_argument_refusal(_wake_task("observe")["metadata"], "skill_sources", {"action": "list"}) == ""
 
@@ -239,8 +244,8 @@ def test_place_model_start_keeps_the_existing_level_boundary(focus, monkeypatch,
     reg, _task = _place_model_registry(focus, monkeypatch, level)
     starts = []
     monkeypatch.setattr(control_routing, "_promotion_pool_disabled_from_snapshot", lambda _ctx: "")
-    monkeypatch.setattr(control_routing, "_emit_and_wait_for_routing",
-                        lambda _ctx, event: (starts.append(event) or "live", {"status": "scheduled"}))
+    monkeypatch.setattr(control_routing, "send_act",
+                        lambda _ctx, event, **_kw: starts.append(event) or {"status": "queued"})
     args = {"objective": "Write the report", "title": "Report", "destination": "place",
             "model": "vendor/chosen", "owner_words": "use the other model"}
     assert ca.observe_argument_refusal(reg._ctx.task_metadata, "start_task", args) == ""

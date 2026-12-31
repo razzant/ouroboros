@@ -114,6 +114,52 @@ def test_escalate_genuine_argument_mistake_is_one_typed_refusal(tmp_path):
     assert result.text.endswith("The quiz was not sent.") and ctx.event_queue.empty()
 
 
+def test_one_refusal_of_a_question_names_every_fault_of_the_call(tmp_path):
+    """A refusal that names one fault costs a round for each of them: a card came back twice before it was sent."""
+    registry, ctx = _registry(tmp_path)
+    refused = registry.execute_result("escalate", {
+        "question": "Which theme?", "options": [{"label": "L" * 130}, {"detail": "no name"}]})
+    assert refused.code == "TOOL_ARG_ERROR" and refused.text.startswith("⚠️ QUIZ_OPTIONS_INVALID: option 1: ")
+    for fault in ("130 characters", "option 2 has no label", "assumption is empty", "wait_for_answer=true"):
+        assert fault in refused.text
+    assert refused.text.endswith("The quiz was not sent.") and ctx.event_queue.empty()
+
+
+@pytest.mark.parametrize("as_text", [True, False])
+def test_options_sent_as_their_json_text_are_read_and_the_answer_says_so(tmp_path, as_text):
+    """The list's own JSON text has one meaning, and so has a detail under the name "description"; prose is no list."""
+    registry, ctx = _registry(tmp_path)
+    ask = {"question": "Which theme?", "assumption": "Light meanwhile"}
+    refused = registry.execute_result("escalate", {**ask, "options": "light or dark"})
+    assert refused.code == "TOOL_ARG_ERROR" and "options is str, not a list" in refused.text
+    rows = [{"label": "Light", "description": "Easier to read by day.", "recommended": True}, {"label": "Dark"}]
+    sent = registry.execute_result("escalate", {**ask, "options": json.dumps(rows) if as_text else rows})
+    assert sent.status == "ok" and ("options came as text" in sent.text) is as_text
+    assert ctx.event_queue.get_nowait()["options"] == [
+        {"label": "Light", "detail": "Easier to read by day.", "recommended": True}, {"label": "Dark"}]
+
+
+def test_the_lead_of_escalate_names_the_fields_a_first_call_needs():
+    """It stands in no request, so a call is often made from its lead alone: without the name of ``assumption`` there,
+    such calls were refused for a field they had not heard of."""
+    from ouroboros.tool_capabilities import STANDARD_STANDING_SEED
+    from ouroboros.tools.core_artifacts import ESCALATE_TOOL_SCHEMA
+
+    assert "escalate" not in STANDARD_STANDING_SEED
+    call = ESCALATE_TOOL_SCHEMA["description"].split("\n\n")[0].partition("A call takes ")[2]
+    for field in ("question", "options", "{label, detail, recommended}", "assumption", "wait_for_answer=true"):
+        assert field in call, field
+
+
+def test_a_refused_closing_says_in_words_what_is_missing(tmp_path):
+    registry, _ctx = _registry(tmp_path)
+    for call, words in (({"quiz_id": "q"}, "reason is empty"),
+                        ({"quiz_id": "gone", "reason": "Settled elsewhere."}, "has no question with this quiz_id")):
+        refused = registry.execute_result("escalate", {"action": "close", **call})
+        assert refused.code == "TOOL_ARG_ERROR" and words in refused.text
+        assert refused.text.endswith("The question remains unchanged.")
+
+
 def test_a_blocked_link_stays_a_policy_denial_and_a_malformed_one_an_argument_fault(tmp_path):
     registry, _ctx = _registry(tmp_path)
     blocked = registry.execute_result("send_links", {"links": [{"label": "x", "url": "javascript:alert(1)"}]})
@@ -268,6 +314,229 @@ def _inert_registry(tmp_path, monkeypatch, *entries):
     for entry in entries:
         registry.register(entry)
     return registry
+
+
+@pytest.mark.parametrize("word", ["anyOf", "oneOf"])
+def test_redundant_literal_at_wrong_type_does_not_hide_the_branch_type(word):
+    from ouroboros.tools.arg_feedback import json_type_refusal
+
+    schema = {"type": "object", "properties": {"pick": {word: [
+        {"properties": {"kind": {"const": "quantity"}, "value": {"type": "integer", "enum": [1, 2]}}},
+        {"properties": {"kind": {"const": "label"}, "value": {"type": "string"}}},
+    ]}}}
+
+    def diagnose(kind, value):
+        return json_type_refusal("format_note", schema, {"pick": {"kind": kind, "value": value}})
+
+    refusal = diagnose("quantity", "1")
+    assert refusal is not None and refusal.code == "TOOL_ARG_ERROR"
+    assert "pick/value" in refusal.text and "integer" in refusal.text and "string" in refusal.text
+    assert diagnose("quantity", 1) is None and diagnose("label", "one") is None
+    assert diagnose("quantity", 3) is None  # domain's same-type restriction is still the handler's
+
+
+@pytest.mark.parametrize("word", ["anyOf", "oneOf"])
+@pytest.mark.parametrize("key_rule", ["required", "closed"])
+@pytest.mark.parametrize("path", ["direct", "nested", "allOf", "nested_allOf"])
+def test_disjoint_object_keys_do_not_hide_a_matching_branch_type(word, key_rule, path):
+    from ouroboros.tools.arg_feedback import json_type_refusal
+
+    def branch(key, schema):
+        keys = {"required": [key]} if key_rule == "required" else {"additionalProperties": False}
+        shape = {"properties": {key: schema}, **keys}
+        shape = {"allOf": [shape]} if "allOf" in path else shape
+        return {"type": "object", **wrap(shape)}
+
+    def wrap(value):
+        return {"properties": {"options": value}} if path.startswith("nested") else value
+
+    schema = {"type": "object", "properties": {"choice": {word: [
+        branch("enabled", {"type": "boolean"}), branch("label", {"type": "string", "minLength": 2}),
+        {"type": "null"},
+    ]}}}
+    nested = path.startswith("nested")
+    args = {"choice": {"options": {"enabled": "yes"}} if nested else {"enabled": "yes"}}
+    refused = json_type_refusal("probe_tool", schema, args)
+    assert refused is not None and refused.code == "TOOL_ARG_ERROR"
+    field = "choice/options/enabled" if nested else "choice/enabled"
+    assert f"{field} must be boolean, got string" in refused.text
+    for choice in ({"enabled": True}, {"label": "ab"}, {"label": "a"}, {}, {"enabled": "yes", "label": "ab"}, None):
+        if nested and choice is not None:
+            choice = {"options": choice}
+        assert json_type_refusal("probe_tool", schema, {"choice": choice}) is None
+
+
+@pytest.mark.parametrize("word", ["anyOf", "oneOf"])
+@pytest.mark.parametrize("key_rule", ["required", "additionalProperties"])
+@pytest.mark.parametrize("array_shape", ["items", "prefixItems", "legacy_tuple", "inside_object"])
+def test_array_object_keys_narrow_the_union_type_diagnostic(word, key_rule, array_shape):
+    from ouroboros.tools.arg_feedback import json_type_refusal
+
+    positional = array_shape in ("prefixItems", "legacy_tuple")
+    nested = array_shape == "inside_object"
+
+    def branch(key, value_schema):
+        rule = {key_rule: [key] if key_rule == "required" else False}
+        item = {"properties": {"card": {"allOf": [{"properties": {key: value_schema}, **rule}]}}}
+        slots = [{"type": "string"}, item] if positional else item
+        keyword = "prefixItems" if array_shape == "prefixItems" else "items"
+        array = {"type": "array", keyword: slots}
+        return {"type": "object", "properties": {"entries": array}} if nested else array
+
+    def arguments(card):
+        values = ["heading", {"card": card}] if positional else [{"card": card}]
+        return {"choice": {"entries": values} if nested else values}
+
+    schema = {"properties": {"choice": {word: [
+        branch("enabled", {"type": "boolean"}), branch("label", {"type": "string", "minLength": 2}),
+        {"type": "null"},
+    ]}}}
+    if array_shape == "legacy_tuple":
+        schema["$schema"] = "http://json-schema.org/draft-07/schema#"
+    for card in ({"enabled": True}, {"label": "ok"}, {"label": "a"}, {}):
+        assert json_type_refusal("probe_tool", schema, arguments(card)) is None
+    refused = json_type_refusal("probe_tool", schema, arguments({"enabled": "yes"}))
+    prefix = "choice/entries" if nested else "choice"
+    assert refused is not None and refused.code == "TOOL_ARG_ERROR"
+    assert f"{prefix}/{int(positional)}/card/enabled must be boolean, got string" in refused.text
+
+
+@pytest.mark.parametrize("word", ["anyOf", "oneOf"])
+@pytest.mark.parametrize("key_rule", ["required", "additionalProperties"])
+@pytest.mark.parametrize("map_shape", ["additionalProperties", "patternProperties", "array_of_maps"])
+def test_map_object_keys_narrow_the_union_type_diagnostic(word, key_rule, map_shape):
+    from ouroboros.tools.arg_feedback import json_type_refusal
+
+    in_array = map_shape == "array_of_maps"
+
+    def branch(key, value_schema):
+        rule = {key_rule: [key] if key_rule == "required" else False}
+        value = {"allOf": [{"properties": {key: value_schema}, **rule}]}
+        mapping = {"type": "object", "properties": {"heading": {"type": "string"}}}
+        if map_shape == "patternProperties":
+            mapping["patternProperties"] = {"^card-": value}
+        else:
+            mapping["additionalProperties"] = value
+        return {"type": "array", "items": mapping} if in_array else mapping
+
+    def arguments(card):
+        mapping = {"heading": "List", "card-one": card}
+        return {"choice": [mapping] if in_array else mapping}
+
+    schema = {"properties": {"choice": {word: [
+        branch("count", {"type": "integer"}), branch("label", {"type": "string", "minLength": 2}),
+        {"type": "null"},
+    ]}}}
+    refused = json_type_refusal("probe_tool", schema, arguments({"count": "one"}))
+    assert refused is not None and refused.code == "TOOL_ARG_ERROR"
+    path = "choice/0" if in_array else "choice"
+    assert f"{path}/card-one/count must be integer, got string" in refused.text
+    for card in ({"count": 1}, {"label": "ok"}, {"label": "a"}, {}):
+        assert json_type_refusal("probe_tool", schema, arguments(card)) is None
+    assert json_type_refusal("probe_tool", schema, {"choice": None}) is None
+    if map_shape == "patternProperties":
+        assert json_type_refusal("probe_tool", schema, {"choice": {"other": {"count": "one"}}}) is None
+
+
+@pytest.mark.parametrize("word", ["anyOf", "oneOf"])
+@pytest.mark.parametrize("in_array", [False, True])
+def test_nested_union_does_not_lend_one_alternatives_key_failure_to_the_whole_branch(word, in_array):
+    from ouroboros.tools.arg_feedback import json_type_refusal
+
+    schema = {"properties": {"choice": {word: [
+        {"properties": {"options": {"properties": {"enabled": {"type": "boolean"}}}}},
+        {"properties": {"options": {word: [
+            {"required": ["label"]}, {"properties": {"enabled": {"type": "string", "minLength": 2}}},
+        ]}}},
+    ]}, "count": {"type": "integer"}}}
+    args = {"choice": {"options": {"enabled": "x"}}}
+    valid = {"choice": {"options": {"enabled": "xx"}}}
+    if in_array:
+        branches = schema["properties"]["choice"][word]
+        branches[:] = [{"items": branch} for branch in branches]
+        args["choice"], valid["choice"] = [args["choice"]], [valid["choice"]]
+    assert json_type_refusal("probe_tool", schema, args) is None  # a handler-owned minLength failure
+    assert json_type_refusal("probe_tool", schema, valid) is None
+    refused = json_type_refusal("probe_tool", schema, {**args, "count": "2"})
+    assert refused is not None and refused.code == "TOOL_ARG_ERROR"
+    assert "count must be integer, got string" in refused.text and "choice" not in refused.text
+
+
+@pytest.mark.parametrize("in_map", [False, True])
+def test_conditional_keys_do_not_select_an_outer_union_branch(in_map):
+    from ouroboros.tools.arg_feedback import json_type_refusal
+
+    schema = {"properties": {"choice": {"anyOf": [
+        {"properties": {"amount": {"type": "integer"}}},
+        {"if": {"required": ["accent"]}, "then": {
+            "required": ["label"], "properties": {"accent": {"type": "boolean"}},
+        }},
+    ]}}}
+    value = {"amount": "one", "accent": "yes"}
+    if in_map:
+        branches = schema["properties"]["choice"]["anyOf"]
+        branches[:] = [{"additionalProperties": branch} for branch in branches]
+        value = {"card": value}
+    refused = json_type_refusal("probe_tool", schema, {"choice": value})
+    assert refused is not None and refused.code == "TOOL_ARG_ERROR"
+    path = "choice/card" if in_map else "choice"
+    assert f"{path}/amount must be integer, got string" in refused.text
+    assert f"{path}/accent must be boolean, got string" in refused.text
+
+
+@pytest.mark.parametrize("in_array", [False, True])
+def test_unreadable_closed_shape_remains_an_opaque_union_branch(in_array):
+    from ouroboros.tools.arg_feedback import json_type_refusal
+
+    schema = {"properties": {"choice": {"anyOf": [
+        {"properties": {"amount": {"type": "integer"}}},
+        {"properties": {"options": {"patternProperties": {"[": {}}, "additionalProperties": False}}},
+    ]}}}
+    choice = {"amount": "one", "options": {"label": "x"}}
+    if in_array:
+        branches = schema["properties"]["choice"]["anyOf"]
+        branches[:] = [{"items": branch} for branch in branches]
+    refused = json_type_refusal("probe_tool", schema, {"choice": [choice] if in_array else choice})
+    assert refused is not None and refused.code == "TOOL_ARG_ERROR"
+    path = "choice/0/options" if in_array else "choice/options"
+    assert f"JSON type of {path} cannot be established" in refused.text and "must be integer" not in refused.text
+
+
+def test_type_check_uses_bound_json_and_keeps_admitted_handler_values(tmp_path, monkeypatch):
+    from ouroboros.tools import registry_core, registry_guards
+
+    seen = []
+
+    def handler(_ctx, label, max_results=1):
+        seen.append((label, max_results))
+        return "RECORDED"
+
+    entry = _inert_entry("probe_tool", handler, ("label", "max_results"), ("label",))
+    entry.schema["parameters"]["properties"]["max_results"] = {"type": "integer"}
+    registry = _inert_registry(tmp_path, monkeypatch, entry)
+    bind, admit = registry_core._presence_bound_args, registry_guards._capability_resource_guard_result
+
+    def bound(ctx, name, args, **kw):
+        result, error = bind(ctx, name, args, **kw)
+        if result.get("label") == 7:
+            result["label"] = " host "
+        return result, error
+
+    def admitting(ctx, name, args, *rest):
+        refusal = admit(ctx, name, args, *rest)
+        if refusal is None:
+            args["label"] = str(args["label"] or "").strip()
+        return refusal
+
+    monkeypatch.setattr(registry_core, "_presence_bound_args", bound)
+    monkeypatch.setattr(registry_guards, "_capability_resource_guard_result", admitting)
+    refused = registry.execute_result(entry.name, {"label": False}, check_types=True)
+    assert refused.code == "TOOL_ARG_ERROR" and "label must be string, got boolean" in refused.text and seen == []
+    refused = registry.execute_result(entry.name, {"label": " ok ", "max_entries": "2"}, check_types=True)
+    assert refused.code == "TOOL_ARG_ERROR" and "max_results must be integer" in refused.text and seen == []
+    assert registry.execute_result(entry.name, {"label": 7, "max_entries": 2}, check_types=True).text == "RECORDED"
+    assert registry.execute_result(entry.name, {"label": False}).text == "RECORDED"
+    assert seen == [("host", 2), ("", 1)]
 
 
 @pytest.fixture

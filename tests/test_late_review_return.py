@@ -1313,6 +1313,7 @@ class _StopEngine:
     """The owned engine as a stop's late read sees it: reads only, its artifact reads served in turn from ``served``."""
 
     engine_ref = None
+    store_identity = ""
 
     def __init__(self, detail, served):
         self.detail, self.served, self.calls = detail, list(served), []
@@ -1360,9 +1361,10 @@ def _stopped_seat_receipt(root, seat, engine, run_id, usage):
         f"{seat.request.surface}_review", {"error_type": type(failure).__name__, "error": actor.error,
                                            "message": {"content": "", **partial}})
     engine.calls.clear()
+    return actor
 
 
-def _started_runs(root, seat, runs, *, foreign=""):
+def _started_runs(root, seat, runs, *, foreign="", store_id=""):
     """The seat's start bound to its first run, each later run a legacy Continue successor recorded under it
     (``join_recorded_review_continuation``), every one closed; ``foreign``: a run bound to another task."""
     from ouroboros import delegate_custody, store
@@ -1372,9 +1374,11 @@ def _started_runs(root, seat, runs, *, foreign=""):
     token = seat.row["pending_invocation_id"]
     request = {"ts": WHEN, "invocation_id": token, "task_id": TASK, "root_task_id": TASK,
                "surface": seat.request.surface, "slot_id": seat.slot_id, "operation_id": seat.operation,
-               "source": "review_substrate", "category": "review", "request": {"prompt": "synthetic"}}
+               "source": "review_substrate", "category": "review", "request": {"prompt": "synthetic"},
+               **({"daemon_store_id": store_id} if store_id else {})}
     facts = {"task_id": TASK, "root_task_id": TASK, "route_id": "synthetic", "source": "review_substrate",
-             "category": "review", "settled": True, "terminal_state": "cancelled", "_invocation_started_ordinal": 2}
+             "category": "review", "settled": True, "terminal_state": "cancelled", "_invocation_started_ordinal": 2,
+             **({"daemon_store_id": store_id} if store_id else {})}
     with store.open_store(root, write=True) as txn:
         txn.put_row(inv.INVOCATIONS, token, {"state": "started", "run_id": runs[0], "request": request,
                                              "request_ordinal": 1, "started_ordinal": 2})
@@ -1466,6 +1470,69 @@ def test_a_stops_words_that_did_not_read_in_time_are_read_again_from_its_own_run
     assert _purchases(world.root) == world.purchases
 
 
+@pytest.mark.parametrize('handoff', ['accepted', 'refused'])
+def test_a_closed_commit_wave_preserves_an_unread_stop_until_its_duty_takes_the_roster(tmp_path, monkeypatch, handoff):
+    from ouroboros import claudexor_daemon, review_ledger, review_pause, review_state, store
+    from ouroboros.late_review_marks import OWED_SET
+    from ouroboros.tools import git
+    from ouroboros.tools.commit_gate import _return_commit_feedback
+    from ouroboros.tools.registry import ToolContext
+    from tests._terminal_answer_pair import B_PATH, meta, transient
+
+    stopped, answered = _seat('t1', session=True), _seat('s1')
+    world = _world(tmp_path, monkeypatch, [stopped, answered])
+    root, run_id = world.root, 'run-t1'
+    store_id = 'commit-test-store'
+    _started_runs(root, stopped, [run_id], store_id=store_id)
+    whole = 'Recovered before the registration was released. ' * 6 + TAIL
+    engine = _StopEngine({'context': {'storeId': store_id},
+                          'summary': {'state': 'cancelled', 'failure': {'code': 'run_cancelled'}},
+                          'primaryOutput': meta(B_PATH, whole, preview=whole[:40])},
+                         [transient('first artifact'), whole.encode()])
+    engine.store_identity = store_id
+    actor = _stopped_seat_receipt(root, stopped, engine, run_id, {'delegated_run_started': True, 'delegated_run_id': run_id})
+    monkeypatch.setattr(claudexor_daemon, 'read_owned_gateway', lambda **_: engine)
+    repo = root / 'repo'
+    state = review_state.load_state(root)
+    [attempt] = state.attempts
+    attempt.repo_key, attempt.tool_name = review_state.make_repo_key(repo), 'commit_reviewed'
+    review_state.save_state(root, state)
+    rows = [{**asdict(actor), 'usage': {**actor.usage, 'partial_output': {
+        'partial': True, 'votes': False, 'retry': 'transient'}}}, asdict(answered.actor)]
+    settled = review_ledger.revise_record(root, RECORD, lambda old: {**old, 'state': 'settled', 'rows': [
+        {**row, 'operation_state': 'settled', 'status': 'error' if row['seat_id'] == 't1' else 'responded'}
+        for row in old['rows']]})
+    verdict = settled.get('verdict')
+    ctx = ToolContext(repo_dir=repo, drive_root=root, task_id=TASK)
+    ctx._last_triad_raw_results, ctx._current_review_attempt_number = rows, 1
+    ctx._current_review_retry_key, ctx._current_review_record_id = WAVE, RECORD
+    staged = []
+    monkeypatch.setattr(git, '_settle_own_staging', lambda _ctx, **terms: staged.append(terms) or '')
+    write_duty = review_pause.owe_unwaited_review
+
+    def owe(*args, **kw):
+        [closed] = review_state.load_state(root).attempts
+        assert review_state._stop_read_held(closed) and closed.attempt == 1
+        assert (closed.status, closed.phase) == ('reviewed', 'review_only')
+        return write_duty(*args, **kw) if handoff == 'accepted' else False
+
+    monkeypatch.setattr(review_pause, 'owe_unwaited_review', owe)
+    feedback = _return_commit_feedback(ctx, attempt.commit_message, 0, {'fingerprint': SUBJECT}, {'fingerprint': SUBJECT})
+    assert feedback['status'] == 'reviewed' and staged == [{'retain': False, 'collected_wave': True}]
+    assert _held_and_waiting(root) == (handoff == 'refused', set())
+    with store.open_store(root, write=False) as txn:
+        assert bool(txn.set_rows(OWED_SET)) == (handoff == 'accepted')
+    _pass(world)
+    assert _held_and_waiting(root) == (False, set()) and review_ledger.load_record(root, RECORD).get('verdict') == verdict
+    [mark] = _late_marks(root)
+    texts, sources = _seen(world)
+    assert TAIL in _shown(texts, sources) and _outcome(mark).get('verdict') != 'FAIL'
+    assert [call for call in engine.calls if call[0] != 'close'] == [('get_run', run_id), ('artifact', run_id)]
+    assert _purchases(root) == world.purchases
+    _pass(world)
+    assert [seen['id'] for seen in _late_marks(root)] == [mark['id']]
+
+
 def test_a_wave_that_returned_whole_with_a_stops_words_still_unread_owes_that_read_to_its_room(tmp_path, monkeypatch):
     """#3813 C3: the author waited and its wave returned whole, but a stopped seat's words did not read in time
     (``retry: transient``). That one read is owed to its room after its author ends (``left="stop_read"``); a wave
@@ -1538,30 +1605,19 @@ author, fake_route, stopped_wave = _k8_author, _k8_route, _k8_stopped_wave
 def _k8_offline(monkeypatch):
     """No catalog and no real connection for the whole test. The event loop's own loopback self-pipe still pairs (on
     Windows ``socketpair`` connects); every other connect, connect_ex or HTTP(S) open is refused and recorded."""
-    import http.client
-
     import requests
 
     from ouroboros import claudexor_daemon
     from ouroboros.gateways import claudexor as gateway_module
-    from tests._socket_seal import block_network_except_socketpair
+    from tests._socket_seal import guard_review_network
 
     monkeypatch.setattr(claudexor_daemon, "ensure_owned_gateway", lambda: gateway_module.ClaudexorGateway())
 
     def offline(*_args, **_kwargs):
         raise requests.ConnectionError("no catalog for simulated reviews")
 
-    attempts = []
-
-    def denied(*args, **_kwargs):
-        attempts.append(repr(args[1:]))
-        raise AssertionError("a simulated review attempted real HTTP/socket I/O")
-
     monkeypatch.setattr(requests, "get", offline)
-    for connection in (http.client.HTTPConnection, http.client.HTTPSConnection):
-        monkeypatch.setattr(connection, "connect", denied)
-    block_network_except_socketpair(monkeypatch, denied)
-    return attempts
+    return guard_review_network(monkeypatch)
 
 
 @pytest.mark.parametrize("stopped_wave,mode", [

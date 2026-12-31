@@ -1,7 +1,6 @@
 """Model-operation observations reach existing Main/Project activity without new work."""
 from __future__ import annotations
 
-import asyncio
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -47,7 +46,7 @@ def _sequence(gateway, *, outage=False, fast=False, refuse=False):
     gateway.detail = detail
 
 
-@pytest.mark.parametrize("method", ["chat", "chat_async", "vision_query"])
+@pytest.mark.parametrize("method", ["chat", "vision_query"])
 def test_observed_phases_deduplicate_and_rejoin_one_generation(setup, method):
     root, gateway, client = setup
     _sequence(gateway, outage=True)
@@ -56,9 +55,7 @@ def test_observed_phases_deduplicate_and_rejoin_one_generation(setup, method):
     if method == "vision_query":
         client.vision_query("describe", [{"url": "data:image/png;base64,AAAA"}], **kwargs)
     else:
-        call = getattr(client, method)([], **kwargs)
-        if method == "chat_async":
-            asyncio.run(call)
+        client.chat([], **kwargs)
     activity = [row["model_activity"] for row in observations]
     assert [row["phase"] for row in activity] == [
         "preparing", "queued", "dispatching", "awaiting_response", "rejoining",
@@ -76,7 +73,7 @@ def test_observed_phases_deduplicate_and_rejoin_one_generation(setup, method):
 
 
 def test_a_low_the_window_took_from_max_is_named_low_beside_the_owners_max():
-    """Owner 21.11.2026: a start the window took from my human's Max runs in Low, temporarily, for the window, and is
+    """Owner 21.11.2026: a start the window took from my human's Max runs in Low for this window, and is
     named Low, while the owner's choice stays Max beside it (``preferred_at_send``). Every mode and focus carries the
     one resident Body Map (owner 25.11.2026): ``books`` is ``body_map`` on every new send, a delegated child's and a
     nanny's too; whether the window took the Map to its parts is the view's own receipt."""
@@ -332,7 +329,7 @@ def test_a_sent_attempts_context_reaches_its_activity_record_bound_to_its_ledger
                                        "cause", "round_id", "task_attempt", "call_attempt")} == {
         "attempt_id": sent[0]["attempt_id"], "ledger_state": "settled", "preferred_at_send": "max", "applied": "low",
         "books": "body_map", "profile": "task_local_low", "cause": "memory", "round_id": "exec-1:round:4",
-        "task_attempt": 3, "call_attempt": 1}  # Low, temporarily, for the window; the owner's choice stays Max (21.11)
+        "task_attempt": 3, "call_attempt": 1}  # Low for this window; the owner's choice stays Max (21.11)
     # Live: the ledger's dispatch is heard while ``llm.chat`` still waits (``physical_attempt_context.dispatched``):
     # one ``dispatched`` frame right after ``started``, before the first provider observation; then every frame of
     # the active call carries it; the provider's own progress stays ``model_activity`` beside it.

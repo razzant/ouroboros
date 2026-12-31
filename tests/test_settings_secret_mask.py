@@ -21,7 +21,10 @@ from starlette.applications import Starlette
 from starlette.routing import Route
 from starlette.testclient import TestClient
 
+from ouroboros.provider_models import CONNECTIONS_KEY, PROVIDER_KINDS
 from ouroboros.secret_masking import (
+    MASKED_SECRET_SETTING_KEYS,
+    PASSWORD_SECRET_SETTING_KEYS,
     looks_masked_mcp_secret,
     looks_masked_secret,
     looks_masked_settings_secret,
@@ -210,6 +213,32 @@ def test_explicit_clear_removes_the_key(settings_client):
     assert on_disk["OPENAI_COMPATIBLE_API_KEY"] == ""
 
 
+def test_a_removed_own_key_leaves_its_name_free(settings_client, monkeypatch):
+    """New key refuses, as built-in, a name GET shows outside ``custom_secret_keys``. Remove stores a blank, so GET
+    leaves a blank own key out, however old; a built-in blank and a name the organization fixed stay shown (#3469)."""
+    import server as srv
+
+    client, on_disk, _saved = settings_client
+    on_disk.update({"OLD_HOOK_TOKEN": "", "TEAM_HOOK_TOKEN": "fixture-first", "DEEPSEEK_API_KEY": "", "ORG_DSN": ""})
+    monkeypatch.setattr("ouroboros.deployment_policy.fixed_settings", lambda: {"ORG_DSN": "fixture-extension"})
+    monkeypatch.setattr(srv._gateway_settings, "settings_read_view", lambda **_: (
+        {"MCP_SERVERS": [], **on_disk, "ORG_DSN": "fixture-organization"}, dict(on_disk)))
+
+    def team_hook(**save):
+        if save:
+            assert client.post("/api/settings", json=save).status_code == 200
+        shown = client.get("/api/settings").json()
+        assert "OLD_HOOK_TOKEN" not in shown
+        assert (shown["DEEPSEEK_API_KEY"], shown["ORG_DSN"]) == ("", "***set***")
+        return shown.get("TEAM_HOOK_TOKEN", "absent"), shown["_meta"]["custom_secret_keys"]
+
+    assert team_hook() == ("fixture-...", ["ORG_DSN", "TEAM_HOOK_TOKEN"])
+    assert team_hook(TEAM_HOOK_TOKEN="") == ("absent", ["ORG_DSN"])
+    assert on_disk["TEAM_HOOK_TOKEN"] == on_disk["OLD_HOOK_TOKEN"] == ""  # the file keeps what Remove wrote
+    assert team_hook(TEAM_HOOK_TOKEN="fixture-second") == ("fixture-...", ["ORG_DSN", "TEAM_HOOK_TOKEN"])
+    assert on_disk["TEAM_HOOK_TOKEN"] == "fixture-second"
+
+
 def test_absent_key_keeps_the_stored_secret(settings_client):
     client, on_disk, saved = settings_client
 
@@ -239,6 +268,58 @@ def test_every_provider_secret_round_trips(settings_client, key):
 
     assert client.post("/api/settings", json={key: "brand-new-value-123"}).status_code == 200
     assert saved[key] == "brand-new-value-123"
+
+
+def _prefix_secrets(value):
+    """``value`` as every secret Settings shows by its first characters: each built-in key, GITHUB_TOKEN, the owner's
+    own secret, the key of an added connection of each kind but GigaChat (``***set***``) and an MCP server's token."""
+    rows = [{"kind": kind, "name": "added", "api_key": value,
+             **({"base_url": "https://models.example/v1"} if kind == "openai-compatible" else {})}
+            for kind, spec in PROVIDER_KINDS.items() if spec.flat_key("api_key")]
+    return {**dict.fromkeys(MASKED_SECRET_SETTING_KEYS - PASSWORD_SECRET_SETTING_KEYS, value), "MY_CUSTOM_TOKEN": value,
+            CONNECTIONS_KEY: rows,
+            "MCP_SERVERS": [{"id": "docs", "name": "Docs", "url": "https://mcp.example/mcp", "auth_token": value}]}
+
+
+def _by_place(document):
+    """What ``document`` holds at each place ``_prefix_secrets`` fills."""
+    flat = {key: document[key] for key in _prefix_secrets("") if key not in (CONNECTIONS_KEY, "MCP_SERVERS")}
+    return {**flat, **{f"{row['kind']} row": row["api_key"] for row in document[CONNECTIONS_KEY]},
+            "MCP token": document["MCP_SERVERS"][0]["auth_token"]}
+
+
+@pytest.mark.parametrize("edges", [" {}", "\t{}", "\n{}", "{} ", "{}\t", "{}\r\n", " \t{}\n"], ids=repr)
+def test_a_secret_saved_with_outer_whitespace_outlives_its_own_mask(settings_client, edges):
+    """Its mask counts the secret's own characters, so the view posted back beside other edits keeps each one as saved."""
+    client, on_disk, _saved = settings_client
+    stored = _prefix_secrets(edges.format("synthetic-secret-0123456789"))
+    on_disk.update(copy.deepcopy(stored))
+
+    view = client.get("/api/settings").json()
+    assert set(_by_place(view).values()) == {"syntheti..."}
+
+    response = client.post("/api/settings", json={
+        **{key: view[key] for key in stored}, "NEIGHBOUR_TOKEN": "typed-neighbour",
+        CONNECTIONS_KEY: [{**row, "label": "Renamed"} for row in view[CONNECTIONS_KEY]],
+        "MCP_SERVERS": [{**server, "name": "Renamed"} for server in view["MCP_SERVERS"]]})
+
+    assert response.status_code == 200, response.text
+    assert (on_disk["NEIGHBOUR_TOKEN"], on_disk[CONNECTIONS_KEY][0]["label"], on_disk["MCP_SERVERS"][0]["name"]) == (
+        "typed-neighbour", "Renamed", "Renamed")
+    assert _by_place(on_disk) == _by_place(stored)
+
+
+@pytest.mark.parametrize("mask", [" synthet...", "\tsynthet...", "\nsynthet...", "  synthe..."], ids=repr)
+def test_a_mask_from_a_page_opened_before_the_update_still_keeps_the_secret(settings_client, mask):
+    """That mask counted the secret's own whitespace among its eight characters: trimmed, it is shorter than a mask."""
+    client, on_disk, _saved = settings_client
+    stored = _prefix_secrets(mask.removesuffix("...") + "ic-secret-0123456789")
+    on_disk.update(copy.deepcopy(stored))
+
+    response = client.post("/api/settings", json=_prefix_secrets(mask))
+
+    assert response.status_code == 200, response.text
+    assert _by_place(on_disk) == _by_place(stored)
 
 
 def test_a_stored_mask_reads_back_as_unset(subtests, tmp_path, monkeypatch):
@@ -334,6 +415,29 @@ def test_custom_stored_masks_read_back_as_unset(tmp_path, monkeypatch):
     assert loaded["TELEGRAM_BOT_TOKEN"] == ""
 
 
+def test_the_owners_own_secret_shaped_like_an_earlier_mask_survives_reading_and_saving(tmp_path, monkeypatch):
+    """An old padded mask and a working secret can have exactly the same spelling."""
+    from ouroboros import config as cfg
+    from ouroboros.llm_routing import resolve_target
+
+    settings_path = tmp_path / "settings.json"
+    settings_path.write_text(json.dumps({
+        "MY_CUSTOM_TOKEN": " Bonjour...", "OPENAI_COMPATIBLE_API_KEY": " Bonjour...",
+        "OPENAI_COMPATIBLE_BASE_URL": "https://example.invalid/v1"}),
+                             encoding="utf-8")
+    monkeypatch.setattr(cfg, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(cfg, "SETTINGS_PATH", settings_path)
+    monkeypatch.delenv("OPENAI_COMPATIBLE_API_KEY", raising=False)
+
+    loaded = cfg.load_settings()
+    assert (loaded["MY_CUSTOM_TOKEN"], loaded["OPENAI_COMPATIBLE_API_KEY"]) == (" Bonjour...", " Bonjour...")
+
+    assert resolve_target("openai-compatible::m", loaded)["api_key"] == "Bonjour..."
+    cfg.save_settings(loaded)
+    raw = json.loads(settings_path.read_text(encoding="utf-8"))
+    assert (raw["MY_CUSTOM_TOKEN"], raw["OPENAI_COMPATIBLE_API_KEY"]) == (" Bonjour...", " Bonjour...")
+
+
 def test_common_writer_blanks_top_level_masks(tmp_path, monkeypatch):
     from ouroboros import config as cfg
 
@@ -379,14 +483,14 @@ def test_a_stored_mask_never_reaches_the_environment(tmp_path, monkeypatch):
         os.environ.update(saved_env)
 
 
-@pytest.mark.parametrize("value", ["***", "sk-origi...", "abcd..."])
+@pytest.mark.parametrize("value", ["***", "sk-origi...", "abcd...", " sk-origi...\n"])
 def test_looks_masked_secret_accepts_every_placeholder(value):
     assert looks_masked_secret(value) is True
 
 
 @pytest.mark.parametrize(
     "value",
-    ["", "p@ssw0rd", "correct-horse..."],
+    ["", "p@ssw0rd", "correct-horse...", " sk-orig...", " abc...", " Bonjour..."],
 )
 def test_looks_masked_secret_rejects_real_values(value):
     assert looks_masked_secret(value) is False
@@ -396,8 +500,11 @@ def test_looks_masked_secret_rejects_real_values(value):
     ("key", "value", "expected"),
     [
         ("OPENAI_API_KEY", "***", True),
+        ("OPENAI_API_KEY", " sk-orig...", False),
+        ("OPENAI_API_KEY", "sk-orig...", False),
         ("OUROBOROS_NETWORK_PASSWORD", "***", False),
         ("OUROBOROS_NETWORK_PASSWORD", "sk-origi...", False),
+        ("OUROBOROS_NETWORK_PASSWORD", " sk-orig...", False),
     ],
 )
 def test_settings_masks_are_key_class_specific(key, value, expected):
@@ -409,6 +516,6 @@ def test_mcp_recognizer_accepts_both_emitted_prefix_lengths(value):
     assert looks_masked_mcp_secret(value) is True
 
 
-@pytest.mark.parametrize("value", ["***set***", "abcde...", "correct-horse..."])
+@pytest.mark.parametrize("value", ["***set***", "abcde...", "correct-horse...", " abc...", "\tsk-orig..."])
 def test_mcp_recognizer_rejects_other_shapes(value):
     assert looks_masked_mcp_secret(value) is False

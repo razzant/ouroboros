@@ -181,7 +181,7 @@ def test_executor_cleanup_ignores_unowned_forged_process_records(tmp_path, monke
     monkeypatch.setattr(
         workspace_executor,
         "_kill_host_pid",
-        lambda _pid: (_ for _ in ()).throw(AssertionError("forged record should be ignored")),
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("forged record should be ignored")),
     )
 
     assert workspace_executor.kill_all_foreground(data, wait=False) == []
@@ -212,21 +212,24 @@ def test_executor_cleanup_ignores_owner_shaped_forged_host_pid_records(tmp_path,
     monkeypatch.setattr(
         workspace_executor,
         "_kill_host_pid",
-        lambda _pid: (_ for _ in ()).throw(AssertionError("owner-shaped forged record should be ignored")),
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("owner-shaped forged record should be ignored")),
     )
 
     assert workspace_executor.kill_all_foreground(data, wait=False) == []
 
 
-def test_executor_cleanup_kills_a_hash_less_record_of_our_own_live_child(tmp_path, monkeypatch):
-    """A record whose command line could not be captured at register time (macOS
-    `ps` right after the spawn, Windows always) still names OUR child: it is alive
-    and answers signal 0, so the panic cleanup must kill it — the forged-record
-    rule above refuses only pids we cannot signal (macOS full-test 33658408570)."""
+@pytest.mark.parametrize("boot_hidden", [False, pytest.param(True, marks=pytest.mark.skipif(
+    os.name == "nt", reason="Windows spells a birth without a boot identifier"))])
+def test_executor_cleanup_ends_its_own_live_child_as_soon_as_it_is_recorded(tmp_path, monkeypatch, boot_hidden):
+    """The birth can be read right after the spawn and without a ``ps``, where the text of a command line could
+    not (macOS full-test 33658408570; the container image has none), so the panic cleanup knows OUR child at
+    once. A Linux that hides its boot identifier proves it by date and command. The forged record above names
+    no birth and is left alone."""
     import subprocess
     import sys
 
     import ouroboros.workspace_executor as workspace_executor
+    from ouroboros import process_custody
     from ouroboros.platform_layer import subprocess_new_group_kwargs
 
     data = tmp_path / "data"
@@ -237,16 +240,52 @@ def test_executor_cleanup_kills_a_hash_less_record_of_our_own_live_child(tmp_pat
     )
     killed: list = []
     try:
-        monkeypatch.setattr(workspace_executor, "_process_command_sha256", lambda _pid: "")
+        if boot_hidden:
+            monkeypatch.setattr(workspace_executor, "process_kernel_birth", lambda _pid: None)
+            monkeypatch.setattr(process_custody, "process_start_time", process_custody.process_start_date)
+            monkeypatch.setattr(process_custody, "_live_cmd_sha256", lambda _pid: "the same command")
         workspace_executor._register_process(
             data, {"record_type": "foreground", "executor_type": "local", "host_pid": child.pid},
         )
-        monkeypatch.setattr(workspace_executor, "_kill_host_pid", lambda pid: killed.append(int(pid)))
-        assert [r["id"] for r in workspace_executor.kill_all_foreground(data, wait=False)]
-        assert killed == [child.pid]
+        monkeypatch.setattr(workspace_executor, "_kill_host_pid", lambda record, **_kw: not killed.append(int(record["host_pid"])))
+        [answer] = workspace_executor.kill_all_foreground(data, wait=False)
+        assert killed == [child.pid] and answer["state"] == "cleanup_pending", "asked, and it still runs"
+        assert (data / "state" / "workspace_executor_processes" / f"{answer['id']}.json").exists()
     finally:
         child.kill()
         child.wait(timeout=10)
+
+
+@pytest.mark.parametrize("wait", [False, True])
+def test_every_record_is_asked_before_any_wait_and_only_a_seen_end_forgets_it(tmp_path, monkeypatch, wait):
+    """One short wait covers the local ones, and a Docker one is asked before it. A gated command's record is the only one its launch has: Emergency Stop, which
+    reads no process table, leaves it for the next start although it saw the leader end."""
+    from types import SimpleNamespace
+
+    from ouroboros import owned_shutdown, workspace_executor
+
+    clock, order, forgotten = [0.0], [], []
+    monkeypatch.setattr(workspace_executor, "IS_WINDOWS", False)
+    monkeypatch.setattr(workspace_executor, "time", SimpleNamespace(
+        monotonic=lambda: clock[0], sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds)))
+    monkeypatch.setattr(workspace_executor, "_kill_host_pid", lambda record, **_kw: order.append(("ask", record["host_pid"])))
+    monkeypatch.setattr(owned_shutdown, "_exit_proven", lambda pid: order.append(("look", pid)) or pid != 880302)
+    monkeypatch.setattr(workspace_executor, "_forget_process", lambda path: forgotten.append(path.stem))
+    records = [(tmp_path / f"{name}.json", {"id": name, "record_type": "foreground", "executor_type": "local",
+                                            "host_pid": pid, "scope_marker": marker}) for name, pid, marker in (
+        ("refused", 880302, ""), ("ended", 880301, ""), ("gated", 880303, "OURO_LAUNCH_SCOPE_" + "a" * 32))]
+    records.insert(1, (tmp_path / "docker.json", {"id": "docker", "record_type": "foreground", "executor_type": "docker_exec"}))
+    monkeypatch.setattr(workspace_executor, "_kill_docker_record", lambda _record, *, wait: not order.append(("docker", clock[0])))
+
+    answers = {row["id"]: (row["state"], row["cleanup_dispatched"])
+               for row in workspace_executor._settle_records(records, wait=wait)}
+
+    assert order[:4] == [("ask", 880302), ("ask", 880301), ("ask", 880303), ("docker", 0.0)]
+    assert list(answers) == ["refused", "docker", "ended", "gated"], "answered in the order they came"
+    assert clock[0] == pytest.approx(2.0 if wait else 0.5, abs=0.05)
+    assert answers == {"refused": ("cleanup_pending", False), "docker": ("stopped", True), "ended": ("stopped", True),
+                       "gated": ("stopped" if wait else "cleanup_pending", True)}
+    assert forgotten == ["docker", "ended", "gated"][:2 + wait]
 
 
 def test_executor_cleanup_ignores_pidless_docker_service_records(tmp_path, monkeypatch):

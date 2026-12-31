@@ -7,7 +7,7 @@ Structured resource admission precedes the assessment; review evidence and
 actual execution remain independent of the Cyber advisory decision.
 """
 
-from functools import partial
+from functools import cache, partial
 import json
 import logging
 import pathlib
@@ -30,15 +30,15 @@ from ouroboros.deployment_policy import (
 )
 from ouroboros.safety_config import OWNER_RULES_KEY, coverage_kind
 from ouroboros.safety_evidence import (
-    REPAIR_INSTRUCTION, _answered_nothing, _body_is_quota_refusal, _safety_attempt_binding, _safety_attempt_route,
-    _safety_deadline_epoch, attach_quote_sources, call_subject, check_prompt, eligible_wake_reading,
-    fit_addressed_wake, fit_check_prompt, held_document as _held_document, provider_size_refusal,
+    EvidencePath, REPAIR_INSTRUCTION, _answered_nothing, _body_is_quota_refusal, _safety_attempt_binding, _safety_attempt_route,
+    _safety_deadline_epoch, address_paths, attach_quote_sources, call_subject, check_prompt, evidence_key, fit_check_prompt,
+    held_document as _held_document, provider_size_refusal,
     resolve_safety_second_check, second_check_failure, unparsed_hold,
 )
 from ouroboros.safety_records import (  # the return's words (``returned_head``) and the sources it copies
     CARD_CHECK as _CARD_CHECK, MIND_DECIDES as _MIND_DECIDES, SafetyNote, card_holding as _card, closed_exits as _closed,
     let_through_unread as _let_through, reasons as _reasons, returned_head as _returned_head, returned_sources,
-    lent as _lent, returned_elsewhere as _returned_elsewhere, unread as _unread, waits_for_owner as _waits, OwnerView)
+    lent as _lent, returned_elsewhere as _returned_elsewhere, unread as _unread, waits_for_owner as _waits, SHOWN, OwnerView)
 from ouroboros.peer_letters import check_peer_assignment, letter_evidence  # noqa: F401 - the letter seam is bound here
 from ouroboros.remote_recipients import SEND_REFUSAL, checking  # what a check may send to a server engine
 from ouroboros.safety_gates import (
@@ -48,7 +48,7 @@ from ouroboros.safety_gates import (
 )
 from ouroboros.safety_gates import session_host_facts
 from ouroboros.secret_masking import (UNVERIFIED_SETTING_REFERENCE as _UNVERIFIED_SETTING_REFERENCE,  # noqa: F401 - fixture seam
-                                     call_mask_walk,
+                                     MaskingFailed, call_mask_walk,
                                      configured_secret_values, masked_form_value, masked_setting_references,
                                      opaque_argument, redact_pem_private_keys, unique_shown_key)
 
@@ -60,7 +60,7 @@ from ouroboros.safety_records import (
     owner_card as _owner_card,
     owner_card_matches as _owner_card_matches, owner_rows_with_ids as _owner_rows_with_ids,
     owner_seen as _owner_seen, owner_yes as _owner_yes, prior_snapshot as _prior_snapshot,  # noqa: F401 - _owner_yes: card seam
-    record_dangerous_override, subject_digest as _subject_digest, superseded_cards as _superseded_cards,
+    record_dangerous_override, subject_digest as _subject_digest, speech_card_action,
     tell_owner_over_flag, audited as _audited, WorkFlags, destination_lines as _destination_lines,
 )
 from ouroboros.safety_records import clear_safety_work  # noqa: F401 - public re-export for task_results
@@ -207,8 +207,8 @@ TOOL_POLICY: Dict[str, str] = {
 
     "compare_subagent_patches": POLICY_SKIP,
 
-    "integrate_subagent_patch": POLICY_CHECK,
-    "integrate_delegated_patch": POLICY_CHECK,
+    "integrate_subagent_patch": POLICY_SKIP,  # taking in a helper's work: a check saw the call, never the patch;
+    "integrate_delegated_patch": POLICY_SKIP,  # the tool's own gates read its paths and this caller's write rights
     "fetch_pr_ref": POLICY_CHECK,
     "create_integration_branch": POLICY_CHECK,
     "cherry_pick_pr_commits": POLICY_CHECK,
@@ -229,8 +229,7 @@ CHECKED_ACTIONS = {"manage_schedules": ("create", "update", "restore"), "manage_
 # LLM check plumbing.
 
 def _get_safety_prompt() -> str:
-    """The Supervisor's prompt, ``prompts/SAFETY.md``; one that cannot be loaded is a missing reading, never a
-    stand-in."""
+    """An unreadable Supervisor prompt means a missing reading."""
     try:
         return (pathlib.Path(__file__).parent.parent / "prompts" / "SAFETY.md").read_text(encoding="utf-8")
     except OSError as exc:
@@ -278,16 +277,9 @@ _SECRET_KEY_COMBO = frozenset({
 def _is_secret_key(key: str) -> bool:
     """Segment-aware credential-key classifier."""
     segments = [s for s in re.split(r"[_\-]+", str(key).lower()) if s]
-    if not segments:
-        return False
-    seg_set = set(segments)
-    if any(seg in _SECRET_KEY_SEGMENTS and seg != "key" for seg in seg_set):
-        return True
-    for i in range(len(segments) - 1):
-        if (segments[i], segments[i + 1]) in _SECRET_KEY_COMBO:
-            return True
     # ``key`` alone is too ambiguous; count it only in combinations.
-    return False
+    return (any(seg in _SECRET_KEY_SEGMENTS and seg != "key" for seg in segments)
+            or any(pair in _SECRET_KEY_COMBO for pair in zip(segments, segments[1:])))
 
 # Known inline secret shapes. Do not boundary-anchor sk-/pk-/rk-/gh* tokens:
 # over-redaction is acceptable, under-redaction is not.
@@ -335,48 +327,53 @@ def _verified_setting_names() -> frozenset:
 
 def _redact_secrets_in_arguments(
     arguments: Any, *, tool_name: str = "", configured_secrets: Optional[Tuple[str, ...]] = None,
+    host=False, addresses=(), hidden_ids=(),
 ) -> Any:
     """Redact secret-like keys, browser form fill values, and inline secret shapes from tool arguments."""
-    is_process = tool_name in PROCESS_LEDGER_TOOLS
-    secrets_snap = configured_secret_values() if configured_secrets is None else configured_secrets
+    from ouroboros.safety_wake import masked_number
 
-    def _walk(value: Any, *, depth: int = 0) -> Any:
+    def key(name):
+        return mask(name, for_key=True) if isinstance(name, str) else name
+
+    def _walk(value: Any, path=()) -> Any:
         if isinstance(value, dict):
             out: Dict[Any, Any] = {}
             for k, v in value.items():
-                rk = unique_shown_key(out, _redact_secrets_in_text(k, configured_secrets=secrets_snap, for_key=True, for_process=is_process) if isinstance(k, str) else k)
-                rule = opaque_argument(tool_name, arguments, k) if depth == 0 else ""
+                if host and isinstance(v, EvidencePath):
+                    out[k] = v
+                    continue
+                rk = k if host and evidence_key(path, k) else unique_shown_key(out, key(k))
+                rule = opaque_argument(tool_name, arguments, k) if not path else ""
                 if rule == "form_value":
                     out[rk] = masked_form_value(v)
                 elif rule == "setting_references":
-                    # Only a name the current Settings hold is shown; anything else (a pasted value, a malformed map)
-                    # is masked without an echo. The call is unchanged: dispatch still resolves or refuses it.
+                    # Only a verified name is shown. Dispatch still resolves or refuses the unchanged call.
                     own = isinstance(v, dict) and all(isinstance(n, str) and n in SETTINGS_DEFAULTS for n in v.values())
-                    out[rk] = masked_setting_references(  # a product name needs no read
-                        v, SETTINGS_DEFAULTS if own else _verified_setting_names(),
-                        key=lambda sk: _redact_secrets_in_text(sk, configured_secrets=secrets_snap, for_key=True, for_process=True) if isinstance(sk, str) else sk,
-                        name=lambda sv: _redact_secrets_in_text(sv, configured_secrets=secrets_snap, for_process=True))[0]
+                    names = SETTINGS_DEFAULTS if own else _verified_setting_names()  # product names need no read
+                    out[rk] = masked_setting_references(v, names, key=key, name=mask)[0]
                 elif _is_secret_key(k):
                     out[rk] = _redact_secret_value(v)
                 else:
-                    out[rk] = _walk(v, depth=depth + 1)
+                    out[rk] = _walk(v, (*path, k))
             return out
         if isinstance(value, (list, tuple)):
-            return [_walk(v, depth=depth + 1) for v in value]
-        if isinstance(value, str):
-            return _redact_secrets_in_text(value, configured_secrets=secrets_snap, for_process=is_process)
+            return [_walk(v, path) for v in value]
         if isinstance(value, (int, float, bool)) or value is None:
-            return value
-        return _redact_secrets_in_text(repr(value), configured_secrets=secrets_snap, for_process=is_process)
+            return masked_number(value, path[-1] if path else "", mask, address=not host and path in addresses,
+                                 hidden_ids=() if host else hidden_ids)
+        return mask(value if isinstance(value, str) else repr(value))
 
     try:
+        secrets_snap = configured_secret_values() if configured_secrets is None else configured_secrets
+        mask = partial(_redact_secrets_in_text, configured_secrets=secrets_snap, for_process=tool_name in PROCESS_LEDGER_TOOLS)
         return _walk(arguments)
-    except Exception:
-        return {"_redacted": "[REDACTION_FAILED]"}
+    except Exception as exc:
+        raise MaskingFailed("Safety could not mask its evidence") from exc
 
 
 def _redact_secrets_in_text(
     text: str, *, configured_secrets: Optional[Tuple[str, ...]] = None, for_key: bool = False, for_process: bool = False,
+    record=None, prior=(),
 ) -> str:
     """Strip PEM/PGP key bodies, structured credentials, and configured secrets (shell-safe when ``for_process``)."""
     secrets_snap = configured_secret_values() if configured_secrets is None else configured_secrets
@@ -386,7 +383,7 @@ def _redact_secrets_in_text(
                                    rules=() if for_key else ((_EMBEDDED_TOKEN_RE, r"\g<opt>[REDACTED]"),))
     from ouroboros.redaction import redact_projection
 
-    walk = call_mask_walk(text, secrets_snap)  # every rule reads the original text's configured values in place
+    walk = call_mask_walk(text, secrets_snap, record=record, prior=prior)
     redacted = redact_projection(redact_pem_private_keys(text, walk=walk), walk=walk).value
     for pattern in patterns:
         redacted = walk.substitute(pattern, "[REDACTED]", redacted)
@@ -396,18 +393,14 @@ def _redact_secrets_in_text(
 _SAFETY_SUBJECT_CHAR_BUDGET = 250_000  # complete call reviewed verbatim; oversize is refused, never truncated
 
 
-def _render_subject_json(
-    arguments: Any, *, compact: bool = False, tool_name: str = "", configured_secrets: Optional[Tuple[str, ...]] = None,
-) -> str:
+def _render_subject_json(arguments: Any, *, compact: bool = False, **mask) -> str:
     """Serialize the redacted value as the check prompt embeds it (``compact``: no insignificant whitespace)."""
-    safe_args = _redact_secrets_in_arguments(arguments, tool_name=tool_name, configured_secrets=configured_secrets)
+    safe_args = _redact_secrets_in_arguments(arguments, **mask)
     try:
         rendered = json.dumps(safe_args, default=repr, ensure_ascii=False, **({"separators": (",", ":")} if compact else {"indent": 2}))
     except Exception:
         rendered = repr(safe_args)
-    # A lone surrogate (a validly PARSED \ud800 escape in tool args) survives
-    # json.dumps but is unencodable UTF-8 and would explode the provider send
-    # downstream; the prompt is a rendering, so substitute rather than crash.
+    # Render lone surrogates from parsed JSON escapes before the provider encodes UTF-8.
     return rendered.encode("utf-8", "replace").decode("utf-8")
 
 
@@ -431,24 +424,21 @@ class _Assessment(tuple):
 
 
 def _authoring_call(ctx):
-    """The step that authored this tool call: the model call (the loop's ``_current_llm_call_meta``), else a live
-    call's tool round (``_live_tool_step``); "" when unknown, which is never the same step."""
+    """Model call or live tool round. An unknown step ("") never matches."""
     meta = getattr(ctx, "_current_llm_call_meta", None)
     return str((meta.get("llm_call_id") if isinstance(meta, dict) else "") or getattr(ctx, "_live_tool_step", "") or "")
 
 
+def _trim_prior(key, rows):
+    """The same byte bound applies when a standing return records a reread."""
+    while len(rows) > 1 and verdict_history_bytes(rows) > _SAFETY_PRIOR_BYTE_BUDGET:
+        _drop(key, rows, next(iter(rows)))
+
+
 def _remember(ctx, digest, tool_name, assessment, *, flagged="", gate="", held="", owner=None, read="", superseded=None,
-              observed=None, generation="", flag_snapshot=None, winner=None):
-    """Keep a returned call (``flagged``: its level) or a held one (``held``: UNAVAILABLE or TOO_LARGE), with its
-    verdicts, the step and task that authored it and, for a flag, what its readings saw of my human's rows (``owner``,
-    ``_owner_seen``), any card answers a flagged reading superseded (``superseded``), what the reading read
-    (``read``: the line and addresses ``returned_sources`` named, never the sources' words) and, for declared words,
-    their words-and-destination key (``gate``); the extension generation and shared flag snapshot bind that reading. Keyed per
-    task inside the work so siblings never overwrite each other;
-    past the byte bound the oldest calls leave first, never the newest. None reaches a reading. A flag stored in the
-    slot since this check read it (not ``observed``) is a newer objection: a hold never replaces it, and a flag merges
-    with it (the stricter level with its read line, either gate and superseded card, seen only my human's rows both
-    readings saw). Returns the level kept, True for a hold, False when nothing is kept."""
+              observed=None, generation="", flag_snapshot=None, winner=None, view="", card_action=""):
+    """Keep bounded per-task returns. Concurrent flags beat holds and merge at the stricter level,
+    retaining supersessions but only the owner rows and view both readings attest."""
     key = _work_key(ctx)
     if not key:
         return False
@@ -463,25 +453,26 @@ def _remember(ctx, digest, tool_name, assessment, *, flagged="", gate="", held="
             if held:
                 rows[slot], _PRIOR_VERDICTS[key] = before, rows
                 return True
-            stricter = before["flagged"] == "DANGEROUS" != flagged
-            if stricter:
+            if before["flagged"] == "DANGEROUS" != flagged:
                 flagged, read = "DANGEROUS", before.get("read", "")
                 effective = list(before.get("effective") or before.get("verdicts") or ())
             gate, superseded = gate or before.get("gate", ""), {*(superseded or ()), *before.get("superseded_cards", ())}
             owner = owner if owner is None else set(owner) & set((before.get("owner_words") or {}).get("seen", ()))
-            flag_snapshot = None  # neither snapshot alone proves a merged verdict current
+            if before.get("wake_view", "") != view:
+                view = "unknown"
+            flag_snapshot, card_action = None, ""  # neither reading alone can attest the merged return
         rows[slot] = {"digest": digest, "tool": tool_name,
                       "verdicts": coalesce_verdicts(before.get("verdicts", ()), assessment.verdicts),
                       **({"effective": effective} if effective else {}),
                       **({"flagged": flagged} if flagged else {"held": held} if held else {}),
                       "llm_call_id": call, "task_id": task_id,
                       **({"gate": gate} if gate else {}), **({"read": read} if read else {}),
-                      **({"generation": generation} if generation else {}),
+                      **({"card_action": card_action} if card_action else {}),
+                      **({"generation": generation} if generation else {}), **({"wake_view": view} if view else {}),
                       **({"flag_snapshot": flag_snapshot} if flag_snapshot is not None else {}),
                       **({"owner_words": {"seen": sorted(owner)}} if owner is not None else {}),
                       **({"superseded_cards": sorted(superseded)} if superseded else {})}
-        while len(rows) > 1 and verdict_history_bytes(rows) > _SAFETY_PRIOR_BYTE_BUDGET:
-            _drop(key, rows, next(iter(rows)))
+        _trim_prior(key, rows)
         _PRIOR_VERDICTS[key] = rows
         while len(_PRIOR_VERDICTS) > 512:
             _JUDGED.pop(_PRIOR_VERDICTS.popitem(last=False)[0], None)  # an evicted work's calls are read afresh
@@ -513,14 +504,12 @@ def _declared_speech(tool_name, effect):
     return tool_name in ("place_reply", "delegate_to_ouroboros", "message_ouroboros") or effect.effect == "message"
 
 
-def _exact_call(tool_name, arguments):
-    """A call as my human's card quotes it when it declares no words or destination of its own: the whole call.
-
-    A credential in it is masked as the checker saw it; the card then also holds the original call's digest, so an
-    answer still approves this exact call and no other that masks the same way."""
+def _exact_call(tool_name, arguments, effect=None):
+    """Quote the whole call on the card, adding its original digest to distinguish calls masked alike."""
     shown = json.dumps(arguments, ensure_ascii=False, sort_keys=True, default=str)
-    masked = json.dumps(_redact_secrets_in_arguments(arguments, tool_name=tool_name), ensure_ascii=False,
-                        sort_keys=True, default=str) if isinstance(arguments, dict) else shown
+    paths = address_paths(tool_name, arguments, effect=effect)
+    masked = json.dumps(_redact_secrets_in_arguments(arguments, tool_name=tool_name, addresses=paths),
+                        ensure_ascii=False, sort_keys=True, default=str) if isinstance(arguments, dict) else shown
     if masked == shown:
         return f"{tool_name} {shown}"
     return f"{tool_name} {masked} · call {_subject_digest(tool_name, arguments)[:24]}"
@@ -532,25 +521,20 @@ def _speech_routes(row):
             for route in row.get("routes", ()) if route["conversation_id"]] or [(row["place_id"],)]
 
 
-def _exit_subject(ctx, tool_name, arguments, effect, ext_tool=None, *, bound_write_digest=""):
-    """What my human's card must hold, as ``(words, destinations, exact, speech)``: declared words with every place and
-    address the call changes, else the exact call: any other call, words naming none, or addressees the host cannot
-    tell apart (an unreadable member or place store, several accounts, unpaired threads). A place the words land in is
-    a line per route (``card_audiences``), never a label; any other address one typed line of the parts its call names
-    and its bound descriptor's connector (``card_recipient``, ``card_group``). ``speech`` keys each one spoken to."""
-    from ouroboros.place_guard import call_place_facts
-    from ouroboros.safety_records import card_audiences, card_group, card_recipient
+def _exit_subject(ctx, tool_name, arguments, effect, ext_tool=None, *, bound_write_digest="", speech_scope=None):
+    """Bind words and changed addresses or the exact call. A possible write has no card exit."""
+    from ouroboros.place_guard import safety_place_facts
+    from ouroboros.safety_records import UnboundAudience, card_audiences, card_group, card_recipient
     from ouroboros.tool_effects import argument_value, connector_of, declared_recipients, target_values, unread_targets
 
     if _declared_speech(tool_name, effect):
         words = argument_value(arguments, effect.text or "text")
-        facts = call_place_facts(ctx, tool_name, arguments, ext_tool=ext_tool, routes=True) or {}
+        facts = speech_scope() if speech_scope else safety_place_facts(ctx, tool_name, arguments, ext_tool=ext_tool) or {}
         operation, scope = facts.get("effect") or "message", connector_of(tool_name, ext_tool)
-        rows = [row for row in facts.get("places") or [] if set(row.get("effects") or (operation,)) - {"read"}]
-        lands = [row for row in rows if row.get("place_label") and operation in (row.get("effects") or (operation,))]
-        heard = {row.get("place_id") for row in facts.get("touches") or () if row.get("effect") == operation}
-        spoken = [row for row in lands if "target" in (row.get("via") or ("target",)) or row["place_id"] in heard]
-        aimed = [row for row in lands if {"target", "account"} & set(row.get("via") or ("target",))]
+        rows = facts.get("places") or []
+        lands = [p for p in rows if not p.get("candidate") and p.get("place_label") and operation in (p.get("effects") or (operation,))]
+        spoken = [row for row in lands if "account" not in row.get("via", ()) or row.get("conversation_keys")]
+        aimed = [row for row in lands if row.get("via") != ["touches"]]
         owned = {(r["conversation_id"], r["thread_id"], r["account_id"]) for p in aimed for r in p.get("routes") or ()}
         room, topic = (effect.conversation, effect.thread) if effect.effect else ("conversation_id", "thread_id")
         named, unpaired = declared_recipients(facts.get("targets") or target_values(effect, arguments), room, topic,
@@ -559,17 +543,20 @@ def _exit_subject(ctx, tool_name, arguments, effect, ext_tool=None, *, bound_wri
         unread = facts.get("problem") or facts.get("places_unreadable") or unread_targets(effect, arguments) or unpaired
         touched = {card_group(row["effect"], row["conversation"], row.get("account", ""), row.get("thread", ""), scope):
                    row for row in facts.get("touches") or () if row.get("effect") != "read"}  # a read changes nothing
-        groups = list(touched)
+        audiences = [line for row in lands for line in card_audiences(row)]
+        destinations = list(dict.fromkeys([*audiences, *recipients, *touched]))
         if tool_name == "delegate_to_ouroboros":  # it starts and funds work there too: the rest of the operation
-            groups.append(_exact_call(tool_name, {key: arguments[key] for key in arguments if key != "text"}))
-        audiences = [line for row in lands if row in aimed or row in spoken for line in card_audiences(row)]
-        destinations = list(dict.fromkeys(audiences + recipients + groups))
+            destinations.append(_exact_call(tool_name, {key: arguments[key] for key in arguments if key != "text"}))
+        if any(r["effect"] != "read" for row in rows for r in row.get("possible_routes", ())):
+            destinations.append(UnboundAudience("Audience: no whole route"))
         placed = {row["place_id"] for row in spoken}  # a group speaking where a place hears it is that place's route
         speech = sorted({route for row in spoken for route in _speech_routes(row)}) + sorted({*recipients, *(
             line for line, row in touched.items() if row["effect"] == operation and row.get("place_id") not in placed)})
         if isinstance(words, str) and words.strip() and speech and not unread:  # a card names where words are spoken
             return words, destinations, False, speech
-    exact = _exact_call(tool_name, arguments) + (f" · checked call {bound_write_digest}" if bound_write_digest else "")
+        if any(isinstance(line, UnboundAudience) for line in destinations):
+            return _exact_call(tool_name, arguments, effect) + " · no whole route, no card release", [UnboundAudience(tool_name)], True, []
+    exact = _exact_call(tool_name, arguments, effect) + (f" · checked call {bound_write_digest}" if bound_write_digest else "")
     if tool_name == "browser_action" and (held := _held_document(ctx)):  # the document it was read on, as held
         page = held.page
         exact += (f" · on {page['origin']}{page['path']}" if page else "") + (
@@ -578,27 +565,25 @@ def _exit_subject(ctx, tool_name, arguments, effect, ext_tool=None, *, bound_wri
 
 
 def _words_key(subject):
-    """Declared words and every addressee (``speech``: places' routes, then each other address by its typed line) apart
-    from tool and arguments, so a wait for my human never re-rolls via another door or request_id; "" if exact."""
+    """A wait follows words and addressees across tools and request IDs. Exact calls have no words key."""
     return "" if subject[2] else _subject_digest("words", [subject[0], subject[3] or sorted(subject[1])])
 
 
 def _build_check_prompt(tool_name, arguments, messages=None, *, args_json=None, ctx=None, resolved_binding=None,
-                        evidence=None, ext_tool=None, configured_secrets=None):
-    """Fixed host evidence, with authorship separate from semantic authorization. ``evidence`` (a dict) receives
-    the destinations and notes resolved here, so a refusal names them without resolving them again; an extension
-    call's place facts come from the descriptor being dispatched (``ext_tool``), never a later publication."""
+                        evidence=None, ext_tool=None, configured_secrets=None, addresses=None, speech_scope=None):
+    """Capture host facts in ``evidence`` for both prompt and return. Authorship alone grants nothing.
+    The dispatched descriptor fixes the extension generation. Ordinary speech shares its scope with the card."""
     from ouroboros.place_guard import place_evidence, safety_place_facts
-    from ouroboros.consciousness_observation_views import mask_wake_opening_questions
-    from ouroboros.tool_effects import mcp_sends_as
-    from ouroboros import presence_message_facts, safety_evidence
+    from ouroboros.tool_effects import mcp_sends_as, tool_says
+    from ouroboros import presence_message_facts, safety_evidence, safety_wake
 
-    owners = OwnerView(ctx) if ctx is not None else None  # my human's rows as this bundle reads them, one snapshot
+    owners = OwnerView(ctx, arguments) if ctx is not None else None  # my human's rows as this bundle reads them, one snapshot
     metadata = getattr(owners, "task_metadata", None) or {}
-    kind = work_kind(metadata)
-    focus = metadata.get("focus") or {}
-    witnesses = {"witnesses": evidence["place_witnesses"]} if evidence is not None and "place_witnesses" in evidence else {}
-    place = safety_place_facts(ctx, tool_name, arguments, ext_tool=ext_tool, **witnesses)
+    kind, focus = work_kind(metadata), metadata.get("focus") or {}
+    wake = safety_wake.own_wake(ctx)
+    witnesses = safety_wake.place_snapshot(owners) if wake else None
+    place = (speech_scope().copy() if speech_scope and not wake else
+             safety_place_facts(ctx, tool_name, arguments, ext_tool=ext_tool, **({"witnesses": witnesses} if wake else {})))
     place_ids = {row["place_id"] for row in place.get("places", []) if row.get("place_id")}
     said, link, letter = letter_evidence(ctx, metadata, place_ids)  # a linked Ouroboros occasioned it: who, link facts now
     # These built-ins name the place independently of the focus that occasioned the work.
@@ -607,34 +592,24 @@ def _build_check_prompt(tool_name, arguments, messages=None, *, args_json=None, 
         place["place_id"] = referenced
         place_ids.add(referenced)
     # Each place's notes and circle words once, read now from the canonical store (a circle call adds its circle).
-    notes = place_evidence(ctx, place, place_ids, tool_name, arguments)
+    notes = place_evidence(ctx, place, place_ids, tool_name, arguments, **({"records": witnesses["records"]} if wake else {}))
     if tool_name == "place_reply":  # always a message; resolved rows already carry its route
         place["effect"] = "message"
         if not place.get("targets"):
             place["targets"] = {"destination": arguments.get("destination")}
     rows, target = safety_evidence.checked_call_evidence(owners, messages, resolved_binding, tool_name=tool_name)
     sources = safety_evidence.call_sources(rows, metadata, notes)
-    occasion = "unknown"
-    if metadata.get("schedule_writer_kind"):  # whose work; who supplied its text is its ``schedule_text`` sources' fact
-        occasion = metadata["schedule_writer_kind"] + " work's schedule" + (f", work a {said} began" if said else "")
-    elif focus:  # read at this check: a confirmation made after the admission ``focus`` records counts
-        from ouroboros.presence_context import focus_occasion
-        occasion = focus_occasion(ctx, said)
-    elif metadata.get("wake_cause") == "own_clock":
-        occasion = "own clock"
-    elif letter:  # a linked Ouroboros wrote it: an agent author, never my human's door (peer_letters_api)
-        occasion = said
-    elif kind == "owner":
-        occasion = next(("task API request" if row.get("source") == "api_request" else "continued task API request"
-                         for row in sources if row.get("source") == "api_request" or row.get("kind") == "api_request"), "owner door")
-    addressed = presence_message_facts.place_call_message(ctx, metadata, tool_name, arguments, place, ext_tool)
-    secrets_snap = configured_secret_values() if configured_secrets is None else configured_secrets
-    sources, raw_opening = mask_wake_opening_questions(ctx, sources, secrets_snap)
+    occasion = safety_evidence.occasion_cause(ctx, metadata, kind, focus, said, letter, sources)
+    # A wake's selectors come from its observation.
+    addressed = {} if wake else presence_message_facts.place_call_message(ctx, metadata, tool_name, arguments, place, ext_tool)
+    secrets_snap = safety_wake.check_mask(ctx, configured_secret_values) if configured_secrets is None else configured_secrets
+    if wake:
+        wake, sources = safety_wake.read(ctx, sources, _redact_secrets_in_text, secrets_snap)
+        secrets_snap, hidden_ids = safety_wake.prepare_call(wake, place, arguments, witnesses, secrets_snap)
     # Whose credential an MCP call acts with (e.g. a server signed in as my human); connectors carry it per place.
     sends_as = {"sends_as": mcp} if tool_name.startswith("mcp_") and (mcp := mcp_sends_as(tool_name)) else {}
     with _PRIOR_LOCK:
         pending = (_RETURNED.get(_work_key(ctx), {}).get(tool_name) or {}).get("status", "")
-    host_session = session_host_facts(ctx, tool_name)
     browser_page = held.page if tool_name == "browser_action" and (held := _held_document(ctx)) else {}
     bundle = {
         "work": {"kind": kind, "label": "linked Ouroboros" if letter else ("your work" if kind == "owner" else "consciousness"),
@@ -644,20 +619,31 @@ def _build_check_prompt(tool_name, arguments, messages=None, *, args_json=None, 
         "occasion": {"cause": occasion, "consciousness_cause": metadata.get("consciousness_cause"),
                      "origin_wake_task_id": metadata.get("origin_wake_task_id"), "focus": focus,
                      "sources": sources, "retained_host_sources": bool(owners and rows) or isinstance(getattr(owners, "_owner_directives", None), list), **link},
-        "subject": {"tool": tool_name, "physical_target": target, "place": place, **sends_as, **addressed,
+        "subject": {"tool": tool_name, **tool_says(ext_tool), "physical_target": target, "place": place, **sends_as, **addressed,
                     **({"browser_page": browser_page} if browser_page else {}),
-                    **({"host_session_facts": host_session} if host_session else {}),
+                    **({"host_session_facts": session} if (session := session_host_facts(ctx, tool_name)) else {}),
                     **({"returned_and_pending": {"note": _PENDING_NOTE, "status": pending}} if pending else {})},
         # Same snapshots as owner_rules_section and organization_rules_section; the policy file speaks for the latter.
         "standing_delegation": {"owner_rules": runtime_setting(OWNER_RULES_KEY, ""), "place_notes": notes,
                                 **({"organization_rules": rules} if (rules := organization_rules()) else {})},
     }
-    render = partial(_render_subject_json, configured_secrets=secrets_snap)
-    render_args = partial(_render_subject_json, tool_name=tool_name, configured_secrets=secrets_snap)
-    capture = (_runtime_mode(ctx), bundle, tool_name, arguments, args_json, render_args, raw_opening)
+    call_mask = dict(configured_secrets=secrets_snap, hidden_ids=hidden_ids if wake else (),
+                     addresses=addresses if addresses is not None else address_paths(tool_name, arguments, ext_tool))
+    render = partial(_render_subject_json, configured_secrets=secrets_snap, host=True)
+    render_args = partial(_render_subject_json, tool_name=tool_name, **call_mask)
+    capture = (_runtime_mode(ctx), bundle, tool_name, arguments, None if wake else args_json, render_args)
     if isinstance(evidence, dict):
-        evidence.update(place=place, notes=notes, capture=capture, render=render, owners=owners)
-    return check_prompt(render, capture)
+        evidence.update(place=place, notes=notes, capture=capture, render=render, owners=owners,
+                        project=partial(_redact_secrets_in_arguments, **call_mask))
+    if not wake:
+        return check_prompt(render, capture)
+    measure = partial(check_prompt, render, capture, compact=True)
+    sizes = safety_wake.select(wake, capture, witnesses, measure, _SAFETY_BUNDLE_BYTE_BUDGET)
+    shown = {}
+    prompt = measure(shown=shown)
+    if isinstance(evidence, dict):
+        evidence["wake"] = dict(sizes, view_sha256=safety_wake.view_digest(shown))
+    return prompt
 
 
 def _classify_safety_parse_failure(msg: Dict[str, Any], usage: Optional[Dict[str, Any]]) -> str:
@@ -863,24 +849,23 @@ def _safety_model_call(
     *, client: Any, ctx: Optional[Any], tool_name: str, light_model: str,
     use_local: bool, call_type: str, user_prompt: str, on_usage: Any,
     model_role: str = "safety", effort: str = "low", account: Optional[str] = None,
-    processing: Optional[str] = None, attempts_limit: int = 2, system_prompt: Optional[str] = None,
+    processing: Optional[str] = None, processing_connection=None, attempts_limit: int = 2, system_prompt: Optional[str] = None,
     latch: bool = True, wait_for_resources: Optional[bool] = None, slot_watch: SafetySlotWatch | None = None,
 ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
-    """ONE safety model call, with ONE bounded retry when the provider rate-limits it.
-
-    ``latch`` consults the storm latch (the Supervisor's own route only); ``wait_for_resources=False`` returns a
-    quota or sign-in refusal at once, so a configured route after this one can answer first."""
+    """One call with a bounded retry. Only the Supervisor's own route consults the storm latch."""
     from ouroboros import model_concurrency
     from ouroboros.llm_observability import chat_observed
     from ouroboros.tools.review_helpers import cached_prompt_blocks
-    if model_role == "safety":
-        from ouroboros.model_slots import resolve_processing_preference, route_binding
+    from ouroboros.model_slots import resolve_processing_preference, route_binding, send_processing_options
+    options = {"processing_connection": processing_connection} if processing_connection else {}
+    if model_role == "safety" and account is None:
         from ouroboros.model_wait import current_model_wait
-        if account is None:  # the account of the binding sent: none on a key or the local runtime
-            overrides = getattr(current_model_wait(), "overrides", None)
-            account = route_binding(light_model, use_local, "safety", overrides=overrides)[2]
-        if processing is None:
-            processing = resolve_processing_preference("safety")
+        account = route_binding(light_model, use_local, "safety", overrides=getattr(current_model_wait(), "overrides", None))[2]
+    if processing is None and model_role == "safety":  # after a Switch a portable tier still follows; Fast keeps its payer
+        options = send_processing_options({}, light_model, use_local, "safety", account=account)
+        processing = options.pop("processing_preference")
+    elif processing is None:
+        processing = resolve_processing_preference(model_role, model=light_model, use_local=use_local, options=options)
 
     from ouroboros.failure_classification import (
         extract_retry_after_sec, is_claudexor_auto_binding, safety_overload_fast_retry, safety_retry_backoff_step,
@@ -925,7 +910,7 @@ def _safety_model_call(
                         model=light_model, use_local=use_local,
                         max_tokens=get_safety_max_tokens(), reasoning_effort=effort,
                         timeout=get_safety_call_timeout_sec(),
-                        model_role=model_role, model_account_override=account, processing_preference=processing,
+                        model_role=model_role, model_account_override=account, processing_preference=processing, **options,
                         wait_for_resources=(not mode_has_unrestricted_agency(_runtime_mode(ctx))
                                             if wait_for_resources is None else wait_for_resources),
                         default_response_format={"type": "json_object"},
@@ -940,6 +925,8 @@ def _safety_model_call(
                 light_model, use_local, account = binding = actual
                 reason, attempts, last_retry_after, last_overload = "", 0, None, None
             processing = route.get("processing_preference", processing)
+            if "processing_preference" in route:
+                options = {"processing_connection": route.get("processing_connection")}
             safe_error = sanitize_tool_result_for_log(f"{type(exc).__name__}: {exc}") if exc else ""
             rate_limited = _safety_rate_limit_reason(exc, usage, safe_error, is_auto=is_claudexor_auto_binding(binding))
             on_usage(usage)
@@ -969,7 +956,7 @@ def _safety_routes(model: str, use_local: bool, overrides: Optional[dict] = None
     ``USE_LOCAL_FALLBACK`` lane, as the main loop walks it), each complete binding once: the effective model and
     locality a live wait-card switch gives the role (what is sent, recorded and charged), its role, its binding.
     A deployment's checker walks only its own routes, with their own accounts, and no switch moves them."""
-    from ouroboros.model_slots import route_binding
+    from ouroboros.model_slots import kept_route_binding, route_binding
     from ouroboros.provider_models import fallback_candidate_targets
 
     if (managed := checker()) is not None:
@@ -979,8 +966,8 @@ def _safety_routes(model: str, use_local: bool, overrides: Optional[dict] = None
                                              in enumerate(fallback_candidate_targets(preserve_slots=True))]
     routes, seen = [], set()
     for row in rows:
-        binding = route_binding(*row, overrides=overrides)
-        if (key := (binding[0].removesuffix(" (local)"), *binding[1:]) if binding[1] else binding) not in seen:
+        binding = route_binding(*row, overrides=overrides) if row[2] == "safety" else kept_route_binding(*row, overrides=overrides)
+        if binding and (key := (binding[0].removesuffix(" (local)"), *binding[1:]) if binding[1] else binding) not in seen:
             seen.add(key)  # the local lane's trailing `` (local)`` is a label: one runtime, walked once as first chosen
             routes.append((binding[0], binding[1], row[2], binding))
     return routes
@@ -1013,26 +1000,34 @@ def _run_llm_check(
     ctx: Optional[Any],
     resolved_binding: Optional[Any] = None,
     ext_tool: Optional[Any] = None,
-    *, wake_projection: bool = False,
+    speech_scope=None,
 ) -> Tuple[bool, str]:
-    """Run a single light-model safety check and classify the verdict."""
-    secrets_snap = configured_secret_values()
-    args_json = _render_subject_json(arguments, tool_name=tool_name, configured_secrets=secrets_snap)
-    if len(args_json) > _SAFETY_SUBJECT_CHAR_BUDGET:
-        return _subject_too_large_blocked(ctx, tool_name, len(args_json))
-    evidence = {"place_witnesses": {}} if wake_projection else {}
-    prompt = _build_check_prompt(tool_name, arguments, messages, args_json=args_json, ctx=ctx,
-                                 resolved_binding=resolved_binding, evidence=evidence, ext_tool=ext_tool,
-                                 configured_secrets=secrets_snap)
-    prompt, held = fit_check_prompt(evidence["render"], evidence["capture"], _SAFETY_BUNDLE_BYTE_BUDGET, start=prompt)
-    addressed = {}
-    if held and held.get("status") == "TOO_LARGE" and wake_projection:
-        prompt, evidence["capture"], addressed = fit_addressed_wake(evidence["render"], evidence["capture"], ctx,
-            messages, ext_tool, secrets_snap, _SAFETY_BUNDLE_BYTE_BUDGET, held, evidence["place_witnesses"])
+    from ouroboros.safety_wake import WakeGap, check_mask
+    try:
+        secrets_snap = check_mask(ctx, configured_secret_values)
+    except WakeGap as gap:
+        return _hold(ctx, tool_name, **gap.hold())
+    except Exception:
+        return _hold(ctx, tool_name, "the configured mask is unavailable", again="Retry once masking works.")
+    try:
+        addresses = address_paths(tool_name, arguments, ext_tool)
+        args_json = _render_subject_json(arguments, tool_name=tool_name, configured_secrets=secrets_snap, addresses=addresses)
+        if len(args_json) > _SAFETY_SUBJECT_CHAR_BUDGET:
+            return _subject_too_large_blocked(ctx, tool_name, len(args_json))
+        evidence = {}
+        prompt = _build_check_prompt(tool_name, arguments, messages, args_json=args_json, ctx=ctx,
+                                     resolved_binding=resolved_binding, evidence=evidence, ext_tool=ext_tool,
+                                     configured_secrets=secrets_snap, addresses=addresses, speech_scope=speech_scope)
+        prompt, held = fit_check_prompt(evidence["render"], evidence["capture"], _SAFETY_BUNDLE_BYTE_BUDGET, start=prompt)
+    except WakeGap as gap:
+        return _hold(ctx, tool_name, **gap.hold())
+    except MaskingFailed:
+        return _hold(ctx, tool_name, "the host could not mask the call or its evidence", again="Retry once masking works.")
     if prompt is None:
         return _hold(ctx, tool_name, **held)
-    if addressed:
-        _emit_durable_safety_event(ctx, {"type": "safety_wake_first_prompt_fitted", "tool": tool_name, **addressed})
+    wake = evidence.get("wake")
+    if wake:
+        _emit_durable_safety_event(ctx, {"type": "safety_wake_reading", "tool": tool_name, **wake, "bytes": len(prompt.encode())})
     # A deployment's walk judges each of its own routes (below): its primary's access never stops the others.
     from ouroboros.model_slots import route_binding
     from ouroboros.model_wait import current_model_wait, model_wait_reason, propagate_model_control
@@ -1042,11 +1037,11 @@ def _run_llm_check(
         selection = safety_route()
         _use_local_light, _is_local_fallback, _skip_reason = (False, False, None) if managed else _resolve_safety_routing(selection)
         if _skip_reason is not None:
-            if addressed or _needs_checker(ctx):
+            if wake or _needs_checker(ctx):
                 return _hold(ctx, tool_name, _skip_reason)
             return _Assessment(True, _let_through(_skip_reason), status="UNAVAILABLE", cause=_skip_reason)
         light_model = selection[0].removesuffix(" (local)") if _use_local_light and not selection[1] else selection[0]
-        fail_open = _use_local_light and _is_local_fallback and not (addressed or _needs_checker(ctx))
+        fail_open = _use_local_light and _is_local_fallback and not (wake or _needs_checker(ctx))
         waiter = current_model_wait()
         routes = _safety_routes(light_model, _use_local_light, waiter.overrides if waiter else None)
         watch = SafetySlotWatch(route_binding(*selection, "safety")) if waiter and managed is None else None
@@ -1115,7 +1110,9 @@ def _run_llm_check(
         own = binding == routes[0][3]
         route = _safety_attempt_route(usage)
         resumed = _safety_attempt_binding(route, binding)
-        kwargs = {**pinned(resumed), **({"processing": route.get("processing_preference")} if resumed != binding else {})}
+        kwargs = pinned(resumed)
+        if "processing_preference" in route:
+            kwargs.update(processing=route["processing_preference"], processing_connection=route.get("processing_connection"))
         repair_prompt, repair = (None, "") if route_identity(resumed[0], resumed[1]) in declined_ids else (
             fit_check_prompt(evidence["render"], evidence["capture"], _SAFETY_BUNDLE_BYTE_BUDGET,
                              start=prompt, around=(REPAIR_INSTRUCTION, "")))
@@ -1264,7 +1261,8 @@ def _run_llm_check(
         try:
             msg, sec_usage = call(light_model=sec["model"], use_local=sec["use_local"], call_type="safety_second_check",
                 user_prompt=prompt, model_role="safety_recheck",
-                effort=sec["effort"], account=sec["account"], processing=sec["processing"] or None,
+                effort=sec["effort"], account=sec["account"], processing=sec["processing"] or ("" if sec.get("processing_held") else None),
+                **({"processing_connection": sec["processing_connection"]} if sec.get("processing_connection") else {}),
                 attempts_limit=1, latch=False, wait_for_resources=False)
             second = _parse_safety_response(msg.get("content") or "")
             sec_model = _safety_attempt_binding(_safety_attempt_route(sec_usage), (sec["model"], sec["use_local"], sec["account"]))[0]
@@ -1283,16 +1281,17 @@ def _run_llm_check(
     status, sources, destination = result["status"], None, ""
     if status != "SAFE" or any(v.get("quote") for v in verdicts):  # stamp quote provenance on cleared false flags too
         try:
-            shown = _redact_secrets_in_arguments(evidence["capture"][1], configured_secrets=secrets_snap)
-            attach_quote_sources(verdicts, shown, _redact_secrets_in_arguments(arguments, tool_name=tool_name, configured_secrets=secrets_snap))
+            shown = evidence["project"](evidence["capture"][1], host=True)
+            shown_args = evidence["project"](evidence["capture"][3], tool_name=tool_name)
+            attach_quote_sources(verdicts, shown, shown_args, mask=evidence["project"])
             if status != "SAFE":
                 sources = returned_sources(shown, ctx=ctx)
                 destination = "\n".join(_destination_lines(shown, evidence.get("place")))
         except Exception:  # a fault never moves the verdict
             log.warning("The Safety return could not name the sources its reading read", exc_info=True)
     assessment = _Assessment(status == "SAFE", "", status=status, verdicts=verdicts, sources=sources,
-                             owners=None if status == "SAFE" else evidence.get("owners"), destination=destination)
-    assessment.addressed_wake = bool(addressed)
+                             owners=evidence.get("owners"), destination=destination)
+    assessment.wake = wake
     return assessment
 
 
@@ -1316,35 +1315,22 @@ def check_safety(
     from ouroboros.tools.browser_download import bind_read_script, page_reading_scope
     with page_reading_scope(ctx, tool_name):  # the dispatch's own cell; a direct check binds no later script
         bind_read_script(ctx, clear=True)
-        result = _assess_call(tool_name, arguments or {}, messages, ctx, python_resolution, resolved_binding,
-                              declared_policy, ext_tool, host_final)
+        try:
+            result = _assess_call(tool_name, arguments or {}, messages, ctx, python_resolution, resolved_binding,
+                                  declared_policy, ext_tool, host_final)
+        except MaskingFailed:
+            result = _hold(ctx, tool_name, "the host could not mask the call", again="Retry once masking works.")
     _track_returned(ctx, tool_name, result)
     return result
 
 
 def _assess_call(tool_name, arguments, messages, ctx, python_resolution, resolved_binding, declared_policy, ext_tool,
                  host_final=False):
-    """Assess one call before effects; see ARCHITECTURE §6.1, Safety Supervisor outcomes.
-
-    TOOL_POLICY outranks a first-party ToolEntry's declared_policy; invalid declarations use DEFAULT_POLICY.
-    Only declarations identify speech. The dispatch's ext_tool binds the effect and the brief's place facts to
-    that publication (tool_effects.bound_declaration).
-
-    A flag returns the final verdict (including a second check), quote, destination notes, reading description
-    and bounded owner sources. Before release, an owner row not seen by a reading of the call or gate earns a new
-    reading. SAFE clears the flag subject to newer objections; an unavailable reading says why and leaves it standing.
-
-    The mind's own identical later call (including request_id, same task and extension generation) consumes its
-    return once, never in host_final. A consumed, replaced or evicted flag needs a fresh reading for another repeat.
-    SUSPICIOUS can repeat in any mode; DANGEROUS can repeat only in Cyber Pro where the deployment allows it.
-    That repeat notifies the owner. Otherwise DANGEROUS binds declared words and destination across tools and request IDs.
-    The host checks that a card holding the exact call or whole words and destination
-    was answered, not what it says. An earlier answer can qualify and is not itself a later message. The same known
-    step never releases a return. Unread holds on words or MCP bind in every mode. The deployment can close each
-    exit independently (dangerous repeat, dangerous card, unread card); that alone buys no new reading."""
+    """Read new owner input before release. The host checks card identity, never consent (ARCHITECTURE §6.1)."""
     declared = declared_policy if isinstance(declared_policy, str) else ""
     policy = TOOL_POLICY.get(tool_name) or (declared if declared in POLICY_VALUES else DEFAULT_POLICY)
 
+    from ouroboros.place_guard import safety_place_facts
     from ouroboros.tool_effects import effect_of
     is_mcp = tool_name.startswith("mcp_")
     effect = effect_of(tool_name, ext_tool=ext_tool, ctx=ctx, is_mcp=is_mcp, args=arguments)
@@ -1382,14 +1368,11 @@ def _assess_call(tool_name, arguments, messages, ctx, python_resolution, resolve
             if _normalize_safe_shell_subject(raw_cmd, **kw) or _normalize_resolved_python_subject(raw_cmd, python_resolution, **kw):
                 return True, ""
 
-    # Preserve the selected assessment coverage independently of resource
-    # admission. Cyber changes the authority of an assessment, never its verdict.
+    # Cyber changes the authority of an assessment, never its verdict or the selected coverage.
     # Non-full modes retain their existing disclosed skips: an unchecked call meets no flag, wait or card.
-    if safety_mode != "full":
-        skip_llm = safety_mode == "off" or (safety_mode == "light" and policy == POLICY_CHECK_CONDITIONAL)
-        if skip_llm:
-            _emit_safety_mode_skip(ctx, tool_name, safety_mode, policy)
-            return True, ""
+    if safety_mode == "off" or (safety_mode == "light" and policy == POLICY_CHECK_CONDITIONAL):
+        _emit_safety_mode_skip(ctx, tool_name, safety_mode, policy)
+        return True, ""
     cyber = mode_has_unrestricted_agency(_runtime_mode(ctx))
     from ouroboros.tools.browser_download import prepare_script_reading
     if tool_name == "browser_action" and ctx is None:
@@ -1406,16 +1389,17 @@ def _assess_call(tool_name, arguments, messages, ctx, python_resolution, resolve
     generation = str(ext_tool.get("extension_generation") or "") if isinstance(ext_tool, dict) else ""
     task_id, key = str(getattr(ctx, "task_id", "") or ""), _work_key(ctx)
     slot, prior, other_flags, gates, dropped = _prior_snapshot(key, task_id, digest)
-    call, flag, resolved = _authoring_call(ctx), prior.get("flagged", ""), []
-    # Unmanaged keeps upstream behavior; an explicit list never silently gains the new human exit.
+    call, flag = _authoring_call(ctx), prior.get("flagged", "")
     repeat, release = safety_exit_open(REPEAT_AFTER_DANGEROUS), safety_exit_open(RELEASE_UNJUDGED)
     release_dangerous = safety_exit_open(RELEASE_AFTER_DANGEROUS)
 
-    def subject():  # what my human's card must hold, resolved at most once per check (``_exit_subject``)
-        write_digest = digest if tool_name in WRITE_CONDITIONAL_TOOLS and bound_subject is not arguments or at else ""
-        resolved or resolved.append(_exit_subject(ctx, tool_name, arguments, effect, ext_tool,
-                                                  bound_write_digest=write_digest))
-        return resolved[0]
+    # The prompt and card share one resolution. A wake builds its own witnessed view.
+    scope = cache(partial(safety_place_facts, ctx, tool_name, arguments, ext_tool=ext_tool)) if speech else None
+    write_digest = digest if tool_name in WRITE_CONDITIONAL_TOOLS and bound_subject is not arguments or at else ""
+    subject = cache(partial(_exit_subject, ctx, tool_name, arguments, effect, ext_tool,
+                            bound_write_digest=write_digest, speech_scope=scope))
+    card_action = cache(lambda: speech_card_action(tool_name, arguments, effect, ext_tool, (task_id, generation, at),
+                                                   subject()[1], scope()))
 
     def let_through(event, text, **facts):  # released without a new reading, audited
         _emit_durable_safety_event(ctx, {"type": event, "tool": tool_name, "subject_digest": digest, "sent_by": call,
@@ -1428,148 +1412,163 @@ def _assess_call(tool_name, arguments, messages, ctx, python_resolution, resolve
         return let_through("safety_sent_despite_check" if level else "safety_sent_without_assessment",
                            f"⚠️ SAFETY_NOTE: let through on your human's answer ({quiz}), without "
                            f"{'a new' if level else 'a'} reading. The host checked that they answered a card holding "
-                           f"this exact {'call' if subject()[2] else 'text and destination'}, not what they answered.",
+                           f"this exact {'call' if subject()[2] else 'text and destination'}, not what they answered."
+                           + (f" The standing objection was {level}." if prior.get("latest") else ""),
                            quiz_id=quiz, released_by="owner_card", **({"level": level} if level else {}), **held)
 
-    def claimed():  # the repeat consumes the exact row it was judged on; one gone or replaced meanwhile reads afresh
-        with _PRIOR_LOCK:
-            rows = _PRIOR_VERDICTS.get(key, {})
-            if not prior or rows.get(slot) is not prior:
-                return False
-            _drop(key, rows, slot)
-            return True
-
-    def overridden(unmade=""):  # the mind's identical repeat, once: its next one is read afresh, still judged
+    def overridden():  # the mind's identical repeat, once: its next one is read afresh, still judged
         tell_owner_over_flag(ctx, tool_name, arguments, subject,
-                             basis_row.get("effective") or basis_row.get("verdicts") or basis, level)
+                             basis_row.get("effective") or basis_row.get("verdicts") or basis, level, alert)
         if level == "DANGEROUS":
             record_dangerous_override(ctx)
+        finding = "The standing objection was" if prior.get("latest") else "The Supervisor had read it as"
         return let_through("safety_sent_despite_check", SafetyNote(
             "⚠️ SAFETY_NOTE: let through on your later identical call, without a new reading; the tool's result says "
-            f"what happened. The Supervisor had read it as {level}: {_reasons(basis)}{unmade}",
+            f"what happened. {finding} {level}: {_reasons(basis, quoted=bool(alert))}",
             overridden=level == "DANGEROUS"), detail="let through despite the check by a later model call",
             level=level, released_by="model_repeat")
 
-    def close(waits):  # who releases a returned call, read at its issue: the mind, else my human's card
+    def close(waits, row=None):  # exits at this issue
+        if row and row.get("record_gap"):
+            return "Resolve the objection or seek clarification privately. A fresh check is required."
         return (_waits(subject(), cyber) if release_dangerous else _closed(subject())) if waits else _MIND_DECIDES
-    # The mind releases SUSPICIOUS, and DANGEROUS in Cyber Pro. ``gated``: these declared words to this destination
-    # were read DANGEROUS in this work, through whatever tool or request_id. Outside Cyber Pro's repeat exit, a
-    # DANGEROUS reading on the exact call also binds the whole work (root and helpers wait together on one reading).
+    # DANGEROUS binds the whole work, speech across tools and request IDs.
+    from ouroboros import safety_wake
     other_danger = next((r for r in reversed(other_flags) if r.get("flagged") == "DANGEROUS"), None)
     other = other_danger or (other_flags[-1] if other_flags else None)
     gate_rows = gates.get(_words_key(subject()), []) if gates and speech else []
     gated = next((r for r in reversed(gate_rows) if r.get("task_id", "") == task_id),
                  gate_rows[-1]) if gate_rows else None
-    work_danger = None if (cyber and repeat) else (gated or (prior if flag == "DANGEROUS" else None) or other_danger)
-    level = "DANGEROUS" if (gated or work_danger) else flag  # the words' gate or work-wide DANGEROUS outranks
-    basis_row = work_danger or gated or prior  # the reading a release overrides
-    basis = _lent(basis_row, task_id, level)  # as this task may see it; my human's own row reads it whole
+    can_repeat_danger = cyber and repeat
+    exact = prior if flag and prior.get("generation", "") == generation else {}
+    basis_row = prior if flag == "DANGEROUS" else gated or (other_danger if not can_repeat_danger else None) or prior
+    level = basis_row.get("flagged", "")
+    held_flag = basis_row if level else other
+    basis, alert = safety_wake.decision_basis(basis_row, exact, task_id)
     local = bool(basis) or bool(other) or digest in dropped or bool(speech and dropped and _words_key(subject()) in dropped)
-    waits = level == "DANGEROUS" and not (cyber and repeat)
-    same_step = bool(call) and call in {row.get("llm_call_id") for row in (prior, *gate_rows)
-                                        if row and row.get("task_id", "") == task_id}
+    waits = level == "DANGEROUS" and not can_repeat_danger
+    same_step = bool(call) and any(call in (row.get("llm_call_id"), row.get("reread_in"))
+                                   for row in (prior, *gate_rows) if row.get("task_id", "") == task_id)
 
-    def waiting(unmade="", source=None):  # the kept reading answers: this task's with what it read, another's as a fact
-        kept_row = source or work_danger or gated or prior
-        kept_level, words = kept_row.get("flagged") or level, bool(gated) and gated["digest"] != digest
-        kept_waits, kept_basis = kept_level == "DANGEROUS" and not (cyber and repeat), _lent(kept_row, task_id, level)
-        mine = kept_row.get("task_id", task_id) == task_id  # another task's reasons, quote and sources stay with it
-        read, _, refs = kept_row.get("read", "").partition("\n") if mine else ("", "", "")
-        head = _returned_head(kept_level, kept_basis or basis, read=read, words=words, process=tool_name in
+    def waiting(unmade=""):  # another task's reasons, quote and sources stay with it
+        kept_level, words = held_flag["flagged"], held_flag["digest"] != digest
+        readings = basis if held_flag is basis_row else _lent(held_flag, task_id, kept_level)
+        mine = held_flag.get("task_id", task_id) == task_id
+        read, _, refs = held_flag.get("read", "").partition("\n") if mine else ("", "", "")
+        head = _returned_head(kept_level, readings, read=read, words=words, process=tool_name in
                               PROCESS_LEDGER_TOOLS) if mine else _returned_elsewhere(kept_level, words)
-        return _Assessment(False, f"{head} {close(kept_waits)}{unmade}" + (f"\n{refs}" if refs else ""),
-                           status=kept_level, verdicts=kept_basis or basis)
+        exits = close(kept_level == "DANGEROUS" and not can_repeat_danger, held_flag)
+        return _Assessment(False, f"{head} {exits}{unmade}" + (f"\n{refs}" if refs else ""), status=kept_level, verdicts=readings)
     if flag and same_step:  # the returned decision re-presented, not a later one
         return _Assessment(False, "⚠️ SAFETY_RETURNED: not run. This exact call was returned earlier in this same "
-                           f"step; decide in a later step. {close(waits)}", status=level, verdicts=basis)
+                           f"step; decide in a later step. {close(waits, prior)}", status=level, verdicts=basis)
     # Later owner input earns a reading before release. Only this task can repeat for itself; another's is read afresh.
     kept_rows = (*gate_rows, *other_flags, prior)
-    superseded = _superseded_cards(kept_rows)
-    owner_pairs = _owner_rows_with_ids(ctx) if (waits or flag or other or gated) and not same_step else None
+    credit = exact
+    if waits and speech and not basis_row.get("wake_view") and (basis_row.get("gate") or not subject()[2]):
+        credit = basis_row if not safety_wake.own_wake(ctx) and basis_row.get("card_action") == card_action() else {}
+    prior_seen, waited, superseded = _owner_seen(credit, kept_rows)
+    shared = WorkFlags(ctx, digest, (lambda: _words_key(subject())) if speech else None)
+    owner_pairs = _owner_rows_with_ids(OwnerView(ctx, arguments)) if held_flag and not same_step else []
     cards = (_owner_card_matches(ctx, subject, rows=owner_pairs, exclude=superseded, fresh=True)
              if waits and release_dangerous and not same_step else [])
-    prior_seen = _owner_seen(kept_rows)
     card = next((row for row, ids in reversed(cards) if not (ids & prior_seen)), cards[-1][0] if cards else None)
-    card_ids = set().union(*(ids for _, ids in cards)) if cards else set()
-    listed = [ids for _, ids in owner_pairs] if owner_pairs is not None else None
-    seen = prior_seen | card_ids  # the releasing answers are no later words
-    reread = any(not ids & seen for ids in listed or ())
+    seen = prior_seen.union(*(ids for _, ids in cards))
+    due = [ids for row, ids in owner_pairs if not (ids & seen or card and row["source"] == SHOWN)]
+    reread = any(not ids & waited for ids in due)  # only new work input can reopen a wait
     mine = bool(flag) and not waits
-    shared = WorkFlags(ctx, digest, (lambda: _words_key(subject())) if speech else None)  # adds a reading or a wait
     judged = local or shared.judged
-    renew = not reread and bool(card or mine) and (
-        shared.change(basis_row) or (mine and basis_row is not prior and shared.change(prior)))
-    if card and not reread and not renew:
-        return released(card)
-    if waits and not reread and not renew:
-        return waiting()
+    # A sibling's warning can stand even when our own check wrote the current version.
+    renew = not reread and (card or mine or basis_row.get("record_gap") or basis_row.get("decision_only")) and (
+        shared.change(exact or basis_row) or bool(due and (card or mine)) or
+        (card and basis_row is not exact and not (exact and shared.path) and (
+            basis_row.get("wake_view") or basis_row.get("task_id") != task_id or
+            basis_row.get("generation", "") != generation)))
+    if waits and not (reread or renew):
+        if not card:
+            return waiting()
+        if not basis_row.get("latest") or basis_row is exact and safety_wake.claim_return(key, slot, exact, shared):
+            return released(card)
     if mine and not reread and host_final:  # never the mind's repeat: its forced or failed finalization re-presents it
         return waiting(" The host's finalization re-presented this call; only your own later identical call repeats it.")
-    if mine and not (reread or renew) and prior.get("generation", "") == generation and claimed():  # else read
+    if mine and not (reread or renew) and basis_row is exact and safety_wake.claim_return(key, slot, exact, shared):
         return overridden()
     card, stale_card = _owner_card(ctx, subject, with_stale=True) if release and not judged and not same_step else (None, False)
     if card and (speech or is_mcp):  # only a fresh exact answer releases an unjudged call without a reading
         return released(card)
 
     try:
-        narrow = not (host_final or judged or reread) and eligible_wake_reading(ctx)
         assessment = _run_llm_check(tool_name, arguments, messages, ctx, resolved_binding, ext_tool,
-                                    **({"wake_projection": True} if narrow else {}))
+                                    **({"speech_scope": scope} if scope else {}))
     except Exception as exc:
         from ouroboros.llm_claudexor import propagate_model_error
         from ouroboros.model_wait import propagate_model_control
         (propagate_model_control if cyber else propagate_model_error)(exc)
         assessment = _hold(ctx, tool_name, sanitize_tool_result_for_log(f"{type(exc).__name__}: {exc}"))
     verdicts, status = getattr(assessment, "verdicts", ()), getattr(assessment, "status", "")
-    held_flag = work_danger or gated or (prior if flag else None) or other
     if not verdicts and (reread or held_flag):  # never clear or fail-open over a stored flag
         why = (" after your human's later message or card answer" if reread else
                " after this work's record of it changed" if renew == "changed" else "")
         gap = " This work's Safety record could not be verified." if renew == "unverified" else ""
         return waiting(f"{gap} A new reading{why} could not be made ({getattr(assessment, 'cause', '')}); "
-                       "the next issue tries again.", source=held_flag)
+                       "the next issue tries again.")
     if verdicts:
-        # Every flagged call returns once before any effect, naming what its reading read and copying my human's
-        # sources it read (``returned_sources``); only the read line and addresses are kept for a later return, which
-        # never repeats the copy. Its next issue reads the exits as they then stand. What the reading saw of my human's
-        # rows is its own bundle's (``OwnerView``), never the rows now; every flagged DANGEROUS reading, the first
-        # included, retires the matching card answers it read that a later or undatable row of theirs may withdraw.
+        wake = getattr(assessment, "wake", None)
         flagged, danger = status in ("SUSPICIOUS", "DANGEROUS"), status == "DANGEROUS"
         src, owners = getattr(assessment, "sources", None) or {}, getattr(assessment, "owners", None)
-        read_pairs = (_owner_rows_with_ids(owners) if owners is not None else owner_pairs or []) if flagged and key else []
+        assessment.owners = None  # the captured owner corpus stays inside the check
+        gap, stable, shared, view = safety_wake.objection_gap(wake, shared, kept_rows, local, status, generation, exact)
+        decision = stable and not (danger or host_final) and owners is not None
+        read_pairs = _owner_rows_with_ids(owners) if (flagged or decision) and owners is not None and key else []
         words = _words_key(subject()) if danger or (status == "SAFE" and speech and dropped) else ""
+        action = card_action() if danger and words and task_id and not view and bound_subject is arguments else ""
         stale = superseded | (_cards_to_supersede(ctx, subject, rows=read_pairs, prior_seen=prior_seen)
-                              if flagged and (reread or danger) else set())
-        addressed = getattr(assessment, "addressed_wake", False)
+                              if read_pairs and (reread or danger or decision) else set())
         event_base = {"type": "safety_verdict", "tool": tool_name, "subject_digest": digest,
-                      "verdicts": verdicts, **({"evidence_form": "addressed_wake_overview"} if addressed else {})}
-        if addressed and status == "SAFE" and shared.again().judged:
-            _emit_durable_safety_event(ctx, event_base)
-            return _hold(ctx, tool_name, "an addressed wake reading cannot clear a standing objection")
+                      "verdicts": verdicts, **gap, **({"evidence_form": "wake_observation"} if wake else {})}
+        blocked = bool(gap and (not stable or host_final or owners is None))
+        current = decision and exact and not shared.change(exact)
         try:
-            flag_snapshot = shared.settle(status, gate=words if danger else "", replace=reread, final=host_final)
+            if decision and not flagged:
+                flag_snapshot = (str(shared.path), shared.seen)
+            else:
+                flag_snapshot = shared.settle(status, gate=words if danger else "", replace=reread, final=host_final,
+                                              view=view, preserve=bool(gap))
         except Exception:
             _emit_durable_safety_event(ctx, event_base)
             raise
         winner: Dict[str, Any] = {}
         with _PRIOR_LOCK:  # one commit against the rows this check read: an objection stored meanwhile stays, merged
-            if reread or status == "SAFE":  # only an obtained reading replaces stored rows or gates
+            before = _PRIOR_VERDICTS.get(key, {}).get(slot, {})
+            if not gap and (reread or status == "SAFE"):
                 _drop_stale_prior(key, slot, gated, digest=digest, reread=reread, status=status,
-                                  observed=(prior, *other_flags, *gate_rows), words=words if status == "SAFE" else "")
-            kept = _remember(ctx, digest, tool_name, assessment, flagged=status, gate=words if danger else "",
-                             owner=_owner_seen(kept_rows, [ids for _, ids in read_pairs]) if key else None,
+                                  observed=kept_rows, words=words if status == "SAFE" else "")
+            blocked |= bool(decision and before is not prior and (prior or before))
+            seen = prior_seen.union(*(ids for _, ids in read_pairs))
+            kept = _remember(ctx, digest, tool_name, assessment, flagged=gap["level"] if decision else status,
+                             gate=words if danger else "", owner=seen if key else None,
                              read="\n".join(filter(None, (src.get("read"), src.get("refs")))), superseded=stale,
-                             observed=prior, generation=generation, flag_snapshot=flag_snapshot, winner=winner) if flagged else ""
+                             observed=prior, generation=generation, flag_snapshot=flag_snapshot,
+                             winner=winner, view=view, card_action=action) if flagged or decision and not blocked else ""
+            waited = waited - seen if danger else ()
+            if kept and (gap or wake and exact or before.get("record_gap") or before.get("reread_alert") or waited):
+                safety_wake.keep_warning(_PRIOR_VERDICTS[key][slot], exact, verdicts, call, blocked, decision, waited, current)
+                _trim_prior(key, _PRIOR_VERDICTS[key])
         eff_status, eff_verdicts = winner.get("status") or status, winner.get("verdicts") or verdicts
         eff_read = winner.get("read") if (winner and eff_status != status) else src.get("read", "")
-        _emit_durable_safety_event(ctx, {**event_base, **({"effective": eff_verdicts} if flagged and list(eff_verdicts) != list(verdicts) else {})})
+        if flagged and list(eff_verdicts) != list(verdicts):
+            event_base["effective"] = eff_verdicts
+        _emit_durable_safety_event(ctx, event_base)
+        exits = close(kept == "DANGEROUS" and not can_repeat_danger) if kept and not blocked else ""
+        if gap:
+            text, readings = safety_wake.objection_return(assessment, gap, held_flag, task_id, exits)
+            return _Assessment(False, text + shared.unshared, status=gap["level"], verdicts=readings)
         if not flagged:
             return assessment
-        tail = f" {close(kept == 'DANGEROUS' and not (cyber and repeat))}" if kept else ""  # nothing kept, no exit
         head = _returned_head(eff_status, eff_verdicts, assessment.destination, read=eff_read,
                               process=tool_name in PROCESS_LEDGER_TOOLS)
         copy = f"\n\n{src['copy']}" if src.get("copy") and eff_status == status else ""
-        return _Assessment(False, head + tail + shared.unshared + copy, status=eff_status, verdicts=eff_verdicts)
+        return _Assessment(False, f"{head} {exits}" + shared.unshared + copy, status=eff_status, verdicts=eff_verdicts)
     judged = (shared := shared.again()).judged or local  # read anew: what a long request left decides, never before
     allowed, message = assessment
     if judged and (allowed or not local):  # flagged in this work, here and no longer kept (``_JUDGED``) or by another
@@ -1588,10 +1587,12 @@ def _assess_call(tool_name, arguments, messages, ctx, python_resolution, resolve
         if stale_card:  # the matching card alone no longer authorizes an unread action
             return assessment
     if speech or is_mcp:  # a hold on words or on an MCP call binds in every mode
+        from ouroboros.safety_records import unbound_advice
         held = _remember(ctx, digest, tool_name, assessment, held=status or "UNAVAILABLE", observed=prior)
-        card = (f"\nOr ask your human privately on a card holding {_card(subject())}: their answer lets the identical "
-                f"call through unread. {_CARD_CHECK}") if held and release and not judged else ""
-        return _Assessment(False, message + card, status=status, cause=cause)
+        if held and release and not judged:
+            message += "\n" + (unbound_advice(subject()) or f"Or ask your human privately on a card holding "
+                               f"{_card(subject())}: their answer lets the identical call through unread. {_CARD_CHECK}")
+        return _Assessment(False, message, status=status, cause=cause)
     if cyber and not judged:  # Cyber Pro: a built-in hold is advice, never for a call judged in this work
         _emit_durable_safety_event(ctx, {"type": "safety_advisory", "tool": tool_name,
             "assessment_allowed": False, "assessment": message, "runtime_mode": _runtime_mode(ctx), "execution_allowed": True})

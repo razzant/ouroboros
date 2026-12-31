@@ -6,29 +6,33 @@ from ouroboros.tools.control import get_tools as control_tools
 from ouroboros.tools.subagent_integration import get_tools as integration_tools
 from supervisor.events_subagent_admission import _compose_subagent_text
 
-# One clause holds both external_workspace folders: their precedence and that two given must match
-# (admit_child_start_folder refuses different ones).
-_EXTERNAL_WORKSPACE_CLAUSE = ("external_workspace shares write_root or workspace_root (match if both), "
-                              "else new Git tree")
-_SELF_WORKTREE_CLAUSE = "self_worktree (Git root) isolates eligible files incl. uncommitted (integrate_subagent_patch)"
+# The lead names each surface, the tool that takes its result and the folder rule whose breach was refused most. Small models
+# that were only told "never a subfolder" named one all the same, or cut the folder into repositories: it says what to do.
+# Which folder it is when I name none stands in the two fields that name one.
+_SURFACES = ("self_worktree: each helper apart, in a private copy of a Git folder, uncommitted files included, ignored ones not; "
+             "I apply the result with integrate_subagent_patch",
+             "external_workspace: all together, straight in one folder",
+             "In Git both take the root of the worktree, and objective names the subfolder to work in",
+             "genesis: in a new, empty Git repository of its own")
 
 
 def test_schedule_and_integration_describe_the_three_write_surfaces():
     schedule = next(entry.schema for entry in control_tools() if entry.name == "schedule_subagent")
     description = schedule["description"]
-    assert "workspace_root: existing (default yours; omit for genesis)" in description
     # The default child reads; a write_surface value is what makes it acting.
-    assert description.index("Default native READ-ONLY") < description.index("ACTING write_surface")
-    assert "input_files: read-only file/git_range" in description
-    assert _SELF_WORKTREE_CLAUSE in description
-    assert _EXTERNAL_WORKSPACE_CLAUSE in description
-    assert "Harness copies: integrate_delegated_patch" in description
-    assert "Non-acting sessions: private evidence-only copies, configured access or access='readonly'" in description
-    access = schedule["parameters"]["properties"]["access"]["description"]
-    assert "do not call integrate_delegated_patch to apply or reject" in access
-    assert "genesis: own empty durable Git repo" in description
-    prop = schedule["parameters"]["properties"]["write_surface"]
-    assert "native children write shared files directly" in prop["description"]
+    assert description.index("By default a helper only reads") < description.index("With write_surface it changes files")
+    assert all(surface in description for surface in _SURFACES)
+    said = {name: field.get("description", "") for name, field in schedule["parameters"]["properties"].items()}
+    assert "kept as evidence, with nothing to apply or reject" in said["access"]
+    assert "waits for the helper to apply or reject (integrate_delegated_patch)" in said["workspace"]
+    for words in ("For a reader: the folder it starts in", "For self_worktree: the Git folder to copy, always the root of its worktree",
+                  "Omitted: my folder", "genesis takes none"):
+        assert words in said["workspace_root"], words
+    # Two folders given must match (admit_child_start_folder refuses different ones, and says so).
+    for words in ("Folder whose files an external_workspace child writes directly, shared",
+                  "inside Git the root of the worktree (a subfolder is refused: name it in objective)",
+                  "Omitted: workspace_root, else my own folder, else the work's one Git tree, made once"):
+        assert words in said["write_root"], words
     integration = next(entry.schema for entry in integration_tools() if entry.name == "integrate_subagent_patch")
     assert "WITHOUT reapplying" in integration["description"]
     assert "commit_reviewed" in integration["description"]
@@ -53,10 +57,10 @@ _GEOMETRY = ("workspace", "directory_strategy", "scope_paths")
 
 
 @pytest.mark.parametrize("profile", sorted(_WIRE_PROFILES))
-def test_every_wire_profile_carries_the_write_surfaces_and_folder_conditions(tmp_path, profile):
-    """Over the custom bound only the lead and the bare structure arrive, so the three surfaces, the default
-    folder and the copy and in-place conditions live in the lead on every profile; the read-only schema drops
-    only the write-side geometry a read-only child refuses or treats as omitted."""
+def test_every_wire_profile_carries_the_write_surfaces_and_the_folder_fields(tmp_path, profile):
+    """Over the custom bound only the lead and the bare structure arrive, so the three surfaces live in the lead on
+    every profile (the words of the folder fields are read there with enable_tools, as the request's notice says); the
+    read-only schema drops only the write-side geometry a read-only child refuses or treats as omitted."""
     from ouroboros.openai_chat_custom import MAX_CUSTOM_DESCRIPTION_CHARS, project_function_tools_to_openai_custom
     from ouroboros.tools.registry import ToolRegistry
 
@@ -66,8 +70,7 @@ def test_every_wire_profile_carries_the_write_surfaces_and_folder_conditions(tmp
     wire = project_function_tools_to_openai_custom([schema]).wire_tools()[0]["custom"]["description"]
     assert len(wire) <= MAX_CUSTOM_DESCRIPTION_CHARS
     lead = wire.partition("\n")[0]
-    for clause in ("default yours", "omit for genesis", _SELF_WORKTREE_CLAUSE,
-                   _EXTERNAL_WORKSPACE_CLAUSE, "genesis: own empty durable Git repo", "input_files: read-only"):
+    for clause in _SURFACES:
         assert clause in lead, (profile, clause)
     import json
 

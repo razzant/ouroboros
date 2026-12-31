@@ -8,7 +8,7 @@ from a remote engine's host only the results come home (``RemoteReturn``). Every
 gap with its outcome:
 
 - ``withheld``: it holds this installation's settings (``SecretScan``), so it is never kept here; final;
-- ``kept_by_rule``: an env, cache, junk or dotenv name the patch rules leave on the host (``remote_returns._rule``,
+- ``kept_by_rule``: an env, cache, junk or dotenv name the patch rules leave on the host (``exclude_reason_by_name``,
   as a Git return's ``kept_by_rule``); final;
 - ``unavailable``: the engine no longer holds it (HTTP 410); final;
 - ``unreturned``: the engine holds it and it did not come (over the session's allowance, refused, unverifiable): a
@@ -48,6 +48,7 @@ from hashlib import sha256
 from ouroboros import delegate_custody as custody
 from ouroboros.platform_file_rename import LinkRefused
 from ouroboros.platform_file_rename import publish_exclusive as _link  # the task's one fresh-name placement
+from ouroboros.workspace_patch_rules import environment_roots, exclude_reason_by_name
 
 # A capture's publication receipt, bound to the digest of its workspace_patch.json; a manifest's name, so Storage
 # never frees it (``payload_release.protected``)
@@ -127,6 +128,7 @@ class RemoteReturn:
         self.cap_dir, self.budget, self.source, self.debts, self.fresh = cap_dir, budget, source, [], False
         self.task, self.releases = task, None  # ``(drive, task_id)``; its release state, read once a pass needs it
         self.invocation, self.gone = invocation, None  # the session; what its owner let go, read once a pass asks
+        self.environments = frozenset()  # the listing's own environment folders (``rows``)
 
     @classmethod
     def of(cls, entry, cap_dir, drive):
@@ -157,24 +159,28 @@ class RemoteReturn:
     def rows(self, entries):
         """The entries whose bytes come home, with their places in the listing: a file the run created or whose
         content (digest and size) it changed, an unknown preimage counted as changed."""
+        def stands(row):
+            return isinstance(row.get("after"), dict) and row["after"].get("kind") == "file"
+
+        # Markers still there: a run may have emptied an old environment and left its report in that folder.
+        self.environments = environment_roots(
+            row["path"] for row in entries if stands(row) and isinstance(row.get("path"), str))
+
         def order(item):
             size = item[1]["after"].get("sizeBytes")
             return hidden(item[1].get("path")), size if type(size) is int else 0, item[0]
 
         def made(row):
             before, after = row.get("before"), row.get("after")
-            return isinstance(after, dict) and after.get("kind") == "file" and not (
+            return stands(row) and not (
                 isinstance(before, dict) and before.get("kind") == "file"
                 and (before.get("sha256"), before.get("sizeBytes")) == (after.get("sha256"), after.get("sizeBytes")))
 
         return sorted(((index, row) for index, row in enumerate(entries) if made(row)), key=order)
 
-    @staticmethod
-    def kept(path, state):
-        """The gap of ``path`` when the patch rules leave it on the host (``remote_returns._rule``), else None."""
-        from ouroboros.remote_returns import _rule
-
-        if not (reason := _rule(path)):
+    def kept(self, path, state):
+        """The gap of ``path`` when the patch rules leave it on the host, else None."""
+        if not (reason := exclude_reason_by_name(path, self.environments)):
             return None
         size = state.get("sizeBytes") if type(state.get("sizeBytes")) is int else 0
         return {"reason": KEPT_BY_RULE, "note": reason, "size": size, "outcome": KEPT_BY_RULE}
@@ -351,16 +357,15 @@ def _receipt(cap_dir):
 def _selected(saved):
     """The captured files the run created or changed (an ``after`` record with no equal ``before`` of its path), and
     the hidden or rule-named ones among them, which stay in the capture."""
-    from ouroboros.remote_returns import _rule
-
     outputs = [row for row in saved.get("file_outputs") or () if isinstance(row, dict) and row.get("side")]
+    environments = environment_roots(row["source_path"] for row in outputs if row["side"] == "after")
     before = {row["source_path"]: (row["sha256"], row["size"]) for row in outputs if row["side"] == "before"}
     chosen, kept = [], []
     for row in outputs:
         path = row["source_path"]
         if row["side"] != "after" or before.get(path) == (row["sha256"], row["size"]):
             continue
-        if why := ("hidden path" if hidden(path) else _rule(path)):
+        if why := ("hidden path" if hidden(path) else exclude_reason_by_name(path, environments)):
             kept.append({"source_path": path, "outcome": "not_published", "reason": why})
         else:
             chosen.append(row)

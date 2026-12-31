@@ -1,4 +1,4 @@
-"""LLM-loop tool execution: dispatch, timeouts, truncation, live logs."""
+"""LLM-loop tool execution: dispatch, timeouts, first-show delivery, live logs."""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ from ouroboros.deadline_utils import deadline_clamped_timeout_sec
 from ouroboros.extension_late_result import acknowledge_inline_result, local_finish_call
 from ouroboros.late_tool_results import late_hint, late_watch_fields, record_call_id
 from ouroboros.observability import new_call_id, persist_call
+from ouroboros.redaction import mask_for_log
 from ouroboros.tool_call_log import (
     CALL_STARTED, CALL_SETTLED, CALL_WAIT_ENDED, append_call_row, append_failed, batch_member_settlement,
     claim_settlement, elapsed_ms, host_settlement, invocation_fields, new_invocation, persist_dispatch_source,
@@ -33,23 +34,23 @@ from ouroboros.tool_capabilities import (
     FOREGROUND_MUTATIVE_TOOLS, call_segments, legacy_pool_response, load_tool_call_arguments,
     REVIEWED_MUTATIVE_TOOLS,
     STATEFUL_BROWSER_TOOLS,
-    requested_result_view, routing_action_for_tool, completion_control_call, substantive_tool_calls,
+    routing_action_for_tool, completion_control_call, substantive_tool_calls,
 )
 from ouroboros.tool_policy import call_label, miss_form, miss_label
 from ouroboros.tool_result_delivery import (
-    FitCandidate, delivery_notes, prepare_producer_sources, project_tool_result_batch, reader_text, render_result_view,
-    source_reader, split_allowance, typed_result_facts, with_delivery_note, with_producer_source,
+    FitCandidate, delivery_notes, prepare_producer_sources, project_tool_result_batch,
+    source_reader, typed_result_facts, with_delivery_note, with_producer_source,
 )
 from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY, make_tool_result_record
 from ouroboros.tools.registry import ToolRegistry
 from ouroboros.tools.shell_process import COMMAND_TIMEOUT_TOOLS, command_timeout_for_call
 from ouroboros.tools.tool_resolution import _normalize_tool_call_args
 from ouroboros.tools.tool_result import (
-    TOOL_CODE_SPECS,
+    TOOL_CODE_SPECS, TOOL_MEDIA_REFS_KEY,
     LegacyTextResultAdapter,
     ToolResult,
 )
-from ouroboros.usage_accounting import UsageAccountingError
+from ouroboros.usage_accounting import BudgetExceeded, UsageAccountingError
 from ouroboros.model_wait import pause_control_kind, typed_model_control
 from ouroboros.utils import (
     append_jsonl,
@@ -118,6 +119,12 @@ def _publish_settlement(tools, drive_logs, row):
     _emit_live_log(tools, {**row, **({"settlement_log": outcome} if append_failed(outcome) else {})})
 
 
+def _result_preview(result: str, failed: bool, limit: int) -> str:
+    """A log row's copy of a result. A failure's is the text of an error, so it hides the keys saved in Settings too; an
+    ordinary answer keeps a common word that is also a setting."""
+    return truncate_for_log((mask_for_log if failed else sanitize_tool_result_for_log)(result), limit)
+
+
 def _settle_host_error(tools, drive_logs, live, invocation, outcome):
     """Record a submission failure or a failed future through one settlement guard: ``interrupted`` when a control
     ended the call, else the host's own failure (``tool_call_log.host_settlement``)."""
@@ -129,7 +136,7 @@ def _settle_host_error(tools, drive_logs, live, invocation, outcome):
         _publish_settlement(tools, drive_logs, {
             **live, "ts": utc_now_iso(), "type": CALL_SETTLED, "is_error": True, **host_settlement(exc),
             "elapsed_ms": elapsed_ms(invocation),
-            "result_preview": f"{type(exc).__name__}: {sanitize_tool_result_for_log(str(exc))[:500]}",
+            "result_preview": f"{type(exc).__name__}: {mask_for_log(str(exc))[:500]}",
             **({"invocation_not_started": True} if getattr(exc, "invocation_not_started", None) is True
                and getattr(getattr(tools, "_ctx", None), "_live_tool_step", None) else {}),
             **start_log_field(invocation),
@@ -331,30 +338,6 @@ def _deadline_clamped_timeout(tools: ToolRegistry, tool_name: str, base_timeout:
     return deadline_clamped_timeout_sec(getattr(tools, "_ctx", None), base_timeout)
 
 
-def _truncate_tool_result(
-    result: Any,
-    tool_name: str = "",
-    tool_args: Optional[Dict[str, Any]] = None,
-    source_ref: Optional[Dict[str, Any]] = None,
-    *,
-    allowance_chars: Optional[int] = None,
-) -> str:
-    """Compatibility renderer: the whole text unless a measured allowance is given.
-
-    The per-name cap and the name/path exemptions are retired: what a result may
-    occupy is decided per batch from the measured frame (``tool_result_delivery``).
-    A caller holding only text and the chars this result may show renders the
-    same head+tail view Main delivers, with ``source_ref`` as its exact source
-    (``{}``/``None`` discloses a failed persistence); the call's own head/tail
-    request in ``tool_args`` shapes the split.
-    """
-    if allowance_chars is None:
-        return str(result)
-    text = reader_text(result)
-    head, tail = split_allowance(int(allowance_chars), requested_result_view(tool_args), len(text))
-    return render_result_view(text, head_chars=head, tail_chars=tail, tool_name=tool_name, source_ref=source_ref)[0]
-
-
 def _deliver_tool_results(
     ctx: Any,
     results: List[Dict[str, Any]],
@@ -373,13 +356,14 @@ def _deliver_tool_results(
     if ctx is None or fit_candidate is None or not results:
         return results
     from ouroboros.artifacts import task_id_for_artifacts
+    from ouroboros.tools.view_media import result_media_facts
 
     def complete_fit(candidate: list, schemas: list) -> Dict[str, Any]:
         # Producer source locators and host notes are part of the delivered
         # candidate, including the zero-body minimum. Never add them after fit.
         shaped = list(candidate)
         for index, row in enumerate(results, len(candidate) - len(results)):
-            shaped[index] = {**candidate[index], "content": with_delivery_note(
+            shaped[index] = {**candidate[index], **result_media_facts(row), "content": with_delivery_note(
                 row, with_producer_source(row, candidate[index]["content"]))}
         return fit_candidate([*shaped, *(pending_messages or [])], schemas)
 
@@ -402,24 +386,6 @@ def _typed_execution_failure(tool_ok: bool, tool_result: ToolResult | None) -> b
     if not isinstance(tool_result, ToolResult):
         return False
     return TOOL_CODE_SPECS[tool_result.code].status != "ok"
-
-
-def _is_tool_execution_failure(
-    tool_ok: bool,
-    result: Any,
-    tool_result: ToolResult | None = None,
-    *,
-    fn_name: str = "",
-) -> bool:
-    """Compatibility wrapper for text-only callers (old name and signature).
-
-    The loop itself holds the dispatcher's published ``ToolResult`` and reads
-    ``_typed_execution_failure`` directly (ABI-6(b): no re-adaptive branch on
-    the hot path); a caller holding only text gets the ONE adapter's reading,
-    so it sees the same classification the loop records."""
-    if not isinstance(tool_result, ToolResult):
-        tool_result = LegacyTextResultAdapter.from_text(fn_name, str(result or ""))
-    return _typed_execution_failure(tool_ok, tool_result)
 
 
 def _extract_result_metadata(
@@ -448,62 +414,43 @@ def _typed_result_metadata(
     outcome classifier and the web client already read, so the
     cutover replaces the PRODUCER of the field, not its consumers.
 
-    Use producer facts for artifact registration, plan review, process results and
-    skill publication. Only legacy artifact producers need the full result body.
+    Artifact registration, plan review and process results are the producer's typed
+    facts: a tool whose text quotes their words has not done what they say. A skill
+    publication is read from the producer's own JSON.
     """
-    text = str(result or "")
-    if isinstance(tool_result, ToolResult):
-        status = TOOL_CODE_SPECS[tool_result.code].outcome_bucket
-    else:
-        status = "error" if is_error else "ok"
-
-    meta: Dict[str, Any] = {"status": status}
-    if isinstance(tool_result, ToolResult):
+    typed = tool_result if isinstance(tool_result, ToolResult) else None
+    facts = typed.meta if typed is not None else {}
+    meta: Dict[str, Any] = {"status": "error" if is_error else "ok"}
+    if typed is not None:
         # One typed projection supplies both the legacy bucket and the published result facts.
-        meta.update(tool_result_status=tool_result.status, tool_result_code=tool_result.code,
-                    tool_result_meta=dict(tool_result.meta))
-        if tool_result.meta.get("artifact_registered") is True:
+        meta.update(status=TOOL_CODE_SPECS[typed.code].outcome_bucket,
+                    tool_result_status=typed.status, tool_result_code=typed.code,
+                    tool_result_meta={key: value for key, value in facts.items() if key != TOOL_MEDIA_REFS_KEY})
+        if facts.get("artifact_registered") is True:
             meta["artifact_registered"] = True
-        if isinstance(tool_result.meta.get("verification"), dict):  # the criterion verdict beside this status (#1585)
-            meta["verification"] = dict(tool_result.meta["verification"])
-        if isinstance(tool_result.meta.get("image_attachment"), dict):
-            meta["image_attachment"] = dict(tool_result.meta["image_attachment"])
-    # Only fall back to legacy text where no producer effect facts apply.
-    facts = meta.get("tool_result_meta", {})
-    if (
-        fn_name not in _PROCESS_RESULT_TOOLS
-        and not {"artifact_registered", "target_files_changed"}.intersection(facts)
-        and not is_error
-        and "ARTIFACT_OUTPUTS" in text
-    ):
-        meta["artifact_registered"] = True
-    if fn_name == "plan_task" and not is_error and isinstance(tool_result, ToolResult):
+        for key in ("verification", "image_attachment"):  # keep the criterion verdict (#1585) and the image receipt
+            if isinstance(value := facts.get(key), dict):
+                meta[key] = dict(value)
+    if fn_name == "plan_task" and not is_error:
         # The planning organ's typed facts: which effect the call had and the record's
         # open objections / pending asks after it (never read from the text).
-        effect = tool_result.meta.get("plan_effect")
-        counts = {key: tool_result.meta.get(key) for key in ("plan_revision", "plan_open_objections", "plan_pending_asks")}
+        effect = facts.get("plan_effect")
+        counts = {key: facts.get(key) for key in ("plan_revision", "plan_open_objections", "plan_pending_asks")}
         if effect in {"write", "ask", "write+ask", "read"} and all(
             type(value) is int and value >= 0 for value in counts.values()
         ):
             meta["plan_effect"] = effect
             meta.update(counts)
-    if isinstance(tool_result, ToolResult) and tool_result.meta.get("post_commit_tests") == "failed":
-        # A preserved commit whose post-commit tests failed is a SUCCESS that
-        # still holds a failure the trace keeps as a typed fact. The producer
-        # states it; nothing here reads the result body for the word.
-        meta["post_commit_tests"] = "failed"
-    if fn_name in _PROCESS_RESULT_TOOLS and isinstance(tool_result, ToolResult):
-        exit_code = tool_result.meta.get("exit_code")
+    if (checks := facts.get("post_commit_tests")) in ("failed", "memory_stop"):
+        meta["post_commit_tests"] = checks  # The commit itself succeeded.
+    if fn_name in _PROCESS_RESULT_TOOLS:
+        exit_code = facts.get("exit_code")
         if isinstance(exit_code, int) and not isinstance(exit_code, bool):
             meta["exit_code"] = exit_code
-        signal_name = tool_result.meta.get("signal")
+        signal_name = facts.get("signal")
         if isinstance(signal_name, str) and signal_name:
             meta["signal"] = signal_name
-    if (
-        meta["status"] == "ok"
-        and isinstance(tool_result, ToolResult)
-        and tool_result.meta.get("shell_regex_auto_corrected") is True
-    ):
+    if meta["status"] == "ok" and facts.get("shell_regex_auto_corrected") is True:
         # The autocorrection is a producer FACT carried in meta, not a text prefix.
         # A shell producer that also has a more specific code (no-match, exit error,
         # undeclared outputs) keeps that code; only an otherwise-plain success is
@@ -597,6 +544,7 @@ def _execute_single_tool(
                       **{key: invocation[key] for key in ("invocation_id", "task_attempt") if key in invocation}}
     settlement = {"type": CALL_SETTLED, "tool": fn_name, "task_id": task_id, **invocation_fields(invocation),
                   **start_log_field(invocation), **({"via": tc["via"]} if tc.get("via") else {})}
+    from ouroboros.owner_citation import OWNER_EVIDENCE, evidence_refusal
     from ouroboros.tools.tool_discovery import with_gateway_schema
     try:
         args = load_tool_call_arguments(tc["function"].get("arguments"))
@@ -660,15 +608,17 @@ def _execute_single_tool(
         from ouroboros.delegate_output import staged_read_delivery_scope
 
         with staged_read_delivery_scope():
-            tool_result = host_refusal if host_refusal is not None else tools.execute_result(fn_name, args)
+            host_refusal = host_refusal or evidence_refusal(getattr(tools, "_ctx", None), tc.get(OWNER_EVIDENCE))
+            tool_result = host_refusal if host_refusal is not None else tools.execute_result(
+                fn_name, args, **({"check_types": True} if invocation.get("_check_types") else {}))
         if host_refusal is None and (tc.get("via") or tool_result.status == "error"):
             tool_result = with_gateway_schema(tools, fn_name, tool_result, via=tc.get("via"), args=args)
-        from ouroboros.place_guard import with_destination_facts  # a send into another place: its notes beside the act
+        from ouroboros.place_words import with_destination_facts  # another place's words, for the next model request
         from ouroboros.tools.extension_dispatch import dispatched_descriptor  # read with the publication it ran
         tool_ctx = getattr(tools, "_ctx", None)
         ran_with = dispatched_descriptor(tool_ctx, fn_name)
         tool_result = tool_result if host_refusal else with_destination_facts(
-            tool_ctx, fn_name, args, tool_result, ext_tool=ran_with)
+            tool_ctx, fn_name, args, tool_result, ext_tool=ran_with, shown=str(tc.get(OWNER_EVIDENCE) or ""))
         result = tool_result.text
     except (UsageAccountingError, ModelWaitInterrupted):
         raise
@@ -679,7 +629,7 @@ def _execute_single_tool(
         tool_result = ToolResult(status="error", code="EXECUTOR_ERROR", text=result)
         append_jsonl(drive_logs / "events.jsonl", _with_correlation({
             "ts": utc_now_iso(), "type": "tool_error", "task_id": task_id,
-            "tool": fn_name, "args": args_for_log, "error": safe_error,
+            "tool": fn_name, "args": args_for_log, "error": mask_for_log(f"{type(e).__name__}: {e}"),
         }, correlation, tool_call_id=tool_call_id))
     # `status`/`is_error` are READ from the published code, never re-derived from
     # the text; process exit, signal and artifact-registration facts come from
@@ -739,7 +689,7 @@ def _execute_single_tool(
     settled_row = _with_correlation({
         "ts": utc_now_iso(), **settlement, "elapsed_ms": elapsed_ms(invocation),
         "args": args_for_log,
-        "result_preview": truncate_for_log(sanitize_tool_result_for_log(result), 2000),
+        "result_preview": _result_preview(result, is_error, 2000),
         "is_error": is_error,
         # `status` is the code's coarse outcome bucket; the exact published code rides beside
         # it, so the row answers "how did this call end" without opening the trace.
@@ -968,7 +918,7 @@ def _emit_finished(tools: ToolRegistry, live: Dict[str, Any], result: Dict[str, 
         **({"verification": result_meta["verification"]} if "verification" in result_meta else {}),
         **({"tool_result_meta": {key: published[key] for key in ("refused_step", "control_reason") if key in published}}
            if published.get("refused_step") is True else {}),
-        "result_preview": truncate_for_log(sanitize_tool_result_for_log(result.get("result", "")), 500),
+        "result_preview": _result_preview(result.get("result", ""), bool(result.get("is_error")), 500),
         **extra,
     })
     return result
@@ -1063,6 +1013,15 @@ def _execute_with_timeout(
             invocation["_worker_future"] = future
             try:
                 result = future.result() if is_reviewed_mutative else future_result(future, timeout_sec)
+                if wait := invocation.pop("_review_wait", None):  # only an answered call gives the turn its review wait
+                    from ouroboros.review_waiting import take_review_wait
+
+                    take_review_wait(tool_ctx, wait)
+                if delivery := ((result.get("result_meta") or {}).get("tool_result_meta") or {}).get("review_delivery"):
+                    # Only the choice this call handed over, private to the batch until transcript insertion.
+                    selected = (wait[1] if wait else getattr(tool_ctx, "_review_wait_selection", None)) or {}
+                    chosen = selected.get("selection") if selected.get("record_id") == delivery.get("record_id") else {}
+                    result = {**result, "_review_selection": chosen or {}}
                 return _emit_finished(tools, live, result, started_at)
             except (TimeoutError, concurrent.futures.TimeoutError):
                 if fn_name in FOREGROUND_MUTATIVE_TOOLS:
@@ -1170,16 +1129,35 @@ def handle_tool_calls(
     results, control = (execute_tool_batch(tool_calls, tools, drive_logs, task_id, stateful_executor, llm_trace)
                         if ended_by is None else  # nothing was entered: each call's own settlement
                         ([_left_by_control(tools, tc, ended_by, started=False, skipped=True) for tc in tool_calls], ended_by))
-    if (ended_by is None and (control := typed_model_control(control)) is not None and not pause_control_kind(control)
+    # A Stop, a passed deadline and any other failure leave here, before the results. A pause, a spent limit, a request to
+    # finish (its last answer reads the batch) and a refusal before its call's effect leave below, after them.
+    control = typed_model_control(control) if ended_by is None else control
+    finish = ended_by is None and isinstance(control, ModelWaitInterrupted) and control.control_reason == "finalize_requested"
+    if (ended_by is None and control is not None and not finish and not pause_control_kind(control)
+            and not isinstance(control, BudgetExceeded)
             and (isinstance(control, ModelWaitInterrupted) or not getattr(control, "effect_not_started", False))):
-        raise control  # a raw one leaves typed; a refusal before its call's effect leaves below, after its results
-    errors = process_tool_results(results, messages, llm_trace, emit_progress, tools=tools,
-                                  fit_candidate=fit_candidate, tool_schemas=tool_schemas, project_results=project_results)
-    from ouroboros.loop_nudges import observe_handover_work
-    batch = llm_trace.get("tool_calls", [])[initial_count:]
-    observe_handover_work(tools._ctx, llm_trace, batch)
-    if substantive_tool_calls(batch):
-        tools._ctx._skill_finalization_injected = False
+        raise control
+    try:
+        errors = process_tool_results(results, messages, llm_trace, emit_progress, tools=tools,
+                                      fit_candidate=fit_candidate, tool_schemas=tool_schemas, project_results=project_results)
+        from ouroboros.loop_nudges import observe_handover_work
+        batch = llm_trace.get("tool_calls", [])[initial_count:]
+        observe_handover_work(tools._ctx, llm_trace, batch)
+        if substantive_tool_calls(batch):
+            tools._ctx._skill_finalization_injected = False
+    except Exception:
+        if control is None:
+            raise
+        from ouroboros.working_checkpoint import close_unanswered_calls
+
+        log.warning("A batch was not fully recorded; the control that ended it goes on", exc_info=True)
+        close_unanswered_calls(messages, "interruption")
+    if finish:
+        # What a tool itself had sent is for its own row to tell. As after a diagram's repair, its attempts stay named; they
+        # are never read as a lost answer of the author, which would forbid the last answer.
+        own, capture = getattr(control, "ledger_attempt_ids", None) or (), getattr(control, "physical_attempt_capture", None)
+        control = ModelWaitInterrupted("finalize_requested", role=control.model_role)
+        control.ledger_attempt_ids = [*own, *([capture.attempt_id] if capture is not None else [])]
     if control is not None:  # Either Pause rail now saves the closed batch in its own continuation.
         raise control
     return errors
@@ -1440,12 +1418,14 @@ def process_tool_results(
     fit_candidate: Optional[FitCandidate] = None,
     tool_schemas: Optional[list] = None,
     project_results: Optional[Callable] = None,
+    rows_fit: Optional[Callable] = None,
 ) -> int:
     """Append tool results to messages/trace and return error count.
 
     The batch is first projected as a whole under the measured frame
     (``fit_candidate``/``tool_schemas``, see ``handle_tool_calls``); each
     delivered view carries its typed facts and exact source when partial.
+    ``rows_fit``: a live call's own word on what its open connection still holds.
     """
     error_count = 0
     ctx = getattr(tools, "_ctx", None) if tools is not None else None
@@ -1456,10 +1436,13 @@ def process_tool_results(
             record_tool_activity(ctx, exec_result)
     from ouroboros.artifacts import task_id_for_artifacts
     from ouroboros.delegation_knowledge_index import with_knowledge_index
+    from ouroboros.tools.view_media import result_media_facts
 
     # What the host adds to a call (``delivery_notes``) trails what the mind sees of it: a delivery
     # note measured with the batch; a mark's note keeps the clean producer payload beside it, so the
     # host readers below (acknowledgements, receipts, result review) parse the result without it.
+    from ouroboros.tool_connections import guides_beside, met_servers, within_frame
+    met = met_servers(ctx, results) if ctx is not None else {}  # before the notes take the names it opened
     notes = delivery_notes(ctx, results)
     results = prepare_producer_sources(with_knowledge_index(ctx, results), getattr(ctx, "drive_root", None),
                                        task_id_for_artifacts(ctx) if ctx is not None else "", notes)
@@ -1478,14 +1461,19 @@ def process_tool_results(
     deliver = project_results or _deliver_tool_results
     if ctx is not None and getattr(ctx, "_pending_review_context", None):
         from ouroboros.review_history_view import fitting_review_updates as updates_for
-        review_pending = dict(ctx._pending_review_context)
+        review_pending = ctx._pending_review_context
         staged, review_updates = updates_for(ctx, review_pending, staged, fit_candidate and (lambda rows, news, trace: deliver(
-            ctx, results, rows, tool_schemas, fit_candidate, trace, [*news, *dialogue_updates, *image_messages])))
-    views = deliver(ctx, results, staged, tool_schemas, fit_candidate, llm_trace,
-                    [*review_updates, *dialogue_updates, *image_messages])
+            ctx, results, rows, tool_schemas, fit_candidate, trace, [*image_messages, *news, *dialogue_updates])))
+    beside = [*image_messages, *review_updates, *dialogue_updates]
+    views = deliver(ctx, results, staged, tool_schemas, fit_candidate, llm_trace, beside)
+    # A server's guide joins an answer that already has its final form, so it can never cost the answer its room.
+    guides = guides_beside(met, tools, [{"role": "tool", "tool_call_id": row["tool_call_id"], **result_media_facts(row),
+        "content": with_delivery_note(row, with_producer_source(row, str(view["result"])))} for row, view in zip(results, views)], staged,
+        lambda rows: rows_fit([*rows, *beside]) if rows_fit else within_frame(
+            [*rows, *beside], staged, tool_schemas, fit_candidate)) if met else {}
     messages[:] = staged
 
-    for exec_result, view, observation in zip(results, views, image_observations):
+    for index, (exec_result, view, observation) in enumerate(zip(results, views, image_observations)):
         fn_name, is_error = exec_result["fn_name"], exec_result["is_error"]
         truncated_result = str(view["result"])
         result_partial = bool(view.get("result_partial"))
@@ -1495,12 +1483,14 @@ def process_tool_results(
         from ouroboros.context_assembly_trace import note_contribution
         truncated_result = with_producer_source(exec_result, truncated_result)
         shown_result = with_delivery_note(exec_result, truncated_result)
+        content = f"{shown_result}\n\n{guides[index]}" if index in guides else shown_result  # the trace keeps the tool's own
         messages.append({
             "role": "tool",
             "tool_call_id": exec_result["tool_call_id"],
-            "content": shown_result,
+            "content": content,
+            **result_media_facts(exec_result),
             TOOL_RESULT_RECORD_KEY: make_tool_result_record(
-                exec_result, shown_result, facts=typed_result_facts(exec_result, whole=not result_partial),
+                exec_result, content, facts=typed_result_facts(exec_result, whole=not result_partial),
                 source_ref=result_source_ref),
         })
         note_contribution(ctx, messages[-1], 'result_selection', form=(
@@ -1526,7 +1516,7 @@ def process_tool_results(
             credit_hold_source(ctx, exec_result, view)  # a shortened one: shown once its exact source was, whole
         if ctx is not None and published.get("review_delivery") and not result_partial:
             from ouroboros.review_waiting import acknowledge_delivery
-            acknowledge_delivery(ctx, published["review_delivery"])
+            acknowledge_delivery(ctx, published["review_delivery"], call_selection=exec_result.get("_review_selection"))
         # Keyed on the wake the RESULT published, not on a tool name, refusal wakes included: exposure and the ACK
         # follow only a complete delivery of it, inline or its exact source read whole (``deliver_wake``).
         if ctx is not None and (published.get("supervision_wake_id") or (
@@ -1555,10 +1545,10 @@ def process_tool_results(
             **({"completion_control": True} if completion_control_call(fn_name) else {}),
             "tool_call_id": exec_result["tool_call_id"],
             "args": trace_args,
-            # Review sees the same complete/bounded tool view that Main saw.
+            # Review sees the same complete/bounded tool view that Main saw, without a server's guide beside it.
             "result": shown_result,
             "is_error": is_error,
-            "trace_ref": exec_result.get("trace_ref"), **({"round_id": exec_result["round_id"]} if exec_result.get("round_id") else {}),
+            "trace_ref": exec_result.get("trace_ref"), **{key: exec_result[key] for key in ("round_id", "invocation_id") if exec_result.get(key)},
             **({
                 "result_partial": True,
                 "result_source_ref": result_source_ref,
@@ -1574,23 +1564,27 @@ def process_tool_results(
             **({"image_attachment": observation} if observation else {}),
         })
 
+    # Auto-attach AFTER the round's complete tool-message block, never between two
+    # tool messages answering the same assistant turn: the user(image) injection
+    # then preserves tool-result contiguity BY CONSTRUCTION instead of relying on
+    # the transport's adjacency repair to fix an interleaving we created ourselves.
+    # Right behind it, the pictures leave with their exchange (``context_renewal._whole_exchanges``).
+    messages.extend(image_messages)
     # These resident facts and exact bodies were included before allocation. Append
     # only after the complete assistant/tool block, before an owner-wait can park.
     messages.extend(review_updates)
     messages.extend(dialogue_updates)
     acknowledge_owner_dialogue(ctx, dialogue_updates)
     if ctx is not None:
-        pending = dict(getattr(ctx, "_pending_review_context", {}) or {})
-        for key, value in review_pending.items():
-            if pending.get(key) == value:
-                pending.pop(key)
-        ctx._pending_review_context = pending
+        if review_pending:
+            from ouroboros.review_history_view import acknowledge_review_context
+            acknowledge_review_context(ctx, review_pending)
         if getattr(ctx, "_held_dependencies_pending", None):
             ctx._held_dependencies_pending = []  # the batch reached the transcript: undelivered holds re-read
-    # Auto-attach AFTER the round's complete tool-message block, never between two
-    # tool messages answering the same assistant turn: the user(image) injection
-    # then preserves tool-result contiguity BY CONSTRUCTION instead of relying on
-    # the transport's adjacency repair to fix an interleaving we created ourselves.
-    messages.extend(image_messages)
+    # What a tool attached itself while the batch ran (``view_image``, a screenshot) already stands behind the call. The
+    # history takes the order every send has, so the call and its answers are one unit that a fold or a size pass can take.
+    from ouroboros.llm_messages import _MessageShapingMixin
+    call = max((at for at, row in enumerate(messages) if row.get("tool_calls")), default=0)
+    messages[call:] = _MessageShapingMixin._order_complete_tool_episodes(messages[call:])
 
     return error_count

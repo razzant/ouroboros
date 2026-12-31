@@ -9,14 +9,16 @@
 // notes of their own the same way, once each («Question about the letter» and «Answer to the question»);
 // a fact older than the one shown never repaints the card. Its facts come only from its work's own reads, so once that
 // work has ended (its card settled, `endLetters`) a letter still open says so instead of promising an answer. The card
-// derives nothing from tool text and has no button: a letter stops with its work's own Stop, and nothing here sends a
-// letter again.
+// derives nothing from tool text: a letter stops with its work's own Stop, and nothing here sends a letter. Each part
+// whose words are open here is a message to its reader, so it takes a message's Reply (`letterRef`): that quotes the
+// part to this Ouroboros in this chat and tells the other side nothing.
 // Python contract: `ouroboros/gateway/history_contracts.py::PeerLetterCardFact`.
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { fmt, tr } from './i18n.js';
 import { formatMsgTime, formatUsdKnown } from './utils.js';
 import { apiFetch, taskLetterWordsUrl } from './api_client.js';
-import { stampHistoryNode } from './chat_history_replay.js';
+import { pendingRowKey, stampHistoryNode } from './chat_history_replay.js';
+import { replyLine } from './chat_reply_quote.js';
 import { faceHtml } from './ouroboros_face.js';
 import { statusMarkHtml } from './status_mark.js';
 import { ARROW } from './chat_relay_deck.js';
@@ -119,11 +121,12 @@ export function letterCardView(fact, { ended = false, answered = false } = {}) {
     }
 }
 
+/** The other Ouroboros as a letter's fact names it: its face and its literal name. */
+const peerHtml = (fact, to = fact.to || 'Ouroboros') => `${faceHtml(fact.to_seed || to, 20)}<span data-i18n-authored>${escapeHtml(to)}</span>`;
+
 /** A note's address, sender → receiver · time: the letter goes from here to `to`, its answer comes back. */
 export function letterHeadHtml(fact, { answer = false, ts = '' } = {}) {
-    const to = fact.to || 'Ouroboros';
-    const here = `${faceHtml('', 20, { own: true })}<span>${escapeHtml(HERE)}</span>`;
-    const there = `${faceHtml(fact.to_seed || to, 20)}<span data-i18n-authored>${escapeHtml(to)}</span>`;
+    const here = `${faceHtml('', 20, { own: true })}<span>${escapeHtml(HERE)}</span>`, there = peerHtml(fact);
     const time = formatMsgTime(ts);
     return `<div class="chat-relay-card-head"><span class="chat-relay-from peer-who">${answer ? there : here}</span>
         <span class="chat-relay-dest"><span class="chat-relay-arrow" aria-hidden="true">${ARROW}</span><span class="chat-relay-to peer-who">${answer ? here : there}</span></span>
@@ -143,9 +146,88 @@ const label = (fact, options = {}) => {
     return fmt('Letter from {here} to {to}: {state}', { here: HERE, to: fact.to || 'Ouroboros', state: [view.word, view.rest].filter(Boolean).join(', ') });
 };
 
-/** One part of a letter in this room: its card (`letter`) or its answer (`answer`), when mounted. */
-function partOf(feed, id, part) {
-    return [...feed.querySelectorAll('.peer-letter-card')].find((node) => node.dataset.letterId === id && node.dataset.letterPart === part) || null;
+const partsIn = (feed) => [...feed.querySelectorAll('.peer-letter-card')];
+
+/** One part of a letter in this room, when mounted: its card (`letter`), its answer (`answer`), or a question about it and
+ *  the answer to that (`question:<id>`, `answered:<id>`). Its work, letter and part name it, never the row that drew it:
+ *  every later fact states the same parts again. */
+function partOf(feed, task, id, part) {
+    return partsIn(feed).find((node) => node.dataset.letterId === id && node.dataset.letterPart === part
+        && (node.dataset.letterTask || '') === task) || null;
+}
+
+/** A part's own words as they stand here: the literal ones, '' for a reply its writer left empty, null while there are
+ *  none to read (held at the receiver, or too long and not read yet). */
+function openWords(note) {
+    const text = note.querySelector('.peer-letter-text');
+    if (text?.hasAttribute('data-letter-empty')) return '';
+    return (text?.hasAttribute('data-i18n-authored') && text.textContent.trim() && text.textContent) || null;
+}
+
+/** What a Reply to a part quotes: its writer and words as shown, and the saved row whose letter states them, which with
+ *  the part's name is all the host resolves. Null until both the words and that row are here. */
+export function letterRef(note, chatId) {
+    const { letterRow: row, letterPart, letterId, letterTask = '', replyAuthor } = note.dataset, words = openWords(note);
+    if (!row || words === null) return null;
+    const [part, ...question] = letterPart.split(':');
+    return { address: `letter:${part}:${row}`, row_address: row, letter_part: part, letter_id: letterId,
+        ...(question.length ? { question_id: question.join(':') } : {}), chat_id: chatId, role: 'assistant', kind: 'peer_letter',
+        author_label: replyAuthor, snippet: replyLine(words), ts: /@([^#]+)#/.exec(row)?.[1] || '', task_id: letterTask };
+}
+
+/** The part a quote names, where its words stand in this room, whichever row drew it here; null for one still held. */
+export function letterNote(feed, ref) {
+    const note = partOf(feed, ref.task_id, ref.letter_id, [ref.letter_part, ref.question_id].filter(Boolean).join(':'));
+    return note?.dataset.held === '1' ? null : note;
+}
+
+/** The parts with a Read of their own, each by the fact's field that is null while its words are too long for the card. */
+const LONG_WORDS = { letter: 'text', answer: 'answer' };
+
+/** One jump's way to the part a quote names (chat_reply.js `seek`), wherever a room draws it: the note itself is the
+ *  place, no words in it. Words too long for the card are read before anything moves: `ready` reads those of a page still
+ *  to be shown in `room`, unless the part stands open there already; `open` puts them in, or reads those of a part
+ *  mounted closed. A refusal is thrown, typed, and leaves everything as it was; words that come when the jump is no
+ *  longer `wanted` open nothing. */
+export function letterLocator(ref) {
+    let words = null;  // read once for this jump, a change of room included
+    const long = ({ task_id: task, peer_letter_card: fact }) => fact?.[LONG_WORDS[ref.letter_part]] === null
+        && String(fact.letter_id || '') === ref.letter_id && String(task || '') === ref.task_id;
+    return Object.assign(() => null, {
+        find: (room) => letterNote(room, ref),
+        async ready({ messages }, room, signal) {
+            const note = room && letterNote(room, ref);
+            if (words !== null || (note ? !note.letterOpen : !messages?.some(long))) return;
+            const url = taskLetterWordsUrl(ref.task_id, ref.letter_id, ref.letter_part);
+            if (url) words = await readWords(url, signal);
+        },
+        open: async (note, wanted) => note.letterOpen?.(wanted, words),
+    });
+}
+
+/** The parts whose row is not saved yet, by that row's pending key: one row can state several of them. */
+export function waitingLetters(feed) {
+    const waiting = new Map();
+    for (const note of partsIn(feed)) for (const key of note.letterKeys || []) waiting.set(key, [...(waiting.get(key) || []), note]);
+    return waiting;
+}
+
+/** `row` states this part's words: a saved one is what its Reply quotes, the first that is known; until then the part
+ *  waits for each such row's save (chat_row_receipts.js), and any of them will do. */
+export function nameLetter(note, row, replies) {
+    const key = pendingRowKey(row);
+    if (!note || note.dataset.letterRow || !(key || row.row_address)) return;
+    if (key) (note.letterKeys ||= new Set()).add(key);
+    else { note.dataset.letterRow = row.row_address; note.letterKeys = null; }
+    offerReply(note, replies);
+}
+
+/** The part's Reply once its words and its saved row are both here. Open words still waiting for the save say so to the
+ *  row menu, which holds Reply for them as for any message. */
+function offerReply(note, replies) {
+    const [key] = (openWords(note) !== null && note.letterKeys) || [];
+    if (key) note.dataset.pendingRow = key; else delete note.dataset.pendingRow;
+    replies?.offer(note);
 }
 
 /** A bubble the room drew for a letter's part, dressed as a relay note: the face, the address and the words whole. */
@@ -161,74 +243,99 @@ export const heldWords = (to, code = '') => (code === 'rules_changed'
     ? fmt('Not shown under {to}\'s current rules for this link.', { to: to || 'Ouroboros' })
     : fmt('{to} has not released these words yet.', { to: to || 'Ouroboros' }));
 
-function dress(bubble, fact, part, words, ts, held = '') {
+function dress(bubble, fact, part, words, ts, held, replies, visit) {
+    const note = NOTES[part.split(':')[0]], names = { to: fact.to || 'Ouroboros', here: HERE };
     bubble.classList.add('chat-relay-note', 'peer-letter-card');
-    Object.assign(bubble.dataset, { kind: 'main', raw: '0', letterId: fact.letter_id, letterPart: part });
+    Object.assign(bubble.dataset, { kind: 'main', raw: '0', letterId: fact.letter_id, letterPart: part, replyAuthor: note?.back ? names.to : HERE });
     if (held) { bubble.dataset.held = '1'; bubble.dataset.heldCode = held; }
     bubble.setAttribute('role', 'group');
-    const note = NOTES[part.split(':')[0]], names = { to: fact.to || 'Ouroboros', here: HERE };
     const long = part === 'letter' ? tr('peer.letter.text.long', 'The letter is too long for this card; this work has it whole.')
         : tr('peer.letter.words.long', 'These words are too long for this card; this work has them whole.');
+    const empty = words === '' && part === 'answer';
     const shown = held ? heldWords(fact.to, held) : words === null ? long
-        : words === '' && part === 'answer' ? tr('peer.letter.answer.empty', 'The reply is empty.') : words;
-    const source = !held && words === null && (part === 'letter' || part === 'answer') ? part : '';
+        : empty ? tr('peer.letter.answer.empty', 'The reply is empty.') : words;
+    const source = !held && words === null && LONG_WORDS[part] ? part : '';
     bubble.insertAdjacentHTML('afterbegin', `<span class="chat-relay-face" aria-hidden="true"></span>${letterHeadHtml(fact, { answer: Boolean(note?.back), ts })}
         ${note?.kind ? `<p class="peer-letter-kind">${escapeHtml(tr(`peer.letter.${part.split(':')[0]}`, note.kind))}</p>` : ''}
-        <div class="chat-relay-excerpt"><p class="peer-letter-text"${held || words === null ? '' : ' data-i18n-authored'}>${escapeHtml(shown)}</p>${source
+        <div class="chat-relay-excerpt"><p class="peer-letter-text"${held || words === null ? '' : empty ? ' data-letter-empty' : ' data-i18n-authored'}>${escapeHtml(shown)}</p>${source
             ? `<button type="button" class="btn btn-default btn-sm peer-letter-read" data-letter-read="${source}">${escapeHtml(source === 'letter'
                 ? tr('peer.letter.read_letter', 'Read letter') : tr('peer.letter.read_reply', 'Read full reply'))}</button>` : ''}</div>
         ${part === 'letter' ? '<div class="peer-letter-state"></div>' : ''}`);
     if (note) bubble.setAttribute('aria-label', fmt(note.name, names));
-    if (source) wireRead(bubble, fact, source);
+    if (source) wireRead(bubble, fact, source, replies, visit);
 }
 
-/** The whole words of a part the card carries none of, read on demand from this work's own records (never another
- *  installation): the exact text in place of the long line, or the typed refusal in place of the button. */
-function wireRead(bubble, fact, part) {
-    const button = bubble.querySelector('[data-letter-read]');
-    button?.addEventListener('click', async () => {
-        const url = taskLetterWordsUrl(bubble.dataset.letterTask || '', fact.letter_id, part);
-        const text = bubble.querySelector('.peer-letter-text');
-        if (!url) { button.remove(); return; }
+/** The whole words of a part the card carries none of, from this work's own records (never another installation);
+ *  a refusal is thrown with the host's reason. */
+async function readWords(url, signal) {
+    const response = await apiFetch(url, { signal });
+    if (response.ok) return response.text();
+    const body = await response.json().catch(() => ({}));
+    throw Object.assign(new Error(body?.reason_code || 'letter_words_unavailable'), { body });
+}
+
+/** The Read of such a part, on demand: the exact text in place of the long line, or the typed refusal beside the button
+ *  that asked. A press belongs to the room visit that made it (`visit`, chat.js `roomVisit`): words or a refusal that
+ *  come once that visit ended, or the card left the room, are drawn nowhere, and the button reads again. A jump that
+ *  read the words before it came here (letterLocator) brings them, `known`, and keeps its own `wanted`. */
+function wireRead(bubble, fact, part, replies, visit) {
+    const button = bubble.querySelector('[data-letter-read]'), text = bubble.querySelector('.peer-letter-text');
+    const url = taskLetterWordsUrl(bubble.dataset.letterTask || '', fact.letter_id, part);
+    if (!url) { button.remove(); return; }
+    let reading = null;  // the button and a jump to this part share the read under way
+    bubble.letterOpen = async (wanted = () => true, known = null) => {
+        const words = known ?? await (reading ||= readWords(url).finally(() => { reading = null; }));
+        if (!wanted() || !bubble.isConnected || !bubble.letterOpen) return;
+        text.textContent = words;
+        text.setAttribute('data-i18n-authored', '');
+        button.remove();
+        bubble.letterOpen = null;
+        bubble.letterCopy?.(words);
+        offerReply(bubble, replies);
+    };
+    button.addEventListener('click', async () => {
+        const current = visit?.() || (() => true);
         button.disabled = true;
-        try {
-            const response = await apiFetch(url);
-            if (!response.ok) throw new Error((await response.json().catch(() => ({})))?.reason_code || 'letter_words_unavailable');
-            const words = await response.text();
-            if (text) { text.textContent = words; text.setAttribute('data-i18n-authored', ''); }
-            button.remove();
-        } catch (err) {
-            button.disabled = false;
-            if (text) text.textContent = fmt('The whole words could not be read now ({code}).', { code: String(err?.message || err) });
+        try { await bubble.letterOpen(current); } catch (err) {
+            if (bubble.letterOpen && bubble.isConnected && current()) {  // a jump may have opened the part meanwhile
+                text.textContent = fmt('The whole words could not be read now ({code}).', { code: String(err?.message || err) });
+            }
         }
+        button.disabled = false;  // an opened part has removed it
     });
 }
 
-/** A held question's note once a later fact carries its words: the words, whole, in place of the held line. */
-function release(note, words) {
+/** A held question's note once a later fact carries its words: the words, whole, in place of the held line (`words` not
+ *  a string: they are too long for the card, which says so), under the writer that fact names. A Reply quotes that
+ *  fact's row, and the host reads both there. */
+function release(note, fact, words) {
+    const to = fact.to || 'Ouroboros', from = note.querySelector('.chat-relay-from');
     delete note.dataset.held;
-    const text = note.querySelector('.peer-letter-text');
+    note.dataset.replyAuthor = to;
+    note.setAttribute('aria-label', fmt(NOTES.question.name, { to, here: HERE }));
+    if (from) from.innerHTML = peerHtml(fact);
+    const text = note.querySelector('.peer-letter-text'), whole = typeof words === 'string';
     if (!text) return;
-    text.textContent = words;
-    text.setAttribute('data-i18n-authored', '');
+    text.textContent = whole ? words : tr('peer.letter.words.long', 'These words are too long for this card; this work has them whole.');
+    if (whole) {
+        text.setAttribute('data-i18n-authored', '');
+        note.letterCopy?.(words);
+    }
 }
 
 /** A fact of a mounted card: its state lines and name, written only when they change and never by a fact older than
  *  the one shown (an earlier page loading above the card replays its earlier states). */
 /** Whether this side's answer to the question a needs_input fact names was delivered: the fact is that answer's own
  *  (published only on a delivered answer, observe_letter_answer), or the answer's note is already in the room. */
-function answeredHere(feed, fact) {
+function answeredHere(feed, task, fact) {
     if (fact.state !== 'needs_input') return false;
     const asked = fact.question?.question_id, sent = fact.answered?.question_id;
     if (sent) return !asked || asked === sent;
-    return Boolean(asked && feed && partOf(feed, String(fact.letter_id), `answered:${asked}`));
+    return Boolean(asked && feed && partOf(feed, task, String(fact.letter_id), `answered:${asked}`));
 }
 
-function paint(card, fact, at, feed) {
-    const task = card.dataset.letterTask || '';
-    const ended = Boolean(task) && globalThis.document?.querySelector?.(`.chat-live-card[data-task-id="${CSS.escape(task)}"]`)
-        ?.dataset.finished === '1';
-    const options = { ended, answered: answeredHere(feed, fact) };
+function paint(card, fact, at, feed, ended = false) {
+    const options = { ended, answered: answeredHere(feed, card.dataset.letterTask || '', fact) };
     const html = letterStatusHtml(fact, options), host = card.querySelector('.peer-letter-state');
     if (!host || (at && card.dataset.letterAt && at < card.dataset.letterAt)) return false;
     if (at) card.dataset.letterAt = at;
@@ -244,53 +351,62 @@ function paint(card, fact, at, feed) {
 export function endLetters(feed, taskId) {
     if (!feed || !taskId) return;
     for (const card of feed.querySelectorAll('.peer-letter-card[data-letter-part="letter"]')) {
-        if (card.dataset.letterTask === String(taskId) && card.letterFact) paint(card, card.letterFact, '', feed);
+        if (card.dataset.letterTask === String(taskId) && card.letterFact) paint(card, card.letterFact, '', feed, true);
     }
 }
 
 /**
  * One row of a room as a letter's, live or replayed: `row.peer_letter_card` is the fact; `add` is the room's own
  * `addMessage(text, role, markdown, ts, isProgress, opts)`, so a part takes its place, identity and reading anchors as
- * any message does. Returns whether the row was a letter's (the room then draws nothing else for it).
+ * any message does. `works` tells when the sender ended; `replies` (chat_reply.js) gives each open part its Reply; `visit` (chat.js `roomVisit`) holds a
+ * press on a part's Read to that visit. Returns whether the row was a letter's (the room then draws nothing else for it).
  */
-export function letterRow(row, feed, add) {
+export function letterRow(row, feed, add, works = null, replies = null, visit = null) {
     // A card fact always states its state; anything else under this name is no card and is drawn as its row.
     const fact = row?.peer_letter_card;
     if (!fact || typeof fact !== 'object' || Array.isArray(fact) || typeof fact.state !== 'string') return false;
-    const id = String(fact.letter_id || '');
+    const id = String(fact.letter_id || ''), task = String(row.task_id || '');
     if (!id || !feed) return true;
+    const find = (part) => partOf(feed, task, id, part);
     const retain = (bubble) => {
-        // A live part is adopted by its first saved page. Later state replays must not move it to another page.
-        if (bubble && !bubble.dataset.historyId) stampHistoryNode(bubble, row.history_id, row.history_position);
+        // Any saved row drawing this part can hold its place. Only nameLetter chooses the row Reply quotes.
+        if (bubble && row.history_id) {
+            (bubble.letterHistory ||= new Map()).set(row.history_id, row.history_position);
+            if (!bubble.dataset.historyId) stampHistoryNode(bubble, row.history_id, row.history_position);
+        }
         return bubble;
     };
     const mount = (part, words, ts, held = '') => {
         const peer = NOTES[part.split(':')[0]]?.back;
+        // The card is its row's own bubble, unless another part already stands for that row here.
+        const own = part === 'letter' && row.history_id && !partsIn(feed).some((node) => node.dataset.historyId === row.history_id);
         const bubble = add(String(words ?? ''), 'assistant', false, ts || row.ts || null, false, { systemType: 'peer_letter',
             taskId: row.task_id || '', reply: null, letterPartKey: `${id}:${part}`, senderLabel: peer ? (fact.to || 'Ouroboros') : HERE,
-            ...(part === 'letter' && row.history_id ? { historyId: row.history_id, historyPosition: row.history_position } : {}) });
-        if (!bubble?.classList) return retain(partOf(feed, id, part));
-        dress(bubble, fact, part, words, ts || row.ts, held);
-        if (row.task_id) bubble.dataset.letterTask = String(row.task_id);
+            ...(own ? { historyId: row.history_id, historyPosition: row.history_position } : {}) });
+        if (!bubble?.classList) return retain(find(part));
+        if (task) bubble.dataset.letterTask = task;
+        dress(bubble, fact, part, words, ts || row.ts, held, replies, visit);
         return retain(bubble);
     };
-    const card = retain(partOf(feed, id, 'letter')) || mount('letter', fact.text, fact.at);
-    if (card) paint(card, fact, String(row.ts || ''), feed);
+    const card = retain(find('letter')) || mount('letter', fact.text, fact.at);
+    if (card) paint(card, fact, String(row.ts || ''), feed, works?.get(task)?.root.dataset.finished === '1');
+    nameLetter(card, row, replies);
     for (const said of ['question', 'answered']) {  // a question and its answer: a note each, once
         const words = fact[said], part = words?.question_id ? `${said}:${words.question_id}` : '';
         if (!part) continue;
-        const note = retain(partOf(feed, id, part)), held = typeof words.text !== 'string' && words.held ? String(words.held) : '';
-        if (!note) mount(part, words.text, undefined, held);
-        else if (note.dataset.held === '1') {
-            if (!held) release(note, typeof words.text === 'string' ? words.text
-                : tr('peer.letter.words.long', 'These words are too long for this card; this work has them whole.'));
-            else if (note.dataset.heldCode !== held) {
-                note.dataset.heldCode = held;
-                const text = note.querySelector('.peer-letter-text');
+        const known = retain(find(part)), held = typeof words.text !== 'string' && words.held ? String(words.held) : '';
+        const note = known || mount(part, words.text, undefined, held);
+        if (known?.dataset.held === '1') {
+            if (!held) release(known, fact, words.text);
+            else if (known.dataset.heldCode !== held) {
+                known.dataset.heldCode = held;
+                const text = known.querySelector('.peer-letter-text');
                 if (text) text.textContent = heldWords(fact.to, held);
             }
         }
+        // A fact that holds the words back states none, so its row is never what a Reply to them quotes.
+        if (!held) nameLetter(note, row, replies);
     }
-    if (fact.state === 'done' && fact.reply === 'given' && !retain(partOf(feed, id, 'answer'))) mount('answer', fact.answer);
+    if (fact.state === 'done' && fact.reply === 'given') nameLetter(retain(find('answer')) || mount('answer', fact.answer), row, replies);
     return true;
 }

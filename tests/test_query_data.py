@@ -290,9 +290,9 @@ def refused(result, *fragments):
 
 
 def test_stream_and_document_byte_limits(ctx, monkeypatch):
-    """#1801: the fixed input budget is spent before select and max_bytes apply; the output
-    budget is the caller's max_bytes. Each refusal names its budget, the measured size where it
-    is known (a bounded read proves only a lower bound) and a repair valid for that stage."""
+    """#1801: the fixed input budget is spent before select and max_bytes apply; its refusal names the
+    budget, the measured size where it is known (a bounded read proves only a lower bound) and a repair
+    valid for that stage. The output budget is the caller's max_bytes: a larger result is cut, not refused."""
     from ouroboros import query_data_sql
     monkeypatch.setattr(query_data_sql, "MAX_BYTES", 512)
     write(ctx, "logs/tools.jsonl", b'{"n":1}\n' * 200)
@@ -313,20 +313,87 @@ def test_stream_and_document_byte_limits(ctx, monkeypatch):
                 "select and max_bytes apply after this read and cannot admit it")
     write(ctx, "logs/tools.jsonl", b'{"value":"' + b"x" * 600 + b'"}\n')
     refused(call(ctx, op="jsonl", kind="tools_log", tail=0, max_bytes=512), scan)
-    raw = json.dumps({"large": "x" * 300}).encode("utf-8")
-    write(ctx, "state/queue_snapshot.json", raw)
-    output = refused(call(ctx, op="json", kind="queue_snapshot", max_bytes=256),
-                     f"selected result is {len(raw)} bytes, over max_bytes=256",
-                     f"raise max_bytes to at least {len(raw)} (at most 512), or narrow it with select")
-    assert "input budget" not in output
-    assert call(ctx, op="json", kind="queue_snapshot", max_bytes=len(raw))["status"] == "ok"
+    write(ctx, "state/queue_snapshot.json", json.dumps({"large": "x" * 300}).encode("utf-8"))
+    cut = call(ctx, op="json", kind="queue_snapshot", max_bytes=256)["cut"]
+    assert cut["rest"] == ("raise max_bytes to at least 312 (at most 512); narrow it with select; "
+                           "keep it whole in a file with save_as")
+    assert call(ctx, op="json", kind="queue_snapshot", max_bytes=312)["data"] == {"large": "x" * 300}
     # Canonical JSON can outgrow the bytes read: 1e5 is reprojected as 100000.0. Past the
     # ceiling no max_bytes admits it, and only the controls of this operation are offered.
     write(ctx, "logs/tools.jsonl", b'{"n":1e5}\n' * 40)
-    rows = call(ctx, op="jsonl", kind="tools_log", tail=0, max_bytes=512)
-    refused(rows, "selected result is 400 bytes (601 as canonical JSON), over max_bytes=512",
-            "no max_bytes admits it (at most 512), or narrow it with select, filter or tail")
+    rows = call(ctx, op="jsonl", kind="tools_log", tail=0, max_bytes=512, save_as="rows.jsonl")
+    assert rows["status"] == "ok" and rows["data"] == [{"n": 100000.0}] * 34 and saved(ctx, rows) == b'{"n":1e5}\n' * 40
+    assert rows["cut"] == {"complete": False, "older_rows_left_out": 6, "shown_bytes": 511, "total_bytes": 601,
+                           "rest": "no max_bytes admits it (at most 512); narrow it with select, filter or tail"}
     assert len(call(ctx, op="jsonl", kind="tools_log", tail=30, max_bytes=512)["data"]) == 30
+
+
+def _json(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+@pytest.mark.parametrize("value, asked", [
+    ({"note": 'строка "é"\n' * 200, "id": 7, "rows": list(range(300))}, {}),
+    ([{"n": n, "word": "слово"} for n in range(100)], {}),
+    ('первая "строка"\n' * 100, {}),
+    ('первая "строка"\n' * 100, {"format": "text"}),
+], ids=["object", "array", "string", "text"])
+def test_a_result_over_max_bytes_is_its_beginning_and_says_so(ctx, value, asked):
+    """One rule for every shape: data is the longest beginning of the selected text that fits, cut between characters,
+    beside facts that it is not the whole; a file named by save_as holds the whole. What fits is unchanged."""
+    write(ctx, "state/queue_snapshot.json", json.dumps({"wanted": value}).encode("utf-8"))
+    read = dict(op="json", kind="queue_snapshot", select="wanted", **asked)
+    text, need = value if isinstance(value, str) else _json(value), len(_json(value).encode("utf-8"))
+    budget = 600
+    assert need > budget
+    part = call(ctx, **read, max_bytes=budget, save_as="whole.txt")
+    data, cut = part["data"], part["cut"]
+    assert part["status"] == "ok" and isinstance(data, str) and data and text.startswith(data)
+    assert (cut["complete"], cut["shown_bytes"], cut["total_bytes"]) == (
+        False, len(data.encode("utf-8")), len(text.encode("utf-8")))
+    sizes = {key: len(_json(item).encode("utf-8")) for key, item in value.items()} if isinstance(value, dict) else None
+    assert cut.get("keys") == sizes  # what select needs; an array or a string has no names to give
+    room = budget - (len(_json(sizes).encode("utf-8")) if sizes else 0)
+    assert len(_json(data).encode("utf-8")) <= room < len(_json(text[:len(data) + 1]).encode("utf-8"))
+    assert saved(ctx, part) == (text if asked else _json(value)).encode("utf-8") and "save_as" not in cut["rest"]
+    assert cut["rest"].startswith(f"raise max_bytes to at least {need} ")
+    assert "cut" in call(ctx, **read, max_bytes=need - 1)
+    whole = call(ctx, **read, max_bytes=need)  # the recipe, followed as printed
+    assert whole["data"] == value and "cut" not in whole
+
+
+def test_a_cut_log_read_keeps_its_newest_whole_rows(ctx):
+    """A tail asks for the latest rows, so those stay, whole and in order, and the older ones are counted. Only a newest
+    row that does not fit by itself comes back as the beginning of its text."""
+    rows = [{"n": n, "text": "x" * (n % 7 * 10)} for n in range(100)]
+    write(ctx, "logs/tools.jsonl", b"".join(json.dumps(row).encode("utf-8") + b"\n" for row in rows))
+    part = call(ctx, op="jsonl", kind="tools_log", tail=60, max_bytes=900, save_as="rows.jsonl")
+    data, cut = part["data"], part["cut"]
+    assert part["status"] == "ok" and data and data == rows[-len(data):]
+    assert len(_json(data)) == cut["shown_bytes"] <= 900 < len(_json(rows[-len(data) - 1:]))
+    assert (cut["complete"], cut["older_rows_left_out"], cut["total_bytes"]) == (False, 60 - len(data), len(_json(rows[-60:])))
+    assert len(saved(ctx, part).splitlines()) == 60
+    texts = call(ctx, op="jsonl", kind="tools_log", tail=60, select="[*].text", max_bytes=300)
+    assert texts["data"] == [row["text"] for row in rows[-len(texts["data"]):]]  # one value a row: still the newest
+    assert texts["cut"]["older_rows_left_out"] == 60 - len(texts["data"]) > 0
+    write(ctx, "logs/tools.jsonl", b'{"n":1}\n' + json.dumps({"text": "y" * 5000}).encode("utf-8") + b"\n")
+    huge = call(ctx, op="jsonl", kind="tools_log", max_bytes=900)
+    assert huge["data"].startswith('{"text":"yyy') and huge["cut"]["older_rows_left_out"] == 1
+    assert huge["cut"]["keys"] == {"text": 5002} and huge["cut"]["total_bytes"] == len(_json({"text": "y" * 5000}))
+    write(ctx, "logs/tools.jsonl", json.dumps({"items": list(range(500))}).encode("utf-8") + b"\n")
+    inner = call(ctx, op="jsonl", kind="tools_log", select="[0].items", max_bytes=300)
+    assert inner["data"].startswith("[0,1,2,") and "older_rows_left_out" not in inner["cut"]  # no rows: the one rule
+
+
+def test_a_cut_object_with_many_keys_names_the_largest_and_keeps_room_for_its_text(ctx):
+    value = {f"key_{n:03d}": "x" * n for n in range(200)}
+    write(ctx, "state/queue_snapshot.json", json.dumps(value).encode("utf-8"))
+    part = call(ctx, op="json", kind="queue_snapshot", max_bytes=512)
+    named = part["cut"]["keys"]
+    assert named and set(named) == {f"key_{n:03d}" for n in range(200 - len(named), 200)}
+    assert part["cut"]["keys_left_out"] == 200 - len(named) and named["key_199"] == 201
+    assert len(_json(named)) <= 256 and part["data"].startswith('{"key_000":"","key_001":"x"')
+    assert len(_json(part["data"])) + len(_json(named)) <= 512
 
 
 def test_positive_tail_input_refusal_after_controlled_growth(ctx, monkeypatch):
@@ -520,12 +587,11 @@ def test_ids_share_one_input_budget_and_a_single_document_is_bound_by_the_fixed_
                 "select and max_bytes apply after this read and cannot admit it")
 
 
-def test_text_output_counts_its_exact_bytes_and_their_canonical_json(ctx):
+def test_text_output_counts_its_canonical_json_and_saves_its_exact_bytes(ctx):
     text = "é" * 150  # 300 UTF-8 bytes; 302 as a canonical JSON string
     write(ctx, "state/queue_snapshot.json", json.dumps({"note": text}, ensure_ascii=False).encode("utf-8"))
-    refused(call(ctx, op="json", kind="queue_snapshot", select="note", format="text", max_bytes=301),
-            "selected result is 300 bytes (302 as canonical JSON), over max_bytes=301",
-            "raise max_bytes to at least 302")
+    part = call(ctx, op="json", kind="queue_snapshot", select="note", format="text", max_bytes=301)
+    assert part["data"] == "é" * 149 and "raise max_bytes to at least 302 " in part["cut"]["rest"], part
     result = call(ctx, op="json", kind="queue_snapshot", select="note", format="text", max_bytes=302, save_as="note.txt")
     assert result["status"] == "ok" and saved(ctx, result) == text.encode("utf-8")
 
@@ -570,8 +636,9 @@ def test_a_selected_shared_queue_snapshot_is_measured_after_select(ctx, monkeypa
         _select(expanded, "running[0].task.objective.text")
     refused(call(ctx, op="json", kind="queue_snapshot", select="running[0].task.objective.text", max_bytes=budget),
             str(expected.value))
-    refused(call(ctx, op="json", kind="queue_snapshot", select="running", max_bytes=budget),
-            "selected result is", f"no max_bytes admits it (at most {budget}), or narrow it with select")
+    running = call(ctx, op="json", kind="queue_snapshot", select="running", max_bytes=budget)
+    assert running["status"] == "ok" and running["data"].startswith('[{"id":"t0"'), running
+    assert running["cut"]["rest"].startswith(f"no max_bytes admits it (at most {budget}); narrow it with select; ")
     broken = json.loads(raw)
     broken["$shared"] = {}
     write(ctx, "state/queue_snapshot.json", json.dumps(broken).encode("utf-8"))
@@ -897,12 +964,12 @@ def test_a_default_valued_parameter_of_another_operation_takes_the_omitted_path(
 def test_schema_states_where_each_limit_and_parameter_applies():
     properties = get_tools()[0].schema["parameters"]["properties"]
     max_bytes = properties["max_bytes"]["description"]
-    assert "Output budget after select/filter/tail (canonical JSON counts)" in max_bytes
-    assert "op=sql stops fetching rows at it (truncated=true) before select" in max_bytes
-    assert "fixed 8 MiB input budget, shared by ids, is separate and precedes select" in max_bytes
-    assert "8 MiB scan window shared by ids (256 MiB for knowledge_history)" in properties["tail"]["description"]
+    assert "Output budget after select, filter and tail, counted as JSON" in max_bytes
+    assert "op=sql stops fetching rows at it, before select" in max_bytes
+    assert "the fixed input budget of 8 MiB, shared by ids and spent before select" in max_bytes
+    assert "One scan covers 8 MiB, shared by ids (256 MiB for knowledge_history)" in properties["tail"]["description"]
     assert "A *_log tail continues into its newest archive segments" in properties["tail"]["description"]
-    assert "a selected queue_snapshot spends only its file there" in max_bytes
+    assert "a selected queue_snapshot spends only its file" in max_bytes
     assert properties["plane"]["enum"] == ["canonical"] and "default" not in properties["plane"]
     assert properties["plane"]["description"].startswith("*_log kinds only: the installation's log")
     assert properties["filter"]["description"] == "op=jsonl only; keeps whole rows before tail."

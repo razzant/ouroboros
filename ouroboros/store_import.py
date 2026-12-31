@@ -3,7 +3,8 @@
 First import builds a FULL-synchronous sibling, publishes by rename and directory
 fsync, then stamps the generation. Reads never import; a missing stamped store is
 lost. Only a completed export permits a full rebuild. Boot reads metadata and the
-NULL-flag index; child headers trigger only required WAL handoffs, without frozen-result reads. A
+NULL-flag index; child headers, read where they are due (``store_journal.prepare_children_once``),
+trigger only required WAL handoffs, without frozen-result reads. A
 changed/unknown previous body schedules ``legacy_reconcile`` once per observation; the maintenance job
 or ``python -m ouroboros.store_import --reconcile-legacy [--root PATH]`` runs it.
 
@@ -168,7 +169,7 @@ def ensure_current_store(root: Any, *, with_children: bool = True, rederive: boo
     if initialize_journal:
         store_journal.prepare_archive(root)
         if with_children:
-            store_journal.prepare_children(root)
+            report["children_walked"] = store_journal.prepare_children_once(root)
     emit_quarantine_event(root, quarantined)
     report["drives"] = {}
     importing = report.pop("_import_job", {}) or {}
@@ -427,7 +428,7 @@ def _build_and_publish(root: pathlib.Path, path: pathlib.Path, tier: str, *, loc
     for name, rows in custody.items():
         if name == "custody_open":
             kept = {key: facts for key, facts in sets.get(name, {}).items() if key.split(":", 1)[-1] not in resolved}
-            sets[name] = {**kept, **rows}
+            sets[name] = _merge_open(kept, rows)
         else:
             sets[name] = _merge_receipts(sets.get(name, {}), rows)
     sets = {name: o.owner_held_rows(name, rows) for name, rows in sets.items()}  # derived members come from the columns
@@ -489,6 +490,28 @@ def _custody_rows(root: pathlib.Path, records: List[Record]) -> Tuple[Dict[str, 
         if facts.get("settled") and task_id in owed:
             receipts.setdefault(task_id, {"task_id": task_id}).setdefault("closed_runs", {})[rid] = facts
     return folded, {"custody_open": folded["open"], "delegated_runs": receipts}
+
+
+def _merge_open(held: Dict[str, Dict[str, Any]], folded: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """The journal's row of an open start replaces its exported one. Where the journal has since lost an answer about
+    that very request, two facts kept with it stay, unless the row has its own: when the start was asked for and its
+    row's effort ("" is Auto), with which a run found later is bound (``delegate_custody_reconcile.recovered_custody``).
+    The answer itself and the release that gave it are gone, and spare no later asking. A review's start is bound
+    without those facts, and any answer on it says that it was asked (``review_checking_prune``): it keeps neither."""
+    from ouroboros.delegate_custody import review_owned_source
+
+    merged = {**held, **folded}
+    for key in held.keys() & folded.keys():
+        row, known = folded[key], held[key].get("start_lookup")
+        if (not isinstance(known, dict) or not known.get("requested_at") or held[key].get("request") != row["request"]
+                or review_owned_source(row["request"].get("source"))):
+            continue
+        told = dict(row.get("start_lookup") or {})
+        told["requested_at"] = told.get("requested_at") or known["requested_at"]
+        if "row_effort" in known:
+            told.setdefault("row_effort", known["row_effort"])
+        merged[key] = {**row, "start_lookup": told}
+    return merged
 
 
 def _merge_receipts(held: Dict[str, Dict[str, Any]], folded: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
@@ -612,9 +635,11 @@ def set_file_path(root: pathlib.Path, name: str) -> pathlib.Path:
 
 def _read_sets(root: pathlib.Path) -> Dict[str, Dict[str, Dict[str, Any]]]:
     """One complete snapshot: missing files are absent; unreadable or malformed files abort
-    typed, leaving their bytes in place and published rows intact for a later retry."""
+    typed, leaving their bytes in place and published rows intact for a later retry. A retired set is not read."""
     sets: Dict[str, Dict[str, Dict[str, Any]]] = {}
     for path in _json_paths(set_file_path(root, "nonterminal").parent, "obligation sets"):
+        if path.stem in o.RETIRED_SETS:
+            continue
         try:
             value = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(value, dict) or not all(isinstance(row, dict) for row in value.values()):
@@ -674,6 +699,7 @@ def _build(tmp: pathlib.Path, tier: str, root: pathlib.Path, records: List[Recor
            sets_baseline: Optional[Dict[str, Any]] = None, chain_offset: int = 0,
            occupied: Optional[Dict[str, str]] = None, lock_tier_record: Optional[dict] = None) -> None:
     from ouroboros.delegate_custody_current import CHAIN_BOUNDARY, write_fold
+    from ouroboros.delegate_invocation import EVENTS, ORDINAL
 
     with contextlib.closing(store.connect(tmp, tier, create=True)) as conn:
         conn.execute("PRAGMA synchronous = FULL")
@@ -686,6 +712,8 @@ def _build(tmp: pathlib.Path, tier: str, root: pathlib.Path, records: List[Recor
             txn.store_task(document, pending_drive=bool(o.pending_drive(root, task_id, document)))
         for name, rows in sets.items():
             txn.replace_set(name, rows)
+        # An exported index may name rows that the journal has lost since: no later row takes the place of one.
+        txn.set_meta(ORDINAL, max((int(row.get("ordinal") or 0) for row in sets.get(EVENTS, {}).values()), default=0))
         if folded:
             write_fold(txn, folded, replace=False)  # the sets above already hold the fold's open rows
         for key, value in (("schema_version", store.SCHEMA_VERSION), ("lock_tier", lock_tier_record or tier), ("generation", GENERATION),
@@ -806,7 +834,7 @@ def _reconcile_sets(txn: Txn, files: Dict[str, Dict[str, Dict[str, Any]]]) -> in
     baseline: Dict[str, Dict[str, str]] = txn.meta("sets_baseline") or {}
     current = _sets_baseline(files)
     moved = 0
-    for name in sorted(set(current) | set(baseline)):
+    for name in sorted((set(current) | set(baseline)) - set(o.RETIRED_SETS)):
         held, before, after = o.owner_held_rows(name, files.get(name, {})), baseline.get(name, {}), current.get(name, {})
         for identity in sorted(set(before) | set(after)):
             if before.get(identity) == after.get(identity):
@@ -855,13 +883,12 @@ def export_facts(root: Any) -> Dict[str, Any]:
     result files, refused files and quarantine. T2 updates the baselines and completes the
     manifest. After interruption, ``absorb_own_export`` uses it to recognize our writes."""
     from ouroboros.delegate_custody_current import REGISTRATION_SETS
-    from ouroboros.delegate_workspace_hold import HISTORICAL_WINDOWS
 
     root = pathlib.Path(root)
     with store.open_store(root, write=True, service=True) as txn:  # T1: the plan, durable before the first write
         baseline = txn.meta("baseline") or {}
         task_ids = txn.task_ids()
-        ended = (*REGISTRATION_SETS, HISTORICAL_WINDOWS, o.SAFETY_FLAGS)  # a discharged set has no SQL row naming it:
+        ended = (*REGISTRATION_SETS, *o.RETIRED_SETS, o.SAFETY_FLAGS, o.SENT_NOTES, o.PROJECT_LETTERS)  # a discharged set has no SQL row naming it:
         previous = {name for name in ended if set_file_path(root, name).exists()}  # its old export becomes {}
         names = sorted(set(txn.set_names()) | set(o.BOOT_SETS) | previous)
         stale = sorted(path.stem for path in task_results_dir(root, create=False).glob("*.json")

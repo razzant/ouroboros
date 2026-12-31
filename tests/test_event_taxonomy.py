@@ -240,17 +240,26 @@ def test_the_taxonomy_is_data_and_dispatches_nothing():
 
 def test_a_crashing_handler_row_names_the_event_it_failed_on_without_its_content(tmp_path, monkeypatch):
     """The handler-error row is attributable (the event's task ids and key names) and content-free
-    (no field values): the one row of 05–08.11 carried only ``repr(exc)``."""
-    written = []
+    (no field values): the one row of 05–08.11 carried only ``repr(exc)``. A key inside the error stays out too."""
+    written, key = [], "sk-or-v1-" + "a" * 64
     ctx = types.SimpleNamespace(DRIVE_ROOT=tmp_path, append_jsonl=lambda path, row: written.append((path, row)))
 
     def crash(_evt, _ctx):
-        raise RuntimeError("handler exploded")
+        raise RuntimeError(f"handler exploded with {key}")
 
     monkeypatch.setitem(events.EVENT_HANDLERS, "probe_crash", crash)
     events.dispatch_event({"type": "probe_crash", "task_id": "t1", "root_task_id": "r1", "text": "the owner's words"}, ctx)
     [(path, row)] = written
     assert path == tmp_path / "logs" / "supervisor.jsonl"
     assert (row["type"], row["event_type"], row["task_id"], row["root_task_id"]) == ("worker_event_handler_error", "probe_crash", "t1", "r1")
-    assert "handler exploded" in row["error"] and "the owner's words" not in json.dumps(row)
+    assert "handler exploded" in row["error"] and "the owner's words" not in json.dumps(row) and key not in json.dumps(row)
     assert set(row["event_keys"]) == {"type", "task_id", "root_task_id", "text"}
+
+
+def test_a_failed_delivery_row_masks_what_the_transport_answered(tmp_path):
+    from supervisor import events_chat_delivery
+
+    written, key = [], "sk-or-v1-" + "a" * 64
+    ctx = types.SimpleNamespace(DRIVE_ROOT=tmp_path, append_jsonl=lambda _path, row: written.append(row))
+    events_chat_delivery._log_error(ctx, "send_card_error", chat_id=1, error=f"401 with {key}")
+    assert written[0]["error"].startswith("401 with ") and key not in written[0]["error"]

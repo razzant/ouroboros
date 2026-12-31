@@ -34,6 +34,23 @@ def _unbound_start(monkeypatch):
         event.get("type") != delegate_custody.STARTED and publish(root, event, **kw)))
 
 
+def _sealed_start(monkeypatch):
+    """The seat's start stays bound to no run, and long after its plain create the engine refused a claim for it."""
+    publish = delegate_custody_current.publish
+
+    def publishing(root, event, **kw):
+        if event.get("type") != delegate_custody.STARTED:
+            return publish(root, event, **kw)
+        token = event["invocation_id"]
+        with store.open_store(root, write=True) as txn:
+            row = txn.get_row(delegate_invocation.INVOCATIONS, token)
+            txn.put_row(delegate_invocation.INVOCATIONS, token, {
+                **row, "state": "failed_definite", delegate_invocation.RECEIPT: {"status": "refused"}})
+            txn.delete_row("custody_open", f"invocation:{token}")
+        return False
+    monkeypatch.setattr(delegate_custody_current, "publish", publishing)
+
+
 def _gap(root, token):
     """The start's invocation row as a store that could not prove its facts keeps it."""
     with store.open_store(root, write=True) as txn:
@@ -72,6 +89,7 @@ def _agree_unavailable(a, first, seat, reason, words):
 
 
 @pytest.mark.parametrize("gap,words", [(_unbound_start, "its start was never bound to a run"),
+                                       (_sealed_start, "its start was never bound to a run"),
                                        (_incomplete_start, "its start record is incomplete (start_facts_missing)")])
 def test_a_stop_whose_start_is_unknown_is_named_from_the_first_answer_and_never_offered(stopped_wave, monkeypatch,
                                                                                         gap, words):

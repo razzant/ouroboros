@@ -60,7 +60,7 @@ function liveCards(chatId, captureCardVisit) {
     const admission = createHeldAdmission({ feed: root, chatId, thread, log: () => false, showsQuestion: () => false });
     const seen = new Set();
     const delivery = media.wireDeliveries({
-        onWs: ws.on, isMyThread: thread, hideTypingIndicatorOnly() {}, syncChatStatus() {},
+        onWs: ws.on, isMyThread: thread, syncChatStatus() {},
         seenMessageKeys: seen, rememberMessageKey: (key) => seen.add(key), chatMediaMessageKey: () => '',
         documentMessageKey: () => '', messagesRoot: () => root, captureCardVisit,
     });
@@ -125,6 +125,20 @@ test('a card body is read once per revision; a failed read is tried again', asyn
     await assert.rejects(readCardBody('card_cache1', 3, read));
     await readCardBody('card_cache1', 3, read);
     assert.equal(reads, 4, 'a failed read is not cached');
+});
+
+test('a card\'s read is awaited until it settles, answered or failed: its place keeps nothing of the room that asked', async () => {
+    for (const failed of [false, true]) {
+        const id = `card_awaited_${failed}`, sent = [];
+        const read = (_url, cached) => new Promise((resolve, reject) => { sent.push({ cached, resolve, reject }); });
+        const first = readCardBody(id, 1, read), [{ cached, resolve, reject }] = sent, awaited = () => true;
+        cached.awaited = awaited;
+        assert.equal(readCardBody(id, 1, read), first, 'joined on its way');
+        assert.deepEqual([sent.length, cached.awaited], [1, awaited]);
+        if (failed) reject(new Error('cut')); else resolve({ revision: 1 });
+        await first.catch(() => {});
+        assert.equal(Boolean(cached.awaited), false);
+    }
 });
 
 test('the fallback text shows while the body loads; a component card then draws with Keep on Widgets, then Undo', async () => {
@@ -507,6 +521,42 @@ test('a classic widget frame survives a same-bytes republication; an ESM card fo
     }
 });
 
+test('a classic frame that ran on over a republication starts next time from the new publication', async () => {
+    const dom = installCardDom(), leased = [];
+    const tab = { key: 'clock:face', skill: 'clock', tab_id: 'face', revision: '1', generation: 'g1', render: { kind: 'module', entry: 'widget.js' } };
+    let tabs = [tab];
+    const server = serve({
+        'GET /api/cards/card_p2': json(200, { card_id: 'card_p2', kind: 'widget', title: 'Clock', fallback_text: '10:00', revision: 1,
+            widget: { skill: 'clock', tab_id: 'face', input: { zone: 'UTC' } }, submissions_summary: [] }),
+        'GET /api/widgets': () => json(200, { ui_tabs: tabs }),
+        'GET /api/extensions/clock/module/widget.js': page('// reviewed module'),
+        'POST /api/widgets/asset-leases': (init) => { leased.push(JSON.parse(init.body).generation);
+            return json(200, { token: 'route-lease', base_url: '/api/widget-resources/route-lease/', expires_in: 120, renew_after: 40 }); },
+    });
+    const cards = feed();
+    try {
+        cards.lifecycle({ skill: 'clock', action: 'enabled' });  // the shared widget list is read fresh
+        const bubble = cards.buildCard(identity('card_p2', 'widget', { card: { card_id: 'card_p2', kind: 'widget', title: 'Clock', revision: 1 }, fallback_text: '10:00' }));
+        const press = async (name) => { bubble.querySelector(`[data-card-${name}]`).click(); await flush(); };
+        await flush();
+        await press('open');
+        const frame = bubble.querySelector('iframe');
+        tabs = [{ ...tab, generation: 'g2' }];
+        cards.lifecycle({ skill: 'clock', action: 'enabled' });
+        await flush();
+        assert.equal(bubble.querySelector('iframe'), frame, 'it runs on');
+        assert.deepEqual(leased, ['g1']);
+        await press('close');
+        await press('open');
+        assert.ok(bubble.querySelector('iframe'));
+        assert.deepEqual(leased, ['g1', 'g2']);
+    } finally {
+        cards.destroy();
+        server.restore();
+        dom.restore();
+    }
+});
+
 test('the live card frame and its history row are one row; replay draws it before final handling', async () => {
     const dom = installCardDom();
     const server = serve({ 'GET /api/cards/card_r1': json(200, componentsBody('card_r1')) });
@@ -520,7 +570,7 @@ test('the live card frame and its history row are one row; replay draws it befor
         const handlers = {};
         const seen = new Set();
         const delivery = media.wireDeliveries({
-            onWs: (type, fn) => { handlers[type] = fn; }, isMyThread: () => true, hideTypingIndicatorOnly() {}, syncChatStatus() {},
+            onWs: (type, fn) => { handlers[type] = fn; }, isMyThread: () => true, syncChatStatus() {},
             seenMessageKeys: seen, rememberMessageKey: (key) => seen.add(key),
             chatMediaMessageKey: () => '', documentMessageKey: () => '', messagesRoot: () => root,
         });
@@ -1699,7 +1749,7 @@ test('a replaced card shows its new title and words: heading, label, Copy, a mes
         });
         const handlers = {};
         media.wireDeliveries({
-            onWs: (type, fn) => { handlers[type] = fn; }, isMyThread: () => true, hideTypingIndicatorOnly() {}, syncChatStatus() {},
+            onWs: (type, fn) => { handlers[type] = fn; }, isMyThread: () => true, syncChatStatus() {},
             seenMessageKeys: new Set(), rememberMessageKey() {},
             chatMediaMessageKey: () => '', documentMessageKey: () => '', messagesRoot: () => root,
         });

@@ -209,6 +209,8 @@ class AdvisoryReviewState:
         """The marker that invalidated ``repo_key``'s look recorded at ``look_ts`` (any
         look when empty): the first written at or after it, scoped to that checkout or
         unscoped (an unscoped marker applies to every checkout); ``{}`` when none was.
+        At equal times the checkout's own came first: ``mark_look_stale`` writes none once
+        an unscoped one covers its look.
         A look a dropped marker (``dropped_through``) may have been first after is stale
         with no editor named, never a later edit's name or reason."""
         rows = [row for row in self._stale_markers() if row["repo_key"] in ("", repo_key)]
@@ -216,7 +218,8 @@ class AdvisoryReviewState:
         if gap:
             return {"ts": gap["dropped_through"], "reason": _DROPPED_MARKER_REASON, "task_id": "",
                     "repo_key": gap["repo_key"]}
-        return min((row for row in rows if row["ts"] >= look_ts), key=lambda row: row["ts"], default={})
+        return min((row for row in rows if row["ts"] >= look_ts),
+                   key=lambda row: (row["ts"], row["repo_key"] != repo_key), default={})
 
     def marker_postdates(self, look_ts: str, repo_key: str = "") -> bool:
         """Whether a stale marker already covers a look recorded at ``look_ts`` on ``repo_key``."""

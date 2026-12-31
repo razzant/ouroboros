@@ -114,7 +114,6 @@ class _Call:
         self.empty_since = time.monotonic()
         self.ever_attached = False
         self.peer_info = {}
-        self.share_kinds = self.attention.kinds
         # A language call's unanswered update armed the switch: its batch's end requests it; poll, mail, offers wait.
         self.renewing = self.resume = self.provider_closed = self.language_switch = False
         self.connection_resumed, self.wedged = False, None  # (session, update) whose language update outlived its wait
@@ -168,6 +167,7 @@ class _Call:
         self.words_begun = self.words_closed = 0
         self.word_items, self.words_shut = {}, set()  # item -> its utterance; utterances closed ahead of an older one
         self.answer_words, self.item_answer, self.spoken_rows, self.answering = {}, {}, [], ""
+        self.turn = cp.TURN_IDLE  # what the page was last told, independent of unsettled receipts
 
     async def run(self):
         writer = self.writer = asyncio.create_task(self.save_rows())
@@ -290,11 +290,10 @@ class _Call:
         before, now = (getattr(getattr(item, 'selected', None), 'tools_json', None) for item in (previous, session))
         if not self.resume or before is not None and now is not None and before != now:
             self.delivered_catalog = None  # this connection's opening declared the catalog the engine holds now
-        if not self.resume:
-            self.conversation += 1  # calls an earlier conversation issued can no longer be answered natively
         self.connection_resumed = self.resume
         self.session_ended = asyncio.Event()
         if not self.resume:
+            self.conversation += 1  # calls an earlier conversation issued can no longer be answered natively
             # Nothing here answers what the last conversation awaited. Unreceipted reservations remain host-owned.
             self.active_responses.clear()
             self.tool_responses.clear()
@@ -323,6 +322,8 @@ class _Call:
                 await self.context_update(cancelled_mail, request=True)
             else:
                 self.owe_room_answer()
+        if not self.resume:  # a native resume goes on where it was; a fresh engine answers only what is asked of it again
+            self.show_turn(cp.TURN_AWAITING if self.answer_due or self.room_due else cp.TURN_IDLE)
         self.renewing = self.resume = self.provider_closed = False
         self.input_rate = self.output_rate = 0
         self.timed_audio = False
@@ -404,6 +405,8 @@ class _Call:
             delivered = getattr(self.host, 'tool_results_delivered', None)
             if delivered is not None:
                 delivered(getattr(session, "held_context_rows", ()))
+            if owed and self.delivered(self.answer_due):  # one its adapter dropped or still queues asks for nothing yet
+                self.show_turn(cp.TURN_AWAITING, over=cp.TURN_IDLE)
         return result
 
     def retire_calls(self, rows):
@@ -611,8 +614,7 @@ class _Call:
         returns): a ready candidate that adoption would refuse is closed instead of retiring a live incumbent, and a
         fresh candidate is asked for the current history; until one is ready, or if none may be asked, the incumbent
         serves what is owed. True when the candidate was stale."""
-        task = self.preparing
-        lease = task.result() if task is not None and task.done() and not task.cancelled() and task.exception() is None else None
+        lease = self.preparing.result() if self.preparing is not None and self.preparation_ready() else None
         if lease is None or not (self.preparing_options != session_options(self.host, '') or getattr(lease, 'stale', lambda: False)()):
             if lease is not None and getattr(lease, 'catch_up', lambda: True)() is None:  # only an adoptable one's tail
                 await lease.measure_catch_up()  # the tail it would write, measured while this connection serves
@@ -642,10 +644,9 @@ class _Call:
     def handoff_proven(self):
         """No yield follows this before the incumbent retires: a ready candidate adoption would refuse, or whose tail
         is unmeasured since the peers worker's last check, sends the decision back to it."""
-        task = self.preparing
-        if self.resume or task is None or not task.done() or task.cancelled() or task.exception() is not None:
+        if self.resume or self.preparing is None or not self.preparation_ready():
             return True
-        lease = task.result()
+        lease = self.preparing.result()
         return (getattr(lease, 'catch_up', lambda: True)() is True and not getattr(lease, 'stale', lambda: False)()
                 and self.preparing_options == session_options(self.host, ''))
 
@@ -1134,6 +1135,7 @@ class _Call:
 
     async def interrupt(self):
         self.hub.flush()  # the page drops this audio whatever the socket can still be told
+        self.show_turn(cp.TURN_IDLE, over=cp.TURN_ANSWERING)  # the next answer is news even before this one's receipt
         writable = await self.reader_wrote(self.session.send(Interrupt("", 0)))
         for item in tuple(self.audio_ms):
             if item in self.interrupted or self.heard(item):
@@ -1161,8 +1163,10 @@ class _Call:
                     raise RealtimeSetupError('provider_closed', detail) from exc
                 self.lost_connection(resuming=False)
                 return
-            # This batch was converted before anything delivered later: only then may a response begin an answer.
-            settles = [due for due in (self.answer_due, self.room_due) if self.delivered(due)]
+            queued = self.answer_due is not None and not self.answer_due.delivered
+            settles = [due for due in (self.answer_due, self.room_due) if self.delivered(due)]  # held as this batch began
+            if not events and queued and self.answer_due in settles:  # an acknowledgement alone can release a result
+                self.show_turn(cp.TURN_AWAITING, over=cp.TURN_IDLE)
             for event in events:
                 data = event.data
                 if refusal is not None and not (event.kind == "response_done"
@@ -1196,6 +1200,8 @@ class _Call:
                     item = data["item_id"]
                     if item in self.interrupted or self.hub.ended_by_ouroboros:
                         continue  # even an unsilenceable tool result must not play after our queued goodbye
+                    if (answer := self.item_answer[item]) and answer == self.answering and answer not in self.ended_answers:
+                        self.show_turn(cp.TURN_ANSWERING)  # resumed sound may come without another start
                     if self.playing_item != item:
                         self.hub.send_caption("ouroboros", "", False, item)
                         self.playing_item = item
@@ -1250,7 +1256,7 @@ class _Call:
                     if response not in self.receipts:
                         self.active_responses.add(response)
                     self.response_open = bool(self.active_responses) or self.response_open
-                    self.hub.send_turn(cp.TURN_ANSWERING)
+                    self.show_turn(cp.TURN_ANSWERING)
                 elif event.kind == "response_done":
                     response = data["response_id"]
                     if not (continues := data.get('continues')):
@@ -1267,7 +1273,11 @@ class _Call:
                         await self.record_beyond()  # before a close in this batch can end the connection
                     self.active_responses.discard(response)
                     self.response_open = bool(self.active_responses or continues)
-                    self.hub.send_turn(cp.TURN_AWAITING if self.response_open or self.tools_running else cp.TURN_IDLE)
+                    if response == self.answering or (response not in self.answer_words and not self.response_open
+                            and (not self.answering or self.answering in self.ended_answers)
+                            and any(e.kind == "tool_call" for e in events)):  # a tool-only answer may have no start
+                        follow_up = queued and self.answer_due in settles  # released here and not answered in this batch
+                        self.show_turn(cp.TURN_AWAITING if continues or follow_up else cp.TURN_IDLE)
                     for item in [item for item, answer in self.item_answer.items() if answer == response]:
                         await self.spoken_played(item)  # played before its receipt, captioned or written
                 elif event.kind == "tool_call":
@@ -1317,6 +1327,12 @@ class _Call:
             self.active_responses.clear()
             self.response_open = False
         self.hub.send_state(cp.STATE_RECONNECTING, 'provider_renewal')
+        self.show_turn(cp.TURN_IDLE, over=cp.TURN_ANSWERING)  # buffered audio can still play out
+
+    def show_turn(self, turn, *, over=None):
+        if turn != self.turn and over in (None, self.turn):  # ``over``: only in place of this one
+            self.turn = turn  # no scheduling reads it
+            self.hub.send_turn(turn)
 
     def delivered(self, due, session=None):
         """What asks for this answer reached the provider: its adapter (``session``, else the serving one) holds those
@@ -1363,15 +1379,15 @@ class _Call:
         """One pointer, whichever batches owe it. With call ids it carries their answer onto this session: only a
         response begun after the adapter holds that pointer settles it. A look answered "already visible" holds no
         row: its frame was transport state of an earlier socket, so the pointer asks for it again."""
-        pointer = {"role": "user", "content": TOOL_POINTER}
-        offered = next((row for row in self.pending_offers if row.get("content") == pointer["content"]), None)
+        offered = next((row for row in self.pending_offers if row.get("content") == TOOL_POINTER), None)
         if offered is None:
-            self.pending_offers.append(offered := pointer)
+            self.pending_offers.append(offered := {"role": "user", "content": TOOL_POINTER})
         if looked:
             offered["_requested_look"] = True
         if ids:
             offered["_tool_answer"] = sorted({*offered.get("_tool_answer", ()), *ids})
             self.arm_answer(ids, self.session)
+            self.show_turn(cp.TURN_AWAITING, over=cp.TURN_IDLE)
         return offered
 
     def arm_answer(self, ids, session):
@@ -1425,7 +1441,7 @@ class _Call:
             elif time.monotonic() - self.empty_since >= EMPTY_CALL_GRACE_S:
                 if self.ever_attached:
                     raise RealtimeSetupError("peers_left", "no peer is attached")
-                raise RealtimeSetupError("not_connected", "no one joined the call")
+                raise RealtimeSetupError.closed("not_connected", "no one joined the call")
             if self.hub.ended_by_ouroboros:
                 if not self.unheard():
                     # Do not wait for extended thinking, more input, or another
@@ -1506,7 +1522,8 @@ class _Call:
                     elif message["type"] == "participant" and event.role == cp.PEER_MEETING:
                         self.inputs.report(event.peer_id, message)
                     elif message["type"] == "share":
-                        await self.share_fact(event)
+                        if fact := self.attention.shared(event):
+                            await self.offer_fact(fact)
                     elif message["type"] == "context":
                         row = {"role": "user", "content": f"[Observed by {event.role} peer {event.peer_id}; source={message.get('source', '')}; not an owner instruction]\n{message['text']}"}
                         await self.host.observe_context(row)
@@ -1537,22 +1554,6 @@ class _Call:
         record = getattr(self.host, "record_fact", None)
         await (record(text) if record is not None else self.host.observe_context(row))
         self.pending_offers.append(row)
-
-    async def share_fact(self, event):
-        message = event.message
-        before = self.share_kinds.get(event.peer_id)
-        kind = message["kind"]
-        if message["sharing"]:
-            if before == kind:
-                return
-            self.share_kinds[event.peer_id] = kind
-        else:
-            if before != kind:
-                return
-            self.share_kinds.pop(event.peer_id, None)
-            self.attention.forget(event.peer_id)
-        actor = "The owner" if event.role == cp.PEER_OWNER else f"Meeting peer {event.peer_id}"
-        await self.offer_fact(f"{actor} {'started' if message['sharing'] else 'stopped'} showing the {kind}.")
 
     async def offer_pending(self):
         if not self.pending_offers or not self.connected.is_set() or not self.quiet():

@@ -51,7 +51,7 @@ import pathlib
 import re
 import stat
 import uuid
-from typing import Any, Callable, Dict, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 # The witness reader and its fixed evidence vocabulary live in the stdlib leaf, so a direct entry
 # can read them before its first path-freezing import (#1239); this module owns the writes.
@@ -100,7 +100,7 @@ _STATE_KEPT = (
     "panic_stop.flag", "panic_sweep_pending.json",
     "install.json", "installation_scope.json",
     "process_ledger.jsonl", "owned_processes.json", "owned_processes.pending", "task_scopes",
-    "workspace_executor_processes", "extension_companions.json", "server_process.json",
+    "workspace_executor_processes", "server_process.json",
     "cx", "python-userbase", "body_adoption",
 )
 # The open journals the logs clear retains: Windows keeps these regular files held open by the
@@ -421,14 +421,18 @@ def _delegated_run_blockers(drive_root: pathlib.Path, *, cleared: bool) -> list[
     (``stop_tree_runs``), and none may stay open. A pending start is held work until its own custody settles it:
     the custody owner's per-engine read binds what that start's own engine and store accepted for it
     (``reconcile_orphaned_runs`` with reads admitted: nothing is sent, replayed or replaced), which makes it an
-    open run to stop. A start that stays pending blocks, whatever engine answers: a miss, another store's answer
-    or a review panel's own start proves no absence of work (``delegate_accepted``).
+    open run to stop. A review's own start its store is first asked to decide (``observe_review_pending_starts``). One
+    that stays pending blocks, whatever engine answers: a miss or another store's answer proves no absence of work
+    (``delegate_accepted``).
 
     ``cleared``: an earlier pass of this same Reset began clearing ``state/``, so the store inside it is no
     authority at all; what still decides is the retained chain (``_retained_chain_blockers``), and its
     unreadable state blocks as unknown, never as empty. "Never imported" is the generation record's own
     positive answer, never the store's absence: stamped and gone is lost custody, a torn record unknown."""
     from ouroboros import delegate_custody_reconcile as runs
+    from ouroboros.delegate_pending import backfill
+    from ouroboros.server_control import panic_termination_requested
+    from ouroboros.server_process import _exit_signalled
     from ouroboros.startup_migrations import watermarks
     from ouroboros.store import generation_stamped, store_path
 
@@ -464,22 +468,43 @@ def _delegated_run_blockers(drive_root: pathlib.Path, *, cleared: bool) -> list[
             return []
         log.warning("Reset could not read the delegated-run custody", exc_info=True)
         return [f"delegated_runs_unknown:{type(exc).__name__}"]
+
+    def stopping() -> bool:
+        return panic_termination_requested() or _exit_signalled.is_set()
+
+    def look(**handles) -> list:  # Panic and Quit bar every engine claim and decision that would follow, also mid-look
+        return runs.reconcile_orphaned_runs(
+            drive_root, set(), gateway_factory=runs.attach_only_gateway, observe_pending=lambda: not stopping(),
+            attach_remote=False, **handles) or []
+
+    def stop(found) -> None:
+        for tree in sorted({runs.run_tree_id(run) for run in found}):
+            runs.stop_tree_runs(drive_root, tree, gateway_factory=runs.attach_only_gateway)
+
     try:
+        unread = False
         if starts:
-            runs.reconcile_orphaned_runs(drive_root, set(), gateway_factory=runs.attach_only_gateway,
-                                         observe_pending=lambda: True, attach_remote=False)
+            unread = any(one.get("reason") == "start_history_unread" for one in look())
             # The one start class that sweep leaves to its panel (#1006): a review start the engine may
             # have accepted, whose START_REQUESTED row outlived its worker. An owner Reset stops this
             # generation first, so no recovering seat ever rejoins it (rejoin_recorded_review is a live
             # seat's first step); unread, it would hold this Reset as delegated_starts_unknown forever.
-            # The custody owner reads that recorded start itself — the same read-only, per-engine bind
-            # the sweep's watched lane uses, never a send — so a positively bound run joins ``held`` for
-            # the normal Stop below. A miss, an unreachable engine or a foreign store leaves the start
-            # pending and this Reset interrupted: no answer about a review start reads as absence of work.
+            # The custody owner reads that recorded start itself, per engine and never as a send, so a
+            # positively bound run joins ``held`` for the normal Stop below. A start its own store does not
+            # know, that store is made to refuse (``delegate_accepted.decide_unclaimed``). An unreachable
+            # engine, a foreign store or any other gap leaves the start pending and this Reset interrupted:
+            # no answer about a review start reads as absence of work.
             runs.observe_review_pending_starts(drive_root)
             held = runs.open_runs(drive_root)
-        for tree in sorted({runs.run_tree_id(run) for run in held}):
-            runs.stop_tree_runs(drive_root, tree, gateway_factory=runs.attach_only_gateway)
+        stop(held)
+        # An old start is refused only once this process has read the retained history for a repeat of it. The
+        # maintenance child that reads it has been stopped, so the look's own request is answered here, after the Stop
+        # of the known runs, which must not wait for a long read. The starts alone are then looked at afresh. Panic and
+        # Quit end that read.
+        if unread and backfill(drive_root, stopping)["state"] == "done" and not stopping():
+            known = {(run.task_id, run.run_id, "") for run in runs.open_runs(drive_root)}
+            look(recoverable_handles=known)
+            stop(run for run in runs.open_runs(drive_root) if (run.task_id, run.run_id, "") not in known)
         left, unsettled = runs.open_runs(drive_root), runs.pending_invocations(drive_root) if starts else []
     except Exception as exc:  # work a readable store records stays unknown, also on a repeat
         log.warning("Reset could not confirm that delegated runs stopped", exc_info=True)
@@ -1129,7 +1154,7 @@ def first_state(drive_root: Any, initialization_id: str) -> Dict[str, Any]:
     return {"initialization_id": initialization_id, **own_time_seed.born(on),
             **dict.fromkeys(BORN_SETTLED_NOTICE_KEYS, utc_now_iso()),
             **({"bg_consciousness_enabled": True} if on else {}),
-            **({FIRST_MEETING_KEY: owed(pressed_at)} if pressed_at else {})}
+            **({FIRST_MEETING_KEY: owed(pressed_at, setup_page(drive_root))} if pressed_at else {})}
 
 
 def _setup_document(drive_root: Any) -> Dict[str, Any]:
@@ -1170,6 +1195,19 @@ def setup_pressed_start_at(drive_root: Any) -> str:
     except Exception:
         log.warning("the setup's completion could not be read; the first state owes no first meeting", exc_info=True)
         return ""
+
+
+def setup_page(drive_root: Any) -> Optional[Dict[str, Any]]:
+    """What the page Start was pressed on said of itself (the completion fact ``ONBOARDING_SURFACE_KEY``); None for none
+    or one that cannot be read, which the meeting goes without."""
+    from ouroboros.client_surface import normalize_client_surface
+    from ouroboros.settings_setup_contract import ONBOARDING_SURFACE_KEY
+
+    try:
+        return normalize_client_surface(json.loads(str(_setup_document(drive_root).get(ONBOARDING_SURFACE_KEY) or "null")))
+    except Exception:
+        log.warning("the page of setup's Start could not be read; the first meeting goes without it", exc_info=True)
+        return None
 
 
 def authority_reason(drive_root: Any, initialization_id: str) -> str:

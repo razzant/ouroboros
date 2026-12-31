@@ -900,7 +900,8 @@ test('a member, the way back and a team\'s list on a root\'s map are no row by a
         // (task_map_roster.js) inside; its `data-kind` says home (`root`) or away from it (`nav`).
         const drawMap = (rootId, into, door = null) => {
             const hub = button('task-map-hub', 'root');
-            const rows = ['a', 'b'].map((id) => button('task-map-row', 'member', { member: `${rootId}-${id}` }));
+            // Its members by name, and a larger team's last row, which opens the list of everyone (task_map_rows.js).
+            const rows = [...['a', 'b'].map((id) => button('task-map-row', 'member', { member: `${rootId}-${id}` })), button('task-map-row', 'more')];
             const fork = f.el('div', { className: 'task-map-fork' }, hub, f.el('div', { className: 'task-map-rows' }, ...rows));
             const head = [button('ui-back', 'back', { back: '' }), button('task-map-up', 'nav', { root: '' }), button('task-map-up', 'nav', { parent: '' })];
             const list = [button('ui-back', 'back', { back: '' }), button('task-map-jump', 'jump', { last: '' }),
@@ -957,7 +958,7 @@ test('a member, the way back and a team\'s list on a root\'s map are no row by a
         }).map(([name]) => name);
         const press = (node) => answered(node.tagName === 'BUTTON' ? node.children[0] : node);
         const ALL = ['button', 'key', 'hold', 'swipe'], PLACE = ['button', 'hold', 'swipe'];
-        // At home: the root's token, its door and the map's empty place are its card; a member only picks.
+        // At home: the root's token, its door and the map's empty place are its card; a member only picks, the rest only list.
         assert.deepEqual(press(own.hub), ALL);
         assert.deepEqual(press(door), ALL);
         assert.deepEqual([own.map, own.fork].map(press), [PLACE, PLACE]);
@@ -965,6 +966,10 @@ test('a member, the way back and a team\'s list on a root\'s map are no row by a
         // A lead's fork read: its door lists that lead's team, no row of the root's card.
         door.dataset.kind = 'team';
         assert.deepEqual(press(door), []);
+        // The way back on the card of the member read, first in its status row, is no row of that card either.
+        const back = button('shell-back', 'back', { back: '' });
+        card.append(back);
+        assert.deepEqual(press(back), []);
         // Away from home (a member read, a list open) the whole map is the reader's way: its centre, its way back up,
         // the list and the empty place answer no gesture; the root's own door is its card again once it counts the tree.
         own.map.dataset.kind = 'nav';

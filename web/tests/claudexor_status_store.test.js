@@ -32,7 +32,7 @@ import {
     bindStatusSurface,
     claudexorPreparationLine,
     createClaudexorStatusStore,
-    facetGapClause,
+    enginePhase,
     facetKnown,
     facetReadState,
     nextUpAccount,
@@ -40,6 +40,7 @@ import {
     statusPayloadValid,
     statusUnavailableNote,
 } from '../modules/claudexor_status_store.js';
+import { overlaid, overlayPage } from './helpers/overlay_page.js';
 
 // A payload shaped like the producer's own: `_status_payload` sets
 // daemon/harnesses/profiles/quota unconditionally, before it reaches the
@@ -149,6 +150,41 @@ test('a PRESENT but invalid reads stamp fails closed — it never falls back to 
     }
 });
 
+test('the phase of an engine someone waits for is read from typed facts, and an answer that does not say is empty', () => {
+    for (const [daemon, phase] of [
+        [{ state: 'running' }, 'serves'],  // an engine that names no mode admits work
+        [{ state: 'running', servingMode: 'normal', self_started: true }, 'serves'],
+        [{ state: 'running', servingMode: 'recovery_only', self_started: true }, 'recovers'],
+        [{ state: 'stale', self_started: true }, 'silent'],
+        [{ state: 'unreachable', self_started: true }, 'silent'],
+        [{ state: 'stale', self_started: false, silent: true }, 'silent'],  // another process started it; its check timed out
+        [{ state: 'stale', self_started: false, silent: false }, 'stopped'],
+        [{ state: 'stale', self_started: false, last_error: 'daemon_recovery_only: still recovering' }, 'stopped'],  // never by its words
+        [{ state: 'foreign_daemon' }, 'stopped'], [{ state: 'not_provisioned' }, 'stopped'],
+        [{ state: 'unreachable' }, ''], [{}, ''], [null, ''], [undefined, ''],
+    ]) {
+        assert.equal(enginePhase(daemon && { daemon }), phase, JSON.stringify(daemon));
+    }
+});
+
+test('an answer that names no mode tells a recovery by the exact code of its refusals, and readiness by an answered read', () => {
+    const typed = 'daemon_recovery_only', lost = 'daemon_unreachable', ok = null;
+    for (const [servingMode, codes, phase] of [
+        [null, [typed, typed, typed], 'recovers'],
+        [null, [typed, lost, lost], 'recovers'], [null, [lost, typed, lost], 'recovers'], [null, [lost, lost, typed], 'recovers'],
+        [null, [ok, typed, typed], 'recovers'],
+        [null, [typed, ok, typed], 'serves'], [null, [typed, typed, ok], 'serves'],  // the recovery ended between the reads
+        [null, [ok, ok, ok], 'serves'], [undefined, [ok, lost, lost], 'serves'],  // an engine that never names a mode
+        [null, [lost, lost, lost], ''],
+        [null, [`${typed}: still recovering`, `not_${typed}`, lost], ''],  // another code is another fact
+        ['normal', [typed, typed, typed], 'serves'], ['recovery_only', [ok, ok, ok], 'recovers'],  // the mode itself was read
+    ]) {
+        const each = value => Object.fromEntries(['catalog', 'accounts', 'quota'].map((name, i) => [name, value(codes[i])]));
+        assert.equal(enginePhase({ daemon: { state: 'running', self_started: true, servingMode },
+            reads: each(code => code ? 'failed' : 'ok'), facets: each(error => ({ error })) }), phase, JSON.stringify([servingMode, codes]));
+    }
+});
+
 test('unreachable is NOT stopped: only a genuinely stopped daemon gets the stopped sentence', () => {
     for (const state of DAEMON_STATES_STOPPED) {
         assert.deepEqual(readsFor(payloadOf({ state })),
@@ -207,10 +243,6 @@ test('a GLOBAL refusal is one coarse indeterminate — never three per-facet ver
     // The daemon's own global error is still the only explanation there is, so
     // it rides the GLOBAL sentence.
     assert.match(notes[0].text, /quota_probe_failed/);
-    // …and no facet is named as a gap either — there is nothing to attribute.
-    assert.equal(facetGapClause(
-        { catalog: READ_INDETERMINATE, accounts: READ_INDETERMINATE, quota: READ_INDETERMINATE },
-        [FACET_CATALOG, FACET_ACCOUNTS, FACET_QUOTA]), '');
     // Nothing is claimed as discovered, either — the whole point of the state.
     assert.equal(facetKnown(READ_INDETERMINATE), false);
 });
@@ -255,29 +287,6 @@ test("GOLDEN: today's producer payload, with two reads that SUCCEEDED and one th
     assert.doesNotMatch(note.text, /not running/);
 });
 
-test('a surface renders more than one facet, and the note names the second gap too', () => {
-    // The accounts panel renders rows AND windows, the reviewer rows render
-    // routes AND account pins: a banner that consults one facet leaves the
-    // other's stale value on screen dressed as fresh.
-    const reads = { catalog: READ_OK, accounts: READ_OK, quota: READ_FAILED };
-    assert.equal(facetGapClause(reads, [FACET_CATALOG]), '');
-    assert.match(facetGapClause(reads, [FACET_QUOTA]), /^Subscription limits were not read/);
-    assert.match(facetGapClause(reads, [FACET_QUOTA]), /is last known\.$/);
-    // Two gaps read as one sentence, and an unread-yet facet is not a gap.
-    const both = facetGapClause({ catalog: READ_NOT_READ, accounts: READ_UNREAD, quota: READ_TRANSPORT },
-        [FACET_CATALOG, FACET_ACCOUNTS, FACET_QUOTA]);
-    assert.match(both, /Agents and subscription limits were not read/);
-    assert.match(both, /shown for them is last known/);
-    assert.equal(facetGapClause({ catalog: READ_OK }, [FACET_CATALOG]), '');
-    assert.equal(facetGapClause({}, [FACET_CATALOG]), '');
-    // Coalescing is by SUBJECT, not by enum: facets in the SAME state are
-    // still each named, because one sentence about accounts says nothing about
-    // agent discovery or the windows.
-    const allFailed = { catalog: READ_FAILED, accounts: READ_FAILED, quota: READ_FAILED };
-    const secondary = facetGapClause(allFailed, [FACET_CATALOG, FACET_QUOTA]);
-    assert.match(secondary, /Agents and subscription limits were not read/);
-});
-
 test('each unavailable read state has ONE shared sentence, and an ok read has none', () => {
     const down = statusUnavailableNote(READ_NOT_READ);
     // Not read includes both unasked and superseded reads; do not name either cause.
@@ -318,10 +327,6 @@ test('each unavailable read state has ONE shared sentence, and an ok read has no
     assert.doesNotMatch(statusUnavailableNote(READ_NOT_READ, { facet: FACET_CATALOG }).text, /coding/);
     assert.match(statusUnavailableNote(READ_NOT_READ, { facet: FACET_QUOTA }).text, /subscription limits/);
 
-    // The ACTION slot exists and is empty on this branch — an owner action that
-    // could change the answer attaches here without reshaping any consumer.
-    assert.equal(down.action, null);
-    assert.ok('action' in down);
 });
 
 test('a store over a stopped daemon reports every facet as not read', async () => {
@@ -702,6 +707,9 @@ test('surface binding delegates a visible activation to its owner action', async
 
     await win.fire('ouro:settings-page-shown');
     assert.equal(activations, 1, 'only the visible surface ran its owner action');
+    elements.accounts.closest = (selector) => (selector === '[data-leaving]' ? {} : null);  // its window folds away, still drawn
+    await win.fire('ouro:page-shown');
+    assert.equal(activations, 1, 'a page that was left is no visit');
 
     releaseHidden();
     releaseVisible();
@@ -960,6 +968,110 @@ test('nextUpAccount reads the accountPools verdict alone', () => {
     assert.deepEqual(nextUpAccount(future, 'codex'), { kind: 'quantum_pool' });
 });
 
+test('a wake whose recovery outlasted the wait reads the started engine before it settles', async () => {
+    let posted = false;
+    const store = createClaudexorStatusStore({ doc: fakeDoc(), fetchImpl: async (url, opts) => {
+        if (opts?.method === 'POST') {
+            posted = true;
+            return { ok: false, status: 503, json: async () => ({ error: 'daemon_recovery_only: still recovering', code: 'daemon_recovery_only' }) };
+        }
+        return okResponse(posted ? payloadOf({ state: 'running', servingMode: 'recovery_only' }) : STOPPED);
+    } });
+    await store.refresh();
+    const outcome = await store.wake();
+    assert.deepEqual([outcome.ok, outcome.recovering, store.snapshot.daemon.state], [false, true, 'running']);
+    store.dispose();
+});
+
+test('accounts a recovering engine refused wait calmly, with no code; another refusal keeps its reason', () => {
+    const recovering = statusUnavailableNote(READ_FAILED, { facet: FACET_ACCOUNTS, error: 'daemon_recovery_only' });
+    assert.deepEqual([recovering.tone, recovering.text], ['muted',
+        'Claudexor is recovering after its start. Your agent accounts are read here once it is ready.']);
+    const refused = statusUnavailableNote(READ_FAILED, { facet: FACET_ACCOUNTS, error: 'daemon_unreachable' });
+    assert.equal(refused.tone, 'warn');
+    assert.match(refused.text, /could not be read \(daemon_unreachable\)/);
+});
+
+test('Check accounts and Refresh account pressed together both end when the engine recovers, and the next read works', async () => {
+    let answerWake;
+    const posts = [];
+    let daemon = { state: 'stale' };
+    const store = createClaudexorStatusStore({ doc: fakeDoc(), fetchImpl: async (url, opts) => {
+        if (opts?.method !== 'POST') return okResponse(payloadOf(daemon));
+        posts.push(url);
+        if (url.endsWith('/wake')) return new Promise((resolve) => { answerWake = resolve; });
+        return okResponse({ snapshots: [], absences: [] });
+    } });
+    await store.refresh();
+    const woke = store.wake();
+    const renewed = store.refreshResources({ harness: 'claude', profile_id: 'work' });
+    await new Promise((resolve) => { setTimeout(resolve); });
+    daemon = { state: 'running', servingMode: 'recovery_only' };
+    answerWake({ ok: false, status: 503, json: async () => ({ error: 'daemon_recovery_only: still recovering', code: 'daemon_recovery_only' }) });
+    const late = new Promise((resolve) => { setTimeout(resolve, 500, 'hung').unref(); });
+    const settled = await Promise.race([Promise.all([woke, renewed]), late]);
+    assert.notEqual(settled, 'hung', 'neither press waits for the other');
+    assert.deepEqual([settled[0].recovering, settled[1]], [true, { recovering: true }]);
+    assert.equal(posts.length, 1, 'the recovering engine is sent no refresh it must refuse');
+    daemon = { state: 'running', servingMode: 'normal' };
+    await store.refresh();
+    assert.equal(store.snapshot.daemon.servingMode, 'normal');
+    store.dispose();
+});
+
+test('an account Refresh in a recovery reads the state again: sent once the engine serves, and no failure while it recovers', async () => {
+    const target = { harness: 'claude', profile_id: 'work' };
+    let daemon = { state: 'running', servingMode: 'recovery_only' }, reads = 0, posts = 0, refuse = false, sent;
+    const store = createClaudexorStatusStore({ doc: fakeDoc(), fetchImpl: async (url, opts) => {
+        if (opts?.method !== 'POST') { reads += 1; return okResponse(payloadOf(daemon)); }
+        posts += 1;
+        sent = JSON.parse(opts.body);
+        return refuse ? { ok: false, status: 503, json: async () => ({ error: 'still recovering', code: 'daemon_recovery_only' }) }
+            : okResponse({ snapshots: [], absences: [] });
+    } });
+    await store.refresh();
+    assert.deepEqual([await store.refreshResources(target), reads, posts], [{ recovering: true }, 2, 0]);
+    assert.deepEqual([store.resourceAction(target).error, store.resourceAction(target).busy], ['', false]);
+    daemon = { state: 'running', servingMode: 'normal' };
+    await store.refreshResources(target);
+    assert.deepEqual([reads, posts], [3, 1], 'the engine became ready since: the refresh the person asked for is sent');
+    assert.deepEqual(sent, { target }, 'for that account alone');
+    // The status still says that it serves, and the engine recovers by now.
+    refuse = true;
+    daemon = { state: 'running', servingMode: 'recovery_only' };
+    assert.deepEqual(await store.refreshResources(target), { recovering: true });
+    assert.deepEqual([store.resourceAction(target).error, store.snapshot.daemon.servingMode], ['', 'recovery_only']);
+    store.dispose();
+});
+
+test('a refused account Refresh is judged by a status asked after the refusal, and says when the limits stay as they were', async () => {
+    const target = { harness: 'claude', profile_id: 'work' };
+    for (const after of ['recovery_only', 'normal']) {
+        const answers = [];
+        const store = createClaudexorStatusStore({ doc: fakeDoc(), fetchImpl: async (url, opts) => {
+            if (opts?.method === 'POST') {
+                return { ok: false, status: 503, json: async () => ({ error: 'still recovering', code: 'daemon_recovery_only' }) };
+            }
+            return new Promise((resolve) => { answers.push((servingMode) => resolve(okResponse(payloadOf({ state: 'running', servingMode })))); });
+        } });
+        const tick = () => new Promise((resolve) => { setTimeout(resolve); });
+        const first = store.refresh();
+        answers.shift()('normal');
+        await first;
+        void store.refresh();  // begun before the refusal: what it says is older
+        const renewed = store.refreshResources(target);
+        await tick();
+        answers.shift()(after === 'normal' ? 'recovery_only' : 'normal');
+        await tick();
+        assert.equal(answers.length, 1, 'the state is asked for again');
+        answers.shift()(after);
+        const { error } = (await renewed, store.resourceAction(target));
+        if (after === 'normal') assert.match(error, /^The limits were not refreshed: Claudexor was still recovering\./);
+        else assert.deepEqual([await renewed, error], [{ recovering: true }, '']);
+        store.dispose();
+    }
+});
+
 test('a refused wake does not stop the visible panel from polling', async (t) => {
     // The poll tick that fires during the POST disarms itself and joins the
     // wake; re-arming only on success left the panel timerless after a 503 —
@@ -1001,6 +1113,9 @@ test('claudexorPreparationLine phases by runtime state and daemon liveness', () 
     assert.equal(claudexorPreparationLine({
         daemon: { state: 'stale', runtime: { state: 'ready' } },
     }), 'Starting the Claudexor daemon…');
+    assert.equal(claudexorPreparationLine({
+        daemon: { state: 'stale', self_started: false, silent: true, runtime: { state: 'ready' } },
+    }), 'Checking Claudexor…', 'an engine another process started may serve already');
     assert.equal(claudexorPreparationLine({
         daemon: { state: 'running', runtime: { state: 'ready' } },
     }), 'Checking Claudexor…', 'a serving engine is being checked, not started');
@@ -1580,6 +1695,15 @@ const passiveOf = ({ accounts = 'ok', quota = 'ok', discovery = '' } = {}) => ({
     read_errors: discovery ? { discovery: { code: discovery } } : {} });
 const UNREACHABLE_STATUS = { ...STOPPED_STATUS, daemon: { state: 'unreachable', last_error: 'daemon_not_answering: handshake timed out' } };
 const NOT_RUNNING = { discovery: 'daemon_not_discovered', accounts: 'not_read', quota: 'not_read' };
+// A started engine that recovers answers and refuses every read by its own typed code.
+const RECOVERY_STATUS = { ...STOPPED_STATUS, daemon: { state: 'running', self_started: true, servingMode: 'recovery_only', runtime: {} },
+    reads: { catalog: 'failed', accounts: 'failed', quota: 'failed' } };
+const RECOVERING = { ...passiveOf({ accounts: 'failed', quota: 'failed' }),
+    read_errors: { accounts: { code: 'daemon_recovery_only' }, quota: { code: 'daemon_recovery_only' } } };
+
+// The same engine when the read of its mode was lost: the refusals of its other reads are all this answer says.
+const modeUnread = error => ({ ...RECOVERY_STATUS, daemon: { ...RECOVERY_STATUS.daemon, servingMode: null },
+    facets: Object.fromEntries(['catalog', 'accounts', 'quota'].map(name => [name, { error }])) });
 
 function lifecycleRig(t, full, passive) {
     t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -1595,7 +1719,11 @@ function lifecycleRig(t, full, passive) {
     return rig;
 }
 
-for (const [name, before, after, passive, words, action] of [
+for (const [name, before, after, passive, words, action, held] of [
+    ['the end of a recovery', RECOVERY_STATUS, loginPolicyStatus(['codex']), passiveOf(), /^Claudexor ready$/, 'refresh', RECOVERING],
+    ['a start that falls over while it recovers', RECOVERY_STATUS, STOPPED_STATUS, passiveOf(NOT_RUNNING),
+        /agent daemon is not running/, 'wake', RECOVERING],
+    ['a new start that recovers for a minute', loginPolicyStatus(['codex']), RECOVERY_STATUS, RECOVERING, /^(?!Claudexor ready$)/, 'refresh'],
     ['a start with a quota gap (raw accounts answered before the first policy)', STOPPED_STATUS, loginPolicyStatus(['codex']),
         passiveOf({ quota: 'failed' }), /^(?![\s\S]*(not running|was not asked))/, 'refresh'],
     ['a clean stop (passive discovery fails)', loginPolicyStatus(['codex']), STOPPED_STATUS, passiveOf(NOT_RUNNING),
@@ -1604,7 +1732,7 @@ for (const [name, before, after, passive, words, action] of [
         passiveOf({ accounts: 'failed', quota: 'failed' }), /agent daemon is not running/, 'wake'],
 ]) {
     test(`${name} reads the lifecycle on the passive answer, once; Refresh and Wake follow it`, async t => {
-        const rig = lifecycleRig(t, before, before === STOPPED_STATUS ? passiveOf(NOT_RUNNING) : passiveOf());
+        const rig = lifecycleRig(t, before, held || passiveOf(before === STOPPED_STATUS ? NOT_RUNNING : {}));
         await rig.store.refresh(); await rig.tick();
         assert.equal(rig.fullReads, 1);
         rig.full = after; rig.passive = passive;
@@ -1619,6 +1747,42 @@ for (const [name, before, after, passive, words, action] of [
         rig.off(); rig.store.dispose();
     });
 }
+
+for (const [name, first, servingMode] of [
+    ['named by the engine', RECOVERY_STATUS, 'normal'],
+    ['told only by the refusals of an engine that names no mode', modeUnread('daemon_recovery_only'), undefined],
+]) {
+    test(`a recovery ${name} stands through answers that lost the mode and ends once, at an answered read`, async t => {
+        const rig = lifecycleRig(t, first, RECOVERING);
+        const said = () => [enginePhase(rig.store.snapshot), rig.store.snapshot.daemon.servingMode];
+        await rig.store.refresh(); await rig.tick();
+        for (const code of ['daemon_recovery_only', 'daemon_unreachable']) {  // refused by its code; then every read timed out
+            rig.full = modeUnread(code);
+            await rig.store.refresh(); await rig.tick();
+            assert.deepEqual(said(), ['recovers', 'recovery_only'], code);
+            assert.doesNotMatch(serviceBannerLine(rig.store).text, /Claudexor ready/);
+        }
+        const reads = rig.fullReads;
+        await rig.tick(6);
+        assert.equal(rig.fullReads, reads, 'a recovery that stands was read in full on a tick');
+        const ready = loginPolicyStatus(['codex']);
+        rig.full = { ...ready, daemon: { ...ready.daemon, servingMode } }; rig.passive = passiveOf();
+        await rig.tick(4);
+        assert.equal(rig.fullReads, reads + 1, 'the first answered read asks for the lifecycle, once');
+        assert.deepEqual(said(), ['serves', servingMode]);
+        assert.equal(serviceBannerLine(rig.store).text, 'Claudexor ready');
+        rig.off(); rig.store.dispose();
+    });
+}
+
+test('an answered read ends a known recovery even when the full answer it asks for lost the mode too', async t => {
+    const rig = lifecycleRig(t, RECOVERY_STATUS, RECOVERING);
+    await rig.store.refresh(); await rig.tick();
+    rig.full = modeUnread('daemon_unreachable'); rig.passive = passiveOf();
+    await rig.tick(3);
+    assert.deepEqual([enginePhase(rig.store.snapshot), rig.fullReads], ['serves', 2]);
+    rig.off(); rig.store.dispose();
+});
 
 test('a lifecycle read that turns unreachable beside answering passive reads is checked once, a tick later', async t => {
     const rig = lifecycleRig(t, loginPolicyStatus(['codex']), passiveOf());
@@ -1966,6 +2130,25 @@ for (const hang of ['fetch', 'body']) {
     });
 }
 
+test('a queued follow-up joins the read a listener began meanwhile, so no older answer lands last', async t => {
+    const answers = [];
+    const store = createClaudexorStatusStore({ doc: () => fakeDoc(), fetchImpl: () => new Promise(resolve => answers.push(resolve)) });
+    t.after(() => store.dispose());
+    let asked = null;
+    store.subscribe(() => { if (store.snapshot) asked ||= store.refresh(); });
+    const answer = version => answers.shift()({ ok: true, status: 200,
+        json: async () => payloadOf({ state: 'running', engine_version: version, runtime: {} }) });
+    const first = store.refresh();
+    const followed = store.refresh({ afterCurrent: true });
+    answer('first');
+    await first;
+    await new Promise(resolve => setTimeout(resolve));
+    assert.equal(answers.length, 1, 'one read at a time');
+    answer('second');
+    await Promise.all([asked, followed]);
+    assert.equal(store.snapshot.daemon.engine_version, 'second');
+});
+
 test('a queued follow-up demand survives the timed-out read and lands once', async t => {
     const rig = boundedRig(t, ({ passive, full }) => passive ? okResponse(passivePayload(true))
         : full === 1 ? new Promise(() => {}) : okResponse(loginPolicyStatus(['codex'])));
@@ -2041,4 +2224,20 @@ test('a passive GET that never answers settles at its lifetime and the next obse
     await store.observe();
     assert.equal(passiveN, 2, 'the single-flight slot freed: the next observation reads anew');
     off(); store.dispose();
+});
+
+test('an engine\'s error inside the note is never asked of the translator; the sentence is, and so is a reason of this page\'s own', async (t) => {
+    const { page, asked } = overlaid(() => [READ_TRANSPORT, READ_FAILED, READ_INDETERMINATE].map((state) => statusUnavailableNote(state, { error: 'quill@private.test refused' }))
+        .concat(statusUnavailableNote(READ_FAILED)).map(({ text }) => `<p>${text}</p>`).join(''));
+    assert.match(page.querySelector('p').textContent, /^Could not read your agent accounts \(quill@private\.test refused\), so nothing/);
+    const saved = 'Nothing below is missing or wrong — your saved choices are unchanged.';
+    assert.deepEqual(asked, ['Could not read your agent accounts ({error}), so nothing could be listed here. Your saved choices are unchanged — retry when the connection is back.',
+        `Your agent accounts could not be read ({error}). ${saved}`,
+        'The agent service did not finish answering ({error}), so some of what is shown may be out of date — which parts is not known. Your saved choices are unchanged.',
+        `Your agent accounts could not be read. ${saved}`], 'without an error the sentence is asked for as before');
+    overlayPage(t, { entries: { 'the status answer could not be understood': { text: 'ответ не понят' } } });
+    const store = createClaudexorStatusStore({ fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({}) }), doc: fakeDoc() });
+    await store.refresh();
+    assert.match(store.unavailableNote(FACET_ACCOUNTS).text, /\(ответ не понят\)/);
+    store.dispose();
 });

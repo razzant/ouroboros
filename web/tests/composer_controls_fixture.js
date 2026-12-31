@@ -104,7 +104,7 @@ export const modelSheetOutline = (html) => modelSheetList(html).map((entry) => (
    `store`, `askTier`, `onNewWork`, `isStack`, `isCoarse`, `place`, `saveTier`). Each place the Model sheet is given is
    in `places`. `boxClass` names the docking box as chat.js does: `page active` for Main, `chat-instance-panel` for a
    Project. */
-export function mountPair({ hover = false, reply, win, withBox = false, boxClass = '', projectId = '', chatId, subagents = false, model = null } = {}) {
+export function mountPair({ hover = false, reply, win, withBox = false, boxClass = '', projectId = '', chatId, subagents = false, model = null, waiting } = {}) {
     const doc = stubDocument();
     doc.body = doc.createElement('body');  // where a capsule's floating list is put
     const box = doc.createElement('section');
@@ -125,6 +125,7 @@ export function mountPair({ hover = false, reply, win, withBox = false, boxClass
     row.appendChild(contextEl);
     const posts = [];
     const toasts = [];
+    const asWritten = [];  // the notices whose words are the server's, which the page never asks for as its own
     const refreshes = [];
     const answer = { value: reply || { ok: true } };
     const effortAnswer = { value: null };
@@ -165,7 +166,7 @@ export function mountPair({ hover = false, reply, win, withBox = false, boxClass
     } : {};
     const controls = createComposerOwnerControls({
         ...subagentsWriter, ...modelWriter, openSettings: (tab) => settingsOpened.push(tab),
-        projectId, ...(chatId === undefined ? {} : { chatId }), row, box: withBox ? box : null, doc, win: win || hoverWindow(hover),
+        projectId, ...(chatId === undefined ? {} : { chatId }), row, box: withBox ? box : null, doc, win: win || hoverWindow(hover), waiting,
         byId: (suffix) => (suffix === 'context-mode' ? contextEl : suffix === 'subagents-mode' ? subagentsEl
             : suffix === 'model-mode' ? modelEl : null),
         apiFetch: async (url, init) => {
@@ -174,7 +175,7 @@ export function mountPair({ hover = false, reply, win, withBox = false, boxClass
             return response.json ? response : { ...response, json: async () => ({ project_id: projectId, context_mode: body.mode }) };
         },
         saveEffortRange: async (body) => { posts.push(['/api/owner/effort-range', body]); return effortAnswer.value || { project_id: projectId, effort_range: body }; },
-        showToast: (message, tone) => toasts.push([message, tone]),
+        showToast: (message, tone, { translate = true } = {}) => { toasts.push([message, tone]); if (translate !== true) asWritten.push(message); },
         refreshState: (force) => refreshes.push(force),
     });
     const fire = (node, type, event) => Promise.all((node.listeners.get(type) || []).map((fn) => fn(event)));
@@ -184,7 +185,7 @@ export function mountPair({ hover = false, reply, win, withBox = false, boxClass
     const subStrip = () => subagentsEl.querySelector('.chat-subagents-strip');
     const onSeg = (mode) => ({ closest: (selector) => (selector === '.chat-seg' ? subSeg(mode) : null) });
     return {
-        controls, row, box, doc, contextEl, effortEl, posts, toasts, refreshes, answer, effortAnswer, seg,
+        controls, row, box, doc, contextEl, effortEl, posts, toasts, asWritten, refreshes, answer, effortAnswer, seg,
         modelEl, modelAnswer, tierAnswer, places, modelHead: modelEl.querySelector('.chat-model-head'),
         fire,
         subagentsEl, subagentAnswer, settingsOpened, subSeg, subHead: subagentsEl.querySelector('.chat-subagents-head'),

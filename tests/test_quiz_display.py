@@ -91,7 +91,7 @@ class TestValidateQuizPayload:
             with pytest.raises(QuizValidationError) as err:
                 validate_quiz_payload(empty, ["a", "b"], "", "assume")
             assert err.value.code == "QUIZ_QUESTION_INVALID"
-            assert str(err.value) == "question must be non-empty."
+            assert str(err.value) == "question is empty."
 
     def test_over_long_label_is_refused_not_sliced(self):
         at_bound = "L" * 120
@@ -100,7 +100,8 @@ class TestValidateQuizPayload:
         with pytest.raises(QuizValidationError) as err:
             validate_quiz_payload("q", ["L" * 121, "b"], "", "assume")
         assert err.value.code == "QUIZ_OPTIONS_INVALID"
-        assert str(err.value) == "option labels must be at most 120 characters."
+        assert str(err.value) == ("option 1: its label has 121 characters, a button holds at most 120; shorten it and put "
+                                  "the rest into detail.")
         # A dict option takes the same bound.
         with pytest.raises(QuizValidationError) as err:
             validate_quiz_payload("q", [{"label": "L" * 121, "detail": "d"}, "b"], "", "assume")
@@ -265,7 +266,7 @@ def test_send_quiz_accepts_a_long_question_through_the_shared_validator(monkeypa
         options=[{"label": "L" * 121}, {"label": "No"}],
         assumption="continuing", task_id="task-quiz",
     )
-    assert not ok and "at most 120 characters" in error
+    assert not ok and "a button holds at most 120" in error
 
 
 def test_send_quiz_refuses_invalid_payload_and_missing_ids(monkeypatch, tmp_path):
@@ -459,4 +460,4 @@ def test_at_most_one_recommended_option_for_both_callers(monkeypatch, tmp_path):
     ok, error = bridge.send_quiz(
         1, quiz_id="qz", question="q", task_id="t-1",
         options=[{"label": "a", "recommended": True}, {"label": "b", "recommended": True}], assumption="x")
-    assert ok is False and error == "mark at most one option as recommended."
+    assert ok is False and error == "more than one option is marked recommended; mark at most one."

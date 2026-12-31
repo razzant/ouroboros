@@ -1,8 +1,8 @@
 """The four traps a lane carrier would fall into if a process predicate stood for a fact (A5), and the
 wake's preparation as the carrier's first step (A6).
 
-Transport: the spawner states the proxy policy to every child; a spawned or forkserver carrier keeps
-the server's. Presence post-task: the Host's waiting request is an admission fact on the task.
+Transport: the spawner states the proxy policy to every child; all but one forked on macOS keep
+the server's, and that one reads the environment alone. Presence post-task: the Host's waiting request is an admission fact on the task.
 Detach: the verb's "already in background" is the carrier's lane, never the process; a detach
 transfers its exact bound runs like any cold sleep. Wakes: the clock admits with the facts only its
 process holds; the carrier observes, renders and binds, and the accepted boundary returns with the terminal.
@@ -25,7 +25,7 @@ def test_transport_policy_is_the_spawners_fact_not_the_process_predicate(monkeyp
     monkeypatch.setenv(utils.TRANSPORT_NO_PROXY_ENV, "0")
     assert utils.transport_no_proxy() is False  # a spawned carrier keeps the server's policy
     monkeypatch.setenv(utils.TRANSPORT_NO_PROXY_ENV, "1")
-    assert utils.transport_no_proxy() is True  # a forked child avoids OS proxy lookup
+    assert utils.transport_no_proxy() is True  # a child forked on macOS avoids OS proxy lookup
 
 
 class _FakeProcess:
@@ -37,8 +37,10 @@ class _FakeProcess:
 
 
 def test_every_child_is_told_the_spawners_transport_policy(monkeypatch):
-    """Review M3: a spawned or forkserver child is TOLD the server's own policy (proxies honoured), never left to
-    the unstated worker default (no proxy); a forked child is told to avoid OS proxy lookup (fork safety)."""
+    """Review M3: a child is TOLD the server's own policy (proxies honoured), never left to the unstated worker default
+    (no proxy); one forked on macOS is told to avoid OS proxy lookup (fork safety). A child forked elsewhere keeps the
+    proxy: there the lookup reads the environment alone."""
+    from ouroboros import platform_layer
     from supervisor import worker_process
 
     captured = []
@@ -56,14 +58,50 @@ def test_every_child_is_told_the_spawners_transport_policy(monkeypatch):
 
     monkeypatch.delenv(utils.TRANSPORT_NO_PROXY_ENV, raising=False)
     monkeypatch.delenv(utils.WORKER_PROCESS_ENV, raising=False)
-    for method, expected in (("spawn", False), ("forkserver", False), ("fork", True)):
+    monkeypatch.setattr(platform_layer, "can_hold_children", lambda: True)  # else a host without descriptors spawns
+    for macos, method in ((mac, name) for mac in (True, False) for name in ("spawn", "forkserver", "fork")):
         captured.clear()
+        monkeypatch.setattr(platform_layer, "IS_MACOS", macos)
         worker_process.spawn_worker_process(Ctx(method), 0, None, None, "/repo", "/data")
-        assert len(captured[0]) == 8 and captured[0][-1] is expected, method
+        assert len(captured[0]) == 8 and captured[0][-1] is (macos and method == "fork"), (macos, method)
     monkeypatch.setenv(utils.TRANSPORT_NO_PROXY_ENV, "1")  # a server whose own policy avoids proxies
     captured.clear()
     worker_process.spawn_worker_process(Ctx("spawn"), 0, None, None, "/repo", "/data")
     assert captured[0][-1] is True
+
+
+@pytest.mark.parametrize("linux, holds, method, taken", [
+    (True, True, "forkserver", "forkserver"), (True, False, "forkserver", "spawn"), (True, False, "spawn", "spawn"),
+    (True, False, "fork", "fork"), (False, False, "forkserver", "forkserver")])
+def test_a_linux_without_process_descriptors_starts_a_worker_that_can_still_be_forced_to_end(
+        monkeypatch, linux, holds, method, taken):
+    """Only its descriptor names a forkserver's child for a signal. Where the system gives none, the choice falls before
+    the launch: a child of this very process keeps its number until its exit is read here. Every other start stays."""
+    import multiprocessing
+
+    from ouroboros import platform_layer
+    from supervisor import worker_process
+
+    started, told = [], []
+
+    class Ctx:
+        def __init__(self, name):
+            self.name = name
+
+        def get_start_method(self):
+            return self.name
+
+        def Process(self, **_how):
+            started.append(self.name)
+            return _FakeProcess()
+
+    monkeypatch.setattr(platform_layer, "IS_LINUX", linux)
+    monkeypatch.setattr(platform_layer, "can_hold_children", lambda: holds)
+    monkeypatch.setattr(multiprocessing, "get_context", Ctx)
+    monkeypatch.setattr(worker_process, "log", SimpleNamespace(warning=lambda text, *how: told.append(text % how)))
+    worker_process.spawn_worker_process(Ctx(method), 7, None, None, "/repo", "/data")
+    assert started == [taken]
+    assert len(told) == int(taken != method)
 
 
 def test_only_a_preparatory_start_tells_its_child_to_warm_its_code(monkeypatch):
@@ -97,6 +135,7 @@ def test_only_a_preparatory_start_tells_its_child_to_warm_its_code(monkeypatch):
 
 def _policy_entry(*args, **kwargs):
     """The real worker entry and settings reload, without an agent or provider send."""
+    import os
     from pathlib import Path
 
     from ouroboros import agent, config, extension_loader, subagent_runtime
@@ -107,7 +146,10 @@ def _policy_entry(*args, **kwargs):
 
     class PolicyAgent:
         def handle_task(self, task):
-            args[2].put(("transport_policy", utils.transport_no_proxy(), utils.in_worker_process()))
+            from urllib.request import getproxies_environment
+
+            args[2].put(("transport_policy", utils.transport_no_proxy(), utils.in_worker_process(),
+                         sorted(getproxies_environment()), os.environ.get("NO_PROXY")))
             errors = []
             snapshot = subagent_runtime.apply_task_start_settings_or_disclose(
                 task["id"], lambda kind, **_facts: errors.append(kind))
@@ -119,26 +161,36 @@ def _policy_entry(*args, **kwargs):
     worker_main(*args, **kwargs)
 
 
-@pytest.mark.parametrize("method", ["spawn", "forkserver"])
-def test_a_spawned_or_forkserver_carrier_keeps_the_servers_proxy_policy(tmp_path, monkeypatch, method):
+@pytest.mark.parametrize("method, forbidden, exceptions", [
+    ("spawn", False, ""), ("forkserver", False, ""), ("spawn", True, ""), ("spawn", True, "runner.lan")])
+def test_a_spawned_or_forkserver_carrier_keeps_the_servers_proxy_policy(
+        tmp_path, monkeypatch, method, forbidden, exceptions):
     """Trap 1 in the child itself: a carrier started by the default start methods (spawn on macOS/Windows,
-    forkserver on Linux) keeps the server's proxy policy. #5229: the same child also recovers a shadowed
-    launch setting on its next task after Undo."""
+    forkserver on Linux) keeps the server's proxy policy. Python asks the system for proxies only where the environment
+    names nothing (``urllib.request.getproxies``): the word that keeps the policy must not count there, and a child
+    told not to ask must find something named, whichever library looks: the person's own exceptions in both spellings
+    (some programs read the capital one first), else this computer. #5229: the same child also recovers a shadowed
+    launch setting on its next task after Undo. By its first task it has written its own row in the process ledger."""
+    import json
     import multiprocessing
     import os
     import queue as stdqueue
     import time
 
-    from ouroboros import config
+    from ouroboros import config, process_custody
     from ouroboros.settings_integrity import PROJECTED_PROPOSALS_ENV, PROJECTED_SETTINGS_ENV
     from supervisor import worker_process
     from tests._shared import stop_socket_sharer
 
     if method not in multiprocessing.get_all_start_methods():
         pytest.skip(f"{method} is not available on this platform")
-    monkeypatch.delenv(utils.TRANSPORT_NO_PROXY_ENV, raising=False)
-    monkeypatch.delenv(utils.WORKER_PROCESS_ENV, raising=False)
-    assert utils.transport_no_proxy() is False  # the server's own policy
+    for name in (utils.TRANSPORT_NO_PROXY_ENV, utils.WORKER_PROCESS_ENV, "NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    if forbidden:
+        monkeypatch.setenv(utils.TRANSPORT_NO_PROXY_ENV, "1")
+    if exceptions:
+        monkeypatch.setenv("no_proxy", exceptions)
+    assert utils.transport_no_proxy() is forbidden  # the server's own policy
     document = tmp_path / "settings.json"
     document.write_text('{"MINIMAX_REGION": "global_en"}', encoding="utf-8")
     monkeypatch.setattr(config, "SETTINGS_PATH", document)
@@ -167,7 +219,16 @@ def test_a_spawned_or_forkserver_carrier_keeps_the_servers_proxy_policy(tmp_path
     try:
         incoming.put({"id": "policy-probe", "type": "task"})
         deadline = time.monotonic() + 180  # a cold child imports the worker stack on a loaded machine
-        assert read_report("transport_policy", deadline) == ("transport_policy", False, True)
+        _tag, told, in_worker, named, no_proxy = read_report("transport_policy", deadline)
+        assert (told, in_worker) == (forbidden, True)
+        if forbidden:
+            assert "no" in named and no_proxy == (exceptions or "localhost")
+        else:
+            assert not any(name.startswith("ouroboros") for name in named)
+        ledger = process_custody.ledger_path(tmp_path).read_text(encoding="utf-8").splitlines()
+        row, = [row for row in map(json.loads, ledger) if row["purpose"] == "worker:0"]
+        assert (row["pid"], row["pgid"], row["session_id"]) == (proc.pid, 0, process_custody.current_custody_session_id())
+        assert process_custody.process_fingerprint_matches(row, require_measured=True), "it describes the child itself"
         assert read_report("task_region", deadline) == ("task_region", "policy-probe", "global_en", [])
         document.write_text("{}", encoding="utf-8")  # the document after Undo removed the saved choice
         incoming.put({"id": "after-undo", "type": "task"})
@@ -320,9 +381,9 @@ def test_the_clock_admits_with_its_facts_and_the_carrier_prepares_the_wake(monke
     monkeypatch.setattr(consciousness_wake, "render_wake_message", lambda *a, **kw: rendered.append(kw) or f"RENDERED:{kw['events']}")
     monkeypatch.setattr(consciousness_wake, "previous_wake_text", lambda *a, **kw: "prev")
 
-    def bind(root, task, obs, render, *, opening, safety):
-        assert obs is observation and opening == "RENDERED:EVENTS"
-        assert safety[0] is observed[0]["safety_mask"]
+    def bind(root, task, obs, render, *, safety_mask, previous, place_views):
+        assert obs is observation and task["text"] == "RENDERED:EVENTS" and previous == "prev"
+        assert safety_mask is observed[0]["safety_mask"]
         return {"task_id": task["id"], "seq": 4}
 
     monkeypatch.setattr(consciousness_wake, "bind_wake_observation", bind)

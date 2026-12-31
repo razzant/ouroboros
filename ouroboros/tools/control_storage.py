@@ -254,21 +254,21 @@ def storage_tool_entries() -> list[ToolEntry]:
                 "VM disks, run data), only after you read what they are. You never release anything: the owner sees the proposal "
                 "unchecked in Storage -> Free and alone decides. Name each file by its exact path in that task's artifact "
                 "store with its role and loss, and the retained refs that keep what matters: the report, the method "
-                "(scripts, recipe) and the result ('task_result' names the task's own answer). The host refuses links, "
-                "files with another name, missing retained refs, overlap, and the always-protected classes: history, "
-                "model requests and answers, reviews, memory, manifests, summaries, patches, chat media, attachments "
-                "and source handles but raw test streams and a result-material copy its digest proves. An evidence "
-                "folder may hold copies of model sessions or journals (a nanny's copies of its executor's transcripts): "
-                "those are model inputs and outputs, never propose them; the host cannot tell them by name. A snapshot "
-                "still needed by unfinished work is not proposed. replace_offer replaces one open proposal with a fresh "
-                "owner choice; withdraw_offer closes one without releasing files. Otherwise files, retained and consequence are required. Old records stay. Proposal hashing "
-                "reads every selected file once outside admission locks; large files can take time."
+                "(scripts, recipe) and the result ('task_result' names the task's own answer); the result alone when every "
+                "file is a previous version. The host refuses links, files with another name, missing retained refs, "
+                "overlap, and the always-protected classes: history, model requests and answers, reviews, memory, manifests, "
+                "summaries, patches, chat media, attachments and source handles but raw test streams, a result-material "
+                "copy its digest proves and previous_versions (a person's files before a change). An evidence folder may "
+                "hold copies of model sessions or journals (a nanny's of its executor): never propose those; the host cannot "
+                "tell them by name. A snapshot unfinished work still needs is not proposed. replace_offer replaces one "
+                "open proposal with a fresh owner choice; withdraw_offer closes one without releasing files. Otherwise files, "
+                "retained and consequence are required. Old records stay. Every file is read once; large ones take time."
             ),
             "parameters": {"type": "object", "properties": {
                 "task_id": {"type": "string", "description": "The finished task whose store holds the files."},
                 "files": {"type": "array", "items": _FILE, "minItems": 1, "maxItems": 200},
                 "retained": {"type": "object", "properties": {"report": _REFS, "method": _REFS, "result": _REFS},
-                             "required": ["report", "method", "result"], "additionalProperties": False,
+                             "required": ["result"], "additionalProperties": False,
                              "description": "Store-relative paths that stay; each must exist and is checked again before the release."},
                 "consequence": {"type": "string", "description": "What goes and what can no longer be redone; preserved whole."},
                 "replace_offer": {"type": "string", "description": "Open offer id to supersede, with new files, retained refs and consequence."},

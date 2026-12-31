@@ -26,9 +26,10 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
 from ouroboros.provider_models import (
-    BUILTIN_CONNECTION, CONNECTIONS_KEY, DIRECT_PROVIDER_DEFAULTS, MODEL_SETTING_KEYS, OPENAI_RESPONSES_DIRECT_DEFAULTS,
-    COMPATIBLE_LEGACY_PAIR, PROVIDER_CREDENTIAL_GROUPS, PROVIDER_KINDS, RouteParts, choice_error, compatible_endpoint,
-    compatible_endpoint_configured, connection_id, openai_api_surface, parse_model_route,
+    ALL_PROVIDER_CREDENTIAL_KEYS, BUILTIN_CONNECTION, CONNECTIONS_KEY, DIRECT_PROVIDER_DEFAULTS, MODEL_SETTING_KEYS,
+    OPENAI_RESPONSES_DIRECT_DEFAULTS, COMPATIBLE_LEGACY_PAIR, PROVIDER_CREDENTIAL_GROUPS, PROVIDER_KINDS,
+    RouteParts, choice_error, compatible_endpoint, compatible_endpoint_configured, connection_id,
+    openai_api_surface, parse_model_route,
 )
 from ouroboros.compatible_profiles import canonical_row, endpoint_refusal, profile_address, profile_error, profile_of, row_error
 from ouroboros.settings_integrity import runtime_setting
@@ -134,8 +135,10 @@ def _profile_refusal(route: RouteParts, rows: tuple[dict, ...]) -> str:
     return ""
 
 
-def _has_credential(route: RouteParts, read: Reader, rows: tuple[dict, ...]) -> bool:
-    """Whether the connection carries its credential/endpoint, enabled or not."""
+def _has_credential(route: RouteParts, read: Reader, rows: tuple[dict, ...], *, launch: bool = True) -> bool:
+    """Whether the connection carries its credential/endpoint, enabled or not. The built-in GigaChat also has the launch
+    token its client would send with (``credential_refusal``: the one rule both ask), which is no setting:
+    ``launch=False`` asks what ``read`` alone holds."""
     if _profile_refusal(route, rows):
         return False
     if route.connection:
@@ -144,7 +147,11 @@ def _has_credential(route: RouteParts, read: Reader, rows: tuple[dict, ...]) -> 
     if route.kind == "openai-compatible":  # the built-in pair keeps the legacy OPENAI_* derivation
         return compatible_endpoint_configured(lambda key: _text(read(key, "")))
     spec = PROVIDER_KINDS[route.kind]
-    return _ready(route.kind, lambda field: read(spec.flat_key(field), ""))
+    if _ready(route.kind, lambda field: read(spec.flat_key(field), "")):
+        return True
+    from ouroboros.credential_refusal import gigachat_auth_ready
+
+    return launch and route.kind == "gigachat" and gigachat_auth_ready({})
 
 
 def require_connection_credential(route: RouteParts, read: Reader, rows: tuple[dict, ...]) -> None:
@@ -159,8 +166,10 @@ def require_connection_credential(route: RouteParts, read: Reader, rows: tuple[d
     raise unavailable(route, refusal or "missing")
 
 
-def connection_configured(route: RouteParts, read: Reader, rows: Iterable[Mapping[str, Any]]) -> bool:
-    """Whether the connection ``route`` names can serve now: enabled, with its credential/endpoint."""
+def connection_configured(route: RouteParts, read: Reader, rows: Iterable[Mapping[str, Any]], *,
+                          launch: bool = True) -> bool:
+    """Whether the connection ``route`` names can serve now: enabled, with its credential/endpoint (``launch``:
+    ``_has_credential``)."""
     from ouroboros.llm_attempt import ConnectionUnavailable
 
     rows = tuple(rows)
@@ -168,7 +177,7 @@ def connection_configured(route: RouteParts, read: Reader, rows: Iterable[Mappin
         connection_values(route, read, rows)
     except ConnectionUnavailable:
         return False
-    return _has_credential(route, read, rows)
+    return _has_credential(route, read, rows, launch=launch)
 
 
 def connection_routes(rows: Iterable[Mapping[str, Any]]) -> list[RouteParts]:
@@ -187,10 +196,24 @@ def connection_routes(rows: Iterable[Mapping[str, Any]]) -> list[RouteParts]:
 
 
 def configured_connections(settings: Mapping[str, Any] | None = None) -> list[tuple[str, str]]:
-    """``(kind, name)`` of every connection that can serve now, in owner order (``name`` '' = built-in)."""
-    read, rows = settings_view(settings)
-    return [(route.kind, route.connection) for route in connection_routes(rows)
-            if connection_configured(route, read, rows)]
+    """``(kind, name)`` of every connection that can serve now, in owner order (``name`` '' = built-in). GigaChat's
+    launch token is access, not a choice: it stands here where nothing else serves, no key, built-in or named, saved or
+    in that same environment, and no Main on this computer; beside one it takes no role by itself (a model that names
+    GigaChat still runs on it)."""
+    from ouroboros.settings_integrity import read_environ
+
+    def serving(read: Reader, rows: tuple[dict, ...], launch: bool) -> list[tuple[str, str]]:
+        return [(route.kind, route.connection) for route in connection_routes(rows)
+                if connection_configured(route, read, rows, launch=launch)]
+
+    (read, rows), environ = settings_view(settings), read_environ()
+
+    def merged(key: str, default: Any = "") -> Any:  # the environment's, which a document's reader merges in later
+        return environ.get(key, default) if (value := read(key, None)) in (None, "") else value
+
+    beside = (_text(merged("USE_LOCAL_MAIN")).lower() in {"1", "true", "yes", "on"}
+              or serving(merged, (*rows, *connection_rows(environ.get(CONNECTIONS_KEY))), False))
+    return serving(read, rows, not beside)
 
 
 def model_connection_profile(model: str, settings: Mapping[str, Any] | None = None,
@@ -216,10 +239,11 @@ def connections_meta(settings: Mapping[str, Any], document: Mapping[str, Any],
                      launched: Iterable[str] = ()) -> list[dict]:
     """``GET /api/settings`` ``_meta.connections``: every connection as the picker shows it.
 
-    ``source`` says where its credential is read from now: the saved document,
-    the environment (a key the document leaves unset), or nowhere yet. A compatible
+    ``source`` says where its credential is read from now: the saved document, the environment (a key the
+    document leaves unset, GigaChat's launch token), or nowhere yet. A compatible
     endpoint that refused prompt-cache hints and was learned without them carries
-    ``cache_hints: {refused, learned_at}`` (``request_wire_contract.endpoint_cache_hint_refusal``);
+    ``cache_hints: {refused, learned_at}`` for the connection's repair namespace
+    (``request_wire_contract.endpoint_cache_hint_refusal``);
     a private one carries ``unidentified``: its ``/v1`` admission at the endpoint it has (``consent``, ``prior``
     or none), the Ollama read at its address and what its own last check identified there
     (``llm_ollama_guard.connection_facts``). A named row whose id is in ``launched`` (``launch_connection_ids``)
@@ -234,7 +258,7 @@ def connections_meta(settings: Mapping[str, Any], document: Mapping[str, Any],
         row = find_row(rows, route.kind, name or BUILTIN_CONNECTION) or {}
         configured = _has_credential(route, read, rows)
         in_document = (find_row(saved_rows, route.kind, name) is not None if name
-                       else _has_credential(route, saved_read, saved_rows))
+                       else _has_credential(route, saved_read, saved_rows, launch=False))
         label = _text(row.get("label")) if name else ""
         out.append({
             "kind": route.kind, "name": name, "label": label, "builtin": not name, "enabled": _enabled(row),
@@ -375,7 +399,7 @@ def _compatible_facts(route: RouteParts, read: Reader, row: Mapping[str, Any]) -
 
     get = row.get if route.connection else lambda field: read(PROVIDER_KINDS[route.kind].flat_key(field), "")
     base_url = _compatible_address(route, read, row)
-    learned = endpoint_cache_hint_refusal(route.kind, base_url)
+    learned = endpoint_cache_hint_refusal(route.kind, base_url, profile=profile_of(row))
     return {**({"cache_hints": {"refused": True, "learned_at": learned}} if learned else {}),
             **connection_facts(connection_id(route.kind, route.connection), base_url, get(CONSENT_FIELD))}
 
@@ -412,14 +436,26 @@ def model_routes(settings: Mapping[str, Any]) -> list[str]:
 
 
 def connection_references(settings: Mapping[str, Any]) -> list[dict]:
-    """Role, fallback and agent rows that name a connection which cannot serve them:
-    removed, disabled, of another kind or misspelled. They keep their value and refuse."""
+    """Settings choices that still name an unavailable API key, including Main chat's own choice.
+
+    Roles with a Local box use that lane; boxless choices (including Second check) read the suffix.
+    This is the save receipt's projection; ``model_routes`` keeps its independent inventory.
+    """
+    from ouroboros.composer_cognition import MAIN_CHAT_MODEL_KEY
     from ouroboros.llm_attempt import ConnectionUnavailable
+    from ouroboros.model_slots import MODEL_ROLE_SETTINGS, model_role_local_key
+    from ouroboros.route_choice import box_checked
 
     read, rows = settings_view(settings)
+    boxes = {key: box for role, key in MODEL_ROLE_SETTINGS.items() if (box := model_role_local_key(role))}
+    boxes["OUROBOROS_MODEL_FALLBACK"] = model_role_local_key("fallback")
+    named = _named_routes(settings)
+    if main_chat := _text(settings.get(MAIN_CHAT_MODEL_KEY)):
+        named.append((MAIN_CHAT_MODEL_KEY, "", main_chat))
     out = []
-    for setting, entry, model in _named_routes(settings):
-        route = parse_model_route(model)
+    for setting, entry, model in named:
+        local = box_checked(settings.get(box)) if (box := boxes.get(setting)) else None
+        route = parse_model_route(model, use_local=local)
         if route.kind not in PROVIDER_KINDS:
             continue
         try:
@@ -430,11 +466,17 @@ def connection_references(settings: Mapping[str, Any]) -> list[dict]:
     return out
 
 
+def routing_rule_error(what: str, value: Any) -> str:
+    """Why this value of ``what`` is not saved as an OpenRouter provider rule: it would be none, and nobody would say so."""
+    from ouroboros.llm_route_options import ROUTING_RULE_SHAPE, routing_rule
+
+    return f"{what} {ROUTING_RULE_SHAPE}" if routing_rule(value) is None else ""
+
+
 def normalize_connections(raw: Any) -> tuple[list[dict], str]:
     """``(rows, error)`` for a saved ``OUROBOROS_CONNECTIONS``: the shape every reader
     relies on, or the first problem as one owner-facing sentence (nothing saved)."""
     from ouroboros.llm_ollama_guard import CONSENT_FIELD, consent_token
-    from ouroboros.llm_routing import _OR_PROVIDER_PRESETS
 
     if isinstance(raw, str):
         try:
@@ -472,24 +514,14 @@ def normalize_connections(raw: Any) -> tuple[list[dict], str]:
                 return [], f"{where}: {field} must be text."
             if error := choice_error(kind, field, row.get(field)):
                 return [], f"{where}: {field} {error}."
-        routing = row.get("provider_routing")
-        if routing not in (None, "") and not isinstance(routing, dict) and not (
-                isinstance(routing, str) and (routing.strip().lower() in _OR_PROVIDER_PRESETS
-                                              or isinstance(_json_object(routing), dict))):
-            return [], f"{where}: provider_routing must be a preset ({', '.join(_OR_PROVIDER_PRESETS)}) or a JSON object."
+        if error := routing_rule_error(f"{where}: provider_routing", row.get("provider_routing")):
+            return [], error
         if "profile" in row and (error := row_error({**row, "kind": kind})):
             return [], f"{where}: {error}."
         # A consent is saved as the id of the endpoint it names, never that URL.
         consent = {CONSENT_FIELD: consent_token(row[CONSENT_FIELD])} if _text(row.get(CONSENT_FIELD)) else {}
         rows.append(canonical_row({**row, **consent, "kind": kind, "name": name}))
     return rows, ""
-
-
-def _json_object(text: str) -> Any:
-    try:
-        return json.loads(text)
-    except ValueError:
-        return None
 
 
 # --- the saved connection an attempt dispatched on -----------------------------------------------------------------
@@ -512,12 +544,9 @@ def settings_snapshot() -> tuple | None:
     another process reads it unchanged; None without a document. No device number: a volume's may differ across boots
     and containers while the file stays the same."""
     from ouroboros import config
+    from ouroboros.settings_integrity import settings_file_stamp
 
-    try:
-        found = config.SETTINGS_PATH.stat()
-    except OSError:
-        return None
-    return str(config.SETTINGS_PATH), found.st_ino, found.st_mtime_ns, found.st_size
+    return settings_file_stamp(config.SETTINGS_PATH)
 
 
 def _revisions_path() -> Path:
@@ -560,7 +589,40 @@ def _saved_fields(document: Mapping[str, Any], route: RouteParts) -> Any:
         return fields
     saved = {key: document[key] for key in PROVIDER_CREDENTIAL_GROUPS[route.kind]
              if document.get(key) not in (None, "")}
+    if route.kind == "openai-compatible" and _text(saved.get(_COMPATIBLE_ADDRESS)):
+        # The dedicated address never borrows the legacy pair. The editor still guards both.
+        for key in COMPATIBLE_LEGACY_PAIR.values():
+            saved.pop(key, None)
     return (saved, fields) if saved else None
+
+
+def saved_credential_fields(document: Mapping) -> frozenset[str]:
+    """Flat field names and whole row identities supplied by the file, before any launch fallback."""
+    from ouroboros import config
+    from ouroboros.secret_masking import strip_masked_secrets
+    from ouroboros.settings_launch_inputs import launch_row_id
+
+    fields = config.coerce_settings_raw({k: document[k] for k in ALL_PROVIDER_CREDENTIAL_KEYS & document.keys()})
+    strip_masked_secrets(fields, known_setting_keys=config.SETTINGS_DEFAULTS)
+    saved = {key for key, value in fields.items() if value not in (None, "")}
+    # Pair selection strips this address; spaces alone must not hide the launch-backed legacy pair.
+    if not _text(fields.get(_COMPATIBLE_ADDRESS)):
+        saved.discard(_COMPATIBLE_ADDRESS)
+    saved.update(launch_row_id(CONNECTIONS_KEY, row) for row in connection_rows(document.get(CONNECTIONS_KEY)))
+    return frozenset(saved)
+
+
+def launch_connection_inputs(route: RouteParts, environ: Mapping | None = None) -> set[str]:
+    """All potential operator inputs, even when the particular document supersedes them."""
+    from ouroboros.settings_integrity import skill_environ
+
+    if environ is None:
+        environ = skill_environ()
+    keys = () if route.connection else PROVIDER_CREDENTIAL_GROUPS.get(route.kind, ())
+    inputs = {key for key in keys if _text(environ.get(key))}
+    if find_row(connection_rows(environ.get(CONNECTIONS_KEY)), route.kind, route.connection or BUILTIN_CONNECTION):
+        inputs.add(CONNECTIONS_KEY)
+    return inputs
 
 
 def connection_dispatch_account(route: RouteParts, snapshot: tuple) -> str:
@@ -571,14 +633,8 @@ def connection_dispatch_account(route: RouteParts, snapshot: tuple) -> str:
     variable that could stand in for one of the connection's settings. Nothing then proves which credential the call
     read, and its letter stays readable by its id."""
     from ouroboros.route_choice import route_settings_view
-    from ouroboros.settings_integrity import skill_environ
-
     view = route_settings_view()
-    if not (view and view[0]):
-        return ""
-    environ = skill_environ()
-    keys = (CONNECTIONS_KEY, *(() if route.connection else PROVIDER_CREDENTIAL_GROUPS.get(route.kind, ())))
-    if any(str(environ.get(key) or "").strip() for key in keys):
+    if not (view and view[0]) or launch_connection_inputs(route):
         return ""
     name = connection_id(route.kind, route.connection)
     record = _revision_record()
@@ -599,6 +655,105 @@ def live_connection_account(model: str) -> str:
         return ""
     account = connection_dispatch_account(parse_model_route(model, use_local=False), snapshot)
     return account if settings_snapshot() == snapshot else ""
+
+
+def processing_revision(revision: str, *, target: Mapping | None = None) -> str:
+    """Scope a raw API witness to the OpenAI SDK account, preserving its wire shape.
+
+    At dispatch use the pair frozen on the target, even after the environment moved.
+    Include the empty pair too. A legacy raw revision never recorded an SDK account.
+    Health, history and the settings writer retain the original connection revision.
+    """
+    if not re.match(r"^(?:api:|proc:[^:]+:)openai(?:@|#|:)", revision):
+        return revision
+    from hashlib import sha256
+    from ouroboros.net_transport import openai_sdk_account
+
+    if revision.startswith("api:"):
+        name, _, nonce = revision.partition("#")
+        prefix, suffix = name + "#", ""
+    else:
+        prefix, nonce, rest = revision.split(":", 2)
+        prefix, suffix = prefix + ":", ":" + rest
+    data = json.dumps([nonce, openai_sdk_account(target)], sort_keys=True).encode()
+    return prefix + sha256(data).hexdigest()[:len(nonce)] + suffix
+
+
+def live_processing_revision(model: str) -> str:
+    """Fast alone accepts a generation witness when no dispatch account is recorded."""
+    from ouroboros.route_health import live_connection_revision_key
+
+    return processing_revision(live_connection_revision_key(model))
+
+
+def temporary_fast_revision(model: str, stamp: tuple | None, proof: list | None = None) -> str:
+    """Bind a launch choice to the document actually used to prepare this send.
+
+    A saved key can shadow a launch key. The transport still uses a temporary
+    witness then, so check the same SDK pair against the durable proof first.
+    """
+    from ouroboros.route_health import connection_revision_key
+
+    doc = "document:" + ":".join(map(str, stamp[1:])) if stamp else ""
+    revision = connection_revision_key(model, connection_document=doc)
+    if proof and proof[-1].startswith("proc:"):
+        # Keep the account and boot already verified by fast_payer.
+        return proof[-1].removesuffix(":env") + ":" + (doc or "env")
+    if proof and proof[0] == "openai":
+        from ouroboros.net_transport import openai_sdk_account
+
+        target = {"sdk_account": openai_sdk_account()}
+        name = api_connection_for_model(model, False)
+        saved = (recorded_revisions(stamp) or {}).get(name)
+        if not saved or proof[-1] != processing_revision(f"api:{name}#{saved}", target=target):
+            return ""
+        return processing_revision(revision, target=target)
+    return processing_revision(revision)
+
+
+def fast_revision_on_target(target: Mapping) -> str:
+    """A request-local override has no settings witness. Never parse a billing label as a route."""
+    from ouroboros.route_health import connection_revision_key
+
+    actual = target.get("dispatch_account")
+    if not actual and not target.get("_explicit_settings"):
+        model = (target.get("capability_route") or {}).get("model")
+        actual = model and connection_revision_key(model, connection_document=target.get("connection_document", ""))
+    return processing_revision(actual, target=target) if isinstance(actual, str) else ""
+
+
+def processing_account(target: Mapping) -> str:
+    """Who pays for an acceleration on this resolved target, in the form ``model_slots.processing_on_target`` compares:
+    a remote engine's digest its gateway checks, or the saved connection scoped to the frozen OpenAI organization and
+    project. '' without proof; an engine on this computer is named by its profile (``dispatch_account``) alone."""
+    if target.get("provider") == "claudexor":
+        digest = target.get("_processing_recipient")
+        return f"remote:{digest}" if digest else ""
+    return processing_revision(str(target.get("dispatch_account") or ""), target=target)
+
+
+def return_payer(route: Mapping) -> str | None:
+    """Who must pay for the acceleration a letter's captured route asks for (``extension_late_result``).
+
+    None: nothing is accelerated, or the recorded account already names the payer (a local model, a profile of this
+    computer's engine). '': an older letter kept no witness and its account may cover several payers (OpenAI projects,
+    engines behind one name). Any other older letter's connection revision is its payer."""
+    from ouroboros.model_slots import ACCELERATED_TIERS
+    from ouroboros.provider_models import claudexor_engine
+
+    provider = route.get("provider")
+    if (route.get("processing_preference") not in ACCELERATED_TIERS or route.get("use_local")
+            or (provider == "claudexor" and not claudexor_engine(str(route.get("model") or ""), use_local=False))):
+        return None
+    return route.get("processing_account") or (
+        "" if provider in ("claudexor", "openai") else str(route.get("dispatch_account") or ""))
+
+
+def returned_tier(route: Mapping, tier: str | None, context: Any) -> str | None:
+    """The tier a returning letter's physical send must carry: its own, or the Default where that acceleration's payer
+    is unproven or is not the one this send resolved (``PhysicalAttemptContext.processing_account``)."""
+    payer = return_payer(route)
+    return tier if payer is None or (payer and getattr(context, "processing_account", "") == payer) else ""
 
 
 def connection_account_matches(account: Any, model: str, use_local: bool) -> bool:
@@ -634,19 +789,147 @@ def plan_connection_revisions(read: tuple | None, before: Mapping[str, Any], pro
     return {"before": earlier, "after": revisions}
 
 
-def record_connection_revisions(written: Mapping[str, Any], revisions: dict) -> None:
+def recorded_revisions(snapshot: tuple | None) -> dict | None:
+    """Saved API payers paired with exactly the document we read; never borrow a newer file's proof."""
+    record = _revision_record() if snapshot else {}
+    return record["revisions"] if snapshot and record.get("document") == list(snapshot) else None
+
+
+def recorded_role_fast(snapshot: tuple | None) -> dict[str, list[str]]:
+    """Fast choices witnessed on this document. A writer predating them cannot confer one by echoing the tier."""
+    record = _revision_record() if snapshot else {}
+    rows = record.get("role_fast")
+    if not isinstance(rows, dict) or record.get("document") != list(snapshot or ()):
+        return {}
+    return {role: payer for role, payer in rows.items()
+            if isinstance(payer, list) and payer and all(isinstance(part, str) for part in payer)}
+
+
+def fast_payer(place: tuple, *, revisions: dict | None = None, snapshot: tuple | None = None,
+               settings: Mapping | None = None, document: Mapping | None = None,
+               environ: Mapping | None = None) -> list[str]:
+    """One role's payer on the writer's proposed or the reader's witnessed document. A launch input binds
+    only this server generation. Keep any saved revision too, so a credential edit ends that choice."""
+    from ouroboros.provider_models import payment_source
+
+    source = list(payment_source(*place))
+    if source and source[0] == "claudexor" and source[1]:
+        from ouroboros.remote_placement import processing_recipient
+
+        recipient = processing_recipient(source[1], settings)
+        return [*source, recipient] if recipient else []
+    name = api_connection_for_model(*place)
+    if not name or not source:
+        return source
+    if revisions is None:
+        revisions = recorded_revisions(snapshot)
+        if revisions is None:
+            return []
+    sdk = None
+    if source[0] == "openai":
+        from ouroboros.net_transport import openai_sdk_account
+
+        sdk = {"sdk_account": openai_sdk_account()}
+    revision = revisions.get(name)
+    has_revision = isinstance(revision, str) and _REVISION.fullmatch(revision) is not None
+    if has_revision:
+        source.append(processing_revision(f"api:{name}#{revision}", target=sdk))
+    route = parse_model_route(place[0], use_local=place[1])
+    launch = launch_connection_inputs(route, environ)
+    if launch:
+        from ouroboros.route_choice import witnessed_credential_fields
+        from ouroboros.settings_launch_inputs import launch_row_id
+
+        saved = saved_credential_fields(document) if document is not None else witnessed_credential_fields(snapshot)
+        if saved is None or (not route.connection and not has_revision and saved.intersection(PROVIDER_CREDENTIAL_GROUPS[route.kind])):
+            return []  # No matching read, or a saved part of this connection has no revision.
+        launch.difference_update(saved)
+        if CONNECTIONS_KEY in launch:
+            # Only a row that survived list exclusions and has no whole saved replacement is inherited.
+            row = find_row(settings_view(settings)[1], route.kind, route.connection or BUILTIN_CONNECTION)
+            if not row or launch_row_id(CONNECTIONS_KEY, row) in saved:
+                launch.discard(CONNECTIONS_KEY)
+        if route.kind == "openai-compatible" and (_COMPATIBLE_ADDRESS in saved or _COMPATIBLE_ADDRESS in launch):
+            launch.difference_update(COMPATIBLE_LEGACY_PAIR.values())
+    if launch:
+        from ouroboros.route_health import connection_revision_key
+
+        source.append(processing_revision(connection_revision_key(place[0]), target=sdk))
+    return source if len(source) > 2 else []
+
+
+def record_connection_revisions(written: Mapping[str, Any], revisions: dict, *, role_fast: dict | None = None,
+                                preserve_tier_encoding: bool = False, payload: bytes | None = None) -> None:
     """Publish the planned revisions under the writer lock, only for this exact saved document. Never raises."""
     from ouroboros import config
     from ouroboros.utils import atomic_write_json
 
     try:
         snapshot = settings_snapshot()
-        payload = config.serialize_settings(dict(written)).encode("utf-8")
+        if payload is None:
+            payload = config.serialize_settings(dict(written), preserve_tier_encoding=preserve_tier_encoding).encode("utf-8")
         if snapshot is None or config.SETTINGS_PATH.read_bytes() != payload or settings_snapshot() != snapshot:
             return  # another write already replaced these bytes
         path = _revisions_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_json(path, {"version": _REVISION_RECORD_VERSION, "document": list(snapshot),
-                                 "revisions": revisions})
+                                 "revisions": revisions, **({"role_fast": role_fast} if role_fast else {})})
     except Exception:
         log.warning("Settings saved; the record of their connection revisions was not updated", exc_info=True)
+
+
+def publish_connection_revisions(written: Mapping, revisions: dict, fast: dict, *,
+                                 preserve_tier_encoding: bool = False, payload: bytes | None = None) -> None:
+    """A Fast save succeeds only with both its choice and its connection revision on the committed document."""
+    from ouroboros.remote_placement import agent_fast_choices, agent_fast_status
+
+    options = {"preserve_tier_encoding": True} if preserve_tier_encoding else {}
+    if payload is not None:
+        options["payload"] = payload
+    record_connection_revisions(written, revisions, **({"role_fast": fast} if fast else {}), **options)
+    if not fast:
+        # Even an API key supplied entirely at launch needs a witnessed document.
+        api_agents = {key for key, choice in agent_fast_choices(written).items()
+                      if choice.get("processing_connection") or choice.get("processing_launch")}
+        if not api_agents:
+            return
+    stamp = settings_snapshot()
+    record = _revision_record()
+    if (not stamp or record.get("document") != list(stamp) or record.get("revisions") != revisions
+            or record.get("role_fast", {}) != fast or settings_snapshot() != stamp):
+        if not fast:
+            # A replaced key or expired launch would leave the old choice inactive even on success.
+            from ouroboros import config
+
+            planned = agent_fast_status(config.settings_of_document(written), revisions=revisions, document=written)
+            if all(planned.get(key) == "held" for key in api_agents):
+                return
+        raise RuntimeError("Settings saved, but the selected Fast connections could not be recorded.")
+
+
+def carry_connection_revisions(read: tuple | None, written: dict, *, before: dict | None = None,
+                               payload: bytes | None = None) -> None:
+    """Locked non-owner writers carry only existing evidence. Only the two raw, route-neutral upgrades omit before."""
+    if not read or (before is None and settings_snapshot() == read):
+        return
+    record = _revision_record()
+    if record.get("document") != list(read):
+        return
+    revisions, fast = record["revisions"], recorded_role_fast(read)
+    if before is not None:
+        plan = plan_connection_revisions(read, before, written)
+        revisions = {name: rev for name, rev in plan["after"].items() if rev == plan["before"].get(name)}
+        if fast:
+            from ouroboros.model_slots import carried_role_fast, fast_roles
+            from ouroboros.remote_recipients import _effective
+            from ouroboros.settings_integrity import settings_read_environ, skill_environ
+
+            environ = skill_environ()
+            with settings_read_environ(environ):
+                old, new = _effective(before), _effective(written)
+            fast = carried_role_fast(fast, fast_roles(written) & fast_roles(new), old, new, revisions,
+                                     previous=before, written=written, environ=environ)
+    if before is None:  # A raw compatibility upgrade retained the previous tier spelling.
+        publish_connection_revisions(written, revisions, fast, preserve_tier_encoding=True)
+    else:
+        publish_connection_revisions(written, revisions, fast, **({"payload": payload} if payload is not None else {}))

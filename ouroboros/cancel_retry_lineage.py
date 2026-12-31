@@ -1,15 +1,42 @@
-"""Prove reciprocal timeout-retry identity for cancellation and latch recovery."""
+"""Prove cancellation ancestry and reciprocal timeout-retry identity."""
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable
 
 
 class CancelIntentLineageIndeterminate(RuntimeError):
-    """A historical id points through an invalid timeout-retry chain."""
+    """Task lineage cannot be established from its parent or timeout-retry links."""
+
+
+def strict_parent_reader(drive_root):
+    """Legacy parent links, one strict result read per visited task; store contention propagates."""
+    from ouroboros.task_results import load_task_result
+
+    def parent_of(current):
+        if (row := load_task_result(drive_root, current, strict=True)) is None:
+            raise CancelIntentLineageIndeterminate(f"the lineage row of {current} is absent")
+        return str(row.get("parent_task_id") or "").strip()
+
+    return parent_of
+
+
+def first_stop_ancestor(task_id: str, tree_root_id: str, candidates: set[str],
+                        parent_of: Callable[[str], str]) -> str | None:
+    """Match the bound tree root first, then parents up to that root; a missing link must raise in the reader."""
+    ancestor = tree_root_id if tree_root_id != task_id else ""
+    current, seen = task_id, {task_id}
+    while ancestor not in candidates:
+        ancestor = current = parent_of(current)
+        if not ancestor or ancestor == tree_root_id:
+            return None
+        if ancestor in seen:
+            raise CancelIntentLineageIndeterminate(f"the parent chain of {task_id} returns to {ancestor}")
+        seen.add(ancestor)
+    return ancestor
 
 
 # Integrity bound, not a retry policy. Even damaged stored chains cannot scan history.
-_RETRY_LINEAGE_MAX_HOPS = 32
+RETRY_LINEAGE_MAX_HOPS = 32
 
 
 def retry_latch_candidate(status, superseded_by, retry_task_id):
@@ -52,6 +79,27 @@ def retry_root_shape(tid, row):
     )
 
 
+def retry_successor_id(task_id: str, row: dict) -> str:
+    """The agreed forward address of a new-id retry; the successor must still prove its own backlink."""
+    superseded_by = str(row.get("superseded_by") or "").strip()
+    retry_task_id = str(row.get("retry_task_id") or "").strip()
+    if not superseded_by and retry_task_id in ("", task_id):
+        return ""
+    if not superseded_by or superseded_by != retry_task_id:
+        raise CancelIntentLineageIndeterminate(f"timeout retry lineage from {task_id} is not reciprocal")
+    return superseded_by
+
+
+def retry_successor_matches(task_id: str, successor_id: str, successor: dict, logical_root: str) -> bool:
+    """Whether a read successor independently confirms the same physical edge and logical root."""
+    lineage = retry_root_shape(successor_id, successor)
+    return (str(successor.get("supersedes_task_id") or "") == task_id
+            and str(successor.get("original_task_id") or "") == task_id
+            and str(successor.get("timeout_retry_from") or "") == task_id
+            and lineage["is_retry_root_attempt"]
+            and lineage["root_task_id"] == logical_root)
+
+
 def validated_retry_chain(drive_root: Any, task_id: str, *, txn=None, legacy_pair=False) -> tuple[str, set[str]]:
     """Follow reciprocal stored retry links and return the leaf and checked IDs. Same-id retries stay exact.
 
@@ -78,14 +126,11 @@ def validated_retry_chain(drive_root: Any, task_id: str, *, txn=None, legacy_pai
         lineage = retry_root_shape(current_id, current)
         if lineage["root_task_id"] != current_id or not lineage["is_root_task"]:
             raise CancelIntentLineageIndeterminate(f"retry pair does not begin at its logical root: {current_id}")
-    max_hops = 1 if legacy_pair else _RETRY_LINEAGE_MAX_HOPS
+    max_hops = 1 if legacy_pair else RETRY_LINEAGE_MAX_HOPS
     for hop in range(max_hops + 1):
-        superseded_by = str(current.get("superseded_by") or "").strip()
-        retry_task_id = str(current.get("retry_task_id") or "").strip()
-        if not superseded_by and retry_task_id in ("", current_id):
+        superseded_by = retry_successor_id(current_id, current)
+        if not superseded_by:
             return current_id, seen
-        if not superseded_by or superseded_by != retry_task_id:
-            raise CancelIntentLineageIndeterminate(f"timeout retry lineage from {current_id} is not reciprocal")
         if (legacy_pair and not task_result_ended(current)
                 and current["status"] not in {STATUS_INTERRUPTED, STATUS_CANCEL_REQUESTED}):
             raise CancelIntentLineageIndeterminate(f"retry predecessor not ended or latched: {current_id}")
@@ -97,14 +142,7 @@ def validated_retry_chain(drive_root: Any, task_id: str, *, txn=None, legacy_pai
         successor = _read(successor_id)
         if not isinstance(successor, dict):
             raise CancelIntentLineageIndeterminate(f"timeout retry successor {successor_id} has no durable result")
-        lineage = retry_root_shape(successor_id, successor)
-        if (
-            str(successor.get("supersedes_task_id") or "") != current_id
-            or str(successor.get("original_task_id") or "") != current_id
-            or str(successor.get("timeout_retry_from") or "") != current_id
-            or not lineage.get("is_retry_root_attempt")
-            or str(lineage.get("root_task_id") or "") != logical_root
-        ):
+        if not retry_successor_matches(current_id, successor_id, successor, logical_root):
             raise CancelIntentLineageIndeterminate(f"timeout retry lineage {current_id} -> {successor_id} is incomplete")
         seen.add(successor_id)
         current_id, current = successor_id, successor

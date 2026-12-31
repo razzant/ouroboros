@@ -416,11 +416,10 @@ async def current_grant(grant: Grant, rejected: Optional[str] = None, *, min_val
                         required_scope: Optional[str] = None,
                         qualify: Optional[Callable[[Dict[str, Any]], Optional[str]]] = None,
                         on_refresh: Optional[Callable[[Dict[str, Any], str], bool]] = None,
-                        consent: Optional[str] = None) -> Dict[str, Any]:
+                        check: Optional[Callable[[Dict[str, Any]], None]] = None) -> Dict[str, Any]:
     """Read, qualify and optionally refresh once under the account lock. A consent-bound consumer
     supplies its grant check and minimum scopes; its refresh asks only for the already granted scope.
-    ``consent`` (a ``consent_ref``) names the consent a rejected request used: a grant of another consent filed
-    since is refused as ``sign_in_superseded`` before anything is refreshed or written.
+    ``check`` verifies the consumer's observed consent against this same locked read, before any refresh or write.
     ``on_refresh(doc, step)`` lets a consumer mark the document before a refresh leaves (``sent``: True saves it
     first; raising refuses that refresh), lift that mark when the request never left (``unsent``: a ``NOT_SENT``
     failure only) and record the provider's answer with tokens (``renewed``)."""
@@ -432,12 +431,12 @@ async def current_grant(grant: Grant, rejected: Optional[str] = None, *, min_val
         raise ValueError(f"min_valid is 0 to {OAUTH_MIN_VALID_MAX_SEC:g} seconds")
     async with locked(grant):
         doc = load(grant)
+        if check is not None:
+            check(doc)
         minimum = qualify(doc) if qualify is not None and doc else None
         tokens = doc.get("tokens") or {}
         if not tokens.get("access_token"):
             raise grant.refusal((doc.get("sign_in") or {}).get("reason") or "not_signed_in")
-        if consent is not None and consent_ref(doc) != consent:
-            raise grant.refusal("sign_in_superseded")
         wanted = union(minimum, required_scope)
         missing = _note_scope_request(doc, wanted)
         if missing:

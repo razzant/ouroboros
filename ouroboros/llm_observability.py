@@ -98,7 +98,7 @@ def retain_stream(raw, partial, facts, error=None):
 
 def emit_main_call_state(event_queue: Optional[queue.Queue], identity: Tuple[Any, ...],
                         phase: str, activity: Any = None, capture: Any = None, *,
-                        dispatch_evidence: Any = None,
+                        dispatch_evidence: Any = None, unmeasured_state: str = "",
                         processing_last: Any = NO_NEW_ANSWER,
                         response_received_at: str | None = None) -> None:
     """Exact-call lifecycle and display observations; only terminal facts close the idle lease. Once this round's
@@ -112,7 +112,9 @@ def emit_main_call_state(event_queue: Optional[queue.Queue], identity: Tuple[Any
         timed("event_put", emit_cognitive_operation_event, event_queue, task_id=task_id, operation_id=llm_call_id,
               phase=phase, kind="llm", task_attempt=task_attempt, execution_id=execution_id, round_id=round_id)
     fact = attempt_fact(capture, str(round_id or ""))  # ``dispatched``: the ledger's own dispatch, while it waits
-    if event_queue is None or (phase == "observed" and not isinstance(activity, dict)) or (phase == "dispatched" and not fact):
+    if event_queue is None or (phase == "observed" and not isinstance(activity, dict)):
+        return
+    if phase == "dispatched" and not fact and not unmeasured_state:
         return
     try:
         timed("event_put", event_queue.put, {
@@ -123,6 +125,7 @@ def emit_main_call_state(event_queue: Optional[queue.Queue], identity: Tuple[Any
             **({"model_activity": activity} if phase == "observed" else {}),
             **({"dispatch_evidence": dispatch_evidence} if phase == "observed" and dispatch_evidence else {}),
             **({"context_attempt": fact} if fact else {}),
+            **({"unmeasured_ledger_state": unmeasured_state} if unmeasured_state else {}),
             **({"processing_last": processing_last} if terminal and processing_last is not NO_NEW_ANSWER else {}),
             **({"response_received_at": response_received_at} if terminal and response_received_at is not None else {}),
         })
@@ -202,6 +205,28 @@ def solve_send_mark(usage: Dict[str, Any], event_queue: Optional[queue.Queue], t
 def emit_main_live_log(event_queue: Optional[queue.Queue], payload: Dict[str, Any], *, now: Callable[[], str]) -> None:
     """Send a Main round's live log frame with the caller's observation clock."""
     timed("event_put", emit_log_event, event_queue, {"ts": now(), **payload}, log_label="LLM live")
+
+
+def emit_empty_response(
+    event_type: str, *, event_queue: Optional[queue.Queue], drive_logs: pathlib.Path,
+    base: Dict[str, Any], task_type: str, details: Dict[str, Any], now: Callable[[], str],
+) -> None:
+    """Emit the live log + durable event for an empty/incomplete LLM response.
+
+    ``details`` carries the durable-event-only payload: content, tool_calls,
+    request_ref, response_ref.
+    """
+    content = details.get("content")
+    tool_calls = details.get("tool_calls")
+    emit_main_live_log(event_queue, {"type": event_type, "task_type": task_type, **base}, now=now)
+    append_jsonl(drive_logs / "events.jsonl", {
+        "ts": now(), "type": event_type,
+        **base,
+        "raw_content": repr(content)[:500] if content else None,
+        "raw_tool_calls": repr(tool_calls)[:500] if tool_calls else None,
+        "request_ref": (details.get("request_ref") or {}).get("manifest_ref"),
+        "response_ref": (details.get("response_ref") or {}).get("manifest_ref"),
+    })
 
 
 def emit_main_round_finished(
@@ -299,23 +324,23 @@ def round_receipt() -> Dict[str, Any]:
            if rusage else {})}}
 
 
-def retain_cancelled_response(request, response, capture, *, control_reason: str = "caller_cancelled") -> dict:
-    """Keep a received physical response before cancellation unwinds its caller.
+def retain_abandoned_response(request, response, capture) -> dict:
+    """Keep a received physical response whose caller an owner Pause already released.
 
     Reuse private CAS and the ordinary call reader. This records the provider
-    object (model_dump for SDK responses), not a completed task/review verdict.
+    object (an SDK's or an HTTP response as its body), not a completed task/review verdict.
     Native transports continue to own any original wire-byte receipt separately.
     """
     from dataclasses import asdict
+    from ouroboros._usage_response import _plain
 
-    body = response.model_dump() if hasattr(response, "model_dump") else response
     return persist_call(
         request.drive_root, task_id=request.task_id or "llm",
         call_id=f"physical_{capture.attempt_id}_response", call_type="physical_response",
-        payload={"response": body, "physical_attempt_capture": asdict(capture)}, keep_raw=True,
+        payload={"response": _plain(response), "physical_attempt_capture": asdict(capture)}, keep_raw=True,
         manifest={"attempt_id": capture.attempt_id, "model": capture.model,
                   "provider": capture.provider, "state": capture.state,
-                  "status": "received", "control_reason": control_reason},
+                  "status": "received", "control_reason": "owner_pause_abandoned"},
     )
 
 
@@ -333,6 +358,7 @@ class SendRefusals:
         self._returned: Dict[str, bool] = {}
         self._refused: Dict[str, Dict[str, Any]] = {}
         self._non_delivery: Dict[str, str] = {}
+        self._released: set[str] = set()
         self._unended: set[str] = set()
         self._api_key_body = None
         self._seen: set = set()
@@ -356,11 +382,21 @@ class SendRefusals:
         except Exception:
             logging.getLogger(__name__).debug("Could not read prepared refused sends", exc_info=True)
 
-    def dispatch_observer(self, identity: Tuple[Any, ...], seen: set):
-        """Capture this send's attempt IDs and publish its dispatch facts in observation order."""
+    def dispatch_observer(self, identity: Tuple[Any, ...], seen: set, *, helper: bool = False):
+        """Capture this send's attempt IDs and publish its dispatch facts in observation order. A helper's send inside
+        the call (the image caption of a reprepared route) goes with this tracker unbound: ``seen`` keeps its ID for
+        the call's resend decisions, and nothing else counts or publishes it as a send of Main's."""
+        from ouroboros.transcript_prefix import count_dispatch
+        from ouroboros.transport_custody import physical_attempt_tracker
+
         def observed(capture):
             seen.add(capture.attempt_id)
-            emit_main_call_state(self.event_queue, identity, "dispatched", capture=capture)
+            if physical_attempt_tracker() is not self:
+                return
+            count_dispatch(self.usage, capture)  # before event delivery: only a sole send measures a history change
+            # A route without a fit plan still has a ledger mark. Report it to the parent without inventing a context.
+            state = capture.state if helper and capture.attempt_id and capture.physical_context is None else ""
+            emit_main_call_state(self.event_queue, identity, "dispatched", capture=capture, unmeasured_state=state)
             self.dispatched(capture)
 
         return observed
@@ -389,6 +425,12 @@ class SendRefusals:
         except Exception:
             logging.getLogger(__name__).warning("Could not read a refused send's counts", exc_info=True)
 
+    def has_unreleased_attempt(self, error: Any, observed: set) -> bool:
+        """A released final repair says nothing about the call's other physical sends."""
+        with self._lock:
+            return not self._released.issuperset(observed) or not self._released.issuperset(
+                getattr(error, "ledger_attempt_ids", ()) or ())
+
     def all_not_delivered(self, error: Any, observed: set, prior: Any) -> bool:
         """Require an operation-matched release for every ledger ID in this call, not just its last capture."""
         last = getattr(getattr(error, "physical_attempt_capture", None), "attempt_id", None)
@@ -407,6 +449,8 @@ class SendRefusals:
         abandoned = getattr(error, "receiver_abandoned", False)
         with self._lock:
             delivered = self._delivered.pop(attempt_id, None)
+            if capture.state == "released" and not abandoned:
+                self._released.add(attempt_id)
             # Proven unsent, or cut for a turn the owner awaits with no answer: the notice goes with the next send.
             if (delivered and (capture.state == "released" or isinstance(error, YieldedToOwnerTurn))
                     and not self._closed and attempt_id not in self._abandoned):
@@ -450,7 +494,7 @@ class SendRefusals:
 
     def api_key_refusal(self, *, error=None, usage=None):
         """Do not wait over an older unended operation, or bind an earlier returned body to a later failed send.
-        A returned body reads as its own send's target names it: the compatible lane marks a QwenCloud row's."""
+        A returned body can name a key refusal or a membership window, bound to the actual send's captured profile."""
         with self._lock:
             if self._unended:
                 return None
@@ -491,6 +535,7 @@ class SendRefusals:
     def close(self, error: Any, usage: Dict[str, Any], *, refused_body_ids=()) -> Optional[Dict[str, Any]]:
         """Close the receiver; yield only the comparison its existing event can own, and tell every observed one."""
         from ouroboros.context_view_facts import REFUSED_SENDS_KEY
+        from ouroboros.claudexor_model_source import REPLY_LOST
         from ouroboros.transport_custody import _capture_on_chain
 
         with self._lock:
@@ -500,6 +545,8 @@ class SendRefusals:
                 own = None
             refused, self._refused, self._closed = self._refused, {}, True
         final = refused.pop(own, None) if own else None
+        # A lost whole reply that was asked for again says nothing of its request's size; only one that ends the call does.
+        refused = {at: row for at, row in refused.items() if row.get("notes") != [REPLY_LOST]}
         for counts in refused.values():
             self._log(counts)
         if told := [*refused.values(), *([final] if final else [])]:
@@ -702,6 +749,26 @@ def _remember_llm_call(
     usage.setdefault("llm_call_refs", []).append(call_meta)
 
 
+def answered_on_auto(work: Any, target: Dict[str, Any], role: Any) -> Dict[str, Any]:
+    """The latest usable stateless Auto reply can suggest a profile, never a recipient identity.
+
+    A Resume restores the call row. Compare the requested selector (aliases included), not the provider's
+    model spelling. A repointed remote connection no longer names the engine that answered.
+    """
+    usage = getattr(work, "_accumulated_usage", None)
+    call = usage.get("_last_llm_call_meta") if isinstance(usage, dict) else None
+    route = call.get("observed_route") if isinstance(call, dict) else None
+    task, selector = getattr(work, "task_id", ""), target.get("usage_model")
+    engine = target.get("_density_engine") if target.get("connection") else "owned"
+    if (not isinstance(route, dict) or not task or not role or not selector or not engine
+            or call.get("stateless_auto") != [task, role, engine] or call.get("usable_reply") is not True
+            or call.get("failure_code") or call.get("requested_profile") != "" or call.get("provider") != "claudexor"
+            or call.get("resolved_model") != selector or route.get("source") != target.get("source")):
+        return {}
+    profile = route.get("credentialProfileId")
+    return {"credentialProfileId": profile} if isinstance(profile, str) and profile.strip() else {}
+
+
 def _without_working_fold_holds(messages: Any) -> Any:
     """Working native protections and source addresses are neither sent content nor exposure witnesses."""
     from ouroboros.context_budget import NATIVE_TOOL_FOLD_HOLD_KEY, NATIVE_VISIBLE_SOURCE_KEY
@@ -768,7 +835,7 @@ def failed_call_last(error: BaseException, accumulated_usage: Dict[str, Any]) ->
     before it broke. The last is a display fact even when the bill remains unresolved."""
     from ouroboros._usage_response import UnusableReplyError, chat_usage_receipt, processing_receipt
     from ouroboros.lead_fact import PROCESSING_LAST_KEY
-    from ouroboros.transport_custody import _capture_on_chain, answer_on_chain, transport_exception_cause
+    from ouroboros.transport_custody import _capture_on_chain, answer_on_chain
     from ouroboros.usage_accounting import PhysicalAttemptCapture
 
     usage, replied, seen, current = None, False, set(), error
@@ -785,7 +852,7 @@ def failed_call_last(error: BaseException, accumulated_usage: Dict[str, Any]) ->
             usage = own if kept or not isinstance(settled, dict) else {"processing": settled}
         if sent and not stated and (stream := chat_usage_receipt(current)) and stream.attempt_id == sent:
             stated = stream.tiers.words()
-        current = transport_exception_cause(current)
+        current = current.__cause__
     receipt = (usage or {}).get("processing")
     if not isinstance(receipt, dict) and stated and isinstance(capture, PhysicalAttemptCapture):
         receipt = processing_receipt(capture.provider, {}, requested=capture.processing_preference,
@@ -809,9 +876,11 @@ def record_main_response(
     """Persist the Main call's response projection and append its call metadata to ``accumulated_usage``, its
     processing receipt too (``lead_fact.PROCESSING_LAST_KEY``: the newest own one, an ended card's Details)."""
     from ouroboros.lead_fact import PROCESSING_LAST_KEY
+    from ouroboros.model_slots import ACCELERATED_TIERS
     from ouroboros.transport_custody import attempt_end_known
 
     accumulated_usage[PROCESSING_LAST_KEY] = usage.get("processing")
+    recipient = usage.pop("_media_recipient", None)  # whom a Claudexor reply's originals reached: this call's fact only
     response_ref = persist(
         drive_root,
         task_id=task_id,
@@ -833,6 +902,9 @@ def record_main_response(
     attempt_id = (usage.get("ledger_attempt_ids") or [None])[-1]
     bound = physical is not None and physical.attempt_id == attempt_id
     wire: Dict[str, Any] = {"reply_returned": True}  # saving the artifact is not the observation
+    source = usage.get("claudexor") or {}
+    if source.get("stateless_completed") and not source.get("problem") and source.get("auto_engine"):
+        wire["stateless_auto"] = [task_id, source.get("model_role"), source["auto_engine"]]
     if bound:
         wire.update(attempt_custody_state=physical.state, attempt_end_known=attempt_end_known(physical, None))
     if isinstance(body_error := usage.get("provider_error"), dict) and body_error:
@@ -843,6 +915,12 @@ def record_main_response(
             wire["provider_code"] = typed.strip().lower()
         if type(code) is int:
             wire["provider_body_status_code"] = code  # the body's code, never the HTTP envelope's status
+        if bound and body_error.get("kind") == "quota_exhausted" and getattr(physical, "refused_key", ""):
+            wire["refused_key"] = physical.refused_key
+        from ouroboros.provider_connections import connection_account_matches
+
+        if bound and connection_account_matches(revision := getattr(physical, "connection_revision", ""), model, bool(use_local)):
+            wire["refused_revision"] = revision  # a repaired key is another binding for this round's refusal hold
     _remember_llm_call(
         accumulated_usage,
         call_ids={
@@ -855,7 +933,12 @@ def record_main_response(
                 "dispatch_account": getattr(physical.physical_context, "dispatch_account", ""),
                 **({"processing_preference": physical.processing_preference}
                    if hasattr(physical, "processing_preference") else {}),
+                **({"processing_account": payer}  # who paid for this acceleration: a letter's return asks only there
+                   if getattr(physical, "processing_preference", "") in ACCELERATED_TIERS
+                   and (payer := getattr(physical.physical_context, "processing_account", "")) else {}),
             } if bound and physical.state == "settled" else {}),
+            **({"media_recipient": dict(recipient)}  # the settled physical reply's own receipt (``accepted_recipient``)
+               if bound and physical.state == "settled" and isinstance(recipient, dict) and recipient.get("key") else {}),
             **wire,
         },
         model=model, display_model=display_model, provider=provider,

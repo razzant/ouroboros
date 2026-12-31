@@ -458,7 +458,7 @@ def test_a_blocked_review_never_queues_an_automatic_repair(monkeypatch, tmp_path
     monkeypatch.setattr("supervisor.message_bus.get_bridge", lambda: SimpleNamespace(
         ui_send=lambda *a, **k: sent.append(a), broadcast=lambda *a, **k: sent.append(a)))
     blocked = SimpleNamespace(
-        ok=True, sanitized_name="demo", error="", target_dir=None, summary=None, archive=None, adapter=None,
+        ok=True, sanitized_name="demo", error="", error_code="", target_dir=None, summary=None, archive=None, adapter=None,
         review_status="blockers", review_findings=[{"verdict": "FAIL"}], review_error="", deps_status="",
         deps_error="", deps_fingerprint={}, provenance={})
     monkeypatch.setattr(marketplace_api, "install_skill", lambda *a, **k: blocked)

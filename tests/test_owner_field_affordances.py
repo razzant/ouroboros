@@ -65,7 +65,7 @@ def _no_effects(monkeypatch):
 
     monkeypatch.setattr(control_routing, "uuid", SimpleNamespace(uuid4=reached))
     monkeypatch.setattr(control_routing, "_promotion_pool_disabled_from_snapshot", reached)
-    monkeypatch.setattr(control_routing, "_emit_and_wait_for_routing", reached)
+    monkeypatch.setattr(control_routing, "send_act", reached)
 
 
 UNNAMED = [{}, {"title": ""}, {"title": "   \n\t"}, {"title": "**"}, {"title": '""'}]
@@ -102,7 +102,7 @@ def test_the_registered_tool_requires_a_name_and_refuses_an_unnamed_call(tmp_pat
     assert parameters["required"] == ["objective", "title"]
     title = parameters["properties"]["title"]
     assert "default" not in title and "If omitted" not in title["description"]
-    assert "owner sees on its card" in title["description"]
+    assert "my human sees on its card" in title["description"]
     args = {"objective": "Work order: audit chat rows."}
     assert list(Draft7Validator(parameters).iter_errors(args))
 
@@ -118,11 +118,9 @@ def test_a_named_promote_is_admitted_under_its_name_and_a_queued_untitled_event_
     import supervisor.workers as workers
     from ouroboros.tools.control import _start_task
 
-    monkeypatch.setattr("ouroboros.tools.control_events._wait_for_promotion_admission",
-                        lambda *_a, **_k: {"status": "scheduled", "effective_project_id": ""})
     ctx = SimpleNamespace(pending_events=[], event_queue=None, current_chat_id=1, drive_root=tmp_path)
     objective = "Work order: audit chat rows.\nRead every producer first."
-    assert _start_task(ctx, objective, title="Chat row audit", workspace="none").startswith("OK: task")
+    assert _start_task(ctx, objective, title="Chat row audit", workspace="none").startswith("Queued to start: separate task")
     [event] = ctx.pending_events
     assert event["title"] == "Chat row audit" and event["objective"] == objective
 
@@ -144,4 +142,4 @@ def test_the_descriptions_name_the_reader_without_changing_the_shapes():
 
     finish = _tool_schema(control, "finish_task")["parameters"]
     assert finish["required"] == ["action"]
-    assert "The owner reads it on the task row" in finish["properties"]["rationale"]["description"]
+    assert "My human sees it on the task row" in finish["properties"]["rationale"]["description"]

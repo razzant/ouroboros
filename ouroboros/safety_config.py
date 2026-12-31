@@ -48,7 +48,9 @@ def _resolved_safety_configuration(values: dict) -> tuple:
     if not account:
         saved_accounts, _ = normalize_model_role_options(MODEL_ACCOUNTS_KEY, values.get(MODEL_ACCOUNTS_KEY))
         account = saved_accounts.get("safety", "")
-    options = (account, option(MODEL_CONTEXT_WINDOWS_KEY), option(MODEL_PROCESSING_PREFERENCES_KEY))
+    # Compare this document's tier, including inherited Fast. It stays owner-controlled even when a send withholds it.
+    tier = model_role_option(MODEL_PROCESSING_PREFERENCES_KEY, "safety", settings=values)
+    options = (account, option(MODEL_CONTEXT_WINDOWS_KEY), tier)
     recheck = _resolved_recheck_signature(values)
     return (model, local, options, recheck,
             normalize_safety_mode(values["OUROBOROS_SAFETY_MODE"]),
@@ -56,12 +58,29 @@ def _resolved_safety_configuration(values: dict) -> tuple:
             str(values.get("OUROBOROS_SAFETY_OWNER_RULES") or ""))
 
 
+def _fast_row(values: dict) -> str:
+    """The role whose row asks this checker for Fast or Ultrafast, or "" on a portable tier."""
+    from ouroboros.model_slots import ACCELERATED_TIERS, MODEL_PROCESSING_PREFERENCES_KEY, model_role_option_with_owner
+
+    tier, row = model_role_option_with_owner(MODEL_PROCESSING_PREFERENCES_KEY, "safety", settings=values)
+    return row if tier in ACCELERATED_TIERS else ""
+
+
+def _same_checker(before: dict, after: dict) -> bool:
+    """One checker whose Fast is asked by one row: another row's was chosen for a payer of its own. Naming the model
+    it already follows gives it its own row. Only Keep carries a proven payer there (``carried_role_fast``)."""
+    if _resolved_safety_configuration(before) != _resolved_safety_configuration(after):
+        return False
+    old, new, own = _fast_row(before), _fast_row(after), "OUROBOROS_MODEL_SAFETY"
+    return old == new or (new == "safety" and not before.get(own) and bool(after.get(own)))
+
+
 def _resolved_recheck_signature(values: Mapping) -> tuple:
     """Stable signature of the resolved optional second checker for owner-write comparison, covering deployment policy,
     dedicated top-level Safety recheck keys, and any legacy subagent mark with its effective placement eligibility."""
     from ouroboros.configured_subagents import parse_configured_subagents
     from ouroboros.deployment_policy import checker
-    from ouroboros.remote_placement import second_check_refusal
+    from ouroboros.remote_placement import agent_catalog_view, second_check_refusal
 
     if (managed := checker()) is not None:
         return ("deployment_policy", managed.routes())
@@ -69,7 +88,8 @@ def _resolved_recheck_signature(values: Mapping) -> tuple:
     legacy = ()
     if raw := values.get("OUROBOROS_SUBAGENTS"):
         try:
-            catalog = parse_configured_subagents(raw)
+            # An empty tier paired with a saved choice represents Fast. Clearing it changes the checker too.
+            catalog = parse_configured_subagents(agent_catalog_view(values)["OUROBOROS_SUBAGENTS"])
             legacy = tuple((row.subagent_id, row.route, row.effort, row.processing_preference,
                             row.enabled, catalog.enabled, second_check_refusal(row, values))
                            for row in catalog.items if row.rechecks_flags)
@@ -99,26 +119,33 @@ def safety_configuration_requires_owner(previous: dict, settings: dict, *, befor
     leaves as it was read (an operator's variable) is effective state on both sides,
     never replaced by a proposal it did not take.
     """
+    from ouroboros.model_slots import (MODEL_PROCESSING_PREFERENCES_KEY as tiers, _configured_option_route,
+                                       normalize_model_role_options, retained_processing_pair)
+    from ouroboros.provider_models import same_payment_source
     from ouroboros.server_runtime import provider_slot_proposals
+    from ouroboros.settings_launch_inputs import merge_role_map
 
     proposed = {**previous, **settings}
     values_after = _safety_values(proposed if after is None else after)
-    resolved_after = _resolved_safety_configuration(values_after)
     expected = _safety_values(previous if before is None else before)
-    if _resolved_safety_configuration(expected) == resolved_after:
+    if _same_checker(expected, values_after):
         return False
     proposals = provider_slot_proposals(_proposal_input(previous, settings, proposed, before, after))
-    taken = {}
+    taken, starts = {}, {role: _configured_option_route(role, expected) for role in ("main", "light")}
     for key in ("OUROBOROS_MODEL", "OUROBOROS_MODEL_LIGHT"):
         if key not in previous and key not in settings and expected[key] != values_after[key]:
             expected[key] = taken[key] = proposals[key]
-    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers, retained_processing_pair
     if taken and retained_processing_pair(previous):  # a kept old tier fills a role such a proposal makes its own
         from ouroboros import config
         integrity = config._settings_integrity  # read as the saved routes' map is: with launch inputs, no mirror
         with integrity.settings_read_environ(integrity.skill_environ()):
             expected[tiers] = config.settings_of_document({**previous, **taken})[tiers]
-    return _resolved_safety_configuration(expected) != resolved_after
+    if taken:  # and a role it takes to another payer leaves its Fast behind (``remote_recipients._clear_carried_fast``)
+        old, new = (normalize_model_role_options(tiers, view.get(tiers))[0] for view in (expected, values_after))
+        expected[tiers] = merge_role_map(tiers, expected.get(tiers), {
+            role: "" for role, start in starts.items() if old.get(role) == "fast" and not new.get(role)
+            and not same_payment_source(start, _configured_option_route(role, values_after))})
+    return not _same_checker(expected, values_after)
 
 
 def _proposal_input(previous: dict, settings: dict, proposed: dict, before: dict | None, after: dict | None) -> dict:
@@ -149,8 +176,9 @@ def _guard_safety_configuration(settings: dict, *, stored: dict | None, owner_wr
     # A copy: the retirement below must not take the old tier out of the pre-image the rooms' seed reads afterwards.
     previous = normalize_consciousness_safety(dict(stored or {}))
     from ouroboros.model_slots import (MODEL_ACCOUNTS_KEY as accounts, MODEL_CONTEXT_WINDOWS_KEY as windows,
-                                       MODEL_PROCESSING_PREFERENCES_KEY as tiers,
-                                       migrate_retired_processing_preference, retained_processing_pair)
+                                       MODEL_PROCESSING_PREFERENCES_KEY as tiers, ProfileUltrafast, launch_fast_roles,
+                                       migrate_retired_processing_preference, retained_processing_pair, withheld_role_fast)
+    from ouroboros.provider_connections import recorded_role_fast, settings_snapshot
     from ouroboros.settings_defaults import SETTINGS_DEFAULTS
     from ouroboros.settings_launch_inputs import has_role_map_layer, without_unset
     integrity = cfg._settings_integrity
@@ -175,6 +203,16 @@ def _guard_safety_configuration(settings: dict, *, stored: dict | None, owner_wr
                 before[key] = previous.get(key, SETTINGS_DEFAULTS[key])
                 after[key] = levels[key].get("next_task", before[key]) if key in removed else landed.get(key, before[key])
             refused = safety_configuration_requires_owner(previous, landed, before=before, after=after)
+            # The same row unset must not turn its saved, unconfirmed Fast into the launch map's, which needs no choice.
+            if not refused and (row := _fast_row(_safety_values(after))) in launch_fast_roles(landed, environ):
+                stamp = settings_snapshot()
+                refused = row in withheld_role_fast(_safety_values(before), previous, stamp, recorded_role_fast(stamp))
+            elif (not refused and _fast_row(_safety_values(after)) == "main"
+                    and launch_fast_roles(landed, environ, tier="ultrafast")
+                    and not launch_fast_roles(previous, environ, tier="ultrafast")):
+                stamp = settings_snapshot()
+                expected = ProfileUltrafast.proof(_safety_values(before), snapshot=stamp, document=previous, environ=environ)
+                refused = not expected or expected != recorded_role_fast(stamp).get("main")
     else:
         settings = dict(settings)
         for document in (previous, settings):
@@ -208,7 +246,7 @@ def normalize_consciousness_safety(raw: dict) -> dict:
 
 
 def _migrate_consciousness_safety(raw: dict, *, lock_held: bool) -> dict:
-    """Persist the upgrade once, on an existing document under its settings lock.
+    """Persist only the raw Safety upgrade, keeping the stored tier encoding.
 
     An absent document is fresh; a pinned child snapshot is read-only. Neither
     is rewritten. Unlike raw reads, this upgrade also persists full when both fields
@@ -217,7 +255,10 @@ def _migrate_consciousness_safety(raw: dict, *, lock_held: bool) -> dict:
     from ouroboros import config as cfg
     from ouroboros.settings_integrity import SETTINGS_INTEGRITY_ENV
 
-    if not lock_held or (seed := _own_life_upgrade_seed(raw, pinned=bool(os.environ.get(SETTINGS_INTEGRITY_ENV)))) is None:
+    if not lock_held or os.environ.get(SETTINGS_INTEGRITY_ENV):
+        return raw
+    seed = _own_life_upgrade_seed(raw, pinned=False)
+    if seed is None:
         return raw
     from ouroboros.utils import append_jsonl, utc_now_iso, write_text_atomic
 
@@ -226,7 +267,7 @@ def _migrate_consciousness_safety(raw: dict, *, lock_held: bool) -> dict:
     migrated = {**raw, key: seed}
     try:
         with cfg._settings_integrity.settings_publication_boundary(cfg.DATA_DIR):
-            write_text_atomic(cfg.SETTINGS_PATH, cfg.serialize_settings(migrated))
+            write_text_atomic(cfg.SETTINGS_PATH, cfg.serialize_settings(migrated, preserve_tier_encoding=True), fsync=True)
     except cfg._settings_integrity.SettingsPublicationRefused:
         # A proven unfinished Reset or an unproved profile: persist nothing and take no
         # post-save action (no event); the upgrade retries on the next locked load.

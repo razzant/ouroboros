@@ -1,6 +1,7 @@
 // Editable suggestions shared by the product's model editors. The input is
 // the draft authority; catalogs enrich its list and never assign a value.
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
+import { fmt } from './i18n.js';
 import { bindOptionPress, bindPopoverPosition } from './ui_interactions.js';
 import { bindScrollFade, revealPastFade } from './scroll_fade.js';
 import { bindModelProgramFooter } from './model_program.js';
@@ -28,15 +29,19 @@ export function matchingModelOptions(items, query) {
         || value.toLocaleLowerCase().includes(search) || label.toLocaleLowerCase().includes(search)));
 }
 
-function optionLabel({ value, label, meta }) {
-    return meta ? `<span class="ui-model-option-name">${escapeHtml(label || value)}</span> <span class="ui-model-option-meta" data-i18n-skip>${escapeHtml(meta)}</span>`
-        : escapeHtml(label || value);
+// An option names a model or a host: it is shown as written (`data-i18n-authored` on its row), so the page's note beside a
+// name is said here. The one without a value ("Engine default model") is the page's own words.
+const SHIPPED = ' (shipped list)';
+const optionName = ({ value, label }) => (label?.endsWith(SHIPPED) ? fmt(`{model}${SHIPPED}`, { model: label.slice(0, -SHIPPED.length) }) : label || value);
+function optionLabel(item) {
+    return item.meta ? `<span class="ui-model-option-name">${escapeHtml(optionName(item))}</span> <span class="ui-model-option-meta" data-i18n-skip>${escapeHtml(item.meta)}</span>`
+        : escapeHtml(optionName(item));
 }
 
 function optionsHtml(items, listId) {
     return modelOptions(items).map((item, index) =>
         `<div class="ui-model-option${item.meta ? ' ui-model-option-priced' : ''}" role="option" id="${escapeHtml(listId)}-${index}"
-            data-model-value="${escapeHtml(item.value)}"${item.selectionValue ? ` data-model-selection-value="${escapeHtml(item.selectionValue)}"` : ''}${item.custom ? ' data-model-custom-option' : ''} aria-selected="false">${optionLabel(item)}</div>`).join('');
+            data-model-value="${escapeHtml(item.value)}"${item.selectionValue ? ` data-model-selection-value="${escapeHtml(item.selectionValue)}"` : ''}${item.custom ? ' data-model-custom-option' : ''}${item.value ? ' data-i18n-authored' : ''} aria-selected="false">${optionLabel(item)}</div>`).join('');
 }
 
 export function modelChooserHtml(attrs, value, listId, items = [], { placeholder = 'Choose a model', labelUnlisted = true, programs = [] } = {}) {
@@ -135,6 +140,7 @@ export function bindModelChooser(input) {
                 const node = doc.createElement('div');
                 node.id = `${list.id}-${nextOption++}`;
                 node.dataset.modelValue = item.value;
+                if (item.value) node.dataset.i18nAuthored = '';
                 node.setAttribute('role', 'option');
                 record = { node };
                 rowNodes.set(item.value, record);

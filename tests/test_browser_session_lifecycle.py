@@ -23,6 +23,7 @@ from ouroboros import browser_policy, owner_pause, store
 from ouroboros.tools import browser, browser_session
 from ouroboros.tools.registry import BrowserState, ToolContext
 from tests._browser_fakes import close_generations, coro, install_async_api, wait_event
+from tests._safety_fixtures import offline_safety_model_reply  # noqa: F401 - pytest fixture
 
 _PROBE = contextvars.ContextVar("browser_session_probe", default="unset")
 
@@ -130,7 +131,7 @@ def test_a_command_sees_a_copy_of_its_callers_context_and_the_session_start_sees
         assert owner.close() is True
 
 
-def test_the_bridge_refuses_its_own_loop_and_a_dead_loop_at_once():
+def test_the_bridge_refuses_its_own_loop_and_a_dead_loop_at_once(caplog):
     owner = browser_session.BrowserOwner()
 
     async def wait_on_itself():
@@ -168,6 +169,62 @@ def test_the_bridge_refuses_its_own_loop_and_a_dead_loop_at_once():
     caller.start()
     caller.join(10)
     assert isinstance(heard["run"], browser_session.BrowserSessionClosed) and heard["close"] is False, heard
+    warnings = _session_warnings(caplog)
+    assert len(warnings) == 1 and "already ended" in warnings[0], warnings
+
+
+def _session_warnings(caplog):
+    return [r.getMessage() for r in caplog.records
+            if r.name == browser_session.log.name and r.levelno >= logging.WARNING]
+
+
+@pytest.mark.parametrize("pending, busy", [(0, False), (1, False), (0, True), (2, True)])
+def test_first_close_warns_once_for_all_unfinished_work(monkeypatch, caplog, pending, busy):
+    owner = browser_session.BrowserOwner()
+    owner.run(asyncio.sleep(0))
+    release = threading.Event()
+    tasks = []
+
+    async def resist_cancellation(ended):
+        try:
+            await _never()
+        except asyncio.CancelledError:
+            await ended.wait()
+
+    async def closing():
+        # These callbacks run after shutdown has returned its result, before the loop stops.
+        shutdown = asyncio.current_task()
+        if pending:
+            ended = asyncio.Event()
+            for _ in range(pending):
+                tasks.append(asyncio.create_task(resist_cancellation(ended)))
+            await asyncio.sleep(0)  # start the tasks before cancellation
+            shutdown.add_done_callback(lambda _: ended.set())
+        if busy:
+            shutdown.add_done_callback(lambda _: release.wait(30))
+        return True
+
+    if pending:
+        monkeypatch.setattr(browser_session, "_CANCEL_WAIT_SEC", 0.05)
+    if busy:
+        monkeypatch.setattr(browser_session, "_CLOSE_STEP_SEC", 0.05)
+    try:
+        for _ in range(2):
+            assert owner.close(closing) is (not pending and not busy)
+    finally:
+        release.set()
+        owner._thread.join(10)
+        assert not owner._thread.is_alive()
+        owner._loop.close()  # not closed by the owner if the thread outlived the join
+    assert all(task.done() for task in tasks)
+    warnings = _session_warnings(caplog)
+    assert len(warnings) == int(pending > 0 or busy), warnings
+    if warnings:
+        _, marker, count = warnings[0].partition("pending after cancellation: ")
+        assert bool(marker) == bool(pending)
+        if pending:
+            assert int(count.split(";")[0]) == pending
+        assert ("loop thread did not stop" in warnings[0]) is busy
 
 
 def test_closing_settles_a_hung_command_and_a_concurrent_close_reports_the_first():
@@ -253,7 +310,7 @@ async def _never():
     ("slow", None, False),  # without a driver every handle present must close
     ("already gone", None, True),
 ])
-def test_a_close_is_confirmed_by_its_driver_stop(monkeypatch, context_close, driver_stop, confirmed):
+def test_a_close_is_confirmed_by_its_driver_stop(monkeypatch, caplog, context_close, driver_stop, confirmed):
     monkeypatch.setattr(browser_session, "_CLOSE_STEP_SEC", 0.2)
     generation = BrowserState()
     browser_session.owner_of(generation).run(asyncio.sleep(0))
@@ -277,6 +334,9 @@ def test_a_close_is_confirmed_by_its_driver_stop(monkeypatch, context_close, dri
     assert calls == ["context"] + (["driver"] if driver_stop else [])  # each later step runs whatever came before
     assert getattr(generation, "_cleanup_done", False) is confirmed  # unconfirmed: it stays counted
     assert not loop_thread.is_alive() and generation._browser_context is None and generation.pw_instance is None
+    if not confirmed:
+        warnings = _session_warnings(caplog)
+        assert len(warnings) == 1 and "did not close" in warnings[0], warnings
 
 
 def test_concurrent_closes_elect_one_that_closes_what_the_generation_holds(monkeypatch):
@@ -915,6 +975,7 @@ class _Arrivals:
     def __init__(self, data_root):
         import contextlib
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
         from ouroboros.server_entrypoint import bound_service_socket
 
         log, lock, gates = [], threading.Lock(), {}
@@ -958,7 +1019,6 @@ class _Arrivals:
                 self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 return self._answer(b'{"synthetic": true}')
 
-        ThreadingHTTPServer.daemon_threads = True
         self._stack = contextlib.ExitStack()
         self.log, self._lock, self._gate, self._gates = log, lock, gate, gates
         plain = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -1006,18 +1066,17 @@ class _Arrivals:
 class _Lane:
     """The production stateful path: the registry, its bound submit wrapper and one sticky worker."""
 
-    def __init__(self, data_root, ctx=None):
+    def __init__(self, ctx):
         from ouroboros import loop_tool_execution as execution
         from ouroboros.tools.registry import ToolRegistry
 
         self.execution = execution
-        self.registry = ToolRegistry(repo_dir=data_root.parent, drive_root=data_root)
-        if ctx is not None:
-            self.registry.set_context(ctx)
-        self.ctx = self.registry._ctx
+        self.registry = ToolRegistry(repo_dir=ctx.repo_dir, drive_root=ctx.drive_root)
+        self.registry.set_context(ctx)
+        self.ctx = ctx
         self.ctx.task_id = self.ctx.root_task_id = "root"
         self.ctx.messages = []
-        self.logs = data_root / "logs"
+        self.logs = ctx.drive_root / "logs"
         self.logs.mkdir(exist_ok=True)
         self.executor = execution.StatefulToolExecutor()
         self.calls = 0
@@ -1031,6 +1090,15 @@ class _Lane:
                                                    stateful_executor=self.executor)
         return row["tool_result"]
 
+    def observe(self, name, args):
+        """These reads must yield a payload and the session's notes before either is inspected."""
+        result = self.call(name, args)
+        if name == "browse_page":
+            _expected(args.get("engine", "chromium"), result.text)
+        assert result.status == "ok" and result.code == "OK", result
+        assert result.producer_text is not None and result.host_annotations, result
+        return result
+
     def close(self):
         try:
             self.executor.submit(browser.cleanup_browser, self.ctx).result(30)
@@ -1039,20 +1107,22 @@ class _Lane:
 
 
 @pytest.fixture
-def lane(task_ctx, monkeypatch):
-    import ouroboros.safety as safety
-
-    pytest.importorskip("playwright.async_api", reason="Playwright is not installed")
-    monkeypatch.setattr(safety, "check_safety", lambda *_a, **_k: (True, ""))
+def lane(task_ctx, safety_model_reply, monkeypatch):
+    # Full selects and holds the page's actual document. Only the model reply is offline.
+    monkeypatch.setenv("OUROBOROS_SAFETY_MODE", "full")
+    if os.environ.get("OUROBOROS_EXPECT_BROWSER_ENGINES"):
+        import playwright.async_api  # noqa: F401 - a required SDK must be present
+    else:
+        pytest.importorskip("playwright.async_api", reason="Playwright is not installed")
     server = _Arrivals(task_ctx.drive_root)
     lanes = []
 
-    def open_lane(ctx=None):
-        lanes.append(_Lane(task_ctx.drive_root, ctx))
+    def open_lane(ctx=task_ctx):
+        lanes.append(_Lane(ctx))
         return lanes[-1]
 
     try:
-        yield types.SimpleNamespace(server=server, open=open_lane, data=task_ctx.drive_root)
+        yield types.SimpleNamespace(server=server, open=open_lane, data=task_ctx.drive_root, checks=safety_model_reply)
     finally:
         for opened in lanes:
             opened.close()
@@ -1061,7 +1131,8 @@ def lane(task_ctx, monkeypatch):
 
 def _expected(engine, text):
     if "not already installed" in text or "Executable doesn't exist" in text:
-        if engine in os.environ.get("OUROBOROS_EXPECT_BROWSER_ENGINES", "").split(","):
+        required = {value.strip().lower() for value in os.environ.get("OUROBOROS_EXPECT_BROWSER_ENGINES", "").split(",")}
+        if required & {"all", engine}:
             pytest.fail(text[:500])
         pytest.skip(text[:300])
 
@@ -1069,6 +1140,7 @@ def _expected(engine, text):
 def _page_events(result):
     import json
 
+    assert result.producer_text, result
     return {row["k"]: row for row in json.loads(result.producer_text)}
 
 
@@ -1078,15 +1150,15 @@ def test_page_requests_reach_the_server_between_calls_and_keep_their_policy(lane
     from ouroboros.contracts.task_constraint import TaskConstraint
 
     main = lane.open()
-    opened = main.call("browse_page", {"url": lane.server.bound + "/delay.html?gate=main", "engine": engine})
-    _expected(engine, opened.text)
+    main.observe("browse_page", {"url": lane.server.bound + "/delay.html?gate=main", "engine": engine})
     returned = time.time()
     lane.server.release("main", browser_session.owner_of(main.ctx.browser_state))
     # Outside Playwright: no browser call runs, the model is thinking; the page's requests are answered meanwhile.
     assert lane.server.settled(returned), lane.server.since(returned)
     during = {(row["method"], row["path"]) for row in lane.server.since(returned)}
     assert {("GET", "/late"), ("GET", "/mod.js")} <= during, during  # answered before the next call
-    state = main.call("browser_action", {"action": "evaluate", "value": "JSON.stringify(window.__w.events)"})
+    state = main.observe("browser_action", {"action": "evaluate", "value": "JSON.stringify(window.__w.events)"})
+    lane.checks.assert_called_once()
     events = _page_events(state)
     # Its import settled inside the page's own 5 s bound, so that bound can no longer fire.
     assert {"fetch.done", "import.done", "ownerpost.error"} <= set(events) and "bound.fired" not in events, events
@@ -1098,15 +1170,16 @@ def test_page_requests_reach_the_server_between_calls_and_keep_their_policy(lane
     restricted = ToolContext(repo_dir=lane.data.parent, drive_root=lane.data, task_constraint=TaskConstraint(
         mode="acting_subagent", surface="external_workspace", write_root=str(lane.data.parent)))
     child = lane.open(restricted)
-    opened = child.call("browse_page", {"url": f"{lane.server.plain}/delay.html?gate=child&cross={lane.server.bound}",
-                                        "engine": engine})
+    child.observe("browse_page", {"url": f"{lane.server.plain}/delay.html?gate=child&cross={lane.server.bound}",
+                                  "engine": engine})
     returned = time.time()
     lane.server.release("child", browser_session.owner_of(child.ctx.browser_state))
     assert lane.server.settled(returned), lane.server.since(returned)
     during = {(row["method"], row["path"]) for row in lane.server.since(returned)}
     assert ("GET", "/late") in during and ("POST", "/api/owner/context-mode") in during, during
     assert ("GET", "/cross-ok") not in during
-    state = child.call("browser_action", {"action": "evaluate", "value": "JSON.stringify(window.__w.events)"})
+    state = child.observe("browser_action", {"action": "evaluate", "value": "JSON.stringify(window.__w.events)"})
+    assert lane.checks.call_count == 2
     assert "cross.error" in _page_events(state)
     assert state.host_annotations[0].startswith("Between browser calls: BROWSER_LOCAL_READONLY_BLOCKED: ")
     assert not lane.server.since(0, "/cross-ok")
@@ -1135,8 +1208,7 @@ def test_route_callbacks_never_carry_a_calls_context_while_its_command_does(lane
     monkeypatch.setattr(browser_session, "_request_facts", observed_facts)
     monkeypatch.setattr(browser, "_page_output", observed_output)
     main = lane.open()
-    opened = main.call("browse_page", {"url": lane.server.plain + "/delay.html?gate=context"})
-    _expected("chromium", opened.text)
+    main.observe("browse_page", {"url": lane.server.plain + "/delay.html?gate=context"})
     returned = time.time()
     lane.server.release("context", browser_session.owner_of(main.ctx.browser_state))
     assert lane.server.settled(returned)  # the page's own requests arrive between calls
@@ -1150,8 +1222,7 @@ def test_route_callbacks_never_carry_a_calls_context_while_its_command_does(lane
 @pytest.mark.browser
 def test_a_pause_stops_new_page_requests_until_resume_and_nothing_is_replayed(lane):
     main = lane.open()
-    opened = main.call("browse_page", {"url": lane.server.plain + "/poll.html"})
-    _expected("chromium", opened.text)
+    main.observe("browse_page", {"url": lane.server.plain + "/poll.html"})
     returned = time.time()
     time.sleep(1.0)
     assert len(lane.server.since(returned, "/poll")) >= 3  # the page keeps working between calls
@@ -1161,7 +1232,8 @@ def test_a_pause_stops_new_page_requests_until_resume_and_nothing_is_replayed(la
     time.sleep(1.5)
     assert lane.server.since(quiet, "/poll") == []  # no new effect while the tree is paused
     refused = main.call("browser_action", {"action": "evaluate", "value": "1"})
-    assert refused.code == "OWNER_PAUSE_NOT_STARTED"  # tool calls stay fenced as before
+    assert refused.code == "OWNER_PAUSE_NOT_STARTED", refused
+    lane.checks.assert_not_called()
     owner_pause.release_fence(lane.data, "root", reason="owner_resume")
     resumed = time.time()
     time.sleep(1.0)
@@ -1170,89 +1242,127 @@ def test_a_pause_stops_new_page_requests_until_resume_and_nothing_is_replayed(la
     seen = [int(row["query"].removeprefix("n=")) for row in lane.server.since(0, "/poll")]
     assert seen == sorted(seen) and len(set(seen)) == len(seen)  # each poll once, the refused ones never again
     assert min(after) - max(n for n in seen if n < min(after)) > 3  # the Pause's polls left a gap
-    note = main.call("browser_action", {"action": "evaluate", "value": "1"}).host_annotations[0]
+    result = main.observe("browser_action", {"action": "evaluate", "value": "1"})
+    lane.checks.assert_called_once()
+    assert result.producer_text == "1", result
+    note = result.host_annotations[0]
     assert note.startswith("Between browser calls: OWNER_PAUSE_NOT_STARTED: a Pause of this task tree stopped")
     assert note.endswith(" requests)")
 
 
-def _descendants(pid):
-    import subprocess
+def _browser_processes(driver_pid):
+    """Observe this Playwright driver's tree only. Pytest can already own other children."""
+    from ouroboros.platform_layer import collect_descendant_pids, pid_provably_gone
+    from ouroboros.process_identity import observe_process
 
-    out = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True, check=True).stdout
-    children = {}
-    for line in out.splitlines():
-        child, parent = map(int, line.split())
-        children.setdefault(parent, []).append(child)
-    found, stack = [], [pid]
-    while stack:
-        for child in children.get(stack.pop(), ()):
-            found.append(child)
-            stack.append(child)
-    return found
-
-
-def _alive(pids):
-    alive = []
-    for pid in pids:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
+    tree = {}
+    descendants = collect_descendant_pids(driver_pid)
+    for pid in [driver_pid, *descendants]:
+        birth, running = observe_process(pid)
+        # A helper can exit between the presence probe and the kernel birth read.
+        if running is False or (not birth and pid_provably_gone(pid)):
             continue
-        except PermissionError:
-            pass
-        alive.append(pid)
-    return alive
+        assert birth, f"could not identify browser process {pid}"
+        tree[pid] = birth
+    # Each session launches one browser. Postorder places it after its helpers.
+    assert len(tree) >= 2 and driver_pid in tree and descendants[-1] in tree, ("expected both driver and browser", tree)
+    return tree
 
 
-def _settle(pids, seconds=15.0):
+def test_only_a_confirmed_exit_excuses_a_missing_helper_identity(monkeypatch):
+    from ouroboros import platform_layer, process_identity
+
+    gone = set()
+
+    def observe(pid):
+        return (None, None) if pid == 12 or pid in gone else (str(pid), True)
+
+    monkeypatch.setattr(platform_layer, "collect_descendant_pids", lambda driver: [12, 13, 11])
+    monkeypatch.setattr(process_identity, "observe_process", observe)
+    monkeypatch.setattr(platform_layer, "pid_provably_gone", gone.__contains__)
+    with pytest.raises(AssertionError):
+        _browser_processes(10)
+    gone.add(12)
+    assert _browser_processes(10) == {10: "10", 11: "11", 13: "13"}
+    for required in (10, 11):  # a surviving helper cannot stand in for either
+        gone.add(required)
+        with pytest.raises(AssertionError):
+            _browser_processes(10)
+        gone.remove(required)
+
+
+def _settle(tree, seconds=15.0):
+    from ouroboros.process_identity import different_birth, observe_process
+
+    tree = dict(tree)
     deadline = time.monotonic() + seconds
-    while _alive(pids) and time.monotonic() < deadline:
+    while True:
+        for pid, birth in list(tree.items()):
+            current, running = observe_process(pid)
+            if running is False or different_birth(current, birth):
+                del tree[pid]
+        if not tree or time.monotonic() >= deadline:
+            return list(tree)
         time.sleep(0.1)
-    return _alive(pids)
 
 
-_POSIX_TREE = pytest.mark.skipif(os.name == "nt", reason="reads the process tree with ps; Windows owns its tree by Job")
+_POSIX_TREE = pytest.mark.skipif(os.name == "nt", reason="POSIX browser process tree; Windows owns its tree by Job")
 
 
 @pytest.mark.browser
 @_POSIX_TREE
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
-def test_the_end_of_a_task_closes_its_current_and_retired_sessions(lane, engine):
+def test_the_end_of_a_task_closes_its_current_and_retired_sessions(lane, engine, monkeypatch):
     from ouroboros.loop_budget import _cleanup_loop_resources, _LoopExitContext
 
+    existing_threads = set(threading.enumerate())
     main = lane.open()
     failed = main.ctx.browser_state
-    with pytest.raises(ValueError, match="Unknown Playwright device"):
-        browser._ensure_browser(main.ctx, engine=engine, device="missing-device-for-setup-control")
+    processes = {}
+    device_options = browser._device_context_options
+
+    def observe_launch(pw_instance, device):
+        # Both processes exist here. Failed setup clears the handles before _ensure_browser raises.
+        if pw_instance is failed.pw_instance:
+            processes.update(_browser_processes(failed._pw_driver._transport._proc.pid))
+        return device_options(pw_instance, device)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(browser, "_device_context_options", observe_launch)
+        with pytest.raises(ValueError, match="Unknown Playwright device"):
+            browser._ensure_browser(main.ctx, engine=engine, device="missing-device-for-setup-control")
+    assert processes, "the failed launch's driver tree was not observed"
     assert failed._cleanup_done and not failed._owner._thread.is_alive()
     other = "webkit" if engine == "chromium" else "chromium"
-    opened = main.call("browse_page", {"url": lane.server.plain + "/poll.html", "engine": other})
-    _expected(other, opened.text)
+    opened = main.observe("browse_page", {"url": lane.server.plain + "/poll.html", "engine": other})
     assert f"Browser conditions: {other} " in opened.text
     replaced = main.ctx.browser_state
-    opened = main.call("browse_page", {"url": lane.server.plain + "/poll.html", "engine": engine})
-    _expected(engine, opened.text)
+    processes.update(_browser_processes(replaced._pw_driver._transport._proc.pid))
+    opened = main.observe("browse_page", {"url": lane.server.plain + "/poll.html", "engine": engine})
     assert replaced._cleanup_done and not replaced._owner._thread.is_alive()
     assert f"Browser conditions: {engine} " in opened.text
     retired = main.ctx.browser_state
     hung = main.call("browser_action", {"action": "evaluate", "value": "while (true) {}"}, timeout=3)
-    assert hung.code == "TOOL_TIMEOUT" and main.ctx.browser_state is not retired and retired._retired
-    main.call("browse_page", {"url": lane.server.plain + "/poll.html", "engine": engine})
+    assert hung.code == "TOOL_TIMEOUT" and main.ctx.browser_state is not retired and retired._retired, hung
+    lane.checks.assert_called_once()
+    main.observe("browse_page", {"url": lane.server.plain + "/poll.html", "engine": engine})
     current = main.ctx.browser_state
-    processes = _descendants(os.getpid())
-    assert processes and not getattr(retired, "_cleanup_done", False)  # its hung call never settled
+    assert not getattr(retired, "_cleanup_done", False)  # its hung call never settled
+    for generation in (retired, current):
+        processes.update(_browser_processes(generation._pw_driver._transport._proc.pid))
     _cleanup_loop_resources(main.executor, _LoopExitContext(
         main.registry, None, "", None, main.logs, {}, {}))
     deadline = time.monotonic() + 30
     while not (getattr(retired, "_cleanup_done", False) and getattr(current, "_cleanup_done", False)):
         assert time.monotonic() < deadline, "the end of the task did not close both sessions"
         time.sleep(0.1)
-    assert _settle(processes) == []  # drivers and browsers of both sessions are gone
+    assert _settle(processes) == []  # failed, replaced, retired and current sessions
     # A closed session's decision pools are shut down without waiting, so an idle worker may still be taking its stop:
     # each gets the conftest's bounded grace for a stopped thread; one still alive after it is a leak.
     deadline = time.monotonic() + 2.0
     sessions = [thread for thread in threading.enumerate()
-                if thread.name.startswith(("browser-session", "browser-decision", "browser-idle-decision"))]
+                if thread not in existing_threads
+                and thread.name.startswith(("browser-session", "browser-decision", "browser-idle-decision"))]
     for thread in sessions:
         thread.join(timeout=max(0.0, deadline - time.monotonic()))
     assert not [thread.name for thread in sessions if thread.is_alive()]
@@ -1268,6 +1378,7 @@ def test_the_end_of_a_task_during_a_real_driver_start_stops_that_driver(lane, mo
     """Hold/fail the handshake only AFTER this generation's real subprocess exists; the task end must
     close that exact process, even when start never returns a Playwright object. No process census."""
     from playwright.async_api import _context_manager
+
     from ouroboros.loop_budget import _cleanup_loop_resources, _LoopExitContext
     from ouroboros.platform_layer import process_start_time
 
@@ -1357,7 +1468,8 @@ ctx = ToolContext(repo_dir=data.parent, drive_root=data)
 ctx.task_id = ctx.root_task_id = "root"
 ctx.task_lifecycle_bound = True
 text = browser._browse_page(ctx, sys.argv[3], engine=sys.argv[4])
-print(json.dumps({"pid": os.getpid(), "text": text[:300]}), flush=True)
+driver = ctx.browser_state._pw_driver._transport._proc.pid if ctx.browser_state.page is not None else None
+print(json.dumps({"pid": os.getpid(), "driver": driver, "text": text[:300]}), flush=True)
 time.sleep(600)  # between calls: the next model round never comes
 '''
 
@@ -1373,6 +1485,7 @@ def test_a_stop_or_panic_of_the_worker_leaves_no_browser_and_no_new_request(lane
     import sys
 
     from ouroboros.cancel_intents import request_cancel
+    from ouroboros.platform_layer import request_process_tree_kill
     from supervisor.worker_pool_lifecycle import kill_worker_tree
 
     copy = str(pathlib.Path(__file__).resolve().parents[1])
@@ -1383,20 +1496,21 @@ def test_a_stop_or_panic_of_the_worker_leaves_no_browser_and_no_new_request(lane
         assert line, "the synthetic worker did not open its browser"
         ready = json.loads(line)
         _expected(engine, ready["text"])
+        assert ready["pid"] == worker.pid and ready["driver"], ready
         opened = time.time()
         time.sleep(1.0)
         assert len(lane.server.since(opened, "/poll")) >= 3  # its page works while the worker waits
-        processes = _descendants(worker.pid)
-        assert processes  # the driver and the browser of this worker
+        processes = _browser_processes(ready["driver"])
         if path == "stop":
             request_cancel(lane.data, "root", reason="owner Stop", source="test")  # recorded before the kill
             time.sleep(0.5)  # a request admitted before the Stop may still be finishing
             stopping = time.time()
             time.sleep(1.0)
             assert lane.server.since(stopping, "/poll") == []  # nothing new between the Stop and the kill
-            kill_worker_tree(worker.pid, keep_services=True)  # the cancel custody's kill
+            held = types.SimpleNamespace(is_alive=lambda: worker.poll() is None)  # what the kill asks of a pool's Process
+            kill_worker_tree(worker.pid, proc=held, keep_services=True)  # the cancel custody's kill
         else:
-            kill_worker_tree(worker.pid, panic_process=worker)  # the Panic request for this worker
+            request_process_tree_kill(worker)  # the Panic request for this worker
         worker.wait(10)
         killed = time.time()
         assert _settle(processes) == [], "a browser process of the stopped worker survived"

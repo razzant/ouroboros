@@ -1,10 +1,11 @@
 import { tr, fmt, isEnglish, lookupString } from './i18n.js';
 import { shortName } from './chat_model_routes.js';
 import { parseModelSource } from './route_editor_primitives.js';
-import { taskPresentation } from './log_events.js';
+import { taskPresentation, toldNobody } from './log_events.js';
 import { taskCostMeta } from './chat_activity.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { formatLimitUsd, formatUsd, limitUsdParts, number } from './storage_format.js';
+import { incompletePriceCoverage } from './limit_words.js';
 
 /** The same account stamp on wake and delivery rows; account names remain authored. */
 export function sendsAsHtml(sender) {
@@ -33,7 +34,7 @@ export const SILENT_CARD = "Writes through this connector's declared tools and d
  *  Off / Outgoing / + Commands); stored off / light / full. The Settings rows restate these words as data
  *  (settings_rows.js); a test holds the two together. */
 export const SAFETY_LEVELS = Object.freeze([
-    { value: 'off', label: 'Off', note: 'No model checks. Fixed rules still guard protected files.' },
+    { value: 'off', label: 'Off', note: 'No model checks. What Ouroboros may edit is set by Access.' },
     { value: 'light', label: 'Outgoing', note: 'Messages, posts, skills, connectors and starting work are read first.' },
     { value: 'full', label: '+ Commands', note: 'Also checks selected commands and edits, including some hooks, skill files and agent instructions. Routine reads, test runs and ordinary edits in your workspace or home usually need no model check. It does not inspect files a command loads or restrict program access.' },
 ]);
@@ -83,13 +84,6 @@ export const noKindChecked = (place) => !place?.wakes?.length;
 export const ACTIVE_UNCHECKED_NOTE = 'Lives here: listens, speaks and acts.';
 export const safetyLevelOf = (value) => SAFETY_LEVELS.find((level) => level.value === value) || null;
 
-/** «a», «a and b», «a, b and c». */
-export function listWords(words) {
-    const list = words.filter(Boolean);
-    if (list.length < 2) return list.join('');
-    return fmt('{head} and {last}', { head: list.slice(0, -1).join(', '), last: list[list.length - 1] });
-}
-
 export const capitalized = (text) => {
     const value = String(text || '');
     return value ? value[0].toUpperCase() + value.slice(1) : value;
@@ -110,7 +104,7 @@ export function heardFactWord(fact, labels = null) {
 export const signalLabels = (facts) => Object.fromEntries((Array.isArray(facts) ? facts : [])
     .filter((item) => item && typeof item === 'object' && item.id && item.label).map((item) => [item.id, item.label]));
 
-export const authorWord = (author) => AUTHOR_WORDS[author] || (author ? `added by ${author}` : '');
+export const authorWord = (author) => AUTHOR_WORDS[author] || (author ? fmt('added by {author}', { author }) : '');
 
 /** The row's status word for a stored state; an unknown state says so instead of guessing. */
 export const placeStateWord = (state) => placeStateOf(state)?.word || tr('places.state.unknown', 'state unknown');
@@ -180,20 +174,11 @@ export function accountIdText(provider) {
     return ACCOUNT_ID_WORDS[key] || 'the account ID this service uses';
 }
 
-/** How much of the service a place covers, from its record (a connector's own scope word wins). */
-export function placeScopeText(place) {
-    if (place?.scope === 'conversation' || place?.conversationId) {
-        return place?.conversationId ? `one conversation · ${place.conversationId}` : 'one conversation';
-    }
-    if (place?.accountId) return `whole account · ${place.accountId}`;
-    return 'everything this connector serves';
-}
+/** Whether a place is every conversation of an account, from its record: no one chat, whatever its label says. */
+export const wholeAccount = (place) => place.scope !== 'conversation' && !place.conversationId && Boolean(place.accountId);
 
 /** A dollar amount as Costs writes it (grouped); an absent amount is the dash, never $0.00. */
 export const usdText = formatUsd;
-
-export const incompletePriceCoverage = count => count > 0
-    ? `For ${number(count)} usage ${count === 1 ? 'record' : 'records'} without a complete price, only known amounts count.` : '';
 
 export function allowanceCoverage({ unknownUnmetered, allowanceOpenRows }) {
     const open = allowanceOpenRows > 0 ? 'The total may change as accounting settles.' : '';
@@ -245,6 +230,7 @@ export const allowanceHold = (snapshot) => Boolean(heldWake(snapshot)) && ALLOWA
 /** The held wake's one mark (DESIGN "Status marks") and its status word, from the cause its records prove. */
 export function heldWakeState(snapshot, translate = tr) {
     const cause = snapshot.holdCause;
+    if (snapshot.holdReturnsOn) return { mark: { shape: 'pause', hue: 'ink' }, word: translate(...PAUSED) };  // no move of a person
     if (OWNER_HOLDS.has(cause)) return { mark: { shape: 'dot', hue: 'owner' }, word: translate(...PAUSED) };
     const [key, fallback] = HELD_WORDS[cause] || ['task.phase.unknown', 'State unknown'];
     return { mark: { shape: HELD_MARKS[cause] || 'ring', hue: 'ink' }, word: translate(key, fallback) };
@@ -257,17 +243,22 @@ export const mountedAdvice = (template, params) => node => {
     return exact?.found ? exact.text : fmt(template, params);
 };
 
-/** Whether the total budget has room now, from the accounting one `/api/state` body carries (`remaining_known_usd`;
- *  the Resume door refuses only when nothing is left): `room` true or false with the line that says the next step, or
- *  null with no line when the body does not say. A wake held by the total budget keeps its pause after a raise, so
- *  this, not the pause's rail, decides whether raising it is still the step. */
+/** Whether a monthly sum is the limit all works share (`accounting.month`, usage_days.month_facts), so that a sentence
+ *  names the money that decides and its door opens the number that can be raised. */
+export const monthRules = (accounting) => typeof accounting?.month?.limit_usd === 'number';
+
+/** Whether the shared limit, the total budget or the month's, has room now, from the accounting one `/api/state` body
+ *  carries (`remaining_known_usd`; the Resume door refuses only when nothing is left): `room` true or false with the
+ *  line that says the next step, or null with no line when the body does not say. A wake held by that limit keeps its
+ *  pause after a raise, so this, not the pause's rail, decides whether raising it is still the step. */
 export function totalBudgetNow(accounting, say = fmt) {
     const left = accounting && accounting.available !== false ? accounting.remaining_known_usd : null;
     if (typeof left !== 'number' || !Number.isFinite(left)) return { room: null, words: '' };
-    if (left <= 0) return { room: false, words: say('The total budget has nothing left now: raise it in Costs, then Resume.') };
+    const budget = monthRules(accounting) ? 'The monthly limit' : 'The total budget';
+    if (left <= 0) return { room: false, words: say(`${budget} has nothing left now: raise it in Costs, then Resume.`) };
     const { amount, lessThan } = limitUsdParts(left, accounting.limit_usd, 'left');
-    return { room: true, words: say(lessThan ? 'The total budget has less than {amount} left now: Resume continues it.'
-        : 'The total budget has {amount} left now: Resume continues it.', { amount }) };
+    return { room: true, words: say(lessThan ? `${budget} has less than {amount} left now: Resume continues it.`
+        : `${budget} has {amount} left now: Resume continues it.`, { amount }) };
 }
 
 const COSTS_NEXT = 'the limit alone resumes nothing. Stop now on its card ends it and frees the clock for its next check.';
@@ -277,28 +268,30 @@ const COSTS_NEXT = 'the limit alone resumes nothing. Stop now on its card ends i
  *  cents, a sub-cent amount in its own digits): an estimate until the press, never a ceiling, for the grant its answer
  *  names may differ; none, or unknown. The total budget is its own limit beside the allowance and binds every send: what
  *  it leaves of the room (`holdAvailableUsd`) is said beside it when that is less, and an empty total budget is not the
- *  allowance spent. '' when the host gave no estimate, unless Costs also needs its own next steps. Compose that
- *  entire Costs note before translation, so its estimate and actions fall back together. */
-export function wakeResumeRoomWords(snapshot, { costs = false, render = fmt } = {}) {
+ *  allowance spent; `month` says that this shared limit is the month's (`monthRules`). '' when the host gave no
+ *  estimate, unless Costs also needs its own next steps. Compose that entire Costs note before translation, so its
+ *  estimate and actions fall back together. */
+export function wakeResumeRoomWords(snapshot, { costs = false, render = fmt, month = false } = {}) {
     const more = snapshot?.holdAdditionalUsd;
     if (more === undefined) return costs ? render(`No spending estimate is available for Resume. Raising ${COSTS_NEXT}`) : '';
     const now = snapshot.holdAvailableUsd;
     const say = (template, params) => render(costs ? `${template}; raising ${COSTS_NEXT}` : template, params);
-    if (more === null) return now === 0 ? say('Estimated room on Resume: none now, the total budget has nothing left')
+    const budget = month ? 'the monthly limit' : 'the total budget';
+    if (more === null) return now === 0 ? say(`Estimated room on Resume: none now, ${budget} has nothing left`)
         : say('Estimated room on Resume: unknown now');
     if (more <= 0) return say('Estimated room on Resume: none');
     if (typeof now === 'number' && now < more) {
-        return say('Estimated room on Resume: {additional} from the allowance, {available} available now because the total budget has less left', {
+        return say(`Estimated room on Resume: {additional} from the allowance, {available} available now because ${budget} has less left`, {
             additional: formatUsd(more), available: formatUsd(now),
         });
     }
     return say('Estimated room on Resume: {amount}', { amount: formatUsd(more) });
 }
 
-/** Whether the next step is a limit edited in Costs: new starts refused by the allowance, or its own wake held by the
- *  allowance, the limit it started with or the total budget. */
+/** Whether a limit edited in Costs is what lets it go on: new starts refused by the allowance or by the month's money (which
+ *  it also waits out by itself), or its own wake held by the allowance, the limit it started with or the total budget. */
 export const costsMove = (snapshot) => snapshot.enabled === true
-    && (snapshot.status === 'allowance_exhausted' || (Boolean(heldWake(snapshot)) && COSTS_HOLDS.has(snapshot.holdCause)));
+    && (['allowance_exhausted', 'month_exhausted'].includes(snapshot.status) || (Boolean(heldWake(snapshot)) && COSTS_HOLDS.has(snapshot.holdCause)));
 
 /** The one status mark of a consciousness state, for the bar's chip and the Dashboard's headline alike; `owner` adds
  *  an owner's move the caller knows of (an Evolution campaign that waits for the owner). */
@@ -330,15 +323,11 @@ export function deadlineWords(snapshot, now = Date.now()) {
     if (snapshot.liveWakeTaskId || snapshot.liveWakeHeld || snapshot.enabled === false || snapshot.enabled === null) {
         return '';
     }
-    // An exhausted allowance is checked at its reset, or sooner once a changed daily limit moved the next attempt.
-    const wake = Date.parse(snapshot.nextWakeAt);
-    const nextAt = snapshot.status === 'allowance_exhausted' && snapshot.allowanceResetsAt
-        && !(wake > now && wake < Date.parse(snapshot.allowanceResetsAt)) ? snapshot.allowanceResetsAt : snapshot.nextWakeAt;
-    const next = Date.parse(nextAt);
+    const next = Date.parse(snapshot.nextWakeAt);
     if (!Number.isFinite(next)) return '';
     const due = next <= now;
     if (due && snapshot.status !== 'due') return '';
-    const value = due ? snapshot.appointmentAt : nextAt;
+    const value = due ? snapshot.appointmentAt : snapshot.nextWakeAt;
     const at = new Date(value);
     if (!Number.isFinite(at.getTime())) return due ? tr('consciousness.due', 'due') : '';
     const date = at.toDateString() === new Date(now).toDateString() ? ''
@@ -371,7 +360,8 @@ export function wakePhaseText(wake) {
     const active = { waiting: 'Waiting', queued: 'Queued', paused: 'Paused', unknown: 'State unknown' };
     if (wake.phase in active) return tr(`task.phase.${wake.phase}`, active[wake.phase]);
     if (['running', 'working', 'done', 'warn', 'error', 'cancelled'].includes(wake.phase)) {
-        return taskPresentation(wake.phase === 'running' ? 'working' : wake.phase, !wake.live && wake.quiet).headline;
+        return taskPresentation(wake.phase === 'running' ? 'working' : wake.phase,
+            !wake.live && toldNobody({ quietEffective: wake.quiet, spokeElsewhere: wake.spokeElsewhere })).headline;
     }
     return tr('task.phase.unknown', 'State unknown');
 }

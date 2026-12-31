@@ -533,7 +533,7 @@ def test_the_servers_doors_and_their_stop_keep_one_data_folder(tmp_path, monkeyp
         (folder / "state").mkdir(parents=True)
         (folder / "state/state.json").write_text(json.dumps(_prior()), encoding="utf-8")
 
-    def coordinator(_consciousness, _kill_workers, *, data_dir, panic_exit_code, log):
+    def coordinator(_consciousness, *, data_dir, panic_exit_code, log):
         stops.append(data_dir)
         server_control.publish_panic_input(data_dir)
         assert server_control._panic_input_saved(data_dir) is True  # the real coordinator's last write attempts
@@ -614,7 +614,7 @@ def test_a_repointed_data_folder_link_moves_no_stop_write_off_the_pinned_folder(
                          ("ouroboros.process_scope.panic_scope_census", "census"),
                          ("ouroboros.process_custody.stop_ledgered_processes", "retained-daemon"),
                          ("ouroboros.peer_ssh.panic_stop_peer_ssh", "peer-ssh"),
-                         ("ouroboros.tools.shell.kill_all_tracked_subprocesses", "commands"),
+                         ("ouroboros.tools.shell_process.kill_all_tracked_subprocesses", "commands"),
                          ("ouroboros.extension_companion.panic_kill_all", "companions")):
         monkeypatch.setattr(target, owner(name))
     monkeypatch.setattr(server_control, "_remote_panic_step", owner("remote"))
@@ -623,7 +623,7 @@ def test_a_repointed_data_folder_link_moves_no_stop_write_off_the_pinned_folder(
         monkeypatch.setattr(target, lambda: None)
     monkeypatch.setattr("ouroboros.local_model.get_manager", lambda **_kw: None)
     monkeypatch.setattr("ouroboros.claudexor_daemon.get_owned_daemon", lambda **_kw: None)  # its settlement fails
-    monkeypatch.setattr("ouroboros.execution_domain.panic_scope", lambda: None)
+    monkeypatch.setattr("ouroboros.execution_domain.panic_scope", lambda: ((), ""))
     monkeypatch.setattr("multiprocessing.active_children", lambda: [])
     monkeypatch.setattr(server_control.os, "_exit", exits.append)
     monkeypatch.setattr(server, "DATA_DIR", link)

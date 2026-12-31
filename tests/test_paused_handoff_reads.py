@@ -9,6 +9,8 @@ roster (``peer_roster``) draws the same tails from the same one read, made only 
 """
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from tests._cost_meter import CostMeter, tagged
@@ -104,42 +106,149 @@ def test_the_display_read_addresses_the_open_set_index(tmp_path, monkeypatch):
     assert not any(step.startswith("SCAN attempts") for step in plan), plan
 
 
+def _admission(root, monkeypatch, tree):
+    """What an admission names of ``tree``'s sends, from its own full census."""
+    from supervisor import tree_census
+    from tests._budget_pause_exact_helpers import _install_queue
+
+    queue, _state, _workers = _install_queue(root, monkeypatch)
+    return [row for row in tree_census.conflicting_writers(queue, tree, drive_root=root)
+            if row["kind"] in {"model_handoff", "attempt_custody_unreadable"}]
+
+
+BOUND = {"local_answer_consumer_id": "consumer-1", "local_answer_task_attempt": 2}
+
+
 @pytest.mark.parametrize("state", ["none", "reserved", "abandoned", "settled", "dispatched", "unresolved",
-                                   "review_dispatched"])
-def test_the_display_answers_what_admission_answers_for_every_state(tmp_path, state):
+                                   "review_dispatched", "bound", "bound_retired", "bound_retired_by_another_attempt",
+                                   "unbound_retired", "retirement_unreadable"])
+def test_the_display_answers_what_admission_answers_for_every_state(tmp_path, monkeypatch, state):
+    """The display reads the sends' own retirement rows, an admission the whole tree: one answer."""
+    from ouroboros.local_custody_repair import UNBOUND_KEY
+    from ouroboros.model_wait import retire_model_consumers
+    from ouroboros.store import open_store
+    from ouroboros.task_store import put_handoffs
+
     _trees(tmp_path)
-    chains = _templates(tmp_path)
-    if state == "review_dispatched":
-        chains["review_dispatched"] = [{**row, "review_slot_id": "slot", "review_skill": "review"}
-                                       for row in chains["dispatched"]]
+    chains, sender = _templates(tmp_path), "paused-a-c0"
+    extra = ({"review_slot_id": "slot", "review_skill": "review"} if state == "review_dispatched"
+             else BOUND if "bound" in state and state != "unbound_retired" or state == "retirement_unreadable" else {})
+    chains["sent"] = [{**row, **extra} for row in chains["dispatched"]]
     if state != "none":
-        _seed(tmp_path, chains, [(state, 2, "paused-a", "paused-a-c0")])
+        _seed(tmp_path, chains, [(state if state in chains else "sent", 2, "paused-a", sender)])
+    if state in {"bound_retired", "bound_retired_by_another_attempt", "retirement_unreadable"}:
+        retire_model_consumers(tmp_path, sender, {"consumer-1": 1 if "another" in state else 2})
+    if state == "unbound_retired":  # one of the two, by its exact attempt
+        put_handoffs(tmp_path, sender, "retired_model_consumers", {f"{UNBOUND_KEY}att-sent-000001": {
+            "receiver": "unbound", "attempt_id": "att-sent-000001", "retired_at": "2026-12-24T00:00:00+00:00"}})
+    if state == "retirement_unreadable":
+        with open_store(tmp_path, write=True) as txn:
+            txn.conn.execute("UPDATE task_handoffs SET facts='{' WHERE task_id=?", (sender,))
     plural, single, plural_tails, single_tails = _answers(tmp_path)
     assert plural == single and plural_tails == single_tails
-    named = [row["kind"] for row in plural["paused-a"]]
-    assert named == (["model_handoff"] * 2 if state in {"dispatched", "unresolved", "review_dispatched"} else [])
+    assert plural["paused-a"] == _admission(tmp_path, monkeypatch, "paused-a")
+    named = [row["attempt_id"] for row in plural["paused-a"]]
+    assert named == {"none": [], "reserved": [], "abandoned": [], "settled": [], "bound_retired": [],
+                     "unbound_retired": ["att-sent-000002"]}.get(
+        state, [f"att-{state if state in chains else 'sent'}-00000{n}" for n in (1, 2)])
     assert plural["paused-b"] == plural["paused-c"] == []
 
 
-def test_a_tree_without_a_sent_request_reads_no_member(tmp_path, monkeypatch):
-    from supervisor import tree_census
+def test_a_sender_filed_under_another_tree_is_retired_for_the_display_and_still_holds_continue(tmp_path, monkeypatch):
+    """No writer files a send and its sender under two trees; an old row may. The display believes the retirement
+    it finds under the send's own key; an admission finds no such member and keeps holding."""
+    from ouroboros.model_wait import retire_model_consumers
 
     _trees(tmp_path)
     chains = _templates(tmp_path)
-    _seed(tmp_path, chains, [("reserved", 2, "paused-a", "paused-a-c0"), ("abandoned", 5, "paused-a", "paused-a-c0"),
-                             ("abandoned", 5, "paused-b", "paused-b-c0"), ("dispatched", 1, "paused-c", "paused-c-c0")])
-    censuses, real = [], tree_census.writer_facts
-    monkeypatch.setattr(tree_census, "writer_facts", lambda root, tree, **k: censuses.append(tree) or real(root, tree, **k))
-    tree_census._MEMO.clear()
-    answered = tree_census.trees_model_handoffs(tmp_path, ROOTS)
-    assert censuses == ["paused-c"], "only the tree with a sent request reads its members"
-    assert answered["paused-a"] == answered["paused-b"] == []
-    assert [row["kind"] for row in answered["paused-c"]] == ["model_handoff"]
+    chains["sent"] = [{**row, **BOUND} for row in chains["dispatched"]]
+    _seed(tmp_path, chains, [("sent", 1, "paused-a", "paused-b-c0")])
+    retire_model_consumers(tmp_path, "paused-b-c0", {"consumer-1": 2})
+    plural, single, *_tails = _answers(tmp_path)
+    assert plural["paused-a"] == single["paused-a"] == []
+    assert [row["kind"] for row in _admission(tmp_path, monkeypatch, "paused-a")] == ["model_handoff"]
+
+
+def test_a_retired_send_of_a_damaged_member_is_answered_for_the_display_and_still_holds_continue(tmp_path, monkeypatch):
+    """The display reads the retirement row alone; an admission cannot read the member it belongs to, and waits."""
+    from ouroboros.model_wait import retire_model_consumers
+    from ouroboros.store import open_store
+
+    _trees(tmp_path)
+    chains = _templates(tmp_path)
+    chains["sent"] = [{**row, **BOUND} for row in chains["dispatched"]]
+    _seed(tmp_path, chains, [("sent", 1, "paused-a", "paused-a-c0")])
+    retire_model_consumers(tmp_path, "paused-a-c0", {"consumer-1": 2})
+    with open_store(tmp_path, write=True) as txn:
+        txn.conn.execute("UPDATE task_bodies SET body='{' WHERE task_id='paused-a-c0'")
+    plural, single, *_tails = _answers(tmp_path)
+    assert plural["paused-a"] == single["paused-a"] == []
+    assert [row["kind"] for row in _admission(tmp_path, monkeypatch, "paused-a")] == ["model_handoff"]
+
+
+def _sent_trees(root, count):
+    """``count`` trees whose member sent two requests: one receiver retired, one still held."""
+    from ouroboros.model_wait import retire_model_consumers
+    from ouroboros.task_results import write_task_result
+
+    chains, trees = _templates(root), [f"tree-{n:02d}" for n in range(count)]
+    for tree in trees:
+        write_task_result(root, tree, "running", root_task_id=tree)
+        write_task_result(root, f"{tree}-c0", "completed", parent_task_id=tree, root_task_id=tree,
+                          delegation_role="subagent", result="member")
+        for name in ("held", "gone"):
+            chains[f"{tree}-{name}"] = [{**row, **BOUND, "local_answer_consumer_id": f"{tree}-{name}"}
+                                        for row in chains["dispatched"]]
+        retire_model_consumers(root, f"{tree}-c0", {f"{tree}-gone": 2})
+    _seed(root, chains, [(f"{tree}-{name}", 1, tree, f"{tree}-c0") for tree in trees for name in ("held", "gone")])
+    return trees
+
+
+def test_every_paused_trees_sends_cost_the_statements_of_one(tmp_path):
+    """No member is read and no tree is asked alone (each such tree cost its own whole census)."""
+    from ouroboros.store_connections import close_connections_under
+    from supervisor import tree_census
+
+    def measured(name, count):
+        root = tmp_path / name
+        root.mkdir()
+        trees = _sent_trees(root, count)
+        close_connections_under(root)  # the meter counts the connections opened under it
+        with CostMeter(root) as meter:
+            answers = tagged(name, lambda: tree_census.trees_model_handoffs(root, trees))
+            seen = meter.snapshot(name)
+        assert {tree: [row["kind"] for row in rows] for tree, rows in answers.items()} == {
+            tree: ["model_handoff"] for tree in trees}
+        assert {row["attempt_id"].rsplit("-", 2)[1] for rows in answers.values() for row in rows} == {"held"}
+        # A connection sets its wait again when the milliseconds left have changed: that PRAGMA is time, not work.
+        asked = sum(count for sql, count in seen["statements"].items() if not sql.startswith("PRAGMA"))
+        return {"asked": asked, **{key: seen["counts"].get(key, 0) for key in ("begins", "rows_crossed", "task_body_reads")}}
+
+    one, many = measured("one", 1), measured("many", 13)
+    assert one == many and one["begins"] == 2 and one["task_body_reads"] == 0, (one, many)
+
+
+def test_the_sends_retirements_are_read_by_their_key(tmp_path, monkeypatch):
+    from ouroboros import store_capture
+    from ouroboros.store import open_store
+    from supervisor import tree_census
+
+    trees, statements, real = _sent_trees(tmp_path, 2), [], store_capture.capture
+    again = [{**row, **BOUND, "local_answer_consumer_id": "tree-00-gone"} for row in _templates(tmp_path)["dispatched"]]
+    _seed(tmp_path, {"again": again}, [("again", 2, "tree-00", "tree-00-c0")])  # three sends one receiver was to take
+    monkeypatch.setattr(store_capture, "capture", lambda conn, sql, params, *a, **k: statements.append((sql, params))
+                        or real(conn, sql, params, *a, **k))
+    tree_census.trees_model_handoffs(tmp_path, trees)
+    (sql, params), = [row for row in statements if "task_handoffs" in row[0]]
+    assert sorted(json.loads(params[0])) == [[f"{tree}-c0", f"{tree}-{name}"] for tree in trees for name in ("gone", "held")]
+    with open_store(tmp_path, write=False) as txn:
+        plan = [str(row[-1]) for row in txn.conn.execute(f"EXPLAIN QUERY PLAN {sql}", params)]
+    assert any("SEARCH" in step and "(task_id=? AND op_id=?)" in step for step in plan), plan
+    assert not any(step.startswith(("SCAN h", "SCAN task_handoffs")) for step in plan), plan
 
 
 @pytest.mark.parametrize("shape", ["inactive_only", "inactive_plus_dispatched"])
-def test_a_broken_census_shows_the_owner_the_same_display(tmp_path, monkeypatch, shape):
-    """Only the intermediate row differs: no member read, so no unreadable census beside unsent requests."""
+def test_a_broken_census_hides_no_send_from_the_owner_and_still_holds_admission(tmp_path, monkeypatch, shape):
     from ouroboros import owner_pause
 
     _trees(tmp_path)
@@ -154,10 +263,14 @@ def test_a_broken_census_shows_the_owner_the_same_display(tmp_path, monkeypatch,
 
     monkeypatch.setattr(owner_pause, "tree_member_results", broken)
     plural, single, plural_tails, single_tails = _answers(tmp_path)
-    assert [row["kind"] for row in single["paused-a"]] == ["attempt_custody_unreadable"]
-    assert [row["kind"] for row in plural["paused-a"]] == (
-        [] if shape == "inactive_only" else ["attempt_custody_unreadable"])
-    assert plural_tails == single_tails == {rid: [] for rid in ROOTS}
+    assert plural == single and plural_tails == single_tails
+    assert [row["kind"] for row in plural["paused-a"]] == ([] if shape == "inactive_only" else ["model_handoff"])
+    from supervisor import tree_census
+    from tests._budget_pause_exact_helpers import _install_queue
+
+    queue, _state, _workers = _install_queue(tmp_path, monkeypatch)
+    assert "tree_census_unreadable" in {
+        row["kind"] for row in tree_census.conflicting_writers(queue, "paused-a", drive_root=tmp_path)}
 
 
 def test_the_display_read_is_flat_against_history_and_unsent_rows(tmp_path):

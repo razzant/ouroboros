@@ -178,6 +178,51 @@ test('no aggregate or seat token reaches a row: every reduction reads in the sha
     assert.equal(reviewStateWords('2 objections may hold'), '2 objections may hold');
 });
 
+test('a reviewer who answered in words reads as answered, with its own words and no vote', () => {
+    const unread = { slot_id: 'words', model: '', requested_model: 'vendor/model', transport_status: 'success', parse_status: 'malformed',
+        semantic_verdict: '', reported_cause: 'I reviewed NOTHING: every read was denied.', executions: [{ kind: 'api', model: 'vendor/model' }],
+        sources: [{ role: 'response', part: 'result', status: 'retained', sha256: 'b'.repeat(64) }] };
+    const html = open(reviewGroupsFromTaskDetail(detail({ aggregate_signal: 'QUORUM_FAILED', actors: [unread, panel.actors[1], panel.actors[2]] })));
+    assert.match(seat(html, 'words'), /data-tone="warn">answered without a readable verdict<\/span>/);
+    assert.match(seat(html, 'words'), /<span class="review-line-text">I reviewed NOTHING: every read was denied\.<\/span>/);
+    assert.doesNotMatch(seat(html, 'words'), /Engine report|no readable answer|unavailable/);
+    assert.match(seat(html, 'words'), /aria-label="Read vendor\/model answer">Read<svg/);
+    assert.match(html, /<span class="review-check-meta">[^<]*1 of 3 counted answered · 1 without a readable verdict · 1 unavailable<\/span>/);
+    // The count of a wave still running says the same, and an answer nobody saved stays unavailable.
+    const late = { slot_id: 'late', operation_state: 'in_flight', transport_status: 'pending', parse_status: 'none' };
+    const pending = open(reviewGroupsFromTaskDetail({ task_id: 'task-a', status: 'running', review_projection: { panels: [
+        { ...panel, record_state: 'pending', aggregate_signal: 'NOT_PERFORMED', actors: [unread, late] }] } }));
+    assert.match(pending, /data-tone="warn">in progress · 0 of 2 answered · 1 without a readable verdict</);
+});
+
+test('a reviewer who answered with nothing answered too: no engine speaks for it, and a run that failed stays unavailable', () => {
+    const empty = { slot_id: 'empty', model: '', requested_model: 'vendor/model', transport_status: 'success', parse_status: 'malformed',
+        semantic_verdict: '', reported_cause: 'It returned an empty answer.', sources: [] };
+    const broken = { ...empty, slot_id: 'broken', transport_status: 'provider_transport_error', parse_status: 'unavailable', reported_cause: 'The connection closed.' };
+    const html = open(reviewGroupsFromTaskDetail(detail({ aggregate_signal: 'QUORUM_FAILED', actors: [empty, broken, panel.actors[2]] })));
+    assert.match(seat(html, 'empty'), /data-tone="warn">answered without a readable verdict<\/span>/);
+    assert.match(seat(html, 'empty'), /<p class="[^"]*"><span class="review-line-text">It returned an empty answer\.<\/span>/);
+    assert.match(seat(html, 'broken'), /data-tone="warn">unavailable<\/span>[\s\S]*Engine report: <\/span><span class="review-line-text">The connection closed\./);
+    assert.match(html, /<span class="review-check-meta">[^<]*1 of 3 counted answered · 1 without a readable verdict · 1 unavailable<\/span>/);
+});
+
+test('rows a reviewer stated beside its verdict that nobody could count are numbered on its line', () => {
+    const failed = { ...panel.actors[0], semantic_verdict: 'FAIL', transport_status: 'success', parse_status: 'valid',
+        answers: { change: { status: 'responded', verdict: 'FAIL', findings: 1, critical: 1, uncounted: 2 } } };
+    const html = open(reviewGroupsFromTaskDetail(detail({ actors: [failed, panel.actors[1], panel.actors[2]] })));
+    assert.match(seat(html, failed.slot_id), /<span class="review-seat-meta">[^<]*2 not counted/);
+    assert.doesNotMatch(seat(html, panel.actors[1].slot_id), /[0-9] not counted/);
+});
+
+test('a verdict the Light model read from a story, or words sent to the reviewer meanwhile, are said beside Read', () => {
+    for (const [mark, words] of [['read_by_light', 'verdict read by the Light model'], ['author_wrote_to_it', 'Ouroboros wrote to it during the review']]) {
+        const told = { ...panel.actors[2], [mark]: true };
+        const html = open(reviewGroupsFromTaskDetail(detail({ actors: [panel.actors[0], told] })));
+        assert.match(seat(html, told.slot_id), new RegExp(`passed it</span>[\\s\\S]*<span class="review-seat-meta">${words}`));
+        assert.doesNotMatch(seat(html, panel.actors[0].slot_id), new RegExp(words));
+    }
+});
+
 test('an owed seat reads with the existing wait owners, never a second definition', () => {
     const settled = { record_state: 'settled' };
     const pending = { record_state: 'pending' };
@@ -251,7 +296,8 @@ test('a plan participant contributes and objects; nobody votes and the host fold
         revisions: [{ n: 1, goal: 'Plan reader', done_when: [] }], asks: [{ ask_id: 'ask-a', revision: 1, host_added: ['critic-two'], participants: [
             { seat_id: 'critic', model: 'same/model', status: 'answered', owner_marked: true,
                 reply: { prose: 'The plan needs one concrete check.', objections: [{ id: 'o1', text: 'Missing check' }], withdrawn: ['o0'] }, reply_ref: { ref: { sha256: 'b'.repeat(64) } } },
-            { seat_id: 'critic-two', model: 'other/model', status: 'answered', owner_marked: false, reply: { prose: 'Fine.', objections: [{ id: 'o2', text: 'Naming' }] } },
+            { seat_id: 'critic-two', model: 'other/model', status: 'answered', owner_marked: false, reply: { prose: 'Fine.', objections: [{ id: 'o2', text: 'Naming' }] },
+                capability_delta: [{ kind: 'capability_delta', author_wrote_to_it: 1 }] },
         ] }] },
         plan_objections: { open_objections: {
             critic: [{ id: 'o1', text: 'Missing check', ask_id: 'ask-a', revision: 1, holds: true, not_adjudicated: true }],
@@ -267,6 +313,8 @@ test('a plan participant contributes and objects; nobody votes and the host fold
     assert.match(seat(html, 'critic'), /review-seat-name">critic<\/span><span class="review-seat-note">model not reported<\/span>/);
     assert.match(seat(html, 'critic'), /data-review-read-name="critic \(model not reported\) · answer"/);
     assert.match(seat(html, 'critic'), /domain=plan/);
+    assert.match(seat(html, 'critic-two'), /<span class="review-seat-meta">Ouroboros wrote to it during the review<\/span>/);
+    assert.doesNotMatch(seat(html, 'critic'), /wrote to it/);
     assert.ok(states(html).every((word) => !/PASS|FAIL/.test(word)));
     // The host's own facts stay whole in Record facts: who it added, the fold's standing, the withdrawal.
     assert.match(facts(html), /<dt>first ask on a body plan<\/dt><dd>the host added critic-two<\/dd>/);

@@ -130,7 +130,7 @@ def test_blocked_pin_wording_is_uniform_without_the_structural_verdict():
     host no longer manufactures a "waiting will not heal it" verdict the engine
     did not give. Every blocked pin gets the honest generic terminal."""
     from ouroboros.agent import executor_blocked_outcome
-    from ouroboros.subagents import SubagentExecutorResolution
+    from ouroboros.subagents import SubagentExecutorResolution, route_refusal_detail
 
     text, usage = executor_blocked_outcome(SubagentExecutorResolution(
         requested="harness", executor="blocked",
@@ -138,6 +138,8 @@ def test_blocked_pin_wording_is_uniform_without_the_structural_verdict():
     assert "Reschedule once the route recovers" not in text
     assert "route_status_degraded" in text and "did not substitute another model, route or substrate" in text
     assert "NOT run and spent nothing" in text  # the pin still spent nothing
+    closed = route_refusal_detail("route_status_degraded")  # what a delegated start on the same route answers
+    assert "this call started nothing" in closed and "never an automatic fallback" in closed
     assert usage == {"execution_status": "infra_failed", "reason_code": "subagent_executor_unavailable",
                      "unavailable_reason": "route_status_degraded", "alternatives": [], "host_fallback": False,
                      "terminal_origin": "host_notice"}

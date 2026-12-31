@@ -15,8 +15,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from devtools.benchmarks.common import run_profile
 from devtools.benchmarks.common.model_slots import pin_single_model
 from devtools.benchmarks.osworld import run_step_agent as rsa
+from tests._benchmark_servers import state_of
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -217,6 +219,20 @@ def test_settings_template_follows_sprint_scaffold_defaults():
     assert "OUROBOROS_MODEL_HEAVY" not in template
 
 
+def test_step_retry_cannot_replace_a_manifest_or_append_to_an_earlier_trajectory(tmp_path, monkeypatch):
+    folder = tmp_path / "pyautogui/screenshot_a11y_tree/m/chrome/abc"
+    folder.mkdir(parents=True)
+    old = {name: b"earlier attempt" for name in ("result.txt", "traj.jsonl", "task_run_manifest.json")}
+    for name, data in old.items():
+        (folder / name).write_bytes(data)
+    monkeypatch.setattr(rsa.sys, "argv", ["run_step_agent.py", "--model", "m", "--task", "chrome/abc.json",
+                                        "--result_dir", str(tmp_path), "--ouroboros-url", "http://127.0.0.1:9"])
+    monkeypatch.setattr(rsa, "admit_step_loop_run", lambda *a, **kw: pytest.fail("slot already taken"))
+    with pytest.raises(SystemExit, match="new --result_dir"):
+        rsa.main()
+    assert {p.name: p.read_bytes() for p in folder.iterdir()} == old
+
+
 def test_run_step_agent_refuses_live_desktop_server_url(tmp_path, monkeypatch):
     """Real runs must not write bench steps into the LIVE desktop server: the
     default http://127.0.0.1:8765 URL is refused without --allow-live-server."""
@@ -251,9 +267,11 @@ def test_preflight_verifies_server_scaffold_settings(tmp_path, monkeypatch):
     data_dir = tmp_path / "data"
     (data_dir / "uploads").mkdir(parents=True)
     settings_path = tmp_path / "settings.json"
-    matching = _fixed_actor_settings("anthropic/claude-sonnet-4.6")
-    declared = dict(matching)
-    declared["ANTHROPIC_API_KEY"] = "k"
+    # The file the server was started on names the scaffold, as the committed template does.
+    declared = {**_fixed_actor_settings("anthropic/claude-sonnet-4.6"),
+                "OUROBOROS_RUNTIME_MODE": "pro", "OUROBOROS_SAFETY_MODE": "light", "OUROBOROS_MAX_WORKERS": 4,
+                "OUROBOROS_TASK_REVIEW_MODE": "required", "OPENROUTER_API_KEY": "k"}
+    matching = run_profile.expected_view(declared)
     settings_path.write_text(json.dumps(declared), encoding="utf-8")
     task_path = tmp_path / "task.json"
     task_path.write_text("{}", encoding="utf-8")
@@ -268,19 +286,28 @@ def test_preflight_verifies_server_scaffold_settings(tmp_path, monkeypatch):
     monkeypatch.setattr(rsa, "runtime_attestation",
                         lambda url, repo, **kw: {"ok": True, "runtime_version": "6.76.0"})
 
-    drifted = {"OUROBOROS_RUNTIME_MODE": "light", "OUROBOROS_SAFETY_MODE": "full",
+    drifted = {**matching, "OUROBOROS_RUNTIME_MODE": "light", "OUROBOROS_SAFETY_MODE": "full",
                "OUROBOROS_MAX_WORKERS": 1, "OUROBOROS_MODEL": "openai/gpt-5.5",
                "OUROBOROS_REVIEW_ENFORCEMENT": "advisory", "OUROBOROS_TASK_REVIEW_MODE": "auto",
                "OUROBOROS_SUBAGENTS": rsa.single_model_subagents_setting("openai/gpt-5.5")}
 
     def fake_http(url, timeout=5):
         if url.endswith("/api/state"):
-            return {"supervisor_ready": True, "runtime_mode": drifted["OUROBOROS_RUNTIME_MODE"]}
+            return state_of(drifted)
         if url.endswith("/api/settings"):
             return dict(drifted)
         raise AssertionError(url)
 
+    def one_get(base_url, path, _timeout):
+        # The profile observation has its own transport; it reaches the same fake server.
+        assert base_url == "http://127.0.0.1:8770"
+        return {"runtime_version": "6.76.0"} if path == "/api/health" else rsa._http_json(base_url + path)
+
     monkeypatch.setattr(rsa, "_http_json", fake_http)
+    monkeypatch.setattr(run_profile, "_get", one_get)
+    from ouroboros import server_process
+
+    monkeypatch.setattr(server_process, "serves_data_root", lambda _url, root: root == data_dir)
     cfg = rsa.PreflightConfig(
         osworld_root=osworld_root, task_path=task_path, path_to_vm=str(vmx),
         repo_dir=repo_dir, data_dir=data_dir, settings_path=settings_path,
@@ -296,27 +323,74 @@ def test_preflight_verifies_server_scaffold_settings(tmp_path, monkeypatch):
     # review-enforcement key is not (the adapter reads the verdict itself).
     assert "OUROBOROS_REVIEW_ENFORCEMENT" not in joined and "OUROBOROS_TASK_REVIEW_MODE" in joined
 
+    seen = result["details"]["server_observation"]
+    assert seen["available"] and {"OUROBOROS_RUNTIME_MODE", "OUROBOROS_SAFETY_MODE", "OUROBOROS_MAX_WORKERS",
+                                  "OUROBOROS_MODEL", "OUROBOROS_TASK_REVIEW_MODE", "OUROBOROS_SUBAGENTS"} <= set(seen["refuse"])
+
     # matching server -> ok; mismatch + explicit ablation flag -> ok but recorded
-    matching.update({"OUROBOROS_RUNTIME_MODE": "pro", "OUROBOROS_SAFETY_MODE": "light",
-                     "OUROBOROS_MAX_WORKERS": 4,
-                     "OUROBOROS_REVIEW_ENFORCEMENT": "blocking", "OUROBOROS_TASK_REVIEW_MODE": "required"})
 
     def fake_http_ok(url, timeout=5):
         if url.endswith("/api/state"):
-            return {"supervisor_ready": True, "runtime_mode": "pro"}
+            return state_of(matching)
         if url.endswith("/api/settings"):
             return dict(matching)
         raise AssertionError(url)
 
     monkeypatch.setattr(rsa, "_http_json", fake_http_ok)
+    accepted = rsa._preflight(cfg)
+    assert accepted["ok"] and accepted["details"]["server_observation"]["refuse"] == []
+
+    import dataclasses as _dc
+    relaxed = _dc.replace(cfg, allow_scaffold_mismatch=True)
+    # A value outside the scaffold keys: only the read of the whole served profile notices it.
+    rounds = matching["OUROBOROS_MAX_ROUNDS"]
+    matching["OUROBOROS_MAX_ROUNDS"] = int(rounds) + 1
+    [failure] = rsa._preflight(cfg)["failures"]
+    assert "--settings-path" in failure and failure.endswith(": OUROBOROS_MAX_ROUNDS")
+    allowed = rsa._preflight(relaxed)
+    assert allowed["ok"] and allowed["details"]["served_profile_mismatch_allowed"] == ["OUROBOROS_MAX_ROUNDS"]
+    matching["OUROBOROS_MAX_ROUNDS"] = rounds
+
+    # Same model, same number of reviewers, different access to the submitted files.
+    matching["OUROBOROS_SUBAGENTS"] = rsa.single_model_subagents_setting(cfg.model, review_delivery="packet")
+    mismatch = rsa._preflight(cfg)
+    assert not mismatch["ok"] and "delivery" in " ".join(mismatch["failures"])
+    allowed = rsa._preflight(relaxed)
+    assert allowed["ok"] and "delivery" in " ".join(allowed["details"]["scaffold_mismatch_allowed"])
+    assert allowed["details"]["served_profile_mismatch_allowed"] == ["OUROBOROS_SUBAGENTS"]
+    declared["OUROBOROS_SUBAGENTS"] = matching["OUROBOROS_SUBAGENTS"]
+    settings_path.write_text(json.dumps(declared), encoding="utf-8")
     assert rsa._preflight(cfg)["ok"]
 
     monkeypatch.setattr(rsa, "_http_json", fake_http)
-    import dataclasses as _dc
-    relaxed = _dc.replace(cfg, allow_scaffold_mismatch=True)
     result3 = rsa._preflight(relaxed)
     assert result3["ok"]
     assert result3["details"]["scaffold_mismatch_allowed"]
+    assert "OUROBOROS_MODEL" in result3["details"]["served_profile_mismatch_allowed"]
+
+    monkeypatch.setattr(rsa, "_http_json", fake_http_ok)
+    with monkeypatch.context() as patch:
+        patch.setattr(server_process, "serves_data_root", lambda *_: False)
+        wrong = rsa._preflight(relaxed)
+    assert not wrong["ok"] and any(f.endswith(": another_data_root") for f in wrong["failures"])
+
+    with monkeypatch.context() as patch:
+        patch.setitem(matching, "_meta", {"unreadable": True})
+        unread_settings = rsa._preflight(relaxed)
+    assert not unread_settings["ok"] and any(f.endswith(": settings_unreadable") for f in unread_settings["failures"])
+
+    with monkeypatch.context() as patch:
+        patch.delitem(matching, "OUROBOROS_MAX_ROUNDS")
+        unobserved = rsa._preflight(relaxed)
+    assert not unobserved["ok"] and any(f.endswith(": OUROBOROS_MAX_ROUNDS:unobserved") for f in unobserved["failures"])
+
+    # The flag excuses a difference that was read, never a server that could not be read.
+    def unreadable(*_args):
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(run_profile, "_get", unreadable)
+    unread = rsa._preflight(relaxed)
+    assert not unread["ok"] and any(f.endswith(": server_not_observed") for f in unread["failures"])
     manifest = {"harness": {}}
     rsa._bind_target_actor(manifest, result3)
     assert manifest["available_subagents"]["items"][0]["route"]["target_id"] == (

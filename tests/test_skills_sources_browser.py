@@ -18,7 +18,9 @@ from tests._skills_page_harness import (
     capture,
     fixture,
     no_overflow,
+    open_rows,
     open_skills,
+    refresh,
     skills_browser as _skills_browser,
 )
 
@@ -28,6 +30,12 @@ skills_browser = _skills_browser
 LISTING = fixture("extensions_v4.json")["skills"]
 CATALOG = fixture("skill_catalog.json")
 DIGEST = {item["id"]: item["digest"] for item in CATALOG["items"]}
+
+# The browser tab put away (true) or shown again (false), as the page hears it.
+TAB_HIDDEN = """hidden => {
+    Object.defineProperty(document, 'hidden', {configurable: true, value: hidden});
+    document.dispatchEvent(new Event('visibilitychange'));
+}"""
 
 
 def _sources(*, confirmed=True, extra=()):
@@ -74,7 +82,7 @@ def _card(page, item_id):
 
 
 @pytest.mark.parametrize("browser_name", ["chromium", "webkit"])
-def test_addressed_installed_card_opens_through_search_and_filter(skills_browser, browser_name):
+def test_addressed_installed_card_opens_through_a_search_and_a_search_is_kept(skills_browser, browser_name):
     from playwright.sync_api import expect
 
     browser = getattr(skills_browser, browser_name).launch(headless=True)
@@ -83,20 +91,18 @@ def test_addressed_installed_card_opens_through_search_and_filter(skills_browser
     listing[0]["secret_config"] = {"fields": [{"id": "example", "key": "EXAMPLE", "state": "missing"}]}
     skills = _open(page, listing=listing)
     try:
-        off = page.locator('[data-installed-filter="off"]')
         search = page.locator("#skills-installed-search")
-        off.click()
         search.fill("other words")
         _tab(page, "browse")
         _card(page, "builtin/telegram").locator('[data-browse-action="installed"]').click()
-        expect(page.locator('.skills-card[data-skill="telegram"]')).to_be_in_viewport()
+        addressed = page.locator('.skills-card[data-skill="telegram"]')
+        expect(addressed).to_be_in_viewport()
+        expect(addressed.locator(".skills-tray"), "the card asked for is open: what waits for the owner is in view").to_be_in_viewport()
 
-        off.click()
-        search.fill("still filtering")
+        search.fill("still searching")
         _tab(page, "browse")
         _tab(page, "installed")
-        expect(off).to_have_attribute("aria-pressed", "true")
-        expect(search).to_have_value("still filtering")
+        expect(search).to_have_value("still searching")
         _tab(page, "browse")
         skills.hold.add("/api/extensions")
         page.evaluate("""() => window.dispatchEvent(new CustomEvent('ouro:open-skills', { detail: { skill: 'notes' } }))""")
@@ -108,7 +114,7 @@ def test_addressed_installed_card_opens_through_search_and_filter(skills_browser
 
 
 @pytest.mark.parametrize("width", [390, 1280])
-def test_skills_count_follows_the_visible_extensions_list(skills_browser, width):
+def test_skills_count_follows_the_visible_list(skills_browser, width):
     from playwright.sync_api import expect
 
     browser = skills_browser.chromium.launch(headless=True)
@@ -118,7 +124,9 @@ def test_skills_count_follows_the_visible_extensions_list(skills_browser, width)
         skills.answers["/api/ui/contributions"] = {}
         page.goto(URL + "?host_modules", wait_until="networkidle")
         _tab(page, "tools")
-        answer = page.locator('[data-extensions-open="installed"] [data-extensions-answer]')
+        # Beside a page the list of Settings says it; one column says it in the counts of Extensions, once they are on screen.
+        answer, words = ((page.locator('[data-settings-open="extensions"] [data-settings-answer]'), "{} skills") if width == 1280
+                         else (page.locator('[data-extensions-open="extensions/skills"][data-side="off"]'), "{} switched off"))
         rows = [{"name": name, "enabled": False} for name in ("notes", "calendar")]
         skills.set_skills(rows)
         reads = skills.requests.count(("GET", "/api/extensions"))
@@ -127,17 +135,13 @@ def test_skills_count_follows_the_visible_extensions_list(skills_browser, width)
             expect(answer).to_be_hidden()
             page.wait_for_timeout(450)  # beyond the coalesced lifecycle notification
             assert skills.requests.count(("GET", "/api/extensions")) == reads
-            page.evaluate("() => window.skillsView.pressedAgain()")
-        expect(answer).to_contain_text("2 installed")
+            open_view(page, "extensions")
+        expect(answer).to_contain_text(words.format(2))
         assert skills.requests.count(("GET", "/api/extensions")) == reads + 1
-        visibility = """hidden => {
-            Object.defineProperty(document, 'hidden', {configurable: true, value: hidden});
-            document.dispatchEvent(new Event('visibilitychange'));
-        }"""
-        page.evaluate(visibility, True)
+        page.evaluate(TAB_HIDDEN, True)
         skills.set_skills([*rows, {"name": "index", "enabled": False}])
-        page.evaluate(visibility, False)
-        expect(answer).to_contain_text("3 installed")
+        page.evaluate(TAB_HIDDEN, False)
+        expect(answer).to_contain_text(words.format(3))
     finally:
         skills.close(browser)
 
@@ -376,14 +380,14 @@ def test_browse_words_hold_when_the_source_list_answers_late_with_another_settin
         assert detail in sheet.inner_text()
         install = sheet.locator('[data-sheet-action="install"]')
         install.focus()
-        # The late list: the same source, now set to install without review, and one source fewer (the rail's count
-        # says the list arrived). An Install pressed now would go without review; no sentence here says otherwise.
+        # The late list: the same source, now set to install without review, and one source fewer (the count beside Browse
+        # more, on Extensions, says the list arrived). An Install pressed now would go without review; no sentence here says otherwise.
         late = _sources()
         late["sources"] = [row for row in late["sources"] if row["id"] != "my-folder"]
         next(row for row in late["sources"] if row["id"] == "ouroboros-community")["trust"] = "trusted"
         skills.hold.clear()
         skills.release("/api/skill-sources", late)
-        expect(page.locator('[data-extensions-open="sources"] [data-extensions-answer]')).to_contain_text("4 connected")
+        expect(page.locator('[data-extensions-open="extensions/browse"] .connection-fact')).to_contain_text("4 sources")
         assert said in card.inner_text(), "the shown entry keeps its own conditional sentence"
         assert detail in sheet.inner_text()
         assert install.evaluate("element => element === document.activeElement"), "the open detail keeps the keyboard"
@@ -423,7 +427,7 @@ def test_a_namespaced_registry_offer_installs_beside_a_same_leaf_skill(skills_br
             # The queue accepts the full slug before the adapter names the installed folder.
             landed_digest = "b" * 64
             skills.set_skills([*LISTING, {
-                "name": "steipete__weather", "source": "clawhub", "registry_slug": "steipete/weather",
+                "name": "weather-steipete", "source": "clawhub", "registry_slug": "steipete/weather",
                 "source_key": registry_key, "version": "1.0.4", "enabled": True, "review_status": "clean",
                 "executable_review": True, "content_hash": landed_digest, "manifest_file": "SKILL.md",
                 "grants": {"all_granted": True},
@@ -443,8 +447,48 @@ def test_a_namespaced_registry_offer_installs_beside_a_same_leaf_skill(skills_br
         assert [path for path, _ in skills.posts] == ["/api/skill-catalog/install"], "no separate uninstall"
         expect(claw).to_contain_text("On · v1.0.4")
         _tab(page, "installed")
-        expect(page.locator('.skills-card[data-skill="steipete__weather"]')).to_be_visible()
+        expect(page.locator('.skills-card[data-skill="weather-steipete"]')).to_be_visible()
         expect(page.locator('.skills-card[data-skill="weather"]')).to_be_visible()
+    finally:
+        if skills:
+            skills.close(browser)
+
+
+@pytest.mark.parametrize("browser_name,width", [("chromium", 1280), ("webkit", 390)])
+def test_an_old_registry_copy_takes_an_author_only_by_an_answer_on_its_card_and_in_its_sheet(skills_browser, browser_name, width):
+    """The copy's record names no author, so every author's card offers to update it. The question lies over the detail
+    sheet too: the sheet is a native modal, and what is mounted outside it is drawn under it and takes no press."""
+    browser = getattr(skills_browser, browser_name).launch(headless=True)
+    skills = None
+    try:
+        page = browser.new_page(viewport={"width": width, "height": 900})
+        search_result, registry_key = fixture("skill_catalog_search.json"), "registry:" + "b" * 32
+        next(item for item in search_result["items"] if item["id"] == "clawhub/steipete/weather")["source_key"] = registry_key
+        old = {**_row("weather"), "source": "clawhub", "registry_slug": "weather", "source_key": registry_key, "version": "1.0.0",
+               "install": {"source": {"id": "clawhub", "kind": "registry", "name": "ClawHub"}, "base_known": True, "modified": False,
+                           "release": {"version": "1.0.0"}}}
+        skills = _open(page, listing=[old])
+        skills.answers.update({"/api/skill-catalog/search": search_result, "/api/skills/weather/update": {"ok": True}})
+        _tab(page, "browse")
+        search = page.locator("[data-browse-search]")
+        search.fill("weather")
+        search.press("Enter")
+        card, question = _card(page, "clawhub/steipete/weather"), page.locator(".confirm-dialog")
+        sheet = page.locator(".skills-detail-sheet")
+        for asked_in in ("card", "sheet"):
+            if asked_in == "sheet":
+                card.locator(".skills-card-name").click()
+            asker = card.locator('[data-browse-action="update"]') if asked_in == "card" else sheet.locator('[data-sheet-action="update"]')
+            asker.click()
+            assert "The author of your copy of weather isn’t recorded" in question.inner_text()
+            capture(page, browser_name, width, f"whose-copy-{asked_in}")
+            question.locator("[data-confirm-cancel]").click()
+            assert question.count() == 0 and skills.posted("/api/skills/weather/update") == []
+            assert sheet.count() == (asked_in == "sheet"), "the answer closes the question alone"
+        sheet.locator('[data-sheet-action="update"]').click()
+        question.locator("[data-confirm-ok]").click()
+        skills.wait_for_count(("POST", "/api/skills/weather/update"), 1)
+        assert skills.posted("/api/skills/weather/update")[0]["author"] == "steipete"
     finally:
         if skills:
             skills.close(browser)
@@ -627,7 +671,7 @@ def test_clawhub_chosen_alone_shows_its_popular_page_and_pages_on(skills_browser
         # Show more appends the next page by its cursor, keeps the place and hands the keyboard on; a repeat is one card.
         assert more.inner_text() == "Show more"
         more.focus()
-        scroller = "document.querySelector('.skills-scroll')"
+        scroller = "document.querySelector('.skills-scroll:has(#skills-pane-browse)')"
         page.evaluate(f"{scroller}.scrollTop = {scroller}.scrollHeight")
         before = page.evaluate(f"{scroller}.scrollTop")
         more.press("Enter")
@@ -708,7 +752,7 @@ def test_show_more_keeps_the_reader_in_place_in_an_overflowing_shell(skills_brow
         _LongClawHub(skills)
         _choose_clawhub(page)
         _card(page, "clawhub/skill-23").wait_for()
-        scroller = "document.querySelector('.skills-scroll')"
+        scroller = "document.querySelector('.skills-scroll:has(#skills-pane-browse)')"
         page.wait_for_function(f"{scroller}.scrollHeight > {scroller}.clientHeight + 400")
         more = page.locator('[data-browse-action="browse_more"]')
         more.focus()
@@ -823,6 +867,8 @@ def test_a_source_change_reads_the_installed_listing_again(skills_browser, brows
                                    ?.textContent || '').includes('You have another')""")
         assert "You have another “weather” (from Ouroboros)" in card.inner_text()
         assert card.locator('[data-browse-action="compare"]').count() == 1
+        # The shell's layer stack as app.js makes it (this harness mounts the page alone): Back is its press.
+        page.evaluate("async () => { window.shell = (await import('/static/modules/layers.js')).createLayerStack({shell: true}); }")
         # The sheet describes this catalog entry, not the review, version or Places of the other installed copy.
         skills.answers["/api/skill-catalog/item/ouroboros/weather"] = {"about": "Weather from the new source."}
         card.locator(".skills-card-name").click()
@@ -832,9 +878,25 @@ def test_a_source_change_reads_the_installed_listing_again(skills_browser, brows
         assert "Installs without review while you trust the Ouroboros source." in text
         assert "Installed without review" not in text and "You have v" not in text
         assert "Installed folder" not in text and sheet.locator('[data-sheet-places]:not([hidden])').count() == 0
-        assert sheet.locator('[data-sheet-action="compare"]').count() == 1
         capture(page, browser_name, width, "other-view-detail")
+        sheet.locator('[data-sheet-action="compare"]').click()
+        page.locator(".skills-dialog .ui-modal-actions [data-dialog-cancel]").click()  # the question lies over the sheet
+        assert sheet.count() == 1 and page.locator(".skills-dialog").count() == 0
+        # Compare… is asked in the sheet it was pressed in, where its answers take a press; one Back leaves it unanswered
+        # with the sheet open and live, and the sheet closes on its own Close.
+        posts = len(skills.posts)
+        sheet.locator('[data-sheet-action="compare"]').click()
+        question = sheet.get_by_role("dialog", name="Two skills are called “weather”")
+        replacement = question.get_by_role("radio", name="Use this one instead")
+        replacement.click()
+        assert replacement.get_attribute("aria-checked") == "true"
+        capture(page, browser_name, width, "other-view-compare")
+        page.evaluate("window.shell.back('host-back')")
+        question.wait_for(state="detached")
+        assert sheet.is_visible() and sheet.evaluate("el => el.contains(document.activeElement)")
+        assert page.evaluate("window.shell.size()") == 1 and len(skills.posts) == posts
         page.locator("[data-sheet-close]").click()
+        assert sheet.count() == 0 and page.evaluate("window.shell.size()") == 0
         assert no_overflow(page)
     finally:
         if skills:
@@ -946,7 +1008,7 @@ def test_the_detail_sheet_reads_the_entry_and_returns_focus(skills_browser, brow
 
         # A press that leaves focus on the page's own region, as WebKit on macOS does with a pressed button: the
         # browser's own close hands focus back to that region, and the sheet still returns it to the pressed name.
-        page.locator("[data-extensions-views]").focus()
+        page.locator('[data-settings-page="extensions/browse"]').focus()
         name.evaluate("element => element.click()")
         sheet.locator(".skills-sheet-about").wait_for()
         assert page.evaluate("() => document.activeElement.closest('.skills-detail-sheet') !== null")
@@ -1011,6 +1073,7 @@ def test_the_installed_sheet_takes_access_from_its_own_manifest_never_the_catalo
         _tab(page, "installed")
         sheet = page.locator(".skills-detail-sheet")
         card = page.locator('.skills-card[data-skill="weather"]')
+        open_rows(page)
         can_use = card.locator(".skills-detail-row", has_text="Can use").locator(".skills-detail-value")
 
         def open_installed(*, accepts_catalog=True):
@@ -1037,8 +1100,7 @@ def test_the_installed_sheet_takes_access_from_its_own_manifest_never_the_catalo
         mixed = {**installed, "permissions": ["net", "page_module", 'odd"<i>x</i>', "page_module"],
                  "grants": {**installed["grants"], "requested_keys": ["LOCAL_FORECAST_KEY"]}}
         skills.set_skills([mixed])
-        page.locator("#skills-refresh").click()
-        page.wait_for_function("!document.querySelector('#skills-refresh').disabled")
+        refresh(page)
         shown = 'Internet · page_module · odd"<i>x</i>'
         assert can_use.inner_text() == shown and card.locator(".skills-detail-value i").count() == 0
         text = open_installed()
@@ -1060,8 +1122,7 @@ def test_the_installed_sheet_takes_access_from_its_own_manifest_never_the_catalo
         unread = {**installed, "manifest_file": "", "type": "instruction",
                   "load_error": "manifest parse error: bad", "grants": {}}  # its placeholder permissions declare nothing
         skills.set_skills([unread])
-        page.locator("#skills-refresh").click()
-        page.wait_for_function("!document.querySelector('#skills-refresh').disabled")
+        refresh(page)
         assert "Can use" not in card.inner_text() and "page_module" not in card.inner_text()
         text = open_installed(accepts_catalog=False)
         assert detail["about"] not in text
@@ -1090,6 +1151,73 @@ def test_the_installed_sheet_takes_access_from_its_own_manifest_never_the_catalo
     finally:
         if skills:
             skills.close(browser)
+
+
+@pytest.mark.parametrize("browser_name", ["chromium", "webkit"])
+@pytest.mark.parametrize("source_read_fails", [False, True], ids=["fresh", "unavailable"])
+def test_sources_official_tap_follows_the_redrawn_mark(skills_browser, browser_name, source_read_fails):
+    from playwright.sync_api import expect
+
+    browser = getattr(skills_browser, browser_name).launch(headless=True)
+    skills = None
+    try:
+        page = browser.new_page(viewport={"width": 390, "height": 844}, has_touch=True)
+        skills = _open(page)
+        # Installed has read the source list already. Sources draws those rows while it reads again.
+        path = "/api/skill-sources"
+        skills.hold = {path, "/api/skill-catalog"}  # isolate the source repaint from the separate catalog repaint
+        _tab(page, "sources")
+        skills.wait_for_request(path)
+        mark = page.locator('[data-source-row="ouroboros"] [data-official-mark]')
+        original = mark.element_handle()
+        popup = page.locator('.skills-mark-popup:not([data-leaving])')
+        mark.tap()
+        assert popup.count() == 0, "the tap joins the pending source read"
+
+        if source_read_fails:
+            source = None
+            skills.release(path, {"error": "Sources unavailable"}, 503)
+        else:
+            current = _sources()
+            source = next(row for row in current["sources"] if row["id"] == "ouroboros")
+            source.update(trust="review", url="https://example.test/fresh-hub")
+            skills.release(path, current)
+
+        # The promise speaks of the source as just read, or of none when that read failed, never of the row drawn
+        # before it. Its words for each are proven in skill_presentation.test.js.
+        words = page.evaluate("""async source =>
+            (await import('/static/modules/skill_presentation.js')).officialPromise(source)""", source)
+        promise = popup.locator("p")
+        expect(promise).to_have_text(words)
+        assert not original.evaluate("node => node.isConnected"), "the read replaced the tapped badge"
+        page.keyboard.press("Escape")
+        expect(popup).to_have_count(0)
+        expect(mark).to_be_focused()  # dismissal returns to the anchor the popup was bound to
+
+        # Opened again, the promise stays while the late catalog draws its mark once more, and closing it gives focus to
+        # the mark now on the page. One case goes by touch, where WebKit focuses no pressed button, the other by keyboard.
+        if source_read_fails:
+            mark.tap()
+            skills.release(path, {"error": "Sources unavailable"}, 503)  # a failed read is asked again at the press
+        else:
+            page.keyboard.press("Enter")
+        expect(promise).to_have_text(words)
+        opened_from = mark.element_handle()
+        skills.release("/api/skill-catalog")
+        page.wait_for_function("node => !node.isConnected", arg=opened_from)
+        expect(promise).to_have_text(words)
+        if source_read_fails:
+            popup.locator("[data-popup-close]").tap()
+        else:
+            page.keyboard.press("Escape")
+        expect(popup).to_have_count(0)
+        expect(mark).to_be_focused()
+        assert not skills.posts
+    finally:
+        if skills:
+            skills.close(browser)
+        else:
+            browser.close()
 
 
 @pytest.mark.parametrize("browser_name,width", [("chromium", 1280), ("webkit", 390)])
@@ -1238,6 +1366,7 @@ def test_update_asks_what_to_keep_and_skip_review_names_the_author(skills_browse
     try:
         page = browser.new_page(viewport={"width": width, "height": 900})
         skills = _open(page)
+        open_rows(page)
         anime = _row("anime_studio")
         update = page.locator('.skills-card[data-skill="anime_studio"] [data-skill-action="update"]')
         update.scroll_into_view_if_needed()
@@ -1401,11 +1530,13 @@ def test_publish_destination_reaches_the_preflight_and_the_task(skills_browser, 
         mine = {"id": "mine", "name": "My skills repo", "kind": "git", "url": "https://github.com/me/skills",
                 "trust": "trusted", "confirmed": True, "state": "ready", "last_read_at": "2026-10-17T15:00:00Z"}
         skills = _open(page, listing=listing, sources=_sources(extra=[mine]))
-        skills.answers["/api/skills/anime_studio/publish-preflight"] = {
+        preflight = "/api/skills/anime_studio/publish-preflight"
+        skills.answers[preflight] = {
             "ok": True, "skill": "anime_studio", "repository": "razzant/OuroborosHub", "state": "ready",
             "publication_ready": True, "task_start_allowed": True}
         skills.answers["/api/tasks"] = {"ok": True, "task_id": "t-publish"}
         card = page.locator('.skills-card[data-skill="anime_studio"]')
+        open_rows(page)
         card.scroll_into_view_if_needed()
         card.locator("[data-skill-menu-trigger]").click()
         page.locator("body > .skills-card-menu-dialog:not([data-leaving]) .skills-submit-hub").click()
@@ -1417,13 +1548,19 @@ def test_publish_destination_reaches_the_preflight_and_the_task(skills_browser, 
         assert "Where should your changed version go?" in dialog.inner_text()
         capture(page, browser_name, 1280, "publish-destination")
         dialog.locator('[data-choice="new:ouroboros-community"]').click()
+        # The owner visits another browser tab while the files are checked; the question that follows still opens here.
+        skills.hold = {preflight}
         dialog.locator("[data-dialog-ok]").click()
+        skills.wait_for_request(preflight)
+        page.evaluate(TAB_HIDDEN, True)
+        page.evaluate(TAB_HIDDEN, False)
+        skills.release(preflight)
         confirm = page.locator(".confirm-dialog")
         confirm.wait_for()
         confirm.locator("[data-confirm-ok]").click()
         skills.wait_for_count(("POST", "/api/tasks"), 1)
         destination = {"source_id": "ouroboros-community", "mode": "new_entry"}
-        assert skills.posted("/api/skills/anime_studio/publish-preflight") == [{"destination": destination}]
+        assert skills.posted(preflight) == [{"destination": destination}]
         task = skills.posted("/api/tasks")[0]
         assert task["type"] == "skill_publish"
         assert task["metadata"]["skill_publish_target"] == {

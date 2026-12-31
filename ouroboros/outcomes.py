@@ -1,4 +1,4 @@
-"""Typed task/loop outcome helpers.
+"""Judges a task's ending on separate axes, among them execution, artifacts, review and objective.
 
 Lifecycle, execution health, artifacts, review, and objective evaluation are
 separate axes. Tool errors remain evidence without degrading a delivered answer.
@@ -700,14 +700,14 @@ def _objective_axis(review: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def selected_final_answer(text: str, trace: Dict[str, Any]) -> str:
-    """The exact answer protocol selection shared by retention and final consumers."""
-    if any(line.strip().startswith(FINAL_ANSWER_MARKER) for line in str(text or "").splitlines()):
+    """The exact answer protocol selection shared by retention and final consumers. An answer that goes out although newer
+    words overtook it (``delivery_candidate`` marks exactly these bytes) answers none of them: its own line is no result."""
+    gone = _trace_mapping(trace, "delivery_candidate")
+    unread = gone.get("overtaken") is True and gone.get("content_sha256") == sha256(str(text).encode("utf-8")).hexdigest()
+    if not unread and any(line.strip().startswith(FINAL_ANSWER_MARKER) for line in str(text or "").splitlines()):
         return extract_final_answer(text)  # an explicit empty selection withdraws the old answer
-    return (
-        str(trace.get("best_valid_final_answer") or "")
-        if len(trace.get("tool_calls") or []) <= int(trace.get("best_valid_final_answer_tools") or 0)
-        else ""
-    )
+    grounded_since = len(trace.get("tool_calls") or []) > int(trace.get("best_valid_final_answer_tools") or 0)
+    return "" if grounded_since else str(trace.get("best_valid_final_answer") or "")
 
 
 def extract_final_answer(text: str) -> str:
@@ -880,6 +880,7 @@ def public_task_result(result: Dict[str, Any], *, include_outcome_axes: bool = T
 
     if not isinstance(result, dict):
         return {}
+    from ouroboros.artifacts import public_file_field
     public: Any = {}
     stack: List[tuple[Any, Any, Any]] = [(result, None, None)]
     while stack:
@@ -889,7 +890,7 @@ def public_task_result(result: Dict[str, Any], *, include_outcome_axes: bool = T
                 item_key: item_value
                 for item_key, item_value in value.items()
                 if item_key not in {"result_status", "compat_result_status"}
-                and (parent is not None or item_key not in {"swarm_fanouts", "swarm_fanout_basis", "swarm_fanout_rollup", "mermaid_repairs"})
+                and (parent is not None or item_key not in {"swarm_fanouts", "swarm_fanout_basis", "swarm_fanout_rollup", "mermaid_repairs", "reply_waits"})
                 and (parent is None or parent is not public.get("model_waits") or not item_key.startswith("_"))
             }
             if parent is None:
@@ -898,7 +899,7 @@ def public_task_result(result: Dict[str, Any], *, include_outcome_axes: bool = T
                 parent[key] = clone
             for child_key, child_value in list(clone.items()):
                 if isinstance(child_value, (dict, list)):
-                    stack.append((child_value, clone, child_key))
+                    stack.append((public_file_field(child_key, child_value), clone, child_key))
         elif isinstance(value, list):
             clone = list(value)
             parent[key] = clone  # the root was validated as a dictionary
@@ -908,9 +909,8 @@ def public_task_result(result: Dict[str, Any], *, include_outcome_axes: bool = T
     if isinstance(stop := public.get("current_stop"), dict) and stop:
         from ouroboros.work_stop import stop_for_reader
         public["current_stop"] = stop_for_reader(stop, task={}, reader_id="")
-    # ABI-3 publishes no retired cost alias. The same normalizer as write_task_result
-    # resolves legacy pairs (deprecated wins) under the current names only, leaving
-    # internal evidence blobs in their own schemas.
+    # ABI-3 publishes no retired cost alias. The same normalizer as write_task_result resolves legacy pairs
+    # (deprecated wins) under the current names only, leaving internal evidence blobs in their own schemas.
     from ouroboros.cost_projection import normalize_task_result_cost_planes
 
     public = normalize_task_result_cost_planes(public)

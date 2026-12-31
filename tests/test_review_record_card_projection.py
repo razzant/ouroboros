@@ -19,6 +19,7 @@ import pytest
 from ouroboros import review_ledger as rl
 from ouroboros.agent_task_pipeline import _store_task_result
 from ouroboros.post_task_synthesis import _record_task_facts
+from ouroboros.review_projection import task_review_history
 from ouroboros.task_results import load_task_result
 from supervisor.events_task_done import _task_done_review_projection
 
@@ -176,6 +177,33 @@ def test_card_shows_only_this_tasks_records_and_says_when_older_ones_exist(tmp_p
     assert group["countIsAuthoritative"] is False and group["attemptCount"] == SHOWN
 
 
+def test_a_review_whose_index_row_went_to_the_archive_is_still_on_the_card(tmp_path, monkeypatch):
+    """The index rotated between a review and the end of its work: the finished card named no reviewer at all, while the
+    delivery of the same work found the review."""
+    record_id = rl.write_record(tmp_path, _gate_record("t-old"))["record_id"]
+    with monkeypatch.context() as full:
+        full.setattr(rl, "INDEX_MAX_BYTES", 1)
+        rl.write_record(tmp_path, _gate_record("t-other"))
+    assert record_id not in rl.index_path(tmp_path).read_text(encoding="utf-8")
+    projection = _terminal(tmp_path, "t-old")[0]["review_projection"]
+    assert [panel["record_id"] for panel in projection["panels"]] == [record_id]
+    assert projection["review_records_omitted"] == 0, "every part of the index was read"
+    (group,) = [g for g in _render("t-old", projection)["groups"] if g["surface"] == "review_record"]
+    assert group["verdict"] == "FAIL" and group["countIsAuthoritative"] is True
+    # A damaged line names nobody. A part that could not be read may hold more, and the card says so, alone too.
+    with rl.index_path(tmp_path).open("a", encoding="utf-8") as index:
+        index.write('{"record_id": "rl-torn", "task_\n')
+    newer = rl.write_record(tmp_path, _gate_record("t-old"))["record_id"]
+    assert _terminal(tmp_path, "t-old")[0]["review_projection"]["review_records_omitted"] == 0
+    monkeypatch.setattr(rl, "_index_segments", lambda _root, gaps=None: gaps.add("unlistable_archive") or [])
+    projection = _terminal(tmp_path, "t-old")[0]["review_projection"]
+    assert projection["panels"][-1]["record_id"] == newer and projection["review_records_omitted"] == "unknown"
+    alone = _terminal(tmp_path, "t-never-read")[0]["review_projection"]
+    assert alone["panels"] == [] and [gap["review_gap"] for gap in alone["gaps"]] == ["index_unavailable"]
+    with pytest.raises(OSError, match="read in part: unlistable_archive"):  # the history route answers 503, never an early end
+        task_review_history(tmp_path, "t-old", offset=0, limit=5)
+
+
 # What the strictness-keyed composer records (IMPL_SPEC §4.6, names as L1 writes them): the pool
 # snapshot, strictness, who chose, the seats never reached; per seat its cost. Added here to a
 # record the real builder made, so the projection and the card read exactly the stored shape.
@@ -235,7 +263,8 @@ def test_pool_facts_reach_the_card_in_words_while_an_older_record_projects_as_be
 
 @pytest.mark.parametrize("surface", ["change", "plan"])
 @pytest.mark.parametrize("price", ["exact", "partial", "unpriced", "included", "unbooked", "unfinished", "invalid",
-                                  "estimated", "unknown-positive", "invalid-zero", "no-placeholder", "cash", "paid_credits"])
+                                  "estimated", "unknown-positive", "invalid-zero", "no-placeholder", "cash", "paid_credits",
+                                  "unclassified", "unchosen-speed"])
 def test_mixed_review_card_separates_observed_session_cash_from_its_route(surface, price):
     from ouroboros.plan_intention_ledger import _ledger_seat
     from ouroboros.review_execution import ReviewRouteKind
@@ -259,9 +288,11 @@ def test_mixed_review_card_separates_observed_session_cash_from_its_route(surfac
         bill = {"cashKnowledge": "estimated" if price == "estimated" else "exact",
                 "cashUsd": -0.37 if price == "invalid" else 0.37}
     attempt = {"attemptId": "a01", "usageCost": bill}
-    if price in {"included", "cash", "paid_credits"}:
-        attempt["processingCostBasis"] = {"kind": price}
-        bill["unknownUsd"] = 0 if price == "paid_credits" else 0.89
+    if price in {"included", "unclassified", "cash", "paid_credits"}:
+        attempt["processingCostBasis"] = {"kind": "included" if price == "unclassified" else price}
+        bill["unknownUsd"] = 0.89 if price in {"unclassified", "cash"} else 0
+    if price == "unchosen-speed":  # an ordinary Codex seat: the engine marks no plan work and calls the total unknown
+        attempt["processingCostBasis"] = {"kind": "unknown", "debit": "unobserved"}
     if price in {"exact", "partial", "unpriced", "estimated"}:
         attempt["creditAdmissions"] = [admission]
     session_usage = session_usage_chain("run-observed", requested_route="codex=selected",
@@ -269,7 +300,7 @@ def test_mixed_review_card_separates_observed_session_cash_from_its_route(surfac
         summary={"state": "running" if price == "unfinished" else "succeeded",
                  "spendUsd": 0.37 if price == "exact" else None, "spendEstimated": price != "exact"},
         attempt_execution=[attempt, {}] if price == "partial" else [attempt],
-        previous=[], ledger_recorded=price != "unbooked")
+        budget={"cashKnowledge": "unknown"} if price == "unchosen-speed" else None, previous=[], ledger_recorded=price != "unbooked")
     kind, cash = {"exact": ("measured", .37), "included": ("subscription", None),
                   "no-placeholder": ("subscription", None)}.get(price, ("unknown", None))
     if price in {"included", "unpriced", "cash", "paid_credits"}:
@@ -304,6 +335,11 @@ def test_mixed_review_card_separates_observed_session_cash_from_its_route(surfac
     assert ("Wave total: $0.79" if price == "exact" else
             "Wave total: $0.42 · 1 seat on a subscription" if subscriptions else
             "Wave total: $0.42 for the priced seats · 1 seat cost unknown") in shown
+    if price in {"included", "unchosen-speed"}:  # beside a paid earlier operation only the unknown one leaves a gap
+        record["rows"][0]["prior_operations"] = [{"operation_id": "earlier", "cost_kind": "measured", "cost_usd": 0.37}]
+        partial = {"partial": True} if unknown else {}
+        assert ledger_record_panel(record)["cost"] == {
+            "usd": 0.79, "seats": {"usd": 2 - unknown, "subscription": 0, "unknown": unknown}, **partial}
     if price == "exact":
         # The prior writer labelled even this measured number by its route. A
         # bound saved run was positive evidence; the requested Codex slot alone never was.

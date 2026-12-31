@@ -33,12 +33,13 @@ def _custody(root_id, run):
 
 
 def work_fields(owners, raw=None, *, results=None, fences=None, held=None, stops=None, models=None, attempts=None,
-                activities=None, complete=True):
+                activities=None, usage=None, complete=True):
     """``works``, ``rooms``, ``work_summary``, ``works_complete`` and ``works_gaps`` for these rows, as JSON.
 
     ``held`` maps a tree root to its open runs: run ids, or ``{run_id, task_id, invocation_id, source}`` rows; ``stops`` maps a
     task to the runs whose stop its live Pause could not confirm; ``attempts`` maps a task to the latest Resume
-    attempt its stored record keeps (``work_stop.ATTEMPT_KEY``). Optional ``activities`` answers the passive
+    attempt its stored record keeps (``work_stop.ATTEMPT_KEY``); ``usage`` a helper to what it spent
+    (``member_usage``), said of no other. Optional ``activities`` answers the passive
     observer's (task, run, invocation) lookup."""
     results, fences, stops, attempts = dict(results or {}), dict(fences or {}), dict(stops or {}), dict(attempts or {})
     held = {root: [_custody(root, run) for run in runs] for root, runs in dict(held or {}).items()}
@@ -52,6 +53,7 @@ def work_fields(owners, raw=None, *, results=None, fences=None, held=None, stops
             mock.patch.object(wp, "_open_runs", lambda drive_root, state=None: held), \
             mock.patch.object(wp._Observations, "resume_attempt",
                               lambda self, task_id, drive_root=None: attempts.get(task_id, {})), \
+            mock.patch.object(wp, "member_usage", lambda drive_root, helpers, obs: dict(usage or {})), \
             mock.patch.object(wp, "_inflight_upkeep", lambda drive_root, known: []):
         if activities is not None:
             release.enter_context(mock.patch("ouroboros.delegate_feed.current_activities",

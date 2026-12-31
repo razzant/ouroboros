@@ -11,10 +11,11 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from ouroboros import chat_chain, dialogue_store
-from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES
+from ouroboros.chronicle_store import ChronicleStore, DELEGATED_FOCUS_ROLES
 from ouroboros.consciousness_authority import FOCUS_ROUTE_FIELDS, FOCUS_TRANSPORT_KEY, is_own_clock_wake
 from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID, WEB_UI_CHAT_ID
 from ouroboros.dialogue_provenance import RoomLabelResolver, _derives, program_source, recorded_person, recorded_speaker
+from ouroboros.memory_view_rows import row_facts, row_mark
 from ouroboros.store import StoreError
 
 WAKE = "wake"  # the name every wake my own clock starts has, beside Main's room; it stays with the wake, never a helper
@@ -83,15 +84,16 @@ def finish_capture(event, texts):
                  else author.get("label", "author not recorded"))
         if author.get("via") == "own_account":
             label += " (account not confirmed as my human's)"
-        event[name] = {"address": chat_chain.format_address(entry[0]), "pos": entry[2],
+        event[name] = {"address": chat_chain.format_address(entry[0]), **row_facts(entry[0]), "pos": entry[2],
                        "ts": str(entry[1].get("ts") or ""), "author": label,
                        "opening": " ".join(text.splitlines()[:1])[:160]}
 
 
-def _sample(sample, *, opening=False):
+def _sample(sample, *, opening=False, chat=False):
     if sample is None:
         return "author not recorded"
-    return f"[{sample['address']}; {sample['author']}]" + (f" «{sample['opening']}»" if opening and sample["opening"] else "")
+    return f"[{row_mark(sample, chat=chat)}; {sample['author']}]" + (
+        f" «{sample['opening']}»" if opening and sample["opening"] else "")
 
 
 def _unknown(event):
@@ -130,7 +132,7 @@ def count_line(group):
                 "unknown_first": min(unknown, key=lambda s: s["pos"], default=None)}
     last = max(known, key=lambda s: s["pos"], default=None)
     return (f"Events: {len(events)} rooms, {sum(e['count'] for e in events)} arrivals; "
-            f"last {_sample(last, opening=True)}{_unknown(combined)}; "
+            f"last {_sample(last, opening=True, chat=len(group['rooms']) > 1)}{_unknown(combined)}; "
             f"memory_read(room_id='*', start={group['catalogue_start']})")
 
 
@@ -266,11 +268,32 @@ def carried_room(task: Mapping[str, Any]) -> str | None:
     return next((name.removeprefix("room:") for name in carried_names(task) or () if name.startswith("room:")), None)
 
 
+def view_project_chat_ids(root: Any) -> frozenset[int] | None:
+    """All reserved Project rooms, including closed and deleted ones.
+
+    A nested read (memory_budget) shares the capture's row membership. Before capture,
+    warm the worker's last-known bindings for memory_view_job even for a carried room.
+    Leave opening messages to the readers that place rows.
+    """
+    from ouroboros import store_bindings
+    from ouroboros.memory_inventory import membership_facts
+    from ouroboros.projects_registry import list_reserved_projects
+
+    if ChronicleStore(root)._pinned() is not None:
+        return membership_facts(root).project_chat_ids
+    chats = frozenset(int(project["chat_id"]) for project in list_reserved_projects(root))
+    # one_read keeps any current map, even an empty one. Only a fallback leaves
+    # the second display free to refresh a cold or stale worker before its job starts.
+    with store_bindings.one_read():
+        for _ in range(2):
+            store_bindings.display(root)
+    return chats
+
+
 def helper_names(ctx: Any, root: Path) -> tuple[str, ...]:
     """The names a helper this work starts carries: the ones this work holds heads by (its room as the memory view
     resolves it for its role) but ``WAKE``, which stays with the wake; a helper passes on its carried names, ``WAKE``
     never among them, and one that carries none passes none."""
-    from ouroboros.memory_inventory import membership_facts
     from ouroboros.memory_view import view_role, view_room_id
 
     task = {"metadata": _mapping(getattr(ctx, "task_metadata", None)), "task_contract": getattr(ctx, "task_contract", None)}
@@ -278,8 +301,7 @@ def helper_names(ctx: Any, root: Path) -> tuple[str, ...]:
     if role in DELEGATED_FOCUS_ROLES or carried_names(task) is not None:
         names = carried_names(task) or ()
     else:
-        room = view_room_id(task, ctx, root, project_chat_ids=membership_facts(root).project_chat_ids,
-                            presence=role == "presence")
+        room = view_room_id(task, ctx, root, presence=role == "presence")
         names = situation_names(task, room)
     return tuple(name for name in names if name != WAKE)
 

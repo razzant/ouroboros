@@ -1,4 +1,4 @@
-"""Host context producers for knowledge orientation and installed state.
+"""Writes the sections of a request on the mind's notes, data sources, skills, the installation and open reviews.
 
 These producers keep their captured text separate from route fitting, so every
 projection describes the same observed sources. ``context`` re-exports the
@@ -126,7 +126,7 @@ def _navigation_views(address, overview, *, whole: bool, global_capture: Optiona
                                      inventory=rows if address.scope == "global" else None)
     held_notes.pin_publication(address, global_capture)
     rows = inventory_knowledge(address, navigation=True, known_note=overview, bodies=global_capture.get("bodies"),
-                               body_claims=global_capture.get("names", ()),
+                               body_claims=global_capture.get("names", ()), gaps=global_capture.get("gaps"),
                                **({"strict": True} if global_capture.get("read_only") else {}))
     if held_rows:
         # Keep the referenced rows alongside the current addresses, in shelf order.
@@ -584,7 +584,7 @@ def runtime_host_section(data: dict, coordination: str = "", *, binds: tuple = (
     Grants, constraints, task contracts, origin words, review obligations, the filesystem
     affordances and the coordination ledger remain exact. Lists of past runs and their results,
     recent dialogue, routing rows and body candidates become ``{"count": n}``. The schedule
-    digest keeps the producer's own bounds and stays whole. The update letter's prose becomes its
+    digest, every live or owed row by name, stays whole. The update letter's prose becomes its
     character count; each running work keeps every fact on one line after the object (``live_works.work_line``).
     Unknown/new fields stay whole until their producer gives them a form.
     """
@@ -994,7 +994,7 @@ def review_status_host_section(state: Any, repo_dir: pathlib.Path, drive_root: p
     if not (state.latest_attempt() or state.earlier_open_obligations(repo_key) or stale[0]):
         return ""
     operative = continuity_status_lines(state, repo_dir, stale)
-    full = [format_status_section(state, repo_dir), *_continuity_marker_lines(marker_state, stale),
+    full = ['## Review Continuity', format_status_section(state, repo_dir), *_continuity_marker_lines(marker_state, stale),
             *earlier_obligation_lines(state, repo_key, 120)]
     return HostSection('review_continuity', '\n'.join(full),
                        '\n'.join([*operative, 'Historical review ledger: review_status().']))

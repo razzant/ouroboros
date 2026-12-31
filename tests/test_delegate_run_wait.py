@@ -14,8 +14,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests._run_wait_shared import _NANNY, _asks, _body, _ended, _nanny, _notices, _run, reads as reads
+from tests._delegated_transport_shared import Engine  # binds the real gateway before the stub below replaces it
+from tests._run_wait_shared import _NANNY, _asks, _body, _ended, _nanny, _notices, _run, disk_full
+from tests._run_wait_shared import reads as reads
 from tests._stub_delegate_engines import stub_delegate_engines as stub_delegate_engines  # noqa: F401
+
 
 def _armed(result):
     from ouroboros.delegate_shared import delegate_payload
@@ -125,6 +128,35 @@ def test_a_wait_on_a_quiet_run_sleeps_and_its_result_is_owed_to_the_next_request
     flush_content_acks(ctx)  # the next saved state (``save_ready``) flushes exactly this
     assert _pending(ctx, "run-1") == ("", wake["supervision_wake_id"])
     assert not deliver_owed(limit), "owed once: nothing more to deliver"
+
+
+def test_an_answer_that_came_whole_with_its_wake_is_read_without_a_second_call(tmp_path, monkeypatch):
+    """A sleeping wait's result reaches the next request outside the tool loop, where an ordinary result earns its read
+    receipt: a finished helper's answer stood whole before the mind and still counted as never read, so it was fetched
+    again. What was delivered shortened stays unread."""
+    from ouroboros import delegate_collection, delegate_custody as custody, delegate_custody_current as current
+    from ouroboros import delegate_supervision as ds
+    from ouroboros.native_task_wait import deliver_owed
+    from tests.test_delegate_body_collection import started, terminal
+
+    entry = started(tmp_path)
+    ctx, limit = _nanny(tmp_path, entry.task_id)
+    assert _armed(ds.run_wait(ctx, entry.run_id))["reason"] == "sleep_armed"
+    delegate_collection.collect_terminal(tmp_path, entry.run_id, detail=terminal())
+    ctx._model_sleep, ctx._owner_wait_requested = None, ""  # the park took it; another process delivers its result
+    custody._CUSTODY.clear()
+    monkeypatch.setattr(custody, "replay", lambda *_a, **_k: pytest.fail("one named run needs no replay of them all"))
+
+    def read():
+        return current.run(tmp_path, entry.run_id).output_consumed
+
+    text, meta = ds.owed_wake(ctx, ctx._pending_task_wait)
+    row = {"result_meta": {"tool_result_meta": meta}}
+    ds.deliver_wake(ctx, row, {"result": text[:200], "result_partial": True}, text[:200])
+    assert not read(), "a shortened wake is no reading of the answer"
+    assert deliver_owed(limit)
+    wake = _body(_notices(limit)[0])
+    assert wake["status"] == "terminal" and wake["output_delivery"]["complete"] and read()
 
 
 def test_what_is_already_there_answers_at_once_and_nothing_parks(tmp_path, reads):
@@ -281,10 +313,11 @@ def test_a_run_only_this_process_holds_is_read_at_once_unless_a_selected_durable
             custody._CUSTODY.pop(rid, None)
 
 
-def test_an_unacknowledged_wake_is_replayed_marked_before_any_sleep_is_armed(tmp_path, reads):
+def test_an_unacknowledged_wake_is_replayed_marked_before_any_sleep_is_armed(tmp_path, reads, monkeypatch):
     """S2: a wake published but never acknowledged (a refused ACK, a lost process) is the next wait's answer, marked as
     the same wake and not a new observation; only after it is acknowledged does the next wait sleep again."""
     from ouroboros import delegate_supervision as ds
+    from ouroboros import delegate_supervision_state as checkpoints
 
     ctx, _limit = _nanny(tmp_path)
     _run(tmp_path, "run-1")
@@ -305,7 +338,14 @@ def test_an_unacknowledged_wake_is_replayed_marked_before_any_sleep_is_armed(tmp
                                                                  "payload": stored, "created_at": "2026-11-09T00:00:00"}})
     quiet = _armed(ds.run_wait(ctx, "run-quiet"))
     assert quiet["supervision_wake_id"] == "stored" and quiet["replay_of"]["published_at"] == "2026-11-09T00:00:00"
+    with monkeypatch.context() as full:  # an acknowledgement that is not saved consumes not even a quiet wake
+        full.setattr(checkpoints, "atomic_write_json", disk_full)
+        with pytest.raises(OSError):
+            ds.acknowledge_pending_wake(ctx, quiet)
+    assert _armed(ds.run_wait(ctx, "run-quiet")) == quiet and len(reads) == 2
     assert not getattr(ctx, "_model_sleep", None) and not getattr(ctx, "_pending_task_wait", None)
+    assert ds.acknowledge_pending_wake(ctx, quiet)
+    assert _armed(ds.run_wait(ctx, "run-quiet"))["reason"] == "sleep_armed", "a saved one frees the next wait to sleep"
 
 
 def test_an_old_tick_wake_with_mail_is_delivered_once(tmp_path, reads):
@@ -634,8 +674,7 @@ def test_a_hold_resumed_on_owner_words_after_its_park_sleeps_again_on_its_next_l
 def test_the_frozen_delegate_wait_contract_says_its_result_is_owed_to_the_next_request(tmp_path):
     """Frozen ABI: the five delegate verbs, delegate_wait's arguments and its str publisher are unchanged; the meaning of
     its result changed and the description says so (a signature equality alone would not show that). What each mode
-    keeps is said in the tool's own lead, in wait_task's words: the custom-tool wire drops parameter descriptions; the
-    parameter says it in the one wording the task waits splice in."""
+    keeps is said by the parameter, in the one wording the task waits splice in; it arrives on the narrowest wire too."""
     import inspect
 
     from ouroboros.delegate_supervision import delegate_wait_entry
@@ -652,23 +691,20 @@ def test_the_frozen_delegate_wait_contract_says_its_result_is_owed_to_the_next_r
     assert set(properties["sleep_mode"]["enum"]) == set(SLEEP_MODES), "the task waits' modes, no other"
     held = properties["sleep_mode"]["description"]
     assert SLEEP_MODE_WORDS in held and SLEEP_MODE_WORDS in SLEEP_PARAMS["sleep_mode"]["description"], "one wording"
-    assert "with no continuation owner it waits in this call" in held
+    assert all(mode in SLEEP_MODE_WORDS for mode in SLEEP_MODES), "shared guidance for every mode"
+    assert held.replace(SLEEP_MODE_WORDS, "").strip(), "beside it, what differs here when the task cannot be saved"
     assert not any(character.isdigit() for character in held), "what stays held, in words and no numbers"
     assert list(inspect.signature(wait.handler).parameters) == list(inspect.signature(delegate_wait_entry).parameters)
     assert wait.handler.__wrapped__ is delegate_wait_entry, "the one ToolResult->str publisher wraps the entry"
     text = " ".join(wait.schema["description"].split())
-    modes = "Explicit in_slot keeps the process and same-call result while yielding acting capacity; warm/cold choose"
     wire = project_function_tools_to_openai_custom([{"type": "function", "function": wait.schema}]).wire_tools()
-    lead = wire[0]["custom"]["description"]  # some providers see only this projection: it must say what each mode does
-    no_owner = "Without a continuation owner an omitted or in_slot mode waits in-process on the same sources, and warm"
-    for said in (modes, "(warm keeps your process, cold releases it)", no_owner):
-        assert said in text and said in lead, said
-    assert "this wait's result is then owed to your next model request" in text
-    assert "Otherwise a sleep returns sleep_armed" in text and "it returns sleep_armed" not in text
-    assert "unless named live custody or a conversation turn keeps it warm" in text
-    assert "yields acting capacity" in text and "with no further call" in text
-    assert "Each wake is delivered once and counts as shown only when shown whole" in text
-    assert "a wait_sec an old transcript passes is accepted and sizes nothing" in text
+    assert held in wire[0]["custom"]["description"], "some providers see only this projection: it must say what each mode does"
+    for said in ("What is already there answers at once: a run that has ended, a new question, an earlier wake I have not read",
+                 "Otherwise the sleep begins after this batch of calls", "there is no other time limit",
+                 "What woke me reaches my next request by itself, with no further call",
+                 "a count missing from observed_activity was not reported and is not zero",
+                 "leaf_live_input says when the route can take words in, not that the run is alive"):
+        assert said in text, said
     assert "wait_sec" in inspect.signature(delegate_wait_entry).parameters, "accepted, though the schema offers none"
 
 
@@ -784,7 +820,7 @@ def test_review_wait_redirect_binds_original_collector(tmp_path, no_review_wait_
         reads.setattr(review_ledger, "_index_segments", forbidden)
         if tool == "delegate_wait":  # the named checkpoint address works even if the hot index no longer lists it
             ctx._left_review_wait = {"task_id": _NANNY, "retry_key": "review-wave", "record_id": exact.record_id}
-            reads.setattr(review_ledger, "task_record_page", forbidden)
+            reads.setattr(review_ledger, "_index_rows", forbidden)
         response = json.loads(_ordinary_wait(ctx, tool, ["ordinary-leaf", review]))
     assert response["reason"] == "review_panel_owns_run" and response["slept"] is False
     assert [run["run_id"] for run in response["review_runs"]] == [review]
@@ -857,10 +893,10 @@ def test_review_wait_skill_offers_exact_free_reader_not_a_skill_review_reissue(t
     ctx, _ = _nanny(tmp_path)
     review = _review_run(tmp_path, surface="skill_review", wave="skill-exact")
     ctx._left_review_wait = {"record_id": "skill-exact", "retry_key": "content-key", "task_id": _NANNY}
-    monkeypatch.setattr("ouroboros.review_ledger.task_record_page", lambda *_a, **_kw: pytest.fail("archived wait lost"))
     write_record(tmp_path, ReviewLedgerRecord(record_id="skill-exact", task_id=_NANNY, surface="skill",
         verdict={"aggregate": "FAIL"}, review_wave_id="skill-exact", subject={"skill": "weather", "tree_sha": "digest"},
         rows=[{"seat_id": "seat", "operation_id": "review-operation"}]))
+    monkeypatch.setattr("ouroboros.review_ledger._index_rows", lambda *_a, **_kw: pytest.fail("archived wait lost"))
     response = json.loads(_ordinary_wait(ctx, "delegate_wait", [review]))
     action = response["review_runs"][0]["collection"]
     assert action["status"] == "read_existing" and action["surface"] == "skill"
@@ -984,7 +1020,6 @@ def test_an_old_record_without_its_request_is_not_compared_with_todays_derivatio
     context derives workspace_write; the engine applied readonly. The wake names that and the missing request."""
     from ouroboros import delegate_supervision as ds
     from ouroboros.tools import delegate
-    from tests._delegated_transport_shared import Engine
     from tests._run_wait_shared import held_run
 
     ctx, _ = _nanny(tmp_path)

@@ -72,7 +72,7 @@ class TestWebAttachmentBlocks:
         assert metadata["chat_attachment_uploads"][0]["sha256"] == reference["sha256"]
         assert metadata["chat_attachment_uploads"][1]["path"] == ""
 
-    def test_build_user_content_attaches_caption_metadata(self):
+    def test_build_user_content_labels_the_picture_and_keeps_the_words_in_the_text(self):
         from ouroboros.context import build_user_content
 
         from tests.test_live_image_delivery import pixels
@@ -80,11 +80,10 @@ class TestWebAttachmentBlocks:
             "text": "look",
             "image_base64": base64.b64encode(pixels()).decode(),
             "image_mime": "image/png",
-            "image_caption": "[user attachment: cat.png]",
+            "image_caption": "Whose cat is this?",
         })
-        assert isinstance(content, list)
-        image_blocks = [b for b in content if b.get("type") == "image_url"]
-        assert image_blocks and image_blocks[0]["_caption"] == "[user attachment: cat.png]"
+        [image] = [b for b in content if b.get("type") == "image_url"]
+        assert content[0]["text"] == "Whose cat is this?\nlook" and image["_caption"] == "[image: sent with this message]"
 
 
 class TestImageEviction:
@@ -163,8 +162,9 @@ class TestImageEviction:
 
         live = SimpleNamespace(messages=[{"role": "user", "content": [_image_block(str(idx))]}
                                          for idx in range(MAX_MODE_LIVE_IMAGE_BLOCKS_HIGH_WATER)])
-        monkeypatch.setattr(vision, "_load_local_image_payload", lambda _ctx, _path, retain_original=False: (
-            {"base64": "QUFB", "mime": "image/png", "source_path": "/tmp/shot.png", "source_sha256": "fixture"}, ""))
+        monkeypatch.setattr(vision, "_load_local_image_payload", lambda _ctx, _path, retain_original=False, **_k: (
+            {"base64": "QUFB", "mime": "image/png", "input_path": "/tmp/shot.png", "source_path": "/tmp/shot.png",
+             "source_sha256": "fixture"}, ""))
         staged = SimpleNamespace(messages=live.messages)
         ok, _note = vision.attach_local_image_to_context(staged, "shot.png", stamp=live)
         assert ok and getattr(live, SANCTION_ATTR, None) == "image_eviction"

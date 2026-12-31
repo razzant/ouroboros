@@ -21,6 +21,7 @@ import time
 
 import pytest
 
+from tests._shell_navigation import close_place
 from tests.test_ui_smoke_playwright import direct_server_with_data as _direct_server_with_data
 
 direct_server_with_data = _direct_server_with_data
@@ -575,6 +576,11 @@ def test_a_scrollbar_that_takes_width_settles_inside_a_bounded_frame(direct_serv
             shown = child(page, "scrollbar")
             assert shown["overflow"] == "hidden" and shown["innerWidth"] == shown["clientWidth"], shown
             assert shown["scrollHeight"] <= shown["innerHeight"] + 1, shown
+            # Escape pressed inside the widget, which leaves it unused, closes the window over the room as anywhere else in it.
+            page.frame_locator(f"{card('scrollbar')} iframe").locator("body").click(position={"x": 20, "y": 20})
+            assert page.evaluate("document.activeElement?.matches('iframe.widgets-frame')"), "the frame has the keyboard"
+            page.keyboard.press("Escape")
+            page.wait_for_function("() => !document.querySelector('.place-window:is(.open, [data-leaving])')", timeout=5_000)
             assert errors == [], errors
         finally:
             context.close()
@@ -711,7 +717,7 @@ def test_board_carry_keys_menu_and_returning_keep_every_frame(direct_server_with
             choose(page, "long", "data-widget-height", "360")
             wait_saved(page, "long", {"w": 0, "h": 360})
             wait_frame_height(page, "long", 360)
-            page.click('[data-nav-page="chat"]')
+            close_place(page)
             wait_until(page, f"async () => ((await (await fetch('/api/extensions/{SKILL}/counts')).json())['long:dispose'] || 0) >= 1",
                                    timeout=10_000)
             page.evaluate(
@@ -963,7 +969,7 @@ def test_a_held_lease_holds_back_only_its_card_and_the_ledger_waits_for_the_fram
             assert child(page, "long")["field"] == "usable"
 
             # Leaving abandons the held start; returning starts it once.
-            page.click('[data-nav-page="chat"]')
+            close_place(page)
             page.wait_for_timeout(300)
             gate["hold"] = False
             for route in held:
@@ -1069,7 +1075,7 @@ def test_a_widget_in_a_message_is_still_cut_until_expand_and_hears_nothing_from_
             assert page.evaluate("(key) => { const b = document.querySelector(`[data-widget-key=\"${key}\"] [data-widget-mount]`); return b.scrollHeight > b.clientHeight; }",
                                  kept_key)
 
-            page.click('[data-nav-page="chat"]')
+            close_place(page)
             frame = page.locator(f'.chat-card[data-card-id="{record["card_id"]}"] iframe')
             frame.wait_for(state="attached", timeout=30_000)
             inline = frame.element_handle().content_frame()
@@ -1444,12 +1450,30 @@ def test_documents_that_follow_their_frame_stop_where_they_scroll_and_whole_docu
 
 # --- the owner's height is exact; ordinary growth is followed to its end ----------------------------------------------
 
-_GROWTH_ROWS = ("const add = () => { const d = document.createElement('div'); d.style.height = '20px'; d.textContent = 'row';"
-                " document.getElementById('root').appendChild(d); };\n")
+# 20 px rows, with the order of what happened in their frame (`__trace`): each row, each size report as it leaves (the
+# window it was measured in, its echo and its stop among what it says) and each resize, in the frame's milliseconds. It
+# only takes notes and reads no layout, so the order stays the frame's own.
+_GROWTH_ROWS = """window.__trace = [];
+const note = (what, value) => window.__trace.push([Math.round(performance.now()), what, value]);
+let asked = 0;
+const send = window.__ouroWidgetReport;
+window.__ouroWidgetReport = (message) => { asked = message.height; note('report', message); send(message); };
+window.addEventListener('resize', () => note('resize', window.innerHeight));
+const add = () => { const d = document.createElement('div'); d.style.height = '20px'; d.textContent = 'row';
+    note('row', document.getElementById('root').appendChild(d).parentNode.childElementCount); };
+"""
 _GROWTH = {
     # Rows arriving every animation frame and every 120 ms, a height that eases over half a second, content that shrinks.
     "stream_frames": _GROWTH_ROWS + "let n = 0; const tick = () => { add(); if (++n < 40) requestAnimationFrame(tick); }; tick();\n",
     "stream_interval": _GROWTH_ROWS + "let n = 0; add(); const t = setInterval(() => { add(); if (++n >= 12) clearInterval(t); }, 120);\n",
+    # Ten rows and, when the test asks, three more: the last two each as soon as the frame has the height last asked,
+    # before the reporter measures it there (first in an animation frame; a timer where frames are slow).
+    "stream_answers": (_GROWTH_ROWS + "for (let i = 0; i < 10; i += 1) add();\nlet late = 0;\nlet met = 0;\n"
+                       "const answer = () => { if (late > 0 && window.innerHeight === asked && asked !== met) {"
+                       " met = asked; late -= 1; add(); } };\n"
+                       "const frames = () => { answer(); if (late > 0) requestAnimationFrame(frames); };\n"
+                       "window.grow = () => { late = 2; met = asked; add(); frames();"
+                       " const t = setInterval(() => { answer(); if (!late) clearInterval(t); }, 4); };\n"),
     "transition": ("const r = document.getElementById('root'); r.style.cssText = 'height:100px;transition:height .5s ease;background:#234';\n"
                    "setTimeout(() => { r.style.height = '500px'; }, 300);\n"),
     "shrinks": _GROWTH_ROWS + "for (let i = 0; i < 30; i += 1) add();\nwindow.shrink = () => { const r = document.getElementById('root'); while (r.children.length > 10) r.lastChild.remove(); };\n",
@@ -1681,8 +1705,9 @@ def test_a_card_that_changes_below_the_fold_has_its_height_before_it_is_scrolled
 
     url = direct_server_with_data["url"]
     data_dir = direct_server_with_data["data_dir"]
-    # Every card is kept running, so that leaving and showing Widgets remounts none and the board stays as it was.
-    sources = {**{f"pillar{i}": _PILLAR for i in range(3)}, "status": _CHANGES_LATER}
+    # Every card is kept running, so that leaving and showing Widgets remounts none and the board stays as it was. A
+    # pillar for each of the four columns the board's window has room for here.
+    sources = {**{f"pillar{i}": _PILLAR for i in range(4)}, "status": _CHANGES_LATER}
     probe = _write_modules(data_dir, "board_fold_probe", sources, dict.fromkeys(sources, "retain"))
     status = f'[data-widget-key="{probe}:status"]'
     shots = evidence_dir(data_dir)
@@ -1719,7 +1744,7 @@ def test_a_card_that_changes_below_the_fold_has_its_height_before_it_is_scrolled
                 method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({enabled: true}),
             })).status""", probe) == 200
             page.click('[data-nav-page="widgets"]')
-            for tab in ("pillar0", "pillar1", "pillar2", "status"):
+            for tab in sources:
                 page.wait_for_function("(s) => document.querySelector(`${s} iframe`)?.dataset.widgetContentHeight",
                                        arg=f'[data-widget-key="{probe}:{tab}"]', timeout=30_000)
             inner = page.locator(f"{status} iframe").element_handle().content_frame()
@@ -1945,8 +1970,20 @@ def test_the_owners_height_is_exact_and_ordinary_growth_is_followed_to_its_end(d
             # Rows and the transition end at their real height, whole and hidden; nothing was stopped by the growth.
             for tab, want in (("stream_frames", 800 + 16), ("stream_interval", 260 + 16), ("transition", 516)):
                 whole = inner(tab).evaluate(WHOLE)
-                report[tab] = whole
-                assert abs(settled[tab] - want) <= 1 and _whole(whole) and whole["hidden"], (tab, settled, whole)
+                report[tab] = {**whole, "trace": inner(tab).evaluate("() => window.__trace || []")}
+                assert abs(settled[tab] - want) <= 1 and _whole(whole) and whole["hidden"], (tab, settled, report[tab])
+            # Rows that each come as the frame gets the height last asked stop it as a follower does, and none comes
+            # after the last to end that stop (#5008: 256 px of 276): looked at once more, the list stands whole.
+            assert abs(settled["stream_answers"] - (200 + 16)) <= 1, settled
+            page.locator(growth("stream_answers")).scroll_into_view_if_needed()
+            inner("stream_answers").evaluate("() => window.grow()")
+            grown = _settle_frames(page, probe, ["stream_answers"])["stream_answers"]
+            whole = inner("stream_answers").evaluate(WHOLE)
+            trace = inner("stream_answers").evaluate("() => window.__trace")
+            report["stream_answers"] = {"frame": grown, **whole, "trace": trace}
+            stops = [said["held"] for _, what, said in trace if what == "report" and said.get("held")]
+            assert stops == [20], ("the rows did not come as the frame answered", report["stream_answers"])
+            assert abs(grown - (260 + 16)) <= 1 and _whole(whole) and whole["hidden"], report["stream_answers"]
             assert abs(settled["late_image"] - 400) <= 1, (settled, "the image is measured when it arrives")
             # A normal shrink follows immediately, and growth after it again.
             assert abs(settled["shrinks"] - (600 + 16)) <= 1, settled
@@ -2241,7 +2278,7 @@ def test_reset_size_on_a_stopped_card_forgets_the_growth_it_was_left_in(direct_s
                                "kept": page.evaluate("() => window.__reportGate.kept")}
             assert report["first"]["wide"] is True and abs(report["first"]["frame"] - 352) <= 1.5, report
             # Widgets left: a Manual card's frame stops; the stop it said is never heard.
-            page.click('[data-nav-page="chat"]')
+            close_place(page)
             page.wait_for_function("(s) => !document.querySelector(`${s} iframe`)", arg=selector, timeout=15_000)
             page.evaluate("() => { window.__reportGate.pass = Infinity; window.__reportGate.kept = []; }")
             page.click('[data-nav-page="widgets"]')
@@ -2458,7 +2495,7 @@ def test_a_small_drag_keeps_the_owners_exact_height_where_the_content_has_no_hei
             wait_saved(page, "long", {"w": 0, "h": 944})
             wait_frame_height(page, "long", 944)
             before = counts(page)
-            page.click('[data-nav-page="chat"]')
+            close_place(page)
             wait_until(page, f"async (n) => ((await (await fetch('/api/extensions/{SKILL}/counts')).json())['long:dispose'] || 0) > n",
                        arg=before.get("long:dispose", 0), timeout=10_000)
             page.click('[data-nav-page="widgets"]')
@@ -2560,7 +2597,7 @@ def test_returning_to_the_board_leaves_every_height_where_it_was(direct_server_w
             # Leave and return, three times: the same heights, and the kept card keeps its document.
             report["returns"] = []
             for _ in range(3):
-                page.click('[data-nav-page="chat"]')
+                close_place(page)
                 page.wait_for_timeout(400)
                 page.click('[data-nav-page="widgets"]')
                 back = come_back()
@@ -3682,7 +3719,7 @@ def test_a_framed_card_whose_module_failed_to_load_says_so_inside_the_card_inset
                          bottom: card.bottom - box(error).bottom, text: error.textContent.trim() };
             }""", card("short"))
             page.locator(card("short")).screenshot(path=str(shots / f"{engine}-module-failed.png"))
-            assert "module load failed" in geometry["text"], geometry
+            assert geometry["text"] == "widget failed: module unavailable", geometry
             assert abs(geometry["left"] - geometry["title"]) <= 1 and geometry["left"] >= 12, geometry
             assert geometry["right"] >= 12 and geometry["bottom"] >= 12, geometry
         finally:

@@ -1,4 +1,4 @@
-"""Only an unsent call and clean transport join can discharge MCP preparation."""
+"""An unsent call discharges its MCP preparation; a local program's also needs its clean end, a connection's does not."""
 import asyncio
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -6,8 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import mcp_client, owner_pause, store
-from tests.test_batch4_producer_custody import _registry
-from tests.test_invocation_ownership import claims, owner, run
+from tests._invocation_harness import _registry, claims, owner, run
 from tests.test_mcp_client import _settings
 
 
@@ -30,10 +29,12 @@ from tests.test_mcp_client import _settings
     ("stop_after_init", False),
     ("end_after_send", True),
     ("end_cleanup_unknown", False),
+    ("init_cleanup_error over HTTP", True),
 ])
 def test_real_manager_keeps_only_unresolved_mcp_duty(tmp_path, monkeypatch, bound, phase):
     from ouroboros.llm_attempt import PhysicalDispatchInterrupted
     registry, _, _ = _registry(tmp_path, monkeypatch)
+    phase, _, remote = phase.partition(" over ")
     observed = []
     ended = ['owner_end' if phase == 'end_before_preparation' else None]
 
@@ -82,8 +83,9 @@ def test_real_manager_keeps_only_unresolved_mcp_duty(tmp_path, monkeypatch, boun
     async def catalog(*_args):
         return [{"name": "effect", "description": "fixture", "input_schema": {"type": "object"}}]
     manager._async_list_tools = catalog
-    manager.reconfigure(_settings({"id": "demo", "enabled": True, "transport": "streamable_http",
-                                   "url": "https://unused.invalid/mcp"}))
+    manager.reconfigure(_settings({"id": "demo", "enabled": True, **(
+        {"transport": "streamable_http", "url": "https://unused.invalid/mcp"} if remote else
+        {"transport": "stdio", "command": "unused"})}))
     assert manager.refresh_server("demo")["ok"]
     if phase in {"store_preparation", "store_admission", "store_cleanup_error"}:
         def refuse(*_args, **_kwargs):
@@ -118,10 +120,13 @@ def test_real_manager_keeps_only_unresolved_mcp_duty(tmp_path, monkeypatch, boun
         "store_preparation", "store_admission", "store_cleanup_error", "end_cleanup_unknown"} else 1)
     assert observed == [] if phase == "store_preparation" else observed[-2:] == ["session_close", "transport_close"]
     remaining = claims(tmp_path)
-    if phase in {"cleanup_unknown", "after_send", "init_cleanup_error", "store_cleanup_error", "store_after_send", "end_cleanup_unknown"}:
+    if not remote and phase in {"cleanup_unknown", "after_send", "init_cleanup_error", "store_cleanup_error",
+                                "store_after_send", "end_cleanup_unknown"}:
         assert result.status == "error" and len(remaining) == 1
         assert next(iter(remaining.values()))["external_pending"]
-        assert result.meta.get("mcp_call_not_sent") is not True
+        sent = phase in {"after_send", "store_after_send"}  # the others failed before the call, their closing unproven
+        assert result.meta["operation_outcome"] == "unknown" and result.meta["mcp_call_not_sent"] is not sent
+        assert ("The remote outcome is unknown" in result.text) is sent
     else:
         assert not remaining
         assert result.status == {"open": "ok", "end_after_send": "ok", "pause": "blocked", "init_timeout": "timeout",
@@ -131,8 +136,9 @@ def test_real_manager_keeps_only_unresolved_mcp_duty(tmp_path, monkeypatch, boun
             assert result.meta["mcp_call_not_sent"] is True
             assert result.meta["owner_pause_not_started"] is (phase == "store_preparation")
             assert result.meta["launch_reason"] == "uninspectable"
-        if phase in {"init_error", "init_timeout"}:
+        if phase in {"init_error", "init_timeout", "init_cleanup_error"}:
             assert result.meta["mcp_call_not_sent"] is True
+            assert result.meta["operation_outcome"] == "completed_no_effect"
         if phase == "pause":
             assert result.meta["mcp_call_not_sent"] is True
             assert result.meta["owner_pause_not_started"] is False  # preparation already ran

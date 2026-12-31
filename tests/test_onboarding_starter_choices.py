@@ -264,7 +264,7 @@ def test_a_reset_landing_is_done_only_once_its_review_is_recorded(tmp_path, monk
 
     def review(_ctx, name, *, expected_update_digest, **_k):
         workers.append(threading.current_thread())
-        started.append((name, expected_update_digest, workers[0] in _review_deliveries))
+        started.append((name, expected_update_digest, _review_deliveries.get(workers[0])))
         if job:
             _write_review_job(review_job_state_path(tmp_path, name), {"status": "running", "skill": name,
                                                                       "job_id": "fixture", "content_hash": f"sha256:{job}"})
@@ -278,7 +278,7 @@ def test_a_reset_landing_is_done_only_once_its_review_is_recorded(tmp_path, monk
         registered = not local_skill_reviews_settled()
     finally:
         release.set()
-    assert started == [("notes", "sha256:this", True)]
+    assert started == [("notes", "sha256:this", "")]
     if job == "this":
         assert outcome == {"status": "installed", "name": "notes", "basis": "review"} and registered
     else:

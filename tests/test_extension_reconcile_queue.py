@@ -602,7 +602,8 @@ def test_an_acting_consumer_recovers_the_pinned_node_after_a_failed_boot_prepara
         # an enabled, reviewed node script skill asked for a preparation each time. Only its permitted run asks.
         from ouroboros.skill_loader import discover_skills, summarize_skills
         from ouroboros.tools.registry import ToolContext
-        from tests.test_skill_exec import _build_skill, _mark_reviewed_and_enabled, _valid_script_manifest
+        from tests._skill_review_shared import _build_script_skill as _build_skill, _valid_script_manifest
+        from tests.test_skill_exec import _mark_reviewed_and_enabled
 
         script = _build_skill(repo_root, "nodescript", manifest=_valid_script_manifest("nodescript", runtime="node"))
         _mark_reviewed_and_enabled(drive_root, script, "nodescript")
@@ -651,7 +652,8 @@ def test_only_a_skill_exec_call_that_would_run_asks_for_the_pinned_node(tmp_path
     from ouroboros import node_runtime, platform_layer, server_boot
     from ouroboros.skill_loader import save_enabled
     from ouroboros.tools import skill_exec
-    from tests.test_skill_exec import _build_skill, _make_ctx, _mark_reviewed_and_enabled, _valid_script_manifest
+    from tests._skill_review_shared import _build_script_skill as _build_skill, _valid_script_manifest
+    from tests.test_skill_exec import _make_ctx, _mark_reviewed_and_enabled
 
     skills_root = tmp_path / "skills"
     ctx = _make_ctx(tmp_path)

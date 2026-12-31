@@ -21,11 +21,15 @@ proof-bound installers (ARCHITECTURE §8 "Build scripts"):
 Before writing it reads only public data: the tag's GitHub release, its
 ``SHA256SUMS``, ``release-evidence.json`` and macOS smoke receipt, and with
 ``--verify-download`` the DMG bytes. Every digest must agree and the receipt must
-prove an arm64, notarized build. It refuses anything but a plain ``vX.Y.Z`` tag, a
-draft, prerelease or unproven release, a release older than the newest one on
-``main`` and an ``ouroboros-stable`` that does not lead to the tag. The write is
-one atomic push without force: if either branch moved meanwhile, both stay as
-they were and a rerun plans again. Repeating a finished promotion changes nothing.
+prove an arm64, notarized build. A release whose evidence schema carries the checks
+of the installed macOS app must also show each of them passed; one published under an
+older schema is read under its own terms. The macOS checks that run after publication
+are not waited for: what they find is fixed in the next version. The step refuses
+anything but a plain ``vX.Y.Z`` tag, a draft, prerelease or unproven release, a
+release older than the newest one on ``main`` and an ``ouroboros-stable`` that does
+not lead to the tag. The write is one atomic push without force: if either branch
+moved meanwhile, both stay as they were and a rerun plans again. Repeating a finished
+promotion changes nothing.
 
 Rollout: a promoted ``main`` runs the release's own mirror refresh
 (``.github/workflows/sync-legacy-mirrors.yml`` and ``scripts/sync_legacy_mirrors.py``).
@@ -62,6 +66,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # owners of asset naming, smoke-receipt requirements and the Stable rule.
 _SYNC = runpy.run_path(str(ROOT / "ouroboros" / "tools" / "release_sync.py"))
 _PROOF = runpy.run_path(str(ROOT / "scripts" / "release_proof.py"))
+_MACOS = runpy.run_path(str(ROOT / "scripts" / "release_proof_macos.py"))
 _UPDATE = runpy.run_path(str(ROOT / "supervisor" / "update_source.py"))
 
 REPOSITORY = "razzant/ouroboros"
@@ -227,13 +232,20 @@ def _check_proof(files: dict[str, bytes], assets: dict, tag: str, commit: str) -
     _expect(record.get("size") == assets[dmg].get("size"), f"{dmg} size differs from its release evidence")
     _expect(record.get("notarization") == {"status": "notarized"}, f"{dmg} is not notarized")
     receipt = json.loads(files[RECEIPT])
-    required = _PROOF["REQUIRED_SMOKE_CHECKS"][PROOF_ID] | _PROOF["NOTARIZATION_SMOKE_CHECKS"]
+    # The names every notarized release has published. One that a later release adds belongs to its
+    # evidence schema, as below: a published proof never changes, so an older one cannot carry it.
+    required = _PROOF["REQUIRED_SMOKE_CHECKS"][PROOF_ID] | _MACOS["NOTARIZATION_SMOKE_CHECKS"]
     _expect(receipt.get("status") == "passed" and receipt.get("proofId") == PROOF_ID
             and receipt.get("artifact") == dmg and receipt.get("sha256") == sha256
             and receipt.get("releaseTag") == tag and receipt.get("sourceCommit") == commit
             and receipt.get("notarization") == {"status": "notarized"}
             and required <= set(receipt.get("checks") or ()),
             f"{RECEIPT} does not prove a passed, arm64, notarized {dmg}")
+    schema = evidence.get("schemaVersion")
+    _expect(type(schema) is int, "release-evidence.json names no schema version")
+    if schema >= _MACOS["APP_CHECKS_SCHEMA"]:
+        _MACOS["app_checks_state"](record, "release-evidence.json")
+        _MACOS["app_checks_state"](receipt, RECEIPT)
     _expect(assets[dmg].get("digest") in (None, f"sha256:{sha256}"), f"GitHub records another digest for {dmg}")
     return sha256
 

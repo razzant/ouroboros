@@ -23,7 +23,6 @@ import json
 import pytest
 
 import ouroboros.agent_task_pipeline as pipeline
-import ouroboros.loop as loop
 from ouroboros.task_results import load_task_result
 from tests.test_delivery_forced_finalization import _arm_latch_with_candidate, _forced_test_context
 from tests.test_finish_silent_wake import INTERNAL, _spoken, call, emit, sends, wake as _silent_wake
@@ -70,33 +69,18 @@ def _request_fact(trace):
     return trace.get("forced_completion_request") or {}
 
 
-def _observed_source(messages):
-    """The owner-source selector the forced prompt showed (``[ACCEPTANCE_SUBJECT_OBSERVATION]``)."""
-    content = next(str(row["content"]) for row in reversed(messages)
-                   if row.get("role") == "user" and "[ACCEPTANCE_SUBJECT_OBSERVATION]" in str(row.get("content")))
-    return json.loads(content.split("[ACCEPTANCE_SUBJECT_OBSERVATION]\n", 1)[1].splitlines()[0])["owner_source_sha256"]
-
-
 # --- the incident shape: a Place focus at its round limit -------------------------------------
 
-@pytest.mark.parametrize(("form", "subject"), [
-    pytest.param("native", False, id='native-no-subject'),
-    pytest.param("text", True, id='text-observed-subject'),
-])
-def test_place_round_limit_keeps_the_silent_finish_its_focus_selected(contact_runtime, monkeypatch, form, subject):
+@pytest.mark.parametrize("form", ["native", "text"])
+def test_place_round_limit_keeps_the_silent_finish_its_focus_selected(contact_runtime, monkeypatch, form):
     """content=null plus a sole finish_task(silent, summary, answer) on a real Place: the answer is the internal
     record, nothing is spoken in the room, the summary is kept, and the round limit stays the cause."""
     r = contact_runtime
     monkeypatch.setenv("OUROBOROS_MAX_ROUNDS", "1")
     h = install_bootstrap_harness(monkeypatch, r.root, review_mode="off")
 
-    def forced(messages):
-        arguments = {"action": "finish", "silent": True, "summary": SUMMARY, "answer": INTERNAL}
-        if subject:
-            arguments["acceptance_subject"] = {"owner_source_sha256": _observed_source(messages)}
-        return FORMS[form](arguments)
-
-    h.script = [{"content": None, "tool_calls": [tool_call("knowledge_list", {}, "look")]}, forced]
+    h.script = [{"content": None, "tool_calls": [tool_call("knowledge_list", {}, "look")]},
+                FORMS[form]({"action": "finish", "silent": True, "summary": SUMMARY, "answer": INTERNAL})]
     result = start(r, h).result.result(timeout=120)
 
     row = load_task_result(r.root, result.task_id)
@@ -215,7 +199,7 @@ def test_forced_native_and_text_completion_select_the_same_result(at_limit, form
         if selected:
             translations[i18n_memory.key_text(kept)] = {"text": "Внутренний результат в деталях."}
             translated += " Внутренний результат в деталях."
-        monkeypatch.setattr(i18n_memory, "cached_memory", lambda _root, _tag: {"entries": translations})
+        monkeypatch.setattr(i18n_memory, "cached_memory", lambda _root, tag: {"entries": translations if tag == "ru" else {}})
         row = {**notice, **notice["progress_meta"]}
         assert notice_line(row, "ru", drive_root=turn.root) == translated
         assert notice_line(row, "en", drive_root=turn.root) == expected
@@ -407,14 +391,13 @@ NULL_FIELDS = {"action": "finish", "answer": ANSWER, "answer_sha256": None, "rat
 
 @pytest.mark.parametrize(("form", "request_kind"), [("native", "null-fields"), ("text", "silent-false")])
 def test_null_fields_name_nothing_and_false_keeps_a_spoken_finish(tmp_path, form, request_kind):
-    """The controls of the same reading: a null optional field is absent, as the handler's own staging drops it (a
-    null subject acknowledges or degrades nothing), and silent=false is an ordinary spoken finish."""
+    """The controls of the same reading: a null optional field is absent, as the handler's own staging drops it, and
+    silent=false is an ordinary spoken finish."""
     request = NULL_FIELDS if request_kind == "null-fields" else {"action": "finish", "silent": False, "answer": ANSWER}
     text, usage, returned, _registry, _kept = _real_transport(
         tmp_path, FORMS[form](request), "stop", retained=True, before=_self_started)
     assert _request_fact(returned) == {"form": form, "status": "selected", "tool_call_count": 1 if form == "native" else 0}
     assert (text, usage["terminal_origin"]) == (ANSWER, "model_final")
-    assert "forced_acceptance_subject" not in returned, "a null subject is no subject"
     assert usage.get("wake_silent") is not True and "wake_summary" not in usage and "task_completion" not in returned
 
 
@@ -449,15 +432,15 @@ def test_late_owner_words_during_the_forced_call_are_answered_before_any_complet
     assert usage["terminal_origin"] == "model_final" and not _request_fact(trace)
 
 
-def test_a_refused_subject_keeps_the_selected_bytes_and_their_silence(at_limit):
-    """A stale owner-source selector degrades the binding, never the author's silent act."""
+def test_an_older_wrong_copy_of_the_code_degrades_nothing_and_keeps_the_silence(at_limit):
+    """An older transcript's ``acceptance_subject`` is not read on this rail either: the act stands as it is."""
     turn = at_limit
     request = {"action": "finish", "silent": True, "answer": INTERNAL,
                "acceptance_subject": {"owner_source_sha256": "not-the-observed-source"}}
     text, usage, trace, bus = turn.run([call("chat_history", {}), native(request)])
-    assert trace["forced_acceptance_subject"]["applied"] is False
+    assert _request_fact(trace)["status"] == "selected"
     assert (text, usage.get("wake_silent"), usage["terminal_origin"]) == (INTERNAL, True, "model_final")
-    assert trace["delivery_candidate"]["degraded_reason"] == loop.REASON_DELIVERY_CONTROL_DEGRADED
+    assert trace["delivery_candidate"]["degraded_reason"] == "round_limit"
     assert trace["delivery_candidate"]["acceptance_binding"]["authoritative"] is False
     pending, _stored = emit(turn, text, usage, trace, bus=bus)
     assert INTERNAL not in _spoken(turn, pending, bus)
@@ -558,7 +541,7 @@ def _self_started(registry, _kept):
 def test_an_overflowed_or_null_finished_completion_is_not_adopted_in_either_form(subtests, tmp_path):
     """A whole finish_task request in a response the provider overflowed or ended with a null finish is a partial
     reply in either form. Its eligibility is read before the request is: it is not adopted and consumes nothing
-    (no selection, subject acknowledgement, rebinding, stop record, silence, summary or latch change), the actual
+    (no selection, input acknowledgement, rebinding, stop record, silence, summary or latch change), the actual
     tool_call_count stays the response's, and the rail degrades to the retained answer or the host's own words.
     The serialized form used to be selected first and judged after, so a silent one finished silently (R4)."""
     case_paths = case_folders(tmp_path)
@@ -572,11 +555,7 @@ def test_an_overflowed_or_null_finished_completion_is_not_adopted_in_either_form
 
                         seen = {}
 
-                        def reply(messages):
-                            request = dict(CUT_REQUESTS[request_kind])
-                            if retained:  # the observed owner source, so an acknowledgement would be real
-                                request["acceptance_subject"] = {"owner_source_sha256": _observed_source(messages)}
-                            return FORMS[form](request)
+                        reply = FORMS[form](CUT_REQUESTS[request_kind])
 
                         def before(registry, kept):
                             _self_started(registry, kept)  # silence would be this run's to choose in a complete response
@@ -589,7 +568,7 @@ def test_an_overflowed_or_null_finished_completion_is_not_adopted_in_either_form
                         assert _request_fact(returned) == {"form": form, "status": "not_adopted", "reason": "completion_response_incomplete",
                                                            "tool_call_count": 1 if form == "native" else 0}
                         assert PARTIAL not in text and ctx._delivery_candidate.full_text != PARTIAL
-                        assert "task_completion" not in returned and "forced_acceptance_subject" not in returned
+                        assert "task_completion" not in returned
                         assert usage.get("wake_silent") is not True and "wake_summary" not in usage
                         assert getattr(ctx, "_completion_selected", None) is None
                         if retained:
@@ -666,7 +645,7 @@ def test_a_cut_request_that_is_broken_unknown_or_owes_a_reply_is_refused_without
                     assert {**_request_fact(returned), "response_cut": None} == {**_request_fact(uncut[2]), "response_cut": None}
                 else:
                     assert (text, usage["terminal_origin"]) == (kept.full_text, "model_final")
-                assert "task_completion" not in returned and "forced_acceptance_subject" not in returned
+                assert "task_completion" not in returned
                 assert usage.get("wake_silent") is not True and "wake_summary" not in usage
                 assert "output limit" not in str(usage.get("terminal_host_notice") or "")
                 assert registry._ctx._delivery_control_required is True, "a rejected request consumes nothing, in either form"
@@ -764,7 +743,6 @@ def test_a_broken_call_through_the_real_transport_keeps_its_count_and_salvages_n
 # Its text is only classified (a pure parse) so a protocol attempt stays private; no request in it is consumed.
 
 CONTENT_ANSWER = "Bytes of a completion written beside native calls."
-CRITERIA = "Criteria carried by a reply that also asked for tools."
 NON_ADOPTABLE = {  # name: (native calls, provider finish, offered tools, native unadoption reason)
     "other-call": ([("chat_history", {})], "tool_calls", ("finish_task",), ""),
     "finish-beside-other": ([("finish_task", {"action": "finish", "answer": ANSWER}), ("chat_history", {})],
@@ -781,38 +759,34 @@ NON_ADOPTABLE = {  # name: (native calls, provider finish, offered tools, native
 }
 
 
-def _content(kind, messages):
-    """The reply's text: a serialized completion (with a subject naming the observed source), an old control, or prose."""
-    subject = {"owner_source_sha256": _observed_source(messages), "effective_criteria": CRITERIA}
-    return {"serialized-finish": lambda: json.dumps({"action": "finish", "answer": CONTENT_ANSWER, "acceptance_subject": subject}),
-            "serialized-stop": lambda: json.dumps({"action": "stop", "rationale": RATIONALE, "answer": CONTENT_ANSWER,
-                                                   "acceptance_subject": subject}),
-            "historical-keep": lambda: json.dumps({"delivery_control": "keep", "acceptance_subject": subject}),
-            "prose": lambda: CONTENT_ANSWER}[kind]()
+CONTENT = {  # the reply's text: a serialized completion, an old control or prose
+    "serialized-finish": json.dumps({"action": "finish", "answer": CONTENT_ANSWER}),
+    "serialized-stop": json.dumps({"action": "stop", "rationale": RATIONALE, "answer": CONTENT_ANSWER}),
+    "historical-keep": json.dumps({"delivery_control": "keep"}),
+    "prose": CONTENT_ANSWER,
+}
 
 
 def _binding(candidate):
-    return (candidate.full_text, candidate.effective_criteria, candidate.material_tool_indices,
-            candidate.owner_source_sha256, candidate.evidence_revision, candidate.evidence_fingerprint,
+    return (candidate.full_text, candidate.owner_source_sha256, candidate.evidence_revision, candidate.evidence_fingerprint,
             json.dumps(candidate.acceptance_binding, sort_keys=True))
 
 
 def test_a_reply_with_calls_this_rail_cannot_adopt_consumes_nothing(subtests, tmp_path):
     """Real transport, a retained answer and an armed latch: whatever the reply's text holds, a reply whose native
-    calls cannot be adopted acknowledges no subject, rebinds nothing on the retained answer, records no stop,
+    calls cannot be adopted acknowledges no input, rebinds nothing on the retained answer, records no stop,
     sets no silence or summary and keeps the delivery-control latch; nothing dispatches and the retained answer
     stands. The typed fact says not_adopted whenever a completion request was present, never selected."""
     case_paths = case_folders(tmp_path)
-    for content in ["serialized-finish", "serialized-stop", "historical-keep", "prose"]:
+    for content in CONTENT:
         for shape in list(NON_ADOPTABLE):
             tmp_path = next(case_paths)
             with subtests.test(content=content, shape=shape):
                 calls, finish, schemas, native_reason = NON_ADOPTABLE[shape]
                 seen, executed = {}, []
 
-                def reply(messages):
-                    return {"role": "assistant", "content": _content(content, messages), "tool_calls": [
-                        tool_call(name, arguments, f"call-{index}") for index, (name, arguments) in enumerate(calls)]}
+                reply = {"role": "assistant", "content": CONTENT[content], "tool_calls": [
+                    tool_call(name, arguments, f"call-{index}") for index, (name, arguments) in enumerate(calls)]}
 
                 def before(registry, kept):
                     for name in ("chat_history", "finish_task"):
@@ -824,7 +798,6 @@ def test_a_reply_with_calls_this_rail_cannot_adopt_consumes_nothing(subtests, tm
                 ctx = registry._ctx
                 assert executed == [], "nothing dispatches"
                 assert ctx._delivery_control_required is True, "the delivery-control latch stays armed"
-                assert "forced_acceptance_subject" not in returned
                 assert getattr(ctx, "_acceptance_ack_source_sha256", "") == seen["ack"], "no owner-source acknowledgement"
                 assert ctx._delivery_candidate is kept and _binding(kept) == seen["binding"], "the retained answer is not rebound"
                 assert "task_completion" not in returned and getattr(ctx, "_completion_selected", None) is None

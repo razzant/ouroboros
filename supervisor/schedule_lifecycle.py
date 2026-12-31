@@ -1,17 +1,19 @@
 """Audited schedule mutations, reached through ``supervisor.queue``.
 
 ``queue_schedules`` owns the store and transaction; writes use the current row
-under that lock. A consumed one-shot stays history until a new instant is set.
+under that lock. A consumed one-shot stays history until a new instant is set, a
+recurring row retired at its end until that end changes.
 """
 
 from __future__ import annotations
 
 import logging
 import copy
+from datetime import datetime, timezone
 import pathlib
 import uuid
 from collections import Counter, defaultdict
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from typing import Any, Dict, Optional
 
 from ouroboros.schedule_contract import (
@@ -24,13 +26,13 @@ from ouroboros.schedule_contract import (
 )
 from ouroboros.utils import utc_now_iso
 from supervisor import queue_schedules as _store
-from supervisor.schedule_view import lifecycle_receipt_row
-from supervisor.schedule_watch import (
-    finish_exhausted, is_watch, over as watch_over, press_digest, revive as revive_watch, settle as settle_watch,
-)
+from supervisor.schedule_time import (_is_consumed_once, edit_time, edited_next_run, end_stands, finished, over_words,
+                                      pause_schedule, restore_schedule, settle_switch, settle_trigger)
+from supervisor.schedule_view import lifecycle_receipt_row, withdrawal_restorable
+from supervisor.schedule_watch import finish_exhausted, is_watch, press_digest, revive as revive_watch
 from supervisor.queue_schedules import (
     SCHEDULE_ACTIONS, ScheduleLockTimeout, ScheduleRefused, ScheduleStoreUnreadable, _RUNTIME_OWNED_FIELDS,
-    _is_consumed_once, _schedule_next_run, _write_scheduled_tasks, load_schedule_store, schedule_table_transaction,
+    _schedule_next_run, _write_scheduled_tasks, load_schedule_store, schedule_table_transaction,
 )
 
 log = logging.getLogger(__name__)
@@ -47,7 +49,7 @@ def assignment_revision(record: dict) -> str:
     from ouroboros.consciousness_authority import schedule_author
     from supervisor.schedule_occurrence import fingerprint
 
-    if (schedule_author(record) == "owner" or _is_consumed_once(record) or record.get("delete_requested_at")
+    if (schedule_author(record) == "owner" or finished(record) or record.get("delete_requested_at")
             or str(record.get("manual_override") or "").strip().lower() == "deleted"):
         return ""
     return fingerprint(record, extra_fields=("id", "kind", "notification", "source", "skill",
@@ -113,14 +115,8 @@ def _adopt_stored_row(root, data, record) -> dict | None:
             "adoption_audit": "recorded" if recorded else "incomplete"}
 
 
-def _merge_onto_current(existing: dict, incoming: dict, host_watch: Optional[dict]) -> dict:
-    """Merge an owner-authored record onto the CURRENT row, under the write lock.
-
-    Only the fields a caller actually authors win; provenance, run history, the
-    consumed receipt are read from the row on
-    disk, so a full-record PUT built from a stale GET cannot roll back a
-    concurrent scheduler tick.
-    """
+def _merge_onto_current(existing: dict, incoming: dict, host_watch: Optional[dict], *, now: datetime) -> dict:
+    """Merge only authored fields under lock: even a stale full save keeps current provenance and run history."""
     from supervisor.schedule_occurrence import remember_claim_basis
 
     remember_claim_basis(existing)
@@ -130,21 +126,18 @@ def _merge_onto_current(existing: dict, incoming: dict, host_watch: Optional[dic
             merged[key] = existing[key]
         else:
             merged.pop(key, None)
-    settle_watch(existing, merged, host_watch)
+    settle_trigger(existing, merged, incoming, host_watch)
     trigger_changed = any(existing.get(key) != merged.get(key) for key in ("trigger", "watch"))
-    consumed = _is_consumed_once(existing)
-    if trigger_changed and (not (consumed and is_watch(merged)) or revive_watch(existing, merged)):
+    stands = end_stands(existing, merged, now=now)
+    consumed = _is_consumed_once(merged)  # a changed end has already reopened its row
+    if trigger_changed and not stands and (not (consumed and is_watch(merged)) or revive_watch(existing, merged)):
         merged.pop("completed_at", None)
-    elif consumed:
-        if incoming.get("enabled"):
-            raise ScheduleRefused("consumed_not_rearmed", watch_over(merged) or (
-                "this one-shot schedule already fired; re-arming it requires a new "
-                "trigger.run_at (a fresh run_at clears completed_at)"))
-        merged["enabled"] = False
-    if trigger_changed or str(existing.get("timezone") or "") != str(merged.get("timezone") or ""):
-        merged["next_run_at"] = _schedule_next_run(merged)
-    if merged.get("delete_requested_at"):
-        merged["enabled"] = False
+    elif (consumed or stands) and incoming.get("enabled"):
+        raise ScheduleRefused("consumed_not_rearmed", over_words(merged) or (
+            "this one-shot schedule already fired; re-arming it requires a new "
+            "trigger.run_at (a fresh run_at clears completed_at)"))
+    settle_switch(existing, merged, incoming)
+    merged["next_run_at"] = edited_next_run(existing, merged, now=now)
     finish_exhausted(merged)
     return merged
 
@@ -181,7 +174,7 @@ def _collapse_description_copies(record):
 # ``owner_corpus`` is internal: the editing run's carried words (``tools.followup._update_schedule``), considered only
 # when the objective/context actually changes. ``watch`` is the host's bound read (``tools.followup_trigger``).
 _PATCH_FIELDS = frozenset({"name", "objective", "context", "trigger", "timezone", "reasoning_effort", "owner_corpus",
-                           "watch"})
+                           "watch", "keep_awake", "until"})
 # Who supplied each text field of a task template, and when: the host's record, beside the text it describes.
 TEXT_AUTHOR_KEYS = (("objective", "objective_author"), ("context", "context_author"))
 
@@ -225,7 +218,7 @@ def _patch_value(record, key):
         return "" if value is None else value
     if key == "reasoning_effort":
         return (record.get("task") or {}).get(key)
-    return record.get(key)
+    return record.get(key, "" if key == "until" else None)
 
 
 def _patched_definition(current, patch):
@@ -240,8 +233,8 @@ def _patched_definition(current, patch):
     for key, value in patch.items():
         if key in ("owner_corpus", "watch"):
             continue  # joined below, once the new assignment and trigger are known
-        if key != "trigger" and not isinstance(value, str):
-            raise ScheduleRefused("invalid_template", f"{key} must be a string")
+        if key != "trigger" and not isinstance(value, bool if key == "keep_awake" else str):
+            raise ScheduleRefused("invalid_template", f"{key} must be a {'boolean' if key == 'keep_awake' else 'string'}")
         if key == "objective":
             if not value.strip():
                 raise ScheduleRefused("invalid_template", "objective must not be empty")
@@ -262,7 +255,7 @@ def _patched_definition(current, patch):
         raise ScheduleRefused("invalid_template", "trigger must be an object")
     kind = trigger.get("type")
     expected = {"type", "run_at"} if kind == "once" else {"type", "expr"}
-    settle_watch(current, incoming, **(patch.get("watch") or {}))
+    settle_trigger(current, incoming, patch, **(patch.get("watch") or {}))
     if kind != "watch" and (kind not in {"once", "cron"} or set(trigger) != expected):
         raise ScheduleRefused("invalid_template", "trigger must be a complete once/run_at or cron/expr object")
     if error := timezone_error(incoming.get("timezone", "")):
@@ -282,17 +275,19 @@ def _patched_definition(current, patch):
         incoming["task"] = template
         if incoming.get("kind") != "note" and followup_definition(current):
             refresh_assignment_text(incoming)
-    changed = sorted(key for key in patch if key != "owner_corpus"
+    changed = sorted(key for key in {*patch, "until"} if key != "owner_corpus"  # a new trigger kind drops the end
                      and _patch_value(current, key) != _patch_value(incoming, key))
-    if {"trigger", "timezone", "watch"} & set(changed):
-        old = current.get("trigger") or {}
-        # A fired one-shot given a new instant or a cron is a live promise again; a watch by its own rule.
-        if _is_consumed_once(current) and "trigger" in patch and (
+    if {"trigger", "timezone", "watch", "until"} & set(changed):
+        now = edit_time()
+        if end_stands(current, incoming, now=now):
+            if "trigger" in changed:
+                raise ScheduleRefused("consumed_not_rearmed", over_words(incoming))
+        elif _is_consumed_once(current) and "trigger" in patch and (
                 revive_watch(current, incoming) if kind == "watch" else
-                kind == "cron" or instant != parse_deadline_ts(str(old.get("run_at") or ""))):
+                kind == "cron" or instant != parse_deadline_ts(str((current.get("trigger") or {}).get("run_at") or ""))):
             incoming.pop("completed_at", None)
-            incoming["enabled"] = True
-        incoming["next_run_at"] = _schedule_next_run(incoming)
+        settle_switch(current, incoming, patch)
+        incoming["next_run_at"] = edited_next_run(current, incoming, now=now)
         finish_exhausted(incoming)
     return incoming, changed
 
@@ -715,7 +710,7 @@ def upsert_scheduled_task(record: Dict[str, Any], *, drive_root: pathlib.Path | 
                           new_resource_intent: Optional[Dict[str, Any]] = None,
                           writer_kind: str = "consciousness", writer_metadata: Any = None,
                           text_supplier: Optional[Dict[str, Any]] = None, declare: bool = False,
-                          default_task_text: str | None = None,
+                          default_task_text: str | None = None, enable_unbounded_by_default: bool = False,
                           host_watch: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Create or replace a scheduled task record.
 
@@ -730,7 +725,7 @@ def upsert_scheduled_task(record: Dict[str, Any], *, drive_root: pathlib.Path | 
     (#1315). ``text_supplier`` is the writing door's account of who supplies
     the text (the owner's Schedules door: ``schedule_api``); without it the
     template's host-written authors stand (``tools.followup``).
-    ``new_resource_intent`` is the Schedules door's default for a new row.
+    The Schedules door supplies ``new_resource_intent`` on creation and keeps its old On default on unbounded edits.
     Only the host follow-up tool may bind a private ``host_watch`` read.
     """
     root = pathlib.Path(drive_root or _store._queue().DRIVE_ROOT)
@@ -746,9 +741,12 @@ def upsert_scheduled_task(record: Dict[str, Any], *, drive_root: pathlib.Path | 
     incoming["id"] = schedule_id
     replacement = (incoming.get("task") or {}) if text_supplier is not None else {}
     with replacement_transaction(root, schedule_id, replacement) as (data, tasks, existing, recovered):
+        if (enable_unbounded_by_default and existing is not None and existing.get("until", "") == ""
+                and "until" not in incoming and not existing.get("paused_at_retirement")):
+            incoming.setdefault("enabled", True)
         adoption = _adopt_stored_row(root, data, existing) if existing is not None else None
         # Host-only keyword is never populated from a template or public payload.
-        for key in HOST_FIELDS:
+        for key in (*HOST_FIELDS, "paused_at_retirement"):
             incoming.pop(key, None)
         if existing is not None:
             incoming.update({key: copy.deepcopy(existing[key]) for key in HOST_FIELDS if key in existing})
@@ -768,9 +766,11 @@ def upsert_scheduled_task(record: Dict[str, Any], *, drive_root: pathlib.Path | 
                                                                                           "an independent schedule")):
             raise ScheduleRefused("letter_work_starts_no_separate_schedule", refusal)
         if existing is None:
-            settle_watch(None, incoming, host_watch)
+            settle_trigger(None, incoming, incoming, host_watch)
+            settle_switch(None, incoming, incoming)
             stamp_schedule_writer(incoming, writer_kind, writer_metadata, declare=declare,
                                   started_root=relation_kind(incoming) == "independent")
+            incoming.setdefault("keep_awake", None)  # the choice was there; unsaid, the kind of the hour decides
         incoming["task"] = normalize_template(incoming)
         # An empty HTTP template defaults to text except when editing a task follow-up,
         # where only the locked row can tell a retime from a changed fallback.
@@ -807,9 +807,10 @@ def upsert_scheduled_task(record: Dict[str, Any], *, drive_root: pathlib.Path | 
         if refusal := _audit_intent_failure(existing, audit):
             raise ScheduleRefused(refusal.status, f"{refusal.message} {_ADOPTION_SAVED}" if adoption else refusal.message,
                                   audit_receipt={**refusal.audit_receipt, **(adoption or {})}) from refusal
+        now = edit_time() if existing is not None else None
         if existing is not None:
             try:
-                incoming = _merge_onto_current(existing, incoming, host_watch)
+                incoming = _merge_onto_current(existing, incoming, host_watch, now=now)
             except ScheduleRefused as refusal:
                 # Every announced intent gets an outcome, including a refusal: a dangling intent reads as unaccounted.
                 recorded = _store._audit_schedule_mutation(phase="outcome", result=refusal.status, before=existing, **audit)
@@ -835,8 +836,7 @@ def upsert_scheduled_task(record: Dict[str, Any], *, drive_root: pathlib.Path | 
             if view.get("hold"):
                 incoming["followup_hold"] = view["hold"]
             incoming["followup_wait"] = view["wait"]
-        if not incoming.get("next_run_at"):
-            incoming["next_run_at"] = _schedule_next_run(incoming)
+        incoming["next_run_at"] = incoming.get("next_run_at") or _schedule_next_run(incoming, base=now)
         data["tasks"] = [item for item in tasks if str(item.get("id") or "") != schedule_id] + [incoming]
         _write_scheduled_tasks(data, root)
         stored = _store._audit_schedule_mutation(phase="outcome", result="stored", before=existing, after=incoming, **audit)
@@ -852,25 +852,16 @@ def mutate_scheduled_task(action: str, schedule_id: str, *, reason: str,
                           drive_root: pathlib.Path | None = None,
                           expected_hold_id: str = "", relation: str = "", expected_assignment_revision: str = "",
                           writer_kind: str = "consciousness", writer_metadata: Any = None,
-                          owned_by: Any = None, agent: bool = False, owner_door: bool = False) -> Dict[str, Any]:
-    """Apply one owner-governed future-dispatch mutation, audited intent-first.
-
-    Affects DISPATCH only: a task already admitted from this schedule keeps
-    running, and ``running_or_queued`` says so rather than implying a stop — or
-    says ``None`` when this process cannot see the live queue, because an
-    unknown in-flight run is not the same claim as no run at all. ``owned_by``,
-    a narrowed caller's ownership predicate, is judged on the stored row under the
-    same transaction; a row it does not own reads ``not_found`` with nothing written.
-    ``owner_door`` is supplied only by the owner gateway, not the caller's JSON or the agent tool.
-    """
+                          owned_by: Any = None, agent: bool = False, owner_door: bool = False,
+                          history_only: bool = False) -> Dict[str, Any]:
+    """Audit a locked schedule mutation, leaving admitted work alone. Only the gateway supplies ``owner_door``."""
     wanted, operation = str(schedule_id or "").strip(), str(action or "").strip().lower()
     root = pathlib.Path(drive_root or _store._queue().DRIVE_ROOT)
     outcome = _mutate_schedule_row(operation, wanted, reason=reason, actor=actor, task_id=task_id, root=root,
                                    expected_hold_id=expected_hold_id, relation=relation, writer_kind=writer_kind,
                                    writer_metadata=writer_metadata, owned_by=owned_by, agent=agent, owner_door=owner_door,
-                                   expected_assignment_revision=expected_assignment_revision)
+                                   expected_assignment_revision=expected_assignment_revision, history_only=history_only)
     if "schedule" in outcome:
-        # An observation of existing work, not part of the future-dispatch decision.
         from ouroboros.utils import in_worker_process
 
         with nullcontext() if in_worker_process() else _store._queue()._queue_lock:
@@ -879,7 +870,7 @@ def mutate_scheduled_task(action: str, schedule_id: str, *, reason: str,
 
 
 def _mutate_schedule_row(operation, wanted, *, reason, actor, task_id, root, expected_hold_id, relation,
-                         writer_kind, writer_metadata, owned_by, agent, owner_door, expected_assignment_revision):
+                         writer_kind, writer_metadata, owned_by, agent, owner_door, expected_assignment_revision, history_only):
     allowed = SCHEDULE_ACTIONS | {OWNER_ASSIGN_ACTION} if owner_door and not agent else SCHEDULE_ACTIONS
     if operation not in allowed:
         return {"ok": False, "changed": False, "status": "invalid_action",
@@ -889,7 +880,7 @@ def _mutate_schedule_row(operation, wanted, *, reason, actor, task_id, root, exp
     if not str(reason or "").strip():
         return {"ok": False, "changed": False, "status": "reason_required",
                 "schedule_id": wanted, "audit": "not_written"}
-    from supervisor.followup_policy import origin_of, policy_view, resolve_relation, restore_followup, relation_kind
+    from supervisor.followup_policy import control_guard, origin_of, policy_view, resolve_relation, restore_followup, relation_kind
     resolved = None
     if operation == "restore" and relation:
         observed = next((r for r in load_schedule_store(root)["tasks"] if r.get("id") == wanted), {})
@@ -901,7 +892,7 @@ def _mutate_schedule_row(operation, wanted, *, reason, actor, task_id, root, exp
                     "audit": "not_written"}
     adoption = None
     try:
-        with schedule_table_transaction(root):
+        with schedule_table_transaction(root), ExitStack() as controls:
             data = load_schedule_store(root)
             current = next((item for item in data["tasks"] if str(item.get("id") or "") == wanted), None)
             if current is None or (owned_by is not None and not owned_by(current)):
@@ -913,11 +904,25 @@ def _mutate_schedule_row(operation, wanted, *, reason, actor, task_id, root, exp
                     return {"ok": False, "changed": False, "status": "assignment_changed",
                             "schedule_id": wanted, "audit": "not_written",
                             "detail": "The confirmed schedule is no longer current. Review it again before taking over."}
+            checked_at = datetime.now(timezone.utc) if history_only else None
+            if history_only:
+                eligible = operation == "restore" and finished(current, checked_at) and not relation
+                if eligible and expected_hold_id:
+                    eligible = (current.get("followup_hold") or {}).get("hold_id") == expected_hold_id
+                elif eligible and withdrawal_restorable(current, checked_at):
+                    controls.enter_context(control_guard(root, current))
+                    eligible = not policy_view(root, data, current).get("hold")
+                else:
+                    eligible = False
+                if not eligible:
+                    return {"ok": False, "changed": False, "status": "restore_offer_changed", "schedule_id": wanted,
+                            "detail": "This schedule changed since it was shown. Check its current actions.", "audit": "not_written"}
             adoption = _adopt_stored_row(root, data, current)
-            # An exact release request never becomes generic enable on replay,
-            # and a relationship decision only resolves an observed hold.
-            if operation == "restore" and (expected_hold_id or resolved or current.get("followup_hold") or
-                    (not _is_consumed_once(current) and policy_view(root, data, current).get("hold"))):
+            exact = expected_hold_id or resolved or current.get("followup_hold")
+            if operation == "restore" and not history_only and not exact and (not finished(current) or withdrawal_restorable(current)):
+                controls.enter_context(control_guard(root, current))  # keep the policy observation through the write
+                exact = policy_view(root, data, current).get("hold")
+            if operation == "restore" and exact:  # refresh a new hold; only its observed ID can release it
                 result = restore_followup(root, data, current, expected_hold_id=expected_hold_id,
                                           resolved=resolved, actor=actor, task_id=task_id, reason=reason,
                                           writer_kind=writer_kind, writer_metadata=writer_metadata, agent=agent)
@@ -925,7 +930,6 @@ def _mutate_schedule_row(operation, wanted, *, reason, actor, task_id, root, exp
                     if not result["ok"]:
                         result.update(changed=True, detail=f"{result.get('detail') or result['status']} {_ADOPTION_SAVED}")
                     elif adoption["adoption_audit"] != "recorded":
-                        # Released and audited, yet the conversion's outcome fact was lost: not a clean success.
                         result.update(ok=False, audit="incomplete", status="changed_audit_incomplete",
                                       detail="; ".join(p for p in (result.get("detail"), _ADOPTION_AUDIT_GAP) if p))
                     result.update(**adoption)
@@ -945,23 +949,19 @@ def _mutate_schedule_row(operation, wanted, *, reason, actor, task_id, root, exp
             if operation == OWNER_ASSIGN_ACTION:
                 status = "updated"
             elif operation == "disable":
-                current["enabled"] = False
+                pause_schedule(current)
                 status = "updated"
             elif operation == "delete":
                 current.update(enabled=False, delete_requested_at=utc_now_iso(),
                                delete_requested_by=str(actor), delete_reason=str(reason)[:500])
                 status = "withdrawn"
                 detail = "removed after the retention window once its work has settled"
-            elif _is_consumed_once(current) and not current.get("delete_requested_at"):
+            elif finished(current) and not current.get("delete_requested_at"):
                 status = "consumed_not_rearmed"
-                detail = watch_over(current) or "a one-shot that already fired is history; schedule a new run_at instead"
+                detail = over_words(current) or "a one-shot that already fired is history; schedule a new run_at instead"
                 detail += f". {_ADOPTION_SAVED}" if adoption else ""
             else:
-                # A new explicit Restore may cancel a still-pending deletion;
-                # exact hold releases return above and never change this intent.
-                current["enabled"] = not _is_consumed_once(current)
-                for key in ("delete_requested_at", "delete_requested_by", "delete_reason"):
-                    current.pop(key, None)
+                restore_schedule(current, now=checked_at)
                 status = "updated"
             changed = status != "consumed_not_rearmed"
             if changed:

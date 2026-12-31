@@ -1,0 +1,50 @@
+{
+  "answers": {
+    "/api/fs/dirs": {
+      "path": "/Users/you",
+      "parent": "",
+      "dirs": [
+        {"name": "billing", "path": "/Users/you/billing", "is_git": true},
+        {"name": "launch-page", "path": "/Users/you/launch-page", "is_git": true},
+        {"name": "notes", "path": "/Users/you/notes", "is_git": false},
+        {"name": "photos", "path": "/Users/you/photos", "is_git": false}
+      ]
+    }
+  },
+  "screens": {
+    "folder": {
+      "rooms": {"1": ["Morning. What did I miss?", "Three things while you were away. The…"]},
+      "do": [
+        ["nav"],
+        ["tap", "#nav-projects-add"],
+        ["fill", "role=dialog[name=\"New project\"] >> role=textbox[name=\"Name\"]", {"ru": "Миграция биллинга", "en": "Billing migration"}],
+        ["tap", "role=radio[name=\"Existing folder…\"]"]
+      ]
+    },
+    "list": {"rooms": {"1": ["Morning. What did I miss?", "Three things while you were away. The…"]}, "do": [["nav"]]},
+    "new": {
+      "rooms": {"1": ["Morning. What did I miss?", "Three things while you were away. The…"]},
+      "do": [
+        ["nav"],
+        ["tap", "#nav-projects-add"],
+        ["fill", "role=dialog[name=\"New project\"] >> role=textbox[name=\"Name\"]", {"ru": "Поездка в Лиссабон", "en": "Trip to Lisbon"}]
+      ]
+    },
+    "room": {
+      "rooms": {
+        "1": ["Morning. What did I miss?", "Three things while you were away. The…"],
+        "105": [
+          "Four days in Lisbon in March, two of us, up…",
+          {
+            "ouroboros": {
+              "ru": "**12–16 марта, 842 € на двоих.** Прямые рейсы в 11:40, квартира с террасой в Граса.\n\nБронь держу до завтра. Всё, что найдём, останется в этом проекте.",
+              "en": "**12–16 March, €842 for two.** Direct flights at 11:40, a flat in Graça with a terrace.\n\nI’m holding both until tomorrow. Everything we find stays in this project."
+            },
+            "at": "8:09"
+          }
+        ]
+      },
+      "do": [["room", "p5"]]
+    }
+  }
+}

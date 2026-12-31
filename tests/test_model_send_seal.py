@@ -20,6 +20,7 @@ from typing import Any, Dict
 
 import pytest
 
+from ouroboros import call_record_fold
 from ouroboros import model_send_seal as seal_mod
 from ouroboros import usage_accounting as ua
 from ouroboros.llm import LLMClient, _canonical_candidate_bytes
@@ -309,7 +310,8 @@ def test_local_request_reader_lists_and_reads_only_physical_attempts(data_root, 
         assert json.loads(gap.out)['facts']['body'] == 'not_one_attempt' and '(not_one_attempt)' in gap.err
 
 
-def test_local_request_reader_names_an_oversized_sealed_record_and_reads_it_on_request(data_root, capsys):
+@pytest.mark.parametrize('moved', [False, True])
+def test_local_request_reader_names_an_oversized_sealed_record_and_reads_it_on_request(data_root, capsys, moved):
     """The redactions of 16,000 token-bearing URL parameters make an attempt's sealed record larger than 2 MiB; its
     request is larger still, yet under the 16 MiB default. That is a gap naming the record's size, and the --max-bytes
     it names reads the request at once: the allowance raises the record's bound and never lowers the request's. The
@@ -324,6 +326,8 @@ def test_local_request_reader_names_an_oversized_sealed_record_and_reads_it_on_r
     record = pathlib.Path(attempt['candidate_manifest_ref']['path'])
     size = record.stat().st_size
     assert 16 * 1024 * 1024 > _manifest(attempt)['redacted_projection_ref']['size'] > size > 2 * 1024 * 1024
+    if moved:  # its finished task's container holds the record
+        assert call_record_fold.fold(data_root, 'record-reader-test')[0] == 'folded' and not record.exists()
     args = ['--data-root', str(data_root), 'record-reader-test', '--attempt', attempt['attempt_id']]
     assert main([*args, '--report']) == 0
     gap = capsys.readouterr()
@@ -334,6 +338,8 @@ def test_local_request_reader_names_an_oversized_sealed_record_and_reads_it_on_r
     assert f'manifest_over_limit; --max-bytes {size} opens the record, and a request larger than it' in gap.err
     assert main([*args, '--max-bytes', str(size)]) == 0
     assert 'example.test' in capsys.readouterr().out
+    if moved:
+        return
     raw = record.read_bytes()
     record.write_bytes(raw[:-1] + (b' ' if raw[-1:] != b' ' else b'\n'))  # same size, valid JSON, another digest
     assert main([*args, '--max-bytes', str(size)]) == 2

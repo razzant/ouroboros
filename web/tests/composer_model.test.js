@@ -10,11 +10,14 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { GENERIC_HARNESS_MARK, HARNESS_MARKS } from '../modules/harness_presentation.js';
 import { CHAT_NOT_READ, ROOM_SERVER_NOTE, ROOM_SERVER_OWN_NOTE, SERVER_OLDER, sameChoice } from '../modules/composer_model.js';
+import { applyPayload, pendingMisses, setMissTransport, tx } from '../modules/i18n.js';
 import { createModelCatalogStore } from '../modules/model_catalog_store.js';
-import { closeModelSheet } from '../modules/model_sheet.js';
+import { routingOf, takeAsked } from '../modules/model_routing.js';
+import { closeModelSheet, openModelSheet } from '../modules/model_sheet.js';
 import { CHAT_ULTRAFAST_FOLLOWS, CHAT_ULTRAFAST_PROFILE_SCOPE, CHAT_ULTRAFAST_SCOPE, confirmChatUltrafast } from '../modules/processing_choice.js';
 import { ElementStub } from './chat_dom_fixture.js';
-import { modelSheetOutline, modelSheetRows, mountPair, sleep } from './composer_controls_fixture.js';
+import { modelSheetOutline, modelSheetRows, mountPair, sleep, stubDocument } from './composer_controls_fixture.js';
+import { shellStack } from './helpers/shell_stack.js';
 
 const ASTRA = 'claudexor::codex=gpt-6-astra';
 const SOL = 'claudexor::codex=gpt-6.1-sol';
@@ -181,7 +184,7 @@ test('it is the first capsule of the row and one of its family: a press opens it
     r.controls.destroy();
 });
 
-test('before Main\'s model is read nothing is named, and a room never borrows another room\'s choice', () => {
+test('before Main\'s model is read nothing is named, and a room never borrows another room\'s choice', async () => {
     const kept = storeOf();
     const m = mountPair({ projectId: 'p7', chatId: 7, model: { store: kept.store } });
     const value = () => m.modelEl.querySelector('.chat-capsule-value').textContent;
@@ -192,7 +195,41 @@ test('before Main\'s model is read nothing is named, and a room never borrows an
     // A body without the contract's fields (a server that does not publish them yet) keeps what was read.
     m.controls.syncState({ projects: [] });
     assert.equal(value(), 'gpt-6-astra');
+    m.controls.syncState({ main_route: route(ASTRA), main_chat: { model_choice: { kind: 'main' }, processing_target: 'main' }, projects: [] });
+    assert.equal(await m.controls.model.chooseTier('fast'), false, 'the unlisted Project has no confirmed target yet');
+    assert.deepEqual(m.posts, []);
     m.controls.destroy();
+});
+
+test('the recipient named for an original is the shown choice\'s own, by the host\'s word for it, never the one Main has under that name', async () => {
+    // Main runs the same model name for another recipient: the word typed `main` and the name's bare one are Main's.
+    const own = { kind: 'model', ...route(ASTRA) };
+    const words = { [`${ASTRA}|0|main`]: 'w-main', [`${ASTRA}|0`]: 'w-main' };
+    const r = room({ choice: own });
+    const shown = () => r.controls.model.shownRoute();
+    const read = (projects, more) => r.controls.syncState(r.state({ projects, media_recipients: { ...words, ...more } }));
+    const row = { id: 'p7', chat_id: 7, cognition: COGNITION, model_choice: own };
+    read([]);  // the sidebar's rooms, this one not among them
+    assert.deepEqual(shown(), { ...route(ASTRA), witness: '' }, 'no word of its own yet: none is borrowed');
+    r.controls.syncState({ projects: [row], media_recipients: { [`${ASTRA}|0|model`]: 'w-read' } });  // the room's own read
+    read([]);
+    assert.equal(shown().witness, 'w-read', 'it stands while the state body does not list the room');
+    read([row], { [`${ASTRA}|0|model`]: 'w-listed' });
+    assert.equal(shown().witness, 'w-listed', 'a state body that lists the room answers for it');
+    r.modelAnswer.value = { ok: true, project_id: 'p7', model_choice: { kind: 'model', ...route(GLM) }, choice_token: tokenOf('p7', GLM),
+        media_recipients: { [`${GLM}|0|model`]: 'w-saved' } };
+    r.controls.model.pick(route(GLM));
+    await r.controls.pendingSave();
+    assert.deepEqual(shown(), { ...route(GLM), witness: 'w-saved' }, 'a save names the recipient of the model it saved, before any read');
+    r.modelAnswer.value = null;
+    r.controls.model.pick(null);
+    await r.controls.pendingSave();
+    assert.deepEqual(shown(), { ...route(ASTRA), witness: 'w-main' }, 'following Main, Main\'s own');
+    // An older host types no word: its one word is the name's.
+    const older = room({ choice: own });
+    older.controls.syncState(older.state({ media_recipients: { [`${ASTRA}|0`]: 'w-bare' } }));
+    assert.equal(older.controls.model.shownRoute().witness, 'w-bare');
+    for (const made of [r, older]) made.controls.destroy();
 });
 
 test('closed it always shows the room\'s choice, never a running work\'s model', () => {
@@ -263,13 +300,15 @@ test('a press opens the Model sheet over the page, by the composer row; a second
         ['ui-popup model-sheet', 'dialog', 'Model for new work here', true], 'not in the composer\'s flow');
     // In order, each by the classes it must have: the field (the one search capsule) and its help, the list, and the
     // tier strip at its foot.
+    const [recipient, ...fields] = sheet.children;
     const parts = [['chat-model-search', 'ui-search'], ['ui-field-help'], ['model-sheet-list'], ['model-tier']];
-    assert.equal(sheet.children.length, parts.length);
-    parts.forEach((names, at) => names.forEach((name) => assert.ok(sheet.children[at].classList.contains(name), `${at}: ${name}`)));
+    assert.equal(recipient.hidden, true, 'the remote controls are hidden without a server engine here');
+    assert.equal(fields.length, parts.length);
+    parts.forEach((names, at) => names.forEach((name) => assert.ok(fields[at].classList.contains(name), `${at}: ${name}`)));
     assert.equal(r.input().getAttribute('aria-controls'), r.list().id);
     // The help invites, never refuses (owner decision 27.11.2026): the chooser's one sentence, under the field by a
     // stable id of the sheet's own that the field describes itself with.
-    const help = sheet.children[1];
+    const help = fields[1];
     assert.equal(help.textContent, 'You can enter a model ID your source supports.');
     // The overlay's words (web/modules/i18n.js): nothing from the help up is marked for the overlay to leave alone, so
     // they follow the interface language while the sheet is open.
@@ -359,7 +398,7 @@ test('a tier press saves the room\'s own tier at once and keeps the sheet open; 
     const r = room({ tiers: { main: 'fast', default: 'standard' } });
     await r.open();
     assert.deepEqual(r.tierView(), { checked: [], ring: ['fast'], busy: false, reset: false,
-        scope: 'Default · Fast as Main · for new work here and its new subagents without a tier of their own; running work keeps its own' }, 'a follower takes Main\'s tier: it wears the ring');
+        scope: 'Default · Fast as Main · for new work here and its new subagents without their own tier, only on this connection. Running work keeps its tier.' }, 'a follower takes Main\'s tier: it wears the ring');
     let answer;
     r.tierAnswer.value = new Promise((resolve) => { answer = resolve; });
     await r.chooseTier('economy');
@@ -411,10 +450,194 @@ test('Default returns the room to the tier it would take without one; a refused 
     await r.controls.pendingSave();
     assert.deepEqual([r.toasts.at(-1), r.tierView().checked, r.tierWord()], [['The server did not confirm the tier.', 'error'], [], 'Flex']);
     r.tierAnswer.value = Promise.reject(new Error('Settings are being written.'));
-    await r.chooseTier('fast');
-    assert.equal(await r.controls.pendingSave(), true, 'a refused tier holds no message back: the model is saved');
+    const pressed = r.chooseTier('fast');
+    assert.equal(await r.controls.pendingSave(), false, 'the Send waiting on a refused tier keeps its draft');
+    await pressed;
+    assert.equal(await r.controls.pendingSave(), true, 'a later explicit Send is independent');
     assert.deepEqual([r.toasts.at(-1), r.tierView().checked, Boolean(r.sheet())], [['Settings are being written.', 'error'], [], true]);
     r.controls.destroy();
+});
+
+test('a room can clear a held tier without a target or choose it again for the new model', async (t) => {
+    const r = room();
+    t.after(() => r.controls.destroy());
+    r.controls.syncState(r.state({ projects: [{ id: 'p7', model_choice: { kind: 'main' },
+        processing_choice: '', processing_withheld: 'fast', processing_target: '' }] }));
+    await r.open();
+    assert.deepEqual([r.tierWord(), r.tierView().checked, r.tierView().reset], ['', [], true]);
+    assert.match(r.tierView().scope, /Saved Fast cannot be confirmed here.*Default to clear it/);
+    await r.chooseTier('fast');
+    assert.deepEqual(r.tierPosts(), []);
+    r.tierAnswer.value = { ok: true, project_id: 'p7', processing_choice: '', processing_target: '' };
+    await r.chooseTier('');
+    await r.controls.pendingSave();
+    assert.deepEqual(r.tierPosts(), [{ project_id: 'p7', processing: '' }]);
+    assert.equal(r.tierView().reset, false);
+
+    r.controls.syncState(r.state({ projects: [{ id: 'p7', model_choice: { kind: 'main' },
+        processing_choice: 'fast', processing_target: 'first' }] }));
+    assert.equal(r.tierWord(), 'Fast');
+    r.modelAnswer.value = { ok: true, project_id: 'p7', model_choice: { kind: 'model', ...route(GLM) },
+        processing_choice: '', processing_withheld: 'fast', processing_target: 'second', choice_token: 'pick' };
+    await r.controls.model.pick(route(GLM));
+    await r.open();
+    assert.deepEqual([r.value(), r.tierWord(), r.tierView().checked], ['glm-5.3', '', []]);
+    assert.match(r.tierView().scope, /Saved Fast is unconfirmed.*Choose Fast here.*Default to clear it/);
+    r.tierAnswer.value = { ok: true, project_id: 'p7', processing_choice: 'fast', processing_target: 'second' };
+    await r.chooseTier('fast');
+    await r.controls.pendingSave();
+    assert.deepEqual(r.tierPosts().at(-1), { project_id: 'p7', processing: 'fast', if_target: 'second' });
+    assert.deepEqual([r.tierWord(), r.tierView().checked], ['Fast', ['fast']]);
+    assert.doesNotMatch(r.tierView().scope, /Saved Fast|second/);
+});
+
+test('Follow Main cannot confirm a new target against the previous Main route, even after a partial read', async (t) => {
+    for (const projectId of ['p7', '']) {
+        const own = { kind: 'model', ...route(SOL) };
+        const r = room({ projectId, chatId: projectId ? 7 : 1, choice: own, storeOptions: { catalog: TWO_ACCOUNTS } });
+        t.after(() => r.controls.destroy());
+        const row = (fields) => projectId ? { projects: [{ id: projectId, ...fields }] } : { main_chat: fields };
+        const following = { model_choice: { kind: 'main' }, processing_choice: '', processing_target: 'new' };
+        r.controls.syncState(r.state(row({ model_choice: own, processing_choice: '', processing_target: 'own' })));
+        r.modelAnswer.value = { ok: true, project_id: projectId, ...following, choice_token: 'follow' };
+        await r.open();
+        await r.take('main');
+        await r.controls.pendingSave();
+        await r.open();
+        assert.equal(r.value(), 'gpt-6-astra');
+        assert.equal(await r.controls.model.chooseTier('fast'), false);
+        assert.equal(await r.controls.model.chooseTier('ultrafast'), false);
+        r.controls.syncState(row({ ...following, processing_choice: 'fast' }));
+        await r.chooseTier('fast');
+        assert.deepEqual([r.asked, r.tierPosts(), r.tierWord(), r.tierView().reset], [[], [], '', true]);
+        if (projectId) {
+            r.controls.syncState(r.state({ projects: [], main_route: route(GLM) }));
+            assert.equal(r.tierView().reset, true);
+            assert.equal(await r.controls.model.chooseTier('fast'), false, 'Main alone cannot pair an earlier Project read');
+        }
+        r.controls.syncState(r.state({ ...row(following), main_route: route(GLM) }));
+        assert.equal(r.value(), 'glm-5.3');
+        r.tierAnswer.value = { ok: true, project_id: projectId, processing_choice: 'fast', processing_target: 'new' };
+        await r.chooseTier('fast');
+        await r.controls.pendingSave();
+        assert.deepEqual(r.tierPosts(), [{ processing: 'fast', if_target: 'new', ...(projectId ? { project_id: projectId } : MAIN_CHAT) }]);
+        assert.equal(r.tierWord(), 'Fast');
+    }
+});
+
+test('an unlisted follower accepts its addressed target only on the displayed Main model and lane', async (t) => {
+    const r = room();
+    t.after(() => r.controls.destroy());
+    r.controls.syncState(r.state({ projects: [], main_chat: { processing_target: 'other' },
+        media_recipients: { [`${ASTRA}|0|main`]: 'main-files' } }));
+    const addressed = (main) => r.controls.syncState({ projects: [
+        { id: 'p7', model_choice: { kind: 'main' }, processing_choice: '', processing_target: 'here', processing_main_route: main }] });
+    await r.open();
+    for (const stale of [route(GLM), route(ASTRA, true)]) {
+        addressed(stale);
+        assert.equal(offered(r).includes('fast'), false);
+        assert.deepEqual(r.controls.model.shownRoute(), { ...route(ASTRA), witness: 'main-files' });
+    }
+    addressed(route(ASTRA));
+    r.tierAnswer.value = { ok: true, project_id: 'p7', processing_choice: 'fast', processing_target: 'here' };
+    assert.equal(await r.controls.model.chooseTier('fast'), true);
+    assert.deepEqual(r.tierPosts(), [{ processing: 'fast', if_target: 'here', project_id: 'p7' }]);
+    assert.equal(r.tierWord(), 'Fast');
+});
+
+test('a 409 preserves the room’s portable tier and allows Default without accepting a replacement target', async (t) => {
+    for (const choice of ['economy', 'standard', 'ultrafast']) {
+        const r = room();
+        t.after(() => r.controls.destroy());
+        r.controls.syncState(r.state({ projects: [{ id: 'p7', model_choice: { kind: 'main' },
+            processing_choice: choice, processing_target: 'old' }] }));
+        await r.open();
+        r.tierAnswer.value = refusal('The connection changed.', 'settings_changed_elsewhere');
+        assert.equal(await r.controls.model.chooseTier('fast'), false);
+        assert.deepEqual([r.tierView().checked, r.tierView().reset], [choice === 'ultrafast' ? [] : [choice], true]);
+        r.tierAnswer.value = { ok: true, project_id: 'p7', processing_choice: '', processing_target: 'new' };
+        await r.chooseTier('');
+        await r.controls.pendingSave();
+        assert.equal(r.tierView().reset, false);
+        await r.chooseTier('fast');
+        assert.deepEqual(r.tierPosts(), [{ processing: 'fast', if_target: 'old', project_id: 'p7' },
+            { processing: '', project_id: 'p7' }]);
+    }
+});
+
+test('a guarded Fast save may publish a new token for its unchanged displayed target', async (t) => {
+    const r = room();
+    t.after(() => r.controls.destroy());
+    r.controls.syncState(r.state({ projects: [{ id: 'p7', model_choice: { kind: 'main' },
+        processing_choice: '', processing_target: 'launch-witness' }] }));
+    await r.open();
+    r.tierAnswer.value = { ok: true, project_id: 'p7', processing_choice: 'fast', processing_target: 'published-revision' };
+    assert.equal(await r.controls.model.chooseTier('fast'), true);
+    assert.equal(r.tierWord(), 'Fast');
+    assert.equal(await r.controls.model.chooseTier('fast'), true);
+    assert.deepEqual(r.tierPosts().map((post) => post.if_target), ['launch-witness', 'published-revision']);
+});
+
+test('a Default receipt leaves a matching route and tier already read together in place', async (t) => {
+    const r = room();
+    t.after(() => r.controls.destroy());
+    const show = (fields) => r.controls.syncState(r.state({ projects: [{ id: 'p7', model_choice: { kind: 'main' },
+        processing_choice: '', ...fields }] }));
+    show({ processing_target: '', processing_withheld: 'fast' });
+    await r.open();
+    let finish;
+    r.tierAnswer.value = new Promise((resolve) => { finish = resolve; });
+    await r.chooseTier('');
+    const saved = r.controls.pendingSave();
+    show({ processing_target: 'current' });
+    finish({ ok: true, project_id: 'p7', processing_choice: '', processing_target: 'current' });
+    assert.equal(await saved, true);
+    assert.ok(offered(r).includes('fast'));
+});
+
+test('a partial receipt never turns a modern room into a legacy writer', async (t) => {
+    const r = room();
+    t.after(() => r.controls.destroy());
+    r.controls.syncState(r.state({ projects: [{ id: 'p7', model_choice: { kind: 'main' },
+        processing_choice: 'fast', processing_target: 'first' }] }));
+    r.modelAnswer.value = { ok: true, project_id: 'p7', model_choice: { kind: 'model', ...route(GLM) }, choice_token: 'pick' };
+    await r.controls.model.pick(route(GLM));
+    await r.open();
+    assert.deepEqual([r.value(), r.tierWord(), r.refreshes.at(-1)], ['glm-5.3', '', true]);
+    await r.chooseTier('fast');
+    assert.deepEqual(r.tierPosts(), []);
+    r.controls.syncState(r.state({ projects: [{ id: 'p7', model_choice: { kind: 'model', ...route(GLM) },
+        processing_choice: '', processing_withheld: 'fast', processing_target: 'second' }] }));
+    let answer;
+    r.tierAnswer.value = new Promise((resolve) => { answer = resolve; });
+    await r.chooseTier('fast');
+    const send = r.controls.pendingSave();
+    answer({ ok: true, project_id: 'p7', processing_choice: 'fast' });
+    assert.equal(await send, false);
+    await r.chooseTier('fast');
+    assert.deepEqual(r.tierPosts().map((post) => post.if_target), ['second']);
+    assert.equal(r.tierWord(), '');
+});
+
+test('closing the sheet leaves a tier save attached to its original connection and Send', async (t) => {
+    const r = room();
+    t.after(() => r.controls.destroy());
+    const show = (target) => r.controls.syncState(r.state({ projects: [{ id: 'p7', model_choice: { kind: 'main' },
+        processing_choice: '', processing_withheld: 'fast', processing_target: target }] }));
+    show('first');
+    await r.open();
+    let answer;
+    r.tierAnswer.value = new Promise((done) => { answer = done; });
+    await r.chooseTier('fast');
+    await r.press(r.modelHead);
+    assert.equal(r.sheet(), null);
+    const send = r.controls.pendingSave();
+    show('second');
+    answer({ ok: true, project_id: 'p7', processing_choice: 'fast', processing_target: 'first' });
+    assert.equal(await send, false);
+    await r.open();
+    assert.deepEqual([r.tierPosts()[0].if_target, r.tierWord(), r.tierView().reset], ['first', '', true]);
+    assert.match(r.tierView().scope, /Saved Fast/);
 });
 
 test('under a finger opening raises no keyboard; a mouse or a keyboard starts in the field', async () => {
@@ -442,13 +665,15 @@ test('one Model sheet in the window: another one opening closes this one, and cl
     second.controls.destroy();
 });
 
-test('in the stack layout the sheet rises from the bottom over a scrim, modal; the scrim\'s own click closes it', async () => {
+test('in the stack layout the sheet rises from the bottom over a scrim, modal; the scrim\'s own click closes it, and so does Back', async (t) => {
+    const layers = shellStack(t);
     const r = room({ model: { isStack: () => true } });
     await r.open();
     const sheet = r.sheet();
     const scrim = r.doc.body.children.find((node) => node.classList.contains('model-sheet-scrim'));
     assert.equal(sheet.dataset.sheet, 'bottom');
-    assert.equal(sheet.getAttribute('aria-modal'), 'true', 'what is on top: Back gives it its Escape first (layers.js back())');
+    assert.equal(sheet.getAttribute('aria-modal'), 'true');
+    assert.deepEqual([layers.size(), layers.get(layers.top())?.el === sheet], [1, true], 'one layer over the page (layers.js bindDialogLayer)');
     assert.ok(scrim && r.doc.body.children.indexOf(scrim) < r.doc.body.children.indexOf(sheet), 'under the sheet');
     assert.equal(scrim.getAttribute('aria-hidden'), 'true');
     assert.ok(sheet.children[0].classList.contains('model-sheet-grab'));
@@ -459,10 +684,14 @@ test('in the stack layout the sheet rises from the bottom over a scrim, modal; t
     await r.fire(scrim, 'click', { preventDefault() { prevented = true; } });
     assert.deepEqual([r.sheet(), r.doc.body.children.includes(scrim), prevented], [null, false, true],
         'the dismissing click closes it and goes no further');
+    await r.open();
+    assert.equal(layers.size(), 1, 'opened again: one layer again, the first one gone with its sheet');
+    layers.back('host-back');
+    assert.deepEqual([r.sheet(), layers.size()], [null, 0], 'Back closes the sheet and only it');
     r.controls.destroy();
     const desk = room();
     await desk.open();
-    assert.equal(desk.sheet().getAttribute('aria-modal'), '', 'the desk\'s popover is no modal');
+    assert.deepEqual([desk.sheet().getAttribute('aria-modal'), layers.size()], ['', 0], 'the desk\'s popover is no modal and no layer');
     desk.controls.destroy();
 });
 
@@ -637,6 +866,12 @@ const remotePreview = (body) => ({ needed: true, fingerprint: FINGERPRINT, recip
         : { scope: 'main_chat', role: 'lead', model: body.model, carries: 'New work in the Main chat' }] }] });
 const remoteWriter = (sent) => async (body) => {
     sent.push(body);
+    if (body.recipient_confirmation?.preview === true) {
+        const recipients = remotePreview(body);
+        recipients.recipients[0].sends[0].media = true;  // adding sharing is available: this scope's current state is Off
+        throw Object.assign(new Error('Preview only.'), { status: 409,
+            body: { ok: false, saved: false, code: 'remote_recipient_preview', recipients } });
+    }
     if (!body.recipient_confirmation) {
         throw Object.assign(new Error('Not confirmed there. Nothing was saved.'), { status: 409,
             body: { ok: false, code: 'remote_recipient_unconfirmed', recipients: remotePreview(body) } });
@@ -652,17 +887,23 @@ const answering = (asked, press = () => true) => async (options) => {
     return press();
 };
 const SCOPES = [['p7', 7, { project_id: 'p7' }, 'p7'], ['', 1, MAIN_CHAT, 'Main chat']];
+const sharingPreviewFor = (body) => ({ ...body, recipient_confirmation: {
+    preview: true, media_scope: body.project_id ? 'room' : 'main_chat',
+} });
 
 test('a sheet with a connected server engine says what a model there carries, in a room and in the Main chat alike', async () => {
     for (const [projectId, chatId] of SCOPES) {
         const plain = room({ projectId, chatId });
         await plain.open();
-        assert.equal(plain.sheet().querySelector('.model-sheet-note'), null, 'no connected server engine: nothing is said');
+        assert.equal(plain.sheet().querySelector('.model-sheet-note').parentElement.hidden, true,
+            'no connected server engine: nothing is said');
         plain.controls.destroy();
         const r = room({ projectId, chatId });
         r.controls.syncState(r.state({ computers: ENGINES }));
         await r.open();
-        assert.equal(r.sheet().querySelector('.model-sheet-note').textContent, ROOM_SERVER_NOTE);
+        const note = r.sheet().querySelector('.model-sheet-note');
+        assert.equal(note.parentElement.hidden, false);
+        assert.equal(note.textContent, ROOM_SERVER_NOTE);
         r.controls.destroy();
     }
 });
@@ -689,8 +930,9 @@ test('a pick of a server engine\'s model asks what goes there and saves it with 
         await r.open();
         await r.take(`route|${VPS_SOL}`);
         assert.equal(await r.controls.model.pendingSave(), false);
-        assert.deepEqual([sent.length, r.toasts.at(-1), r.value(), r.newWork.armed()?.token],
-            [1, ['Nothing was changed.', 'info'], 'gpt-6-astra', tokenOf(projectId, VPS)]);
+        assert.deepEqual([sent, r.toasts.at(-1), r.value(), r.newWork.armed()?.token],
+            [[sharingPreviewFor(body), { ...body, model: VPS_SOL }], ['Nothing was changed.', 'info'],
+                'gpt-6-astra', tokenOf(projectId, VPS)]);
         r.controls.destroy();
     }
 });
@@ -708,7 +950,7 @@ test('a server engine\'s model held without this room\'s own answer is confirmed
         const body = { kind: 'model', model: VPS, use_local: false, ...scope };
         await r.take(`route|${VPS}`);  // the row it stands on, pressed again
         assert.equal(await r.controls.model.pendingSave(), true, 'the model it has now, chosen again, is saved again');
-        assert.deepEqual(sent, [body, { ...body, recipient_confirmation: { fingerprint: FINGERPRINT } }]);
+        assert.deepEqual(sent, [sharingPreviewFor(body), body, { ...body, recipient_confirmation: { fingerprint: FINGERPRINT } }]);
         assert.deepEqual(asked, [['What goes to a server engine', scopeName]]);
         assert.deepEqual([r.value(), r.newWork.armed()], ['gpt-6-astra', null], 'the same choice arms no new task');
         r.controls.destroy();
@@ -756,6 +998,34 @@ test('a room that follows a Main on a server engine pins that model only with it
     assert.equal(await r.controls.model.pendingSave(), true);
     assert.deepEqual([sent.at(-1), asked.length, r.name()], [{ kind: 'main', project_id: 'p7' }, 2, 'Main'], 'following Main asks nothing here');
     r.controls.destroy();
+});
+
+test('changing media sharing alone picks no model: what the next message is sent as and the recent models stand', async () => {
+    for (const [projectId, chatId, scope] of SCOPES) {
+        const sent = [];
+        const r = room({ projectId, chatId, storeOptions: { recents: [route(VPS)] },
+            model: { save: remoteWriter(sent), askRecipients: answering([]) } });
+        await r.open();
+        await r.take(`route|${VPS}`);
+        await r.controls.pendingSave();
+        // Another window moved this chat since: Send still owes this window the word that its pick no longer stands.
+        const moved = { model_choice: { kind: 'model', ...route(VPS_SOL) }, processing_choice: '' };
+        r.controls.syncState(r.state(projectId ? { projects: [{ id: projectId, ...moved }] } : { main_chat: moved }));
+        const armed = { token: tokenOf(projectId, VPS), model: 'gpt-6-astra', changed: true };
+        assert.deepEqual(r.newWork.armed(), armed);
+        await r.open();
+        const recents = r.reads.recents;
+        sent.length = 0;
+        await r.fire(r.sheet().querySelector('.model-sheet-note').parentElement.children[1], 'click', {});
+        assert.equal(await r.controls.model.pendingSave(), true);
+        await flush();
+        const body = { kind: 'model', ...route(VPS_SOL), ...scope };
+        const preview = sharingPreviewFor(body);
+        assert.deepEqual(sent, [preview, { ...body, recipient_confirmation: { fingerprint: FINGERPRINT,
+            media_scope: preview.recipient_confirmation.media_scope } }], 'the model it has, with the answer about sharing');
+        assert.deepEqual([r.newWork.armed(), r.value(), r.reads.recents], [armed, 'gpt-6.1-sol', recents]);
+        r.controls.destroy();
+    }
 });
 
 test('the closed capsule and its name say a server engine\'s computer by its saved name, a rename included, never by its id', () => {
@@ -1111,6 +1381,23 @@ test('the sheet names where Main\'s model is set and its pinned account in Main\
     };
     assert.equal(await lead(pinned), `lead: This model is set in Settings › Models, on its pinned account work. ${OWN_ROUTE}`);
     assert.equal(await lead(unread), FOLLOWS);
+});
+
+test('the account the window names is the one its file\'s recipient was read with, whatever Settings said earlier', async () => {
+    const r = room({ storeOptions: { settings: { OUROBOROS_MODEL_ACCOUNTS: { main: 'work' } } } });
+    const read = (account, word) => r.controls.syncState(r.state({ main_account: account, media_recipients: { [`${ASTRA}|0|main`]: word } }));
+    const named = () => r.rows().find((entry) => entry.key === 'main').facts;
+    read('work', 'w-work');
+    await r.open();
+    await flush();
+    assert.equal(named(), 'Follows Settings › Models · gpt-6-astra · account work');
+    read('home', 'w-home');  // another window moved Main's pin alone: the open sheet says so with the word
+    assert.deepEqual([named(), r.controls.model.shownRoute().witness], ['Follows Settings › Models · gpt-6-astra · account home', 'w-home']);
+    read('', 'w-auto');
+    assert.deepEqual([named(), r.controls.model.shownRoute().witness], ['Follows Settings › Models · gpt-6-astra', 'w-auto']);
+    read(undefined, 'w-older');  // an older host names no account: the settings read for this sheet do
+    assert.equal(named(), 'Follows Settings › Models · gpt-6-astra · account work');
+    r.controls.destroy();
 });
 
 test('the choice current now changes nothing: both a room and the Main chat keep following Main by Main\'s row', async () => {
@@ -1711,7 +1998,7 @@ test('the Main chat\'s tier is its own like a room\'s; Ultrafast asks first ther
     const r = await opened(room({ projectId: '', chatId: 1, tiers: { main: 'fast', default: 'standard' }, storeOptions: { catalog: TWO_ACCOUNTS } }));
     assert.deepEqual([r.tierView().checked, r.tierView().ring], [[], ['fast']], 'no tier of its own: Main\'s, as a follower');
     // A new room copies the Main chat's visible ordinary tier once (including inherited Fast from Main; never Ultrafast).
-    assert.equal(r.tierView().scope, 'Default · Fast as Main · for new work here and its new subagents without a tier of their own; a new room copies it, running work keeps its own');
+    assert.equal(r.tierView().scope, 'Default · Fast as Main · for new work here and its new subagents without their own tier, only on this connection. A new room copies it. Running work keeps its tier.');
     await r.chooseTier('standard');
     await r.controls.pendingSave();
     assert.equal(r.tierView().scope, 'Standard · for new work here and its new subagents without a tier of their own; a new room copies it, running work keeps its own');
@@ -1787,21 +2074,49 @@ test('the Main chat\'s tier is its own like a room\'s; Ultrafast asks first ther
     own.controls.destroy();
 });
 
+test('Ultrafast confirms the destination seen at the press even if another window keeps the model name', async (t) => {
+    let confirm;
+    const r = room({ projectId: '', chatId: 1, storeOptions: { catalog: TWO_ACCOUNTS },
+        model: { askTier: () => new Promise((done) => { confirm = done; }) } });
+    t.after(() => r.controls.destroy());
+    const show = (target) => r.controls.syncState(r.state({ main_chat: { model_choice: { kind: 'main' },
+        processing_choice: '', processing_target: target } }));
+    show('before');
+    await r.open();
+    await r.chooseTier('ultrafast');
+    await flush();
+    const send = r.controls.pendingSave();
+    show('after');
+    confirm(true);
+    assert.equal(await send, false);
+    assert.deepEqual(r.tierPosts(), []);
+    await r.open();
+    r.tierAnswer.value = { ok: true, processing_choice: 'ultrafast', processing_target: 'after' };
+    await r.chooseTier('ultrafast');
+    await flush();
+    confirm(true);
+    assert.equal(await r.controls.pendingSave(), true);
+    assert.deepEqual(r.tierPosts(), [{ ...MAIN_CHAT, processing: 'ultrafast', if_target: 'after',
+        confirmed: { model: ASTRA, use_local: false, account: '' } }]);
+    assert.equal(r.tierWord(), 'Ultrafast');
+});
+
 test('a saved Ultrafast that names another model or account reads Default in the Main chat, and the strip says why', async () => {
     const r = await opened(room({ projectId: '', chatId: 1, tiers: { main: 'fast', default: 'standard' }, storeOptions: { catalog: TWO_ACCOUNTS } }));
     // The host withholds it (new work now runs on another model or profile than it was saved for): Default.
     r.controls.syncState(r.state({ main_chat: { model_choice: { kind: 'main' }, processing_choice: '', processing_withheld: 'ultrafast' } }));
     assert.deepEqual([r.tierView().checked, r.tierView().ring], [[], ['fast']], 'Default, on Main\'s tier: never shown as Ultrafast');
     assert.notEqual(r.tierWord(), 'Ultrafast');
-    assert.equal(r.tierView().scope, 'Default · Fast as Main · The saved Ultrafast no longer matches the destination of new work here. New work takes Default until you confirm again.');
+    assert.match(r.tierView().scope, /^Default · Fast as Main · Saved Ultrafast .*Default to clear it/);
+    assert.equal(r.tierView().reset, true);
     // In force again (the route it names is the one new work runs on), it is Ultrafast with its own words.
     r.controls.syncState(r.state({ main_chat: { model_choice: { kind: 'main' }, processing_choice: 'ultrafast' } }));
     assert.equal(r.tierWord(), 'Ultrafast');
     assert.match(r.tierView().scope, /^Ultrafast · for new work here, on calls to this model through the confirmed destination; /);
-    // A room has no such state: its row never reads the Main chat's field.
+    // A room reads only its own row.
     const own = await opened(room({ storeOptions: { catalog: TWO_ACCOUNTS } }));
     own.controls.syncState(own.state({ main_chat: { model_choice: { kind: 'main' }, processing_choice: '', processing_withheld: 'ultrafast' } }));
-    assert.doesNotMatch(own.tierView().scope, /Ultrafast is saved here/);
+    assert.doesNotMatch(own.tierView().scope, /Saved Ultrafast/);
     for (const made of [r, own]) made.controls.destroy();
 });
 
@@ -1933,4 +2248,646 @@ test('a Project room with a copied tier can claim it on tap, prices other models
     await r.controls.pendingSave();
     assert.equal(r.el.querySelector('.chat-capsule-tier').hidden, true, 'capsule clears dropped copied tier immediately from POST reply');
     r.controls.destroy();
+});
+
+/* --- By my rules (model_routing.js; DESIGN "Model rules") --- */
+// The owner's model rules as the state body names them (`model_routing`): one router skill, two models that may lead,
+// and the revision a choice of them names, so a later save elsewhere refuses it.
+const RULES = (revision = 'r5', extra = {}) => ({
+    revision, routers: [{ id: 'skill:router', title: 'Router', description: '', available: true }], tools: [], tool_models: {},
+    policy: { router: 'skill:router', rules: 'Code goes to GLM.', evaluator: route(KIMI), default: 'glm', reads: ['conversation'],
+        options: [{ id: 'glm', name: 'glm-5.3', ...route(GLM) }, { id: 'kimi', name: 'kimi-k3', ...route(KIMI) }] },
+    policy_needs_confirmation: false, tool_needs_confirmation: [], needs_confirmation: false, ...extra,
+});
+// The endpoint's answer to a choice of the rules: the chat's ordinary choice stays beside them (`fallback`).
+const RULED = (projectId, fallback = { kind: 'main' }) => ({ ok: true, project_id: projectId, model_choice: { kind: 'rules', fallback },
+    previous_model_choice: { kind: 'main' }, choice_token: tokenOf(projectId, 'rules') });
+const profile = (revision) => routingOf({ model_routing: RULES(revision) });
+// A refusal the endpoint throws when it is read, never before (no rejection waits unheard).
+const refusal = (message, code) => ({ then: (_, reject) => reject(Object.assign(new Error(message), { status: 409, body: { code } })) });
+const STALE = 'Confirm the routing profile in Settings before choosing Rules here.';
+// The sheet's one line above its rows.
+const leadOf = (r) => r.outline().find((entry) => entry.startsWith('lead: ')) || '';
+
+test('By my rules is chosen as the sheet showed the rules, for its room or the Main chat alone, and arms the next message', async () => {
+    for (const projectId of ['p7', '']) {
+        const r = room({ projectId });
+        r.controls.syncState(r.state({ model_routing: RULES('r5') }));
+        r.modelAnswer.value = RULED(projectId);
+        await r.open();
+        const offered = r.rows().find((row) => row.key === 'rules');
+        assert.deepEqual([offered.kind, offered.name, offered.facts, offered.selected, offered.pin], ['rules', 'By my rules', '2 models, glm-5.3 by default', false, null]);
+        await r.take('rules');
+        await r.controls.pendingSave();
+        // The revision the sheet showed rides with the choice: rules saved since in another window refuse it.
+        assert.deepEqual(r.modelPosts(), [{ kind: 'rules', routing_revision: 'r5', ...(projectId ? { project_id: projectId } : MAIN_CHAT) }]);
+        assert.deepEqual([r.name(), r.value(), r.el.dataset.attention], ['Model', 'By my rules', 'false']);
+        assert.deepEqual(r.newWork.armed(), { token: tokenOf(projectId, 'rules'), model: '', rules: true, changed: false });
+        assert.equal(r.controls.model.shownRoute(), null, 'no model stands for an original before the rules choose one');
+        await r.open();
+        await r.take('rules');
+        assert.equal(r.modelPosts().length, 1, 'chosen already, the row changes nothing');
+        r.controls.destroy();
+    }
+});
+
+test('rules saved elsewhere since the sheet showed them refuse the choice: the room keeps its model and is told, nothing is resent', async () => {
+    const r = room({ choice: { kind: 'model', ...route(GLM) } });
+    r.controls.syncState(r.state({ model_routing: RULES('r5'), projects: [{ id: 'p7', chat_id: 7, cognition: COGNITION,
+        model_choice: { kind: 'model', ...route(GLM) }, processing_choice: '' }] }));
+    r.modelAnswer.value = refusal(STALE, 'settings_changed_elsewhere');
+    await r.open();
+    await r.take('rules');
+    assert.equal(await r.controls.pendingSave(), false);
+    assert.deepEqual(r.modelPosts(), [{ kind: 'rules', routing_revision: 'r5', project_id: 'p7' }]);
+    assert.deepEqual([r.name(), r.value(), r.newWork.armed()], ['OpenRouter', 'glm-5.3', null]);
+    assert.deepEqual(r.toasts.at(-1), [STALE, 'error']);
+    assert.equal(r.refreshes.at(-1), true, 'the rules as they are now are read again');
+    r.controls.destroy();
+});
+
+test('Rules can keep the same token when a named fallback becomes Main in another window', async (t) => {
+    const r = room();
+    t.after(() => r.controls.destroy());
+    const projects = (fallback) => [{ id: 'p7', model_choice: RULED('p7', fallback).model_choice,
+        processing_choice: '', processing_target: 'rules-glm' }];
+    const follows = { projects: projects({ kind: 'main' }) };
+    const addressed = { projects: [{ ...follows.projects[0], processing_main_route: route(GLM) }] };
+    r.controls.syncState(r.state({ model_routing: RULES(), projects: projects({ kind: 'model', ...route(GLM) }) }));
+    await r.open();
+    assert.match(r.tierView().scope, /models on the fallback’s connection: OpenRouter/);
+    // Main now names GLM on the server. This window still shows Codex for Main.
+    r.controls.syncState(follows);
+    assert.equal(await r.controls.model.chooseTier('fast'), false);
+    r.controls.syncState(addressed);
+    await r.chooseTier('fast');
+    assert.deepEqual(r.tierPosts(), []);
+    assert.doesNotMatch(r.tierView().scope, /Rules can use Fast/);
+    r.controls.syncState(r.state({ model_routing: RULES(), main_route: route(GLM), projects: [] }));
+    r.controls.syncState(addressed);
+    r.controls.syncState(follows);  // same token and same displayed route still agree
+    assert.match(r.tierView().scope, /models on the fallback’s connection: OpenRouter/);
+    assert.deepEqual([r.value(), r.controls.model.shownRoute()], ['By my rules', null]);
+    r.tierAnswer.value = { ok: true, project_id: 'p7', processing_choice: 'fast', processing_target: 'rules-glm' };
+    assert.equal(await r.controls.model.chooseTier('fast'), true);
+    assert.deepEqual(r.tierPosts(), [{ processing: 'fast', if_target: 'rules-glm', project_id: 'p7' }]);
+});
+
+test('a Rules pick waits for the tier press and publishes a fresh target for its ordinary connection', async (t) => {
+    const r = room();  // Main is Codex, both rule options are on OpenRouter
+    t.after(() => r.controls.destroy());
+    r.controls.syncState(r.state({ model_routing: RULES(), projects: [{ id: 'p7', model_choice: { kind: 'main' },
+        processing_choice: '', processing_target: 'ordinary' }] }));
+    await r.open();
+    let answer;
+    r.tierAnswer.value = new Promise((done) => { answer = done; });
+    await r.chooseTier('fast');
+    r.modelAnswer.value = { ...RULED('p7'), processing_choice: 'fast', processing_target: 'ruled' };
+    const pick = r.controls.model.pickRules();
+    const send = r.controls.pendingSave();
+    assert.deepEqual(r.modelPosts(), []);
+    answer({ ok: true, project_id: 'p7', processing_choice: 'fast', processing_target: 'ordinary' });
+    assert.deepEqual([await pick, await send, r.tierPosts()[0].if_target], [true, true, 'ordinary']);
+    assert.deepEqual([r.value(), r.tierWord()], ['By my rules', '']);
+    await r.open();
+    assert.equal(r.controls.model.shownRoute(), null);
+    assert.doesNotMatch(r.tierView().scope, /Rules can use Fast/);
+    assert.equal(await r.controls.model.chooseTier('fast'), false);
+    const projects = [{ id: 'p7', model_choice: RULED('p7').model_choice, processing_choice: 'fast', processing_target: 'ruled' }];
+    r.controls.syncState({ projects });
+    assert.equal(await r.controls.model.chooseTier('fast'), false, 'the room alone still does not say which model Main names');
+    r.controls.syncState(r.state({ model_routing: RULES(), projects }));
+    assert.deepEqual([r.value(), r.tierWord(), r.controls.model.shownRoute()], ['By my rules', '', null]);
+    assert.match(r.tierView().scope, /models on the fallback’s connection: Codex/);
+    await r.chooseTier('ultrafast');
+    assert.equal(r.tierPosts().length, 1);
+    r.tierAnswer.value = { ok: true, project_id: 'p7', processing_choice: '', processing_target: 'ruled' };
+    await r.chooseTier('');
+    await r.controls.pendingSave();
+    r.tierAnswer.value = { ok: true, project_id: 'p7', processing_choice: 'fast', processing_target: 'ruled' };
+    await r.chooseTier('fast');
+    await r.controls.pendingSave();
+    assert.deepEqual(r.tierPosts().slice(1), [{ processing: '', project_id: 'p7' },
+        { processing: 'fast', project_id: 'p7', if_target: 'ruled' }]);
+});
+
+test('a successful model pick cannot hide a tier refusal from the same waiting Send', async (t) => {
+    const r = room();
+    t.after(() => r.controls.destroy());
+    r.controls.syncState(r.state({ projects: [{ id: 'p7', model_choice: { kind: 'main' },
+        processing_choice: '', processing_target: 'first' }] }));
+    await r.open();
+    let refuse;
+    r.tierAnswer.value = new Promise((_, reject) => { refuse = reject; });
+    await r.chooseTier('fast');
+    r.modelAnswer.value = { ok: true, project_id: 'p7', model_choice: { kind: 'model', ...route(GLM) },
+        choice_token: 'pick', processing_choice: '', processing_target: 'second' };
+    const pick = r.controls.model.pick(route(GLM));
+    const send = r.controls.pendingSave();
+    refuse(Object.assign(new Error('The connection changed.'), { status: 409 }));
+    assert.deepEqual([await pick, await send, r.value(), r.tierWord()], [true, false, 'glm-5.3', '']);
+    assert.equal(await r.controls.pendingSave(), true);
+});
+
+test('a Rules receipt leaves no Ultrafast on the capsule or strip before another state body arrives', async () => {
+    for (const projectId of ['', 'p7']) {
+        const r = room({ projectId, tier: 'ultrafast' });
+        r.controls.syncState(r.state({ model_routing: RULES() }));
+        assert.equal(r.tierWord(), 'Ultrafast');
+        // The previous Main server omitted its post-write tier. The current Project receipt gives Default explicitly.
+        r.modelAnswer.value = { ...RULED(projectId), ...(projectId ? { processing_choice: '' } : {}) };
+        await r.open();
+        await r.take('rules');
+        await r.controls.pendingSave();
+        assert.deepEqual([r.value(), r.tierWord()], ['By my rules', '']);
+        assert.notEqual(r.el.dataset.tier, 'ultrafast');
+        await r.open();
+        const offered = r.strip().querySelectorAll('.model-tier-seg').filter((node) => !node.hidden);
+        assert.ok(offered.some((node) => node.dataset.tier === 'standard'), 'ordinary choices still work under Rules');
+        assert.ok(offered.every((node) => node.dataset.tier !== 'ultrafast'), 'Ultrafast is not offered under Rules');
+        assert.deepEqual([r.tierPosts(), r.asked], [[], []]);
+        r.controls.destroy();
+    }
+});
+
+test('Save and use hands the confirmed profile to its suspended composer and arms one message before any new state read', async () => {
+    const r = room({ projectId: '' });
+    r.controls.syncState(r.state({ model_routing: { ...RULES('r1'), policy: null } }));
+    await r.open();
+    assert.deepEqual(r.rows().find((row) => row.key === 'rules')?.facts, 'Not set up yet');
+    await r.take('rules');
+    assert.deepEqual([r.settingsOpened, r.modelPosts(), r.sheet()], [['models/rules'], [], null]);
+    const asked = takeAsked();
+    assert.deepEqual([asked.main, typeof asked.choose], [true, 'function']);
+    // The page saved the rules and names the revision of its own answer, never an older one this composer read.
+    r.modelAnswer.value = RULED('');
+    assert.equal(await asked.choose(profile('r2')), true);
+    assert.deepEqual(r.modelPosts(), [{ kind: 'rules', routing_revision: 'r2', scope: 'main_chat' }]);
+    const token = tokenOf('', 'rules');
+    const armed = { token, model: '', rules: true, changed: false };
+    assert.deepEqual([r.value(), r.controls.model.shownRoute(), r.newWork.armed()], ['By my rules', null, armed]);
+    const next = r.state({ model_routing: RULES('r2'), main_chat: { model_choice: RULED('').model_choice } });
+    r.controls.syncState(next);
+    assert.deepEqual(r.newWork.armed(), armed, 'readback keeps the pick; it does not mint it');
+    const other = room({ projectId: '' });
+    other.controls.syncState(next);
+    assert.deepEqual([other.value(), other.newWork.armed()], ['By my rules', null], 'another window can read the choice, not the intent');
+    r.newWork.sent('one', token);
+    r.newWork.settled('one', true);
+    r.controls.syncState(next);
+    assert.equal(r.newWork.armed(), null, 'the following message is ordinary');
+    assert.equal(takeAsked(), undefined, 'the request is given up once');
+    other.controls.destroy();
+    r.controls.destroy();
+});
+
+test('Save and use after Remove needs a room receipt: a lost answer or a passive read cannot arm the sticky Rules choice', async () => {
+    const fallback = { kind: 'model', ...route(GLM) };
+    const confirmed = RULED('', fallback);
+    const r = room({ projectId: '', choice: confirmed.model_choice });
+    const removed = r.state({ model_routing: RULES('r9', { policy: null }), media_recipients: { [`${GLM}|0`]: 'witness' } });
+    r.controls.syncState(removed);
+    assert.equal(r.controls.model.shownRoute(), null, 'the visible fallback is not a recipient for an original');
+    await r.open();
+    await r.take('rules');
+    const asked = takeAsked();
+    r.modelAnswer.value = { then: (_, reject) => reject(new TypeError('Failed to fetch')) };
+    assert.equal(await asked.choose(profile('r10')), false, 'even the already persisted Rules kind proves no new pick');
+    const wouldSend = { kind: 'rules', routing_revision: 'r10', scope: 'main_chat' };
+    assert.deepEqual(r.modelPosts(), [wouldSend], 'no blind replay');
+    assert.deepEqual([r.value(), r.newWork.armed()], ['glm-5.3', null]);
+    r.controls.syncState(r.state({ model_routing: RULES('r10') }));
+    assert.deepEqual([r.value(), r.newWork.armed()], ['By my rules', null], 'readback updates the chip without arming');
+    r.modelAnswer.value = confirmed;
+    assert.equal(await asked.choose(profile('r10')), true, 'an explicit second press receives its own acknowledgement');
+    assert.deepEqual(r.modelPosts(), [wouldSend, wouldSend]);
+    assert.deepEqual(r.newWork.armed(), { token: tokenOf('', 'rules'), model: '', rules: true, changed: false });
+    r.controls.destroy();
+});
+
+test('saved rules have their Edit, which opens the page to change them and chooses nothing', async () => {
+    const r = room();
+    r.controls.syncState(r.state({ model_routing: RULES('r5') }));
+    await r.open();
+    const edit = r.list().querySelectorAll('.chat-model-edit')[0];
+    const rulesRow = r.list().querySelectorAll('.chat-model-row').find((node) => node.dataset.row === 'rules');
+    await r.fire(r.list(), 'click', { stopPropagation() {}, target: { closest: (selector) => (selector === '.chat-model-row' ? rulesRow
+        : selector === '.chat-model-edit' ? edit : null) } });
+    assert.deepEqual([r.settingsOpened, r.modelPosts(), takeAsked()], [['models/rules'], [], null]);
+    r.controls.destroy();
+});
+
+test('a server without rules offers none; a chat on rules that were removed shows the model it starts on', async () => {
+    const older = room();
+    await older.open();
+    assert.equal(older.rows().some((row) => row.key === 'rules'), false, 'a body without model_routing: no rules');
+    older.controls.destroy();
+    const r = room({ choice: { kind: 'rules', fallback: { kind: 'model', ...route(GLM) } } });
+    r.controls.syncState(r.state({ model_routing: { ...RULES('r9'), policy: null } }));
+    assert.deepEqual([r.name(), r.value(), r.el.dataset.attention], ['OpenRouter', 'glm-5.3', 'false']);
+    await r.open();
+    const row = r.rows().find((entry) => entry.key === 'rules');
+    assert.deepEqual([row.selected, row.facts], [false, 'Not set up yet']);
+    assert.match(leadOf(r), /No rules are saved, so new tasks here start on glm-5\.3\./);
+    assert.match(leadOf(r), /pick a model by name in the chat/);
+    r.controls.destroy();
+});
+
+test('rules that wait for the owner\'s answer say so on the closed capsule, in amber, and their row opens the page', async () => {
+    const r = room({ choice: { kind: 'rules', fallback: { kind: 'main' } } });
+    r.controls.syncState(r.state({ model_routing: RULES('r5', { policy_needs_confirmation: true, needs_confirmation: true }) }));
+    assert.deepEqual([r.value(), r.el.dataset.attention], ['By my rules', 'true']);
+    assert.equal(r.modelHead.getAttribute('aria-label'), 'Model for new work here: by your rules. Needs your confirmation.');
+    // On another interface language its two sentences are asked for, never the line they make.
+    setMissTransport(() => Promise.resolve(null));
+    applyPayload({ language: 'ru', english: false, revision: 1, entries: { 'code:model.head.rules': { text: 'Модель новой работы здесь: по вашим правилам.' } } });
+    r.controls.syncState(r.state({ model_routing: RULES('r5', { policy_needs_confirmation: true, needs_confirmation: true }) }));
+    assert.equal(tx(r.modelHead.getAttribute('aria-label')), 'Модель новой работы здесь: по вашим правилам. Needs your confirmation.');
+    assert.deepEqual(pendingMisses().filter((key) => /правилам|confirmation/.test(key)), []);
+    applyPayload({ language: '', english: true, entries: {} });
+    await r.open();
+    assert.match(leadOf(r), /wait for your confirmation of what they send\. Until then, new tasks here do not start\. Select “By my rules” to review\./);
+    assert.doesNotMatch(leadOf(r), /choose which model leads/, 'no task is promised to start meanwhile');
+    await r.take('rules');
+    assert.deepEqual([r.settingsOpened, r.modelPosts(), takeAsked()], [['models/rules'], [], null]);
+    r.controls.destroy();
+});
+
+test('rules that cannot be read stay the chat\'s choice, in amber: no task starts on them, and no other model is shown for one', async () => {
+    const r = room({ projectId: '', choice: { kind: 'rules', fallback: { kind: 'model', ...route(GLM) } } });
+    r.controls.syncState(r.state({ model_routing: { ...RULES('r5'), policy: null, policy_needs_confirmation: true, needs_confirmation: true } }));
+    assert.deepEqual([r.name(), r.value(), r.el.dataset.attention], ['Model', 'By my rules', 'true']);
+    assert.equal(r.modelHead.getAttribute('aria-label'), 'Model for new work here: by your rules. Cannot be read.');
+    assert.equal(r.controls.model.shownRoute(), null, 'the chat\'s model from before is not what its next task starts on');
+    await r.open();
+    const row = r.rows().find((entry) => entry.key === 'rules');
+    assert.deepEqual([row.selected, row.facts, r.list().querySelectorAll('.chat-model-edit').length], [true, 'Cannot be read', 0]);
+    assert.match(leadOf(r), /the saved ones cannot be read, so new tasks here do not start\. Select “By my rules” to review\./);
+    await r.take('rules');
+    assert.deepEqual([r.settingsOpened, r.modelPosts(), takeAsked()], [['models/rules'], [], null]);
+    r.controls.destroy();
+});
+
+// The setup contract's Kimi table (kimi_code.effort_contract), substituted: the hint says what the server's table sends.
+const KIMI_TIERS = { none: 'low', minimal: 'low', low: 'low', medium: 'high', high: 'high', xhigh: 'max', max: 'max', ultra: 'max' };
+const kimiContract = (tiers = KIMI_TIERS) => ({ 'openai-compatible': { kimiEffort: { tiers, profiles: {
+    'kimi-code': { adjustable: ['k3.1-pro'], fixed: ['kimi-for-coding-highspeed'], default: 'adjustable' },
+    'kimi-payg': { adjustable: ['kimi-k3'], fixed: ['kimi-k2.6'], default: 'generic' } } } } });
+const kimiSettings = (name, profile, providerProfiles = kimiContract()) => (doc) => ({ ...doc,
+    OUROBOROS_CONNECTIONS: [{ kind: 'openai-compatible', name, profile }], _meta: { ...doc._meta, setup_contract: { providerProfiles } } });
+
+test('a room following Main explains the current Kimi level from the setup contract without changing the helper range', async () => {
+    const kind = 'openai-compatible', name = 'research', id = `${kind}@${name}`;
+    for (const [profile, model, expected, providerProfiles] of [['kimi-code', 'k3.1-pro', 'Kimi: High.'],
+        ['kimi-payg', 'kimi-k3', 'Kimi: High.'], ['kimi-code', 'kimi-for-coding-highspeed', 'Kimi: fixed effort.'],
+        ['kimi-payg', 'kimi-k2.6', 'Kimi: fixed effort.'], ['kimi-payg', 'future-model', ''], ['', 'kimi-k3', ''],
+        // Main on the network names this model as written, suffix and all: the membership's default rule applies to it.
+        ['kimi-code', 'k3.1-pro (local)', 'Kimi: High.'],
+        ['kimi-code', 'k3.1-pro', '', {}],  // no table, no claim
+        ['kimi-code', 'k3.1-pro', 'Kimi: Max.', kimiContract({ ...KIMI_TIERS, medium: 'max', high: 'max' })]]) {
+        const r = room({ main: `${id}::${model}`, storeOptions: { connections: [{ id, kind, name, configured: true }],
+            settings: kimiSettings(name, profile, providerProfiles) } });
+        await r.press(r.effortHead);
+        await flush();
+        assert.equal(r.reads.settings, 1);
+        assert.equal(r.controls.model.effortHint('medium'), expected, `${profile} ${model}`);
+        const hint = r.effortHint.querySelector('.ui-hint-text').textContent;
+        if (expected) assert.ok(hint.includes(expected));
+        else assert.doesNotMatch(hint, /Kimi/);
+        r.controls.destroy();
+    }
+});
+
+test('opening Effort again recovers the Kimi hint after a failed first read', async () => {
+    const kind = 'openai-compatible', name = 'metered', id = `${kind}@${name}`;
+    let failed = false;
+    const r = room({ main: `${id}::kimi-k3`, storeOptions: { connections: [{ id, kind, name, configured: true }],
+        settings: (doc) => {
+            if (!failed) { failed = true; throw new Error('offline'); }
+            return kimiSettings(name, 'kimi-payg')(doc);
+        } } });
+    const hint = () => r.effortHint.querySelector('.ui-hint-text').textContent;
+    await r.press(r.effortHead); await flush();
+    assert.doesNotMatch(hint(), /Kimi/);
+    await r.press(r.effortHead); await r.press(r.effortHead); await flush();
+    assert.equal(r.reads.settings, 2);
+    assert.match(hint(), /Kimi: High\./);
+    r.controls.destroy();
+});
+
+// Another window may add, replace or remove a Kimi key and move Main onto it (#5769): each opening of Effort reads the
+// settings again for a model on a named compatible key, and until that read stands the hint claims nothing.
+test('each opening of Effort learns a Kimi key another window added or replaced, never claiming from the document held before', async () => {
+    const kind = 'openai-compatible', name = 'research', id = `${kind}@${name}`;
+    let doc = (base) => base, gate = null;  // no Kimi key yet; `gate` holds the next read's answer
+    const r = room({ main: GLM, storeOptions: { connections: [{ id, kind, name, configured: true }],
+        settings: (base) => (gate ? gate.then(() => doc(base)) : doc(base)) } });
+    const hint = () => r.effortHint.querySelector('.ui-hint-text').textContent;
+    await r.store.readConnections();  // this window held a settings document already
+    doc = kimiSettings(name, 'kimi-code');
+    r.controls.syncState(r.state({ main_route: route(`${id}::kimi-k2.6`) }));
+    await r.press(r.effortHead); await flush();
+    assert.equal(r.reads.settings, 2, 'the opening reads the document again, though one was held');
+    assert.match(hint(), /Kimi: High\./, 'a membership key takes its default rule for this model');
+    await r.press(r.effortHead);
+    // The key is replaced by one on the other plan, whose table fixes this model's effort.
+    doc = kimiSettings(name, 'kimi-payg');
+    let release;
+    gate = new Promise((resolve) => { release = resolve; });
+    await r.press(r.effortHead); await flush();
+    assert.equal(r.reads.settings, 3);
+    assert.doesNotMatch(hint(), /Kimi/, 'the held document is of the earlier key');
+    release(); await flush();
+    assert.match(hint(), /Kimi: fixed effort\./);
+    r.controls.destroy();
+});
+
+test('a model that comes under the open Effort capsule is read for once; the same model asks nothing, another drops the old words', async () => {
+    const kind = 'openai-compatible', name = 'research', id = `${kind}@${name}`;
+    const r = room({ main: GLM, storeOptions: { connections: [{ id, kind, name, configured: true }], settings: kimiSettings(name, 'kimi-code') } });
+    const hint = () => r.effortHint.querySelector('.ui-hint-text').textContent;
+    await r.press(r.effortHead); await flush();
+    assert.deepEqual([r.reads.settings, /Kimi/.test(hint())], [0, false], 'a model on no named compatible key asks nothing');
+    r.controls.syncState(r.state({ main_route: route(`${id}::k3.1-pro`) }));
+    await flush();
+    assert.deepEqual([r.effortEl.dataset.open, r.reads.settings], ['true', 1]);
+    assert.match(hint(), /Kimi: High\./);
+    r.controls.syncState(r.state({ main_route: route(`${id}::k3.1-pro`) }));
+    r.controls.syncState(r.state({ main_route: route(`${id}::k3.1-pro`) }));
+    await flush();
+    assert.equal(r.reads.settings, 1, 'the same model again asks nothing');
+    r.controls.syncState(r.state({ main_route: route(GLM) }));
+    assert.doesNotMatch(hint(), /Kimi/, 'another model drops the old words at once');
+    await flush();
+    assert.equal(r.reads.settings, 1);
+    r.controls.destroy();
+});
+
+test('a failed read for an opening leaves no Kimi claim from the document held before, and a repaint is not a retry', async () => {
+    const kind = 'openai-compatible', name = 'research', id = `${kind}@${name}`;
+    let offline = false;
+    const r = room({ main: `${id}::k3.1-pro`, storeOptions: { connections: [{ id, kind, name, configured: true }],
+        settings: (doc) => { if (offline) throw new Error('offline'); return kimiSettings(name, 'kimi-code')(doc); } } });
+    const hint = () => r.effortHint.querySelector('.ui-hint-text').textContent;
+    await r.press(r.effortHead); await flush();
+    assert.match(hint(), /Kimi: High\./);
+    await r.press(r.effortHead);
+    offline = true;
+    await r.press(r.effortHead); await flush();
+    assert.equal(r.reads.settings, 2);
+    assert.doesNotMatch(hint(), /Kimi/, 'the held document may be of a key since replaced');
+    r.controls.syncState(r.state()); r.controls.syncState(r.state()); await flush();
+    assert.equal(r.reads.settings, 2);
+    r.controls.destroy();
+});
+
+test('an open Effort hint follows a newly adopted plan or removed key on the same route without reading again', async () => {
+    const kind = 'openai-compatible', name = 'research', id = `${kind}@${name}`;
+    const connections = [{ id, kind, name, configured: true }];
+    const r = room({ main: `${id}::kimi-k2.6`, storeOptions: { connections, settings: kimiSettings(name, 'kimi-code') } });
+    const hint = () => r.effortHint.querySelector('.ui-hint-text').textContent;
+    await r.press(r.effortHead); await flush();
+    assert.match(hint(), /Kimi: High\./);
+    r.store.adoptSettings(kimiSettings(name, 'kimi-payg')({ _meta: { connections } }));
+    assert.match(hint(), /Kimi: fixed effort\./);
+    r.store.adoptSettings({ OUROBOROS_CONNECTIONS: [], _meta: { connections: [] } });
+    assert.doesNotMatch(hint(), /Kimi/);
+    await flush();
+    assert.deepEqual([r.effortEl.dataset.open, r.reads.settings], ['true', 1]);
+    r.controls.destroy();
+});
+
+test('a fresh read started elsewhere withdraws an open Effort hint until the shared settings are confirmed again', async (t) => {
+    const kind = 'openai-compatible', name = 'research', id = `${kind}@${name}`;
+    let profile = 'kimi-code', pending = null;
+    const r = room({ main: `${id}::kimi-k2.6`, storeOptions: { connections: [{ id, kind, name, configured: true }],
+        settings: (doc) => pending || kimiSettings(name, profile)(doc) } });
+    t.after(() => r.controls.destroy());
+    const hint = () => r.effortHint.querySelector('.ui-hint-text').textContent;
+    await r.press(r.effortHead); await flush();
+    assert.match(hint(), /Kimi: High\./);
+
+    let fail;
+    pending = new Promise((_resolve, reject) => { fail = reject; });
+    const refresh = r.store.readConnections({ fresh: true });
+    assert.equal(r.effortEl.dataset.open, 'true');
+    assert.doesNotMatch(hint(), /Kimi/, 'a refresh outside the capsule withdraws the old wording immediately');
+    await flush();
+    fail(new Error('offline')); await refresh;
+    r.controls.syncState(r.state()); await flush();
+    assert.doesNotMatch(hint(), /Kimi/, 'failure does not restore the cached rules');
+    assert.equal(r.reads.settings, 2, 'neither the hint repaint nor the unchanged state polls');
+
+    pending = null;
+    profile = 'kimi-payg';
+    await r.store.readConnections({ fresh: true });
+    assert.match(hint(), /Kimi: fixed effort\./, 'the same open hint follows the confirmed rules');
+    assert.equal(r.reads.settings, 3);
+});
+
+test('the open sheet revalidates on compatible Main source changes, including a return to a still pinned key', async (t) => {
+    const kind = 'openai-compatible';
+    const key = (name, profile, model) => ({ row: { kind, name, profile }, model: `${kind}@${name}::${model}`,
+        meta: { id: `${kind}@${name}`, kind, name, configured: true } });
+    const token = key('metered', 'kimi-payg', 'kimi-k3'), member = key('new-member', 'kimi-code', 'k3.1-pro');
+    const ordinary = key('office', '', 'office-model');
+    const disabled = { ...ordinary, row: { ...ordinary.row, enabled: false } };
+    const officeRow = `route|${ordinary.model}`;
+    const replies = [];
+    const r = room({ main: token.model, storeOptions: { pins: [route(token.model), route(ordinary.model)], settings: (doc) => new Promise((resolve, reject) => {
+        replies.push({ send: (main, keys) => resolve({ ...doc, OUROBOROS_MODEL: main.model,
+            OUROBOROS_CONNECTIONS: keys.map(({ row }) => row), _meta: { ...doc._meta, connections: keys.map(({ meta }) => meta) } }), reject });
+    }) } });
+    t.after(() => r.controls.destroy());
+    const facts = (row) => r.rows().find(({ key }) => key === row).facts;
+    const move = (model) => r.controls.syncState(r.state({ main_route: route(model) }));
+    const unknown = (row) => {
+        assert.match(facts(row), /payment plan unknown/);
+        assert.doesNotMatch(facts(row), /\((?:removed|off|no key)\)|paid by key|membership key|pay as you go/);
+    };
+    await r.open();
+    const sheet = r.sheet();
+    unknown(officeRow);
+    assert.doesNotMatch(facts(officeRow), /last seen off/);
+    replies.shift().send(token, [token, disabled]); await flush();
+    assert.equal(r.reads.settings, 1, 'the pinned key that joined while this read was out is named by it: no second GET, answer adopted');
+    assert.equal(facts('main'), 'Follows Settings › Models · kimi-k3 · pay as you go');
+    assert.match(facts(officeRow), /\(off\) · paid by key/);
+
+    move(member.model);  // this window's previous settings did not name the key the other window added
+    unknown('main'); unknown(`route|${member.model}`);
+    assert.doesNotMatch(facts(`route|${member.model}`), /last seen off/);
+    unknown(officeRow);
+    assert.match(facts(officeRow), /\(last seen off\)/);
+    await flush();
+    assert.equal(r.reads.settings, 2);
+    replies.shift().send(member, [token, member, disabled]); await flush();
+    assert.equal(facts('main'), 'Follows Settings › Models · k3.1-pro · membership key');
+    assert.match(facts(`route|${member.model}`), /membership key/);
+
+    r.controls.syncState(r.state({ main_route: route(member.model),
+        projects: [{ id: 'p7', cognition: COGNITION, model_choice: { kind: 'model', ...route(GLM) } }] }));
+    assert.deepEqual([r.rows()[0].selected, facts('main')], [false, 'Follows Settings › Models · k3.1-pro · membership key'],
+        'the plan stays on the choice that brings a detached room back to Main');
+    move('openai-compatible@new-member::another-model');
+    await flush();
+    assert.equal(r.reads.settings, 2, 'payment follows the same connection across model IDs');
+    move(token.model);  // return even though this key remained in Pinned and in both settings answers
+    unknown('main');
+    await flush();
+    assert.equal(r.reads.settings, 3);
+    move(member.model);
+    await flush();
+    assert.equal(r.reads.settings, 3, 'only the older GET is in flight');
+    replies.shift().send(token, [token, { ...member, row: { ...member.row, enabled: false } }]); await flush();
+    assert.equal(r.reads.settings, 4, 'one GET follows the superseded one');
+    unknown('main'); unknown(`route|${member.model}`);
+    assert.doesNotMatch(facts(`route|${member.model}`), /last seen off/, 'a superseded answer cannot supply an off observation');
+    replies.shift().reject(new Error('offline')); await flush();
+    move(member.model); await flush();
+    unknown('main'); unknown(`route|${member.model}`);
+    unknown(officeRow);
+    assert.match(facts(officeRow), /\(last seen off\)/, 'a failed read keeps the last explicit off observation');
+    assert.equal(r.reads.settings, 4, 'a failed read on the same source is not a poll');
+    assert.equal(r.sheet(), sheet, 'the result did not require reopening the sheet');
+
+    move(token.model); await flush();
+    replies.shift().send(token, [member, ordinary]); await flush();
+    assert.equal(r.reads.settings, 5);
+    assert.doesNotMatch(facts(officeRow), /\(off\)|last seen off|payment plan unknown/);
+    assert.match(facts(officeRow), /paid by key/, 'only the current answer supersedes the last off observation');
+    const removed = r.rows().find(({ key }) => key === `route|${token.model}`);
+    assert.match(removed.facts, /\(removed\)/, 'a successful current read can still confirm removal');
+    assert.equal(removed.pin, true);
+});
+
+test('a new pin under an in-flight Model Settings read gets at most one follow-up for a successful omission', async (t) => {
+    const kind = 'openai-compatible', main = `${kind}@member::k3.1-pro`, pin = `${kind}@studio::kimi-k3`;
+    const member = { kind, name: 'member', profile: 'kimi-code' }, studio = { kind, name: 'studio', profile: 'kimi-payg' };
+    for (const [name, first, second, expected] of [
+        ['first names the pin', [member, studio], null, /· pay as you go/],
+        ['first omits the pin', [member], [member, studio], /· pay as you go/],
+        ['both omit the pin', [member], [member], /\(removed\)/],
+        ['first read fails', null, null, /payment plan unknown/],
+    ]) {
+        await t.test(name, async (t) => {
+            const replies = [];
+            const r = room({ main, storeOptions: { settings: (doc) => new Promise((resolve, reject) => {
+                replies.push((rows) => rows ? resolve({ ...doc, OUROBOROS_CONNECTIONS: rows,
+                    _meta: { ...doc._meta, connections: rows.map(({ name }) => ({ id: `${kind}@${name}`, kind, name, configured: true })) } })
+                    : reject(new Error('offline')));
+            }) } });
+            let preferencesChanged;
+            const detach = r.store.attach({ ws: { on: (_type, handler) => { preferencesChanged = handler; } } });
+            t.after(() => { detach(); r.controls.destroy(); });
+            const pinned = () => r.rows().find(({ key }) => key === `route|${pin}`);
+            const refreshPins = async () => { preferencesChanged({ keys: ['model_pins'] }); await flush(); };
+            await r.open();
+            const sheet = r.sheet();
+            assert.equal(r.reads.settings, 1);
+            assert.equal(pinned(), undefined);
+            r.answer.pins = [route(pin)];  // another window saved the key and pinned it without moving Main or this room
+            await refreshPins();
+            assert.equal(pinned().pin, true);
+            assert.match(pinned().facts, /payment plan unknown/);
+            assert.equal(r.reads.settings, 1, 'wait for the first snapshot before asking again');
+
+            replies.shift()(first); await flush();
+            assert.equal(r.reads.settings, second ? 2 : 1);
+            if (second) {
+                assert.match(pinned().facts, /payment plan unknown/);
+                replies.shift()(second); await flush();
+            }
+            assert.match(pinned().facts, expected);
+            await refreshPins(); r.controls.syncState(r.state()); await flush();
+            assert.equal(r.reads.settings, second ? 2 : 1, 'the same pin list and room state never poll');
+            assert.match(pinned().facts, expected);
+            assert.equal(r.sheet(), sheet);
+        });
+    }
+});
+
+// The catalog lists a named compatible key's models without its plan. Model reads Settings on opening, keeping the
+// rest of a cached row when it cannot say what pays for the next call.
+test('Model uses a fresh payment plan when read and keeps the rest of a listed row during a pending or failed read', async () => {
+    const kind = 'openai-compatible', name = 'kimi', id = `${kind}@${name}`, kimi = `${id}::k3.1-pro`;
+    const label = 'Named Kimi endpoint';
+    const catalog = { ...CATALOG, items: [...CATALOG.items, { id: 'k3.1-pro', name: 'k3.1-pro', provider_id: id, value: kimi,
+        provider_label: label, availability: 'unavailable', price: { input: 1, output: 4 } }] };
+    let profile = 'kimi-code', pending = null;
+    const r = room({ main: GLM, storeOptions: { catalog, recents: [route(kimi), route(KIMI)],
+        connections: [{ id, kind, name, configured: true }], settings: (doc) => pending || kimiSettings(name, profile)(doc) } });
+    const listed = () => r.rows().find((entry) => entry.key === `route|${kimi}`);
+    const expectUnknownPayment = () => {
+        const row = listed();
+        assert.match(row.facts, /payment plan unknown/);
+        assert.doesNotMatch(row.facts, /membership key|pay as you go|paid by key/);
+        assert.ok(row.facts.includes(label));
+        assert.match(row.facts, /\$1 in \/ \$4 out/);
+        assert.deepEqual([row.name, row.tags, row.pin], ['k3.1-pro', ['Unavailable'], false]);
+        assert.equal(r.rows().find((entry) => entry.key === `route|${KIMI}`).facts, 'OpenRouter (no key) · paid by key');
+    };
+    await r.open(); await flush();
+    assert.equal(r.reads.settings, 1, 'its plan is the settings document\'s');
+    assert.match(listed().facts, /· membership key/);
+    r.controls.syncState(r.state()); r.controls.syncState(r.state()); await flush();
+    assert.equal(r.reads.settings, 1, 'a repaint asks no more');
+    await r.press(r.modelHead);
+    let reject;
+    pending = new Promise((_resolve, fail) => { reject = fail; });
+    await r.open(); await flush();
+    assert.equal(r.reads.settings, 2);
+    expectUnknownPayment();
+    reject(new Error('offline')); await flush();
+    expectUnknownPayment();
+    r.controls.syncState(r.state()); await flush();
+    assert.equal(r.reads.settings, 2, 'a failed read does not poll on repaint');
+    await r.press(r.modelHead);
+    pending = null;
+    profile = 'kimi-payg';  // another window replaced the key with one on the other plan
+    await r.open(); await flush();
+    assert.equal(r.reads.settings, 3);
+    assert.match(listed().facts, /· pay as you go/);
+    r.controls.destroy();
+});
+
+// Where the model rules meet a Kimi key's Effort words: under the rules no model stands yet, so no level is claimed.
+test('under By my rules an open Effort names no Kimi level of Main or the chat\'s usual model; rules removed, the usual model\'s is read and told', async () => {
+    const kind = 'openai-compatible', name = 'research', id = `${kind}@${name}`, kimi = route(`${id}::k3.1-pro`);
+    const r = room({ main: kimi.model, storeOptions: { connections: [{ id, kind, name, configured: true }], settings: kimiSettings(name, 'kimi-code') } });
+    const hint = () => r.effortHint.querySelector('.ui-hint-text').textContent;
+    const onRules = (routing) => r.controls.syncState(r.state({ model_routing: routing, projects: [{ id: 'p7', chat_id: 7, cognition: COGNITION,
+        model_choice: { kind: 'rules', fallback: { kind: 'model', ...kimi } }, processing_choice: '' }] }));
+    await r.press(r.effortHead); await flush();
+    assert.match(hint(), /Kimi: High\./);
+    onRules(RULES());
+    assert.doesNotMatch(hint(), /Kimi/, 'the model is chosen when the task starts');
+    await flush();
+    assert.deepEqual([r.effortEl.dataset.open, r.reads.settings, /Kimi/.test(hint())], ['true', 1, false], 'no model yet, nothing to read for');
+    onRules({ ...RULES(), policy: null });
+    await flush();
+    assert.equal(r.reads.settings, 2);
+    assert.match(hint(), /Kimi: High\./);
+    r.controls.destroy();
+});
+
+// The router's model and a skill's own are picked in this sheet without a tier strip (settings_model_rules.js): nothing
+// there runs on Main's pin, while a Kimi key's plan is still the settings' to name.
+test('a sheet without a tier strip asks no pin of Main\'s, and reads the settings once for the plan of a key it shows', async () => {
+    const kind = 'openai-compatible', name = 'research', id = `${kind}@${name}`, kimi = route(`${id}::k3.1-pro`);
+    for (const [chosen, recent, asked] of [[null, route(GLM), 0], [kimi, kimi, 1]]) {
+        const { store, reads } = storeOf({ recents: [recent], connections: [{ id, kind, name, configured: true }], settings: kimiSettings(name, 'kimi-code') });
+        const doc = stubDocument();
+        doc.body = doc.createElement('body');
+        const sheet = openModelSheet({ doc, anchor: doc.createElement('button'), place: () => ({ reposition() {}, destroy() {} }),
+            list: { store, main: () => route(ASTRA), current: () => chosen, recents: () => store.recents(), mainRow: false, onRoute() {} } });
+        const off = store.subscribe(() => sheet.paint());
+        void store.read(); void store.readRecents();
+        await flush();
+        const row = modelSheetRows(sheet.el.querySelector('.model-sheet-list').innerHTML).find(({ key }) => key === `route|${recent.model}`);
+        assert.deepEqual([sheet.el.querySelector('.model-tier'), reads.settings, /membership key/.test(row.facts)], [null, asked, asked === 1]);
+        off();
+        sheet.close();
+        assert.equal(doc.body.children.length, 0);
+    }
 });

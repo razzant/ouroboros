@@ -126,13 +126,11 @@ def _ok(**_candidate):
                                                "usage": {"cost": 0}})
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(("refused", "second", "marks"), [
     (True, lambda: None, 1), (True, lambda: _answered(400), 1), (True, lambda: _local(429), 0),
     (True, lambda: TimeoutError("local deadline after dispatch"), 0), (False, lambda: None, 0),
 ], ids=["answer", "http_refusal", "local_number", "local_deadline", "ordinary_send"])
-def test_a_direct_standard_retry_marks_its_work_once_its_provider_answered(transport, asynchronous, refused, second,
-                                                                            marks):
+def test_a_direct_standard_retry_marks_its_work_once_its_provider_answered(transport, refused, second, marks):
     _root, client, _sent = transport
     target = {**client._resolve_remote_target("openai::same-model"), "processing_preference": "economy"}
     payload = client._build_remote_kwargs(target, [{"role": "user", "content": "input"}], "high", 123, "auto", None, None)
@@ -146,16 +144,10 @@ def test_a_direct_standard_retry_marks_its_work_once_its_provider_answered(trans
             raise failure
         return _ok()
 
-    async def create_async(**candidate):
-        return create(**candidate)
-
     mark, seen = _sink()
     with standard_retry_sink(mark):
         try:
-            if asynchronous:
-                asyncio.run(client._create_chat_completion_with_retries_async(create_async, payload, target))
-            else:
-                client._create_chat_completion_with_retries(create, payload, target)
+            client._create_chat_completion_with_retries(create, payload, target)
         except Exception:
             assert failure is not None
     assert tiers == (["flex", "default"] if refused else ["flex"]) and seen == [3] * marks
@@ -200,11 +192,6 @@ def _parts(look):
     yield b"data: [DONE]\n\n"
 
 
-async def _async_parts(look):
-    for part in _parts(look):
-        yield part
-
-
 class _StatusOnly:
     """A stream double that merely states a status: no HTTP response proves that its provider answered."""
 
@@ -214,22 +201,14 @@ class _StatusOnly:
     def iter_bytes(self):
         return self.parts
 
-    def aiter_bytes(self):
-        return self.parts
-
     def close(self):
         return None
 
-    async def aclose(self):
-        return None
 
-
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(("refused", "real", "early", "marks"), [
     (True, True, [3], [3]), (True, False, [], [3]), (False, True, [], []),
 ], ids=["retry_stream", "status_only_double", "ordinary_stream"])
-def test_a_streamed_standard_retry_marks_its_work_at_its_first_answer(transport, asynchronous, refused, real, early,
-                                                                        marks):
+def test_a_streamed_standard_retry_marks_its_work_at_its_first_answer(transport, refused, real, early, marks):
     """The retry's stream answers a first delta, then waits: its real HTTP response marks the work then, before its
     end. A double that only states a status proves nothing until its attempt ends; a stream no Standard retry sent
     marks nothing."""
@@ -238,7 +217,7 @@ def test_a_streamed_standard_retry_marks_its_work_at_its_first_answer(transport,
     payload = client._build_remote_kwargs(target, [{"role": "user", "content": "input"}], "high", 123, "auto", None,
                                           None, stream=True)
     events, tiers, during = queue.Queue(), [], []
-    parts = (_async_parts if asynchronous else _parts)(lambda: during.append(_marks(events)))
+    parts = _parts(lambda: during.append(_marks(events)))
 
     def create(**candidate):
         tiers.append(candidate.get("service_tier"))
@@ -247,14 +226,8 @@ def test_a_streamed_standard_retry_marks_its_work_at_its_first_answer(transport,
         return SimpleNamespace(response=httpx.Response(200, request=_HTTP, content=parts, headers={
             "Content-Type": "text/event-stream"}) if real else _StatusOnly(parts))
 
-    async def create_async(**candidate):
-        return create(**candidate)
-
     with standard_retry_sink(standard_retry_marker({"_task_attempt": 3}, events, "work")):
-        if asynchronous:
-            asyncio.run(client._create_chat_completion_with_retries_async(create_async, payload, target))
-        else:
-            client._create_chat_completion_with_retries(create, payload, target)
+        client._create_chat_completion_with_retries(create, payload, target)
     assert tiers == (["flex", "default"] if refused else ["flex"])
     assert during == [early] and _marks(events) == marks
 

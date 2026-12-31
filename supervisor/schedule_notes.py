@@ -4,7 +4,8 @@
 schedule table (``queue_schedules.py``) holding the text the mind wrote and when
 it wrote it. When the row is due, the scheduler tick consumes that occurrence in
 the table — a one-shot is spent, a cron row moves to its next future point, so
-any downtime gap collapses into one note — and, after the table lock is released,
+any downtime gap collapses into one note, or the row retires without consuming a
+new note at its end (``until``) — and, after the table lock is released,
 this module puts the exact text in the owner's chat as one System row
 (``system_type="reminder"``) signed with when it was written and when it was due.
 No model call and no task: the next turn reads the row like any System row.
@@ -19,13 +20,25 @@ from __future__ import annotations
 import datetime
 import logging
 import pathlib
-from typing import Any, Dict, List, Optional, Tuple
+from dataclasses import dataclass
+from typing import Any, Dict, List
 
 log = logging.getLogger(__name__)
 
 NOTE_KIND = "notify"
 _UNCONFIRMED = "delivery not confirmed"
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+@dataclass(frozen=True)
+class _Draft:
+    row: Dict[str, Any]
+    proposed: Dict[str, Any]
+    due_at: str
+    since: datetime.datetime
+    before: datetime.datetime | None = None
+    own: bool = False
+    note: Dict[str, Any] | None = None
 
 
 def is_note(record: Dict[str, Any]) -> bool:
@@ -45,37 +58,95 @@ def owner_chat_id(drive_root: Any) -> int:
     return chat_id if chat_id > 0 else WEB_UI_CHAT_ID
 
 
-def consume(record: Dict[str, Any], due_at: str, now: datetime.datetime) -> Tuple[Optional[Dict[str, Any]], bool]:
-    """Under the table lock: retire this occurrence; return ``(note, changed)``.
+def consume(row: Dict[str, Any], due_at: str, now: datetime.datetime, *, waiting: bool = False) -> _Draft | None:
+    """Prepare one due row without exposing any of its edits to intervening table writes."""
+    from ouroboros.consciousness_authority import schedule_requires_own_time
+    from supervisor.schedule_time import _retired, advanced, parse_schedule_time, record_last_error, recurrence_end
 
-    The note is ``None`` when the row cannot be shown or cannot advance; its
-    ``last_error`` says why, and an unchanged error does not rewrite the table.
-    """
-    from supervisor.schedule_time import next_cron_time, record_last_error
-
-    notification = record.get("notification") if isinstance(record.get("notification"), dict) else {}
+    utc = datetime.timezone.utc
+    since = now.astimezone(utc)
+    due = parse_schedule_time(due_at, now.tzinfo)
+    if due is None or due.astimezone(utc) > since:
+        return None
+    record = dict(row)
+    notification = row.get("notification") if isinstance(row.get("notification"), dict) else {}
     text = str(notification.get("text") or "").strip()
-    if not text:
-        return None, record_last_error(record, "note has no text")
     trigger = record.get("trigger") if isinstance(record.get("trigger"), dict) else {}
-    if str(trigger.get("type") or "cron") == "once":
-        record.update(enabled=False, completed_at=now.isoformat(), next_run_at="")
-    else:
-        try:  # the successor first: a row that cannot advance would show again every pass
-            successor = next_cron_time(str(trigger.get("expr") or record.get("cron") or ""), now)
-        except Exception as exc:
-            return None, record_last_error(record, f"{type(exc).__name__}: {exc}")
-        record["next_run_at"] = successor.isoformat()
+    once = str(trigger.get("type") or "cron").strip().lower() == "once"
+    try:
+        end = None if once else recurrence_end(row)
+        if end is not None and since >= end:
+            record.update(_retired(row, now))
+            return _Draft(row, record, due_at, since)
+        if waiting:
+            return None
+        if not text:
+            raise ValueError("note has no text")
+        if once:
+            record.update(enabled=False, completed_at=now.isoformat(), next_run_at="")
+        else:  # a row that cannot advance must not show again every pass
+            record.update(advanced(record, now, now))
+        following = parse_schedule_time(record.get("next_run_at"), utc)
+        if record.get("next_run_at") and (following is None or following <= since):
+            raise ValueError("next reminder is not in the future")
+    except Exception as exc:
+        record = dict(row)  # do not leak a partially computed successor
+        error = f"{type(exc).__name__}: {exc}" if text else "note has no text"
+        return _Draft(row, record, due_at, since) if record_last_error(record, error) else None
     # Consuming and confirming delivery are separate writes. A crash or a busy
     # editor must not turn an unknown outcome into a successful display.
     record.update(last_run_at=now.isoformat(), last_error=_UNCONFIRMED)
     # The signature names who wrote the words: the mind's own follow-up is Ouroboros;
     # a row from any other source keeps that source rather than borrowing the voice.
     source = str(record.get("source") or "")
-    return {"id": str(record.get("id") or ""), "text": text, "set_at": str(notification.get("set_at") or ""),
+    note = {"id": str(record.get("id") or ""), "text": text, "set_at": str(notification.get("set_at") or ""),
             "author": "Ouroboros" if source == "task_followup" else (source or "unknown source"),
             "scheduled_for": str(due_at or ""), "timezone": str(record.get("timezone") or ""),
-            "consumed_at": record["last_run_at"]}, True
+            "consumed_at": record["last_run_at"]}
+    before = min((point for point in (end, following) if point is not None), default=None)
+    return _Draft(row, record, due_at, since, before, schedule_requires_own_time(row), note)
+
+
+def write(path: pathlib.Path, data: Dict[str, Any], drafts: List[_Draft], clock, root: Any) -> None:
+    """Keep proposal, acceptance and delivery separate; every rename attempt checks the prepared interval."""
+    from ouroboros.utils import _atomic_overwrite, machine_json
+    from supervisor.consciousness_carriers import own_time_enabled
+    from supervisor.schedule_time import encode_schedule_table, timezone_for_schedule
+
+    class Restage(Exception):
+        pass
+
+    def publish(replace, temp, dest):
+        on = not requires_own or own_time_enabled(root)
+        now = clock()
+        if not on or (since is not None and now < since) or (before is not None and now >= before):
+            raise Restage(now, on)
+        replace(temp, dest)
+
+    while True:
+        proposed = {id(draft.row): draft.proposed for draft in drafts}
+        table = {**data, "tasks": [proposed.get(id(row), row) for row in data["tasks"]]}
+        since = max((draft.since for draft in drafts), default=None)
+        before = min((draft.before for draft in drafts if draft.before is not None), default=None)
+        requires_own = any(draft.own for draft in drafts)
+        try:
+            _atomic_overwrite(path, lambda tmp: tmp.write_bytes((machine_json(encode_schedule_table(table)) + "\n").encode("utf-8")),
+                              publication=publish)
+        except Restage as rejected:
+            now, on = rejected.args
+            refreshed = []
+            for draft in drafts:
+                waiting = draft.own and not on
+                if waiting or now < draft.since or (draft.before is not None and now >= draft.before):
+                    draft = consume(draft.row, draft.due_at, now.astimezone(timezone_for_schedule(draft.row)),
+                                    waiting=waiting)
+                if draft is not None:
+                    refreshed.append(draft)
+            drafts[:] = refreshed  # retain independent drafts and their original delivery order
+            continue
+        for draft in drafts:
+            draft.row.update(draft.proposed)
+        return
 
 
 def _clock(moment: datetime.datetime) -> str:

@@ -121,7 +121,7 @@ def test_programbench_preflight_respects_settings_precedence(monkeypatch, tmp_pa
     direct_only = env_rows is None or reject
     saved = {"OUROBOROS_MODEL": main, "OUROBOROS_MODEL_LIGHT": "", "OUROBOROS_WEBSEARCH_BACKEND": "ddgs",
              "OPENAI_API_KEY": "FAKE-official-key", "OUROBOROS_CONNECTIONS": saved_rows,
-             "OUROBOROS_SUBAGENTS": single_model_subagents_setting(main)}
+             "OUROBOROS_SUBAGENTS": single_model_subagents_setting(main, review_delivery="packet")}
     if direct_only:
         saved["OPENROUTER_API_KEY"] = "FAKE-disabled-router"
     path = tmp_path / "settings.json"
@@ -577,7 +577,7 @@ def test_legacy_fallback_spelling_is_declared_as_the_runtime_reads_it(monkeypatc
     slots = {key: value for key, value in _isolated_slots(main).items()
              if not key.startswith("OUROBOROS_MODEL_FALLBACK")}
     saved = {**slots, "OPENROUTER_API_KEY": "FAKE-router-key",
-             "OUROBOROS_SUBAGENTS": single_model_subagents_setting(main), **fields}
+             "OUROBOROS_SUBAGENTS": single_model_subagents_setting(main, review_delivery="packet"), **fields}
     launch = {"ANTHROPIC_API_KEY": "FAKE-launch-anthropic"}
     declared = bool(fallback)
     assert declared_settings_view(saved, launch).get("OUROBOROS_MODEL_FALLBACKS") == fallback
@@ -805,7 +805,7 @@ def test_gaia_projects_only_supported_credentials_from_template_and_host(monkeyp
 
     monkeypatch.setattr(run_gaia, "_resolve_provider_keys", resolve_synthetic)
     write = Mock()
-    monkeypatch.setattr(run_gaia, "write_json", write)
+    monkeypatch.setattr(run_gaia, "write_private_settings", write)
     base = SimpleNamespace(read_text=lambda **_: json.dumps(template))
     out_path = run_gaia._render_run_settings(
         base, _ROUTER_ROUTE, Path("isolated"), vision_model="aimlapi::test/flat",
@@ -813,8 +813,9 @@ def test_gaia_projects_only_supported_credentials_from_template_and_host(monkeyp
     )
     written_path, written = write.call_args.args
     assert written_path == out_path
-    assert reads == [{"OPENROUTER_API_KEY"}]
-    assert written["OPENROUTER_API_KEY"] == router_key
+    # Only the named connection is in use: no flat key is needed, even of the same provider.
+    assert reads == [set()]
+    assert "OPENROUTER_API_KEY" not in written
     assert written["OUROBOROS_MODEL"] == _ROUTER_ROUTE
     assert "AIMLAPI_API_KEY" not in written
     assert json.loads(written["OUROBOROS_CONNECTIONS"]) == [_ROUTER_ROW]
@@ -823,7 +824,7 @@ def test_gaia_projects_only_supported_credentials_from_template_and_host(monkeyp
     ) == {}
     assert run_gaia._sanitized_host_env(
         _ROUTER_ROUTE, _STRIP_ROUTE, websearch_backend="ddgs",
-    ) == {"OPENROUTER_API_KEY": router_key}
+    ) == {}
     # This projection must also handle a supplied template with serialized rows,
     # independently of the normal render path having cleaned the settings already.
     env = run_gaia._settings_env(base, _ROUTER_ROUTE, Path("isolated"), main_port=18001)
@@ -838,10 +839,13 @@ def test_gaia_search_does_not_unbind_a_legacy_key(monkeypatch, tmp_path, backend
     from ouroboros.search_routes import resolve_web_search_route
 
     key, alias = "FAKE-openai-key", "https://legacy.invalid/v1"
-    disk = {"OPENAI_BASE_URL": alias} if bindings == "saved-address" else {"OPENAI_API_KEY": key}
-    env = {"OPENAI_API_KEY": key} if bindings == "saved-address" else {}
-    if bindings in {"launch-address", "compatible"}:
-        env["OPENAI_BASE_URL"] = alias
+    # The saved settings and the environment. A key goes out only with the address its own source names.
+    disk, env = {
+        "saved-address": ({"OPENAI_BASE_URL": alias}, {"OPENAI_API_KEY": key}),
+        "launch-address": ({"OPENAI_API_KEY": key}, {"OPENAI_BASE_URL": alias}),
+        "official": ({"OPENAI_API_KEY": key}, {}),
+        "compatible": ({}, {"OPENAI_API_KEY": key, "OPENAI_BASE_URL": alias}),
+    }[bindings]
     env.update(OPENROUTER_API_KEY="FAKE-route-key", AIMLAPI_API_KEY=_STRIP_FLAT)
     monkeypatch.setattr(run_gaia, "os", SimpleNamespace(environ=env))
     (tmp_path / "repo").mkdir()

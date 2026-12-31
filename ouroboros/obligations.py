@@ -33,6 +33,13 @@ BOOT_SETS = ("nonterminal", "synthesis", "terminal_projection", "delegated_runs"
 REST_SET = "duty_rest"  # the typed outcomes of ``DutyRest``: kept facts of a duty's pass, never debt
 COST_ARRIVALS = "cost_projection_arrivals"
 SAFETY_FLAGS = "safety_flags"  # a work's Safety flags its folders refused (``safety_records._keep``); rows that all leave
+# An earlier body's history of a registration's folder: nothing reads it, an export and an import leave it empty.
+RETIRED_SETS = ("custody_registration_uses", "historical_registration_windows")
+# A note saved before it is sent (its whole event, ``control_events.send_act``), and the letter a refused or unknown note
+# or start, or a skill's undelivered message, owes its sender (``supervisor.steering``); every row leaves: landed, or handed over.
+SENT_NOTES = "sent_notes"
+PROJECT_LETTERS = "project_letters"
+_SPLIT_ROOT = {"awaiting_copy": True}  # a lookup by id only, never an ending or a Project
 ObligationsUnavailable = store.StoreError  # the sets are rows: unavailable exactly when the store is
 _FACT_COLUMNS = ("task_id", "headless_child_drive_root", "child_drive_root", "drive_root")
 RESULT_READ_GAP = "result-read"
@@ -140,6 +147,8 @@ def members_in(txn: store.Txn, name: str, *, explicit: dict[str, dict] | None = 
     flagged task keeps its own facts under the derived ones: the closing receipts of
     ``delegated_runs`` survive until the backfill acknowledges them). A caller comparing held
     rows separately can pass its explicit snapshot from this same transaction."""
+    if name in RETIRED_SETS:
+        return {}  # its rows wait for their remover (``subagent_metrics.RETIRED``)
     rows = dict(txn.set_rows(_check_name(name)) if explicit is None else explicit)
     columns = ",".join(_FACT_COLUMNS)
     if name in store.FLAG_COLUMNS:
@@ -312,6 +321,235 @@ def recover_result_gaps(root: Any, gaps: dict) -> int:
     return retire_gaps(root, proofs)
 
 
+def _project_letters(document, admitted=""):
+    """Only an accepted executor ending marked for placement owes a journal or pointer."""
+    from ouroboros.terminal_time import task_attempt_witness
+
+    phase = document.get("root_phase_checkpoint")
+    if (document.get("status") not in ("completed", "failed")
+            or document.get("canonical_terminal_projection_origin") != "terminal_transition"
+            or not isinstance(phase, dict) or phase.get("project_result", False) is not None
+            or document.get("admission_outcome") == "never_admitted"):
+        return None
+    return {
+        "attempt": task_attempt_witness(document), "status": document["status"], "ts": document["ts"],
+        "admitted": document.get("project_id") or admitted or "",
+        "direct": bool(document.get("_is_direct_chat")), "chat_id": document.get("chat_id"),
+    }
+
+
+def _same_split_ending(txn: store.Txn, current: dict, replica: dict) -> bool:
+    """Match the marked worker ending that copy-back accepted over an older orphan repair."""
+    from ouroboros.post_task_checkpoint import is_root_post_task
+    from ouroboros.task_custody import copied_child_drive
+    from ouroboros.terminal_time import execution_owner_attempt, same_attempt_witness, terminal_time_fact
+
+    accepted, seen = terminal_time_fact(current), terminal_time_fact(replica)
+    if seen["source"] != "executor_terminal":
+        return False
+    if accepted["source"] == "executor_terminal":
+        return (accepted["occurred_at"] == seen["occurred_at"]
+                and same_attempt_witness(accepted["attempt"], seen["attempt"]))
+
+    # Assignment bound the attempt before the worker mirrored its measured start.
+    # If that mirror failed, only the first copy of the outstanding handoff can
+    # complete the old writer's partial result. Its clock stays unknown.
+    if (accepted["source"] != "unknown" or current.get("terminal_time") != accepted
+            or current.get("canonical_terminal_projection") is not None or copied_child_drive(current) is not None
+            or current.get("retry_task_id") or current.get("superseded_by") or current.get("status_reconciled_from")
+            or not is_root_post_task(current) or not is_root_post_task(replica)):
+        return False
+    tid, owner = current["task_id"], current.get("execution_owner")
+    attempt = execution_owner_attempt(tid, owner)
+    dispatch = current.get("admitted_dispatch_attempt", attempt)
+    if (attempt is None or current.get("task_attempt") != attempt or owner.get("kind") != "pooled"
+            or type(dispatch) is not int or dispatch != attempt
+            or not same_attempt_witness(owner, replica.get("execution_owner"))
+            or not seen["attempt"]["started_at"]
+            or not same_attempt_witness(accepted["attempt"], {**seen["attempt"], "started_at": None})):
+        return False
+    handoff = txn.get_row("pending_drives", tid) or {}
+    if (not handoff.get("handoff") or handoff.get("task_id") != tid
+            or not replica.get("drive_root") or handoff.get("execution_drive_root") != replica["drive_root"]):
+        return False
+    # The old projection kept these facts. Reviews and file preparation can still change other axes.
+    held, supplied = current.get("outcome_axes"), replica.get("outcome_axes")
+    return (isinstance(held, dict) and isinstance(supplied, dict) and isinstance(held.get("execution"), dict)
+            and held["execution"] == supplied.get("execution")
+            and all(key in current and current[key] == replica.get(key) for key in ("result", "reason_code")))
+
+
+def owe_project_letters(txn: store.Txn, current: dict, document: dict, *, replica=None) -> dict:
+    """Only the first accepted ending. A later copy cannot replace an append in progress."""
+    from ouroboros.task_results import task_result_ended
+
+    marked = document
+    if task_result_ended(current):
+        # Older orphan repair omitted the Project mark and left ts at the start.
+        phase = current.get("root_phase_checkpoint")
+        if (replica is None or (isinstance(phase, dict) and "project_result" in phase)
+                or replica.get("task_id") != current["task_id"] or replica.get("status") != current["status"]
+                or _project_letters(replica) is None or txn.get_row(PROJECT_LETTERS, current["task_id"]) != _SPLIT_ROOT
+                or not _same_split_ending(txn, current, replica)):
+            return document
+        marked = {**document, "root_phase_checkpoint": {**document["root_phase_checkpoint"], "project_result": None}}
+    if letters := _project_letters(marked, current.get("project_id")):
+        txn.put_row(PROJECT_LETTERS, document["task_id"], letters)
+        return marked
+    return document
+
+
+def settle_project_letters(root, stored):
+    """Establish the canonical address before publication. Journal contention leaves only the letters owed."""
+    from ouroboros.post_task_checkpoint import is_root_post_task, post_task_synthesis_is_terminal
+    from supervisor.queue import _queue_lock
+
+    if _queue_lock._is_owned():
+        raise StoreError("Project publication must wait for the queue lock to be released")
+    tid = stored["task_id"]
+    phase = stored.get("root_phase_checkpoint")
+    phase = phase if isinstance(phase, dict) else {}
+    with store.open_store(root, write=False, wait_sec=0) as txn:
+        held = txn.get_row(PROJECT_LETTERS, tid)
+    # A previous checkout could adopt the marked result and close the card without
+    # knowing about letters. Place it under the same CAS as an ordinary ending.
+    letters = _project_letters(stored) if held == _SPLIT_ROOT else held
+    if held == _SPLIT_ROOT and letters is None:
+        # Stop or the older executor's own ending: only the lookup remains.
+        with store.open_store(root, write=True, wait_sec=0) as txn:
+            if (txn.get_row(PROJECT_LETTERS, tid) != held
+                    or txn.row(tid, "status", "updated_at") != (stored["status"], stored["updated_at"])):
+                raise StoreError("Split result changed before placement")
+            txn.delete_row(PROJECT_LETTERS, tid)
+        return stored
+    if letters is None:
+        placed = phase.get("project_result", {})
+        if placed is None:
+            raise StoreError("No canonical Project result for this ending")
+        # The journal can be paid before the card. An older placement may still
+        # carry the binding's former number. Never readdress a retained send.
+        ready = stored.get("canonical_terminal_projection_ready")
+        if placed.get("bound_chat") is None or not ready or ready.get("main_delivery"):
+            return stored
+        if placed["project_id"] != stored.get("project_id"):
+            raise StoreError("Project placement does not match this result")
+    if not (is_root_post_task(stored) and post_task_synthesis_is_terminal(phase.get("post_task_synthesis"))):
+        raise StoreError("Project result still awaiting its root ending")
+    with store.acquisition_budget(0):
+        row, letters = _place_project_result(root, stored, letters, held)
+    if letters is not None and row.get("project_id"):
+        try:
+            from ouroboros.tools.project_journal import publish_project_letters
+
+            publish_project_letters(root, row, letters)
+        except Exception:
+            import logging
+            logging.getLogger(__name__).warning("Project journal or pointer remains owed for %s", tid, exc_info=True)
+    return row
+
+
+def _bound_result_chat(root, pid):
+    """The binding proves the Project. Its unique, route-checked reservation names the room."""
+    from ouroboros.projects_registry import by_ids
+    from ouroboros.store_bindings import room_address
+
+    chat = room_address(by_ids(root, (pid,)).get(pid, {}).get("chat_id"))
+    if not chat:
+        raise StoreError("The bound Project has no confirmed room")
+    return chat
+
+
+def _place_project_result(root, stored, letters, held):
+    """Commit the placement before publication. The caller holds this task's projection lock.
+
+    A body that knew only the card can already have appended it and recorded ineligible.
+    Let Main reconsider that decision under the original token, never a delivery receipt.
+    """
+    from ouroboros import store_bindings
+    from ouroboros.project_dialogue import owner_message_ref_is_valid
+    from ouroboros.task_store import patch_document, prepared_write, Reprepare
+    from ouroboros.terminal_time import same_attempt_witness, task_attempt_witness, terminal_time_fact
+    from ouroboros.utils import utc_now_iso
+
+    tid = stored["task_id"]
+    attempt = task_attempt_witness(stored)
+    if letters is not None and (not same_attempt_witness(attempt, letters["attempt"])
+            or stored["status"] != letters["status"] or stored["ts"] != letters["ts"]):
+        raise StoreError("Project letters belong to another ending")
+    previous = (stored.get("root_phase_checkpoint") or {}).get("project_result")
+    placed = previous if letters is None else letters.get("placement")
+    if placed:
+        if placed["bound_chat"] is not None:
+            placed = {**placed, "bound_chat": _bound_result_chat(root, placed["project_id"])}
+        if (previous == placed and stored.get("project_id") == placed["project_id"]
+                and (letters is None or letters["placement"] == placed)):
+            return stored, letters
+
+    binding = revision = bound_chat = None
+    admitted = letters["admitted"] if not placed else None
+    workspace = stored.get("workspace_root")
+    if workspace and not admitted and not placed:
+        from ouroboros.dialogue_provenance import presence_metadata_binding, presence_record_metadata
+        if stored.get("_project_scope_none") or presence_metadata_binding(presence_record_metadata(stored)) is not None:
+            workspace = None
+
+    def write(needs):
+        nonlocal admitted, bound_chat
+        if "room" in needs:
+            bound_chat = _bound_result_chat(root, binding["project_id"])
+        elif "folder" in needs:  # a legacy workspace without admission, outside the writer
+            from ouroboros.project_admission import project_scope_admission
+            admitted = project_scope_admission(root, workspace_root=workspace)["project_id"]
+        return patch_document(root, tid, lambda row: row, last_word=decide)
+
+    def decide(txn, current, document):
+        nonlocal placed, binding, revision
+        if (txn.get_row(PROJECT_LETTERS, tid) != held
+                or not same_attempt_witness(task_attempt_witness(current), attempt)
+                or any(current.get(k) != stored.get(k) for k in (
+                    "status", "ts", "updated_at", "artifact_status", "artifact_bundle", "root_phase_checkpoint",
+                    "canonical_terminal_projection_ready", "canonical_terminal_projection"))):
+            raise StoreError("Project result changed before placement")
+        if not placed:
+            if not binding:
+                binding = store_bindings.result_project(txn, tid)
+                if binding:
+                    revision = store_bindings._state(txn)
+                    raise Reprepare("room")  # release the transaction before reading the registry
+                if not admitted and workspace:
+                    raise Reprepare("folder")  # the next write still checks for a concurrent move
+            # A concurrent origin enrichment can change whether a direct turn owes Main a copy.
+            elif revision != store_bindings._state(txn) and store_bindings.result_project(txn, tid) != binding:
+                raise StoreError("Project binding changed during placement")
+            source = binding.get("source_ref")
+            placed = {"project_id": binding.get("project_id") or admitted,
+                      "bound_chat": bound_chat,
+                      "from_main": owner_message_ref_is_valid(source) and source["chat_id"] == 1,
+                      "direct": letters["direct"], "chat_id": letters["chat_id"]}
+            marker = current.get("canonical_terminal_projection") or {}
+            if (not current.get("canonical_terminal_projection_ready") and placed["project_id"]
+                    and marker.get("main_disposition") == "ineligible"):
+                if (not marker.get("token") or marker.get("summary_id") != f"task-terminal:{tid}"
+                        or not same_attempt_witness(letters["attempt"], marker.get("attempt"))):
+                    raise StoreError("Project receipt does not identify this ending")
+                document["canonical_terminal_projection_ready"] = {
+                    **{k: marker[k] for k in ("token", "summary_id", "attempt", "chat_id")},
+                    "task_done_ts": marker["written_at"], "terminal_time": terminal_time_fact(current)}
+                document["canonical_terminal_projection"].pop("main_disposition")
+        document["project_id"] = placed["project_id"]
+        document["root_phase_checkpoint"]["project_result"] = placed
+        document["updated_at"] = utc_now_iso()
+        if letters is not None:
+            if placed["project_id"]:
+                txn.put_row(PROJECT_LETTERS, tid, {**letters, "placement": placed})
+            else:
+                txn.delete_row(PROJECT_LETTERS, tid)
+        return document
+
+    row = prepared_write(write)
+    return row, {**letters, "placement": placed} if letters is not None else None
+
+
 def result_memberships(row: dict) -> set[str]:
     """The result-owning writers share these predicates, including direct patches."""
     names = set()
@@ -391,12 +629,19 @@ def pending_drive_rule(txn: store.Txn, current: dict, updated: dict) -> bool:
 
 def drive_started(root: Any, task: dict) -> None:
     """Pool handoff: publish before the child can write anything or die."""
+    from ouroboros.post_task_checkpoint import is_root_post_task
+
     tid = str(task.get("id") or task.get("task_id") or "")
     if tid:
         # The worker uses drive_root or the pool root, not the intended fork or a copied-back locator.
         handoff = task.get("_phase_generation")
-        placement = {"execution_drive_root": str(task.get("drive_root") or root), "handoff": handoff} if handoff else {}
-        add(root, "pending_drives", tid, {**result_facts(task), "task_id": tid, **placement})
+        drive = str(task.get("drive_root") or root)
+        placement = {"execution_drive_root": drive, "handoff": handoff} if handoff else {}
+        with store.open_store(root, write=True) as txn:
+            txn.put_row("pending_drives", tid, {**result_facts(task), "task_id": tid, **placement})
+            # Keep the address even if an older file owner retires pending_drives first.
+            if handoff and drive != str(root) and is_root_post_task(task) and txn.get_row(PROJECT_LETTERS, tid) is None:
+                txn.put_row(PROJECT_LETTERS, tid, _SPLIT_ROOT)
 
 
 def explicit_capture_debt(debt: dict | None) -> bool:
@@ -528,10 +773,18 @@ class DutyRest:
         self.signatures: dict[str, list | None] = {}
         self.marks: dict[str, dict] = {}
         self.readable = False
+        self.letters: set[str] = set()
         try:
             with store.open_store(self.root, write=False) as txn:
                 if name:
                     self.candidates = {str(tid): {} for tid in members_in(txn, name)}
+                if name in ("synthesis", "terminal_projection"):
+                    # A previous checkout may have closed the card and rested both passes on nothing_owed.
+                    # Skip live handoffs. A missing row still goes to result_rows to record the read gap.
+                    self.letters = {row[0] for row in txn.conn.execute(
+                        "SELECT o.id FROM obligations o LEFT JOIN tasks t ON t.task_id=o.id "
+                        "WHERE o.set_name=? AND (t.terminal_seq IS NOT NULL OR t.task_id IS NULL)", (PROJECT_LETTERS,))}
+                    self.candidates.update((tid, {}) for tid in self.letters)
                 self.signatures = {record["task_id"]: [record["write_seq"], record["updated_at"]] for record in
                                    txn.conn.execute("SELECT task_id, write_seq, updated_at FROM tasks WHERE task_id IN "
                                                     "(SELECT value FROM json_each(?))", (json.dumps(sorted(self.candidates)),))}
@@ -555,6 +808,8 @@ class DutyRest:
     def _holds(self, tid: str, mark: dict, now_at: datetime.datetime | None, wake: set) -> bool:
         current = {**self.inputs, **self.candidates[tid]}
         due = _instant(mark.get("due_at")) if mark.get("due_at") else None
+        if tid in self.letters and {"nothing_owed", "terminal_delivery"}.intersection(mark.get("waits_on") or ()):
+            return False
         return (self.readable and mark.get("signature") == self.signatures.get(tid) and not wake & set(mark.get("waits_on") or ())
                 and all(current.get(key) == value for key, value in (mark.get("inputs") or {}).items())
                 and (not mark.get("due_at") or (due is not None and now_at is not None and due > now_at)))

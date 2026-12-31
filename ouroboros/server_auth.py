@@ -1,5 +1,8 @@
 """Minimal auth gate for non-localhost browser/server access.
 
+The gate holds a password only as its digest, the one a session is signed over. Settings that cannot be read are no
+answer: the last one this server heard stays in force, and before it heard any it lets nobody in from the network.
+
 The gate runs on the ASGI loop for every HTTP and WebSocket scope, so nothing it does there waits for the disk: a
 password in the environment needs no read at all, a settings read, the first read or creation of the session key
 and the rendering of a sign-in page (a selected interface's own page, or the builtin form with its inlined assets
@@ -18,6 +21,7 @@ import hashlib
 import hmac
 import html
 import ipaddress
+import logging
 import os
 import pathlib
 import queue
@@ -35,12 +39,14 @@ from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, R
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from ouroboros.browser_boundary import CROSS_ORIGIN_CODE, browser_request_refused
-from ouroboros.config import load_settings
-from ouroboros.settings_integrity import NETWORK_PASSWORD_KEY
+from ouroboros.secret_masking import strip_masked_secrets
+from ouroboros.settings_integrity import NETWORK_PASSWORD_KEY, read_settings_json_strict
 from ouroboros.standalone_page import themed_page
 
 if TYPE_CHECKING:
     from ouroboros.server_web import ServedUI
+
+log = logging.getLogger(__name__)
 
 AUTH_COOKIE_NAME = "ouroboros_auth"
 # The widget frame bridge is static host code a route page loads from its opaque frame, which carries no session.
@@ -49,19 +55,52 @@ _NO_STORE = {"Cache-Control": "no-store"}
 
 
 def resolve_network_password(env_value: str | None, settings_loader) -> str:
-    """The resolution order, pure: a non-blank environment value wins, else the settings value,
-    else the empty password (a missing, blank or unreadable settings file included)."""
-    raw = (env_value or "").strip()
-    if raw:
-        return raw
-    try:
-        return str(settings_loader().get(NETWORK_PASSWORD_KEY, "") or "").strip()
-    except Exception:
-        return ""
+    """The resolution order, pure: a non-blank environment value wins, else the settings value, else the empty
+    password. A loader that cannot read its document raises: that is no answer, never "no password"."""
+    return (env_value or "").strip() or str(settings_loader().get(NETWORK_PASSWORD_KEY, "") or "").strip()
+
+
+def _saved_password() -> dict:
+    """The one key the gate asks of the settings document, read alone: without a password this runs for every request.
+    A present document that cannot be read raises ``SettingsDocumentUnknown``."""
+    from ouroboros import config
+
+    saved = read_settings_json_strict(config.SETTINGS_PATH, behind_writer=True) or {}
+    return strip_masked_secrets({NETWORK_PASSWORD_KEY: saved.get(NETWORK_PASSWORD_KEY)},
+                                known_setting_keys=config.SETTINGS_DEFAULTS)
 
 
 def get_configured_network_password() -> str:
-    return resolve_network_password(os.environ.get(NETWORK_PASSWORD_KEY, ""), load_settings)
+    return resolve_network_password(os.environ.get(NETWORK_PASSWORD_KEY, ""), _saved_password)
+
+
+def password_digest(password: str) -> str:
+    """What the gate keeps and compares in a password's place, ``""`` for none."""
+    return hashlib.sha256(f"ouroboros-auth\0{password}".encode("utf-8", "surrogatepass")).hexdigest() if password else ""
+
+
+def password_in_force(heard: str | None = None) -> tuple[str | None, Exception | None]:
+    """The digest a visitor from the network must prove, ``""`` where there is no password, None where nothing says; and
+    the failure where the settings were not read for it. While they cannot be read, what this server last ``heard``
+    decides: who is signed in stays in, the same password signs in, an install that had none keeps its open door. A
+    server that has read nothing since its start says None, and its door is closed to the network."""
+    try:
+        return password_digest(get_configured_network_password()), None
+    except Exception as exc:
+        return heard, exc
+
+
+_START_ANSWER: str | None = None  # what this server's start read, until the gate has read for itself
+
+
+def _say_unread(failure: Exception) -> None:
+    log.warning("The settings could not be read: sign-in from the network goes by what this server read before, and is "
+                "closed where it read nothing yet", exc_info=failure)
+
+
+# Said on the sign-in page and at the start of a server that does not know whether there is a password.
+SIGN_IN_CLOSED = ("Ouroboros could not read its settings, so nobody can sign in from the network. Repair or restore "
+                  "settings.json in its data folder, or start Ouroboros with OUROBOROS_NETWORK_PASSWORD set.")
 
 
 class _SettingsReader:
@@ -178,12 +217,21 @@ def validate_network_auth_configuration(bind_host: str) -> str | None:
     return None
 
 
-def get_network_auth_startup_warning(bind_host: str) -> str | None:
+def get_network_auth_startup_warning(bind_host: str, *, shown: bool = False) -> str | None:
+    """The line of a start, ``shown`` again in Settings: there an unread document says nothing of the door, whose
+    running gate may have heard an answer."""
+    global _START_ANSWER
     if is_loopback_host(bind_host):
         return None
-    if get_configured_network_password():
-        return None
-    return (
+    digest, unread = password_in_force()
+    if unread is not None:
+        if shown:
+            return None
+        _say_unread(unread)
+        return SIGN_IN_CLOSED
+    if not shown:
+        _START_ANSWER = digest
+    return None if digest else (
         "Server is binding to a non-loopback host without OUROBOROS_NETWORK_PASSWORD. "
         "Access will stay open to the network until a password is configured."
     )
@@ -249,11 +297,10 @@ async def _session_key() -> None:
         await _off_loop(_auth_secret)
 
 
-def _session_value(password: str, issued_at: int | None = None) -> str:
+def _session_value(digest: str, issued_at: int | None = None) -> str:
     issued = int(issued_at if issued_at is not None else time.time())
-    pw_digest = hashlib.sha256(f"ouroboros-auth\0{password}".encode("utf-8")).hexdigest()
     signature = hmac.new(
-        _auth_secret(), f"{issued}\0{pw_digest}".encode("utf-8"), hashlib.sha256
+        _auth_secret(), f"{issued}\0{digest}".encode("utf-8"), hashlib.sha256
     ).hexdigest()
     return f"{issued}.{signature}"
 
@@ -274,9 +321,14 @@ def _cookie_issued(cookie_val: str) -> int | None:
     return issued
 
 
-def _cookie_session_valid(cookie_val: str, password: str) -> bool:
+def _cookie_session_valid(cookie_val: str, digest: str | None) -> bool:
     issued = _cookie_issued(cookie_val)
-    return issued is not None and hmac.compare_digest(cookie_val, _session_value(password, issued))
+    return bool(digest) and issued is not None and hmac.compare_digest(
+        cookie_val.encode("utf-8", "replace"), _session_value(digest, issued).encode())
+
+
+def _proves(candidate: str, digest: str | None) -> bool:
+    return bool(candidate and digest) and hmac.compare_digest(password_digest(candidate), digest)
 
 
 def _cookie_value(scope: Scope, cookie_name: str) -> str:
@@ -289,13 +341,21 @@ def _cookie_value(scope: Scope, cookie_name: str) -> str:
     return morsel.value if morsel else ""
 
 
+def _typed(value: str) -> str:
+    """A header's text as its sender wrote it: the bytes read as latin-1 are UTF-8 wherever they can be."""
+    try:
+        return value.encode("latin-1").decode("utf-8")
+    except ValueError:
+        return value
+
+
 def _candidate_password(scope: Scope) -> str:
     headers = _headers_map(scope)
-    direct = headers.get("x-ouroboros-password", "").strip()
+    direct = _typed(headers.get("x-ouroboros-password", "")).strip()
     if direct:
         return direct
 
-    auth = headers.get("authorization", "").strip()
+    auth = _typed(headers.get("authorization", "")).strip()
     if not auth:
         return ""
     scheme, _, rest = auth.partition(" ")
@@ -311,12 +371,9 @@ def _candidate_password(scope: Scope) -> str:
     return ""
 
 
-def _is_authenticated(scope: Scope, password: str) -> bool:
+def _is_authenticated(scope: Scope, digest: str | None) -> bool:
     cookie_val = _cookie_value(scope, AUTH_COOKIE_NAME)
-    if cookie_val and _cookie_session_valid(cookie_val, password):
-        return True
-    candidate = _candidate_password(scope)
-    return bool(candidate) and hmac.compare_digest(candidate, password)
+    return bool(cookie_val) and _cookie_session_valid(cookie_val, digest) or _proves(_candidate_password(scope), digest)
 
 
 def _scope_client_host(scope: Scope) -> str | None:
@@ -364,7 +421,7 @@ body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify
 .gate h1 { margin: 0 0 8px; font-size: var(--type-page, 24px); font-weight: 600; line-height: var(--line-title); }
 .gate p { margin: 0 0 16px; color: var(--text-secondary); font-size: var(--type-body); line-height: var(--line-body); }
 .gate label { color: var(--text-primary); font-size: var(--type-body); }
-.gate .btn { width: 100%; margin-top: 16px; }
+.gate .btn { width: 100%; margin-top: 16px; text-decoration: none; }
 .gate .gate-error { margin: 12px 0 0; color: var(--status-error-fg); }
 """
 
@@ -390,10 +447,16 @@ _END_OF_SESSION_SCRIPT = ('try{var s=localStorage,k=[],i;s.removeItem("ouroboros
 
 def _login_page(next_url: str, error: str = "", web_dir: pathlib.Path | None = None, head: str = "") -> str:
     """The builtin form. It answers before any asset behind the gate may load, so it inlines the builtin
-    appearance owner and tokens: this browser's saved Light / Dark / System choice, else the device's."""
+    appearance owner and tokens: this browser's saved Light / Dark / System choice, else the device's. While no
+    password could be checked (``SIGN_IN_CLOSED``) it says so in the form's place, with a way to ask again."""
     safe_next = html.escape(_sanitize_next_url(next_url), quote=True)
     error_html = f'\n  <p class="gate-error" role="alert">{html.escape(error)}</p>' if error else ""
-    form = f"""<form class="gate" method="post" action="/auth/login">
+    form = f"""<div class="gate">
+  <h1>Ouroboros</h1>
+  <p role="alert">{html.escape(error)}</p>
+  <a class="btn btn-primary" href="{safe_next}">Try again</a>
+</div>
+<script>{_END_OF_SESSION_SCRIPT}</script>""" if error == SIGN_IN_CLOSED else f"""<form class="gate" method="post" action="/auth/login">
   <h1>Ouroboros</h1>
   <p>This server is exposed beyond localhost. Enter the network password to continue.</p>
   <input type="hidden" name="next" value="{safe_next}">
@@ -419,13 +482,15 @@ def _sign_in_page(served_ui: ServedUI | None, headers, next_url: str, error: str
     return None, _login_page(next_url, error, _builtin_web_dir(served_ui), head)
 
 
-async def _handle_login(scope: Scope, receive: Receive, send: Send, password: str,
+async def _handle_login(scope: Scope, receive: Receive, send: Send, digest: str | None,
                         served_ui: ServedUI | None = None) -> None:
+    """``digest`` None: the page and every attempt say why nobody can sign in now."""
     request = Request(scope, receive)
+    closed = SIGN_IN_CLOSED if digest is None else ""
     if request.method == "GET":
         page, form = await _off_loop(functools.partial(
-            _sign_in_page, served_ui, request.headers, request.query_params.get("next", "/"),
-            selected=request.query_params.get("builtin") != "1"))
+            _sign_in_page, served_ui, request.headers, request.query_params.get("next", "/"), closed,
+            selected=not closed and request.query_params.get("builtin") != "1"))  # only the builtin page says why
         await HTMLResponse(page if page is not None else form, headers=_NO_STORE)(scope, receive, send)
         return
     if request.method != "POST":
@@ -446,12 +511,13 @@ async def _handle_login(scope: Scope, receive: Receive, send: Send, password: st
         submitted = str(form.get("password", "") or "")
         next_url = _sanitize_next_url(str(form.get("next", "/") or "/"))
 
-    if not submitted or not hmac.compare_digest(submitted, password):
+    if not _proves(submitted, digest):
+        error = closed or "Invalid password."
         if is_json:
-            response = JSONResponse({"error": "Invalid password."}, status_code=401)
+            response = JSONResponse({"error": error}, status_code=401)
         else:
             _page, form = await _off_loop(functools.partial(_sign_in_page, served_ui, request.headers, next_url,
-                                                             "Invalid password.", selected=False))
+                                                             error, selected=False))
             response = HTMLResponse(form, status_code=401, headers=_NO_STORE)
         await response(scope, receive, send)
         return
@@ -464,7 +530,7 @@ async def _handle_login(scope: Scope, receive: Receive, send: Send, password: st
     # would make the browser drop the cookie and lock the user in a login loop.
     response.set_cookie(
         AUTH_COOKIE_NAME,
-        _session_value(password),
+        _session_value(digest),
         max_age=_AUTH_SESSION_TTL_SEC,
         httponly=True,
         samesite="lax",
@@ -578,8 +644,6 @@ async def authenticate_peer_scope(
     require a direct local connection (``require_direct``). ``door`` (one of ``PEER_DOORS``; by default the main
     port or the plain door) is stamped on the scope, and a link key counts only at a door its link uses.
     """
-    from ouroboros import peer_link_store, peer_links
-
     door = door or ("main" if not door_only else "win_plain" if require_direct else "uds_plain")
     scope[PEER_DOOR_KEY] = door
     headers = _headers_map(scope)
@@ -612,6 +676,8 @@ async def authenticate_peer_scope(
         scope["ouroboros_caller"] = {"kind": "invite", "door_only": bool(door_only), "door": door}
         await app(scope, receive, send)
         return True
+    from ouroboros import peer_link_store, peer_links  # here: every page's request, a Panic too, passes above
+
     try:
         caller = await asyncio.to_thread(peer_links.authenticate, root, presented)
     except peer_link_store.PeerLinkError as exc:
@@ -666,9 +732,12 @@ class NetworkAuthGate:
         self.served_ui = served_ui
         self.widget_assets = WidgetAssetLeases()
         self._order: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()  # event loop -> its resolution lock
+        self._answer: str | None = None  # the last answer heard
+        self._unread: Exception | None = None  # why it was not read this time; said once, when it begins
 
-    async def _resolve(self) -> tuple[str, str]:
-        """The password this scope is judged by and its widget-asset epoch, resolved fresh for every scope.
+    async def _resolve(self) -> str | None:
+        """The answer this scope is judged by (``password_in_force``), also the widget-asset epoch, resolved fresh
+        for every scope.
 
         A non-blank environment value wins with no read (``resolve_network_password``), so nothing waits for it;
         the environment is read once, so the value that chose this path is the one applied (a settings save that
@@ -681,30 +750,35 @@ class NetworkAuthGate:
         if lock is None:
             lock = self._order[loop] = asyncio.Lock()
         async with lock:
-            env = os.environ.get(NETWORK_PASSWORD_KEY, "")
-            password = (resolve_network_password(env, load_settings) if env.strip()
-                        else await _off_loop(get_configured_network_password))
-            epoch = hashlib.sha256(password.encode()).hexdigest()
-            self.widget_assets.password_changed(epoch)
-        return password, epoch
+            env = os.environ.get(NETWORK_PASSWORD_KEY, "").strip()
+            if env:
+                digest, unread = password_digest(env), None
+            else:
+                heard = _START_ANSWER if self._answer is None else self._answer
+                digest, unread = await _off_loop(functools.partial(password_in_force, heard))
+                if unread is not None and self._unread is None:
+                    _say_unread(unread)
+            self._answer, self._unread = digest, unread
+            self.widget_assets.password_changed(digest or "")
+        return digest
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] not in {"http", "websocket"}:
             await self.app(scope, receive, send)
             return
 
-        password, epoch = await self._resolve()
+        digest = await self._resolve()
         from ouroboros.gateway.widget_assets import (ASSET_PREFIX, RESOURCE_PREFIX, widget_asset_response,
                                                      widget_resource_response)
 
         scope["widget_asset_leases"] = self.widget_assets
-        scope["widget_asset_epoch"] = epoch
+        scope["widget_asset_epoch"] = digest or ""
         cookie = _cookie_value(scope, AUTH_COOKIE_NAME)
         if cookie and _cookie_issued(cookie) is not None:
             await _session_key()
-        owner = cookie if cookie and _cookie_session_valid(cookie, password) else _candidate_password(scope) or "local"
+        owner = cookie if cookie and _cookie_session_valid(cookie, digest) else _candidate_password(scope) or "local"
         scope["widget_asset_owner"] = hashlib.sha256(owner.encode()).hexdigest()
-        active = bool(password) and not is_loopback_host(_scope_client_host(scope))
+        active = digest != "" and not is_loopback_host(_scope_client_host(scope))
         path = scope.get("path", "") or "/"
         if scope["type"] == "http" and path == "/api/widgets/asset-leases":
             scope["widget_asset_admission"] = self.widget_assets.admit(scope["widget_asset_owner"])
@@ -716,7 +790,7 @@ class NetworkAuthGate:
             # The route lease is this request's whole authority: no session, boundary or password applies.
             await widget_resource_response(scope, receive, send, self.widget_assets, self.app)
             return
-        # The browser boundary comes before every handler, the login form and the password check.
+        # For everything else the browser boundary comes first: before any handler, the login form and the password check.
         if browser_request_refused(scope):
             if scope["type"] == "websocket":
                 await send({"type": "websocket.close", "code": 4403})
@@ -734,7 +808,7 @@ class NetworkAuthGate:
             elif path == "/auth/login":
                 if scope.get("method") == "POST":  # a right password mints a session
                     await _session_key()
-                await _handle_login(scope, receive, send, password, self.served_ui)
+                await _handle_login(scope, receive, send, digest, self.served_ui)
             else:
                 self.widget_assets.revoke_owner(scope["widget_asset_owner"])
                 await _handle_logout(scope, receive, send)
@@ -749,7 +823,7 @@ class NetworkAuthGate:
             await self.app(scope, receive, send)
             return
 
-        if _is_authenticated(scope, password):
+        if _is_authenticated(scope, digest):
             await self.app(scope, receive, send)
             return
 
@@ -761,13 +835,15 @@ class NetworkAuthGate:
             request = Request(scope)
             builtin_setup = path == "/onboarding" and request.query_params.get("builtin") == "1"
             next_url = _sanitize_next_url(_build_next_url(scope))
-            custom, form = await _off_loop(functools.partial(_sign_in_page, self.served_ui, request.headers,
-                                                              next_url, selected=not builtin_setup))
+            custom, form = await _off_loop(functools.partial(
+                _sign_in_page, self.served_ui, request.headers, next_url, SIGN_IN_CLOSED if digest is None else "",
+                selected=digest is not None and not builtin_setup))
             if custom is not None:
                 response = RedirectResponse("/auth/login?" + urlencode({"next": next_url}), status_code=303,
                                             headers=_NO_STORE)
             else:
                 response = HTMLResponse(form, status_code=401, headers=_NO_STORE)
         else:
-            response = JSONResponse({"error": "Authentication required."}, status_code=401)
+            response = JSONResponse({"error": SIGN_IN_CLOSED if digest is None else "Authentication required."},
+                                    status_code=401)
         await response(scope, receive, send)

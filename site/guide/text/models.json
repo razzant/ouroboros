@@ -1,0 +1,230 @@
+{
+  "id": "models",
+  "name": ["Модели и аккаунты", "Models and accounts"],
+  "sub": [
+    "Подключение подписок, ключей и своих серверов; выбор моделей.",
+    "Connect subscriptions, keys and your own servers; choose models."
+  ],
+  "min": 5,
+  "what": [
+    "Выберите источник для основного чата: подписку, API-ключ, встроенную локальную модель GGUF или свой сервер моделей. Здесь же можно назначить модели для отдельных ролей.",
+    "Choose a source for the main chat: a subscription, an API key, a built-in local GGUF model or your own model server. You can also assign models to other roles here."
+  ],
+  "need": [
+    [
+      "Подписка, ключ провайдера, файл GGUF или адрес работающего сервера с API в формате OpenAI.",
+      "A subscription, a provider key, a GGUF file, or the address of a running server with an OpenAI-compatible API."
+    ]
+  ],
+  "when": [
+    [
+      "Вы хотите сменить основную модель или добавить запасные модели на случай сбоя.",
+      "You want to change the main model or add fallback models in case a request fails."
+    ],
+    [
+      "Вы хотите подключить несколько аккаунтов одной подписки, чтобы они сменяли друг друга.",
+      "You want to connect several accounts of one subscription so they rotate automatically."
+    ],
+    [
+      "Вы хотите запустить локальную модель на компьютере или не останавливаться из-за лимита квоты.",
+      "You want to run a local model on your computer or keep working when you hit quota limits."
+    ]
+  ],
+  "table": {
+    "title": ["Источники моделей и их возможности", "Model sources and where they work"],
+    "head": [
+      ["Источник", "Source"],
+      ["Ответы в Main", "Answers in Main"],
+      ["Работа как субагент", "Works as subagent"],
+      ["Как оплачивается", "How you pay"]
+    ],
+    "rows": [
+      [
+        ["Подписка Codex (аккаунт ChatGPT)", "Codex (ChatGPT account)"],
+        ["Да", "Yes"],
+        ["Да (и проверки)", "Yes (and reviews)"],
+        ["Квота подписки (кредиты с разрешения)", "Subscription quota (credits if allowed)"]
+      ],
+      [
+        [
+          "Claude Code, Cursor, Antigravity (подписки сервисов)",
+          "Claude Code, Cursor, Antigravity (their subscriptions)"
+        ],
+        ["Нет (Claude Code — если включить)", "No (Claude Code if turned on)"],
+        ["Да (Claude Code и Cursor ещё проверяют)", "Yes (Claude Code and Cursor also review)"],
+        ["Квота подписки", "Subscription quota"]
+      ],
+      [
+        ["API-ключ (на сайте OpenRouter, OpenAI и др.)", "API key (from OpenRouter, OpenAI, etc.)"],
+        ["Да", "Yes"],
+        ["Да", "Yes"],
+        ["По расходу, с баланса у провайдера", "Per use, from your provider balance"]
+      ],
+      [
+        ["Свой сервер (Ollama, LM Studio, прокси)", "Your own server (Ollama, LM Studio, proxy)"],
+        ["Да", "Yes"],
+        ["Да", "Yes"],
+        ["Зависит от условий сервера", "Depends on the server’s pricing"]
+      ],
+      [
+        [
+          "Локальная модель (файл GGUF, например с Hugging Face)",
+          "Local model (GGUF file, e.g. Hugging Face)"
+        ],
+        ["Да", "Yes"],
+        ["Через роль `Light`", "Via the `Light` role"],
+        ["Бесплатно, на вашем компьютере", "Free, on your computer"]
+      ]
+    ]
+  },
+  "steps": [
+    {
+      "t": ["Подключите источник модели", "Connect a model source"],
+      "p": [
+        "Откройте `Settings` → `Accounts and keys`. Подключите аккаунт с подпиской или нажмите `Add key`, чтобы сохранить API-ключ. Несколько аккаунтов одного сервиса сменяют друг друга автоматически.",
+        "Open `Settings` → `Accounts and keys`. Sign in to a subscription or click `Add key` to save an API key. Multiple accounts for one provider rotate automatically."
+      ],
+      "list": [
+        [
+          ["`OpenAI Compatible`", "`OpenAI Compatible`"],
+          [
+            "Для Ollama, LM Studio или своего совместимого прокси нажмите `Add key` в блоке `API keys` (или `API and membership keys`) и выберите `OpenAI Compatible` в поле `Provider`. Дайте подключению уникальное имя в обязательном поле `Name` (например, `Ollama`). Для Ollama введите в `Base URL` адрес `http://127.0.0.1:11434/v1`, если обе программы работают на одном компьютере без Docker. Для LM Studio возьмите адрес из окна запущенного сервера и добавьте `/v1`, если его ещё нет. Для прокси укажите базовый адрес API без `/chat/completions`. Адрес должен быть доступен оттуда, где работает Ouroboros: при установке в Docker проверьте его из контейнера. Заполните `API key`, если сервер его требует, и нажмите `Save`.",
+            "For Ollama, LM Studio or your own compatible proxy, click `Add key` under `API keys` (or `API and membership keys`) and choose `OpenAI Compatible` under `Provider`. Give the connection a unique name in the required `Name` field (for example, `Ollama`). Enter the `Base URL`, for example `http://127.0.0.1:11434/v1` for Ollama if both programs run on the same computer without Docker. For LM Studio, use the address displayed by its running server and add `/v1` if needed. For a proxy, use its API base address without `/chat/completions`. Use an address reachable from where Ouroboros runs, inside its container if you use Docker. Enter an `API key` if required and click `Save`."
+          ]
+        ]
+      ]
+    },
+    {
+      "t": ["Выберите основную модель", "Choose the main model"],
+      "p": [
+        "Откройте `Settings` → `Models` → `Main model`. В `Source` выберите источник (для своего сервера — имя подключения). В `Model` выберите модель из списка или введите её точный ID. Для сервера оставьте флажок `Use the local model for this role` снятым: он включает встроенную модель GGUF. Проверьте, что в `Source` по-прежнему нужное подключение, и нажмите `Save`. Чаты, которые используют `Main model`, перейдут на неё со следующего запроса. Чтобы проверить сервер, откройте сохранённое подключение в `Accounts and keys` и нажмите `Test`.",
+        "Open `Settings` → `Models` → `Main model`. Under `Source`, choose a provider or your server connection by name. Under `Model`, pick a model from the list or enter its exact ID. For a server, leave `Use the local model for this role` off: it selects the built-in GGUF model. Check that `Source` still shows the connection you want and click `Save`. Chats that follow `Main model` switch on the next request. To test your server, open its connection in `Accounts and keys` and click `Test`."
+      ]
+    },
+    {
+      "t": ["Назначьте остальные роли моделей", "Assign the other model roles"],
+      "p": [
+        "В `Settings` → `Models` можно задать отдельные модели для разных задач. Если `Light` и `Consciousness` не выбраны, используется `Main model`, а вместо незаданного `Safety Supervisor` работает `Light`.",
+        "In `Settings` → `Models`, you can assign separate models to other tasks. Empty `Light` and `Consciousness` use `Main model`, and an empty `Safety Supervisor` uses `Light`."
+      ],
+      "list": [
+        [
+          ["`Fallback models`", "`Fallback models`"],
+          [
+            "запасной список, если выбранная модель не отвечает",
+            "backup list tried when the active model fails"
+          ]
+        ],
+        [
+          ["`Light`", "`Light`"],
+          [
+            "память, простые субагенты, итоги проверок и перевод",
+            "memory, light subagents, review verdicts and translation"
+          ]
+        ],
+        [
+          ["`Safety Supervisor`", "`Safety Supervisor`"],
+          ["проверка выбранных действий до запуска", "checks selected actions before they run"]
+        ],
+        [
+          ["`Vision model`", "`Vision model`"],
+          [
+            "разбирает картинки, видео, аудио и PDF. Если она не выбрана, картинки читает `Main model`",
+            "reads images, video, audio and PDF. If it is empty, `Main model` reads images"
+          ]
+        ],
+        [
+          ["`Consciousness`", "`Consciousness`"],
+          ["модель для самостоятельной фоновой работы", "model used for background Consciousness wakes"]
+        ],
+        [
+          ["`Web search`", "`Web search`"],
+          ["источник и модель для встроенного поиска в сети", "source and model for built-in web search"]
+        ]
+      ]
+    },
+    {
+      "t": ["Продолжите работу при нехватке квоты", "Continue when quota runs out"],
+      "p": [
+        "Когда квота кончается, Ouroboros ищет запасную модель. Если подходящей нет, на карточке ожидания оставьте включённым `Continue automatically when quota resets` или нажмите `Change model or account`.",
+        "When quota runs out, Ouroboros tries backup models first. If none work, keep `Continue automatically when quota resets` checked on the wait card or click `Change model or account`."
+      ]
+    }
+  ],
+  "know": [
+    [
+      "Из подписок для `Main model` сразу подходит только Codex. Claude Code по умолчанию выключен: проверьте, разрешают ли это условия Anthropic для вашего аккаунта, включите `Claude Code as a Main model source` на его странице в `Settings` → `Accounts and keys`, нажмите там `Restart Claudexor` и выберите этот источник в `Main model`. Cursor и Antigravity не подходят.",
+      "Of the subscriptions, only Codex is ready for `Main model` from the start. Claude Code is off by default: check that Anthropic’s terms allow it for your account, turn on `Claude Code as a Main model source` on its page in `Settings` → `Accounts and keys`, press `Restart Claudexor` there and choose this source for `Main model`. Cursor and Antigravity do not work there."
+    ],
+    [
+      "Локальную модель GGUF подключают на странице `Settings` → `Models` → `Local model` через кнопку `Start`.",
+      "Local GGUF models are started on `Settings` → `Models` → `Local model` using the `Start` button."
+    ],
+    [
+      "Изменения настроек локальной модели не действуют, пока она работает: нажмите `Stop` и `Start` на странице `Local model`.",
+      "Local model setting changes do not affect a running model: click `Stop` and `Start` on the `Local model` page."
+    ],
+    [
+      "Для работы с картинками при запуске модели через `Local model` назначьте отдельную `Vision model`.",
+      "To send images with a model started from `Local model`, assign a separate `Vision model`."
+    ],
+    [
+      "Откройте роль в `Settings` → `Models`, чтобы закрепить за ней определённый аккаунт или задать скорость обработки.",
+      "Open a role in `Settings` → `Models` to pin a specific account to it or set the processing speed."
+    ]
+  ],
+  "fix": [
+    {
+      "q": [
+        "Ollama просит обновления или модель не вмещает историю",
+        "Ollama needs an update, or the history does not fit"
+      ],
+      "a": [
+        "Если сервер работает на Ollama и вы видите `Ollama needs an update`, обновите её до указанной версии или новее. Если история не помещается, запустите `ollama ps` на машине с Ollama и проверьте окно загруженной модели. Поле `Context window` находится в `Settings` → `Models` → `Main model` → `More: processing, context window, max output`. Если Ouroboros распознал Ollama, здесь можно увеличить окно в пределах возможностей модели и доступной памяти. При `Auto` у всех ролей с этой моделью и подключением размер задаёт Ollama. Если прокси скрывает Ollama, увеличить окно нужно на самом сервере.",
+        "If the server runs Ollama and you see `Ollama needs an update`, install the version named in the message or a later one. If the history does not fit, run `ollama ps` on the Ollama machine to check the loaded model’s context window. The `Context window` field is in `Settings` → `Models` → `Main model` → `More: processing, context window, max output`. If Ouroboros detects Ollama, you can increase the window here as far as the model and memory allow. Ollama sets the size if all roles using this model on this connection are set to `Auto`. If a proxy hides Ollama, increase the window on the server itself."
+      ]
+    },
+    {
+      "q": [
+        "После `Test` у подключения появилось `Needs your consent`",
+        "After `Test`, the connection shows `Needs your consent`"
+      ],
+      "a": [
+        "Ouroboros не смог определить, какая программа работает по этому адресу. Сервер может незаметно обрезать длинную переписку. Уточните у владельца сервера, как он обрабатывает длинные запросы. Если готовы принять риск, в той же форме после `Test` отметьте `Continue via the compatible API without confirmation that history is preserved` и нажмите `Save`. Если вы открыли форму заново и флажка нет, повторите `Test`.",
+        "Ouroboros could not identify the server software. The server may silently shorten long conversations. Check with the operator how it handles long requests. If you accept the risk, stay in the form after `Test`, select `Continue via the compatible API without confirmation that history is preserved` and click `Save`. If the checkbox is missing after you reopen the form, click `Test` again."
+      ]
+    },
+    {
+      "q": [
+        "Подключённых Claude Code или Cursor нет в списке `Main model`",
+        "Connected Claude Code or Cursor is missing from `Main model`"
+      ],
+      "a": [
+        "Cursor подходит только для субагентов и проверок, а Claude Code сначала нужно включить: как это сделать, сказано в разделе «Важно знать». Проще всего подключить для `Main model` Codex, добавить API-ключ или включить локальную модель.",
+        "Cursor works only for subagents and reviews, and Claude Code has to be turned on first: “Good to know” says how. The simplest way for `Main model` is to connect Codex, add an API key or use a local model."
+      ]
+    },
+    {
+      "q": [
+        "В строке `Main model` указано, что ключ отключён или не найден",
+        "`Main model` says its key is off or missing"
+      ],
+      "a": [
+        "API-ключ выключили или удалили. Включите его в `Settings` → `Accounts and keys` или выберите другой источник.",
+        "The API key was turned off or deleted. Re-enable it in `Settings` → `Accounts and keys` or choose another source."
+      ]
+    },
+    {
+      "q": ["Локальная модель не запускается", "Local model fails to start"],
+      "a": [
+        "Не установлена среда запуска. Откройте `Settings` → `Models` → `Local model` и нажмите `Install the local runtime`.",
+        "The local model runtime is not installed yet. Open `Settings` → `Models` → `Local model` and click `Install the local runtime`."
+      ]
+    }
+  ],
+  "rel": ["start", "composer", "swarm", "costs"],
+  "keys": [
+    "нейросети, ллм, gpt, minimax, gemini, openrouter, openai, anthropic, deepseek, тарифы, ollama, lm studio, openai compatible, base url, proxy, прокси, смена аккаунта, ротация аккаунтов, настройки моделей, изображения",
+    "llm, gpt, minimax, gemini, openrouter, openai, anthropic, deepseek, billing, llama, ollama, lm studio, openai compatible, base url, proxy, прокси, rotating accounts, account rotation, pay-per-use, choosing models"
+  ]
+}

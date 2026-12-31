@@ -14,6 +14,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -139,10 +140,12 @@ def test_a_draft_stylesheet_touches_where_its_changed_rules_stand(tmp_path, edit
 
 def test_the_plan_reads_the_real_interface_and_no_diff_means_every_place(tmp_path):
     web = REPO / "web"
-    skills = stand.place_plan(web, None, ["web/modules/skills.js"])
-    assert skills["pages"] == ["skills"] and not skills["all"]
-    costs = stand.place_plan(web, None, ["web/modules/costs.js"])  # a Dashboard panel app.js mounts, found on screen
-    assert not costs["pages"] and not costs["all"] and "costs-budget" in costs["classes"]
+    files = stand.place_plan(web, None, ["web/modules/files.js"])
+    assert files["pages"] == ["files"] and not files["all"]
+    # A Dashboard panel and the skill pages of Settings: app.js mounts them, and they are found on screen.
+    for module, drawn in (("costs.js", "costs-budget"), ("skills.js", "skills-list-state")):
+        plan = stand.place_plan(web, None, [f"web/modules/{module}"])
+        assert not plan["pages"] and not plan["all"] and drawn in plan["classes"], plan
     assert stand.place_plan(web, None, ["web/ui.css"])["all"]
     assert stand.place_plan(web)["all"] and stand.place_plan(web, web)["all"]
 
@@ -579,7 +582,40 @@ def test_the_draft_answers_for_its_whole_interface_and_the_pinned_build_gets_its
     pinned._pw = SimpleNamespace(chromium=SimpleNamespace(launch=lambda **kw: launched.append(kw)))
     pinned._launch()
     assert launched == [{"headless": True, "executable_path": "/pinned/chrome-headless-shell", "chromium_sandbox": True,
-                         "args": ["--use-gl=angle"]}]
+                         "args": ["--use-gl=angle", "--disable-audio-output", "--mute-audio"]}]
+
+
+@pytest.mark.parametrize("engine", ["webkit", "chromium"])
+def test_standalone_stand_protects_the_draft_and_its_twin_before_opening_either_page(tmp_path, monkeypatch, engine):
+    from ouroboros.tools.browser import quiet_browser_script
+
+    sdk, browser, contexts = Mock(), Mock(), [Mock(), Mock()]
+    sdk.start.return_value = sdk
+    launch = getattr(sdk, engine).launch
+    launch.return_value = browser
+    browser.new_context.side_effect = contexts
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", "0")
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", SimpleNamespace(sync_playwright=lambda: sdk))
+    with stand.Stand(engine=engine, fallback=False, web_root=tmp_path, twin=True, out=tmp_path,
+                     url="http://example.test", keep_intercepted=False) as capture:
+        assert capture.pages == [ctx.new_page.return_value for ctx in contexts]
+        for ctx in contexts:
+            ctx.add_init_script.assert_called_once_with(quiet_browser_script(engine))
+            methods = [call[0] for call in ctx.method_calls]
+            assert methods.index("add_init_script") < methods.index("new_page")
+    assert launch.call_args.kwargs.get("args") == (["--disable-audio-output", "--mute-audio"] if engine == "chromium" else None)
+
+
+@pytest.mark.parametrize("content", [None, "  "])
+def test_stand_refuses_a_missing_or_empty_quiet_script(tmp_path, monkeypatch, content):
+    monkeypatch.setattr(stand, "REFERENCES", tmp_path)
+    if content is not None:
+        (tmp_path / "browser_quiet.js").write_text(content, encoding="utf-8")
+    capture = stand.Stand(out=tmp_path, url="http://example.test")
+    capture._browser = Mock()
+    with pytest.raises((FileNotFoundError, RuntimeError), match="browser_quiet.js"):
+        capture._context(draft=True)
+    capture._browser.new_context.return_value.new_page.assert_not_called()
 
 
 DRIVEN_SDK = '''
@@ -593,7 +629,8 @@ class Engine:
         root = PACKAGE / "driver/package/.local-browsers" if named == "0" else pathlib.Path(named or PACKAGE.parents[1] / "default")
         self.name, self.executable_path = name, str(root / build)
 
-    def launch(self, executable_path=None):
+    def launch(self, executable_path=None, args=None):
+        assert args == (["--disable-audio-output", "--mute-audio"] if self.name == "chromium" else None)
         started = pathlib.Path(executable_path or self.executable_path)
         if not started.is_file():
             raise RuntimeError(f"Executable doesn't exist at {started}")
@@ -668,10 +705,11 @@ class _FakePage:
 
 class _FakeStand:
     """What look() drives of the Stand, on a page of places alpha and beta (beta with two views) and one room; a test
-    may make a place land on its list, the served page lack a place, the page not open one or the draft hide a class."""
+    may make a place land on its list, a view list pages of its own, the served page lack a place, the page not open one
+    or the draft hide a class."""
     made: list = []
     report: Path = Path()
-    shell_fails, lists, served_lacks, unopened, draft_hides = False, (), (), (), False
+    shell_fails, lists, listed, served_lacks, unopened, draft_hides, addressed = False, (), {}, (), (), False, ()
 
     def __init__(self, **kw):
         _FakeStand.made.append(kw)
@@ -699,6 +737,8 @@ class _FakeStand:
         return ["alpha", "beta"]
 
     def nav(self, place):
+        if "/" in place:   # a page by its address: one that no list of the place leads to
+            return ("" if place in self.addressed else "its page is not shown"), (None if self.twin is None else "")
         self.place = place
         lacks = "the served interface has no such place" if place in self.served_lacks else ""
         return ("did not open" if place in self.unopened else ""), (None if self.twin is None else lacks)
@@ -707,10 +747,14 @@ class _FakeStand:
         views = [{"i": 0, "name": "One", "target": "panel-0"}, {"i": 1, "name": "Two", "target": "panel-1"}] if self.place == "beta" else []
         return views[:1] if page is not None and page is self.twin else views
 
+    def inner(self, page=None):
+        return [{"i": 10 + i, "name": name, "target": f"panel-{10 + i}"} for i, name in enumerate(self.listed.get(self.view, ()))]
+
     def landing(self):
         return self.place in self.lists
 
     def tab(self, index, twin_index=None):
+        self.view = index
         return "", (None if self.twin is None else "" if twin_index is not None else "the served interface has no such view")
 
     def rooms(self):
@@ -769,6 +813,7 @@ def test_with_a_draft_and_frames_every_screen_is_a_pair_and_rooms_are_asked_for(
     assert _FakeStand.last.seen[-1] >= 2, "each screen writes its counters as it ends, not only the combo"
     answer = json.loads(plugin.summary(report, tmp_path / "report.json", {"exit": 0, "ended": ""}, []))
     assert [frame["version"] for frame in answer["frames"]] == ["served", "draft", "served", "draft", "draft", "served", "draft"]
+    assert any("WebKit" in note and "mute" in note for note in answer["notes"])
     assert answer["summary"][0]["new"] == {"target-small": 1, "text-tiny": 1} and answer["frames"][1]["caption_error"]
 
 
@@ -878,7 +923,7 @@ def test_a_pair_matches_findings_by_the_identity_of_what_they_are_about():
         return {"uneven_rows": [], "long_texts": [],
                 "layout": {"facts": {"counts": {"target-small": len(findings)}}, "findings": findings}}
 
-    skills, mcp = 'button[data-extensions-open="installed"]', 'button[data-extensions-open="tools"]'
+    skills, mcp = 'button[data-extensions-open="extensions/skills"]', 'button[data-extensions-open="tools"]'
     swapped = found((row, mcp))   # the draft grew Skills and shrank MCP servers, its sibling
     assert stand._mark_new(swapped, found((row, skills))) == {"new": {"target-small": 1}}
     assert swapped["layout"]["findings"][0]["new"] is True
@@ -891,6 +936,28 @@ def test_a_place_that_lands_on_its_list_is_looked_at_before_its_pages(tmp_path, 
     monkeypatch.setattr(_FakeStand, "lists", ("beta",))
     report = _look(tmp_path, monkeypatch, places=["beta"])
     assert [(s["screen"], s["tab"]) for s in report["screens"]] == [("beta", None), ("beta-one", "One"), ("beta-two", "Two")]
+
+
+def test_the_pages_a_page_lists_are_looked_at_after_it_and_one_page_can_be_asked_for_alone(tmp_path, monkeypatch):
+    monkeypatch.setattr(_FakeStand, "listed", {1: ("Deep", "Deeper")})
+    screens = lambda report: [(s["screen"], s["shows"], "absent" in (s.get("served") or {})) for s in report["screens"]]   # noqa: E731
+    # The served page has no second view, so it has no pages of that view either.
+    two = [("beta-two", "panel-1", True), ("beta-two-deep", "panel-10", True), ("beta-two-deeper", "panel-11", True)]
+    assert screens(_look(tmp_path, monkeypatch, places=["beta"], frames="first")) == [("beta-one", "panel-0", False), *two]
+    alone = _look(tmp_path, monkeypatch, places=["beta/panel-1", "beta/panel-7"], frames="first")
+    assert screens(alone) == two, "neither the place's own screen nor its other pages"
+    assert "beta has no page 'panel-7'" in alone["notes"]
+    assert [line for line in alone["not_looked"] if "was asked for" in line] == [
+        "the place 'beta/panel-7' was asked for, yet no screen of it was measured"]
+
+
+def test_a_page_no_list_leads_to_is_looked_at_by_its_address(tmp_path, monkeypatch):
+    """Settings' MCP servers and Sources are found by a search, so no walk over the rows meets them."""
+    monkeypatch.setattr(_FakeStand, "addressed", ("beta/tools", "beta/deep/sources"))
+    report = _look(tmp_path, monkeypatch, places=["beta/tools", "beta/deep/sources", "beta/panel-0"], frames="first")
+    assert [(s["screen"], s["tab"], s["shows"], bool(s.get("served"))) for s in report["screens"]] == [
+        ("beta-deep_sources", "deep/sources", "deep/sources", True), ("beta-tools", "tools", "tools", True), ("beta-one", "One", "panel-0", True)]
+    assert not [line for line in [*report["notes"], *report["not_looked"]] if "has no page" in line or "was asked for" in line]
 
 
 def test_views_that_do_not_show_leave_the_search_unfinished_and_a_named_place_unmeasured(tmp_path, monkeypatch):

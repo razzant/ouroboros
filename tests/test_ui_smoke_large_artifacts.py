@@ -1,20 +1,17 @@
 """Real upload -> task tool -> supervisor document event -> UI/native download."""
 from __future__ import annotations
 
-import ast
 import base64
 from hashlib import sha256
 import json
-import logging
 import os
 from pathlib import Path
 import shutil
-import tempfile
-from types import SimpleNamespace
 import urllib.parse
 import urllib.request
 
 import pytest
+from tests._desktop_bridge import LAUNCHER, native_file_api
 from tests.ui_chat_viewport_smoke import _CAPTURE_TEST_SOCKET
 
 pytest_plugins = ("tests.test_ui_smoke_playwright",)
@@ -28,48 +25,12 @@ def _digest(path):
     return result.hexdigest()
 
 
-def _native_file_api(port, read_sizes):
-    """Execute the launcher's real nested API without starting another application."""
-    import pathlib
-    source = Path(__file__).resolve().parents[1] / "launcher.py"
-    names = {"_resolve_bridge_file_url", "_unique_bridge_target", "_fetch_bridge_url_to", "MainApi"}
-    selected = [node for node in ast.walk(ast.parse(source.read_text()))
-                if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names]
-    assert {node.name for node in selected} == names
-
-    def open_recorded(*args, **kwargs):
-        response = urllib.request.urlopen(*args, **kwargs)
-        original = response.read
-        def read(size=-1):
-            assert 0 < size <= 1024 * 1024, "native download must stream bounded reads"
-            read_sizes.append(size)
-            return original(size)
-        response.read = read
-        return response
-
-    from ouroboros.launcher_background import DesktopApi
-
-    # MainApi's real base, and `background` as a headless launch leaves it (no window, no indicator).
-    # Its class body also reads the shell facts: deterministic and empty here, no download reads them.
-    namespace = {"actual_port": port, "pathlib": pathlib, "shutil": shutil,
-                 "tempfile": tempfile, "base64": base64, "log": logging.getLogger(__name__),
-                 "DesktopApi": DesktopApi, "background": None, "_shell_facts": lambda: {},
-                 "urllib": SimpleNamespace(parse=urllib.parse, request=SimpleNamespace(urlopen=open_recorded))}
-    exec(compile(ast.Module(body=selected, type_ignores=[]), str(source), "exec"), namespace)
-    return namespace["MainApi"](), sha256(source.read_bytes()).hexdigest()
-
-
-def test_native_download_harnesses_build_the_launchers_real_bridge_class():
-    """Default lane, no browser or window: both opt-in download harnesses execute MainApi's real class
-    body, so a name it newly reads at class time fails here instead of only inside a browser run."""
-    from tests.test_widget_stream_download_ui import native_file_api
-
-    launcher = Path(__file__).resolve().parents[1] / "launcher.py"
-    for harness in (_native_file_api, native_file_api):
-        api, digest = harness(0, [])
-        assert type(api).__name__ == "MainApi" and callable(api.download_file_to_downloads)
-        assert api.shell_info()["native_notifications"]["status"] == "unavailable", "headless: no adapter"
-        assert digest == sha256(launcher.read_bytes()).hexdigest()
+def test_the_bridge_harness_builds_the_launchers_real_class():
+    """Default lane, no browser or window: both opt-in download tests drive MainApi's real class body."""
+    api, digest = native_file_api(0, [])
+    assert type(api).__name__ == "MainApi" and callable(api.download_file_to_downloads)
+    assert api.shell_info()["native_notifications"]["status"] == "unavailable", "headless: no adapter"
+    assert digest == sha256(LAUNCHER.read_bytes()).hexdigest()
 
 
 @pytest.mark.ui_browser
@@ -211,7 +172,7 @@ def test_large_attachment_returns_through_real_document_handler_and_download(
             monkeypatch.setenv("HOME", str(native_home))
             monkeypatch.setenv("USERPROFILE", str(native_home))
             read_sizes = []
-            api, launcher_hash = _native_file_api(urllib.parse.urlparse(url).port, read_sizes)
+            api, launcher_hash = native_file_api(urllib.parse.urlparse(url).port, read_sizes)
             saved = api.download_file_to_downloads(frame["download_url"], "dataset-native.bin")
             assert saved["ok"], saved
             native = Path(saved["path"])

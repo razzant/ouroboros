@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import datetime, timezone
+import functools
 import json
 import logging
 from pathlib import Path
@@ -27,6 +28,8 @@ BUDGET_EXHAUSTED = "budget_exhausted"
 # A retry reason: the cost ledger cannot be read now, so whether the total budget is spent is unknown (the word the
 # own wake's refusal uses, ``supervisor.worker_chat_lane``).
 COST_ACCOUNTING_UNAVAILABLE = "cost_accounting_unavailable"
+# ``decide_attention(money=False)``'s answer for a wake whose money questions (``allowance_attention``) come later.
+WAKE = "wake"
 # Every reason a heard settlement records (``settle_heard``): one vocabulary for the room's words
 # (``web/modules/place_history.js``). Connector answers project these to neutral facts, not reasons.
 HEARD_REASONS = ("disconnected", "paused", "silent", "off", BUDGET_EXHAUSTED, "own_account", "reaction_context_only",
@@ -153,16 +156,18 @@ def unattributed_change(event) -> bool:
 
 
 def decide_attention(root: Path, admission, event, task: Mapping | None = None, *, active_only: bool = False,
-                     call: bool = False) -> tuple[str, dict]:
+                     call: bool = False, money: bool = True) -> tuple[str, dict]:
     """Return silent / retry / focus, consulting current owner choices each time. A ``call`` is speech: a bot's event
     needs the explicit ``from_bot`` item at its door and again where its turn rereads choices before it starts, while
     ordinary text wakes on a bot as on a person. ``active_only``: the door takes only a place Active in this read
     (a Silent place still wakes text). ``task``: the built focus a waking decision would start; with it a wake also
     asks whether the total budget is spent for that focus's route (``allowance_attention``), without it no
-    total-budget question is asked."""
+    total-budget question is asked. ``money=False`` asks no money question: a wake answers ``(WAKE, {})``, which a
+    live author hears whatever its money then answers (``author_hears``), so the offer never waits on that read."""
     records = place_records(root)
     place = records.places.get(admission.place.place_id)
-    if place is None:
+    # Connect may reuse a place id; an in-flight arrival still belongs to the old connection.
+    if place is None or place.connected_revision != admission.place.connected_revision:
         return "silent", {"reason": "disconnected"}
     facts = observed_facts(event)
     if place.state == "paused":
@@ -189,7 +194,7 @@ def decide_attention(root: Path, admission, event, task: Mapping | None = None, 
         if wake_import_declarations_pending(root, records, place, facts, require_bot_opt_in=call):
             return "retry", {"reason": WAKE_IMPORT_PENDING, "retry_after": presence_admission.WakeImportPending.retry_after}
         return "silent", {"reason": "no_wake_match"}
-    return allowance_attention(root, task)
+    return allowance_attention(root, task) if money else (WAKE, {})
 
 
 def allowance_attention(root: Path, task: Mapping | None = None) -> tuple[str, dict]:
@@ -286,7 +291,7 @@ def author_hears(decision: str, details: dict, event) -> bool | None:
     if decision == "retry" and details.get("reason") == WAKE_IMPORT_PENDING:
         # Only the ongoing exchange already has a reason to hear this. A background offer would settle the retry.
         return True if _followup_in_scope(event) else None
-    if decision in {"focus", "retry"} or details.get("reason") == BUDGET_EXHAUSTED:
+    if decision in {"focus", "retry", WAKE} or details.get("reason") == BUDGET_EXHAUSTED:
         return True
     if details.get("reason") in {"reaction_context_only", CHANGE_ACTOR_UNKNOWN}:
         return False if details.get("background") else None
@@ -354,6 +359,7 @@ def _arrival_append(root, drive, recipient: str, task: dict, event, wake: bool, 
     its existing pin. Once claimed, a holder is never released: the append may have landed even if
     its reply was lost and the holder has since consumed and retired its mailbox.
     """
+    from ouroboros.owner_citation import event_address
     from ouroboros.owner_mailbox import write_task_message
     from ouroboros.place_arrivals import pin_recipient
     from ouroboros.owner_words import place_confirmed_words
@@ -364,12 +370,17 @@ def _arrival_append(root, drive, recipient: str, task: dict, event, wake: bool, 
     # Provenance from the arrival's own author as the places confirm it now, never from the focus that hands it on
     # (a stranger's line handed on stays context) and never a verdict about whom it is for; the drain reads it again.
     confirmed_words = "" if reaction else place_confirmed_words(owner_event_now(root, place_id, event), event.text, event.message)
+    files = {key: task[key] for key in ("attachment_manifest", "attachment_manifest_ref") if key in task}
+    if files.get("attachment_manifest"):  # kept in the arrival's own store: read there, a relative path names the reader's
+        files["attachment_manifest"] = [{key: value for key, value in row.items() if key not in ("root", "relpath")}
+                                        for row in files["attachment_manifest"]]
     text = json.dumps({"actor": arrival_actor(root, event), "event": event.text, **_non_speech(event, reaction),
                        "source_event_id": event.source_event_id, "conversation_key": event.conversation_key,
+                       **({"owner_quote_handle": handle} if confirmed_words and (handle := event_address(root, event)) else {}),
                        "message": dict(event.message), "conversation": arrival_conversation(event.conversation, source),
                        **({"context_source_ref": source} if source else {}),
                        **({"facts": list(event.facts)} if event.facts is not None else {}),
-                       **{key: task[key] for key in ("attachment_manifest", "attachment_manifest_ref") if key in task}}, ensure_ascii=False)
+                       **files}, ensure_ascii=False)
     def append(admit=None):
         verdicts = []
 
@@ -606,6 +617,96 @@ def _captured_arrival(root, metadata: dict, captured: str, identity: str, facts,
     return task, event
 
 
+def _settle_taken(root, arrival: dict, event, author: str):
+    from ouroboros.presence_carrier import held_store
+    from ouroboros.presence_runner import PresenceTurnError
+
+    try:
+        return settle_heard(root, arrival, event, HANDED_TO_AUTHOR, recipient=author)
+    except PresenceTurnError as exc:
+        raise held_store(exc) or exc  # a held store by its own type, which the wait around this knows
+
+
+def recorded_elsewhere(root, event, admission) -> tuple[str, object]:
+    """Another place of the same connector that this event's room row was recorded under, else "", and the answer it
+    already has there, else None: the event was heard, or its turn has ended. That answer stands wherever the event would
+    go now. Other words or another author under the same id are the conflict they are at one place."""
+    from ouroboros import dialogue_store
+    from ouroboros.presence_runner import (
+        PresenceTurnError, presence_chat_id, presence_event_identity, presence_turn_replay, presence_turn_task_id)
+
+    if not dialogue_store.present(root):
+        return "", None
+    with dialogue_store.transaction(root, write=False) as conn:
+        row = dialogue_store._existing_named(conn, presence_chat_id(event.conversation_key), event.source_event_id)
+        body = dialogue_store.decode(row["body"]) if row is not None else {}
+    place, kept = str(body.get("place_id") or ""), body.get("presence_provenance") or {}
+    if place in ("", admission.place.place_id) or kept.get("transport_skill") != admission.transport_skill:
+        return "", None
+    binding = str(kept.get("binding_id") or "")
+    first, identity = presence_turn_task_id(binding, event.source_event_id), presence_event_identity(binding, event)
+    if identity != body.get("presence_event_identity"):
+        raise PresenceTurnError("presence_event_identity_conflict", "source_event_id", turn_ref=first)
+    return place, presence_turn_replay(root, first, event.conversation_key, identity, event.continuation_version)
+
+
+def first_mail(root, admission, event, *, then):
+    """The callback of an author whose intake just opened: its followers, then ``then``, the early answer. So a follower
+    sent on after that answer is settled already."""
+    def opened(task: dict) -> None:
+        take_followers(root, admission, event, task)
+        if then is not None:
+            then(task)
+
+    return opened
+
+
+def take_followers(root, admission, event, task: dict) -> None:
+    """What this conversation's people had written by the time its turn began, as this author's first mail.
+
+    The connector had these later events recorded while they waited for room and names them in the waking request
+    (``admission.followers``). Each goes, in its order and before the author's first model call, through the door that
+    hands a running author its arrivals, so that call reads them whole, with their files, and its answer covers them.
+    The first that this author does not get ends it. The connector sends every follower on after the early answer all
+    the same: one taken here is settled then, any other is offered as usual. A failure here never ends the turn."""
+    from dataclasses import replace
+
+    from ouroboros import dialogue_store
+    from ouroboros._usage_wait import retry_presend
+    from ouroboros.place_arrivals import _record, heard_replay
+    from ouroboros.presence_runner import _stored_turn, presence_turn_task_id
+
+    try:
+        for source_event_id in admission.followers:
+            captured = presence_turn_task_id(admission.binding_id, source_event_id)
+            with dialogue_store.transaction(root, write=False) as conn:
+                row = _record(conn, captured)
+                body = dialogue_store.decode(row["body"]) if row is not None else {}
+            transport = body.get("transport") or {}
+            found = (_captured_arrival(root, task["metadata"], captured, body.get("presence_event_identity"),
+                                       transport.get("facts"), credentials=True)
+                     if transport.get("conversation_key") == event.conversation_key else None)
+            if found is None:
+                return
+            identity = body["presence_event_identity"]
+            if heard_replay(root, captured, identity) is not None or _stored_turn(root, captured, identity):
+                continue  # settled since its connector last asked, or its own turn has it: that stays
+            arrival, later = found
+            later = replace(later, delivery_reporting_version=event.delivery_reporting_version,
+                            continuation_version=event.continuation_version)
+            decision, details = decide_attention(root, admission, later, money=False)
+            wake = author_hears(decision, details, later)
+            if wake is None:
+                continue  # nobody hears it: its own request settles it
+            if offer_arrival(root, arrival, later, wake=wake) != (HANDED_TO_AUTHOR, task["id"]):
+                return
+            # Read now, it must not be asked about again: a store that another writer holds is waited out here.
+            retry_presend(functools.partial(_settle_taken, root, arrival, later, task["id"]), check=False)
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "Presence %s could not take all its first mail; the connector sends it on", task["id"], exc_info=True)
+
+
 def retained_resend(root, captured: str, identity: str, event) -> bool:
     """Whether ``event`` repeats, field for field, the input the Host retained for this settled arrival: its room row
     rebuilt whole with the account facts it kept (``_captured_arrival``) and the facts its settlement kept
@@ -736,7 +837,7 @@ def conversation_work_section(root, presence: dict) -> str:
     return (title + held + "This list is complete. No work received this message unless you choose it: "
             "tell_task(task_id, arrival=true) hands it to one work that reads new messages, exactly as captured (your "
             "human's own words stay theirs); arrival=\"<source_event_id>\" hands a later message of this conversation that "
-            "reached you. A note there stays your own. Queued, paused or held work takes none. "
+            "reached you. A note there stays your own. Queued, paused or held work takes only your human's own words, quoted. "
             "get_task_result(task_id) reads a goal in full.\n\n" + "\n".join(lines))
 
 

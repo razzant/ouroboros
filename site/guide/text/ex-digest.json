@@ -1,0 +1,103 @@
+{
+  "id": "ex-digest",
+  "example": true,
+  "name": ["Еженедельный дайджест по расписанию", "Weekly digest on a schedule"],
+  "sub": [
+    "Еженедельная сводка с показом черновика перед отправкой.",
+    "A recurring weekly summary that shows you a draft before sending."
+  ],
+  "min": 3,
+  "what": [
+    "Еженедельный дайджест — это задача по расписанию, которая сама собирает события недели. По вашей просьбе Ouroboros сначала показывает черновик и присылает карточку с вопросом для подтверждения.",
+    "A weekly digest is a scheduled task that collects the week’s events on its own. If you ask for it, Ouroboros shows you a draft first and asks for confirmation on a question card."
+  ],
+  "need": [
+    [
+      "Включённый параметр `Keep running when the window is closed` в `Settings` → `Host computer`.",
+      "Turn on `Keep running when the window is closed` in `Settings` → `Host computer`."
+    ],
+    [
+      "Подключённый сервис для отправки, например [[connectors|Slack или почта]].",
+      "A connected service for sending, such as [[connectors|Slack or email]]."
+    ]
+  ],
+  "when": [
+    [
+      "Вам нужен регулярный отчёт в один и тот же день недели.",
+      "You want a recurring summary on the same day every week."
+    ],
+    [
+      "Вы хотите проверять и править черновик до отправки команде.",
+      "You want to review and edit the draft before it goes to the team."
+    ],
+    [
+      "Нужно собирать итоги недели из подключённых чатов или почты.",
+      "You want weekly highlights gathered from connected chats or email."
+    ]
+  ],
+  "steps": [
+    {
+      "t": ["Попросите о задаче по расписанию", "Ask for a recurring task"],
+      "p": [
+        "Напишите в Main (главном чате) или проекте, когда готовить сводку. Например: «Каждую пятницу в 9:00 собирай дайджест недели и сначала показывай мне.»",
+        "Write in Main or a project when to prepare the summary. For example: “Every Friday at 9:00, put together the week’s digest and show it to me first.”"
+      ]
+    },
+    {
+      "t": ["Проверьте расписание в Activity", "Check the schedule in Activity"],
+      "p": [
+        "Откройте `Dashboard` → `Activity` и найдите блок `Scheduled` (запланированные). Убедитесь, что там появилась строка со временем следующего запуска.",
+        "Open `Dashboard` → `Activity` and scroll to `Scheduled`. Check that a new row appears there with the next run time."
+      ]
+    },
+    {
+      "t": ["Ответьте на карточку с вопросом", "Answer the question card"],
+      "p": [
+        "В пятницу Ouroboros пришлёт черновик и карточку с вопросом. Нажмите на вариант, и ответ сразу уйдёт. Или напишите свои правки и нажмите `Send my answer`.",
+        "On Friday, Ouroboros sends the draft and a question card. Click an option and your answer is sent at once. Or type your edits and click `Send my answer`."
+      ]
+    },
+    {
+      "t": ["Дождитесь отправки после ответа", "Ouroboros sends after your reply"],
+      "p": [
+        "Поскольку вы просили сначала показывать черновик, Ouroboros отправит дайджест команде только после вашего ответа. Следующий запуск пройдёт по расписанию независимо от того, ответили ли вы.",
+        "Because you asked to see the draft first, Ouroboros sends the digest after your reply. The next run follows the schedule whether you reply or not."
+      ]
+    }
+  ],
+  "know": [
+    [
+      "Если компьютер спал в назначенное время, после пробуждения выполнится только один пропущенный запуск.",
+      "If your computer was asleep at the scheduled time, Ouroboros runs only one overdue digest on wake."
+    ],
+    [
+      "Отключить или удалить будущие запуски можно кнопками `Disable` и `Delete` в блоке `Scheduled`.",
+      "You can stop future runs with `Disable` or `Delete` in `Scheduled`."
+    ],
+    [
+      "Карточка с вопросом ждёт ответа, даже если вы откроете чат позже.",
+      "A question card stays answerable even if you open the chat hours later."
+    ]
+  ],
+  "fix": [
+    {
+      "q": ["В пятницу в 9:00 дайджест не появился", "The digest did not appear on Friday at 9:00"],
+      "a": [
+        "Компьютер спал или программа была закрыта. Включите `Keep running when the window is closed` в `Settings` → `Host computer` и отключите сон.",
+        "The computer was asleep or Ouroboros was closed. Turn on `Keep running when the window is closed` in `Settings` → `Host computer` and prevent sleep."
+      ]
+    },
+    {
+      "q": ["Нужно изменить время или отменить дайджест", "You want to change the time or cancel the digest"],
+      "a": [
+        "Менять время в списке нельзя, но расписание можно остановить. Нажмите `Disable` или `Delete` в `Dashboard` → `Activity`, а новое время задайте в чате.",
+        "You cannot edit the time in the list, only pause or remove it. Click `Disable` or `Delete` in `Dashboard` → `Activity`, and ask for a new time in chat."
+      ]
+    }
+  ],
+  "rel": ["schedule", "main", "connectors", "ex-night"],
+  "keys": [
+    "крон, таймер, сводка, рассылка, автоотчёт, согласование, аппрув",
+    "cron, timer, summary, newsletter, digest automation, sign-off, cadence"
+  ]
+}

@@ -8,6 +8,7 @@ outbox transitions. Only the latter permits a payload write; a failed write or l
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import errno
 import json
 import os
@@ -17,10 +18,13 @@ import sqlite3
 import stat
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
+
+from ouroboros.store_access import acquisition_until
 
 from ..codex_receiver import inbox
 from . import codex, common as c, connect
@@ -107,15 +111,11 @@ def send(service: Any, corr_id: str, text: str, wait_sec: int, tool_deadline: fl
     detail = record.get("last_error") or {_PENDING: _OFFER_DETAIL, _ACK: _TAKEN_DETAIL}.get(status, _UNKNOWN_DETAIL)
     out = c.show_placement({"status": status, "detail": detail, "correlation_id": corr_id,
                             **c.turn_facts({**record, "status": status})}, c.missed_now(record))
-    if status == _PENDING:
-        out["guidance"] = "The original turn can still take this letter. Follow this reference; do not send it again."
-    elif status != _ACK:
-        out["guidance"] = ("Report the unconfirmed or missed correction now. Check this correlation_id in the sending "
-                           "room; never resend or switch transports.")
     if record.get("state") in (PENDING_SEND, WAITING):
         out["watched_until"] = record.get("expires_at")
-    elif record.get("carrier") == "inline":
-        # Only this worker observed the settled fact before returning. A lost worker leaves it due at lease end.
+    elif record.get("carrier") == "inline" and record.get("state") in (STEERED, FAILED):
+        # A take or a setup refusal ends here. An armed miss or lost ACK still owes the room its
+        # placement line after the lease, even if this worker loses its result on the way back.
         outbox.end_notice(f"peer-placement:{corr_id}")
     return out
 
@@ -272,6 +272,9 @@ class Inbox:
     def __init__(self, service: Any, live: threading.Event) -> None:
         self.service, self.live = service, live
         self.loop = asyncio.get_running_loop()
+        # Native turn checks must not queue behind watcher passes or occupy the sidecar's grant slots.
+        self.workers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="desktop-codex")
+        self.closed = False
         self.tasks: dict[str, asyncio.Task] = {}
         self.registration: _Socket | None = None
         self.registration_error = ""
@@ -279,11 +282,15 @@ class Inbox:
         self._presence: dict[bytes, tuple[str, float]] = {}
         self._rollout_checks: dict[str, tuple] = {}  # only the periodic watcher pass uses this cache
 
+    def _run(self, fn, *args, **kwargs):
+        context = contextvars.copy_context()
+        return self.loop.run_in_executor(self.workers, lambda: context.run(fn, *args, **kwargs))
+
     async def start(self) -> bool:
         """Attach the optional registration reader. False asks the existing watcher to retry a busy lock."""
         if not inbox.supported():
             return True
-        opening = self.loop.run_in_executor(None, self._open_registration)
+        opening = self._run(self._open_registration)
         try:
             self.registration = await asyncio.shield(opening)
         except connect.ConnectError:
@@ -354,13 +361,14 @@ class Inbox:
     def _live_epoch(self, epoch: str) -> bool:
         return bool(epoch and epoch == self.service.epoch and self.live.is_set())
 
-    def _permission(self, record: dict, epoch: str) -> str:
+    def _permission(self, record: dict, epoch: str, deadline: float) -> str:
         svc = self.service
         if (not self._live_epoch(epoch) or _left(record) <= 0
                 or (read_json(svc.state_dir / fence.AUTHORITY_FILE) or {}).get("epoch") != epoch):
             return "denied"
-        source = svc._source_state(record)
-        if source == "held":
+        with acquisition_until(deadline):
+            source = svc._source_state(record)
+        if source in ("held", "busy") or time.monotonic() >= deadline:
             return "deferred"
         return "granted" if not source and svc._skill_ok() and svc._host_ok() and self._live_epoch(epoch) else "denied"
 
@@ -383,9 +391,12 @@ class Inbox:
             if self.tasks.get(ref) is task:
                 self.tasks.pop(ref, None)
             if not task.cancelled() and (error := task.exception()) is not None:
-                self.service._log("warning", f"desktop agents: Codex offer stopped unexpectedly ({type(error).__name__})")
+                message = f"desktop agents: Codex offer stopped unexpectedly ({type(error).__name__})"
+                self._run(self.service._log, "warning", message)
             if not ready.done():
                 ready.set_result(_UNKNOWN)  # e.g. the run ended even before the coroutine started
+            if self.closed and not self.tasks:
+                self.workers.shutdown(wait=False)
 
         task.add_done_callback(done)
         offered = await asyncio.shield(ready)
@@ -412,7 +423,7 @@ class Inbox:
         if active is not True:
             return None, _ARM_CHANGED if active is False else _ARM_UNVERIFIED
         with connect.connection_lock(svc.state_dir), svc._grant_lock:
-            if (self._permission(record, epoch) != "granted" or not self._registered(address, epoch)
+            if (self._permission(record, epoch, deadline) != "granted" or not self._registered(address, epoch)
                     or not sock.open(svc.state_dir, address)):
                 return None, _ARM_STOPPED
             if not self._live_epoch(epoch) or not svc._host_ok():
@@ -431,7 +442,7 @@ class Inbox:
         if time.monotonic() >= deadline:
             return "deferred"
         if claim:
-            permission = self._permission(record, epoch)
+            permission = self._permission(record, epoch, deadline)
             if permission != "granted":
                 return permission
         # A content-free notice needs one native observation and the locked permission check. The actual
@@ -451,7 +462,7 @@ class Inbox:
             if (current.get("state") != WAITING or current.get("status") != _PENDING
                     or current.get("authority_epoch") != epoch):
                 return "denied"
-            permission = self._permission(current, epoch)
+            permission = self._permission(current, epoch, deadline)
             if permission != "granted":
                 return permission
             if time.monotonic() >= deadline or not _peer_waiting(peer):
@@ -468,38 +479,38 @@ class Inbox:
         # Recheck native placement and controls after any waits on the locks, without holding either lock across
         # the rollout read. A claim that no longer qualifies never attempts a payload write.
         if (time.monotonic() < deadline and codex.active_offer_turn(record) is True
-                and self._permission(current, epoch) == "granted"):
+                and self._permission(current, epoch, deadline) == "granted"):
             return "granted"
         return "withdrawn"
 
     async def _latest_host_ok(self) -> bool:
         """Recheck Panic at the payload boundary, using the same fast absence proof as the watcher."""
         quiet = self.service.panic_quiet
-        return bool(quiet and quiet() is True) or await asyncio.to_thread(self.service._host_ok)
+        return bool(quiet and quiet() is True) or await self._run(self.service._host_ok)
 
     async def _serve(self, ref: str, epoch: str, digest: str, frame: bytes, ready: asyncio.Future) -> None:
         sock = _Socket()
         try:
             try:
-                armed, detail = await asyncio.to_thread(self._arm, sock, ref, epoch, digest)
+                armed, detail = await self._run(self._arm, sock, ref, epoch, digest)
             except _IO_FAILURES:
                 armed = None
                 detail = "The local offer could not be set up. Nothing was sent or queued."
             if not armed:
-                await asyncio.to_thread(sock.close)
-                ended = await asyncio.to_thread(_refuse_setup, self.service, ref, digest, detail)
+                await self._run(sock.close)
+                ended = await self._run(_refuse_setup, self.service, ref, digest, detail)
                 ready.set_result(_MISS if ended else _UNKNOWN)
                 return
             ready.set_result(_PENDING)
             try:
                 outcome, reason = await self._receive(sock.listener, armed, epoch, frame)
-                await asyncio.to_thread(sock.close)  # drop the locator before the receipt permits another offer
-                await asyncio.to_thread(_settle, self.service, ref, epoch, outcome, reason)
+                await self._run(sock.close)  # drop the locator before the receipt permits another offer
+                await self._run(_settle, self.service, ref, epoch, outcome, reason)
             except _IO_FAILURES:
-                await asyncio.to_thread(sock.close)
-                await asyncio.to_thread(_settle, self.service, ref, epoch, "withdraw", _MISS_DETAIL)
+                await self._run(sock.close)
+                await self._run(_settle, self.service, ref, epoch, "withdraw", _MISS_DETAIL)
         finally:
-            await asyncio.to_thread(sock.close)
+            await self._run(sock.close)
 
     async def _receive(self, listener: socket.socket, record: dict, epoch: str, frame: bytes) -> tuple[str, str]:
         address = [record["session_id"], record["pre_send_watermark"]["steer_turn_id"]]
@@ -537,7 +548,7 @@ class Inbox:
                 except _IO_FAILURES:
                     continue  # invalid control bytes cannot consume the offer
                 try:
-                    grant = await asyncio.to_thread(self._authorize, record, epoch, peer, claim=read, deadline=write_by)
+                    grant = await self._run(self._authorize, record, epoch, peer, claim=read, deadline=write_by)
                 except _IO_FAILURES:
                     if read:
                         return "withdraw", _MISS_DETAIL  # reconcile the actual claim phase; never try it again
@@ -637,7 +648,7 @@ class Inbox:
             self.loop.call_soon_threadsafe(self._cancel, ref)
 
     def _cancel(self, ref: str) -> None:
-        if task := self.tasks.pop(ref, None):
+        if task := self.tasks.get(ref):
             task.cancel()
 
     def close(self) -> None:
@@ -648,5 +659,8 @@ class Inbox:
             self.registration = None
         with self._presence_lock:
             self._presence.clear()
+        self.closed = True
         for ref in tuple(self.tasks):
             self._cancel(ref)
+        if not self.tasks:  # otherwise the last offer still needs its worker to close the socket
+            self.workers.shutdown(wait=False)

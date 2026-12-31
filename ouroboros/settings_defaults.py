@@ -1,4 +1,4 @@
-"""Ouroboros — the settings vocabulary.
+"""Lists every setting with the value of a new installation, and the retired settings.
 
 What settings exist, the values a fresh install ships, which keys a release has
 retired, and which keys never travel between disk and the environment. Data and
@@ -92,6 +92,8 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     # PEM file with CA certificates ADDED to the default trust bundle for every
     # first-party provider call and HTTPS MCP connection (net_transport); "" = defaults only.
     "OUROBOROS_EXTRA_CA_BUNDLE": "",
+    # Claude Code as a model source of the engine Ouroboros starts (claudexor_model_source.py; a flag).
+    "OUROBOROS_CLAUDE_MODEL_SOURCE": "false",
     "ANTHROPIC_API_KEY": "",
     "MINIMAX_API_KEY": "",
     "MINIMAX_REGION": "",
@@ -130,6 +132,8 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     # Blank follows Main / is Default. Never a role's key: no role's model, account, window or tier moves with them.
     "OUROBOROS_MAIN_CHAT_MODEL": "",
     "OUROBOROS_MAIN_CHAT_PROCESSING": "",
+    "OUROBOROS_MAIN_CHAT_RULES": False,
+    "OUROBOROS_MODEL_ROUTING": None,
     # Worker lanes; empty means "use OUROBOROS_MODEL" (one model by default, per-lane
     # override optional). HEAVY = mutative first-level subagents; LIGHT = auto/deep bulk.
     "OUROBOROS_MODEL_HEAVY": OPENROUTER_DEFAULTS["heavy"],
@@ -161,6 +165,13 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     # per-subsystem keys are migrated to this on settings load.
     "OUROBOROS_GC_RETENTION_DAYS": 7,
     "TOTAL_BUDGET": 200.0,
+    # A sum for each month, "unlimited" while no month rules; while one does it takes the place of TOTAL_BUDGET. The
+    # save that sets it writes the three beside it (``settings_setup_contract.MonthlyBudget``): the zone its months turn
+    # in, since when it rules and when it was last raised.
+    "OUROBOROS_MONTHLY_BUDGET_USD": "unlimited",
+    "OUROBOROS_BUDGET_TIMEZONE": "",
+    "OUROBOROS_MONTHLY_BUDGET_SINCE": "",
+    "OUROBOROS_MONTHLY_BUDGET_RAISED_AT": "",
     "OUROBOROS_PER_TASK_COST_USD": 50.0,
     # cloud.ru catalog prices are RUB per 1M while the budget is USD. No implicit
     # exchange rate: the owner must explicitly configure the divisor.
@@ -218,10 +229,11 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     "OUROBOROS_SUPERVISOR_LIVENESS_DEADLINE_SEC": SUPERVISOR_LIVENESS_DEADLINE_DEFAULT_SEC,
     "OUROBOROS_TOOL_TIMEOUT_SEC": 600,
     "OUROBOROS_VISION_CAPTION_TIMEOUT_SEC": 90,
-    # Consciousness: MIN/MAX bound the wake-up interval the MODEL picks (set_next_wakeup); autonomy is what a
-    # wake may do; DAILY_USD is its rolling-24h spend ceiling (0 = may not spend), MAX_TASKS its concurrent roots (0 = none).
+    # Consciousness: MIN/MAX bound the wake-up interval the MODEL picks (set_next_wakeup), MAX only when the owner gave
+    # one (settings_scales.WAKE_MAX_KEY); autonomy is what a wake may do; DAILY_USD is its rolling-24h spend ceiling
+    # (0 = may not spend), MAX_TASKS its concurrent roots (0 = none).
     "OUROBOROS_BG_WAKEUP_MIN": 900,
-    "OUROBOROS_BG_WAKEUP_MAX": 14400,
+    "OUROBOROS_BG_WAKEUP_MAX": "",
     "OUROBOROS_CONSCIOUSNESS_AUTONOMY": "act",
     "OUROBOROS_CONSCIOUSNESS_DAILY_USD": 15.0,
     "OUROBOROS_CONSCIOUSNESS_MAX_TASKS": 2,
@@ -238,8 +250,9 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     "OUROBOROS_WEBSEARCH_MODEL": "",
     # web_search backend pin: auto (default OpenAI-first cascade) | ddgs (pure
     # retrieval, no second LLM — for fixed-model runs) | openai | openrouter | anthropic
-    # | deepseek (DeepSeek's Search API; explicit only, never in auto).
+    # | deepseek (DeepSeek's Search API) | plugin:<skill> (search_sources); the last two explicit only, never in auto.
     "OUROBOROS_WEBSEARCH_BACKEND": "auto",
+    "OUROBOROS_WEBSEARCH_APPROVAL": None,
     # Main-loop OpenRouter server web-search tool. Off by default: provider-
     # specific capability, not a core provider-independence requirement.
     "OUROBOROS_MAIN_WEB_SEARCH": "off",
@@ -260,13 +273,14 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     "OUROBOROS_SUBAGENTS": "",
     "OUROBOROS_SUBAGENTS_MODE": "auto",
     # INSTALL-TIME facts: the agent-preset generation this install received, and WHEN onboarding last completed
-    # and by which client attempt (recorded on EVERY completion), and "on" when its Consciousness switch was left on
-    # (a first state is born with it). Endpoint-authored and disk-only — see ENDPOINT_AUTHORED_SETTINGS.
+    # and by which client attempt (recorded on EVERY completion), "on" when its Consciousness switch was left on and
+    # the page its Start was pressed on (a first state is born with both). Endpoint-authored and disk-only — see ENDPOINT_AUTHORED_SETTINGS.
     "OUROBOROS_SUBSCRIPTION_PRESET_VERSION": "",
     "OUROBOROS_SUBAGENT_PRESET_RECEIPT": "",
     "OUROBOROS_ONBOARDING_COMPLETED_AT": "",
     "OUROBOROS_ONBOARDING_ATTEMPT_ID": "",
     "OUROBOROS_ONBOARDING_CONSCIOUSNESS": "",
+    "OUROBOROS_ONBOARDING_SURFACE": "",
     "OUROBOROS_ONBOARDING_RESET_STARTERS": "",  # the first completed setup's choice, bound to its Reset
     # Auto-grant manifest requests when recording acceptance through a grant-issuing lifecycle action.
     "OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS": "true",
@@ -585,17 +599,23 @@ _DISK_AUTHORED_SETTINGS = ("OUROBOROS_CONTEXT_MODE", "OUROBOROS_CONTEXT_MODE_AUT
                           "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE", "OUROBOROS_SAFETY_OWNER_RULES",
                           "OUROBOROS_MODEL_SAFETY", "OUROBOROS_MODEL_SAFETY_RECHECK",
                           "OUROBOROS_MODEL_SAFETY_RECHECK_ACCOUNT", "OUROBOROS_MODEL_SAFETY_RECHECK_PROCESSING",
-                          "OUROBOROS_DESKTOP_KEEP_RUNNING")
+                          "OUROBOROS_DESKTOP_KEEP_RUNNING", "OUROBOROS_MONTHLY_BUDGET_USD")
 
 # ENDPOINT-AUTHORED, DISK-ONLY: install-time facts POST /api/onboarding/complete alone writes, and the Main chat's own
-# model and tier, which its composer's writers alone save. The ratchets above are
+# model and tier (composer), plus the routing profile (model-routing) and the skill search recipients the owner
+# confirmed as they saved the Source (search_sources). The ratchets above are
 # disk-authored yet DO project once the file carries them; these never leave disk in EITHER direction — an env timestamp alone closed the onboarding window on a fresh install, and an env marker was then persisted by a save.
-# Each trusted engine's silent period is one too: its own endpoint alone writes it (remote_session_policy).
+# Each trusted engine's silent period is one too: its own endpoint alone writes it (remote_session_policy). So are the
+# three facts of a monthly sum: the save of the sum writes them (owner_settings.settle_month), a posted value is ignored.
 ENDPOINT_AUTHORED_SETTINGS = frozenset({"OUROBOROS_SUBSCRIPTION_PRESET_VERSION", "OUROBOROS_SUBAGENT_PRESET_RECEIPT",
                                         "OUROBOROS_ONBOARDING_COMPLETED_AT", "OUROBOROS_ONBOARDING_ATTEMPT_ID",
-                                        "OUROBOROS_ONBOARDING_CONSCIOUSNESS", "OUROBOROS_ONBOARDING_RESET_STARTERS",
+                                        "OUROBOROS_ONBOARDING_CONSCIOUSNESS", "OUROBOROS_ONBOARDING_SURFACE",
+                                        "OUROBOROS_ONBOARDING_RESET_STARTERS",
                                         "OUROBOROS_MAIN_CHAT_MODEL", "OUROBOROS_MAIN_CHAT_PROCESSING",
-                                        "OUROBOROS_ENGINE_SILENT_PERIODS"})
+                                        "OUROBOROS_MAIN_CHAT_RULES", "OUROBOROS_MODEL_ROUTING",
+                                        "OUROBOROS_WEBSEARCH_APPROVAL", "OUROBOROS_ENGINE_SILENT_PERIODS",
+                                        "OUROBOROS_BUDGET_TIMEZONE", "OUROBOROS_MONTHLY_BUDGET_SINCE",
+                                        "OUROBOROS_MONTHLY_BUDGET_RAISED_AT"})
 # ENDPOINT-WRITTEN, PROJECTED: one endpoint owns the write (the generic save skips the key and names the writer in
 # `ignored_keys`, so a language change always creates the memory header, fires the hooks and broadcasts), yet the value
 # projects to the environment like any setting: a restart, the worker and the Telegram bridge read it (the disk-only set above lost it).
@@ -633,6 +653,9 @@ SETTINGS_KEYS_NOT_EXPORTED_TO_ENV = frozenset({
     # copied: the desktop launcher keeps its environment across Restart, so clearing a saved directory or
     # `none` would come back from that stale copy. The environment stays an operator's input for an ABSENT key.
     "OUROBOROS_UI_DIR",
+    # No money gate reads a month from an environment (``settings_setup_contract._saved_limits``), and an installation of
+    # its own started from here would show a limit that none of its gates knows.
+    "OUROBOROS_MONTHLY_BUDGET_USD",
 }) | ENDPOINT_AUTHORED_SETTINGS  # disk-only in BOTH directions (never read from env, never exported to it)
 
 GITHUB_LOCAL_REVISION = "_github_local_revision"  # a new decision even when automatic pushes are already off
@@ -664,7 +687,7 @@ def store_explicit_blanks(document: dict, choices: set[str]) -> None:
 # carries every key the read produced, so it must not author an absent key with the value the environment
 # or the default gave it: one unrelated Settings save would otherwise freeze the operator's choice on disk.
 SAVED_CHOICE_SETTINGS = frozenset({"GITHUB_REPO", "OUROBOROS_UI_DIR", "OUROBOROS_MAX_WORKERS", "OUROBOROS_MODEL_MAX_CONCURRENCY",
-                                   "OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT"})
+                                   "OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT", "OUROBOROS_BG_WAKEUP_MAX"})
 
 
 def legacy_github_blank(document: dict) -> bool:

@@ -76,13 +76,14 @@ class UiI18nResponse(TypedDict):
     ok: NotRequired[bool]
     language: str  # BCP-47 tag; "" = not chosen (English source renders)
     chosen: bool
-    english: bool  # not chosen or chosen English: entries are empty by construction
+    english: bool  # not chosen or chosen English: entries hold the owner's own pins alone, usually none
     revision: int
     profile: UiI18nProfile | None
     plural_select: dict[str, Any] | None  # {"map": {"0": "other", ...}, "period": int|None}, written by the browser
     plural_categories: list[str] | None
     entries: dict[str, UiI18nEntry]
     stats: UiI18nStats
+    cleaned: dict[str, Any] | None  # {"at", "removed", "revision"}: values left a dictionary made by 7.14.8 or earlier; removed > 0: an earlier export may hold them
     updated_at: str
     memory_error: str  # nonempty when the stored file is malformed (English fallback in effect)
     languages: list[UiI18nLanguageSummary]

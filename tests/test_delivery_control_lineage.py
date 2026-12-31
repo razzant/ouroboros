@@ -242,12 +242,12 @@ def test_provider_terminal_incomplete_control_resolves_before_fallback(
     if replacement is not None:
         assert text == replacement
         assert published is not retained
-        assert "STALE-EVIDENCE NOTICE" not in text
+        assert "may be out of date" not in str(usage.get("terminal_host_notice"))
         assert returned_trace["delivery_candidate"]["evidence_current"] is True
         assert returned_trace["forced_finalization"]["source"] == "model"
     else:
         assert text.startswith(retained.full_text)
-        assert "STALE-EVIDENCE NOTICE — RESUME REQUIRED (host)" in usage["terminal_host_notice"]
+        assert "may be out of date" in usage["terminal_host_notice"]
         assert published.acceptance_binding["stale_evidence"] is True
         assert returned_trace["delivery_candidate"]["evidence_current"] is False
 
@@ -448,7 +448,7 @@ def test_provider_terminal_incomplete_equal_text_replace_is_fresh(
 
     published = registry._ctx._delivery_candidate
     assert text == retained.full_text
-    assert "STALE-EVIDENCE NOTICE" not in text
+    assert "may be out of date" not in str(_usage.get("terminal_host_notice"))
     assert published is not retained
     assert published.evidence_revision > retained.evidence_revision
     assert returned_trace["delivery_candidate"]["evidence_current"] is True
@@ -560,7 +560,7 @@ def test_forced_historical_keep_after_late_owner_directive_stays_stale(
     published = registry._ctx._delivery_candidate
     assert calls == 2
     assert text.startswith(retained.full_text)
-    assert "STALE-EVIDENCE NOTICE — RESUME REQUIRED (host)" in _usage["terminal_host_notice"]
+    assert "may be out of date" in _usage["terminal_host_notice"]
     assert published.evidence_revision == retained.evidence_revision
     assert published.owner_source_sha256 == retained.owner_source_sha256
     assert published.acceptance_binding["stale_evidence"] is True
@@ -607,7 +607,7 @@ def test_forced_armed_retained_control_after_evidence_change_stays_stale(
 
     published = registry._ctx._delivery_candidate
     assert text.startswith(retained.full_text)
-    assert "STALE-EVIDENCE NOTICE — RESUME REQUIRED (host)" in _usage["terminal_host_notice"]
+    assert "may be out of date" in _usage["terminal_host_notice"]
     assert published.evidence_revision == retained.evidence_revision
     assert published.acceptance_binding["stale_evidence"] is True
     assert published.degraded_reason == expected_degraded_reason
@@ -641,7 +641,7 @@ def test_forced_equal_text_replace_after_evidence_change_is_fresh(tmp_path, monk
 
     published = registry._ctx._delivery_candidate
     assert text == old.full_text
-    assert "STALE-EVIDENCE NOTICE" not in text
+    assert "may be out of date" not in str(_usage.get("terminal_host_notice"))
     assert published is not old
     assert published.evidence_revision > old.evidence_revision
     assert "stale_evidence" not in published.acceptance_binding

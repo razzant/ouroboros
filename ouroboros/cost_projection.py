@@ -657,7 +657,7 @@ def cost_display(source: Optional[Mapping[str, Any]], *, decimals: int = 2) -> s
     unavailable)``, ``unknown (not settled yet)`` (its calls are still open),
     ``unknown (no price recorded for its calls)`` (the ledger read, its rows carry
     no price, e.g. subscription work), ``unknown (a delegated run closed without a
-    cost record)``, unknown diagnostic cost of a closed start, ``unknown (no usage recorded)`` (an intact, closed scope without
+    cost record)``, unknown cost of a closed start, ``unknown (no usage recorded)`` (an intact, closed scope without
     any row: the card's absent money line, never ``$0.00``), else ``unknown (accounting
     unavailable or not settled)``. ``Tracked: $1.23 (total unknown)`` preserves a
     known subtotal when unpriced work prevents a total or an upper bound.
@@ -680,7 +680,7 @@ def cost_display(source: Optional[Mapping[str, Any]], *, decimals: int = 2) -> s
         if carrier.get("has_rows"):
             return "unknown (no price recorded for its calls)"  # a readable ledger, rows without a price
         if custody.get("closed_unpriced_invocation_ids"):
-            return "unknown (diagnostic cost of a closed delegated start)"
+            return "unknown (cost of a closed delegated start)"
         if carrier.get("has_rows") is False:
             return ("unknown (a delegated run closed without a cost record)" if carrier.get("has_unpriced")
                     else "unknown (no usage recorded)")

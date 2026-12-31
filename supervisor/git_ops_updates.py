@@ -30,6 +30,7 @@ from ouroboros.git_observation import local_git_objects
 from ouroboros.git_selection import (
     BOOT_CHECKOUT_TIMEOUT_SEC, SOURCE_BOOTSTRAP_PENDING, BootCheckoutUnverified, checkout_for_boot,
 )
+from ouroboros.launch_roots import packaged_body, packaged_commit
 
 
 def _go():
@@ -58,7 +59,12 @@ FOREIGN_COLAB_CHECKOUT = ("Managed update belongs to another Colab checkout. Ret
 
 
 def local_boot_checkout(repo: pathlib.Path, *, deadline: float | None = None, require_head: bool = False) -> bool:
-    """Observe the checkout with the same Git and environment the supervisor uses."""
+    """Observe the checkout with the same Git and environment the supervisor uses. An installed package has none: every
+    door that asks refuses in its owner's words, and no repository is created or looked for around its folder."""
+    if packaged_body(repo):
+        from ouroboros.deployment_policy import body_status
+
+        raise BootCheckoutUnverified(body_status())
     deadline = min(monotonic() + BOOT_CHECKOUT_TIMEOUT_SEC, deadline if deadline is not None else float("inf"))
     def capture(args):
         remaining = deadline - monotonic()
@@ -608,6 +614,10 @@ def _compute_managed_update_status(*, fetch: bool, git_deadline: float | None = 
     from ouroboros.update_channels import get_update_channel
     from supervisor.git_ops_reset import _foreign
 
+    if packaged_body(_go().current_repo_dir()):  # its installer updates it: no feed to compare with, no channel to name
+        sha = packaged_commit(_go().current_repo_dir())
+        return {**_initial_status(managed=False, remote_name="", remote_branch="", branch_ref="", update_channel="",
+                                  fetch=False), "current_sha": sha, "current_short_sha": sha[:8]}
     update_channel = get_update_channel()
     remote_name, remote_branch, branch_ref = _go()._managed_update_target(update_channel)
     # Decided first (#4696): another checkout over the launch's data root gets no remote repair, fetch, target or

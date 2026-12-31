@@ -1,4 +1,7 @@
-"""Delegated invocation identity and the canonical first-request projection.
+"""Reads one saved start of a delegated run: who made it, its request body, runs and decisions, and names what is
+missing.
+
+Delegated invocation identity and the canonical first-request projection.
 
 The custody facade re-exports these readers; the chain oracle stays independent
 of the store reducer so imports and live publication can be compared directly.
@@ -29,6 +32,10 @@ QUEUED_WITHOUT_RUN_ID = "queued_without_run_id"  # an entered start returned bef
 # A newly selected review Continue's START is recorded ``unsent``; START_HANDOFF, written right before its first
 # transport call, moves it to ``entered`` and never back. No ``handoff`` (any other start, an older row) is unknown.
 HANDOFF_UNSENT, HANDOFF_ENTERED = "unsent", "entered"
+# A later START_REQUESTED of the same start is a replay's, durable before that replay may be sent
+# (``delegate_unsent_start.unsent_admits``). An older body's sweep recorded only what became of its own, and of some sends
+# only the engine tells: it says that it accepted the start (``replay_outcome``).
+REPLAYED = "replay_requested"
 # A START that creates only through its engine's start claim records ``MODE``; the claim it saved before that create
 # (ENGINE_CLAIM, first one only, while pending) is ``CLAIM`` (``delegate_engine_claims``).
 MODE, CLAIM = "settles_by_claim", "engine_claim"
@@ -45,6 +52,36 @@ def start_is_unsent(record: Mapping[str, Any]) -> bool:
     """Handoff proof on an already-read START; callers establish its identity."""
     return ((record.get("state"), record.get("handoff")) == ("pending", HANDOFF_UNSENT)
             and record.get(CLAIM) is None and not record.get("run_id"))
+
+
+NOTHING_RAN = "This reviewer's start closed without a run."  # any definite end without a receipt
+
+
+def never_entered(record: Mapping[str, Any]) -> bool:
+    """A reserved START no sender entered, whether it still waits or was given up since: nothing of it was ever sent."""
+    return (record.get("handoff") == HANDOFF_UNSENT and record.get("state") in {"pending", "failed_definite"}
+            and RECEIPT not in record and not record.get("run_id"))
+
+
+def sealed_later(record: Mapping[str, Any]) -> bool:
+    """The engine refused a claim issued only after this start's plain create (``delegate_accepted.decide_unclaimed``):
+    nothing of the start was alive then, and a request of it still on its way is refused, but that it never ran is not
+    proven."""
+    return (record.get(RECEIPT) or {}).get("status") == "refused" and MODE not in record and CLAIM not in record
+
+
+def replay_outcome(event: Mapping[str, Any]) -> bool:
+    """A sweep sent this start again and its answer proved nothing, or the engine said that it had accepted an old start whose
+    run is not bound (``delegate_unsent_start``; a review's own lookup keeps only the reason, for its panel's rules): a run
+    may be at work, in whichever store was asked. Before 7.10.2 a sweep took the refusal of its replay for the start's
+    definite end and said so in two rows, either of which may be the only one that was kept."""
+    from ouroboros.delegate_custody import RECONCILED, START_FAILED, START_LOOKED_UP
+
+    kind, reason = event.get("type"), str(event.get("reason") or "")
+    return (kind == START_FAILED and reason.startswith("recovery_refused_")
+            or kind == RECONCILED and (event.get("action") in ("recovery_unreachable", "recovery_pending", "invocation_retired")
+                                       or reason == "start_refusal_unproven")
+            or kind == START_LOOKED_UP and bool(event.get("claim_resolution") or event.get("accepted_start_lookup")))
 
 
 def operation_key(operation_id: str, slot_id: str) -> str:
@@ -74,7 +111,9 @@ def advance(record: dict, event: dict, ordinal: int) -> dict:
     record = dict(record or {"state": "pending", "run_id": ""})
     kind = event.get("type")
     record = _handoff(record, event)
-    if kind == START_REQUESTED and not record.get("request"):
+    if record.get("request") and (kind == START_REQUESTED or replay_outcome(event)):
+        record[REPLAYED] = True
+    elif kind == START_REQUESTED:
         record.update(request=dict(event), request_ordinal=ordinal)
         if event.get(MODE) is True:
             record[CLAIM] = None  # explicit: a newly admitted claim-mode request has not saved a claim
@@ -92,7 +131,8 @@ def advance(record: dict, event: dict, ordinal: int) -> dict:
         record.update(state="started", run_id=str(event.get("run_id") or ""), started_ordinal=ordinal)
         if event.get("accepted_start_state") and not record.get("accepted_start_state"):  # the first binding read's
             record["accepted_start_state"] = str(event["accepted_start_state"])
-    elif kind in (START_UNSENT, START_FAILED) and event.get("definite") is True and record["state"] != "started":
+    # Not an ``elif``: an older sweep's definite refusal of its replay marks the start and still ends it.
+    if kind in (START_UNSENT, START_FAILED) and event.get("definite") is True and record["state"] != "started":
         if not (kind == START_FAILED and event.get("pre_admission_rejected") is True
                 and (record["state"] != "pending" or not record.get("request") or record.get("resume_decisions"))):
             record["state"] = "failed_definite"
@@ -173,8 +213,8 @@ def reduce_event(txn, event: dict, ordinal: int) -> Optional[dict]:
         key = operation_key(str(event.get("operation_id") or ""), str(event.get("slot_id") or ""))
         if txn.get_row(OPERATIONS, key) is None:
             txn.put_row(OPERATIONS, key, {"invocation_id": iid, "request_ordinal": ordinal})
-    if not iid or kind not in (START_REQUESTED, STARTED, START_FAILED, START_UNSENT, START_RISK_ACCEPTED, START_HANDOFF,
-                               ENGINE_CLAIM, ENGINE_CLAIM_OBSERVED, ENGINE_CLAIM_RETURNED):
+    if not iid or not (kind in (START_REQUESTED, STARTED, START_FAILED, START_UNSENT, START_RISK_ACCEPTED, START_HANDOFF,
+                                ENGINE_CLAIM, ENGINE_CLAIM_OBSERVED, ENGINE_CLAIM_RETURNED) or replay_outcome(event)):
         return None
     record = txn.get_row(INVOCATIONS, iid)
     if record is None:

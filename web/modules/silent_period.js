@@ -1,5 +1,5 @@
 /** The silence interval of a computer, and what it means for one running session there (docs/DESIGN.md §5 "Room work
- * status" › "A session on another computer"; Settings › a computer's page).
+ * status" › "A session on another computer"; Settings › Claudexor engines › a computer's page).
  *
  * - The owner chooses it per trusted computer BEFORE a session starts: how long a session there may keep running, and
  *   costing, after this Mac stops answering, and after a Panic or a Stop that is not confirmed. It applies to new
@@ -273,7 +273,7 @@ const choiceLabel = (sec) => (sec === SILENT_PERIOD_DEFAULT_SEC ? `${periodLabel
 
 const saveMayLand = (choices) => choices.length === 1
     ? fmt('The {interval} save timed out and may still take effect after a read. Reopen this page to check the interval before relying on it.',
-        { interval: periodLabel(choices[0]) })
+        { interval: { own: periodLabel(choices[0]) } })
     : tx('A timed-out save may still take effect after a read. Reopen this page to check the interval before relying on it.');
 
 /**
@@ -449,10 +449,10 @@ function outcomeOf(write) {
     const status = Number(error?.status);
     return status === 409 && body.code === 'settings_changed_elsewhere' ? 'changed'
         : status === 503 && body.code === 'settings_save_timeout' && body.saved === null ? 'timeout'
-        : body.saved === false || localWriteRefusal(error) ? { refused: errorWords(error, { authored: true }) } : 'unknown';
+        : body.saved === false || localWriteRefusal(error) ? { refused: errorWords(error, { authored: 'server' }) } : 'unknown';
 }
 
 /** If only the page is cut off, the Mac may still be renewing. */
 const stripPriceWords = (label, value) => [silentPriceWords(label),
-    SILENT_PERIODS.includes(value) ? '' : fmt('It is {interval} now.', { interval: periodLabel(value) }),
+    SILENT_PERIODS.includes(value) ? '' : fmt('It is {interval} now.', { interval: { own: periodLabel(value) } }),
     fmt('If only this page loses its connection, {mac} may still renew permission.', { mac: MAC_NAME })].filter(Boolean).join(' ');

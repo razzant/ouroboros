@@ -13,25 +13,29 @@ import hashlib
 import json
 import pathlib
 
-from ouroboros.tools import core, core_artifacts, core_file_tools, core_task_mail
+from ouroboros.contracts.skill_payload_policy import is_skill_control_plane_path
+from ouroboros.delegate_reply import REPLY_TO_SCHEMA
+from ouroboros.link_actions import _MAX_LINK_ACTIONS, LinkActionsValidationError, validate_link_actions
+from ouroboros.test_selection import direct_imports
+from ouroboros.tools import cards, core, core_artifacts, core_file_tools, core_secret_paths, core_task_mail, edit_ops
 from ouroboros.tools.registry import ToolContext
+from ouroboros.tools.registry_core import ToolRegistry
+from ouroboros.tools.tool_result import ToolResult
+from tests._file_tools import repo_list, repo_read
 
 
-REPO = pathlib.Path(__file__).parents[1]
-TOOLS = REPO / "ouroboros" / "tools"
+# The facade's leaves. ``edit_ops`` supplies it too, but registers tools of its own, so it is not one of them.
+_LEAVES = (core_file_tools, core_artifacts, core_task_mail, cards, core_secret_paths)
 
 _MOVED_NAMES = frozenset({
     "_ListingFailure",
     "_MAX_DOCUMENT_FILE_BYTES",
     "_MAX_PHOTO_FILE_BYTES",
     "_MAX_VIDEO_FILE_BYTES",
-    "_MEMORY_AT_DRIVE_MEMORY",
     "_SKILL_OWNER_STATE_FILENAMES",
     "_access_or_block",
     "_coerce_line_window",
     "_coerce_start_char",
-    "_data_list",
-    "_data_read",
     "_detect_document_mime",
     "_detect_image_mime",
     "_detect_video_mime",
@@ -41,12 +45,9 @@ _MOVED_NAMES = frozenset({
     "_list_dir",
     "_list_files",
     "_list_user_files_dir",
-    "_normalize_data_read_path",
     "_profile_roots_hint",
     "_read_file",
     "_render_line_slice",
-    "_repo_list",
-    "_repo_read",
     "_root_display_path",
     "_send_file",
     "_send_photo",
@@ -55,24 +56,40 @@ _MOVED_NAMES = frozenset({
 
 
 def test_core_leaves_are_non_catalog_owners_without_core_backedges():
-    for module in (core_file_tools, core_artifacts, core_task_mail):
+    # The leaves are read by the reader that also selects tests. Statements written by hand come first: if it stopped
+    # seeing one of these forms, a leaf could import its facade that way and pass below.
+    leaf = "ouroboros/tools/cards.py"
+    for source in (
+        "import ouroboros.tools.core",
+        "import json, ouroboros.tools.core as facade, os",
+        "from ouroboros.tools.core import get_tools",
+        "from ..tools import core",
+        "from ouroboros.tools import cards, core as facade, registry",
+        "def late():\n    from . import cards, core as facade, registry",
+        "if TYPE_CHECKING:\n    from .core import ToolEntry as Entry",
+    ):
+        assert core.__name__ in direct_imports(source, leaf), source
+    neighbour = "from . import core_artifacts as core"
+    assert core.__name__ not in direct_imports(neighbour, leaf), neighbour
+    for module in _LEAVES:
         source_path = pathlib.Path(module.__file__)
-        tree = ast.parse(source_path.read_text(encoding="utf-8"))
+        text = source_path.read_text(encoding="utf-8")
+        tree = ast.parse(text)
         assert not any(
             isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
             and node.name == "get_tools"
             for node in tree.body
         )
-        assert not any(
-            isinstance(node, ast.ImportFrom)
-            and node.module == "ouroboros.tools.core"
-            for node in ast.walk(tree)
-        )
-        assert not any(
-            isinstance(node, ast.Import)
-            and any(alias.name == "ouroboros.tools.core" for alias in node.names)
-            for node in ast.walk(tree)
-        )
+        # The registry takes whatever a discovered module offers under this name, however it was bound.
+        assert not hasattr(module, "get_tools"), f"{module.__name__} would register tools of its own"
+        assert core.__name__ not in direct_imports(text, module.__name__.replace(".", "/") + ".py"), (
+            f"{module.__name__} imports its facade")
+
+
+def _canonical(value):
+    """``value`` as compact canonical JSON. Schemas equal in Python can still differ there (``True == 1``), while
+    a tuple and a list are the same array."""
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
 
 def test_core_catalog_schema_bytes_and_handler_owners_are_stable():
@@ -91,12 +108,29 @@ def test_core_catalog_schema_bytes_and_handler_owners_are_stable():
         "escalate",
         "forward_to_worker",
     )
-    schema_bytes = json.dumps(
-        [entry.schema for entry in entries],
-        sort_keys=True,
-        ensure_ascii=False,
-        separators=(",", ":"),
-    ).encode()
+    # The parts that other modules supply stand in the entries as their suppliers hold them now. A copy kept in the
+    # assembly would leave the digest below green while its supplier moves on.
+    schemas = {entry.name: entry.schema for entry in entries}
+    fields = {name: schema["parameters"]["properties"] for name, schema in schemas.items()}
+    assert _canonical(schemas["show_card"]) == _canonical(cards.SHOW_CARD_TOOL_SCHEMA)
+    assert _canonical(schemas["escalate"]) == _canonical(core_artifacts.ESCALATE_TOOL_SCHEMA)
+    assert _canonical(fields["escalate"]["reply_to"]) == _canonical(REPLY_TO_SCHEMA)
+    assert _canonical(fields["forward_to_worker"]["reply_to"]) == _canonical(REPLY_TO_SCHEMA)
+    assert fields["send_links"]["links"]["maxItems"] == _MAX_LINK_ACTIONS
+    assert {name: own["root"]["description"] for name, own in fields.items() if "root" in own} == {
+        "read_file": edit_ops._FILE_ROOT_DESCRIPTION,
+        "list_files": edit_ops._FILE_ROOT_REF,
+        "write_file": edit_ops._FILE_ROOT_REF,
+        "edit_text": edit_ops._FILE_ROOT_REF,
+        "search_code": edit_ops._FILE_ROOT_REF,
+    }
+    # edit_text takes the item that edit_batch publishes, less the path, which the call itself names.
+    batch = next(entry.schema for entry in edit_ops.get_tools() if entry.name == "edit_batch")
+    published, taken = batch["parameters"]["properties"]["edits"]["items"], fields["edit_text"]["edits"]["items"]
+    assert _canonical(taken["properties"]) == _canonical(
+        {name: field for name, field in published["properties"].items() if name != "path"})
+    assert _canonical(taken["required"]) == _canonical([name for name in published["required"] if name != "path"])
+    schema_bytes = _canonical([entry.schema for entry in entries]).encode()
     # Rolled for P1-9 (owner Q7=B): the escalate description states the ABCD rule and
     # QuizOption gained the optional `recommended` boolean. Rolled again for owner
     # decision 6C (structural-health wave 2): the forward_to_worker description now
@@ -203,8 +237,27 @@ def test_core_catalog_schema_bytes_and_handler_owners_are_stable():
     # do, wait_for_answer the wait mechanics and late answers; 0 structure drift (22e79504... before).
     # Rolled for #5761: only the escalate.request_id description changed (aa39f275... before).
     # The key deduplicates root cards. Check delivery before resending mail to a parent.
+    # Rolled for an MCP server's card as a send_links place: only send_links's description changed, naming
+    # `mcp-server/<server>` and its neutral label without a sign-in fact (bf875031... before).
+    # Rolled for search_code's description alone: it promised context that it never returned, and repeated what its
+    # max_results parameter says (74eb86a3... before).
+    # send_links alone (#5956, #5963): the first sentence now names both HTTP(S) links and cards;
+    # the full description identifies the owner's sign-in place (5ea89fc7... before).
+    # Rolled for a person's former version: write_file says that it stays and where the copy is named; its force and
+    # edit_text say in fewer words what they did, so the first request grows by nothing (ac4ea2f8... before).
+    # Rolled for write_file alone: Python and JSON are checked on the repository roots only, and a person's former
+    # version is kept by every file tool, not by this one (f67c17db... before).
+    # Rolled for read_file, write_file and edit_text: each fact once, where it is in time; what left stands in SYSTEM.md
+    # (artifact_store) or in the tool's own answer (the diff after an overwrite); 0 structure drift (a59299f1... before).
+    # Rolled for write_file alone: that the folder of results appears with its first file is back, in plain words; it is
+    # no repeat, for until then list_files finds no directory there (7e1727dd... before).
+    # Rolled for escalate alone: its first paragraph names the whole call, since it is called from the map of tools, and each
+    # field says its own fact once, in the first person; 0 structure drift (188089e1... before).
+    # Rolled for escalate alone: the details of a step that my human's own words already allow are the mind's to settle, and
+    # what breaks their premise or was not named is still asked; the fields of switch_model pay for it, so the first
+    # request does not grow; 0 structure drift (41f213d1... before).
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "bf875031961eace537161b3f3620b24d90268defd94658c04db4936ac5284c69"
+        "be37cb5915126d20be0a12ed3675084cde6dec9b257133d565e64baf47abde9e"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)
@@ -223,6 +276,11 @@ def test_core_catalog_schema_bytes_and_handler_owners_are_stable():
         "escalate": ("ouroboros.tools.core_artifacts", "_escalate"),
         "forward_to_worker": ("ouroboros.tools.core_task_mail", "_forward_to_worker"),
     }
+    # Each handler is the object its owner holds under that name. ``functools.wraps`` copies both names of the map, so
+    # a reader reduced to its ``__wrapped__`` would pass it and lose the completed-read fact of its result.
+    owners = {module.__name__: module for module in (core, *_LEAVES)}
+    for entry in entries:
+        assert vars(owners[entry.handler.__module__]).get(entry.handler.__name__) is entry.handler, entry.name
     artifact_names = {
         name for name in _MOVED_NAMES
         if name.startswith(("_MAX_", "_detect_", "_send_"))
@@ -232,13 +290,25 @@ def test_core_catalog_schema_bytes_and_handler_owners_are_stable():
 
 
 def test_core_facade_reexports_every_moved_identity():
-    """``tools/core.py`` keeps the exact leaf objects importable, so every
-    existing importer (browser, vision, query_code, edit_ops, delegate_output,
-    shell_guards, the test suites) sees no identity change."""
+    """Under every name below ``tools/core.py`` holds the very object its leaf holds, no wrapper and no copy, so a
+    caller may ask either. The facade re-exports more names than these; they are not checked here."""
     for name in sorted(_MOVED_NAMES):
         owner = core_artifacts if name.startswith(("_MAX_", "_detect_", "_send_")) else core_file_tools
         assert hasattr(core, name), name
         assert getattr(core, name) is getattr(owner, name), name
+    assert core._forward_to_worker is core_task_mail._forward_to_worker
+    # The browser tools, their policies and the subagent specs ask this rule through the facade.
+    assert core.is_restricted_subagent_profile is core_secret_paths.is_restricted_subagent_profile
+    # The shell's direct writes and the Safety gate take three path rules from it, the message bus two validators and the
+    # refusals that it catches by class. Where a leaf only hands a name on, the module that defines it is compared too.
+    assert core._binding_skill_control_plane_path is core_secret_paths._binding_skill_control_plane_path
+    assert core._is_workspace_executor_control_state_path is core_secret_paths._is_workspace_executor_control_state_path
+    assert core.is_skill_control_plane_path is core_secret_paths.is_skill_control_plane_path
+    assert core.is_skill_control_plane_path is is_skill_control_plane_path
+    assert core.QuizValidationError is core_artifacts.QuizValidationError
+    assert core.validate_quiz_payload is core_artifacts.validate_quiz_payload
+    assert core.LinkActionsValidationError is core_artifacts.LinkActionsValidationError is LinkActionsValidationError
+    assert core.validate_link_actions is core_artifacts.validate_link_actions is validate_link_actions
 
 
 def test_extracted_read_and_list_result_bytes_are_stable(tmp_path):
@@ -249,10 +319,28 @@ def test_extracted_read_and_list_result_bytes_are_stable(tmp_path):
     (repo / "sample.txt").write_text("alpha\nbeta\n", encoding="utf-8")
     (repo / "nested" / "child.txt").write_text("inside\n", encoding="utf-8")
     ctx = ToolContext(repo_dir=repo, drive_root=data)
+    body = b"     1\talpha\n     2\tbeta\n"
+    listing = b'[\n  "nested/",\n  "sample.txt"\n]'
 
-    assert core_file_tools._repo_read(ctx, "sample.txt").encode() == (
-        b"# sample.txt \xe2\x80\x94 lines 1\xe2\x80\x932 of 2\n     1\talpha\n     2\tbeta\n"
-    )
-    assert core_file_tools._repo_list(ctx, ".").encode() == (
-        b'[\n  "nested/",\n  "sample.txt"\n]'
-    )
+    assert repo_read(ctx, "sample.txt").encode() == b"# sample.txt \xe2\x80\x94 lines 1\xe2\x80\x932 of 2\n" + body
+    assert repo_list(ctx, ".").encode() == listing
+
+    # The same files under the names a model calls, as the registry answers them.
+    registry = ToolRegistry(repo_dir=repo, drive_root=data)
+    read = registry.execute_result("read_file", {"path": "sample.txt"})
+    assert isinstance(read, ToolResult)  # the executor takes the facts of a call from this type alone
+    assert (read.status, read.code, read.meta.get("operation_outcome")) == ("ok", "OK", "completed_no_effect")
+    assert read.text.encode() == b"# active_workspace:sample.txt \xe2\x80\x94 lines 1\xe2\x80\x932 of 2\n" + body
+    # What this result records of the read at the default root: the file it opened and its extent.
+    view = read.meta["read_view"]
+    assert view["target"] == str((repo / "sample.txt").resolve())
+    extent = [view[key] for key in ("opened_root", "source_start_char", "source_end_char", "complete_chars", "body_chars")]
+    assert _canonical(extent) == '["active_workspace",0,11,11,11]'
+    # The reader's own decoder finds that whole extent in the text of this result.
+    assert core_file_tools.display_intervals_to_source(view, read.text, [(0, len(read.text))]) == [(0, 11)]
+    listed = registry.execute_result("list_files", {"path": "."})
+    assert isinstance(listed, ToolResult)
+    assert (listed.status, listed.code, listed.meta.get("operation_outcome")) == ("ok", "OK", "completed_no_effect")
+    # The same registry has just read a file, and delivery takes a result with a read's record for a page of that file.
+    assert not listed.meta.get("read_view")
+    assert listed.text.encode() == listing

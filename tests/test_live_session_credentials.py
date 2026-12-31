@@ -14,7 +14,8 @@ from tests._live_world import host_world as host_world
 from tests.test_live_usage import token_usage
 
 
-def test_open_pins_the_reprepared_account_despite_another_settings_edit(host_world, providers, monkeypatch, tmp_path):
+@pytest.mark.parametrize('space', ['', ' '])  # a key saved after a space opens the call clean, on the same account
+def test_open_pins_the_reprepared_account_despite_another_settings_edit(host_world, providers, monkeypatch, tmp_path, space):
     from ouroboros import observability
 
     host = host_world.host
@@ -22,7 +23,7 @@ def test_open_pins_the_reprepared_account_despite_another_settings_edit(host_wor
     monkeypatch.setattr(ce, 'canonical_evidence_root', lambda: root)
     host.model = replace(host.model, facts=replace(host.model.facts,
         conversation_window_tokens=133554, acceptance_can_raise=True))
-    settings = {'OPENAI_API_KEY': 'synthetic-first'}
+    settings = {'OPENAI_API_KEY': space + 'synthetic-first'}
     api = PluginAPIImpl(_PluginAPIConfig(skill_name='fixture', permissions=['read_settings', 'realtime_provider'],
         env_allowlist=['OPENAI_API_KEY'], granted_keys=['OPENAI_API_KEY'],
         state_dir=tmp_path / 'api', settings_reader=lambda: dict(settings)))
@@ -42,7 +43,7 @@ def test_open_pins_the_reprepared_account_despite_another_settings_edit(host_wor
         checks += 1
         await check()
         if checks == 2:
-            settings['OPENAI_API_KEY'] = 'synthetic-second'
+            settings['OPENAI_API_KEY'] = space + 'synthetic-second'
             scopes['second'] = host.turn.observation_fingerprint()
         if preparations == 2 and not opened:
             rebound_check = True
@@ -54,7 +55,7 @@ def test_open_pins_the_reprepared_account_despite_another_settings_edit(host_wor
         if preparations == 2:
             # This await gap follows the final preparation. The connector must
             # use that preparation's captured key, not this newer Settings value.
-            settings['OPENAI_API_KEY'] = 'synthetic-third'
+            settings['OPENAI_API_KEY'] = space + 'synthetic-third'
             scopes['third'] = host.turn.observation_fingerprint()
         return receipt
 
@@ -92,7 +93,7 @@ def test_open_pins_the_reprepared_account_despite_another_settings_edit(host_wor
     assert first_scope not in records and scopes['third'] not in records
     assert records[scopes['second']]['observations'][0]['accepted'] == 150000
     assert len(opened) == 2 and preparations == 3
-    assert api.get_settings(['OPENAI_API_KEY']) == settings  # capture is no longer active
+    assert api.get_settings(['OPENAI_API_KEY']) == {'OPENAI_API_KEY': 'synthetic-third'}  # capture is no longer active
 
 
 @pytest.mark.parametrize('host_world', [('low', 500_000, 'estimator')], indirect=True)
@@ -158,6 +159,24 @@ def test_account_repreparation_starts_from_the_lease_source_not_the_discarded_fi
         assert sum(session.opened for session in host_world.sessions) == 2  # first fit was never opened
 
     asyncio.run(run())
+
+
+def test_a_voice_session_captures_a_key_saved_with_outer_whitespace_clean(tmp_path):
+    from types import SimpleNamespace
+
+    from ouroboros.realtime_credentials import capture_session_credentials
+
+    settings = {'OPENAI_API_KEY': ' synthetic-current\n'}
+    api = PluginAPIImpl(_PluginAPIConfig(skill_name='fixture', permissions=['read_settings'],
+        env_allowlist=['OPENAI_API_KEY'], granted_keys=['OPENAI_API_KEY'],
+        state_dir=tmp_path, settings_reader=lambda: dict(settings)))
+    turn = SimpleNamespace(model='fixture', route=SimpleNamespace(accounting_provider='openai', endpoint='fixture'))
+    capture = capture_session_credentials(turn, {'_credential_api': api,
+        'catalog': SimpleNamespace(credential_settings=('OPENAI_API_KEY',))})
+    assert capture._values == api.get_settings(settings) == {'OPENAI_API_KEY': 'synthetic-current'}
+    settings['OPENAI_API_KEY'] = 'synthetic-current'  # the same key saved clean is the same account
+    assert capture_session_credentials(turn, {'_credential_api': api,
+        'catalog': SimpleNamespace(credential_settings=('OPENAI_API_KEY',))}).scope == capture.scope
 
 
 def test_capture_is_private_per_api_and_still_obeys_the_grant(tmp_path):

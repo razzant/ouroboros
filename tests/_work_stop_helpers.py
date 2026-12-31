@@ -38,6 +38,23 @@ def live_restart(root, monkeypatch):
     return row
 
 
+def act_at(monkeypatch, module, name, act, *, after=False):
+    """``act()`` once, just before (``after``: just after) the next call of ``module.name``, which is real again by
+    then: a control landing at a chosen moment of a door."""
+    real = getattr(module, name)
+
+    def reached(*args, **kwargs):
+        monkeypatch.setattr(module, name, real)
+        if not after:
+            act()
+        answer = real(*args, **kwargs)
+        if after:
+            act()
+        return answer
+
+    monkeypatch.setattr(module, name, reached)
+
+
 def live_panic(root, monkeypatch):
     from ouroboros import config, server_control
 

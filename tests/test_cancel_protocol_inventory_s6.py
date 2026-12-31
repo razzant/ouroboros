@@ -96,6 +96,8 @@ TERMINAL_WRITERS = {
     # disclosure without changing the task's terminal status (same preserved
     # read as its record_terminal_reconciliation sibling).
     ('ouroboros/delegate_terminal.py::_rewrite_execution_evidence', 'str(existing.get("status") or STATUS_RUNNING)'): 'dynamic',
+    # A booked session's cost is restated in a settled result; the projector keeps the CURRENT status.
+    ('ouroboros/session_cost_correction.py::restate_stored_session_costs', 'current["status"]'): 'dynamic',
     # Disposition removes only this run's resolved debt. The locked projector
     # preserves the current lifecycle; "running" is the writer's placeholder.
     ('ouroboros/delegate_terminal.py::refresh_disposed_reconciliation', '"running"'): 'dynamic',
@@ -131,7 +133,9 @@ TERMINAL_WRITERS = {
     ('ouroboros/mutation_attribution.py::advance_mutation_baseline', 'status'): 'dynamic',
     ('ouroboros/mutation_attribution.py::capture_mutation_baseline', 'status'): 'dynamic',
     ('ouroboros/mutation_attribution.py::record_terminal_mutation_candidates', 'status'): 'dynamic',
-    ('ouroboros/post_task_checkpoint.py::set_root_post_task_checkpoint', 'str(existing.get("status") or task.get("status") or STATUS_COMPLETED)'): 'terminal',
+    # A split phase can arrive before its result. It must leave that first parent row running.
+    ('ouroboros/post_task_checkpoint.py::set_root_post_task_checkpoint',
+     'str(existing.get("status") or ("running" if split else task.get("status") or STATUS_COMPLETED))'): 'terminal',
     # #2566: a moved Presence turn's saved continuation nothing authorized (a crash retry) ends its attempt before
     # the attempt leaves RUNNING and its slot: the orphan reconciler's unknown-outcome presence_attempt_lost failure,
     # and its projector keeps a terminal already there. No answer exists; its task_done follows.
@@ -206,8 +210,9 @@ TERMINAL_WRITERS = {
     ('supervisor/task_lifecycle.py::_finish_captured_running', 'STATUS_CANCELLED'): 'terminal',
     ('supervisor/task_reaper.py::reap_timed_out_task', 'STATUS_FAILED'): 'terminal',
     ('supervisor/worker_assignment.py::_cancel_unauthorized_evolution', 'STATUS_CANCELLED'): 'terminal',
-    ('supervisor/worker_assignment.py::_assign_before_capacity', 'STATUS_CANCELLED'): 'terminal',
-    ('supervisor/worker_assignment.py::_assign_before_capacity', 'STATUS_FAILED'): 'terminal',
+    # #6067: the one Stop-aware end of a queued row; its two callers name the status: the money limit's `failed`, and the
+    # `cancelled` of an Evolution task the installation or Access refuses, which leaves the queue only once this is saved.
+    ('supervisor/worker_assignment.py::_end_unless_stopped', 'status'): 'dynamic',
     # Runtime707: identical terminal writers now run on the existing reaper,
     # after source/CURRENT readiness checks; detection no longer writes results.
     ('supervisor/worker_health.py::_recover_crashed_task_without_terminal', 'STATUS_CANCELLED'): 'terminal',
@@ -218,7 +223,6 @@ TERMINAL_WRITERS = {
     # runs inside the result transaction, so the later caller yields to a terminal, a Stop, a saved wait or an answer.
     ('supervisor/worker_health.py::crash_terminal', 'STATUS_FAILED'): 'terminal',
     ('supervisor/worker_pool_lifecycle.py::_write_failure_result', 'final_status'): 'dynamic',
-    ('supervisor/workers.py::_settle_cancelled_pending_row', 'status_cancelled'): 'dynamic',
     ('supervisor/workers.py::_terminalize_invalid_pending_depth', 'STATUS_FAILED'): 'terminal',
 }
 
@@ -227,16 +231,13 @@ TERMINAL_WRITERS = {
 SETTLE_INTENT_CALLERS = {
     'supervisor/task_lifecycle.py::_settle_intent': False,
     'supervisor/task_lifecycle.py::cancel_task_by_id': True,
-    'supervisor/workers.py::_settle_cancelled_pending_row': False,
 }
 
 # C9 — lanes that terminalize a task and deliberately register NOTHING as owed,
 # each with the reason there is nothing to deliver.
 NO_DELIVERABLE_LANES = {
     'supervisor/task_lifecycle.py::_finish_captured_pending':
-        'cancelled before it ever started: no answer exists',
-    'supervisor/workers.py::_settle_cancelled_pending_row':
-        'dropped before assignment; the salvage receipt belongs to custody',
+        'no worker held it: what a parked one had saved rides on its result (prepare_stop), and one that never ran has no answer',
     'supervisor/queue_snapshot.py::_restore_retained':
         'restore-time reconciliation of a task cancelled while the server was down',
     'supervisor/queue_snapshot.py::_refuse_restore_invalid_fences':

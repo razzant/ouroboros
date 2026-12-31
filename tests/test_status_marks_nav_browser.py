@@ -16,6 +16,7 @@ import pytest
 
 from tests import test_subscription_setup_browser as setup_browser
 from tests._phone_touch import touch as phone_touch
+from tests._shell_navigation import open_project
 from tests._work_projection_shared import work_fields
 from tests.test_design_system_gate_browser import PROJECTS, rest, save_evidence, seed_page, settle
 
@@ -136,13 +137,22 @@ def token(page, name):
         document.body.append(probe); const color = getComputedStyle(probe).color; probe.remove(); return color; }""", name)
 
 
-def test_the_menu_button_says_what_waits_behind_it_in_both_places(nav_ui, tmp_path):
+def away_from_main(page, touch):
+    """A Project over Main, where Main's own count shows; on a phone the drawer is out again over that Project."""
+    open_project(page, 9)
+    if touch:
+        page.locator('#project-panel [data-mobile-nav-toggle]:visible').click()
+        page.wait_for_function("() => window.__ouroLayers.top() === 'drawer'")
+        rest(page)
+
+
+def test_the_menu_button_says_what_waits_behind_it_in_both_rooms(nav_ui, tmp_path):
     """The ☰ (owner 19.10, 3A): an amber dot while Main or a Project waits for the owner, else a crimson dot while one
-    has new messages, else nothing; its name says the same. A room's composer ☰ and a page header's ☰ alike."""
+    has new messages, else nothing; its name says the same. Main's ☰ and a Project's alike."""
     ui = nav_ui
     page, sync = open_app(ui, 390, 844, snapshot())
     composer = '#page-chat .composer-menu[data-mobile-nav-toggle]'
-    header = '#page-files .app-page-header [data-mobile-nav-toggle]'
+    project = '#project-panel [data-mobile-nav-toggle]'
     facts = {'engine': ui['engine']}
 
     def toggle(selector):
@@ -158,15 +168,13 @@ def test_the_menu_button_says_what_waits_behind_it_in_both_places(nav_ui, tmp_pa
         facts['unread'] = toggle(composer)
         sync(snapshot(unread=[PROJECTS[4]['id']], asking=[PROJECTS[6]['id']]))
         facts['owner'] = toggle(composer)
-        # A page header's ☰ (Files): the same dot on its own corner.
-        page.locator('#page-chat [data-mobile-nav-toggle]').click()
-        page.locator('#primary-sidebar [data-nav-page="files"]').click()
-        page.locator('#page-files.active').wait_for()
+        # A Project's ☰: the same dot on its own corner.
+        away_from_main(page, False)
         rest(page)  # the card has come home: its ☰ is measured at its own size, not mid-glide
-        facts['header_owner'] = toggle(header)
+        facts['project_owner'] = toggle(project)
         # Main's own new messages (its room revision past the shared cursor), away from Main, light the ☰ too.
         sync(snapshot(main_revision=1))
-        facts['main_unread'] = toggle(header)
+        facts['main_unread'] = toggle(project)
         facts['main_badge'] = page.locator('[data-nav-page="chat"] .unread-badge').count()
         setup_browser.capture(page, f'nav-menu-button-{ui["engine"]}')
     finally:
@@ -179,9 +187,9 @@ def test_the_menu_button_says_what_waits_behind_it_in_both_places(nav_ui, tmp_pa
     # The owner's move outranks new messages.
     assert (facts['owner']['shape'], facts['owner']['hue']) == ('dot', 'owner'), facts
     assert facts['owner']['name'] == 'Open navigation · something waits for you', facts
-    assert (facts['header_owner']['shape'], facts['header_owner']['hue']) == ('dot', 'owner'), facts
+    assert (facts['project_owner']['shape'], facts['project_owner']['hue']) == ('dot', 'owner'), facts
     assert (facts['main_unread']['shape'], facts['main_unread']['hue'], facts['main_badge']) == ('dot', 'unread', 1), facts
-    for case in ('unread', 'owner', 'header_owner', 'main_unread'):
+    for case in ('unread', 'owner', 'project_owner', 'main_unread'):
         mark, button = facts[case], facts[case]['button']
         # One plain 7px dot, no ring around it, on the control's own top-right corner, clear of its middle.
         assert mark['size'] == [7, 7] and mark['ring'] == 'none', (case, mark)
@@ -253,18 +261,10 @@ def test_mains_unread_count_sits_beside_its_mark_never_on_it(nav_ui, tmp_path):
         try:
             if sidebar:
                 page.evaluate("w => document.documentElement.style.setProperty('--sidebar-width', w)", sidebar)
-            drawer = "() => window.__ouroLayers.top() === 'drawer'"
-            if touch:
-                page.locator('#page-chat [data-mobile-nav-toggle]').click()
-                page.wait_for_function(drawer)
-            page.locator('#primary-sidebar [data-nav-page="files"]').click()
-            page.locator('#page-files.active').wait_for()
+            away_from_main(page, touch)
             # Away from Main its unread messages count: a hundred and twenty read 99+.
             sync(snapshot(main='thinking', main_revision=120))
-            if touch:
-                page.locator('#page-files [data-mobile-nav-toggle]').click()
-                page.wait_for_function(drawer)
-                page.wait_for_timeout(300)
+            settle(page)
             read = """() => { const row = document.querySelector('.nav-row-main'), badge = row.querySelector('.unread-badge');
                 const box = (el) => (({left, right, top, bottom}) => ({left, right, top, bottom}))(el.getBoundingClientRect());
                 const mark = row.querySelector('.nav-mark');
@@ -311,17 +311,9 @@ def test_main_and_the_projects_header_share_the_rows_columns(nav_ui, tmp_path):
         try:
             if sidebar:
                 page.evaluate("w => document.documentElement.style.setProperty('--sidebar-width', w)", sidebar)
-            drawer = "() => window.__ouroLayers.top() === 'drawer'"
-            if touch:
-                page.locator('#page-chat [data-mobile-nav-toggle]').click()
-                page.wait_for_function(drawer)
-            page.locator('#primary-sidebar [data-nav-page="files"]').click()
-            page.locator('#page-files.active').wait_for()
+            away_from_main(page, touch)
             sync(snapshot(work=[work], asking=[asking], unread=unread, main='thinking', main_revision=main_revision))
-            if touch:
-                page.locator('#page-files [data-mobile-nav-toggle]').click()
-                page.wait_for_function(drawer)
-                page.wait_for_timeout(300)
+            settle(page)
             facts[case] = page.evaluate(COLUMNS, work)
             setup_browser.capture(page, f'nav-columns-{case}-{ui["engine"]}')
         finally:
@@ -720,16 +712,7 @@ def test_mains_card_keeps_its_height_when_main_starts_work_at_any_width_count_or
             page, sync = open_app(ui, viewport, 844, main_work('', None), touch=touch,
                                   init=(f"localStorage.setItem('ouroboros.theme', {json.dumps(theme)})",))
             try:
-                drawer = "() => window.__ouroLayers.top() === 'drawer'"
-                if touch:
-                    page.locator('#page-chat [data-mobile-nav-toggle]').click()
-                    page.wait_for_function(drawer)
-                page.locator('#primary-sidebar [data-nav-page="files"]').click()  # away from Main its count shows
-                page.locator('#page-files.active').wait_for()
-                if touch:
-                    page.locator('#page-files [data-mobile-nav-toggle]').click()
-                    page.wait_for_function(drawer)
-                    rest(page)
+                away_from_main(page, touch)  # its count shows
                 page.evaluate(LANGUAGE, entries)
                 card = page.locator('#primary-sidebar .nav-row-main')
                 for sidebar in sidebars:

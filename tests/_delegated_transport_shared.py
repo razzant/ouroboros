@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 import json
 import sys
+import threading
 import httpx
 import pytest
 from ouroboros import delegate_custody as c, delegate_custody_current as current, subagents
@@ -482,6 +483,7 @@ class Engine:
         self.creates, self.lookups, self.paths, self.cancels = [], [], [], []
         self.lose, self.queue_runs, self.health, self.answer = 0, False, "ok", None
         self.replace_at_post, self.on_accept = "", None  # the store a POST lands in; a reader inside the POST
+        self.unreached = None  # the httpx error that ends the next creating POST before this engine has it whole
         self.create_refusal = None  # a ControlProblem every creating POST answers with, as the engine's own validation
 
     def accept(self, key, request, *, run=True, state="running", spend=0.25, failure=None, problem=None):
@@ -547,6 +549,9 @@ class Engine:
 
     def __call__(self, request):
         path, method = request.url.path, request.method
+        if self.unreached is not None and (method, path) == ("POST", "/v2/runs"):
+            failure, self.unreached = self.unreached, None
+            raise failure
         self.paths.append((method, path))
         if path == "/v2/handshake":
             return httpx.Response(200, json={"protocolMajor": CLAUDEXOR_PROTOCOL_MAJOR, "compatible": True,
@@ -575,7 +580,7 @@ class Engine:
                 hook(job)
             if self.lose:
                 self.lose -= 1
-                raise httpx.ConnectError("the reply was lost after the POST was accepted")
+                raise httpx.ReadTimeout("the reply was lost after the POST was accepted")
             return httpx.Response(200, json={"jobId": job, "runId": self.commands[job]["run"], "runDir": "/tmp/run",
                                              **self._named(request)})
         name = path.split("/")[3]
@@ -595,6 +600,16 @@ class Engine:
                                        headers=dict(gateway._client.headers))
         gateway.handshake()  # the serving store, as every owned gateway proves it
         return gateway
+
+
+def never_connected(failure=httpx.ConnectTimeout):
+    """The gateway's own error for a first create our client could not send: by default it never connected."""
+    from ouroboros.gateways.claudexor_observation import tag_unsent_create
+
+    error = cx.ClaudexorUnavailable("daemon_unreachable", "no connection")
+    error.__cause__ = failure("no connection")
+    tag_unsent_create(None, error, "the start's own key")
+    return error
 
 
 def _delegating(tmp_path, monkeypatch, **engine):
@@ -646,9 +661,48 @@ def _held(root, invocation_id):
 
 
 def _sweep(root, engine, live=(), *, observe=lambda: True, replay=lambda: True, factory=None):
-    """The admitted startup/periodic sweep's shape: one not-stopping predicate admits the read and the replay."""
-    return c.reconcile_orphaned_runs(root, set(live), gateway_factory=factory or engine.gateway,
-                                     replay_pending=replay, observe_pending=observe)
+    """The server's two periodic passes: the admitted settlement (one not-stopping predicate admits the read and the
+    replay), then the duty that retires the registrations nothing uses any more."""
+    from ouroboros.delegate_custody_reconcile import retire_registrations
+
+    outcomes = c.reconcile_orphaned_runs(root, set(live), gateway_factory=factory or engine.gateway,
+                                         replay_pending=replay, observe_pending=observe)
+    retire_registrations(root, lambda: (set(live), ()), gateway_factory=factory or engine.gateway)
+    return outcomes
+
+
+def _short_lock_wait(monkeypatch, bound=0.3):
+    """The actor decision lock's real O_EXCL file lock, its contention bound cut from 20 s for a fast test."""
+    from ouroboros import platform_layer
+
+    real = platform_layer.acquire_exclusive_file_lock
+
+    def acquire(path, *args, timeout_sec=4.0, **kwargs):
+        return real(path, *args, timeout_sec=min(float(timeout_sec), bound), **kwargs)
+    monkeypatch.setattr(platform_layer, "acquire_exclusive_file_lock", acquire)
+
+
+class _DecisionHeld:
+    """Another writer of the task still inside its decision, holding the real actor lock until released."""
+
+    def __init__(self, root, task_id):
+        self.root, self.task_id = root, task_id
+        self.held, self.release = threading.Event(), threading.Event()
+        self.thread = threading.Thread(target=self._hold, daemon=True)
+
+    def _hold(self):
+        with c.actor_decision_lock(self.root, self.task_id):
+            self.held.set()
+            self.release.wait(10)
+
+    def __enter__(self):
+        self.thread.start()
+        assert self.held.wait(5)
+        return self
+
+    def __exit__(self, *_exc):
+        self.release.set()
+        self.thread.join(10)
 
 
 class StoreEngine:
@@ -692,7 +746,7 @@ class StoreEngine:
             self.runs[run_id] = (self.store, key)  # accepted: only its reply below may be lost
             if self.lose:
                 self.lose -= 1
-                raise httpx.ConnectError("the reply was lost after the POST")
+                raise httpx.ReadTimeout("the reply was lost after the POST")
             return httpx.Response(200, json={"runId": run_id, "runDir": "/tmp/run", **self._named(request)})
         run_id = path.split("/")[3]
         held = run_id in self.runs and self.runs[run_id][0] == self.store

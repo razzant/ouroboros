@@ -157,6 +157,13 @@ def test_video_refuses_a_policy_it_cannot_honor(settings_install, monkeypatch, w
     assert read.policy == {} and (read.identity, read.payer, read.recipient) == (before.identity, before.payer, before.recipient)
 
 
+def test_video_is_not_sent_under_an_owner_rule_nobody_can_use(settings_install):
+    path = settings_install
+    for rule, served in (('{"data_collection":"deny"', False), ('{"data_collection":"deny"}', True)):  # a brace lost by hand
+        _save(path, OPENROUTER_API_KEY="fixture-default", OUROBOROS_OR_PROVIDER=rule)
+        assert (video_routes.resolve_video_route(_MODEL, path.parent, ctx=_context(path)) is not None) is served
+
+
 def test_video_standing_and_work_choices_reach_only_their_video_post(settings_install, monkeypatch):
     path = settings_install
     monkeypatch.setattr(video_routes, "get_runtime_mode", lambda: "pro")

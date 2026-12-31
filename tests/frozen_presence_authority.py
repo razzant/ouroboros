@@ -7,7 +7,12 @@ from ouroboros.presence_authority import (
 from tests.frozen_presence_capabilities import (
     PresenceProfileResolution, PresenceToolTarget, PresenceScriptTarget, PresenceResourceTarget,
 )
-from ouroboros.tool_capabilities import COGNITIVE_MEMORY_TOOL_NAMES
+# History: the memory tools the retired compiler put into every admitted conversation's ceiling, as saved ceilings hold them.
+COGNITIVE_BASELINE = frozenset({
+    "knowledge_read", "knowledge_write", "knowledge_list",
+    "update_scratchpad", "update_identity", "update_world", "chat_history",
+    "memory_read", "memory_mark",
+})
 _OWN_WORK_BASELINE = (("get_task_result", True), ("recent_tasks", True), ("tell_task", False))
 
 def build_presence_capability_ceiling(
@@ -54,7 +59,7 @@ def build_presence_capability_ceiling(
     selected = {grant.name for grant in tools}
     tools.extend(
         PresenceToolGrant(name)
-        for name in sorted(COGNITIVE_MEMORY_TOOL_NAMES)
+        for name in sorted(COGNITIVE_BASELINE)
         if name not in selected
     )
     scope = (PresenceArgumentBinding(("presence_scope",), "static", static_value=PRESENCE_OWN_WORK_SCOPE),)

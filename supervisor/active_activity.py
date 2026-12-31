@@ -33,6 +33,7 @@ from typing import Any, Deque, Dict, Iterator, List, Optional, Tuple
 
 from ouroboros import store_timing
 from ouroboros.deadline_utils import parse_deadline_ts
+from ouroboros.task_carrier import INLINE_EXECUTORS
 from ouroboros.utils import utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -243,6 +244,7 @@ class DirectActivityEntry:
     context_attempt: Optional[Dict[str, Any]] = field(default=None, repr=False, compare=False)
     context_attempts: Optional[List[Dict[str, Any]]] = field(default=None, repr=False, compare=False)
     lead: Optional[Dict[str, Any]] = field(default=None, repr=False, compare=False)
+    model_routing_result: Optional[Dict[str, Any]] = field(default=None, repr=False, compare=False)  # route_rules
     parked_wait: Optional[Dict[str, Any]] = field(default=None, repr=False, compare=False)
     parked_root: Any = field(default=None, repr=False, compare=False)
 
@@ -325,11 +327,28 @@ class DirectActivityEntry:
         from ouroboros.lead_fact import lead_fields
 
         row.update(lead_fields(self.lead))
+        if self.model_routing_result:  # how this work's routing rules chose its opening lead (``route_rules``)
+            row["model_routing_result"] = dict(self.model_routing_result)
         if wait_availability.get("complete") is False:
             row["phase"] = "unknown"
             if availability is not None:
                 availability["complete"] = False
         return row
+
+
+class WriterDrain(list[str]):
+    """Unsettled ids and their public facts at timeout, before admission reopens."""
+
+    def __init__(self, entries: list[DirectActivityEntry]) -> None:
+        super().__init__(entry.activity_id for entry in entries)
+        self.writers = {}
+        for entry in entries:
+            executor = getattr(entry, "executor", "")
+            self.writers[entry.activity_id] = {
+                "kind": entry.kind if entry.kind in ("presence", "direct_chat") else "unknown",
+                **({"chat_id": entry.chat_id} if entry.chat_id > 0 else {}),
+                **({"executor": executor} if executor in INLINE_EXECUTORS else {}),
+            }
 
 
 class DirectActivityRegistry:
@@ -340,6 +359,7 @@ class DirectActivityRegistry:
         self._activities: Dict[str, DirectActivityEntry] = {}
         # Every running turn execution, from its thread's first fact (before registration) to its end.
         self._executions: Dict[str, TurnExecution] = {}
+        self.begun = 0  # turns ever registered in this process
 
     def begin_execution(self, chat_id: int, *, client_message_id: str = "") -> TurnExecution:
         """The calling thread starts one direct turn (``accepted``), before admission decides it."""
@@ -413,6 +433,7 @@ class DirectActivityRegistry:
             ended = self._drop(replaced.execution) if replaced is not None else None
             if begun is None:
                 execution.census = {"direct_turns_at_entry": len(self._executions)}
+            self.begun += 1
             self._activities[aid] = entry
             self._executions[execution.execution_id] = execution
         _undispatched_receipt(ended)
@@ -485,16 +506,24 @@ class DirectActivityRegistry:
         deadline = time.monotonic() + max(0.0, float(timeout))
         while True:
             with self._lock:
-                entries = list(self._activities.items())
-            # The parked predicate reads the task store and run custody; it runs
-            # outside the registry lock so registration and census stay responsive.
-            remaining_ids = [aid for aid, entry in entries if not is_parked_direct_entry(entry)]
-            if not remaining_ids:
-                return []
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return remaining_ids
+                # An inline turn holds its thread even while it waits, so its saved wait is not worth a store read.
+                entries = [(entry, entry.parked_wait) for entry in self._activities.values()
+                           if getattr(entry, "executor", "") not in INLINE_EXECUTORS]
+            # A store or custody read can overlap an unregister, a replacement or a wake.
+            # Only the very same entry with the very same park can use that proof.
+            parked = {entry.activity_id: (entry, wait) for entry, wait in entries if is_parked_direct_entry(entry)}
             with self._lock:
+                # A worker-protocol wait still needs a grant on the inline thread. A park mark cannot
+                # let pool teardown take that live thread, even if its executor was named after the read.
+                busy = [entry for aid, entry in self._activities.items()
+                        if entry.parked_wait is None or aid not in parked
+                        or parked[aid][0] is not entry or parked[aid][1] is not entry.parked_wait
+                        or getattr(entry, "executor", "") in INLINE_EXECUTORS]
+                if not busy:
+                    return []
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return WriterDrain(busy)
                 self._lock.wait(timeout=min(remaining, 0.05))
 
     def clear(self) -> None:
@@ -605,7 +634,8 @@ def is_parked_owner_wait(task_id: str, wait: Any, *, drive_root: Any = None) -> 
             row = (load_task_result(drive_root, tid, strict=True) or {}).get("owner_wait")
         except Exception:
             return False
-        if not isinstance(row, dict) or row.get("state") != "waiting":
+        if (not isinstance(row, dict) or row.get("state") != "waiting"
+                or any(row.get(key) != wait.get(key) for key in ("wait_id", "task_attempt"))):
             return False
         effective_wait = row
     try:

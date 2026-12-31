@@ -41,16 +41,6 @@ def test_settings_secrets_are_generic_and_integrations_tab_removed():
     assert "'Source Control'" in _read("web/modules/settings_rows.js")
 
 
-def test_onboarding_compact_access_step_keeps_default_width_two_column():
-    # The rendered contract (columns, readable type, hidden ornament, visible
-    # notes, choice meanings and live feedback) lives in
-    # test_onboarding_catalog_browser.py::
-    # test_connection_discovery_feedback_stays_visible_on_compact_screens.
-    css = _read("web/onboarding.css")
-    assert "@media (max-height: 820px), (max-width: 900px)" in css
-    assert "@media (max-width: 760px)" in css
-
-
 # ---------------------------------------------------------------------------
 # Evolution / consciousness UI wiring
 # ---------------------------------------------------------------------------
@@ -66,7 +56,7 @@ def test_server_navigation_and_chat_static_contracts():
     ui = _read("web/modules/settings_ui.js")
     costs = _read("web/modules/costs.js")
 
-    assert "def _describe_bg_consciousness_state(requested_enabled: bool | None) -> dict:" in server_source
+    assert "def _describe_bg_consciousness_state(requested_enabled: bool | None, *, behind: bool = False) -> dict:" in server_source
     assert '"evolution_state": evolution_state,' in state_source
     assert 'request.query_params.get("force")' in control_source
     # The page-shown payload on forward navigation and Back is exercised in test_extensions_routes_browser.py.

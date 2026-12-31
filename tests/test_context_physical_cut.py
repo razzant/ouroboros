@@ -419,8 +419,8 @@ def test_a_batch_an_outward_message_closed_stays_until_the_mind_answers_after_it
 
 def test_host_state_its_producer_would_restate_stays_and_a_superseded_copy_really_pays(tmp_path, monkeypatch):
     """The pre-send producers state their current facts again whenever no visible copy does, so cutting the current
-    mark changes or roster chain would free nothing for the next request; a roster snapshot that a later full snapshot
-    superseded is not stated again and really pays."""
+    mark changes or roster notes would free nothing for the next request; a roster note every statement of which later
+    ones make anew is not stated again and really pays."""
     from ouroboros import peer_roster
     from ouroboros.mark_anchors import append_mark_changes
     from tests.test_mark_anchors import _chronicle_write, _memory_mark, _running, ctx_for, mark
@@ -450,9 +450,10 @@ def test_host_state_its_producer_would_restate_stays_and_a_superseded_copy_reall
     kept, receipt = physical_window_cut(rows, drive_root=tmp_path, task_id='roster', measure=price,
                                        usable=price(rows) - price([rows[3]]) // 3)
     assert receipt is None and not peer_roster.maybe_append_roster_note(observer, kept, tmp_path)
-    state['roots'][2]['status'] = 'pending'
-    restarted = SimpleNamespace(task_id='observer', drive_root=tmp_path, task_metadata={})  # no process-local chain
-    assert peer_roster.maybe_append_roster_note(restarted, rows, tmp_path)  # a full snapshot supersedes the chain
+    for root in state['roots']:
+        root['status'] = 'pending'
+    restarted = SimpleNamespace(task_id='observer', drive_root=tmp_path, task_metadata={})
+    assert peer_roster.maybe_append_roster_note(restarted, rows, tmp_path)  # every root reads otherwise: all is said anew
     rows.append({'role': 'assistant', 'content': 'The roster changed; going on.'})
     kept, receipt = physical_window_cut(rows, drive_root=tmp_path, task_id='roster', measure=price,
                                        usable=price(rows) - price([rows[3]]) // 3)
@@ -496,10 +497,10 @@ def test_a_row_its_producer_cannot_vouch_for_goes_with_the_dialogue(tmp_path):
         assert receipt['positions'] == spent, f'bound={bound}'
 
 
-def test_a_chosen_read_keeps_its_whole_batch_with_an_image_before_its_result_at_the_cut_and_in_the_seed(tmp_path):
-    """A viewing call appends its image while its batch runs, so the image row sits between the calls and their
-    results (``tools/vision.py``). A range the mind asked for keeps its whole batch at the cut and in the renewal seed;
-    a plain read, and a range whose call never started, leave with their batch."""
+def test_a_chosen_read_keeps_its_whole_batch_with_its_image_at_the_cut_and_in_the_seed(tmp_path):
+    """A picture a tool attached stands right behind its batch's answers, in a history saved before that between the
+    calls and their results. A range the mind asked for keeps its whole batch at the cut and in the renewal seed, the
+    picture too; a plain read, and a range whose call never started, leave with their batch."""
     from ouroboros.context_renewal import renewal_seed
     from ouroboros.loop_messages import _append_or_merge_user_content
     from ouroboros.tool_result_record import (TOOL_RESULT_RECORD_KEY, make_not_started_tool_result_record,
@@ -522,15 +523,18 @@ def test_a_chosen_read_keeps_its_whole_batch_with_an_image_before_its_result_at_
             'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,iVBORw0KGgo='},
             '_caption': '[image: shot.png]', '_source_path': '/original/shot.png'}])
         result = {'role': 'tool', 'tool_call_id': 'r', 'content': body, TOOL_RESULT_RECORD_KEY: record}
-        rows += [result, {'role': 'tool', 'tool_call_id': 'v', 'content': 'Attached.'},
-                 {'role': 'assistant', 'content': 'Working on the next check.'}]
-        kept, receipt = physical_window_cut(rows, drive_root=tmp_path, task_id='chosen', measure=price,
-                                           usable=price(rows) - 50)
-        if chosen:
-            assert receipt is None and kept == rows, 'the chosen range keeps its batch'
-        else:
-            assert receipt['positions'] == [3, 4, 5, 6], arguments
-        assert (result in renewal_seed(rows)[0]) is chosen
+        image = rows.pop()
+        answers = [result, {'role': 'tool', 'tool_call_id': 'v', 'content': 'Attached.'}]
+        for batch in ([*answers, image], [image, *answers]):
+            view = [*rows, *batch, {'role': 'assistant', 'content': 'Working on the next check.'}]
+            kept, receipt = physical_window_cut(view, drive_root=tmp_path, task_id='chosen', measure=price,
+                                               usable=price(view) - 50)
+            if chosen:
+                assert receipt is None and kept == view, 'the chosen range keeps its batch'
+            else:
+                assert receipt['positions'] == [3, 4, 5, 6], arguments
+            seed, _left = renewal_seed(view)
+            assert [row in seed for row in batch] == [chosen] * 3, arguments
 
 
 
@@ -602,10 +606,11 @@ def _viewing_batch(owner, calls):
 
 def test_a_released_image_batch_is_named_in_the_renewal_index_and_takes_the_image_it_attached(tmp_path):
     """When the seed lets an image batch go (its chosen range cannot fit the window), the record's index names each of
-    its calls with its typed facts, never shown to me without usable-send evidence, and the image its viewing call
-    attached before the results leaves with it. An image attached after the results is a delivered row and stays, its
-    contiguous batch named shown to me by the same evidence; a batch that fits stays whole."""
+    its calls with its typed facts, never shown to me without usable-send evidence, and the image its tool attached
+    leaves with it, behind the results or, in an earlier history, before them. The same evidence names a contiguous
+    batch shown to me; a batch that fits stays whole."""
     from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY
+    from ouroboros.context_fit import seal_task_transcript
     from ouroboros.context_renewal import RENEWAL_RECORD_NAME
     from tests._context_source_fixtures import _observation
     price = estimate_context_prompt_tokens
@@ -615,6 +620,8 @@ def test_a_released_image_batch_is_named_in_the_renewal_index_and_takes_the_imag
         results = [_recorded('r', 'Reading evidence. ' * size), _recorded('v', 'Image attached.')]
         rows += [*([image] if place == 'between' else []), *results, *([image] if place == 'after' else []),
                  {'role': 'assistant', 'content': 'Now continue.'}]
+        seal_task_transcript(rows)  # the refused send put its cache mark on the newest of these rows
+        assert ('cache_control' in image) is (place == 'after')
         ctx = SimpleNamespace(messages=rows, accumulated_usage={'_context_refusal_round': 1,
             '_context_capacity_total_tokens': price([row for row in rows if row is not results[0]]) + 1500,
             '_context_response_reserve_tokens': 0}, drive_root=tmp_path, drive_logs=tmp_path / 'logs',
@@ -626,12 +633,19 @@ def test_a_released_image_batch_is_named_in_the_renewal_index_and_takes_the_imag
         if renewed:
             assert all(fact in index for fact in ('read_file', 'view_image', 'invocation inv-r', 'invocation inv-v'))
             assert ('never shown to me' in index) is (place == 'between') and 'shown to me' in index, index
-        assert (image in rows) is (place == 'after' or not renewed), 'no image outlives the batch that attached it'
+        assert (image in rows) is not renewed, 'no image outlives the batch that attached it'
+        assert ('view_image path=/original/shot.png' in index) is renewed, 'what left the view opens again'
         assert (results[0] in rows) is not renewed
+    from ouroboros.context_compaction import context_units
     from ouroboros.context_renewal import units_since_note
-    rows, _ = _viewing_batch('Read the page.', (('r', 'read_file', {'path': 'page.html'}),))
+    rows, image = _viewing_batch('Read the page.', (('r', 'read_file', {'path': 'page.html'}),))
     rows += [_recorded('r', '<img src="data:image/png;base64,iVBORw0KGgo=">'), _recorded('v', 'Image attached.')]
-    assert 'invocation inv-r' in units_since_note(rows, None), 'inline image data has no unit, yet its batch is named'
+    unit, = context_units(rows)
+    named = units_since_note(rows, None)
+    assert unit.unit_id in named and 'invocation inv-r' in named, 'text that embeds an image is a unit, named by its id'
+    rows[-1]['content'] = [{key: value for key, value in image['content'][1].items() if key != '_caption'}]
+    assert not context_units(rows) and 'invocation inv-r' in units_since_note(rows, None), (
+        'an image without a caption has no unit, yet its batch is named')
 
 
 def test_from_inside_a_leaving_batch_only_its_viewing_image_leaves_and_a_resume_notice_stays():
@@ -662,14 +676,37 @@ def test_from_inside_a_leaving_batch_only_its_viewing_image_leaves_and_a_resume_
         assert (row in renewal_seed(rows)[0]) is not leaves and 'view_image' in units_since_note(rows, None)
 
 
+def test_a_picture_whose_turn_became_an_address_leaves_before_an_older_owner_instruction(tmp_path):
+    """The first size pass puts an address in the place of a turn that looked at a picture and leaves the picture. A
+    fresh view then lets it go, and a cut spends it as the tool traffic it is, before any words of my human."""
+    from ouroboros.context_renewal import _cut_tier, _cut_units, renewal_seed, units_since_note
+    from ouroboros.context_source_view import emergency_address_view
+    from tests._context_source_fixtures import _observation
+    from tests._working_notes import _note, _request
+    rows, image = _viewing_batch('Compare only the first table.', (('c', 'run_command', {'cmd': ['report']}),))
+    rows += [_recorded('c', 'Ordinary report rows. ' * 400), _recorded('v', 'Image attached.'), image,
+             {'role': 'assistant', 'content': 'I looked.'}, bound_host_row('owner_words', 'Now check the caption.')]
+    view, receipt = emergency_address_view(rows, _request(rows, goal=1), rung='bodies', observation=_observation(rows),
+                                           drive_root=tmp_path, task_id='looked')
+    assert receipt.status == 'applied' and image in view and not any(row['role'] == 'tool' for row in view)
+    seed, left = renewal_seed(view)
+    assert image not in seed and left['tool_rows'] == 1 and rows[2] in seed
+    named = '[image evicted: [image: shot.png]; re-view: view_image path=/original/shot.png]'
+    assert units_since_note(view, None) == units_since_note([*view, _note(tmp_path, 'I compared it.')], None) == named
+    picture, words, order = view.index(image), view.index(rows[2]), _cut_units(view)[0]
+    assert order.index((picture,)) < order.index((words,)) and words < picture
+    assert (_cut_tier(view, (picture,), ()), _cut_tier(view, (words,), ())) == (2, 5)
+
+
 def test_floor_placeholder_rows_leave_with_their_batch_and_an_older_owner_instruction_survives(tmp_path):
-    """#4472: actually fit both owner instructions by removing only the old view-image batch and its floor rows."""
+    """#4472: actually fit both owner instructions by removing only the old view-image batch, its floor rows, which
+    stand behind its results or, in an earlier history, before them, and pictures whose exchange left earlier."""
     from ouroboros.context_images import evict_stale_image_blocks
     from ouroboros.context_renewal import _cut_units, renewal_seed, renewal_view
     from ouroboros.loop_messages import _append_or_merge_user_content
 
     price = estimate_context_prompt_tokens
-    for reader_available in (True, False):
+    for reader_available, behind in ((True, False), (False, False), (True, True)):
         head, original = _viewing_batch('Preserve the earlier constraint: compare only the first table.', (
             ('v1', 'view_image', {'path': 'one.png'}), ('v2', 'view_image', {'path': 'two.png'}),
             ('c', 'run_command', {'cmd': ['example-report-counter']})))
@@ -684,19 +721,21 @@ def test_floor_placeholder_rows_leave_with_their_batch_and_an_older_owner_instru
 
         rows = list(head)
         _append_or_merge_user_content(rows, blocks(('one.png', 'two.png', 'shot.png')))
-        batch_row = rows[-1]
-        rows += [_recorded(ident, 'Attached.') for ident in ('v1', 'v2', 'v')]
-        rows.append(_recorded('c', 'Counts for ordinary report rows. ' * 100))  # a batch large enough to buy its index
+        batch_row = rows.pop()
+        answers = [*(_recorded(ident, 'Attached.') for ident in ('v1', 'v2', 'v')),
+                   _recorded('c', 'Counts for ordinary report rows. ' * 100)]  # a batch large enough to buy its index
+        rows += [*answers, batch_row] if behind else [batch_row, *answers]
         rows += [{'role': 'assistant', 'content': 'I read the table.'}, newer,
                  {'role': 'assistant', 'content': 'I will check the caption.'}]
         _append_or_merge_user_content(rows, blocks(('outside-a.png', 'outside-b.png')))
-        independent_image = rows[-1]
+        left_earlier = rows[-1]
         independent_text = {'role': 'user', 'content': 'Separate note, outside the tool batch.'}
         rows.append(independent_text)
         assert evict_stale_image_blocks(rows, owner_mode='nano', reader_available=reader_available)
         assert sum(bool(block.get('_evicted_image')) for block in batch_row['content']) == 3
-        assert sum(block['type'] == 'image_url' for block in independent_image['content']) == 2
+        assert sum(block['type'] == 'image_url' for block in left_earlier['content']) == 2
         assert (rows.index(older),) in _cut_units(rows)[0], 'the old instruction is actually eligible to be cut'
+        assert any({len(head) - 1, rows.index(batch_row)} <= set(group) for group in _cut_units(rows)[0]), behind
 
         altered = copy.deepcopy(batch_row)
         altered['content'][-1]['text'] += ' altered'
@@ -715,17 +754,17 @@ def test_floor_placeholder_rows_leave_with_their_batch_and_an_older_owner_instru
         seed, left = renewal_seed(rows, usable_input=usable)
         assert batch_row not in seed, (left, batch_row)
         projected, record = renewal_view(rows, observation=None, drive_root=tmp_path,
-                                         task_id=f'floor-{reader_available}', measure=price, usable_input=usable)
+                                         task_id=f'floor-{reader_available}-{behind}', measure=price, usable_input=usable)
         assert record and price(projected) <= usable < min(price(rows), price(negative)), (
             price(projected), usable, price(rows), price(negative), left)
         ctx = SimpleNamespace(messages=rows, accumulated_usage={'_context_refusal_round': 1,
             '_context_capacity_total_tokens': usable, '_context_response_reserve_tokens': 0}, drive_root=tmp_path,
-            drive_logs=tmp_path / 'logs', task_id=f'floor-{reader_available}', round_idx=1, event_queue=None,
+            drive_logs=tmp_path / 'logs', task_id=f'floor-{reader_available}-{behind}', round_idx=1, event_queue=None,
             tool_schemas=[])
         assert renew_after_refusal(ctx, SimpleNamespace(_ctx=SimpleNamespace(messages=rows)))
         assert price(rows) <= usable, (price(rows), usable)
-        assert all(row in rows for row in (older, newer, independent_text, independent_image))
-        assert batch_row not in rows
+        assert all(row in rows for row in (older, newer, independent_text))
+        assert batch_row not in rows and left_earlier not in rows
 
 
 def test_an_obsolete_mark_row_pays_before_the_owners_words_and_the_producer_sends_nothing_more(tmp_path):

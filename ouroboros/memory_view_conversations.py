@@ -35,11 +35,14 @@ sizes come from stored ``text_chars``.
 """
 from __future__ import annotations
 
+import contextlib
 import datetime
-from typing import AbstractSet, Any, Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple
+import logging
+from typing import AbstractSet, Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Set, Tuple
 
 from ouroboros import chat_chain, memory_inventory, memory_view_events as events
 from ouroboros.context_timing import timed, timed_section
+from ouroboros.memory_view_rows import row_facts, row_mark, row_time, rows_upto
 from ouroboros.memory_view_work import entry_reader_rank, stored_row_fields
 from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
 from ouroboros.dialogue_provenance import (AGENT_AUTHOR, _derives, label_under_route, owner_speech, place_row_facts,
@@ -75,10 +78,12 @@ def conversation_of(room: str, entries: List[Entry], notes: List[Dict[str, Any]]
     return (key.rsplit(":", 1)[0], {}) if key.count(":") >= 3 else (f"room:{room}", {})
 
 
-def _task_line(root_id: str, group: List[Tuple[Entry, Dict[str, Any]]], summaries: Mapping[str, Any]) -> Dict[str, Any]:
+def _task_line(root_id: str, group: List[Tuple[Entry, Dict[str, Any]]], summaries: Mapping[str, Any],
+               upto: str) -> Dict[str, Any]:
     """One line for a task's lane-2 rows in another conversation: the host's word for its ending from its stored
-    facts, the root's closing sentence and its reader; children by count, never their words."""
-    from ouroboros.memory_view import _minute, _task_status_row
+    facts and the root's closing sentence (the block names the task's reader once); children by count, never their
+    words."""
+    from ouroboros.memory_view import _task_status_row
     from ouroboros.memory_view_work import first_sentence
 
     terminal = _task_status_row(root_id, group)
@@ -89,8 +94,8 @@ def _task_line(root_id: str, group: List[Tuple[Entry, Dict[str, Any]]], summarie
     children = {str(entry[1].get("task_id")) for entry, _cls in group
                 if entry[1].get("task_id") and str(entry[1].get("task_id")) != root_id}
     first, last = group[0][0], group[-1][0]
-    parts = ([f"children {len(children)}"] if children else []) + [f"rows {len(group)}", f"get_task_result(task_id='{root_id}')"]
-    head = f"[{_minute(first[1].get('ts') or '?')}; host; task {root_id}] "
+    parts = ([f"children {len(children)}"] if children else []) + [f"rows {len(group)}"]
+    head = f"[{row_time(first[1].get('ts'), upto)}; host; task {root_id}] "
     return {"task": root_id, "line": head + "; ".join([status, *([f"«{sentence}»"] if sentence else []), *parts]),
             "line_without_gist": head + "; ".join([status, *parts]),
             "first": chat_chain.format_address(first[0]), "last": chat_chain.format_address(last[0]),
@@ -98,14 +103,46 @@ def _task_line(root_id: str, group: List[Tuple[Entry, Dict[str, Any]]], summarie
             "pos": first[2], "last_pos": last[2], "chars": sum(int(e[1].get("text_chars") or 0) for e, _c in group)}
 
 
+@contextlib.contextmanager
+def named_in(lost: Optional[Dict[str, Any]], what: str) -> Iterator[None]:
+    """A read beside my conversations: its failure is named in ``lost`` by its error type, and they stay."""
+    import sqlite3
+
+    from ouroboros.store import StoreError
+
+    try:
+        yield
+    except (sqlite3.Error, OSError, ValueError, AttributeError, StoreError) as exc:
+        if lost is None:
+            raise
+        lost[what] = type(exc).__name__
+        logging.getLogger(__name__).warning("memory view: %s unavailable (%s)", what, lost[what])
+
+
+def capture(*args: Any, lost: Optional[Dict[str, Any]] = None, **facts: Any) -> List[Dict[str, Any]]:
+    """The other conversations, by key (``_capture``). A dialogue that fails under them leaves none and is named in ``lost``:
+    this room, my story and my marks were read before them. Without ``lost`` the failure is raised."""
+    from ouroboros.memory_view_marks import unread_dialogue
+    from ouroboros.store import StoreError
+
+    try:
+        return _capture(*args, lost=lost, **facts)
+    except StoreError as exc:
+        if lost is None:
+            raise
+        lost.update(unread_dialogue(exc, "marks", "story", "room"))
+        return []
+
+
 @timed_section("memory_view.conversations")
-def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room: Mapping[str, List[Entry]],
+def _capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room: Mapping[str, List[Entry]],
             notes: Mapping[str, List[Dict[str, Any]]], lineage: Mapping[str, Any], *, quiet: Mapping[str, List[Entry]],
             sealed: Mapping[str, List[Entry]], gaps: Mapping[str, set], projects: Any,
             summaries: Optional[Mapping[str, Any]] = None,
-            ordered_seals: AbstractSet[str] = frozenset()) -> List[Dict[str, Any]]:
+            ordered_seals: AbstractSet[str] = frozenset(), lost: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
     """The other conversations, by key. The full catalogue includes the focus room when calculating event readers;
-    the visible groups then exclude it (``spec.room_id``). From the rows ``memory_inventory.open_rows_by_room`` read for this capture."""
+    the visible groups then exclude it (``spec.room_id``). From the rows ``memory_inventory.open_rows_by_room`` read for this capture.
+    ``lost`` takes the error type of a task store that did not say which works run; without it the failure is raised."""
     from ouroboros import memory_view as mv
     from ouroboros import memory_reading as reading
     from ouroboros.memory_room_activity import quiet_finishes, running_by_room
@@ -114,7 +151,10 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
 
     summaries = gists(by_room, chat_chain.format_address, quiet, sealed)[0] if summaries is None else summaries
     membership = memory_inventory.membership_facts(root)
-    running = running_by_room(root, by_room, notes, membership.bindings, projects or [])
+    upto = rows_upto(entry for rows in by_room.values() for entry in rows)  # one for the block, stated in its opening
+    running: Dict[str, List[str]] = {}
+    with named_in(lost, "running_works"):
+        running = running_by_room(root, by_room, notes, membership.bindings, projects or [])
     rooms = sorted(set(by_room) | set(notes) | {room for room, kinds in gaps.items() if kinds}
                    | {room for room, tasks in running.items() if tasks})
     linked = linked_rows(root, store, by_room, projects or ())
@@ -213,11 +253,14 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
             debt.add(pos, _mark(meta)) if _mark(meta) is not None else None
         noted = max((_instant(note.get("ts")) for note in notes.get(room, ()) if _instant(note.get("ts"))), default=None)
         sample = samples[room]
-        group = groups.setdefault(key, {"key": key, "rooms": [], "running": [], "latest": "", "place": bool(place)})
+        group = groups.setdefault(key, {"key": key, "rooms": [], "running": [], "latest": "", "place": bool(place),
+                                        "rows_upto": upto})
         if place and "label" not in group:  # a conversation; its rooms carry their own ids
             group["label"] = conversation_label(label, place, [meta for _a, meta, _p in in_hand[room]])
         facts = memory_inventory.room_facts(store, room, entries, lineage, len(notes.get(room, ())),
                                             classes=[cls for _entry, cls in classed])
+        if not membership.rooms.complete:  # the view and directory each name this capture's gap once
+            facts["placement_incomplete"] = True
         latest = str(facts.get("latest") or "")
         group["latest"] = max(group["latest"], latest)
         group["running"] = sorted({*group["running"], *running.get(room, ())})
@@ -244,9 +287,9 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
                    and room != str(spec.room_id) and (engaged or cls["author"]["kind"] == "host"
                                                       or (cls["author"]["kind"] == "place_fact"
                                                           and entry[1].get("direction") == "out"))]
-        # My human's words stay whole, and so does a relay row, which may carry them quoted (``relay_quotes``):
+        # What my human told me stays whole, and so does a relay row, which may carry their words quoted (``relay_quotes``):
         # a fold of what a finish read stands for its room's other words only. One walk of the folds per room.
-        foldable = [n for n, (entry, cls) in enumerate(visible) if not owner_speech(entry[1], cls["author"])
+        foldable = [n for n, (entry, cls) in enumerate(visible) if not owner_speech(entry[1], cls["author"], forwards=True)
                     and cls["author"]["kind"] != "host" and entry[1].get("type") != "relay_entry"] if folding else []
         claims = folding.claims([visible[n][0] for n in foldable]) if foldable else {}
         claimed = {foldable[k]: act for k, act in claims.items()}
@@ -256,10 +299,10 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
                 continue
             author = cls["author"]
             host = author["kind"] == "host"
-            owner = not host and owner_speech(entry[1], author)
-            # Under the room's route, an untransported row says so. Owner, program and standalone host rows
-            # also travel apart from that heading; a transport they actually record stays explicit in both views.
-            alone = owner or host or author["kind"] == AGENT_AUTHOR
+            owner = not host and owner_speech(entry[1], author, forwards=True)
+            # Under the room's route, an untransported row says so. Program and standalone host rows also
+            # travel apart from that heading; a transport they actually record stays explicit in both views.
+            alone = host or author["kind"] == AGENT_AUTHOR
             recorded = isinstance(entry[1].get("transport"), dict) and transport_facts(entry[1]["transport"])
             in_room = ({"in_room": label_under_route(entry[1], author, stated)}
                        if stated and not (alone and recorded) else {})
@@ -281,24 +324,28 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
                                   "task": str(fold[1].get("task_id") or ""), "finish_address": chat_chain.format_address(fold[0]),
                                   "count": len(rows), "owing": sum(1 for e in rows if not overheard or debt.considers(e)), "chars": sum(int(e[1].get("text_chars") or 0) for e in rows),
                                   "from": chat_chain.format_address(rows[0][0]), "to": chat_chain.format_address(rows[-1][0]),
+                                  "first_ts": rows[0][1].get("ts"), "last_ts": rows[-1][1].get("ts"),
                                   **stored_row_fields(rows), "stream_span": [min(e[2] for e in rows), max(e[2] for e in rows)]})
         tasks: Dict[str, List[Tuple[Entry, Dict[str, Any]]]] = {}
         for entry, cls in classed:
             task = str(entry[1].get("root_task_id") or entry[1].get("task_id") or "")
             if cls["lane"] == 2 and task:
                 tasks.setdefault(task, []).append((entry, cls))
-        item["tasks"] = sorted((_task_line(task, rows, summaries) for task, rows in tasks.items()), key=lambda line: line["pos"])
-    focus = _running_focus(root, {task for group in groups.values() for task in group["running"]})
+        item["tasks"] = sorted((_task_line(task, rows, summaries, upto) for task, rows in tasks.items()),
+                               key=lambda line: line["pos"])
+    focus: Dict[str, str] = {}
+    with named_in(lost, "running_works"):
+        focus = _running_focus(root, {task for group in groups.values() for task in group["running"]})
     for group in groups.values():
         group["running"] = [f"get_task_result(task_id='{task}')" + (f": {focus[task]}" if task in focus else "")
                             for task in group["running"]]
         group["rooms"].sort(key=lambda room: (room["first"] if room["first"] >= 0 else 1 << 62, room["room_id"]))
     shown = _once(shown, [room for key in sorted(groups) for room in groups[key]["rooms"]])
     event_rooms = [room for group in groups.values() for room in group["rooms"] if room.get("events")]
-    texts = timed("memory_view.conversations.read_rows", mv._row_texts, root,
-                  [entry for _item, entry, _author, earlier in shown if earlier is None]
-                  + [entry for room in event_rooms for entry in events.text_entries(room["events"])])
-    _write_lines(shown, event_rooms, texts, root)
+    rows = timed("memory_view.conversations.read_rows", mv._row_texts, root,
+                 [entry for _item, entry, _author, earlier in shown if earlier is None]
+                 + [entry for room in event_rooms for entry in events.text_entries(room["events"])])
+    _write_lines(shown, event_rooms, rows, root, upto)
     ordered = [groups[key] for key in sorted(groups)]
     if event_rooms or any(room["overheard"] or len(group["rooms"]) > 1 for group in ordered for room in group["rooms"]):
         events.locate_catalogue(ordered)  # event, unread and several-room headers read their place in it
@@ -312,32 +359,53 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
 
 
 @timed_section("memory_view.conversations.render_rows")
-def _write_lines(shown, event_rooms, texts, root):
-    """Render words and their exact reader references after selecting and reading their source rows."""
+def _write_lines(shown, event_rooms, rows, root, upto):
+    """Render words and their exact reader references after selecting and reading their source rows.
+
+    ``rows`` parses a body when it is asked for: each place that shows it gets its words, then the body goes, as all of
+    them together weigh more than the words of every room. Kept to the end are the rows an event room samples and the
+    host's notices, which are compared whole across a room."""
     from ouroboros import memory_view as mv
     from ouroboros.host_notice import coalesce_room_host_items
+    from ouroboros.unanswered_owner_mail import annotate_unanswered_words
 
+    sampled = {entry[0]["row_sha256"] for room in event_rooms for entry in events.text_entries(room["events"])}
+    places: Dict[str, List[int]] = {}
+    for n, (_item, entry, _author, _earlier) in enumerate(shown):
+        places.setdefault(entry[0]["row_sha256"], []).append(n)
+    words: List[Optional[Dict[str, Any]]] = [None] * len(shown)
+    texts: Dict[str, Dict[str, Any]] = {}
+    for sha, row in rows:
+        for n in places.get(sha, ()):
+            words[n] = _word(mv, shown[n], {sha: row}, root, upto)
+        if sha in sampled or any(words[n]["kind"] == "host" for n in places.get(sha, ())):
+            texts[sha] = row
     for room in event_rooms:
         events.finish_capture(room["events"], texts)
     by_room: Dict[int, tuple[Dict[str, Any], List[Tuple[str, Dict[str, Any]]]]] = {}
-    for item, entry, author, earlier in shown:
-        # A wordless reaction leaves its target's words to its own reader (``dialogue_provenance.reaction_note``).
-        heading = {**author, "label": author["in_room"]} if "in_room" in author else None
-        word = mv._spoken(entry, author, texts, root, heading=heading, reaction_excerpt=False)
-        if earlier is not None:  # the earlier copy's words: one line naming it, this row's text never read
-            first, where = chat_chain.format_address(earlier[0]), earlier[1] or item["room_id"]
-            same = "the same words as" if earlier[1] is None else f"the same row as in room {where}:"
-            word.update(again=first, again_room=where, line=f"{word['head']} delivered again: {same} {first}; "
-                        f"memory_read(room_id='{where}', rows=true, from='{first}', to='{first}')")
-        built = {**word, "id": f"{item['room_id']}:{word['address']}", "rank": author["rank"],
-                 "counted": author.get("counted", False)}
-        by_room.setdefault(id(item), (item, []))[1].append((entry[0]["row_sha256"], built))
-    from ouroboros.unanswered_owner_mail import annotate_unanswered_words
-
+    for n, (item, entry, _author, _earlier) in enumerate(shown):
+        word = words[n] if words[n] is not None else _word(mv, shown[n], {}, root, upto)  # no row answered its address
+        by_room.setdefault(id(item), (item, []))[1].append((entry[0]["row_sha256"], word))
     # One batch over every room's whole owner rows (a copy naming another room's row carries no second fact).
     annotate_unanswered_words(root, [word for _item, pairs in by_room.values() for _sha, word in pairs])
     for item, pairs in by_room.values():
         item["words"].extend(coalesce_room_host_items(pairs, texts))
+
+
+def _word(mv, place, texts, root, upto="") -> Dict[str, Any]:
+    """One shown row's words in its room, from its body in ``texts``."""
+    item, entry, author, earlier = place
+    # A wordless reaction leaves its target's words to its own reader (``dialogue_provenance.reaction_note``).
+    heading = {**author, "label": author["in_room"]} if "in_room" in author else None
+    word = mv._spoken(entry, author, texts, root, room=item["room_id"], upto=upto, heading=heading, reaction_excerpt=False)
+    if earlier is not None:  # the earlier copy's words: one line naming it, this row's text never read
+        first, where = {"ts": earlier[0]["ts"], "address": chat_chain.format_address(earlier[0]),
+                        **row_facts(earlier[0])}, earlier[1] or item["room_id"]
+        same = "the same words as" if earlier[1] is None else f"the same row as in room {where},"
+        word.update(again=first["address"], again_room=where,
+                    line=f"{word['head']} delivered again: {same} [{row_mark(first)}]")
+    return {**word, "id": f"{item['room_id']}:{word['address']}", "rank": author["rank"],
+            "counted": author.get("counted", False)}
 
 
 def _once(shown: List[Tuple[Dict[str, Any], Entry, Dict[str, Any], Any]],
@@ -405,18 +473,19 @@ def _repeats(rows: List[Entry]) -> Dict[str, Dict[str, Any]]:
     """``row_sha256 -> the earlier copy's address`` of a room's later deliveries of words it already holds, its rows
     (sealed and open) in position order, the same non-empty words (``text_sha256``, whitespace aside): a row with no
     recorded speaker repeats the room's earliest copy, a recorded speaker's row only that speaker's own earliest copy
-    (never an unrecorded one), and the same connector-facts digest from row_meta. Differing facts keep their own
-    row and reader; edited words and wordless rows are none. No similarity, prefix or length."""
+    (never an unrecorded one), and the same connector-facts digest from row_meta, in Main the same writer of a forward.
+    Differing facts keep their own row and reader; edited words and wordless rows are none. No similarity, prefix or length."""
     first: Dict[Tuple[str, str, str], Dict[str, Any]] = {}  # (words, speaker or "" for any, facts) -> earliest copy
     found: Dict[str, Dict[str, Any]] = {}
     from ouroboros.dialogue_provenance import non_owner_author
+    from ouroboros.presence_message_facts import forwarded_by
 
     for address, meta, _pos in rows:
         if non_owner_author(meta):  # the neutral receipt's text is not the letter's identity or words
             continue  # repeated appearances of one letter are already covered by _once
         digest = meta.get("text_sha256") if int(meta.get("text_chars") or 0) else ""
         if digest:
-            speaker, facts = recorded_speaker(meta), str(meta.get("message_facts_sha256") or "")
+            speaker, facts = recorded_speaker(meta), str(meta.get("message_facts_sha256") or forwarded_by(meta))
             earlier = first.get((digest, speaker, facts))
             if earlier is not None and earlier["row_sha256"] != address["row_sha256"]:
                 found[address["row_sha256"]] = earlier
@@ -459,7 +528,7 @@ def _unconsidered(entry: Entry, author: Mapping[str, Any], considered: Any) -> b
     room's count, ``F6w``'s last rank). ``considered``: whether an act counted it, the room's acts
     (``memory_reading.Acts``), or a position (every row at or before it). A reaction, a row with no recorded speaker,
     my words and my account's are not."""
-    if not recorded_person(author) or owner_speech(entry[1], author):
+    if not recorded_person(author) or owner_speech(entry[1], author, forwards=True):
         return False
     return not (considered if isinstance(considered, bool) else considered.considers(entry)
                 if hasattr(considered, "considers") else entry[2] <= considered)

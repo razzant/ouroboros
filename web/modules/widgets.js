@@ -10,6 +10,7 @@ import { getPath } from './widget_chart.js';
 import { applyChartTheme, onThemeChange } from './theme_palette.js';
 import { boardFrameGeometry, mountModuleWidget, mountRouteIframeWidget, setFrameHeight } from './widget_module.js';
 import { SHELL_ICONS } from './page_icons.js';
+import { placeMount } from './place_window.js';
 import {
     planWidgetListPatch, requestWidgetCards, requestWidgetListPayload, widgetKey,
     widgetListRequests, widgetTabsSignature,
@@ -35,20 +36,17 @@ import {
     bindWidgetCardReorder, cancelWidgetCardCarry, createWidgetWidths, mergeWidgetOrder, moveWidgetKey, normalizeWidgetOrder,
     sortTabsByWidgetOrder, widgetMoveIndex, widgetPlaceWords,
 } from './widget_reorder.js';
-import {
-    apiClient,
-    apiFetch,
-    extensionRoutePath,
-    extensionRoutePrefix,
-} from './api_client.js';
+import { apiClient, apiFetch, extensionRoutePath, extensionRoutePrefix } from './api_client.js';
+import { fmt, tx } from './i18n.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { collectSafeFieldValues, downloadViaHostBridge } from './ui_helpers.js';
-import { getContributions } from './contributions.js';
+import { getContributions, widgetCardOf } from './contributions.js';
 import { mountPinnedCard, setCardPinned } from './card_components.js';
 import { getHolds, HELD_LINES, settleAfterFrameLoad } from './holds.js';
 import { bindScrollFade } from './scroll_fade.js';
+import { clearLeft, openCardMemory } from './widget_memory.js';
 import {
-    createWidgetScrollFades, filenameFromWidgetUrl, indexComponentTree, patchWidgetChildren, renderComponent, syncWidgetCharts,
+    actionFeedbackOf, createWidgetScrollFades, filenameFromWidgetUrl, indexComponentTree, patchWidgetChildren, renderComponent, syncWidgetCharts,
 } from './widget_render.js';
 
 export {
@@ -57,6 +55,7 @@ export {
     WIDGET_FRAME_DEFAULT_HEIGHT,
     WIDGET_FRAME_MAX_HEIGHT,
 } from './widget_module.js';
+export { endReplacedCardSession } from './widget_memory.js';
 
 function pageTemplate() {
     return `
@@ -123,6 +122,8 @@ function createCardElement(tab, contributionVisibility = null) {
     return template.content.firstElementChild;
 }
 
+// Why a read or a save of the board failed: the page's own reason translates, a server's answer stays as it said it.
+const reasonOf = (error) => (error?.status === undefined ? tx(error?.message || error) : error.message || `HTTP ${error.status}`);
 const widgetDisposers = new Map();
 // key → settle promise of an ordered stop still waiting for the child's
 // acknowledgement (its frame is still in the card until then).
@@ -199,6 +200,7 @@ async function callWidgetRoute(tab, spec, values, signal) {
         if (!resp.ok || data?.error || data === null) {
             const error = new Error(data?.error || `HTTP ${resp.status}`);
             error.status = resp.status;
+            error.answer = resp.ok ? data : null;
             error.retryable = resp.status === 408 || resp.status === 429 || (resp.status >= 500 && resp.status <= 599);
             throw error;
         }
@@ -216,7 +218,10 @@ let kanbanGestures = 0;
 
 // `input` (a living card showing this widget in a message: `show_card(widget={..., input})`) gives the
 // widget's form fields of the same names their first values; what the owner typed in this page session wins.
-export async function mountDeclarativeWidget(mount, tab, render, { input = null } = {}) {
+// `card` ({ skill, tab_id, revision }: the tab that card names, the revision of the body drawn) gives the mount that
+// card's memory (widget_memory.js), which all its open copies share: this one opens with what is there and tells it what
+// is typed here and what the requests of its own bring. Without `card` all of a mount is kept under its tab's key.
+export async function mountDeclarativeWidget(mount, tab, render, { input = null, card = null } = {}) {
     // A new mount is a real lifecycle boundary, including password lifetime.
     // In-place reconciliation applies only while this mounted owner is alive.
     mount.replaceChildren();
@@ -226,15 +231,19 @@ export async function mountDeclarativeWidget(mount, tab, render, { input = null 
     // Where the declaration renders (widget_render.js): this card's own skill routes.
     const renderContext = { routePath: (route, params) => extensionRoutePath(tab.skill, route, params),
         routePrefix: extensionRoutePrefix(tab.skill) };
-    const persistenceKey = tab.key || `${tab.skill}:${tab.tab_id}`;
-    const saved = widgetSessionState.get(persistenceKey) || {};
+    const persistenceKey = widgetKey(tab);
+    const memory = card && openCardMemory(tab, { ...card, input }, render, card.revision);
+    const saved = memory || widgetSessionState.get(persistenceKey) || {};
     const state = { ...(saved.state || {}) };
     const status = { ...(saved.status || {}) };
-    const seeded = input && typeof input === 'object' ? componentEntries.filter(({ component }) => component.type === 'form')
-        .map(({ component, key }) => [key, Object.fromEntries((component.fields || [])
-            .filter((field) => Object.hasOwn(input, field?.name || '')).map((field) => [field.name, input[field.name]]))]) : [];
-    const formValues = { ...Object.fromEntries(seeded), ...(saved.formValues || {}) };
+    const formValues = { ...(saved.formValues || {}) };
+    if (input && typeof input === 'object') componentEntries.forEach(({ component, key }) => {
+        if (component.type !== 'form') return;
+        const first = (component.fields || []).filter((field) => Object.hasOwn(input, field?.name || ''));
+        formValues[key] = { ...Object.fromEntries(first.map(({ name }) => [name, input[name]])), ...formValues[key] };
+    });
     const componentState = { ...(saved.componentState || {}) };
+    const shown = { state, status, componentState };
     const timers = new Set();
     const controllers = new Set();
     const chartInstances = new Map();
@@ -259,13 +268,8 @@ export async function mountDeclarativeWidget(mount, tab, render, { input = null 
         chartInstances.forEach((chart) => applyChartTheme(chart));
     });
 
-    const actionFeedback = (key, outcome, data = {}) => {
-        componentState[`feedback:${key}`] = {
-            status: outcome,
-            message: outcome === 'error' ? (data.error || 'Action failed.')
-                : (data.message || (outcome === 'loading' ? 'Working…' : 'Completed.')),
-        };
-    };
+    const runsJobs = (spec) => spec?.job === true || spec?.mode === 'job';
+    const actionFeedback = (key, ...said) => { componentState[`feedback:${key}`] = actionFeedbackOf(...said); };
 
     const downloadWidgetFile = async (url, filename) => {
         const resolvedUrl = new URL(url, window.location.origin);
@@ -288,25 +292,21 @@ export async function mountDeclarativeWidget(mount, tab, render, { input = null 
     };
     const dispose = () => {
         if (disposed) return;
-        rememberFormValues();
         const jobTargets = new Set(componentEntries.filter(({ key }) => componentState[`job:${key}`])
             .map(({ component }) => component.target || 'result'));
         for (const [record, feedback] of Object.entries(componentState)) {
             if (!record.startsWith('feedback:') || feedback.status !== 'loading') continue;
             const key = record.slice('feedback:'.length);
-            if (!componentState[`job:${key}`]) {
-                actionFeedback(key, 'error', { error: 'No result received before this widget was closed.' });
-                const spec = componentSpec(key);
-                const target = spec?.target || 'result';
-                if (spec && status[target] === 'loading' && !jobTargets.has(target)) status[target] = 'error';
-            }
+            if (componentState[`job:${key}`]) continue;
+            actionFeedback(key, 'error', { error: 'No result received before this widget was closed.' }, true);
+            const spec = componentSpec(key);
+            const target = spec?.target || 'result';
+            const waited = spec && status[target] === 'loading' && !jobTargets.has(target);
+            if (waited) status[target] = 'error';
+            memory?.said(key, shown, waited ? target : '', null);
         }
-        widgetSessionState.set(persistenceKey, {
-            state: { ...state },
-            status: { ...status },
-            formValues: { ...formValues },
-            componentState: { ...componentState },
-        });
+        remember();
+        memory?.closed();
         disposed = true;
         unsubscribeTheme();
         scrollFades.dispose();
@@ -347,7 +347,53 @@ export async function mountDeclarativeWidget(mount, tab, render, { input = null 
             formValues[key] = collectSafeFieldValues(form, spec.fields || [], { includePasswords: false });
         });
     };
-    const startPoll = (key) => {
+    const endJob = (key, outcome, answer) => {
+        const target = componentSpec(key).target || 'result';
+        state[target] = answer;
+        status[target] = outcome;
+        delete componentState[`job:${key}`];
+        activeJobs.delete(key);
+        actionFeedback(key, outcome, answer);
+    };
+    // What the server said last of a job stands on the job itself (`outcome`), one object for the copies of a card and
+    // their record, so it ends the job in each of them, whichever asked: also in one whose own asking failed (`left`),
+    // unless its error has given way to something newer.
+    const settleJobs = () => componentEntries.forEach(({ component, key }) => {
+        const left = componentState[`left:${key}`];
+        const job = componentState[`job:${key}`] || (left?.error === state[component.target || 'result'] ? left?.job : null);
+        if (job?.outcome) endJob(key, ...job.outcome);
+    });
+    // Without a card the last mount drawn or closed is kept as it is; a card's memory hears of each thing as it comes.
+    const remember = () => {
+        rememberFormValues();
+        settleJobs();
+        if (!memory) widgetSessionState.set(persistenceKey, {
+            state: { ...state },
+            status: { ...status },
+            formValues: { ...formValues },
+            componentState: { ...componentState },
+        });
+    };
+    // One field as the owner has just left it, a clearing too; never a password.
+    const keepTyped = ({ target }) => {
+        const form = target.closest('[data-widget-form]');
+        if (!form) return;
+        const key = form.dataset.widgetForm || '';
+        const fields = (componentSpec(key)?.fields || []).filter((field) => field?.name === target.getAttribute('name'));
+        memory.typed(key, collectSafeFieldValues(form, fields, { includePasswords: false }));
+    };
+    // The part `key` has its answer in `target`, or a failure; `fields`: only these of it are new (`said` in widget_memory.js).
+    const said = (key, fields, target = componentSpec(key)?.target || 'result') => {
+        if (disposed) return;
+        memory?.said(key, shown, target, fields, runsJobs(componentSpec(key)));
+        renderAll();
+    };
+    // A person starts something here.
+    const started = (key) => {
+        memory?.asked(key);
+        memory?.turned(componentState, true);
+    };
+    const startPoll = (key, byHand = false) => {
         if (disposed || activePolls.has(key)) return;
         const spec = componentSpec(key);
         if (!spec) return;
@@ -356,6 +402,7 @@ export async function mountDeclarativeWidget(mount, tab, render, { input = null 
         const intervalMs = boundedNumber(spec.interval_ms, 2000, 1000, 30000);
         let ticks = 0;
         activePolls.add(key);
+        if (byHand) started(key);
         const poll = async () => {
             if (disposed) return;
             ticks += 1;
@@ -363,6 +410,7 @@ export async function mountDeclarativeWidget(mount, tab, render, { input = null 
             // a background refetch keeps the content and shows a thin indicator.
             const hadData = state[target] !== undefined;
             status[target] = hadData ? 'refreshing' : 'loading';
+            memory?.asked(key);
             renderAll();
             try {
                 state[target] = await callRoute(spec, {});
@@ -381,7 +429,7 @@ export async function mountDeclarativeWidget(mount, tab, render, { input = null 
             } else {
                 activePolls.delete(key);
             }
-            renderAll();
+            said(key, status[target] === 'error' ? [] : undefined);
         };
         poll();
     };
@@ -408,17 +456,15 @@ export async function mountDeclarativeWidget(mount, tab, render, { input = null 
         }
         if (pctKey === '') return nextObj;
         const stateKey = `progress-clamp:${target}`;
-        const prev = componentState[stateKey];
-        if (prev && prev.jobId === jobId && prev.pct > pct) {
-            nextObj[pctKey] = prev.pct;
-            return nextObj;
-        }
+        // As far as this copy of a card or another one has seen this job come.
+        const seen = [componentState[stateKey], memory?.progress(target)].filter((prev) => prev?.jobId === jobId);
+        nextObj[pctKey] = Math.max(pct, ...seen.map((prev) => prev.pct));
         componentState[stateKey] = { jobId, pct: nextObj[pctKey] };
         return nextObj;
     };
 
-    const startJobPoll = (key, jobId) => {
-        if (disposed || !jobId || activeJobs.has(key)) return;
+    const startJobPoll = (key, job) => {
+        if (disposed || activeJobs.has(key)) return;
         const spec = componentSpec(key);
         if (!spec) return;
         const target = spec.target || 'result';
@@ -427,90 +473,59 @@ export async function mountDeclarativeWidget(mount, tab, render, { input = null 
         const maxTicks = boundedNumber(spec.max_ticks, 240, 1, 1000);
         let ticks = 0;
         activeJobs.add(key);
-        componentState[`job:${key}`] = { job_id: jobId, status_route: statusRoute };
+        componentState[`job:${key}`] = job;
         const pollJob = async () => {
             if (disposed) return;
             ticks += 1;
-            try {
-                const data = await callRoute({ route: statusRoute, method: 'GET' }, { job_id: jobId });
+            // An answer another copy got ends the job at the next drawing (`settleJobs`): it is not asked for again, and
+            // nothing that comes later, a refusal or an older `running`, undoes it. The card hears of this copy's own.
+            let show = renderAll;
+            const tell = (fields) => { show = () => said(key, fields); };
+            if (!job.outcome) try {
+                const data = await callRoute({ route: statusRoute, method: 'GET' }, { job_id: job.job_id });
                 if (disposed) return;
-                if (!data || typeof data !== 'object' || Array.isArray(data)) {
-                    state[target] = { error: 'invalid job status response' };
-                    status[target] = 'error';
-                    delete componentState[`job:${key}`];
-                    activeJobs.delete(key);
-                    actionFeedback(key, status[target], state[target]);
-                    renderAll();
-                    return;
-                }
-                const currentStatus = readWidgetJobStatus(data);
-                const statusKind = classifyWidgetJobStatus(currentStatus);
-                if (statusKind === 'success') {
-                    state[target] = data.result && typeof data.result === 'object' ? data.result : data;
-                    status[target] = 'success';
-                    delete componentState[`job:${key}`];
-                    activeJobs.delete(key);
-                    actionFeedback(key, status[target], state[target]);
-                    renderAll();
-                    return;
-                }
-                if (statusKind === 'failure') {
-                    state[target] = { error: data.error || 'job failed' };
-                    status[target] = 'error';
-                    delete componentState[`job:${key}`];
-                    activeJobs.delete(key);
-                    actionFeedback(key, status[target], state[target]);
-                    renderAll();
-                    return;
-                }
-                if (statusKind === 'invalid') {
-                    state[target] = { error: 'invalid job status response' };
-                    status[target] = 'error';
-                    delete componentState[`job:${key}`];
-                    activeJobs.delete(key);
-                    actionFeedback(key, status[target], state[target]);
-                    renderAll();
-                    return;
-                }
-                // Merge the whole flat status payload so the renderer's value_key
-                // (e.g. `progress_pct`) is surfaced — cherry-picking `data.progress`
-                // dropped the percent and broke the poll fallback when WS hiccuped.
-                state[target] = clampMonotonicProgress(target, jobId, {
-                    ...(state[target] || {}),
-                    ...data,
-                    job_id: jobId,
-                });
-                status[target] = 'loading';
-                actionFeedback(key, 'loading', data);
-                renderAll();
-                if (ticks < maxTicks) {
-                    schedule(pollJob, intervalMs);
-                } else {
-                    state[target] = { error: 'job timed out waiting for result' };
-                    status[target] = 'error';
-                    delete componentState[`job:${key}`];
-                    activeJobs.delete(key);
-                    actionFeedback(key, status[target], state[target]);
-                    renderAll();
+                const kind = job.outcome ? '' : classifyWidgetJobStatus(readWidgetJobStatus(data));
+                if (kind) tell(kind === 'pending' ? [...Object.keys(data), 'job_id'] : undefined);
+                if (kind === 'success') job.outcome = ['success', data.result && typeof data.result === 'object' ? data.result : data];
+                if (kind === 'failure') job.outcome = ['error', { error: data.error || 'job failed' }];
+                if (kind === 'invalid') throw new Error('invalid job status response');
+                if (kind === 'pending') {
+                    // Merge the whole flat status payload so the renderer's value_key
+                    // (e.g. `progress_pct`) is surfaced — cherry-picking `data.progress`
+                    // dropped the percent and broke the poll fallback when WS hiccuped.
+                    state[target] = clampMonotonicProgress(target, job.job_id, {
+                        ...(state[target] || {}),
+                        ...data,
+                        job_id: job.job_id,
+                    });
+                    status[target] = 'loading';
+                    actionFeedback(key, 'loading', data);
+                    if (ticks >= maxTicks) throw new Error('job timed out waiting for result');
                 }
             } catch (err) {
                 if (disposed) return;
-                if (isRetryableWidgetError(err) && ticks < maxTicks) {
+                const error = { error: err.message || String(err) };
+                // A job that ended with an `error` of its own is thrown as well (`callWidgetRoute`): the server's word still.
+                const over = ['success', 'failure'].includes(classifyWidgetJobStatus(readWidgetJobStatus(err.answer)));
+                if (over && !job.outcome) {
+                    job.outcome = ['error', error];
+                    tell();
+                }
+                if (!job.outcome && isRetryableWidgetError(err) && ticks < maxTicks) {
                     // Keep the durable job id and any useful progress while a
                     // transient transport/server failure is retried.
                     status[target] = 'loading';
-                    actionFeedback(key, 'loading', componentState[`feedback:${key}`]);
-                    renderAll();
-                    schedule(pollJob, intervalMs);
-                    return;
+                    actionFeedback(key, 'loading', componentState[`feedback:${key}`], true);
+                } else if (!job.outcome) {
+                    componentState[`left:${key}`] = { job, error };
+                    endJob(key, 'error', error);
+                    tell();
                 }
-                state[target] = { error: err.message || String(err) };
-                status[target] = 'error';
-                delete componentState[`job:${key}`];
-                activeJobs.delete(key);
-                actionFeedback(key, status[target], state[target]);
-                renderAll();
             }
+            settleJobs();
+            show();
+            // Its own job alone keeps it going: the form may be waiting for its next run by now.
+            if (componentState[`job:${key}`] === job) schedule(pollJob, intervalMs);
         };
         pollJob();
     };
@@ -519,19 +534,21 @@ export async function mountDeclarativeWidget(mount, tab, render, { input = null 
         if (disposed || !spec || spec.disabled || pendingActions.has(key) || activeJobs.has(key)) return;
         const target = spec.target || 'result';
         pendingActions.add(key);
+        delete componentState[`left:${key}`];
+        started(key);
         status[target] = 'loading';
         actionFeedback(key, 'loading');
         renderAll();
         try {
             const data = await callRoute(spec, values);
             if (disposed) return;
-            if (spec.job === true || spec.mode === 'job') {
+            if (runsJobs(spec)) {
                 const jobId = data.job_id || data.id;
                 if (!jobId) throw new Error('job response missing job_id');
                 state[target] = { job_id: jobId, message: data.message || 'Job started.' };
                 status[target] = 'loading';
                 actionFeedback(key, 'loading', state[target]);
-                startJobPoll(key, jobId);
+                startJobPoll(key, { job_id: jobId });
             } else {
                 state[target] = data;
                 status[target] = 'success';
@@ -545,7 +562,7 @@ export async function mountDeclarativeWidget(mount, tab, render, { input = null 
         } finally {
             if (!disposed) {
                 pendingActions.delete(key);
-                renderAll();
+                said(key);
             }
         }
     };
@@ -557,6 +574,7 @@ export async function mountDeclarativeWidget(mount, tab, render, { input = null 
         if (disposed || !spec || !route || !cardId || !columnId || pendingActions.has(pendingKey)) return;
         const target = spec.target || 'result';
         pendingActions.add(pendingKey);
+        started(key);
         status[target] = 'loading';
         actionFeedback(key, 'loading');
         renderAll();
@@ -574,19 +592,13 @@ export async function mountDeclarativeWidget(mount, tab, render, { input = null 
         } finally {
             if (!disposed) {
                 pendingActions.delete(pendingKey);
-                renderAll();
+                said(key);
             }
         }
     };
     const renderAll = () => {
         if (disposed) return;
-        rememberFormValues();
-        widgetSessionState.set(persistenceKey, {
-            state: { ...state },
-            status: { ...status },
-            formValues: { ...formValues },
-            componentState: { ...componentState },
-        });
+        remember();
         const visibleKeys = new Set();
         const view = { state, status, componentState, formValues, pendingActions, visibleKeys };
         const desired = document.createElement('template');
@@ -601,12 +613,12 @@ export async function mountDeclarativeWidget(mount, tab, render, { input = null 
                 autoStarted.add(key);
                 queueMicrotask(() => startPoll(key));
             }
-            if (component.job === true || component.mode === 'job') {
-                const savedJob = componentState[`job:${key}`];
-                const jobId = savedJob && savedJob.job_id;
-                if (jobId) {
-                    queueMicrotask(() => startJobPoll(key, jobId));
-                }
+            if (runsJobs(component)) {
+                const job = componentState[`job:${key}`];
+                // Unless it ends before that turn comes.
+                if (job) queueMicrotask(() => {
+                    if (componentState[`job:${key}`] === job) startJobPoll(key, memory ? job : { job_id: job.job_id });
+                });
             }
             if (String(component.type || '') !== 'stream' || eventSources.has(key)) return;
             const url = extensionRoutePath(tab.skill, component.route || component.api_route, new URLSearchParams());
@@ -623,12 +635,12 @@ export async function mountDeclarativeWidget(mount, tab, render, { input = null 
                     state[target] = { text: event.data || '' };
                 }
                 status[target] = 'success';
-                renderAll();
+                said(key);
             };
             source.onerror = () => {
                 if (disposed) return;
                 status[target] = 'error';
-                renderAll();
+                said(key, []);
             };
         });
         visibleKeys.forEach((key) => {
@@ -646,7 +658,7 @@ export async function mountDeclarativeWidget(mount, tab, render, { input = null 
                 // must not rewind the bar.
                 state[target] = clampMonotonicProgress(target, data.job_id || '', { ...data });
                 status[target] = 'success';
-                renderAll();
+                said(key);
             };
             subscribed.add(key);
             messageHandlers.add(handler);
@@ -656,6 +668,7 @@ export async function mountDeclarativeWidget(mount, tab, render, { input = null 
     // One binding per mount: preserved nodes must not acquire another handler
     // on every data tick. The mount's disposer aborts all delegated listeners.
     const listen = (event, handler) => mount.addEventListener(event, handler, { signal: interactions.signal });
+    if (memory) listen('input', keepTyped);
     listen('submit', (event) => {
         const form = event.target.closest('[data-widget-form]');
         if (!form) return;
@@ -671,9 +684,10 @@ export async function mountDeclarativeWidget(mount, tab, render, { input = null 
             const key = button.dataset.widgetAction;
             runAction(key, componentSpec(key)?.body || {});
         } else if (button.dataset.widgetPoll) {
-            startPoll(button.dataset.widgetPoll);
+            startPoll(button.dataset.widgetPoll, true);
         } else if (button.dataset.widgetTabKey) {
             componentState[button.dataset.widgetTabKey] = Number(button.dataset.widgetTabIdx || 0);
+            memory?.turned(componentState);
             renderAll();
         } else if (button.dataset.widgetDownloadUrl) {
             event.preventDefault();
@@ -681,23 +695,28 @@ export async function mountDeclarativeWidget(mount, tab, render, { input = null 
             const pendingKey = `download:${key}`;
             if (pendingActions.has(pendingKey)) return;
             pendingActions.add(pendingKey);
+            clearLeft(shown, key);
             actionFeedback(key, 'loading');
+            memory?.asked(key);
             renderAll();
+            let target = '';
             try {
                 const receipt = await downloadWidgetFile(button.dataset.widgetDownloadUrl, button.dataset.widgetDownloadFilename || 'download');
                 if (disposed) return;
-                if (receipt?.ok) actionFeedback(key, 'success', { message: 'Download requested.' });
-                else if (receipt?.degraded === 'copy-link') actionFeedback(key, 'warning', { message: 'Download unavailable. Link copied.' });
-                else actionFeedback(key, 'error', { error: receipt?.error || 'Download failed.' });
+                if (receipt?.ok) actionFeedback(key, 'success', { message: 'Download requested.' }, true);
+                else if (receipt?.degraded === 'copy-link') actionFeedback(key, 'warning', { message: 'Download unavailable. Link copied.' }, true);
+                else actionFeedback(key, 'error', { error: receipt?.error || 'Download failed.' }, !receipt?.error);
             } catch (err) {
                 if (disposed) return;
                 state.download = { error: err.message || String(err) };
                 status.download = 'error';
+                target = 'download';
+                componentState[`left:${key}`] = { error: state.download, target };
                 actionFeedback(key, 'error', state.download);
             } finally {
                 if (!disposed) {
                     pendingActions.delete(pendingKey);
-                    renderAll();
+                    said(key, undefined, target);
                 }
             }
         }
@@ -774,7 +793,7 @@ export async function mountTabInto(mount, tab, { signal = null, messageHandlers 
     if (render.kind === 'module' && render.entry) {
         return mountModuleWidget(mount, tab, render, signal, messageHandlers, null, board);
     }
-    mount.innerHTML = `<div class="muted">Widget render kind <code>${escapeHtml(render.kind || 'unknown')}</code> is not supported yet.</div>`;
+    mount.innerHTML = `<div class="muted">Widget render kind <code data-i18n-authored>${escapeHtml(render.kind || 'unknown')}</code> is not supported yet.</div>`;
     return null;
 }
 
@@ -787,6 +806,7 @@ async function mountTab(card, tab, mountSignal = null, board = null) {
         // The board keeps its crisp edges (DESIGN "Widgets board"): no class, no mask on the card's own body, however
         // far an owner height cuts it. The binding alone names the body while it actually scrolls — the keyboard's
         // stop into the one scroller the host gives a host-drawn card — and drops the name again once it fits.
+        mount.setAttribute('data-i18n-skip-attrs', '');  // named as its head is, by the widget's own title
         const disposeFade = bindScrollFade(mount, { region: tab.title || tab.tab_id || tab.skill });
         return () => { disposeFade(); disposeWidget(); };
     }
@@ -955,7 +975,7 @@ async function mountTabOnce(card, tab, key, isCurrent) {
 export function initWidgets(ctx = {}) {
     const page = document.createElement('div');
     page.innerHTML = pageTemplate();
-    document.getElementById('content').appendChild(page.firstElementChild);
+    placeMount().appendChild(page.firstElementChild);
     const disposeBar = bindPageHeader(document.querySelector('#page-widgets > .app-page-header'));  // its name on the desk's band
     const list = document.getElementById('widgets-list');
     const listError = document.getElementById('widgets-list-error');
@@ -1267,7 +1287,7 @@ export function initWidgets(ctx = {}) {
             // Error feedback is outside the keyed list. Last good cards and
             // owner Stop choices remain intact while the list can be retried.
             if (!lastTabs) list.textContent = '';
-            listError.querySelector('[data-widget-list-error]').textContent = `Failed to load widgets: ${err.message || err}`;
+            listError.querySelector('[data-widget-list-error]').textContent = fmt('Failed to load widgets: {error}', { error: reasonOf(err) });
             listError.hidden = false;
             widgetsMounted = false;
         } finally {
@@ -1307,7 +1327,7 @@ export function initWidgets(ctx = {}) {
         try {
             await mountTrackedTab(card, tab, isCurrent);
         } catch (err) {
-            if (isCurrent() && mount) mount.innerHTML = `<div class="skills-load-error">widget failed: ${escapeHtml(err.message || err)}</div>`;
+            if (isCurrent() && mount) mount.innerHTML = `<div class="skills-load-error">${escapeHtml(fmt('widget failed: {error}', { error: err.message || err }))}</div>`;
         }
         if (isCurrent()) syncWidgetCardControls(card, widgetDisposers.has(widgetKey(tab)) ? 'running' : 'stopped', effectiveStartMode(tab, uiPreferences));
         else if (isFramedWidget(tab)) await settleStopped(card, tab);
@@ -1380,13 +1400,17 @@ export function initWidgets(ctx = {}) {
     }
 
     retryButton.addEventListener('click', reconcileWidgetList);
+    const sayBoardFailure = (message) => {
+        const status = list.parentElement?.querySelector('[data-widget-arrange-status]');
+        if (status) Object.assign(status, { textContent: message }).dataset.tone = 'error';
+        else console.warn(message);
+    };
     // Remove on a card kept from the chat takes it off the board; the server's `extension_lifecycle` re-reads the list.
     async function removeKeptCard(key) {
         const tab = tabByKey(key);
         if (!tab?.pinned_card) return;
         const { ok, error } = await setCardPinned(tab.tab_id, false);
-        const status = list.parentElement?.querySelector('[data-widget-arrange-status]');
-        if (!ok && status) Object.assign(status, { textContent: `The card was not removed: ${error}` }).dataset.tone = 'error';
+        if (!ok) sayBoardFailure(fmt('The card was not removed: {error}', { error }));
     }
 
     const stopFromMenu = (key) => { const tab = tabByKey(key), card = liveCardFor(list, key); if (tab && card) stopWidgetByOwner(card, tab); };
@@ -1416,10 +1440,7 @@ export function initWidgets(ctx = {}) {
         try {
             await contributions.setHidden(key, hidden);
         } catch (err) {
-            const status = list.parentElement?.querySelector('[data-widget-arrange-status]');
-            const message = `Chat visibility was not saved: ${err?.message || err}`;
-            if (status) Object.assign(status, { textContent: message }).dataset.tone = 'error';
-            else console.warn(message);
+            sayBoardFailure(fmt('Chat visibility was not saved: {error}', { error: reasonOf(err) }));
         }
     }
     // The menu's moves step the card in the shown order, as the move handle's keys do.
@@ -1506,5 +1527,21 @@ export function initWidgets(ctx = {}) {
                 if (card && tab && isFramedWidget(tab)) settleStopped(card, tab);
             }
         }
+    });
+
+    // A contribution's `open.tab` or a placed card's door (contributions.js) asks for this page, at the card it names once
+    // it is drawn (the tab its key names; a skill alone, that skill's first card).
+    window.addEventListener('ouro:open-widgets', async (event) => {
+        const named = { skill: String(event?.detail?.skill || ''), key: String(event?.detail?.key || '') };
+        if (!named.skill || !await ctx.showPage?.('widgets')) return;
+        const card = () => widgetCardOf(list, named);
+        if (card()) return card().scrollIntoView({ block: 'nearest' });
+        const observer = new MutationObserver(() => {
+            if (!card()) return;
+            observer.disconnect();
+            card().scrollIntoView({ block: 'nearest' });
+        });
+        observer.observe(list, { childList: true, subtree: true });
+        setTimeout(() => observer.disconnect(), 10000);  // a card that never comes leaves the page as it is
     });
 }

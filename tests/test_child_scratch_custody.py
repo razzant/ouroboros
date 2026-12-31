@@ -1019,32 +1019,31 @@ def test_a_root_continue_taken_first_holds_the_childs_scratch(tmp_path, monkeypa
     assert (scratch / "env" / "pyvenv.cfg").is_file()  # the extended line holds the undecided child
 
 
-def test_the_claim_takes_predecessor_custody_alone(tmp_path, monkeypatch):
-    import contextlib
-
+def test_a_continue_waits_for_no_history_on_its_way_home_and_only_for_who_deletes(tmp_path, monkeypatch):
+    """Carrying an ended work's history home holds its custody for minutes, on a large work for hours, and Continue was
+    refused all that time. It asks now for a lock of its own, never under the queue's, which only whoever deletes
+    something of that work holds beside custody."""
+    from ouroboros import owner_keep
     from supervisor import queue as queue_module
     from supervisor.continuation_admission import admit_continuation
     from tests.test_owner_continue import NONCE
 
-    _pred_child(tmp_path, monkeypatch)
-    real_custody, seen = task_custody.task_custody_lock, []
-
-    @contextlib.contextmanager
-    def custody(root, task, **kwargs):
-        if task == PRED:
-            seen.append((kwargs.get("timeout_sec"), queue_module._queue_lock._is_owned()))
-        with real_custody(root, task, **kwargs) as held:
-            yield held
-
-    monkeypatch.setattr(task_custody, "task_custody_lock", custody)
-    assert admit_continuation(PRED, action_nonce=NONCE)["ok"]
-    assert seen and all(timeout == 0 and not owned for timeout, owned in seen)
+    data, _scratch, _entry = _pred_child(tmp_path, monkeypatch)
+    real_claim, seen = owner_keep.claim_lock, []
+    monkeypatch.setattr(owner_keep, "claim_lock", lambda root, task: (
+        seen.append(queue_module._queue_lock._is_owned()) or real_claim(root, task)))
+    with owner_keep.gate(data, PRED, timeout_sec=0) as why:
+        assert why == ""
+        assert admit_continuation(PRED, action_nonce=NONCE).get("error") == "continuation_custody_busy"
+    with task_custody.task_custody_lock(data, PRED, timeout_sec=0) as carried_home:
+        assert carried_home and admit_continuation(PRED, action_nonce=NONCE)["ok"]
+    assert seen and not any(seen)
 
 
 def test_a_root_continue_cannot_claim_inside_the_release_window(tmp_path, monkeypatch):
     """Real competition, no staged interlock: inside the acceptance window the pass holds the
-    child's and the line tail's (the claimable predecessor's) custody locks, so the Continue
-    claim's predecessor-custody RMW refuses on the real lock — and the same press retries after."""
+    child's and the line tail's (the claimable predecessor's) custody and claim locks, so the
+    Continue claim refuses on the real lock — and the same press retries after."""
     from ouroboros import utils
     from supervisor.continuation_admission import admit_continuation
     from tests.test_owner_continue import NONCE

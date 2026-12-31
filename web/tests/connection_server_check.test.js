@@ -5,10 +5,11 @@ import test from 'node:test';
 
 import {
     CONSENT_CODE, consentEdit, consentMatters, guardChip, guardCode, nextOutcome, paintServerCheck, providerTestTone,
-    restoreConsent, retargetConsent, serverNote, testVerdict,
+    providerTestStatusText, restoreConsent, retargetConsent, serverNote, testVerdict,
 } from '../modules/connection_server_check.js';
 import { PROVIDER_CARDS, connectionConsentHtml } from '../modules/settings_provider_cards.js';
 import { setup } from './dashboard_dom_fixture.js';
+import { overlaid } from './helpers/overlay_page.js';
 import { Stub } from './helpers/settings_dom.js';
 
 const COMPATIBLE = PROVIDER_CARDS.find((card) => card.kind === 'openai-compatible');
@@ -149,17 +150,6 @@ test('the box stands for the address shown: a new one clears it, the stored one 
     assert.equal(consentEdit(null, 'http://lab.lan/v1'), null, 'a key with no box has none');
 });
 
-test('a box keeps two readings of its consent: what is stored, which a host that shows a draft re-bases, and the draft as it was read', (t) => {
-    const { box } = scope(t);
-    const edits = () => [consentEdit(box(), 'http://lab.lan/v1'), consentEdit(box(), 'http://lab.lan/v1', 'mounted')];
-    restoreConsent(box(), { stands: true, url: 'http://lab.lan/v1' });
-    assert.deepEqual(edits(), [null, null], 'read once, both readings are the same');
-    Object.assign(box().dataset, { applied: '0', appliedUrl: '' });  // what is stored holds none: the draft's consent is one a Test adds
-    assert.deepEqual(edits(), ['http://lab.lan/v1', null], 'ticked as the draft held it: an edit of what is stored, none of the draft');
-    box().checked = false;
-    assert.deepEqual(edits(), [null, ''], 'cleared: nothing to take from what is stored, a consent the draft held is withdrawn');
-});
-
 test('a Test\'s typed code decides its tone, its chip and what the box does next', () => {
     const refused = { ok: false, code: CONSENT_CODE, error: 'The server at http://lab.lan does not show which program it runs; nothing was sent.' };
     assert.deepEqual(testVerdict(refused), { text: `Not ready — ${refused.error}`, tone: 'warn', code: CONSENT_CODE });
@@ -175,4 +165,15 @@ test('a Test\'s typed code decides its tone, its chip and what the box does next
     assert.equal(nextOutcome({ ok: true, caution: 'Server type not confirmed' }, CONSENT_CODE), CONSENT_CODE, 'passed on the consent: it still matters');
     assert.equal(nextOutcome(null, CONSENT_CODE), CONSENT_CODE, 'a Test that failed otherwise says nothing of it');
     assert.equal(nextOutcome({ ok: false, error: 'Invalid key' }, ''), '');
+});
+
+test('a Test\'s closed reason is asked for as it stands; one that names an address or a file is a value, and so is the model', () => {
+    const drawn = [{ ok: false, error: 'Invalid key' }, { ok: false, error: 'The bundle is not readable: /Users/quill/ca.pem' }, { ok: false, error: 'Kimi Code returned a different model: quill' },
+        { ok: false, error: 'The server at http://quill.test does not show its program', caution: 'It may shorten a long conversation.' }, { ok: true, model: 'quill-1' }];
+    const { page, asked } = overlaid(() => drawn.map((result) => `<p>${providerTestStatusText(result)}</p>`).join(''));
+    assert.deepEqual(page.querySelectorAll('p').map((line) => line.textContent), ['Not ready — Invalid key', 'Not ready — The bundle is not readable: /Users/quill/ca.pem',
+        'Not ready — Kimi Code returned a different model: quill',
+        'Not ready — The server at http://quill.test does not show its program. It may shorten a long conversation.', 'Works · model tested: quill-1']);
+    assert.deepEqual(asked.toSorted(), ['Not ready — Invalid key', 'Not ready — {reason}', 'Not ready — {reason}. It may shorten a long conversation.', 'Works',
+        'model tested: {model}'].toSorted());
 });

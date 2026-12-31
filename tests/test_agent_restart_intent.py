@@ -58,6 +58,50 @@ def test_new_root_is_durable_and_held_while_child_and_mail_work(runtime, monkeyp
     assert new["id"] in {task["id"] for task in runtime.queue.PENDING}
 
 
+@pytest.mark.parametrize("kind", ["child", "resume", "unsent", "started"])
+def test_a_restart_held_prefix_leaves_the_slot_for_existing_work(runtime, monkeypatch, kind):
+    from supervisor import dispatch_choice, worker_assignment, workspace_preparation
+    from tests._budget_pause_exact_helpers import _parked
+
+    accept(runtime)
+    slot, delivered = worker(runtime, monkeypatch)
+    held = [enqueue(runtime, f"later-{i}") for i in range(5)]
+    if kind == "child":
+        row = enqueue(runtime, "existing", parent_task_id="requester", root_task_id="requester",
+                      delegation_role="subagent", depth=1)
+    elif kind == "resume":
+        row, _ = _parked(runtime.root, monkeypatch, task_id="existing")
+        assert runtime.queue.resume_budget_paused_task(row["id"])["ok"]
+    else:
+        row = enqueue(runtime, "existing")
+        if kind == "started":
+            with runtime.queue._queue_lock:
+                runtime.restart.note_started_restart_work(row)
+        else:
+            row["admitted_dispatch"] = "possible"
+            witness = {"row": row, "attempt": row.get("_attempt"), "projections": [], "unsubmitted": None}
+            monkeypatch.setattr(worker_assignment, "_COMMITTED_UNSENT", {row["id"]: witness})
+
+    checked, jobs = [], []
+    holds = runtime.restart.agent_restart_holds
+
+    def check(task):
+        checked.append((task["id"], runtime.queue._queue_lock._is_owned()))
+        return holds(task)
+
+    monkeypatch.setattr(runtime.restart, "agent_restart_holds", check)
+    generation = workspace_preparation.PreparationGeneration()
+    monkeypatch.setattr(generation, "submit", lambda job, lane: jobs.append(job) or True)
+    monkeypatch.setattr(workspace_preparation, "_CURRENT", [generation])
+    chosen = dispatch_choice.choose(runtime.queue, 10)
+    runtime.workers.assign_tasks()
+    assert slot.busy_task_id == row["id"] and chosen == [row] and len(jobs) == 1
+    jobs.pop()()
+    assert [item["id"] for item in delivered] == [row["id"]]
+    assert runtime.queue.PENDING == held
+    assert checked == ([] if kind == "unsent" else [(row["id"], False)] * 3)
+
+
 def test_owner_turn_admitted_while_awaiting_keeps_its_child_through_the_ack(runtime, monkeypatch):
     """A turn the owner door admits before the ACK may finish before it: the ACK merges, never replaces, the
     request's started work, so that turn's queued subagent still passes while an unrelated root waits."""
@@ -1054,24 +1098,44 @@ def test_retry_labels_grant_nothing_but_an_exact_existing_resume_keeps_its_autho
     assert runtime.restart.agent_restart_holds(parked), "intent grants no replacement for a revoked Resume"
 
 
-def test_no_agent_intent_leaves_other_doors_with_their_existing_policies(runtime, monkeypatch):
-    from supervisor import worker_chat_lane as chat
+def test_no_agent_intent_leaves_other_doors_with_their_existing_policies(tmp_path, monkeypatch):
+    from supervisor import git_ops, message_bus, update_merge, worker_chat_lane as chat
+    from tests._restart_saved_work_helpers import restart_runtime
+    from tests.conversation_carrier_support import dispatched_tasks, install_lane_spare, lane_rows
 
-    runtime.queue.RETURNS_NAMED["door"] = "managed_update"
+    runtime = restart_runtime(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    monkeypatch.setattr(git_ops, "REPO_DIR", repo)
+    monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path)
+    tx = {"phase": "assisted_resolution", "task_id": "requester", "attempt_id": "apply",
+          "pre_update_sha": "a" * 40, "target_sha": "b" * 40, "pre_update_branch": "ouroboros"}
+    update_merge.write_update_tx(tx)
+    gate = update_merge.assisted_writer_gate_reason(tx)
+    runtime.workers.close_repo_writer_admission(gate, tx["attempt_id"])
+    assert runtime.workers.repo_writer_admission_closed() == gate
+    assert not runtime.restart.agent_restart_pending() and not runtime.queue.RETURNS_NAMED
     admitted = enqueue(runtime, "existing-update-policy")
-    assert admitted in runtime.queue.PENDING
-    from supervisor import message_bus
-    from tests.conversation_carrier_support import install_lane_spare, lane_rows
+    assert admitted in runtime.queue.PENDING and not runtime.workers.repo_writer_task_allowed(admitted)
 
     monkeypatch.setattr(runtime.workers, "_get_chat_agent", lambda: pytest.fail("the server constructed an agent"))
     monkeypatch.setattr(message_bus, "get_bridge", lambda: SimpleNamespace(send_chat_action=lambda *a, **k: None))
     spare = install_lane_spare(runtime.workers)
-    chat.handle_chat_direct(7, "ordinary conversation during update")
+    text = "ordinary conversation during update"
+    chat.handle_chat_direct(7, text)
     [row] = lane_rows(runtime.workers).values()
-    assert row["task"]["text"] == "ordinary conversation during update", \
-        "Update's own conversation gate remains the admission authority"
-    assert row["worker_id"] == spare.wid
-    runtime.workers.RUNNING.pop(row["task"]["id"])
+    assert row["task"]["text"] == text and row["worker_id"] == spare.wid
+    [sent] = dispatched_tasks(spare)
+    assert (sent["id"], sent["text"]) == (row["task"]["id"], text)
+    assert runtime.queue.PENDING == [admitted]
+
+    assert update_merge.clear_update_tx() and runtime.workers.open_repo_writer_admission(gate)
+    assert not runtime.workers.repo_writer_admission_closed()
+    ready = install_lane_spare(runtime.workers, wid=91)
+    runtime.queue.name_queue_returns(None, "owner_restart")
+    assert not runtime.restart.agent_restart_pending()
+    waiting = chat.handle_chat_direct(7, "after the owner's Restart list")
+    assert waiting and waiting["worker_id"] is None and not ready.in_q and ready.busy_task_id is None
 
 
 @pytest.mark.parametrize("fault", ["none", "closed", "save_failed"])

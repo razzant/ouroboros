@@ -299,6 +299,7 @@ def test_start_refusal_without_estimate_gives_local_recovery_only_for_an_adjusta
 
 @pytest.mark.parametrize("route_kind, model, show_fields", [
     pytest.param("builtin", "local-model", None, id="builtin-tied"),
+    pytest.param("server", "example", None, id="own-server"),
     pytest.param("cloud", "example:cloud", {}, id="ollama-cloud"),
     pytest.param("cloud", "example:120b-cloud", {}, id="ollama-cloud-tag"),
     pytest.param("cloud", "example:cloud", None, id="ollama-cloud-without-show"),
@@ -319,6 +320,9 @@ def test_start_notice_does_not_offer_a_one_setting_fix_for_the_wrong_window(rout
         route = {"model": model, "use_local": True}
         record = WindowRecord("r", total=WindowLimit(4_096, "total", "local_health"), reserve=2_000,
                               declared=(WindowLimit(4_096, "total", "user_setting"),))
+    elif route_kind == "server":  # llama.cpp or vLLM: its list states the window it was started with
+        route = {"model": f"openai-compatible::{model}", "provider": "openai-compatible"}
+        record = WindowRecord("r", total=WindowLimit(4_096, "total", "server_metadata"), reserve=2_000)
     else:
         from ouroboros.llm_ollama import _model_record
 
@@ -342,6 +346,9 @@ def test_start_notice_does_not_offer_a_one_setting_fix_for_the_wrong_window(rout
     if route_kind == "builtin":
         assert "Context window and the built-in model's Context length both limit" in visible
         assert "Raising only one won't help." in visible and "restart the model" not in details
+    elif route_kind == "server":
+        assert "That window is the server's own: a larger context is given where the server is started." in visible
+        assert "Main's setting" not in visible
     elif route_kind == "cloud":
         assert "Main's setting does not enlarge the provider's window." in visible
         assert all(word not in text + details for word in ("reload", "restart", "OLLAMA_CONTEXT_LENGTH", "/api/ps"))
@@ -424,8 +431,10 @@ def test_the_owners_line_is_one_template_per_form_and_only_its_numbers_vary():
     bound, book = row(260_000, 0, memory_measured=False), row(260_000, required_book_tokens=30_000)
     assert small["notice"]["template"] == large["notice"]["template"] and small["notice"]["values"] != large["notice"]["values"]
     assert "was estimated at {estimate}" in small["notice"]["template"] and "at least {need}" in bound["notice"]["template"]
-    assert "with the development handbook it requires" in book["notice"]["template"]
-    assert "was estimated at {estimate}" in book["notice"]["template"] and "need" not in book["notice"]["values"]
+    # A required handbook's line says what the book takes and calls its number the least, never enough (25.12.2026).
+    assert "handbook it requires (about {book} tokens), needs at least {need} tokens" in book["notice"]["template"]
+    assert book["notice"]["values"] == {"book": "30,000", "need": "324,576", "limit": "272,000"}
+    assert "can need more" in book["notice"]["details"] and "reads only the chapters it needs" in STEPS["required_book"]
     assert [said["notice"]["step"] for said in (small, bound, book)] == ["larger_window", "larger_window", "required_book"]
     for said in (small, large, bound, book):
         notice = said["notice"]

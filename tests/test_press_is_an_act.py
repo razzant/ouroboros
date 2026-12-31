@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import datetime
 import queue
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -58,6 +59,119 @@ def test_the_quiz_frame_states_the_press_for_its_reader_and_keeps_the_free_answe
     assert live == saved.replace("your text) and wrote:", "your text, as is its detail «Sends it now») and wrote:")
     free = quiz_answer_frame({**CARD, "comment": "neither"}, None, "neither", asker="asker", reader="asker")
     assert "without choosing an offered option. Verbatim: neither" in free and "pressed" not in free
+
+
+FILE = {"upload": "u1", "name": "layout.png", "mime": "image/png", "kind": "image", "size": 12, "sha256": "ab" * 32}
+PART = {"text": 'exactly\nthis "reply"', "start_utf16": None}  # the part of the card their Reply quotes
+
+
+def _readings(block):
+    """One card answer as each reader of it prints it to a mind, by the reader's name."""
+    from ouroboros import owner_quiz
+    from ouroboros.answer_facts import answered_card, answered_card_reply, continued_card_lines
+    from ouroboros.consciousness_standing import _answered_card_line
+    from ouroboros.delegated_owner_projection import _card_in_brief
+    from ouroboros.dialogue_words import fields_of
+    from ouroboros.return_facts import _said
+    from ouroboros.tools.plan_dialogue import _on_card, _quiz_text
+
+    words, now = owner_quiz.late_answer_owner_text(block), datetime.datetime.fromisoformat("2026-11-13T20:00:00+00:00").timestamp()
+    row = {"type": "quiz_answer", "direction": "system", "source": "owner_quiz_answer", "task_id": "asker", "quiz": block,
+           "text": owner_quiz.recorded_answer_frame(block, asker="asker")}
+    compact = answered_card(block, words)
+    return {
+        "frame": row["text"], "frame for a model": owner_quiz.recorded_answer_frame(block, asker="asker", model_input=True),
+        "card": answered_card_reply(block, "asker")["text"], "compact card": answered_card_reply(compact, "asker")["text"],
+        "card in brief": _card_in_brief(block, {"author": "Ouroboros, task asker", "ref": "quiz q7 of task asker", "text": "the card"}),
+        "room": _quiz_text(row), "council": _quiz_text(row, provenance=True), "row by address": _quiz_text(row, addressed=True),
+        "folded quote": _on_card(row), "return": _said(row), "word search": "\n".join(field.text for field in fields_of(row)),
+        "wake": _answered_card_line("asker", "q7", block, now=now), "wake for Safety": _answered_card_line("asker", "q7", block, now=now, for_safety=True),
+        "Continue": "\n".join(continued_card_lines({"source": "owner_quiz_answer", "content": words, "source_task_id": "asker",
+                                                    "attachments": block.get("attachments"), "card": compact}))}
+
+
+@pytest.mark.parametrize("answer", [{**CARD, "comment": "not this one"}, {**CARD, "attachments": [FILE]}, PRESS, WORDED],
+                         ids=["words", "file alone", "press", "press with words"])
+def test_every_reader_names_the_part_of_the_card_they_quote_once_and_nothing_changes_without_one(answer):
+    """"Not this one" means nothing without the part it points at. The host names that part in one line of its own, the
+    same for the asking task, any other reader and Safety; it is no choice of an option and never quotable as their words."""
+    from ouroboros.answer_facts import quoted_part
+    from ouroboros.dialogue_provenance import quote_parts
+    from ouroboros.dialogue_words import Field, fields_of
+
+    line = quoted_part({"reply_excerpt": PART})
+    assert line == ('(host record: the owner\'s Reply quotes this part of the card, as their client reports it: '
+                    '"exactly\\nthis \\"reply\\"")'), "one line, whatever they quote"
+    plain, told = _readings(answer), _readings({**answer, "reply_excerpt": PART})
+    for reader, text in told.items():
+        assert text.count(line) == 1, reader
+        assert re.sub(r"(\n +|\n| |; )" + re.escape(line), "", text) == plain[reader], reader
+    assert told["compact card"] == told["card"], "a successor's short copy is the same card"
+    row = {"type": "quiz_answer", "task_id": "asker", "quiz": {**answer, "reply_excerpt": PART}, "text": told["frame"]}
+    assert quote_parts(row) == (str(answer.get("comment") or ""),)
+    assert Field("quoted part", line, "host", words=False) in fields_of(row), "shown with the answer, never a word of theirs to find"
+    if answer.get("attachments"):
+        assert plain["return"].startswith("card answer: with a file; the card: "), "a file is an answer, not a closed card"
+
+
+@pytest.mark.parametrize("answer", [{**CARD, "comment": "neither"}, {**CARD, "attachments": [FILE]}, PRESS, WORDED,
+                                    {**CARD, "comment": "neither", "reply_excerpt": PART}],
+                         ids=["words", "file alone", "press", "press with words", "words about a part"])
+def test_a_delivered_answer_says_you_to_the_asking_task_alone_and_names_it_to_every_other_reader(answer):
+    """Which task asked and which went on under the card's assumption are facts of the answer, whatever it holds: free
+    words and a file name no label, so nothing else in the frame names the asker. A successor, a helper and a reader
+    no caller named read them by the asking task's name; a record with no asker says "the asking task", never "you".
+    The kept frame is the same for every reader: a mailbox letter is found again by those bytes, and its delivered
+    view keeps the route and files the writer put after the frame."""
+    from ouroboros.owner_quiz import mailbox_answer_model_text, recorded_answer_frame
+
+    block = {**answer, "assumption": "Draft it meanwhile"}
+    yours = ("You continued under the assumption: Draft it meanwhile — judge yourself whether work has moved past the "
+             "answered fork.")
+    asked = f"asked {ASKED}, answered {CARD['answered_at']}."
+    for asker, reader, of, who in (
+            ("asker", "asker", "", ""),
+            ("asker", "successor", " of task asker", "Task asker "),
+            ("asker", "", " of task asker", "Task asker "),
+            ("", "successor", "", "The asking task "),
+            ("", "", "", "The asking task ")):
+        live = recorded_answer_frame(block, asker=asker, reader=reader, model_input=True).split("\n")
+        assert live[0] == f"[Owner quiz answer] quiz q7{of} — {asked}", (asker, reader)
+        if who:  # the facts, in whatever words: which task went on and under what, with nothing said to "you"
+            assert live[-1].startswith(who) and "Draft it meanwhile" in live[-1], (asker, reader)
+            assert "you" not in live[-1].lower(), (asker, reader)
+        else:
+            assert live[-1] == yours
+        kept = recorded_answer_frame(block, asker=asker, reader=reader).split("\n")
+        assert (kept[0], kept[-1]) == (f"[Owner quiz answer] quiz q7 — {asked}", yours), (asker, reader)
+    after = "\n[Attached files: layout.png]\n[Host fact: the letter's own route.]"
+    for reader in ("asker", "successor"):
+        entry = {"text": recorded_answer_frame(block, asker="asker", reader=reader) + after,
+                 "quiz_delivery": {"task_id": "asker", "quiz_id": "q7", "answer_snapshot": block}}
+        assert mailbox_answer_model_text(entry, reader) == (
+            recorded_answer_frame(block, asker="asker", reader=reader, model_input=True) + after)
+
+
+def test_the_three_headings_a_carried_row_can_arrive_under_are_promised_from_one_source():
+    """A press or a card input reaches a helper under its own heading, never under "quoted verbatim": the line the
+    host writes over each kind begins as the work order, the child's section and the session's instructions said it
+    would, with what stands under it."""
+    from ouroboros import owner_words as ow
+    from ouroboros.answer_facts import QUOTE_LINES
+    from ouroboros.owner_relay import carried_quote_line
+    from ouroboros.subagents import delegated_run_shape
+    from ouroboros.tools.delegate import _host_instructions
+
+    quote = {"source": {"ts": ASKED, "label": "Main"}}
+    for source, heading in (("owner_quiz_answer", "Owner words quoted verbatim"), ("owner_mailbox", "Owner words quoted verbatim"),
+                            ("live_call", "Owner words quoted verbatim"), (ow.OWNER_PRESS, "Owner card press"), (ow.OWNER_CARD_INPUT, "Owner card input")):
+        line = carried_quote_line(quote, address="row:1@x", fact={"went_to": ""}, input_source=source)
+        assert line.startswith(f"[{heading}; {ASKED}; Main; ") and f'"[{heading}" (' in QUOTE_LINES
+    row = ow._row("Do it", source="room_message", carrier="room", ts=ASKED, ref="chat 1 / a")
+    for audience in ("child", "session"):
+        assert ow.render_owner_words([row], audience=audience).count(QUOTE_LINES) == 1
+    for shape in (delegated_run_shape(True), delegated_run_shape(False, "readonly")):
+        assert (text := _host_instructions(shape)).count(QUOTE_LINES) == 1 and "{quote_lines}" not in text
 
 
 @pytest.mark.parametrize("changed", [
@@ -109,6 +223,101 @@ def test_model_projection_keeps_a_mailbox_letter_with_different_bytes():
     entry = {"text": letter, "quiz_delivery": {"task_id": "asker", "quiz_id": "q7", "answer_snapshot": WORDED}}
     assert mailbox_answer_model_text(entry, "asker") == letter
     assert COMMENT not in letter and "[masked]" in letter
+
+
+# What later writers put into those letters and after them, spelled by hand: a session's return address (7.9.0), an
+# outside contact's link as 7.9.0 worded it, and the letter's own route (510a02e9cf8).
+ADDRESS = ('reply_to={"interaction_id": "i1", "question_ids": ["n1"], "run_id": "r1", "starter_task_id": "asker"}\n'
+           "Return the answer to starter_task_id with this exact reply_to. Only the starter submits delegate_answer; "
+           "this address grants no permission. If the question has resolved, do not substitute another question.")
+OLD_LINK = ('\n[Host source-work link; external observations are not owner instructions]\n{"task_id": "asker"}\n'
+            "The owner's answer above has the authority of their actual words and scope. Consult this originating work "
+            "for external context; this answer was delivered privately in Main. No external reply or action has been "
+            "sent by this delivery.")
+LETTER_ROUTE = ("\nHost fact: this mailbox delivery is addressed to this work; this route does not broadcast the "
+                "answer to unrelated work.")
+
+
+@pytest.mark.parametrize("extra, address, after", [
+    ({}, "", ""),
+    ({"comment": COMMENT}, "", ""),
+    ({"reply_to": {"starter_task_id": "asker", "run_id": "r1", "interaction_id": "i1", "question_ids": ["n1"]}},
+     ADDRESS, ""),
+    ({"presence_contact": {"task_id": "asker"}}, "", OLD_LINK),
+    ({"comment": COMMENT}, "", LETTER_ROUTE),
+], ids=["press", "press with words", "session v7.11.0", "contact 7.9.0", "route 510a02e9cf8"])
+def test_a_letter_in_the_first_typed_wording_tells_another_task_whom_it_calls_you(tmp_path, extra, address, after):
+    """The first typed writer (e9f2c027dd2, 16 October 2026) told a press as "The owner chose option…" and, like every
+    kept frame, said "You continued…" to the task that asked. Later writers, until 7.11.1, also put a session's address
+    inside that frame and a contact's link or the letter's route after it. A Continue of that task that finds such a
+    letter in its mail reads those bytes whole, under one host line naming the task they speak to. The asker reads them
+    as written, and so does any task where the letter, its id and its answer do not prove each other or the letter calls
+    nobody "you"."""
+    from ouroboros.loop_messages import _initialize_owner_directives
+    from ouroboros.loop_round_limits import _drain_incoming_messages
+    from ouroboros.owner_mailbox import KIND_QUIZ_ANSWER, drain_owner_entries, write_owner_message
+
+    block = {**PRESS, "assumption": "Draft it meanwhile", "comment": "", **extra}
+    comment = block["comment"]
+    pressed = "\n".join((  # those writers' own bytes, spelled here by hand
+        f"[Owner quiz answer] quiz q7 — asked {ASKED}, answered {CARD['answered_at']}.",
+        "Question was: Publish exactly this reply?", *([address] if address else []),
+        "The owner chose option 1: Publish it", *([f"Owner comment (verbatim): {comment}"] if comment else [])))
+    letter = (f"{pressed}\nYou continued under the assumption: Draft it meanwhile — judge yourself whether work has moved "
+              f"past the answered fork.{after}")
+
+    def drained(case, text=letter, snapshot=block, reader="successor", msg_id="quiz_answer:asker:q7"):
+        root, ctx = tmp_path / case, SimpleNamespace(task_id=reader)
+        root.mkdir()
+        assert write_owner_message(root, text, reader, msg_id=msg_id, kind=KIND_QUIZ_ANSWER,
+                                   quiz_delivery={"task_id": "asker", "quiz_id": "q7", "answer_snapshot": snapshot})
+        messages = [{"role": "user", "content": "Go on with the reply"}]
+        _initialize_owner_directives(ctx, messages)
+        _drain_incoming_messages(messages, queue.Queue(), root, reader, None, set(), owner_ctx=ctx)
+        [entry] = drain_owner_entries(root, reader, include_acknowledged=True)
+        assert (entry["text"], entry["quiz_delivery"]["answer_snapshot"]) == (text, snapshot), "the stored letter stays"
+        return messages[-1]["content"]
+
+    for case, text in {"successor": letter, "masked-after": f"{letter}\n[masked]"}.items():
+        told, _, rest = drained(case, text).partition("\n")
+        assert rest == text, case
+        assert told.startswith("[") and told.endswith("]") and '"you"' in told and "task asker" in told, case
+    masked = letter.replace(comment or "Publish it", "[masked]")
+    for case, changed in {
+            "asker": {"reader": "asker"},
+            "masked": {"text": masked},
+            "run-on": {"text": letter.replace("answered fork.", "answered fork. And so on")},
+            "other-answer": {"snapshot": {**block, "assumption": "Wait for the answer"}},
+            "other-letter": {"msg_id": "quiz_answer:other:q7"},
+            "asker-waited": {"text": pressed + after, "snapshot": {**block, "wait_for_answer": True}}}.items():
+        assert drained(case, **changed) == changed.get("text", letter), case
+
+
+def test_an_own_answer_with_an_earlier_contact_link_names_the_task_that_went_on():
+    """7.9.0 worded an outside contact's link differently, while an own answer's frame has not changed since. A Continue
+    reads such a letter like any other: the frame for this reader, then the link and what follows it, as written."""
+    from ouroboros.owner_quiz import mailbox_answer_model_text, recorded_answer_frame
+
+    own = {**CARD, "comment": "neither", "assumption": "Draft it meanwhile"}
+    frame = "\n".join((  # 7.9.0's own bytes, spelled here by hand
+        f"[Owner quiz answer] quiz q7 — asked {ASKED}, answered {CARD['answered_at']}.",
+        "Question was: Publish exactly this reply?",
+        "The owner answered in their own words without choosing an offered option. Verbatim: neither",
+        "You continued under the assumption: Draft it meanwhile — judge yourself whether work has moved past the "
+        "answered fork."))
+    after = f"{OLD_LINK}\n[masked]"
+
+    def read(text, reader="successor"):
+        return mailbox_answer_model_text({"text": text, "msg_id": "quiz_answer:asker:q7", "quiz_delivery": {
+            "task_id": "asker", "quiz_id": "q7",
+            "answer_snapshot": {**own, "presence_contact": {"task_id": "asker"}}}}, reader)
+
+    told = read(frame + after)
+    assert told == recorded_answer_frame(own, asker="asker", reader="successor", model_input=True) + after
+    assert "of task asker" in told and "You continued" not in told
+    assert read(frame + after, "asker") == frame + after
+    masked = frame.replace("neither", "[masked]") + after
+    assert read(masked) == masked
 
 
 def test_a_card_press_without_values_says_whose_text_its_label_is():
@@ -171,9 +380,27 @@ def test_a_live_answer_stays_an_owner_input_and_only_words_are_their_words(tmp_p
         basis, error = ow.cited_owner_basis(ctx, "Publish it")
         assert not error and basis["source"] == "owner_press" and basis["basis"] == "cited"
         assert basis["cited"] == "Publish it" and basis["msg_id"] == row["msg_id"] and basis["reply_to"] == row["reply_to"]
-        for other in ("Publish", "Not now", "Sends it now", "1. Publish it"):
+        assert ow.cited_owner_basis(ctx, "1. Publish it") == (basis, "")  # the label as its bubble shows it, with its number
+        for other in ("Publish", "Not now", "Sends it now", "2. Publish it"):
             assert ow.cited_owner_basis(ctx, other)[0] is None
         assert not ow.owner_words_contain(SimpleNamespace(_owner_directives=[basis]), "Publish it")
+
+
+def test_safety_reads_which_part_of_the_card_their_yes_is_about(tmp_path):
+    """"This one you may do" beside a card of three acts permits none of them by name: Safety reads the part it quotes, as
+    the host's line in the card, never as words of theirs."""
+    from ouroboros import owner_words as ow
+
+    block = {**CARD, "question": "Delete folder A, rename folder B, publish folder C?", "comment": "This one you may do.",
+             "reply_excerpt": {"text": "rename folder B", "start_utf16": None}}
+    ctx = SimpleNamespace(task_id="asker")
+    _drain_answer(tmp_path, block, ctx)
+    [row] = [item for item in ow.safety_sources(ctx) if item.get("quiz_id") == "q7"]
+    assert (row["source"], row["content"]) == ("owner_quiz_answer", "This one you may do.") and "reply_citation" not in row
+    assert row["reply_to"]["text"].endswith(
+        "(host record: the owner's Reply quotes this part of the card, as their client reports it: \"rename folder B\")")
+    assert ow.owner_words_contain(ctx, "This one you may do.") and not ow.owner_words_contain(ctx, "rename folder B")
+    assert ow.cited_owner_basis(ctx, "rename folder B")[0] is None
 
 
 def test_safety_still_reads_a_press_as_my_humans_answer_to_the_card():
@@ -182,7 +409,7 @@ def test_safety_still_reads_a_press_as_my_humans_answer_to_the_card():
     without words is still such an answer, a non-owner row carrying the same card is not, and a card that only names
     the person in its sentence answers nothing."""
     from ouroboros import safety
-    from ouroboros.safety_evidence import with_author
+    from ouroboros.safety_evidence import locate_safety_quote, with_author
     from ouroboros.owner_words import answered_card_reply
     from ouroboros.safety_records import card_recipient
 
@@ -198,9 +425,18 @@ def test_safety_still_reads_a_press_as_my_humans_answer_to_the_card():
     said = {**card, "question": "Send to @alice:\nThanks, taking it up."}
     sentence = {**row, "reply_to": answered_card_reply(said, "a")}
     assert safety._owner_yes(SimpleNamespace(_owner_directives=[sentence]), subject) == ""
-    evidence = with_author(row, {})["author"]
-    assert "answer" in evidence and "press" in evidence and "no words of their own" in evidence
-    assert "press" not in with_author({**row, "source": "owner_quiz_answer"}, {})["author"]
+    # They quote those very words, the addressee's line with them, and answer: the card still holds them once, as lines.
+    marked = {**{key: card[key] for key in ("quiz_id", "question", "state", "options")}, "comment": "Yes, this",
+              "reply_excerpt": {"text": card["question"], "start_utf16": None}}
+    typed = {"source": "owner_quiz_answer", "content": "Yes, this", "quiz_id": "q9", "reply_to": answered_card_reply(marked, "a")}
+    assert "quotes this part" in typed["reply_to"]["text"]
+    assert safety._owner_yes(SimpleNamespace(_owner_directives=[typed]), subject) == "q9"
+    # Pressed or typed, the same answer has two authors for the Supervisor, and only the typed one is quoted as their words.
+    press, typed = (with_author({**row, "source": source}, {}) for source in ("owner_press", "owner_quiz_answer"))
+    assert press["author"] != typed["author"]
+    found = [locate_safety_quote(row["content"], {"occasion": {"retained_host_sources": True, "sources": [shown]}})
+             for shown in (press, typed)]
+    assert ["owner" in (hit["kind"], *hit.get("sources", ())) for hit in found] == [False, True]
 
 
 @pytest.mark.parametrize("block", [PRESS, WORDED], ids=["press", "press_with_words"])
@@ -489,3 +725,45 @@ def test_the_same_saved_tea_order_keeps_a_known_empty_entry_over_legacy_data():
     assert any("fields (JSON): {}; independently entered fields: not recorded" in line for line in unknown["host_lines"])
     assert not retained_reads_more(legacy, {**accepted, "card_id": "card_different"})
     assert not retained_reads_more(legacy, {**accepted, "submitted_values": {"tea": "зелёный"}})
+
+
+def test_memory_shows_my_humans_part_of_an_answer_and_keeps_the_card_behind_its_address(tmp_path):
+    """A stored answer row repeats the whole card in the host's frame. My memory shows what they pressed and typed, or
+    which files they sent instead of words, and an address names the length of their own words, never the card's."""
+    from ouroboros import memory_view as mv
+    from ouroboros.owner_quiz import recorded_answer_frame
+    from ouroboros.tools.chronicle import _memory_read
+    from ouroboros.tools.registry import ToolContext
+    from tests import _memory_inventory_shared as shared
+    from tests.test_memory_view_room import MAIN_TASK, _addr, _install, _ts, _view
+
+    _install(tmp_path)
+    files = [{"name": "plan.pdf", "upload": "u1", "mime": "application/pdf", "size": 10}]
+    question = "How should the archive hall be counted? " * 80
+    said = {"pressed": {"answered_index": 0}, "worded": {"answered_index": 0, "comment": COMMENT},
+            "free": {"comment": "Neither, ask Mira."}, "files": {"attachments": files}}
+    rows = {}
+    for minute, (name, part) in enumerate(said.items(), 41):
+        block = {**CARD, "quiz_id": name, "question": question, **part}
+        rows[name] = shared.msg(_ts(minute), recorded_answer_frame(block, asker="root4"), direction="system",
+                                type="quiz_answer", source="owner_quiz_answer", task_id="root4", quiz=block,
+                                client_message_id=f"quiz_answer:root4:{name}")
+        assert question.strip() in rows[name]["text"]  # the store keeps the card whole
+    shared.append(tmp_path / "logs" / "chat.jsonl", *rows.values())
+    snapshot, text = _view(tmp_path, MAIN_TASK)
+    drawn = {item["address"]: item for item in snapshot.room["lane1"]}
+    shown = {name: drawn[_addr(row)] for name, row in rows.items()}
+    asked = "my question «How should the archive hall be counted? …»"
+    assert {name: item["line"].removeprefix(item["head"] + " ") for name, item in shown.items()} == {
+        "pressed": f"[answer to {asked}] chose (1) Publish it",
+        "worded": f'[answer to {asked}] chose (1) Publish it — "{COMMENT}"',
+        "free": f'[answer to {asked}] own answer: "Neither, ask Mira."',
+        "files": f"[answer to {asked}] answered with files only, no words and no offered option: plan.pdf"}
+    assert all(item["owner_side"] for item in shown.values())
+    sizes = {name: mv._row_pointer(item, "words").removeprefix(item["head"]) for name, item in shown.items()}
+    assert sizes["worded"] == f" (words, {len(COMMENT)} chars — read by address)"
+    assert sizes["free"] == " (words, 18 chars — read by address)"
+    assert sizes["pressed"] == sizes["files"] == " (a card, no words — read by address)"  # a label is not their words
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="reader01", current_chat_id=1)
+    address = _addr(rows["files"])
+    assert question.strip() in _memory_read(ctx, room_id="1", rows=True, **{"from": address, "to": address})

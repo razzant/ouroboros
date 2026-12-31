@@ -333,7 +333,8 @@ def test_main_mirror_prints_the_actual_answer_and_a_separate_host_limitation_onc
                   "task_name": "Ship release", "target_label": "Launch\u202e › Ship release", "project_id": "launch",
                   "delivery_id": "project-completion:root", "completion_answer": answer,
                   "completion_reason": "Provider detail should stay off the transcript",
-                  "completion_notice": {"cause": limit, "undescribed": ["internal_reason"], "phase": "warn"}}
+                  "completion_notice": {"cause": limit, "undescribed": ["internal_reason"], "phase": "warn"},
+                  "attachment_access": [{"n": 1, "name": "release.mp4", "kind": "video", "access": "original"}]}
         pointer = {**{k: v for k, v in mirror.items() if not k.startswith("completion_")},
                    "task_id": "other-root", "delivery_id": "project-completion:other-root"}
         fallback = "Launch › Ship release · Done with warnings\nSaved output preview."
@@ -359,6 +360,9 @@ def test_main_mirror_prints_the_actual_answer_and_a_separate_host_limitation_onc
         assert [tone for text, tone in session.term.voices if "The final answer." in text] == ["mind"]
         assert [tone for text, tone in session.term.voices if limit in text or "Preserved output excerpt" in text] == [
             "system", "system"]
+        # One receipt, under the mirrored answer: the status-only pointer carries the same rows and says none.
+        assert lines.count("release.mp4: original received") == 1
+        assert lines.index("The final answer.") < lines.index("release.mp4: original received") < lines.index(limit)
 
     asyncio.run(walk())
 

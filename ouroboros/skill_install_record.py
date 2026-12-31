@@ -169,6 +169,8 @@ def install_listing_fields(record: Dict[str, Any]) -> Dict[str, Any]:
                         ("update_rejected", ("version", "digest", "reason", "at"))):
         if isinstance(record.get(field), dict):
             fields[field] = {key: record[field][key] for key in keys if key in record[field]}
+            if author := str(record[field].get("entry") or "").rpartition("/")[0]:
+                fields[field]["author"] = author  # whose ClawHub release it is, when that was chosen with this update
     if not record.get("base_digest") and record.get("modified") is True:
         fields["modified"] = True
     return fields
@@ -260,7 +262,8 @@ def retain_update_snapshot(snapshot: Any, record: Dict[str, Any]) -> None:
     previous = json.loads(snapshot.lifecycle_state.get(INSTALL_RECORD_FILENAME) or b"{}")
     old, new = previous.get("release") or {}, record["release"]
     pending = {"from_version": old.get("version", ""), "from_digest": old.get("digest", ""),
-               "version": new.get("version", ""), "digest": new["digest"], "requested_at": utc_now_iso()}
+               "version": new.get("version", ""), "digest": new["digest"], "requested_at": utc_now_iso(),
+               **({"entry": record["entry"]} if record.get("entry") != previous.get("entry") else {})}  # an author chosen now
     data = {"pending_update": pending, "target_dir": str(snapshot.target_dir),
             "backup_dir": str(snapshot.backup_dir) if snapshot.backup_dir else "",
             "state_provenance": snapshot.state_provenance,
@@ -433,6 +436,7 @@ def restore_update_snapshot(drive_root: pathlib.Path, name: str, reason: str) ->
         pending = data["pending_update"]
         rejected = {"version": pending["version"], "digest": pending["digest"],
                     "reason": data["rejection_reason"], "at": restored_at,
+                    **({"entry": pending["entry"]} if pending.get("entry") else {}),
                     **({"changed_files": data["changed_files"]} if data.get("changed_files") else {})}
         record = read_install_record(drive_root, name)
         if record is not None and ("pending_update" in record or record.get("update_rejected") != rejected):
@@ -511,6 +515,7 @@ def settle_pending_update(drive_root: pathlib.Path, name: str, *, expected_diges
         # The admitted repair owns the installed files. Clear the pending marker first so even a crash
         # between these writes cannot let startup restore the previous release over the repair.
         update_install_record(drive_root, name, pending_update=None)
+        keep_previous_payload(snapshot.backup_dir, name)
         discard_update_snapshot(drive_root, name)
         return {"status": "superseded"}
     if replaced_update is not None and not changed:

@@ -189,7 +189,6 @@ def _run(args: argparse.Namespace) -> str:
                 "participants": [{"seat_id": p.seat_id, "model": str(p.slot.model), "owner_marked": p.owner_marked,
                                   "host_added": p.host_added} for p in prepared.participants],
                 "not_sendable": prepared.not_sendable,
-                "system_prompt_chars": len(prepared.system_prompt),
                 # The layout's estimates (``plan_dialogue.dialogue_slot_inputs``); dispatch measures each final body.
                 "estimated_send_chars_per_participant": prepared.delivery["slot_prompt_chars"],
                 "estimate_basis": ("layout characters: a packet seat's messages; a native seat's first send; a session "
@@ -228,6 +227,7 @@ def _run(args: argparse.Namespace) -> str:
 
 
 def main() -> int:
+    os.environ.pop("OUROBOROS_WORK_ROOT_BASIS", None)  # a parent server's pin for its own data root, not for this drive
     parser = argparse.ArgumentParser(
         description="Write one plan revision and ask the configured council over it (the planning organ plan_task uses).",
     )

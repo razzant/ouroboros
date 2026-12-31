@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 
+import { applyPayload } from '../modules/i18n.js';
 import { DESK, createInterfaceSize, mountInterfaceSize, sizeNote, stepped, zoomKey } from '../modules/interface_size.js';
 
 const tick = () => new Promise((done) => setTimeout(done, 0));
@@ -13,8 +14,8 @@ function fakeWindow({ bridge = null, viewport = null, top = true, telegram = fal
         navigator: { platform: mac ? 'MacIntel' : 'Win32', userAgent: '' },
         performance: { timeOrigin: 1000 },
         addEventListener(type, fn) { listeners.set(type, fn); },
-        removeEventListener(type) { listeners.delete(type); },
-        fire(type) { listeners.get(type)?.(); },
+        removeEventListener(type, fn) { if (listeners.get(type) === fn) listeners.delete(type); },
+        fire(type, event) { listeners.get(type)?.(event); },
         ouroViewportScale: viewport,
         Telegram: telegram ? { WebApp: { initData: 'x' } } : undefined,
     };
@@ -484,6 +485,53 @@ test('a size on its way says so, the slider and the keys stay live, and the wind
     assert.match(ui.note.textContent, /^For this window; the next one opens at the same size/);
     dispose();
     size.dispose();
+});
+
+test('an open page says the note in the language of now, for the size of now, and leaves the slider as it is', async () => {
+    // Composed words (i18n.js `fmtInto`) are outside the page's overlay, so only the block itself can say them again.
+    const [ready] = sizeNote({ route: 'app' }), [waiting] = sizeNote({ route: 'app', requested: true });
+    const EN = { language: 'en', english: true, revision: 1, entries: {} };
+    const RU = { language: 'ru', revision: 1, entries: {
+        [ready]: { text: 'Для этого окна: {zoomIn}, {zoomOut}, {reset}.' }, [waiting]: { text: 'Ждём от окна {percent}%.' } } };
+    const script = scriptedBridge({ percent: 100 });
+    const win = fakeWindow({ bridge: script.bridge });
+    const size = createInterfaceSize({ win, doc: fakeDocument() });
+    await tick();
+    const ui = fakeBlock(), said = [];
+    Object.defineProperty(ui.note, 'textContent', { get: () => said.at(-1) ?? '', set: (words) => { said.push(words); } });
+    const dispose = mountInterfaceSize(ui.root, size, { win });
+    // What applyPayload does where a page is: the dictionary, then its event, which is no size.
+    const speak = (payload) => {
+        applyPayload(payload);
+        win.fire('ouro:language-changed', { type: 'ouro:language-changed', detail: { language: payload.language } });
+    };
+    try {
+        speak(RU);
+        assert.equal(ui.note.textContent, 'Для этого окна: ⌘ +, ⌘ −, ⌘ 0.');
+        assert.equal(ui.row.hidden, false, 'the event is not read as a size: the slider stays');
+        const written = said.length;
+        speak(RU);  // every reconnect reads the dictionary again
+        assert.equal(said.length, written, 'a live status is not given the words it already says');
+        ui.input.value = '120';
+        ui.handlers['input:input']();  // the slider is being moved
+        speak(EN);
+        assert.match(ui.note.textContent, /^For this window; the next one opens at the same size/);
+        assert.deepEqual([ui.input.value, ui.output.textContent], ['120', '120%'], 'it stays under the finger');
+        script.plan.sets.push('hold');
+        ui.handlers['input:change']();  // let go: the window has not answered yet
+        speak(RU);
+        assert.equal(ui.note.textContent, 'Ждём от окна 120%.', 'the size of now, not the one the page opened with');
+        script.held.shift().resolve();
+        await tick();
+        assert.deepEqual(script.log.sets, [120]);
+        assert.equal(ui.note.textContent, 'Для этого окна: ⌘ +, ⌘ −, ⌘ 0.');
+        dispose();
+        speak(EN);
+        assert.equal(ui.note.textContent, 'Для этого окна: ⌘ +, ⌘ −, ⌘ 0.', 'a closed page hears no language');
+    } finally {
+        applyPayload(EN);
+        size.dispose();
+    }
 });
 
 test('a refusal that carries a percent is no size of the window\'s, nothing is polled, and a retry it takes is', async () => {

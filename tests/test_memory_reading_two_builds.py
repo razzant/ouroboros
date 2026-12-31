@@ -109,14 +109,15 @@ def test_two_real_builds_credit_each_capture_once_and_a_write_on_the_next_uses_b
     assert accept(two) == after and len(drawn_calls) == 2  # and this capture too is credited once
 
     # --- a write on the next build stands over what both builds showed and what was read ----------------------
+    his = [chat_chain.format_address(address) for address, row, _at in chat_chain.iter_room_rows(root, "1") if row["direction"] == "in"]
     told = json.loads(_chronicle_write(ctx, kind="telling", text="The crates: forty counted, two missing; alpha's export.",
-                                       over=[{"to": _addr(later)}, page, {"room_id": alpha, "note_ids": [note]}]))
+                                       over=[{"to": _addr(later)}, page, {"room_id": alpha, "note_ids": [note]}], told=his))
     assert told["ok"], told
     record = store.get(told["node_id"])
     taken = set(record["over"]["rooms"]["1"])
     # It takes exactly the rows of Main the two builds drew whole, no more and no fewer; the rest it names unread.
     assert taken == {sha for sha, at in rows_now.items() if any(lo <= at <= hi for lo, hi in credited)}
-    assert len(taken) < len(rows_now) and (told.get("left") or {}).get("unread")
+    assert len(taken) < len(rows_now) and record["over"]["left"]["unread"]
     assert {first_sha, later_sha} <= taken  # a row of each build
     assert [ref["id"] for ref in record["over"]["tellings"]] == [page]
     assert record["over"]["tellings"][0]["revision"] == after["revisions"][page]  # frozen as the second build showed it

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import copy
 import json
@@ -100,7 +99,7 @@ def lane(tmp_path, monkeypatch):
     pop_replay_omission()
 
 
-def _run(lane, messages, *, asynchronous=False, adopt=False, effort="high", stream=False, max_tokens=64):
+def _run(lane, messages, *, adopt=False, effort="high", stream=False, max_tokens=64):
     args = (lane.target, messages, None, effort, max_tokens, "auto")
 
     def scope():
@@ -112,17 +111,6 @@ def _run(lane, messages, *, asynchronous=False, adopt=False, effort="high", stre
             note_replay_omission(omitted)  # the surrounding Main scope consumes the same observed fact
         return omitted
 
-    async def send_async():
-        try:
-            with scope():
-                result = await lane.client._chat_anthropic_async(*args, stream=stream)
-                omitted = take_omission()
-            return result, omitted
-        except Exception as error:
-            return error, pop_replay_omission()
-
-    if asynchronous:
-        return asyncio.run(send_async())
     try:
         with scope():
             result = lane.client._chat_anthropic(*args, stream=stream)
@@ -132,9 +120,9 @@ def _run(lane, messages, *, asynchronous=False, adopt=False, effort="high", stre
         return error, pop_replay_omission()
 
 
-@pytest.mark.parametrize(("kind", "asynchronous"), [("thinking", False), ("redacted_thinking", True)])
+@pytest.mark.parametrize("kind", ["thinking", "redacted_thinking"])
 @pytest.mark.parametrize("settled", [False, True], ids=["active", "settled"])
-def test_generic_400_rebuilds_once_without_native_receipt_and_main_keeps_the_omission(lane, asynchronous, kind, settled):
+def test_generic_400_rebuilds_once_without_native_receipt_and_main_keeps_the_omission(lane, kind, settled):
     messages = _history(kind)
     if settled:
         digest = messages[2][ANTHROPIC_NATIVE_RECEIPT_KEY]["content_sha256"]
@@ -144,7 +132,7 @@ def test_generic_400_rebuilds_once_without_native_receipt_and_main_keeps_the_omi
     assert native_tool_unit_active(messages, 2, 4) is (not settled)
     expected = LLMClient._strip_openrouter_roundtrip_metadata(messages, keep_reasoning_content=True)
     lane.script[:] = [_Response(400), _Response(), _Response()]
-    result, omitted = _run(lane, messages, asynchronous=asynchronous, adopt=True)
+    result, omitted = _run(lane, messages, adopt=True)
     assert not isinstance(result, BaseException), result
     assert result[0]["content"] == "Recovered answer." and omitted is True
     assert len(lane.sent) == 2 and len(lane.builds) == 2
@@ -164,7 +152,7 @@ def test_generic_400_rebuilds_once_without_native_receipt_and_main_keeps_the_omi
     assert "future_tool_field" not in json.dumps(lane.sent[1]), "The retry must rebuild without the native receipt."
     assert messages[3:5] == _tool_results()
     messages.extend([result[0], {"role": "user", "content": "Continue with the same sources."}])
-    following, omitted_again = _run(lane, messages, asynchronous=asynchronous, adopt=True)
+    following, omitted_again = _run(lane, messages, adopt=True)
     assert not isinstance(following, BaseException), following
     assert len(lane.sent) == 3 and not lane.script and omitted_again is False
     assert _thinking(lane.sent[2]) == []
@@ -172,12 +160,11 @@ def test_generic_400_rebuilds_once_without_native_receipt_and_main_keeps_the_omi
     assert lane.sent[2]["messages"][:len(lane.sent[1]["messages"])] == lane.sent[1]["messages"]
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_normal_success_does_not_report_or_adopt_an_omission(lane, asynchronous):
+def test_normal_success_does_not_report_or_adopt_an_omission(lane):
     messages = _history()
     original = copy.deepcopy(messages)
     lane.script[:] = [_Response()]
-    result, omitted = _run(lane, messages, asynchronous=asynchronous, adopt=True)
+    result, omitted = _run(lane, messages, adopt=True)
     assert not isinstance(result, BaseException), result
     assert omitted is False and messages == original
     assert len(lane.sent) == 1 and len(lane.builds) == 1 and _thinking(lane.sent[0])
@@ -296,12 +283,11 @@ def test_other_failures_never_strip_or_adopt_replayed_reasoning(lane, scenario):
         assert result.stream_incomplete and result.status_code == 400
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_a_second_400_ends_the_call_without_a_second_strip_or_canonical_omission(lane, asynchronous):
+def test_a_second_400_ends_the_call_without_a_second_strip_or_canonical_omission(lane):
     messages = _history()
     original = copy.deepcopy(messages)
     lane.script[:] = [_Response(400), _Response(400, "The stripped request was also rejected.")]
-    result, omitted = _run(lane, messages, asynchronous=asynchronous, adopt=True)
+    result, omitted = _run(lane, messages, adopt=True)
     assert isinstance(result, requests.HTTPError), result
     assert "The stripped request was also rejected." in str(result)
     assert len(lane.sent) == len(lane.builds) == 2 and not lane.script

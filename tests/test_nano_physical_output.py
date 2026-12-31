@@ -100,7 +100,7 @@ def test_the_gigachat_lane_applies_the_same_rule(transport, monkeypatch):
     completion = SimpleNamespace(
         choices=[SimpleNamespace(message=SimpleNamespace(content="ok", function_call=None), finish_reason="stop")],
         usage=SimpleNamespace(prompt_tokens=5, completion_tokens=1, precached_prompt_tokens=0))
-    monkeypatch.setattr(client, "_get_gigachat_client", lambda target, timeout=None: SimpleNamespace(
+    monkeypatch.setattr(client, "_get_gigachat_client", lambda target: SimpleNamespace(
         chat=lambda candidate: sent.append(copy.deepcopy(candidate)) or completion))
     target = {"provider": "gigachat", "resolved_model": "GigaChat-2", "usage_model": "gigachat::GigaChat-2"}
     physical = _physical(density=1.1)

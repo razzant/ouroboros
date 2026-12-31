@@ -4,9 +4,11 @@
 // Accounts' existing visible status tick drives poll(); there is no second timer.
 import { apiClient } from './api_client.js';
 import { absoluteTime, escapeHtmlAttr as escapeHtml } from './utils.js';
+import { fmt, tx } from './i18n.js';
 import { errorWords } from './ui_primitives.js';
 import { routeExternalLink } from './skill_presentation.js';
 import { restoreFocusWithoutReveal } from './scroll_fade.js';
+import { enginePhase } from './claudexor_status_store.js';
 
 const ACTIVE = new Set(['queued', 'running']);
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'interrupted']);
@@ -122,8 +124,10 @@ export function byHandHtml(entry, operation = entry?.operation) {
 
 /** While the engine's programs are not known (Claudexor stopped, or its inventory refused): what a subscription's
  *  Connect does about a missing program, said once and conditionally, then the engine's refusal (`reason`) or the
- *  owner's press that lists them by starting the agent daemon (the wake of Accounts), saying so before it is pressed. */
-export function programsUnknownHtml({ starts = '', busy = false, error = '', reason = '' } = {}) {
+ *  owner's press that lists them by starting the agent daemon (the wake of Accounts), saying so before it is pressed.
+ *  A recovering engine needs no press: the surface reads the programs itself when the recovery ends. */
+export function programsUnknownHtml({ starts = '', busy = false, error = '', reason = '', recovering = false } = {}) {
+    if (recovering) return '<span>Programs to install are read here once Claudexor is ready.</span>';
     const press = starts ? `<button type="button" class="btn btn-default btn-sm" data-program-action="find"${busy ? ' disabled' : ''}>${
         busy ? 'Starting the agent daemon…' : `Show programs to install (${escapeHtml(starts)})`}</button>` : '';
     return `<span>If a program is missing, Connect tries to install it first.</span>${press}`
@@ -154,9 +158,10 @@ export function harnessMaintenanceMarkup(entry, view = {}) {
     const operation = view.operation || entry?.operation;
     const pending = Boolean(view.request) || maintenanceOperationPending(operation);
     const busy = Boolean(view.busy);
+    const off = busy || Boolean(view.held);  // the engine takes no press while it recovers
     const missing = !entry?.selection?.path;
     const action = offeredAction(entry);
-    const canAct = !pending && !busy && !view.inspectionPending && !view.inspectionError;
+    const canAct = !pending && !off && !view.inspectionPending && !view.inspectionError;
     const actions = [];
     // A program installed by hand is found by reading it again, so for an absent one that read stands beside Install.
     // A row the newest answered list left out (`listed=false`, `currentMissing`'s own rule) keeps its receipt and a
@@ -169,7 +174,7 @@ export function harnessMaintenanceMarkup(entry, view = {}) {
     // An unresolved Install that must not be sent again is read, not repeated: the row offers the
     // read-only check and says why, and no enabled Retry stands in its place.
     const blocked = view.retryBlocked || '';
-    const inspect = button('inspect', view.inspectionPending ? 'Checking…' : byHand || stale || blocked ? 'Check again' : 'Check latest', busy || view.inspectionPending);
+    const inspect = button('inspect', view.inspectionPending ? 'Checking…' : byHand || stale || blocked ? 'Check again' : 'Check latest', off || view.inspectionPending);
     // While nothing is under way the fresh Check stands beside the withheld action; under way it keeps its Details place.
     const promoteCheck = (byHand || stale) && !pending;
     const extraActions = promoteCheck || blocked ? [] : [inspect];
@@ -177,12 +182,12 @@ export function harnessMaintenanceMarkup(entry, view = {}) {
     const press = missing ? 'install' : 'latest';
     // A pending request wins over any historical receipt: the row offers Retry same request, never
     // a Check operation labelled by an older operation's receipt.
-    if (view.request && !blocked) actions.push(button('rejoin', busy ? 'Sending…' : 'Retry same request', busy));
+    if (view.request && !blocked) actions.push(button('rejoin', busy ? 'Sending…' : 'Retry same request', off));
     else if (view.request) actions.push(inspect);
     else if (pending) {
         actions.push(button(press, missing ? 'Install' : 'Update', true));
-        if (view.operationError || !ACTIVE.has(operation?.state)) extraActions.push(button('rejoin', view.reading ? 'Checking…' : 'Check operation', busy || view.reading));
-        if (operation?.id) extraActions.push(button('cancel', view.cancelling ? 'Cancelling…' : missing ? 'Cancel install' : 'Cancel update', busy || view.cancelling));
+        if (view.operationError || !ACTIVE.has(operation?.state)) extraActions.push(button('rejoin', view.reading ? 'Checking…' : 'Check operation', off || view.reading));
+        if (operation?.id) extraActions.push(button('cancel', view.cancelling ? 'Cancelling…' : missing ? 'Cancel install' : 'Cancel update', off || view.cancelling));
     } else if (!stale && action?.available && !view.inspectionError && (missing || entry.updateAvailable !== 'no')) {
         actions.push(button(press, missing ? 'Install' : 'Update', !canAct));
     }
@@ -196,22 +201,23 @@ export function harnessMaintenanceMarkup(entry, view = {}) {
     const selected = entry?.selection || {};
     const planned = (action?.commands || []).map(commandText).join('\n');
     const ran = (operation?.commands || []).map(commandText).join('\n');
+    // A path, a command, a home: the third place marks such words, shown as they are and never translated.
     const facts = [
-        ['Program path', selected.path || 'Not installed'],
-        ...(selected.realPath && selected.realPath !== selected.path ? [['Resolved path', selected.realPath]] : []),
-        ...(selected.overrideValue ? [['Override', `${selected.overrideEnv}=${selected.overrideValue}`]] : []),
-        ...(planned ? [['Command', planned]] : []),
+        ['Program path', selected.path || 'Not installed', Boolean(selected.path)],
+        ...(selected.realPath && selected.realPath !== selected.path ? [['Resolved path', selected.realPath, true]] : []),
+        ...(selected.overrideValue ? [['Override', `${selected.overrideEnv}=${selected.overrideValue}`, true]] : []),
+        ...(planned ? [['Command', planned, true]] : []),
         ...(entry?.newest?.observedAt ? [['Latest read', absoluteTime(entry.newest.observedAt)]] : []),
         ...(operation ? [
             ['Last operation', absoluteTime(operation.finishedAt || operation.startedAt || operation.createdAt)],
-            ...(ran && ran !== planned ? [['Ran', ran]] : []),
+            ...(ran && ran !== planned ? [['Ran', ran, true]] : []),
             ['Result', `${operation.before?.version || 'Not installed'} → ${operation.after?.version || 'Unknown'}${operation.exitCode == null ? '' : ` · Exit ${operation.exitCode}`}`],
-            ...(operation.requester?.source ? [['Requested by', operation.requester.source]] : []),
+            ...(operation.requester?.source ? [['Requested by', operation.requester.source, true]] : []),
             ...(operation.activeRunsAtStart != null ? [['Running sessions at start', String(operation.activeRunsAtStart)]] : []),
-            ...(operation.installationHome ? [['Installation home', operation.installationHome]] : []),
+            ...(operation.installationHome ? [['Installation home', operation.installationHome, true]] : []),
         ] : []),
         ...(operation?.commands || []).filter((command) => command.script).map(({ script }) =>
-            ['Installer script', `${script.url} · ${script.size} bytes · SHA-256 ${script.sha256}`]),
+            ['Installer script', `${script.url} · ${script.size} bytes · SHA-256 ${script.sha256}`, true]),
     ];
     const panelId = `harness-maintenance-details-${String(entry?.harness || view.harness || 'program').replace(/[^A-Za-z0-9_-]/g, '-')}`;
     return `<div class="harness-maintenance-row">
@@ -222,14 +228,14 @@ export function harnessMaintenanceMarkup(entry, view = {}) {
             ${status ? `<span class="harness-maintenance-notice ui-status" data-tone="${tone}" role="status">${escapeHtml(status)}</span>` : ''}
             ${error ? `<span class="harness-maintenance-notice" data-tone="warn">${escapeHtml(error)}</span>` : ''}
             ${blocked ? `<span class="harness-maintenance-notice" data-tone="warn">${escapeHtml(blocked)}</span>` : ''}
-            ${action && !action.available ? `<span class="harness-maintenance-notice">${escapeHtml(action.reason)}</span>` : ''}
+            ${action && !action.available ? `<span class="harness-maintenance-notice" data-i18n-authored>${escapeHtml(action.reason)}</span>` : ''}
             ${byHand && !readError && byHandHtml(entry, operation) ? `<span class="harness-maintenance-notice">${byHandHtml(entry, operation)}</span>` : ''}
             <button type="button" class="settings-disclosure ui-hit-area" data-maintenance-details aria-expanded="${!!view.expanded}" aria-controls="${panelId}">Details${DETAILS_CARET}</button>
         </div>
         <div class="harness-maintenance-details" id="${panelId}"${view.expanded ? '' : ' hidden'}>
-            ${engineProblem ? `<p class="harness-maintenance-exact">Exact message: <code>${escapeHtml(engineProblem)}</code></p>` : ''}
-            <dl>${facts.map(([label, value]) => `<div><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(value)}</dd></div>`).join('')}</dl>
-            ${(operation?.limitations || []).map((sentence) => `<p>${escapeHtml(sentence)}</p>`).join('')}
+            ${engineProblem ? `<p class="harness-maintenance-exact">Exact message: <code data-i18n-authored>${escapeHtml(engineProblem)}</code></p>` : ''}
+            <dl>${facts.map(([label, value, raw]) => `<div><dt>${escapeHtml(label)}</dt><dd${raw ? ' data-i18n-authored' : ''}>${escapeHtml(value)}</dd></div>`).join('')}</dl>
+            ${(operation?.limitations || []).map((sentence) => `<p data-i18n-authored>${escapeHtml(sentence)}</p>`).join('')}
             ${operation?.progress?.length ? `<pre>${escapeHtml(operation.progress.join('\n'))}</pre>` : ''}
             <div class="harness-maintenance-actions">${extraActions.join('')}
                 ${entry?.releaseNotesUrl ? `<a class="btn btn-default" href="${escapeHtml(entry.releaseNotesUrl)}" target="_blank" rel="noopener noreferrer" data-skill-external>Release notes</a>` : ''}</div>
@@ -240,7 +246,7 @@ export function harnessMaintenanceMarkup(entry, view = {}) {
 /** View controller. reads/presses coalesce; dispose releases only the view. */
 export function createHarnessMaintenanceController({
     api = apiClient, host = () => null, onInventory = () => {}, onInspectionProblem = () => {}, onSettled = () => {}, onChange = () => {},
-    visible = () => true, intents = sessionIntents, preservePlace = paint => paint(),
+    store = null, visible = () => true, intents = sessionIntents, preservePlace = paint => paint(),
     newKey = () => globalThis.crypto?.randomUUID?.()
         || `maintenance-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`,
 } = {}) {
@@ -250,6 +256,14 @@ export function createHarnessMaintenanceController({
     const harnesses = () => [...intents].filter(([, state]) => state.entry).map(([id]) => id);
     const reads = new Map();
     let disposed = false;
+    // A recovering engine refuses every read of its programs. None is sent then, and an earlier refusal is not repeated
+    // over it; the read is owed, and the first poll that sees the engine serve makes it.
+    const phase = () => (store?.error ? '' : enginePhase(store?.snapshot));
+    const held = () => phase() === 'recovers';
+    const recoveryRefusal = (error) => error.body?.error?.code === 'daemon_recovery_only';
+    let owed = null;
+    const owe = (checkLatest = false) => { owed = { checkLatest: checkLatest || Boolean(owed?.checkLatest) }; };
+    const takeOwed = () => { const due = owed; owed = null; return due; };
     // Answers can cross: the later-asked read stands, whichever answers last. The read clock is shared
     // through `intents`; each intent's `readStamp` keeps the newest applied read of its slot, `engineStamp`
     // the newest current observation of the engine-wide fact.
@@ -289,6 +303,7 @@ export function createHarnessMaintenanceController({
     }
 
     function inspectionProblem() {
+        if (held()) return null;
         for (const state of intents.values()) if (state.inspectionProblem) return state.inspectionProblem;
         return null;
     }
@@ -311,6 +326,7 @@ export function createHarnessMaintenanceController({
     // newer applied fact. A program's own fresh answer therefore clears it for itself alone.
     const inventoryError = (harness = '') => {
         const whole = record(WHOLE_INVENTORY);
+        if (held()) return '';
         if (!harness || !whole.inspectionError) return whole.inspectionError || '';
         const slot = record(harness);
         const wholeStamp = whole.errorCurrent ? (whole.currentStamp || 0) : (whole.readStamp || 0);
@@ -318,7 +334,8 @@ export function createHarnessMaintenanceController({
         return wholeStamp > slotStamp ? whole.inspectionError : '';
     };
     // A program's row as this view holds it, with the facts a surface reads beside it (`currentMissing` takes it).
-    const viewOf = (harness) => ({ ...record(harness), inspectionPending: inspectionPending(harness),
+    const viewOf = (harness) => ({ ...record(harness), held: held(), inspectionPending: inspectionPending(harness),
+        inspectionError: held() ? '' : record(harness).inspectionError,
         inventoryError: inventoryError(harness), retryBlocked: installRetryBlocked(harness) });
 
     function render() {
@@ -337,9 +354,8 @@ export function createHarnessMaintenanceController({
             const state = record(harness);
             // Details opens in place. Compare the content independently of that local toggle.
             const markup = harnessMaintenanceMarkup(state.entry, {
-                ...state, expanded: false, harness, inspectionProblem: problem, retryBlocked: installRetryBlocked(harness),
-                inspectionError: state.inspectionError || inventoryError(harness) || problem?.message || '',
-                inspectionPending: inspectionPending(harness),
+                ...viewOf(harness), expanded: false, harness, inspectionProblem: problem,
+                inspectionError: (!held() && state.inspectionError) || inventoryError(harness) || problem?.message || '',
             });
             // Never carry a held press to a different request or operation with the same words.
             const command = state.request ?? state.operation?.id ?? state.entry?.operation?.id;
@@ -403,6 +419,7 @@ export function createHarnessMaintenanceController({
 
     function refresh({ harness = '', fresh = false, checkLatest = false } = {}) {
         if (disposed) return Promise.resolve(null);
+        if (held()) { owe(checkLatest); return Promise.resolve(null); }
         const key = harness || WHOLE_INVENTORY;
         // A running read answers only a request no stronger than itself: joining a cached
         // read would report its success as the fresh inspection this caller asked for.
@@ -533,6 +550,7 @@ export function createHarnessMaintenanceController({
             }).catch((error) => {
                 // A late answer to a released view cannot overwrite what its successor has since read.
                 if (disposed) return null;
+                if (recoveryRefusal(error)) { owe(checkLatest); return null; }
                 // An answer with no harness list is empty evidence, not a refusal: it stamps the
                 // read's order only and never moves the failure clock.
                 const emptyAnswer = error.message === 'Program inventory was not returned.';
@@ -555,8 +573,8 @@ export function createHarnessMaintenanceController({
                 if (current && claimEngine()) forgetMissingExecutable();
                 // A transport failure is said in owner words (a TypeError with no response: errorWords); an engine's own
                 // sentence stays on the row (an unclassified failure keeps its exact sentence).
-                const reason = error instanceof TypeError && error.response === undefined ? errorWords(error).text : error.message || error;
-                state.inspectionError = `Program inspection unavailable: ${reason}`;
+                const reason = error instanceof TypeError && error.response === undefined ? tx(errorWords(error).text) : error.message || error;
+                state.inspectionError = fmt('Program inspection unavailable: {reason}', { reason });
                 state.inspectionNeedsFresh = current;
                 state.inspectionProblem = missing;
                 if (inspectionProblem() !== before) onInspectionProblem();
@@ -579,7 +597,7 @@ export function createHarnessMaintenanceController({
         state.reading = Promise.resolve().then(() => api.harnessMaintenanceOperation(id))
             .then((operation) => state.operation?.id === id && state.revision === revision ? accept(harness, operation) : null)
             .catch((error) => {
-                if (state.revision === revision) state.operationError = `Operation status unconfirmed: ${error.message || error}. Check the same operation before starting another update.`;
+                if (state.revision === revision && !recoveryRefusal(error)) state.operationError = fmt('Operation status unconfirmed: {error}. Check the same operation before starting another update.', { error: error.message || error });
                 return null;
             }).finally(() => { state.reading = null; render(); });
         render();
@@ -627,9 +645,8 @@ export function createHarnessMaintenanceController({
                 // What may be done with the retained request is the row's own control to say: a Retry where the
                 // absence still stands, a read-only Check again where it no longer does (`retryBlocked`). The saved
                 // reason names the gesture and its cause, never a second instruction that can contradict that control.
-                state.operationError = state.request
-                    ? `${request.verb} acceptance unconfirmed: ${error.message || error}`
-                    : `${request.verb} not started: ${error.message || error}`;
+                state.operationError = fmt(state.request ? `${request.verb} acceptance unconfirmed: {error}` : `${request.verb} not started: {error}`,
+                    { error: error.message || error });
                 return null;
             }).finally(() => { state.busy = null; render(); });
         render();
@@ -721,7 +738,7 @@ export function createHarnessMaintenanceController({
             .then((operation) => accept(harness, operation))
             .catch((error) => {
                 state.cancelling = false;
-                state.operationError = `Cancellation unconfirmed: ${error.message || error}. Check the operation for its result.`;
+                state.operationError = fmt('Cancellation unconfirmed: {error}. Check the operation for its result.', { error: error.message || error });
                 return null;
             }).finally(() => { state.busy = null; render(); });
         render();
@@ -741,12 +758,15 @@ export function createHarnessMaintenanceController({
     }
 
     return {
-        refresh, render, start, cancel, act, readOperation, markPressed, pressed, inventoryError,
+        refresh, render, start, cancel, act, readOperation, markPressed, pressed, inventoryError, takeOwed,
         get harnesses() { return harnesses(); },
         get inspectionProblem() { return inspectionProblem(); },
         view: viewOf,
         poll() {
             if (disposed || !visible()) return;
+            if (held()) return owe();  // an operation under way is read again after it too
+            const due = phase() === 'serves' ? takeOwed() : null;
+            if (due) void refresh({ fresh: true, checkLatest: due.checkLatest });
             for (const [harness, state] of intents) {
                 if (maintenanceOperationPending(state.operation) && !state.operationError && !state.busy) void readOperation(harness);
             }

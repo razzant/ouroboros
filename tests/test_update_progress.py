@@ -141,8 +141,11 @@ def test_cancelled_http_await_does_not_finish_the_running_executor(monkeypatch):
 
     monkeypatch.setattr(control, "_apply_smart_update_fenced", execute)
 
+    async def body():
+        return {"strategy": "auto_merge", "expected_base_sha": "a" * 40, "expected_target_sha": "b" * 40}
+
     async def exercise():
-        task = asyncio.create_task(control._apply_smart_update(None, expected_base_sha="a", expected_target_sha="b"))
+        task = asyncio.create_task(control.api_update_apply(SimpleNamespace(json=body)))
         try:
             assert await asyncio.to_thread(entered.wait, 5)
             task.cancel()
@@ -166,6 +169,7 @@ def test_rejected_competing_executor_cannot_clear_or_advance_owner():
     @progress.observe_result
     def refused():
         progress.advance("applying")
+        progress.refuse("someone else's", ["theirs"])
         return JSONResponse({"error": "update lock is held"}, status_code=409)
 
     thread = threading.Thread(target=refused)
@@ -224,10 +228,18 @@ def test_a_restarted_server_reads_the_attempt_and_names_a_missing_conclusion(iso
 def test_an_interrupted_executor_is_never_shown_running_by_a_later_server(isolated_progress, monkeypatch):
     progress.begin()
     progress.advance("stopping_workers")  # the process died here: _finish never ran
+    stopping = dict(progress._current)
     _next_server(isolated_progress, monkeypatch)
     progress._boot_settled.set()
     view = progress.snapshot({})
     assert view["active"] is False and view["outcome"] == "unknown"
+    # One that died while its refused stop gave the work back had already said why it did not land.
+    monkeypatch.setattr(progress, "_current", stopping)
+    progress.refuse("update_writer_fence_blocked", ["service:web"])
+    _next_server(isolated_progress, monkeypatch)
+    view = progress.snapshot({})
+    assert (view["active"], view["outcome"], view["reason"], view["blockers"]) == (
+        False, "not_applied", "update_writer_fence_blocked", ["service:web"])
 
 
 
@@ -260,27 +272,101 @@ def test_explicit_check_does_not_clear_a_running_executor(monkeypatch):
 
 
 
-def test_a_drain_refusal_is_not_applied_stopped_nobody_and_retries_nothing(isolated_progress, monkeypatch):
-    from supervisor import update_merge, workers, workspace_preparation
+def test_timeout_facts_are_optional_on_both_the_refusal_and_the_attempt():
+    from ouroboros.gateway.schema import contract_document
 
-    locks, kills = [], []
+    schemas = contract_document()["schemas"]
+    attempt = schemas["UpdateStatusResponse"]["properties"]["update_progress"]
+    for shape in (schemas["UpdateApplyErrorResponse"], attempt):
+        assert shape["properties"]["blockers"]["items"] == {"type": "string"}
+        assert shape["properties"]["active_writers"]["type"] == "object"
+        assert "active_writers" not in shape.get("required", ())
+
+
+@pytest.mark.parametrize("door", ["smart", "replace", "ui_rollback", "vcs_rollback"])
+@pytest.mark.parametrize("held", [False, True])
+def test_a_drain_refusal_is_not_applied_stopped_nobody_and_retries_nothing(isolated_progress, monkeypatch, door, held):
+    from ouroboros import config, store_switch
+    from supervisor import active_activity, git_ops, git_ops_rescue, update_merge, workers, workspace_preparation
+    from tests._workspace_git import stub_switch_target
+
+    locks = []
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("an active writer must refuse before handoff, teardown, checkout or restart")
+
+    registry = active_activity.DirectActivityRegistry()
+    monkeypatch.setattr(active_activity, "_DIRECT_ACTIVITY_REGISTRY", registry)
+    monkeypatch.setattr(config, "REPO_WRITER_DRAIN_SEC", 0)
+    registry.register("presence-misleading", 1, project_id="secret").executor = "inline_degraded"
+    registry.register("outside", 42, kind="presence", client_message_id="secret").executor = "inline_degraded"
+    registry.register("voice", 7).executor = "inline_call"
+    registry.register("mystery", -2, kind="secret").executor = "secret"
+    prior = ("managed_update:earlier", "old") if held else ("", "")
+    monkeypatch.setattr(workers, "_repo_writer_gate_reason", prior[0])
+    monkeypatch.setattr(workers, "_repo_writer_return_id", prior[1])
+    monkeypatch.setattr(workers, "_repo_writer_gate_owner", object() if held else None)
+    monkeypatch.setattr(workers, "_repo_writer_boot_quiz_proof", None)
+    previous = workers._repo_writer_gate_owner
+
+    def after_drain():
+        # The registry is already different by the time the refusal is built.
+        registry.unregister("outside")
+        registry.register("outside", 99).executor = "inline_call"
+
     monkeypatch.setattr(update_merge, "plan_managed_update_merge", lambda **_kw: _plan())
     monkeypatch.setattr(update_merge, "acquire_update_lock", lambda: locks.append(1) or object())
     monkeypatch.setattr(update_merge, "release_update_lock", lambda _fh: None)
-    monkeypatch.setattr(workspace_preparation, "pause_admission", lambda: None)
-    monkeypatch.setattr(workspace_preparation, "resume_admission", lambda: None)
-    monkeypatch.setattr(workers, "close_repo_writer_admission", lambda *_a: None)
-    monkeypatch.setattr(workers, "open_repo_writer_admission", lambda: None)
-    monkeypatch.setattr(workers, "drain_repo_writers", lambda: ["Main conversation"])
-    monkeypatch.setattr(workers, "kill_workers_for_update", lambda **_kw: kills.append(1) or [])
-
+    monkeypatch.setattr(workspace_preparation, "pause_admission", lambda: True)
+    monkeypatch.setattr(workspace_preparation, "resume_admission", after_drain)
+    monkeypatch.setattr("supervisor.restart_retention.capture_update_returns", forbidden)
+    monkeypatch.setattr(workers, "kill_workers_for_update", forbidden)
+    monkeypatch.setattr(control, "_stash_local_work_fenced", forbidden)
+    monkeypatch.setattr(git_ops, "prepare_managed_update", forbidden)
+    monkeypatch.setattr(store_switch, "switch_or_reset", forbidden)
+    monkeypatch.setattr(git_ops_rescue, "ignored_transition_refusal", lambda *a, **kw: "")
     monkeypatch.setattr(control, "_index_lock_precondition", lambda: None)  # synthetic repo
-    response = control._apply_smart_update_fenced(None, expected_base_sha="a" * 40, expected_target_sha="b" * 40)
+    stub_switch_target(monkeypatch)
+    if door.endswith("rollback"):
+        monkeypatch.setattr(control, "_body_refusal", lambda: {})
+        monkeypatch.setattr(control, "boot_checkout_refusal", lambda _repo: "")
+        monkeypatch.setattr(git_ops, "git_capture", lambda _cmd: (0, "b" * 40, ""))
+        code, body = control.rollback_through_door("HEAD", door=door, request_restart=forbidden)
+    else:
+        apply = control._apply_smart_update_fenced if door == "smart" else control._apply_replace_recovery_fenced
+        response = apply(None, expected_base_sha="a" * 40, expected_target_sha="b" * 40)
+        code, body = response.status_code, json.loads(response.body)
 
+    assert code == 409 and locks == [1] and body["reason"] == "update_writer_fence_blocked"
+    assert body["restart_required"] is held
+    assert workers._repo_writer_gate_owner is previous
+    assert (workers._repo_writer_gate_reason, workers._repo_writer_return_id) == prior
+    assert body["blockers"] == ["active:presence-misleading", "active:outside", "active:voice", "active:mystery"]
+    assert body["active_writers"] == {
+        "presence-misleading": {"kind": "direct_chat", "chat_id": 1, "executor": "inline_degraded"},
+        "outside": {"kind": "presence", "chat_id": 42, "executor": "inline_degraded"},
+        "voice": {"kind": "direct_chat", "chat_id": 7, "executor": "inline_call"},
+        "mystery": {"kind": "unknown"},
+    }
+    assert "secret" not in json.dumps(body)
+    assert "Presence from source room 42" in body["error"] and "Live call" in body["error"]
+    advice = body["error"].split("Active at timeout:")[0].lower()
+    assert ("restart" in advice) is held
+    if held:
+        assert "try again" not in advice
+    else:
+        assert "answer any open question" in advice and "try again when the work finishes" in advice
+        assert "if you paused the chat, resume it." in advice
+        advice = advice.replace("if you paused the chat, resume it.", "")
+    assert not any(word in advice for word in ("pause", "resume", "stop it"))
+    if door.endswith("rollback"):
+        assert progress.snapshot({}) == {}  # Restore has no retained Apply attempt
+        return
+    _next_server(isolated_progress, monkeypatch)
     view = progress.snapshot({})
-    assert response.status_code == 409 and locks == [1] and kills == []
-    assert (view["outcome"], view["work_stop"], view["restart_required"]) == ("not_applied", "none", False)
-    assert (view["reason"], view["blockers"]) == ("update_writer_fence_blocked", ["active:Main conversation"])
+    assert (view["outcome"], view["work_stop"], view["restart_required"]) == ("not_applied", "none", held)
+    for key in ("reason", "blockers", "active_writers", "error"):
+        assert view[key] == body[key]
     assert (view["base_sha"], view["target_sha"]) == ("a" * 40, "b" * 40)
     assert isolated_progress.saved[progress.STATE_KEY]["outcome"] == "not_applied"
 
@@ -449,7 +535,7 @@ def test_each_lane_announces_its_repository_step_and_only_the_drain_names_active
         source = inspect.getsource(function)
         assert source.index('update_progress.advance("applying")') < source.index(step), function.__name__
     stop = inspect.getsource(control._stop_repo_writers)
-    drained = stop.index("for label in drain_repo_writers()")
+    drained = stop.index("drain_repo_writers()")
     assert drained < stop.index("prepare_owner_wait_handoffs(") < stop.index('update_progress.advance("stopping_workers")')
     assert stop.index('update_progress.advance("stopping_workers")') < stop.index("kill_workers_for_update(")
     assert stop.index('update_progress.advance("stopping_services")') < stop.index("kill_all_services(")
@@ -1052,10 +1138,13 @@ def test_ordinary_and_replace_lanes_offer_the_restart_only_after_their_own_check
     monkeypatch.setattr(git_ops, "prepare_managed_update", lambda *_args, **_kwargs: (
         True, {"update_intent": {"strategy": "replace"}, "keep_branch": "local-keep-x"}))
     monkeypatch.setattr(git_ops, "_write_update_intent", lambda _intent: None)
+    from tests._workspace_git import stub_switch_target
+
     for deferred in (False, True):
         update_merge.clear_update_tx()
-        monkeypatch.setattr(store_switch, "switch_or_reset", lambda *_args, deferred=deferred, **_kwargs: (
-            True, "checked out", deferred))
+        stub_switch_target(monkeypatch, {"ouroboros/store.py": None} if deferred else {})
+        monkeypatch.setattr(store_switch, "switch_or_reset", lambda *_args, readers, **_kwargs: (
+            True, "checked out", store_switch.defers_switch(readers.needs)))
         answer = control._apply_replace_recovery_fenced(None, expected_base_sha=_BASE, expected_target_sha=_TARGET)
         assert json.loads(answer.body)["status"] == "restart_required"
         real_marker.status(f"replace:{'deferred' if deferred else 'checked'}")

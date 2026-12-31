@@ -22,12 +22,13 @@ from starlette.responses import JSONResponse
 
 from ouroboros.config import load_settings
 from ouroboros.llm_pricing import classify_openrouter_tariff, openrouter_catalog_price
-from ouroboros.net_transport import ExtraCaBundleError, extra_ca_bundle, verify_kwargs
+from ouroboros.net_transport import (
+    ExtraCaBundleError, env_proxies_configured, model_read_client_options, reaches_directly, verify_kwargs)
 from ouroboros.gateway._helpers import json_error, json_exception, request_json_or, run_sync_to_completion
 from ouroboros.observability import redact_projection
 from ouroboros.openrouter_attribution import is_public_openrouter_api, normalized_openrouter_api_base
 from ouroboros.provider_connections import (
-    connection_configured, connection_display, connection_routes, connection_rows, direct_provider_defaults, find_row,
+    compatible_addresses, connection_configured, connection_display, connection_routes, connection_rows, direct_provider_defaults, find_row,
     seed_new_api_surfaces,
 )
 from ouroboros.provider_models import (
@@ -41,10 +42,12 @@ from ouroboros.provider_models import (
     choice_error,
     compatible_endpoint_configured,
     connection_id,
+    endpoint_identity,
     parse_model_route,
 )
-from ouroboros import kimi_code, qwencloud
+from ouroboros import hopscotch, qwencloud
 from ouroboros.compatible_profiles import key_move_profile, profile_address, profile_error, profile_of, row_error
+from ouroboros.server_window import models_item_window
 from ouroboros.settings_integrity import skill_settings
 
 log = logging.getLogger(__name__)
@@ -201,14 +204,18 @@ async def _fetch_openai_compatible_model_catalog(
         # exact id typed by hand still goes wherever that surface accepts it.
         if provider_id == "aimlapi" and item.get("type") != "openai/chat-completions":
             continue
-        models.append(
-            _build_model_catalog_entry(
+        if (target or {}).get("profile") == hopscotch.PROFILE and not hopscotch.lists_chat(item):  # one /models for every surface
+            continue
+        models.append({
+            **_build_model_catalog_entry(
                 provider_id,
                 provider_label,
                 model_id,
                 str(item.get("name", "") or "").strip() or model_id,
-            )
-        )
+            ),
+            # The window the server states of it, in the runtime's own reading (``server_window``); none stated is unknown.
+            **({"context_window": window} if (window := models_item_window(item)[0]) else {}),
+        })
     if provider_id == "deepseek":  # what its published entry prices only under a condition, never a figure
         from ouroboros.pricing_catalog import price_condition
 
@@ -223,16 +230,21 @@ async def _fetch_anthropic_model_catalog(
     *,
     record_image_input: bool = False,
 ) -> list[dict[str, str]]:
+    """The whole list in one read of the largest page the API documents (``limit`` 1 to 1000, 20 unless asked:
+    https://platform.claude.com/docs/en/api/models/list). One that still names more fails, and nothing is recorded."""
     response = await client.get(
         "https://api.anthropic.com/v1/models",
         headers={
             "x-api-key": api_key,
             "anthropic-version": "2023-06-01",
         },
+        params={"limit": 1000},
     )
     response.raise_for_status()
     data = response.json()
     raw_models = data.get("data", []) or []
+    if data.get("has_more"):
+        raise ValueError("the Anthropic /models catalog did not fit in one page of 1000 models")
 
     if record_image_input:
         from ouroboros.vision_routing import record_catalog_image_input
@@ -256,37 +268,20 @@ async def _fetch_anthropic_model_catalog(
     return models
 
 
-async def _fetch_gigachat_model_catalog(
-    credentials: str,
-    scope: str,
-    base_url: str,
-    verify_ssl_certs: bool,
-    user: str = "",
-    password: str = "",
-) -> list[dict[str, str]]:
+async def _fetch_gigachat_model_catalog(target: dict) -> list[dict[str, str]]:
     """List GigaChat models via the `gigachat` library (not OpenAI-compatible).
 
-    Auth is either an authorization key (OAuth) or user/password. Uses the
+    Its client is built as a send's is (``llm_gigachat.gigachat_client_options``): a field left out would be filled from
+    the built-in account's environment, and that account's token went to a named connection's server. Uses the
     library's native async client so no blocking call / thread offload is needed
     (the catalog loader stays fully async and fork-safe). Failures propagate to
     the loader, which degrades gracefully per-provider.
     """
     from gigachat import GigaChatAsyncClient
 
-    kwargs: dict = {"scope": scope or "GIGACHAT_API_PERS", "verify_ssl_certs": verify_ssl_certs}
-    bundle = extra_ca_bundle()
-    if bundle:
-        kwargs["ca_bundle_file"] = bundle
-    if credentials:
-        kwargs["credentials"] = credentials
-    if user:
-        kwargs["user"] = user
-    if password:
-        kwargs["password"] = password
-    if base_url:
-        kwargs["base_url"] = base_url
+    from ouroboros.llm_gigachat import gigachat_client_options
 
-    async with GigaChatAsyncClient(**kwargs) as client:
+    async with GigaChatAsyncClient(**gigachat_client_options(target)) as client:
         result = await client.aget_models()
 
     entries: list[dict[str, str]] = []
@@ -320,16 +315,26 @@ def _connection_loader(kind: str, target: dict, record_image_input: bool, cache_
         return lambda client: _fetch_anthropic_model_catalog(client, key, record_image_input=record_image_input)
     if kind == "gigachat":
         # GigaChat isn't OpenAI-compatible; the loader ignores the shared httpx
-        # client and uses the gigachat library directly (auth via key or basic).
-        return lambda _client: _fetch_gigachat_model_catalog(
-            key, target["scope"], base, target["verify_ssl_certs"], target["user"], target["password"])
+        # client and uses the gigachat library directly.
+        return lambda _client: _fetch_gigachat_model_catalog(target)
     if qwencloud.is_qwencloud_target(target):
         return _no_listed_models  # QwenCloud serves no /models: its model is typed in by hand (``ouroboros.qwencloud``)
     # These routes share the OpenAI list shape.
     record = {"record_image_input": True} if record_image_input and kind in {"deepseek", "openai-compatible"} else {}
-    if kimi_code.is_kimi_code(target):
+    if target.get("profile"):  # read as its sends go: its own headers and no redirect
         record["target"] = target
     return lambda client: _fetch_openai_compatible_model_catalog(client, kind, _CATALOG_LABELS[kind], key, base, **record)
+
+
+def _asked_as_it_is_sent(loader, target):
+    """``loader`` on the way this connection's sends take. One client asks several servers, and httpx reads neither a
+    network of ``NO_PROXY`` nor the system's own exceptions, so past a proxy a list has a client of its own."""
+    async def load(client):
+        if not (env_proxies_configured() and reaches_directly(target)):
+            return await loader(client)
+        async with httpx.AsyncClient(timeout=_CATALOG_HTTP_TIMEOUT_SEC, **model_read_client_options(target)) as direct:
+            return await loader(direct)
+    return load
 
 
 def _labelled_loader(loader, source: ModelCatalogApiSource, *, named: bool):
@@ -377,8 +382,8 @@ def _provider_specs(
             descriptor: ModelCatalogApiSource = {"id": source, "label": connection_display(kind, name, rows)}
             if modes is not None:
                 descriptor["processing_transport"] = list(modes)
-            specs.append((descriptor, _labelled_loader(_connection_loader(kind, target, record_image_input, cache_ttl),
-                                                  descriptor, named=bool(name))))
+            loader = _asked_as_it_is_sent(_connection_loader(kind, target, record_image_input, cache_ttl), target)
+            specs.append((descriptor, _labelled_loader(loader, descriptor, named=bool(name))))
     return specs
 
 
@@ -387,11 +392,11 @@ def _local_model_entry(settings: dict) -> dict | None:
 
     A local model has no route prefix (a "use local" flag reaches it), so ``id`` names the artifact and
     ``value`` is a label no API source claims, never a route to store."""
-    source = str(settings.get("LOCAL_MODEL_SOURCE") or "").strip()
-    if not source:
+    from ouroboros.local_model import configured_local_model
+
+    if not (held := configured_local_model(settings)):
         return None
-    filename = str(settings.get("LOCAL_MODEL_FILENAME") or "").strip()
-    name = (filename or source).replace("\\", "/").rstrip("/").rsplit("/", 1)[-1] or source
+    name = held[0]
     window = settings.get("LOCAL_MODEL_CONTEXT_LENGTH")
     known = {"context_window": window} if type(window) is int and window > 0 else {}
     from ouroboros.llm_attempt import processing_transport_modes
@@ -611,7 +616,7 @@ class _SubscriptionBatch:
 
     def snapshot(self):
         if not self.started.done():
-            return {"model_sources": [], **_subscription_timeout()}
+            return {"model_sources": [], "model_sources_complete": False, **_subscription_timeout()}
         discovery, jobs = self.started.result()
         return _join_subscription_catalogs(discovery, (
             job.result() if job.done() else _subscription_timeout(source) for source, job in jobs.items()))
@@ -629,7 +634,7 @@ def _subscription_model_catalog(source_id: str = "", profile_id: str = "", batch
     from ouroboros.gateway.claudexor_accounts import account_read_revision
 
     revision, started = account_read_revision(), time.monotonic_ns()
-    result = {"items": [], "errors": [], "model_sources": []}
+    result = {"items": [], "errors": [], "model_sources": [], "model_sources_complete": False}
     def forget_missing_sources(available):
         with _profile_lock:
             missing = ({source_id} if source_id else set(_profile_reads)) - available
@@ -649,8 +654,13 @@ def _subscription_model_catalog(source_id: str = "", profile_id: str = "", batch
             source_view = account_catalog_supported(operations, "/v2/model-sources")
             if isinstance(store := getattr(gateway, "store_identity", ""), str) and store.strip():
                 result["store_id"] = store.strip()  # this handshake's store, for this endpoint generation only
-            sources = gateway.list_model_sources(**({"view": "accounts"} if source_view else {})).get("sources", [])
+            sources = gateway.list_model_sources(**({"view": "accounts"} if source_view else {})).get("sources")
+            if not isinstance(sources, list) or not all(
+                isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"].strip() for row in sources
+            ):
+                raise ValueError("The engine's model source list is unreadable.")
             result["model_sources"] = sources
+            result["model_sources_complete"] = True
             if sources_only:
                 return result
             if account_view:
@@ -746,7 +756,7 @@ def _kept_binding(source_id: str, saved: dict, draft: dict) -> tuple[dict, dict]
 
     route = parse_model_route(f"{source_id}::")
     own = (route.kind, route.connection or BUILTIN_CONNECTION)
-    saved = {**saved, CONNECTIONS_KEY: [{**row, "enabled": True} if (row.get("kind"), row.get("name")) == own else row
+    saved = {**saved, CONNECTIONS_KEY: [{**row, "enabled": True} if find_row((row,), *own) else row
                                         for row in connection_rows(saved.get(CONNECTIONS_KEY))]}
     if own != ("openai-compatible", BUILTIN_CONNECTION):
         return saved, draft
@@ -996,6 +1006,9 @@ _DEDICATED_KEY, _DEDICATED_URL, *_COMPATIBLE_CHOICES = (PROVIDER_KINDS["openai-c
 # key is read from the named pair and never guessed from an address.
 _COMPATIBLE_PAIRS = {_DEDICATED_KEY: _DEDICATED_URL,
                      COMPATIBLE_LEGACY_PAIR[_DEDICATED_KEY]: COMPATIBLE_LEGACY_PAIR[_DEDICATED_URL]}
+_DUPLICATE_CONNECTION_ERROR = (
+    f"Duplicate ID. Use unique internal names in {CONNECTIONS_KEY}. The Name field only changes the label."
+)
 
 
 async def api_openai_compatible_models(request: Request) -> JSONResponse:
@@ -1003,67 +1016,64 @@ async def api_openai_compatible_models(request: Request) -> JSONResponse:
     try:
         body = await request.json()
         base_url = str(body.get("baseUrl", "") or "").strip()
-        api_key = str(body.get("apiKey", "") or "").strip()
+        posted_key = str(body.get("apiKey", "") or "")
+        api_key = posted_key.strip()
         if not base_url:
             return json_error("baseUrl is required", 400)
         name = str(body.get("connection") or "").strip()
         key_setting = str(body.get("apiKeySetting") or "").strip()
         if key_setting and (name or key_setting not in _COMPATIBLE_PAIRS):
             return json_error(f"apiKeySetting must be {' or '.join(_COMPATIBLE_PAIRS)}, for the built-in pair only", 400)
-        saved_rows = connection_rows(skill_settings(load_settings).get(CONNECTIONS_KEY)) if name else ()
-        row = find_row(saved_rows, "openai-compatible", name) if name else None
+        from ouroboros.secret_masking import looks_masked_settings_secret
+
+        settings = await asyncio.to_thread(skill_settings, load_settings) if name or api_key else {}
+        matches = [r for r in connection_rows(settings.get(CONNECTIONS_KEY))
+                   if name and find_row((r,), "openai-compatible", name)]
+        if len(matches) > 1:
+            return json_error(_DUPLICATE_CONNECTION_ERROR, 400)
+        row = matches[0] if matches else None
+        if row and (wrong := profile_error(row.get("profile", ""))):
+            return json_error(wrong, 400)
         if profile_of(row) == qwencloud.PROFILE:
             return JSONResponse({"models": []})  # a QwenCloud key lists nothing (``ouroboros.qwencloud``): nothing is read
         # A wizard reopening an install holds a masked key, just as Settings does.
         # Resolve only the selected identity, for the address it was saved with: any page can post
         # here, so a placeholder never carries a key elsewhere. An explicit blank still means no auth.
-        from ouroboros.secret_masking import looks_masked_settings_secret
-        masked = looks_masked_settings_secret(key_setting or _DEDICATED_KEY, api_key)
+        pair = key_setting or (_DEDICATED_KEY if str(settings.get(_DEDICATED_URL) or "").strip()
+                               else COMPATIBLE_LEGACY_PAIR[_DEDICATED_KEY])
+        current_key = (row or {}).get("api_key") if name else settings.get(pair)
+        masked = looks_masked_settings_secret(pair, posted_key, current=current_key)
         target = None
-        if profile_of(row) == kimi_code.PROFILE:
+        if profile := profile_of(row):
             from ouroboros.compatible_profiles import target_profile
 
-            saved_address = kimi_code.kimi_code_address(row.get("base_url"))
-            if not kimi_code.kimi_code_address(base_url):
-                if masked and saved_address and row.get("api_key"):
+            saved_address = profile_address(profile, row.get("base_url"))
+            address = profile_address(profile, base_url)
+            if not address or (masked and address != saved_address):
+                if masked and saved_address and str(row.get("api_key") or "").strip():
                     return json_error("This server's address changed since its key was saved. Enter its key again "
                                       "to list its models.", 400, code="masked_key_endpoint_changed")
-                return json_error("Use the Kimi Code membership Base URL to list its models", 400)
+                return json_error(row_error({**row, "base_url": base_url}) or "Enter the key for this Base URL", 400)
             if masked:
-                if not saved_address:
-                    return json_error("Enter the Kimi Code membership key again to list its models", 400)
                 api_key = str(row.get("api_key") or "").strip()
             if not api_key:
-                return json_error("Kimi Code needs its membership key to list models", 400)
-            base_url = kimi_code.BASE_URL
-            target = target_profile("openai-compatible", {"profile": kimi_code.PROFILE, "base_url": base_url}.get, name)
+                return json_error("This connection needs its own key to list models", 400)
+            base_url = address
+            target = target_profile("openai-compatible", {"profile": profile, "base_url": base_url}.get, name)
         elif masked:
-            from ouroboros.gateway.secret_rows import rehydrate_connections
-            settings = skill_settings(load_settings)  # saved values as setup reads them, never our old mirrors
-            if name:
-                draft = {"kind": "openai-compatible", "name": name, "api_key": api_key}
-                api_key = rehydrate_connections([draft], settings.get(CONNECTIONS_KEY))[0]["api_key"]
-                saved_url = (find_row(connection_rows(settings.get(CONNECTIONS_KEY)), "openai-compatible", name) or {}).get("base_url")
-            elif key_setting:
-                api_key = str(settings.get(key_setting) or "").strip()
-                saved_url = settings.get(_COMPATIBLE_PAIRS[key_setting])
-            else:
-                from ouroboros.llm_routing import resolve_target
-                # Explicit discovery also works while the built-in source is off.
-                settings[CONNECTIONS_KEY] = [row for row in connection_rows(settings.get(CONNECTIONS_KEY))
-                                             if (row.get("kind"), row.get("name")) != ("openai-compatible", BUILTIN_CONNECTION)]
-                builtin = resolve_target("openai-compatible::catalog", settings)  # its key and address only
-                api_key, saved_url = builtin["api_key"], builtin.get("base_url")
+            api_key = str(current_key or "").strip()
+            saved_url = (row or {}).get("base_url") if name else settings.get(_COMPATIBLE_PAIRS[pair])
             # Provider Test's endpoint identity (``_saved_secret_moved``): one key-to-address binding for both.
-            if api_key and _endpoint_identity(saved_url) != _endpoint_identity(base_url):
+            if api_key and endpoint_identity(saved_url) != endpoint_identity(base_url):
                 return json_error("This server's address changed since its key was saved. Enter its key again "
                                   "to list its models.", 400, code="masked_key_endpoint_changed")
-        async with httpx.AsyncClient(timeout=10.0, **verify_kwargs()) as client:
+        async with httpx.AsyncClient(timeout=10.0, **model_read_client_options({"base_url": base_url})) as client:
             models = await _fetch_openai_compatible_model_catalog(
                 client, "openai-compatible", "OpenAI-compatible", api_key, base_url, **({"target": target} if target else {})
             )
-        model_ids = [parse_model_route(m["value"]).model for m in models if m.get("value")]
-        return JSONResponse({"models": model_ids})
+        named = [(parse_model_route(m["value"]).model, m.get("context_window")) for m in models if m.get("value")]
+        windows = {name: window for name, window in reversed(named) if window}  # of a name listed twice, the first (``server_window``)
+        return JSONResponse({"models": [name for name, _ in named], **({"windows": windows} if windows else {})})
     except httpx.HTTPStatusError as e:
         return JSONResponse({"error": f"HTTP {e.response.status_code}"}, status_code=502)
     except Exception as e:
@@ -1078,36 +1088,24 @@ _PROVIDER_TEST_KNOWN_IDS: frozenset[str] = frozenset({
 def _provider_test_model(provider_id: str, settings: dict, connection: str = "") -> str:
     """One deterministic runtime/default model of the kind, without catalog I/O, spelled
     on the connection under test (``connection`` '' = the built-in one). A route on that
-    connection wins; a fixed provider serves the same ids on every key, while another
-    compatible connection is another server with its own models (catalog discovery). The web search
+    connection wins. Without one, Cloud.ru uses its current default because another key may
+    still name a retired model. A compatible server needs its own catalog. The web search
     Model is no chat route: in its own grammar a bare id is OpenAI-native (``search_routes``)."""
-    from ouroboros.composer_cognition import MAIN_CHAT_MODEL_KEY
     from ouroboros.model_slots import MODEL_ROLE_SETTINGS
-    from ouroboros.route_choice import box_checked
-    from ouroboros.settings_defaults import SETTINGS_DEFAULTS
 
     row = find_row(connection_rows(settings.get(CONNECTIONS_KEY)), provider_id, connection) if connection else None
-    kimi = profile_of(row) == kimi_code.PROFILE
-    keys = (MAIN_CHAT_MODEL_KEY, *ACTIVE_MODEL_SETTING_KEYS) if kimi else ACTIVE_MODEL_SETTING_KEYS
-    # A Kimi role with a local box is read on the lane its send takes (``route_choice.following_route``, the chain's one
-    # box): checked is this computer's runtime, never this key; unchecked the network, where a `` (local)`` label is part
-    # of the ID. The composer, Vision and Safety have no box: their label is their lane.
-    pairs = (*MODEL_ROLE_SETTINGS.items(), ("fallback", "OUROBOROS_MODEL_FALLBACK"))  # the legacy chain shares its box
-    boxes = {key: f"USE_LOCAL_{role.upper()}" for role, key in pairs if kimi}
-    lanes = {key: box_checked(settings.get(box)) for key, box in boxes.items() if box in SETTINGS_DEFAULTS}
-    # Only the fallback chains hold several IDs; the composer and each single role hold one complete ID, whose
-    # printable characters (a comma too) are its own (``composer_cognition.normalize_model_choice``).
-    chains = {MODEL_ROLE_SETTINGS["fallback"], "OUROBOROS_MODEL_FALLBACK"}
-    routes = [route for key in keys if key != MODEL_ROLE_SETTINGS["websearch"]
-              for route in (parse_model_route(text, use_local=lanes.get(key))
-                            for text in ((str(settings.get(key, "") or "").split(",") if key in chains or not kimi
-                                          else [str(settings.get(key, "") or "")])))
+    if profile_of(row) not in {"", qwencloud.PROFILE}:
+        from ouroboros.llm_probe import profile_test_model
+
+        return _api_model_value(connection_id(provider_id, connection), profile_test_model(settings, connection))
+    routes = [route for key in ACTIVE_MODEL_SETTING_KEYS if key != MODEL_ROLE_SETTINGS["websearch"]
+              for route in (parse_model_route(text) for text in str(settings.get(key, "") or "").split(","))
               if route.kind == provider_id and route.valid and route.model.strip()]
     own = [route for route in routes if route.connection == connection]
     # Another key's route only where it proposes the same profile as the key under test: an OpenAI key on
     # Chat Completions never borrows a model its peer runs on Responses (``direct_provider_defaults``).
     profile = direct_provider_defaults(provider_id, settings, connection)
-    shared = [] if provider_id == "openai-compatible" else [
+    shared = [] if provider_id in {"openai-compatible", "cloudru"} else [
         route for route in routes if direct_provider_defaults(provider_id, settings, route.connection) == profile]
     native = next((route.model.strip() for route in own or shared), "")
     if not native:
@@ -1130,7 +1128,7 @@ def _discover_provider_test_model(source_id: str, settings: dict) -> str:
         loader = next((loader for source, loader in _provider_specs(settings) if source["id"] == source_id), None)
         if loader is None:
             return ""
-        async with httpx.AsyncClient(timeout=httpx.Timeout(_CATALOG_HTTP_TIMEOUT_SEC), **verify_kwargs()) as client:
+        async with httpx.AsyncClient(timeout=_CATALOG_HTTP_TIMEOUT_SEC, **verify_kwargs()) as client:
             items = await loader(client)
         return str((items[0] if items else {}).get("value") or "").strip()
 
@@ -1143,6 +1141,8 @@ QWENCLOUD_NO_MODEL = ("No model chosen: QwenCloud publishes no model list. In Mo
 
 def _profile_test_refusal(provider_id: str, connection: str, settings: dict, model: str) -> dict | None:
     """Profiled Test needs a bound key and an explicit model on that row: never guess one from discovery."""
+    from ouroboros.llm_probe import profile_test_no_model
+
     row = find_row(connection_rows(settings.get(CONNECTIONS_KEY)), provider_id, connection) if connection else None
     if not (profile := profile_of(row)):
         return None
@@ -1150,9 +1150,10 @@ def _profile_test_refusal(provider_id: str, connection: str, settings: dict, mod
         return {"ok": False, "error": problem, "exception_type": "ProviderNotConfigured"}
     if not str(row.get("api_key") or "").strip():
         return {"ok": False, "error": "Provider is not configured", "exception_type": "ProviderNotConfigured"}
-    reason = QWENCLOUD_NO_MODEL if profile == qwencloud.PROFILE else (
-        "No model chosen: in Models, choose this Kimi Code membership key with a model ID such as k3.1-pro, then Test again once that is saved (in setup: after Start Ouroboros)")
-    return None if model else {"ok": False, "error": reason, "exception_type": "ModelNotChosen"}
+    if model:
+        return None
+    reason = QWENCLOUD_NO_MODEL if profile == qwencloud.PROFILE else profile_test_no_model(profile)
+    return {"ok": False, "error": reason, "exception_type": "ModelNotChosen"}
 
 
 def _provider_test_log(provider_id: str, model: str, result: dict, duration_ms: int) -> None:
@@ -1171,7 +1172,7 @@ def _provider_test_log(provider_id: str, model: str, result: dict, duration_ms: 
 
 
 def _run_provider_test_with_settings(provider_id: str, settings: dict, connection: str = "") -> dict:
-    """Run selection, optional discovery, client construction and one send."""
+    """Run selection, optional discovery, client construction and one readiness probe."""
     from typing import get_args, get_type_hints
     from ouroboros.gateway.contracts import ProviderTestResponse
     from ouroboros.llm import LLMClient
@@ -1195,8 +1196,9 @@ def _run_provider_test_with_settings(provider_id: str, settings: dict, connectio
             }
         else:
             result = LLMClient().probe_provider_readiness(model, settings=settings)
-    except Exception as exc:
-        result = controlled_probe_error(exc)
+    except Exception as exc:  # before a send: its list of models did not open
+        address = dict(compatible_addresses(settings)).get(connection_id(provider_id, connection))
+        result = controlled_probe_error(exc, {"base_url": address})
     duration_ms = int((time.perf_counter() - started) * 1000)
     _provider_test_log(provider_id, model, result, duration_ms)
     public = {"ok": bool(result.get("ok"))}
@@ -1204,7 +1206,7 @@ def _run_provider_test_with_settings(provider_id: str, settings: dict, connectio
         public["error"] = str(result.get("error") or "Model request failed")
     if result.get("caution"):  # the request went to a server that named no program: said whatever the outcome
         public["caution"] = str(result["caution"])
-    if result.get("model"):  # a Kimi Code Test: the model ID its request named (llm_probe._tested_model)
+    if result.get("model"):  # the model ID a Kimi or Hopscotch Test named (llm_probe._tested_model)
         public["model"] = str(result["model"])
     withheld = get_args(get_args(get_type_hints(ProviderTestResponse, include_extras=True)["code"])[0])
     if not public["ok"] and result.get("code") in withheld:  # what kept a compatible send back
@@ -1213,7 +1215,8 @@ def _run_provider_test_with_settings(provider_id: str, settings: dict, connectio
 
 
 def _run_provider_test(provider_id: str, overrides: dict[str, str], connection: str = "", key_setting: str = "",
-                       *, connection_edit: str = "", draft_only: bool = False) -> dict:
+                       *, connection_edit: str = "", draft_only: bool = False,
+                       connections_if_unchanged: str | None = None) -> dict:
     """Load and merge the request-local draft inside the worker thread.
 
     Test is the owner's explicit request, so a switched-off connection is tested too.
@@ -1224,8 +1227,9 @@ def _run_provider_test(provider_id: str, overrides: dict[str, str], connection: 
     (``_saved_secret_moved``): before discovery and the probe, so nothing is sent."""
     from ouroboros.secret_masking import looks_masked_settings_secret
 
-    if connection_edit or draft_only:
-        from ouroboros.gateway.owner_settings import SettingsDocumentUnreadable, connection_edit_revision, settings_read_view
+    if connection_edit or draft_only or connections_if_unchanged is not None:
+        from ouroboros.gateway.owner_settings import (SettingsDocumentUnreadable, connection_edit_revision, setting_tokens,
+                                                       settings_read_view)
         from ouroboros.settings_integrity import settings_read_environ, skill_environ
 
         # Judge the shown binding on the same unmasked read that supplies the request-local draft.
@@ -1233,16 +1237,25 @@ def _run_provider_test(provider_id: str, overrides: dict[str, str], connection: 
             try:
                 settings, document = settings_read_view(strict=True)
             except SettingsDocumentUnreadable:
-                return {"error": "The current key could not be read. Read Settings again before testing.",
+                recovery = "Reload setup" if connections_if_unchanged is not None else "Read Settings again"
+                return {"error": f"The current key could not be read. {recovery} before testing.",
                         "code": "settings_unreadable", "_http_status": 409}
+        if connections_if_unchanged is not None and connections_if_unchanged != setting_tokens(
+            document, (CONNECTIONS_KEY,), effective=settings,
+        )[CONNECTIONS_KEY]:
+            return {"error": "API connections changed. Reload setup before testing the key.",
+                    "code": "launch_rows_changed", "_http_status": 409}
         if connection_edit and connection_edit != connection_edit_revision(document, connection_id(provider_id, connection), effective=settings):
             return {"error": "The key changed on another device. Read Settings again before testing.",
                     "code": "settings_changed_elsewhere", "_http_status": 409}
     else:
-        settings = skill_settings(load_settings)  # Setup and earlier API clients use the current saved values
+        settings = skill_settings(load_settings)  # Earlier clients and unguarded built-ins use the current saved values.
     before = dict(settings)  # the read a save of this draft would start from
     saved_rows = connection_rows(settings.get(CONNECTIONS_KEY))
-    saved_row = find_row(saved_rows, provider_id, connection) if connection else None
+    matches = [r for r in saved_rows if connection and find_row((r,), provider_id, connection)]
+    if len(matches) > 1:
+        return {"error": _DUPLICATE_CONNECTION_ERROR, "code": "duplicate_connection_name", "_http_status": 400}
+    saved_row = matches[0] if matches else None
     if draft_only and saved_row is not None:
         return {"error": "This test name is now in use. Enter a different name or reopen Add key.",
                 "code": "draft_connection_occupied", "_http_status": 409}
@@ -1251,10 +1264,10 @@ def _run_provider_test(provider_id: str, overrides: dict[str, str], connection: 
     secrets = {field if connection else flat: flat for field, flat, secret in PROVIDER_KINDS[provider_id].fields if secret}
     if key_setting:  # the legacy pair's OPENAI_API_KEY is no field of this kind
         secrets[key_setting] = key_setting
-    fresh = {value.strip() for key, value in overrides.items() if key in secrets and value.strip()
-             and not looks_masked_settings_secret(secrets[key], value)}
+    current = (saved_row or {}) if connection else settings
     draft = {key: value.strip() for key, value in overrides.items()
-             if not (key in secrets and looks_masked_settings_secret(secrets[key], value))}
+             if not (key in secrets and looks_masked_settings_secret(secrets[key], value, current=current.get(key)))}
+    fresh = {value for key, value in draft.items() if key in secrets and value}
     saved = {**settings, CONNECTIONS_KEY: [*rows, *([{**saved_row, "enabled": True}] if saved_row else [])]}
     if connection:
         row = {**(saved_row or {"kind": provider_id, "name": connection}), **draft, "enabled": True}
@@ -1279,9 +1292,10 @@ def _run_provider_test(provider_id: str, overrides: dict[str, str], connection: 
     if key_setting and not compatible_endpoint_configured(lambda key: str(settings.get(key) or "").strip()):
         return {"ok": False, "error": "Provider is not configured"}
     moved = _saved_secret_moved(connection_id(provider_id, connection), saved, settings, fresh)
-    profile = profile_of(saved_row)  # QwenCloud or Kimi Code (``compatible_profiles``): one rule for both
-    if (not moved and profile and saved_row.get("api_key") and row.get("api_key") == saved_row["api_key"]
-            and row["api_key"] not in fresh and profile_address(profile, saved_row.get("base_url"))
+    profile = profile_of(saved_row)  # ``compatible_profiles``: one rule for every profiled key
+    kept_profile_key = str(saved_row.get("api_key") or "").strip() if profile else ""
+    if (not moved and kept_profile_key and kept_profile_key == str(row.get("api_key") or "").strip()
+            and kept_profile_key not in fresh and profile_address(profile, saved_row.get("base_url"))
             and not profile_address(profile, row.get("base_url"))):
         # An address its profile refuses leaves resolve_target no draft binding to compare: the kept key stays put.
         moved = "This server's address changed since its key was saved. Enter its key again to test the new address."
@@ -1293,25 +1307,6 @@ def _run_provider_test(provider_id: str, overrides: dict[str, str], connection: 
 # Kinds whose endpoint the owner types; the others' endpoints are the vendor's own
 # (a MiniMax region, Z.ai plan or OpenAI API picks among its closed set, ``choice_error``).
 _ADDRESSED_KINDS = frozenset(kind for kind, spec in PROVIDER_KINDS.items() if spec.flat_key("base_url"))
-
-
-def _endpoint_identity(base_url: object) -> tuple:
-    """Where requests built on a base URL go. The OpenAI SDK and httpx (the GigaChat library)
-    append each path after one enforced trailing slash and catalog reads strip it, so one
-    trailing slash, case, a default port and dot segments change nothing. They append after
-    a query too (the private compatible client composes before it, ``net_transport.openai_client_class``),
-    and a catalog path lands inside a fragment, so a URL with either is the same endpoint only when
-    spelled the same."""
-    text = str(base_url or "").strip()
-    try:
-        url = httpx.URL(text)
-    except Exception:
-        return ("verbatim", text)
-    if "?" in text or "#" in text:
-        return ("verbatim", text)
-    path = url.raw_path.decode("ascii", "replace")
-    port = url.port or {"http": 80, "https": 443}.get(url.scheme)
-    return (url.scheme, url.userinfo, url.host, port, path[:-1] if path.endswith("/") else path)
 
 
 def _sent_secrets(target: dict) -> list[str]:
@@ -1328,7 +1323,7 @@ def _sent_secrets(target: dict) -> list[str]:
 
 def _same_endpoint(before: dict, target: dict) -> bool:
     """Where a kept key may go: the same endpoint, and for a profiled key also the same profile."""
-    return (_endpoint_identity(before.get("base_url")) == _endpoint_identity(target.get("base_url"))
+    return (endpoint_identity(before.get("base_url")) == endpoint_identity(target.get("base_url"))
             and not key_move_profile(before, target))
 
 
@@ -1422,6 +1417,9 @@ async def api_provider_test(request: Request) -> JSONResponse:
     if connection and not parse_model_route(f"{provider_id}@{connection}::").valid:
         return json_error("connection must be a name of 1-32 lowercase letters, digits, '-' or '_'", 400)
     revision = body.get("connection_edit", "")
+    setup_token = body.get("connections_if_unchanged")
+    if setup_token is not None and (not connection or "connection_edit" in body):
+        return json_error("connections_if_unchanged needs a named connection, without connection_edit", 400)
     draft_only = body.get("draft_only", False)
     if draft_only and (not connection or "connection_edit" in body):
         return json_error("draft_only needs an unsaved named connection, without connection_edit", 400)
@@ -1462,6 +1460,7 @@ async def api_provider_test(request: Request) -> JSONResponse:
         {str(key): value for key, value in overrides.items()},
         *((connection,) if connection else ("", key_setting) if key_setting else ()),
         **({"connection_edit": revision} if revision else {}),
+        **({"connections_if_unchanged": setup_token} if setup_token is not None else {}),
         **({"draft_only": True} if draft_only else {}),
     )
     status_code = int(result.pop("_http_status", 200))
@@ -1471,12 +1470,12 @@ async def api_provider_test(request: Request) -> JSONResponse:
 async def api_local_model_install_runtime(request: Request) -> JSONResponse:
     """Install in the background, optionally starting the model this request named after a verified install."""
     try:
-        from ouroboros.deployment_policy import body_replacement_refusal
+        from ouroboros.deployment_policy import interpreter_refusal
         from ouroboros.gateway.owner_settings import MANAGED_BY_DEPLOYMENT
         from ouroboros.local_model import LaunchUnderway, get_manager, missing_repo_filename
 
         # pip writes into the interpreter this server runs: a managed deployment's administrator provisions it.
-        if refusal := body_replacement_refusal():
+        if refusal := interpreter_refusal():
             return json_error(refusal, 403, code=MANAGED_BY_DEPLOYMENT)
         body = await request_json_or(request, {})  # an empty body installs only
         if body is None:

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { clearReloadParams, createLayerStack } from '../modules/layers.js';
+import { bindDialogLayer, clearReloadParams, createLayerStack, shellLayers } from '../modules/layers.js';
 
 test('a destination level sits under its jump; its named parent control closes that level alone', () => {
     const layers = createLayerStack({ doc: null, win: null }), closed = [];
@@ -43,7 +43,7 @@ function makeDoc() {
             setAttribute(name, value) { this.attrs[name] = value; },
             contains(other) { for (let x = other; x; x = x.parentElement) if (x === this) return true; return false; },
             closest(selector) {
-                if (selector !== '[inert]') return null;
+                if (!selector.includes('[inert]')) return null;
                 for (let x = this; x; x = x.parentElement) if (x.inert) return x;
                 return null;
             },
@@ -154,6 +154,34 @@ test('a new layer waits for consumption of the old sentinel before arming its ow
     assert.deepEqual(w.layers.ids(), ['new']);
     assert.deepEqual(w.win.history.calls.map(call => call[0]), ['push', 'back', 'push']);
     w.layers.destroy();
+});
+
+test('a page reloaded with a layer open owes no blank Back: its entry serves the layer that opens anew, else it is given up', async () => {
+    for (const opens of [true, false]) {
+        const w = world();
+        w.layers.destroy();
+        w.win.history.state = { ouroLayers: 1 };  // the entry the reload stands on
+        const layers = createLayerStack({ win: w.win, doc: w.doc, history: w.win.history });
+        layers.batch(() => { if (opens) layers.push({ id: 'place', focus: false }); });  // app.js, once the start knows its page
+        await tick();
+        assert.deepEqual([w.win.history.calls.map((call) => call[0]), layers.historyArmed()], opens ? [[], true] : [['back'], false]);
+        layers.destroy();
+    }
+});
+
+test('at another interface size the entry a reload stands on is kept for the next layer: going back takes the page\'s scale away', async () => {
+    const w = world();
+    w.layers.destroy();
+    w.win.history.state = { ouroLayers: 1 };
+    w.doc.documentElement = { ...w.doc.documentElement, style: { getPropertyValue: (name) => (name === '--interface-scale' ? '0.799' : '') } };
+    const layers = createLayerStack({ win: w.win, doc: w.doc, history: w.win.history });
+    layers.batch(() => {});
+    await tick();
+    assert.deepEqual(w.win.history.calls, []);
+    layers.push({ id: 'place', focus: false });
+    await tick();
+    assert.deepEqual([w.win.history.calls, layers.historyArmed()], [[], true], 'the layer stands on it');
+    layers.destroy();
 });
 
 test('Escape closes the top layer unless something inside took the key or a native dialog is open', () => {
@@ -334,6 +362,45 @@ test('a page layer opened while the drawer is open lies under it: Escape closes 
     w.layers.push({ id: 'menu', el: w.panel, modal: false, onClose() {} });
     assert.deepEqual(w.layers.ids(), ['files-file', 'drawer', 'menu']);
     w.layers.destroy();
+});
+
+test('page parts opened over a container lie in it, and it alone is asked for them; without one they lie in the page', () => {
+    // A room opened by a jump and a box over it; then two levels, a jump with its landing level, a sheet, a file whose
+    // slow read ends under the sheet, and a level that names the jump under the box.
+    const facts = { 'jump-a': { returnTo: {} }, room: { page: false }, box: { page: false }, 'jump-b': { returnTo: {} },
+        landing: { before: 'jump-b' }, sheet: { page: false }, stray: { before: 'jump-a' } };
+    for (const [container, first, stack, last] of [
+        [true, [undefined, undefined, []], ['jump-a', 'room', 'box', 'level-1', 'level-2', 'landing', 'jump-b', 'file', 'stray', 'sheet'],
+            ['stray', 'jump-b', ['jump-b']]],
+        [undefined, ['jump-a', 'jump-a', ['jump-a']], ['stray', 'jump-a', 'level-1', 'level-2', 'landing', 'jump-b', 'file', 'room', 'box', 'sheet'],
+            ['file', 'jump-b', ['jump-a', 'jump-b']]],
+    ]) {
+        const { layers } = world(), closed = [];
+        const asked = () => [layers.page()?.id, layers.returnPage()?.id, layers.returns().map((layer) => layer.id)];
+        const open = (...ids) => ids.forEach((id) => layers.push({ id, page: true, modal: false, focus: false, ...facts[id],
+            ...(id === 'box' && { container }), onClose: () => { closed.push(id); } }));
+        open('jump-a', 'room', 'box');
+        assert.deepEqual(asked(), first, 'the way back of the room under a container is not the container\'s');
+        open('level-1', 'level-2', 'jump-b', 'landing', 'sheet', 'file', 'stray');
+        assert.deepEqual([layers.ids(), asked()], [stack, last]);
+        while (layers.has('box')) layers.back('escape');
+        assert.deepEqual(closed, stack.slice(stack.indexOf('box')).reverse(), 'each press closes one, what a container holds before it');
+        assert.equal(layers.returnPage().id, container ? 'jump-a' : 'jump-b', 'the container gone, the page is asked again');
+        layers.destroy();
+    }
+});
+
+test('a popup drawn over the stack is told from the layers\' own dialogs and from what is put away', () => {
+    const { layers, node, app, doc } = world();
+    const box = node('section', app), menu = node('div', box), left = node('div', app);
+    layers.push({ id: 'box', el: box, focus: false });
+    for (const [dialogs, answer, what] of [[[], false, 'nothing'], [[box], false, 'the layer itself'], [[box, menu], true, 'a menu inside it'], [[left], false, 'one under an inert part']]) {
+        doc.dialogs = dialogs;
+        assert.equal(layers.hasPopup(), answer, what);
+    }
+    menu.shown = false; doc.dialogs = [menu];
+    assert.equal(layers.hasPopup(), false, 'a closed one that stays in the page');
+    layers.destroy();
 });
 
 // Every write of `inert` restyles the node's whole subtree (the room: ≈130 ms on a long feed in WebKit, owner 20.10 3A).
@@ -670,6 +737,121 @@ test('Back gives a dialog over the layers its Escape and keeps the layer; with n
     assert.deepEqual(closed, []);
     w.layers.back('host-back');
     assert.deepEqual(closed, ['drawer']);
+    w.layers.destroy();
+});
+
+// What the page shows, in document order: a popup that answers its Escape, and a window as its module keeps it: mounted
+// last at each opening, its layer bound there and dropped in its one close, which a save in flight refuses.
+function shown(w, name, log, tag, parent = w.doc.body) {
+    const el = w.node(tag, parent);
+    el.name = name;
+    w.doc.dialogs = [...w.doc.dialogs, el];
+    return { el, gone() { w.doc.dialogs = w.doc.dialogs.filter((other) => other !== el); log.push(name); } };
+}
+function popup(w, name, log, parent) {
+    const { el, gone } = shown(w, name, log, 'div', parent);
+    el.onkey = (event) => { if (event.key === 'Escape') { event.preventDefault(); gone(); } };
+}
+function openWindow(w, name, log, { tag = 'dialog', parent, stays = () => false, onClose = () => {} } = {}) {
+    const { el, gone } = shown(w, name, log, tag, parent);
+    const release = bindDialogLayer(el, () => { if (stays()) return; release(); gone(); onClose(); }, w.layers);
+    return { el, release };
+}
+
+test('a window over the page is one layer from its opening to its close, for Back alone; opened again it is a new one', async () => {
+    const w = world(), log = [], sizes = [];
+    const field = w.node('textarea', w.content);
+    field.focus();
+    w.layers.onChange((snapshot) => sizes.push(snapshot.size));
+    const first = openWindow(w, 'document', log);
+    assert.deepEqual([w.layers.size(), w.layers.get(w.layers.top()).el === first.el], [1, true]);
+    assert.deepEqual([w.doc.activeElement === field, w.app.inert, w.content.inert], [true, false, false],
+        'the window moves the focus and holds the page itself');
+    await tick();
+    w.win.fire('popstate');
+    assert.deepEqual([log, w.layers.size()], [['document'], 0], 'the system Back closes it');
+    openWindow(w, 'document', log);
+    first.release();  // the first opening's own, spent
+    assert.equal(w.layers.size(), 1, 'a late release of the first opening leaves the second its layer');
+    await tick();
+    w.layers.back('host-back');
+    await tick();
+    assert.deepEqual([log, sizes], [['document', 'document'], [1, 0, 1, 0]]);
+    assert.deepEqual(w.win.history.calls.map(([kind]) => kind), ['push', 'push', 'back'], 'and it leaves no history entry behind');
+    w.layers.destroy();
+});
+
+test('a window opened from any door joins the shell\'s stack; a page without one opens and closes it all the same', () => {
+    const layers = createLayerStack({ win: null, doc: null, shell: true });
+    let closed = 0;
+    const release = bindDialogLayer({}, () => { closed++; release(); });
+    assert.equal(layers.size(), 1);
+    layers.back('host-back');
+    assert.deepEqual([closed, layers.size()], [1, 0]);
+    layers.destroy();
+    assert.equal(shellLayers(), null);
+    assert.doesNotThrow(bindDialogLayer({}, () => {}));
+});
+
+test('a window that stays (a save in flight) keeps its layer and every way Back; the press after it closes the window', async () => {
+    const w = world(), log = [];
+    let saving = true;
+    openWindow(w, 'form', log, { stays: () => saving });
+    await tick();
+    w.win.fire('popstate');
+    await tick();
+    assert.deepEqual([log, w.layers.size(), w.layers.historyArmed()], [[], 1, true], 'the system Back is armed again');
+    w.layers.back('host-back');
+    assert.deepEqual([log, w.layers.size()], [[], 1]);
+    saving = false;
+    w.layers.back('host-back');
+    assert.deepEqual([log, w.layers.size()], [['form'], 0]);
+    w.layers.destroy();
+});
+
+test('one Back takes what the page shows last: a menu, the window it is in, what lies under that window, one press each', () => {
+    const w = world(), log = [];
+    w.layers.push({ id: 'project', el: w.panel, onClose: () => { log.push('project'); } });
+    popup(w, 'menu under the sheet', log);
+    const sheet = openWindow(w, 'sheet', log);
+    const question = openWindow(w, 'question', log, { tag: 'div', parent: sheet.el });  // confirm_dialog.js mountQuestion
+    popup(w, 'menu in the question', log, question.el);
+    w.layers.push({ id: 'drawer', el: w.sidebar, onClose: () => { log.push('drawer'); } });  // a room arrives under the open windows
+    const order = ['menu in the question', 'question', 'sheet', 'menu under the sheet', 'drawer', 'project'];
+    const layers = () => w.layers.ids().map((id) => w.layers.get(id).el.name || id);
+    const left = () => [...new Set([...layers(), ...w.doc.dialogs.map((el) => el.name)])].sort();
+    for (const [press, taken] of order.entries()) {
+        w.layers.back('host-back');
+        assert.deepEqual([log.at(-1), left()], [taken, order.slice(press + 1).sort()], `press ${press + 1} takes one thing`);
+    }
+    w.layers.destroy();
+});
+
+test('what comes to the page while a native window is open lies under it: Back takes the window first', () => {
+    const w = world(), log = [];
+    openWindow(w, 'document', log);
+    popup(w, 'menu', log);  // the read it waited for ended after the document opened (dictation_chooser.js)
+    w.layers.back('host-back');
+    assert.deepEqual([log, w.layers.size()], [['document'], 0]);
+    w.layers.back('host-back');
+    assert.deepEqual(log, ['document', 'menu']);
+    w.layers.destroy();
+});
+
+test('a leave guard that asks: the next Back answers its question, and the place stays with its own Back', async () => {
+    const w = world(), log = [];
+    let asked = 0;
+    w.layers.push({ id: 'page-return-1', page: true, modal: false, focus: false, onClose: () => new Promise((resolve) => {
+        asked++;
+        openWindow(w, 'question', log, { onClose: () => resolve(false) });
+    }) });
+    await tick();
+    w.win.fire('popstate');
+    await tick();
+    assert.deepEqual([w.layers.size(), w.layers.historyArmed()], [2, true], 'the question is a layer over the place it guards');
+    w.win.fire('popstate');
+    await tick();
+    assert.deepEqual([log, asked, w.layers.ids(), w.layers.historyArmed()], [['question'], 1, ['page-return-1'], true]);
     w.layers.destroy();
 });
 

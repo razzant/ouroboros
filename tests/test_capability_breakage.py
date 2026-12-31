@@ -60,7 +60,9 @@ def test_the_start_notice_dates_a_broken_server_on_its_one_line_and_is_silent_wh
         encoding="utf-8"))["latest_call"]["since"]
     [row] = breakage.start_notice_rows(_work(tmp_path), [])
     assert row == {"surface": "mcp", "reason": "capability_broken", "error": (
-        f"demo: calls not answered since {since} (MCP_TIMEOUT; changed at {since} on ping)")}
+        f"demo: calls not answered since {since} (MCP_TIMEOUT; changed at {since} on ping); "
+        "its card: send_links place mcp-server/demo (settings; no sign-in open); to ask it for its tools again: "
+        "python -m ouroboros.cli mcp refresh --server-id demo (run_command, cwd system_repo)")}
 
     async def offline(cfg, timeout):
         raise TimeoutError("offline")
@@ -82,16 +84,32 @@ def test_the_start_notice_dates_a_broken_server_on_its_one_line_and_is_silent_wh
 def test_mcp_configuration_facts_join_the_notice(monkeypatch, tmp_path):
     manager = _manager(("demo", True), ("idle", False))
     assert breakage.start_notice_rows(_work(tmp_path), []) == [
-        {"surface": "mcp", "reason": "configuration", "error": "disabled in Extensions → MCP servers: idle"}]
+        {"surface": "mcp", "reason": "configuration", "error": "disabled in Settings → Extensions: idle"}]
     manager.reconfigure({"MCP_ENABLED": False, "MCP_SERVERS": [{"id": "demo", "enabled": True,
                                                                  "url": "https://demo.example.test/mcp"}]})
     monkeypatch.setattr(mcp_client, "ensure_configured_from_settings", lambda **_kw: None)
     assert breakage.start_notice_rows(_work(tmp_path), []) == [{"surface": "mcp", "reason": "configuration", "error": (
-        "MCP is off in Extensions → MCP servers; its 1 configured servers are not offered")}]
+        "MCP is off in Settings → Extensions; its 1 configured servers are not offered")}]
     blocked = [{"surface": "mcp", "reason": "resource_blocked", "resource": "network=false"}]
     assert breakage.start_notice_rows(_work(tmp_path), blocked) == blocked  # a surface out of reach is not read
     odd = SimpleNamespace(task_metadata=None, budget_drive_root=object())  # an unusable work context
     assert breakage.start_notice_rows(odd, blocked) == blocked
+
+
+def test_each_capability_notice_reads_the_call_record_once(monkeypatch, tmp_path):
+    from ouroboros import mcp_catalog
+
+    manager = _manager(("notes", True))
+    _call(manager, "notes", TimeoutError("offline"))
+    names, read = [], mcp_catalog.latest_call
+
+    def counted(cfg):
+        names.append(cfg.id)
+        return read(cfg)
+
+    monkeypatch.setattr(mcp_catalog, "latest_call", counted)
+    [row] = breakage.start_notice_rows(_work(tmp_path), [])
+    assert " on ping)" in row["error"] and names == ["notes"]
 
 
 def test_preview_uses_adopted_server_facts_without_configuring_or_telling_main(monkeypatch, tmp_path):
@@ -131,6 +149,13 @@ def test_a_skill_not_live_or_missing_a_permission_is_dated_and_a_live_one_is_not
     assert breakage.start_notice_rows(_work(tmp_path), []) == told  # a re-observation of the open failure is no change
     extension_health.record_extension_health(tmp_path, "desk", status=extension_health.LIVE, companions=[])
     assert breakage.start_notice_rows(_work(tmp_path), []) == []  # live, no failure open: nothing to say
+    # The card sends the person to chat about a port somebody else holds: Main has the same sentence there.
+    refused = "Port 9223 is in use by Google Chrome (process 812). Close it or ask Ouroboros in chat."
+    extension_health.record_extension_health(tmp_path, "desk", status=extension_health.BROKEN, reason="load_error",
+                                             load_error=refused)
+    [row] = breakage.start_notice_rows(_work(tmp_path), [])
+    assert f"desk: not live on the server (load_error: {refused})" in row["error"]
+    extension_health.record_extension_health(tmp_path, "desk", status=extension_health.LIVE, companions=[])
     extension_health.record_permission_observation(tmp_path, "desk", refused={
         "permission": "accessibility", "code": "accessibility_untrusted", "repair": "owner"})
     since = extension_health.open_permission_refusals(
@@ -295,7 +320,7 @@ def test_a_lost_skill_binding_and_an_invalid_settings_row_reach_a_running_work_a
                                       "last_error": "secret ${MISSING_MCP_SECRET} is not set"}]
     assert "- MCP server files: its settings are invalid (MCP_CONFIG_ERROR): secret ${MISSING_MCP_SECRET}" in _round(work)
     manager._configuration_errors = [{**manager._configuration_errors[0], "enabled": False}]  # the owner's Off
-    assert "- MCP server files: no longer reported broken (disabled in Extensions → MCP servers)" in _round(work)
+    assert "- MCP server files: no longer reported broken (disabled in Settings → Extensions)" in _round(work)
     assert _round(work) is None
 
 
@@ -309,7 +334,7 @@ def test_an_invalid_settings_row_under_mcp_off_is_off_or_disabled_never_removed(
     manager._enabled = False  # the owner turns MCP off and that row with it
     manager._configuration_errors = [{**manager._configuration_errors[0], "enabled": False}]
     off = _round(work)
-    assert "- MCP server lost: no longer reported broken (disabled in Extensions → MCP servers)" in off
+    assert "- MCP server lost: no longer reported broken (disabled in Settings → Extensions)" in off
     assert "removed from" not in off and "its 2 configured servers are not offered" in off
 
 
@@ -334,6 +359,81 @@ def test_an_unavailable_write_scope_stays_broken_through_an_answered_read_until_
     assert "- MCP server demo: no longer reported broken (a call answered at" in _round(work)
     _call(manager, "demo", ToolResult(status="ok", code="OK", text="written"))
     assert _round(work) is None
+
+
+def test_a_servers_line_names_its_card_with_a_sign_in_only_where_the_server_asked_for_one(monkeypatch, tmp_path):
+    """The card a line names is the ``send_links`` place a mind can give the owner (``link_actions``): a sign-in is
+    open there only when the server asked for one, never because sign-in applies to it; sign-out
+    alone is a state; a server's unpublished tools, or its listing row that is not broken, carry the card too.
+    A line ends with the command that lists the server again only where its answer is all that is missing."""
+    from ouroboros import mcp_oauth
+
+    manager = _manager(("notes", True), ("keyed_api", True), ("local_files", True))
+    since = "2026-12-20T10:00:00+00:00"
+
+    def asked(server, reason):
+        mcp_oauth._save(manager.server_config(server), {"sign_in": {"state": "sign_in_required", "reason": reason,
+                                                                     "since": since}})
+
+    asked("notes", "token_rejected")
+    assert [row["error"] for row in breakage.start_notice_rows(_work(tmp_path), [])] == [
+        f"notes: sign-in required since {since} (token_rejected); "
+        "its card: send_links place mcp-server/notes (sign-in open there)"]
+    asked("notes", "signed_out")
+    assert breakage.start_notice_rows(_work(tmp_path), []) == []  # signed out alone: nothing broke
+    _call(manager, "keyed_api", TimeoutError("slow"))
+    asked("keyed_api", "signed_out")  # the requirement's old timestamp is not a date of sign-out
+    records = manager.server_records
+
+    def unpublished():
+        observed = records()
+        observed["facts"]["local_files"]["publication_error"] = "two tools share one name"
+        return observed
+
+    monkeypatch.setattr(manager, "server_records", unpublished)
+    omissions = [{"surface": "mcp", "reason": "catalog_provenance", "servers": [{"id": "notes"}], "error": "partial"}]
+    partial, keyed, local = [row["error"] for row in breakage.start_notice_rows(_work(tmp_path), omissions)]
+    assert partial == "partial; its card: send_links place mcp-server/notes (sign-in open there)"  # signed out: no list
+    assert keyed.startswith("keyed_api: calls not answered since ") and keyed.endswith(
+        "; signed out; its card: send_links place mcp-server/keyed_api (sign-in open there)")
+    assert local == ("local_files: its listed tools could not be published (two tools share one name); "
+                     "its card: send_links place mcp-server/local_files (settings; no sign-in open)")  # asked again, the same
+
+
+def test_only_a_server_that_did_not_answer_is_said_with_the_command_that_asks_it_again(tmp_path):
+    from ouroboros import mcp_catalog
+
+    manager, command = _manager(("demo", True), ("later", True)), "mcp refresh --server-id"
+    mcp_catalog.catalog_path("later").unlink()  # its first listing has not come
+    manager._servers["later"].catalog = None
+
+    def error(server):
+        note = [{"surface": "mcp", "reason": "catalog_provenance", "servers": [{"id": server}], "error": "noted"}]
+        return next(row["error"] for row in breakage.start_notice_rows(_work(tmp_path), note) if row["reason"] == "catalog_provenance")
+
+    # A list that came, with a note on it: asked again it would come the same.
+    assert error("demo") == "noted; its card: send_links place mcp-server/demo (settings; no sign-in open)"
+    assert command in error("later")
+    _call(manager, "demo", TimeoutError("slow"))
+    assert command in error("demo")
+    manager.refresh_server("demo")  # a whole list ends the unanswered call
+    assert command not in error("demo")
+    _relist(manager, "connection refused")
+    assert command in error("demo")
+
+
+def test_the_command_a_broken_servers_line_names_is_the_refresh_of_its_card(monkeypatch, tmp_path):
+    from ouroboros import cli
+
+    manager = _manager(("demo", True))
+    _relist(manager, "connection refused")
+    [row] = breakage.start_notice_rows(_work(tmp_path), [])
+    command = row["error"].split("to ask it for its tools again: python -m ouroboros.cli ")[1].split(" (run_command")[0]
+    sent = []
+    monkeypatch.setattr(cli.OuroborosHTTPClient, "request",
+                        lambda _self, method, path, body=None, **_kw: sent.append((method, path, body)) or {})
+    assert cli.main(command.split()) == 0
+    assert sent[-1] == ("POST", "/api/mcp/refresh", {"server_id": "demo"})
 
 
 def test_a_listing_failure_says_its_reason_and_only_a_changed_reason_reaches_a_running_work(monkeypatch, tmp_path):

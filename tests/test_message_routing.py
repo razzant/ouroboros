@@ -102,7 +102,8 @@ class TestOwnerInjectPerTask(unittest.TestCase):
 
     def test_loop_drain_routes_finalize_now_control(self):
         """The loop drain returns the typed control instead of injecting it
-        as owner prose."""
+        as owner prose. Words beside it, by mailbox or straight from the chat,
+        add one key: they ask this very work. A control alone adds none."""
         import queue as _q
         from ouroboros import task_pacing
         from ouroboros.deadline_utils import parse_deadline_ts
@@ -113,29 +114,34 @@ class TestOwnerInjectPerTask(unittest.TestCase):
             write_owner_message,
         )
 
-        write_owner_message(
-            self.drive_root, "hard_timeout", task_id="t10",
-            msg_id="finalize-1", kind=KIND_FINALIZE_NOW,
-        )
-        write_owner_message(self.drive_root, "keep going please", task_id="t10")
-        control_entry = next(
-            row for row in drain_owner_entries(self.drive_root, "t10")
-            if row["msg_id"] == "finalize-1"
-        )
-        expected_deadline = (
-            parse_deadline_ts(control_entry["ts"]).timestamp()
-            + task_pacing.effective_finalization_reserve_sec(None)
-        )
-        messages = []
-        controls = _drain_incoming_messages(
-            messages, _q.Queue(), self.drive_root, "t10", None, set()
-        )
-        self.assertEqual(set(controls), {"finalize_now", "finalize_deadline_ts"})
-        self.assertEqual(controls["finalize_now"], "hard_timeout")
-        self.assertEqual(controls["finalize_deadline_ts"], expected_deadline)
-        joined = json.dumps(messages, ensure_ascii=False)
-        self.assertIn("keep going please", joined)
-        self.assertNotIn("hard_timeout", joined)
+        for words in ("mailbox", "direct", "none"):
+            task_id, incoming, messages = f"t10-{words}", _q.Queue(), []
+            write_owner_message(
+                self.drive_root, "hard_timeout", task_id=task_id,
+                msg_id="finalize-1", kind=KIND_FINALIZE_NOW,
+            )
+            if words == "mailbox":
+                write_owner_message(self.drive_root, "keep going please", task_id=task_id)
+            elif words == "direct":
+                incoming.put("keep going please")
+            control_entry = next(
+                row for row in drain_owner_entries(self.drive_root, task_id)
+                if row["msg_id"] == "finalize-1"
+            )
+            expected = {
+                "finalize_now": "hard_timeout",
+                "finalize_deadline_ts": parse_deadline_ts(control_entry["ts"]).timestamp()
+                + task_pacing.effective_finalization_reserve_sec(None),
+            }
+            if words != "none":
+                expected["asks_this_work"] = True
+            controls = _drain_incoming_messages(
+                messages, incoming, self.drive_root, task_id, None, set()
+            )
+            self.assertEqual(controls, expected, words)
+            joined = json.dumps(messages, ensure_ascii=False)
+            self.assertEqual("keep going please" in joined, words != "none", words)
+            self.assertNotIn("hard_timeout", joined)
 
     def test_cleanup_removes_file(self):
         from ouroboros.owner_mailbox import write_owner_message, cleanup_task_mailbox, _mailbox_path

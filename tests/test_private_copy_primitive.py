@@ -296,6 +296,72 @@ def test_an_unborn_branch_snapshots_and_a_nested_repository_is_named_not_copied(
         {"path": "inner", "reason": "nested_repository"}]
 
 
+def test_a_copy_records_the_files_git_does_not_track_that_it_put_into_the_source_store(tmp_path):
+    """#6854. Every file Git neither tracks nor ignores is written into the project's own store, where nothing removes it
+    with the copy. The record says how many and how much and names the large ones; an ignore rule keeps a file out."""
+    from ouroboros.workspace_copies import admitted_copy_metadata, untracked_facts, weigh_untracked
+
+    source = make_source(tmp_path / "source")
+    (source / "raw").mkdir()
+    (source / "raw" / "clip.mov").write_bytes(os.urandom(SIX_MIB))
+    (source / "new.py").write_text("print()\n", encoding="utf-8")
+    (source / "a.txt").write_text("a tracked edit\n" * 600, encoding="utf-8")
+    (source / "staged.bin").write_bytes(os.urandom(SIX_MIB))
+    git(source, "add", "staged.bin")
+    (source / "run.log").write_bytes(b"\0" * SIX_MIB)
+    taken = {"count": 2, "bytes": SIX_MIB + (source / "new.py").stat().st_size,
+             "largest": [{"path": "raw/clip.mov", "bytes": SIX_MIB}]}
+
+    handle = provision(source, tmp_path)
+    roots = {"worktree_root": tmp_path / "copies", "data_dir": tmp_path / "data"}
+    child = sw.provision_worktree(repo_dir=source, task_id="child", **roots)
+
+    assert handle.untracked_files == taken
+    assert sw.find_execution_snapshot("snap1", tmp_path / "data")["untracked_files"] == taken
+    assert admitted_copy_metadata(child.path, tmp_path / "data")["untracked_files"] == taken
+    # In a copy those files are tracked, so a copy of the copy adds none and says none.
+    assert provision(pathlib.Path(child.path), tmp_path, snap="inner").untracked_files == {}
+
+    # What the reader is told holds: the bytes outlive every copy and pin; an ignored new version never arrives, and a
+    # helper's own file by that name stays out of its result.
+    kept = git(source, "rev-parse", f"{handle.baseline_sha}:raw/clip.mov").stdout.strip()
+    assert sw.remove_execution_snapshot("snap1", **roots) and sw.remove_execution_snapshot("inner", **roots)
+    assert sw.remove_worktree(task_id="child", **roots) and not refs(source)
+    assert git(source, "cat-file", "-e", kept, check=False).returncode == 0
+    (source / ".git" / "info").mkdir(exist_ok=True)
+    (source / ".git" / "info" / "exclude").write_text("*.mov\n", encoding="utf-8")
+    (source / "raw" / "clip.mov").write_bytes(os.urandom(SIX_MIB))
+    version = git(source, "hash-object", "raw/clip.mov").stdout.strip()
+    later = provision(source, tmp_path, snap="snap2")
+    assert later.untracked_files == {"count": 1, "bytes": taken["bytes"] - SIX_MIB}
+    assert not (pathlib.Path(later.path) / "raw" / "clip.mov").exists()
+    assert git(source, "cat-file", "-e", version, check=False).returncode != 0
+    for made in ("made.mov", "made.txt"):
+        (pathlib.Path(later.path) / made).write_text("by the helper\n", encoding="utf-8")
+    captured = sw.capture_result_commit("snap2", tmp_path / "result.patch", data_dir=tmp_path / "data")
+    assert git(source, "diff", "--name-only", later.baseline_sha, captured["result_sha"]).stdout.split() == ["made.txt"]
+
+    # The measure is told whenever there is one; only large files are named, at most five, and only they bring the
+    # advice: an ignore rule for a small new source file would hide the work itself from the next helper.
+    def told(sizes, gone=()):
+        return untracked_facts(weigh_untracked(sizes, b"".join(
+            b"100644 blob 0\t" + name.encode("utf-8", "surrogateescape") + b"\0"  # as Git's listing is read, on Windows too
+            for name in ("tracked.txt", *sizes) if name not in gone)))
+
+    small = {f"src/{n}.py": 1000 for n in range(20)}
+    assert told(small) == {"untracked_files": {"count": 20, "bytes": 20000}}
+    assert "largest" not in told({"at-the-limit.mov": 5 * 1024 * 1024})["untracked_files"]
+    many = told({**small, **{f"v{n}.mov": SIX_MIB + n for n in range(7)}})
+    assert [row["path"] for row in many["untracked_files"]["largest"]] == [f"v{n}.mov" for n in (6, 5, 4, 3, 2)]
+    assert many["untracked_files"]["largest_omitted"] == 2 and "largest_omitted" not in told({"v.mov": SIX_MIB})["untracked_files"]
+    assert many["untracked_files_note"]
+    # A file that went before it was staged is no part of the copy, and a name that is no UTF-8 stays text to keep.
+    assert told({"gone.mov": SIX_MIB, "a.py": 1}, gone=("gone.mov",)) == {"untracked_files": {"count": 1, "bytes": 1}}
+    [odd] = told({"clip-\udcff.mov": SIX_MIB})["untracked_files"]["largest"]
+    assert odd["path"].encode("utf-8") == b"clip-\\xff.mov"
+    assert told({}) == untracked_facts(None) == {}  # nothing taken; a record older than the fact
+
+
 def test_a_linked_worktree_source_is_copied_from_its_own_files(tmp_path):
     main = make_source(tmp_path / "main")
     linked = tmp_path / "linked"

@@ -147,7 +147,7 @@ def test_the_stop_waits_for_a_start_in_flight_and_its_starter_ends_the_late_chil
 def test_late_git_job_publication_preserves_the_ordinary_stop_exit(monkeypatch, tmp_path, case):
     """Real publication and Git classification, with only a stand-in Job and no process or signal."""
     from ouroboros import platform_layer
-    from ouroboros.tools.review_checkout import _OWNED_STOP_EXIT
+    from ouroboros.review_copy_write import OWNED_STOP_EXIT
 
     job, handle, tracked, requests = object(), object(), set(), []
     fallback = case.startswith("fallback_")
@@ -220,13 +220,13 @@ def test_late_git_job_publication_preserves_the_ordinary_stop_exit(monkeypatch, 
     def run():
         return git_ops._run_git_process_bounded(
             ["fixture-git", "worktree", "add"], cwd=tmp_path, timeout=1, text=False,
-            require_settled=True, stop_code=_OWNED_STOP_EXIT)
+            require_settled=True, stop_code=OWNED_STOP_EXIT)
 
     if case not in {"git_refusal", "panic_request"}:
-        with pytest.raises(subprocess.SubprocessError, match=f"rc {_OWNED_STOP_EXIT}") as outcome:
+        with pytest.raises(subprocess.SubprocessError, match=f"rc {OWNED_STOP_EXIT}") as outcome:
             run()
         assert outcome.value.tree_ended is not unconfirmed
-        assert requests == [("job", _OWNED_STOP_EXIT)] + ([("handle", _OWNED_STOP_EXIT)] if fallback else [])
+        assert requests == [("job", OWNED_STOP_EXIT)] + ([("handle", OWNED_STOP_EXIT)] if fallback else [])
     else:
         assert run() == (1, b"", b"fixture")
         assert requests == ([("job", 1)] if case == "panic_request" else [])
@@ -670,7 +670,8 @@ def test_script_payload_lease_follows_tracked_tree(registry, monkeypatch, tmp_pa
     """Keep replacement excluded after the real skill handler returns, until measured tree retirement."""
     import io
     from ouroboros.extension_registry_state import live_skill_replacement_guard
-    from tests.test_skill_exec import _build_skill, _make_ctx, _mark_reviewed_and_enabled, _valid_script_manifest
+    from tests._skill_review_shared import _build_script_skill as _build_skill, _valid_script_manifest
+    from tests.test_skill_exec import _make_ctx, _mark_reviewed_and_enabled
 
     ctx = _make_ctx(tmp_path)
     skills = tmp_path / "skills"
@@ -1327,6 +1328,7 @@ def test_a_witness_that_cannot_vouch_is_unknown_at_once(registry, monkeypatch, u
     with monkeypatch.context() as at_creation:
         if unknown.startswith("birth"):
             at_creation.setattr(shell_process, "process_kernel_birth", lambda pid: None)
+            at_creation.setattr(shell_process, "_proc_start_ticks", lambda pid: 0)  # on Linux the ticks alone would do
         child = shell_process.contained_popen(subprocess.Popen, [sys.executable, "-c", "pass"], **subprocess_new_group_kwargs())
     shell_process._active_subprocesses.add(child)
     try:
@@ -1425,6 +1427,65 @@ def _restart_exit_census(data):
     """What the restart watcher hands the seam: the generation's one stop, begun and finished first."""
     owned_shutdown.begin_owned_stop(data, cause="restart_requested")
     return {"worker_exits": {"unconfirmed": []}, "live_children": [], "owned_stop": owned_shutdown.stop_owned_work(data)}
+
+
+@pytest.mark.parametrize(("tree", "status"), [
+    ("old", "switched"), ("new", "no_intent"), ("missing_blob", "target_unreadable"),
+    ("missing_bindings", "target_unreadable"),
+])
+def test_already_landed_head_is_qualified_once_after_child_admission_closes(
+        registry, switch_root, target_repo, tree, status, monkeypatch, caplog):
+    from ouroboros import projects_registry, store, store_bindings, store_switch, usage_store
+
+    root, (repo, old, new) = switch_root, target_repo
+    head = old if tree in ("old", "missing_bindings") else new
+    git(repo, "checkout", "-q", "--detach", head)
+    projects_registry.bind_task_to_project(root, "t1", "alpha", origin={"absent": "system"})
+    if status == "target_unreadable":
+        rel = "ouroboros/store.py"
+        if tree == "missing_bindings":  # already store-less, but a required read is still unknown
+            rel = "ouroboros/store_bindings.py"
+            (repo / rel).write_bytes(b"# bindings reader")
+            git(repo, "add", rel)
+            git(repo, "commit", "-qm", "bindings reader")
+            head = git(repo, "rev-parse", "HEAD")
+        oid = git(repo, "rev-parse", f"{head}:{rel}")
+        (repo / ".git" / "objects" / oid[:2] / oid[2:]).rename(repo / ".git" / "missing-blob")
+        assert store_switch.restart_preflight(root, repo) == ""
+        assert not store_bindings.completed_export(root)
+        assert projects_registry.bind_task_to_project(root, "t2", "alpha", origin={"absent": "system"})
+
+    read, requests = store_switch.read_target_files, []
+
+    def observe(directory, commit, paths):
+        assert owned_shutdown.stop_begun() and commit == head
+        paths = tuple(paths)
+        requests.append(paths)
+        return read(directory, commit, paths)
+
+    census = _restart_exit_census(root)
+    assert census["owned_stop"]["state"] == "completed"
+    assert store_switch.rev_parse(repo, "HEAD") == ""  # ordinary callers cannot start Git after the stop
+    monkeypatch.setattr(store_switch, "read_target_files", observe)
+    result = store_switch.switch_at_restart(root, repo, census, restart_drained=True)
+    assert result["status"] == status, result
+    assert store_switch.no_switch_intent(root) and git(repo, "rev-parse", "HEAD") == head
+    required = sorted(f"ouroboros/{module}.py" for module in (
+        "store", "usage_store", "evidence_packs", "dialogue_store", "store_bindings"))
+    assert [sorted(batch) for batch in requests if set(required).intersection(batch)] == [required]
+    if status == "target_unreadable":
+        assert "Could not verify readers" in caplog.text
+        rows = (root / "logs" / "supervisor.jsonl").read_text(encoding="utf-8")
+        assert rows.count('"target_unreadable"') == 2
+        assert not (root / store_switch.RECEIPT_REL).exists() and (root / usage_store.STORE_REL).exists()
+        assert not store_bindings.completed_export(root) and not store_bindings.legacy_path(root).exists()
+        assert projects_registry.bind_task_to_project(root, "t3", "alpha", origin={"absent": "system"})
+    else:
+        assert store_bindings.legacy_path(root).exists()
+    assert (store.probe(root)[0] == "absent") == (tree == "old")
+    with pytest.raises(shell_process.CommandAdmissionClosed, match="stop has begun"):
+        with shell_process.tracked_start():
+            pytest.fail("the restart exit left admission open")
 
 
 def _deferred_restore(monkeypatch, root, repo, old):
@@ -1586,6 +1647,8 @@ def test_a_failed_finalizing_start_settles_and_names_nothing(registry, tmp_path)
 
 
 def test_panic_refuses_a_finalizing_start_before_its_popen(registry, monkeypatch, tmp_path):
+    from ouroboros import store_switch
+
     _restart_exit_census(registry.data)
     shell_process.kill_all_tracked_subprocesses(request_only=True)
     popen = []
@@ -1595,6 +1658,7 @@ def test_panic_refuses_a_finalizing_start_before_its_popen(registry, monkeypatch
             with shell_process.tracked_start():
                 subprocess.Popen(SLEEP)
         code, _out, err = git_ops._run_git_process_bounded(["git", "status"], timeout=30, cwd=tmp_path)
+        assert store_switch.rev_parse(tmp_path, "HEAD") == ""
     assert code == 127 and "Emergency Stop" in err
     assert popen == [] and shell_process._spawning_subprocesses == 0
 

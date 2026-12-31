@@ -38,12 +38,18 @@ def test_queue_lookup_indexes_only_this_read_and_keeps_row_precedence(tmp_path, 
     snapshot = {"running": Rows([None, {"id": "both", "task": {"title": "first"}},
                                   {"id": "both", "task": {"title": "duplicate"}}]),
                 "pending": Rows([{"task_id": "both"}, {"task_id": "pending", "task": None}])}
+    call = {"model_request": {"state": "active_call"}, "awaits": []}
+    snapshot.update(generation="g", _queue_alive={"generation": "g", "ts": "1970-01-01T00:00:01Z",
+                                                  "row_waits": {"both": call, "pending": call}})
     monkeypatch.setattr(task_status, "_load_queue_snapshot", lambda root: snapshot)
-    reads = TaskReads(tmp_path)
+    reads = TaskReads(tmp_path, history_live={"epoch": 2.0})
     for _ in range(50):
         assert reads.queue_task_status(tmp_path, "both") == ("running", {"title": "first"})
         assert reads.queue_task_status(tmp_path, "pending") == ("scheduled", {})
         assert reads.queue_task_status(tmp_path, "missing") == ("", {})
+        for tid, expected in (("both", call["model_request"]), ("pending", None)):
+            observed = task_status.task_execution_observation(tmp_path, {"task_id": tid}, reads=reads)
+            assert observed.get("model_request") == expected
     assert visited == [3, 2]  # row work stays one traversal as lookup count grows
     for task in ("both", "pending", "missing"):
         assert reads.queue_task_status(tmp_path, task) == task_status._queue_task_status(snapshot, task)
@@ -65,13 +71,13 @@ BULK = {  # every dropped path, filled so a reader that used one would change th
     "configured_subagent": {"c": 1}, "context": "C" * 300, "continuation_narrative": "N" * 300,
     "origin_message_text": "O" * 300, "owner_mailbox": {"rows": []}, "subagent_availability": {"a": 1},
     "plan_record": {"steps": ["p"] * 30}, "review_status": "failed", "schedule_admission": {"s": 1},
-    "task_acceptance_review_accounting": {"t": 1},
+    "task_acceptance_review_accounting": {"t": 1}, "governing_owner_words_gaps": {"0" * 64: "G" * 500},
     "_update_quiz_post_answer": {"rows": [{"text": "waiting" * 500}]},
     "artifact_bundle": {"status": "complete", "artifacts": [{"path": "b.txt"}] * 20, "errors": []},
     "task_contract": {"deadline_at": "2026-10-17T00:00:00Z", "objective": "O" * 300},
 }
 METADATA_BULK = {key.split(".", 1)[1]: {"bulk": "M" * 200} for key in task_store.DISPLAY_DROPPED
-                 if key.startswith("metadata.")}
+                 if key.startswith("metadata.")} | {"governing_owner_words_gaps": {"0" * 64: "G" * 500}}
 
 
 def _seed(root, task_id, status, **extra):
@@ -114,7 +120,7 @@ def test_display_view_drops_only_the_bulky_evidence(tmp_path):
     full = read_result(tmp_path, "task-a")
     assert set(views) == {"task-a", "task-b"}
     view = views["task-a"]
-    assert "_update_quiz_post_answer" in full and "_update_quiz_post_answer" not in view
+    assert {"_update_quiz_post_answer", "governing_owner_words_gaps"} <= full.keys() - view.keys()
     for path in task_store.DISPLAY_DROPPED:
         key, _, sub = path.partition(".")
         assert (sub not in view["metadata"]) if sub else (key not in view), path

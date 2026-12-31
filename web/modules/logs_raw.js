@@ -221,7 +221,7 @@ export function createLogRaw({ visible }) {
             if (blob.size !== view.total || hash !== view.payloadHash) throw new Error('Raw source changed; download was not substituted');
             const result = await downloadBlobViaHostBridge(blob, 'log-row.json');
             if (current(view, turn)) status(view, () => result.ok ? tx('Full Raw saved.')
-                : fmt('Raw download unavailable: {reason}', { reason: result.error || tx('save refused') }));
+                : fmt('Raw download unavailable: {reason}', { reason: result.error || { own: 'save refused' } }));
         } catch (error) {
             if (current(view, turn) && !abort.signal.aborted) {
                 const reason = error.message;

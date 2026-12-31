@@ -1,4 +1,6 @@
-"""The counts and exact intervals the chain readers kept, answered from ``state/dialog.sqlite``.
+"""Turns a row's place in the chat store into the counts that older records cite, and back.
+
+The counts and exact intervals the chain readers kept, answered from ``state/dialog.sqlite``.
 
 The JSONL readers addressed rows by counting: ``chat_chain._stream_rows`` numbered the chat
 rows outside A2A traffic (the consolidation cursor's offset inside one generation, chronicle

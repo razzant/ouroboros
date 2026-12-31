@@ -1,6 +1,7 @@
 """Fixture oracles only: these tests never claim a native Linux/AppImage PASS."""
 import json
 from pathlib import Path
+import re
 import runpy
 import shutil
 import subprocess
@@ -60,6 +61,43 @@ def test_bridge_rejects_wrong_source_revision_origin_and_incomplete_readiness(qu
             check({**valid, key: value}, True, 'revision', 1234)
     with pytest.raises(AssertionError):
         check({k: v for k, v in valid.items() if k != 'overlay_absent'}, True, 'revision', 1234)
+
+
+def test_shipped_library_check_refuses_a_host_copy_or_a_lost_server_library_in_either_directory(qualifier, tmp_path):
+    check, closure = qualifier['assert_shipped_libraries'], tmp_path / 'linux-gtk/lib/x86_64-linux-gnu'
+    closure.mkdir(parents=True)
+    for directory in (tmp_path, closure):
+        for name in qualifier['SHIPPED_WAYLAND']:
+            (directory / name).touch()
+    check(tmp_path)
+    for directory in (tmp_path, closure):
+        for name in (*qualifier['HOST_GRAPHICS'], 'libGLX.so.0', 'libdrm_amdgpu.so.1'):
+            (directory / name).touch()
+            with pytest.raises(AssertionError, match=re.escape(name)):
+                check(tmp_path)
+            (directory / name).unlink()
+        for name in qualifier['SHIPPED_WAYLAND']:
+            (directory / name).unlink()
+            with pytest.raises(AssertionError, match=re.escape(name)):
+                check(tmp_path)
+            (directory / name).touch()
+    check(tmp_path)
+
+
+def test_mapped_library_check_refuses_the_wrong_origin_and_an_unloaded_library(qualifier):
+    check = qualifier['assert_mapped_libraries']
+    package, host = '/tmp/.mount_x/usr/lib/ouroboros/_internal/', '/usr/lib/x86_64-linux-gnu/'
+    maps = {name: f'{package}linux-gtk/lib/x86_64-linux-gnu/{name}' for name in (
+        'libgtk-3.so.0', 'libwebkit2gtk-4.1.so.0', 'libjavascriptcoregtk-4.1.so.0', 'libgirepository-1.0.so.1',
+        'libglib-2.0.so.0', 'libsoup-3.0.so.0', 'libwayland-server.so.0')}
+    maps.update({name: host + name for name in (
+        'libGLESv2.so.2', 'libstdc++.so.6', 'libgcc_s.so.1', 'libwayland-client.so.0')})
+    check([{'maps': path} for path in maps.values()])
+    for name, path in maps.items():
+        wrong = (package if path.startswith(host) else host) + name
+        for lines in ([other for other in maps.values() if other != path], [*maps.values(), wrong]):
+            with pytest.raises(AssertionError, match=re.escape(name.split('.so')[0])):
+                check([{'maps': '\n'.join(lines)}])
 
 
 def test_cold_endpoint_refresh_changes_only_fixture_url(qualifier, tmp_path):
@@ -122,11 +160,73 @@ def test_configured_launch_witness_is_installed_before_popen_and_does_not_wait_f
     calls = [(n.lineno, ast.unparse(n.func)) for n in ast.walk(one_case) if isinstance(n, ast.Call)]
     popen = next(line for line, name in calls if name == 'subprocess.Popen')
     assert any(line < popen for line, name in calls if name == 'install_witness')
-    # Setup observation/completion must stay inside the fresh-only branch.
-    fresh = next(n for n in ast.walk(one_case) if isinstance(n, ast.If) and ast.unparse(n.test) == 'not configured')
-    fresh_calls = [ast.unparse(n.func) for n in ast.walk(fresh) if isinstance(n, ast.Call)]
-    assert 'find_window' in fresh_calls and 'complete_setup' in fresh_calls
-    assert 'install_witness' in fresh_calls
+    # Setup observation/completion must stay inside the fresh-only branch, and its page carries the witness already.
+    branches = {ast.unparse(n.test): n for n in ast.walk(one_case) if isinstance(n, ast.If)}
+    in_branch = lambda test: {ast.unparse(n.func): n.lineno for n in ast.walk(branches[test]) if isinstance(n, ast.Call)}
+    fresh = in_branch('not configured')
+    assert {'assert_setup', 'complete_setup', 'find_window'} <= set(fresh)
+    installed = in_branch('native and (not configured)')['install_witness']
+    assert popen < installed < min(line for line, name in calls if name == 'find_window') < fresh['complete_setup']
+
+
+def test_the_witness_ends_setup_only_through_the_frames_own_message(qualifier, tmp_path):
+    """The page tells of setup once, waits for the completion's receipt, and hands it to the live parent from the
+    frame. It never takes the overlay down itself and never tells of Main while setup stands."""
+    node = shutil.which('node')
+    assert node, 'Node is required to execute the actual fixture witness'
+    page = tmp_path / 'index.html'
+    page.write_text('<html></html>')
+    qualifier['install_witness'](page, 4321, 'nonce', tmp_path)
+    script = (tmp_path / 'bridge-instrumentation.html').read_text().removeprefix('<script>').removesuffix('</script>')
+    harness = r'''
+const vm = require('node:vm'), assert = require('node:assert/strict');
+const box = {width:900,height:700,top:0,left:0,bottom:700,right:900}, sent = [], posted = [];
+let receipt = {}, next = null;
+const api = {shell_info:async () => assert.fail('Main is not reported under setup'), open_external_url() {}};
+const parent = {pywebview:{api}, postMessage:(...args) => posted.push(args)};
+const inside = vm.createContext({parent, location:{href:'http://127.0.0.1:1234/onboarding', origin:'http://127.0.0.1:1234'}});
+inside.Function = vm.runInContext('Function', inside);
+const frame = {getBoundingClientRect:() => box, contentWindow:inside,
+    contentDocument:{readyState:'complete', body:{innerText:'Welcome'}, querySelector:selector => selector === '.wizard-step' ? next : null}};
+const context = {
+    document: {readyState:'complete', title:'Ouroboros', body:{innerText:''}, fonts:{ready:Promise.resolve()},
+        querySelector: selector => selector === '#onboarding-overlay iframe' ? frame : selector === '#onboarding-overlay' ? {} : null},
+    window:{pywebview:null}, location:{href:'http://127.0.0.1:1234/'}, innerWidth:1100, innerHeight:750,
+    getComputedStyle:() => ({display:'block',visibility:'visible',opacity:'1'}),
+    setInterval:callback => {context.tick=callback; return 1;}, clearInterval:() => assert.fail('the witness goes on'),
+    requestAnimationFrame:callback => callback(),
+    fetch:async (url, args) => url.endsWith('/receipt') ? {json:async () => receipt} : void sent.push(JSON.parse(args.body)),
+};
+vm.runInNewContext(SCRIPT, context);
+(async () => {
+    await context.tick(); assert.equal(sent.length,0); // the bridge has not arrived yet
+    context.window.pywebview = parent.pywebview;
+    for (let i = 0; i < 3; i += 1) await context.tick();
+    assert.equal(sent.length,0); // a heading alone: the wizard's module never ran
+    next = {innerText:'Continue', getBoundingClientRect:() => box};
+    for (let i = 0; i < 3; i += 1) await context.tick();
+    assert.equal(sent.length,1); assert.equal(sent[0].setup_visible,true); assert.equal(sent[0].parent_bridge,'function');
+    assert.equal(sent[0].setup_href,'http://127.0.0.1:1234/onboarding'); assert.equal(sent[0].nonce,'nonce');
+    assert.equal(posted.length,0); // no receipt yet
+    receipt = {ok:true, restart_required:false};
+    for (let i = 0; i < 3; i += 1) await context.tick();
+    assert.equal(posted.length,1);
+    assert.deepEqual(JSON.parse(JSON.stringify(posted[0])),
+        [{type:'ouroboros:onboarding-complete', restart_required:false}, 'http://127.0.0.1:1234']);
+})().catch(error => {console.error(error); process.exitCode=1;});
+'''.replace('SCRIPT', json.dumps(script))
+    result = subprocess.run([node, '-e', harness], capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_setup_in_another_page_or_without_the_windows_bridge_is_refused(qualifier):
+    valid = {'setup_visible': True, 'parent_bridge': 'function', 'href': 'http://127.0.0.1:1234/',
+             'setup_href': 'http://127.0.0.1:1234/onboarding'}
+    qualifier['assert_setup'](valid, 1234)
+    for key, value in [('setup_visible', False), ('parent_bridge', 'undefined'),
+                       ('href', 'http://127.0.0.1:1234/onboarding'), ('setup_href', 'http://127.0.0.1:9/onboarding')]:
+        with pytest.raises(AssertionError):
+            qualifier['assert_setup']({**valid, key: value}, 1234)
 
 
 @pytest.mark.parametrize('body,status,readiness', [({'ok': False, 'restart_required': False}, 200, 204),

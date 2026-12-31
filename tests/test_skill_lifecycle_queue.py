@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
+import pathlib
 import queue
+import subprocess
+import sys
 import threading
 
 import pytest
@@ -20,6 +24,18 @@ def _reset_queue():
     q._active = None
     q._lock = None
     q._dedupe_jobs.clear()
+
+
+@pytest.mark.parametrize("typed, read", [(("30m", "", "0"), [1800, 7200, 1800]), (("900", "5400", " 60 "), [900, 5400, 60])])
+def test_a_mistyped_limit_from_the_environment_takes_its_default_and_stops_no_import(typed, read):
+    """Three limits of work on skills are read while their modules load, and the server's routes load them: one typo there
+    kept the whole app from starting."""
+    names = ("OUROBOROS_SKILL_LIFECYCLE_STALE_SEC", "OUROBOROS_SKILL_REVIEW_JOB_STALE_SEC", "OUROBOROS_SKILL_REVIEW_TOOL_TIMEOUT_SEC")
+    code = ("from ouroboros import skill_lifecycle_queue as q, skill_review_runner as r\nfrom ouroboros.tools import skill_exec as e\n"
+            "print(q._STALE_RUNNING_JOB_SEC, r._STALE_REVIEW_JOB_SEC, e._SKILL_REVIEW_TOOL_TIMEOUT_SEC)")
+    ran = subprocess.run([sys.executable, "-c", code], cwd=pathlib.Path(q.__file__).parents[1], env={**os.environ, **dict(zip(names, typed))},
+                         capture_output=True, text=True, encoding="utf-8", timeout=120)
+    assert ran.stdout.split() == [str(value) for value in read], ran.stderr
 
 
 def test_lifecycle_job_success_notifies(monkeypatch):
@@ -190,6 +206,49 @@ def test_lifecycle_job_blocking_wrapper_records_event():
     assert event["kind"] == "review"
     assert event["dedupe_key"] == "review:weather:abc"
     assert event["status"] == "succeeded"
+
+
+def test_install_review_delivery_releases_the_turn_and_cannot_reopen_a_returned_tool(tmp_path):
+    import gc
+    import weakref
+    from ouroboros import owner_pause, tool_custody
+    from ouroboros.tool_call_log import invocation_scope
+    from ouroboros.tools.tool_context import ToolContext
+
+    class Transcript(list):
+        pass
+
+    class Agent:
+        end_reason = None
+
+    resume, observed = threading.Event(), []
+
+    def deliver():
+        if resume.wait(15):
+            observed.append(tool_custody.invocation_binding())
+            try:
+                tool_custody.external_handoff("extension_process")()
+            except owner_pause.OwnerPauseRefused as exc:
+                observed.append(str(exc))
+
+    def start():
+        agent, messages = Agent(), Transcript([{"role": "user", "content": "install"}])
+        ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="task", messages=messages,
+                          emit_progress_fn=lambda text: setattr(agent, "progress", text))
+        with invocation_scope({"_worker_future": agent}), owner_pause.call_end_reader(ctx, lambda: agent.end_reason):
+            with owner_pause.tool_handoff(ctx, "skill_install"):
+                thread = q.start_review_delivery("install-review", deliver, task_id=ctx.task_id)
+                return thread, tool_custody.invocation_binding(), [weakref.ref(x) for x in (ctx, messages, agent)]
+
+    thread, binding, refs = start()
+    try:
+        gc.collect()
+        assert thread.is_alive() and all(ref() is None for ref in refs)
+    finally:
+        resume.set()
+        thread.join(15)
+    assert not thread.is_alive() and not q.task_review_deliveries("task")
+    assert observed == [binding, "operation_already_returned"]
 
 
 def test_lifecycle_on_finished_exception_releases_lane_and_dedupe(monkeypatch):

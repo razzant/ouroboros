@@ -182,6 +182,20 @@ class TaskReads:
             found = found | frontier
         return found
 
+    def views(self, task_ids: Iterable[str]) -> Dict[str, Dict[str, Any]]:
+        """The canonical views a lookup of this read needs, shared and read only: those already held, the rest in one
+        batch. A task without a document, or whose text does not decode, is absent; a failed batch raises."""
+        ids = {str(task_id) for task_id in task_ids}
+        self._fetch(self.root, ids)
+        views = {}
+        for task_id in ids:
+            try:
+                if view := self._peek(self.root, task_id):
+                    views[task_id] = view
+            except (ValueError, RecursionError):
+                continue
+        return views
+
     def _peek(self, root: pathlib.Path, task_id: str) -> Optional[Dict[str, Any]]:
         """A view decoded once per read for the prefetch's own lookups (a fetched text never changes)."""
         key = (str(root), str(task_id))

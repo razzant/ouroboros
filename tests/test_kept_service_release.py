@@ -88,6 +88,7 @@ def test_service_receipt_failure_keeps_source_and_next_receipt_is_readable(tmp_p
 
     with monkeypatch.context() as patch:
         patch.setattr(utils, "_write_fd_fully", write_then_fail)
+        patch.setattr(utils, "_blank_half_row", lambda *_args: None)  # a power cut: nobody is left to blank it
         first, original, first_report = act("first")
     assert first.read_bytes() == original and events.read_bytes() == torn
     if action == "retire":
@@ -160,6 +161,7 @@ def test_kept_output_capture_and_unconfirmed_receipt_are_separate(tmp_path, monk
         fault.setattr(kept, "append_jsonl", lose_confirmation)
         if failure == "torn":
             fault.setattr(utils, "_write_fd_fully", tear_capture)
+            fault.setattr(utils, "_blank_half_row", lambda *_args: None)  # a power cut: nobody is left to blank it
         if failure == "contended":
             fault.setattr(platform_layer, "acquire_exclusive_file_lock", refuse_stop_lock)
         first = stop_kept_service(drive, launch, reason="save the ended service's report", actor="owner:test")
@@ -521,6 +523,20 @@ def test_a_local_launch_is_one_row_under_its_declaration_id_on_the_windows_branc
         return real_gone(candidate)
 
     monkeypatch.setattr(platform_layer, "pid_provably_gone", gone_as_on_windows)
+
+    def end_tree(target, _birth, _spared=(), **_how):  # what Windows ends by handles; its own rules have their own tests
+        assert target == pid, "only this launch's own process is asked"
+        child, deadline = record.local_proc, time.monotonic() + 30
+        if not hasattr(child, "_ouroboros_group_held") and child.poll() is None:
+            platform_layer.kill_process_tree(child)  # a native Windows host: no group witness, the child's own handle
+        while getattr(child, "_ouroboros_group_held", False) and time.monotonic() < deadline:
+            platform_layer.kill_process_tree(child)
+            if not platform_layer.retained_child_group(child, release=True, wait=1.0):
+                time.sleep(0.02)
+        child.wait(timeout=30)
+        return True
+
+    monkeypatch.setattr(process_custody, "windows_end_tree", end_tree)
     try:
         assert not workspace_executor._recorded_launch(workspace_executor._load_process_record(record.durable_record_path))
         view = _kept_view(drive)

@@ -1,19 +1,11 @@
 #!/usr/bin/env python3
-"""Run Ouroboros review without committing: an operator wrapper over the runtime
-``review_change`` operation (``ouroboros.tools.review_change``).
+"""Review this checkout's staged index without committing, or a committed proposal with --contributor.
 
-The operator lane reviews this checkout's staged index. The ``--contributor``
-lane reviews a committed base..head proposal with the configured pool and emits a
-redacted packet bound to base/head/tree/diff. ``outcome.json`` records the
-reviewers' ``review_verdict`` separately from the readiness ``result``.
-The runtime freezes the subject and reads it; the review flow and rules that run
-are the installed body's — the checkout this wrapper runs from — never the
-proposal's own copy (D31), so a checkout that already contains the proposal is
-refused. Contributor mode makes its review drive its whole private data root
-before any config load, under an explicit ``--run-cap-usd``
-(review_run_isolation.py). READY_FOR_INTEGRATION is evidence, never merge
-authority: maintainers land it version-neutral and run the production gate on
-the exact landing tree.
+Contributor review isolates its data root before loading settings and requires a spending cap (--run-cap-usd).
+The installed checkout must exclude the proposal (D31). Its review_change freezes base..head
+for the configured pool. The redacted packet binds base/head/tree/diff and outcome.json separates
+review_verdict from readiness result. READY_FOR_INTEGRATION gives no merge authority. Maintainers
+land version-neutral and run the production gate on the exact landing tree.
 
 Exit codes:
     0  ready (contributor) or review passed (operator)
@@ -62,6 +54,7 @@ from ouroboros.review_run_isolation import (  # noqa: E402
 from ouroboros.settings_integrity import (  # noqa: E402
     SETTINGS_INTEGRITY_ENV, SettingsDocumentUnknown, SettingsIntegrityError, drop_projection,
     read_settings_json_strict, settings_read_environ, skill_environ, task_settings_scope, task_settings_snapshot)
+from scripts.contributor_session_evidence import retire_review_registrations  # noqa: E402
 from scripts.contributor_review_evidence import (  # noqa: E402, F401 -- the packet leaf; the wrapper's names stay
     CONTRIBUTOR_PROFILE as _CONTRIBUTOR_PROFILE,
     EXIT_CLASS as _EXIT_CLASS,
@@ -83,9 +76,7 @@ from scripts.contributor_review_evidence import (  # noqa: E402, F401 -- the pac
 # review. An explicit operator env value still wins.
 os.environ.setdefault("OUROBOROS_RUNTIME_MODE", "pro")
 
-# Genuine review verdicts (the author must address findings); every other
-# non-passed outcome is environment/infrastructure and is safe to retry after
-# fixing the environment.
+# Address findings. Other refusals can be retried once the environment is fixed.
 _GENUINE_BLOCK_REASONS = {"critical_findings"}
 _OPENROUTER_MIN_REMAINING_USD = 10.0
 # Split-the-commit policy for a diff a reviewer receives as prompt text (the number the
@@ -94,11 +85,8 @@ _PACKET_DIFF_CHARS_CAP = 500_000
 _CONTRIBUTOR_DEFAULT_BASE_REF = "upstream/ouroboros"
 _CATALOG = "OUROBOROS_SUBAGENTS"  # configured_subagents.SUBAGENTS_SETTING; no config import before isolation
 _CONTRIBUTOR_LANDING_OBLIGATION_ITEMS = frozenset({"version_bump"})
-# EVIDENCE ONLY, never a gate (D31): the lane always executes the installed
-# body's review flow and rules, never the proposal's copy, so nothing classifies
-# a diff before deciding whose review code runs. This hand-list survives purely
-# as the ``review_substrate_changed`` packet diagnostic; a review module missing
-# from it costs visibility, not trust.
+# Only the review_substrate_changed diagnostic uses this list. Even if incomplete,
+# the installed body always supplies review code and rules (D31).
 _REVIEW_SUBSTRATE_PATHS = frozenset({
     "BIBLE.md", "docs/ARCHITECTURE.md", "docs/CHECKLISTS.md",
     "docs/DESIGN.md", "docs/DEVELOPMENT.md", "scripts/run_external_review.py",
@@ -106,7 +94,7 @@ _REVIEW_SUBSTRATE_PATHS = frozenset({
     "ouroboros/config.py", "ouroboros/capability_evidence.py",
     "ouroboros/code_intelligence.py", "ouroboros/context_budget.py", "ouroboros/deadline_utils.py",
     "ouroboros/llm.py", "ouroboros/openrouter_attribution.py", "ouroboros/outcomes.py",
-    "ouroboros/platform_layer.py", "ouroboros/pricing.py", "ouroboros/provider_models.py",
+    "ouroboros/platform_layer.py", "ouroboros/platform_lock_stamp.py", "ouroboros/pricing.py", "ouroboros/provider_models.py",
     "ouroboros/preflight_runner.py", "ouroboros/review_seat_outcome.py", "ouroboros/review_wave.py", "ouroboros/review_dispatch.py",
     "ouroboros/test_evidence.py", "ouroboros/safe_test_supervisor.py",
     "ouroboros/review_execution.py", "ouroboros/review_execution_projection.py", "ouroboros/review_native_episode.py",
@@ -141,6 +129,8 @@ _RELEASE_MACHINERY_PATHS = frozenset({
     "build_windows.ps1",
     "ouroboros/tools/release_sync.py",
     "scripts/build_repo_bundle.py",
+    "scripts/macos_release_checks.py", "scripts/macos_release_smoke.py", "scripts/release_proof_macos.py",
+    "scripts/promote_stable.py", "scripts/release_proof.py", "scripts/sign_windows_release.ps1",
     "supervisor/git_ops.py",
     # v7 G1 split leaves: release machinery that merely moved out of the
     # git_ops facade keeps the release-sensitive label (parity, not blanket
@@ -184,11 +174,15 @@ def _keys_file() -> pathlib.Path | None:
     return next((path for path in candidates if path is not None and path.is_file()), None)
 
 
-def _settings_document(*, warn: bool = True) -> tuple[dict | None, str]:
-    """``(document, pin)``: data/settings.json as this run reads it (``None`` when absent) and its integrity pin."""
-    settings_path = pathlib.Path(
+def _settings_path() -> pathlib.Path:
+    return pathlib.Path(
         os.environ.get("OUROBOROS_SETTINGS_PATH", "") or (DATA / "settings.json")
     ).expanduser().resolve(strict=False)
+
+
+def _settings_document(*, warn: bool = True) -> tuple[dict | None, str]:
+    """``(document, pin)``: data/settings.json as this run reads it (``None`` when absent) and its integrity pin."""
+    settings_path = _settings_path()
     pin = os.environ.get(SETTINGS_INTEGRITY_ENV, "")
     data = read_settings_json_strict(settings_path, behind_writer=True)
     if data is None and warn:
@@ -266,15 +260,9 @@ def _git_bytes(args: list[str], *, cwd: pathlib.Path | None = None) -> bytes:
 
 def _apply_contributor_review_env() -> None:
     """Pin readiness policy while preserving the contributor's reviewer slots."""
-    # Scope-review applicability follows the context mode (v6.80.0): pin max so the
-    # operator review line always asks the blocking whole-repo coupling questions, even
-    # when the host happens to sit in the owner's low mode.
+    # Contributor readiness requires Max. Retrieving reviewers answer coupling questions in every mode.
     os.environ["OUROBOROS_CONTEXT_MODE"] = "max"
     os.environ["OUROBOROS_OBSERVABILITY_KEEP_RAW"] = "0"
-
-
-def _hash_bytes(value: bytes) -> str:
-    return hashlib.sha256(value).hexdigest()
 
 
 def _require_clean_worktree() -> None:
@@ -298,7 +286,7 @@ def _is_ancestor(ancestor: str, descendant: str) -> bool:
 
 def _blob_sha256(commit: str, path: str) -> str | None:
     try:
-        return _hash_bytes(_git_bytes(["show", f"{commit}:{path}"]))
+        return hashlib.sha256(_git_bytes(["show", f"{commit}:{path}"])).hexdigest()
     except RuntimeError:
         return None
 
@@ -358,7 +346,7 @@ def _contributor_proposal(base_ref: str, head_ref: str) -> dict:
         "target_version": target_version,
         "target_config_sha256": _blob_sha256(base_sha, "ouroboros/config.py"),
         "patch": patch.decode("utf-8", errors="surrogateescape"),
-        "diff_sha256": _hash_bytes(patch),
+        "diff_sha256": hashlib.sha256(patch).hexdigest(),
         "changed_paths": changed_paths,
         "review_substrate_changed": substrate_changed,
         # Recorded, never executed: the installed checkout's wrapper ran this review.
@@ -705,29 +693,36 @@ def _slot_plan_reread(resolved_config: dict, *, operator_env: dict | None = None
         return "", type(exc).__name__
 
 
-def _pinned_default_panel_view(profile: str, operator_env: dict | None = None):
-    """The pinned document's task view for the contributor lane's pool, else ``None``.
+def _panel_settings(config, *, contributor_pin=False) -> dict:
+    """Preserve malformed catalogs for the pool parser before text coercion can turn them into blanks."""
+    from ouroboros.context_mode_compat import normalize_context_mode_compat
 
-    The pool is the document's catalog; each row's lane (local or remote) is the
-    document's too. Main, the model slots and provider routes (``review_model_routes``) come from the
-    verified document over the product and provider defaults, never from an inherited
-    projection (whose keys still serve the calls); a credential the document leaves empty
-    is the run's own (environment or keys file), merged as a host task merges it
-    (``subagent_runtime.apply_task_start_settings``).
-    """
+    raw = read_settings_json_strict(config.SETTINGS_PATH, behind_writer=not contributor_pin)
+    if raw is not None:
+        if not contributor_pin:  # Mirror the lock-free loader. A contributor gets the wrapper's context below.
+            raw = normalize_context_mode_compat(raw, settings_path=config.SETTINGS_PATH, warn_ambiguous=True)
+        value = raw.get(_CATALOG)
+        if value is not None and not isinstance(value, str):
+            raw[_CATALOG] = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return config.settings_of_document(raw, present=raw is not None)
+
+
+def _pinned_default_panel_view(profile: str, operator_env: dict | None = None):
+    """Under a contributor pin the verified document decides the pool, lanes, roles and providers
+    over product defaults. As at task start, only absent credentials can come from the operator."""
     from ouroboros import config
     from ouroboros.provider_models import ALL_PROVIDER_CREDENTIAL_KEYS
     from ouroboros.server_runtime import apply_runtime_provider_defaults
 
     if profile != _CONTRIBUTOR_PROFILE or not os.environ.get(SETTINGS_INTEGRITY_ENV):
         return None  # the process environment, as before
-    raw = read_settings_json_strict(config.SETTINGS_PATH)
     if operator_env is None:
         operator_env = dict(os.environ)
         drop_projection(operator_env)
-    projected = {key: operator_env[key] for key in ALL_PROVIDER_CREDENTIAL_KEYS if operator_env.get(key, "").strip()}
+    projected = {key: operator_env[key] for key in (*ALL_PROVIDER_CREDENTIAL_KEYS, "GIGACHAT_ACCESS_TOKEN")  # no setting
+                 if operator_env.get(key, "").strip()}
     with settings_read_environ(projected):
-        settings = config.settings_of_document(raw)
+        settings = _panel_settings(config, contributor_pin=True)
     settings = apply_runtime_provider_defaults(settings)[0]
     # These are wrapper-selected runtime values, not the invoking shell's reviewer choices.
     for key in ("OUROBOROS_CONTEXT_MODE", "OUROBOROS_OBSERVABILITY_KEEP_RAW", "OUROBOROS_RUNTIME_MODE"):
@@ -737,11 +732,7 @@ def _pinned_default_panel_view(profile: str, operator_env: dict | None = None):
 
 
 def _panel_catalog() -> str | dict | None:
-    """The subagent catalog the panel is read from, chosen as ``_load_settings_into_env`` chooses every other
-    key: the pinned document's own under the integrity pin, else an explicit environment value over the
-    document's. ``None`` when neither names one (the key absent, null or a blank string): the settings read's
-    own catalog then stands, a never-configured install's factory reviewer rows. Any other value is named, so
-    a catalog saved empty (``items: []``) stays empty and a malformed one still fails the pool's parse."""
+    """A pin wins over the environment. Blanks leave the factory pool, unlike an explicitly empty list."""
     explicit = os.environ.get(_CATALOG, "")
     if explicit.strip() and not os.environ.get(SETTINGS_INTEGRITY_ENV, ""):
         return explicit
@@ -753,6 +744,7 @@ def _panel_catalog() -> str | dict | None:
 def _review_view(pinned=None, catalog: str | None = None, *, contributor: bool = False):
     """Bind the admitted catalog and the settings view it will execute under."""
     from ouroboros import config
+    from ouroboros.remote_placement import AGENT_FAST
 
     environ = dict(pinned.environ if pinned is not None else os.environ)
     if contributor and pinned is None:
@@ -765,12 +757,16 @@ def _review_view(pinned=None, catalog: str | None = None, *, contributor: bool =
         for key in ROUTE_CREDENTIAL_SETTING_KEYS - operator.keys():
             environ.pop(key, None)
         _load_key_fallbacks(environ)
+    # Read a saved roster and its choices together. An overlay, even with identical ids, carries no proof.
+    if pinned is None and catalog is None and (_settings_path() != config.SETTINGS_PATH.resolve()
+            or os.environ.get(_CATALOG, "").strip() and not os.environ.get(SETTINGS_INTEGRITY_ENV)):
+        catalog = _panel_catalog()
     with settings_read_environ(environ):
-        settings = dict(pinned.settings) if pinned is not None else config.load_settings()
+        settings = dict(pinned.settings) if pinned is not None else (
+            _panel_settings(config) if catalog is None else config.load_settings())
     if catalog is not None:
+        settings.pop(AGENT_FAST, None)
         settings[_CATALOG] = catalog
-    elif pinned is None and (chosen := _panel_catalog()) is not None:
-        settings[_CATALOG] = chosen
     return task_settings_snapshot(settings, environ)
 
 
@@ -854,39 +850,46 @@ def _slot_plan_sha256(resolved_config: dict) -> str:
 
 
 def _frozen_pool_catalog(resolved_config: dict) -> str:
-    """The resolved pool as an ``OUROBOROS_SUBAGENTS`` catalog: every seat an enabled,
-    review-eligible row under its own id with its route (a session's engine included), effort,
-    delivery, a session's access and its processing, so the seat runs as it was configured."""
+    """Encode the resolved seats with their original ids, routes, rights and processing."""
     items = []
     for row in resolved_config.get("pool_slots") or []:
-        route = dict(row.get("route") or {})
-        kind = "api_model" if str(route.get("kind") or "") == "api_chat" else str(route.get("kind") or "")
-        catalog_route = {"kind": kind, "target_id": str(route.get("target_id") or "")}
-        if route.get("profile_id"):
-            catalog_route["credential_profile_id"] = str(route["profile_id"])
-        if kind == "agent_session" and route.get("engine"):
-            catalog_route["engine"] = str(route["engine"])
-        item = {"subagent_id": str(row.get("subagent_id") or row.get("slot_id") or ""), "name": str(row.get("slot_id") or ""),
+        route = dict(row["route"])
+        if route["kind"] == "api_chat":
+            route["kind"] = "api_model"
+        if profile := route.pop("profile_id", ""):
+            route["credential_profile_id"] = profile
+        item = {"subagent_id": row.get("subagent_id") or row["slot_id"], "name": row["slot_id"],
                 "recommended_use": "Pinned review pool seat (contributor review wrapper).",
-                "route": catalog_route, "effort": str(row.get("effort") or ""), "review_eligible": True,
-                "enabled": True}
-        if kind == "api_model" and row.get("delivery"):
-            item["delivery"] = str(row["delivery"])
-        if kind == "agent_session" and row.get("access"):
-            item["access"] = str(row["access"])  # absent, a catalog session row would run with full access
-        if row.get("processing_preference"):
-            item["processing_preference"] = str(row["processing_preference"])
+                "route": route, "effort": row.get("effort") or "", "review_eligible": True, "enabled": True}
+        fields = ("processing_preference", "access" if route["kind"] == "agent_session" else "delivery")
+        item.update((key, row[key]) for key in fields if row.get(key))
         items.append(item)
     return json.dumps({"enabled": True, "items": items}, sort_keys=True, separators=(",", ":"))
 
 
-def _freeze_contributor_slots(resolved_config: dict, *, view=None, operator_env=None) -> dict:
+def _contributor_pool(view, operator_env=None) -> tuple:
+    """Project the public plan and private execution view from the same admitted document."""
+    from ouroboros.remote_placement import AGENT_FAST, carry_agent_fast
+    from ouroboros.supervisor_route import processing_source
+
+    plan = _resolved_review_config(profile=_CONTRIBUTOR_PROFILE, view=view, operator_env=operator_env)
+    settings = {**view.settings, _CATALOG: _frozen_pool_catalog(plan)}
+    # Only carry a paired choice into our own projection, never into a caller's catalog.
+    carry_agent_fast(settings, view.settings, set())
+    if choices := settings.get(AGENT_FAST):
+        settings[AGENT_FAST] = {key: processing_source(choice) for key, choice in choices.items()}
+    return plan, task_settings_snapshot(settings, dict(view.environ))
+
+
+def _freeze_contributor_slots(resolved_config: dict, *, view=None, operator_env=None, launch=None) -> dict:
     """Pin the resolved pool so hot settings cannot change the executing panel: the review runs under the
     view of the frozen catalog (``_contributor_lane``), read here as it runs."""
     source = str(resolved_config.get("slot_config_source") or "")
-    catalog = _frozen_pool_catalog(resolved_config)
-    frozen = _resolved_review_config(profile=_CONTRIBUTOR_PROFILE, catalog=catalog, operator_env=operator_env,
-                                     view=_review_view(view, catalog) if view is not None else None)
+    if launch is None:
+        if view is None:
+            view = _review_view(_pinned_default_panel_view(_CONTRIBUTOR_PROFILE, operator_env), contributor=True)
+        _, launch = _contributor_pool(view, operator_env)
+    frozen = _resolved_review_config(profile=_CONTRIBUTOR_PROFILE, view=launch, operator_env=operator_env)
     if frozen.get("pool_slots") != resolved_config.get("pool_slots"):
         raise RuntimeError("contributor review pool freeze changed the resolved plan")
     frozen["slot_config_source"] = source
@@ -1142,19 +1145,16 @@ def _prepare_review_configuration(args) -> tuple:
         _load_settings_into_env(operator_env)
     proposal: dict | None = None
     if args.contributor:
-        proposal = _contributor_proposal(
-            args.base_ref or _CONTRIBUTOR_DEFAULT_BASE_REF,
-            args.head_ref,
-        )
+        proposal = _contributor_proposal(args.base_ref or _CONTRIBUTOR_DEFAULT_BASE_REF, args.head_ref)
         _apply_contributor_review_env()
 
     profile = _CONTRIBUTOR_PROFILE if args.contributor else "production_commit_gate"
     # Freeze every row before probing: unticked advisers and admission must see the same catalog as execution.
     source = _pinned_default_panel_view(profile, operator_env) if operator_env is not None else None
     view = _review_view(source, contributor=args.contributor)
-    resolved_config = _resolved_review_config(profile=profile, view=view, operator_env=operator_env)
     if args.contributor:
-        resolved_config = _freeze_contributor_slots(resolved_config, view=view, operator_env=operator_env)
+        resolved_config, view = _contributor_pool(view, operator_env)
+        resolved_config = _freeze_contributor_slots(resolved_config, launch=view, operator_env=operator_env)
         _assert_contributor_review_config(resolved_config)
         from ouroboros.provider_models import provider_for_model
 
@@ -1166,6 +1166,7 @@ def _prepare_review_configuration(args) -> tuple:
                                "starts one; pass --attach-host-engine to use the host's running engine")
         resolved_config["data_isolation"] = isolation
     else:
+        resolved_config = _resolved_review_config(profile=profile, view=view, operator_env=operator_env)
         _select_healthy_openrouter_key(probe_models=_configured_openrouter_models(resolved_config))
         # Keep the admitted catalog, but carry the credential the health probe just selected.
         view = task_settings_snapshot(dict(view.settings), dict(os.environ))
@@ -1241,6 +1242,7 @@ def main() -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="backslashreplace")
+    os.environ.pop("OUROBOROS_WORK_ROOT_BASIS", None)  # a parent server's pin for its own data root, not for this drive
     version = (REPO / "VERSION").read_text(encoding="utf-8").strip()
     args = _parse_args()
 
@@ -1312,11 +1314,10 @@ def main() -> int:
                   "no reviewer was dispatched by this call. The same --drive-root keeps earlier review history.",
                   file=sys.stderr)
             return 3
-        launch = _review_view(view, catalog=_frozen_pool_catalog(resolved_config))
-        with task_settings_scope(launch), settings_read_environ(launch.environ):
+        with task_settings_scope(view), settings_read_environ(view.environ):
             return _contributor_lane(args, host_ctx, proposal, resolved_config=resolved_config, goal=goal,
                                      scope=scope, output_dir=output_dir, review_drive_root=review_drive_root,
-                                     launch=launch, operator_env=operator_env)
+                                     launch=view, operator_env=operator_env)
     with task_settings_scope(view):
         return _operator_lane(args, host_ctx, commit_message, goal=goal, scope=scope, staged=staged,
                               resolved_config=resolved_config, output_dir=output_dir,
@@ -1402,6 +1403,8 @@ def _contributor_lane(args, host_ctx, proposal: dict, *, resolved_config: dict, 
     no_receipts_expected = refusal or foreign_subject or (
         not actors and outcome.get("aggregate") == "NOT_DISPATCHED")
     plan_reread = ("", "") if no_receipts_expected else _slot_plan_reread(resolved_config, operator_env=operator_env)
+    if not no_receipts_expected and not returned_only and args.attach_host_engine:
+        retire_review_registrations(review_drive_root, record)
     execution_receipts, execution_mismatches, session_transcripts = ([], [], []) if no_receipts_expected else (
         bind_execution_receipts(actors=actors, resolved_config=resolved_config, drive_root=review_drive_root,
                                 live_plan_sha256=plan_reread[0], plan_reread_gap=plan_reread[1],
@@ -1449,6 +1452,7 @@ def _write_preflight_record(output_dir: pathlib.Path, ctx, review_drive_root: pa
     fact = dict(getattr(ctx, "_commit_preflight", None)
                 or {"status": "not_performed", "record_id": "", "reason": "cycle did not reach preflight"})
     record, problem = _review_record(ctx, fact) if fact.get("record_id") else (None, "")
+    retire_review_registrations(review_drive_root, record)
     seats = _seat_records(record, review_drive_root)
     text = "\n\n".join(str(seat.get("answer") or "") for seat in seats)
     summary = {"preflight": fact, "review_record": _record_link(record, fact, review_drive_root),
@@ -1480,13 +1484,11 @@ def _reviewed_tree_drift(checkout: pathlib.Path, staged: str, output_dir: pathli
 
 def _operator_lane(args, host_ctx, commit_message: str, *, goal: str, scope: str, staged: str,
                    resolved_config: dict, output_dir: pathlib.Path, review_drive_root: pathlib.Path) -> int:
-    """The commit gate's own non-committing cycle (deterministic checks, hermetic tests
-    preflight, the author's optional ``surface=preflight`` look, the review panel, ledger record)
-    over the staged index, run in an isolated checkout of the staged patch that the runtime
-    materializes (``review_subject.isolated_checkout``): edits in this worktree during the run
-    cannot reach the reviewers, and the checkout is retained when review custody is still
-    open after the cycle."""
+    """Run the commit gate on the staged index without committing (DEVELOPMENT §14).
+    By default, isolated_checkout shields reviewers from later edits to this worktree.
+    Keep that checkout while review custody remains open."""
     from ouroboros.tools.commit_gate import preflight_reviewer_error
+    from ouroboros.delegate_registration_policy import operator_review_scope
     from ouroboros.tools.git import _run_non_committing_review_cycle
     from ouroboros.tools.registry import ToolRegistry
     from ouroboros.tools.review_subject import ReviewSubjectSpec, isolated_checkout
@@ -1508,6 +1510,7 @@ def _operator_lane(args, host_ctx, commit_message: str, *, goal: str, scope: str
     ctx, checkout = host_ctx, None
     t0 = time.time()
     with contextlib.ExitStack() as stack:
+        stack.enter_context(operator_review_scope(spec.root if args.no_isolated_checkout else ""))
         if not args.no_isolated_checkout:
             try:
                 frozen = stack.enter_context(isolated_checkout(host_ctx, spec, retain=lambda: retained))
@@ -1543,6 +1546,7 @@ def _operator_lane(args, host_ctx, commit_message: str, *, goal: str, scope: str
 
     record_id = str(outcome.get("review_record_id") or getattr(ctx, "_current_review_record_id", "") or "")
     record, problem = _review_record(ctx, {"record_id": record_id})
+    retire_review_registrations(review_drive_root, record)
     if not retained and str(outcome.get("status") or "") in {"passed", "reviewed"}:
         # The record's verdict decides, as in the contributor lane: the review-only cycle hands
         # a FAIL back as ``reviewed`` (it never refuses on a verdict), and Cyber Pro passes it.

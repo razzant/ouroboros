@@ -30,22 +30,24 @@ _OBSERVATION_ONLY = ("resume_fence_id", "local_resume_blockers", "start_money_re
                      "verified_source_ref", "app_stop_basis", "app_stop_refusal")
 
 
-def _source_readable(result_root: pathlib.Path, task_id: str, ref: Any) -> bool:
+def _source_readable(result_root: pathlib.Path, task_id: str, ref: Any) -> Optional[bool]:
+    """The saved work read whole and verified: ``False`` damaged or gone, ``None`` it cannot be read now."""
     from ouroboros.artifacts import read_actor_source_bytes
 
     try:
         read_actor_source_bytes(result_root, task_id, ref)
         return True
-    except Exception:
-        return False
+    except Exception as exc:
+        return False if isinstance(exc, (FileNotFoundError, ValueError)) else None  # EvidenceCorrupt is a ValueError
 
 
-def observe_exact_resume(q, task, task_id, result_root, *, gaps):
+def observe_exact_resume(q, task, task_id, result_root, *, gaps, fence=None):
     """Off-lock custody for this saved task. Return its observation or an immediate refusal.
 
     Every saved reason is observed, a known sleep included: a money pause also asks its unconfirmed runs
     to stop (``request_stop``); an owner Pause or a retained sleep/authority park observes without cancelling.
     Money, Stop and the explicit choice about an unconfirmed start are decided on this observation by the grant.
+    ``fence`` is the tree's owner Pause as this Resume read it when it picked the row; else it is read here.
     """
     from ouroboros.budget_pause import saved_budget_pause
     from ouroboros.control_actor import child_request_dispatch
@@ -60,7 +62,7 @@ def observe_exact_resume(q, task, task_id, result_root, *, gaps):
 
     tree = str(task.get("root_task_id") or task_id)
     try:
-        fence = read_fence(result_root, tree)
+        fence = read_fence(result_root, tree) if fence is None else fence
         requester, phase = child_request_dispatch(task_id)
         source = _root_resume_state(q, tree, result_root) if phase and app_stop_child_hold(task, tree) else None
         app_stop = source is not None and (not _root_resume_grants(source)[0] or requester not in (
@@ -247,10 +249,11 @@ def _resume_custody_refusal(result_root, task_id, row, external, owner_paused=Fa
                         and e[0] == pid and e[1] == row["source_ref"]), None)
         if matched is None:
             return {"ok": False, "error": "selection_authority_changed"}
-        if not matched[2]:
-            return {"ok": False, "error": "pause_source_unreadable", "action": "cancel_or_new_run"}
-    elif not _source_readable(result_root, task_id, row["source_ref"]):
-        return {"ok": False, "error": "pause_source_unreadable", "action": "cancel_or_new_run"}
+        readable = matched[2]
+    else:
+        readable = _source_readable(result_root, task_id, row["source_ref"])
+    if not readable:
+        return {"ok": False, "error": "pause_source_unreadable", "action": "retry_or_cancel" if readable is None else "cancel_or_new_run"}
     # Custody observed outside the queue lock by the caller, else read now.
     if not isinstance(external, dict):
         return {"ok": False, "error": "custody_observation_required"}
@@ -285,12 +288,12 @@ def _resume_custody_refusal(result_root, task_id, row, external, owner_paused=Fa
 
 def _owner_resume_fence(result_root, task_id, external, *, actor, root_task_id="", selected_by=""):
     """Bind the fresh whole-tree observation to the still-closed owner fence."""
-    from ouroboros.owner_pause import fence_closed, read_fence
+    from ouroboros.owner_pause import fence_closed, read_fence, same_pause
     from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, load_task_result
 
     root_task_id = root_task_id or task_id
-    observed = (external or {}).get("owner_pause_tree")
-    if not isinstance(observed, dict) or observed.get("error"):
+    observed = (external or {}).get("owner_pause_tree") or {}  # none for a fence observed open: a Pause since is newer
+    if observed.get("error") or "resume_fence_id" not in (external or {}):
         return "", {"ok": False, "error": "owner_pause_custody_unreadable"}
     try:
         if not actor:
@@ -300,10 +303,9 @@ def _owner_resume_fence(result_root, task_id, external, *, actor, root_task_id="
         current_fence = read_fence(result_root, root_task_id)
     except Exception:
         return "", {"ok": False, "error": "owner_pause_custody_unreadable"}
-    if not fence_closed(current_fence) or current_fence != observed.get("fence"):
+    if not (fence_closed(current_fence) and same_pause(observed.get("fence") or {}, current_fence)):
         return "", {"ok": False, "error": "selection_authority_changed"}
-    blockers = _owner_pause_blockers(observed.get("blockers"))
-    if blockers:
+    if blockers := _owner_pause_blockers(observed.get("blockers")):
         return str(current_fence["fence_id"]), {"ok": False, "error": "owner_pause_effects_unsettled",
                     "blockers": blockers, "action": "wait_for_effect_settlement"}
     return str(current_fence.get("fence_id") or ""), None
@@ -340,10 +342,8 @@ def _exact_custody_refusal(root, tree, task_id, row, external, fence_id, tree_re
     if not isinstance(external, dict):
         return {"ok": False, "error": "custody_observation_required"}
     observed_id, local = external.get("resume_fence_id"), external.get("local_resume_blockers", [])
-    vsrc = external.get("verified_source_ref")
-    external = {k: v for k, v in external.items() if k not in _OBSERVATION_ONLY}
-    if vsrc is not None:
-        external["verified_source_ref"] = vsrc
+    external = {k: v for k, v in external.items()
+                if k not in _OBSERVATION_ONLY or k == "verified_source_ref" and v is not None}
     own = _resume_custody_refusal(root, task_id, row, external, bool(fence_id))
     if own and own["error"] != "external_runs_unsettled":
         return own
@@ -351,7 +351,7 @@ def _exact_custody_refusal(root, tree, task_id, row, external, fence_id, tree_re
     for run in (own or {}).get("runs", ()):
         if not any(b.get("kind") == "delegated_run" and all(b.get(k) == v for k, v in run.items()) for b in blockers):
             blockers.append({"kind": "delegated_run", **run})
-    if observed_id is not None and not fence_id and any(b.get("ordinary_start") for b in blockers):
+    if observed_id is not None and not fence_id:  # observed open: a Pause since then, lifted or not, has its own id
         try:
             current_id = str(read_fence(root, tree).get("fence_id") or "")
         except Exception:
@@ -367,9 +367,11 @@ def _exact_custody_refusal(root, tree, task_id, row, external, fence_id, tree_re
     return refusal
 
 
-def _restart_or_update_refusal(q: Any, task: Any, result_root: pathlib.Path, task_id: str) -> Optional[Dict[str, Any]]:
-    """No Resume while an owner Restart runs, or while an update holds repo-writer admission closed (#2191)."""
-    from ouroboros.task_results import load_task_result
+def _restart_or_update_refusal(q: Any, task: Any) -> Optional[Dict[str, Any]]:
+    """No Resume while an owner Restart runs, or while an update holds repo-writer admission closed (#2191).
+
+    It answers and tells no chat: the door that was pressed says the words (``work_stop.resume_outcome``), and a
+    sleeper the host wakes by itself is asked again on a later pass, which is no news to a person."""
     from supervisor import workers
     if owner_restart_in_progress(q.DRIVE_ROOT):
         return {"ok": False, "error": "restart_no_resume", "action": "wait_or_cancel"}
@@ -378,19 +380,6 @@ def _restart_or_update_refusal(q: Any, task: Any, result_root: pathlib.Path, tas
                             and "managed_update" in meta)) or (isinstance(task, dict) and getattr(
             q, "repo_writer_task_allowed", workers.repo_writer_task_allowed)(task)):
         return None
-    chat_id = task.get("chat_id") if isinstance(task, dict) else None
-    try:  # the typed refusal stands even when the owner notice cannot be sent
-        if chat_id is None:
-            chat_id = (load_task_result(result_root, task_id, strict=False) or {}).get("chat_id")
-        if reason and chat_id is not None:
-            from ouroboros.host_notice import carried, phrase
-            from ouroboros.task_finalization import host_operation_reply_kwargs
-            text, said = phrase("update_blocks_resume", "An update is in progress; press Resume after the restart.")
-            getattr(q, "send_with_budget", workers.send_with_budget)(
-                int(chat_id), f"🔒 {text}", **carried(host_operation_reply_kwargs(None, "", ""), said),
-                role="system", system_type="managed_update_notice")
-    except Exception:
-        log.warning("update-admission Resume notice for %s was not sent", task_id, exc_info=True)
     return {"ok": False, "error": "update_in_progress", "reason": reason, "action": "resume_after_restart"} if reason else {"ok": False, "error": "selection_authority_unavailable"}
 
 
@@ -492,13 +481,13 @@ def panic_selection_lock(q, task, expected, selected_by, *, wake=False):
 def panic_working_resume_refusal(q, task, result_root, task_id, money):
     """A held working/unsent row uses the same clock and fresh money rules as exact Resume."""
     executed = max(float(task.get(key) or 0) for key in ("_execution_handoff_sec", "_execution_consumed_sec"))
-    return (_restart_or_update_refusal(q, task, result_root, task_id)
+    return (_restart_or_update_refusal(q, task)
             or resume_clock_refusal(task, executed, time.time())
             or _panic_money_refusal(money, check_tree=True))
 
 
-def resume_warm_owner_pause_root(task_id: str, *, selected_by: str = "",
-                                 gaps: Optional[List[Dict[str, str]]] = None) -> Optional[Dict[str, Any]]:
+def resume_warm_owner_pause_root(task_id: str, *, selected_by: str = "", gaps: Optional[List[Dict[str, str]]] = None,
+                                 asked: Optional[dict] = None) -> Optional[Dict[str, Any]]:
     """The owner's Resume of a tree whose ROOT parked WARM under its Pause; None when not one.
 
     Nothing was re-queued for such a root: its worker keeps the stack while a
@@ -511,10 +500,10 @@ def resume_warm_owner_pause_root(task_id: str, *, selected_by: str = "",
     Q9), and the parked worker wakes itself on the open fence. A warm CHILD
     under a terminal root is selected into ``selected_members`` the same way;
     under a live root it answers ``root_still_paused``. ``gaps`` receives the
-    damaged rows its tree census ties to no tree.
+    damaged rows its tree census ties to no tree; ``asked``: see ``later_pause``.
     """
     from ouroboros.owner_pause import (
-        FENCE_RELEASED, fence_closed, launch_lock, read_fence, set_fence_state,
+        FENCE_RELEASED, fence_closed, later_pause, launch_lock, read_fence, same_pause, set_fence_state,
     )
     from ouroboros.model_wait import execution_elapsed_seconds
     from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, load_task_result
@@ -552,7 +541,8 @@ def resume_warm_owner_pause_root(task_id: str, *, selected_by: str = "",
     if not (fence_closed(fence) or tree_selection) or not warm:
         return None
     fence_id = str(fence.get("fence_id") or "")
-    if refusal := _restart_or_update_refusal(q, task, result_root, task_id):
+    if refusal := (later_pause(asked, result_root, root_task_id, fence)
+                   or _restart_or_update_refusal(q, task)):
         return refusal
     actor, refusal = _resume_actor(result_root, root_task_id, task_id)
     if refusal:
@@ -576,8 +566,7 @@ def resume_warm_owner_pause_root(task_id: str, *, selected_by: str = "",
         return refusal
     try:
         with q._queue_lock:
-            root_state = _root_resume_state(q, root_task_id, result_root,
-                                           actor_id=task_id if actor else None)
+            root_state = _root_resume_state(q, root_task_id, result_root, actor_id=task_id if actor else None)
             clock = {key: meta[key] for key in ("started_at", "budget_paused_sec", "model_wait_quota_clock",
                                               "sleep_parked_at") if isinstance(meta, dict) and key in meta}
     except Exception:
@@ -625,19 +614,19 @@ def resume_warm_owner_pause_root(task_id: str, *, selected_by: str = "",
                 parked = (load_task_result(result_root, task_id, strict=True) or {}).get("owner_wait") or {}
                 if parked.get("wait_id") != wait_id or not warm_paused_member({"owner_wait": parked}):
                     return {"ok": False, "error": "selection_authority_changed"}
-            if current == fence and actor:
-                set_fence_state(result_root, root_task_id, fence_id=fence_id, state=FENCE_RELEASED,
-                                expected_state=str(fence.get("state") or ""),
+            selected, state = dict(current.get("selected_members") or {}), str(current.get("state") or "")
+            kept = same_pause(fence, current) and selected.get(task_id) == (fence.get("selected_members") or {}).get(task_id)
+            if kept and actor:
+                set_fence_state(result_root, root_task_id, fence_id=fence_id, state=FENCE_RELEASED, expected_state=state,
                                 release_reason="owner_resume", resume_grant=grant,
                                 row_update=(lambda row: lifted_record(row, lift)) if lift else None)
-            elif current == fence:
-                selected = dict(fence.get("selected_members") or {})
+            elif kept:
                 selected[task_id] = {"grant_id": grant["grant_id"], "selected_at": grant["granted_at"], "warm": True}
-                set_fence_state(result_root, root_task_id, fence_id=fence_id, state=str(fence.get("state") or ""),
-                                expected_state=str(fence.get("state") or ""), selected_members=selected)
+                set_fence_state(result_root, root_task_id, fence_id=fence_id, state=state, expected_state=state,
+                                selected_members=selected)
     except Exception as exc:
         return {"ok": False, "error": "grant_not_recorded", "detail": str(exc)[:200]}
-    if current != fence:
+    if not kept:
         if projected and not (fence_closed(current) and str(current.get("fence_id") or "") == fence_id):
             with q._queue_lock:  # its generation ended meanwhile: withdraw the latch completed for it
                 if (q.BUDGET_ROOT_FENCES.get(root_task_id) or {}).get("fence_id") == fence_id:
@@ -740,12 +729,12 @@ def _exact_tree_money_required(pause, reason, external):
 
 def observe_panic_resume_money(q, task, result_root, task_id, *, exact, external):
     """Strict reads for one press, off Q and the owner launch lock. Not an admission reservation."""
-    from ouroboros.settings_setup_contract import resolve_total_budget_usd
+    from ouroboros.settings_setup_contract import limit_identity
     from supervisor import state
 
     pause = task.get("_budget_pause") or {}
     check_tree = not exact or _exact_tree_money_required(pause, pause.get("reason"), external)
-    limit = resolve_total_budget_usd()
+    limit = limit_identity()
     tree = str(task.get("root_task_id") or task_id)
     tree_refusal = _root_money_refusal(result_root, task, tree) if check_tree else None
     global_refusal = _global_money_refusal(q, state.budget_remaining, [task], result_root)
@@ -753,11 +742,11 @@ def observe_panic_resume_money(q, task, result_root, task_id, *, exact, external
 
 
 def _panic_money_refusal(observation, *, check_tree):
-    from ouroboros.settings_setup_contract import resolve_total_budget_usd
+    from ouroboros.settings_setup_contract import limit_identity
 
     # The caller also revalidates the queue row and its saved control/carrier.
-    # A setting change cannot reuse an observation of the old total limit.
-    if (observation is None or observation[0] != resolve_total_budget_usd()
+    # A setting change or a new month cannot reuse an observation of the old limit.
+    if (observation is None or observation[0] != limit_identity()
             or check_tree and not observation[1]):
         return {"ok": False, "error": "monetary_authority_unavailable"}
     return observation[2]
@@ -994,7 +983,7 @@ def _grant_exact_resume(task: Dict[str, Any], pause: Dict[str, Any], *, selected
     if refusal := release_refusal(observed_control_stop(
             result_root, task, budget=q.BUDGET_ROOT_FENCES), resume_author()):
         return refusal
-    if refusal := _restart_or_update_refusal(q, task, result_root, task_id):
+    if refusal := _restart_or_update_refusal(q, task):
         return refusal
     try:
         result_row = load_task_result(result_root, task_id, strict=True) or {}
@@ -1024,7 +1013,7 @@ def _grant_exact_resume(task: Dict[str, Any], pause: Dict[str, Any], *, selected
     if (not row or row.get("pause_id") != pause_id or row.get("state") not in LIVE_PAUSE_STATES
             or not row.get("source_ref")):
         return {"ok": False, "error": "pause_record_missing", "action": "cancel_or_new_run"}
-    from ouroboros.owner_pause import fence_closed
+    from ouroboros.owner_pause import fence_closed, pause_identity
 
     owner_fence_id = ""
     root_task_id = str(task.get("root_task_id") or task_id)
@@ -1122,7 +1111,8 @@ def _grant_exact_resume(task: Dict[str, Any], pause: Dict[str, Any], *, selected
     grant = {
         "by": author, **({"selection_door": "direct"} if direct else {}),
         **({"accepted_start_risks": risks} if risks else {}),
-        **({"owner_pause_fence_id": owner_fence_id} if owner_fence_id else {}),
+        **({"owner_pause_fence_id": owner_fence_id, "owner_pause_presses": pause_identity(observed_fence)}
+           if owner_fence_id else {}),  # a press that joins this Pause after them is not lifted with it
         "grant_id": uuid.uuid4().hex, "granted_at": utc_now_iso(), "granted_at_ts": now,
         "single_use": True, "paused_duration_sec": prior_paused + max(0.0, now - paused_at),
         "executed_sec_before_pause": round(executed_sec, 3),
@@ -1204,6 +1194,12 @@ def _grant_exact_resume(task: Dict[str, Any], pause: Dict[str, Any], *, selected
                 "held_siblings": held_siblings, "rebound_held_siblings": sorted(rebound_holds),
                 **({"released_hold": str(released_hold.get("reason") or "")} if released_hold else {})}
 
+    if task.get("admission_author"):
+        # An aborted update can park the seed without a boot restore. A wake observes it off Q.
+        from supervisor.program_turn import recover_note_binding
+        with q._queue_lock:
+            if task.get("_budget_pause") is pause and not task.get("_budget_pause_resume"):
+                recover_note_binding(task, result_row, task.get("_attempt", 1))
     if sleep_wake:
         from supervisor.sleep_wake import publish_wake_grant
         return publish_wake_grant(q, task, pause, row, handoff, record_grant, granted, batch, park_row=prior_record)
@@ -1503,7 +1499,7 @@ def _late_phase_refusal(q: Any, root: pathlib.Path, task_id: str, row: Dict[str,
     from supervisor.events_budget import budget_hold_fact
     from supervisor.state import budget_remaining
 
-    if refusal := _restart_or_update_refusal(q, row, root, task_id):
+    if refusal := _restart_or_update_refusal(q, row):
         return refusal
     try:
         if has_active_intent(root, task_id, strict=True):
@@ -1537,7 +1533,7 @@ def _late_phase_refusal(q: Any, root: pathlib.Path, task_id: str, row: Dict[str,
                   tree_actor=True, allow_starts=bool(members))
 
 
-def resume_late_phase(task_id: str, *, gaps: Optional[List[Dict[str, str]]] = None) -> Optional[Dict[str, Any]]:
+def resume_late_phase(task_id: str, *, gaps: list | None = None, asked: dict | None = None) -> Optional[Dict[str, Any]]:
     """The owner's Resume of an answered root's Pause; None when not one.
 
     The Pause already ended that root's post-answer upkeep, so nothing of it is
@@ -1546,10 +1542,11 @@ def resume_late_phase(task_id: str, *, gaps: Optional[List[Dict[str, str]]] = No
     explicit Resume reopens the fence once nothing sent remains in flight. The
     exact Resume's refusals apply unchanged (Restart/Panic hold, a live Stop,
     unsettled tree custody, the calendar deadline, global money and the root
-    tree's own cap): a refusal leaves the fence as it was. ``gaps`` receives
-    the damaged rows its own censuses tie to no tree.
+    tree's own cap): a refusal leaves the fence as it was. ``gaps`` receives the
+    damaged rows its own censuses tie to no tree; ``asked``: see ``later_pause``.
     """
-    from ouroboros.owner_pause import FENCE_RELEASED, fence_closed, launch_lock, read_fence, set_fence_state
+    from ouroboros.owner_pause import (
+        FENCE_RELEASED, fence_closed, later_pause, launch_lock, read_fence, same_pause, set_fence_state)
     from ouroboros.post_task_checkpoint import post_task_synthesis_in_flight
     from ouroboros.review_operation import task_has_live_review_operation
     from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, load_task_result
@@ -1565,7 +1562,7 @@ def resume_late_phase(task_id: str, *, gaps: Optional[List[Dict[str, str]]] = No
         return {"ok": False, "error": "pause_record_unreadable"}
     if row.get("status") not in _TRULY_TERMINAL_STATUSES or not fence_closed(fence):
         return None
-    if refusal := release_refusal(observed_control_stop(
+    if refusal := later_pause(asked, root, task_id, fence) or release_refusal(observed_control_stop(
             root, row, budget=q.BUDGET_ROOT_FENCES, owner=fence), resume_author()):
         return refusal
     remainder = refresh_owner_pause_tree(task_id, gaps=gaps) != FENCE_RELEASED
@@ -1583,12 +1580,12 @@ def resume_late_phase(task_id: str, *, gaps: Optional[List[Dict[str, str]]] = No
             return {"ok": False, "error": "owner_pause_effects_unsettled", "action": "wait_for_effect_settlement"}
         try:
             with launch_lock(root, task_id):
-                if read_fence(root, task_id) != fence:
+                if not same_pause(fence, current := read_fence(root, task_id)):
                     return {"ok": False, "error": "selection_authority_changed"}
                 set_fence_state(root, task_id, fence_id=str(fence.get("fence_id") or ""), state=FENCE_RELEASED,
-                                expected_state=str(fence.get("state") or ""), release_reason="owner_resume_late")
+                                expected_state=str(current.get("state") or ""), release_reason="owner_resume_late")
         except Exception as exc:
-            return {"ok": False, "error": "selection_authority_changed", "detail": str(exc)[:200]}
+            return {"ok": False, "error": "selection_authority_unavailable", "detail": str(exc)[:200]}
         with q._queue_lock:
             if (q.BUDGET_ROOT_FENCES.get(task_id) or {}).get("cause") == "owner_pause":
                 q.BUDGET_ROOT_FENCES.pop(task_id, None)

@@ -182,7 +182,7 @@ def _trial(*, usage=None, round_idx=2, model=TRIAL_FALLBACK, primary=PRIMARY, is
                           task_model_override=primary if chosen_by else "", task_route_source=chosen_by)
     rows: list = []
     observation.tell_fallback_trial(rows, tool_ctx=ctx, model=model, use_local=False, role="fallback:0", waiter=None,
-                                    is_primary=is_primary, usage=dict(usage or {}), round_idx=round_idx)
+                                    held=None, is_primary=is_primary, usage=dict(usage or {}), round_idx=round_idx)
     return rows
 
 
@@ -235,7 +235,7 @@ def test_previous_primary_payment_requires_the_same_binding(monkeypatch, model, 
     assert "37" not in row["content"]
 
 
-@pytest.mark.parametrize("chosen_by,named", [("owner", "set by my human for this work"), ("", None)])
+@pytest.mark.parametrize("chosen_by,named", [("owner", "chosen by my human on this work's card"), ("", None)])
 def test_the_primarys_chooser_is_named_only_where_the_host_recorded_it(chosen_by, named):
     [row] = _trial(chosen_by=chosen_by)
     chooser = row["content"].split("(role main", 1)[1].split("). The primary's payment", 1)[0]
@@ -352,3 +352,212 @@ def test_a_network_bindings_account_payment_and_receipt_follow_its_lane_not_its_
     monkeypatch.setenv(MODEL_ACCOUNTS_KEY, "{}")
     auto = observation._prepared_binding(owner, model, False, "main", None)
     assert auto == (model, False, "") and observation._route_words(auto) == f"{model} (account: Auto)"
+
+
+@pytest.mark.parametrize("failure_code", ["content_filter", "codex_content_policy_denied"])
+def test_content_refusal_departure_suppresses_primary_probes_across_hops_until_primary_accepts(
+        data_root, tmp_path, monkeypatch, failure_code):
+    """Departing the primary on a content refusal suppresses 120s primary probes, survives fallback B -> C hops,
+    omits primary='wait' in route facts, and resumes normal probing once an accepted primary response clears it."""
+    from ouroboros import llm_probe
+    from tests.test_completion_selection import finish
+
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "fb/one,fb/two")
+    clock, probes = [0], []
+    monkeypatch.setattr(observation, "time", SimpleNamespace(monotonic=lambda: clock[0], time=lambda: 1))
+    monkeypatch.setattr(llm_probe, "upstream_transport_reachable",
+                        lambda *a, **k: probes.append((a, k)) or {"kind": "upstream_http"})
+
+    from ouroboros.llm_claudexor import ClaudexorModelError
+
+    if failure_code == "content_filter":
+        refusal_step = (
+            {"role": "assistant", "content": "", "refusal": "Blocked by policy."},
+            {"prompt_tokens": 5, "response_finish_reason": "content_filter"},
+        )
+    else:
+        def refusal_step():
+            err = ClaudexorModelError(
+                {"code": "provider_failed", "message": "cyber_policy", "retryable": False,
+                 "context": {"vendorCode": "cyber_policy"}},
+                route={"source": "codex", "model": PRIMARY},
+            )
+            err.content_policy_denial = True
+            return err
+
+    def _non_refusal():
+        return RuntimeError("HTTP 400 bad request")
+
+    # Primary: round 1 content refusal; round 2 walk tries primary (refuses again -> fb/two); round 4 accepted return; round 5 non-refusal error.
+    # fb/one: round 1 answers; round 2 non-refusal error (triggers hop to fb/two); round 5 answers; round 6 finishes.
+    # fb/two: round 2 answers; round 3 requests explicit switch_model(primary="return").
+    llm = _RouteLLM(data_root, **{PRIMARY: [refusal_step, refusal_step, None, _non_refusal],
+                                  "fb/one": [None, _non_refusal, None, None], "fb/two": [None, None]})
+    chat, step, prompts_seen = llm.chat, [0], []
+
+    def scripted(**kwargs):
+        prompts_seen.append((kwargs["model"], str(kwargs["messages"])))
+        step[0] += 1
+        clock[0] = step[0] * 200
+        message, usage = chat(**kwargs)
+        if message.get("refusal") or usage.get("response_finish_reason") == "content_filter":
+            return message, usage
+        model = kwargs["model"]
+        if model == "fb/one" and step[0] == 2:  # round 1 adopted fb/one
+            return {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function",
+                    "function": {"name": "chat_history", "arguments": "{}"}}]}, usage
+        if model == "fb/two" and step[0] == 5:  # round 2 hopped fb/one -> (primary refused) -> fb/two
+            return {"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "type": "function",
+                    "function": {"name": "chat_history", "arguments": "{}"}}]}, usage
+        if model == "fb/two" and step[0] == 6:  # round 3 explicit return
+            return {"role": "assistant", "content": "", "tool_calls": [{"id": "ret", "type": "function",
+                    "function": {"name": "switch_model", "arguments": '{"primary":"return"}'}}]}, usage
+        if model == PRIMARY and step[0] == 7:  # round 4 primary accepted
+            return {"role": "assistant", "content": "", "tool_calls": [{"id": "c4", "type": "function",
+                    "function": {"name": "chat_history", "arguments": "{}"}}]}, usage
+        if model == "fb/one" and step[0] == 9:  # round 5 primary failed non-refusal -> fb/one
+            return {"role": "assistant", "content": "", "tool_calls": [{"id": "c5", "type": "function",
+                    "function": {"name": "chat_history", "arguments": "{}"}}]}, usage
+        return finish("done"), usage
+
+    llm.chat = scripted
+    text, usage, trace, _registry = _run(tmp_path, llm)
+    assert text == "done"
+    assert [m for m, _ in llm.sent] == [PRIMARY, "fb/one", "fb/one", PRIMARY, "fb/two", "fb/two", PRIMARY, PRIMARY, "fb/one", "fb/one"]
+    # Probes were suppressed on rounds 2 & 3 (while departed on refusal, even across fb/one -> fb/two),
+    # and resumed ONLY on round 6 after primary accepted and later departed on non-refusal error.
+    assert len(probes) == 1
+    assert len(trace.get("primary_route_observations") or []) == 1
+    assert 'switch_model(primary="wait")' not in prompts_seen[2][1]  # round 2 route facts omitted wait
+    assert (usage.get("_primary_departure_cause") or {}).get("cause") == "bad_request"
+
+
+def test_departure_cause_hides_wait_on_later_trial_and_clears_when_primary_changes():
+    """Later B->C fallback trials omit switch_model(primary='wait') when primary departed on refusal,
+    and replacing the primary route in Settings stops suppressing probes for the new primary."""
+    usage = {"_primary_departure_cause": {"binding": [PRIMARY, False, ""], "cause": "content_filter"}}
+    owner = SimpleNamespace(primary_route={"model": PRIMARY, "use_local": False, "role": "main"}, task_metadata={})
+    assert observation.primary_departed_on_content_refusal(usage, owner) is True
+
+    [trial] = _trial(usage=usage)
+    schemas = [{"type": "function", "function": {"name": "switch_model", "parameters": {
+        "properties": {"primary": {"enum": ("return", "wait")}}}}}]
+    observation.project_fallback_trial([trial], schemas, trial, hide_wait=True)
+    assert 'switch_model(primary="return")' in trial["content"]
+    assert 'switch_model(primary="wait")' not in trial["content"]
+
+    # Primary replaced by Settings: stale departure cause no longer applies to the new primary.
+    owner.primary_route = {"model": "new/primary", "use_local": False, "role": "main"}
+    assert observation.primary_departed_on_content_refusal(usage, owner) is False
+
+
+@pytest.mark.parametrize("executor", ["followed", "frozen-row", "frozen-supervisor"])
+def test_pinned_supervisor_primary_return_matches_accepted_response(executor):
+    """record_primary_return_request must record the supervisor's actual pinned account (followed or frozen)
+    so a matching return records accepted_response instead of answered_by_other_route."""
+    from ouroboros import route_choice
+    from tests.test_subscription_send_binding import CODEX, EXECUTORS, ROLE, SETTINGS
+
+    task, account = EXECUTORS[executor]
+    owner = SimpleNamespace(
+        task_metadata=task["task_metadata"],
+        primary_route={"model": CODEX, "use_local": False, "role": ROLE},
+        _execution_trace={},
+    )
+    receipt = {"round": 1, "llm_call_id": "call-ret", "model": CODEX, "use_local": False, "requested_profile": account}
+    usage = {"_last_round_cache_usage": {"round": 1}, "_last_llm_call_meta": receipt}
+    ctx = SimpleNamespace(
+        tools=SimpleNamespace(_ctx=owner), active_model=CODEX, active_use_local=False,
+        round_idx=1, accumulated_usage=usage,
+    )
+    with route_choice.live_route_scope(read_only_settings=SETTINGS):
+        observation.record_primary_return_request(owner, CODEX, False, ROLE)
+        assert owner._execution_trace["primary_return_requests"][0]["requested_binding"] == (CODEX, False, account)
+        observation.record_round_route_result(ctx, ROLE, accepted=True, own_call=receipt)
+    result = usage["primary_return_results"][0]
+    assert result["status"] == "accepted_response"
+    assert result["requested_binding"] == (CODEX, False, account)
+    assert result["actual_binding"] == (CODEX, False, account)
+
+
+def test_pinned_supervisor_fallback_candidates_and_content_refusal_observation(monkeypatch):
+    """R14 remaining P1: A pinned supervisor inheriting Main's account keeps same-model Auto fallbacks distinct in
+    fallback_candidates, records its inherited pin in primary_and_acting, and drops content-refusal suppression when
+    Main's pin moves to another account."""
+    import json
+    from ouroboros import loop_routes, route_choice
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from tests.test_subscription_send_binding import CODEX, EXECUTORS, ROLE
+
+    task, _orig_account = EXECUTORS["followed"]
+    monkeypatch.setenv("OUROBOROS_MODEL", CODEX)
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", CODEX)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a"}))
+    owner = SimpleNamespace(
+        task_metadata=task["task_metadata"],
+        primary_route={"model": CODEX, "use_local": False, "role": ROLE},
+    )
+    candidates = loop_routes.fallback_candidates(owner, CODEX, False, ROLE, waiter=None)
+    assert candidates == [(CODEX, "fallback:0", False, False)]
+
+    ctx = SimpleNamespace(
+        tools=SimpleNamespace(_ctx=owner), active_model=CODEX, active_use_local=False,
+        context_fit_plan=SimpleNamespace(model_role="fallback:0"),
+    )
+    assert observation.primary_and_acting(ctx, waiter=None) == ((CODEX, False, "account-a"), (CODEX, False, ""))
+
+    usage = {}
+    observation.update_primary_departure_cause(
+        usage, owner, model=CODEX, use_local=False, role="fallback:0",
+        entry_model=CODEX, entry_use_local=False, entry_role=ROLE,
+        entry_failure={"failure_code": "content_filter"}, round_idx=1, answered=True, waiter=None,
+    )
+    assert usage["_primary_departure_cause"] == {"binding": [CODEX, False, "account-a"], "cause": "content_filter"}
+    assert observation.primary_departed_on_content_refusal(usage, owner) is True
+
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-d"}))
+    with route_choice.live_route_scope():
+        assert observation.primary_departed_on_content_refusal(usage, owner) is False
+
+    # R15-P1c: If inherited pin A was refused and Main moved to D BEFORE fallback adoption, adoption uses the
+    # failed request's recorded binding (A) and never attaches content-refusal suppression to D.
+    usage_moved = {"llm_call_refs": [
+        {"round_id": "exec:round:1", "model": CODEX, "use_local": False, "requested_profile": "account-a",
+         "failure_code": "content_filter"},
+    ], "execution_id": "exec"}
+    with route_choice.live_route_scope():
+        observation.update_primary_departure_cause(
+            usage_moved, owner, model=CODEX, use_local=False, role="fallback:0",
+            entry_model=CODEX, entry_use_local=False, entry_role=ROLE,
+            entry_failure={"model": CODEX, "use_local": False, "requested_profile": "account-a",
+                           "failure_code": "content_filter"},
+            round_idx=1, answered=True, waiter=None,
+        )
+        assert "_primary_departure_cause" not in usage_moved
+        assert observation.primary_departed_on_content_refusal(usage_moved, owner) is False
+
+    # R16-P1c: Same-round skipped denial carrying only failure_code + refusal_id (no model/profile fields) resolves
+    # through recorded_denial() so Main and inherited supervisor never attach suppression to the new pin D.
+    for role_under_test, target_owner in (
+        (ROLE, owner),
+        ("main", SimpleNamespace(task_metadata={}, primary_route={"model": CODEX, "use_local": False, "role": "main"})),
+    ):
+        usage_skip = {
+            "execution_id": "exec-skip",
+            "llm_call_refs": [
+                {"round": 1, "round_id": "exec-skip:round:1", "llm_call_id": "call-ref-a",
+                 "model": CODEX, "use_local": False, "requested_profile": "account-a",
+                 "failure_code": "content_filter"},
+            ],
+            loop_routes.UNSENT_DECLINE_KEY: {"failure_code": "content_filter", "refusal_id": "call-ref-a"},
+        }
+        skipped = loop_routes.skipped_denial(usage_skip, {})
+        assert skipped == {"failure_code": "content_filter", "refusal_id": "call-ref-a"}
+        with route_choice.live_route_scope():
+            observation.update_primary_departure_cause(
+                usage_skip, target_owner, model=CODEX, use_local=False, role="fallback:0",
+                entry_model=CODEX, entry_use_local=False, entry_role=role_under_test,
+                entry_failure=skipped, round_idx=1, answered=True, waiter=None,
+            )
+            assert "_primary_departure_cause" not in usage_skip
+            assert observation.primary_departed_on_content_refusal(usage_skip, target_owner) is False

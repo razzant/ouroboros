@@ -17,6 +17,7 @@ import pathlib
 import shutil
 import sys
 import tempfile
+from types import SimpleNamespace
 
 import pytest
 
@@ -349,7 +350,7 @@ def test_an_admitted_run_has_its_workload_identities_on_disk_before_the_clone(pu
 # Today's tools on the fixed workload (deterministic, no model)
 # ---------------------------------------------------------------------------
 
-def _registry_on(tmp_path, monkeypatch, workspace: pathlib.Path):
+def _registry_on(tmp_path, monkeypatch, workspace: pathlib.Path, *, metadata=None):
     import ouroboros.safety as safety
     from ouroboros.tools.registry import ToolContext, ToolRegistry
 
@@ -357,7 +358,7 @@ def _registry_on(tmp_path, monkeypatch, workspace: pathlib.Path):
     drive.mkdir()
     registry = ToolRegistry(repo_dir=system, drive_root=drive)
     registry.set_context(ToolContext(repo_dir=system, system_repo_dir=system, drive_root=drive,
-                                     workspace_root=workspace, workspace_mode="external"))
+                                     workspace_root=workspace, workspace_mode="external", task_metadata=metadata or {}))
     monkeypatch.setattr(safety, "check_safety", lambda *args, **kwargs: (True, ""))
     return registry
 
@@ -397,21 +398,27 @@ def _scripted_calls(name: str, seed_root: pathlib.Path, oracle_root: pathlib.Pat
 
 
 def test_todays_edit_tools_solve_the_pinned_task_and_the_checker_agrees(subtests, published, tmp_path, monkeypatch):
+    _point_v2_tasks_at(monkeypatch, published)
     case_paths = case_folders(tmp_path)
     for name in V2_NAMES:
         tmp_path = next(case_paths)
         with subtests.test(name=name), monkeypatch.context() as monkeypatch:
-            task = run_editbench.TASKS[name]
             seed_root, oracle_root = published / name / "workspace", published / name / "expected"
-            workspace = run_editbench._make_workspace(tmp_path, name, seed_root)
-            registry = _registry_on(tmp_path, monkeypatch, workspace)
+            # Use the policy actually submitted by the full configuration, without a live server.
+            def submit(_url, _method, _path, body, **_kwargs):
+                assert body["disabled_tools"] == body["metadata"]["disabled_tools"]
+                assert "review_change" in body["disabled_tools"]
+                registry = _registry_on(tmp_path, monkeypatch, pathlib.Path(body["workspace_root"]),
+                                        metadata=body["metadata"])
+                assert registry.get_schema_by_name("review_change") is None
+                for tool, args in _scripted_calls(name, seed_root, oracle_root):
+                    result = str(registry.execute(tool, args))
+                    assert result.startswith("✅"), f"{tool}: {result[:400]}"
+                return {"task_id": "scripted-edit"}
 
-            for tool, args in _scripted_calls(name, seed_root, oracle_root):
-                result = str(registry.execute(tool, args))
-                assert result.startswith("✅"), f"{tool}: {result[:400]}"
-
-            graded = checker.grade_generic(workspace, oracle_root, task["files"],
-                                           check_argv=task["check"], check_pythonpath=task["check_pythonpath"])
+            monkeypatch.setattr(run_editbench, "_api", submit)
+            server = SimpleNamespace(base_url="", wait_task=lambda *a, **kw: {"status": "completed"})
+            graded = run_editbench._one_run(server, tmp_path, tmp_path / "drive", name, "full", 1, 60)["grade"]
             assert graded["pass"], json.dumps(graded, indent=2)[:2000]
 
 

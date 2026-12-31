@@ -5,7 +5,8 @@ The scanner AST-walks every runtime module (``ouroboros/``, ``supervisor/``,
 constructs: ``/``-join chains rooted at a data-root expression, chains whose
 leading literal is a known top-level data entity, ``pathlib.Path("literal")``
 chain bases, ``drive_path("literal")`` calls, and source-handle stores with
-literal or constant category, source id and extension arguments.
+literal or constant category, source id and extension arguments. The bundled
+Desktop agents outbox supplies its own path outside those modules.
 
 A segment is resolved to the name the SOURCE STATES — a module or imported
 string constant, a literal ``Path`` chain, the literal text of an f-string, a
@@ -100,14 +101,12 @@ SUBROOT_ALIASES = {
     # aliased path, so the two spellings collapse onto one entity.
     "uninstalled.json": "state/skills/*/uninstalled.json",
     # _stage_extension_import_tree (extension_import_staging.py) builds the content-addressed
-    # `state_dir / "__extension_imports" / identity` tree (`skill/`, `complete.json`, `owners/<pid>`)
+    # `state_dir / "__extension_imports" / identity` tree (`skill/`, `complete.json`)
     # and extension_cache_lock spells `state_dir / f".extension-{purpose}.lock"`; every caller
     # passes `state_dir = skill_state_dir(drive_root, skill.name)` (extension_loader.py, the
-    # catalog cache in extension_process_runner.py, the sweep's own skill_state_dir binding).
+    # catalog cache in extension_process_runner.py).
     "__extension_imports/*": "state/skills/*/__extension_imports/*",
     "__extension_imports/*/complete.json": "state/skills/*/__extension_imports/*/complete.json",
-    "__extension_imports/*/owners": "state/skills/*/__extension_imports/*/owners",
-    "__extension_imports/*/owners/*": "state/skills/*/__extension_imports/*/owners/*",
     "__extension_imports/*/skill": "state/skills/*/__extension_imports/*/skill",
     "__extension_imports/*/skill/*": "state/skills/*/__extension_imports/*/skill/*",
     ".extension-*.lock": "state/skills/*/.extension-*.lock",
@@ -706,9 +705,19 @@ class _PathResolver:
         return found
 
 
+def _desktop_outbox(data_root):
+    from ouroboros.contracts.skill_payload_policy import skill_state_dir_path
+    from skills.desktop_agents.lib.store import Outbox
+
+    return Outbox(skill_state_dir_path(data_root, "desktop_agents"))
+
+
 @functools.lru_cache(maxsize=4)
 def scan_data_paths(root: pathlib.Path = REPO) -> frozenset[str]:
     paths = set(_PathResolver(root).paths())
+    # The imported writer belongs to this checkout, never to a synthetic tree.
+    if root.resolve() == REPO:
+        paths.add(_desktop_outbox(pathlib.Path()).db.as_posix())
     # The linked-knowledge owner derives the project shelf from a validated
     # project id, then appends its history beside that shelf.  Keep these
     # canonical dynamic siblings visible to the inventory audit even though
@@ -950,6 +959,37 @@ def test_skill_cache_paths_keep_their_actual_state_owner():
     assert "go" not in paths and "go-cache" not in paths
 
 
+def test_desktop_outbox_has_its_own_inventory_row(tmp_path):
+    """The generic skill directory would also cover the file if its own row vanished."""
+    from ouroboros.code_intelligence_architecture import persistence_entities_written_by
+    from skills.desktop_agents.lib import store
+
+    outbox = _desktop_outbox(tmp_path)
+    assert outbox.get("missing") is None  # opens an empty database without sending anything
+    assert outbox.db.is_file() and outbox.db.stat().st_size > 0
+    db = outbox.db.relative_to(tmp_path).as_posix()
+    paths = scan_data_paths()
+    assert db in paths
+    writer = pathlib.Path(store.__file__).resolve().relative_to(REPO).as_posix()
+    cells = [row.entity for row in persistence_entities_written_by(REPO, writer)]
+    assert any(db in _BACKTICK_RE.findall(cell) for cell in cells), db
+
+    # One real file keeps a grouped row alive. Check its SQLite siblings individually.
+    def stale_databases(cells):
+        named = set()
+        for cell in cells:
+            tokens = _pattern_tokens(cell)
+            if tokens:
+                named.update(path for path in _scoped_tokens(tokens)
+                             if path.endswith((".sqlite", ".sqlite3", ".db")))
+        return named - paths
+
+    assert not stale_databases(cells)
+    folder = pathlib.PurePosixPath(db).parent
+    cell = f"`{db}`, `corr`, `old.sqlite`, `old.{{sqlite3,db}}`"
+    assert stale_databases([cell]) == {f"{folder}/{name}" for name in ("old.sqlite", "old.sqlite3", "old.db")}
+
+
 def test_every_scanned_path_has_an_inventory_row():
     """Every path the scan can NAME has a row; the rest is audited, not assumed."""
     uncovered = _undocumented(scan_data_paths(), DOC.read_text(encoding="utf-8"))
@@ -989,12 +1029,17 @@ STALE_ROW_EXEMPTIONS = frozenset({
     # The retired plan-review engine's author snapshots: no writer left (f468e560), while
     # ``tools/plan_author_history.py`` still reads earlier author lineage (the same row).
     "task_results/artifacts/*/source_handles/context_checkpoints/plan-author-*-*.json",
+    # The answers earlier versions kept beside a work's focus: a focus cites nothing now, so no writer is left, while
+    # ``task_finalization.focus_source_projection`` still opens them.
+    "task_results/artifacts/*/source_handles/context_checkpoints/focus_source_*-*.md",
     # The row states no writer in this tree: the automatic post-task reflection and
     # its routed store (``ouroboros/reflection.py``) are gone. The history is still
     # read (``journal_read(source='reflections')``, ``read_file``), and server.py
     # rotates it through ``rotate_jsonl_log_if_needed``, which takes the name as a
     # parameter the scan does not resolve.
     "logs/task_reflections.jsonl",
+    # Outside the data root, which is all the scan follows: ``ready_copy._ready_home`` builds it under the copies' root.
+    "subagent_worktrees/copies.noindex/.ready/*",
     # Live writers the scan cannot root: ``knowledge_versions.claim_record_path`` and ``_held_version_path`` build
     # ``shelf.parent / "knowledge_note_records" | "knowledge_held_versions"`` from the shelf they are handed. Every
     # writing call site hands them the global shelf: ``prepare_claim_write`` takes a record path only for
@@ -1075,11 +1120,13 @@ def test_a_fabricated_inventory_row_is_caught_as_stale():
     """
     text = DOC.read_text(encoding="utf-8")
     fabricated = "state/does_not_exist.json"
+    sibling = "state/skills/desktop_agents/does_not_exist.sqlite"
     mutant = text + (
         f"\n| `{fabricated}` | fabricated writer | none | none | none |\n"
+        f"| `{sibling}` | `skills/desktop_agents/lib/store.py` | none | [record] | none |\n"
     )
     paths, scan = scan_data_paths(), _actor_sources()
-    assert _inventory_stale_rows(mutant, paths, scan) - STALE_ROW_EXEMPTIONS == {fabricated}
+    assert _inventory_stale_rows(mutant, paths, scan) - STALE_ROW_EXEMPTIONS == {fabricated, sibling}
     # ... and the honest document adds nothing beyond its audited exemption.
     assert not _inventory_stale_rows(text, paths, scan) - STALE_ROW_EXEMPTIONS
 
@@ -1435,6 +1482,7 @@ def test_wait_and_pause_source_prefixes_have_lifetime_rows():
 # Structural descendants already described by their container row, not arbitrary files.
 _STORE_CONTAINER_GLOBS = {
     "delegated_readonly_inputs/*": "delegated_readonly_inputs",
+    "previous_versions/*": "previous_versions/*-**",
     "working": "working/working_checkpoint-a*.json",
     "working/*.json": "working/working_checkpoint-a*.json",
 }

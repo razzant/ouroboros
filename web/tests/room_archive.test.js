@@ -7,7 +7,10 @@ import { archiveDoor, archiveOffered, openRoomArchive } from '../modules/room_ar
 import { createHistoryControls } from '../modules/chat_render_batch.js';
 import { applyPayload, currentPayload, CODE_PREFIX } from '../modules/i18n.js';
 import { domDouble } from './dom_double.js';
+import { shellStack } from './helpers/shell_stack.js';
 import { sharedClose, wayOut } from './helpers/way_out.js';
+import { openConfirmDialog } from '../modules/confirm_dialog.js';
+import { confirmAndSendRestart } from '../modules/chat_activity.js';
 
 const refusal = (fields = { project_registry: 'unavailable' }) => Object.assign(new Error('refused'), {
     status: 503, body: { messages: [], error: 'history_source_unavailable', reason_code: 'history_source_unavailable', ...fields },
@@ -240,6 +243,51 @@ test('a readable list again says so, and closing hands Main back to its own hist
     assert.equal(r.handle.closed, true);
     assert.equal(r.doc.body.children.includes(r.dialog), false, 'closing removes the reader');
     assert.equal(r.restored(), 1);
+});
+
+test('the reader is one layer over the page: Back closes it and hands Main back, and navigation leaves no layer', async (t) => {
+    const layers = shellStack(t);
+    const r = reader(t, [{ state: 'not_needed' }]);
+    await settle();
+    assert.deepEqual([layers.size(), layers.get(layers.top())?.el === r.dialog], [1, true]);
+    layers.back('host-back');
+    assert.deepEqual([r.handle.closed, r.restored(), layers.size()], [true, 1, 0]);
+    const again = openRoomArchive({ doc: r.doc, read: () => new Promise(() => {}) });
+    assert.equal(layers.size(), 1);
+    again.close({ restoreFocus: false });
+    assert.equal(layers.size(), 0);
+});
+
+test('navigation closes an archive hosting a delayed Restart question, releases both layers and returns no focus to Main', async (t) => {
+    const layers = shellStack(t);
+    const { doc, el } = domDouble({ parseHtml: true });
+    const previousDocument = globalThis.document;
+    globalThis.document = doc;
+    t.after(() => { globalThis.document = previousDocument; });
+    const edge = el('button');
+    doc.body.append(edge);
+    const door = archiveDoor({ open: (args) => openRoomArchive({ ...args, read: async () => ({ state: 'not_needed' }) }) });
+    t.after(door.dispose);
+    door.offer(edge, refusal());
+    let census;
+    const restart = confirmAndSendRestart({ openConfirmDialog,
+        readActivities: () => new Promise((resolve) => { census = resolve; }), ws: { send() { assert.fail('no confirmation was submitted'); } } });
+    edge.nextElementSibling.click();
+    const archive = doc.body.querySelector('.room-archive');
+    const panel = archive.querySelector('.document-reader-panel');
+    const region = archive.querySelector('.document-reader-body');
+    let focused = 0;
+    t.mock.method(region, 'focus', () => { focused += 1; });
+    t.mock.method(edge.nextElementSibling, 'focus', () => { focused += 1; });
+    census([]);
+    await settle();
+    const question = archive.querySelector('.confirm-dialog');
+    assert.deepEqual([Boolean(question), layers.size(), panel.inert], [true, 2, true]);
+    door.close();   // chat.closeTransient on a notification jump: no dialog.close() and no close event
+    assert.equal(await restart, 'cancelled');
+    assert.deepEqual([archive.isConnected, question.isConnected, panel.inert, layers.size(), focused], [false, false, false, 0, 0]);
+    assert.equal(archive.listenerCount(), 0);
+    assert.equal(doc.listeners.get('keydown')?.size ?? 0, 0);
 });
 
 test('closing while a read is in flight drops its answer', async (t) => {

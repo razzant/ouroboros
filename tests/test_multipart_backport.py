@@ -33,11 +33,7 @@ from starlette.testclient import TestClient
 import ouroboros
 from ouroboros import starlette_backport
 from tests._starlette_forms import _BOUNDARY, _FORM, _form, backport_bindings
-
-if sys.version_info >= (3, 11):
-    import tomllib
-else:
-    import tomli as tomllib
+from tests._wheel_layout import wheel_payload
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 OLD_MULTIPART = python_multipart.__version__ == starlette_backport._MULTIPART_VERSION  # what this process loaded
@@ -241,7 +237,6 @@ def test_python_multipart_license_and_notice_ship_with_the_backport():
     package = REPO / "ouroboros"
     digest = hashlib.sha256((package / "python-multipart-LICENSE").read_bytes()).hexdigest()
     assert digest == "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
-    setuptools = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["setuptools"]
-    assert "python-multipart-LICENSE" in setuptools["package-data"]["ouroboros"]
+    assert "ouroboros/python-multipart-LICENSE" in wheel_payload()
     assert (package / "multipart_backport.py").read_text(encoding="utf-8").startswith(
         "# Copyright 2012, Andrew Dunham\n")

@@ -88,6 +88,10 @@ def test_a_copy_whose_only_save_was_written_is_not_handed_on(tmp_path, monkeypat
     transfer_checking_copy(root, TASK, operation, "op-next")  # kept on its own receipt
     monkeypatch.setattr(rc, "_git_delta", _boom)
     _custody(monkeypatch, settled=[area])
+    from ouroboros import delegate_custody_current as current
+
+    for run in current.task_snapshot(root, TASK)["runs"].values():
+        run.request_event["operation_id"] = "op-next"
     with monkeypatch.context() as stopped:
         _half_removed(stopped, area)
         assert _held(rp.prune_review_checkouts(root, set(), now=time.time() + LATER)) == ["removal_failed"]

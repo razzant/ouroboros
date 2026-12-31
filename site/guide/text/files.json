@@ -1,0 +1,90 @@
+{
+  "id": "files",
+  "name": ["Файлы и изображения", "Files and images"],
+  "sub": [
+    "Отправка вложений в чат, скачивание результатов и работа с папками.",
+    "Attaching files to messages, downloading results and managing folders."
+  ],
+  "min": 3,
+  "what": [
+    "Работа с файлами в Ouroboros — это вложения в чате и проводник на странице `Files`. Вы отправляете в сообщениях изображения, таблицы и документы, скачиваете результаты задач и правите файлы в папках.",
+    "Working with files in Ouroboros covers chat attachments and the `Files` page. You send images, spreadsheets and documents in chat, download task results and edit files in your folders."
+  ],
+  "need": [],
+  "when": [
+    [
+      "Нужно показать Ouroboros скриншот, таблицу, документ или медиафайл.",
+      "You want to send a screenshot, spreadsheet, PDF or media file."
+    ],
+    ["Нужно скачать файл, созданный во время задачи.", "You need to download a file created by a task."],
+    [
+      "Вы хотите открыть, отредактировать или удалить файл в папке на компьютере.",
+      "You want to browse, edit or delete files on your computer."
+    ]
+  ],
+  "steps": [
+    {
+      "t": ["Прикрепите файлы к сообщению", "Attach files to a message"],
+      "p": [
+        "Перетащите файлы в окно чата, вставьте снимок экрана (`Cmd+V` или `Ctrl+V`) или нажмите `+` → `Attach file`. Файлы загрузятся, когда вы нажмёте `Send`.",
+        "Drag files onto the chat, paste a screenshot (`Cmd+V` or `Ctrl+V`) or click `+` → `Attach file`. Files upload when you click `Send`."
+      ]
+    },
+    {
+      "t": ["Откройте готовый файл из ответа", "Receive a finished file in chat"],
+      "p": [
+        "Созданные во время задачи файлы появляются на её карточке в блоке `Files`, а папки можно скачать архивом `.zip`. Нажмите на строку, чтобы начать скачивание.",
+        "Files created by a task appear under `Files` on its card, and folders are offered as a `.zip` archive. Click a row to download it."
+      ]
+    },
+    {
+      "t": ["Работайте с папками в `Files`", "Browse and edit on `Files`"],
+      "p": [
+        "Откройте `Files` в боковой панели: по умолчанию там вся ваша домашняя папка. Файлы можно загружать перетаскиванием, создавать кнопками `+ File` и `+ Folder`, править, скачивать и удалять.",
+        "Open `Files` in the sidebar: by default it shows your whole home folder. You can drag files in, create items with `+ File` and `+ Folder`, and edit, download or delete them."
+      ]
+    }
+  ],
+  "know": [
+    [
+      "Перетаскивание в чат прикрепляет файл к следующему сообщению, а перетаскивание на страницу `Files` сразу загружает его в папку.",
+      "Dropping a file onto chat attaches it only to the next message, while dropping onto `Files` uploads it straight into the folder."
+    ],
+    [
+      "Удаление папки на странице `Files` стирает её вместе со всем содержимым навсегда, без корзины.",
+      "Deleting a folder on `Files` permanently removes the folder and everything inside it."
+    ],
+    [
+      "В узком окне переход назад из редактора не сбрасывает черновик, пока вы не вернётесь к правкам и не сохраните их.",
+      "In a narrow window, going back from an edited file keeps your draft until you return and save."
+    ],
+    [
+      "В `Files` файл можно скопировать или перенести: нажмите на него правой кнопкой мыши, выберите `Copy` или `Move`, затем `Paste` в нужной папке.",
+      "On `Files` you can copy or move a file: right-click it, choose `Copy` or `Move`, then `Paste` in the folder you need."
+    ]
+  ],
+  "fix": [
+    {
+      "q": ["Вложение в чате не открывается и не скачивается", "An attachment in chat cannot be opened"],
+      "a": [
+        "Файл превысил допустимый размер или не скачался. Отправьте файл поменьше или положите его в папку через страницу `Files`.",
+        "The file was too large or failed to download. Send a smaller file, or place it in a folder through `Files`."
+      ]
+    },
+    {
+      "q": [
+        "На странице `Files` появилось предупреждение об изменении файла",
+        "`Files` warns that the file changed while I was away"
+      ],
+      "a": [
+        "Пока вас не было на странице, файл успел обновиться, и `Save` заменит те правки. Нажмите `Discard` и откройте его заново. Если вы не уходили со страницы `Files`, `Save` перезаписывает изменения без предупреждения.",
+        "The file changed while you were away, and `Save` would replace those edits. Click `Discard` and reopen the file. While `Files` stays open, `Save` overwrites without asking."
+      ]
+    }
+  ],
+  "rel": ["project", "work", "ex-report", "voice"],
+  "keys": [
+    "аттачи, фото, медиа, менеджер файлов, дерево каталогов, импорт, экспорт, блокнот, каталог",
+    "assets, pictures, photos, explorer, directory tree, import, export, editor, file browser"
+  ]
+}

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import preflight_runner as pr
+from ouroboros import preflight_inventory, preflight_runner as pr, test_selection
 from ouroboros.commit_admission import (
     capture_preflight_test_subject, preflight_test_proof_matches,
     run_tests_preflight_with_proof,
@@ -27,6 +27,7 @@ def proof_env(monkeypatch):
     monkeypatch.setenv("OURO_TEST_WORKER_BUDGET", "3")  # nested slots: the workers case compares two real workers with three
     monkeypatch.delenv("OUROBOROS_PREFLIGHT_TIMEOUT_SEC", raising=False)
     monkeypatch.delenv("OUROBOROS_PREFLIGHT_SERIAL", raising=False)
+    monkeypatch.setattr(test_selection, "FLOOR_TESTS", {"tests/test_candidate.py": "the candidate's own suite"})
 
 
 def _suite(repo):
@@ -38,6 +39,12 @@ def _suite(repo):
         "@pytest.mark.serial('exclusive')\ndef test_serial():\n    test_parallel()\n"
     )
     (repo / "candidate.txt").write_text("tested")
+
+
+def stub_inventory(monkeypatch):
+    """A stubbed lane writes no journal of its own, and a selected run is held to one."""
+    ran = ["tests/test_candidate.py::test_parallel"]
+    monkeypatch.setattr(preflight_inventory, "read_inventory", lambda root, label: ({"expected": ran, "executed": ran}, ""))
 
 
 def _proof_events(root):
@@ -301,8 +308,8 @@ def test_workload_that_reads_head_runs_again_after_commit(candidate, physical_pa
     kwargs["phase"] = "post_commit"
     error = pr.run_hermetic_pytest(repo, **kwargs)
     assert error and "test_committed_content" in error
-    # Fail-fast: the fresh default parallel pass fails before the serial pass.
-    assert len(physical_passes) == (2 if custom else 3)
+    # Both fresh passes, then the red once more alone; the commit before has no such module to ask.
+    assert len(physical_passes) == (2 if custom else 2 + 3)
     assert candidate._preflight_test_proof is None
 
 
@@ -328,11 +335,12 @@ def test_nonproof_outcomes_never_mint_a_receipt(candidate, monkeypatch, outcome)
             web.mkdir(parents=True)
             (web / "test.test.js").write_text("// test\n")
             monkeypatch.setattr(pr, "run_node_tests", lambda *a: None)
-    from tests._shared import retire_synthetic_gate_hold
+    from tests._shared import _retain_gate_source, retire_synthetic_gate_hold
     from tests.test_preflight_runner import _pin_preflight_root
+    from ouroboros.test_environment import owned_process_temp
 
-    temp_root = (ctx.drive_root.parent / "preflight-root").resolve()
-    temp_root.mkdir()
+    temp_root = (owned_process_temp() or ctx.drive_root.parent / "preflight-root").resolve()
+    temp_root.mkdir(exist_ok=True)
     _pin_preflight_root(monkeypatch, temp_root)
     try:
         result = pr.run_hermetic_pytest(ctx.repo_dir, ctx=ctx)
@@ -343,7 +351,11 @@ def test_nonproof_outcomes_never_mint_a_receipt(candidate, monkeypatch, outcome)
         elif outcome != "node_missing":
             assert result
     finally:
-        retire_synthetic_gate_hold(candidate.repo_dir, temp_root, "live descendant")  # the stubbed lane proved no process
+        try:
+            if outcome == "containment":
+                retire_synthetic_gate_hold(candidate.repo_dir, temp_root, "live descendant")
+        finally:
+            _retain_gate_source(ctx.drive_root.parent, temp_root)
 
 
 @pytest.mark.parametrize("change", ["tree", "index", "head", "args", "env", "python", "workers", "serial", "timeout"])
@@ -448,9 +460,10 @@ def test_managed_telemetry_uses_the_tested_tree_even_after_a_live_edit(tmp_path,
 
     monkeypatch.setattr(pr, "_execute_pytest_pass", changed_source)
     monkeypatch.setattr(pr, "observed_worker_ids", lambda *a: {"gw0", "gw1"})
+    stub_inventory(monkeypatch)
     assert run_tests_preflight_with_proof(ctx, runner=_run_review_preflight_tests) is None
     assert update_merge.read_update_tx()["tests_evidence"]["tree"] == tested.tree
-    assert not preflight_test_proof_matches(ctx, repo)
+    assert not preflight_test_proof_matches(ctx, repo, require_full=False)
 
 
 def test_postcommit_baseline_runs_before_reuse(candidate, monkeypatch):
@@ -500,7 +513,7 @@ def test_managed_head_sensitive_failure_rolls_back_and_preserves_commit(tmp_path
     error = git._managed_post_commit_tests_gate(ctx, "resolved candidate", 0, True, warning, tx)
     assert error and "rolled back" in error
     assert "test_committed_resolution" in warning[0]
-    assert len(physical_passes) == 3 and ctx._preflight_test_proof is None
+    assert len(physical_passes) == 2 + 3 and ctx._preflight_test_proof is None
     assert _git(repo, "rev-parse", "HEAD").stdout.strip() == tx["pre_update_sha"]
     assert (repo / "a.txt").read_text() == "base\n"
     assert not _git(repo, "status", "--porcelain").stdout.strip()

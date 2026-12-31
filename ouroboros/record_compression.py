@@ -9,9 +9,10 @@ also requiring a task proven over. Compression preserves its age. Three planes (
   terminal record, a negative live probe, no lineage process; this child holds no queue, so its probe is
   the queue snapshot's, ``task_has_live_queue_ownership``), ``task_results/artifacts/<task>/delegated_runs/
   */evidence*/**``, ``.../source_handles/{test-evidence,tool_results,delegated_activity}/**`` (write-once by
-  digest: a reader's ref keeps its path, size and sha256) and a live call's ``conversation-wire.jsonl``,
-  its row read again right before each replace; a terminal task not proven over yet waits and is asked
-  again on later passes;
+  digest: a reader's ref keeps its path, size and sha256), a live call's ``conversation-wire.jsonl`` and what a
+  work's end saved of its folder and of a helper's memory (``_SAVED``, at the top and in ``captures/<id>/``; the
+  writers compress it themselves, so one found plain is older than that or was refused then), its row read
+  again right before each replace; a terminal task not proven over yet waits and is asked again on later passes;
 - ``seats``: reviewer seat homes ``review_checking_prune.finished_seat_homes`` offers ``in_place`` (copy gone,
   task proven over the same way; a home another home's copy still names is kept from removal, never from this
   job: its receipt is read by the same paths and bytes): their ``evidence*`` and ``.test-evidence`` folders,
@@ -34,32 +35,37 @@ also requiring a task proven over. Compression preserves its age. Three planes (
   number of names no newer than the witness, as after a clock step back: that chain). They wait for the
   next start too.
 
+A test run that still goes writes into its folder, and one somebody started in a kept copy is no process of the
+task: such a folder is passed by (``safe_test_supervisor.launcher_lives``), and its task or home waits like one not over.
+
 Never ``area``/``area.noindex`` or a ``.git`` path; every file passes the one floor
 (``artifact_storage.compression_outcome``). The job reaps only its own interrupted siblings
-(``artifact_storage.is_compression_sibling``) in the folders it walks (under the seat lock in a home;
+(``artifact_storage.is_compression_sibling``) in the folders it walks (under the task's custody or a home's seat lock;
 ``temp_sweep`` never enters ``state/review_checkouts`` or ``archive/``); any other atomic-signature name
 is neither a candidate nor reaped. A folder it cannot list is counted (``unreadable``), never taken for empty.
 ``in_scope`` names the evidence and seat places to read-only lineage staging, which streams uncompressed
 records where compression is supported; that staging copies task drives and artifact folders, never ``archive/``.
 
-Pacing: at most ``FILES_PER_RUN`` files read a run (a file ``artifact_storage.UNREAD_SKIPS`` keeps costs none), a stop
-check between files, the cursor durable in the job row; a run reads and rewrites at the utility disk tier (its own
-thread, its ``ditto``). The first pass walks every task folder and seat home (the backlog); later passes look at the
-rows written terminal since the counter the last one covered, the seat homes changed since it looked and what still
-waits for its task (a task written again, or a home changed, is walked from its start). ``COVERAGE`` names the scope
-and floor a position was earned under: a row from another one, done or stopped partway, walks every task folder and
-seat home again from its first, since no terminal write will name an old task and a record the floor kept is not asked
-again; what it already compressed costs one stat, and what the floor reads before it refuses (an incompressible file's
-first block, a whole file on a Windows volume without NTFS compression) is read once more. The log plane walks once a
-server generation, after the other two: the row's ``generation`` is the ``startup_recovery`` generation its walk ended
-under, ``witness`` what it listed then. Due while a pass is unfinished, new terminal writes arrived, the server
-generation is another, the coverage differs or another platform's ``unsupported`` is on the row, never by elapsed time
-or a rotation; Linux, Docker and Colab record ``unsupported`` once. Totals are kept per plane and are the job's own
-record: the Storage count stays the ground truth.
+Pacing: at most ``FILES_PER_RUN`` files and ``BYTES_PER_RUN`` bytes read a run, asked between files (a file
+``artifact_storage.UNREAD_SKIPS`` keeps costs none), since the other jobs of the lane wait meanwhile, and the next
+look goes on; a stop check between files, the cursor durable in the job row; a run reads and rewrites at the utility
+disk tier (its own thread). The first pass walks every task folder and seat home (the backlog); later passes look at
+the rows written terminal since the counter the last one covered, the seat homes changed since it looked and what
+still waits, for its task, for a test run or for room (a task written again, or a home changed, is walked from its
+start). ``COVERAGE`` names the scope and floor a position was earned under: a row from another one, done or stopped
+partway, walks every task folder and seat home again from its first, since no terminal write will name an old task and
+a record the floor kept is not asked again; what it already compressed costs one stat, and what the floor reads before
+it refuses (an incompressible file's first block, a whole file on a Windows volume without NTFS compression) is read
+once more. The log plane walks once a server generation, after the other two: the row's ``generation`` is the
+``startup_recovery`` generation its walk ended under, ``witness`` what it listed then. Due while a pass is unfinished,
+new terminal writes arrived, the server generation is another, the coverage differs or another platform's
+``unsupported`` is on the row, never by elapsed time or a rotation; Linux, Docker and Colab record ``unsupported``
+once. Totals are kept per plane and are the job's own record: the Storage count stays the ground truth.
 """
 from __future__ import annotations
 
 import bisect
+import contextlib
 import os
 import pathlib
 import re
@@ -73,12 +79,14 @@ from ouroboros.temp_sweep import is_atomic_temp
 
 JOB = "record_compression"
 # The scope and floor a position was earned under: 2 added retained sources to the evidence plane; 3 asks a
-# once-cloned record whether a clone still lives, where the mark alone had kept it for good (both planes).
-COVERAGE = 3
+# once-cloned record whether a clone still lives, where the mark alone had kept it for good (both planes); 4 adds
+# what a work's end saved, and compresses files over 512 MiB, which the tool used before left plain (both planes).
+COVERAGE = 4
 # Task evidence (in the Task results place), reviewer seat homes (in App state), closed log segments (in Archives).
 PLANES = ("evidence", "seats", "logs")
 _WAITING = PLANES[:2]  # the planes whose records wait for their task by name; a log segment waits for no task
 FILES_PER_RUN = 2_000  # files one run reads (and mostly rewrites): the rest waits a run
+BYTES_PER_RUN = 1 << 30  # and their bytes (its last file may pass it): a helper's capture waits in the same lane
 _SEATS = pathlib.Path("state") / "review_checkouts" / "seats"
 _SEGMENT = re.compile(r"(.+)_\d{8}T\d{6}(?:_\d+)?\.jsonl")  # the rotator's name; its chain is the part before the stamp
 
@@ -154,6 +162,7 @@ def _settled(root: pathlib.Path, task_ids: List[str]) -> Dict[str, bool]:
 
 WIRE_JOURNAL = "conversation-wire.jsonl"  # a live call's wire evidence (``live_conversation.WireJournal``)
 _SOURCE_RECORDS = ("test-evidence", "tool_results", "delegated_activity")  # of ``source_handles``; never working material
+_SAVED = ("workspace.patch", "memory_export.json")  # what a work's end saves; a later save lies in ``captures/<id>/``
 
 
 def _evidence_part(parts: Tuple[str, ...], directory: bool) -> bool:
@@ -166,14 +175,29 @@ def _evidence_part(parts: Tuple[str, ...], directory: bool) -> bool:
     return bool(depth) and (len(parts) < depth or named()) and (directory or len(parts) > depth)
 
 
+def _task_part(parts: Tuple[str, ...], directory: bool) -> bool:
+    """What the evidence plane walks of a task folder: its evidence and its ``_SAVED``."""
+    if parts[0] == "captures":
+        return len(parts) < 3 if directory else len(parts) == 3 and parts[2] in _SAVED
+    return _evidence_part(parts, directory) or (not directory and len(parts) == 1 and parts[0] in _SAVED)
+
+
 def _has_evidence(base: pathlib.Path) -> bool:
-    """A task folder holding evidence (one stat a place): only such a task is worth its proof. One
+    """A task folder holding evidence (one stat a place): only such a task is worth its proof, and a saved
+    file that this stat already shows small or compressed is no reason for one. A folder
     that cannot be looked into stays a candidate: the walk then counts it ``unreadable`` and goes on."""
-    for path, kind in ((base / "delegated_runs", stat.S_ISDIR),
-                       *((base / "source_handles" / name, stat.S_ISDIR) for name in _SOURCE_RECORDS),
-                       (base / WIRE_JOURNAL, stat.S_ISREG)):
+    def plain(info: os.stat_result) -> bool:
+        return info.st_size >= artifact_storage.FLOOR_BYTES and not artifact_storage.is_compressed(info)
+
+    def folder(info: os.stat_result) -> bool:
+        return stat.S_ISDIR(info.st_mode)
+
+    for path, worth in (*((base / name, plain) for name in _SAVED),
+                        (base / WIRE_JOURNAL, lambda info: stat.S_ISREG(info.st_mode)),
+                        *((base / name, folder) for name in ("captures", "delegated_runs")),
+                        *((base / "source_handles" / name, folder) for name in _SOURCE_RECORDS)):
         try:
-            if kind(os.stat(path).st_mode):
+            if worth(os.stat(path)):
                 return True
         except (FileNotFoundError, NotADirectoryError):
             continue
@@ -193,7 +217,9 @@ def in_scope(root: Any, path: Any) -> bool:
     whatever its size, name, task state or today's floor, so a small live record that grows is one. Read-only lineage
     staging streams one not yet compressed: an APFS clone leaves it ``shared`` while the clone lives, and for good
     where the system cannot count clones (``artifact_storage._clone_lives``).
-    A log segment is no such place: that staging copies only what ``tool_access.lineage_read_roots`` names. A path
+    A log segment is no such place: that staging copies only what ``tool_access.lineage_read_roots`` names. Nor is
+    ``_SAVED``: its writers compress it, and one an earlier version left plain can take gigabytes, which a stream would
+    ask of every start of a helper; a clone asks for nothing, and a pass that meets it alive leaves that one file. A path
     that cannot be resolved answers True: not knowing is no licence to share blocks, and a stream costs only time."""
     try:
         path, root = pathlib.Path(path).resolve(), pathlib.Path(root).resolve()
@@ -215,19 +241,26 @@ def _linked(entry: os.DirEntry) -> bool:
 
 
 def _files(base: pathlib.Path, wanted: Callable[[Tuple[str, ...], bool], bool], after: Tuple[str, ...],
-           counts: Dict[str, int]) -> Iterator[Tuple[Tuple[str, ...], os.DirEntry]]:
+           counts: Dict[str, int], serial: Optional[Callable[[], Any]] = None) -> Iterator[Tuple[Tuple[str, ...], Optional[os.DirEntry]]]:
     """Regular files under BASE that WANTED keeps, in the order of their parts (siblings by name, a folder
     in its place among them), strictly after AFTER; never through a link, never into ``.git``. This job's
-    own interrupted sibling is reaped, any other atomic-signature name passed by, and a folder that cannot
-    be listed is counted (COUNTS ``reaped``, ``unreadable``), never taken for empty."""
-    def walk(directory: str, parts: Tuple[str, ...]) -> Iterator[Tuple[Tuple[str, ...], os.DirEntry]]:
+    own interrupted sibling is reaped under SERIAL (whoever holds that lock may be writing it), any other
+    atomic-signature name passed by, and a folder that cannot be listed is counted (COUNTS ``reaped``,
+    ``unreadable``), never taken for empty. The folder of a test run that still goes comes with None for its files."""
+    from ouroboros.safe_test_supervisor import launcher_lives
+
+    def walk(directory: str, parts: Tuple[str, ...]) -> Iterator[Tuple[Tuple[str, ...], Optional[os.DirEntry]]]:
         try:
             with os.scandir(directory) as listing:
                 entries = sorted(listing, key=lambda entry: entry.name)
+            runs_on = any(entry.name == "owner.json" for entry in entries) and launcher_lives(directory)
         except (FileNotFoundError, NotADirectoryError):
             return
         except OSError:
             counts["unreadable"] += 1
+            return
+        if runs_on:
+            yield parts, None
             return
         for entry in entries:
             here = (*parts, entry.name)
@@ -237,10 +270,15 @@ def _files(base: pathlib.Path, wanted: Callable[[Tuple[str, ...], bool], bool], 
                 if entry.is_dir(follow_symlinks=False):
                     if wanted(here, True) and (here >= after or after[:len(here)] == here):
                         yield from walk(entry.path, here)
-                elif entry.is_file(follow_symlinks=False) and wanted(here, False):
-                    if artifact_storage.is_compression_sibling(entry.name):  # this job's interrupted sibling
-                        os.unlink(entry.path)
-                        counts["reaped"] += 1
+                elif entry.is_file(follow_symlinks=False):
+                    original = artifact_storage.compression_sibling_of(entry.name)
+                    if not wanted(here, False) and not (original and wanted((*parts, original), False)):
+                        continue
+                    if original:
+                        with (serial() if serial is not None else contextlib.nullcontext(True)) as held:
+                            if held:
+                                os.unlink(entry.path)
+                                counts["reaped"] += 1
                     elif not is_atomic_temp(entry.name) and here > after:
                         yield here, entry
             except OSError:
@@ -253,7 +291,7 @@ class _Run:
 
     def __init__(self, root: pathlib.Path, row: Dict[str, Any], should_stop: Callable[[], bool]) -> None:
         self.root, self.row, self.should_stop = root, row, should_stop
-        self.left = FILES_PER_RUN
+        self.left, self.bytes_left = FILES_PER_RUN, BYTES_PER_RUN
         self.resume: Dict[str, Any] = dict(row.get("cursor") or {})
         self.cursor: Optional[Dict[str, Any]] = None
         self.census = False  # whether this run read the evidence census (its position may move)
@@ -278,17 +316,24 @@ class _Run:
         """Compress KEY's files under BASE; False once the run must stop (its budget or a stop)."""
         resume, tally = self.resume, self.planes[plane]
         after = tuple(resume.get("path") or ()) if (resume.get("plane"), resume.get("key")) == (plane, key) else ()
-        for parts, entry in _files(base, wanted, after, self.counts):
-            if self.should_stop() or self.left <= 0:
+        for parts, entry in _files(base, wanted, after, self.counts, serial):
+            if entry is None:
+                self.waiting[plane].add(key)
+                continue
+            if self.should_stop() or self.left <= 0 or self.bytes_left <= 0:
                 return False
             try:
                 before = entry.stat(follow_symlinks=False)
             except OSError:
                 continue  # gone since the listing
             path = pathlib.Path(entry.path)
-            outcome = artifact_storage.compression_outcome(path, owned=owned, background=True, serial=serial)
+            outcome = artifact_storage.compression_outcome(path, owned=owned, serial=serial)
             if outcome not in artifact_storage.UNREAD_SKIPS:
                 self.left -= 1
+                self.bytes_left -= (artifact_storage.FLOOR_BYTES if outcome in artifact_storage.FIRST_BLOCK_SKIPS
+                                    else before.st_size)
+            if outcome == "low_space" and plane in self.waiting:
+                self.waiting[plane].add(key)  # the largest files: worth most once there is room, and nothing else recalls them
             if outcome == "compressed":
                 tally["compressed"] += 1
                 blocks = getattr(before, "st_blocks", None)
@@ -323,7 +368,8 @@ class _Run:
             from ouroboros.task_store import terminal_writes_since
 
             written = terminal_writes_since(self.root, self.row["counter"])  # the owed begin where it stopped
-            names = list(dict.fromkeys([*((self.row.get("owed") or {}).get("evidence") or ()), *sorted(waiting), *written]))
+            asked = () if resume else sorted(waiting)  # once a pass: a full disk's files would else be asked for ever
+            names = list(dict.fromkeys([*((self.row.get("owed") or {}).get("evidence") or ()), *asked, *written]))
             if resume.get("plane") == "evidence" and resume.get("key") in written:
                 resume["path"] = []  # written terminal again since its cursor: walked from its start
         settled = _settled(self.root, names)
@@ -335,8 +381,9 @@ class _Run:
             if not self.proven_over(task_id):  # terminal, a process may still write: asked again on a later pass
                 waiting.add(task_id)
                 continue
-            waiting.discard(task_id)
-            if not self.files("evidence", task_id, base, _evidence_part,  # serial: the owner's release (payload_release)
+            if not (resume.get("key") == task_id and resume.get("path")):  # a walk that goes on keeps what made it wait
+                waiting.discard(task_id)
+            if not self.files("evidence", task_id, base, _task_part,  # serial: the owner's release (payload_release)
                               owned=lambda task_id=task_id: _settled(self.root, [task_id])[task_id],
                               serial=lambda task_id=task_id: task_custody_lock(self.root, task_id, timeout_sec=0)):
                 return names[index:]
@@ -361,7 +408,8 @@ class _Run:
                         continue
         except FileNotFoundError:
             pass
-        wanted = set((self.row.get("owed") or {}).get("seats") or ()) | waiting
+        asked = set() if self.resume.get("plane") in ("seats", "logs") else waiting  # once a pass, as in ``evidence``
+        wanted = set((self.row.get("owed") or {}).get("seats") or ()) | asked
         wanted = (set(present) if since is None else wanted | {name for name, at in present.items() if at >= since}) & set(present)
         resume = self.resume  # the backlog resumes by name; a later pass owes its rest by name
         start = resume.get("key") if resume.get("plane") == "seats" and since is None else None
@@ -375,7 +423,8 @@ class _Run:
         for index, name in enumerate(names):
             if self.should_stop():
                 return names[index:]
-            waiting.discard(name)
+            if not (resume.get("plane") == "seats" and resume.get("key") == name and resume.get("path")):
+                waiting.discard(name)
             if verdicts.get(name) == "in_use":
                 waiting.add(name)
             if verdicts.get(name) != "offer":
@@ -443,7 +492,7 @@ def _added(total: Dict[str, Any], run: Dict[str, Any]) -> Dict[str, Any]:
 
 def run(root: Any, should_stop: Callable[[], bool]) -> Dict[str, Any]:
     """One paced run (module docstring) at the utility disk tier, dataless files never read: this thread's
-    policy alone (``storage.utility_io``), put back after, and each ``ditto`` through ``taskpolicy``."""
+    policy alone (``storage.utility_io``), put back after."""
     from ouroboros.storage import utility_io
 
     root = pathlib.Path(root)

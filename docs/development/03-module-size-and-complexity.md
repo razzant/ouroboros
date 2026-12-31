@@ -1,86 +1,129 @@
-# Module Size & Complexity
+# Module Size & Complexity, stores, shortened views
 
-This chapter owns the deterministic size gates and their debt manifest, paydown by
-simplifying in place, and the reading-cost invariants reviewers check against: hot-reader
-projections, the source-complete decision pipeline, continuation authority, live-only
-notifications, UI disposers and embedded-surface geometry. Each rule bounds reading cost
-and names its enforcement or its absence.
+Read this when you come near a size limit, split a module or change how a fact reaches its readers. It says what a frequent read may cost, what a shortened view can prove, how one task continues another, and what a hidden room or widget may keep doing. Most rules name the test or the checklist item that enforces them, or say that nothing does.
 
-P7 makes context fit a maintenance constraint, not an aesthetic rule. Runtime Python (`devtools/` included) and first-party `web/**/*.js` (vendored/minified excluded) target ~1000 lines. These module and function size limits exclude `tests/`; `devtools/` and the entrypoints in `FUNCTION_COUNT_EXCLUDED_FILES` also sit outside the function cap. `ouroboros/size_ratchet_manifest.py` holds Python and JS debt: 1600 lines per module (`GIANT_PATHS`), 200,000 UTF-8/LF bytes (`BYTE_DEBT`, shrink-only), 1001–1500 lines (`BAND_PATHS`; a touched 1001–1600-line module owes a reason, replaceable, never dropped) and 300 lines per non-grandfathered runtime Python function (`FUNCTION_DEBT`). Stale or newly oversized entries fail; regenerate with `scripts/regenerate_size_ratchet.py` (ARCHITECTURE §6 "Review stack"). Methods over 150 lines or eight parameters signal decomposition without gating (CHECKLISTS item 11(c); BIBLE P7); repo-wide function totals have no ceiling, so decomposition is never penalized.
+### Size limits
 
-Enforcement: CI's `size_ratchet` lane (ARCHITECTURE §8) checks a post-merge window's base; manual/tag runs read HEAD's parent (for a merge, only its own changes), so local qualification names the contribution base. Default local lanes skip it, readiness/health warn, and the diff pulse reports growth (tests' too) and split shape (BIBLE P3; ARCHITECTURE §6 "Commit preflight").
+Modules aim at about 1,000 lines, so that whoever changes one sees its whole responsibility in one reading (BIBLE P7). Every `.py` file counts, and in `web/` every `.js` file, but not folders named `tests`, `assets`, `build` or `dist`, dependencies, caches or, in `web/`, vendored and minified code. Chapters, prompts and the first request have limits of their own (chapter 02, "Size rule").
+
+| Size | What it asks of you |
+|---|---|
+| 1,001–1,500 lines | an entry in `BAND_PATHS`, whether or not your change touches the module |
+| 1,501–1,600 lines | an entry in `BAND_PATHS` once a change touches the module |
+| either of the two, when your change touches the module | a reason in the entry why the module stays whole; it may be replaced but not dropped |
+| more than 1,600 lines (`GIANT_PATHS`) | refused, except in modules listed already |
+| more than 200,000 bytes (`BYTE_DEBT`) | refused, except in modules listed already, whose sizes may only shrink |
+| a Python function of more than 300 lines (`FUNCTION_DEBT`) | refused, except in functions listed already, in `devtools/` and in the entrypoints of `FUNCTION_COUNT_EXCLUDED_FILES` |
+| a function of more than 150 lines or with more than eight parameters | nothing is blocked; ask whether it does too much |
+
+`size_ratchet_manifest.py` holds the lists, and an entry that no longer matches the tree fails the check as a missing one does. `scripts/regenerate_size_ratchet.py` rewrites them, takes a reason with `--band-rationale PATH=TEXT` and refuses new entries in the other three lists: whatever newly passes one of those limits has to become simpler, and no reason or label replaces that. A renamed module counts as new, but a listed function may move to one other file.
+
+The `size_ratchet` lane of CI runs the check after a merge into `ouroboros` and on a release tag, where a failure stops the release. The ordinary local checks only warn. When you run the lane yourself, name the commit your work starts from in `OURO_SIZE_RATCHET_BASE_REF`: without a name that Git can resolve it silently compares the code with the parent of HEAD and skips the size rule.
 
 ### Paying down a size cap
 
-When a change hits a band, hard cap, function gate, byte debt, the size rule of `BIBLE.md`, the prompts or the Body Map, or a chapter's one-read band, pay where the change lives by removing what readers no longer need. In code, leave fewer concepts, branches and state: simplify control/data flow, delete dead code and unused re-exports (a presence-only test is not a consumer), reuse an existing SSOT. In books, `BIBLE.md` or prompts, remove stale descriptions, history, facts owned elsewhere or mechanism detail moved to module docstrings/tests; a chapter past one read splits by subject with its reasons kept. Judge rewording by clarity with every fact, reason and qualifier preserved, never by saved bytes, and never cut what a chapter's H1 introduction tells of its part (the Body Map shows it to every mind) to pay. Extraction is the last resort, valid only for a natural boundary that stays correct far below the cap (own reason to change, explicit contract, real caller, no back-import). Tighter formatting, cap-driven buckets, one-caller passthroughs, or bytes bought by dropping contract-bearing comments, docstrings, messages, tests, reasons or qualifiers are defects (BIBLE P7). When nothing honest fits, record a band reason or request `book-growth`; hard caps, function gates and byte debt admit no new entries. Enforcement: CHECKLISTS item 27 `size_cap_paydown`.
+When a change meets one of these limits, or the size rule for what every request carries, make room by removing what readers no longer need. In code, simplify the control and data flow, delete dead code and re-exports without a caller (a test that only checks their presence is not one), and use the module that already keeps a fact. In texts, remove stale descriptions, history and facts that another place owns. The inside of a mechanism moves from `prompts/SYSTEM.md` or a tool description to the chapter that owns it; what a mind needs to choose or use the tool stays.
+
+Judge a new wording by its clarity, never by the bytes it saves, and do not pay with the opening of a chapter. Tighter formatting, a file made only to hold the overflow, a passthrough with one caller, and bytes won by dropping comments, docstrings, messages, tests, reasons or qualifiers that carry a contract are defects.
+
+**Extracting a module is the last resort,** when nothing is left to simplify, delete or reuse, and right only at a natural boundary: the new module has its own reason to change, an explicit contract, a real caller and no import back into the old one. The owner approved one exception, for old modules that set their values anew at every start: a part taken out of such a module may read these values through a small function that imports the old module when called. Each such part needs its row in `LEAVES` in `tests/test_module_handle_extraction.py`, or nothing checks it (those of `tool_access.py`: `tests/test_tool_access_extraction.py`). Only the owner can allow this for one more old module.
+
+When nothing honest fits, a module of 1,001 to 1,600 lines gets its reason in the list; for the totals of the size rule only the repository owner's label `book-growth` helps. CHECKLISTS item 27 `size_cap_paydown` advises on this.
 
 ### Pragmatic SOLID
 
-Apply SOLID for the body's health (one owner per fact, fewer moving parts):
+- **Single responsibility:** a module has one coherent reason to change and one authority over it.
+- **Open/closed:** extend a stable seam that keeps its contract, and leave unrelated callers alone.
+- **Liskov substitution:** another implementation keeps the behaviour its callers can see.
+- **Interface segregation:** depend only on the capabilities you need.
+- **Dependency inversion:** a policy depends on a small contract that the host owns, never on the details of one provider.
 
-- **SRP — Single Responsibility Principle:** one coherent reason and authority to change.
-- **OCP — Open/Closed Principle:** extend stable, contract-preserving seams without rewriting unrelated callers.
-- **LSP — Liskov Substitution Principle:** preserve caller-visible contract behavior across implementations.
-- **ISP — Interface Segregation Principle:** depend only on needed capabilities.
-- **DIP — Dependency Inversion Principle:** policy depends on small host-owned contracts, never concrete provider details.
-
-No class hierarchy, DI container, framework surface, numeric score or extra review pass follows; diff size, line count and file count alone are never findings (CHECKLISTS item 11(d), review-only).
+None of this asks for a class hierarchy or a framework. The size of a diff alone proves no needless complexity: a finding names the needless piece and the simpler way that keeps the same abilities. Only review checks this (`architecture_fit`).
 
 ### Shared behavior and data-flow changes
 
-Name the authority, fact identity/scope and affected producers/consumers (unchanged consumers whose inputs or assumptions shift included; orphaned producers when removing a reader). Preserve live/recovery semantics at comparable freshness, explaining legitimate differences. Verify falsifiable behavior at real consumer boundaries, not helper outputs or matching field names, and select paths from dependencies, not fixed inventories. Enforcement: review-only (`implicit_contracts`).
+Before you change a fact that several parts share, name who decides it, what identifies it, how far it reaches, and everyone who writes or reads it. That includes readers whose input shifts though you do not touch them, and writers that nobody reads any more. Live and after a recovery the fact must mean the same if both are equally fresh; where they rightly differ, say why. Prove the behaviour where it is used, not by a helper function. Only review checks this (`implicit_contracts`).
 
 ### Invariant: Projection over replay (hot readers of growing stores)
 
-Current-state readers project transition facts instead of replaying history (ARCHITECTURE §10 invariant 10). Write new facts in the transition transaction. Before display, the census snapshots controls/phases in one short transaction per store, outside queue locks; unavailable stays unknown (`tests/test_hot_facts*.py`). Main batches question views and warms lineage by generation, keeping strict per-member gaps if a batch fails (`tests/test_main_decisions_reads.py`). Cost stays flat at rest, one axis at a time: `tests/test_cost_contract.py` pins every boundary and recurring pass as history grows, `tests/test_cost_live_set.py` as the live set grows.
+A page or a prompt that is built again and again must learn what is true now without replaying the past. The transaction that changes a fact therefore also writes it where a reader finds it by address (ARCHITECTURE §10 invariant 10).
 
-- **One stored format:** only imports and history readers decode old shapes; working code reads the current one. Startup imports run once before dependent work, preserve original bytes and reopen only on restored/older writes (never process flags); older imports keep their recorded contracts. History-sized backfills are durable CAS maintenance jobs; passive control readers fall back only for their underived rows, and displays never import (unknown while owed). Unrewritable input adapts at one ingress seam. Retire an import only on owner acceptance naming the lost upgrade, never by age, and changed double readers convert, proven both ways on old data.
-- **Store transactions:** lease the shared core's per-thread connection, capture rows in one aggregate step (`store_capture.py`) and end before decoding, external work or forking. Lifecycle callers quiesce users and call `store.prepare_handoff` before database renames or older-runtime handoffs (name-tier callers hold their name lock) (`tests/test_store_connections.py`, `tests/test_store.py`, WAL/FULL `tests/test_store_journal.py`).
-- **Measure growth:** measure history, object count, nesting, cold caches and contention via `work` receipts (L7) and reader spies, adding no steady-state telemetry writes or history reads. Finished history grows repeating work only through what it reads, and a computation with no reader left on that path leaves it. Unknown is never empty; no universal time limit, benchmark or approval gate applies.
-- **Passive GET:** display/status reads make no steady-state writes, except recall counts (PERSISTENCE) and typed provider facts already fetched, stored through their existing evidence owner; this permits no new network or control-state writes (`usage_store.py::read` may initialize an empty store without pending import; `tests/test_usage_store.py`).
-- **Public projections over growing records:** prompts, rosters, hot columns and gateway reads select explicit public keys for closed pause/stop/refusal and custody records, queue task envelopes and nested evidence such as swarm summaries. No raw spread or downstream blacklist for closed records. Ordinary task-list rows and metadata stay open with named bulk exclusions (ARCHITECTURE §10). Restart carriers (`park_task`) stay outside hot pause records and clear on resume/abandon/terminal writes.
-- **Reuse precedents:** writer seams that also write reader-addressed facts (`dialogue_store.py::append`) or reduce current rows (`delegate_custody_current.py`), bounded tails (`jsonl_tail.py`), transactional summaries (`usage_store.py`, `store.py`), single-step captures (`store_capture.py`), SSE v2 cursors (ARCHITECTURE §3), single tree census (`tree_census.writer_facts`), reuse by source identity, never time (`memory_view.capture_story`, `skill_discovery_reuse.py`), reader-verdict/owing sets (`delegate_custody_current.held_runs`, `task_store.owing_documents`), batched results (`obligations.result_rows`).
+**Copy the facts in one short transaction, then close it,** outside the queue lock and, as a rule, before anything is decoded or drawn. An open read lets the store's log grow or, with a rollback journal, lets no writer commit (`store.py`). A decision taken under the queue lock gets its facts read before the lock. What cannot be read stays unknown, because an empty list would claim that the read succeeded. Whoever then changes a row reads it again in its own transaction. Code: `store_hot_facts.py`, `store_task_cards.py`, `gateway/main_decisions.py`; `tests/test_hot_facts*.py`, `tests/test_main_decisions_reads.py`.
 
-CHECKLISTS item 9 `perf_lifecycle` governs review. Runtime `storage` and `query_data(kind="storage")` report counts and the mind judges growth (P5); new growing stores declare `storage.PLACES` and PERSISTENCE retirement. `tests/test_store_boot.py` pins `prepare_startup_state` (ARCHITECTURE §2); `tests/test_store_legacy_reconcile.py` and import suites pin legacy/downgrade behavior.
+**Passive GET: a read for display writes nothing** once a store is ready. There are three exceptions: Recall may log that it was used, without content; a fact about a provider that the request had to fetch anyway may be stored (`vision_routing.py`); and a display may create an empty usage store, unless older usage history waits to be imported (`usage_store.py`, `tests/test_usage_store.py`). None of them allows an extra network call or a change of control state. Some such reads still break the rule, for example the skill catalog, `GET /api/evolution-data` and first looks at old records (`places.py`, `place_arrivals.py`); add none.
+
+**A public view names the fields it shows** of a pause, a stop, a refusal, a delegated run, a queued task or nested evidence (`work_stop_view.py`). Never copy such a record whole into a view and never rely on a list of what to leave out, because it also holds private recovery data. The columns for control code and the answer of `GET /api/tasks/{id}` can carry a whole pause or stop: before you show it anywhere else, pass it through `stop_view`, and a refusal through `refusal_view`. The ordinary fields of a task list pass through unless `gateway/task_list_projection.py` names them, so name a new heavy field there (`tests/test_stop_projection_and_context_recovery.py`).
+
+**Measure growth at the reader.** With the facts a reader needs fixed, repeated work should cost the same. Finished history may slow a pass only if its decision needs that history. `tests/test_cost_contract.py` varies history, quiet open Projects and quiet closed Projects separately. `tests/test_cost_live_set.py` varies live work. Both mark known growth on selected paths as expected failures. Declare a new recurring pass of the supervisor loop in `HOST_DUTIES` (`server_maintenance.py`) and in `COMPANION_COUNTERS` (`tests/test_cost_contract.py`), and a maintenance job in `maintenance.JOBS`.
+
+**Before you add a cache,** see if one of these will do: a writer that also writes the fact its readers ask for (`dialogue_store.py`, `delegate_custody_current.py`), a capture in one step (`store_capture.py`), a bounded tail (`jsonl_tail.py`) and reuse while the source is the same, never by age (`skill_discovery_reuse.py`).
+
+A new growing store gets a row in PERSISTENCE, which says who writes it and what removes it, and a place in `storage.PLACES` if no listed place covers it. CHECKLISTS item 9 `perf_lifecycle` asks about all this as advice.
+
+### Changing or moving a store
+
+**Working code reads only the current form of a record;** only imports and readers of history decode an old one. A reader of `settings.json` adapts an old form in memory and saves it only under the settings lock (`config.py`). A few readers still know two forms. Whoever changes one of them makes it read only the current form, and proves on old data that the import opens the old file and takes in again what an older version writes after a rollback.
+
+**A new import** runs at startup, before the work that depends on it, and keeps the original bytes. That it has run is recorded in the data folder, never in the process, so a restored copy or a write by an older version makes it run again. Older imports differ: later additions to the old money journal are reported as `changed_after_import`, not merged (PERSISTENCE). While an import is owed, a display says what it does not know yet and starts nothing. A conversion as large as the history is a job in `maintenance.JOBS`: it can be resumed, and it changes a row only if the row is still as the job read it. Until it is done, a reader of Stop, Pause and delegated runs takes the full record of a row not yet converted and writes nothing. An import is retired only when the owner of the repository accepts which upgrade will stop working, never for its age.
+
+**Close the transaction before you decode,** call anything outside or fork. A fork while you hold a store connection hangs for good. Decode inside only when the read decides a write, as in `store.update_task`, or fills missing control columns from the same row.
+
+**Memory has one writer at a time,** or older text could replace newer. Every path that writes a shelf of notes takes its `knowledge_write_lock` (`knowledge.py`), and every change of the scratchpad goes through `mutate_scratchpad_blocks` (`memory.py`).
+
+**Whoever renames a live database or hands it to an older version** first stops its users and calls `store.prepare_handoff`, or committed rows can stay behind. Where the file system has no locks of its own, hold `store.name_lock` during that call. A whole data folder moves through `store.prepare_store_move`.
+
+Tests: `tests/test_store.py`, `tests/test_store_connections.py`, `tests/test_store_journal.py`, `tests/test_store_boot.py`, `tests/test_store_legacy_reconcile.py`.
 
 ### Invariant: Source-complete decision pipeline
 
-Every continuity surface obeys `producer → canonical full source → bounded projection → consumer → decision → retention/GC`:
+Whatever carries memory, results or reviews from one mind to the next works in this order: the producer saves the full source, readers get a shorter view of it, somebody decides, and cleanup comes last.
 
-- Producers persist the full event/artifact before publishing projections or wakeups; canonical sources, not caches, own identity, order, bytes and integrity.
-- Bounded projections name omissions and supply an actor-resolvable source ref; `source_complete` is coverage only, never permission to infer. Over-limit tool outputs persist exact sources with no exemption; only `source_unavailable` withholds dispatch.
-- A packet result seat cannot open produced files and is told so, so its content judgment stays at most `partial`; a retrieving seat reads their retained copies, staged byte-exact on another computer.
-- Consumers authorizing PASS, destructive rewrites or contract replacements materialize the named source first; an unverified claim that a host could retrieve more is not a known `partial` marker.
-- Canonical results, reviews, identity decisions and summaries retain or promote referenced sources before execution-root GC; unavailable legacy sources stay explicit gaps.
+**Save first, then announce.** Save the complete event or file before you publish a lasting view of it or wake a reader. The saved original decides identity, order, bytes and integrity, never a cache or an index. Live dialogue is the exception: a row may reach the screen while its save is still waiting, and that save can fail. Offer Reply only when the saved address has arrived (CLIENT_CONTRACT "Merging live frames and history").
 
-Control-plane distrust is metadata, not a data-plane operation: paid model output stays evidence unless a typed validity predicate fails. Profile, route or subject mismatches, invalid output contracts and delivery failures may affect review authority; window sizing and reading diagnostics alone never do (BIBLE P3). Neither case blanks, rewrites or relabels artifacts. Enforcement: CHECKLISTS item 20 `source_completeness`.
+**A view says what it lacks,** whether that was kept, and whether and how this reader can open it. When a tool result is cut for the mind, its exact text, with any secret the tool did not mask, is saved and read back first. If that fails, the cut text is still delivered, marked `FULL_RESULT_SOURCE_UNAVAILABLE=true` and without an address. An answer of a skill's own process larger than `_RESULT_CAP` (`extension_process_runner.py`) is not cut but lost: the call ends as an error.
+
+**Whoever decides opens the original.** Whoever is about to give a PASS, to rewrite destructively or to replace a contract opens the named source first and abstains when that is impossible. The host takes no vote away for what a reviewer did not open (chapter 05). A reviewer who has only a packet judges the text shown and names what stays unverified, and such a gap alone does not fail a result. One with tools reads the kept copies, because a live file may have changed.
+
+**Cleanup comes last.** Before a work folder is deleted, everything that a result, a review, an identity decision or a summary refers to is kept or copied to its lasting home.
+
+**Doubt never changes an answer already paid for.** Record a doubt about its route, account or form beside it. Votes are counted question by question: an answer that did not arrive, cannot be read or belongs to another reviewer or subject gives none, and a missing part does not cancel the rest.
+
+CHECKLISTS item 20 `source_completeness` asks about all of this; `tests/test_tool_output_source_retention.py` covers a save that fails.
 
 #### Review presentation adapters
 
-`web/modules/review_presentation.js`, `review_opinions.js`, `review_dom_patch.js`, `harness_presentation.js` and `ouroboros/review_execution_projection.py` (`executions[]`) only present producer facts: they change no verdict, lifecycle, routing, attention or enforcement and show no requested call as observed; incomplete rows stay gaps. `gateway/task_reviews.py` adds passive paged history and safe text exports over existing readers, with no second ledger, UI state or cost copy (ARCHITECTURE §3). Enforcement: `web/tests/review_presentation.test.js`.
+The modules that draw a review on a task card show what its producers recorded and decide nothing. A model that was only asked for is never shown as the one that ran, and whatever a record lacks stays a visible gap. Code: `web/modules/review_presentation.js`, `review_opinions.js`, `review_dom_patch.js`, `review_record_card.js`, `harness_presentation.js`; `review_execution_projection.py`, from which the ledger takes facts (`review_ledger.py`), `gateway/task_reviews.py` (exports mask secrets); `web/tests/review_presentation.test.js`.
 
 #### Context and growth matrix
 
-Register new hot stores in ARCHITECTURE §10 "Continuity data-flow map" and add their growth proofs here together:
+A new store that is read often gets a row in ARCHITECTURE §10 "Continuity data-flow map" and an entry here that names the proof that its reads do not get dearer as it grows. Nothing checks this.
 
-| Store / surface | Complete source → interactive projection | Growth and retention proof |
-|---|---|---|
-| Chat and biography | `state/dialog.sqlite` (`dialogue_store.py`; one-time archive import) and `memory/chronicle/records.jsonl` → `memory_view.py` and `chat_history` | Reads and host work cost the page, never another room's history (tail: named debt); disclosed import coverage, lossless horizon folding |
-| Skill-review root tasks | Hot index `state/review_ledger/index.jsonl` (`surface="skill"`) → bounded `skill_readiness._skill_names_from_review_history` (`review_history.jsonl` read-only) | Append-only, archived segments disclosed, size under App state |
-| Plan/review evidence & Task/project execution | ARCHITECTURE §10.1, "Plan/review authority" & "Execution evidence" | Owned by those §10.1 rows |
+- **Chat and biography** (`dialogue_store.py`, `memory_view.py`): opening a room costs its page, never another room's history. One known debt: the memory view reads the whole stored tail.
+- **Skills reviewed for a root task** (`skill_readiness.py`) come from the hot index of reviews, at most the newest 512 rows about skills, and the answer does not say when there were more.
+- **Plans, reviews and execution** stand in ARCHITECTURE §10.1; `tests/test_review_change_child.py` and `tests/test_review_claim_cost_projection.py` measure only parts of their growth.
 
 ### Invariant: Continuation authority and bounded role projections
 
-Continuation is explicit, not inferred chat memory: only the Continue CAS (`continued_by`) links a successor; new tasks name no predecessor. Main receives only a defensive authority projection, never a raw head/tail slice, invented summary or canonical-result mutation (`get_task_result(include_authority=True)` for exact reads; ARCHITECTURE §1 "CLI / Headless Boundary"). Every consumer gets the idempotent brief `main_context_authority.project_helper_predecessor_authority` from `contracts.task_contract.bounded_continuation_envelope`: fields whole or as pointers within the serialized budget, previews carrying `full_chars` and `source_ref`, omitted fields named with size, `task_results` staying SSOT. Successors read the direct predecessor (no hop cap or chain walk), whose notes follow the assignment as one foldable row. Enforcement: `tests/test_continuation_context_authority.py`.
+One task continues another only through Continue, which a person presses, a program requests or a mind chooses with `continue_task`. The earlier task records its single successor in `continued_by` before the new task is admitted, and only that record, once the task is admitted, proves a continuation. Never infer a predecessor from the chat or from a task's metadata, because a guess can take the result of the wrong work for its own (ARCHITECTURE §10 invariant 27).
 
-### Invariant: notifications ring for live events only
-
-`docs/DESIGN.md` §9 owns notification policy. `notifications.js::attach()` subscribes once on `app.js`'s shared socket, never in `chat.js`, which dies on panel close. Only live frames notify; history/reconnect readers never call it, so replay is safe without persisted state. Gate out hidden, A2A and unknown rooms and child banners, and give each task ending one key (a direct ending is an ordinary reply). Resolve clicks through ARCHITECTURE §3's full registry, never capped sidebars: an unresolved target shows unavailable and keeps the view, Main notices open Main, later clicks supersede unfinished lookups, hydration stays silent. Keep classification pure (testable without DOM or socket) and preferences client-local, outside `/api/settings`. Degrade rather than disappear, never request OS permission, and never add importance host fields, text heuristics or model calls (mechanics: `web/modules/notifications.js` header). Enforcement: `web/tests/notifications.test.js`.
+The successor, its helpers and its delegated runs all see the direct predecessor through the same short brief (`main_context_authority.py`, `contracts/task_contract.py`). It invents no summary and lists every omitted field; `get_task_result(task_id=…, include_authority=True)` opens the record itself, without raw traces such as tool calls. Only the successor also gets the notes of the earlier mind, and work started with declared inputs gets no more than the identity of the earlier task and the list of what is missing (`tests/test_continuation_context_authority.py`; ARCHITECTURE §6.8 "Continue after interruption or an unfinished author stop").
 
 ### Invariant: UI resources carry a disposer
 
-Every long-lived `web/` acquisition returns or records a disposer, and each UI instance's `destroy()` releases all `ws.on(...)`, `document`/`window` listeners, observers (`ResizeObserver`, `MutationObserver`, `IntersectionObserver`), timers, `requestAnimationFrame` loops and `EventSource` streams. Closed, hidden or replaced instances release them unless retained for a visible purpose: immediate room return with reading, forms and unsent work, or a Keep-running widget. Retained rooms suspend polling/rendering but keep send custody and `destroy()`; Stop, unload, reload and shutdown force-destroy. Late async results defer hidden painting and check `destroyed` before mutating state or re-arming loops; hiding active handlers is a leak. Module widgets dispose in order with ack (`WIDGET_DISPOSE_ACK_TIMEOUT_MS`; ARCHITECTURE §3 "Extensions and Widgets"). Enforcement: release-tier `ui_browser` deterministic leak lane; commit-tier, advisory CHECKLISTS item 9 `perf_lifecycle`, so future surfaces are not deterministically closed.
+Whatever a view takes for longer than one call, it returns or records together with the function that releases it, and its `destroy()` releases all of it: `ws.on(...)` subscriptions, `document` and `window` listeners, observers, timers, `requestAnimationFrame` loops and `EventSource` streams.
+
+Some views stay alive after the owner leaves them. A visited room stays in the page, with its reading place, its forms and unsent work; while it is away it stops polling and painting but finishes its sends. A framed widget set to Keep running goes on working on the Widgets page. Hidden pages and Dashboard tabs keep their state and needed subscriptions, as Logs does. Any other view that is closed or replaced releases what it holds. Stop ends a kept widget, deleting its Project ends a kept room once its pending work is safe, and a reload ends both.
+
+A reply that arrives late checks that its view still lives before it changes state. A module widget gets a moment to save before its frame is removed, but not when the page closes, so it must save while it runs (ARCHITECTURE §3 "Extensions and Widgets").
+
+Browser tests count what a Project room leaves behind (`tests/test_ui_smoke_project_continuity.py`, `tests/test_room_suspension_browser.py`). Both are red while a known leak of socket listeners is open (issue #5885).
 
 ### Invariant: Embedded surfaces declare geometry and refresh semantics
 
-Every owner-visible embedded or framed surface declares host-owned geometry/overflow bounds, paired disposers, refresh/stream/error semantics and real-consumer visual verification, or documents why deferral is safe. Widgets bound framed `height` and host-cap auto-height, preserving inline-size basis and horizontal overflow; the host controls vertical scrollbar mode. Feedback-sensitive checks are event-driven on the relevant engine to a quiet fixed point, using a real consumer or production-derived fixture past its wrapping threshold, not two snapshots. Module faults use `ouro-widget-error`; builtin diagnostics are bounded best-effort logs, never execution evidence (ARCHITECTURE §3 "Extensions and Widgets"). Module source loading and declarative requests have bounded host timeouts, and job widgets keep `job_id` retry/timeout refresh contracts (malformed or missing status fails immediately; unknown in-progress stays bounded pending). Enforcement: CHECKLISTS item 9 `perf_lifecycle`, `tests/test_widgets_ui_static.py`.
+Whoever adds an embedded or framed surface settles four things or says why one can be left out: how large it may grow and who scrolls the rest, how each long-lived resource is released, what it shows while it refreshes, streams or fails, and on which real consumer its look is checked.
+
+The height of a framed widget is bounded, and a new height must not change the width its content is laid out in. Where a frame's size feeds back into its content, check it in the browser engine concerned, with a real widget or a production fixture long enough to wrap, and wait until nothing changes.
+
+The log of widget faults (`widget_fault`) is never evidence that work was done.
+
+CHECKLISTS item 9 `perf_lifecycle` asks about this as advice. Tests: `web/tests/widgets_geometry_polling.test.js`, `web/tests/widget_fault_report.test.js`, `tests/test_widgets_ui_browser*.py`.

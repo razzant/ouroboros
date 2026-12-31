@@ -25,6 +25,20 @@ async def _url(page):
     return page.url
 
 
+def test_two_screenshots_of_one_second_keep_two_addresses(tmp_path, monkeypatch):
+    """The address left when a picture leaves the conversation opens that picture, not the second's last one."""
+    monkeypatch.setattr("ouroboros.utils.utc_now_iso", lambda: "2026-12-26T10:00:00+00:00")
+    ctx, shots = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, messages=[]), []
+    for color in ("red", "blue"):
+        raw = io.BytesIO()
+        Image.new("RGB", (4, 4), color).save(raw, format="PNG")
+        shots.append(raw.getvalue())
+        assert browser._inject_native_screenshot(ctx, base64.b64encode(shots[-1]).decode())
+    kept = [block["_source_path"] for message in ctx.messages for block in message["content"]
+            if block["type"] == "image_url"]
+    assert [Path(path).read_bytes() for path in kept] == shots
+
+
 def test_wait_schema_preserves_evaluate_and_exposes_selector_states():
     entries = {entry.name: entry for entry in browser.get_tools()}
     for name in ("browse_page", "browser_action"):

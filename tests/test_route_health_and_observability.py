@@ -152,6 +152,11 @@ def test_refusal_episode_filter_revision_staleness_and_accept_clear(isolated_roo
     # Access / billing / guardrail 404 / structured billing 429 & BYOK 400 MUST open episodes.
     assert route_health.is_connection_refusal_episode(status_code=401, words="Invalid key")
     assert route_health.is_connection_refusal_episode(status_code=402, words="Insufficient credits")
+    # The key's own refusal in words that also belong to a content filter, and a filter's 403 that sent only a phrase.
+    assert route_health.is_connection_refusal_episode(
+        status_code=401, code="invalid_api_key", words="This key was flagged by our abuse prevention system")
+    assert route_health.is_connection_refusal_episode(status_code=402, words="Held until content moderation billing clears")
+    assert not route_health.is_connection_refusal_episode(status_code=403, words="Refused by content moderation")
     assert route_health.is_connection_refusal_episode(status_code=404, words="No endpoints available matching your guardrail")
     assert route_health.is_connection_refusal_episode(status_code=429, code="1113", words="Insufficient balance")
     assert route_health.is_connection_refusal_episode(status_code=400, words="Your credit balance is too low to access the Anthropic API")

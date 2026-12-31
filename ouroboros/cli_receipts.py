@@ -13,9 +13,10 @@ from typing import Any
 
 from ouroboros import cli_interactive_wire as wire
 from ouroboros.cli_interactive_view import clip, one
-from ouroboros.cli_rooms import Room
+from ouroboros.cli_rooms import Room, check_project
 
 
+NOT_ATTACHED = "Not attached to the task: "
 _RETRY = {"unknown", "refused", "pending"}
 _RECOVERY = _RETRY | {"draft", "saved"}
 _SEND_NOTES = {
@@ -118,6 +119,14 @@ def disconnected(view: Any) -> None:
         if item.awaiting:
             item.unconfirmed()
             _track(view, item)
+
+
+def reconnected(view: Any) -> bool:
+    """Resume receipt checks for saved rows and report whether any send still lacks a save receipt."""
+    for cmid, item in view.recoveries.items():
+        if item.state == "pending":
+            view.probes.setdefault(cmid, 2)
+    return any(item.state == "unknown" for item in view.recoveries.values())
 
 
 def probe(session: Any, view: Any, ws: Any) -> None:
@@ -268,10 +277,11 @@ def transmit(session: Any, view: Any, item: Send) -> None:
                 if not session.same(view, ws):
                     raise wire.WireError("The room connection changed.")
                 if selected.project_id:
-                    _, profile = await session.check_project(selected)
-                    if profile != session.profile:
-                        raise wire.WrongProfile("The Project could not be confirmed on this connection.")
+                    await check_project(session.gateway, selected, profile_scope=session.profile)
             except (ValueError, wire.WireError) as exc:
+                if session.profile_lost(exc, view, ws):
+                    unsent("The Project could not be confirmed on this connection.")
+                    return
                 why = one(exc)
                 if session.same(view, ws) and selected == item.room:
                     session.ready, session.outage = False, "Room not ready"
@@ -358,7 +368,7 @@ def _disposition(receipt: dict) -> _Disposition:
     return _Disposition(action, one(receipt.get("target")), one(receipt.get("routing_token")), status, line)
 
 
-def _rejected_files(receipt: dict) -> tuple[str, ...]:
+def rejected_files(receipt: dict) -> tuple[str, ...]:
     # The manifest also carries internal paths and policy rules. Only the label's
     # basename (or the submitted ordinal) belongs in the terminal transcript.
     names = []
@@ -384,7 +394,7 @@ class _OwnerRow:
         if self.disposition is None or disposition.follows(self.disposition):
             self.disposition = disposition
         # A receipt without a manifest doesn't undo a fact about file staging.
-        if rejected := _rejected_files(receipt):
+        if rejected := rejected_files(receipt):
             self.rejected = rejected
 
     def lines(self, *, under_row: bool, reread: bool = False) -> list[str]:
@@ -397,7 +407,7 @@ class _OwnerRow:
             out.append(prefix + self.shown_line)
         if self.rejected and (reread or self.rejected != self.shown_rejected):
             self.shown_rejected = self.rejected
-            out.append(prefix + "Not attached to the task: " + ", ".join(self.rejected))
+            out.append(prefix + NOT_ATTACHED + ", ".join(self.rejected))
         return out
 
 

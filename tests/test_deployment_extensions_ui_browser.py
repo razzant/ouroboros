@@ -24,7 +24,9 @@ from datetime import datetime, timezone
 
 import pytest
 
+from tests._skills_page_harness import open_rows
 from tests.settings_browser_helpers import open_settings, settings_page
+from tests.settings_section_helpers import extensions_door
 from tests.test_ui_smoke_playwright import _fixture_interpreter, direct_server_with_data  # noqa: F401
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
@@ -97,9 +99,8 @@ def _shot(page, evidence, name, locator=None):
 
 
 def _open_installed(page):
-    """Extensions opens as its list on a phone and beside the page last opened on a desk: its Skills row opens the
-    installed skills either way (pressed again beside the list, it keeps that page)."""
-    row = page.locator('#page-skills [data-extensions-open="installed"]')
+    """The old address opens Extensions, a page of Settings, at every width: its count of skills opens the installed skills."""
+    row = extensions_door(page, "extensions/skills")
     row.wait_for(state="visible", timeout=60_000)
     row.click()
 
@@ -111,6 +112,7 @@ def _skills(page, url, theme, width):
     _open_installed(page)
     page.locator(f'.skills-card[data-skill="{NOTES}"]').wait_for(state="visible", timeout=60_000)
     page.wait_for_function("() => !(document.querySelector('#skills-status')?.textContent || '').includes('Loading')")
+    open_rows(page)
 
 
 _HELD = "() => [...document.querySelectorAll('.chat-bubble.system .message')].filter((n) => n.textContent.includes('Not started')).length"
@@ -278,7 +280,7 @@ def test_required_extensions_in_skills_settings_and_the_worker(direct_server_wit
                 assert toggle.is_checked() and toggle.is_disabled(), "on by the organization, not the employee's switch"
                 tracker = page.locator('.skills-card[data-skill="error_tracker"]')
                 assert tracker.locator("[data-required-unmet]").is_visible()
-                assert page.evaluate("document.querySelector('#page-skills').scrollWidth <= innerWidth + 1")
+                assert page.evaluate("document.querySelector('#page-settings').scrollWidth <= innerWidth + 1")
                 _shot(page, evidence, f"managed-hold-skills-{theme}-{width}")
                 _shot(page, evidence, f"managed-hold-tracker-{theme}-{width}", tracker)
                 menu = card.locator(".skills-card-menu-dialog")  # the card's own menu items, as drawn
@@ -401,11 +403,16 @@ def test_the_loaded_error_tracker_widget_draws_what_each_process_observed(direct
 
 
 def _tracker_card(page, url):
-    page.goto(url + "/#skills", wait_until="domcontentloaded")
+    address = url + "/#skills"
+    if page.url == address:  # the address an open place stands at, given again, is a step Back out of it and no load
+        page.reload(wait_until="domcontentloaded")
+    else:
+        page.goto(address, wait_until="domcontentloaded")
     _open_installed(page)
     card = page.locator('.skills-card[data-skill="error_tracker"]')
     card.wait_for(state="visible", timeout=60_000)
     page.wait_for_function("() => !(document.querySelector('#skills-status')?.textContent || '').includes('Loading')")
+    open_rows(page)
     return card
 
 

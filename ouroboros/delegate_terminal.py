@@ -1,4 +1,4 @@
-"""One durable non-panic terminal boundary for delegated custody.
+"""Writes into a task's saved result which of its delegated runs are open, ended or undecided.
 
 Refreshing a stored terminal result never touches its ``delegated_runs_*``
 counters, which stay the snapshot of the original terminal write;
@@ -284,8 +284,8 @@ def terminal_custody_notice(result: Mapping[str, Any], *, owner_row: bool = Fals
     confirmed terminal whose accounting is not settled stays in the audit's open
     list (custody unchanged) and reads as terminal with that fact, never as live.
     Every reader sees only the categories holding something (#1403). ``owner_row``
-    is the owner's task-card row, which leaves Wrap up's receipt to its own row
-    (``owner_stop_receipt.retained_work_fields``); all other text keeps the receipt.
+    is the owner's task-card row: only what is still owed, so neither a run that ended and is accounted for nor
+    Wrap up's receipt, which has its own row (``owner_stop_receipt.retained_work_fields``); all other text keeps both.
     ``include_empty`` is the pre-#1403 text, for what is bound to its bytes and never
     shown: the child-result hash and recognising a Presence body composed with it.
     """
@@ -302,7 +302,7 @@ def terminal_custody_notice(result: Mapping[str, Any], *, owner_row: bool = Fals
     raw_open = audit.get("open_run_ids")
     open_ids = [str(value) for value in raw_open] if isinstance(raw_open, list) else []
     unsettled = {str(row.get("run_id")) for row in terminal} & set(open_ids)
-    shown_runs = [row for row in terminal if row.get("state") != "succeeded" or str(row.get("run_id")) in unsettled]
+    shown_runs = [row for row in terminal if (not owner_row and row.get("state") != "succeeded") or str(row.get("run_id")) in unsettled]
     groups = [
         ("Open delegated execution", [rid for rid in open_ids if rid not in unsettled]),
         ("Pending delegated invocations", audit.get("pending_invocation_ids")),
@@ -381,14 +381,13 @@ def _stored_evidence_stale(existing: Mapping[str, Any], live: Mapping[str, Any])
     has_top = any(key in existing for key in _EVIDENCE_COUNTER_KEYS)
     if not has_top and not isinstance(stored_ev, Mapping):
         return False
-    if live.get("evidence_read_failed"):
-        # Unreadable custody proves nothing; never rewrite over it.
+    if live.get("evidence_read_failed") or live.get("subscription_cost_unread"):
+        # Unreadable custody or an unread ledger proves nothing; never rewrite over it.
         return False
 
     def _as_int(value: Any) -> int:
-        # A garbage stored counter (str/None) must not raise out into the
-        # caller's blanket except and disable healing forever — treat it as a
-        # mismatch so the row is REWRITTEN to the clean live value.
+        # A garbage stored counter (str/None) must not raise into the caller's blanket except and
+        # disable healing forever: it is a mismatch, so the row is REWRITTEN to the clean live value.
         try:
             return int(value or 0)
         except (TypeError, ValueError):
@@ -400,7 +399,7 @@ def _stored_evidence_stale(existing: Mapping[str, Any], live: Mapping[str, Any])
                 return True
         if (stored_ev.get("subscription_cost_usd") != live.get("subscription_cost_usd")
                 or any(bool(stored_ev.get(key)) != bool(live.get(key)) for key in
-                       ("subscription_cost_estimated", "subscription_cost_partial"))):
+                       ("subscription_cost_estimated", "subscription_cost_partial", "subscription_cost_unread"))):
             return True
     try:
         from ouroboros.subagents import actual_substrate
@@ -413,15 +412,13 @@ def _stored_evidence_stale(existing: Mapping[str, Any], live: Mapping[str, Any])
     return False
 
 
-def _rewrite_execution_evidence(drive_root: Any, task_id: str, existing: Mapping[str, Any], live: Mapping[str, Any]) -> None:
-    """Rewrite the stored envelope evidence + current-truth substrate surfaces
-    from live custody, through the same producers the terminal write used.
+def _rewrite_execution_evidence(drive_root: Any, task_id: str, existing: Mapping, live: Mapping, project: Any) -> None:
+    """Rewrite the stored envelope evidence + current-truth substrate surfaces from live
+    custody, through the producers the terminal write used; ``project`` decides the cost over CURRENT.
 
-    Q2=B split: the top-level ``delegated_runs_*`` counters (and the derived
-    ``native_contribution``) stay the historical snapshot — they are filtered
-    OUT of the producer's mirror before the write; only ``actual_substrate``
-    and the envelope evidence (which is where every reader, the executor chip
-    included, takes ``subscription_cost_usd`` from) are healed.
+    Q2=B split: the top-level ``delegated_runs_*`` counters (and the derived ``native_contribution``) stay the
+    historical snapshot — they are filtered OUT of the producer's mirror before the write; only ``actual_substrate``
+    and the envelope evidence (where every reader, the executor chip included, takes the cost from) are healed.
     """
     from ouroboros.subagents import actual_substrate, substrate_result_fields
     from ouroboros.task_results import STATUS_RUNNING, write_task_result
@@ -438,7 +435,7 @@ def _rewrite_execution_evidence(drive_root: Any, task_id: str, existing: Mapping
     write_task_result(
         drive_root, str(task_id or ""),
         str(existing.get("status") or STATUS_RUNNING),
-        subagent_envelope=envelope,
+        _field_projector=project, subagent_envelope=envelope,
         **mirror,
     )
 
@@ -452,23 +449,23 @@ def refresh_terminal_reconciliation(
 ) -> bool:
     """Heal stored custody without reconciling (stopping) runs or rewriting chat.
 
-    Terminal disclosure, substrate and cost use their own writers. A replaced attempt
-    can publish staged output receipts without rewriting substrate or cost. Evidence
-    follows the landed change; only a complete audit counts as ``unchanged``. Reasons
-    and prior refs stay. The sweep reports store errors rather than certifying recovery.
+    Terminal disclosure, substrate and cost use their own writers. A replaced attempt can publish staged output
+    receipts without rewriting substrate or cost. Evidence follows the landed change; only a complete audit counts as
+    ``unchanged``. Reasons, prior refs and a cost not paid here stay. The sweep reports store errors as such.
     """
     mine = str(task_id or "")
     if not mine:
         return False
     try:
         from ouroboros.delegate_shared import confirmed_retry_successor
+        from ouroboros.session_cost_correction import refreshed_evidence
         from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, load_task_result
 
         existing = load_task_result(drive_root, mine) or {}
-        replaced, live = existing.get("status") == "interrupted", {}
+        replaced, live, project = existing.get("status") == "interrupted", {}, None
         if existing.get("status") in _TRULY_TERMINAL_STATUSES:
-            _refresh_custody_cost(drive_root, mine, report_store_failure=report_store_failure)
-            live = custody.task_execution_evidence(drive_root, mine, report_store_failure=report_store_failure)
+            debt = _refresh_custody_cost(drive_root, mine, report_store_failure=report_store_failure)
+            live, project = refreshed_evidence(drive_root, mine, existing, debt, report_store_failure=report_store_failure)
         elif not replaced or not confirmed_retry_successor(
                 mine, existing, lambda tid: load_task_result(drive_root, tid, strict=True)):
             return False
@@ -478,7 +475,8 @@ def refresh_terminal_reconciliation(
         # The sweep's current snapshot already answered. A redundant fail-soft probe would mask its own StoreError.
         _audit_task_custody(drive_root, mine, result, snapshot=snapshot, emit_evidence=False,
                             check_store=not (report_store_failure and snapshot.get("current") is True))
-        acknowledge = result.get("audit_status") == "ok" and not live.get("evidence_read_failed")
+        unread = live.get("evidence_read_failed") or live.get("subscription_cost_unread")
+        acknowledge = result.get("audit_status") == "ok" and not unread
         if replaced and (not acknowledge or not any(row.get("staged_output") for row in result["terminal_runs"])):
             return False
         # Historical receipts are merged for comparison only; the recorder merges with CURRENT under the write.
@@ -489,7 +487,7 @@ def refresh_terminal_reconciliation(
             _emit_audit_evidence(drive_root, result)
         evidence_stale = bool(live and _stored_evidence_stale(existing, live))
         if evidence_stale:
-            _rewrite_execution_evidence(drive_root, mine, existing, live)
+            _rewrite_execution_evidence(drive_root, mine, existing, live, project)
         refreshed = disclosure_written or evidence_stale
         if acknowledge and (matched or disclosure_written):  # a failed evidence write leaves ACK owed as well
             _ack_current_receipts(drive_root, mine, snapshot)
@@ -855,16 +853,16 @@ def refresh_disposed_reconciliation(drive_root: Any, run_id: str, *, reader_task
     controls a live execution and never creates a missing result.
 
     The debt is removed from the starter task, and from its retry chain only
-    when ``_confirmed_retry_chain`` validates it for ``reader_task_id``; an
-    unreadable custody log, or a run that is not both settled and
-    patch-disposed, clears nothing. Returns the number of results cleared.
+    when ``_confirmed_retry_chain`` validates it for ``reader_task_id``; unreadable custody, or a
+    run not both settled and patch-disposed, clears nothing. Returns the number of results cleared.
     """
+    from ouroboros.delegate_custody_current import run
     from ouroboros.delegate_shared import _confirmed_retry_chain
     from ouroboros.task_results import write_task_result
 
     if custody.custody_log_unreadable(drive_root):
         return 0
-    entry = custody.replay(drive_root).get(str(run_id or ""))
+    entry = run(drive_root, run_id)
     if entry is None or entry.review_owned or not entry.settled or not entry.patch_disposed:
         return 0
     chain = _confirmed_retry_chain(drive_root, entry.task_id, reader_task_id)
@@ -927,13 +925,14 @@ __all__ = [
 def _ack_current_receipts(root, tid, snapshot):
     from ouroboros.delegate_custody_current import _decode
     from ouroboros.delegate_resume import retain_start_receipt
+    from ouroboros.session_cost_correction import awaits_cost_reading
     from ouroboros.task_results import require_writable_task_result_schema
     # One transaction over the result row and its closing receipts: a new debt cannot be
     # removed while the result still shows the old row.
     state = (snapshot or {}).get("state", {})
     with store.open_store(root, write=True) as txn:
         row = txn.load(tid)
-        if not row:
+        if not row or awaits_cost_reading(row):  # the next refresh reads that cost, and only a receipt brings it
             return
         require_writable_task_result_schema(row)
         facts = txn.get_row("delegated_runs", tid)
@@ -953,29 +952,28 @@ def _ack_current_receipts(root, tid, snapshot):
 
 
 def _refresh_custody_cost(root, tid, *, report_store_failure=False):
-    """Pay only the observed revision, through the existing monetary projector.
-
-    Failed writes, missing/live results and a concurrent custody change retain
-    the same obligation for the next ordinary terminal sweep. No ledger write.
-    """
+    """Pay only the observed revision, through the existing monetary projector; no ledger write. ``none`` or ``paid``, else
+    ``owed`` to the next sweep: a failed write, a missing/live result, an unread ledger. A concurrent change owes anew."""
+    from ouroboros.session_cost_correction import restate_stored_session_costs
     from supervisor.events_task_done import _refresh_terminal_task_cost
     from supervisor.queue import task_has_live_ownership
-    from supervisor.task_ownership import TaskOwnershipRead
+    from supervisor.task_ownership import TaskOwnershipRead, without_stack
 
+    with store.open_store(root, write=False) as txn:  # An unread debt stops the caller before it acknowledges receipts.
+        debt = txn.get_row("delegated_runs", tid) or {}
+    if not (revision := debt.get("cost_revision")):
+        return "none"
     try:
-        with store.open_store(root, write=False) as txn:
-            debt = txn.get_row("delegated_runs", tid) or {}
-        if not (revision := debt.get("cost_revision")):
-            return
         ownership = TaskOwnershipRead(root)
         owned = task_has_live_ownership(tid, ownership=ownership)
         if report_store_failure and ownership.store_error is not None:
-            raise ownership.store_error
+            raise without_stack(ownership.store_error)
         if owned:
-            return
+            return "owed"
         failures = [] if report_store_failure else None
         try:
-            available = _refresh_terminal_task_cost(root, tid, store_failures=failures)
+            available = (_refresh_terminal_task_cost(root, tid, store_failures=failures)
+                         and restate_stored_session_costs(root, tid))
         except Exception as exc:
             if not failures:
                 raise
@@ -985,7 +983,7 @@ def _refresh_custody_cost(root, tid, *, report_store_failure=False):
         if failures:
             raise next((exc for exc in failures if not isinstance(exc, _STORE_HANDOFF)), failures[0])
         if not available:
-            return
+            return "owed"
         with store.open_store(root, write=True) as txn:
             latest = txn.get_row("delegated_runs", tid) or {}
             if latest.get("cost_revision") == revision:
@@ -994,7 +992,9 @@ def _refresh_custody_cost(root, tid, *, report_store_failure=False):
                     txn.put_row("delegated_runs", tid, latest)
                 else:
                     txn.delete_row("delegated_runs", tid)
+        return "owed" if latest.get("cost_revision") else "paid"
     except Exception as exc:
         if report_store_failure and isinstance(exc, store.StoreError):
             raise
         log.warning("Custody cost refresh remains owed for %s", tid, exc_info=True)
+        return "owed"

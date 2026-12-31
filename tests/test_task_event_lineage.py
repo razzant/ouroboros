@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -240,6 +241,45 @@ def test_a_pool_worker_frees_the_cycles_of_an_ended_turn_before_it_waits_again(t
         assert [held() for held in contexts] == [None, None]
     finally:
         gc.enable()
+
+
+def test_a_view_jobs_end_leaves_as_one_heartbeat_of_the_agent_that_runs_the_turn(tmp_path, monkeypatch):
+    """The worker says at once that its memory-view job is over (admission frees that job's room): the ordinary heartbeat
+    of the turn's own agent, here a helper's on its own drive, with its lineage, the handed row's id, attempt and handoff
+    and the job's size. The next turn of the same process starts with no job named."""
+    from ouroboros import agent as agent_module, memory_view_job
+    from supervisor import conversation_lane
+    from supervisor.worker_process import run_worker_task
+
+    monkeypatch.setattr(conversation_lane, "IS_MACOS", True)
+    monkeypatch.setattr(memory_view_job, "LAST_JOB", {})
+    captured, inner = _capture()
+
+    def handle_task(_task):
+        assert not memory_view_job.LAST_JOB, "the job of the turn before is not this turn's"
+        memory_view_job.LAST_JOB.update(peak_bytes=9)
+        memory_view_job._turn_beat()
+        return []
+
+    def helper(**_kwargs):
+        made = SimpleNamespace(handle_task=handle_task, _current_task_id="child-1", _current_task_metadata=dict(LINEAGE))
+        for name in ("_emit_task_heartbeat", "_subagent_progress_meta"):
+            setattr(made, name, getattr(agent_module.OuroborosAgent, name).__get__(made))
+        return made
+
+    monkeypatch.setattr(agent_module, "make_agent", helper)
+    pooled = SimpleNamespace(owner_wait_callback=None)  # the process's own agent: it runs no part of this turn
+    for generation in ("g1", "g2"):
+        run_worker_task(pooled, _task(_attempt=2, _phase_generation=generation, drive_root=str(tmp_path / "own"),
+                                      _execution_owner={"kind": "pooled", "lane": "project", "task_id": "child-1",
+                                                        "task_attempt": 2}),
+                        wid=3, out_q=inner, repo_dir=str(tmp_path), drive_root=str(tmp_path))
+        assert memory_view_job._turn_beat is None and not memory_view_job.LAST_JOB
+    beats = [frame for frame in captured if frame.get("type") == "task_heartbeat"]
+    assert [(beat["task_id"], beat["task_attempt"], beat["delegation_role"], beat["parent_task_id"]) for beat in beats] == [
+        ("child-1", 2, "subagent", "parent-1")] * 2
+    assert [(size["view_job_bytes"], size["phase_generation"], size["pid"]) for beat in beats
+            if (size := beat["_carrier_rss"])] == [(9, "g1", os.getpid()), (9, "g2", os.getpid())]
 
 
 @pytest.mark.parametrize("dispatch_evidence", [None, "started"])

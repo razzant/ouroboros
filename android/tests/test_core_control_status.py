@@ -5,6 +5,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -78,6 +79,14 @@ def _entry(state, success):
     unshare.chmod(0o755)
 
 
+def test_a_saved_stop_beside_a_core_that_still_answers_is_not_called_stopped(phone):
+    state, status = phone
+    _entry(state, success=True)
+    (state / "panic_stop.flag").write_bytes(b"panic")
+    said = status().stdout
+    assert "the core still answers" in said and "Live core probe: healthy" in said and "Stopped with Panic" not in said
+
+
 def test_status_labels_a_saved_receipt_historical_when_probe_is_unhealthy(phone):
     state, status = phone
     _entry(state, success=False)
@@ -139,6 +148,7 @@ def test_panic_reader_failure_falls_back_to_the_file(phone, code, said, content,
     result = status()
     assert result.returncode == 0, result.stderr
     assert ("Stopped with Panic" in result.stdout) is pending
+    assert "Live core probe: no healthy core" in result.stdout, "a saved Stop is no proof that the core has ended"
 
 
 def _reader(state, mode):
@@ -244,3 +254,77 @@ def test_an_automatic_start_says_its_own_word_only(phone, reader):
     (state / "panic_stop.flag").write_bytes(b"panic")
     stopped = status("start", "automatic")
     assert (stopped.stdout, stopped.stderr) == ("stopped\n", "")
+
+
+@pytest.mark.parametrize("port", ["8765", "not a port", "70000", "0", "12345678901234567890"])
+def test_a_saved_stop_is_the_readers_own_input_whatever_else_is_broken(phone, port):
+    """No port, Linux entry or body file is needed: Stop pressed while a core starts has nothing else to reach."""
+    from ouroboros.installation_stop import panic_input
+
+    state, status = phone
+    (state / "server_port").write_text(port, encoding="utf-8")
+    saved = status("panic")
+    assert (saved.returncode, saved.stdout, saved.stderr) == (0, "saved 8765\n" if port == "8765" else "saved\n", "")
+    first = panic_input(state.parent)
+    assert first and [path.name for path in state.iterdir() if "panic" in path.name] == ["panic_stop.flag"]
+    assert status("panic").returncode == 0 and panic_input(state.parent) != first, "a second press is an input of its own"
+
+
+@pytest.mark.parametrize("standing,newer,said", [(True, False, "starting\n"), (True, True, "running\n"), (False, False, "running\n")])
+def test_a_start_waits_out_a_core_that_a_stop_is_ending(phone, standing, newer, said):
+    """That core still answers for the seconds its launcher takes to end it: a Start that attached to it would be told it
+    runs and be left with nothing. A core is attached to at once without a standing Stop, and when its launcher took the
+    lock after that Stop: it has yet to receive the one its own Start answered."""
+    state, status = phone
+    _entry(state, success=True)
+    base = state.parents[4]
+    asked = base / "asked"
+    (base / "bin/enter-linux").write_text(f'#!/bin/sh\necho >> "{asked}"\n[ "$(wc -l < "{asked}")" -le 2 ]\n', encoding="utf-8")
+    for tool in ("setsid", "sleep"):
+        (base / "fake-bin" / tool).write_text("#!/bin/sh\n", encoding="utf-8")
+        (base / "fake-bin" / tool).chmod(0o755)
+    payload = base / "rootfs/opt/ouroboros/launcher/current/launcher.py"
+    payload.parent.mkdir(parents=True)
+    payload.touch()
+    if standing:
+        assert status("panic").stdout.startswith("saved")
+    lock = base / "rootfs/opt/ouroboros/ouroboros.pid"
+    lock.write_text("17", encoding="utf-8")
+    beside = time.time() + (60 if newer else -60)
+    os.utime(lock, (beside, beside))
+    assert status("start", "owner").stdout == said
+    assert len(asked.read_text(encoding="utf-8").splitlines()) == (3 if said == "starting\n" else 1)
+
+
+@pytest.mark.parametrize("asked", [True, False])
+@pytest.mark.parametrize("standing", [True, False])
+def test_a_start_hands_its_launcher_the_stop_it_answers(phone, standing, asked):
+    """The launcher looks at Panic's name seconds later: without this it would take a Stop pressed in between for the
+    one its owner's Start answered. The app asks first, so a Stop pressed before the start is another file too; an older
+    app does not. A shell whose ``stat`` cannot say hands on nothing, and the launcher looks itself."""
+    state, status = phone
+    base = state.parents[4]
+    seen, flag = base / "seen", state / "panic_stop.flag"
+    if standing:
+        assert status("panic").stdout.startswith("saved")
+    for name, body in (("setsid", f'printf "%s\\n" "$@" > "{seen}"'), ("unshare", "exit 1")):
+        tool = base / "fake-bin" / name
+        tool.parent.mkdir(exist_ok=True)
+        tool.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+        tool.chmod(0o755)
+    payload = base / "rootfs/opt/ouroboros/launcher/current/launcher.py"
+    payload.parent.mkdir(parents=True)
+    payload.touch()
+    says = subprocess.run(["stat", "-c", "%i %Y", str(state)], capture_output=True).returncode == 0
+    entry, answer = flag.stat() if standing else None, ()
+    if asked:
+        answer = (status("stood", "owner").stdout.removesuffix("\n"),)
+        assert status("panic").stdout.startswith("saved")
+    assert status("start", "owner", *answer).stdout == "starting\n"
+    deadline = time.monotonic() + 10
+    while not seen.exists() or "--seed-bundle" not in seen.read_text(encoding="utf-8"):
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    [stood] = [line.split("=", 1)[1] for line in seen.read_text(encoding="utf-8").splitlines()
+               if line.startswith("OUROBOROS_PANIC_AT_START=")]
+    assert stood == (f"{entry.st_ino} {int(entry.st_mtime)}" if standing and says else "" if standing else "none")

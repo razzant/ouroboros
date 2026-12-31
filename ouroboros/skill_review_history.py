@@ -231,6 +231,27 @@ def _ledger_review_detail(drive_root: pathlib.Path, skill_name: str, job_id: str
     return None
 
 
+def _history_job_status(drive_root: pathlib.Path, skill_name: str, record: dict, reason: str) -> tuple[str, str]:
+    """The cached history follows the job and ledger, never a separate read of live start custody."""
+    if record.get("state") == "settled":
+        return "completed", reason
+
+    from ouroboros.review_continuation import current_decisions
+    from ouroboros.skill_review_runner import read_review_job
+
+    if not current_decisions(record):
+        return "running", reason
+    job = read_review_job(drive_root, skill_name)
+    if job.get("skill") == skill_name:
+        # An attestation or a replacement still starting need not have a ledger record.
+        if job.get("record_id") != record.get("record_id"):
+            return "pending", "The earlier continuation has no confirmed outcome."
+        if (job.get("status") == "failed" and job.get("finished_at") and job.get("terminal_reason")
+                and job.get("content_hash") and job["content_hash"] == (record.get("subject") or {}).get("tree_sha")):
+            return "failed", job["terminal_reason"]
+    return "running", reason
+
+
 def _render_ledger_review_detail(drive_root: pathlib.Path, skill_name: str, record: Dict[str, Any]) -> Dict[str, Any]:
     """One skill record rendered as the chat card's detail: the findings grouped by seat, the seats that did
     not answer, the gate's status of the verdict and the wave's accounting (paid, reused, cost). This owner
@@ -244,15 +265,16 @@ def _render_ledger_review_detail(drive_root: pathlib.Path, skill_name: str, reco
 
     result = review_result(record, reused=False)
     status, findings, reason = outcome_status(result)
+    job_status, reason = _history_job_status(drive_root, skill_name, record, reason)
     actors = legacy_actor_records(result)
-    degraded = [{"model_id": a["model_id"], "status": a["status"],
-                 "raw_text": "(raw reviewer output withheld from chat; retained with the review record)"}
-                for a in actors if a["status"] != "responded"]
+    told = [{"model_id": a["model_id"], "slot_id": a["slot_id"], "status": a["status"], "read_by_light": a.get("read_by_light"),
+             "author_wrote_to_it": a.get("author_wrote_to_it"), "raw_text": "(raw reviewer output withheld from chat; retained with the review record)"}
+            for a in actors if a["status"] != "responded" or a.get("read_by_light") or a.get("author_wrote_to_it")]
     usage = skill_result_usage(drive_root, skill_name, result)
     outcome = {"skill": skill_name, "status": status, "content_hash": str((record.get("subject") or {}).get("tree_sha") or ""),
                "total_usd": usage.get("total_usd"), "total_tokens": usage.get("total_tokens"),
                "findings": [{**f, "model": f.get("model") or f.get("seat_id")} for f in findings],
-               "reviewer_models": reviewer_models(result), "raw_actor_records": degraded, "error": reason,
+               "reviewer_models": reviewer_models(result), "raw_actor_records": told, "error": reason,
                "record_id": str(record.get("record_id") or ""), "panel": dict(record.get("panel") or {})}
     markdown = sanitize_tool_result_for_log(render_skill_review_block(outcome))
     accounting = []
@@ -276,8 +298,7 @@ def _render_ledger_review_detail(drive_root: pathlib.Path, skill_name: str, reco
         accounting.append(f"review contract {str(record['fingerprints']['review_contract'])[:12]}…")
     if accounting:
         markdown += "\n\n_Review accounting: " + "; ".join(accounting) + "._"
-    return {"markdown": markdown, "status": status, "content_hash": outcome["content_hash"],
-            "job_status": "completed" if record.get("state") == "settled" else "running"}
+    return {"markdown": markdown, "status": status, "content_hash": outcome["content_hash"], "job_status": job_status}
 
 
 def review_history_detail(
@@ -420,11 +441,11 @@ def ledger_history_rows(drive_root: pathlib.Path, skill_name: str) -> list[Dict[
         result = review_result(record, reused=False)
         status, _findings, reason = outcome_status(result)
         facts = dict((record.get("brief") or {}).get("skill") or {})
-        settled = str(record.get("state") or "") == "settled"
+        job_status, reason = _history_job_status(drive_root, skill_name, record, reason)
         code, _, settings_page = reviewer_access_refusal(result)
         rows.append({
             "ts": str(record.get("ts") or ""), "status": status, "review_status": status,
-            "job_status": "completed" if settled else "running", "lifecycle_status": "succeeded" if settled else "running",
+            "job_status": job_status, "lifecycle_status": "succeeded" if job_status == "completed" else job_status,
             "content_hash": str((record.get("subject") or {}).get("tree_sha") or ""),
             "job_id": str(facts.get("job_id") or record.get("record_id") or ""), "record_id": str(record.get("record_id") or ""),
             "group_id": str(facts.get("group_id") or ""), "source": str(facts.get("source") or ""),

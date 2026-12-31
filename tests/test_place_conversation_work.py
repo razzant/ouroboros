@@ -82,7 +82,6 @@ def host(tmp_path, monkeypatch):
     from tests.conversation_carrier_support import booted_host_lane, join_host_lane_carriers
     from tests.test_host_service_api import _seed_token
     from tests.test_presence_continuation_bootstrap import install_bootstrap_harness
-    from tests.test_promote_chat_flow import _confirm_promote
     from tests.worker_pool_support import affirm_ready
 
     clients = []
@@ -97,7 +96,6 @@ def host(tmp_path, monkeypatch):
         workers.WORKERS[1] = workers.Worker(1, SimpleNamespace(pid=2147483201, is_alive=lambda: True), queue_module.Queue())
         affirm_ready(workers.WORKERS[1])  # the published pool a promotion's producer asks about
         booted_host_lane(monkeypatch, workers)
-        _confirm_promote(monkeypatch)
         _seed_token(data, skill=skill, token=TOKEN, permissions=["presence"], manifest_permissions=["presence"])
         place = places.connect_place(data, connector=skill, provider=provider, account_id=account, conversation_id="",
                                      wakes=list(wakes))
@@ -156,7 +154,7 @@ def promote(world, *, objective="Check the three services", event=None, source="
     tool_ctx = SimpleNamespace(pending_events=[], event_queue=None, current_chat_id=focus["chat_id"], drive_root=world.data,
                                task_metadata=dict(focus["metadata"]), task_contract=focus["task_contract"])
     assert _start_task(tool_ctx, objective, title=objective, expected_output="A report",
-                       destination="place").startswith("OK: task")
+                       destination="place").startswith("Queued to start: separate task")
     def enqueued(task):  # the supervisor's admission lane stands here: what it pops, then the row it queues
         for internal in ("_admission_token", "_require_unique_task_id", "_require_worker_pool"):
             task.pop(internal, None)
@@ -545,6 +543,12 @@ def test_the_exact_handover_refuses_what_it_cannot_prove_and_writes_nothing(host
     assert "arrival_not_a_place_focus" in _tell_task(root_ctx, closed["id"], arrival=True)
 
 
+def _by_whole_path(manifest):
+    """The files as another work reads them: its own artifact folder is not theirs, so only the whole path is named."""
+    assert all(Path(row["abs_path"]).as_posix().endswith("/" + row["relpath"]) for row in manifest)
+    return [{key: value for key, value in row.items() if key not in ("root", "relpath")} for row in manifest]
+
+
 def test_the_handover_carries_the_captured_attachments_facts_and_actor_not_a_paraphrase(host, tmp_path, monkeypatch):
     from ouroboros.tools.control_relay import _tell_task
 
@@ -560,7 +564,7 @@ def test_the_handover_carries_the_captured_attachments_facts_and_actor_not_a_par
     assert "exactly as captured" in _tell_task(ctx, work["id"], arrival=True)
     words = json.loads(place_rows(world.data, work["id"])[0]["text"])
     assert words["event"] == "See the file", "the immutable room row decides, not a later copy"
-    assert words["attachment_manifest"] == task["attachment_manifest"]
+    assert words["attachment_manifest"] == _by_whole_path(task["attachment_manifest"])
     assert words["facts"] == ["any_message", "mention"] and words["actor"]["platform_actor_id"] == "U2"
 
 
@@ -609,12 +613,12 @@ def test_a_note_beside_the_handover_stays_the_focus_own_words_in_its_own_row(hos
     ctx, _task = _focus_ctx(world, event_of(world, "focus-note", text="Their exact words"))
     monkeypatch.setattr("ouroboros.tool_access.canonical_data_root", lambda _ctx: world.data)
     steered = []
-    monkeypatch.setattr(control_routing, "_emit_and_wait_for_routing",
-                        lambda _ctx, event: steered.append(event) or ("confirmed", {"status": "delivered"}))
+    monkeypatch.setattr(control_routing, "send_act",
+                        lambda _ctx, event, **_kw: steered.append(event) or {"status": "queued"})
     monkeypatch.setattr(control_routing, "_routing_issuer", lambda _ctx: {"kind": "test"})
     monkeypatch.setattr(control_routing, "_attach_client_surface", lambda *_a, **_k: None)
     result = _tell_task(ctx, work["id"], note="My own reading of it.", arrival=True)
-    assert "exactly as captured" in result and "Message written" in result, result
+    assert "exactly as captured" in result and "Queued for" in result, result
     rows = place_rows(world.data, work["id"])
     assert len(rows) == 1 and "My own reading of it." not in rows[0]["text"] and "Their exact words" in rows[0]["text"]
     assert [event["message"] for event in steered] == ["My own reading of it."]
@@ -632,8 +636,8 @@ def test_a_note_whose_room_cannot_be_read_is_not_sent_and_a_handover_beside_it_i
     ctx, _task = _focus_ctx(world, event_of(world, "focus-unread-room", text="Their exact words"))
     monkeypatch.setattr("ouroboros.tool_access.canonical_data_root", lambda _ctx: world.data)
     steered, published = [], []
-    monkeypatch.setattr(control_routing, "_emit_and_wait_for_routing",
-                        lambda _ctx, event: steered.append(event) or ("confirmed", {"status": "delivered"}))
+    monkeypatch.setattr(control_routing, "send_act",
+                        lambda _ctx, event, **_kw: steered.append(event) or {"status": "queued"})
     monkeypatch.setattr(tool_result, "_publish_tool_result", lambda _ctx, result: published.append(result) or result.text)
 
     def unreadable(_ctx):
@@ -1374,7 +1378,8 @@ def test_a_later_arrival_the_focus_received_is_handed_on_exactly_by_its_source_e
     rows = place_rows(world.data, work["id"])
     assert len(rows) == 1 and rows[0]["msg_id"] == "place-event:" + third["metadata"]["presence_event_identity"]
     words = json.loads(rows[0]["text"])
-    assert words["event"] == "The third message." and words["attachment_manifest"] == third["attachment_manifest"]
+    assert words["event"] == "The third message."
+    assert words["attachment_manifest"] == _by_whole_path(third["attachment_manifest"])
     assert words["facts"] == ["any_message"] and words["actor"]["platform_actor_id"] == "U2"
     assert rows[0]["place_arrival"]["source_event_id"] == "third-message" and rows[0]["place_arrival"]["wake"] is True
     assert "arrival_held_by:" + work["id"] in _tell_task(ctx, other["id"], arrival="third-message"), "one holder"
@@ -1486,8 +1491,8 @@ def test_a_successful_handover_and_a_rejected_note_report_both_outcomes(host, mo
     work = reading(world)
     ctx, _ = _focus_ctx(world, event_of(world, "partial-effect", text="Their words"))
     monkeypatch.setattr("ouroboros.tool_access.canonical_data_root", lambda _ctx: world.data)
-    monkeypatch.setattr(control_routing, "_emit_and_wait_for_routing",
-                        lambda *_a, **_k: ("confirmed", {"status": "rejected", "reason": "target_not_steerable"}))
+    monkeypatch.setattr(control_routing, "send_act", lambda *_a, **_k: {
+        "status": "rejected", "reason": "intent_persist_failed", "detail": "disk full"})
     monkeypatch.setattr(control_routing, "_routing_issuer", lambda _ctx: {"kind": "test"})
     monkeypatch.setattr(control_routing, "_attach_client_surface", lambda *_a, **_k: None)
     from ouroboros.tools import tool_result
@@ -1704,6 +1709,7 @@ def _tear_once(monkeypatch, task_id, words):
         return real(fd, data, path)
 
     monkeypatch.setattr(utils, "_write_fd_fully", tear)
+    monkeypatch.setattr(utils, "_blank_half_row", lambda *_args: None)  # a power cut: nobody is left to blank it
 
 
 @pytest.mark.parametrize("path,torn", [(PureWindowsPath(r"C:\data\memory\owner_mailbox\work.jsonl"), True),

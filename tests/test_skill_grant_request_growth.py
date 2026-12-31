@@ -24,6 +24,7 @@ from ouroboros.contracts.skill_manifest import SkillManifest
 from ouroboros.skill_loader import (
     LoadedSkill,
     SkillReviewState,
+    auto_grant_if_enabled,
     grant_status_for_skill,
     load_skill_grants,
     requested_core_setting_keys,
@@ -48,9 +49,9 @@ def settings(tmp_path, monkeypatch):
     return write
 
 
-def _skill(tmp_path: pathlib.Path, name: str, env, *, permissions=None, content_hash=HASH) -> LoadedSkill:
+def _skill(tmp_path: pathlib.Path, name: str, env, *, permissions=None, content_hash=HASH, type="script") -> LoadedSkill:
     (tmp_path / name).mkdir(exist_ok=True)
-    manifest = SkillManifest(name=name, description="grant growth", version="0.1", type="script",
+    manifest = SkillManifest(name=name, description="grant growth", version="0.1", type=type,
                              env_from_settings=list(env), permissions=list(permissions or []))
     return LoadedSkill(name=name, skill_dir=tmp_path / name, manifest=manifest, content_hash=content_hash,
                        review=SkillReviewState(status="pass", content_hash=content_hash))
@@ -86,6 +87,74 @@ def test_a_new_shared_key_joins_the_request_missing_and_keeps_other_approvals(tm
     other_after = grant_status_for_skill(drive, other)
     assert other_after["granted_keys"] == [] and other_after["missing_keys"] == ["SHARED_API_KEY"]
     assert load_skill_grants(drive, "other")["granted_keys"] == []  # reading wrote nothing
+
+
+def test_the_list_of_mcp_servers_is_asked_for_and_stops_no_installed_skill(tmp_path, settings):
+    """The list holds tokens, and skills could read it before it needed a grant. A skill that declares it keeps running
+    and keeps its other key, whether the previous version left a decision that could not name the list or none at all;
+    the list is not passed until the owner grants it. An empty list holds nothing: it is read as before, unasked."""
+    from ouroboros.extension_plugin_api import readable_settings_keys
+    from ouroboros.tools.skill_exec import _scrub_env
+
+    drive = tmp_path / "drive"
+    decided = _skill(tmp_path, "decided", ["MAILER_HOST_TOKEN", "MCP_SERVERS"])
+    undecided = _skill(tmp_path, "undecided", ["MCP_SERVERS"])
+    (drive / "state" / "skills" / "decided").mkdir(parents=True)
+    (drive / "state" / "skills" / "decided" / "grants.json").write_text(json.dumps({  # as the previous version wrote it
+        "granted_keys": ["MAILER_HOST_TOKEN"], "requested_keys": ["MAILER_HOST_TOKEN"], "granted_permissions": [],
+        "requested_permissions": [], "content_hash": HASH, "updated_at": "2026-12-01T10:00:00+00:00",
+        "schema_version": 1}), encoding="utf-8")
+    assert grant_status_for_skill(drive, undecided)["requested_keys"] == []
+    assert readable_settings_keys(["MCP_SERVERS"], {"MCP_SERVERS": []}, env_allow=["MCP_SERVERS"], granted_upper=[])
+
+    saved = {"MAILER_HOST_TOKEN": "host-synthetic", "MCP_SERVERS": [
+        {"id": "notes", "url": "https://mcp.example.test/sse", "auth_token": "token-synthetic"}]}
+    settings(**saved)
+    for skill, kept in ((decided, ["MAILER_HOST_TOKEN"]), (undecided, [])):
+        declared = list(skill.manifest.env_from_settings)
+
+        def passed():
+            granted = grant_status_for_skill(drive, skill)["granted_keys"]
+            env = _scrub_env(declared, tmp_path / "state", skill.name, granted_keys=granted)
+            assert readable_settings_keys(declared, saved, env_allow=declared, granted_upper=granted) == granted
+            return {key: env[key] for key in declared if key in env}
+
+        status = grant_status_for_skill(drive, skill)
+        assert (status["granted_keys"], status["pending_keys"]) == (kept, ["MCP_SERVERS"])
+        assert status["blocked"] is False and status["usable"] is True
+        assert passed() == dict.fromkeys(kept, "host-synthetic")
+        _grant(drive, skill, ["MCP_SERVERS"])
+        assert "token-synthetic" in passed()["MCP_SERVERS"] and set(passed()) == {*kept, "MCP_SERVERS"}
+    refused = _skill(tmp_path, "refused", ["MCP_SERVERS"])
+    _grant(drive, refused, [])
+    assert grant_status_for_skill(drive, refused)["blocked"] is True
+    # A skill that runs over its review's findings or under Cyber Pro has no accepted files; the update stops it no
+    # more than the others, while a key of the owner's own still does.
+    for key, stopped in (("MCP_SERVERS", False), ("MAILER_HOST_TOKEN", True)):
+        warned = _skill(tmp_path, f"warned_{key.lower()}", [key])
+        warned.review = SkillReviewState(status="blockers", content_hash=HASH)
+        status = grant_status_for_skill(drive, warned)
+        assert (status["missing_keys"], status["blocked"]) == ([key], stopped)
+    # Instructions alone receive no key: what the owner saves asks nothing of them, stops nothing, and no review grants it.
+    told = _skill(tmp_path, "told", ["MAILER_HOST_TOKEN", "MCP_SERVERS"], type="instruction")
+    status = grant_status_for_skill(drive, told)
+    assert status["requested_keys"] == auto_grant_if_enabled(drive, told).requested_keys == [] and status["usable"] is True
+
+
+def test_the_form_of_a_key_names_instructions_as_a_reader_that_receives_none(tmp_path, settings):
+    """Nothing is asked of them, so nothing says «not allowed yet» or sends the owner to a grant they cannot give."""
+    from ouroboros.secret_requests import key_consumers
+
+    for name, kind in (("guide", "instruction"), ("runner", "script\nruntime: python3\nscripts:\n  - name: run.py\n    description: d")):
+        folder = tmp_path / "skills" / "external" / name
+        folder.mkdir(parents=True)
+        (folder / "SKILL.md").write_text(f"---\nname: {name}\ndescription: d\nversion: 1.0.0\ntype: {kind}\n"
+                                         "env_from_settings: [WEATHER_TOKEN]\n---\nText.\n", encoding="utf-8")
+        (folder / "run.py").write_text("print(1)\n", encoding="utf-8")
+    settings(WEATHER_TOKEN="synthetic")
+    guide, runner = key_consumers(tmp_path, ["WEATHER_TOKEN"])
+    assert guide["unsupported"] is True and "granted" not in guide
+    assert runner["granted"] == [] and "unsupported" not in runner
 
 
 def test_a_partial_approval_after_growth_adds_the_key_without_revoking_keys_or_permissions(tmp_path, settings):

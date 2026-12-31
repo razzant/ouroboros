@@ -1,4 +1,6 @@
-"""Terminal delivery and sealed final ground truth for root task finalization.
+"""Marks a final text as the model's, its saved words or the host's and sends it before the late work.
+
+Terminal delivery and sealed final ground truth for root task finalization.
 
 Extracted seams used by ``agent_task_pipeline`` (kept at its module ceiling).
 Incident e9108a09: the owner's answer was ready 34 minutes before delivery
@@ -420,8 +422,8 @@ def presence_root_project_room(env_drive_root: Any, task: Dict[str, Any]) -> int
 
     try:
         root = pathlib.Path(task.get("budget_drive_root") or env_drive_root)
-        return int(RoomResolver(root, strict=True)(task.get("id"), task.get("parent_task_id"),
-                                                  task.get("root_task_id")) or 0)
+        return int(RoomResolver(root, strict=True, prove_absence=True)(
+            task.get("id"), task.get("parent_task_id"), task.get("root_task_id")) or 0)
     except Exception:
         log.warning("Project room of Presence root %s unreadable; its final stays owed for the room rule",
                     task.get("id"), exc_info=True)
@@ -530,17 +532,16 @@ def terminal_result_fields(usage: Dict[str, Any], *, existing: Dict[str, Any] | 
     origin = str(usage.get("terminal_origin") or "")
     if origin in _STAMPED_TERMINAL_ORIGINS:
         fields["terminal_origin"] = origin
+    if "_terminal_attachment_access" in usage or "answer_attachment_receipt" in prior:
+        fields["answer_attachment_receipt"] = usage.get("_terminal_attachment_access")  # clears another answer's receipt
     if UNREGISTERED_FINAL_DELIVERY in usage or (
         isinstance(early := prior.get(UNREGISTERED_FINAL_DELIVERY), dict) and early.get("delivery_id", "") is None
     ):
         fields[UNREGISTERED_FINAL_DELIVERY] = usage.get(UNREGISTERED_FINAL_DELIVERY)
     if isinstance(stamp := usage.get("peer_reply"), dict):  # what a letter root's final gives its sender (peer_letters)
         fields["peer_reply"] = dict(stamp) if origin == TERMINAL_ORIGIN_MODEL_FINAL else {}
-    path = str(usage.get("terminal_salvage_path") or "")
-    if path:
-        fields["terminal_salvage_path"] = path
     # Presence silence records a conscious accepted silence with no delivered answer.
-    for key in ("wake_silent", "presence_explicit_silence", "owner_message_sent", "main_message_sent",
+    for key in ("wake_silent", "presence_explicit_silence", "spoke_elsewhere", "owner_message_sent", "main_message_sent",
                 "main_message_sent_latest", "terminal_plan_review_open"):
         if usage.get(key) is True:
             fields[key] = True
@@ -553,7 +554,7 @@ def terminal_result_fields(usage: Dict[str, Any], *, existing: Dict[str, Any] | 
         fields.update(own_summary(usage.get("wake_summary_own"), prior))
     from ouroboros.memory_reading import finish_stamp  # what this work was shown whole or read; empty: nothing
     fields["read_spans"] = finish_stamp(usage)
-    for key in ("terminal_provider_notice", "terminal_provider_cause", "terminal_host_notice"):
+    for key in ("terminal_salvage_path", "terminal_provider_notice", "terminal_provider_cause", "terminal_host_notice"):
         if isinstance(usage.get(key), str) and usage[key]:
             fields[key] = usage[key]
     handovers = usage.get("authoring_handovers")
@@ -1246,16 +1247,16 @@ def _listed_file_count(task_id: str, store: pathlib.Path) -> int:
     return len(collect_task_artifact_records(drive, task_id, measure=False, strict=True))
 
 
-def rescued_files_sentence(fact: Dict[str, Any]) -> str:
-    """ONE owner sentence for the stop receipt: the count, its state, and that no hash was computed."""
+def rescued_files_sentence(fact: Dict[str, Any], *, typed: bool = False) -> Any:
+    """Say the file count and its state in English or as a template with a literal count; no hashes are computed."""
     state, count = str(fact.get("state") or "unknown"), int(fact.get("count") or 0)
     noun = "store" if len(fact.get("stores") or []) <= 1 else "stores"
-    if state == "positive":
-        return f"Files rescued: {count} listed in the task's artifact {noun} (hashes not computed)."
-    if state == "zero":
-        return f"Files rescued: none — listing the task's artifact {noun} found no files (hashes not computed)."
-    seen = f"; {count} listed before the failure" if count else ""
-    return f"Files rescued: unknown — a task artifact store could not be listed{seen} (hashes not computed)."
+    summary = {
+        "positive": f"{{n}} listed in the task's artifact {noun}",
+        "zero": f"none — listing the task's artifact {noun} found no files",
+    }.get(state, "unknown — a task artifact store could not be listed" + ("; {n} listed before the failure" if count else ""))
+    said = f"Files rescued: {summary} (hashes not computed)."
+    return {"template": said, "values": {"n": str(count)} if "{n}" in summary else {}} if typed else said.format(n=count)
 
 
 def _quota_effect_address(tool: str | None, meta: Any) -> str | tuple | None:
@@ -1526,7 +1527,7 @@ def resource_refusal_cause(record: Dict[str, Any], reason: str) -> str:
 
 
 def build_swarm_efficiency(env: Any, task: Dict[str, Any]) -> Dict[str, Any] | None:
-    """Observed fan-out from the root row, plus current subtree depth.
+    """Observed fan-out from the root row.
 
     Swarm intent with no observed fan-out stays explicit; requested counts and
     lanes never claim actual concurrency, dispatch lanes or child-wait time.
@@ -1576,21 +1577,6 @@ def build_swarm_efficiency(env: Any, task: Dict[str, Any]) -> Dict[str, Any] | N
             "fanout_interval_sec_total": round(facts.get("fanout_interval_sec_total", 0), 3),
             "lanes_requested": facts.get("lanes_requested", []),
         }
-        try:
-            # A depth read failure must not erase observed fan-out.
-            from ouroboros.depth_evidence import build_depth_summary
-            from ouroboros.task_status import find_child_tasks
-
-            canonical = pathlib.Path(task.get("budget_drive_root") or drive_root)
-            rollup["depth"] = build_depth_summary(
-                task.get("task_contract"),
-                find_child_tasks(
-                    canonical, parent_task_id=task_id, root_task_id=task_id,
-                    scope="subtree", materialize_artifacts=False,
-                ),
-            )
-        except Exception:
-            log.debug("swarm depth summary failed", exc_info=True)
         if swarm_intent:
             rollup["intent_source"] = "swarm"
             rollup["requested_count"] = facts.get("requested_count", 0)

@@ -80,17 +80,17 @@ def _decode(raw):
 
 def collection_pending(entry, root=None) -> bool:
     """Collection debt, never retry eligibility. Only custody facts, even with a root."""
-    from ouroboros.delegate_capture_attempt import capture_required, named_required
+    from ouroboros.delegate_capture_attempt import capture_required, named_required, output_owed
     from ouroboros.delegate_registration_policy import evidence_only
 
     if entry is None or entry.review_owned:
         return False
-    return bool(entry.terminal_source and (not entry.ledger_recorded or not entry.settled
-        or not entry.output_source or not entry.output_complete
-        or entry.output_terminal_sha != entry.terminal_source.get("sha256")
+    if not entry.terminal_source:
+        return entry.terminal_read_owed is True
+    return bool(not entry.ledger_recorded or not entry.settled or output_owed(entry)
         or (capture_required(entry) and (not entry.patch_captured or entry.capture_job.get("state") == "ready"
             or (entry.resource_ref.get("workspace_kind") == "directory" and evidence_only(entry))))
-        or (named_required(entry) and entry.named_evidence.get("status") != "retained")))
+        or (named_required(entry) and entry.named_evidence.get("status") != "retained"))
 
 
 def _held(entry) -> bool:
@@ -101,8 +101,26 @@ def _held(entry) -> bool:
                 and not entry.patch_disposed))
 
 
+def terminal_read_due(entry) -> bool:
+    """On a held or requested run an old bill still gets a chance to recover a missing reply.
+    This check never prolongs a registration or copy, nor replaces a full legacy artifact."""
+    from ouroboros.delegate_custody import TERMINAL_STATES
+
+    if not entry.settled or entry.terminal_source or entry.review_owned or entry.source == "deep_self_review":
+        return False
+    if entry.terminal_read_owed is not None:
+        return entry.terminal_read_owed is True
+    return (entry.terminal_state in TERMINAL_STATES and not entry.closed_absent_store_id
+            and not (entry.output_artifact and entry.output_complete))
+
+
 def _decode_all(rows: Dict[str, Dict[str, Any]]):
     return {rid: _decode(facts) for rid, facts in rows.items()}
+
+
+def _decode_texts(rows: Dict[str, str]):
+    """Rows as the store holds them. Every text is parsed before any row is decoded: torn JSON is the first failure."""
+    return _decode_all({rid: _parsed(text) for rid, text in rows.items()})
 
 
 # Keep this superset in sync with delegate_custody.settled_output_unread/undisposed_patches,
@@ -147,7 +165,7 @@ def runs(root, where: str = "", params: tuple = (), *, transaction=None):
         where = PROJECT_WHERE
     with (nullcontext(transaction) if transaction is not None else store.open_store(root, write=False)) as txn:
         raw = txn.custody_raw_rows(where, params)
-    return _decode_all({rid: json_loads(text) for rid, text in raw.items()})
+    return _decode_texts(raw)
 
 
 def has_runs(root) -> bool:
@@ -257,7 +275,7 @@ def _capture_held(txn, root, also, params=()):
 
 def _read_held(root, listing, raw):
     if listing is None:
-        return _decode_all({rid: json_loads(text) for rid, text in raw.items()})
+        return _decode_texts(raw)
     return _decode_all(_held_facts(root, listing))
 
 
@@ -346,7 +364,7 @@ def _health_rows(root, task_id: str = "") -> Dict[str, str]:
 
 def health_runs(root, task_id: str = ""):
     """Eager reference for selection and parity checks. Context builds use ``visit_health_runs``."""
-    return _decode_all({rid: json_loads(text) for rid, text in _health_rows(root, task_id).items()})
+    return _decode_texts(_health_rows(root, task_id))
 
 
 def visit_health_runs(root, task_id: str, visit) -> int:
@@ -514,7 +532,7 @@ def task_snapshot(root, task_id: str = "", *, root_task_id: str = "", wait_sec=s
             requests = [json_loads(row["facts"]) for row in txn.conn.execute(
                 "SELECT facts FROM obligations WHERE set_name='custody_open' "
                 "AND CAST(json_extract(facts, '$.request.task_id') AS TEXT)=?" + wave + " ORDER BY rowid", args)]
-    runs_by_id = {rid: json_loads(text) for rid, text in raw.items()}
+    runs_by_id = {rid: _parsed(text) for rid, text in raw.items()}
     if root_task_id and mine:
         runs_by_id = {rid: facts for rid, facts in runs_by_id.items() if facts.get("task_id") == mine}
         requests = [facts for facts in requests if facts["request"].get("task_id") == mine]
@@ -551,9 +569,9 @@ def tree_closure(root, root_task_id: str, task_id: str = "", *, wait_sec=store.S
         maybe = txn.custody_raw_rows(f"({where}) AND ({_MAYBE_UNFINISHED})",
                                      (*params, json_dumps(sorted(TERMINAL_STATES))))
         requests = [facts for _, _, facts in tree_requests(txn, root_task_id)]
-    runs = _decode_all({rid: json_loads(text) for rid, text in own.items()})
+    runs = _decode_texts(own)
     return {"runs": {rid: entry for rid, entry in runs.items() if entry.task_id == mine},
-            "unfinished": _decode_all({rid: json_loads(text) for rid, text in maybe.items()}),
+            "unfinished": _decode_texts(maybe),
             "pending": current_rows(root, requests)}
 
 
@@ -657,7 +675,7 @@ def registration_observation(root, project_id, engine):
             bodies = capture(txn.conn, "SELECT run_id,facts FROM custody_runs WHERE run_id IN "
                              "(SELECT value FROM json_each(?))", (json_dumps(ids[offset:offset + 64]),),
                              ("run_id", "facts"))
-        named.update((rid, _decode(json_loads(facts))) for rid, facts in bodies.tuples())
+        named.update((rid, _decode(_parsed(facts))) for rid, facts in bodies.tuples())
     stamp = stamps, pending, owed
     if not registration_unchanged(root, project_id, engine, stamp):
         raise store.StoreError("the registration's custody changed during observation")
@@ -673,21 +691,9 @@ def registration_unchanged(root, project_id, engine, stamp):
 
 
 _REMOVALS = "custody_registration_removals"
-# One row per START a claim linked to an owed duty (``<duty key>\n<invocation>``) and per match (``USE_MATCHED``), so a
-# new use never rewrites the list. The empty suffix holds a legacy creator's local page cursor, not a match.
-# Retirement closes the entire key range. A fold rebuilds the links and matches, not the cursor.
-_USES = "custody_registration_uses"
-REGISTRATION_SETS = (OWED, _REMOVALS, _USES)
+REGISTRATION_SETS = (OWED, _REMOVALS)
 _REMOVAL_STAMP = "registration_removal_stamp"
 REMOVAL_EVENT = "delegate_run_registration_removal"
-# A release's question matched a run's or a pending START's folder to a registration custody still owns
-# (``delegate_workspace_hold.matched``): one uses row per match (``<duty key>\nrun:<run id>``, or
-# ``<duty key>\ninvocation:<id>`` standing for its run once bound), kept and closed with that duty.
-USE_MATCHED = "delegate_run_registration_use_matched"
-
-
-def _use_range(key):
-    return key + "\n", key + "\x0b"  # every ``<key>\n…`` id: a JSON key never holds a raw newline
 
 
 def _removal_group(project_id, engine):
@@ -777,8 +783,7 @@ def payload_snapshot(root):
     with store.open_store(root, write=False) as txn:
         raw = txn.custody_raw_rows(*_selected(txn, "payload_held=1", _MAY_HOLD_PAYLOAD))
         requests = [facts for key, facts in txn.set_rows("custody_open").items() if key.startswith("invocation:")]
-    held = {rid: json_loads(text) for rid, text in raw.items()}
-    return {"runs": _decode_all(held), "pending": current_rows(root, requests)}
+    return {"runs": _decode_texts(raw), "pending": current_rows(root, requests)}
 
 
 def invocation(root, invocation_id: str, request_facts: Callable) -> Optional[Dict[str, Any]]:
@@ -864,9 +869,7 @@ def _reduce(txn, event: Dict[str, Any], state: Dict[str, Any], marks_by_task: Di
         state[rid]._invocation_started_ordinal = ordinal
         request = (invocation_row or {}).get("request")
         if request is not None:
-            state[rid].request_event = dict(request)
-            group = request.get("billing_group")
-            state[rid].billing_group = dict(group) if isinstance(group, dict) else {}
+            _bind_run_request(state, state[rid], request)
     # A retained output (its canonical ``source``) staged after the run settled, with the local copy of its remote
     # facts its row pins, or that copy alone as its collection records it after that: only the closing receipt
     # publishes either, and an earlier refresh (the output's own) may already have acknowledged that receipt.
@@ -889,12 +892,11 @@ def _reduce(txn, event: Dict[str, Any], state: Dict[str, Any], marks_by_task: Di
                 txn.put_row("delegated_runs", entry.task_id, {**debt, "task_id": entry.task_id, "closed_runs": receipts})
             if run_id == late:
                 owed = entry.task_id
-    for name, key, value in _owed_updates(event, state, lambda key: txn.get_row(OWED, key)):
-        if value is not None:
-            txn.put_row(name, key, value)
-            continue
-        txn.delete_row(name, key)  # a closed duty takes the uses linked to it along
-        txn.conn.execute("DELETE FROM obligations WHERE set_name=? AND id>=? AND id<?", (_USES, *_use_range(key)))
+    key, duty = _owed_update(event, state, lambda key: txn.get_row(OWED, key))
+    if duty is not None:
+        txn.put_row(OWED, key, duty)
+    elif key:
+        txn.delete_row(OWED, key)
     if iid and not rid and kind in OPEN_FACT_TYPES:  # the open invocation's own incident or remote phase
         open_row = txn.get_row("custody_open", f"invocation:{iid}")
         if open_row is not None and (updated := open_facts(open_row, event)) != open_row:
@@ -942,6 +944,18 @@ def _reduce(txn, event: Dict[str, Any], state: Dict[str, Any], marks_by_task: Di
     return owed
 
 
+def owe_cost_refresh(root, task_id: str) -> None:
+    """Owe ``task_id`` the ordinary cost refresh for a cost its stored result could not read. The ordinal is a new one:
+    a refresh already paying an earlier revision must not close this one."""
+    from ouroboros.delegate_invocation import ORDINAL
+
+    with store.open_store(root, write=True) as txn:
+        ordinal = int(txn.meta(ORDINAL) or 0) + 1
+        txn.set_meta(ORDINAL, ordinal)
+        debt = txn.get_row("delegated_runs", task_id) or {"task_id": task_id}
+        txn.put_row("delegated_runs", task_id, {**debt, "cost_revision": ordinal})
+
+
 def _cost_targets(event, state, invocation_row):
     """Custody-only changes owe own/root cost refresh, even without a money row."""
     from ouroboros import delegate_custody as c
@@ -957,7 +971,7 @@ def _cost_targets(event, state, invocation_row):
 
 
 _OWED_FACTS = ("project_id", "engine_ref", "daemon_store_id", "task_id", "invocation_id", "reason", "ts",
-               "registration_root", "registration_store_id", "workspace_uses")
+               "registration_root", "registration_store_id")
 
 
 def owed_key(project_id, engine) -> str:
@@ -968,64 +982,24 @@ def owed_key(project_id, engine) -> str:
     return json_dumps([project_id] if descriptor is None and not store_id else [project_id, descriptor, store_id])
 
 
-def registration_owner_matches(row, project_id, engine, folder) -> bool:
-    """An older creator's run can own a bound registration without an OWED row, never by a match alone."""
-    from ouroboros.execution_domain import registration_engine
-
-    if not row or not row.project_owned or row.project_id != project_id or not folder:
-        return False
-    route = registration_engine(engine)
-    origin = row.project_resolution
-    return (bool(route[1]) and registration_engine(row) == route and isinstance(origin, dict)
-            and registration_engine(origin) == route
-            and origin.get("registration_store_id") == route[1] and origin.get("registration_root") == folder)
-
-
-def _matched_registration(event, state, duty) -> bool:
-    folder = event.get("registration_root")
-    if not folder:  # old events carried the duty key only
-        return bool(duty)
-    return ((duty or {}).get("registration_root") == folder
-            or registration_owner_matches(state.get(str(event.get("run_id") or "")), event["project_id"],
-                                          event, folder))
-
-
-def _owed_updates(event, state, read):
-    """``(set, key, value or None)`` per owed duty an event opens (the first wins) or closes, and per use it links: a
-    START adds its invocation, as its own row (``_USES``), to each duty its claim found alive (``registration_links``,
-    ``delegate_workspace_hold``), and a release's match adds each run and pending START it matched to its live duty
-    (``USE_MATCHED``), including an older bound creator that still owns it; neither rewrites a duty."""
+def _owed_update(event, state, read):
+    """``(key, duty or None)`` of the owed duty an event opens (the first wins) or closes; ``("", None)``: neither."""
     from ouroboros import delegate_custody as c
 
-    kind, use = event.get("type"), {"invocation_id": str(event.get("invocation_id") or "")}
-    if kind == c.START_REQUESTED:
-        return [(_USES, f"{key}\n{use['invocation_id']}", use)
-                for key in map(str, event.get("registration_links") or ()) if use["invocation_id"] and read(key)]
-    if kind == USE_MATCHED:
-        key = owed_key(str(event.get("project_id") or ""), event)
-        duty = read(key)
-        if not _matched_registration(event, state, duty):
-            return []
-        # A legacy creator's match is bound to its root even if the duty row was missing (or had another address).
-        folder = event.get("registration_root")
-        binding = {"registration_root": folder} if folder and (duty or {}).get("registration_root") != folder else {}
-        return [(_USES, f"{key}\n{prefix}:{name}", {field: name, "same": True, **binding})
-                for prefix, field, names in (("run", "run_id", "matched_runs"),
-                                             ("invocation", "invocation_id", "matched_invocations"))
-                for name in map(str, event.get(names) or ()) if name]
+    kind = event.get("type")
     if kind in (c.START_FAILED, c.START_UNSENT):
         if event.get("definite") is not True or not isinstance(event.get("registration_owed"), dict):
-            return []
+            return "", None
         event = {**{k: event[k] for k in ("project_id", "task_id", "invocation_id", "ts") if k in event},
                  **event["registration_owed"], "type": c.REGISTRATION_OWED, "reason": event["project_retention_reason"]}
     elif kind not in (c.REGISTRATION_OWED, c.PROJECT_RETIRED):
-        return []
+        return "", None
     rid = str(event.get("run_id") or "")
     owner = state.get(rid) if rid else event
     pid = str(event.get("project_id") or getattr(owner, "project_id", "") or "")
-    key = owed_key(pid, owner) if pid and owner is not None else None
+    key = owed_key(pid, owner) if pid and owner is not None else ""
     duty = {k: deepcopy(event[k]) for k in _OWED_FACTS if k in event} if event["type"] == c.REGISTRATION_OWED else None
-    return [] if not key or (duty is not None and read(key) is not None) else [(OWED, key, duty)]
+    return ("", None) if not key or (duty is not None and read(key) is not None) else (key, duty)
 
 
 def _mark(mark: Dict[str, Any], event: Dict[str, Any]) -> None:
@@ -1043,6 +1017,19 @@ def _mark(mark: Dict[str, Any], event: Dict[str, Any]) -> None:
         verdicts = list(mark.get("patch_verdicts", []))
         verdicts.append({key: value for key, value in event.items() if key != "event_id"})
         mark["patch_verdicts"] = verdicts
+
+
+def _bind_run_request(state, entry, request):
+    """Bind the START before retiring its predecessor's offer. This takes no snapshot or output custody."""
+    entry.request_event = dict(request)
+    group = request.get("billing_group")
+    entry.billing_group = dict(group) if isinstance(group, dict) else {}
+    prior = state.get(entry.continuation_of) if entry.review_owned and entry.continuation_of else None
+    if (prior is not None and prior is not entry and prior.review_owned and prior.task_id == entry.task_id
+            and entry.daemon_store_id and prior.daemon_store_id == entry.daemon_store_id
+            and request.get("continuation_of") == prior.run_id
+            and all(request.get(key) and request[key] == prior.request_event.get(key) for key in ("surface", "slot_id"))):
+        prior.review_successor = entry.run_id
 
 
 def _loaded(txn, event: Dict[str, Any]) -> Dict[str, Any]:
@@ -1093,6 +1080,22 @@ def defer_outbox():
                 log.warning("Custody archive drain failed under %s; its outbox stays owed", root, exc_info=True)
 
 
+def _observation_current(entry, event) -> bool:
+    """An observation may have lost to another writer since its last check, even at the same sequence."""
+    from ouroboros import delegate_custody as c
+    from ouroboros.execution_domain import engine_key
+
+    kind = event["type"]
+    if kind == c.TERMINAL_READ_ABSENT:
+        return bool(entry and terminal_read_due(entry)
+                    and event.get("task_id") == entry.task_id and event.get("invocation_id") == entry.invocation_id
+                    and (not entry.daemon_store_id or event.get("daemon_store_id") == entry.daemon_store_id)
+                    and engine_key(event) == engine_key(entry))
+    if kind == c.CLOSED_ABSENT or (kind == c.CONTAINMENT_FAULT and event.get("reason") in c.OBSERVATION_FAULTS):
+        return not (entry and (entry.settled or entry.terminal_source))
+    return not (kind == c.TERMINAL_OBSERVED and event.get("content_withheld") and entry and entry.terminal_source)
+
+
 def publish(root, event: Dict[str, Any], *, propagate_contention: bool = False,
             on_unwritten: Callable[[], None] | None = None) -> bool:
     """Returns whether custody + outbox COMMITTED; append failure does not undo custody.
@@ -1105,7 +1108,7 @@ def publish(root, event: Dict[str, Any], *, propagate_contention: bool = False,
                                                settled_holders, still_pending)
         from ouroboros.delegate_custody import (CANCEL_HANDOFF, CLOSED_ABSENT, OUTPUT_SPILLED, PROJECT_RETIRED, SETTLED, STARTED,
                                                 START_FAILED, START_REQUESTED, START_RISK_ACCEPTED, START_STATE_OBSERVED,
-                                                TERMINAL_STATES)
+                                                START_UNSENT, TERMINAL_STATES)
         from ouroboros.delegate_engine_claims import admits as claim_admits
         from ouroboros.delegate_pending import pending_invocations, remote_phase_admits
         from ouroboros.execution_domain import registration_engine
@@ -1134,16 +1137,22 @@ def publish(root, event: Dict[str, Any], *, propagate_contention: bool = False,
 
                             if not can_settle_pre_admission_rejection(txn, event, verified=pre_admission_binding):
                                 return False
+                        if event["type"] in (START_FAILED, START_UNSENT):
+                            from ouroboros.delegate_unsent_start import unsent_admits
+
+                            if not unsent_admits(txn, event):
+                                return False
                         event = {**event, "custody_ordinal": int(txn.meta(inv.ORDINAL) or 0) + 1}
                         loaded = _loaded(txn, event)
                         entry = loaded.get(event.get("run_id"))
+                        if not _observation_current(entry, event):
+                            return False
+                        if event["type"] == SETTLED and entry and entry.terminal_source:
+                            event.pop("terminal_read_owed", None)  # A saved source already answers this question.
                         if (event["type"] == STARTED and event.get("window_started_at") is not None and entry
                                 and (admitting_store := event.get("daemon_store_id"))
                                 and entry.daemon_store_id not in ("", admitting_store)):
                             return False  # another store owns this run id; keep the recovered invocation pending
-                        if event["type"] == USE_MATCHED and not _matched_registration(
-                                event, loaded, txn.get_row(OWED, owed_key(event["project_id"], event))):
-                            return False  # a lost binding did not keep a match
                         if (event["type"] == PROJECT_RETIRED and event.get("project_id") and event.get("run_id")
                                 and (entry is None or entry.project_id != event["project_id"]
                                      or registration_engine(entry) != registration_engine(event))):
@@ -1344,7 +1353,6 @@ def fold(rows) -> Dict[str, Any]:
     runless, runless_closed = {}, {}
     marks_by_task: Dict[str, Dict[str, Any]] = {}
     owed: Dict[str, Dict[str, Any]] = {}
-    linked: Dict[str, Dict[str, Dict[str, Any]]] = {}  # duty key -> its linked use rows (``_USES``)
     closed_registrations = set()
     removals, cleared_lanes, removal_stamp = {}, {}, ""
     invocations, operations, event_ordinals, cost_revisions = {}, {}, {}, {}
@@ -1365,8 +1373,8 @@ def fold(rows) -> Dict[str, Any]:
         if kind == c.START_REQUESTED:
             key = inv.operation_key(str(row.get("operation_id") or ""), str(row.get("slot_id") or ""))
             operations.setdefault(key, {"invocation_id": iid, "request_ordinal": ordinal})
-        if iid and kind in (c.START_REQUESTED, c.STARTED, c.START_UNSENT, c.START_FAILED, c.START_RISK_ACCEPTED, c.START_HANDOFF,
-                            c.ENGINE_CLAIM, c.ENGINE_CLAIM_OBSERVED, c.ENGINE_CLAIM_RETURNED):
+        if iid and (kind in (c.START_REQUESTED, c.STARTED, c.START_UNSENT, c.START_FAILED, c.START_RISK_ACCEPTED, c.START_HANDOFF,
+                             c.ENGINE_CLAIM, c.ENGINE_CLAIM_OBSERVED, c.ENGINE_CLAIM_RETURNED) or inv.replay_outcome(row)):
             invocations[iid] = inv.advance(invocations.get(iid), row, ordinal)
         if kind == c.START_REQUESTED and iid and iid not in requests:
             requests[iid] = row
@@ -1374,21 +1382,16 @@ def fold(rows) -> Dict[str, Any]:
         if iid in requests and not rid and kind in OPEN_FACT_TYPES:
             opened[iid] = open_facts(opened.get(iid, {}), row)
         c._apply(state, row)
-        for name, key, value in _owed_updates(row, state, owed.get):
-            if name == _USES:
-                linked.setdefault(key.split("\n", 1)[0], {})[key] = value
-            elif value is None:
-                closed_registrations.add(key)
-                owed.pop(key, None)
-                linked.pop(key, None)
-            else:
-                owed[key] = value
+        key, duty = _owed_update(row, state, owed.get)
+        if duty is not None:
+            owed[key] = duty
+        elif key:
+            closed_registrations.add(key)
+            owed.pop(key, None)
         if kind == c.STARTED and rid in state:
             state[rid]._invocation_started_ordinal = ordinal
         if kind == c.STARTED and rid in state and iid in requests:
-            state[rid].request_event = dict(requests[iid])
-            group = requests[iid].get("billing_group")
-            state[rid].billing_group = dict(group) if isinstance(group, dict) else {}
+            _bind_run_request(state, state[rid], requests[iid])
         closing = (kind == c.STARTED or (kind in (c.START_UNSENT, c.START_FAILED) and row.get("definite") is True
                    and not (kind == c.START_FAILED and row.get("pre_admission_rejected") is True
                             and (invocations.get(iid) or {}).get("state") != "failed_definite")))
@@ -1426,7 +1429,6 @@ def fold(rows) -> Dict[str, Any]:
                  for iid in pending_ids},
         "refused": refused, "registrations": owed, "removals": removals, "removal_stamp": removal_stamp,
         **({"runless": runless, "runless_closed": runless_closed} if runless or runless_closed else {}),
-        "registration_uses": {key: use for uses in linked.values() for key, use in uses.items()},
         # Apply these before the surviving opens. Only addresses the history closed may retire imported rows.
         "registration_closures": sorted(closed_registrations),
         "lane_closures": {group: sorted(stores) for group, stores in cleared_lanes.items()},
@@ -1437,8 +1439,11 @@ def fold(rows) -> Dict[str, Any]:
 
 
 def _merge_claim_import(txn, inv, identity, row, held, incoming):
-    """Join exact pending claims without replacing a fresher slot, receipt or unrelated open row."""
+    """Join exact pending claims without replacing a fresher slot, receipt or unrelated open row. A start once marked as
+    sent again or accepted stays marked: the journal may have lost the row that told of it."""
     prior = txn.get_row(inv.INVOCATIONS, identity)
+    if (prior or {}).get(inv.REPLAYED):
+        row = {**row, inv.REPLAYED: True}
     if not (row.get("request") or {}).get(inv.MODE) or not incoming or not prior:
         return row, {}
     if prior.get("state") != "pending":
@@ -1487,14 +1492,11 @@ def write_fold(txn, folded: Dict[str, Any], *, replace: bool) -> None:
     if replace:
         txn.replace_set(_REMOVALS, folded["removals"])
         txn.replace_set(OWED, folded["registrations"])
-        txn.replace_set(_USES, folded["registration_uses"])
     else:
         for identity in folded["registration_closures"]:
             txn.delete_row(OWED, identity)
-            txn.conn.execute("DELETE FROM obligations WHERE set_name=? AND id>=? AND id<?", (_USES, *_use_range(identity)))
-        for name in (OWED, _USES):
-            for identity, facts in folded["registrations" if name == OWED else "registration_uses"].items():
-                txn.put_row(name, identity, facts)
+        for identity, facts in folded["registrations"].items():
+            txn.put_row(OWED, identity, facts)
         for group in folded["removals"].keys() | folded["lane_closures"].keys():
             lanes = txn.get_row(_REMOVALS, group) or {}
             for store_id in folded["lane_closures"].get(group, ()):

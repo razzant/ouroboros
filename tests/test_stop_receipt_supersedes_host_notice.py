@@ -22,14 +22,13 @@ import contextlib
 import errno
 import json
 import pathlib
-import time
 from collections import deque
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import server_liveness, store
+from ouroboros import store
 from ouroboros.project_dialogue import MAIN_NOTICE_TYPE
 from ouroboros.task_finalization import (
     TERMINAL_ORIGIN_HOST_NOTICE, TERMINAL_ORIGIN_HOST_SALVAGE, TERMINAL_ORIGIN_MODEL_FINAL,
@@ -39,6 +38,7 @@ from ouroboros.task_store import patch_document
 from supervisor import events_chat_delivery as delivery, message_bus, terminal_delivery as td
 from supervisor.event_observation import ObservedEventQueue
 from supervisor.terminal_supersession import superseded_by
+from tests._chat_delivery import drain, sweep
 from tests._dialogue import chat_rows
 from tests.test_delivery_contention import sender as _sender
 from tests.test_dialogue_retry import isolated_retry as _isolated_retry, seed
@@ -117,22 +117,10 @@ def stop_receipt(trace, *, task="t1", chat=1, delivery_id="cancel:t1:ci_1", outc
     return event
 
 
-def drain(trace):
-    server_liveness.drain_worker_events(trace.bus, trace.ctx, [time.monotonic(), {}, time.thread_time(), None],
-                                       on_restart=lambda *_: pytest.fail("no restart event"))
-
-
 def deliver(trace, event):
     """One copy on the bus, as its producer or the worker's buffered return puts it, then the consumer."""
     trace.bus.put(dict(event))
     drain(trace)
-
-
-def sweep(trace):
-    """One duty pass (deferred continuations, aged replay), then the consumer sends what it queued."""
-    replayed = td.replay_pending_deliveries(trace.root, event_queue=trace.bus)
-    drain(trace)
-    return replayed
 
 
 def restart(trace, monkeypatch):
@@ -305,6 +293,17 @@ def test_a_sent_stop_receipt_recorded_later_supersedes_before_any_resend(chat, m
     assert chat.sends == [did, cancel], "neither the receipt nor the notice it replaced is sent again"
     assert cancel in registry(chat.root)["delivered"] and superseded_by(chat.root, did) == cancel
     assert sweep(chat) == [] and chat.sends == [did, cancel]
+
+
+@pytest.mark.parametrize("failure", [OSError("in use"), ValueError("cut")])
+def test_a_notice_is_held_while_the_record_of_deliveries_does_not_say_whether_a_stop_replaced_it(tmp_path, monkeypatch, failure):
+    """A read that was refused holds it as a damaged record does: it stays owed, and nothing is sent on a guess."""
+    from supervisor import events_chat_delivery, terminal_supersession
+
+    monkeypatch.setattr(events_chat_delivery, "stop_withdrawn", lambda *_a: False)
+    monkeypatch.setattr(terminal_supersession, "live_notice_superseded", lambda *_a, **_k: (_ for _ in ()).throw(failure))
+    assert events_chat_delivery._terminal_send_allowed(None, (tmp_path, "d"), {}, {"notice_owed_at": "then"}, fenced=True,
+                                                       first_fence=None, lineage=None, may_send=None) is False
 
 
 def test_a_notice_send_already_in_the_transport_lands_and_its_receipt_is_recorded(chat):
@@ -664,3 +663,185 @@ def test_a_model_answer_carrying_a_custody_notice_is_never_superseded(chat, monk
     custody = answer["delivery_id"] + ":custody_notice"
     assert chat.sends == [receipt["delivery_id"], answer["delivery_id"], custody]
     assert sweep(chat) == [] and owed(chat.root) == set()
+
+
+def former_room(chat, old=42):
+    from ouroboros import projects_registry as pr
+    from tests._bindings import save_bindings
+
+    room = pr.create_project(chat.root, "garden", name="Garden")["chat_id"]
+    assert old != room
+    save_bindings(chat.root, {"bindings": {"t1": {"task_id": "t1", "project_id": "garden", "project_chat_id": old}}})
+    return room
+
+
+@pytest.mark.parametrize("direct", [False, True])
+@pytest.mark.parametrize("outage", [False, True])
+def test_terminal_uses_the_projects_reservation_before_transport(chat, direct, outage):
+    """The address in a former binding cannot substitute for the Project's registered home."""
+    from ouroboros import chat_chain
+
+    room = former_room(chat, 1 if direct else 42)
+    event = notice(chat, progress_meta={"_is_direct_chat": direct})
+    did = event["delivery_id"]
+    if outage:
+        registry_file = chat.root / "state" / "projects.json"
+        saved = registry_file.read_bytes()
+        registry_file.write_bytes(b"{torn")
+        deliver(chat, event)
+        assert not chat.sends and did in owed(chat.root)
+        assert not any(row.get("delivery_id") == did for row in chat_rows(chat.root))
+        registry_file.write_bytes(saved)
+        sweep(chat)
+    else:
+        deliver(chat, event)
+    assert chat.routes == {did: room} and chat.sends == [did]
+    assert did not in owed(chat.root)
+    receipt = registry(chat.root)["receipts"][did]
+    assert receipt["resolved_chat_id"] == receipt["chat_id"] == room
+    [row] = [row for row in chat_rows(chat.root) if row.get("delivery_id") == did]
+    assert row["chat_id"] == room
+    assert any(e.row.get("delivery_id") == did for e in chat_chain.room_rows(chat.root, room))
+    assert not any(e.row.get("delivery_id") == did for e in chat_chain.room_rows(chat.root, 1))
+    sweep(chat)
+    assert chat.sends == [did]
+
+
+@pytest.mark.parametrize("family", ["cancel", "cascade"])
+def test_stop_and_older_notice_compare_the_current_reservation(chat, family):
+    room = former_room(chat)
+    first = notice(chat)
+    receipt = stop_receipt(chat, delivery_id=f"{family}:t1:ci_1")
+    deliver(chat, receipt)
+    deliver(chat, first)
+    assert chat.routes == {receipt["delivery_id"]: room}
+    assert superseded_by(chat.root, first["delivery_id"]) == receipt["delivery_id"]
+
+
+def test_late_receipt_keeps_the_room_the_transport_reached(chat, monkeypatch):
+    """While receipt capture waits the task moves. Repair the fact, never send its words again."""
+    event = notice(chat, origin=TERMINAL_ORIGIN_MODEL_FINAL)
+    did = event["delivery_id"]
+    with monkeypatch.context() as patch:
+        capture_fails(patch, chat, did, None)
+        deliver(chat, event)
+    assert registry(chat.root)["pending"][did]["emitted"]["chat_id"] == 1
+    assert to_project(chat) != 1
+    restart(chat, monkeypatch)
+    sweep(chat)
+    receipt = registry(chat.root)["receipts"][did]
+    assert receipt["resolved_chat_id"] == receipt["chat_id"] == 1
+    assert did not in owed(chat.root) and chat.sends == [did]
+
+
+@pytest.mark.parametrize("hint", ["parent_task_id", "root_task_id"])
+def test_direct_final_inherits_a_move_at_the_send_boundary(chat, monkeypatch, hint):
+    event = notice(chat, task="unrecorded-child", origin=TERMINAL_ORIGIN_MODEL_FINAL,
+                   progress_meta={"_is_direct_chat": True}, **{hint: "t1"})
+    load, resolve = message_bus.load_state, message_bus.RoomResolver
+    moved, reads = [], []
+
+    def after_move():
+        monkeypatch.setattr(message_bus, "load_state", load)
+        moved.append(to_project(chat))
+        return load()
+
+    def counted(root, **kwargs):
+        reads.append(kwargs.get("strict"))
+        return resolve(root, **kwargs)
+
+    monkeypatch.setattr(message_bus, "load_state", after_move)
+    monkeypatch.setattr(message_bus, "RoomResolver", counted)
+    deliver(chat, event)
+    did = event["delivery_id"]
+    (room,) = moved
+    assert reads == [True]  # one strict placement for the native sender
+    assert chat.routes == {did: room} and chat.sends == [did]
+    assert [row["chat_id"] for row in chat_rows(chat.root) if row.get("delivery_id") == did] == [room]
+    receipt = registry(chat.root)["receipts"][did]
+    assert receipt["chat_id"] == receipt["resolved_chat_id"] == room
+
+
+def test_stop_lands_between_routing_and_the_notice_write(chat, monkeypatch):
+    first, stop = notice(chat), stop_receipt(chat)
+    did, cancel = first["delivery_id"], stop["delivery_id"]
+    moved = []
+
+    def after_stop(chat_id, text, **kwargs):
+        monkeypatch.setattr(chat.ctx, "send_with_budget", message_bus.send_with_budget)
+        moved.append(to_project(chat))
+        assert delivery._handle_send_message(stop, chat.ctx)
+        message_bus.send_with_budget(chat_id, text, **kwargs)  # this legacy wrapper discards the return
+
+    monkeypatch.setattr(chat.ctx, "send_with_budget", after_stop)
+    deliver(chat, first)
+    (room,) = moved
+    assert sweep(chat) == [] and chat.sends == [cancel] and chat.routes[cancel] == room
+    assert superseded_by(chat.root, did) == cancel and not td.already_delivered(chat.root, did)
+    assert not any(row.get("delivery_id") == did for row in chat_rows(chat.root))
+
+
+def test_moved_notice_cannot_replay_in_the_room_that_received_stop(chat, monkeypatch):
+    from ouroboros.projects_registry import bind_task_to_project, create_project
+
+    room = create_project(chat.root, "target")["chat_id"]
+    did, cancel, original = parent_written(chat, edit=notice_row(
+        lambda row, receipt: receipt.update(delivered_chat_id=room)))
+    send = message_bus.send_with_budget
+
+    def after_move(chat_id, text, **kwargs):
+        assert chat_id == 1
+        bind_task_to_project(chat.root, "t1", "target", room, origin={"absent": "system"})
+        return send(chat_id, text, **kwargs)
+
+    with monkeypatch.context() as moved:
+        moved.setattr(message_bus, "send_with_budget", after_move)
+        assert sweep(chat) == []
+    assert registry(chat.root)["pending"][did] == original  # no replay charge
+    assert sweep(chat) == [] and superseded_by(chat.root, did) == cancel
+    assert not chat.sends and not any(row.get("delivery_id") == did for row in chat_rows(chat.root))
+
+
+def test_sweep_rechecks_the_room_under_the_outbox_lock(chat, monkeypatch):
+    did, _, _ = parent_written(chat)
+    update, moved = td.update_json_locked, []
+
+    def after_move(path, mutate, **kwargs):
+        monkeypatch.setattr(td, "update_json_locked", update)
+        moved.append(to_project(chat))
+        return update(path, mutate, **kwargs)
+
+    monkeypatch.setattr(td, "update_json_locked", after_move)
+    sweep(chat)
+    (room,) = moved
+    assert chat.sends == [did] and chat.routes[did] == room and not superseded_by(chat.root, did)
+    assert td.already_delivered(chat.root, did) and not owed(chat.root)
+
+
+@pytest.mark.parametrize("lost_return", [False, True])
+def test_move_after_transport_entry_keeps_one_send(chat, monkeypatch, lost_return):
+    monkeypatch.setattr(delivery.progress_delivery, "_unconfirmed", {})
+    event = notice(chat, origin=TERMINAL_ORIGIN_MODEL_FINAL, text="Original answer", task_attempt=2)
+    did, moved = event["delivery_id"], []
+    chat.during[did] = lambda: moved.append(to_project(chat))
+
+    def uncertain(*args, **kwargs):
+        message_bus.send_with_budget(*args, **kwargs)
+        raise store.StoreBusy("reply lost after transport")
+
+    if lost_return:
+        monkeypatch.setattr(chat.ctx, "send_with_budget", uncertain)
+    deliver(chat, event)
+    assert moved and moved[0] != 1 and chat.routes[did] == 1
+    restart(chat, monkeypatch)
+    delivery.progress_delivery._unconfirmed.clear()
+    monkeypatch.setattr(chat.ctx, "send_with_budget", message_bus.send_with_budget)
+    deliver(chat, event)
+    assert sweep(chat) == [] and chat.sends == [did]
+    assert [row["chat_id"] for row in chat_rows(chat.root) if row.get("delivery_id") == did] == [1]
+    if lost_return:
+        assert registry(chat.root)["exhausted"][did]["reason"] == td.FIRST_SEND_UNCONFIRMED
+        assert not td.already_delivered(chat.root, did)
+    else:
+        receipt = registry(chat.root)["receipts"][did]
+        assert receipt["chat_id"] == receipt["resolved_chat_id"] == 1

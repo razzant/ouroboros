@@ -1,4 +1,5 @@
-"""Main loop fixture shared by the authored-view and first-request consumers."""
+"""Main loop fixtures: the loop itself, for the authored-view and first-request consumers, and the context a forced last
+answer is priced and sent from."""
 from copy import deepcopy
 from dataclasses import replace
 import json
@@ -15,6 +16,15 @@ from tests._context_fit_fixtures import _plan
 def call(name, arguments, identifier):
     return {"role": "assistant", "content": "", "tool_calls": [{"id": identifier, "type": "function",
         "function": {"name": name, "arguments": json.dumps(arguments)}}]}
+
+
+def _forced_ctx(client, root, model):
+    return SimpleNamespace(
+        tools=SimpleNamespace(_ctx=SimpleNamespace(task_metadata={}, context_fit_plan=None, model_turn_state=None)),
+        llm=client, messages=[{"role": "user", "content": "finish the report"}], active_model=model,
+        tool_schemas=None, active_effort="high", max_retries=1, drive_logs=root / "logs", task_id="processing",
+        round_idx=3, event_queue=queue.Queue(), accumulated_usage={}, task_type="task", active_use_local=False,
+        deadline_ts=None, model_role=""), loop
 
 
 @pytest.fixture
@@ -37,8 +47,8 @@ def main_loop(tmp_path, monkeypatch):
                         inputs=[], progress=[], incoming=queue.Queue(), events=queue.Queue())
     f.messages = f.ctx.context_fit_plan.messages_for("max")
 
-    def run(responses, *, initial_effort=effort, first_projection=None, first_candidate=None):
-        replies = iter(responses)
+    def run(responses, *, initial_effort=effort, first_projection=None, first_candidate=None, usages=()):
+        replies, reported = iter(responses), iter(usages)  # ``usages``: each reply's own counts over the default ones
 
         class Provider:
             def default_model(self):
@@ -74,7 +84,7 @@ def main_loop(tmp_path, monkeypatch):
                     candidate_context_sha256=request.candidate_context_sha256,
                     candidate_context_size_bytes=request.candidate_context_size_bytes))
                 return message, {"prompt_tokens": 100, "completion_tokens": 10,
-                                 "cost": 0.0, "provider": "openai"}
+                                 "cost": 0.0, "provider": "openai", **next(reported, {})}
 
         return loop.run_llm_loop(
             messages=f.messages, tools=f.registry, llm=Provider(),

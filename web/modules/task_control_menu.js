@@ -91,7 +91,7 @@ export async function closeExpiredAction(taskId, token, { close = closeExpiredTa
             : ack.reason_code === 'result_kept' ? tx('The saved result was kept.')
                 : tx('Closed.'), 'info');
     } catch (error) {
-        toast(error?.message || tx('Close was not confirmed.'), 'warn');
+        toast(error?.message || tx('Close was not confirmed.'), 'warn', { translate: error?.status === undefined || 'server' });
     } finally {
         try { await settle?.(); } finally { release(); }
     }
@@ -171,18 +171,19 @@ export function isRootTaskRow(task = {}, id = '') {
 /**
  * The action set for the current card state (pure — node-testable).
  * `wholeTree` is false for a child: its Pause would not name its own tree. `resume` offers Resume in the menu:
- * only where a work's Resume control targets this task and no Resume button of its own stands beside it.
- * @param {{cancelPending?: boolean, budgetPaused?: boolean, wholeTree?: boolean, resume?: boolean}} [state]
+ * only where a work's Resume control targets this task and no Resume button of its own stands beside it. `returns`: the
+ * paused work goes on by itself, so its tree's Pause is what keeps it still.
+ * @param {{cancelPending?: boolean, budgetPaused?: boolean, wholeTree?: boolean, resume?: boolean, returns?: boolean}} [state]
  * @returns {string[]} ordered action ids
  */
-export function taskControlActions({ cancelPending = false, budgetPaused = false, wholeTree = true, resume = false } = {}) {
+export function taskControlActions({ cancelPending = false, budgetPaused = false, wholeTree = true, resume = false, returns = false } = {}) {
     // A pending cancel refuses hurry (HQ1) and a second soft stop is a no-op:
     // the single offered action is the hard escalation of the same intent.
     if (cancelPending) return [ACTION_STOP_NOW];
     // A budget-paused member is not running: nothing to wrap up or hurry.
     // The host-attested pause fact gates the offer; the server re-validates
     // (replay_unsafe and sibling checks answer 409 with the reason).
-    if (budgetPaused) return resume ? [ACTION_RESUME, ACTION_STOP_NOW] : [ACTION_STOP_NOW];
+    if (budgetPaused) return [returns && wholeTree && ACTION_PAUSE, resume && ACTION_RESUME, ACTION_STOP_NOW].filter(Boolean);
     // Pause saves the WHOLE tree until an explicit Resume: new work is fenced,
     // members' own runs get a stop, launched reviewers finish; Stop still ends it.
     return wholeTree ? [ACTION_FINALIZE, ACTION_HURRY, ACTION_PAUSE, ACTION_STOP_NOW]
@@ -223,7 +224,7 @@ export async function pauseTaskAction(taskId, { pause = pauseTask, toast = showT
     try {
         const requestId = pauseRequestId(id);
         let ack = await pause(id, requestId);
-        if (ack?.ok !== true) throw new Error('Pause acknowledgement is unknown; retry this action.');
+        if (ack?.ok !== true) throw new Error(tx('Pause acknowledgement is unknown; retry this action.'));
         // From here the fence is durable: a failed completion is never a refusal.
         for (const delay of PAUSE_LATCH_RETRY_MS) {
             if (!ack.latch_pending) break;
@@ -251,7 +252,7 @@ export async function pauseTaskAction(taskId, { pause = pauseTask, toast = showT
                 + 'Reviews already started finish separately.', 'ok');
         return true;
     } catch (exc) {
-        toast(`Pause refused: ${exc?.message || exc}`, 'error');
+        toast(fmt('Pause refused: {reason}', { reason: exc?.message || exc }), 'error');
         return false;
     } finally {
         release();
@@ -418,13 +419,13 @@ export function resumeAcceptedWords(ack) {
         : ack?.late_phase ? tx('Resuming: the work left after the delivered answer continues.')
         : tx('Resuming: the task returns to the queue.');
     // A consciousness wake held at its daily share goes on with the room this Resume gave it (`consciousness_resume`),
-    // and the total budget, its own limit beside the allowance, may leave less of it now (`available_now_usd`).
+    // and the total budget or the month's, whichever rules, may leave less of it now (`available_now_usd`).
     const more = ack?.consciousness_resume?.additional_usd;
     if (typeof more !== 'number' || !Number.isFinite(more) || more < 0) return words;
     const now = ack.consciousness_resume.available_now_usd;
     const amount = formatUsd(more);
     const allowance = more === 0 ? tx('The consciousness allowance gives it nothing more, so it may pause again.')
-        : typeof now === 'number' && now >= 0 && now < more ? fmt('It may spend up to {amount} more of the consciousness allowance; {available} of it is available now under the total budget.', { amount, available: now > 0 ? formatUsd(now) : tx('none') })
+        : typeof now === 'number' && now >= 0 && now < more ? fmt('It may spend up to {amount} more of the consciousness allowance; {available} of it is available now under the spending limit.', { amount, available: now > 0 ? formatUsd(now) : tx('none') })
             : fmt('It may spend up to {amount} more of the consciousness allowance.', { amount });
     return `${words} ${allowance}`;
 }
@@ -589,7 +590,7 @@ export async function hurryTaskAction(taskId, { toast = showToast } = {}) {
     } catch (exc) {
         const status = Number(exc?.status);
         if ((status >= 400 && status < 500) || exc?.body?.reason_code === 'hurry_admission_failed') {
-            toast(`Hurry up: refused — ${exc?.message || exc}`, 'error');
+            toast(fmt('Hurry up: refused — {reason}', { reason: exc?.message || exc }), 'error');
         } else {
             toast('Hurry up was not confirmed. Choose Hurry up again to retry the same request.', 'warning');
         }
@@ -621,7 +622,7 @@ export async function requestStop(taskId, action) {
     try {
         const result = await cancelTask(id, { cascade: true, stopPolicy: stopPolicyFor(action),
             stopActionId: pendingStopActions.get(key) });
-        if (result?.ok !== true) throw new Error('Stop acknowledgement is unknown; retry this action.');
+        if (result?.ok !== true) throw new Error(tx('Stop acknowledgement is unknown; retry this action.'));
         pendingStopActions.delete(key);
         return result;
     } finally {
@@ -644,8 +645,8 @@ export async function requestStopAll(targets, action, { stopOne = requestStop, t
         }
     }
     if (failed.length) {
-        toast(failed.length === ids.length ? `Stop failed: ${failed[0]}`
-            : `Stop failed for ${failed.length} of ${ids.length} parts of this work: ${failed[0]}`, 'error');
+        toast(fmt(failed.length === ids.length ? 'Stop failed: {reason}' : 'Stop failed for {failed} of {total} parts of this work: {reason}',
+            { failed: failed.length, total: ids.length, reason: failed[0] }), 'error');
     }
     return !failed.length;
 }
@@ -888,22 +889,22 @@ function onMenuKeydown(event) {
  * Dismissing (outside click / Escape) continues the run. Selecting an item
  * closes the menu and invokes `onAction(actionId)`. `actions` (a work's controls,
  * work_status.js) replaces the card-state set; `pauseTarget` names Pause's task
- * when the anchor does not; `afterAction` runs once an item's effect settled.
+ * when the anchor does not; `afterAction` runs once an item's effect settled; `note` is a line under the items.
  * On a trigger marked `data-task-control-direct` a single offered action opens no menu: it runs at once, a stop
  * after `askConfirm` (the shared dialog) says yes.
  * @param {HTMLElement} anchor trigger element
- * @param {{cancelPending?: boolean, budgetPaused?: boolean, wholeTree?: boolean, resume?: boolean, busy?: boolean,
+ * @param {{cancelPending?: boolean, budgetPaused?: boolean, wholeTree?: boolean, resume?: boolean, returns?: boolean, busy?: boolean,
  *     actions?: string[], pauseTarget?: string, canAct?: (action: string) => boolean,
  *     onAction: (action: string) => void, afterAction?: (action: string) => void,
  *     askConfirm?: (dialog: object) => Promise<boolean>}} opts
  */
 export function openTaskControlMenu(anchor, {
-    cancelPending = false, budgetPaused = false, wholeTree = true, resume = false, busy = false, canAct = () => true, onAction,
-    actions = null, pauseTarget = '', afterAction = null, askConfirm = openConfirmDialog,
+    cancelPending = false, budgetPaused = false, wholeTree = true, resume = false, returns = false, busy = false, canAct = () => true, onAction,
+    actions = null, pauseTarget = '', afterAction = null, askConfirm = openConfirmDialog, note = '',
 } = {}) {
     closeTaskControlMenu();
     if (!anchor?.isConnected || !document.body) return null;
-    const offered = actions || taskControlActions({ cancelPending, budgetPaused, wholeTree, resume });
+    const offered = actions || taskControlActions({ cancelPending, budgetPaused, wholeTree, resume, returns });
     const run = (action) => {
         // A portal can outlive the facts that offered it. Its owner rechecks before EVERY effect,
         // including Pause, which dispatches here rather than through onAction.
@@ -948,6 +949,10 @@ export function openTaskControlMenu(anchor, {
         });
         body.appendChild(item);
     }
+    if (note) {
+        body.appendChild(Object.assign(document.createElement('p'), { id: 'task-control-note', className: 'ui-menu-note', textContent: tx(note) }));
+        menu.setAttribute('aria-describedby', 'task-control-note');
+    }
     document.body.appendChild(menu);
     openMenu = menu;
     openTrigger = anchor;
@@ -984,6 +989,8 @@ export function openTaskControls(anchor, taskId, { activity = null, cancelPendin
 // (escalation only); on a trigger that names its single action that action is the trigger itself and a stop asks
 // first (openTaskControlMenu).
 export const TASK_CONTROL_TRIGGER_LABEL = 'Stop…';
+/** On a helper's own card, where the task's `Stop…` is another button. */
+export const helperStopLabel = () => tr('task.control.stop_one', 'Stop this one…');
 
 /** What a direct trigger (`data-task-control-direct="1"`) says for the actions it will offer: the one action's own
  *  name, else the menu's `Stop…`. */

@@ -169,7 +169,8 @@ def test_tree_writer_argument_refusal_stays_typed(tmp_path):
         "type": "child_result_disposition", "child_task_id": "child1", "disposition": "integrated", "child_result_sha256": digest,
     })
     assert (published.code, published.text) == ("TOOL_ARG_ERROR", text)
-    assert "entry exceeds" in text and tree_ledger_rows("parent1", data_root=tmp_path) == []
+    assert f"text has {_MAX_TEXT_CHARS + 1} characters, 1 more than the {_MAX_TEXT_CHARS} of one entry" in text
+    assert tree_ledger_rows("parent1", data_root=tmp_path) == []
 
 
 def test_zero_recorded_batch_publishes_the_whole_returned_string(tmp_path):

@@ -86,20 +86,30 @@ a `FAIL` on any feasible task scores 0.
 - `claude_code_edit` disabled per step (`--disable-tools claude_code_edit`) —
   benches measure the single-model Ouroboros harness.
 - Single-model: solver/review slots all point at the same model, local routing is
-  explicitly off, and `settings_base.json` carries exactly one canonical
-  Available-subagent API row plus an authoritative API-only triad/scope panel on
-  it. The Claude-SDK advisory is explicitly disabled rather than populated with
-  a provider-routed model id. No default scout, second provider family, or session substrate can enter
-  the run. Because the step CLI submits to an already-running server, preflight
-  verifies that server exposes the same normalized one-row value; client env is
-  not accepted as proof. The top-level manifest records the actor returned by the
+  off as on a fresh install, and `settings_base.json` carries one canonical Available-subagent
+  API actor plus three marked API review seats on that model. The Claude-SDK
+  advisory is explicitly disabled rather than populated with a provider-routed
+  model id. No default scout, second provider family, or session substrate can
+  enter the run. Because the step CLI submits to an already-running server, preflight
+  checks that server's fixed-model actor and review pool; client env is not
+  accepted as proof. The top-level manifest records the actor returned by the
   target server even for an explicit `--allow-scaffold-mismatch` ablation, rather
   than repeating the local declaration. The CU-bridge runner applies the same
   target `/api/settings` comparison and refuses drift before claiming/booting the
-  VM. `settings_base.json` keeps secrets blank; fill keys at run time, never commit.
-- Step loop is memory-stateless per Ouroboros call (`--memory-mode empty`);
-  cross-step continuity is only the action history + agent `notes` carried by
-  the runner prompt.
+  VM. `settings_base.json` names only this scaffold's deviations from a fresh
+  install, each with its reason, and no key: render it with
+  `python -m devtools.benchmarks.common.run_profile render` into the bench
+  server's new data root, add the key to the rendered file, never commit it.
+  Whatever the template leaves out is a fresh install's value (Low context,
+  cloud routing, no post-task evolution). `OUROBOROS_STARTER_SKILLS=[]` keeps a
+  clean start from installing the recommended skill set, which an untrusted task
+  could enable; the bridge lane seeds `unix_computer_use` itself. Both launchers
+  record what the server actually served as `server_observation` and refuse a
+  differing chosen value before a VM is claimed.
+- Every step is a new Ouroboros task with `--memory-mode empty`; the runner prompt
+  carries only the action history + agent `notes`. What a step saves with
+  Ouroboros's own memory tools stays on the server and reaches later steps and
+  tasks: [Memory between tasks](../README.md#memory-between-tasks).
 - The shell action executes via a temp in-VM script (base64-encoded command)
   and deliberately does NOT fabricate `~/.bash_history` entries to satisfy
   terminal-task evaluators (hidden-verifier-knowledge; enforced by
@@ -175,10 +185,16 @@ The task-acceptance panel is a scaffold axis of its own (2026-09-02): it runs th
 configured review-pool rows (the review-eligible rows of `OUROBOROS_SUBAGENTS`; the
 lane-era `OUROBOROS_REVIEWER_SLOTS.triad` before PR-3) on their own deliveries (API
 packet, native inspection episode, or agent session) instead of an API-only
-projection. The runs recorded here used three API packet rows, so their acceptance
-axis is unchanged; a run whose pool contains a retrieving row is not comparable on
-that axis — declare the pool rows with the scaffold disclosures and do not merge it
-with API-panel runs under the §7.9 dedup rule.
+projection. The runs recorded here used three API packet rows, as `settings_base.json`
+declares. The computer-use bridge refuses any other delivery: it withholds every host
+file tool from the task, and a file-reading reviewer brings its own, which could open
+the server's `settings.json` with its keys or the evaluator's fixtures. For a new
+step-agent series, render the template with `--review-delivery native` as in the README
+and use that same file for the server and the step agent.
+The reviewer can then open files, as in an ordinary install. Keep these runs separate
+from packet runs under the §7.9 dedup rule. Step-agent preflight compares
+review delivery seat by seat against the target server. Only an explicit
+`--allow-scaffold-mismatch` records the difference and proceeds.
 
 **Do NOT score by filtering `result_index.jsonl` rows on `status == "completed"`.**
 `status` is a claim about the RECORD, not about the evaluation:
@@ -216,7 +232,9 @@ argument derivation, WRITES it, and only then does the provenance/clean-seed gat
 enforce, so a dirty or git-identity-less checkout stops the run BEFORE the
 preflight and the VM boot AND leaves a durable record of what was refused;
 `finalize_run_manifest()` records the terminal `outcome` plus the process's real
-`exit_code` on every exit path. Nothing touches the filesystem before admission.
+`exit_code` on every exit path. Before admission the step loop claims the task
+directory exclusively. Retry with a new `--result_dir` to keep the previous
+manifest, trajectory and score together, including after a failed launch.
 The `--allow-dirty-seed` escape is recorded in the manifest
 (`extra.allow_dirty_seed` and the `seed_gate` block); a run that used it is not
 submittable.
@@ -234,7 +252,8 @@ the control loop, so its numbers are NOT drop-in comparable to a step-loop or
 leaderboard run without the disclosures below.
 
 1. **Runner identity.** One persistent Ouroboros task per OSWorld task
-   (`--memory-mode empty`, full within-task memory) drives the VM through the
+   (`--memory-mode empty`, full within-task memory; notes saved on the server
+   [reach later tasks](../README.md#memory-between-tasks)) drives the VM through the
    bundled `unix_computer_use` skill's `osworld_http` backend — the
    Terminal-Bench / Pointer shape. The step-loop runner instead has the host
    call `env.step` with Ouroboros as a stateless per-step action selector.

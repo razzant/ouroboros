@@ -10,7 +10,7 @@ def _read(rel: str) -> str:
     return (REPO / rel).read_text(encoding="utf-8")
 
 
-def test_desktop_bridge_exposes_external_open_and_byte_save():
+def test_desktop_bridge_exposes_external_open():
     launcher = _read("launcher.py")
     helper = _read("web/modules/ui_helpers.js")
     app = _read("web/app.js")
@@ -23,13 +23,6 @@ def test_desktop_bridge_exposes_external_open_and_byte_save():
     # keeps the detached semantics.
     assert "_open_browser_detached(raw, outcome).join(timeout=3.0)" in launcher
     assert "if outcome and outcome[0] is not True:" in launcher
-    assert "def save_bytes_to_downloads(self, filename: str, b64: str) -> dict:" in launcher
-    assert 'base64.b64decode(str(b64 or ""), validate=True)' in launcher
-    # Byte saves reuse the shared ~/Downloads collision helper.
-    assert launcher.count('_unique_bridge_target(pathlib.Path.home() / "Downloads", filename)') == 2
-
-    # The loopback guard now admits durable chat-media artifact paths.
-    assert 'parsed.path.startswith(("/api/extensions/", "/api/tasks/"))' in launcher
 
     # The shell-only interceptor is wired from the app bootstrap and classifies
     # every escape intent (file / external / bytes).

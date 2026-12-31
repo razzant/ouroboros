@@ -23,8 +23,9 @@ from tests._usage_store_testing import attempt_rows_in_start_order
 from tests._cases import case_folders, chosen_rows
 from tests._native_model_testing import (  # noqa: F401 -- the shared scripted engine, its refusals and the fixtures
     MODEL, ROUTE, ROUTE_B, ROUTE_C, _bounded_creates, _capacity_main, _loop_tools, _reply,
+    fixed_redial_clock as fixed_redial_clock,
     _BAD_REQUEST, _run_denial_loop, _refusal_rows, live_wait as live_wait, main_call as main_call, result, setup as setup,
-    _BAD, _DENIAL, _DENIED, _FILTERED, _FILTER, _LOST, _QUOTA, _UNDELIVERED, _WORDS, A, B, C, SIBLING, SIBLING_C, THIRD, THIRD_B, _run_sibling_loop, _says, _scripted_round, _sibling_main, _sent,
+    _BAD, _DENIAL, _DENIED, _FILTERED, _FILTER, _LOST, _QUOTA, _UNDELIVERED, _WORDS, A, B, C, SIBLING, SIBLING_C, THIRD, THIRD_B, _run_sibling_loop, _says, _scripted_round, _sibling_main, _sent, substituted,
 )
 from tests.test_llm_claudexor import ledger
 from tests.test_nano_local_exact import _local_lane
@@ -40,18 +41,16 @@ def test_a_spent_alternative_is_not_resent_once_no_route_may_follow_the_wait(mai
     assert "never" not in run.text and "resent" not in run.text and run.models.count(A) <= 1  # the native id, not the picker's spelling
 
 
+@pytest.mark.usefixtures("fixed_redial_clock")
 def test_no_wait_is_kept_when_the_declined_model_is_the_rounds_only_route_left(main_call, monkeypatch):
-    """: an unknown outcome on one account, a denial on the next and no other model: the one wait came before the
-    refusal; no backoff waits for a redial that may not go, whatever the connectivity probes say; the unknown
-    operation's custody stays reported."""
-    def steps(_tools):  # the probes of the unknown operation fail four times, then report the provider reachable
-        probes = iter([{"kind": "upstream_http", "status_code": 503}] * 4)
-        monkeypatch.setattr(loop_transport, "upstream_transport_reachable",
-                           lambda *_a, **_k: next(probes, {"kind": "upstream_http", "status_code": 200}))
-        return {A: [_LOST, _LOST, _DENIED, _says("never")]}
-
-    run = _scripted_round(main_call, monkeypatch, [MODEL], steps)
-    assert run.waits == [4.0] and run.text != "never"  # the one wait came before any refusal was recorded
+    """The probe reports a reachable provider. After two lost replies, the model declines.
+    The only wait precedes the denial and the unknown outcome stays on record."""
+    before_wait = []
+    run = _scripted_round(main_call, monkeypatch, [MODEL], {A: [_LOST, _LOST, _DENIED, _says("never")]},
+                          on_wait=lambda _: before_wait.append(len(main_call[1].creates)))
+    assert before_wait == [1], run.sent
+    assert run.sent == [(A, "account-a"), (A, "account-a"), (A, "account-b")]
+    assert run.waits == [4.0] and run.text != "never"
     assert run.usage.get("_pending_transport_outcome") and run.source == "provider_outcome_unknown_no_resend"
 
 
@@ -355,7 +354,8 @@ def test_primary_wait_honors_a_direct_api_access_refusal(main_call, monkeypatch,
     ctx, gateway, owner, events, _decide, _observations = main_call
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
     monkeypatch.setenv("OPENAI_API_KEY", "fixture-key")
-    ctx.active_model = "openai::primary-test"
+    ctx.active_model = ctx.tools._ctx.active_model = "openai::primary-test"
+    monkeypatch.setenv("OUROBOROS_MODEL", ctx.active_model)  # Settings name the route this work follows: it has not moved
     ctx.context_fit_plan = replace(ctx.context_fit_plan, model=ctx.active_model, provider="openai", model_route={})
     ctx.tools._ctx.context_fit_plan = ctx.context_fit_plan
     ctx.tools._ctx.primary_route = {"model": ctx.active_model, "use_local": False, "role": "main"}
@@ -454,7 +454,7 @@ def test_primary_choice_survives_shared_cold_continuation(main_call, monkeypatch
     monkeypatch.setattr(ctx.tools, "schemas", lambda: [], raising=False)
     monkeypatch.setenv("OUROBOROS_MODEL", MODEL)  # the primary follows Main: its current slot is this model
     monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "decoy", "fallback": ["account-b"]}))
-    owner.overrides["main"] = {"model_account_override": primary_account}
+    owner.overrides["main"] = {"model": MODEL, "use_local": False, "model_account_override": primary_account}
     inner = ctx.tools._ctx
     inner.model_wait_context = owner
     inner.active_effort, inner.active_use_local = "high", False
@@ -478,6 +478,8 @@ def test_primary_choice_survives_shared_cold_continuation(main_call, monkeypatch
     assert any("after an explicit Resume (" in str(row.get("content")) for row in ctx.messages)  # a grant naming nobody
     model, local, effort, plan, _mode = loop_routes._apply_round_route_overrides(
         inner, ctx.tools, ctx.messages, (model, local, effort), restored_plan, mode, "max", [])
+    # The restored route itself: ``route_binding`` below reads the card's model over whatever stands here.
+    assert (model, local) == (MODEL, False)
     assert plan.model_role == "main" and inner.route_wait_on_primary is (choice == "wait")
     assert route_binding(model, local, plan.model_role, overrides=owner.overrides) == (MODEL, False, primary_account)
     assert inner.primary_route == {"model": MODEL, "use_local": False, "role": "main"}
@@ -549,7 +551,7 @@ def test_primary_refusal_policy_preserves_every_wire_status_and_ending(subtests,
             common = {"drive_logs": tmp_path, "task_id": "task-one", "model": MODEL,
                       "emit_progress": lambda text, **_kw: notes.append(text)}
             episode = loop_transport.reconcile_transport_wait(None, ctx, msg_present=False, error_kind=refusal.kind, **common)
-            assert episode.wait_cause == refusal.kind and episode.interactive is (ending != "wrap")
+            assert episode.wait_cause == refusal.kind
             step = {**common, "tools": SimpleNamespace(_ctx=ctx), "drive_root": None,
                     "incoming_messages": None, "owner_msg_seen": set()}
             assert loop_transport.transport_wait_step(episode, error_kind=refusal.kind, **step)
@@ -572,14 +574,14 @@ def test_primary_refusal_policy_preserves_every_wire_status_and_ending(subtests,
                     return loop_transport.provider_terminal_fallback_text(
                         {"_last_llm_error_kind": refusal.kind, "_last_llm_status_code": status},
                         is_context_overflow=False, is_transport_wait=True, is_deadline_exhausted=ending == "deadline",
-                        waited_sec=facts["waited_sec"], interactive=facts["interactive"],
+                        waited_sec=facts["waited_sec"],
                         control_reason=facts["control_reason"], wait_cause=facts["wait_cause"])
 
                 if ending == "deadline":
                     ctx.task_metadata["deadline_at"] = datetime.fromtimestamp(now[0] - 1, timezone.utc).isoformat()
                     assert not loop_transport.transport_wait_step(episode, error_kind="deadline_exhausted", **step)
                     notice = terminal(error_kind=refusal.kind, wait_cause=episode.wait_cause,
-                                      waited_sec=episode.waited_sec, interactive=episode.interactive, control_reason="")
+                                      waited_sec=episode.waited_sec, control_reason="")
                 else:
                     notice = loop_transport.finalize_now_transport_terminal(episode, drive_logs=tmp_path,
                         task_id="task-one", model=MODEL, handle_provider_unavailable=terminal, control_reason=control)
@@ -589,13 +591,13 @@ def test_primary_refusal_policy_preserves_every_wire_status_and_ending(subtests,
                 assert waits == [4.0] and episode.redials == 1
             assert any("primary provider temporarily refused" in note for note in notes)
             assert not any("$0" in note or "connection restored" in note.lower() for note in notes)
-            if ending == "wrap":
-                assert any(note.endswith("Stop cancels.") for note in notes)
+            assert any(note.endswith("Stop cancels.") for note in notes)
             events = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text(encoding="utf-8").splitlines()]
             assert events[0]["detail"] == refusal.kind
             assert events[-1]["phase"] == ("recovered" if ending == "answer" else "ended")
 
 
+@pytest.mark.usefixtures("fixed_redial_clock")
 @pytest.mark.parametrize("wire,status,ending", chosen_rows(_REFUSAL_LOOP_CASES, 0, 4, 9))
 def test_primary_refusal_wait_paces_real_requests_without_catalog_recovery(
         main_call, monkeypatch, wire, status, ending):
@@ -697,7 +699,7 @@ def test_primary_refusal_wait_paces_real_requests_without_catalog_recovery(
             assert "No new summary request was sent" in notice
         if ending == "wrap":
             assert "owner requested Wrap up while the primary provider was refusing requests" in notice
-            assert any(note.endswith("Stop cancels.") for note in notes)
+        assert any(note.endswith("Stop cancels.") for note in notes)
         assert "provider connection was unavailable" not in notice and "$0" not in notice
 
 
@@ -1003,6 +1005,16 @@ def test_a_switch_on_the_after_walk_card_asks_the_declined_model_it_names(main_c
     assert run.text == "switched" and run.models == models
 
 
+@pytest.mark.parametrize("selected", [MODEL, "claudexor@default::codex=exact-model"])
+def test_a_switch_back_to_the_pinned_account_that_answered_as_another_model_asks_it_once(main_call, monkeypatch, selected):
+    """The primary's pinned account answered as another model, and the same model's other account is out of quota. On its
+    card the owner names the first account again: that send goes there, instead of ending on the answer it gave before."""
+    run = _scripted_round(main_call, monkeypatch, [MODEL], {A: [(substituted(), "response_received"), _QUOTA, _says("switched")]},
+                          switch_to=selected, switch_account="account-a")
+    assert run.switched == [202] and run.cards == 1
+    assert run.text == "switched" and run.sent == [(A, "account-a")] * 2
+
+
 def test_only_the_owners_own_choice_after_a_denial_sets_it_aside_and_a_new_one_holds_again(monkeypatch):
     """: the order is the owner's own recorded time against the denial's, not the order the loop reads either."""
     from ouroboros.loop_routes import OWNER_CHOICES_KEY, note_owner_choice, route_declined
@@ -1084,8 +1096,8 @@ def test_another_account_of_the_declined_model_is_no_route_that_follows_the_spar
 
 @pytest.mark.parametrize("before", [[], [A]], ids=["first-failure", "mid-walk"])
 @pytest.mark.parametrize("metadata, walks", [
-    ({"presence": {"binding_id": "place"}}, False),                    # the speaker, and a promoted root answering there
-    ({"presence_binding_authority": {"binding_id": "place"}}, False),  # its helper, which never carries the speaker's key
+    ({"presence": {"binding_id": "place"}}, True),                     # owner decision: Presence walks configured fallbacks too
+    ({"presence_binding_authority": {"binding_id": "place"}}, True),   # its helper walks configured fallbacks too
     ({"presence_binding_relation": {"binding_id": "place"}}, True),    # the owner's own work related to the place
     ({}, True)], ids=["speaker", "helper", "owner-related", "owner"])
 def test_only_work_acting_for_a_place_keeps_its_denial_terminal(main_call, monkeypatch, metadata, walks, before):
@@ -1333,12 +1345,107 @@ def test_claudexor_received_event_without_http_status(setup, vendor_fields, kind
 # --- a round without a typed denial redials as it always did (the control for the denial suites) -----
 
 
+@pytest.mark.usefixtures("fixed_redial_clock")
 def test_without_a_typed_denial_the_round_redials_as_it_always_did(main_call, monkeypatch):
-    """W5 (control): the W4 sequence with an ordinary content filter in place of the denial behaves as the base release:
-    the primary's own refusal holds nothing back, and the redial after the wait is the base's (there, the primary)."""
+    """W5 (control): the W4 sequence with a non-refusal error in place of a content refusal behaves as the base release:
+    the primary's own failure holds nothing back, and the redial after the wait is the base's (there, the primary)."""
+    run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD],
+                         {A: [_BAD, _says("never")], B: [_BAD], C: [_LOST] * 8 + [_says("third")]},
+                         accounts=("account-b", "account-c"))
+    assert run.models[:4] == [A, B, C, A] and run.waits == [4.0]
+
+
+def test_content_filter_refusal_shares_strict_denial_lifecycle(main_call, monkeypatch):
+    """Any content refusal (content_filter from Claude/API or Codex cyber_policy) enforces the unified denial
+    lifecycle: zero same-round redial and zero recovery wait beside an unknown attempt."""
     run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD],
                          {A: [_BAD, _says("never")], B: [_FILTERED], C: [_LOST] * 8 + [_says("third")]},
                          accounts=("account-b", "account-c"))
-    assert run.models[:4] == [A, B, C, A] and run.waits == [4.0]
+    assert run.models == [A, B, C] and run.waits == [] and run.source == "provider_outcome_unknown_no_resend"
+
+
+def test_claude_mid_launch_content_refusal_falls_back_with_telemetry_and_no_account_penalty(main_call, monkeypatch):
+    """A settled Claudexor Claude mid-launch refusal_retry short-circuits without account rotation, falls back
+    immediately to the configured spare, records refusal telemetry on llm_api_error, and sets _primary_departure_cause."""
+    import json
+    from tests._native_model_testing import result as engine_result
+
+    claude_refusal = (
+        {
+            **engine_result(
+                outcome="failed",
+                route={"source": "claude", "credentialProfileId": "account-a", "accountFingerprint": None, "model": "claude-opus-5-6"},
+                problem={
+                    "code": "provider_refused",
+                    "message": "Claude declined the content of this request (frontier_llm).",
+                    "retryable": False,
+                    "context": {
+                        "stopReason": "refusal",
+                        "refusalCategory": "frontier_llm",
+                        "midLaunchRefusal": True,
+                        "refusalRetries": 1,
+                        "failure": {"cause": "content_refusal", "scope": "request", "generation": "started"},
+                    },
+                },
+            ),
+            "message": None,
+        },
+        "response_received",
+    )
+    run = _scripted_round(
+        main_call, monkeypatch, [SIBLING],
+        {A: [claude_refusal, _says("never")], B: [_says("codex-saved")]},
+        accounts=("account-a", "account-b"),
+    )
+    assert run.text == "codex-saved" and run.models == [A, B]
+    events = [json.loads(line) for line in (main_call[0].drive_logs / "events.jsonl").read_text().splitlines()]
+    api_err = next(e for e in events if e.get("type") == "llm_api_error" and e.get("error_kind") == "content_filter")
+    assert api_err["refusal_category"] == "frontier_llm"
+    assert api_err["mid_launch_refusal"] is True
+    assert api_err["refusal_retries"] == 1
+    dep = run.usage.get("_primary_departure_cause")
+    assert isinstance(dep, dict) and dep.get("cause") == "content_filter"
+
+
+def test_review_regressions_locality_unproved_scope_empty_refusal_and_salvage(tmp_path):
+    """Regression locks from dual-model review:
+    - remote vs local same-selector model_identity stays distinct (never excludes local fallback)
+    - unproved scope='account' / retryable=True content_refusal is not classified as content_filter
+    - empty reply with msg.refusal + finish_reason='stop' classifies as provider_content_refusal
+    - latest_llm_response_text never resurrects rejected content_filter payloads as host_salvage."""
+    from ouroboros.failure_classification import classify_claudexor_failure_fact
+    from ouroboros.llm_claudexor import ClaudexorModelError
+    from ouroboros.loop_llm_call import _classify_empty_response
+    from ouroboros.loop_routes import model_identity
+    from ouroboros.observability import latest_llm_response_text, persist_call
+
+    # 1. Locality-preserving identity for API selectors (and always tuple, never str chars)
+    rem = model_identity("openai::gpt-5", False)
+    loc = model_identity("openai::gpt-5", True)
+    assert isinstance(rem, tuple) and isinstance(loc, tuple) and rem != loc
+
+    # 2. Unproved scope=account / retryable=True does NOT trigger content_filter
+    unproved = ClaudexorModelError({
+        "code": "provider_refused", "message": "account policy", "retryable": False,
+        "context": {"failure": {"cause": "content_refusal", "scope": "account", "generation": "unknown"}},
+    })
+    assert classify_claudexor_failure_fact(unproved, 403) is None
+
+    # 3. Empty reply with message.refusal + finish_reason='stop'
+    assert _classify_empty_response(
+        {"prompt_tokens": 5, "response_finish_reason": "stop"},
+        {"role": "assistant", "content": "", "refusal": "Cannot assist."},
+    ) == ("provider_content_refusal", False, True)
+
+    # 4. latest_llm_response_text skips rejected content_filter payloads
+    drive = tmp_path / "drive"
+    persist_call(
+        drive, task_id="t-salv", call_id="llm_0001_response", call_type="llm_response",
+        payload={
+            "message": {"role": "assistant", "content": '{"verdict":"PASS"}'},
+            "usage": {"response_finish_reason": "content_filter"},
+        },
+    )
+    assert latest_llm_response_text(drive, "t-salv") == ""
 
 

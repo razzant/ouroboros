@@ -298,7 +298,8 @@ def test_ui_smoke_widget_board_masonry_and_owner_widths(direct_server_with_data,
     try:
         with sync_playwright() as pw:
             browser = getattr(pw, browser_name).launch(headless=True)
-            page = browser.new_page(viewport={"width": 1280, "height": 800})
+            # The board's window leaves its list 906 px here: three columns, whatever width a card is given.
+            page = browser.new_page(viewport={"width": 1090, "height": 800})
             try:
                 page.goto(url, wait_until="domcontentloaded", timeout=30_000)
                 toggled = page.evaluate(
@@ -350,7 +351,7 @@ def test_ui_smoke_widget_board_masonry_and_owner_widths(direct_server_with_data,
                 menu.locator('[data-widget-size="12"]').click()
                 wait_saved(page, "gauge", {"w": 12})
                 # Full width is every track of the plan, in whole pixels per track: the list's width less the few pixels
-                # the integer track width drops (906 px beside the rail and the scroll bar: 3 x 292 + 2 x 14 = 904).
+                # the integer track width drops (906 px in the window beside the scroll bar: 3 x 292 + 2 x 14 = 904).
                 wait_width(page, "gauge", 3 * column + 2 * GAP_PX)
                 assert status(page) == "Width: full width", "a menu choice is named like a key or a drag"
 
@@ -423,7 +424,7 @@ def test_ui_smoke_widget_board_masonry_and_owner_widths(direct_server_with_data,
                 assert frames_kept(page)
 
                 watch_frames(page, "columns")
-                page.set_viewport_size({"width": 1280, "height": 800})
+                page.set_viewport_size({"width": 1090, "height": 800})
                 page.wait_for_function("document.getElementById('widgets-list').dataset.widgetLayout === 'columns'", timeout=5_000)
                 wide = rects(page)
                 assert same(wide["gauge"]["width"], 2 * wide["notes"]["width"] + GAP_PX)
@@ -431,10 +432,14 @@ def test_ui_smoke_widget_board_masonry_and_owner_widths(direct_server_with_data,
                 assert all(item["overflow"] <= 1 and item["scrolled"] == 0 and item["outside"] <= 1.5 for item in frames), frames
                 assert frames_kept(page)
 
-                # The board keeps its scroll bar's room where nothing scrolls, so its width never follows its height.
+                # The board keeps its scroll bar's room where nothing scrolls, so its width never follows its height. Its
+                # window has a height of its own on any screen: cards the owner made low leave nothing to scroll there.
                 settled(page)
                 scrolling = scroller(page)
-                page.set_viewport_size({"width": 1280, "height": 2600})
+                page.evaluate("""async (keys) => fetch('/api/ui/preferences', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({widget_size: Object.fromEntries(keys.map((key) => [key, {w: 1, h: 160}]))})})""", list(key.values()))
+                page.reload(wait_until="domcontentloaded", timeout=30_000)
+                open_widgets(page)
                 settled(page)
                 fitting = scroller(page)
                 assert scrolling["scrolls"] and not fitting["scrolls"], (scrolling, fitting)

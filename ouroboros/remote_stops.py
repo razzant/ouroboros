@@ -368,7 +368,7 @@ def _open_remote_operations(root: Any) -> List[Tuple[str, str, dict]]:
 
 def cancel_open_model_operations(root: Any, *, panic_identity: Optional[dict] = None,
                                  active: Any = lambda: True) -> Dict[str, str]:
-    """The boot after a Panic (a launcher's Panic sent none): one best-effort cancel per open remote model operation
+    """The boot after a Panic (whose own requests its exit may have cut): one best-effort cancel per open remote model operation
     on its recorded engine, attaching when needed; the attempt row stays the durable fact its recovery settles."""
     if not active() or not remote_configured(root):
         return {}
@@ -435,7 +435,8 @@ def _close_publication(root: pathlib.Path, name: str, generation: dict) -> Dict[
     if folder.parent.is_symlink() or folder.is_symlink() or not folder.is_dir():
         return {**kept, "publication_cleanup": "unconfirmed"}
     lock = folder / "attach.lock"
-    held = acquire_exclusive_file_lock(lock, timeout_sec=0, stale_sec=REMOTE_ENGINE_SSH_COMMAND_SEC * 8)
+    held = acquire_exclusive_file_lock(lock, timeout_sec=0, stale_sec=REMOTE_ENGINE_SSH_COMMAND_SEC * 8,
+                                       recover_released=True)
     if held is None:
         return {**kept, "publication_cleanup": "lock_unavailable"}
     try:

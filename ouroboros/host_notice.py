@@ -12,12 +12,17 @@ one typed ``notice`` beside it in the row's ``progress_meta`` (``fields``):
 * ``template`` and ``values`` — constant English with optional ``{name}`` slots (``phrase``). Values stay literal,
   except for explicit ``terms`` naming slots whose values are closed English UI labels, with the text and optional
   scope or code of their selector independent of the stored English. ``parts`` can carry several
-  such clauses in one row (for example, one save changes multiple settings).
+  such clauses in one row (for example, one save changes multiple settings);
+* ``lines`` — instead, a projection of the stored Stop receipt: each line is a literal string, said as written in
+  every language (a blank, the agent's own words), or a list of such clauses joined by one space. The row's ``text``
+  is exactly their English (``lines_text``); a reader that cannot say every clause says that text, never a lookup
+  of it whole.
 
-The row keeps it through persistence, history and live delivery (``message_ingress``, ``gateway.history``). The window
+The canonical dialogue keeps one-line notices; a Stop's separate receipt and pending send keep its lines so a prior
+host replays the same canonical row. History and live delivery project the lines, not a localized identity. The window
 can repaint it when translations arrive; Copy reads the displayed line. Older rows without a notice keep the prefix
-table in ``web/modules/host_notice_text.js``. Telegram takes ``notice_line`` and, since it has no Details, shows
-the ``instruction`` below that line and never the raw details (``with_instruction``). The mind
+table in ``web/modules/host_notice_text.js``. Telegram shows the ``instruction`` below ``notice_line`` without raw
+details; a rollback's command goes only to the paired private full mirror (``telegram_outbox._notice_text``). The mind
 reads the step and details beside the phrase (``mind_text``). This module owns shared steps, closed legacy outcomes
 and synthetic history templates, seeded by the existing language-event catalog. A producer can offer
 its explicit template or constant UI keys in the install's data root; a read never writes or wakes the generator.
@@ -41,6 +46,7 @@ STEPS: Dict[str, str] = {
     "restart": "Restart Ouroboros to recover.",
     "send_after_restart": "Send it again after Restart.",
     "raise_total_budget": "Raise Total budget in Dashboard → Costs.",
+    "raise_monthly_limit": "Raise the limit for each month in Dashboard → Costs.",
     "choose_reviewer": "Run /review with a row this install can pay: any enabled row in Settings → Agents, or the Main model.",
     "evolution_start": "/evolve start resumes it.",
     "press_again": "You can press it again.",
@@ -62,15 +68,18 @@ STEPS: Dict[str, str] = {
     "retry_ollama_window": ("If this chat follows Main and the model supports that size, set Context window in Settings › "
                             "Models › Main and send the request again; Ollama may reload the model and use more memory. "
                             "Otherwise, choose a model with a larger window."),
-    "required_book": ("Choose a route with a larger window, change the Context mode, or start a new task without this "
-                      "requirement."),
-    "restore_kept_changes": "Put your local changes back with the Git command that comes with this message.",
+    "required_book": ("Start a new task without this requirement: it reads only the chapters it needs. Or choose a "
+                      "route with a larger window, or change the Context mode."),
+    "restore_kept_changes": ("Check that you still need the saved changes and resolve any clashes with your current files "
+                             "before running the Git command that comes with this message."),
     "inspect_then_restore_kept_changes": ("The automatic restore was interrupted: check the current files first, then put "
                                           "your local changes back with the Git command that comes with this message."),
     "update_ouroboros": ("Update Ouroboros to a newer version in Dashboard → Updates; where it runs from a container "
                          "image, deploy a newer image."),
     "deploy_newer_ouroboros": "Ask the administrator of this deployment for a newer version of Ouroboros.",
-    "retry_self": "Ouroboros keeps trying by itself.",  # a schedule's watch, whose next check is already set
+    "upgrade_ouroboros_package": ("Stop Ouroboros and upgrade its package. If you used uv, run uv tool upgrade ouroboros in a "
+                                  "terminal. Then start Ouroboros again."),
+    "retry_self": "Ouroboros keeps trying by itself.",  # its next check is already set
     "restore_access": "Restore the existing access, for example by re-enabling the connection. Ouroboros keeps trying by itself.",
     "rebind_watch": "Ask Ouroboros to set up this subscription again with the connection or item you want to use.",
     "restore_saved_queue": ("With Ouroboros stopped, restore the task queue from a working backup and keep the current "
@@ -79,6 +88,9 @@ STEPS: Dict[str, str] = {
                              "(or your provider dashboard)."),
     "contact_org_admin_key": ("This key is managed by your organization; contact your administrator to check its "
                               "balance or permissions."),
+    "sign_in_again": "Sign in again from this work's card in the app; the reply then continues by itself.",
+    "sign_in_then_retry": "Sign in again from this work's card in the app, then press Try again there.",
+    "try_on_card": "Once access is back, press Try again on this work's card in the app; other choices are there too.",
 }
 _MISSES: Dict[Tuple[str, str], Tuple[int, set[str]]] = {}
 _MISSES_CAP = 2_000  # per dictionary revision; the generator's own queue is bounded too
@@ -113,6 +125,9 @@ SAVED_QUEUE_WORDS = {
 VERSION_SWITCH_DOORS = {"ui_rollback": "Rollback", "vcs_rollback": "Agent rollback",
                         "boot_smoke_rollback": "Automatic rollback", "update_replace": "Update"}
 VERSION_SWITCH_CAUSES = {"quiescence_unconfirmed": "the app could not confirm that all running work had stopped",
+                         "target_unreadable": "the app could not read the selected version",
+                         "missing_constitution": "the selected version has no nonempty BIBLE.md",
+                         "reset_record_unreadable": "the app could not verify the local Reset record",
                          "second_failure": "the export failed twice and was abandoned",
                          "abandonment_resumed": "an interrupted export was abandoned and the current data restored"}
 VERSION_SWITCH_NO_CAUSE = "the app stopped before changing versions"
@@ -140,9 +155,13 @@ def managed_update_source(code: str, stash_status: str) -> str:
 
 # The code must name the exact closed English: a historical notice code can also accompany raw diagnostics.
 _LEGACY_FIXED_PHRASES = {
+    # Of the total budget, then the same three of the monthly limit (``budget_spent`` picks by place).
     "budget_exhausted": ("The total budget is spent, so this turn did not start.",
                          "The total budget is spent, so this task stopped before its next paid call.",
-                         "Background consciousness wake-up stopped when the total budget was spent; unseen observations were kept for the next wake."),
+                         "Background consciousness wake-up stopped when the total budget was spent; unseen observations were kept for the next wake.",
+                         "The monthly limit is reached, so this turn did not start.",
+                         "The monthly limit is reached, so this task stopped before its next paid call.",
+                         "Background consciousness wake-up stopped when the monthly limit was reached; unseen observations were kept for the next wake."),
     "body_adoption_adopted": ("A change Ouroboros prepared for its own code is now running.",),
     "body_adoption_superseded": ("A change Ouroboros adopted for its own code was replaced by a later checkout.",),
     "body_adoption_not_applied": ("A change Ouroboros prepared for its own code was not applied; the running code is unchanged.",),
@@ -321,9 +340,68 @@ def _english_part(part: Mapping[str, Any]) -> str:
     return str(part.get("template") or "").format_map(_Slots(part.get("values") or {}))
 
 
-def composed(code: str, parts: list[dict]) -> Tuple[str, Dict[str, Any]]:
+def clause(template: str, *, terms: TermRefs | None = None, **values: Any) -> Dict[str, Any]:
+    """One clause of a notice line: constant English, its literal values and any closed terms. A clause without
+    words (a mark, ``{lead}`` holding a sentence as written) is never looked up nor offered for translation."""
+    return _part({"template": template, "values": values, "terms": terms})
+
+
+def _lines(raw: Any) -> Optional[list]:
+    """The notice's lines, normalized; ``None`` for any other shape (the row's stored English then stands)."""
+    if not isinstance(raw, list) or not raw:
+        return None
+    lines: list = []
+    for line in raw:
+        if isinstance(line, str):
+            lines.append(line)
+        elif isinstance(line, list) and line and all(
+                isinstance(part, Mapping) and isinstance(part.get("template"), str) and part["template"]
+                and host_slot_fields(part["template"]) is not None for part in line):
+            lines.append([_part(part) for part in line])
+        else:
+            return None
+    return lines
+
+
+def lines_text(lines: list) -> str:
+    """The English of a notice's lines: one space between a line's clauses, a newline between lines."""
+    return "\n".join(line if isinstance(line, str) else " ".join(_english_part(part) for part in line)
+                     for line in lines)
+
+
+def lines_fields(code: str, lines: list) -> Dict[str, Any]:
+    """A lines-only notice beside its exact English; ``code`` names the producer in diagnostics only.
+
+    Older readers ignore this projection without a code. Its typed lines belong to the producing
+    receipt and outbox; the shared dialogue append stays identical on either side of Restore."""
+    if (made := _lines(lines)) is None:
+        log.warning("host notice %s: malformed lines dropped; the row's English stands", code)
+        return {}
+    return {"notice": {"lines": made}}
+
+
+def _said_clause(part: Mapping[str, Any], localized) -> str | None:
+    """A clause of a notice's lines in the reader's language. One without words (a mark, a slot holding a sentence or
+    a raw code as written) is never looked up, so no imported entry can reword, repeat or prefix it: its values stand
+    as written and only its closed terms are read."""
+    if _WORD.search(_SLOT_TOKEN.sub("", part["template"])):
+        return _localized_part(part, localized)
+    terms = {key: localized(ref["text"], code=ref.get("code", ""), scope=ref.get("scope", ""))
+             for key, ref in (part.get("terms") or {}).items()}
+    return None if None in terms.values() else part["template"].format_map(_Slots({**part["values"], **terms}))
+
+
+def _localized_lines(lines: list, localized) -> str | None:
+    """Every clause in the reader's language and every literal line as written; ``None`` if any clause lacks words."""
+    said = [line if isinstance(line, str) else [_said_clause(part, localized) for part in line] for line in lines]
+    if any(not isinstance(line, str) and None in line for line in said):
+        return None
+    return "\n".join(line if isinstance(line, str) else " ".join(line) for line in said)
+
+
+def composed(code: str, parts: list[dict], *, step: str = "") -> Tuple[str, Dict[str, Any]]:
     """Several independent clauses in one English row and one structured notice."""
-    meta = fields(code, parts=parts)
+    meta = fields(code, parts=parts, step=step)
     return " ".join(_english_part(part) for part in meta["notice"].get("parts", ())), meta
 
 
@@ -335,6 +413,31 @@ def record_origin_gap(gaps, gap_notices, kind: str, **values: Any) -> None:
             gaps.add(text)
         if gap_notices is not None:
             gap_notices[text] = fields
+
+
+def limit_word() -> str:
+    """What a sentence calls the limit all works share, so nobody is sent to raise a number that no longer decides."""
+    from ouroboros.settings_setup_contract import budget_month
+
+    return "monthly limit" if budget_month() else "total budget"
+
+
+def limit_spent() -> str:
+    """The same limit with nothing left of it."""
+    from ouroboros.settings_setup_contract import budget_month
+
+    return "monthly limit is reached" if budget_month() else "total budget is spent"
+
+
+def budget_spent(stopped: int = 0) -> Dict[str, Any]:
+    """What that limit refused once it was spent: ``text``, the ``record`` with the owner's step to raise it, and the notice
+    whose detail is its setting's key. ``stopped``: 0 a turn that did not start, 1 a task before its next paid call, 2 a
+    wake-up of the consciousness' own clock."""
+    from ouroboros.settings_setup_contract import MONTHLY_BUDGET_KEY, limit_key
+
+    month = (key := limit_key()) == MONTHLY_BUDGET_KEY
+    step, text = "raise_monthly_limit" if month else "raise_total_budget", fixed_source("budget_exhausted", stopped + 3 * month)
+    return {"text": text, "record": f"{text} {STEPS[step]}", **fields("budget_exhausted", step=step, details=f"setting: {key}")}
 
 
 def notice_meta(meta: Optional[Mapping[str, Any]], code: str, **kwargs: Any) -> Dict[str, Any]:
@@ -358,12 +461,14 @@ def carried(kwargs: Mapping[str, Any], said: Optional[Mapping[str, Any]]) -> Dic
 def notice_of(row: Mapping[str, Any]) -> Dict[str, Any]:
     """The row's typed notice, or ``{}`` for every row written without one."""
     notice = row.get("notice") if isinstance(row, Mapping) else None
-    return dict(notice) if isinstance(notice, Mapping) and str(notice.get("code") or "") else {}
+    return dict(notice) if isinstance(notice, Mapping) and ("lines" in notice or str(notice.get("code") or "")) else {}
 
 
 def stored(row: Mapping[str, Any]) -> Dict[str, Any]:
     """Stored fields only; reader language and step fallback are projections."""
     notice = notice_of(row)
+    if "lines" in notice:
+        return {}  # older generations omit this projection when replaying the same canonical append
     kept: Dict[str, Any] = {key: str(notice[key]) for key in ("code", "step", "details", "instruction")
                             if notice.get(key)}
     parts = notice.get("parts")
@@ -413,18 +518,22 @@ def line_parts(row: Mapping[str, Any], lang: Optional[str] = None, *, drive_root
              and row.get("pause_reason") == "authority")
     if not (notice or pause):
         return text, ""
-    step = str(notice.get("step") or "")
+    lines = _lines(notice["lines"]) if "lines" in notice else None
+    if "lines" in notice and (lines is None or lines_text(lines) != text):
+        return text, ""  # not exactly these words: they stand as written, never looked up whole
+    step = "" if lines else str(notice.get("step") or "")
     step_text = STEPS.get(step, "")
-    parts = notice.get("parts") or ([notice] if notice.get("template") else [])
+    parts = [] if lines else notice.get("parts") or ([notice] if notice.get("template") else [])
     english_text = " ".join(_english_part(part) for part in parts) if parts else text
     from ouroboros import i18n_memory as memory
-    from ouroboros.ui_language import is_english, normalize_language_tag
+    from ouroboros.ui_language import is_english, words_tag
 
-    tag = normalize_language_tag(memory.current_language() if lang is None else lang) or ""
-    if not tag or is_english(tag):
-        return english_text, step_text
+    tag = words_tag(memory.current_language() if lang is None else lang)
+    english = is_english(tag)
     root = memory._drive_root(drive_root)
-    doc = memory.cached_memory(root, tag) or {}
+    doc = tag and memory.cached_memory(root, tag) or {}
+    if english and not doc.get("entries"):
+        return english_text, step_text
     entries = doc.get("entries", {})
     missing = {}
 
@@ -440,12 +549,15 @@ def line_parts(row: Mapping[str, Any], lang: Optional[str] = None, *, drive_root
         entry = entries.get(key)
         if memory.translates(entry, source) and (value := memory.entry_text(entry, doc, n)):
             return value
+        if english:
+            return source
         if record_misses and offer:
             missing[key] = source
         return None
 
-    trusted = record_misses and not parts and text in _fixed_phrases().get(notice.get("code"), ())
-    said = ([_localized_part(part, localized) for part in parts] if parts else [localized(text, offer=trusted) if text else ""])
+    trusted = record_misses and not parts and not lines and text in _fixed_phrases().get(notice.get("code"), ())
+    said = ([_localized_lines(lines, localized)] if lines else [_localized_part(part, localized) for part in parts]
+            if parts else [localized(text, offer=trusted) if text else ""])
     next_step = localized(step_text, code="notice.step." + step) if step_text else ""
     if missing:
         _offer_misses(missing, root, tag, int(doc.get("revision") or 0), host_template=True)
@@ -506,20 +618,49 @@ def with_instruction(row: Mapping[str, Any], line: str) -> str:
     return f"{line}\n\n{instruction}" if line and instruction else line
 
 
+def phrase_only(row: dict) -> dict:
+    """A delivery view without the typed notice (including its step, details and instruction)."""
+    if not (notice := notice_of(row)):
+        return row
+    return {**{key: value for key, value in row.items() if key != "notice"},
+            "text": str(notice.get("phrase") or row.get("text") or "")}
+
+
 def view(row: Mapping[str, Any], *, drive_root: Optional[pathlib.Path] = None, record_misses: bool = False,
-         lang: Optional[str] = None) -> Dict[str, Any]:
+         lang: Optional[str] = None, stop_notices: Optional[Mapping[tuple, dict]] = None) -> Dict[str, Any]:
     """The notice a reader is sent with a row (its live frame, a history read): the stored fields plus ``line``, the
     assembled phrase and step in the install's language, and ``phrase``, that line's phrase alone (a reader that sets
     the step under the phrase). ``{}`` for a row without a notice. Only the send passes ``record_misses``; a read
     (history, search, an operation) neither writes nor wakes the generator."""
-    notice = {} if _authored(row) else stored(row)
-    if not notice:
+    if _authored(row):
+        return {}
+    raw = notice_of(row)
+    if not raw and stop_notices:
+        from ouroboros.owner_stop_receipt import saved_notice_key
+
+        raw = stop_notices.get(saved_notice_key(row), {})
+    if "lines" in raw:
+        # The reader assembles the lines itself and gets no ``line``: an older window takes a notice's line for the
+        # row's words and looks that text up whole, where an imported entry could replace the agent's own words.
+        text = row.get("text") if row.get("text") is not None else row.get("content")
+        lines = _lines(raw["lines"])
+        if lines is None or lines_text(lines) != str(text or ""):
+            return {}
+        notice = {"lines": lines}
+        if record_misses:
+            try:
+                line_parts({**row, "notice": notice}, lang, drive_root=drive_root, record_misses=True)
+            except Exception:  # offering words never holds the row
+                log.debug("host notice lines not offered", exc_info=True)
+        return {"notice": notice}
+    if not (notice := stored(row)):
         return {}
     try:
         parts = line_parts({**row, "notice": notice}, lang, drive_root=drive_root, record_misses=record_misses)
     except Exception:  # a translation fault never holds the row: the English it was written in stays its line
         log.debug("host notice line not assembled; the stored words stand", exc_info=True)
-        parts = line_parts({**row, "notice": {"code": notice["code"], "step": notice.get("step")}}, "")
+        text = row.get("text") if row.get("text") is not None else row.get("content")
+        parts = str(text or ""), STEPS.get(str(notice.get("step") or ""), "")
     notice["line"], notice["phrase"] = " ".join(part for part in parts if part), parts[0]
     if step_text := STEPS.get(notice.get("step", "")):
         notice["step_text"] = step_text
@@ -649,7 +790,7 @@ def is_coalescible_machine_notice(row: Mapping[str, Any], author: Mapping[str, A
     if kind in SIGNED_HOST_TYPES:
         return False
     notice = notice_of(row)
-    if not notice or any(notice.get(key) for key in ("template", "values", "parts")):
+    if not notice or any(notice.get(key) for key in ("template", "values", "parts", "lines")):
         return False
     return True
 
@@ -675,6 +816,8 @@ def coalesce_room_host_items(
     accounting credits only the shown representative). ``positions`` keeps the occurrences' ordinals and
     ``stored_bounds`` encloses them by physical coordinate for a reader, irrespective of the display order.
     """
+    from ouroboros.memory_view_rows import row_mark
+
     groups: Dict[str, list[int]] = {}
     for idx, (row_sha, item) in enumerate(pairs):
         if item.get("kind") != "host" or item.get("again"):
@@ -705,12 +848,7 @@ def coalesce_room_host_items(
             first, last = min(members, key=rank), max(members, key=rank)
             positions = tuple(member["pos"] for member in members)
             a, b = (first, last) if reordered else (members[0], members[-1])
-            first_ts = str(a.get("ts") or "time not recorded")
-            last_ts = str(b.get("ts") or "time not recorded")
-            note = (
-                f"\n  [Repeated ×{len(members)}, {first_ts} → {last_ts}; "
-                f"first {a['address']} .. last {b['address']}; interleaved rows remain in place]"
-            )
+            note = f"\n  [Repeated ×{len(members)}, {row_mark(a, b)}; interleaved rows remain in place]"
             item = {
                 **item,
                 "line": item["line"] + note,
@@ -721,6 +859,7 @@ def coalesce_room_host_items(
                 "last_ts": str(last.get("ts") or ""),
                 "last_pos": max(positions),
                 "stored_bounds": (first["address"], last["address"]),
+                **({"stored_seqs": (first.get("seq"), last.get("seq"))} if "seq" in first or "seq" in last else {}),
                 **({"stored_rank": [rank(first), rank(last)]} if reordered else {}),
                 "positions": positions,
                 "occurrences": len(members),

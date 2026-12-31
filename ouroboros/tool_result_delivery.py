@@ -27,10 +27,10 @@ Two policies share the machinery:
     unasked page of a successful file read (its producer's typed ``read_view``)
     that the eighth cut may take the room a known window still holds beside
     every settled form and the rows the caller's next send adds (priced by the
-    measurement's ``send_tail``). A caller or route that prices no such rows
-    keeps the eighth. A host-store read or inline terminal keeps the batch on its original pricing and envelopes:
-    a larger minimum could credit a staged answer as read before a send. Other cut file pages warn up front.
-
+    measurement's ``send_tail``). Any other unasked body of a crowded batch leaves those rows their room too, where a cut
+    can make it. A caller or route that prices none keeps the eighth. A host-store read, a read of an exact source still
+    awaited or an inline terminal keeps the batch on its original share and envelopes: a larger minimum could credit that
+    answer or source as read before a send. Other cut file pages warn up front.
 """
 
 from __future__ import annotations
@@ -130,9 +130,11 @@ def typed_result_facts(row: Mapping[str, Any], *, whole: bool = False) -> Dict[s
 
 class DeliveryNote(NamedTuple):
     """The host's note for one call: ``retained`` keeps the call's clean producer text beside it (a mark the mind
-    tied to an action), ``contact`` rides alone (the own-body read line: the file read is its own exact source)."""
+    tied to an action), ``contact`` rides alone (the own-body read line: the file read is its own exact source).
+    ``awaited`` is told to nobody: this read may be credited once delivered (``_may_grow``)."""
     retained: str = ""
     contact: str = ""
+    awaited: bool = False
 
 
 def delivery_notes(ctx: Any, results: Sequence[Mapping[str, Any]]) -> list:
@@ -142,8 +144,10 @@ def delivery_notes(ctx: Any, results: Sequence[Mapping[str, Any]]) -> list:
     one line naming its owning manual (``body_candidate.read_contact``, BIBLE P1), decided by where the read
     physically resolved (its ``read_view``), so a foreign project's file of the same name gets none. That line
     keeps no state: it follows every such read again. The batch also settles whether this work's closed roads were delivered
-    (``body_candidate.settle_entry``)."""
+    (``body_candidate.settle_entry``), and marks a read of an exact source a hold or a wake still waits to be read
+    whole (``delegate_output.reads_awaited_source``); a host store's own root needs no such mark."""
     from ouroboros.body_candidate import read_contact, settle_entry
+    from ouroboros.delegate_output import reads_awaited_source
     from ouroboros.mark_anchors import anchored_note
 
     if ctx is not None:  # the closed roads count as said once only when a returned result carries them
@@ -155,7 +159,8 @@ def delivery_notes(ctx: Any, results: Sequence[Mapping[str, Any]]) -> list:
             continue  # a placeholder must not consume a one-time mark on the action
         view, call = (getattr(row.get("tool_result"), "meta", None) or {}).get("read_view") or {}, row.get("tool_call_id")
         notes.append(DeliveryNote(anchored_note(ctx, row["fn_name"], row.get("tool_args") or {}, call), read_contact(
-            ctx, view["target"]) if ctx is not None and row["fn_name"] == "read_file" and view.get("target") else ""))
+            ctx, view["target"]) if ctx is not None and row["fn_name"] == "read_file" and view.get("target") else "",
+            view.get("opened_root") not in _HOST_STORE_ROOTS and reads_awaited_source(ctx, view)))
     return notes
 
 
@@ -165,15 +170,18 @@ def prepare_producer_sources(results: Sequence[Mapping[str, Any]], drive_root: A
 
     A row the host notes only at delivery (``notes``, aligned with ``results``: a ``DeliveryNote`` or a plain
     retained note) keeps the note as ``delivery_note``; a retained note also keeps the row's own result as that
-    clean text. An own-body read line alone persists no second copy of what was read.
+    clean text. An own-body read line alone persists no second copy of what was read. A read marked ``awaited``
+    is stamped ``awaited_source``.
     """
     rows = [dict(row) for row in results]
     for index, row in enumerate(rows):
         producer_text = getattr(row.get("tool_result"), "producer_text", None)
         note = notes[index] if index < len(notes) else ""
-        retained, contact = (note, "") if isinstance(note, str) else note
+        retained, contact, awaited = DeliveryNote(note) if isinstance(note, str) else note
         if shown := "\n\n".join(part for part in (retained, contact) if part):
             row["delivery_note"] = shown
+        if awaited:
+            row["awaited_source"] = True
         if producer_text is not None or retained:
             clean = row["result"] if producer_text is None else producer_text
             row["producer_source_ref"] = (persist_result_source(drive_root, task_id,
@@ -193,8 +201,8 @@ def with_producer_source(row: Mapping[str, Any], text: str) -> str:
     typed = row.get("tool_result")
     if getattr(typed, "producer_text", None) is None:
         return text
-    if text != str(row["result"]) and typed.host_annotations:
-        text += "\n\n" + "\n\n".join(typed.host_annotations)
+    if text != str(row["result"]):  # a cut view: the host notes it lost trail it, one its kept tail still shows does not
+        text += "".join(f"\n\n{note}" for note in typed.host_annotations if note not in text)
     ref = row.get("producer_source_ref") or {}
     return text + (
         "\nPRODUCER_RESULT_SOURCE_JSON=" + json.dumps(ref, ensure_ascii=False)
@@ -344,8 +352,8 @@ def _body_delta(before: Mapping[str, Any], after: Mapping[str, Any], *,
 
 
 def _send_tail(measurement: Dict[str, Any]) -> Optional[int]:
-    """The rows the caller's next send adds after this measured candidate (Main: its seal, facts and clock rows),
-    priced once per candidate by the measurement's ``send_tail``; None where the caller or its route prices none."""
+    """The rows the caller's next send adds after this measured candidate (Main: its seal, facts, changed works and clock
+    rows), priced once per candidate by the measurement's ``send_tail``; None where the caller or its route prices none."""
     if "send_tail_tokens" not in measurement:
         price = measurement.get("send_tail")
         quote = price() if callable(price) else None
@@ -403,22 +411,13 @@ def _typed_page(row: Mapping[str, Any], fact: Mapping[str, Any]) -> bool:
 _HOST_STORE_ROOTS = frozenset({"runtime_data", "task_drive", "artifact_store"})
 
 
-def _may_grow(row: Mapping[str, Any], drive_root: Any, task_id: str) -> bool:
+def _may_grow(row: Mapping[str, Any]) -> bool:
     """Whether an unasked typed page may grow past its share: not a read opened through a host store
-    (``_HOST_STORE_ROOTS``) nor one resolving into this task's own artifact folder, whose exact sources (a held or
-    woken one) ``delegate_output.credit_exact_source`` credits whatever root opened them."""
-    from ouroboros.artifacts import task_artifact_dir_path
-
+    (``_HOST_STORE_ROOTS``), nor one of an exact source a hold or a wake still waits to be read whole, whatever root
+    opened it (``awaited_source``): ``delegate_output`` may credit either before a send. Any other file is credited
+    nowhere, a copy that keeps such a source's name, folders and bytes included."""
     view = (getattr(row.get("tool_result"), "meta", None) or {}).get("read_view") or {}
-    if str(view.get("opened_root") or "") in _HOST_STORE_ROOTS:
-        return False
-    if not view.get("target"):
-        return True
-    try:
-        store = task_artifact_dir_path(pathlib.Path(drive_root), str(task_id)).resolve(strict=False)
-        return not pathlib.Path(str(view["target"])).resolve(strict=False).is_relative_to(store)
-    except (OSError, RuntimeError, TypeError, ValueError):
-        return False
+    return str(view.get("opened_root") or "") not in _HOST_STORE_ROOTS and not row.get("awaited_source")
 
 
 def _largest_allowance(total: int, fits: Callable[[int], bool]) -> int:
@@ -703,7 +702,7 @@ def _measured_frame(
     requests = [(None, None) if fact.get("code") == "SAFETY_RETURNED" else requested_call_view(name, row.get("tool_args"))
                 for name, row, fact in zip(names, rows, facts)]
     reads = {i for i in range(count) if _typed_page(rows[i], facts[i])}
-    legacy_batch = (any(not _may_grow(rows[i], drive_root, task_id) for i in reads)
+    legacy_batch = (any(not _may_grow(rows[i]) for i in reads)
                     or any(inline_terminal_payload(text) for i, text in enumerate(full) if i not in reads))
     assumed = legacy_batch or callable(reader_available) or reader_available
     pages = set() if legacy_batch else reads
@@ -717,7 +716,7 @@ def _measured_frame(
     limiters = [set() for _ in rows]
     # An unasked page that may grow past its share (``_may_grow``), in a known window whose caller prices its next
     # send: on its stand-in address until the batch settles, so a page shown whole saves no copy.
-    can_quote = bool(pages) and capacity is not None and callable(whole.get("send_tail"))
+    can_quote = capacity is not None and callable(whole.get("send_tail"))
     deferred = {i for i in pages if requests[i] is None} if can_quote else set()
 
     unasked = sum(request is None for request in requests)
@@ -802,16 +801,21 @@ def _measured_frame(
         receipt["measurements"] += 1
         return measure(candidate)
 
-    ordinary = {i for i in range(count) if requests[i] is None and i not in pages} if can_quote else set()
+    ordinary = {i for i in range(count) if requests[i] is None and i not in pages} if can_quote and pages else set()
+    # Where no page may grow, the next send's rows count against the window alone, and only for a batch that takes more
+    # than half of its room: a price measures the whole request again and reads several stores.
+    taken = delta(minimum, whole) if wants else min(delta(minimum, whole), unsolicited_allowance)
+    crowded = (can_quote and not pages and taken > room - taken
+               and any(body_chars[i] for i in range(count) if requests[i] is None))
     # Even when no body is removable, the previous messages and the chosen forms still have a send cost.
-    price_batch = bool(deferred or ordinary)
+    price_batch = bool(deferred or ordinary) or crowded
     whole_fits = (room is None or p_whole + reserve <= capacity) and all(wants[i] >= len(texts[i]) for i in wants)
     complete = "complete" if room is not None else "capacity_unknown"
     # A cheap log beside a file says nothing about the cost of the whole send. Both shortcuts share this quote.
     whole_tail = _send_tail(whole) if whole_fits and price_batch else None
     if whole_tail is not None:
         whole_fits = p_whole + reserve + whole_tail <= capacity
-        if whole_fits and not ordinary:
+        if whole_fits and deferred and not ordinary:
             return rows, {**receipt, "status": complete, "send_tail_tokens": whole_tail}
     if (whole_fits and delta(minimum, whole) <= unsolicited_allowance
             and (low_input_only or p_whole + reserve <= boundary)):
@@ -898,8 +902,10 @@ def _measured_frame(
             over = physical if low_input_only or not body else total - boundary
             if (rollback or price_batch and over <= 0 and body <= unsolicited_allowance
                     and not any(shown[i][1] for i in deferred)) and (tail := _send_tail(fit)) is not None:
+                if physical + tail > 0 and _tokens(empty) + reserve + (_send_tail(empty) or 0) > capacity:
+                    tail = 0  # even emptied, this batch leaves those rows no room: a cut would only lose its text
                 physical += tail
-                body = max(0, _body_delta(empty, fit, density=fit["send_density"]))
+                body = max(0, _body_delta(empty, fit, density=fit["send_density"])) if pages else body
                 if not rollback:
                     cost = _neighbor_cost(ordinary, contents, floors, fit, empty, measure_batch) or 0
                     if cost > unsolicited_allowance:
@@ -967,15 +973,11 @@ def _measured_frame(
             settled, final, cost = settle(rollback=True)
     receipt["unsolicited_body_tokens"] = cost
     for i, (text, view) in settled.items():
-        row = rows[i]
-        row["result"] = text
-        if view is None:
-            for key in ("result_partial", "result_source_ref", "result_source_status", "result_source_view"):
-                row.pop(key, None)
-        else:
-            _mark_partial(row, sources[i], {**view, "requested": requests[i] is not None})
+        rows[i]["result"] = text
+        if view is not None:
+            _mark_partial(rows[i], sources[i], {**view, "requested": requests[i] is not None})
             if i in wants and allocation[i] < wants[i]:
-                row["result_source_view"]["cut_reason"] = "chosen_body_exceeds_usable_input"
+                rows[i]["result_source_view"]["cut_reason"] = "chosen_body_exceeds_usable_input"
     return _delivery_receipt(rows, names, texts, receipt, final, target, target_input, grown is not None)
 
 

@@ -17,10 +17,13 @@ from tests._skills_page_harness import (
     capture,
     fixture,
     no_overflow,
+    open_rows,
     open_skills,
+    read_again,
     refresh,
     skills_browser as _skills_browser,
 )
+from tests.settings_section_helpers import extensions_door
 
 pytestmark = [pytest.mark.ui_browser]
 skills_browser = _skills_browser
@@ -62,7 +65,7 @@ def test_the_first_listing_is_one_read_when_the_view_and_section_ask_together(sk
         reads = {prefix: sum(1 for method, path in skills.requests if method == "GET" and path.split("?")[0] == prefix)
                  for prefix in ("/api/extensions", "/api/state", "/api/skills/lifecycle-queue")}
         assert reads == {"/api/extensions": 1, "/api/state": 1, "/api/skills/lifecycle-queue": 1}, reads
-        # Once a listing is here, Refresh reads it anew.
+        # Once a listing is here, a new read is one of its own.
         refresh(page)
         assert skills.requests.count(("GET", "/api/extensions")) == 2
     finally:
@@ -81,19 +84,22 @@ def test_skills_failure_recovery_and_catalog_refresh(skills_browser, browser_nam
         skills.fail("/api/extensions", "Installed list unavailable")
         page.goto(URL, wait_until="networkidle")
         assert "Installed list unavailable" in page.locator("#skills-status").inner_text()
+        assert page.locator("#skills-retry").is_visible(), "the line that says so has the way to read again beside it"
         assert page.locator("#skills-empty").is_hidden()
         assert page.locator("#skills-list [data-skill]").count() == 0
         capture(page, browser_name, width, "failed-first-read")
 
         skills.set_skills([WEATHER])
-        refresh(page)
-        assert "Local forecast" in page.locator("#skills-list").inner_text()
-        page.evaluate("window.retainedSkill = document.querySelector('#skills-list').firstElementChild")
+        page.locator("#skills-retry").click()
+        weather = page.locator('#skills-list .skills-card[data-skill="weather"]')
+        weather.wait_for()
+        assert page.locator("#skills-retry").is_hidden() and page.locator("#skills-status").inner_text() == ""
+        page.evaluate("window.retainedSkill = document.querySelector('#skills-list .skills-installed-card')")
         skills.fail("/api/extensions", "Installed list unavailable")
         refresh(page)
         assert "Showing the previous list" in page.locator("#skills-status").inner_text()
-        assert "Local forecast" in page.locator("#skills-list").inner_text()
-        assert page.evaluate("window.retainedSkill === document.querySelector('#skills-list').firstElementChild")
+        assert weather.is_visible() and "Local forecast" in weather.text_content()
+        assert page.evaluate("window.retainedSkill === document.querySelector('#skills-list .skills-installed-card')")
         capture(page, browser_name, width, "stale-retained")
 
         skills.set_skills([])
@@ -146,10 +152,9 @@ def test_skills_primary_paints_while_optional_requests_remain_pending(skills_bro
                        if held in (kind, "both")}
         page.goto(URL, wait_until="domcontentloaded")
         page.locator('.skills-card[data-skill="weather"]').wait_for()
-        page.wait_for_function("!document.querySelector('#skills-refresh').disabled")
         assert len(skills.pending) == len(skills.hold)
         assert page.locator("#skills-status").inner_text() == "", "a pending optional read is not a failure"
-        assert "GITHUB_TOKEN" not in page.locator("#skills-list").inner_text()
+        assert "GITHUB_TOKEN" not in page.locator("#skills-list").text_content()
         capture(page, browser_name, 1280, f"optional-{held}-pending-primary-visible")
     finally:
         if skills:
@@ -171,6 +176,7 @@ def test_skills_late_enrichment_preserves_input_and_portalled_menu(skills_browse
         page.goto(URL, wait_until="domcontentloaded")
         card = page.locator('.skills-card[data-skill="weather"]')
         card.wait_for()
+        open_rows(page)
         card.locator('.skills-details > summary').click()
         card.locator('.skills-details').evaluate("node => node.insertAdjacentHTML('beforeend', '<form data-local-test-form><input name=inline_max_rounds></form>')")
         field = card.locator('[name="inline_max_rounds"]')
@@ -204,7 +210,7 @@ def test_skills_late_enrichment_preserves_input_and_portalled_menu(skills_browse
         assert "status unavailable" in publish.get_attribute('data-submit-reason')
         # The reason stands under the locked row; an unknown token names no key, so no Open Settings is offered.
         note = page.locator('body > .skills-card-menu-dialog:not([data-leaving]) [data-submit-note]')
-        assert note.inner_text() == "GitHub token status unavailable. Refresh to retry."
+        assert note.inner_text() == "GitHub token status unavailable. Try again at the top of the page."
         assert page.locator('body > .skills-card-menu-dialog:not([data-leaving]) [data-submit-remedy]').count() == 0
         skills.release("/api/state", {"github_token_configured": True})
         page.wait_for_function("document.querySelector('body > .skills-card-menu-dialog:not([data-leaving]) .skills-submit-hub').dataset.submitDisabled === 'false'")
@@ -214,10 +220,8 @@ def test_skills_late_enrichment_preserves_input_and_portalled_menu(skills_browse
         page.keyboard.press('Escape')
         skills.hold.discard('/api/state')
         for status in ('failed', 'done'):
-            refresh_button = page.locator('#skills-refresh')
-            refresh_button.click()
+            refresh(page)
             skills.release('/api/skills/lifecycle-queue', {"events": [{**running, "status": status, "error": "Transport refused the disable request"}]})
-            page.wait_for_function("!document.querySelector('#skills-refresh').disabled")
             page.wait_for_function("document.querySelector('.skills-card[data-skill=weather] .skills-toggle').checked")
             assert page.evaluate("keptField === document.querySelector('[name=inline_max_rounds]')")
             assert field.input_value() == '27', 'the open form survives every re-read'
@@ -226,8 +230,7 @@ def test_skills_late_enrichment_preserves_input_and_portalled_menu(skills_browse
             assert card.inner_text().count('Transport refused the disable request') == (1 if status == 'failed' else 0)
         capture(page, browser_name, 1280, 'late-enrichment-preserved-form')
         skills.hold = {'/api/state', '/api/skills/lifecycle-queue'}
-        page.locator('#skills-refresh').click()
-        page.wait_for_function("!document.querySelector('#skills-refresh').disabled")
+        refresh(page)
         before = page.locator('#skills-list').inner_html()
         page.evaluate('skillsView.destroy()')
         skills.release('/api/state', {'github_token_configured': False})
@@ -255,6 +258,7 @@ def test_details_follow_the_listing_and_keep_what_the_owner_opened(skills_browse
                                     "overrides": {}, "state_fingerprint": "a" * 64}}
         skills = open_skills(page, extensions=[row])
         page.goto(URL, wait_until="networkidle")
+        open_rows(page)
         card = page.locator('.skills-card[data-skill="weather"]')
         card.locator('.skills-details > summary').click()
         publication = card.locator('.skills-detail-row', has_text="Publication")
@@ -303,9 +307,10 @@ def test_installed_never_waits_for_sources_or_catalogs(skills_browser, browser_n
         page.goto(URL, wait_until="domcontentloaded")
         card = page.locator('.skills-card[data-skill="weather"]')
         card.wait_for()
-        assert page.locator('#skills-list > .skills-card').count() == len(listing)
+        assert page.locator('#skills-list .skills-installed-card').count() == len(listing)
         assert ("GET", "/api/skill-catalog") not in skills.requests, "Installed never reads a catalog"
         assert any(path == "/api/skill-sources" for _, path in skills.requests)
+        open_rows(page, "weather")
         card.locator('[data-official-mark]').click()
         assert page.locator('.skills-mark-popup:not([data-leaving])').count() == 0, 'the promise names its source: it waits for it'
         skills.release("/api/skill-sources")
@@ -335,6 +340,7 @@ def test_skills_late_enrichment_keeps_local_toggle_and_publish_pending(skills_br
         page.goto(URL, wait_until='domcontentloaded')
         card = page.locator('.skills-card[data-skill="weather"]')
         card.wait_for()
+        open_rows(page)
         card.locator('.skills-toggle').focus()
         card.locator('.skills-toggle').press('Space')
         page.wait_for_function("document.querySelector('.skills-toggle').dataset.skillPending === 'true'")
@@ -379,9 +385,10 @@ def test_a_menu_opened_during_a_reread_survives_it(skills_browser, browser_name)
         page = browser.new_page(viewport={'width': 1280, 'height': 900})
         skills = open_skills(page, extensions=[WEATHER])
         page.goto(URL, wait_until='networkidle')
+        open_rows(page)
         skills.hold = {'/api/extensions'}
         for failed in (True, False):
-            page.locator('#skills-refresh').click()
+            read_again(page)
             if page.locator('body > .skills-card-menu-dialog:not([data-leaving])[open]').count() == 0:
                 page.locator('[data-skill-menu-trigger]').click()
             menu = page.locator('body > .skills-card-menu-dialog:not([data-leaving])[open]')
@@ -391,13 +398,70 @@ def test_a_menu_opened_during_a_reread_survives_it(skills_browser, browser_name)
                 skills.release('/api/extensions', {'error': 'Primary offline'}, 503)
             else:
                 skills.release('/api/extensions', {'skills': [WEATHER], 'live': {}})
-            page.wait_for_function("!document.querySelector('#skills-refresh').disabled")
+            page.wait_for_function("failed => !document.querySelector('#skills-retry').hidden === failed", arg=failed)
             assert page.evaluate("keptMenu === document.querySelector('body > .skills-card-menu-dialog:not([data-leaving])[open]')")
         page.keyboard.press('Escape')
         assert page.locator('body > .skills-card-menu-dialog:not([data-leaving])[open]').count() == 0
     finally:
         if skills:
             skills.close(browser)
+
+
+@pytest.mark.parametrize("browser_name", ["chromium", "webkit"])
+def test_late_installed_grant_leaves_a_newer_installed_menu_in_charge_of_back(skills_browser, browser_name):
+    from playwright.sync_api import expect
+
+    browser = getattr(skills_browser, browser_name).launch(headless=True)
+    skills = None
+    try:
+        page = browser.new_page(viewport={"width": 390, "height": 844})
+        alpha = {**WEATHER, "name": "alpha", "type": "extension", "review_status": "clean",
+                 "review_gate": {"executable_review": True},
+                 "grants": {"all_granted": False, "missing_keys": ["EXAMPLE_KEY"]}}
+        skills = open_skills(page, extensions=[alpha, WEATHER])
+        page.goto(URL, wait_until="networkidle")
+        # The harness mounts Skills alone. Give it the same Back dispatcher as the app.
+        page.evaluate("async () => { window.shell = (await import('/static/modules/layers.js')).createLayerStack({shell: true}); }")
+        open_rows(page)
+        grant = page.locator('.skills-card[data-skill="alpha"] [data-skill-action="grant"]').first
+        more = page.locator('.skills-card[data-skill="weather"] [data-skill-menu-trigger]')
+        menu = page.locator('body > .skills-card-menu-dialog[open]:not([data-leaving])')
+        question = page.locator(".confirm-dialog")
+        path = "/api/extensions"
+
+        skills.hold.add(path)
+        grant.click()
+        skills.wait_for_request(path)
+        expect(grant).to_be_disabled()
+        more.click()
+        expect(menu).to_be_visible()
+        skills.hold.discard(path)
+        skills.release(path)
+        expect(grant).to_be_enabled()  # wait for the deferred action to settle, not just for the HTTP response
+        expect(question).to_have_count(0)
+        expect(menu).to_be_visible()
+        assert not skills.posts
+
+        assert page.evaluate("window.shell.back('host-back')")
+        expect(menu).to_have_count(0)
+        expect(more).to_be_focused()
+        # The focus that came back is live: the keyboard opens the same menu from it, and Back returns there again.
+        page.keyboard.press("Enter")
+        expect(menu).to_be_visible()
+        assert page.evaluate("window.shell.back('host-back')")
+        expect(menu).to_have_count(0)
+        expect(more).to_be_focused()
+        grant.click()
+        expect(question).to_contain_text("Grant access to alpha")
+        question.locator("[data-confirm-ok]").click()
+        path = "/api/skills/alpha/grants"
+        skills.wait_for_count(("POST", path), 1)
+        assert skills.posted(path) == [{"items": ["EXAMPLE_KEY"], "expected_content_hash": alpha["content_hash"]}]
+    finally:
+        if skills:
+            skills.close(browser)
+        else:
+            browser.close()
 
 
 UNMET = {"name": "error_tracker", "state": "unmet", "reason": "grant", "detail": "It needs your grant for SENTRY_DSN.",
@@ -519,19 +583,20 @@ def test_skills_tabs_and_bottom_edge_menu(skills_browser, browser_name, width):
             for index in range(6)
         ], sources=CONFIRMED_SOURCES)
         page.goto(URL, wait_until="networkidle")
-        # The views are pages of Extensions, never tabs: one is chosen from the list (its row is the current page
-        # beside the list), and a press of another row shows that view in the same column.
-        row = page.locator('#page-skills [data-extensions-open="browse"]')
+        # The views are pages of Settings, never tabs: each stands over Extensions, whose row is the current one beside the
+        # list. That row leads from a view back to Extensions, and a row there shows another view in the same column.
+        row = page.locator('#page-settings [data-settings-open="extensions"]')
         if row.is_visible():  # two panes: the list stands beside the page
             row.click()
+            extensions_door(page, "extensions/browse").click()
             assert row.get_attribute("aria-current") == "page"
         else:
             open_view(page, 'browse')
         assert page.locator('#skills-pane-browse').is_visible()
         assert page.locator('#skills-pane-installed').is_hidden()
-        assert page.locator('#page-skills [role="tab"]').count() == 0
+        assert page.locator('#page-settings .settings-live-page [role="tab"]').count() == 0
         open_view(page, 'installed')
-        page.wait_for_function("() => !document.querySelector('#skills-refresh').disabled")
+        open_rows(page)
 
         trigger = page.locator('.skills-card[data-skill="weather-5"] [data-skill-menu-trigger]')
         trigger.scroll_into_view_if_needed()
@@ -587,6 +652,7 @@ def test_skills_review_reads_the_list_once_and_findings_render_on_open(skills_br
         skills = open_skills(page, extensions=[{**WEATHER, "review_status": "warnings",
                                                 "review_gate": {"executable_review": False}, "review_findings": findings}])
         page.goto(URL, wait_until="networkidle")
+        open_rows(page)
         card = page.locator('.skills-card[data-skill="weather"]')
         card.locator('.skills-details > summary').click()
         block = card.locator('.skills-review-findings')
@@ -695,6 +761,7 @@ def test_failed_review_runs_read_as_failures_with_their_recorded_reason(
         page = browser.new_page(viewport={"width": width, "height": 900})
         skills = open_skills(page, extensions=[{**WEATHER, "skill_review": dependency_failure}])
         page.goto(URL, wait_until="networkidle")
+        open_rows(page)
         card = page.locator('.skills-card[data-skill="weather"]')
         card.locator('.skills-details > summary').click()
         current = card.locator(".skills-review-current").inner_text()

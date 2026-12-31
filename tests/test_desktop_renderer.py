@@ -17,7 +17,7 @@ import pytest
 from ouroboros import desktop_renderer as renderer
 from ouroboros import launcher_startup_failure
 from ouroboros.desktop_renderer import MAIN_FACE, RendererWatch
-from ouroboros.launcher_onboarding import _SETUP_FACE
+from ouroboros.launcher_onboarding import SETUP_FACE
 from ouroboros.launcher_startup_failure import RETRY, StartupFailure
 
 _ids = itertools.count(1)
@@ -276,26 +276,23 @@ def test_a_hidden_window_opens_at_its_first_show_only_for_the_server_it_verified
     assert world.opened == (["http://127.0.0.1:8765/"] if opens else [])
 
 
-def test_one_automatic_open_per_launcher_from_setup_to_the_main_window(linux):
+def test_a_window_opened_on_setup_names_the_setup_page_in_its_native_face(linux):
+    """A main window whose own interface has no setup opens ``/onboarding``; so does the browser when its renderer ends."""
+    assert (SETUP_FACE.path, SETUP_FACE.panic, SETUP_FACE.heading) == ("/onboarding", True, MAIN_FACE.heading)
     world = World()
-    setup = world.watch.watch(world.window(), _SETUP_FACE)
-    setup.events.before_show.fire()
-    end(setup)
-    assert world.opened == ["http://127.0.0.1:8765/onboarding"]
-    assert "Closing this window continues starting Ouroboros." in texts(setup.native)[2]
-    assert "Panic" not in buttons(setup.native)
-    setup.native.destroy()  # active Setup closes; Main's renderer fails the same way
+    window = world.watch.watch(world.window(), SETUP_FACE)
+    window.events.before_show.fire()
+    end(window)
+    assert world.opened == ["http://127.0.0.1:8765/onboarding"] and "Panic" in buttons(window.native)
     main = world.watch.watch(world.window(), MAIN_FACE)
     main.events.before_show.fire()
     end(main)
-    assert world.opened == ["http://127.0.0.1:8765/onboarding"], "no second automatic tab"
-    assert "http://127.0.0.1:8765/" in texts(main.native)
+    assert world.opened == ["http://127.0.0.1:8765/onboarding"], "one automatic open per launcher"
 
 
-@pytest.mark.parametrize("core", ["current", "serving neither page"])
-def test_both_setup_windows_are_watched_before_the_backend_starts(monkeypatch, core):
-    """The wizard gets Setup's face (its live address, no Panic); the two-404 notice its own words and no address.
-    Each window is watched once, before ``webview.start`` creates its native widget (``before_show``)."""
+def test_the_setup_notice_is_watched_before_the_backend_starts(monkeypatch):
+    """The two-404 notice has its own words and no address, and is watched once, before ``webview.start`` creates its
+    native widget (``before_show``)."""
     from ouroboros import launcher_onboarding as host
 
     steps, windows, watched = [], [], []
@@ -304,24 +301,16 @@ def test_both_setup_windows_are_watched_before_the_backend_starts(monkeypatch, c
     webview.create_window = lambda title, **kw: windows.append(SimpleNamespace(title=title, **kw)) or windows[-1]
     webview.start = lambda **kw: steps.append("start")
     monkeypatch.setitem(sys.modules, "webview", webview)
-    monkeypatch.setattr(host, "_setup_page_status", lambda port: 405 if core == "current" else 404)
-    monkeypatch.setattr(host, "_main_page_status", lambda port: 404)
-    monkeypatch.setattr(host, "NativeAppearance", lambda: SimpleNamespace(attach=lambda window: None))
-    monkeypatch.setattr(host, "fit_to_work_area", lambda window: None)
+    monkeypatch.setattr(host, "_answer", lambda *_: 404)
     monkeypatch.setattr(host, "paint_room", lambda window: steps.append("paint"))
-    outcome = host.present_first_run_onboarding(
-        {}, 8765, open_external_url=lambda url: {}, attach=lambda window: steps.append("attach"),
+    outcome = host.first_run_page(
+        {}, 8765, attach=lambda window: steps.append("attach"),
         renderer=SimpleNamespace(watch=lambda window, face: steps.append("watch") or watched.append((window, face))))
-    assert steps.count("watch") == 1 and steps[-1] == "start" and [window for window, _ in watched] == windows
-    assert steps.count("paint") == 1 and steps.index("paint") < steps.index("start")
-    face = watched[0][1]
-    if core == "current":
-        assert outcome == {"saved": False, "restart_required": False}
-        assert face is _SETUP_FACE and (face.path, face.panic) == ("/onboarding", False)
-    else:
-        heading, message, hint = host._NO_SETUP
-        assert outcome is None and face == renderer.Face(heading, f"{message} {hint}")
-        assert (face.path, face.panic, face.details) == (None, False, "")
+    assert steps == ["attach", "watch", "paint", "start"]
+    [(window, face)] = watched
+    heading, message, hint = host._NO_SETUP
+    assert windows == [window] and outcome is None and face == renderer.Face(heading, f"{message} {hint}")
+    assert (face.path, face.panic, face.details) == (None, False, "")
 
 
 def test_without_a_live_server_the_face_says_so_and_opens_nothing(linux):
@@ -373,7 +362,7 @@ def test_fallback_address_and_manual_open_follow_the_live_generation(linux, init
 
 
 @pytest.mark.parametrize(("notice", "quit_before_native"), [
-    ("setup", False), ("two 404s", False), ("startup failed", False), ("startup failed", True), ("git", False),
+    ("two 404s", False), ("startup failed", False), ("startup failed", True), ("git", False),
 ])
 def test_quit_reaches_the_captured_pre_main_gtk_view_without_shown(linux, monkeypatch, tmp_path, notice, quit_before_native):
     from ouroboros import launcher_background as lb, launcher_onboarding as host
@@ -441,13 +430,9 @@ def test_quit_reaches_the_captured_pre_main_gtk_view_without_shown(linux, monkey
                                                    attach=lambda window: None, watch=world.watch.watch)
     else:
         monkeypatch.setitem(sys.modules, "webview", webview)
-        monkeypatch.setattr(host, "_setup_page_status", lambda port: 405 if notice == "setup" else 404)
-        monkeypatch.setattr(host, "_main_page_status", lambda port: 404)
+        monkeypatch.setattr(host, "_answer", lambda *_: 404)
         monkeypatch.setattr(host, "paint_room", lambda window: None)
-        monkeypatch.setattr(host, "NativeAppearance", lambda: SimpleNamespace(attach=lambda window: None))
-        monkeypatch.setattr(host, "fit_to_work_area", lambda window: None)
-        host.present_first_run_onboarding({}, 8765, open_external_url=lambda url: {},
-                                          background=background, renderer=world.watch, stopping=stopped.is_set)
+        host.first_run_page({}, 8765, background=background, renderer=world.watch, stopping=stopped.is_set)
     assert len(closes) == 1 and background._setup_notice is None and not world.opened
 
 
@@ -472,7 +457,7 @@ def test_renderer_open_rechecks_inside_the_detached_worker(linux, monkeypatch, t
 
     in_worker = False
     monkeypatch.setattr(server_process, "read_service_bindings", read)
-    for name, value in {"DATA_DIR": tmp_path, "_agent_proc": proc, "_generation_port": 8765,
+    for name, value in {"DATA_DIR": tmp_path, "_agent_proc": proc, "_generation_at": ("127.0.0.1", 8765),
                         "_generation_binding": None if change == "legacy" else (proc, binding),
                         "_shutdown_event": world.background.shutdown, "_agent_start": None,
                         "_agent_stopping": None}.items():
@@ -582,7 +567,7 @@ def test_a_failure_face_names_no_address_and_keeps_its_details(linux, tmp_path, 
 
     monkeypatch.setattr(launcher_startup_failure, "open_path_external", refused)
     press(window, "Open logs folder")
-    assert status(window) == "The logs folder did not open. Its path is in the details."
+    assert status(window) == f"The logs folder did not open: {tmp_path}", "a notice's details hold only an address"
 
 
 def test_the_startup_failed_window_is_watched_with_its_facts_before_the_backend_starts(tmp_path):

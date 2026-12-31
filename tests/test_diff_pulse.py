@@ -10,6 +10,7 @@ import json
 import os
 import re
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,7 @@ from tests._cases import case_folders
 from tests._reference_book_fixtures import BODY, CHAPTER, ENTRY
 from tests._reference_book_fixtures import _registry
 from tests._review_change_fixtures import GOAL, SCOPE, _brief_text, staged_body  # noqa: F401 -- the fixture
+from tests._seat_brief import seat_brief
 
 
 OFFICIAL = "https://github.com/razzant/ouroboros.git"
@@ -540,7 +542,6 @@ def test_every_seat_of_a_body_wave_reads_the_pulse_and_a_core_brief_does_not(
     import ouroboros.review_substrate as substrate
     from ouroboros import review_ledger
     from ouroboros.tools import review as review_tools
-    from ouroboros.tools.review_admission import build_two_part_brief
     from ouroboros.tools.review_change import run_review_change
     from ouroboros.tools.review_subject import ReviewSubjectSpec, freeze_subject
     from tests import _contributor_packet_shared as shared
@@ -579,16 +580,10 @@ def test_every_seat_of_a_body_wave_reads_the_pulse_and_a_core_brief_does_not(
     assert (record["subject"]["base"], record["subject"]["tree_sha"]) == (frozen.parent_sha, frozen.tree_sha)
     if head_moves:
         assert shared.git(repo, "rev-parse", "HEAD") != frozen.parent_sha
-        preview = build_two_part_brief(frozen, {"slot_id": "s1", "model": "openai/gpt-5.6-sol",
-            "route": "api_chat", "retrieves": True}, drive_root=ctx.drive_root, task_id="pulse-preview",
-            goal=GOAL, scope=SCOPE)
-        assert preview["delivery"] == "retrieving"
-        assert label in preview["system"] and pulse in preview["system"]
-    row = next(row for row in record["rows"] if row["seat_id"] == "t1")
-    seat = {"slot_id": "t1", "model": row["requested"]["model"], "route": row["requested"]["route"],
-            "retrieves": False, "session_profile": row["requested"]["profile"], "subagent_id": row["subagent_id"]}
-    assert pulse in build_two_part_brief(frozen, seat, goal=GOAL, scope=SCOPE)["system"]
-    assert fact not in build_two_part_brief(frozen, seat, layer="core", goal=GOAL, scope=SCOPE)["system"]
+        return
+    core = replace(frozen, spec=replace(frozen.spec, layer="core"))
+    seat = {"slot_id": "t1", "model": "openai/gpt-5.6-sol", "retrieves": False}
+    assert fact not in seat_brief(core, seat, drive_root=tmp_path / "core-drive", goal=GOAL, scope=SCOPE)["system"]
 
 
 # ---------------------------------------------------------------- the body's manuals beside a change (BIBLE P1)
@@ -621,6 +616,14 @@ def test_the_pulse_names_each_touched_files_owning_manuals_and_whether_the_chang
     assert ("- ouroboros/core.py: docs/architecture/01-core.md (in this change), docs/DESIGN.md (not in this change); "
             "key invariants that name it: 1, 3") in pulse
     assert "- web/app.js: docs/architecture/03-web.md (not in this change)" in pulse
+    # A rule may be a bold paragraph with a second one below it; a loose line after a
+    # list item, a heading and the text above the first rule belong to none.
+    _write(repo, "docs/architecture/10-key-invariants.md", 1, "# 10. Key Invariants\n\n`core.py` stands above.\n\n"
+           "5. A list item.\n\nA loose line names `core.py`.\n\n**14. One owner.** It owns x.\n\nIts second paragraph names `core.py`.\n\n"
+           "**3. Another.** `tools/core.py` only.\n\n### 10.1 A map\n\n`core.py` again.\n")
+    _git(repo, "add", "docs/architecture/10-key-invariants.md")
+    assert "key invariants that name it: 14\n" in diff_pulse(repo)
+    _git(repo, "checkout", "-q", "HEAD", "--", "docs/architecture/10-key-invariants.md")
     owners = pulse.split("Owning manuals")[1].split("Removed governed prose")[0]
     assert owners.count("\n- ") == 2 and "notes.md" not in owners and "01-core.md:" not in owners  # only declared owners' files
     # Staged, the owners are the index's: a later unstaged manifest edit changes nothing the commit would hold.
@@ -695,6 +698,15 @@ def test_a_change_that_adds_a_runtime_module_says_whether_the_module_directory_i
     assert line.format("ouroboros/fresh.py, supervisor/also.py", "not in this change") in diff_pulse(repo)
     _write(repo, directory, 1, "# 1.1 Module Directory\n\nRows.\n- fresh.py: a new row.\n")
     assert line.format("ouroboros/fresh.py, supervisor/also.py", "in this change") in diff_pulse(repo)
+    # The directory is told in several files: a row in any of them is the directory in the change, named by its file.
+    mind = "docs/architecture/01-2-mind-module-directory.md"
+    _git(repo, "checkout", "-q", "--", directory)
+    _write(repo, mind, 1, "# 1.2 Module Directory: Mind\n\nRows.\n- fresh.py: a new row.\n")
+    _git(repo, "add", "-N", mind)
+    assert line.format("ouroboros/fresh.py, supervisor/also.py", "in this change").replace(directory, mind) in diff_pulse(repo)
+    _git(repo, "rm", "-q", "--cached", mind)
+    (repo / mind).unlink()
+    _write(repo, directory, 1, "# 1.1 Module Directory\n\nRows.\n- fresh.py: a new row.\n")
     # It follows the shown files like its sibling notes: an edit's receipt for another file does not repeat it.
     assert "runtime modules" not in diff_pulse(repo, ["ouroboros/core.py"])
     assert line.format("ouroboros/fresh.py", "in this change") in diff_pulse(repo, ["ouroboros/fresh.py"])

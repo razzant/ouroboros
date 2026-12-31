@@ -1,8 +1,10 @@
-"""Durable pre-STARTED invocation replay, extracted from custody's facade."""
+"""Durable pre-STARTED invocations, extracted from custody's facade: a start's stored request and its live submission,
+what may be replayed, and the ``pending_invocations`` maintenance job."""
 
 from __future__ import annotations
 
 import copy
+import json
 import pathlib
 import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -283,17 +285,23 @@ def pending_invocations(
 
 _PHASES = ("staging", "posting")
 # The rows an open invocation keeps as its own facts (``open_facts``); the custody vocabulary names each.
-OPEN_FACT_TYPES = ("delegate_run_containment_fault", "delegate_run_containment_resolved", "delegate_run_remote_start_phase")
+OPEN_FACT_TYPES = ("delegate_run_containment_fault", "delegate_run_containment_resolved", "delegate_run_remote_start_phase",
+                   "delegate_run_start_looked_up")
 
 
 def open_facts(record: Dict[str, Any], row: Dict[str, Any]) -> Dict[str, Any]:
     """An open invocation's record after one of its own rows (``OPEN_FACT_TYPES``, no run id yet): a start's incident
-    (``_invocation_fault``, ``remote_stops``) or how far its remote start got (``_advance_phase``, ``remote_engines``).
+    (``_invocation_fault``, ``remote_stops``), how far its remote start got (``_advance_phase``, ``remote_engines``) or
+    the engine's last answer about it (``start_lookup``: one that leaves it unknown or was lost, never its end).
     The pending reader, the live store and the fold all apply it, so the three agree."""
     from ouroboros import delegate_custody as c
 
     updated = dict(record)
-    if row.get("type") == c.REMOTE_START_PHASE:
+    if row.get("type") == c.START_LOOKED_UP:
+        updated["start_lookup"] = {
+            **{key: str(row.get(key) or "") for key in ("store_id", "engine_version", "asked", "reason", "requested_at", "ts")},
+            **({"row_effort": row["row_effort"]} if isinstance(row.get("row_effort"), str) else {})}  # "" is Auto
+    elif row.get("type") == c.REMOTE_START_PHASE:
         _advance_phase(updated, row)
     else:
         _invocation_fault(updated, row)
@@ -368,6 +376,8 @@ def current_rows(root, rows):
                 record["containment_fault"] = copy.deepcopy(facts["containment_fault"])
             if facts.get("remote_start_phase"):  # how far its remote start got (``remote_engines``)
                 record["remote_start_phase"] = str(facts["remote_start_phase"])
+            if isinstance(facts.get("start_lookup"), dict):  # the engine's last answer about it (``open_facts``)
+                record["start_lookup"] = dict(facts["start_lookup"])
             for key in ("processing", "row_processing"):
                 if key in source:
                     record[key] = copy.deepcopy(source[key])
@@ -381,27 +391,200 @@ def current_rows(root, rows):
 
 
 JOB = "pending_invocations"
+_INDEX_PAGE, _READ_BYTES = 4096, 256 << 20  # one short read of the event index; of the journal between two kept places
+# The rows that may say of an open start what its record does not: that it was sent again or accepted, or has a run. Then
+# how a row begins in every build that indexes its events (``delegate_custody._event_row``), and a start it names. Older
+# builds put a space after each colon.
+_SAID = re.compile(rb'"type": ?"delegate_run_(?:start|reconciled)')
+_HEAD = re.compile(rb'\{"ts": ?"[^"]*", ?"type": ?"[^"]*", ?"event_id": ?"([^"]*)"')
+_START = re.compile(rb'"invocation_id": ?"([^"]*)"')
 
 
 def backfill_due(root, row, facts, child):
-    return row.get("state") != "done" or not row.get("request_shapes")
+    return row.get("state") != "done" or not row.get("request_shapes") or _owed(row.get("replays") or {})
+
+
+def _serving() -> str:
+    """The server process this one belongs to, by the custody session a maintenance child takes over from its parent."""
+    from ouroboros.process_custody import current_custody_session_id
+
+    return current_custody_session_id()
+
+
+def _owed(read: Dict[str, Any]) -> bool:
+    """Whether READ of the history is owed to this server process. One that an earlier process asked for would serve
+    nobody (``replays_read``) and is left as it stands."""
+    return "owed" in read and read["serving"] == _serving()
+
+
+def _replays(txn) -> Dict[str, Any]:
+    """The read of the history last asked of this job (``ask_replays``): how far it got or, with no ``owed``, all."""
+    return (txn.meta("job:" + JOB) or {}).get("replays") or {}
+
+
+def replays_read(txn, ordinal: int) -> bool:
+    """Whether the retained history was read back for the start requested at ORDINAL: only then does its record show
+    whatever older body sent it again (``delegate_invocation.REPLAYED``).
+
+    This body marks a replay as it records one, an older body did not. Whatever that body was and however it left the
+    store, it wrote before this server process began: so each such process has the history read once."""
+    read = _replays(txn)
+    return (read.get("serving") == _serving() and "owed" not in read
+            and read["from"] <= ordinal and read["lost"] < ordinal)
+
+
+def ask_replays(root, ordinal: int) -> None:
+    """Have the job read the history (``_read_replays``) for the start requested at ORDINAL: one read a server process,
+    for every start then open. None is begun for a start no younger than a row the journal has lost."""
+    from ouroboros import delegate_invocation as inv, maintenance_jobs, store
+
+    with store.open_store(root, write=True) as txn:
+        read, serving = _replays(txn), _serving()
+        lost = read.get("lost", 0)
+        if ordinal > lost and read.get("serving") != serving:
+            opened = ((txn.get_row(inv.INVOCATIONS, key.partition(":")[2]) or {}).get("request_ordinal") or 0
+                      for key in txn.set_rows("custody_open") if key.startswith("invocation:"))
+            maintenance_jobs.record_in(txn, JOB, state="pending", replays={
+                "serving": serving, "from": min((one for one in opened if one > lost), default=ordinal), "lost": lost,
+                "owed": None})  # every row from there on: an import may have left the count below one the journal lost
+
+
+def _reduced(root, first: int, last: Optional[int], should_stop) -> Optional[Dict[str, int]]:
+    """``{event id: ordinal}``, by ordinal, of the rows of every type this store reduced from FIRST on, to LAST where it
+    is given, or None when stopped."""
+    from ouroboros import store
+    from ouroboros.delegate_invocation import EVENTS
+
+    found, after, page = [], "", None
+    while page is None or len(page) == _INDEX_PAGE:
+        if should_stop():
+            return None
+        with store.open_store(root, write=False) as txn:
+            page = txn.conn.execute("SELECT id, json_extract(facts,'$.ordinal') FROM obligations WHERE set_name=? "
+                                    "AND id>? ORDER BY id LIMIT ?", (EVENTS, after, _INDEX_PAGE)).fetchall()
+        found += ((ordinal, key) for key, ordinal in page if first <= ordinal and (last is None or ordinal <= last))
+        after = page[-1][0] if page else after
+    return {key: ordinal for ordinal, key in sorted(found)}
+
+
+def _own_id(raw: bytes) -> str:
+    """The event id of the row that begins RAW, legible even when that row was cut short after it; '' without one."""
+    head = _HEAD.match(raw)
+    return head[1].decode("utf-8", "replace") if head else ""
+
+
+def _read_replays(root, should_stop) -> bool:
+    """Mark the open starts an older body sent again, from the rows it left of those sends. Whether all is read.
+
+    The index is read, then the outbox, which a row leaves once it is appended, then the journal, back from its end to
+    its very beginning: an older body may have indexed no row of a replay, and may have appended a start's request once
+    more behind it. An open start is marked by any row that asks for it a second time, tells of a replay or its
+    acceptance (``delegate_invocation.replay_outcome``) or names a run, and by one cut short that names it or, naming no
+    start, stands after its request. Every row reduced since the earliest open start was asked for, whatever its type,
+    has to be met too: nothing is known of the starts up to one the journal lacks (``lost``). What is still owed, the
+    last row it began with and the oldest segment read are kept every ``_READ_BYTES``, for a child that is stopped."""
+    from itertools import groupby
+
+    from ouroboros import delegate_invocation as inv, maintenance_jobs, store
+    from ouroboros.delegate_custody import START_REQUESTED, event_log_path
+    from ouroboros.jsonl_tail import JsonlChainSnapshot
+
+    with store.open_store(root, write=False) as txn:
+        read = _replays(txn)
+        opened = {key.partition(":")[2]: facts["request"].get("event_id")
+                  for key, facts in txn.set_rows("custody_open").items() if key.startswith("invocation:")}
+    if not _owed(read):
+        return True
+    if (events := _reduced(root, read["from"], read.get("to"), should_stop)) is None:
+        return False
+    with store.open_store(root, write=False) as txn:
+        parked = txn.outbox_rows()
+    owed = {key for key, ordinal in events.items()
+            if read["owed"] is None or any(first <= ordinal <= last for first, last in read["owed"])}
+    starts = {key: own for key, own in opened.items() if own in events}
+    journal, sent, torn, size = JsonlChainSnapshot(event_log_path(root)), set(), bool(read.get("torn")), 0
+    names = [entry[0].name for entry in journal.entries]
+    at = names.index(read["before"]) if read.get("before") in names else len(names)
+
+    def meet(row) -> None:
+        event, key = str(row.get("event_id") or ""), str(row.get("invocation_id") or "")
+        owed.discard(event)
+        if key in starts:
+            asked = row.get("type") == START_REQUESTED
+            if torn if asked and event == starts[key] else asked or row.get("run_id") or inv.replay_outcome(row):
+                sent.add(key)
+
+    def look(raw: bytes) -> None:
+        nonlocal torn
+        if not _SAID.search(raw):
+            return owed.discard(_own_id(raw))  # whole or cut short, it tells of no send
+        try:
+            row = json.loads(raw)
+        except ValueError:
+            row = None
+        if isinstance(row, dict):
+            return meet(row)
+        for part in re.split(rb'(?=\{"ts")', raw):  # a row cut short may share its line with the next one
+            if _SAID.search(part) and _own_id(part) not in events:  # else its whole copy is owed
+                named = {found.decode("utf-8", "replace") for found in _START.findall(part)}
+                sent.update(starts.keys() & named)
+                torn = torn or not named
+
+    def keep() -> bool:
+        nonlocal read
+        left = [[run[0], run[-1]] for run in ([ordinal for _key, ordinal in group] for unmet, group in
+                                              groupby(events.items(), lambda item: item[0] in owed) if unmet)]
+        now = ({**read, "to": max(events.values(), default=read["from"]), "owed": left, "torn": torn,
+                **({"before": names[at]} if at < len(names) else {})} if at else
+               {"serving": read["serving"], "from": read["from"], "lost": left[-1][1] if left else read["lost"]})
+        with store.open_store(root, write=True) as txn:
+            if _replays(txn) != read:
+                return False  # another server process asked meanwhile
+            for key in sent:
+                record = txn.get_row(inv.INVOCATIONS, key) or {}
+                if record.get("state") == "pending" and record.get("request"):
+                    txn.put_row(inv.INVOCATIONS, key, {**record, inv.REPLAYED: True})
+            maintenance_jobs.record_in(txn, JOB, replays=now)
+        read = now
+        return True
+
+    for row in parked:
+        meet(row)
+    while at and not should_stop():
+        at -= 1
+        data = journal._read(*journal.segment(at))
+        if journal.entries[at][2] and data and not data.endswith(b"\n"):
+            return False  # a row still being written: the next look finds it whole
+        if owed or _SAID.search(data):
+            for raw in reversed(data.split(b"\n")):
+                look(raw)
+        size += len(data)
+        if at and size >= _READ_BYTES:
+            if not keep():
+                return False
+            size = 0
+    return keep() and not at
+
+
+def _projected(facts) -> bool:
+    return "pending" in facts and all("request_shape" in record for record in facts["pending"])
 
 
 def backfill(root, should_stop):
-    """One addressed pass over already-open requests, CAS against start/refusal races. A request whose body
-    cannot be located now keeps no shape and leaves the job pending, so a later run reads it."""
+    """One addressed pass over already-open requests, CAS against start/refusal races, then the read that is owed
+    (``ask_replays``). A request whose body cannot be located now keeps no shape, and one that changed meanwhile may
+    still lack it: both leave the job pending, so a later run reads them."""
     from ouroboros import maintenance_jobs, store
     from ouroboros.evidence_packs import EvidenceUnavailable
 
     with store.open_store(root, write=False) as txn:
-        request = txn.meta("job:" + JOB)
+        imported = (txn.meta("job:" + JOB) or {}).get("requested_revision")
         rows = txn.set_rows("custody_open")
     done, owed = 0, False
     for key, facts in rows.items():
         if should_stop():
             return {"state": "pending", "items": done}
-        if not key.startswith("invocation:") or ("pending" in facts and
-                all("request_shape" in record for record in facts["pending"])):
+        if not key.startswith("invocation:") or _projected(facts):
             continue
         source = facts["request"]
         shape = source.get("request_shape")
@@ -413,13 +596,16 @@ def backfill(root, should_stop):
                 continue
         projected = pending_invocations(root, [{**source, "request_shape": shape}], materialize=False)
         with store.open_store(root, write=True) as txn:
-            if txn.get_row("custody_open", key) == facts:
+            current = txn.get_row("custody_open", key)
+            if current == facts:
                 txn.put_row("custody_open", key, {**facts, "pending": projected})
-        done += 1
-    if owed:
+                done += 1
+            elif current is not None and not _projected(current):
+                owed = True
+    if not _read_replays(root, should_stop) or owed:
         return {"state": "pending", "items": done}
     with store.open_store(root, write=True) as txn:
-        if txn.meta("job:" + JOB) != request:
+        if (txn.meta("job:" + JOB) or {}).get("requested_revision") != imported:
             return {"state": "pending", "items": done}  # an import/repair added open rows meanwhile
         maintenance_jobs.record_in(txn, JOB, state="done", items=done, request_shapes=True)
     return {"state": "done", "items": done}

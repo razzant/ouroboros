@@ -1,6 +1,7 @@
 """Synthetic usage ledgers and actual sealed requests at the Context library boundary."""
 from __future__ import annotations
 
+import base64
 import dataclasses
 import json
 from pathlib import Path
@@ -22,13 +23,13 @@ def _ids(page):
     return [item["id"] for item in page["items"]]
 
 
-def _import_attempts(root, count):
+def _import_attempts(root, count, **changes):
     initial = []
     for index in range(count):
         base = {"attempt_id": f"fixture-{index}", "model": "Fixture-Ω", "provider": "fixture", "kind": "attempt",
                 "category": "consciousness" if index == 0 else "task", "task_id": f"task-{index}",
                 "root_task_id": f"task-{index}", "reservation_upper_bound_usd": 1.0, "pricing_known": True}
-        initial.append({**base, "state": "reserved"})
+        initial.append({**base, "state": "reserved", **changes})
     write_journal(root, initial)
     with usage_store.hold(root, write=False) as txn:
         assert txn.marker()[1] == count
@@ -97,6 +98,62 @@ def test_sparse_search_can_continue_without_repeating_a_scan(root, monkeypatch):
     assert _ids(reader_context.list_items(root, query='task-0', cursor=first['next_cursor'])) == ['fixture-0']
 
 
+def test_current_full_id_uses_one_indexed_selection_but_prefix_still_searches(root, monkeypatch):
+    call = captures._dispatch(root, "lookup")["attempt_id"]
+    for _ in range(5):
+        captures._dispatch(root, "other")
+    monkeypatch.setattr(reader_context, "_SCAN_SIZE", 1)
+    assert reader_context.list_items(root, query="#" + call[:7])["next_cursor"]
+    monkeypatch.setattr(reader_context, "_page", lambda *_: pytest.fail("scanned for a full ID"))
+    monkeypatch.setattr(context_attempt_reader, "read_attempt", lambda *_: pytest.fail("opened a body"))
+    for term in (call, "#" + call.upper()):
+        page = reader_context.list_items(root, query=term)
+        assert _ids(page) == [call] and not page["next_cursor"]
+
+
+def test_same_instant_and_call_prefix_are_distinct_and_zeros_are_not_measurements(root):
+    _import_attempts(root, 3, task_id="same", root_task_id="same", prompt_tokens=0, cached_tokens=0)
+    rows = reader_context.list_items(root, query="same #fixture")["items"]
+    assert len({row["ts"] for row in rows}) == 1
+    assert len({row["subtitle"] for row in rows}) == 3
+    assert not any("detail" in row for row in rows)
+    captures._dispatch(root, "positive")
+    row = reader_context.list_items(root, query="positive")["items"][0]
+    assert row["detail"] == "Ledger: 50 input tokens" and "Ledger settled" in row["subtitle"]
+
+
+def test_only_displayable_metadata_is_searchable_even_at_an_exact_hit_or_cursor(root, monkeypatch):
+    secret = "invented-credential-value"
+    call = captures._dispatch(root, "earlier")["attempt_id"]
+    newer = captures._dispatch(root, "newer", category=secret, target={**captures._target(), "usage_model": secret})
+    other = newer["attempt_id"]
+    monkeypatch.setattr(reader_context.redaction, "configured_secret_values", lambda *, strict: (secret, other))
+    monkeypatch.setattr(reader_context, "_PAGE_SIZE", 1)
+    page = reader_context.list_items(root)
+    item = page["items"][0]
+    cursor = page["next_cursor"]
+    assert cursor and _ids(reader_context.list_items(root, cursor=cursor)) == [call]
+    data = json.dumps(page) + base64.urlsafe_b64decode(cursor + "===").decode()
+    assert secret not in data.lower() and other not in data and "ID withheld" in item["subtitle"]
+    for query in ("invented-cred", secret.upper(), other, "#" + other, other[:12]):
+        assert not _ids(reader_context.list_items(root, query=query))
+    document = reader_context.read_item(root, item["id"])
+    assert document["title"] == item["title"] and "summarize this" in document["text"]
+    with pytest.raises(FileNotFoundError):
+        reader_context.read_item(root, other)
+
+
+def test_configured_values_do_not_match_non_visible_metadata(root, monkeypatch):
+    secret = "syntheticMarker"
+    _import_attempts(root, 1, task_id=secret, parent_task_id=secret, root_task_id=secret,
+                     source=secret, provider=secret, model="model " + secret)
+    monkeypatch.setattr(reader_context.redaction, "configured_secret_values", lambda *, strict: (secret,))
+    assert not reader_context.list_items(root, query="synthetic")["items"]
+    item = reader_context.list_items(root, query="model")["items"][0]
+    assert "synthetic" not in json.dumps(item)
+    assert item["title"] == reader_context.read_item(root, item["id"])["title"]
+
+
 def test_cut_and_cross_route_replays_keep_only_visible_tail(root):
     rows = [
         {'role': 'user', 'content': '<think>owner words</think>'},
@@ -112,6 +169,45 @@ def test_cut_and_cross_route_replays_keep_only_visible_tail(root):
     assert not any(word in text for word in ('cut draft', 'private field', 'prior plan', 'early plan'))
     assert 'empty echo plan' not in text and 'Visible after switch.' in text
     assert text.count('Ambiguous leading text withheld') == 4
+
+
+def test_cut_and_multi_part_replay_and_encoded_private_result(root):
+    rows = [
+        {"role": "assistant", "content": [{"type": "text", "text": "<think>PRIVATE one"},
+            {"type": "text", "text": "PRIVATE two"}, {"type": "text", "text": "PRIVATE</think>shown"}]},
+        {"role": "assistant", "content": "<reasoning>PRIVATE</reasoning>tail"},
+        {"role": "assistant", "content": ["Visible before", "<think>PRIVATE cut"]},
+        {"role": "assistant", "content": "<think>draft `</think>` PRIVATE continuation"},
+        {"role": "assistant", "content": ["<thi", "nk>draft `", "</think>` PRIVATE</think>split tail"]},
+        {"role": "tool", "content": '{"text":"visible","reasoning_content":"PRIVATE"}\n\ndelivery note'},
+        {"role": "function", "content": json.dumps({"result": '{"thinking":"PRIVATE"}\n\nsecond note'})},
+        {"role": "function", "content": json.dumps({"items": [{"type": "reasoning.text", "text": "PRIVATE"},
+            {"thought": True, "text": "PRIVATE"}, {"text": "ordinary", "reasoning_content": "PRIVATE"}]})},
+        {"role": "tool", "content": "[INFO] not JSON"},
+    ]
+    saved = captures._dispatch(root, "cut", payload={**captures._payload(), "messages": rows})
+    text = reader_context.read_item(root, saved["attempt_id"])["text"]
+    assert "PRIVATE" not in text
+    assert all(word in text for word in ("shown", "split tail", "ordinary", "delivery note", "second note", "[INFO] not JSON"))
+
+
+def test_gateway_calls_and_wire_wrapped_opaque_arguments(root):
+    from ouroboros.llm_messages import normalize_tool_call_arguments_json
+
+    args = {"action": "fill", "selector": "#bank", "value": "PRIVATE fill"}
+    malformed = normalize_tool_call_arguments_json('{"action":"fill","value":"PRIVATE cut')
+    calls = [
+        {"name": "call_tool", "arguments": json.dumps({"name": "browser_action", "arguments": args})},
+        {"name": "run_command", "arguments": json.dumps({"cmd": ["test"], "env_from_settings": {"VAR": "PRIVATE ref"}})},
+        {"name": "browser_action", "arguments": malformed},
+        {"name": "browser_action", "arguments": '{"action":"fill","value":"PRIVATE duplicate","action":"click"}'},
+        {"name": "browser_action", "arguments": {"raw_arguments": '{"value":"PRIVATE unknown"'}},
+    ]
+    row = {"role": "assistant", "tool_calls": [{"type": "function", "function": call} for call in calls]}
+    saved = captures._dispatch(root, "opaque", payload={**captures._payload(), "messages": [row]})
+    text = reader_context.read_item(root, saved["attempt_id"])["text"]
+    assert "PRIVATE" not in text
+    assert all(term in text for term in ("#bank", "MASKED_FORM_VALUE", "VAR", "Unparsed tool arguments"))
 
 
 def test_saved_custom_catalog_and_replayed_visible_narration(root):
@@ -140,7 +236,7 @@ def test_saved_custom_catalog_and_replayed_visible_narration(root):
 
 def test_saved_document_reads_long_whole_input_and_only_its_displayable_parts(root, monkeypatch):
     token = "long fixture token with no provider-specific prefix"
-    monkeypatch.setattr(reader_context.redaction, "configured_secret_values", lambda: (token,))
+    monkeypatch.setattr(reader_context.redaction, "configured_secret_values", lambda **kwargs: (token,))
     long_text = "Owner begins\n\n" + "Привет | 9876543210 | context line\n" * 32_000 + "\nOwner ends"
     assert len(long_text.encode()) > 1024 * 1024
     payload = {
@@ -223,3 +319,25 @@ def test_missing_or_unverified_request_stays_a_gap_without_migration(root, monke
         reader_context.read_item(root, "../../unrelated")
     with usage_store.hold(root, write=False) as txn:
         assert txn.marker() == before
+
+
+def test_transport_loss_is_not_a_confirmed_failure(root):
+    _import_attempts(root, 1, physical_failure={"stage": "raised_exception", "exception_type": "ReadError"})
+    assert _ids(reader_context.list_items(root, query="Outcome unknown")) == ["fixture-0"]
+    assert not reader_context.list_items(root, query="failed")["items"]
+
+
+def test_parallel_tool_results_keep_their_references(root):
+    refs = ("first-call", "second-call")
+    calls = [{"type": "function", "id": ref, "function": {"name": "inspect", "arguments": "{}"}} for ref in refs]
+    rows = [{"role": "assistant", "tool_calls": calls}]
+    rows.extend({"role": "tool", "tool_call_id": ref, "content": "ok"} for ref in reversed(refs))
+    saved = captures._dispatch(root, "parallel", payload={**captures._payload(), "messages": rows})
+    text = reader_context.read_item(root, saved["attempt_id"])["text"]
+    assert [line.strip() for line in text.splitlines() if '"call":' in line] == [
+        f'"call": "{ref}"' for ref in (*refs, *reversed(refs))]
+
+
+def test_ledger_kinds_are_named_as_written():
+    assert reader_context._kind({"kind": "external_unmetered"}) == "Unmetered dispatch"
+    assert reader_context._kind({"kind": "legacy_usage"}) == "Legacy record"

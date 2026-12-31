@@ -13,6 +13,8 @@ import { channelStatusWords, createOwnOuroboroses, ownRowHtml, reconnectAnswer }
 import { introFailure, introView, openCodeCheck, openIntroduction, ruleSuggestion } from '../modules/peer_intro.js';
 import { confirmLink, connectSsh, normalizeChannel, normalizeLink, readLink, readRemoteCode, reconnectLink, revokeLink } from '../modules/peer_links_api.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
+import { overlayPage } from './helpers/overlay_page.js';
+import { shellStack } from './helpers/shell_stack.js';
 
 const strip = (html) => html.replace(/<[^>]+>/g, ' ').replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim();
 const settled = async (rounds = 6) => { for (let i = 0; i < rounds; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
@@ -121,6 +123,22 @@ test('reopening an SSH-made link\'s check reads the other computer\'s code again
     assert.ok(!view.control('[data-intro-match]').disabled);
     await view.press('[data-intro-match]');
     assert.deepEqual(calls.at(-1), ['confirm', 'lnk-velm', { confirmRemote: true }]);
+});
+
+test('the sheet is one layer over the page: Back waits with it while a confirmation is out, then closes it', async (t) => {
+    const layers = shellStack(t);
+    const view = sheetPage(t);
+    let refuse;
+    const sheet = openCodeCheck(pending(), { api: { confirmLink: () => new Promise((_done, fail) => { refuse = fail; }) } });
+    await settled();
+    await view.press('[data-intro-match]');
+    assert.equal(view.control('[role="dialog"]').getAttribute('aria-busy'), 'true');
+    layers.back('host-back');
+    assert.deepEqual([sheet.closed, layers.size()], [false, 1], 'a held sheet keeps its layer, so Telegram keeps its Back');
+    refuse(refusal(409, 'remote_code_mismatch'));
+    await settled();
+    layers.back('host-back');
+    assert.deepEqual([sheet.closed, layers.size()], [true, 0]);
 });
 
 test('two codes that differ: They match stays off and the sheet says not to confirm', async (t) => {
@@ -318,6 +336,24 @@ test('Reconnect refused: Panic, an unreadable switch, a removed link and one the
         assert.equal(line.dataset.tone, 'warn', `${error.body.refusal_code}: the owner's own next step, not a failure`);
         page.own.dispose();
     }
+    // An answer in the server's own sentence stays its words, whoever it names (setResult's authored span).
+    const page = blockPage(t, () => [broken], { reconnectLink: async () => { throw refusal(502, 'other', { error: 'Quill 7 did not answer' }); } });
+    await page.press('[data-own-act="reconnect"]');
+    const [said] = page.said('p-velm:channel').children;
+    assert.deepEqual([said.textContent, said.dataset.i18nServer], ['Quill 7 did not answer.', '']);
+});
+
+test('the translator is asked for a linked row\'s and the introduction\'s words, never for a name, an SSH name or an answer', (t) => {
+    const named = placeOf({ label: 'Settings', link: linkRaw({ ssh_alias: 'quill-7', channel: channel({ state: 'failed', reason: 'host_unreachable', detail: 'Quill 7: no route' }) }) });
+    const page = overlayPage(t);
+    const row = page.draw(ownRowHtml(named, { ...UI, open: 'p-velm' }));
+    assert.equal(row.querySelector('.own-name').textContent, 'Settings');
+    assert.match(row.querySelector('summary').getAttribute('aria-label'), /^Settings: Cannot reach quill-7/);
+    // A check held after an answer that named someone in the server's own words.
+    page.draw(introView({ step: 'code', link: { ...named.link, name: 'Settings', seed: 'x', autoSsh: true, sshPendingStep: 'confirm' },
+        form: {}, remoteRead: 'failed', remoteError: 'Quill 7 did not answer' }).body);
+    assert.deepEqual(page.asked().filter((key) => /quill/i.test(key)), []);
+    for (const key of ['Requests from {name}', 'Cannot reach {alias}', 'Open conversation', 'Check again']) assert.ok(page.asked().includes(key), key);
 });
 
 test('on Pause, Reconnect after SSH asked for a sign-in retries only the channel: no place edit, the link stays paused', async (t) => {

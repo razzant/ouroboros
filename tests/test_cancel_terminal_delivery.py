@@ -23,6 +23,7 @@ from ouroboros.task_results import (
 )
 
 from tests._cancel_intents_shared import _CaptureQueue
+from tests._cancel_intents_shared import _reap_spawned_live_procs  # noqa: F401  (autouse fixture applies on import)
 
 from tests._cancel_intents_shared import qenv as _qenv
 
@@ -377,7 +378,7 @@ def test_a_restore_fence_notice_names_why_the_task_stopped(qenv, monkeypatch, fe
     """19.10.2026: an update's restore cancelled running work and the owner read only "Task …
     was stopped." under his own quoted message, as if someone had pressed Stop. A fence the
     snapshot restore minted states its cause with the card's own phrase; any other stop keeps
-    the plain word. The owed row and the enqueued message carry the same text."""
+    the plain word. The enqueued message is the owed row: its time, room, words and notice."""
     from supervisor import terminal_delivery as td
     from supervisor.cancel_publication import CANCEL_SOURCE_PHRASES
     from tests._cancel_intents_shared import _LiveProc
@@ -407,8 +408,8 @@ def test_a_restore_fence_notice_names_why_the_task_stopped(qenv, monkeypatch, fe
             if fence else "⚠️ Task miss-fence was stopped.")
     (owed,) = [row for row in td.pending_deliveries(qenv.drive) if row.get("task_id") == "miss-fence"]
     assert owed["text"].startswith(head + "\n\n(no salvageable agent output was found for this task)"), owed["text"]
-    assert [event["text"] for event in enqueued] == [owed["text"]]
-    assert [event["delivery_id"] for event in enqueued] == [owed["delivery_id"]]
+    said = ("delivery_id", "ts", "chat_id", "text", "progress_meta")
+    assert [{key: event[key] for key in said} for event in enqueued] == [{key: owed[key] for key in said}]
     assert load_task_result(qenv.drive, "miss-fence")["cancel_receipt"]["settled_status"] == "cancelled"
 
 
@@ -655,7 +656,7 @@ def test_unsent_receipts_and_new_stop_episodes_do_not_inherit_delivery(tmp_path,
 
     monkeypatch.setattr(delivery, "_DELIVERED_MESSAGE_IDS", deque(maxlen=256))
     bound = {"chat": 9}
-    monkeypatch.setattr(delivery, "_bound_project_chat_id", lambda *_a: bound["chat"])
+    monkeypatch.setattr(delivery, "terminal_project_room", lambda *_a: (bound["chat"], {}))
     text = "Preserved applied output."
     write_task_result(
         tmp_path, "origin-seven", "cancelled", result=text,
@@ -849,7 +850,9 @@ def test_cancel_receipt_promises_a_preview_only_when_it_carries_one(tmp_path, se
     head = f"✅ Task {tid} {outcome}." if completed else f"⚠️ Task {tid} was {outcome}."
     if salvage:
         lead = head + (" Its completed result is preserved below." if completed else _UNREVIEWED_LEAD)
-        stable = [lead, "", salvage, "", td._preview_note_line("", 0, completed=completed)]
+        note = ("[nothing omitted; this is the completed answer]" if completed else "[nothing omitted — this is the whole "
+                "salvaged text; NO durable full copy was preserved for this task (preservation did not run or found nothing)]")
+        stable = [lead, "", salvage, "", note]
         shown = lead if completed else lead + " This saved task text may come from an earlier attempt."
         assert text.startswith("\n".join([shown, *stable[1:]]) + "\n"), text
         assert event["delivery_id"] == td.delivery_id_for(tid, "\n".join(stable))  # the legacy fallback ID

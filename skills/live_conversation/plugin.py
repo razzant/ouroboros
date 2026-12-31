@@ -15,6 +15,14 @@ DEFAULTS = {"enabled": False, "provider": "gemini_live:gemini", "model": "", "vo
             "pause": "normal", "interruptions": True, "thinking": "", "search": True}
 
 
+def _refused(code, sentence):
+    """A Save refusal in this skill's own words: the unchanged English with its typed phrase beside it. The phrase is
+    set on the error, so a core whose constructor takes no phrase raises the same refusal."""
+    refusal = RealtimeSetupError(code, sentence)
+    refusal.route_notice = {"code": code, "template": sentence, "values": {}}
+    return refusal
+
+
 def validate(value):
     """The stored configuration as the typed LiveConfig the host reads; unknown keys are refused."""
     if not isinstance(value, dict) or set(value) - DEFAULTS.keys():
@@ -90,16 +98,16 @@ def register(api):
                     stored = {}  # a missing, unreadable or malformed file never blocks the owner's own switch
                 config = validate(await request.json())
                 if not config.provider:
-                    raise RealtimeSetupError("configuration", "Choose an engine.")
+                    raise _refused("configuration", "Choose an engine.")
                 if config.enabled:
                     catalog = next((catalog for key, catalog in catalogs if key == config.provider), None)
                     if catalog is None:
-                        raise RealtimeSetupError("provider_unavailable", "The selected engine is not loaded.")
+                        raise _refused("provider_unavailable", "The selected engine is not loaded.")
                     model = catalog.model(config.model)
                     if config.voice and config.voice not in {voice.id for voice in model.voices}:
-                        raise RealtimeSetupError("voice_unavailable", "Choose a voice from the selected model's catalog.")
+                        raise _refused("voice_unavailable", "Choose a voice from the selected model's catalog.")
                     if "thinking" in model.honours and config.thinking and config.thinking not in model.thinking_levels:
-                        raise RealtimeSetupError("configuration", "Choose a thinking level from the selected model's catalog.")
+                        raise _refused("configuration", "Choose a thinking level from the selected model's catalog.")
                 record = asdict(config)
                 # The beta default belongs to the product, not to this install: a switch the owner
                 # never flipped is not written, so a later change of the default still reaches them.
@@ -108,7 +116,10 @@ def register(api):
                 atomic_write_json(path, record)
                 if not config.enabled: end_feature_calls("live_conversation:call")
             except (ValueError, RealtimeSetupError) as exc:
-                return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+                # `error` stays as written; known host refusals may also carry a phrase for Settings.
+                notice = getattr(exc, "route_notice", None) or getattr(exc, "notice", None)
+                return JSONResponse({"ok": False, "error": str(exc), **({"notice": notice} if notice else {})},
+                                    status_code=400)
             # The value just written is the view; a file the owner cannot read back never hides a saved change.
             return JSONResponse(configuration_view(config, catalogs))
         return JSONResponse(configuration_view(configure(), catalogs))

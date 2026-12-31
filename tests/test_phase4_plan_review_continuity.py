@@ -197,7 +197,7 @@ def test_empty_profile_expectation_is_matched_telemetry_without_disclosure() -> 
 def test_a_reply_with_null_optional_lists_reads_as_absent() -> None:
     """§1.4 (incident f0a6fb64c92d491f): a model that emits null for an absent optional
     field must still be read. The planning organ's reply parser takes a null prose,
-    objections or withdrawn as absent; a wrongly typed field still refuses the whole reply."""
+    objections or withdrawn as absent; a wrongly typed field is named, and the words stay read."""
     from ouroboros.plan_record import parse_reply
 
     reply, error = parse_reply('{"prose": null, "objections": null, "withdrawn": null}')
@@ -205,4 +205,5 @@ def test_a_reply_with_null_optional_lists_reads_as_absent() -> None:
     reply, error = parse_reply('{"prose": "fine", "objections": [{"id": "o1", "text": "x"}], "withdrawn": null}')
     assert error == "" and reply["objections"] == [{"id": "o1", "text": "x"}] and reply["withdrawn"] == []
     reply, error = parse_reply('{"prose": "fine", "objections": "none"}')
-    assert reply is None and error
+    assert error == "" and reply["prose"] == '{"prose": "fine", "objections": "none"}' and reply["objections"] == []
+    assert [item["key"] for item in reply["ignored"]] == ["objections", "withdrawn"]

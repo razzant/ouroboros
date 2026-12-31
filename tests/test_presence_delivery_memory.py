@@ -17,6 +17,14 @@ def _chronicle_view(row):
     return f"{header} {text}"
 
 
+def _history_line(row):
+    """The entry ``chat_history`` prints for the row, on its own page and with the words mode's heading."""
+    from ouroboros.dialogue_provenance import RoomLabelResolver, dialogue_text
+    from ouroboros.dialogue_recall import row_signature
+
+    return f"{row_signature(row, row_author(row), [], RoomLabelResolver())}\n  {dialogue_text(row)}"
+
+
 def _view_line(row):
     """The line the memory view prints for an open row of lane 1 (``memory_view._spoken``)."""
     from ouroboros import chat_chain
@@ -56,11 +64,11 @@ def test_outgoing_destination_and_state_survive_all_memory_views(tmp_path, state
 @pytest.mark.parametrize("state", ["failed", "uncertain"])
 def test_failed_send_is_a_system_fact_not_confirmed_speech(state):
     row = {**_row(state), "direction": "system", "type": "presence_delivery"}
-    for view in (Memory._format_chat_line(row, compact=True), _chronicle_view(row)):
+    for view in (_history_line(row), _chronicle_view(row)):
         assert "delivery=" + state in view
         assert "conversation=direct-7" in view
         assert "delivery=delivered" not in view
-    assert Memory._format_chat_line(row, compact=True).startswith("📋")
+    assert " · host (presence_delivery) [" in _history_line(row)
     author = row_author(row)
     assert author["kind"] == "host" and "Ouroboros" not in author["label"]
     # In the view it is a typed fact of its task's lane-2 line: the state and the address, no JSON.
@@ -71,11 +79,10 @@ def test_failed_send_is_a_system_fact_not_confirmed_speech(state):
     assert memory_view._typed_fact(row_meta({**row, "type": "task_summary"})) == ""
 
 
-def test_ordinary_owner_reply_format_is_unchanged():
+def test_an_ordinary_reply_names_me_without_transport_facts():
     row = {"direction": "out", "ts": "2026-01-02T03:04:05Z", "text": "Hello", "source": "web", "transport": {}}
-    assert Memory._format_chat_line(row, compact=True) == "→ 03:04 Hello"
-    assert Memory._format_chat_line(row, compact=False) == "→ [2026-01-02T03:04] Hello"
     assert row_author(row)["label"] == "Ouroboros"  # no transport facts, no suffix
+    assert _history_line(row).endswith(" · Ouroboros [source=web]\n  Hello")
 
 
 def test_attachment_and_mail_receipt_facts_do_not_disappear_from_memory(tmp_path):
@@ -99,4 +106,4 @@ def test_attachment_and_mail_receipt_facts_do_not_disappear_from_memory(tmp_path
     assert '"filename": "report.pdf"' in memory.chat_history(count=10)
     assert "report.pdf" in memory.chat_history(count=10, search="report.pdf")
     legacy = {**row, "type": ""}
-    assert "Delivery details:" not in Memory._format_chat_line(legacy, compact=True)
+    assert "Delivery details:" not in _history_line(legacy)

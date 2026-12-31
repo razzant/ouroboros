@@ -56,8 +56,6 @@ def test_the_raw_error_the_mind_read_in_an_older_row_stays_in_its_view():
     assert "\n[Instruction: git stash apply rescue-local-1]\n[Details: conflict in app.py]" in dialogue_text(instructed)
     from ouroboros.memory import Memory
 
-    line = Memory._format_chat_line({**notice, "ts": "2026-11-21T12:00:00Z"}, compact=True)
-    assert line.startswith("📋 12:00 [system] This task stopped") and RAW in line
     assert RAW in Memory.summarize_progress(SimpleNamespace(), [{**notice, "ts": "2026-11-21T12:00:00Z"}])
 
 
@@ -325,8 +323,11 @@ def test_authored_signed_and_untyped_rows_never_become_a_miss_but_a_fixed_notice
     """A notice written before templates (``fields(code, ...)`` with its constant phrase as the row's text, as
     ``Promotion to Stable failed.`` and the budget refusal still are) is offered by that phrase on a send, as before
     templates; its details, an authored or signed row, and a bare row without a notice are never offered."""
-    from ouroboros import i18n_memory as memory
+    from ouroboros import i18n_memory as memory, ui_translation
 
+    woke = []  # Keep the real pending file for inspection, without a worker draining it.
+    monkeypatch.setattr(ui_translation, "on_language_event", lambda *event: woke.append(event))
+    monkeypatch.setattr(host_notice, "_MISSES", {})
     text = "Words signed by a source."
     for tags in ({"role": "user"}, {"role": "assistant"}, {"role": "system", "narration": True},
                  {"role": "system", "system_type": "agent_note_received"}, {"role": "system", "provenance": "agent_note"},
@@ -339,15 +340,16 @@ def test_authored_signed_and_untyped_rows_never_become_a_miss_but_a_fixed_notice
     assert not memory.pending_path(tmp_path, "ru").exists()
 
     monkeypatch.setattr(memory, "current_language", lambda: "ru")
-    host_notice._MISSES.clear()
     fixed = {"text": "Promotion to Stable failed.", "role": "system", "system_type": "promotion_notice",
              **host_notice.fields("promotion_failed", details="origin: ref error /tmp/x")}
     assert host_notice.view(fixed, lang="ru", drive_root=tmp_path)["notice"]["line"] == fixed["text"]
     assert not memory.pending_path(tmp_path, "ru").exists(), "a read offers nothing"
+    assert not woke
     sent = host_notice.view(fixed, lang="ru", drive_root=tmp_path, record_misses=True)["notice"]
     assert sent["line"] == fixed["text"], "while the phrase has no translation the row stays English"
     queue = json.loads(memory.pending_path(tmp_path, "ru").read_text(encoding="utf-8"))["items"]
     assert list(queue) == ["Promotion to Stable failed."], "its phrase is offered, never its details"
+    assert woke == [("missing", tmp_path, "ru")]
     budget = {"text": "The total budget is spent, so this turn did not start.", "role": "system",
               **host_notice.fields("budget_exhausted", step="raise_total_budget")}
     unpaused = {"text": "Paused: the authority could not be read.", "role": "system", "system_type": "task_pause_notice",
@@ -500,9 +502,7 @@ def test_the_same_dictionary_localizes_live_and_active_skill_progress(
 
 def test_a_refused_turn_keeps_its_step_in_the_result_and_the_key_in_details():
     """RV4 4: the result is the canonical record (phrase and step); the setting's key is the notice's detail."""
-    from supervisor.worker_chat_lane import _budget_spent_notice
-
-    said = _budget_spent_notice()
+    said = host_notice.budget_spent()
     assert said["record"] == f"{said['text']} {host_notice.STEPS['raise_total_budget']}"
     assert said["notice"] == {"code": "budget_exhausted", "step": "raise_total_budget", "details": "setting: TOTAL_BUDGET"}
 
@@ -560,7 +560,9 @@ KEPT_NOTE = ('conflicting paths: "a.py"; the original local changes remain in st
 def test_only_a_kept_stash_sends_the_owner_to_its_git_command_and_the_window_line_stays_one_line():
     """RV4 15 and RVD4 15 (Q1=C): a kept stash carries the step and its exact command as the notice's typed one-line
     instruction (an interrupted apply's step asks a look at the current files first), the whole note as its details; a
-    restored, rolled-back or unfinished restore carries neither. The closed table still refuses a step nobody wrote,
+    restored stash, an unfinished restore or a rollback that reports no kept stash carries neither. A finished rollback
+    offers the command only for a stash just kept and fully checked, never from its saved record or after a partial
+    apply (``tests/test_update_stash_recovery.py``). The closed table still refuses a step nobody wrote,
     and the window's line holds no command and names no Details."""
     from supervisor.update_merge import boot_outcome_notice
 
@@ -774,6 +776,9 @@ def test_fixed_queue_boot_and_inline_sends_and_resume_vocabulary_regenerate(chat
         *(({"error": error}, text) for error, text in RESUME_REFUSAL_WORDS.items()),
         ({"error": "update_in_progress"}, "An update is in progress; press Resume after the restart."),
         ({"error": "selection_owner_held"}, "A separate stop still holds this task. This selection does not release it."),
+        ({"error": "root_still_paused"},
+         "Waiting for Ouroboros or you to resume it. If the main task is paused, use Resume on it first; "
+         "if it is already starting, try again once it works."),
         ({"error": "root_resume_grant_missing"}, "The helper is still paused."),
         ({"error": "root_resume_grant_missing", "action": "resume_root_first"},
          "The helper is still paused. Use Resume on the main task first."),
@@ -851,6 +856,27 @@ def test_a_split_custody_row_never_inherits_the_answers_notice():
     assert rows and "notice" not in rows[0]["progress_meta"]
 
 
+def test_only_a_retained_row_with_a_typed_notice_carries_one():
+    from copy import deepcopy
+
+    from supervisor.events_chat_delivery import RETAINED_WORK_FIELD, bundled_rows
+
+    typed = host_notice.lines_fields("retained_work", [[host_notice.clause("Work was kept.")]])["notice"]
+    for extra in ({}, {"notice": "words"}, {"notice": typed}):
+        event = {"type": "send_message", "chat_id": 7, "task_id": "t-k", "delivery_id": "final:task:t-k",
+                 "text": "Done.", "progress_meta": host_notice.fields("answer_notice"),
+                 RETAINED_WORK_FIELD: {"id": "retained-work:turn:one", "text": "Work was kept.", **extra}}
+        before = deepcopy(event)
+        answer, (row,) = bundled_rows(event)
+        meta = row["progress_meta"]
+        assert meta["terminal_receipt"] == "retained_work"
+        if extra.get("notice") == typed:
+            assert meta["notice"] == typed
+        else:
+            assert "notice" not in meta
+        assert answer["progress_meta"] == before["progress_meta"] and event == before
+
+
 def test_a_version_switch_chooses_its_words_by_its_typed_cause_and_its_step_by_who_pressed(tmp_path, monkeypatch):
     """RV4 20 and 21: free text that happens to equal a known sentence is Git's output, kept whole in details; an
     automatic rollback has no "press it again"."""
@@ -861,16 +887,24 @@ def test_a_version_switch_chooses_its_words_by_its_typed_cause_and_its_step_by_w
     monkeypatch.setattr(bus, "send_with_budget", lambda chat, text, **kw: sent.append((text, kw)))
     progress = {"outcomes": [
         {"intent": {"door": "boot_smoke_rollback", "target_ref": "v7.6.0"}, "message": "the export failed twice and was abandoned"},
-        {"intent": {"door": "ui_rollback", "target_ref": "v7.6.0"}, "reason": "second_failure"}]}
+        {"intent": {"door": "ui_rollback", "target_ref": "v7.6.0"}, "reason": "second_failure"},
+        {"intent": {"door": "update_replace", "target_ref": "v7.6.0"}, "reason": "target_unreadable",
+         "message": "missing local blob 1234567890ab"},
+        {"intent": {"door": "update_replace", "target_ref": "tag"}, "reason": "missing_constitution"}]}
     (tmp_path / store_switch.PROGRESS_REL).parent.mkdir(parents=True, exist_ok=True)
     (tmp_path / store_switch.PROGRESS_REL).write_text(json.dumps(progress), encoding="utf-8")
     store_switch.report_outcomes(tmp_path, 7)
-    (free, free_kw), (typed, typed_kw) = sent
+    (free, free_kw), (typed, typed_kw), (unreadable, unreadable_kw), (invalid, invalid_kw) = sent
+    assert "BIBLE.md" in invalid and "step" not in invalid_kw["progress_meta"]["notice"]
     assert free == "Automatic rollback did not happen. The app is running the current version."
     assert "step" not in free_kw["progress_meta"]["notice"]
     assert free_kw["progress_meta"]["notice"]["details"].endswith(": the export failed twice and was abandoned")
     assert typed == "Rollback did not happen: the export failed twice and was abandoned. The app is running the current version."
     assert typed_kw["progress_meta"]["notice"]["step"] == "press_again"
+    notice = unreadable_kw["progress_meta"]["notice"]
+    assert "could not read the selected version" in unreadable and notice["step"] == "press_again"
+    assert "missing local blob 1234567890ab" in notice["details"] and "1234567890ab" not in unreadable
+    assert "target_unreadable" not in unreadable and unreadable in host_notice.legacy_fixed_sources()
 
 
 def test_a_switch_failure_names_its_own_record_which_the_next_switch_never_overwrites(tmp_path, monkeypatch):

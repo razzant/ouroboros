@@ -22,19 +22,20 @@ from collections import deque
 import dataclasses
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Awaitable, Callable, Deque, Dict, Optional
+from typing import Any, Awaitable, Callable, Deque, Dict, List, Optional
 
 from ouroboros.utils import utc_now_iso as _now_iso
 from ouroboros.config import runtime_setting
 import contextvars
 from ouroboros.settings_integrity import copy_task_settings_context
+from ouroboros.settings_scales import saved_number
 
 log = logging.getLogger(__name__)
 
 _MAX_EVENTS = 80
 _BACKGROUND: set = set()  # strong references to answered-pending owner actions still running
 JOB_ANSWER_WAIT_SEC = 10.0  # the transport bound install/update already use; a slow action answers its job
-_STALE_RUNNING_JOB_SEC = int(os.environ.get("OUROBOROS_SKILL_LIFECYCLE_STALE_SEC", "1800"))
+_STALE_RUNNING_JOB_SEC = saved_number(os.environ.get("OUROBOROS_SKILL_LIFECYCLE_STALE_SEC")) or 1800
 
 
 def _iso_age_seconds(value: str) -> int:
@@ -144,7 +145,7 @@ _events: Deque[LifecycleJob] = deque(maxlen=_MAX_EVENTS)
 _active: Optional[LifecycleJob] = None
 
 
-_review_deliveries: set[threading.Thread] = set()
+_review_deliveries: Dict[threading.Thread, str] = {}  # Only install/update tag the calling task. Others store "".
 
 
 def local_skill_reviews_settled() -> bool:
@@ -152,23 +153,34 @@ def local_skill_reviews_settled() -> bool:
         return not _review_deliveries
 
 
-def start_review_delivery(thread_name: str, deliver: Callable[[], None]) -> threading.Thread:
+def task_review_deliveries(task_id: str) -> List[str]:
+    """Unfinished review deliveries tagged by this task's install or update."""
+    with _state_lock:
+        return [thread.name for thread, owner in _review_deliveries.items() if task_id and owner == task_id]
+
+
+def start_review_delivery(thread_name: str, deliver: Callable[[], None], *, task_id: str = "") -> threading.Thread:
     """A tool may return early; keep the worker until its lifecycle writes finish."""
     def run():
         try:
             deliver()
         finally:
             with _state_lock:
-                _review_deliveries.discard(thread)
+                _review_deliveries.pop(thread, None)
 
-    thread = threading.Thread(target=contextvars.copy_context().run, args=(run,),
-                              name=thread_name, daemon=True)
+    from ouroboros.review_wave import copy_review_context
+    from ouroboros.tool_custody import carry_invocation
+
+    # Setup and update settlement can launch an extension even after a cached verdict.
+    context = copy_review_context()
+    carry_invocation(context)
+    thread = threading.Thread(target=context.run, args=(run,), name=thread_name, daemon=True)
     with _state_lock:
-        _review_deliveries.add(thread)
+        _review_deliveries[thread] = task_id
         try:
             thread.start()
         except BaseException:
-            _review_deliveries.discard(thread)
+            _review_deliveries.pop(thread, None)
             raise
     return thread
 

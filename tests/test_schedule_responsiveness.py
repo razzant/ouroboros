@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import datetime
+import functools
 import json
 import pathlib
 import threading
@@ -534,6 +535,362 @@ def test_contention_after_preparation_forks_once_and_admits_once(q, tmp_path, mo
     assert forks == [task["id"]], "contention after preparation never forks the task drive again"
     assert task["workspace_root"] == str(folder.resolve()) and task["drive_root"]
     assert _rows(q)["s1"]["occurrence"]["phase"] == "admitted" and not occurrences._DEFERRED
+
+
+@pytest.mark.parametrize("arm", ["deferred", "after_restart", "root_alias", "failed_discard", "accepted", "unreadable",
+                                 "liveness_unknown", "restart_after_discard", "ack_interrupted"])
+def test_expiry_releases_only_a_durably_discarded_unaccepted_preparation(q, tmp_path, monkeypatch, arm):
+    from ouroboros import task_custody, task_results
+    from tests._schedule_inputs import _clock, _project
+    from supervisor import queue_schedules, schedule_occurrence as occurrences
+
+    clock = _clock(monkeypatch)
+    end = clock.instant + datetime.timedelta(minutes=2)
+    folder = tmp_path / "work"
+    folder.mkdir()
+    unrelated = folder / "independent.txt"
+    unrelated.write_text("keep")
+    write_task_result(q.root, "seed", "completed", result="the store exists before it is held")
+    _project(q, folder=folder)
+    _row(q, "s1", intent={"kind": "explicit_resource", "root": str(folder)}, cron=True,
+         project_id="proj", timezone="UTC", until=end.isoformat())
+    clock.instant += datetime.timedelta(minutes=1)
+    forks = count_forks(monkeypatch)
+    real_write, real_settle = task_results.write_task_result, task_custody.settle_child_drive
+    releases = []
+
+    def settle(root, tid, drive, **kw):
+        assert kw["admission_rollback"] and not q.queue._queue_lock._is_owned()
+        assert not queue_schedules._SCHEDULE_TX_STATE.held
+        assert not load_task_result(root, tid, strict=True) and "occurrence" not in _rows(q)["s1"]
+        result = real_settle(root, tid, drive, **kw)
+        releases.append((tid, pathlib.Path(drive), result["status"]))
+        return result
+
+    def write(root, tid, status, **fields):
+        assert fields.get("schedule_admission")
+        if arm == "accepted":
+            real_write(root, tid, status, **fields)
+            raise store.StoreBusy("committed receipt reply unavailable", reason="contention")
+        holder.enter_context(held_store(q.root))
+        return real_write(root, tid, status, **fields)
+
+    monkeypatch.setattr(task_custody, "settle_child_drive", settle)
+    with contextlib.ExitStack() as holder, monkeypatch.context() as patch:
+        patch.setattr(task_results, "write_task_result", write)
+        automatic_pass()
+    [tid] = forks
+    [prepared] = occurrences._DEFERRED.values()
+    drive = pathlib.Path(prepared["task"]["drive_root"])
+    assert drive.is_dir() and not q.pending and _rows(q)["s1"]["occurrence"]["task_id"] == tid
+    assert bool(load_task_result(q.root, tid, strict=True)) == (arm == "accepted")
+    if arm in {"after_restart", "root_alias"}:
+        occurrences._DEFERRED.clear()  # the durable claim and its exact fork address survive boot
+    if arm == "root_alias":
+        alias = tmp_path / "data-alias"
+        try:
+            alias.symlink_to(q.root, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"no directory alias: {exc}")
+        monkeypatch.setattr(q.queue, "DRIVE_ROOT", alias)
+    clock.instant = end
+    if arm == "failed_discard":
+        with monkeypatch.context() as patch:
+            patch.setattr(queue_schedules, "_write_scheduled_tasks", lambda *_a: False)
+            automatic_pass()
+        assert drive.is_dir() and not releases and _rows(q)["s1"]["occurrence"]["task_id"] == tid
+    if arm == "unreadable":
+        read = task_results.load_task_result
+
+        def lost(root, task_id, **kw):
+            if task_id == tid:
+                raise ValueError("receipt not readable")
+            return read(root, task_id, **kw)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(task_results, "load_task_result", lost)
+            automatic_pass()
+        kept = _rows(q)["s1"]
+        assert drive.is_dir() and not releases and kept["occurrence"]["task_id"] == tid
+        assert kept["hold"]["reason"] == "occurrence_result_unreadable"
+    if arm in {"liveness_unknown", "restart_after_discard", "ack_interrupted"}:
+        from supervisor.schedule_time import pass_due
+        from ouroboros.runtime_limits import BODY_MAINTENANCE_INTERVAL_SEC
+
+        real_liveness = q.queue.task_settlement_liveness
+        real_write_schedule = queue_schedules._write_scheduled_tasks
+        stopped = False
+
+        def write_schedule(data, *args):
+            if arm == "ack_interrupted" and not q.queue._queue_lock._is_owned():
+                raise OSError("write lost after custody moved the directory")
+            nonlocal stopped
+            result = real_write_schedule(data, *args)
+            if arm == "restart_after_discard" and "occurrence" not in data["tasks"][0]:
+                stopped = True
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(queue_schedules, "_write_scheduled_tasks", write_schedule)
+            if arm == "liveness_unknown":
+                patch.setattr(q.queue, "task_settlement_liveness",
+                              lambda seen: None if seen == tid else real_liveness(seen))
+            automatic_pass(stop=lambda: stopped)
+        assert not q.pending and drive.is_dir() is (arm != "ack_interrupted") and "occurrence" not in _rows(q)["s1"]
+        assert not load_task_result(q.root, tid, strict=True)
+        assert tid in q.queue.load_schedule_store(q.root)["discarded_preparations"]
+        expected = {"liveness_unknown": ["retained"], "restart_after_discard": [], "ack_interrupted": ["removed"]}
+        assert [r[2] for r in releases] == expected[arm]
+        assert pass_due(q.root, end.timestamp() + BODY_MAINTENANCE_INTERVAL_SEC)
+        releases.clear()
+        occurrences._DEFERRED.clear()
+    automatic_pass()
+    if arm == "accepted":
+        [task] = q.pending
+        assert task["id"] == tid and drive.is_dir() and not releases
+        assert _rows(q)["s1"]["occurrence"]["phase"] == "admitted"
+    else:
+        assert not q.pending and not drive.exists() and not load_task_result(q.root, tid, strict=True)
+        assert releases == ([] if arm == "ack_interrupted" else [(tid, drive.resolve(), "removed")])
+        assert "occurrence" not in _rows(q)["s1"] and not q.queue.load_schedule_store(q.root).get("discarded_preparations")
+    assert not occurrences._DEFERRED and forks == [tid] and unrelated.read_text() == "keep"
+
+
+def test_edited_end_before_expiry_releases_old_claim_and_keeps_its_successor(q, tmp_path, monkeypatch):
+    from tests._schedule_inputs import _clock, _project
+    from supervisor import schedule_occurrence as occurrences, schedule_lifecycle
+
+    clock = _clock(monkeypatch)
+    folder = tmp_path / "reports"
+    folder.mkdir()
+    _project(q, folder=folder)
+    _row(q, "s1", intent={"kind": "explicit_resource", "root": str(folder)}, cron=True, project_id="proj",
+         timezone="UTC", until=(clock.instant + datetime.timedelta(minutes=5)).isoformat())
+    clock.instant += datetime.timedelta(minutes=1)
+    real_prepare = occurrences.prepare
+    discarded = []
+
+    def prepare(claimed):
+        item = real_prepare(claimed)
+        discarded.append(item["task"])
+        clock.instant += datetime.timedelta(seconds=30)
+        updated = schedule_lifecycle.patch_scheduled_task(
+            "s1", {"until": (clock.instant + datetime.timedelta(minutes=2)).isoformat()},
+            reason="shorten", actor="test", drive_root=q.root)
+        assert updated["reconsidered_claim"]
+        return item
+
+    with monkeypatch.context() as patch:
+        patch.setattr(occurrences, "prepare", prepare)
+        automatic_pass()
+    [old] = discarded
+    assert q.pending == [] and not load_task_result(q.root, old["id"], strict=True)
+    assert not pathlib.Path(old["drive_root"]).exists()
+    automatic_pass()
+    [new] = q.pending
+    assert new["id"] != old["id"] and pathlib.Path(new["drive_root"]).is_dir()
+
+
+def test_empty_preparation_cannot_block_another_discard(q, tmp_path, monkeypatch):
+    from tests._schedule_inputs import _clock, _project
+    from supervisor import queue_schedules, schedule_occurrence as occurrences
+
+    clock = _clock(monkeypatch)
+    end = clock.instant + datetime.timedelta(minutes=2)
+    folder = tmp_path / "work"
+    folder.mkdir()
+    _project(q, folder=folder)
+    for sid in ("broken", "prepared"):
+        _row(q, sid, intent={"kind": "explicit_resource", "root": str(folder)}, cron=True,
+             project_id="proj", timezone="UTC", until=end.isoformat())
+    table = q.queue.load_schedule_store(q.root)
+    table["tasks"][0]["task"]["metadata"]["input_sources"] = "invalid-stored-value"
+    queue_schedules._write_scheduled_tasks(table, q.root)
+    clock.instant += datetime.timedelta(minutes=1)
+    prepared, real_prepare = [], occurrences.prepare
+
+    def prepare(claimed):
+        item = real_prepare(claimed)
+        prepared.append(item)
+        if len(prepared) == 2:
+            clock.instant = end
+        return item
+
+    monkeypatch.setattr(occurrences, "prepare", prepare)
+    automatic_pass()
+    broken, good = prepared
+    assert broken["task"] == {} and "input_sources" in broken["hold"][1]
+    assert not pathlib.Path(good["task"]["drive_root"]).exists() and not q.pending
+    assert all("occurrence" not in row for row in _rows(q).values())
+    assert not q.queue.load_schedule_store(q.root).get("discarded_preparations")
+
+
+def _prepared_claim(q, folder, **row):
+    """A real claim of a due row, nothing admitted: its view and the call that prepares it."""
+    from supervisor import queue_schedules, schedule_occurrence as occurrences
+
+    folder.mkdir()
+    _row(q, "s1", intent={"kind": "explicit_resource", "root": str(folder)}, cron=True, **row)
+    table = q.queue.load_schedule_store(q.root)
+    claimed = occurrences.claim(table["tasks"][0], table["tasks"][0]["next_run_at"])
+    queue_schedules._write_scheduled_tasks(table, q.root)
+    return claimed, functools.partial(occurrences.prepare, claimed)
+
+
+def _discard(q):
+    from supervisor import queue_schedules, schedule_occurrence as occurrences
+
+    table = q.queue.load_schedule_store(q.root)
+    occurrences.discard_claim(table["tasks"][0], store=table)
+    queue_schedules._write_scheduled_tasks(table, q.root)
+    return table.get("discarded_preparations")
+
+
+@pytest.mark.parametrize("arm, moved, owed", [
+    ("own", True, False), ("absent", False, False), ("other_claim", False, False), ("other_task", False, False),
+    ("malformed", False, True), ("reserved", False, True), ("reserved_at_the_move", False, True),
+    ("remarked_at_the_move", False, True)])
+def test_a_rollback_moves_only_the_fork_the_discarded_claim_marked(q, tmp_path, monkeypatch, arm, moved, owed):
+    """A row with no Project and no end, after a restart: the fork's own mark is the proof, read again at the move."""
+    from supervisor import schedule_occurrence as occurrences
+
+    claimed, prepare = _prepared_claim(q, tmp_path / "work")
+    tid, token = claimed["occurrence"]["task_id"], claimed["occurrence"]["token"]
+    drive = pathlib.Path(prepare()["task"]["drive_root"])
+    mark = drive / "state" / "schedule_claim.json"
+    assert json.loads(mark.read_text()) == {"schema_version": 1, "task_id": tid, "token": token}
+    occurrences._DEFERRED.clear()
+    assert _discard(q) == {tid: token}
+    other = {"other_claim": {"task_id": tid, "token": "0" * 16}, "other_task": {"task_id": "0" * 16, "token": token},
+             "malformed": {"task_id": tid, "token": 7}}
+    if arm == "absent":
+        mark.unlink()
+    elif arm in other:
+        mark.write_text(json.dumps(other[arm]))
+    elif arm == "reserved":
+        monkeypatch.setitem(q.queue.ADMISSION_RESERVATIONS, tid, "ingress")
+    elif arm.endswith("at_the_move"):
+        interlock = q.queue.task_settlement_interlock
+
+        @contextlib.contextmanager
+        def late(*args):
+            with interlock(*args) as open_:
+                if arm == "reserved_at_the_move":
+                    monkeypatch.setitem(q.queue.ADMISSION_RESERVATIONS, tid, "ingress")
+                else:
+                    mark.write_text(json.dumps(other["other_claim"]))
+                yield open_
+
+        monkeypatch.setattr(q.queue, "task_settlement_interlock", late)
+    before = sorted(path.relative_to(drive) for path in drive.rglob("*"))
+    occurrences.release_discarded_preparations(q.root, q.queue.load_schedule_store(q.root))
+    assert drive.is_dir() is not moved
+    assert moved or [path for path in before if not (drive / path).exists()] == []
+    assert q.queue.load_schedule_store(q.root).get("discarded_preparations") == ({tid: token} if owed else None)
+    if arm.startswith("reserved"):  # the reservation ended with nothing admitted: the same address settles
+        q.queue.ADMISSION_RESERVATIONS.pop(tid)
+        monkeypatch.undo()
+        occurrences.release_discarded_preparations(q.root, q.queue.load_schedule_store(q.root))
+        assert not drive.exists() and not q.queue.load_schedule_store(q.root).get("discarded_preparations")
+
+
+def test_discarded_batch_shares_initial_service_owed_read_but_rechecks_each_move(q, tmp_path, monkeypatch):
+    from ouroboros.tools import kept_service_outputs
+    from supervisor import queue_schedules, schedule_occurrence as occurrences
+
+    drives = {}
+    for sid in ("first", "second"):
+        folder = tmp_path / sid
+        folder.mkdir()
+        _row(q, sid, intent={"kind": "explicit_resource", "root": str(folder)}, cron=True)
+        table = q.queue.load_schedule_store(q.root)
+        row = next(r for r in table["tasks"] if r["id"] == sid)
+        claimed = occurrences.claim(row, row["next_run_at"])
+        queue_schedules._write_scheduled_tasks(table, q.root)
+        tid = claimed["occurrence"]["task_id"]
+        drives[tid] = pathlib.Path(occurrences.prepare(claimed)["task"]["drive_root"])
+    table = q.queue.load_schedule_store(q.root)
+    for row in table["tasks"]:
+        occurrences.discard_claim(row, store=table)
+    queue_schedules._write_scheduled_tasks(table, q.root)
+    first_id, held_id = drives
+    first, held = drives.values()
+    reads = []
+
+    def owed(root):
+        assert root == q.root.resolve()
+        guarded = q.queue._queue_lock._is_owned()
+        reads.append(guarded)
+        if guarded and not first.exists():  # a debt appears after the first move and before the second
+            return [(held / "capture.json", {"cwd": str(held), "outputs": []})]
+        return []
+
+    monkeypatch.setattr(kept_service_outputs, "owed_declarations", owed)
+    occurrences.release_discarded_preparations(q.root, table)
+    assert not first.exists() and held.is_dir()
+    assert reads == [False, True, True]
+    assert q.queue.load_schedule_store(q.root)["discarded_preparations"] == {
+        held_id: table["discarded_preparations"][held_id]}
+    assert first_id not in q.queue.ADMISSION_RESERVATIONS and not q.pending
+
+
+@pytest.mark.parametrize("arm", ["other_claim", "malformed", "reserved", "unmarked"])
+def test_a_preparation_never_takes_a_folder_it_cannot_prove(q, tmp_path, monkeypatch, arm):
+    from ouroboros.headless import task_state_dir
+
+    claimed, prepare = _prepared_claim(q, tmp_path / "work")
+    tid = claimed["occurrence"]["task_id"]
+    assert not _discard(q), "a claim that forked nothing leaves nothing to roll back"
+    state = task_state_dir(q.root, tid) / "data" / "state"
+    if arm == "reserved":
+        monkeypatch.setitem(q.queue.ADMISSION_RESERVATIONS, tid, "ingress")
+    else:
+        state.mkdir(parents=True)
+        if arm != "unmarked":
+            (state / "schedule_claim.json").write_text(json.dumps(
+                {"task_id": tid, "token": "0" * 16} if arm == "other_claim" else {"task_id": tid}))
+    item = prepare()
+    if arm == "unmarked":  # a claim forked before the mark existed still runs; its folder is never called ours
+        assert not item["hold"] and not (state / "schedule_claim.json").exists()
+        return
+    assert item["hold"][0] == "resource_resolution_failed" and "not this occurrence's own" in item["hold"][1]
+    assert not (state / "state.json").exists() and task_state_dir(q.root, tid).exists() is (arm != "reserved")
+
+
+@pytest.mark.parametrize("arm", ["fresh", "fresh_with_end", "accepted"])
+def test_a_deleted_project_releases_only_a_never_accepted_fork(q, tmp_path, monkeypatch, arm):
+    from ouroboros.projects_registry import begin_project_deletion, complete_project_deletion
+    from tests._schedule_inputs import _project
+    from supervisor import queue_schedules, schedule_occurrence as occurrences
+
+    folder = tmp_path / "work"
+    folder.mkdir()
+    _project(q, folder=folder)
+    later = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=1)).isoformat()
+    _row(q, "s1", intent={"kind": "explicit_resource", "root": str(folder)}, cron=True, project_id="proj",
+         **({"until": later} if arm == "fresh_with_end" else {}))
+    table = q.queue.load_schedule_store(q.root)
+    table["tasks"][0]["next_run_at"] = "2000-01-01T00:00:00+00:00"  # an end planned the next point: make it due
+    queue_schedules._write_scheduled_tasks(table, q.root)
+    if arm == "accepted":
+        with monkeypatch.context() as patch:
+            patch.setattr(q.queue, "persist_queue_snapshot", lambda reason="": False)
+            automatic_pass()
+    real_prepare, items = occurrences.prepare, []
+
+    def prepare(claimed):
+        items.append(real_prepare(claimed))
+        begin_project_deletion(q.root, "proj")
+        complete_project_deletion(q.root, "proj")
+        return items[-1]
+
+    monkeypatch.setattr(occurrences, "prepare", prepare)
+    automatic_pass()
+    [item] = items
+    row, drive = _rows(q)["s1"], pathlib.Path(item["task"]["drive_root"])
+    assert not q.pending and "occurrence" not in row and row["hold"]["lifecycle"] == "tombstoned"
+    assert drive.is_dir() is (arm == "accepted") is bool(load_task_result(q.root, item["task"]["id"], strict=True))
+    assert not q.queue.load_schedule_store(q.root).get("discarded_preparations")
 
 
 @pytest.mark.parametrize("change", ["unchanged", "folder_removed", "room_moved"])

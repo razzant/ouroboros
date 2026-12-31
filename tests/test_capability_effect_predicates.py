@@ -222,7 +222,7 @@ def test_gh_requests_reach_the_handler_once_without_contacting_an_account(tmp_pa
 # ---------------------------------------------------------------------------
 
 
-def _permission_findings(tmp_path, plugin_code: str, permissions=()):
+def _permission_findings(tmp_path, plugin_code: str, permissions=(), **manifest_extra):
     from ouroboros.contracts.skill_manifest import SkillManifest
     from ouroboros.tools.skill_preflight import _plugin_permission_findings
 
@@ -231,7 +231,7 @@ def _permission_findings(tmp_path, plugin_code: str, permissions=()):
     (skill_dir / "plugin.py").write_text(textwrap.dedent(plugin_code), encoding="utf-8")
     manifest = SkillManifest(
         name="x", description="d", version="0.1.0", type="extension",
-        entry="plugin.py", permissions=list(permissions),
+        entry="plugin.py", permissions=list(permissions), raw_extra=manifest_extra,
     )
     return _plugin_permission_findings(skill_dir, manifest)
 
@@ -271,3 +271,16 @@ def test_declared_permission_stays_ok(tmp_path):
     """, permissions=["read_settings"])
     row = [f for f in findings if f["permission"] == "read_settings"]
     assert row and row[0]["ok"] is True and "degraded" not in row[0]
+
+
+def test_a_skill_that_never_says_what_only_reads_is_told_and_still_passes(tmp_path):
+    """Tools registered in a loop cannot be counted from the source: the note speaks of the manifest alone."""
+    plugin = """
+    def register(api):
+        for name in ('look', 'change'):
+            api.register_tool(name, None)
+    """
+    [silent] = _permission_findings(tmp_path, plugin, permissions=["tool"])
+    assert silent["ok"] is True and "degraded" not in silent and "effect: read" in silent["detail"]
+    [said] = _permission_findings(tmp_path, plugin, permissions=["tool"], tools=[{"name": "look", "effect": "read"}])
+    assert (said["ok"], said["detail"]) == (True, "ok")

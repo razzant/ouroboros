@@ -48,6 +48,9 @@ if os.environ.get("OUROBOROS_ALLOW_LIVE_DATA_TESTS") != "1":
     # this boundary, including pytest plugins loaded from test modules.
     _PYTEST_ROOT = pathlib.Path(tempfile.mkdtemp(
         prefix="p" if _SAFE_TEMP_ROOT else "ouroboros-pytest-", dir=_SAFE_TEMP_ROOT or None))
+    if not _SAFE_TEMP_ROOT:  # no launcher releases a bare run's root: a commit gate does (ouroboros/test_scratch_custody.py)
+        (_PYTEST_ROOT / ".ouroboros-test-owner.json").write_text(
+            json.dumps({"pid": os.getpid(), "inode": _PYTEST_ROOT.stat().st_ino}), encoding="utf-8")
     _environment = runpy.run_path(str(pathlib.Path(__file__).resolve().parents[1]
                                     / "ouroboros" / "test_environment.py"))
     _PYTEST_DEFAULTS = _environment["isolated_environment"](
@@ -80,6 +83,10 @@ if os.environ.get("OUROBOROS_ALLOW_LIVE_DATA_TESTS") != "1":
     # attach-only engine selection (no test reaches a host engine) and the host's chosen Git.
     for _key in _NEVER_INHERITED:
         os.environ.pop(_key, None)
+    # Start as a plain test process, without a worker's role, background UI translation or a
+    # server's pin of its own work roots. Tests may still request each explicitly in a child env.
+    for _key in ("OUROBOROS_IN_WORKER", "OUROBOROS_UI_LANGUAGE", "OUROBOROS_WORK_ROOT_BASIS"):
+        os.environ.pop(_key, None)
     os.environ["OUROBOROS_TEST_LIVE_DATA_ROOT"] = _LIVE_DATA_ROOT
     _PYTEST_DATA_DIR = pathlib.Path(os.environ["OUROBOROS_DATA_DIR"])
     if _SAFE_TEMP_ROOT:
@@ -97,7 +104,7 @@ pytest_plugins = ["tests.browser_lane", "tests.ci_evidence", "tests.default_lane
 from tests._shared import (  # noqa: E402
     _PROVIDER_CATALOG_PRISTINE, _provider_catalog_snapshot, _restore_provider_catalog, offline_provider_catalog,
 )
-from tests import _test_folders  # noqa: E402
+from tests import _own_signals, _test_folders  # noqa: E402
 
 
 def _provider_catalog_class():
@@ -189,6 +196,23 @@ def _late_imports_keep_the_real_clock():
     """Before each test (the last one's patches are undone by then): ``_give_late_imports_the_real_clock``."""
     _give_late_imports_the_real_clock()
     yield
+
+
+@pytest.fixture(autouse=True)
+def _this_process_knows_its_own_birth():
+    """A process keeps its own birth from the system's first answer, and on Windows its first lock asks. Each test starts
+    with the real answer known, so neither a guard that denies process calls nor a fake reader meets that question."""
+    from ouroboros.process_identity import own_kernel_birth
+
+    own_kernel_birth()
+
+
+@pytest.fixture(autouse=True)
+def _no_earlier_tests_keys_hide_words_here():
+    """A process keeps the keys it last read from Settings, to hide them in its logs: an earlier test's made-up key can be
+    an ordinary word in this one's."""
+    if (redaction := sys.modules.get("ouroboros.redaction")) is not None:
+        redaction._LOG_KEYS = (), frozenset()
 
 
 # Product modules that bind, at their first import, a name some tests replace at its source: ``remote_engines``
@@ -395,9 +419,9 @@ def _install_pytest_child_isolation() -> None:
             kwargs["env"] = _isolated_child_env(os.environ if kwargs.get("env") is None else kwargs["env"])
             env = kwargs["env"]
         if positional:
-            positional[0] = bounded_test_command(positional[0], env)
+            positional[0] = bounded_test_command(_own_signals.command(positional[0]), env)
         elif "args" in kwargs:
-            kwargs["args"] = bounded_test_command(kwargs["args"], env)
+            kwargs["args"] = bounded_test_command(_own_signals.command(kwargs["args"]), env)
         _ORIGINAL_POPEN_INIT(self, *positional, **kwargs)
         _test_folders.note_child(self, positional, kwargs)
 
@@ -435,6 +459,17 @@ def _bind_pytest_repo_root() -> None:
     repo_root = (_PYTEST_DATA_DIR or _PYTEST_REPO_FALLBACK) / "repo"
     git_ops.REPO_DIR = repo_root.resolve(strict=False)
     git_ops.REPO_DIR.mkdir(parents=True, exist_ok=True)
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _no_sweep_of_the_hosts_own_test_folders():
+    """A commit gate that a test really runs executes this tree's code, broken or not: ``test_scratch_custody.sweep`` then
+    looks at none of the shared temporary places, where other runs of this machine live."""
+    from ouroboros import test_scratch_custody
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(test_scratch_custody, "temp_parents", lambda: [])
+        yield
 
 
 def git_ops_repo_root() -> pathlib.Path:
@@ -659,7 +694,8 @@ def _pin_lane_groups(items, config) -> None:
 
     A `serial("<resource>")` test joins its resource's group (`serial:<resource>`): the resource's tests take
     turns on one worker while the other resources and every parallel-safe test run beside them. Every other
-    test keeps the scope `--dist loadscope` would give it (file, or class when there is one). The group rides
+    test keeps the scope `--dist loadscope` would give it (file, or class when there is one); in a file marked
+    `spread` each test is a group of its own, numbered in the one order every worker collects. The group rides
     the item's id only in the collection report (`_GroupsInTheCollectionReport`). Groups are handed
     out longest-first by their files' recorded seconds (the run's durations table as the controller read it,
     `pytest_configure_node`), resource groups first among equals, so no long group starts after the queue drains.
@@ -668,9 +704,11 @@ def _pin_lane_groups(items, config) -> None:
         return
     recorded = getattr(config, "workerinput", {}).get(_LANE_GROUP_SECONDS, {})
     groups, files = {}, {}
-    for item in items:
+    for number, item in enumerate(items):
         resource = serial_resource(item)
         group = f"serial:{resource}" if resource else item.parent.nodeid
+        if not resource and item.get_closest_marker("spread"):
+            group = f"{group.partition('::')[0]}:{number}"
         item.stash[_LANE_GROUP] = group
         groups[item.nodeid] = group
         files.setdefault(group, set()).add(item.nodeid.split("::", 1)[0])
@@ -699,20 +737,21 @@ def pytest_configure(config):
     config.addinivalue_line("markers", "scale: storage operation-count acceptance measurements")
     config.addinivalue_line("markers", "exclusive: derived here from `serial(\"exclusive\")`, never written by hand: "
                                        "the tests that run alone in the one-process pass after the xdist pass")
+    config.addinivalue_line("markers", "spread: a file of long tests that share nothing: the xdist pass hands them "
+                                       "out one by one, not as one group on one worker")
     config.addinivalue_line("markers", "starter_skills: the test runs the real starter-skill installer "
                                        "(conftest `_starter_skills_stay_off`); its skill sources are local fixtures")
     config.addinivalue_line("markers", "program_observations: explicitly exercise and join vendor-program observation work")
     evidence = os.environ.get("OUROBOROS_TEST_EVIDENCE_ROOT")
     if not getattr(config.option, "ci_evidence_dir", None) and evidence and _PYTEST_ROOT is not None:
-        config.option.ci_evidence_dir = os.environ.get("OUROBOROS_PRECOMMIT_SESSION_DIR") or str(
-            pathlib.Path(evidence) / ("pytest-" + _PYTEST_ROOT.name))
-    _hold_selected_reports(config)
+        config.option.ci_evidence_dir = str(pathlib.Path(evidence) / ("pytest-" + _PYTEST_ROOT.name))
+    _hold_selected_reports(config, _SAFE_TEMP_ROOT or str(_PYTEST_ROOT or ""))
     if _PYTEST_ROOT is not None:
         config.inicfg["cache_dir"] = str(_PYTEST_ROOT / "pytest-cache")
     _guard_test_tree_deletion(config)
 
 
-def _hold_selected_reports(config, root=_SAFE_TEMP_ROOT) -> None:
+def _hold_selected_reports(config, root) -> None:
     """Each explicit report keeps only what holds it, never the whole run (#5072), in the run's ROOT and in the
     outer test's folder a nested session shares it through. Only a controller holds: it writes the JUnit, and its
     xdist workers write their sidecars into its own results directory (``tests/ci_evidence.py``)."""
@@ -806,6 +845,7 @@ def pytest_sessionstart(session):  # noqa: ARG001
     os.environ[NESTED_WORKERS_ENV] = "1"
     _bind_pytest_runtime_roots()
     _install_pytest_child_isolation()
+    _own_signals.install()
     repo_root = pathlib.Path(__file__).resolve().parents[1]
     session.config._ouroboros_initial_mock_pollution = _mock_pollution_files(repo_root)
 
@@ -858,6 +898,7 @@ def pytest_unconfigure(config):  # noqa: ARG001
     # Keep child isolation active through every session-finish hook; some tests
     # exercise that hook directly before the real pytest session has ended.
     _restore_pytest_child_isolation()
+    _own_signals.remove()
 
 
 _PHASE_EVENT_LOOPS = pytest.StashKey()
@@ -970,6 +1011,14 @@ def _rebind_runtime_roots_between_tests():
 
 
 @pytest.fixture(autouse=True)
+def _no_test_keeps_this_computer_awake(monkeypatch):
+    """A duty or a launcher loop driven for real asks nothing of the developer's computer, and leaves no timer behind."""
+    from ouroboros import stay_awake
+
+    monkeypatch.setattr(stay_awake, "supported", lambda: False)
+
+
+@pytest.fixture(autouse=True)
 def _launcher_no_real_network(request):
     from tests.launcher_network_guard import deny_real_network, launcher_unit_module
 
@@ -981,15 +1030,15 @@ def _launcher_no_real_network(request):
     assert not attempts, f"Launcher test tried real network I/O, even if caught: {attempts}"
 
 
-# The server generation a launcher start publishes (launcher.py's import-time values are all None).
-_LAUNCHER_GENERATION = ("_agent_proc", "_agent_job", "_agent_start", "_agent_stopping", "_start_output")
+# The process fields a launcher start publishes. The optional told address uses the same reset semantics.
+_LAUNCHER_GENERATION = ("_agent_proc", "_agent_job", "_agent_start", "_agent_stopping", "_start_output", "_generation_at", "_told_host")
 _LAUNCHER_FIRST_IMPORTED = pytest.StashKey()  # this test imported launcher first: no patch of ours restores it
 
 
 @pytest.fixture(autouse=True)
 def _isolate_restart_generation(monkeypatch, request):
     """Panic and parent observation belong to one process generation, not later tests;
-    so do a returning stop's named queue, the launch/schedule process memory, the WAL checkpoint
+    so do a returning stop's named queue, cancellation fences, launch/schedule memory, the WAL checkpoint
     looks' memory, a launcher's Quit, the server generation a launcher start published (#5189)
     and the boot's one reading of its serving checkout (unread: not in place)."""
     from ouroboros import (
@@ -1002,7 +1051,7 @@ def _isolate_restart_generation(monkeypatch, request):
         server_control,
         store_checkpoint,
     )
-    from supervisor import dispatch_choice, pool_admission, queue, schedule_occurrence, worker_assignment
+    from supervisor import dispatch_choice, pool_admission, queue, schedule_occurrence, task_lifecycle, worker_assignment
 
     monkeypatch.setattr(server_control, "_restart_successors", [])
     monkeypatch.setattr(server_control, "_restart_stop_requested", False)
@@ -1026,6 +1075,9 @@ def _isolate_restart_generation(monkeypatch, request):
     monkeypatch.setattr(queue, "RETURNS_NAMED", {})
     monkeypatch.setattr(queue, "UNREAD_RECEIPTS", {})  # a host admission's unread receipts and withdrawals: this test's
     monkeypatch.setattr(queue, "WITHDRAWING", {})
+    # Even an unrelated fence makes the dispatcher index the queue for child ancestry.
+    monkeypatch.setattr(task_lifecycle, "CANCELLED_ROOT_FENCES", {})
+    monkeypatch.setattr(task_lifecycle, "_ACTIVE_CASCADE_FENCES", {})
     monkeypatch.setattr(schedule_occurrence, "_DEFERRED", {})
     monkeypatch.setattr(worker_assignment, "_COMMITTED_UNSENT", {})
     monkeypatch.setattr(dispatch_choice, "_ADMITTED", {})
@@ -1484,7 +1536,6 @@ def _reset_executing_source_baseline_between_tests(monkeypatch):
     from ouroboros import preflight_receipts
 
     monkeypatch.setattr(preflight_receipts, "_baseline", None)
-    monkeypatch.setattr(preflight_receipts, "_precommit_reader", None)
 
 
 @pytest.fixture(autouse=True)
@@ -1745,10 +1796,12 @@ def _isolate_repo_writer_gate():
     the production contract that a restart clears it — but the pytest process
     never restarts, so the latch leaks into whatever test xdist schedules next
     (e.g. the emergency-cleanup shutdown test then sees ``preserve_pending``).
-    The readiness proof's marker-window hold names that latch's reason and goes with it.
+    The readiness proof's marker-window hold names that latch's reason and goes with it, and so do the slots
+    a refused update stop still holds and the Windows trees a stop still owes.
     Snapshot → run → restore, same pattern as the service-registry isolation."""
     try:
-        from supervisor import worker_chat_lane, workers
+        from ouroboros import platform_process_target
+        from supervisor import worker_chat_lane, worker_pool_lifecycle, workers
     except Exception:
         yield
         return
@@ -1759,6 +1812,9 @@ def _isolate_repo_writer_gate():
     finally:
         with workers._repo_writer_gate_lock:
             workers._repo_writer_gate_reason, workers._repo_writer_return_id, worker_chat_lane._PROOF_HOLD[0] = saved
+        worker_pool_lifecycle._UNENDED_SLOTS.clear()
+        worker_pool_lifecycle._LEFT_RUNNING.clear()
+        platform_process_target._OWED_TREES.clear()
 
 
 @pytest.hookimpl(hookwrapper=True)
@@ -1829,7 +1885,7 @@ def _fail_if_the_password_resolver_leaked(item):
         return
     server_auth.get_configured_network_password = _PRISTINE_PASSWORD_RESOLVER or (
         lambda: server_auth.resolve_network_password(
-            os.environ.get(server_auth.NETWORK_PASSWORD_KEY, ""), server_auth.load_settings))
+            os.environ.get(server_auth.NETWORK_PASSWORD_KEY, ""), server_auth._saved_password))
     pytest.fail(f"{item.nodeid} left ouroboros.server_auth.get_configured_network_password patched "
                 f"({type(current).__name__}); a started patch was never stopped", pytrace=False)
 
@@ -2062,12 +2118,13 @@ def _isolate_in_process_worker_state(monkeypatch):
     Leave no worker job, stop, turn or output queue for the next test."""
     job = sys.modules.get("ouroboros.memory_view_job")
     if job is not None:
-        for name, value in (("JOBS_SINCE", None), ("_stopped", False), ("_turn_owner", ""), ("LAST_JOB", {})):
+        for name, value in (("JOBS_SINCE", None), ("_stopped", False), ("_turn_owner", ""), ("_turn_beat", None),
+                            ("LAST_JOB", {})):
             monkeypatch.setattr(job, name, value)
     yield
     job = job or sys.modules.get("ouroboros.memory_view_job")
     if job is not None:  # imported, and perhaps made a worker, by this very test
-        job.JOBS_SINCE, job._stopped, job._turn_owner = None, False, ""
+        job.JOBS_SINCE, job._stopped, job._turn_owner, job._turn_beat = None, False, "", None
         job.LAST_JOB.clear()
     # worker_main binds the same output queue for chat and peer wakes. Its process normally exits
     # with it. Here a later test on this worker must never send to that abandoned queue.

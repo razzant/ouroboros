@@ -5,13 +5,11 @@ same ``_run_shell`` entrypoint:
 
 - ``test_shell_recovery.py``       — string/json/ast cmd recovery, malformed
                                     bracket refusal, env-ref policy, timeout
-- ``test_shell_regex_hint.py``     — grep ``A\\|B`` argv-mode trap detection
-                                    and auto-correct
+- ``test_shell_regex_hint.py``     — a grep pattern reaches grep as given
 - ``test_shell_no_match_semantics.py`` — grep/rg exit-1 without stderr is
                                          "no matches", not SHELL_EXIT_ERROR
 
-The grep regex-hint matrix is collapsed into one parametrize table; the
-recovery + env + timeout suite retains its scenarios (each tests a
+The recovery + env + timeout suite retains its scenarios (each tests a
 distinct branch of the cascade).
 """
 from __future__ import annotations
@@ -400,39 +398,15 @@ def test_user_file_output_audit_extracts_windows_absolute_paths():
     assert shell._USER_FILE_REDIRECT_RE.search(redirect).group("bare") == r"C:\\Users\\anton\\Desktop\\out.html"
 
 
-class TestGrepRegexHint:
-    """``grep "A\\|B" file`` in argv mode is BSD's literal two-char trap.
-
-    The hint catches the class and rewrites to ``grep -E "A|B"`` so smaller
-    models that learned bash idioms don't get stuck. Explicit -E/-G/-F flags,
-    egrep/fgrep, and valid BRE patterns (``\\(...\\)``, ``\\+``) must pass
-    through without the hint.
-    """
-
-    def test_grep_with_backslash_pipe_auto_corrects(self, tmp_path, fake_subprocess):
-        calls = fake_subprocess(stdout="match\n")
-        result = _run_shell(_ctx(tmp_path), ["grep", "-n", "A\\|B", "/tmp/x"])
-        assert "SHELL_REGEX_AUTO_CORRECTED" in result
-        assert "SHELL_REGEX_HINT" not in result
-        assert calls[0]["cmd"] == ["grep", "-E", "-n", "A|B", "/tmp/x"]
-        assert "match" in result
-
-    def test_grep_with_path_basename_auto_corrected(self, tmp_path, fake_subprocess):
-        calls = fake_subprocess()
-        result = _run_shell(_ctx(tmp_path), ["/usr/bin/grep", "A\\|B", "/tmp/x"])
-        assert "SHELL_REGEX_AUTO_CORRECTED" in result
-        assert calls[0]["cmd"] == ["/usr/bin/grep", "-E", "A|B", "/tmp/x"]
-
-    @pytest.mark.parametrize("argv,reason", [
-        (["grep", "\\(foo\\)", "/tmp/x"], "POSIX BRE grouping, not the \\| trap"),
-        (["grep", "-E", "A\\|B", "/tmp/x"], "explicit -E means user knows what they want"),
-        (["grep", "-rnE", "A\\|B", "/tmp/x"], "clustered -rnE still explicit extended regex"),
-        (["egrep", "A\\|B", "/tmp/x"], "egrep already chose regex flavor"),
-    ])
-    def test_grep_regex_hint_skips(self, argv, reason, tmp_path, fake_subprocess):
-        fake_subprocess()
+def test_a_program_gets_the_arguments_it_was_given(tmp_path, fake_subprocess):
+    """A grep pattern was rewritten to extended mode before the run: ``foo(1)\\|bar(2)`` then found ``foo1``, and a
+    file named ``a\\|b`` was not opened at all. A pattern is grep's to read."""
+    calls = fake_subprocess(stdout="match\n")
+    for argv in (["grep", "-n", "A\\|B", "/tmp/x"], ["/usr/bin/grep", "foo(1)\\|bar(2)", "/tmp/a\\|b"],
+                 ["grep", "-rnE", "A\\|B", "/tmp/x"], ["egrep", "A\\|B", "/tmp/x"]):
         result = _run_shell(_ctx(tmp_path), argv)
-        assert "SHELL_REGEX_HINT" not in result, reason
+        assert calls[-1]["cmd"] == argv
+        assert result.startswith("exit_code=0") and "match" in result, result
 
 
 # ---------------------------------------------------------------------------
@@ -464,18 +438,18 @@ class TestMaskedGreenDisclosure:
         assert published.text == text
         return published
 
-    @pytest.mark.parametrize("text, reason", [
-        ("node t.js 2>&1 | tail -5", "pipeline_tail"),
-        ("make test || true", "|| true"),
+    @pytest.mark.parametrize("text, reason, said", [
+        ("node t.js 2>&1 | tail -5", "pipeline_tail", "a pipe into tail"),
+        ("make test || true", "|| true", "|| true or its like"),
+        ("make test || :", "|| true", "|| true or its like"),
     ])
     def test_masked_green_run_command_carries_advisory_note(
-        self, text, reason, tmp_path, fake_subprocess,
+        self, text, reason, said, tmp_path, fake_subprocess,
     ):
         fake_subprocess(stdout="ok", returncode=0)
         ctx = _ctx(tmp_path)
         published = self._published(ctx, lambda: _run_shell(ctx, ["sh", "-c", text]))
-        assert "EXIT_MASKING_NOTE" in published.text
-        assert reason in published.text
+        assert f"EXIT_MASKING_NOTE: exit_code=0, and the command has a shape that can hide an earlier failure ({said})" in published.text
         assert published.status == "ok"
         assert published.meta["exit_code"] == 0
         assert reason in published.meta["exit_masking_reasons"]

@@ -148,7 +148,7 @@ def test_the_mind_gets_the_switch_as_a_fact_only_while_its_places_only_hear():
 
 
 def test_the_first_run_offer_carries_the_switch_words():
-    from ouroboros.settings_setup_contract import consciousness_offer
+    from ouroboros.setup_bootstrap import consciousness_offer
 
     words = consciousness_offer({}, enabled=False)["words"]
     assert words == V.FIRST_RUN and words["choice"] == V.position_words(True)
@@ -422,12 +422,14 @@ def test_state_publication_refreshes_the_local_stop_without_a_saved_write(tmp_pa
 
     monkeypatch.delenv("OUROBOROS_IN_WORKER", raising=False)
     held = False
-    monkeypatch.setattr(panic_choice, "bound_clock", lambda: SimpleNamespace(stopped_here=lambda _root: held))
+    monkeypatch.setattr(panic_choice, "bound_clock", lambda: SimpleNamespace(stopped_here=lambda _root: held,
+                                                                             polled_allowance=lambda _root: {}))
     # Isolate source observations: the only varying input is the bound clock, not the disk or a queue.
-    for name in ("_queue_revision", "_dialogue_revision", "_bindings_revision",
+    for name in ("_queue_revision", "_bindings_revision",
                  "_file_stamps", "_post_task_owners", "_presence_authors"):
         monkeypatch.setattr(P, name, lambda *_args: None)
-    # None for either ledger means a failed probe, not an unchanged revision.
+    # None for any store means a failed probe.
+    monkeypatch.setattr(P, "_dialogue_revision", lambda *_args: ())
     monkeypatch.setattr(P, "_store_revision", lambda *_args: 0)
     monkeypatch.setattr(P, "_usage_revision", lambda *_args: (0, 0))
     monkeypatch.setattr(P, "_direct_turns_source", lambda: ([], True))
@@ -437,11 +439,14 @@ def test_state_publication_refreshes_the_local_stop_without_a_saved_write(tmp_pa
     pub = P.Publisher(str(tmp_path))
     snap = dict.fromkeys(("pending_count", "running_count", "subagents_mode", "subagents_availability",
                           "main_route", "github_token_configured", "projects", "project_chat_ids",
-                          "evolution_state", "task_bindings_revision", "breakdown", "spent"))
-    snap.update(st={"bg_consciousness_enabled": True}, runtime_identity=("", ""), limit=0,
-                accounting_available=False, accounting={})
+                          "task_bindings_revision", "breakdown", "spent"))
+    snap.update(st={"bg_consciousness_enabled": True}, evolution_state={}, runtime_identity=("", ""), limit=0,
+                accounting_available=False, accounting={}, model_routing={
+                    "revision": "0", "routers": [], "tools": [], "policy": None, "tool_models": {},
+                    "needs_confirmation": False, "policy_needs_confirmation": False, "tool_needs_confirmation": [],
+                })
 
-    def produce(_direct, _checkout, _authors, _folder_waits):
+    def produce(_direct, _checkout, _authors, _folder_waits, _model_catalog):
         view = V.describe_consciousness_state({"enabled": not held, "stop_held_here": held}, True)
         return {"fields": P.produced_fields({**snap, "bg_state": view}), "task_bindings": {}}
 
@@ -544,3 +549,21 @@ def test_off_ends_declared_own_work_and_keeps_only_my_humans(monkeypatch):
     monkeypatch.setattr(queue, "PENDING", [declared, theirs])
     monkeypatch.setattr(queue, "RUNNING", {})
     assert carriers.autonomous_tasks() == ["mine-1"] and carriers.cited_owner_roots() == []
+
+
+def test_off_names_the_work_that_declared_own_work_began_on_a_word_of_theirs(monkeypatch):
+    """My own work, declared in their turn, has no wake behind it; what it starts on their press is theirs, so Off names
+    it like a wake's. A start from their own turn needs no naming, cited or not."""
+    from ouroboros.consciousness_authority import consciousness_origin_metadata, declared_own_origin
+    from supervisor import consciousness_carriers as carriers
+    from supervisor import queue
+
+    turn, press = {"work_kind": "owner", "task_id": "turn-1"}, {"source": "owner_press", "cited": "Roll it out", "basis": "cited"}
+    own = {**declared_own_origin(turn), "task_id": "mine-1"}
+    begun = {name: {"id": name, "metadata": {**consciousness_origin_metadata(source, started_root=True, owner_basis=basis),
+                                             "owner_corpus": [press]}}
+             for name, source, basis in (("from-own", own, press), ("from-turn", turn, press), ("uncited", own, None))}
+    assert begun["from-own"]["metadata"]["origin_wake_task_id"] == "mine-1" and "initiator" not in begun["from-own"]["metadata"]
+    monkeypatch.setattr(queue, "PENDING", list(begun.values()))
+    monkeypatch.setattr(queue, "RUNNING", {})
+    assert carriers.cited_owner_roots() == [("from-own", "Roll it out")] and carriers.autonomous_tasks() == ["uncited"]

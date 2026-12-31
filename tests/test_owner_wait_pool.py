@@ -57,7 +57,7 @@ def pool(tmp_path, monkeypatch):
     monkeypatch.setattr(workers, "_WORKER_POOL_DISABLED_REASON", "")
     monkeypatch.setattr(workers, "repo_writer_task_allowed", lambda task: True)
     monkeypatch.setattr(workers, "load_state", lambda: {})
-    monkeypatch.setattr(worker_pool_lifecycle, "_record_worker_processes", lambda: None)
+    monkeypatch.setattr(worker_pool_lifecycle, "_measure_worker_births", lambda _slots: None)
     monkeypatch.setattr(worker_pool_lifecycle, "threading", SimpleNamespace(
         Thread=lambda **kw: SimpleNamespace(start=lambda: None)))
     monkeypatch.setattr(workers, "get_event_q", InputQueue)
@@ -76,7 +76,8 @@ def pool(tmp_path, monkeypatch):
                 worker.proc.alive = False
                 worker.proc.exitcode = 0
 
-    monkeypatch.setattr(worker_pool_lifecycle, "kill_worker_tree", kill)
+    for module in (workers, worker_pool_lifecycle):  # both call it by a name of their own
+        monkeypatch.setattr(module, "kill_worker_tree", kill)
     monkeypatch.setattr(queue, "_ensure_reaper_started", lambda: None)
     monkeypatch.setattr(workers, "repo_writer_admission_closed", lambda: "")
     root_task = {"id": "owner", "type": "task", "chat_id": 1, "_attempt": 3, "text": "work"}
@@ -215,6 +216,150 @@ def test_a_warm_return_continues_on_its_own_process_past_the_cap_and_stops_nobod
     monkeypatch.setattr(worker_owner_wait, "_resume_authority_allowed", lambda *a: False)
     maintain_capacity()
     assert pool.original.in_q.empty() and not pool.original.active_capacity
+
+
+def test_answered_inline_turn_releases_the_writer_after_project_exhaustion(tmp_path, monkeypatch):
+    """The actual server thread must finish, even if Apply first meets it waiting for its grant."""
+    from ouroboros.agent import OuroborosAgent
+    from ouroboros.cancel_intents import request_cancel
+    from ouroboros.owner_mailbox import KIND_QUIZ_ANSWER, write_owner_message
+    from ouroboros.owner_wait import wait_after_tools
+    from ouroboros.task_carrier import EXECUTOR_INLINE_DEGRADED, LANE_CONVERSATION, LANE_PROJECT
+    from supervisor import active_activity, conversation_lane, workspace_preparation
+    from supervisor.worker_process import WORKER_CUSTODY_FAILED
+    from tests.conversation_carrier_support import isolate_lane_pool
+
+    events, finished = InputQueue(), []
+    isolate_lane_pool(monkeypatch, tmp_path, spares=0, event_q=events)
+    generation = workspace_preparation.PreparationGeneration()
+    monkeypatch.setattr(workspace_preparation, "_CURRENT", [generation])
+    monkeypatch.setattr(active_activity, "_DIRECT_ACTIVITY_REGISTRY", active_activity.DirectActivityRegistry())
+    monkeypatch.setattr(conversation_lane, "_ARMED_TABLE", id(workers.WORKERS))
+    monkeypatch.setattr(workers, "load_state", lambda: {})
+    monkeypatch.setattr(workers, "send_with_budget", lambda *a, **kw: None)
+    monkeypatch.setattr(workers, "remember_launch_groups", lambda *a, **kw: "")
+    monkeypatch.setattr(workers, "_reconcile_review_owners", lambda *_: None)
+    monkeypatch.setattr(workers, "_LAST_WORKER_EXIT_CENSUS", None)
+    for module in (workers, worker_pool_lifecycle):
+        monkeypatch.setattr(module, "kill_worker_tree", lambda *a, **kw: True)
+    monkeypatch.setattr(worker_pool_lifecycle, "_spawn_worker_slot", lambda *a, **kw: pytest.fail("unexpected spawn"))
+    ctx = SimpleNamespace(task_id="turn", task_attempt=1, drive_root=tmp_path, budget_drive_root=tmp_path,
+                          pending_events=[], _owner_wait_requested="q1")
+
+    def run(task):
+        assert OuroborosAgent._persist_running_record(actor, task)
+        ctx.owner_wait_callback = actor.owner_wait_callback
+        wait_after_tools(ctx, [], {}, {}, 1, [], set())
+        finished.append(task["id"])
+        return []
+
+    actor = SimpleNamespace(handle_task=run, env=SimpleNamespace(drive_root=tmp_path, drive_path=tmp_path.joinpath))
+    monkeypatch.setattr(workers, "_get_chat_agent", lambda: actor)
+
+    def exhaust(wid, lane):
+        proc = Process(2147483200 + wid)
+        proc.alive, proc.exitcode = False, WORKER_CUSTODY_FAILED
+        slot = workers.Worker(wid, proc, InputQueue(), lane=lane, booting=True, reaping=True, process_birth="fake")
+        workers.WORKERS[wid] = slot
+        worker_pool_lifecycle._verify_worker_sha_after_spawn(
+            {wid: slot}, worker_pool_lifecycle.events_log_cursor(), worker_pool_lifecycle.WORKER_READY_MAX_ATTEMPTS)
+        assert slot.readiness_exhausted
+
+    def next_wait():
+        while (frame := events.get(timeout=30))["type"] != "owner_wait":
+            pass
+        return frame
+
+    exhaust(1, LANE_CONVERSATION)
+    task = {"id": ctx.task_id, "type": "task", "chat_id": 1, "text": "Ask me", "_is_direct_chat": True}
+    with queue._queue_lock, workers._repo_writer_gate_lock:
+        meta = conversation_lane.admit_turn(task, chat_id=1, reply_expected=True)
+    conversation_lane.dispatch_admitted_turn(meta)
+    slot = workers.WORKERS[meta["worker_id"]]
+    parked = None
+    try:
+        parked = next_wait()
+        assert slot.executor == EXECUTOR_INLINE_DEGRADED and parked["phase"] == "park"
+        worker_owner_wait.handle_owner_wait(parked, workers)
+        exhaust(0, LANE_PROJECT)
+        assert workers._WORKER_POOL_DISABLED_REASON == "worker_readiness_exhausted" and 0 not in workers.WORKERS
+        assert write_owner_message(tmp_path, "Yes", ctx.task_id,
+                                   msg_id=f"quiz_answer:{ctx.task_id}:q1", kind=KIND_QUIZ_ANSWER)
+        wake = next_wait()
+        assert wake["phase"] == "resume" and wake["resume_reason"] == "answer"
+        worker_owner_wait.handle_owner_wait(wake, workers)
+        undo = workers.begin_repo_writer_drain("managed_update:smart", "apply")
+        try:
+            workers.assign_tasks()
+            assert generation.wait_idle(5) and meta["owner_wait_resume_requested"]
+            assert workers.drain_repo_writers(0) == [ctx.task_id]
+        finally:
+            undo()
+        workers.assign_tasks()
+        assert generation.wait_idle(10) and meta["owner_wait"]["state"] == "resumed"
+        slot.proc.join(10)
+        assert finished == [ctx.task_id] and slot.wid not in workers.WORKERS
+        assert load_task_result(tmp_path, ctx.task_id)["owner_wait"]["resume_reason"] == "answer"
+        assert workers.drain_repo_writers(0) == [] and not workers.PENDING
+    finally:
+        if slot.proc.is_alive():
+            if parked is None:
+                request_cancel(tmp_path, ctx.task_id)  # before the park ACK the worker polls Stop
+            else:
+                slot.in_q.put({**parked, "phase": "refused"})
+            slot.proc.join(10)
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+def test_conversation_worker_can_park_and_resume_under_the_project_fence(pool, monkeypatch, stopped):
+    from ouroboros.cancel_intents import request_cancel
+    from ouroboros.task_carrier import LANE_CONVERSATION
+
+    pool.original.lane = pool.meta["lane"] = LANE_CONVERSATION
+    monkeypatch.setattr(workers, "_WORKER_POOL_DISABLED_REASON", "worker_readiness_exhausted")
+    park(pool)
+    worker_owner_wait.handle_owner_wait({**pool.event, "phase": "resume", "resume_reason": "answer"}, workers)
+    if stopped:
+        request_cancel(pool.root, "owner", source="owner")
+    worker_owner_wait.grant_warm_returns()
+    assert pool.original.active_capacity is not stopped
+    assert pool.original.in_q.empty() is stopped
+    if not stopped:
+        assert pool.original.in_q.get_nowait()["phase"] == "resume_granted"
+
+
+@pytest.mark.parametrize("fence", ["project", "managed_update", "panic", "returns", "reaping"])
+def test_stop_between_warm_grant_and_delivery_keeps_the_wait(pool, monkeypatch, fence):
+    from ouroboros import server_control
+    from ouroboros.task_carrier import LANE_CONVERSATION
+
+    if fence != "project":
+        pool.original.lane = pool.meta["lane"] = LANE_CONVERSATION
+        monkeypatch.setattr(workers, "_WORKER_POOL_DISABLED_REASON", "worker_readiness_exhausted")
+    park(pool)
+    worker_owner_wait.handle_owner_wait({**pool.event, "phase": "resume"}, workers)
+    write = worker_owner_wait.set_owner_wait
+    states = []
+
+    def stop_after_write(root, task_id, wait, **kw):
+        result = write(root, task_id, wait, **kw)
+        states.append(wait["state"])
+        if fence == "panic":
+            monkeypatch.setattr(server_control, "_restart_stop_requested", True)
+        elif fence == "returns":
+            queue.RETURNS_NAMED["door"] = "owner_restart"
+        elif fence == "reaping":
+            pool.original.reaping = True
+        else:
+            workers._WORKER_POOL_DISABLED_REASON = "worker_readiness_exhausted" if fence == "project" else fence
+        return result
+
+    monkeypatch.setattr(worker_owner_wait, "set_owner_wait", stop_after_write)
+    worker_owner_wait.grant_warm_returns()
+    assert states == ["resumed", "waiting"]
+    assert pool.original.in_q.empty() and not pool.original.active_capacity
+    assert pool.meta["owner_wait_resume_requested"] and not pool.meta.get("_resume_claim")
+    assert load_task_result(pool.root, "owner")["owner_wait"]["state"] == "waiting"
 
 
 @pytest.mark.parametrize("field,value", [("pid", 43), ("task_attempt", 2), ("worker_id", 9)])

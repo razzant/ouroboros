@@ -153,10 +153,10 @@ def test_ordinary_host_failure_names_its_submission():
 def test_initialization_notice_names_the_refused_frame():
     from ouroboros.gateway.ws import _initialization_notice
 
-    named = json.loads(_initialization_notice("cm-early"))
+    named = json.loads(_initialization_notice("cm-early", kind="ws_store_busy"))
     assert named["role"] == "system" and named["system_type"] == "initialization_notice"
     assert named["client_message_id"] == "cm-early"
-    assert "client_message_id" not in json.loads(_initialization_notice())
+    assert "client_message_id" not in json.loads(_initialization_notice(kind="ws_store_busy"))
 
 
 @pytest.mark.parametrize("reviewer", ["no-such-row", ""])

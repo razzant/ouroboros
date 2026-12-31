@@ -22,7 +22,8 @@ const TONE_ALIASES = Object.freeze({
 });
 const SAFE_FIELD_TYPES = new Set(['text', 'number', 'url', 'email', 'password', 'textarea', 'select', 'checkbox']);
 
-function safeFieldType(value) {
+/** The type a field is drawn and collected as: any other than these is text. */
+export function safeFieldType(value) {
     const type = String(value || 'text').toLowerCase();
     return SAFE_FIELD_TYPES.has(type) ? type : 'text';
 }
@@ -59,7 +60,7 @@ export function renderSafeField(field = {}, savedValues = {}, options = {}) {
         // text as `.value`, so collecting the form and refreshing the field in place work as for the control.
         // The field's box keeps its border, fill and ring whole; the value's own body inside is the scrollport the
         // shared fade masks, so a waiting edge fades text only, never the chrome around it.
-        return `<label class="${fieldClass}${spanClass}"><span>${label}</span><span class="ui-control ui-control-readonly"><output class="ui-readonly-body scroll-fade-y" name="${name}"${accessible} tabindex="0">${value}</output></span>${help}</label>`;
+        return `<label class="${fieldClass}${spanClass}"><span>${label}</span><span class="ui-control ui-control-readonly"><output class="ui-readonly-body scroll-fade-y" name="${name}"${accessible} tabindex="0" data-i18n-skip>${value}</output></span>${help}</label>`;
     }
     if (type === 'textarea') {
         return `<label class="${fieldClass}${spanClass}"><span>${label}</span><textarea class="ui-control" name="${name}"${accessible}${placeholder}${required}${disabled}>${value}</textarea>${help}</label>`;
@@ -157,7 +158,7 @@ export function setResult(node, { text = '', tone = 'muted', details = '', ends 
     node.textContent = authored ? '' : words;
     if (authored && words) {
         const message = node.ownerDocument.createElement('span');
-        message.dataset.i18nAuthored = '';
+        message.dataset[authored === 'server' ? 'i18nServer' : 'i18nAuthored'] = '';
         message.textContent = words;
         node.append(message);
     }
@@ -237,7 +238,8 @@ function serverSentence(body) {
 /** Owner words for a failed action: when Ouroboros answered with a reason for a person (its body's sentence), that
  * reason; generic words, keyed on typed fields only (a TypeError without a response, `err.status`,
  * `err.body.reason_code`), when it could not be reached or answered without one; never words read out of an error's
- * own message. The raw text comes back as `details`. */
+ * own message. The raw text comes back as `details`. `authored` marks the answer's words: `'server'` for this server's,
+ * true for anyone else's (a skill's). */
 export function errorWords(err, { authored = false } = {}) {
     const status = Number(err?.status);
     const code = err?.body?.reason_code;
@@ -251,5 +253,5 @@ export function errorWords(err, { authored = false } = {}) {
     else if (status === 404) text = "Ouroboros couldn't find this.";
     else if (status >= 400) text = "Ouroboros didn't accept this.";
     else text = "Didn't work.";
-    return { text, tone: 'danger', details: rawErrorText(err), ...(authored && said && text === said && { authored: true }) };
+    return { text, tone: 'danger', details: rawErrorText(err), ...(authored && said && text === said && { authored }) };
 }

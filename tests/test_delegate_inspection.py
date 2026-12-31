@@ -273,12 +273,12 @@ def test_a_cold_inspection_reads_only_the_run_and_a_catalog_already_read_decides
         tmp_path, engine, catalog, query, typed_fields):
     """Before: a wake on a cold worker sent GET /v2/operations ahead of the one run read it was asked for (the old
     suite filtered that call out). Now the read uses only the catalog this process already read for the engine's
-    descriptor generation, here warmed by an ordinary route question (``run_events_supported``) between wakes, else
+    descriptor generation, here warmed by an ordinary route question (``route_listed``) between wakes, else
     reads plain and says why. Every request of each wake is listed: the cold one, a timer look at the cursor, then
     an ordinary wake."""
     from ouroboros import delegate_supervision as ds
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
-    from ouroboros.gateways.claudexor_run_events import run_events_supported
+    from ouroboros.gateways.claudexor_run_events import RUN_EVENTS_OPERATION, route_listed
 
     ctx, wire = _ctx(tmp_path), _Wire(tmp_path, catalog)
     engine["engine"] = wire.gateway()
@@ -291,7 +291,7 @@ def test_a_cold_inspection_reads_only_the_run_and_a_catalog_already_read_decides
     reader = wire.gateway()
     reader.handshake(timeout_sec=5)
     try:
-        run_events_supported(reader, timeout_sec=5)
+        route_listed(reader, RUN_EVENTS_OPERATION, timeout_sec=5)
     except ClaudexorUnavailable:
         assert catalog is None, "an unanswered catalog propagates typed, as the route question always did"
     reader.close()

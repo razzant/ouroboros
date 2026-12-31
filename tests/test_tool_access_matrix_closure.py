@@ -157,7 +157,7 @@ def test_top_level_task_edits_the_artifact_it_wrote(world):
     registry.execute("write_file", {"root": "artifact_store", "path": "report.txt", "content": "draft v1\n"})
     edited = registry.execute("edit_text", {"root": "artifact_store", "path": "report.txt",
                                             "old_str": "v1", "new_str": "v2"})
-    assert edited.startswith("OK: edited artifact_store:report.txt"), edited
+    assert edited.startswith("✅ Replaced in artifact_store:report.txt"), edited
     assert (world.data / "task_results" / "artifacts" / "t1" / "report.txt").read_text(encoding="utf-8") == "draft v2\n"
 
 

@@ -40,7 +40,7 @@ anything you could not look at.
 
 RETURN
 The file's path; the one-line note per variant; any observation about what the owner seems to like or
-dislike, as an observation for the parent to record. Do not write the host's memory or edit its skills.
+dislike, as an observation for the parent. Do not write the host's memory or edit its skills.
 ```
 
 Notes for the parent:

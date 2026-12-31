@@ -18,8 +18,8 @@ import pytest
 
 from ouroboros import _usage_open_sets as open_sets
 from ouroboros import usage_accounting as ua
+from ouroboros import usage_days, usage_store
 from ouroboros import usage_ledger as ledger
-from ouroboros import usage_store
 from ouroboros._usage_money import billing_group_key, monetary_scope_key
 from tests import _legacy_usage_rows_oracle as oracle
 from tests._cost_meter import CostMeter, tagged
@@ -76,7 +76,8 @@ def _assert_summaries_equal_oracle(root):
 def _assert_txn_summaries_equal_oracle(txn):
     rows = txn.attempts()
     stored = {(record["scope"], record["key"]) for record in txn.conn.execute(
-        "SELECT scope, key FROM summaries WHERE rows > 0")}
+        "SELECT scope, key FROM summaries WHERE rows > 0 AND scope != ?", (usage_days.DAY_SCOPE,))}
+    assert usage_days.agree(txn)  # the sums of local days hold money and counts only: tests/test_usage_days.py
     expected: dict = {}
     for row in rows:
         for address in _addresses(row):
@@ -676,6 +677,26 @@ def test_a_pre_ledger_install_imports_its_telemetry_once(root):
     assert len(ledger_rows(root)) == 4
 
 
+def test_the_rows_of_a_cancelled_call_that_an_earlier_release_saved_read_as_they_did(root):
+    """An earlier release had a second way to call a model, whose caller could be cancelled at any moment: while its
+    send was prepared, during the last read before it, and after it left. Its ledger lines (written by that release,
+    ``cancelled_call_attempts.jsonl``) carry reasons nothing writes now; state, reason and money read as that release
+    read them."""
+    lines = REPO / "tests" / "fixtures" / "usage_store" / "cancelled_call_attempts.jsonl"
+    written = [json.loads(line) for line in lines.read_text(encoding="utf-8").splitlines()]
+    write_journal(root, written)
+    rows = ledger_rows(root)
+    assert [(row["task_id"], row["state"], row["reason"]) for row in rows] == [
+        ("left-while-preparing", "released", "before_dispatch_failed:CancelledError"),
+        ("left-while-reading", "released", "before_dispatch_failed:PresendReadCancelled"),
+        ("left-after-the-send", "unresolved", "CancelledError: ")]
+    last = {row["attempt_id"]: row for row in written}
+    assert [{**row, "revision": 0} for row in rows] == [{**row, "revision": 0} for row in last.values()]
+    money = ua.usage_projection(root)
+    assert money["attempt_counts"] == {"released": 2, "unresolved": 1}
+    assert money["unresolved_upper_bound_usd"] == 0.25 and money["settled_usd"] == money["reserved_usd"] == 0
+
+
 def test_a_published_store_that_cannot_be_read_is_refused_never_replaced(root):
     journal = write_journal(root, _journal_rows())
     damaged = b"not a database\n" * 64
@@ -702,6 +723,9 @@ def test_the_marker_continues_the_journal_and_never_goes_lower(root):
 
 # ---- the downgrade export ----------------------------------------------------
 
+_SEND_FACTS = {"queue_ms": 7, "request_written": True, "response_started": True, "network_error": "ECONNRESET"}
+
+
 def _varied_store(root):
     """Imported aggregates and journal rows, then live writes of every shape."""
     write_compacted_journal(root, [
@@ -710,12 +734,14 @@ def _varied_store(root):
          "root_limit_usd": "20", "reservation_upper_bound_usd": "2"}], _journal_rows())
     settled = ua.reserve_attempt(request(root, root_task_id="r", root_limit_usd=20.0))
     ua.mark_dispatched(settled)
+    settled.send_facts.update(_SEND_FACTS)
     ua.settle_attempt(settled, {"prompt_tokens": 5}, cost_usd=0.125, cost_final=True)
     abandoned = ua.reserve_attempt(request(root, root_task_id="r2", reservation_usd=0.75))
     ua.mark_dispatched(abandoned)
     ua.mark_unresolved(abandoned, "lost")
     ua.terminalize_abandoned_attempt(abandoned, reason="owner ended")
     released = ua.reserve_attempt(request(root))
+    released.send_facts.update(queue_ms=9)
     ua.release_attempt(released)
     dispatched = ua.reserve_attempt(request(root, task_id="open-d"))
     ua.mark_dispatched(dispatched)
@@ -735,6 +761,9 @@ def test_the_export_passes_the_journal_era_validator_and_reimports_identically(r
     journal = (root / ledger.LEDGER_REL).read_text(encoding="utf-8")
     rows = [json.loads(line, parse_float=legacy_validator.LiteralFloat) for line in journal.splitlines()]
     legacy_validator._validate_records(rows)  # the journal-era validator, frozen at 84febbdd3
+    # How far a send got is said by the row that ended it, never by the rows made up for the time before it.
+    assert [(row["state"], facts) for row in rows if (facts := {key: row[key] for key in _SEND_FACTS if key in row})] == [
+        ("settled", _SEND_FACTS), ("released", {"queue_ms": 9})]
     assert json.loads(state.read_text(encoding="utf-8"))["usage_ledger_high_water_seq"] == report["marker"]
     with pytest.raises(ua.UsageAccountingError, match="refusing to overwrite"):
         usage_store.export_journal(root)

@@ -331,7 +331,7 @@ class _World:
     def __init__(self):
         self.enterprise = _Forge(ENTERPRISE, ENTERPRISE, "ent-bot", rest="/api/v3", graphql="/api/graphql")
         self.public = _Forge("github.com", PUBLIC_API, "pub-bot")
-        self.seen, self.lost, self.view_status, self.settings = [], set(), 200, {}
+        self.seen, self.lost, self.view_status = [], set(), 200
 
     def hosts(self):
         return {seen.host for seen in self.seen}
@@ -505,7 +505,8 @@ def two_hosts(tmp_path, monkeypatch):
                         ("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", os.devnull)):
         monkeypatch.setenv(name, value)
     monkeypatch.setenv("GH_TOKEN", "public-env-token")
-    monkeypatch.setattr("ouroboros.config.load_settings", lambda: world.settings)
+    world.settings = tmp_path / "settings.json"
+    monkeypatch.setattr("ouroboros.config.SETTINGS_PATH", world.settings)
     tools = {entry.name: entry.handler for entry in github.get_tools()}
 
     def call(name, **args):
@@ -698,7 +699,7 @@ def test_each_credential_family_reaches_only_its_own_host(two_hosts, monkeypatch
         monkeypatch.setenv(key, value)
     if public == "settings":
         monkeypatch.delenv("GH_TOKEN")
-        two_hosts.settings["GITHUB_TOKEN"] = "public-settings-token"
+        two_hosts.settings.write_text('{"GITHUB_TOKEN": "public-settings-token"}', encoding="utf-8")
     assert not two_hosts.call("github_write", method="comment", target=7, body="hello").startswith("⚠️")
     _on_the_enterprise_host_only(two_hosts, token)
     two_hosts.seen.clear()

@@ -156,10 +156,9 @@ def test_unknown_root_identity_refuses_without_member_grant(host, monkeypatch, c
     # Warm/exact grant issuers must not reinterpret unknown as member authority;
     # the unsaved selection door refuses through its own unreadable observation
     # (r3 moved the grant's classification into that observation).
-    expected, message = (("selection_observation_unavailable", "Resume refused: selection observation unavailable")
-                         if door == "unsaved" else
-                         ("owner_pause_custody_unreadable", "Resume refused: owner pause custody unreadable"))
-    assert result == {"ok": False, "error": expected, "message": message}, result
+    expected = "selection_observation_unavailable" if door == "unsaved" else "owner_pause_custody_unreadable"
+    assert result == {"ok": False, "error": expected, "message": (
+        "Resume refused: The current stop or permission to resume could not be verified. Try again later.")}, result
     assert owner_pause.read_fence(host.root, "held") == before
     assert queue.resume_budget_paused_task(task["id"])["ok"]
 

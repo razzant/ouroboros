@@ -8,8 +8,11 @@ import vm from 'node:vm';
 import * as readAhead from '../modules/read_ahead.js';
 import { STATE_READ_LIFETIME_MS } from '../modules/api_client.js';
 import { createRoomRetirement } from '../modules/room_retire.js';
-import { forgetProjectPreviews, forgetUnlistedProjectPreviews, previewEntryKey, provenScope, PREVIEW_KEY, PREVIEW_RECORD }
+import { createChatPreview, forgetProjectPreviews, previewEntryKey, provenScope, PREVIEW_KEY, PREVIEW_RECORD }
     from '../modules/chat_preview.js';
+import { createProjectLookup, readProjectWindow } from '../modules/project_catalog.js';
+import { createProjectsNav } from '../modules/projects_nav.js';
+import { buildProjectActivityIndex as indexRooms } from '../modules/project_activity.js';
 import { createStateSnapshotSequencer, heldProjectChatIds } from '../modules/state_snapshots.js';
 import { WS } from '../modules/ws.js';
 import { createChatReplies } from '../modules/chat_reply.js';
@@ -492,8 +495,7 @@ function savedProfiles() {
     const keys = [PREVIEW_SCOPE, OTHER_PROFILE].map(scope => [scope, previewEntryKey(scope, [9, 'p1'])]);
     for (const [, key] of keys) storage.setItem(key, '{"read":1,"rows":[]}');
     return { storage, kept: () => keys.filter(([, key]) => storage.values.has(key)).map(([scope]) => scope),
-        forget: (ids, scope) => forgetProjectPreviews(ids, scope, storage),
-        forgetUnlisted: (answer, asked) => forgetUnlistedProjectPreviews(answer, asked, storage) };
+        forget: (ids, scope) => forgetProjectPreviews(ids, scope, storage) };
 }
 // What app.js's registryScope reads: the profile the page's current socket proved it serves (ws.js servingProfileScope:
 // '' until its first frame names one) and the document's proven profile. The paint gate stays open, as on a fresh
@@ -607,6 +609,8 @@ for (const [name, options, refreshes] of [
 function navigationHarness({ pendingWork, exitAtOnce = true, stack = false, covers = stack, proven = true }) {
     const acked = [], built = [], held = [], saved = savedProfiles();
     const captures = [], navigations = [];
+    let order = 0;
+    const lookup = createProjectLookup(() => ++order, () => context.registryProfile());
     const instance = (options) => {
         const inst = {
             options, whys: [],  // what app.js built it with, and the action each paint it asked named
@@ -638,14 +642,17 @@ function navigationHarness({ pendingWork, exitAtOnce = true, stack = false, cove
     const context = vm.createContext({
         ...readAhead,  // app.js imports these (DESIGN "Unread": a message read in another room)
         navState: { activeProjectId: null, mobileDrawerOpen: false },
+        projectsNav: { watchLookup: lookup.watch, refresh: lookup.changed }, refreshProjectsNav() {},
         projectInstances: new Map(), projectPaintRequests: new Map(), projectReveals: new Map(),
-        lastProjectRows: [project], state: { projectSeenRevision: {} }, mainChat: null,
+        lastProjectRows: [project], state: { projectSeenRevision: {}, projectChatIds: new Set() }, mainChat: null,
         projectPanelTitle: {}, projectPanelBody: {}, ctx: {},
         pageNavigation: { capture: () => { const place = {}; captures.push(place); return place; } },
         layers: { back: () => context.api.close() },
         // The panel's exit has run by the next sync here (as under reduced motion): a retired room is put away.
         showPage: async (_name, options) => { navigations.push(options); options.enter(); return true; },
         isStackLayout: () => stack, roomCoversMain: () => covers, createChatInstance: instance,
+        // The window of an open place (place_window.js), closed unless a test opens it.
+        placeWindow: { isOpen: () => false, asSheet: () => false, uncovered: () => null },
         document: { hidden: false },
         syncNavigationState() {
             if (context.mainChat) context.syncMainLifetime();
@@ -658,12 +665,12 @@ function navigationHarness({ pendingWork, exitAtOnce = true, stack = false, cove
         ...pageProfile(proven), forgetProjectPreviews: saved.forget,  // chat_preview.js: a Project's saved text goes
     });
     vm.runInContext(`let projectNavigationGeneration = 0, projectPanelOpeningSince = 0;\n${unreadRule}
-        ${['mainOnScreen', 'enterMain', 'syncMainLifetime', 'cancelProjectPaint', 'closeProjectPanel', 'openProjectPanel',
-        'landInProject', 'registryScope', 'projectAnswer', 'resolveProjectRoom', 'freshProjectRow', 'revealProjectQuestion']
+        ${['mainOnScreen', 'enterMain', 'underProject', 'mayLive', 'syncMainLifetime', 'cancelProjectPaint', 'supersedeLandings', 'closeProjectPanel',
+        'openProjectPanel', 'landInProject', 'registryScope', 'registryProfile', 'projectAnswer', 'resolveProjectRoom', 'freshProjectRow', 'revealProjectQuestion']
         .map(lift).join('\n')}\n${ackSource}
         const rooms = createRoomRetirement({ instances: projectInstances, cancelPaint: cancelProjectPaint });
         Object.assign(globalThis, { rooms, openProjectPanel });
-        globalThis.api = { open: (options) => openProjectPanel(lastProjectRows[0], options), close: () => closeProjectPanel(),
+        globalThis.api = { open: (options) => openProjectPanel(lastProjectRows[0], options), close: () => closeProjectPanel(), supersedeLandings,
             openAs: (project, options) => openProjectPanel(project, options) };`,
     context);
     return { acked, built, held, saved, project, captures, navigations, context, api: context.api };
@@ -682,6 +689,37 @@ test('sidebar Project openings skip the outgoing place capture, while a Project 
     assert.equal(h.context.navState.activeProjectId, h.project.id);
     assert.equal(h.captures.length, 1);
     assert.equal(h.navigations.at(-1).origin, h.captures[0], 'the reference passes its capture to Back');
+});
+
+test('a door to the very Project under an open place closes the window with a way back, and lands only what it asks for', async () => {
+    const h = navigationHarness({ pendingWork: false });
+    await h.api.open({ map: true });
+    const room = h.built[0], arrivals = room.arrivals.length, focused = [];
+    h.navigations.length = 0; h.captures.length = 0;
+    let uncovered;
+    Object.assign(h.context, { focusProjectRoom: () => focused.push('its feed') });
+    Object.assign(h.context.placeWindow, { isOpen: () => true, uncovered: () => new Promise((resolve) => { uncovered = resolve; }) });
+    Object.assign(h.context.document, { body: 'body', activeElement: 'body' });
+    h.context.showPage = async (_name, options) => { h.navigations.push(options); return true; };
+    await h.api.open();  // no `openOnly`: at rest a press on the open Project's own row closes it
+    const [{ origin, key, closeProject, map }] = h.navigations;
+    assert.deepEqual([h.navigations.length, key, closeProject, map], [1, 'project:p1', false, false]);
+    assert.equal(origin, h.captures[0], 'the place left is held at the press: the header offers the way back to it');
+    assert.deepEqual([h.context.navState.activeProjectId, h.built.length, room.arrivals.length - arrivals], ['p1', 1, 0], 'the room is where it was');
+    assert.deepEqual(focused, [], 'the window still covers it');
+    uncovered(true); await flush();
+    assert.deepEqual(focused, ['its feed'], 'once it has gone the room has the keys');
+    await h.api.open({ map: true, openOnly: true });
+    assert.deepEqual([h.navigations.at(-1).origin, h.captures.length], [null, 1], 'from the list nothing is owed');
+    h.context.document.activeElement = 'a field';
+    uncovered(true); await flush();
+    assert.equal(focused.length, 1, 'a focus placed meanwhile stays');
+});
+
+test('a door to the Project from a place keeps the way back its own lookup was handed', async () => {
+    const h = navigationHarness({ pendingWork: false }), origin = {};
+    await h.api.open({ openOnly: true, origin });
+    assert.deepEqual([h.navigations.at(-1).origin === origin, h.captures], [true, []], 'held at the press, not after the read');
 });
 
 // A document a chat opened (the reader, the file dialog) is a modal over the whole
@@ -725,6 +763,64 @@ test('a row that names its room opens as it stands; a newer answer is never repl
     assert.equal(h.built.length, 1);
 });
 
+test('an older list row opens only the same Project, chat and profile, including a closed Project', async () => {
+    const h = navigationHarness({ pendingWork: false, proven: true });
+    const reads = [], warnings = [];
+    const older = { id: 'p1', name: 'An older room', expectedChatId: 9, profileScope: PREVIEW_SCOPE };
+    const valid = { profile_scope: PREVIEW_SCOPE, projects: [{ ...h.project, closed: { at: 'yesterday' } }] };
+    const replies = [{ ...valid, profile_scope: OTHER_PROFILE }, { ...valid, projects: [{ ...h.project, chat_id: 10 }] },
+        { ...valid, projects: [{ ...h.project, id: 'p2' }] }, { ...valid, projects: [], complete: false }, valid];
+    Object.assign(h.context, { fmt: text => text, showToast: text => warnings.push(text),
+        apiClient: { projectById: async id => { reads.push(id); return replies.shift(); } } });
+    for (let n = 0; n < 4; n++) {
+        await h.api.openAs(older, { map: true, openOnly: true });
+        assert.equal(h.built.length, 0);
+        assert.deepEqual(h.saved.kept(), [PREVIEW_SCOPE, OTHER_PROFILE]);
+    }
+    await h.api.openAs(older, { map: true, openOnly: true });
+    assert.deepEqual(reads, Array(5).fill('p1'));
+    assert.equal(h.built[0].options.chatId, 9);
+    assert.equal(warnings.length, 4);
+});
+
+test('an unscoped sidebar address cannot open a named profile or inherit its deletion', async () => {
+    const h = navigationHarness({ pendingWork: false, proven: false });
+    const older = { id: 'p1', expectedChatId: 9, profileScope: '' };
+    h.context.document.scope = '';
+    const replies = [[h.project], []].map(projects => ({ projects, profile_scope: OTHER_PROFILE }));
+    Object.assign(h.context, { fmt: text => text, showToast() {}, apiClient: { projectById: async () => replies.shift() } });
+    await h.api.openAs(older, { openOnly: true });
+    await h.api.openAs(older, { openOnly: true });
+    assert.equal(h.built.length, 0);
+    assert.deepEqual(h.saved.kept(), [PREVIEW_SCOPE, OTHER_PROFILE]);
+});
+
+test('a profile change during an exact lookup cannot open a room or release a saved copy', async () => {
+    for (const projects of [[], [{ id: 'p1', chat_id: 9, lifecycle: 'active' }]]) {
+        const h = navigationHarness({ pendingWork: false });
+        let release;
+        Object.assign(h.context, { fmt: text => text, showToast() {},
+            apiClient: { projectById: () => new Promise(resolve => { release = resolve; }) } });
+        const pending = h.api.openAs({ id: 'p1' }, { openOnly: true });
+        h.context.document.scope = OTHER_PROFILE;
+        h.context.ws.servingProfileScope = () => OTHER_PROFILE;
+        release({ projects });
+        await pending;
+        assert.equal(h.built.length, 0);
+        assert.deepEqual(h.saved.kept(), [PREVIEW_SCOPE, OTHER_PROFILE]);
+    }
+});
+
+test('a legacy Project numbered 1 can never open Main as its own room', async () => {
+    const h = navigationHarness({ pendingWork: false });
+    Object.assign(h.context, { fmt: text => text, showToast() {},
+        apiClient: { projectById: async () => ({ projects: [{ ...h.project, chat_id: 1 }] }) } });
+    await h.api.openAs({ id: 'p1', expectedChatId: 1 }, { openOnly: true });
+    assert.equal(h.built.length, 0);
+    assert.equal(h.context.navState.activeProjectId, null);
+    assert.deepEqual(h.acked, []);
+});
+
 // Its word that the Project is gone or going takes the room's saved text too (astra 1), for the data profile that word
 // speaks for (astra 2): the profile the answer names, else this document's while its socket proves it, else none. The
 // same Project id under another profile keeps its own; an unreadable answer takes nothing.
@@ -750,42 +846,166 @@ for (const [answer, says, proven, kept] of [
 }
 
 // The registry announces a change while a Project is open: app.js asks for that Project's exact row. That answer is the
-// registry's word on it, whether the owner is still in the room when it comes or not.
+// registry's word on it, whether the owner is still in the room when it comes or not. Only the very room it was asked for
+// closes on it, and one that is still open does so whatever was pressed in it or opened over it meanwhile.
 const projectsChanged = (() => {
     const from = source.indexOf("ws.on('projects_changed', ");
     const until = source.indexOf('\n});\n', from);
     assert.ok(from >= 0 && until > from, 'app.js hears projects_changed at its top level');
     return source.slice(from, until + 4);
 })();
+
+for (const [source, target, change, stale] of [
+    ['older row', { expectedChatId: 9, profileScope: PREVIEW_SCOPE }, { project_id: 'p1', chat_id: 9 }, true],
+    ['unlisted reference', {}, { project_id: 'p1' }, true],
+    ['unlisted reference with a chat-only notice', {}, { chat_id: 9 }, true],
+    ['unlisted reference with an unaddressed notice', {}, {}, true],
+    ['unlisted reference with a different chat changing', {}, { chat_id: 10 }, false],
+    ['older row with another project changing', { expectedChatId: 9 }, { project_id: 'p3', chat_id: 11 }, false],
+]) test(`a delayed active lookup after a registry change, ${source}, ${stale ? 'stays put' : 'opens'}`, async () => {
+    const h = navigationHarness({ pendingWork: false }), notices = [];
+    const other = { ...h.project, id: 'p2', name: 'On screen', chat_id: 10, visible_revision: 0 };
+    await h.api.openAs(other);
+    h.context.lastProjectRows = [other];
+    let release, changed;
+    Object.assign(h.context, {
+        fmt: (text, params) => params?.error || text, showToast: text => notices.push(text),
+        apiClient: { projectById: id => id === 'p1' ? new Promise(resolve => { release = resolve; })
+            : Promise.resolve({ projects: [other] }) },
+    });
+    h.context.ws.on = (_event, listener) => { changed = listener; };
+    vm.runInContext(projectsChanged, h.context);
+    const opening = h.api.openAs({ id: 'p1', ...target }, { openOnly: true });
+    changed({ type: 'projects_changed', ...change });
+    release({ projects: [h.project], profile_scope: PREVIEW_SCOPE });
+    await opening;
+    assert.equal(h.context.navState.activeProjectId, stale ? 'p2' : 'p1');
+    assert.equal(h.built.length, stale ? 1 : 2);
+    assert.equal(h.built[0].draft, 'Yes, after the tag');
+    assert.deepEqual(notices, stale ? ['the project could not be confirmed. Try again.'] : []);
+    assert.deepEqual(h.saved.kept(), [PREVIEW_SCOPE, OTHER_PROFILE], 'a change alone proves no deletion');
+});
+
+// No socket notice and no sidebar row. Only the saved preview put this chat in the page's keep.
+for (const [caseName, blocked] of [
+    ['missing', true], ['deleting', true], ['saved again', true], ['active', false], ['incomplete', false], ['failed', false],
+    ['foreign profile', false], ['older page', false], ['different chat', false], ['different project', false],
+]) test(`a preview-only address and a pending unlisted reference: ${caseName}`, async t => {
+    const env = installDomDouble(), previous = globalThis.localStorage;
+    const store = globalThis.localStorage = memoryStorage();
+    t.after(() => { globalThis.localStorage = previous; env.restore(); });
+    t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+    const h = navigationHarness({ pendingWork: false }), target = h.project;
+    const room = [caseName === 'different chat' ? 10 : target.chat_id, caseName === 'different project' ? 'p2' : target.id];
+    const preview = createChatPreview({ feed: env.el(), room, scope: PREVIEW_SCOPE, label: () => 'You' });
+    preview.save([{ history_id: 'chat:1', text: 'Saved words', role: 'user' }]);
+    t.after(() => preview.destroy());
+    const entry = previewEntryKey(PREVIEW_SCOPE, room);
+    assert.ok(store.getItem(entry));
+    t.mock.timers.tick(1);
+    const header = env.el(), list = env.el(), requests = [], notices = [];
+    env.doc.body.append(header, list);
+    let order = 0, release;
+    const nav = createProjectsNav({ header, list, feed: () => [], feedOrder: () => 0, nextOrder: () => ++order,
+        profileScope: () => PREVIEW_SCOPE, activeId: () => null, onListRead() {}, onShown() {},
+        readPage: async body => {
+            requests.push(body);
+            if (caseName === 'failed') throw new Error('offline');
+            const complete = caseName !== 'incomplete';
+            return { projects: ['active', 'deleting'].includes(caseName) ? [{ ...target, lifecycle: caseName }] : [],
+                profile_scope: caseName === 'foreign profile' ? OTHER_PROFILE : PREVIEW_SCOPE, complete,
+                basis: 'message', catalog_revision: 'r1', next_key: null, remaining: complete ? 0 : null, total: complete ? 0 : null };
+        } });
+    t.after(() => nav.destroy());
+    Object.assign(h.context, { projectsNav: nav, lastProjectRows: [], fmt: text => text, showToast: text => notices.push(text),
+        apiClient: { projectById: () => new Promise(resolve => { release = resolve; }) } });
+    const input = header.querySelector('input');
+    input.value = 'unrelated';
+    if (caseName === 'older page') input.emit('input');
+    const opening = h.api.openAs({ id: target.id }, { openOnly: true });
+    if (caseName !== 'older page') input.emit('input');
+    if (caseName === 'saved again') {
+        t.mock.timers.tick(1);
+        preview.save([{ history_id: 'chat:2', text: 'Saved after the page request', role: 'user' }]);
+    }
+    await flush();
+    assert.deepEqual(requests.map(body => body.keep), [[room[0]]]);
+    assert.equal(nav.row(target.id), null);
+    assert.equal(list.querySelector('.nav-project-item'), null);
+    const erased = ['missing', 'deleting', 'older page', 'different chat', 'different project'].includes(caseName);
+    assert.equal(store.getItem(entry) === null, erased);
+    release({ projects: [target], profile_scope: PREVIEW_SCOPE });
+    await opening;
+    assert.equal(h.context.navState.activeProjectId, blocked ? null : target.id);
+    assert.equal(h.built.length, blocked ? 0 : 1);
+    assert.equal(notices.length, blocked ? 1 : 0);
+});
+
+test('a superseded lookup settling cannot release the newer press, even while the page waits to leave', async () => {
+    const h = navigationHarness({ pendingWork: false });
+    const replies = [];
+    let leave;
+    Object.assign(h.context, {
+        apiClient: { projectById: () => new Promise(resolve => replies.push(resolve)) },
+        showPage: (_name, options) => new Promise(resolve => {
+            leave = () => {
+                if (!options.current()) return resolve(false);
+                options.enter();
+                resolve(true);
+            };
+        }),
+    });
+    const first = h.api.openAs({ id: 'p2' });
+    const second = h.api.openAs({ id: 'p1' });
+    replies[0]({ projects: [] });
+    await first;
+    replies[1]({ projects: [h.project] });
+    await flush();
+    h.context.projectsNav.refresh('p1');
+    leave();
+    await second;
+    assert.equal(h.built.length, 0);
+    assert.equal(h.context.navState.activeProjectId, null);
+});
+
 for (const [answer, says, forgets] of [[{ projects: [] }, 'no row', true],
     [{ projects: [{ id: 'p1', chat_id: 9, lifecycle: 'deleting' }] }, 'deleting', true],
     [{ projects: [{ id: 'p1', chat_id: 9, lifecycle: 'active' }] }, 'active', false], [{}, 'unreadable', false],
-    [null, 'a failed read', false]]) {
-    test(`the open Project's exact row read on projects_changed, ${says}, ${forgets ? 'takes' : 'keeps'} its saved text`, async () => {
+    [null, 'a failed read', false]]) for (const [meanwhile, move] of Object.entries({
+    'the room left': (page) => { page.navState.activeProjectId = null; },
+    'another Project chosen': (page) => { page.projectInstances.set('p2', {}); page.navState.activeProjectId = 'p2'; },
+    'the room made anew': (page) => { page.projectInstances.set('p1', {}); },
+    'the room still open': (page) => page.supersedeLandings(),
+    'the profile changed': (page) => {
+        page.document.scope = OTHER_PROFILE;
+        page.ws.servingProfileScope = () => OTHER_PROFILE;
+    },
+})) {
+    const admittedDeletion = forgets && meanwhile !== 'the profile changed';
+    test(`the open Project's exact row read on projects_changed, ${says}, ${admittedDeletion ? 'takes' : 'keeps'} its saved text (${meanwhile})`, async () => {
         const saved = savedProfiles(), heard = new Map(), closes = [];
         let reply;
         const context = vm.createContext({
             ...pageProfile(true), state: { projectChatIds: new Set() },
             navState: { activeProjectId: 'p1' }, projectsNav: { refresh() {} }, refreshProjectsNav() {},
+            projectInstances: new Map([['p1', {}]]), projectReveals: new Map(),
             apiClient: { projectById: () => new Promise((resolve, reject) => { reply = data => (data ? resolve(data) : reject(new Error('offline'))); }) },
-            forgetProjectPreviews: saved.forget, closeProjectPanel: () => closes.push('closed'),
+            forgetProjectPreviews: saved.forget, closeProjectPanel: () => closes.push(context.navState.activeProjectId),
         });
         context.ws.on = (type, fn) => heard.set(type, fn);
-        vm.runInContext(`let projectNavigationGeneration = 0;\n${lift('registryScope')}\n${lift('projectAnswer')}\n${projectsChanged}
-            globalThis.leave = () => { projectNavigationGeneration += 1; navState.activeProjectId = null; };`, context);
+        vm.runInContext(`let projectNavigationGeneration = 0;\n${['registryScope', 'registryProfile', 'projectAnswer', 'supersedeLandings'].map(lift).join('\n')}
+            ${projectsChanged}\nglobalThis.supersedeLandings = supersedeLandings;`, context);
         heard.get('projects_changed')({ type: 'projects_changed' });
-        context.leave();  // the owner went elsewhere before the answer came
+        move(context);  // before the answer comes
         reply(answer);
         await flush();
-        assert.deepEqual(saved.kept(), forgets ? [OTHER_PROFILE] : [PREVIEW_SCOPE, OTHER_PROFILE],
+        assert.deepEqual(saved.kept(), admittedDeletion ? [OTHER_PROFILE] : [PREVIEW_SCOPE, OTHER_PROFILE],
             'this document\'s profile, which its socket proves, loses p1\'s saved text');
-        assert.deepEqual(closes, [], 'a room no longer on screen is closed by nothing');
+        assert.deepEqual(closes, forgets && meanwhile === 'the room still open' ? ['p1'] : [], 'a room gone closes, no other does');
     });
 }
 
-// The registry's list of every Project (projects_nav.js reads it for Find a project and Show more): one that says it is
-// complete under the profile it names takes that profile's saved text of the Projects it omits (chat_preview.js),
-// whichever profile this page proves; any other answer takes nothing (astra 1, 2). Its answer reaches the list unchanged.
+// Only an admitted whole list (Show all or a legacy host) can release omitted Projects under the profile it names.
 const NEIGHBOUR = { id: 'kept', chat_id: 8, lifecycle: 'active' };
 for (const [answer, says, kept] of [
     [{ projects: [NEIGHBOUR], complete: true, profile_scope: OTHER_PROFILE }, 'complete in another profile', [PREVIEW_SCOPE]],
@@ -793,15 +1013,18 @@ for (const [answer, says, kept] of [
     [{ projects: [NEIGHBOUR], complete: false, profile_scope: PREVIEW_SCOPE }, 'incomplete, with a healthy neighbour',
         [PREVIEW_SCOPE, OTHER_PROFILE]],
     [{ projects: [NEIGHBOUR] }, 'from a core that says neither', [PREVIEW_SCOPE, OTHER_PROFILE]]]) {
-    test(`the list of every Project, ${says}, ${kept.length === 2 ? 'takes nothing' : 'takes the omitted Project\'s saved text there'}`, async () => {
+    test(`the list of every Project, ${says}, ${kept.length === 2 ? 'takes nothing' : 'takes the omitted Project\'s saved text there'}`, async t => {
         const saved = savedProfiles();
-        const context = vm.createContext({ ...pageProfile(true), apiClient: { projectList: async () => answer },
-            forgetUnlistedProjectPreviews: saved.forgetUnlisted });
-        vm.runInContext(lift('readProjectList'), context);
-        assert.equal(await context.readProjectList({ signal: null }), answer);
+        const storage = globalThis.localStorage;
+        globalThis.localStorage = saved.storage;
+        t.after(() => { globalThis.localStorage = storage; });
+        const signal = new AbortController().signal;
+        const whole = await readProjectWindow({ readList: async () => answer, signal });
+        assert.equal(whole.answer, answer);
+        assert.deepEqual(saved.kept(), [PREVIEW_SCOPE, OTHER_PROFILE], 'the request alone retires no saved text');
+        whole.confirm();
         assert.deepEqual(saved.kept(), kept);
-        context.apiClient.projectList = async () => { throw new Error('offline'); };
-        await assert.rejects(context.readProjectList({}), /offline/);
+        await assert.rejects(readProjectWindow({ readList: async () => { throw new Error('offline'); }, signal }), /offline/);
         assert.deepEqual(saved.kept(), kept, 'a failed read takes nothing');
     });
 }
@@ -823,10 +1046,10 @@ function sidebarHarness({ page = pageProfile(true), saved = savedProfiles() } = 
         ...readAhead, ...page, createStateSnapshotSequencer, heldProjectChatIds, forgetProjectPreviews: saved.forget,
         state: { projectSeenRevision: {}, projectChatIds: new Set() }, navState: { activeProjectId: null },
         projectRooms: new Map(), reconcileProjectRooms: rooms => ({ rooms }), activitySocketDisconnected: false,
-        projectActivityIndex: { byChat: new Map() }, buildProjectActivityIndex: () => ({ byChat: new Map() }),
+        projectActivityIndex: { byChat: new Map() }, indexRooms, Map,
         applyTaskBindings() {}, hydrateOpenChatsFromState() {}, observeMainRevision() {}, markProjectActivityUnknown() {},
         evolution: null, projectHeader: null, settingsControls: null, knownProjectsJson: '', projectsFeedOrder: 0,
-        lastProjectRows: [], rooms: { forget() {} }, IDLE_SUMMARY: {}, pendingProjectPins: new Set(), apiClient: {},
+        lastProjectRows: [], rooms: { forget() {} }, IDLE_SUMMARY: {}, projectPin: { saving: () => false }, apiClient: {},
         markView: () => ({}), markWords: () => '', whenWords: () => '',
         openProjectRowMenu: (_project, options) => menus.push(options) > 0,
         projectsNav: { unreadRows: () => [], row: id => context.lastProjectRows.find(row => row.id === id) || null,
@@ -834,7 +1057,7 @@ function sidebarHarness({ page = pageProfile(true), saved = savedProfiles() } = 
         closeProjectPanel() {}, paintProjectsNav() {}, syncNavigationState() {}, patchProjectActivityMarkers() {},
         refreshProjectsNav() {}, refreshSharedProjectSeen() {},
     });
-    vm.runInContext(`${unreadRule}${['renderProjectsNav', 'registryScope', 'openProjectMenu'].map(lift).join('\n')}
+    vm.runInContext(`${unreadRule}${['buildProjectActivityIndex', 'renderProjectsNav', 'registryScope', 'openProjectMenu'].map(lift).join('\n')}
         ${stateReader}\nglobalThis.stateSnapshots = stateSnapshots;`, context);
     const body = (projects, extra = {}) => ({ rooms: {}, works: [], project_listable_count: 1, project_chat_ids: [9],
         project_messages_revision: 'r1', ...(projects ? { projects } : {}), ...extra });
@@ -844,6 +1067,21 @@ function sidebarHarness({ page = pageProfile(true), saved = savedProfiles() } = 
     return { context, read, repaint: () => context.renderProjectsNav(context.lastProjectRows, [9]),
         changed: change => menus[0].onChanged(change) };
 }
+
+test('a legacy registry row leaves Main its frames, unread and work', () => {
+    const { context } = sidebarHarness();
+    const rows = [{ id: 'legacy', chat_id: 1, visible_revision: 7 }, { id: 'regular', chat_id: 9 }];
+    context.projectRooms.set('1', { owner: true, mark: 'moving', word: 'Working' });
+    context.projectRooms.set('9', { owner: false, mark: 'still', word: 'Waiting' });
+    context.stateSnapshots.apply(context.stateSnapshots.begin(), {
+        projects: rows, project_chat_ids: [1, 9], project_listable_count: 2, rooms: {}, works: [],
+    });
+    assert.deepEqual([...context.state.projectChatIds], [9]);
+    assert.equal(context.lastProjectRows.find(row => row.id === 'legacy')._unread, false);
+    assert.deepEqual([...context.projectActivityIndex.byChat.keys()], ['9']);
+    assert.equal(context.projectActivityIndex.aggregate.owner, false);
+    assert.equal(context.projectRooms.get('1').owner, true);
+});
 
 // The sidebar's `deleting` rows (the state read, which names no profile) and the delete action's own answer speak for
 // this document's profile while its socket proves it (registryScope), and for none otherwise.
@@ -979,6 +1217,26 @@ test('a reference opens what the registry answers for its id, a superseded read 
     assert.equal(h.built.length, 1);
 });
 
+// Closing the Project is one navigation; a place opened over a room that stays open under it is another.
+for (const [leave, says, open] of [['close', 'that closes the Project', null], ['supersedeLandings', 'that leaves the Project open', 'p1']]) {
+    test(`a navigation ${says} drops the question's reveal and the lookup still on their way`, async () => {
+        const h = navigationHarness({ pendingWork: false }), held = [];
+        Object.assign(h.context, { apiClient: { projectById: () => new Promise((resolve) => held.push(resolve)) } });
+        const revealed = h.api.open({ openOnly: true, taskId: 't1', quizId: 'q1' });
+        await flush();
+        h.api[leave]();
+        assert.equal(h.context.navState.activeProjectId, open);
+        h.held[0](true);
+        await revealed;
+        assert.deepEqual(h.acked, [], 'the reveal it dropped decides no read');
+        const door = h.api.openAs({ id: 'p2', name: 'Another' }, { openOnly: true });
+        h.api[leave]();
+        held[0]({ projects: [{ ...h.project, id: 'p2', chat_id: 10 }] });
+        await door;
+        assert.deepEqual([h.built.length, h.context.navState.activeProjectId], [1, open], 'the room it looked up does not open');
+    });
+}
+
 // A reveal's claim and whether a later navigation superseded it, as app.js's two top-level lines stand.
 const claims = source.match(/^revealQuotedSource\.(claim|current) = .*$/gm);
 assert.equal(claims?.length, 2, 'app.js gives a reveal its claim and says whether it is current');
@@ -1033,10 +1291,11 @@ for (const [stack, covers, layout] of [[true, true, 'stack'], [false, true, 'doc
         h.api.close();
         assert.deepEqual(main.arrivals, [true, false], 'a read Main opens at the bottom');
         h.context.state.activePage = 'settings';
+        h.context.placeWindow.asSheet = () => true;
         await h.api.open();
-        assert.equal(main.ws.paused, true, 'on another page Main is away in either layout');
+        assert.equal(main.ws.paused, true, 'under a sheet Main is away in either layout');
         h.api.close();
-        assert.equal(main.returns, 2, 'on another page Main returns when Chat is shown again, not before');
+        assert.equal(main.returns, 2, 'under a sheet Main returns when it closes, not before');
     });
 }
 

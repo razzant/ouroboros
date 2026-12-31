@@ -1,4 +1,6 @@
-"""Server observations for the work projection (``gateway/work_status.py``).
+"""Collects for /api/state the results, helpers and pauses of each work.
+
+Server observations for the work projection (``gateway/work_status.py``).
 
 ``works_snapshot`` turns the census builder's full activity set (``decision_owners``:
 roots, children, answered roots finishing, post-task waiters) plus the queue facts the
@@ -21,9 +23,11 @@ from typing import AbstractSet, Any, Dict, Iterable, List, Mapping, Optional, Tu
 from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
 from ouroboros.delegate_custody_current import open_work_custody, tree_unbound_starts
 from ouroboros.gateway import work_status as ws
+from ouroboros.gateway.member_usage import member_usage
 from ouroboros.owner_pause import fence_closed, owner_stopped
 from ouroboros.project_naming import without_continue, work_shown_name
 from ouroboros.task_results import _TRULY_TERMINAL_STATUSES
+from ouroboros.task_store import TaskDocumentDecodeError
 
 log = logging.getLogger(__name__)
 
@@ -36,7 +40,7 @@ _RESULTS_LOCK = threading.Lock()
 # The census's execution facts for a member (gateway/state.py), never a work's identity.
 _EXECUTION_FACTS = frozenset({"running", "owner_pause_warm", "owner_wait", "cancel_pending", "nothing_to_stop",
                               "tail_unknown", "convertible_to_project", "queue_custodied", "_presence_turn",
-                              "silence_attention", "queue_attempt", "task_attempt", "standard_retry", "close_unconfirmed",
+                              "silence_attention", "connection_wait", "queue_attempt", "task_attempt", "standard_retry", "close_unconfirmed",
                               "deadline_expired", "model_payer_root"})
 
 
@@ -106,15 +110,13 @@ class _Observations:
         return self._drive_keys[spelling]
 
     @cached_property
-    def conversion_rooms(self) -> Optional[Tuple[frozenset[int], frozenset[int]]]:
-        """The two room sets needed only to disambiguate a non-Web Main candidate. Failure is not absence."""
+    def conversion_rooms(self) -> Optional[frozenset[int]]:
+        """The Project rooms, needed only to disambiguate a non-Web Main candidate. Failure is not absence."""
         try:
-            from ouroboros.place_arrivals import place_room_chats
             from ouroboros.projects_registry import list_reserved_projects
 
             projects = list_reserved_projects(self.drive_root, strict=True)
-            project_chats = frozenset(int(p["chat_id"]) for p in projects if p.get("chat_id") is not None)
-            return project_chats, frozenset(int(chat) for chat in place_room_chats(self.drive_root))
+            return frozenset(int(p["chat_id"]) for p in projects if p.get("chat_id") is not None)
         except Exception:
             return None  # Keep the unconfirmed read for this projection, not an empty membership set.
 
@@ -128,10 +130,11 @@ class _Observations:
                     from ouroboros.task_results import load_task_result
 
                     row, stamp = load_task_result(self.drive_root, task_id, signed=True)
-                except Exception:
+                except Exception as exc:
                     log.debug("Work projection could not read %s", task_id, exc_info=True)
                     stamp, row = None, None
                     self.unreadable.add(task_id)
+                    self.read_failed |= not isinstance(exc, TaskDocumentDecodeError)
             self.results[task_id] = row
             if signature is not None and stamp == signature and row is not None:
                 self.signatures[task_id] = signature
@@ -233,7 +236,7 @@ class _Observations:
         facts = _task_activity_facts(drive_root or self.drive_root, task_id)
         if facts.get("unavailable"):
             self.gaps.append({"reason": "resume_attempt_unavailable", "task_id": task_id})
-            self.read_failed = True
+            self.read_failed |= not facts.get("invalid")
         attempt = facts.get("resume_attempt")
         return attempt if isinstance(attempt, dict) else {}
 
@@ -728,14 +731,31 @@ def _snapshot(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, M
 
     obs = _Observations(drive_root)
     custody = _work_custody(drive_root, obs)
-    # The signatures of every result this projection may read, in one short transaction (the hot rows only).
+    # One hot read per store. A parked member's Resume attempt and its root's fence live on the payer.
+    # Only a row captured here lets read_invalid distinguish stored damage from a failed read.
     known = {str(row.get("activity_id") or "") for row in owners} | set(raw) | set(obs.previous)
-    with snapshot([(drive_root, task_id) for task_id in known if task_id]):
+    requests = [(drive_root, task_id) for task_id in known if task_id]
+    for row in owners:
+        if row.get("phase") in {"budget_paused", "budget_pausing"}:
+            task_id = str(row.get("activity_id") or "")
+            facts = raw.get(task_id) or {}
+            payer = facts.get("budget_drive_root") or drive_root
+            requests.extend(((payer, task_id), (payer, _root_of(row, facts))))
+    with snapshot(requests):
         projected = _project(drive_root, owners, raw, complete, obs, bindings, questions, verdicts, custody=custody)
+    helpers = {str(row.get("activity_id") or ""): row for row in owners
+               if row.get("parent_task_id") or (raw.get(str(row.get("activity_id") or "")) or {}).get("parent_task_id")}
+    if helpers:
+        spent = member_usage(drive_root, [(task_id, _root_of(row, raw.get(task_id) or {}), _model_payer(raw.get(task_id) or {}))
+                                          for task_id, row in helpers.items()], obs)
+        for work in projected["works"]:
+            for task_id, state in work["members"]["states"].items():
+                if task_id in spent:
+                    state["usage"] = spent[task_id]
     obs.keep()
     if publication is not None:
         publication.update(roots=list(obs.dependency_roots), runs=obs.member_run_activity,
-                           reusable=not (obs.read_failed or obs.unreadable) and obs.task_reads.effective_read_complete)
+                           reusable=not obs.read_failed and obs.task_reads.effective_read_complete)
     return projected
 
 
@@ -779,11 +799,10 @@ def _work_convertible(
     raw_entry = raw.get(current_id) if isinstance(raw.get(current_id), Mapping) else None
     conv_src = obs.result(current_id) or (facts if isinstance(facts, Mapping) and facts and facts is not raw_entry else None)
     if room_int != WEB_UI_CHAT_ID:
-        if (room_sets := obs.conversion_rooms) is None:
+        if (project_chat_ids := obs.conversion_rooms) is None:
             return None
-        project_chat_ids, place_chats = room_sets
         room_rec = {**(conv_src or raw_entry or current_row or {}), "chat_id": room_int}
-        if is_main_room_record(room_rec, drive_root=drive_root, project_chat_ids=project_chat_ids, place_chats=place_chats) is not True:
+        if is_main_room_record(room_rec, drive_root=drive_root, project_chat_ids=project_chat_ids) is not True:
             return False
     if first_src:
         return convertible_to_project(first_src, main_room=True)
@@ -894,7 +913,7 @@ def _project(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Ma
     for work_id, entry in groups.items():
         members, live_roots, owners_by_root, paused_roots = [], [], {}, {}
         for row, facts, root_id in entry["rows"]:
-            member = ws.classify_member(row, _member_raw(row, facts, obs, root_id), names, shown)
+            member = ws.member_with_words(row, _member_raw(row, facts, obs, root_id), names, shown)
             members.append(member)
             owners_by_root.setdefault(root_id, []).append(member)
             if _episode_row(row, facts, root_id):
@@ -1049,10 +1068,22 @@ def _project(drive_root: Any, owners: List[Mapping[str, Any]], raw: Dict[str, Ma
             work["lead"] = current_row["lead"]
             if isinstance(current_row.get("processing"), dict):
                 work["processing"] = current_row["processing"]
-        cmid = str(room_row.get("client_message_id") or "")
+        from ouroboros.gateway.model_routing import result_view
+
+        if not (unproven or presence_turn or home.get("place_turn")) and (routed := result_view(current_row, durable)):
+            work["model_routing_result"] = routed
+        # The owner's message it answers: a direct turn's census row names it, a queue row's own origin does, and what
+        # runs on after the answer has the stored task's.
+        cmid = room_row.get("client_message_id")
+        for record in (facts, durable):
+            if not cmid and isinstance(origin := (record or {}).get("origin_message_ref"), Mapping):
+                cmid = origin.get("client_message_id")
         if cmid:
-            work["client_message_id"] = cmid
+            work["client_message_id"] = str(cmid)
         works.append(work)
+    from ouroboros.window_preview import attach_offers
+
+    attach_offers(drive_root, works, rows, raw)
     works.sort(key=lambda work: (str(work.get("room") or ""), ws._rank(work["activity"]),
                                  -float(work.get("since") or 0.0), work["work_id"]))
     # A standing-in address this read could not verify, or a later episode it could not open, is an incompleteness of

@@ -11,11 +11,11 @@ review_substrate.py re-exports every name.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import InitVar, dataclass, field, replace
 import hashlib
 import json
 import uuid
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Mapping, NamedTuple, Optional
 
 from ouroboros.review_execution import ReviewRouteKind, delivery_retrieves
 
@@ -282,6 +282,64 @@ def review_slot_unresolved(row: Any) -> bool:
     return isinstance(row, dict) and row.get("operation_state") in {"in_flight", "custody_lost"}
 
 
+class ReviewTier(NamedTuple):
+    tier: str
+    source: tuple[str, bool | None]
+    revision: str  # Empty for local inference and the owned subscription engine.
+    profile: str = ""
+
+    def on(self, model: str, local: bool | None, profile: str) -> str:
+        """Use the wait loop's destination rule even when Switch preceded this call."""
+        from ouroboros.model_slots import WaitTier
+        from ouroboros.provider_models import parse_model_route
+
+        def route(name, lane, pin):
+            return dict(model=name, use_local=lane if lane is not None else parse_model_route(name).local,
+                        model_account_override=pin, processing_preference=self.tier)
+
+        # The seat checks its revision separately, including a remote Ultrafast recipient.
+        choice = WaitTier(route(*self.source, self.profile))
+        return choice.on(route(model, local, profile))["processing_preference"]
+
+
+def _review_revision(source: tuple) -> str | None:
+    """None means this route needs no witness. An empty witness can never authorize a send."""
+    from ouroboros.provider_connections import api_connection_for_model, live_processing_revision
+    from ouroboros.provider_models import claudexor_engine
+
+    model, local = source
+    if engine := claudexor_engine(model, use_local=local):
+        from ouroboros.remote_placement import processing_recipient
+
+        recipient = processing_recipient(engine)
+        return f"remote:{recipient}" if recipient else ""
+    if api_connection_for_model(model, local):
+        return live_processing_revision(model)
+    return None
+
+
+def review_processing(slot: Any, model: str, use_local: bool | None, *, profile: str | None = None) -> dict:
+    """Bind acceleration once, before placement or Switch. A saved API name can be reused by a new payer."""
+    from ouroboros.model_slots import ACCELERATED_TIERS
+    captured = getattr(slot, "held_processing", None)
+    pin = getattr(slot, "profile_id", getattr(slot, "session_profile", ""))
+    if not captured:
+        tier = slot.processing_preference
+        if tier not in ACCELERATED_TIERS or getattr(slot, "is_session", False):
+            return {"processing_preference": tier}
+        source = (slot.target_id if hasattr(slot, "target_id") else slot.model, slot.use_local)
+        witness = _review_revision(source)
+        if witness == "":
+            return {"processing_preference": ""}
+        held = ReviewTier(tier, source, witness or "", pin)
+    else:
+        held = captured
+    active = held.on(model, use_local, pin if profile is None else profile)
+    if active and captured and (held.revision or None) != _review_revision((model, use_local)):
+        active = ""
+    return {"processing_preference": active, "held_processing": held}
+
+
 def apply_review_model_override(slot: Any, overrides: Dict[str, dict], *, slot_id: str = "") -> Any:
     """Project an explicit owner model choice onto one frozen reviewer row.
 
@@ -300,7 +358,8 @@ def apply_review_model_override(slot: Any, overrides: Dict[str, dict], *, slot_i
     changes = {"target_id" if configured else "model": value["model"],
                "profile_id" if configured else "session_profile": value["model_account_override"],
                "use_local": bool(value["use_local"])}
-    return replace(slot, **changes)
+    return replace(slot, **changes, **review_processing(
+        slot, value["model"], changes["use_local"], profile=value["model_account_override"] or ""))
 
 
 @dataclass(frozen=True)
@@ -349,12 +408,26 @@ class ReviewSlot:
     # agent_session rows only: the catalog row's remote engine connection (``route.engine``, ``remote_engines``);
     # '' = the owned engine (or the domain's). Execution starts the seat there, never locally in its place.
     engine: str = ""
+    # The live choice survives replace(), outside asdict() including synthetic prompts and paid identities.
+    held_processing: InitVar[ReviewTier | None] = None
+
+    def __post_init__(self, held_processing):
+        if held_processing:
+            object.__setattr__(self, "held_processing", held_processing)
 
     @property
     def model_role(self) -> str:
         from ouroboros.model_slots import reviewer_model_role
 
         return reviewer_model_role(self.slot_id, self.subagent_id)
+
+    def api_binding(self) -> dict:
+        """Use the seat's captured payer, including temporary proof, at the physical send."""
+        from ouroboros.model_slots import send_binding_options
+
+        held = self.held_processing
+        connection = (held.revision, "") if held and held.revision else None
+        return send_binding_options(self.session_profile, self.processing_preference, connection)
 
     @property
     def native_retrieval(self) -> bool:
@@ -388,6 +461,9 @@ class ReviewRequest:
     call_type: str = ""
     max_tokens: int | None = None
     temperature: float | None = None
+    # Each of its sends takes a client of its own, closed after it, with no live catalogue or tariff read beside it
+    # (``LLMClient.chat``); it chooses no way to the provider. Stored requests carry it, and it is part of a review's
+    # identity without a retry key (``review_custody._attempt_key``).
     no_proxy: bool = False
     # RETRIEVING deliveries own a compact task and repository root: the session
     # route AND native API-route rows (`session_root`, `slot_session_tasks`).
@@ -527,12 +603,21 @@ class ReviewActorRecord:
 
 
 
+def unvoted_words(usage: Any) -> str:
+    """What a reviewer whose two answers were read without one verdict said (``paired_output``): its final answer, then
+    its earlier report, each in its words or as the gap that kept it unread; "" for any other seat."""
+    paired = (usage if isinstance(usage, dict) else {}).get("paired_output") or {}
+    final, earlier = (str(row.get("text") or (f"(not read: {row['gap']})" if row.get("gap") else ""))
+                      for row in (paired.get(key) or {} for key in ("final", "earlier")))
+    return "\n\n".join(said for said in (final, f"Its earlier report:\n\n{earlier}" if earlier else "") if said)
+
+
 def review_failure_facts(row: Mapping[str, Any]) -> Dict[str, str]:
     """A short reason a failed seat's durable row keeps before its raw evidence can be pruned.
 
-    Codes come from producers or structural status, never error-text matching; the cause is the
-    producer's own words (redacted and bounded), never an invented sentence. Existing typed facts
-    win; a seat that answered, or whose answer may still arrive, gains nothing.
+    Codes come from producers or structural status, never error-text matching; the cause is the producer's
+    own words (redacted and bounded), or the fact that its answer came back empty, never an invented
+    sentence. Existing typed facts win; a seat that answered, or whose answer may still arrive, gains nothing.
     """
     code, cause = str(row.get("failure_code") or ""), str(row.get("reported_cause") or "")
     status, state = str(row.get("status") or ""), str(row.get("operation_state") or "")
@@ -542,7 +627,7 @@ def review_failure_facts(row: Mapping[str, Any]) -> Dict[str, str]:
         "error": ("review_error", "Reviewer execution failed without an error message."),
         "not_dispatched": ("review_not_dispatched", "Reviewer was not dispatched."),
         "empty": ("review_empty_response", "Reviewer returned no answer."),
-        "parse_failure": ("review_parse_failure", "Reviewer response did not satisfy the output contract."),
+        "parse_failure": ("review_parse_failure", ""),  # its own words, or what of them could not be counted
         "partial": ("review_partial_response", "Reviewer response did not cover the required items."),
     }
     if status in defaults:
@@ -550,9 +635,15 @@ def review_failure_facts(row: Mapping[str, Any]) -> Dict[str, str]:
 
         fallback_code, explanation = defaults[status]
         code = code or fallback_code
-        words = str(row.get("error") or row.get("reason") or row.get("raw_text") or "").strip()
+        answers = row.get("answers") or (row.get("outcome") or {}).get("answers") or {}  # a late seat's stand in its outcome
+        uncounted = next((a for a in answers.values() if isinstance(a, dict) and a.get("error")), {})
+        said = row.get("raw_text") or unvoted_words(row.get("usage"))  # beside it ``reason`` only says no verdict was read
+        words = str(row.get("error") or uncounted.get("error") or (
+            said or "It returned an empty answer." if status == "parse_failure" else row.get("reason") or said)).strip()
+        if kept := uncounted.get("discarded"):
+            words = f"{words}: {kept[0].get('reason') or ''}"
         if not cause and words:
-            if status in {"parse_failure", "partial"}:
+            if status == "partial":
                 words = f"{explanation} {words}"
             cause = " ".join(run_failure_cause({"safeMessage": words}).split())
     return {"failure_code": code, "reported_cause": cause}
@@ -603,5 +694,6 @@ def review_failure_summary(row: Mapping[str, Any]) -> str:
     if isinstance(details, dict) and details:
         parts.append(json.dumps(details, ensure_ascii=False, sort_keys=True))
     elif not row.get("reported_cause"):
-        parts.append(str(row.get("error") or row.get("raw_text") or "No cause was recorded."))
+        parts.append(str(row.get("error") or row.get("raw_text") or unvoted_words(row.get("usage")) or (
+            "It returned an empty answer." if row.get("status") == "parse_failure" else "No cause was recorded.")))
     return str(redact_projection(" · ".join(parts)).value)

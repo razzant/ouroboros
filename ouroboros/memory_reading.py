@@ -148,7 +148,7 @@ def whole_positions(room: Mapping[str, Any], gone: Mapping[str, Iterable[str]]) 
     from ouroboros.memory_view_work import folded_work_rows
 
     short = {ident.removeprefix("bare:") for step in ("F2", "F7", "F7p") for ident in gone.get(step, ())}
-    work, _lines = folded_work_rows(room, gone)
+    work = folded_work_rows(room, gone)
     return [item["pos"] for item in room.get("lane1") or ()
             if item.get("program_source") != "late_result"
             and (item.get("immune") or (item["address"] not in short and item["address"] not in work))]
@@ -388,9 +388,9 @@ def _room_whole(snapshot: Any, gone: Mapping[str, Sequence[str]]) -> List[Mappin
 
 def _drawn_records(snapshot: Any, gone: Mapping[str, Sequence[str]]) -> List[str]:
     """Record ids the view drew whole: unsealed notes, retold sections and pages of the room, story records."""
-    shortened, counted_rooms = {*gone.get("F5", ()), *gone.get("F5l", ())}, set(gone.get("F3", ()))
+    shortened, counted_rooms = {*gone.get("F5", ()), *gone.get("F5l", ())} - {*gone.get("F5w", ())}, set(gone.get("F3", ()))
     # A start that draws its older pages as one count (F5a) still draws whole every entry it did not shorten: each
-    # selected account, each page and part outside F5 and F5l (``memory_view``'s story renderer).
+    # account, telling, page and part outside F5 and F5l (``memory_view``'s story renderer).
     # A retold record is whole only where the story's renderer prints its words (``memory_view_legacy.retold_record``):
     # a gap, and a section whose words the capture did not keep, stand as one pointer line and are not read.
     story = [r["id"] for r in snapshot.story if r.get("id") and r["id"] not in shortened
@@ -405,8 +405,8 @@ def _sent_gists(snapshot: Any, messages: Sequence[Any]) -> Dict[str, Dict[str, A
     a gist (a task's line, a work's line), stands whole in the request's host-built text, white space aside. A work
     drawn as a bare line, or whose gist was cut to its first sentence, is not among them; of several works with one
     and the same summary, none is unless the text holds a copy for each. Per work: the position of
-    its gist's row (a later row of the work is no part of what that gist tells) and, by room, the positions of my
-    replies the gist is established for (``memory_view_work.bind``)."""
+    its gist's row (a later row of the work is no part of what that gist tells), the attempt that finished with it
+    where recorded and, by room, the positions of my replies the gist is established for (``memory_view_work.bind``)."""
     from ouroboros.loop_messages import _extract_plain_text_from_content
 
     found: Dict[str, Dict[str, Any]] = {}
@@ -430,7 +430,8 @@ def _sent_gists(snapshot: Any, messages: Sequence[Any]) -> Dict[str, Dict[str, A
     # the request holds: a copy for each credits each, fewer credit none of them (which one it was is not known).
     drawn = {work: "«" + " ".join(str(entry["gist"].get("summary") or "").split()) + "»" for work, entry in found.items()}
     sharing = Counter(drawn.values())
-    return {work: {"pos": entry["gist"]["pos"], "replies": entry["replies"]} for work, entry in found.items()
+    return {work: {**{key: entry["gist"][key] for key in ("pos", "finish_attempt") if key in entry["gist"]},
+                   "replies": entry["replies"]} for work, entry in found.items()
             if isinstance(entry["gist"].get("pos"), int) and sent.count(drawn[work]) >= sharing[drawn[work]]}
 
 
@@ -501,8 +502,9 @@ def note_view(ctx: Any, usage: Optional[Dict[str, Any]] = None, messages: Option
                 level = (noted, tuple(sorted((step, tuple(ids)) for step, ids in gone.items())))
                 if not noted or getattr(ctx, "_gists_noted", None) != level:
                     for work, gist in _sent_gists(snapshot, messages or ()).items():
-                        kept = record["gists"].setdefault(work, {"pos": gist["pos"], "replies": {}})
-                        kept["pos"] = max(int(kept["pos"]), gist["pos"])
+                        kept = record["gists"].get(work)
+                        if kept is None or gist["pos"] >= int(kept["pos"]):  # the later gist, with its own attempt
+                            kept = record["gists"][work] = {**gist, "replies": kept["replies"] if kept else {}}
                         for room_id, positions in gist["replies"].items():
                             kept["replies"][room_id] = sorted({*kept["replies"].get(room_id, ()), *positions})
                     try:
@@ -579,9 +581,12 @@ def stamp(record: Mapping[str, Any]) -> Dict[str, Any]:
 
 def finish_stamp(usage: Mapping[str, Any]) -> Dict[str, Any]:
     """The stamp a finish carries: the work's own, else an explicit empty one (a work under this rule that recorded
-    nothing counts nothing; only a finish written before the rule has no stamp)."""
+    nothing counts nothing; only a finish written before the rule has no stamp), with the messages of my human's that it
+    named as settled (``delivery_facts.settled``)."""
+    from ouroboros.delivery_facts import SETTLED
+
     kept = usage.get(STAMP)
-    return dict(kept) if isinstance(kept, Mapping) else dict(NOTHING)
+    return {**(kept if isinstance(kept, Mapping) else NOTHING), **({"told": usage[SETTLED]} if usage.get(SETTLED) else {})}
 
 
 # --- consideration --------------------------------------------------------------------------------

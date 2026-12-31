@@ -179,14 +179,16 @@ def test_nested_roots_count_once_in_their_own_place_and_siblings_land_in_the_rem
     worktrees = data / "copies"  # a configured root inside the data folder
     _write(worktrees / "wt1" / "w.bin", 19)
     _write(data / "logs" / "l.log", 23)
+    _write(data / "opened_files" / "r.docx-0123456789ab" / "r.docx", 29)
     record = _count(data, get_subagent_worktree_root=str(worktrees))
     sizes = {row["id"]: row["logical_bytes"] for row in record["places"]}
+    assert sizes["opened_files"] == 29
     assert sizes["work_folders"] == 11
     assert sizes["memory_skills"] == 13
     assert sizes["app_state"] == 2 + 17, "state minus the roots other places own"
     assert sizes["working_copies"] == 19
     assert sizes["data_other"] == 23, "the data folder minus every root above"
-    assert record["logical_bytes"] == sum(sizes.values()) == 11 + 13 + 2 + 17 + 19 + 23
+    assert record["logical_bytes"] == sum(sizes.values()) == 11 + 13 + 2 + 17 + 19 + 23 + 29
     assert [part["name"] for part in _row(record, "data_other")["parts"]] == ["logs"]
     assert [part["name"] for part in _row(record, "memory_skills")["parts"]] == ["state/skills/s"]
 
@@ -251,6 +253,21 @@ def test_a_root_that_cannot_be_listed_is_unknown_never_zero(tmp_path, walk):
     finally:
         root.chmod(stat.S_IRWXU)
     assert (row["present"], row["bytes"], row["unreadable"]) == (True, None, 1)
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs a folder this user cannot list")
+def test_opened_files_behind_a_closed_door_have_no_row_and_the_page_still_opens(tmp_path):
+    """The place may be a link to where this program may not go: that costs its row, never the Storage answer."""
+    data, elsewhere = tmp_path / "data", tmp_path / "elsewhere"
+    _write(elsewhere / "copies" / "r.docx-0123456789ab" / "r.docx", 29)
+    data.mkdir()
+    (data / "opened_files").symlink_to(elsewhere / "copies", target_is_directory=True)
+    assert StorageCounter().projection(data)["opened_files"] is True
+    elsewhere.chmod(0)
+    try:
+        assert StorageCounter().projection(data)["opened_files"] is False
+    finally:
+        elsewhere.chmod(stat.S_IRWXU)
 
 
 def test_a_folder_vanishing_mid_walk_counts_as_empty(tmp_path, monkeypatch, walk):
@@ -554,7 +571,7 @@ def test_get_projection_is_passive_and_fresh_free_space_is_read_each_time(tmp_pa
     for projection in projections:
         assert projection == {"counting": None, "error": None, "volume": projection["volume"], "retention_days": projection["retention_days"],
                               "count": None, "free": projection["free"], "removers": projection["removers"],
-                              "write_amplification": None, "attempt": None}
+                              "opened_files": False, "write_amplification": None, "attempt": None}
         assert projection["removers"]["app_state"][0] == {"id": "runtime_retirement", "state": "never", "at": None}
         assert projection["free"]["state"] == "idle"
         assert isinstance(projection["volume"]["free_bytes"], int) and isinstance(projection["retention_days"], int)
@@ -1040,7 +1057,7 @@ def test_mounted_storage_routes_read_passively_until_the_owner_measures(tmp_path
             assert body["count"] is None and body["counting"] is None and body["error"] is None
             assert body["attempt"] is None
             assert set(body) == {"count", "counting", "error", "attempt", "volume", "retention_days", "free",
-                                 "removers", "write_amplification"}
+                                 "removers", "opened_files", "write_amplification"}
             assert body["free"]["state"] == "idle"
         assert listings == [], "a GET must not walk the data folder"
 
@@ -1115,7 +1132,7 @@ def test_a_storage_press_waits_for_its_owner_off_the_event_loop(tmp_path, monkey
         assert response.status_code == 202
         answer = response.json()
         assert set(answer) == {"count", "counting", "error", "attempt", "volume", "retention_days", "free", "removers",
-                               "write_amplification", *extra}
+                               "opened_files", "write_amplification", *extra}
         assert {key: answer[key] for key in extra} == extra
 
     def settle():

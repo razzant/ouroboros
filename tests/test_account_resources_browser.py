@@ -174,7 +174,7 @@ def test_confirm_reset_failed_readback_and_read_only_refresh(resources_ui):
     reset = row.locator('[data-resource-reset="opaque-grant"]')
     reset.focus()
     reset.click()
-    dialog = page.get_by_role("dialog")
+    dialog = page.locator('[role="dialog"]:not(#place-window):visible')
     expect(dialog).to_have_count(1)
     expect(dialog).to_contain_text("Restores the five-hour and weekly included limits")
     passive_read(page)  # Trigger replaced while the shared dialog owns focus.
@@ -222,7 +222,7 @@ def test_timeout_before_receipt_survives_session_storage_loss_and_recovers_same_
     row.locator("[data-resources]").click()
     ui["reset_replies"].append("timeout")
     row.locator('[data-resource-reset="opaque-refill"]').click()
-    expect(page.get_by_role("dialog")).to_contain_text("session window only. Weekly limits still apply")
+    expect(page.locator('[role="dialog"]:not(#place-window):visible')).to_contain_text("session window only. Weekly limits still apply")
     page.locator("[data-confirm-ok]").click()
     expect(row).to_contain_text("Reset outcome is unconfirmed")
     original = ui["reset_calls"][0]
@@ -289,7 +289,7 @@ def test_non_loopback_reset_keeps_original_request_after_reload(resources_ui, sc
     row.locator("[data-resources]").click()
     ui["reset_replies"].append("timeout")
     row.locator(f'[data-resource-reset="{offer_id}"]').click()
-    expect(page.get_by_role("dialog")).to_have_count(1)
+    expect(page.locator('[role="dialog"]:not(#place-window):visible')).to_have_count(1)
     page.locator("[data-confirm-ok]").click()
     expect(row).to_contain_text("Reset outcome is unconfirmed")
     assert len(ui["reset_calls"]) == 1
@@ -306,7 +306,7 @@ def test_non_loopback_reset_keeps_original_request_after_reload(resources_ui, sc
     row.locator("[data-recover-reset]").click()
     expect(row).to_contain_text("No reset available")
     assert ui["reset_calls"] == [original, original]
-    expect(page.get_by_role("dialog")).to_have_count(0)
+    expect(page.locator('[role="dialog"]:not(#place-window):visible')).to_have_count(0)
     frame_section(row.locator(".account-resource-panel"))
     capture(page, f"resources-{scheme}-{offer_id}-same-request-recovered")
 
@@ -325,7 +325,7 @@ def test_deliberate_refill_no_effect_keeps_lost_first_request_after_client_reope
     refill = row.locator('[data-resource-reset="opaque-refill"]')
     expect(refill).to_have_text("Refill session again")
     refill.click()
-    dialog = page.get_by_role("dialog")
+    dialog = page.locator('[role="dialog"]:not(#place-window):visible')
     expect(dialog).to_have_count(1)
     expect(dialog).to_contain_text("Refill session again for Personal default?")
     expect(dialog).to_contain_text("separate request and may use an additional reset")
@@ -360,7 +360,7 @@ def test_deliberate_refill_no_effect_keeps_lost_first_request_after_client_reope
     expect(row).to_contain_text("does not confirm that this request applied it")
     expect(recover).to_be_focused()
     assert ui["reset_calls"][2] == original
-    expect(page.get_by_role("dialog")).to_have_count(0)
+    expect(page.locator('[role="dialog"]:not(#place-window):visible')).to_have_count(0)
     ui["reset_replies"].append({**recovered, "outcome": "already_redeemed"})
     recover.click()
     expect(row).to_contain_text("Reset applied")
@@ -1253,6 +1253,10 @@ def more_ui(request, monkeypatch):
     page.route("**/*", lambda r: r.fallback() if urlparse(r.request.url).netloc == origin else r.abort())
     page.add_init_script("localStorage.setItem('ouroboros.theme', 'light')")
     page.add_init_script(SETTINGS_WRITES)
+    # These tests size the app so that the list of accounts is so many pixels high: the air above and below the window of
+    # Settings is taken away, and the window's box is the app's.
+    page.add_init_script("""document.addEventListener('DOMContentLoaded', () => {
+        document.head.append(Object.assign(document.createElement('style'), { textContent: ':root { --place-air: 0px !important; }' })); });""")
     ui["fixture"]["status"]["resources"][15]["resets"]["value"] = []
     budgets(ui, 0)
     return page, ui
@@ -1814,6 +1818,7 @@ def test_more_press_survives_sign_in_reorder_to_first(more_ui):
     from playwright.sync_api import expect
 
     page, ui = more_ui
+    page.set_viewport_size({"width": 1100, "height": 900})  # the first row's natural place lies well above the press
     level = show_more_page(page, ui)
     selector = row(16) + " [data-resources]"
     more = page.locator(selector)
@@ -2251,7 +2256,7 @@ def test_add_account_form_grows_into_view_below_the_fold(more_ui):
     assert_at(add, point)
     assert level.evaluate("b => b.scrollTop") == 0 and level.bounding_box()["height"] > 300
     page.mouse.click(*point)
-    dialog = page.get_by_role("dialog")
+    dialog = page.locator('[role="dialog"]:not(#place-window):visible')
     dialog.get_by_role("textbox").fill("fixture-account")
     dialog.locator("[data-confirm-ok]").click()
     card = page.locator(LOGIN_CARD)

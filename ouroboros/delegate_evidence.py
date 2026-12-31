@@ -12,7 +12,7 @@ with the module that owns the rows.
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Mapping, Optional
 
 log = logging.getLogger(__name__)
 
@@ -55,7 +55,18 @@ def record_start_blocked(ctx: Any, task_id: str, reason: str) -> None:
         log.debug("start-blocked row failed", exc_info=True)
 
 
-def task_execution_evidence(drive_root: Any, task_id: str, *, report_store_failure: bool = False) -> Dict[str, Any]:
+def _booked_costs(drive_root: Any, runs: Dict[str, Any]) -> Dict[str, Any]:
+    """The ledger row's cost of each booked run here (``stated_session_costs``); no key without a row."""
+    from ouroboros.delegate_custody_usage import stated_session_costs
+    from ouroboros.execution_domain import is_peer_ref
+
+    return stated_session_costs(drive_root, [
+        entry for entry in runs.values()
+        if entry.settled and entry.ledger_recorded and not entry.review_owned and not is_peer_ref(entry.engine_ref)])
+
+
+def task_execution_evidence(drive_root: Any, task_id: str, *, report_store_failure: bool = False,
+                            kept_cost: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
     """Aggregate ONE task's delegated-run facts from its custody rows (indexed reads).
 
     The completion-seam reconciliation reads this: `executor_route` is a DISPATCH
@@ -70,6 +81,10 @@ def task_execution_evidence(drive_root: Any, task_id: str, *, report_store_failu
     model, its applied access nor its failure state is evidence here (issue #1006).
     The task-scoped facts without a run (the nudge stamp, a refused attempt) are the
     task's ``custody_marks`` row, kept by the same reducer transaction.
+
+    ``kept_cost`` (``session_cost_correction.refreshed_evidence``) answers for the money instead, for a
+    refresh that owes none: no ledger is opened, and custody's copy of a settlement, which a
+    correction never rewrites, is not used either. An empty one states no cost, as its result does.
     """
     from ouroboros import delegate_custody as custody
     from ouroboros.delegate_custody_current import marks, runs as current_runs
@@ -99,6 +114,8 @@ def task_execution_evidence(drive_root: Any, task_id: str, *, report_store_failu
     nudge_recorded = bool(mark.get("nanny_nudge"))
     start_attempted = bool(mark.get("start_attempted"))
     partial_work_order_seen = False
+    booked = _booked_costs(drive_root, runs) if kept_cost is None else {}
+    cost_unread = any(cost.get("cost_unread") for cost in booked.values())
     for run_id, entry in runs.items():
         if entry.review_owned:
             continue
@@ -128,6 +145,13 @@ def task_execution_evidence(drive_root: Any, task_id: str, *, report_store_failu
         if is_peer_ref(entry.engine_ref):
             # Paid and booked on the receiving Ouroboros, never an undisclosed sender subscription charge.
             pass
+        elif run_id in booked:  # the ledger's row, corrected or not; an unread one is unknown, never custody's copy
+            row = booked[run_id]
+            if row["cost_usd"] is not None:
+                cost_known = True
+                cost_total += row["cost_usd"]
+                cost_estimated = cost_estimated or row["cost_estimated"]
+            cost_partial = cost_partial or row["cost_usd"] is None or row["cost_partial"]
         elif entry.spend_disclosed and entry.cost_usd is not None:
             cost_known = True
             cost_total += float(entry.cost_usd)
@@ -191,6 +215,15 @@ def task_execution_evidence(drive_root: Any, task_id: str, *, report_store_failu
             raise
         initial, obligations = {"state": "unknown"}, {"status": "unknown"}
         evidence_read_failed = True
+    if kept_cost is None:
+        # The settlement row's own estimated/final distinction, carried instead of
+        # dropped: an estimated sum must never render as an exact receipt.
+        cost = {"subscription_cost_usd": round(cost_total, 6) if (settled and cost_known) else None,
+                "subscription_cost_estimated": bool(settled and cost_known and cost_estimated),
+                "subscription_cost_partial": bool(settled and cost_partial),
+                **({"subscription_cost_unread": True} if cost_unread else {})}
+    else:
+        cost = dict(kept_cost)
     return {
         # A settled row whose started row fell out of the log is still a run that ran.
         "delegated_runs_started": len(started | settled),
@@ -224,11 +257,7 @@ def task_execution_evidence(drive_root: Any, task_id: str, *, report_store_failu
         # requested), started or not. The seam reads it so a nanny the
         # substrate refused is never disclosed as having ignored the nudge.
         "delegate_start_attempted": start_attempted or bool(started | settled),
-        "subscription_cost_usd": round(cost_total, 6) if (settled and cost_known) else None,
-        # The settlement row's own estimated/final distinction, carried instead of
-        # dropped: an estimated sum must never render as an exact receipt.
-        "subscription_cost_estimated": bool(settled and cost_known and cost_estimated),
-        "subscription_cost_partial": bool(settled and cost_partial),
+        **cost,
         "harness_models": models,
         # Additive (D29 projection): the access the engine actually served,
         # from SETTLED rows only. Empty list = no receipt disclosed it.

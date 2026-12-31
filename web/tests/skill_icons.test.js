@@ -103,7 +103,7 @@ function handDrawnFaults(sources) {
 function unnamedGlyphs(sources) {
     const missing = [];
     for (const path of Object.keys(MOVED).concat(['modules/page_icons.js', 'modules/chat.js', 'modules/costs.js',
-        'modules/dashboard.js', 'modules/extensions.js', 'modules/settings_home.js', 'modules/update_status.js', 'modules/peer_intro.js'])) {
+        'modules/dashboard.js', 'modules/extensions_sheet.js', 'modules/settings_home.js', 'modules/update_status.js', 'modules/peer_intro.js'])) {
         const source = sources(path);
         for (const [, args] of source.matchAll(/fluentIcon\(([^()]*)\)/g)) {
             const [first, ...rest] = args.split(',');  // the name (or a choice of names), the size, the style
@@ -235,9 +235,6 @@ test('the disclosure caret and the select arrow are projected from the set, offl
 // Beyond the modules above, three exact ways the shell drew an ordinary control by hand, anywhere in web/: a caret typed
 // into a CSS `content`, a caret drawn as two 1.5px borders turned, and a typed •••, ↻ or ▤ standing as a control's
 // mark. It is a pinpoint, not a site-wide ban on svg: a new private glyph of another shape is out of its reach.
-const NOT_YET = [  // neighbours' carets still drawn by borders, each named by its rule
-    ['room_work.css', '.rw-caret:not([data-more])::before'],  // C-2: the pill's caret
-];
 function siteFaults(read, names) {
     const faults = [];
     for (const name of names) {
@@ -245,8 +242,7 @@ function siteFaults(read, names) {
         for (const [found] of source.matchAll(/content:\s*['"](?:\\25B8|\\25BE|\\203A|▸|▾|›)['"]/g)) faults.push(`${name}: typed caret ${found}`);
         for (const [, selector, body] of source.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
             const rule = selector.trim().split('\n').at(-1).trim();
-            if (/border-right:\s*1\.5px solid/.test(body) && /border-bottom:\s*1\.5px solid/.test(body) && /rotate\(/.test(body)
-                && !NOT_YET.some(([file, kept]) => file === name && kept === rule)) faults.push(`${name}: bordered caret ${rule}`);
+            if (/border-right:\s*1\.5px solid/.test(body) && /border-bottom:\s*1\.5px solid/.test(body) && /rotate\(/.test(body)) faults.push(`${name}: bordered caret ${rule}`);
         }
         for (const [found] of source.matchAll(/>(?:•••|↻|▤)</g)) faults.push(`${name}: typed mark ${found}`);
     }

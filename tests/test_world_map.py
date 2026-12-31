@@ -178,7 +178,8 @@ def test_delegate_start_discloses_that_a_run_sees_no_owner_sessions():
     from ouroboros.tools.delegate import get_tools
 
     schema = next(entry.schema for entry in get_tools() if entry.name == "delegate_start")
-    assert "Engine-scoped runs may not see owner sessions or relay to them." in schema["description"]
+    assert ("may have a home of its own and then neither sees nor reaches the chats that my human has open in that agent's app"
+            in schema["description"])
 
 
 def test_write_tools_redirect_the_map_to_update_world():

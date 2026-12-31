@@ -172,22 +172,25 @@ async def api_engine_connection_ssh_hosts(_request: Request) -> JSONResponse:
 def _remote_impact(target: str, *, engine: bool = False) -> Dict[str, Any]:
     """The report every code-changing door says in Main, for a dialog before it is confirmed: ``supported`` when the
     target tree knows connected computers (nothing changes for them), else the report's lines. An unresolvable or
-    absent target is not known to support them. ``engine``, asked only by Restore's dialog (Update and Replace say the
-    engine from their own preflight and pay no second handshake), adds the same target's effect on this computer's
-    own engine (``update_impact.engine_impact``), computed apart from that report: ``supported`` and ``lines`` speak
-    of connected computers alone, and a target that knows them all skips the report
-    (``store_switch._prepare_remote_switch``). A named target that does not resolve is said there as such."""
+    absent target is not known to support them. ``records`` is what that tree cannot read of this install's saved calls
+    (``update_impact.records_impact``), for a door that lands on it exactly: Restore and Replace. ``engine``, asked only by
+    Restore's dialog (Update and Replace say the engine from their own preflight and pay no second handshake), adds the same
+    target's effect on this computer's own engine (``update_impact.engine_impact``). Both are computed apart from that
+    report: ``supported`` and ``lines`` speak of connected computers alone, and a target that knows them all skips the
+    report (``store_switch._prepare_remote_switch``). A named target that does not resolve is said there as such."""
     from ouroboros import config, remote_engines
-    from ouroboros.update_impact import engine_impact
+    from ouroboros.git_observation import local_git_objects
+    from ouroboros.update_impact import engine_impact, records_impact
     from supervisor.git_ops import git_capture
 
     sha = unresolved = ""
     if target:
-        rc, out, error = git_capture(["git", "rev-parse", "--verify", f"{target}^{{commit}}"])
+        with local_git_objects(enabled=engine):  # Only Restore asks for this computer's engine.
+            rc, out, error = git_capture(["git", "rev-parse", "--verify", f"{target}^{{commit}}"])
         sha = out.strip() if rc == 0 else ""
         unresolved = "" if sha else f"{target} did not resolve to a commit: {error.strip() or f'git exited {rc}'}"
     lines = remote_engines.downgrade_report(remote_engines.target_kinds(config.REPO_DIR, sha) if sha else None)["lines"]
-    answer = {"target": sha, "supported": not lines, "lines": lines}
+    answer = {"target": sha, "supported": not lines, "lines": lines, "records": records_impact(config.REPO_DIR, sha)}
     return {**answer, "engine": engine_impact(config.REPO_DIR, sha, unresolved=unresolved)} if engine else answer
 
 
@@ -205,17 +208,14 @@ TEST_SECONDS = 120
 
 def test_session(name: str, harness: str, *, store: str = "", principal: str = "",
                  wait_sec: float = TEST_SECONDS + 30) -> Dict[str, Any]:
-    """Add engine's "Run a test session": one tiny read-only session of ``harness`` on that engine through the
-    ordinary remote start (its engine must keep a deadline; the owner's trust is this request's own, bound to the
-    ``store`` and ``principal`` its check proved: another identity refuses, ``remote_engines.admit_new_work``), a short
-    deadline, then its answer or why there is none. It spends that account's quota, recorded like any start's. No
-    queue task is made: it is its own non-task operation named by its invocation, and its start intent, phases,
-    binding and settlement are the installation's own custody, where the orphan sweep reads, settles and, after Panic,
-    stops its run; only its one-file copy lives apart (``state/remote_engines/<name>/test-session``). A start whose
-    answer is lost stays pending, watched on its store; one accepted whose end is not read here stays an open run
-    there, read, settled and, after Panic, stopped by that sweep; its permission ends only once its end is known. Its
-    one-file copy goes here; a claimed start's proven refusal leaves its permission and staged copy to ordinary
-    maintenance. ``host_copy`` names a confirmed removal or where a copy may remain."""
+    """Run one short, read-only session and return its answer or why there is none. The ordinary remote start
+    requires a deadline and spends and records quota. Trust covers only this request and the checked ``store``
+    and ``principal`` (``remote_engines.admit_new_work``). The invocation owns the operation without a queue task.
+    Only its one-file copy lives apart (``state/remote_engines/<name>/test-session``). This installation keeps the
+    intent, phases, binding and settlement: the orphan sweep watches unanswered starts on their store, settles open
+    runs and stops them after Panic. Permission lasts until the end is known. A proved refusal of a claimed start
+    leaves permission and copy to maintenance. ``host_copy`` names a confirmed removal or where a copy may remain."""
+    import os
     import pathlib
     import shutil
     import subprocess
@@ -227,8 +227,10 @@ def test_session(name: str, harness: str, *, store: str = "", principal: str = "
     from ouroboros.delegate_custody import TERMINAL_STATES  # the engine's own terminal words
     from ouroboros.delegate_engine_claims import armed, start_claim_policy
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.git_selection import without_repository_overrides
     from ouroboros.owner_pause import OwnerPauseRefused, run_operation
     from ouroboros.usage_accounting import UsageScope, usage_scope
+    from ouroboros.workspace_admission import package_git_env
 
     invocation = f"test-{uuid.uuid4().hex[:12]}"
     data = pathlib.Path(config.DATA_DIR)  # the installation's one custody root: intent, phases, binding, settlement
@@ -238,10 +240,11 @@ def test_session(name: str, harness: str, *, store: str = "", principal: str = "
     try:
         copy.mkdir(parents=True, exist_ok=True)
         (copy / "README.md").write_text("Ouroboros connection test.\n", encoding="utf-8")
+        env = package_git_env(copy, without_repository_overrides(os.environ))  # this copy's repository, no inherited one
         for argv in (["git", "init", "-q"], ["git", "add", "-A"],
                      ["git", "-c", "user.name=Ouroboros", "-c", "user.email=ouroboros@localhost", "commit", "-q",
                       "-m", "Connection test"]):
-            subprocess.run(argv, cwd=copy, check=True, capture_output=True, timeout=30)
+            subprocess.run(argv, cwd=copy, env=env, check=True, capture_output=True, timeout=30)
         client = remote_engines.gateway(name, new_work=False)
     except (OSError, subprocess.SubprocessError) as exc:
         shutil.rmtree(copy, ignore_errors=True)
@@ -894,7 +897,8 @@ def _catalog(name: str) -> Dict[str, Any]:
             identifier = str((source or {}).get("id") or "")
             if not identifier:
                 continue
-            tier_fields = {}
+            # An explicitly empty list is that source's own word on tiers, whether or not it keeps account catalogs.
+            tier_fields = {"processingPreferences": []} if store and source.get("processingPreferences") == [] else {}
             try:
                 if account_view and source.get("accountCatalog") is True:
                     answer = client.list_source_models(identifier, view="accounts")
@@ -938,7 +942,8 @@ def _roster(client: Any) -> Dict[str, Any]:
     ``accounts_state`` ``ok`` with the rows, or ``unread`` with the engine's code, never an empty list for unread.
     A row carries ``location_refused`` only where that engine types Google's refusal of a signed-in Antigravity account
     where it runs on a status it does not call ``stale`` (Claudexor #793, the reader the browser applies to its own
-    rows); its words stay with that engine."""
+    rows); its words stay with that engine. ``credential_kind`` rides only where that engine names one: a model source
+    admits no other kind than its managed sign-in, a session takes any."""
     from ouroboros.gateway.claudexor_passive import roster_error
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
@@ -960,6 +965,7 @@ def _roster(client: Any) -> Dict[str, Any]:
                          "enabled": profile.get("enabled") is not False,
                          "verification": str(status.get("verification") or "unknown"),
                          "availability": str(status.get("availability") or "unknown"),
+                         **({"credential_kind": kind} if (kind := str(profile.get("credential_kind") or "")) else {}),
                          **({"location_refused": True} if refused else {})})
     return {"accounts_state": "ok", "accounts": accounts}
 

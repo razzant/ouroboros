@@ -41,6 +41,14 @@ asks) sends one UTF-8 JSON line per TCP connection and gets one line back:
   Upload copies share task-source retention and packing, with no per-upload cleanup: at most
   20 MiB of distinct source bytes are added per question; identical digest names are reused.
 
+A task-owned stdio server on the service host can also get a separate ``OUROBOROS_MCP_STEP_STOP`` /
+``_TOKEN``; neither these variables nor its call metadata travel to managed work containers. That
+token only answers ``{"action": "step_stop", "token": T, "call": C}``. ``C`` comes from the
+current ``tools/call`` request's ``_meta['ouroboros/stepStop']``. This checks the original task's
+immediate Stop, never caller-supplied identity. The callback closes with the exact call. A server
+without browser policy receives no browser address/token; a Stop token cannot ask browser policy,
+arm a browser, or read files even when the same listener serves both contracts.
+
 Every decision reads the session's bound ToolContext with the actor facts
 ``tools/browser_session.py`` passes for its own route (restricted profile, effective mode);
 no predicate is copied here or into JavaScript. The client treats anything but the
@@ -60,6 +68,7 @@ before page actions, here over portable loopback TCP and without its tool table 
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import errno
 import hmac
@@ -83,7 +92,11 @@ log = logging.getLogger(__name__)
 
 ADDRESS_ENV = "OUROBOROS_BROWSER_GUARD"
 TOKEN_ENV = "OUROBOROS_BROWSER_GUARD_TOKEN"
-GUARD_ENV_NAMES = frozenset({ADDRESS_ENV, TOKEN_ENV})  # host-owned: a saved server config may not set them
+STOP_ADDRESS_ENV = "OUROBOROS_MCP_STEP_STOP"
+STOP_TOKEN_ENV = "OUROBOROS_MCP_STEP_STOP_TOKEN"
+STOP_META_KEY = "ouroboros/stepStop"
+STOP_ENV_NAMES = frozenset({STOP_ADDRESS_ENV, STOP_TOKEN_ENV})
+GUARD_ENV_NAMES = frozenset({ADDRESS_ENV, TOKEN_ENV}) | STOP_ENV_NAMES
 _CLOSED = "BROWSER_SESSION_CLOSED: the task's MCP session is closing"
 _FULL = "BROWSER_POLICY_UNAVAILABLE: too many browser-policy questions are already waiting"
 _INTAKE = "BROWSER_FILE_INTAKE_BLOCKED"
@@ -92,12 +105,20 @@ FILE_INTAKE_BYTES = 20 * 1024 * 1024  # their bytes together, held in memory unt
 _SELECTORS = ("root", "bucket", "skill_name")  # read_file's own optional target selectors, passed as it passes them
 
 
+def refuse_reserved_env(env: Dict[str, str]) -> None:
+    """The host's callback names are never a server's settings: one rule for the loader and the import preview."""
+    if reserved := sorted(key for key in env if key.upper() in GUARD_ENV_NAMES):
+        raise ValueError("env names reserved for the host's browser guard or Stop callback: " + ", ".join(reserved))
+
+
 class BrowserGuard:
     """One session's loopback listener; ``closing()`` refuses, ``close()`` stops it."""
 
-    def __init__(self, ctx: Any) -> None:
+    def __init__(self, ctx: Any, *, browser_policy: bool = True, step_stop=None) -> None:
         self._ctx = ctx
-        self.token = secrets.token_hex(32)
+        self.token = secrets.token_hex(32) if browser_policy else ""
+        self.stop_token = secrets.token_hex(32) if step_stop is not None else ""
+        self._step_stop, self._step_call = step_stop, ""
         self.armed = False
         self._closing = threading.Event()  # every question is answered with a block
         self._stopped = threading.Event()  # no question is accepted any more
@@ -115,7 +136,28 @@ class BrowserGuard:
         self._thread.start()
 
     def environment(self) -> Dict[str, str]:
-        return {ADDRESS_ENV: self.address, TOKEN_ENV: self.token}
+        return {**({ADDRESS_ENV: self.address, TOKEN_ENV: self.token} if self.token else {}),
+                **({STOP_ADDRESS_ENV: self.address, STOP_TOKEN_ENV: self.stop_token} if self.stop_token else {})}
+
+    @contextlib.contextmanager
+    def bind_step_call(self):
+        """Only the current serialized tools/call can ask, even on a reused session."""
+        if not self.stop_token:
+            yield {}
+            return
+        self._step_call = call = secrets.token_hex(16)
+        try:
+            yield {STOP_META_KEY: call}
+        finally:
+            self._step_call = ""
+
+    def _step_block(self, call: Any) -> str:
+        if self._closing.is_set() or not self._step_call or call != self._step_call:
+            return "operation_already_returned"
+        reason = self._step_stop()
+        if not reason and (self._closing.is_set() or call != self._step_call):
+            return "operation_already_returned"
+        return reason
 
     def closing(self) -> None:
         """From now on every question is answered with a block (the session is ending)."""
@@ -189,7 +231,13 @@ class BrowserGuard:
     def _decide(self, facts: Dict[str, Any]) -> Dict[str, Any]:
         arming = facts.get("armed") is True
         token = facts.get("token")
-        if not isinstance(token, str) or not hmac.compare_digest(token.encode("utf-8"), self.token.encode("utf-8")):
+        if facts.get("action") == "step_stop":
+            if (self.stop_token and isinstance(token, str) and
+                    hmac.compare_digest(token.encode("utf-8"), self.stop_token.encode("utf-8"))):
+                return {"block": self._step_block(facts.get("call"))}
+            return {"block": "stop_unreadable"}
+        if (not self.token or not isinstance(token, str) or
+                not hmac.compare_digest(token.encode("utf-8"), self.token.encode("utf-8"))):
             reason = "BROWSER_POLICY_UNAVAILABLE: the question did not carry this session's guard token"
         elif self._closing.is_set():
             reason = _CLOSED

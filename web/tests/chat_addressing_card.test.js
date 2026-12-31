@@ -319,7 +319,7 @@ test('a failed steer keeps its own error row beside the folded count, and the te
         assert.deepEqual([row.headline, row.phase, row.receipt], ['1 tool call · 1 error', 'warn', false]);
         f.log({ type: 'task_done', status: 'failed', reason_code: 'tool_failure',
             outcome_axes: { execution: { status: 'failed' } } });
-        assert.equal(f.card().querySelector('[data-live-phase]').dataset.phase, 'error');
+        assert.equal(f.card().querySelector('[data-live-phase]').dataset.phase, 'cancelled');
     } finally { f.close(); }
 });
 
@@ -477,7 +477,7 @@ test('recorded narration stays visible beside complete addressing-only counts', 
     } finally { f.close(); }
 });
 
-for (const [status, phase] of [['completed', 'done'], ['failed', 'error']]) {
+for (const [status, phase] of [['completed', 'done'], ['failed', 'cancelled']]) {
     test(`late metrics update counts and cost on a finished ${status} block without moving its phase`, () => {
         const f = fixture();
         try {
@@ -508,8 +508,8 @@ test('a late tool start after the final adds no row and cannot reopen the block'
         for (const event of [{ type: 'tool_call_started', tool: 'read_file' },
             { type: 'task_metrics_event', tool_calls: 2, tool_errors: 0, tool_call_counts: { read_file: 2 } }]) {
             f.log(event);
-            assert.equal(f.rows().filter((n) => !n.classList.contains('done') && !n.classList.contains('error')).length, 1);
-            assert.equal(f.card().querySelector('[data-live-phase]').dataset.phase, 'error');
+            assert.equal(f.rows().filter((n) => !n.classList.contains('done') && !n.classList.contains('cancelled')).length, 1);
+            assert.equal(f.card().querySelector('[data-live-phase]').dataset.phase, 'cancelled');
             assert.equal(f.card().dataset.finished, '1');
             assert.match(f.meta(), /\$0\.75/);
         }

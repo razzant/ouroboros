@@ -45,12 +45,13 @@ def _run_root() -> pathlib.Path:
 
 def run_folder(name: str) -> pathlib.Path:
     """``name`` directly beneath the run's root, one folder for all its processes, declared for its release."""
+    from ouroboros.preflight_lanes import SHARED_BY_THE_RUN
     from ouroboros.test_environment import declare_scratch
 
     folder = _run_root() / name
     folder.mkdir(exist_ok=True)
     with contextlib.suppress(FileExistsError):  # a sibling worker declared it first
-        declare_scratch(folder, "process-temp", owner=f"shared test {name} of this run")
+        declare_scratch(folder, "process-temp", owner=f"{SHARED_BY_THE_RUN}{name} of this run")
     return folder
 
 

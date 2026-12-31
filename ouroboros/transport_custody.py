@@ -9,12 +9,9 @@ import contextlib
 import contextvars
 from dataclasses import dataclass
 import hashlib
-import ipaddress
 import json
 import logging
-import socket
 from typing import Any, Dict, Mapping
-from urllib.parse import urlsplit
 
 from ouroboros.openrouter_attribution import CONTEXT_COMPRESSION_OFF, is_public_openrouter_api
 from ouroboros.zai_chat import captured_interrupted_batch_end, private_batch_diagnostic
@@ -88,6 +85,27 @@ def standard_retry_sink(sink):
         _STANDARD_RETRY_SINK.reset(token)
 
 
+# The tier repair a refused, unsent Max was authorized for: the exact request (``processing_replacement_key``) it may go in.
+PROCESSING_REPLACEMENT: contextvars.ContextVar[tuple | None] = contextvars.ContextVar(
+    "claudexor_processing_replacement", default=None)
+
+
+def processing_replacement_key(target: dict, payload: dict, role: str) -> tuple:
+    account = payload["account"]
+    return (target.get("connection") or "", payload["source"], payload["model"], role,
+            account["mode"], account.get("profileId"), target.get("processing_preference"))
+
+
+@contextlib.contextmanager
+def replacing_processing_repair(key: tuple | None):
+    """An unsent Max's authorized tier repair may go in its own Low replacement, not a later retry or role."""
+    token = PROCESSING_REPLACEMENT.set(key)
+    try:
+        yield
+    finally:
+        PROCESSING_REPLACEMENT.reset(token)
+
+
 def _http_answer(response: Any) -> bool | None:
     """Whether ``response`` is a real HTTP answer (an SDK's ``httpx`` or a lane's ``requests`` response with a valid
     status); None when it is no such response at all: a ``status_code`` without a response is not one."""
@@ -106,7 +124,7 @@ def http_response_on_chain(error: Any) -> bool:
         seen.add(id(error))
         if (answer := _http_answer(getattr(error, "response", None))) is not None:
             return answer
-        error = transport_exception_cause(error)
+        error = error.__cause__
     return False
 
 
@@ -121,7 +139,7 @@ def answer_on_chain(error: Any) -> bool:
         seen.add(id(current))
         if getattr(current, "provider_response_received", False) is True:
             return True
-        current = transport_exception_cause(current)
+        current = current.__cause__
     return http_response_on_chain(error) or stream_incomplete_on_chain(error)
 
 
@@ -211,40 +229,17 @@ def is_processing_refusal(error: Any) -> bool:
     return isinstance(error, ProcessingNotStarted) or getattr(error, "processing_refusal_conflict", False)
 
 
-def is_loopback_base_url(base_url: Any) -> bool:
-    """True when the configured route targets this very host.
+# The httpx errors raised before any request byte can leave. ProxyError is tunnel establishment (CONNECT/SOCKS)
+# failing before any provider request exists: pre-dispatch by construction, like connects.
+CONNECT_PHASE = ("ConnectError", "ConnectTimeout", "PoolTimeout", "ProxyError")
 
-    A loopback OPENAI_COMPATIBLE_BASE_URL (the documented Ollama / LM Studio /
-    vLLM setups) is a LOCAL server even though its provider name is not
-    "local": its connect failure means that server is down, not that the
-    network egress is — so such routes must never classify as a remote
-    transport outage worth waiting out. Loopback is
-    the whole class: ``localhost`` by name (one trailing dot tolerated, as the
-    resolver does), every 127.0.0.0/8 address in every form ``inet_aton``
-    accepts — the dotted quad, the ``127.1`` / ``127.0.1`` shorthands, decimal
-    ``2130706433``, hex ``0x7f000001``, octal ``0177.0.0.1`` — ``::1`` and the
-    IPv4-mapped IPv6 form; any other name stays remote.
-    """
-    text = str(base_url or "").strip()
-    if not text:
-        return False
+
+def _connect_phase_types() -> tuple:
     try:
-        host = (urlsplit(text).hostname or "").lower()  # IPv6 brackets already stripped
-    except ValueError:
-        return False
-    host = host.removesuffix(".")
-    if host == "localhost":
-        return True
-    try:
-        address = ipaddress.ip_address(host)  # exact dotted quad, IPv6, IPv4-mapped
-    except ValueError:
-        try:
-            # The OS accepts every inet_aton spelling for a local server's URL; so must the class.
-            address = ipaddress.IPv4Address(socket.inet_aton(host))
-        except (OSError, ValueError):
-            return False
-    mapped = getattr(address, "ipv4_mapped", None)
-    return bool(address.is_loopback or (mapped is not None and mapped.is_loopback))
+        import httpx
+    except Exception:  # pragma: no cover - httpx ships with the runtime
+        return ()
+    return tuple(getattr(httpx, name) for name in CONNECT_PHASE)
 
 
 def is_pre_dispatch_transport_failure(exc: BaseException) -> bool:
@@ -253,16 +248,7 @@ def is_pre_dispatch_transport_failure(exc: BaseException) -> bool:
         return False
     if isinstance(exc, ProviderNotDispatched):
         return True
-    try:
-        import httpx
-
-        # ProxyError is tunnel establishment (CONNECT/SOCKS) failing before any
-        # provider request exists — pre-dispatch by construction, like connects.
-        safe_types = (
-            httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout,
-            httpx.ProxyError,
-        )
-    except Exception:  # pragma: no cover - httpx ships with the runtime
+    if not (safe_types := _connect_phase_types()):  # pragma: no cover - httpx ships with the runtime
         return False
     seen: set[int] = set()
     current: BaseException | None = exc
@@ -308,20 +294,6 @@ def is_pre_dispatch_transport_failure(exc: BaseException) -> bool:
     return False
 
 
-def transport_exception_cause(error: BaseException) -> Any:
-    """Explicit causes, plus asyncio's same-cancellation wrapper on Python 3.10.
-
-    Task boundaries can replace CancelledError while retaining the original as
-    another CancelledError in __context__. Only this typed chain belongs to the
-    same cancellation; ordinary implicit fallback exceptions remain unrelated.
-    """
-    import asyncio
-    cause = error.__cause__
-    if cause is None and isinstance(error, asyncio.CancelledError) and isinstance(error.__context__, asyncio.CancelledError):
-        cause = error.__context__
-    return cause
-
-
 def _capture_on_chain(error: BaseException) -> Any:
     """Read the explicit chain, never the contextvar's possibly unrelated last capture."""
     seen: set = set()
@@ -329,7 +301,7 @@ def _capture_on_chain(error: BaseException) -> Any:
         if (capture := getattr(error, "physical_attempt_capture", None)) is not None:
             return capture
         seen.add(id(error))
-        error = transport_exception_cause(error)
+        error = error.__cause__
     return None
 
 
@@ -341,7 +313,23 @@ def stream_incomplete_on_chain(error: BaseException, *, exclude_rejected: bool =
         seen.add(id(current))
         if getattr(current, "stream_incomplete", False):
             return not (exclude_rejected and getattr(current, "stream_rejected", False))
-        current = transport_exception_cause(current)
+        current = current.__cause__
+    return False
+
+
+def connection_failed(error: BaseException | None) -> bool:
+    """Whether the explicit chain holds a connection's own failure: its words are the library's (a proxy that refused
+    the tunnel, the host's name), never the provider's."""
+    import httpx
+    import requests
+
+    seen: set[int] = set()
+    while isinstance(error, BaseException) and id(error) not in seen:
+        if isinstance(error, (httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError, httpx.ProxyError,
+                              requests.exceptions.ConnectionError, requests.exceptions.Timeout)):
+            return True
+        seen.add(id(error))
+        error = error.__cause__
     return False
 
 
@@ -389,6 +377,18 @@ def attempt_end_known(capture: Any, error: BaseException | None) -> bool:
     return capture.state == "settled" or (type(status) is int and status >= 400)
 
 
+def lost_answer_on_chain(error: BaseException) -> bool:
+    """A sent attempt with a cut stream or no known reply. A price alone cannot close a cut stream.
+
+    Callers handle typed provider errors first: a numeric error frame can also mark a stream incomplete.
+    """
+    capture = _capture_on_chain(error)
+    return (getattr(capture, "state", None) in {"dispatched", "settled", "unresolved"}
+            and not stream_rejected_on_chain(error) and outcome_unknown_on_chain(error)
+            and (stream_incomplete_on_chain(error)
+                 or not (attempt_end_known(capture, error) or http_response_on_chain(error))))
+
+
 _REFUSAL_STREAM_BINDING_CONFLICTS = ("generation_conflict", "generation_binding_error")
 
 
@@ -401,7 +401,7 @@ def returned_refusal_conflicts(capture: Any, body: Any, status: int | None) -> b
             or receipt.get("complete") is not True or receipt.get("model_output_received") is True
             or receipt.get("refusal_prior_work") or any(receipt.get(key) for key in _REFUSAL_STREAM_BINDING_CONFLICTS)):
         return True
-    return refusal_body_conflicts(body, status)
+    return refusal_body_conflicts(body, status, provider=getattr(capture, "provider", ""))
 
 
 def stream_refusal_pre_output(capture: Any, error: Any, *, verdict_body: Any = None) -> bool:
@@ -409,15 +409,15 @@ def stream_refusal_pre_output(capture: Any, error: Any, *, verdict_body: Any = N
     a verdict body without its routing receipt; the original frame and all earlier work reports stay intact."""
     from ouroboros._usage_response import refusal_body_conflicts
 
-    attempt_id = getattr(capture, "attempt_id", "")
+    attempt_id, provider = getattr(capture, "attempt_id", ""), getattr(capture, "provider", "")
     receipt = getattr(error, "stream_receipt", None)
     return bool(attempt_id and isinstance(receipt, dict) and receipt.get("attempt_id") == attempt_id
                 and receipt.get("model_output_received") is False and receipt.get("refusal_prior_work") is False
                 and not any(receipt.get(key) for key in _REFUSAL_STREAM_BINDING_CONFLICTS)
                 and not (getattr(error, "receiver_abandoned", False) or error.explicit_timeout or private_batch_diagnostic(error))
                 and not refusal_body_conflicts(error.body if verdict_body is None else verdict_body,
-                                               None if error.stream_rejected else error.status_code)
-                and not any(refusal_body_conflicts(report) for report in error.stream_prior_usage or ()))
+                                               None if error.stream_rejected else error.status_code, provider=provider)
+                and not any(refusal_body_conflicts(report, provider=provider) for report in error.stream_prior_usage or ()))
 
 
 def quiet_stream_verdict(capture: Any, error: BaseException | None) -> bool:
@@ -431,29 +431,29 @@ def quiet_stream_verdict(capture: Any, error: BaseException | None) -> bool:
                 and not (getattr(error, "receiver_abandoned", False) or getattr(error, "explicit_timeout", False)))
 
 
-def _requests_protocol_death(exc: BaseException) -> Any:
-    """The innermost typed death inside a requests body-disconnect wrapper, or None.
+def _requests_transport_cause(exc: BaseException) -> Any:
+    """The innermost typed transport failure inside a requests wrapper, or None.
 
-    Both of requests' wrappers for a socket that died mid-request count, because
-    the Anthropic-native lane's non-streaming ``requests.post`` reads the body
-    inside the call: the ``ConnectionError`` raised while the request is in
-    flight, and the ``ChunkedEncodingError`` ``Response.iter_content`` raises
-    when urllib3 signals a ``ProtocolError`` while the BODY is being read.
+    The Anthropic-native lane reads its body through requests, plain or streamed.
+    The wrapper is ``ConnectionError`` while the request is in flight and when the
+    body falls silent (``ReadTimeoutError``), and ``ChunkedEncodingError`` when
+    urllib3 signals a ``ProtocolError`` while the BODY is being read.
     ``ChunkedEncodingError`` does NOT subclass ``ConnectionError`` (its MRO goes
     straight to ``RequestException``), so it has to be named here; it can only
     carry a body-read failure, so include it in diagnostic cause reporting.
 
-    requests wraps the urllib3 ``ProtocolError`` (whose own args carry the
-    ``RemoteDisconnected``) as the wrapper's first argument, and urllib3 keeps a
-    wrapped failure as ``reason`` on ``MaxRetryError`` — none of it is on
-    ``__cause__``. The deepest match wins so the durable cause type is the most
-    specific fact (``RemoteDisconnected`` over ``ProtocolError``). A
+    requests keeps the urllib3 error as the wrapper's first argument, urllib3
+    keeps the socket's own error in the args of its ``ProtocolError`` and a
+    wrapped failure as ``reason`` on ``MaxRetryError``; none of it is on the
+    wrapper's ``__cause__``, and ``__context__`` may be an earlier failure
+    already recovered from, so it is never read. The deepest match wins, so the
+    durable cause type is the most specific fact (``ConnectionResetError`` over
+    ``ProtocolError``, which alone may also mean malformed framing). A
     proxy-tunnel failure (a requests or urllib3 ``ProxyError`` anywhere on the
     walk) is not diagnosed as a lost provider response: the tunnel failed.
     The returned cause is evidence for reporting, not a decision to send again.
     """
     try:
-        import http.client
         import requests
         import urllib3
     except Exception:  # pragma: no cover - optional transport dependency
@@ -464,13 +464,16 @@ def _requests_protocol_death(exc: BaseException) -> Any:
         exc, (requests.exceptions.Timeout, requests.exceptions.ProxyError),
     ):
         return None
+    # ``http.client.RemoteDisconnected`` is a ``ConnectionResetError``.
+    typed = (urllib3.exceptions.ProtocolError, urllib3.exceptions.ReadTimeoutError,
+             ConnectionResetError, ConnectionAbortedError, BrokenPipeError)
     found = None
     pending = list(getattr(exc, "args", ()))
     while pending:
         value = pending.pop(0)
         if isinstance(value, (urllib3.exceptions.ProxyError, requests.exceptions.ProxyError)):
             return None
-        if isinstance(value, (urllib3.exceptions.ProtocolError, http.client.RemoteDisconnected)):
+        if isinstance(value, typed):
             found = value
         if isinstance(value, BaseException):
             pending.extend((*getattr(value, "args", ()), getattr(value, "reason", None)))
@@ -493,6 +496,109 @@ def round_provider_outcome_unknown(usage: Mapping[str, Any]) -> bool:
     """Read the round's terminal evidence, not eligibility for recovery."""
     return (legacy_transport_round(usage) is not None or bool(usage.get("_pending_transport_outcome"))
             or usage.get("_last_llm_error_kind") == "provider_outcome_unknown")
+
+
+def round_call_tail(usage: Mapping[str, Any], round_idx: int | None):
+    """Newest first, never reading the outcomes of earlier rounds or executions."""
+    if round_idx is not None and (execution := usage.get("execution_id")):
+        round_id = f"{execution}:round:{round_idx}"
+        for row in reversed(usage.get("llm_call_refs") or ()):
+            if row.get("round_id") != round_id:
+                break
+            yield row
+
+
+def last_call_id(usage: Mapping[str, Any], round_idx: int | None) -> str:
+    """The round's latest recorded call, whatever its end: a lap set after it is spent by the next one."""
+    return str(next(round_call_tail(usage, round_idx), {}).get("llm_call_id") or "")
+
+
+def lost_answer_id(row: Mapping[str, Any]) -> str:
+    """An incomplete answer can have a settled price; a released call cannot lose an answer."""
+    if (row.get("failure_code") == "provider_outcome_unknown" and row.get("attempt_custody_state") != "released"
+            and (row.get("attempt_end_known") is not True or row.get("stream_incomplete") is True)):
+        return row.get("physical_attempt_id") or ""
+    return ""
+
+
+def round_lost_answers(usage: Mapping[str, Any], round_idx: int | None, *, answered: bool = False) -> dict:
+    """This round's unique, physically sent losses; a usable reply closes their retry scope."""
+    lost = {}
+    for row in round_call_tail(usage, round_idx):
+        if row.get("usable_reply"):
+            if not answered:
+                break
+            answered = False  # allow the very reply whose recovery is being reported
+        if attempt := lost_answer_id(row):
+            lost.setdefault(attempt, row)
+    return lost
+
+
+def restore_round_loss(usage: dict, round_idx: int | None, *, own_end: bool = False) -> int:
+    """Count the round's losses and restore the newest one's outstanding custody at a no-answer terminal.
+
+    ``own_end``: the round ends on its latest failure, not on a wait, a control or a host veto. A refusal received
+    after the newest loss then keeps its own cause (its key, price or quota notice) beside the count."""
+    lost = round_lost_answers(usage, round_idx)
+    if lost and not usage.get("_pending_transport_outcome"):
+        attempt, row = next(iter(lost.items()))
+        latest = next((call for call in round_call_tail(usage, round_idx) if call.get("resource_refusal")
+                       or call.get("failure_code") and not _unsent_call(call)), row)
+        if own_end and latest is not row and (latest.get("resource_refusal") or received_terminal_failure(latest)):
+            return len(lost)
+        previous = (usage.get("transport_recovery") or {}).get("previous_attempt") or {}
+        keys = ("round_id", "physical_attempt_id", "attempt_custody_state", "attempt_end_known", "operation_id",
+                "model", "model_role", "use_local", "requested_profile", "connection_revision", "request_ref")
+        usage["_pending_transport_outcome"] = {
+            **{k: row[k] for k in keys if k in row}, "route": row.get("observed_route") or {}, "outcome": "unknown",
+            **(previous if previous.get("physical_attempt_id") == attempt else {})}
+    return len(lost)
+
+
+def lost_answer_words(count: int) -> str:
+    return f"{count} lost {'answer' if count == 1 else 'answers'}; unreported cost remains unknown."
+
+
+def restored_loss_words(usage: dict, round_idx: int | None) -> str:
+    """The line a Stop or a deadline adds to its own ending for this round's lost answers, their custody restored."""
+    lost = restore_round_loss(usage, round_idx)
+    return "\n" + lost_answer_words(lost) if lost else ""
+
+
+def ended_provider_failure(failure: dict) -> bool:
+    """Terminal wire evidence is independent of the attempt's accounting state; a received 408/504 is such an end,
+    a local timeout is not."""
+    state = failure.get("attempt_custody_state")
+    return (state in {"settled", "unresolved", "dispatched"}
+            and failure.get("attempt_end_known", state == "settled") is True and not failure.get("explicit_timeout"))
+
+
+def received_terminal_failure(failure: dict) -> bool:
+    """The wire gave a cause, even if its timeout frame does not prove the request ended."""
+    return ended_provider_failure(failure) or failure.get("reported_stream_timeout") is True
+
+
+def restorable_provider_failure(failure: dict) -> bool:
+    """The existing recovery rail restores raised refusals; returned bodies add diagnosis, not recovery rights."""
+    return not failure.get("reply_returned") and ended_provider_failure(failure)
+
+
+def _unsent_call(row):
+    """The call's final physical send never left; an earlier wire variant of it may have (``mixed_call``)."""
+    return (row.get("attempt_custody_state") == "released" or row.get("size_refused_before_dispatch")
+            or row.get("provider_not_dispatched"))
+
+
+def mixed_call(row) -> bool:
+    """An unsent end over a sent earlier variant of the same call: neither "$0" nor "was not sent" is true of it."""
+    return bool(row.get("recovery_call_has_unreleased_attempt") and _unsent_call(row))
+
+
+def sent_in_round(usage: Mapping[str, Any], round_idx: int | None) -> bool:
+    """Whether some request of this round provably left, on any route; a row without custody proves nothing."""
+    return any(row.get("recovery_call_has_unreleased_attempt")
+               or row.get("attempt_custody_state") in {"dispatched", "settled", "unresolved"}
+               for row in round_call_tail(usage, round_idx))
 
 
 def restore_transport_round(usage: dict) -> None:
@@ -638,7 +744,7 @@ def exact_repeat_admission(record: Any, then: Any = None, call_ids: Any = None, 
     """The final wire copy's admission while ``record`` is a repeat granted over my Max ask: its request goes only as
     the candidate that timed out, rendered in Max, bound for the same recipient. Any other is never sent: the grant is
     spent and saved before the seam releases its reservation, and the refusal hands the round over
-    (``changed_repeat_handover``). ``withheld``: the repeat's own bytes hold a row of a linked conversation this work
+    (``helper_recovery.retry_handover``). ``withheld``: the repeat's own bytes hold a row of a linked conversation this work
     may not show now (``held_note_relay.revalidate_acting``); any granted repeat is refused so. ``then``, the
     caller's own admission, follows it; with no such grant it is returned as the whole admission, unchanged."""
     if not isinstance(record, dict) or not (record.get("max_ask") or withheld):
@@ -667,19 +773,12 @@ def exact_repeat_admission(record: Any, then: Any = None, call_ids: Any = None, 
     return admit
 
 
-def changed_repeat_handover(error: BaseException, blocked: Any) -> Any:
-    """Where a send rail ends its call: re-raised (a money or ledger rail is no provider failure), except the refusal
-    of ``exact_repeat_admission``. Nothing more is sent for it: once ``blocked()``, the record owner's terminal facts,
-    holds, the call returns no answer, ``(None, None)``, and its round hands its parent the timeout."""
-    if getattr(error, "timeout_repeat_changed", False) and blocked():
-        return None, None
-    raise error
-
-
-def release_pre_dispatch_attempt(reservation: Any, exc: BaseException, *, expected_revision: int | None = None) -> bool:
-    """Release on typed no-dispatch proof; a lost CAS is not success unless already released."""
+def release_pre_dispatch_attempt(reservation: Any, exc: BaseException, *, expected_revision: int | None = None,
+                                 expected_seq: int | None = None) -> str:
+    """Release on typed no-dispatch proof. The state the row is in now: a lost CAS returns the other writer's;
+    "" without the proof or after a failed write."""
     if not is_pre_dispatch_transport_failure(exc):
-        return False
+        return ""
     from ouroboros.usage_accounting import _transition
 
     try:
@@ -688,12 +787,13 @@ def release_pre_dispatch_attempt(reservation: Any, exc: BaseException, *, expect
             "released",
             _allow_dispatched_release=True,
             _expected_revision=expected_revision,
+            _expected_seq=expected_seq,
             reason=f"before_dispatch_failed:{type(exc).__name__}",
         )
     except Exception:
         log.exception("Failed to release pre-dispatch physical attempt")
-        return False
-    return row["state"] == "released"
+        return ""
+    return row["state"]
 
 
 def _provider_error_type(error: BaseException, capture: Any) -> str:
@@ -709,7 +809,7 @@ def _provider_error_type(error: BaseException, capture: Any) -> str:
         explicit = getattr(current, "type", None)
         if isinstance(explicit, str) and explicit.strip():
             return explicit.strip()
-        current = transport_exception_cause(current)
+        current = current.__cause__
     captured = str(getattr(capture, "provider_error_type", "") or "")
     return "" if captured in names else captured
 
@@ -748,10 +848,10 @@ def attempt_custody_event_fields(error: BaseException) -> dict:
     current: Any = error
     while isinstance(current, BaseException) and id(current) not in seen:
         seen.add(id(current))
-        death = _requests_protocol_death(current)
+        cause = _requests_transport_cause(current)
         module = type(current).__module__ or ""
-        if death is not None:
-            fields["transport_cause_type"] = type(death).__name__
+        if cause is not None:
+            fields["transport_cause_type"] = type(cause).__name__
             break
         if current is not error and (module.split(".")[0] in (
             "httpx", "httpcore", "requests", "urllib3", "ssl", "socket", "anyio",

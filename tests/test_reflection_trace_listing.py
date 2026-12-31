@@ -34,10 +34,10 @@ def _streak_trace() -> dict:
     return {"tool_calls": calls, "reasoning_notes": ["a note"]}
 
 
-def test_the_stored_preview_is_byte_identical_to_what_it_always_was():
+def test_the_stored_preview_keeps_its_exact_lines():
     trace = _streak_trace()
     preview = build_trace_summary(trace)
-    assert preview.splitlines()[0] == "## Tool trace (12 calls, 10 errors)"
+    assert preview.splitlines()[0] == "## Tool trace (12 calls, 0 errors, 10 other failures)"
     assert preview.count("escalate(") == 10 and "×" not in preview and "←" not in preview
     assert "⚠️ OMISSION NOTE: 3 more args omitted" in preview
     assert preview.splitlines()[1] == (

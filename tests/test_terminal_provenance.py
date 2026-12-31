@@ -1043,26 +1043,31 @@ def test_a_non_provider_rail_without_a_candidate_is_a_host_notice(tmp_path, monk
 
 @pytest.mark.parametrize("late_case", ["unknown_outcome", "second_directive"])
 def test_a_host_control_notice_on_the_forced_call_stays_host_notice(tmp_path, monkeypatch, late_case):
-    """Triad finding (12.10): owner input that arrives while the provider rail's one
-    forced call runs ends in the host's own control sentence, never model output. It is
-    ``host_notice`` (its words are the row), not a "preserved intermediate output" receipt."""
+    """A late directive left unanswered gets its own host notice."""
     from tests.test_delivery_forced_finalization import _forced_test_context
 
     incoming = queue.Queue()
     loop, _registry, ctx, _trace = _forced_test_context(tmp_path, incoming=incoming)
     ctx.accumulated_usage["_last_llm_error_kind"] = "llm_empty_response"
+    unknown = late_case == "unknown_outcome"
+    draft = "Draft superseded by owner input"
     calls = []
 
     def forced_model(*_args, **_kwargs):
         calls.append(1)
         incoming.put("Additional owner directive")
-        if late_case == "unknown_outcome":
+        if unknown:
             ctx.accumulated_usage["_last_llm_error_kind"] = "provider_outcome_unknown"
             return {"role": "assistant", "content": ""}, 0.0
-        return {"role": "assistant", "content": "Draft superseded by owner input"}, 0.0
+        return {"role": "assistant", "content": draft}, 0.0
 
     monkeypatch.setattr(loop, "call_llm_with_retry", forced_model)
-    text, usage, _trace = loop._handle_provider_unavailable(ctx, error_kind="llm_empty_response")
-    assert text.startswith("⚠️ ") and "Resume the task" in text
-    assert len(calls) == (1 if late_case == "unknown_outcome" else 2)
+    text, usage, trace = loop._handle_provider_unavailable(ctx, error_kind="llm_empty_response")
+    assert len(calls) == (1 if unknown else 2)
+    assert trace["forced_finalization"]["source"] == (
+        "provider_outcome_unknown_no_resend" if unknown else "late_owner_directive_requires_resume")
     assert usage["terminal_origin"] == "host_notice", (text, usage["terminal_origin"])
+    assert any(char.isalpha() for char in text)
+    assert draft not in text
+    assert text != usage["terminal_provider_notice"]
+    assert text == ctx.delivery_candidate.full_text

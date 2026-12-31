@@ -40,11 +40,11 @@ def test_header_presence_comes_from_writers_and_telegram_owns_its_back():
     assert '.app-page-header[data-return]' in css and '[data-search-in-home]' in settings
     assert ':has([data-settings-search-slot]:empty)' not in settings
     assert 'data-page-back' not in css and '.dashboard-back' not in css
-    scope = 'html[data-telegram-fullscreen="active"] #content > .page:not(#page-chat) > .app-page-header'
-    leading = re.search(re.escape(scope) + r' > \.app-page-leading \{([^}]+)\}', css)[1]
-    assert 'display: flex;' in leading, 'sections keep a visible way to the drawer in Telegram'
-    assert '--telegram-header-start: 108px;' in css and '--telegram-header-end: 100px;' in css
-    assert scope + ' {' in css, 'Telegram section placement excludes room bars'
+    # A × goes only where Telegram's Back answers the shell; a client without one keeps every way out.
+    for way_out in ('.place-close', '.project-panel-close', '.nav-drawer-close'):
+        hidden = [line for line in css.splitlines() if re.search(re.escape(way_out) + r' \{ display: none; \}$', line)
+                  and line.startswith('html[data-')]
+        assert hidden and all(line.startswith('html[data-host-back]') for line in hidden), (way_out, hidden)
     slot = re.search(r'(?m)^\.app-page-return \{([^}]+)\}', css)[1]
     assert 'flex: none;' in slot, 'the round Back never yields to the page controls'
     assert 'width' not in slot and '.shell-back-name' not in css, 'the slot itself has no width of its own'
@@ -71,9 +71,8 @@ def test_first_party_styles_do_not_uppercase_labels():
 # queries should become container queries, never another viewport breakpoint.
 MAX_WIDTH_DEBT = {
     'web/model_roles.css': {'720px': 1},  # existing model editor stack
-    'web/onboarding.css': {'900px': 1, '760px': 1, '720px': 1},  # wizard
     'web/room_work.css': {'900px': 1},  # existing Shade height recipe (L1)
-    'web/settings.css': {'980px': 2, '760px': 1, '640px': 1, '600px': 1},  # existing form/MCP layout debt
+    'web/settings.css': {'980px': 2, '760px': 1, '600px': 1},  # existing form/MCP layout debt
     'web/style.css': {'980px': 1, '640px': 2, '620px': 2},
 }
 
@@ -240,6 +239,23 @@ def test_no_has_on_an_element_holding_a_rooms_rows():
     for selector in (".chat-bubble:has(> .x)", ".project-panel-bar:has(> .x)", ".chat-messages > .row:has(.x)",
                      ".project-panel .chat-panel-statusbar:not(:empty) ~ .chat-messages", ".nobody:has(.chat-messages)"):
         assert not has_on_a_row_holder(selector), selector
+
+
+# A room's feed is one stacking context. Without it WebKit gives every row after a work card's moving dots a layer of its
+# own, and a fast scroll under live work runs into rows not painted yet. No browser test sees an engine's layers: this
+# static check is the guard.
+def feed_isolation(css):
+    """(selectors, value) of every `isolation` a rule sets on a room's feed itself, not on what the feed holds."""
+    return [(" ".join(selectors.split()), value) for selectors, body in re.findall(r"([^{}]+)\{([^{}]*)\}", without_comments(css))
+            for value in re.findall(r"(?<![\w-])isolation\s*:\s*([\w-]+)", body)
+            if any(re.search(r"[#.]chat-messages(?![\w-])", top_level(one, COMBINATORS)[-1]) for one in top_level(selectors, ","))]
+
+
+def test_a_rooms_feed_is_one_stacking_context():
+    found = [rule for path in first_party_sheets() for rule in feed_isolation(path.read_text(encoding="utf-8"))]
+    assert found == [("#chat-messages, .chat-messages", "isolate")], "Both feeds, and no rule takes it back (comment above)"
+    assert feed_isolation(".project-panel .chat-messages { isolation: auto; }") == [(".project-panel .chat-messages", "auto")]
+    assert feed_isolation(".chat-messages .x { isolation: isolate; }") == [], "a row's own isolation is not the feed's"
 
 
 # DEVELOPMENT "Design System": no `:has()` argument tests `:empty`, `:focus`, or `:focus-within`, at any depth. The system WebKit (the macOS app's

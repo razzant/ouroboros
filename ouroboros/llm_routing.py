@@ -1,7 +1,7 @@
 """Provider target resolution, client construction and route affinity.
 
 Which provider a model id belongs to, which credentials and base url that route
-uses, which client object serves it (cached, proxy-free, async or local), and
+uses, which client object serves it (cached, of one call or local), and
 which affinity key keeps repeat calls on one warm upstream — all of it is the
 same question: where does this call go. The probe entry points live here because
 they answer that question about a route without being a chat turn; their
@@ -46,6 +46,7 @@ from ouroboros.provider_models import (
     CONNECTIONS_KEY,
     DEEPSEEK_BASE_URL,
     RouteParts,
+    clean_key,
     compatible_endpoint,
     compatible_endpoint_configured,
     resolve_zai_base_url,
@@ -132,13 +133,14 @@ def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
             "supports_generation_cost": False, "connection": route.connection,
             **({"_density_engine": engine_scope} if engine_scope else {}),
         }
-    # Only the runtime view of a saved document names a connection; a mapping or an override may hold any key.
-    overridden = explicit_settings or api_key_override is not None
     from ouroboros.route_choice import witnessed_settings_snapshot
 
-    witnessed = None if overridden else witnessed_settings_snapshot()
-    if provider == "openrouter" and not route.connection and not explicit_settings and api_key_override is not None:
+    # A client key replaces only built-in OpenRouter's runtime key. Other routes retain their own witness.
+    use_client_key = provider == "openrouter" and not route.connection and not explicit_settings and api_key_override is not None
+    if use_client_key:
         snapshot["OPENROUTER_API_KEY"] = api_key_override
+    overridden = explicit_settings or use_client_key
+    witnessed = None if overridden else witnessed_settings_snapshot()
     rows = connection_rows(configured(CONNECTIONS_KEY, None))
     get = connection_values(route, configured, rows)
     if provider == "anthropic":
@@ -148,6 +150,11 @@ def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
     target = {"provider": provider, "resolved_model": resolved_model, "usage_model": usage_model,
             **_kind_target(provider, get, route.connection, configured),
             "connection": route.connection, **compatible_profiles.target_profile(provider, get, route.connection)}
+    target["api_key"] = clean_key("api_key", target["api_key"])
+    if kimi_code.uses_kimi_reasoning_echo(target):
+        target["requires_reasoning_echo"] = True
+    if kimi_code.known_adjustable_effort(target):
+        target["effort_is_contracted"] = True
     if overridden:
         target["_explicit_settings"] = True
     if require_configured and not route.connection:
@@ -165,11 +172,12 @@ def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
                            else capability_base_url(model, snapshot, use_local=False))  # the route this target sends
     target["capability_route"] = {"provider": provider, "model": model,
         "base_url": capability_endpoint, "dispatch_base_url": endpoint,
-        **({"profile": target["profile"]} if kimi_code.is_kimi_code(target) else {})}
+        **({"profile": target["profile"]} if kimi_code.is_kimi_profile(target) else {})}
     if include_queue_aliases and provider == "openai-compatible" and (aliases := _queue_aliases(target, configured, rows)):
         target["_queue_aliases"] = aliases
-    if witnessed is not None:
-        proven = settings_snapshot() == witnessed  # every read above was of that one document
+    if witnessed is not None or (not overridden and witnessed_settings_snapshot() is not None):
+        # A first save during an environment read is also a mixed reading.
+        proven = witnessed is not None and settings_snapshot() == witnessed
         if account := (connection_dispatch_account(route, witnessed) if proven else ""):
             target["dispatch_account"] = account
         elif proven:
@@ -182,31 +190,14 @@ def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
 
 
 def local_server_route(target: Dict[str, Any]) -> bool:
-    """Local layout and queue candidates: the built-in model or a compatible route to a private or tailnet host.
-    A compatible route needs engine evidence for local defaults; discovery still uses ``server_window.private_host``.
+    """Local layout and queue candidates: the built-in model or a compatible route to the person's own address
+    (``server_window.private_host``). A compatible route needs engine evidence for local defaults.
     Native Ollama projects in its own lane."""
     from ouroboros.server_window import private_host
 
     provider = str(target.get("provider") or "").strip().lower()
     base_url = str(target.get("base_url") or "")
-    return provider == "local" or provider == "openai-compatible" and (private_host(base_url) or _tailnet_host(base_url))
-
-
-def _tailnet_host(base_url: str) -> bool:
-    """A Tailscale or Headscale node: an address in RFC 6598's 100.64.0.0/10 or a MagicDNS name under ``ts.net``."""
-    import ipaddress
-    from urllib.parse import urlsplit
-
-    from ouroboros.server_window import host_address
-
-    try:
-        host = (urlsplit(base_url.strip()).hostname or "").lower().rstrip(".")
-    except ValueError:
-        return False
-    address = host_address(host)
-    if address is not None:
-        return address.version == 4 and address in ipaddress.ip_network("100.64.0.0/10")
-    return host.endswith(".ts.net")
+    return provider == "local" or provider == "openai-compatible" and private_host(base_url)
 
 
 def _queue_aliases(target, configured, rows):
@@ -303,16 +294,16 @@ class OriginalNotHeld(ProviderNotDispatched):
     (``LLMClient._client_holding_originals``)."""
 
 
-def _remote_http_client(target: Dict[str, Any], *, async_client: bool = False) -> Tuple[Any, Dict[str, str]]:
+def _remote_http_client(target: Dict[str, Any]) -> Tuple[Any, Dict[str, str]]:
     """The keepalive client and default headers for ``target``'s SDK client. Dedicated OpenRouter, OpenCode Go, a send
-    carrying an attached original and each profiled client (``net_transport.profiled_client``: QwenCloud, Kimi Code,
-    AI/ML API) refuse an SDK fallback; other routes may drop app identity to take the SDK's default. The person's own
+    carrying an attached original and each profiled client (``net_transport.profiled_client``: compatible profiles,
+    AI/ML API, Z.ai) refuse an SDK fallback; other routes may drop app identity to take the SDK's default. The person's own
     model takes a client whose sends can be cut (``net_transport.sdk_http_client``)."""
     from ouroboros.net_transport import sdk_http_client
 
     single_send = single_physical_send_active()
     refuses = single_send or target.get("follow_redirects") is False
-    http_client = sdk_http_client(target, async_client=async_client, follow_redirects=not refuses)
+    http_client = sdk_http_client(target, follow_redirects=not refuses)
     headers = dict(target.get("default_headers") or {})
     if http_client is None and refuses:
         if single_send:
@@ -333,17 +324,6 @@ def _remote_http_client(target: Dict[str, Any], *, async_client: bool = False) -
                 "openai SDK cannot build a client that refuses redirects; OpenRouter app attribution omitted")
             headers = {key: value for key, value in headers.items() if key not in OPENROUTER_APP_HEADERS}
     return http_client, headers
-
-
-def _sdk_client(target: Dict[str, Any], *, async_client: bool = False) -> Any:
-    """``target``'s SDK client, sync or async (``LLMClient`` caches each), on the keepalive transport, which keeps the
-    SDK's pool limits and a proxy-routed install's mounts (``net_transport.keepalive_http_client``)."""
-    from ouroboros.net_transport import new_openai_client
-
-    http_client, headers = _remote_http_client(target, async_client=async_client)
-    given = {"http_client": http_client, "base_url": target.get("base_url") or None, "default_headers": headers or None}
-    return new_openai_client(target, async_client=async_client, api_key=str(target.get("api_key") or ""), max_retries=0,
-                             **{key: value for key, value in given.items() if value is not None})
 
 
 def _kind_target(provider: str, get: Any, connection: str, configured: Any) -> Dict[str, Any]:
@@ -378,9 +358,9 @@ def _kind_target(provider: str, get: Any, connection: str, configured: Any) -> D
         # accepted for foreign turns — probed 2026-09-01).
         return {"api_key": get("api_key", ""), "base_url": DEEPSEEK_BASE_URL, "default_headers": {},
                 "requires_reasoning_echo": True, **_DIRECT_LANE}
-    if provider == "zai":  # the plan selects the endpoint (provider_models.ZAI_PLAN_ENDPOINTS)
+    if provider == "zai":  # the plan selects the endpoint (ZAI_PLAN_ENDPOINTS); no redirect gets the key
         return {"api_key": get("api_key", ""), "base_url": resolve_zai_base_url(get("plan", "")),
-                "default_headers": {}, **_DIRECT_LANE}
+                "default_headers": {}, "follow_redirects": False, **_DIRECT_LANE}
     if provider == "aimlapi":  # fixed: its key goes only to AIMLAPI_BASE_URL, which answers no redirect
         return {"api_key": get("api_key", ""), "base_url": AIMLAPI_BASE_URL, "default_headers": {},
                 "follow_redirects": False, **_DIRECT_LANE}
@@ -421,12 +401,14 @@ def _kind_target(provider: str, get: Any, connection: str, configured: Any) -> D
         # transport sends no credential (net_transport.openai_client_class).
         # OpenRouter's own endpoint hears the app identity, and a private server is admitted as its own address
         # (``llm_ollama.limit_compatible_send``): a redirect is then an error, never a carrier of either elsewhere.
-        from ouroboros.server_window import private_host
+        # A tailnet node's is followed: a server there often sends plain http on to its own ``.ts.net`` certificate.
+        from ouroboros.server_window import private_host, tailnet_host
         attributed = is_openrouter_endpoint(base_url)
         return {"api_key": api_key, "base_url": base_url, "keyless": keyless, **{k: v for k, v in chosen.items() if v},
                 "default_headers": dict(OPENROUTER_APP_HEADERS) if attributed else {},
                 **({"follow_redirects": False}
-                   if attributed or private_host(base_url) or opencode_go.is_go_chat_route(provider, base_url) else {}),
+                   if attributed or private_host(base_url) and not tailnet_host(base_url)
+                   or opencode_go.is_go_chat_route(provider, base_url) else {}),
                 **_DIRECT_LANE}
     return {
         "api_key": get("api_key", ""),
@@ -540,8 +522,10 @@ class _ProviderRoutingMixin:
         model_turn_state: Any = None,
         stream: bool = False,
         tools_optional: bool = False,
+        follow_settings_slot: bool = True,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-        """Send remote chat; no_proxy uses a one-shot client and skips OS proxy lookup.
+        """Send remote chat. ``no_proxy`` asks for a client of this one call, closed after it, with no live catalogue or
+        tariff read beside it; the way to the provider is the process's (``net_transport.reaches_directly``).
 
         ``model_turn_state`` arrives route-resolved: only the subscription
         transport below ever receives a live active-turn slot."""
@@ -558,11 +542,11 @@ class _ProviderRoutingMixin:
                 model_operation_observer=model_operation_observer,
                 model_account_override=model_account_override,
                 model_turn_state=model_turn_state,
+                **({"follow_settings_slot": False} if not follow_settings_slot else {}),
             )
         if target.get("provider") == "anthropic":
             return self._chat_anthropic(
                 target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature,
-                no_proxy=no_proxy,
                 timeout=timeout,
                 **({"stream": True} if stream else {}),
             )
@@ -570,17 +554,16 @@ class _ProviderRoutingMixin:
         if target.get("provider") == "gigachat":
             return self._chat_gigachat(
                 target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature,
-                no_proxy=no_proxy,
                 timeout=timeout,
             )
 
         from ouroboros.llm_ollama import OllamaProgramChanged, chat_ollama, is_ollama, route_notices
-        if is_ollama(target, no_proxy=no_proxy, before_send=True):
+        if is_ollama(target, before_send=True):
             from ouroboros.tools.vision_media import omit_unmapped_originals, restore_unsent_notes
 
             try:  # an original this send's own read found no native form for stays a note, text and images intact
                 return chat_ollama(target, omit_unmapped_originals(messages, "native Ollama chat", target), tools, reasoning_effort, max_tokens, tool_choice, temperature,
-                                   no_proxy=no_proxy, timeout=timeout, stream=stream, response_format=response_format,
+                                   timeout=timeout, stream=stream, response_format=response_format,
                                    model_role=model_role, window=configured_window(target),
                                    **({"tools_optional": tools_optional} if tools_optional else {}))
             except OllamaProgramChanged:  # the confirmed replacement serves this request on /v1 below, originals and all
@@ -606,7 +589,7 @@ class _ProviderRoutingMixin:
                     kwargs,
                     target,
                 )
-                # Skip cost fetch here; it would re-enter OS proxy lookup.
+                # No live tariff read, as no live catalogue above: ``no_proxy`` asks for all three.
                 result = self._normalize_remote_response(
                     _reply_dict(resp, target),
                     target,
@@ -623,7 +606,7 @@ class _ProviderRoutingMixin:
                 except Exception:
                     pass
 
-        client, messages, target = self._client_holding_originals(self._get_remote_client, target, messages)
+        client, messages, target = self._client_holding_originals(target, messages)
         kwargs = self._build_remote_kwargs(
             target, messages, reasoning_effort, max_tokens, tool_choice, temperature, tools,
             allow_server_web_search=allow_server_web_search,
@@ -768,12 +751,16 @@ class _ProviderRoutingMixin:
     ) -> Dict[str, Any]:
         target = resolve_target(model, settings, api_key_override=self._api_key_override)
         expected = _EXPECTED_CONNECTION.get()
-        if (expected is not None and settings is None and self._api_key_override is None
+        if (expected is not None and settings is None and not target.get("_explicit_settings")
                 and expected[0] == str(model)):
             if target_connection_identity(target) != expected[1]:
                 from ouroboros.llm_attempt import ConnectionUnavailable
 
                 raise ConnectionUnavailable(expected[1][1] or expected[1][0], "changed")
+        if settings is None:
+            from ouroboros.routing_policy import guard_network_target
+
+            guard_network_target(model, target)
         return target
 
     # Non-chat provider facets share the same route, credential and header owner.
@@ -786,37 +773,43 @@ class _ProviderRoutingMixin:
 
     @staticmethod
     def _new_remote_client(target: Dict[str, Any]):
-        return _sdk_client(target)
+        """``target``'s SDK client (``_get_remote_client`` caches it) on the keepalive transport, which keeps the SDK's
+        pool limits and a proxy-routed install's mounts (``net_transport.keepalive_http_client``)."""
+        from ouroboros.net_transport import new_openai_client
+
+        http_client, headers = _remote_http_client(target)
+        given = {"http_client": http_client, "base_url": target.get("base_url") or None, "default_headers": headers or None}
+        return new_openai_client(target, api_key=str(target.get("api_key") or ""), max_retries=0,
+                                 **{key: value for key, value in given.items() if value is not None})
 
     @staticmethod
     def _remote_client_key(target: Dict[str, Any]) -> tuple:
-        """Separate SDK clients by profile, redirect policy and whether an original must be held.
+        """Separate SDK clients by profile, redirect policy, the way out and whether an original must be held.
 
         A profiled client cannot stand in for a plain one at the same endpoint and key, nor
         can the SDK fallback for a send without an original serve one that carries it.
         """
-        from ouroboros.net_transport import extra_ca_bundle
+        from ouroboros.net_transport import extra_ca_bundle, way_out
         from ouroboros.tools.vision_media import INLINE_ORIGINAL_TARGET_KEY
 
         headers = tuple(sorted((str(k), str(v)) for k, v in dict(target.get("default_headers") or {}).items()))
         return (str(target.get("provider") or ""), str(target.get("base_url") or ""), str(target.get("api_key") or ""),
                 headers, extra_ca_bundle(), bool(target.get("keyless")), single_physical_send_active(),
                 tuple(sorted((target.get("sdk_account") or {}).items())), target.get("profile"),
-                target.get("follow_redirects") is False, bool(target.get(INLINE_ORIGINAL_TARGET_KEY)))
+                target.get("follow_redirects") is False, bool(target.get(INLINE_ORIGINAL_TARGET_KEY)), way_out(target))
 
-    @staticmethod
-    def _client_holding_originals(get: Any, target: Dict[str, Any], messages: List[Dict[str, Any]]):
-        """``(get(target), messages, target)``: the SDK client a send takes and what it sends. Where that client is
+    def _client_holding_originals(self, target: Dict[str, Any], messages: List[Dict[str, Any]]):
+        """``(client, messages, target)``: the cached SDK client a send takes and what it sends. Where that client is
         built, before anything is sent, a send whose original no redirect-free client can hold (``OriginalNotHeld``)
         goes on once as text on the route's ordinary client, each original a note naming why; a ``vlm_query`` original
         refuses instead (``vision_media.release_unheld_originals``)."""
         try:
-            return get(target), messages, target
+            return self._get_remote_client(target), messages, target
         except OriginalNotHeld:
             from ouroboros.tools.vision_media import release_unheld_originals
 
             messages, target = release_unheld_originals(messages, target)
-            return get(target), messages, target
+            return self._get_remote_client(target), messages, target
 
     def _get_remote_client(self, target: Dict[str, Any]):
         cache_key = self._remote_client_key(target)
@@ -845,7 +838,7 @@ class _ProviderRoutingMixin:
             return cached
 
         from openai import OpenAI
-        from ouroboros.net_transport import local_http_client
+        from ouroboros.net_transport import local_http_client, observe_sends
 
         # Its sends can be cut (a background call gives the model to a turn the owner awaits). One strict send stops at
         # the first redirect, a received response that never authorizes a second model POST; an ordinary send follows
@@ -857,15 +850,9 @@ class _ProviderRoutingMixin:
             kwargs["http_client"] = http_client
         elif strict:
             raise ProviderNotDispatched("the OpenAI SDK cannot build a redirect-free local client for this single send")
-        client = OpenAI(**kwargs)
+        client = observe_sends(OpenAI(**kwargs))
         self._local_clients[key] = client
         return client
-
-    def _get_async_remote_client(self, target: Dict[str, Any]):
-        cache_key = self._remote_client_key(target)
-        if cache_key not in self._async_remote_clients:
-            self._async_remote_clients[cache_key] = _sdk_client(target, async_client=True)
-        return self._async_remote_clients[cache_key]
 
     @staticmethod
     def _no_proxy_timeout(read_timeout: Optional[float] = None):
@@ -883,9 +870,3 @@ class _ProviderRoutingMixin:
         from ouroboros.net_transport import make_no_proxy_client
 
         return make_no_proxy_client(target, cls._no_proxy_timeout(timeout))
-
-    @classmethod
-    def _make_no_proxy_async_client(cls, target: Dict[str, Any], timeout: Optional[float] = None):
-        from ouroboros.net_transport import make_no_proxy_async_client
-
-        return make_no_proxy_async_client(target, cls._no_proxy_timeout(timeout))

@@ -87,10 +87,12 @@ def loaded(slot, size):
                                       handoff(slot))
 
 
-def beating(slot, size, measure="current", *, at):
-    """A macOS heartbeat of the slot's own process and handoff, measured at a test-chosen monotonic time."""
+def beating(slot, size, measure="current", *, at, job=None):
+    """A macOS heartbeat of the slot's own process and handoff, measured at a test-chosen monotonic time; ``job``: the
+    peak its turn's memory-view job measured of itself, once that job has ended."""
     conversation_lane.note_carrier_rss(slot, {"rss_bytes": size, "rss_measure": measure, "pid": slot.proc.pid,
-                                              "phase_generation": handoff(slot), "at": at},
+                                              "phase_generation": handoff(slot), "at": at,
+                                              **({"view_job_bytes": job} if job else {})},
                                        slot.busy_task_id, generation=handoff(slot))
 
 
@@ -264,6 +266,8 @@ def test_a_starts_price_is_its_worker_and_the_view_job_that_loads_it(assigning, 
     reading = {"rss_bytes": GIB, "rss_measure": "current", "loaded": True, "pid": slot.proc.pid, "at": 10.0}
     conversation_lane.note_loaded_rss(slot, {**reading, "view_job_bytes": GIB}, slot.busy_task_id, handoff(slot))
     assert pool_admission.view_job_size(workers.WORKERS.values()) == GIB
+    conversation_lane.note_loaded_rss(slot, {**reading, "at": 10.5, "view_job_bytes": GIB // 4}, slot.busy_task_id, handoff(slot))
+    assert pool_admission.view_job_size(workers.WORKERS.values()) == GIB, "a helper's small read lowers no known price"
     conversation_lane.note_loaded_rss(slot, {**reading, "at": 9.0, "view_job_bytes": 5 * GIB}, slot.busy_task_id, handoff(slot))
     conversation_lane.note_carrier_rss(slot, {**reading, "pid": 7, "at": 11.0, "phase_generation": handoff(slot),
                                               "view_job_bytes": 4 * GIB}, slot.busy_task_id, generation=handoff(slot))
@@ -324,7 +328,7 @@ def test_a_waiting_parents_child_waits_out_critical_pressure_visibly_stoppably_a
     machine(monkeypatch, 9, pressure=True, calls=calls)
     for tid in ("child", "stopped"):
         write_task_result(assigning.root, tid, "scheduled")
-        workers.PENDING.append(child(tid))
+        workers.PENDING.append({**child(tid), "admitted_dispatch": "none"})
     for _tick in range(3):
         workers.assign_tasks()
     assert not assigning.created and [row["id"] for row in workers.PENDING] == ["child", "stopped"]
@@ -342,6 +346,7 @@ def test_a_waiting_parents_child_waits_out_critical_pressure_visibly_stoppably_a
                next(row for row in owner if row.startswith("memory_admission: ")))
     cancel_intents.request_cancel(assigning.root, "stopped", reason="owner stop while it waited")
     workers.assign_tasks()
+    queue.drive_cancel_intent_scope("stopped")  # its Stop's own custody ends it, not the pass
     assert [row["id"] for row in workers.PENDING] == ["child"] and not assigning.created
     assert load_task_result(assigning.root, "stopped")["status"] == "cancelled", "Stop ended a waiting row"
     monkeypatch.setattr(conversation_lane, "reconcile_conversation_lane", _REAL_LANE_RECONCILE)
@@ -548,6 +553,121 @@ def test_an_idle_process_and_a_warm_return_go_at_zero_room(assigning, monkeypatc
 
 
 # ---- D-f: once a pass, outside Q and the serializer, only when chosen work needs a new process -----------------
+
+@pytest.mark.parametrize("ready, booting, rows, cap, pressure, reads, starts_expected", [
+    ("idle", 0, 4, "", False, 1, 3),
+    ("idle", 1, 4, "", False, 1, 2),
+    ("booting", 0, 2, "", False, 1, 1),
+    ("during_growth", 0, 4, "", False, 1, 3),
+    ("idle", 1, 2, "", False, 0, 0),
+    ("idle", 0, 4, "2", False, 0, 0),
+    ("idle", 0, 4, "3", False, 1, 1),
+    ("idle", 0, 4, "", True, 1, 0),
+])
+def test_one_pass_reuses_the_ready_worker_and_sizes_only_uncovered_work(
+        assigning, monkeypatch, ready, booting, rows, cap, pressure, reads, starts_expected):
+    from supervisor import dispatch_choice
+
+    calls = []
+    machine(monkeypatch, 9, pressure=pressure, calls=calls)
+    monkeypatch.setenv("OUROBOROS_MAX_WORKERS", cap)
+    slot = booting_slot(1)
+    if booting:
+        booting_slot(2)
+    if ready == "idle":
+        slot.reaping = False
+        affirm_ready(slot)
+    else:
+        screen = dispatch_choice._screen
+
+        def open_during_screen(*args, **kwargs):
+            result = screen(*args, **kwargs)
+            if slot.booting and (calls or ready == "booting"):
+                assert not queue._queue_lock._is_owned()
+                with queue._queue_lock:
+                    slot.reaping = False
+                    affirm_ready(slot)
+            return result
+
+        monkeypatch.setattr(dispatch_choice, "_screen", open_during_screen)
+    workers.PENDING.extend(child(f"c{i}") for i in range(rows))
+    workers.assign_tasks()
+    assert slot.in_q.get_nowait()["id"] == "c0" and slot.in_q.empty()
+    assert [row["id"] for row in workers.PENDING] == [f"c{i}" for i in range(1, rows)]
+    assert (calls, len(assigning.created)) == ([(False, False)] * reads, starts_expected)
+
+
+@pytest.mark.parametrize("opens, new", [(True, False), (False, True), (True, True)])
+def test_one_memory_read_keeps_the_tighter_start_allowance_during_screening(assigning, monkeypatch, opens, new):
+    from supervisor import dispatch_choice
+
+    calls = []
+    machine(monkeypatch, 3, calls=calls)  # four half-GiB starts above the reserve, counting both lanes
+    lane = booting_slot(1, lane="conversation") if opens else None
+    screen = dispatch_choice._screen
+
+    def change_during_screen(*args, **kwargs):
+        result = screen(*args, **kwargs)
+        if calls and (lane.booting if opens else 2 not in workers.WORKERS):
+            with queue._queue_lock:
+                if opens:
+                    lane.reaping = False
+                    affirm_ready(lane)
+                if new:
+                    booting_slot(2, lane="conversation")
+        return result
+
+    monkeypatch.setattr(dispatch_choice, "_screen", change_during_screen)
+    workers.PENDING.extend(task(f"work-{i}") for i in range(6))
+    workers.assign_tasks()
+    assert calls == [(False, False)] and len(assigning.created) == 4 - opens - new
+
+
+def test_same_sample_counts_a_boot_once_through_loading_and_another_boot_separately(assigning, monkeypatch):
+    macos(monkeypatch)
+    loaded(assigning.original, 2 * GIB)
+    slot = booting_slot(1, lane="conversation")
+    reading = pool_admission.read()
+    assert starts(reading) == 3
+    slot.reaping = False
+    affirm_ready(slot)
+    slot.busy_task_id = "first"
+    workers.RUNNING["first"] = {"task": task("first"), "worker_id": 1}
+    assert starts(reading) == 3 and pool_admission.facts()["unsized_processes"] == 1
+    loaded(slot, 2 * GIB)
+    booting_slot(2, lane="conversation")
+    assert starts(reading) == 2 and pool_admission.facts()["unsized_processes"] == 0
+    assert starts() == 3, "a fresh sample accounts for the loaded process in available memory"
+
+
+@pytest.mark.parametrize("control", ["none", "stop", "pause"])
+def test_the_idle_workers_new_launch_claim_is_charged_before_buying_starts(assigning, monkeypatch, control):
+    from supervisor import task_lifecycle, workspace_preparation
+
+    jobs, calls = [], []
+    generation = workspace_preparation.PreparationGeneration()
+    monkeypatch.setattr(generation, "submit", lambda job, lane: jobs.append(job) or True)
+    monkeypatch.setattr(workspace_preparation, "_CURRENT", [generation])
+    loaded(assigning.original, 2 * GIB)
+    machine(monkeypatch, 5, calls=calls, vm=DarwinVM(16384, {}, 1, 1.0))
+    idle = workers.WORKERS[1] = affirm_ready(workers.Worker(1, Process(501), InputQueue()))
+    workers.PENDING.extend(child(f"c{i}") for i in range(4))
+    workers.assign_tasks()
+    assert idle.busy_task_id == "c0" and len(jobs) == 1 and idle.in_q.empty()
+    assert calls == [(False, False)] and len(assigning.created) == 1
+    assert pool_admission.facts()["unsized_charge_bytes"] == 2 * GIB
+    with queue._queue_lock:
+        if control == "stop":
+            monkeypatch.setattr(task_lifecycle, "CANCELLED_ROOT_FENCES", {"owner": "stopped"})
+        elif control == "pause":
+            queue.BUDGET_ROOT_FENCES["owner"] = {"cause": "owner_pause", "fence_id": "later"}
+    jobs.pop()()
+    if control == "none":
+        assert idle.in_q.get_nowait()["id"] == "c0" and idle.in_q.empty()
+    else:
+        assert idle.in_q.empty() and idle.busy_task_id is None and "c0" not in workers.RUNNING
+        assert workers.PENDING[0]["id"] == "c0" and "_launch_claim" not in workers.PENDING[0]
+
 
 def test_the_machine_is_read_once_a_pass_outside_q_and_the_serializer_and_never_beside_an_idle_process(
         assigning, monkeypatch):
@@ -1023,6 +1143,53 @@ def test_an_acting_unsized_process_is_charged_its_growth_to_the_loaded_mean_unti
     assert starts() == 2 and pool_admission.facts()["unsized_processes"] == 1, "B takes the booting process's share"
 
 
+def test_an_unsized_process_owes_its_view_job_until_a_beat_of_its_own_handoff_says_it_ended(assigning, monkeypatch):
+    """A start's view job is gone long before its first Main call, and its room with it. 8 GiB above the reserve, T = 2 GiB,
+    J = 1 GiB, the parent unsized with 128 MiB: the one beat that says what this handoff holds releases J by naming its
+    job. Nothing else does: not a job this process ran before, another task's beat or a lifetime ``peak``."""
+    macos(monkeypatch)
+    slot, small = assigning.original, GIB // 8
+    worker = affirm_ready(workers.Worker(1, Process(501), InputQueue(), busy_task_id="loaded"))
+    workers.WORKERS[1] = worker
+    workers.RUNNING["loaded"] = {"task": task("loaded"), "worker_id": 1}
+    loaded(worker, 2 * GIB)
+    worker.view_job = {"bytes": GIB, "pid": worker.proc.pid, "at": 1.0}
+
+    def charged(expected, admitted, why):
+        assert (starts(), pool_admission.facts()["unsized_charge_bytes"]) == (admitted, expected), why
+
+    beating(slot, small, at=10)
+    charged(3 * GIB - small, 1, "no job named: it may still be reading")
+    beating(slot, small, at=20, job=GIB)
+    charged(2 * GIB - small, 2, "its job has ended")
+    beating(slot, small, at=15)
+    charged(2 * GIB - small, 2, "an earlier beat delivered late takes nothing back")
+    beating(slot, small, at=30, job=GIB)
+    charged(2 * GIB - small, 2, "and every later beat says so")
+    assigning.meta["phase_generation"] = "g2"  # the same task handed on: the job on the slot is the last handoff's
+    charged(3 * GIB, 1, "no beat of this handoff yet")
+    beating(slot, small, at=40)
+    charged(3 * GIB - small, 1, "this handoff's job has not ended")
+    beating(slot, small, "peak", at=50, job=GIB)
+    charged(3 * GIB, 1, "a lifetime peak is no reading of now")
+    slot.busy_task_id = "short"
+    beating(slot, small, at=60, job=GIB)
+    slot.busy_task_id = "owner"
+    charged(3 * GIB, 1, "another task's job")
+    beating(slot, small, at=70)
+    sample = pool_admission.read()
+    assert starts(sample) == 1
+    beating(slot, small, at=80, job=GIB)
+    assert starts(sample) == 1, "that sample was taken while the job still held its room"
+    charged(2 * GIB - small, 2, "the next sample")
+    second = affirm_ready(workers.Worker(2, Process(502), InputQueue(), busy_task_id="second"))
+    workers.WORKERS[2] = second
+    workers.RUNNING["second"] = {"task": task("second"), "worker_id": 2}
+    beating(slot, small, at=90)
+    charged(6 * GIB - small, 0, "two starts whose jobs run keep their whole room")
+    assert pool_admission.facts()["reason"] == "memory_full"
+
+
 def test_loaded_process_growth_and_smaller_loads_across_handoffs_in_either_delivery_order(assigning, monkeypatch):
     """Drive both server consumers with 8 GiB of room. A qualified process carries its estimate to a new task or
     Resume. A resident beat can raise it immediately; a peak cannot erase resident growth. A fresh loaded reading
@@ -1462,6 +1629,16 @@ def test_a_slots_wait_flag_counts_the_same_for_the_owner_and_child_caps(assignin
 # ---- the owner's number: optional, read live, migration A ----------------------------------------------------------
 
 _WORKERS, _PER_ROOT = "OUROBOROS_MAX_WORKERS", "OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT"
+_WAKE_MAX = "OUROBOROS_BG_WAKEUP_MAX"
+
+
+def _owner_number(key):
+    """The marker and the reader of one of the owner's optional numbers."""
+    from ouroboros import runtime_limits, settings_scales
+
+    return {_WORKERS: (settings_scales.OWNER_CAP_FORMAT_KEY, runtime_limits.get_max_workers),
+            _PER_ROOT: (settings_scales.SUBAGENT_CAP_FORMAT_KEY, runtime_limits.get_max_active_subagents_per_root),
+            _WAKE_MAX: (settings_scales.WAKE_MAX_FORMAT_KEY, runtime_limits.get_bg_wakeup_max_sec)}[key]
 
 
 @pytest.fixture
@@ -1492,15 +1669,20 @@ def cap_settings_path(tmp_path, monkeypatch):
     (_PER_ROOT, "abc", False, 6),  # a typo is finite, never "no number"
     (_PER_ROOT, 0, False, 6),
     (_PER_ROOT, 6, True, 6),  # a 6 the new Settings saved carries the marker and is the owner's
+    # The longest wait between wake-ups, seconds: every save wrote the shipped four hours before it became optional.
+    (_WAKE_MAX, 14400, False, None),
+    (_WAKE_MAX, "14400", False, None),
+    (_WAKE_MAX, 3600, False, 3600),  # the owner's own hour stays
+    (_WAKE_MAX, "", False, None),
+    (_WAKE_MAX, "abc", False, 14400),  # a typo is finite, never "no longest wait"
+    (_WAKE_MAX, 0, False, 14400),
+    (_WAKE_MAX, 14400, True, 14400),  # four hours typed since is the owner's
 ])
 def test_a_saved_worker_number_reads_as_migration_a_says_and_never_repeats(cap_settings_path, monkeypatch, key, saved, marked,
                                                                          read):
     from ouroboros import config
-    from ouroboros.runtime_limits import get_max_active_subagents_per_root, get_max_workers
-    from ouroboros.settings_scales import OWNER_CAP_FORMAT_KEY, SUBAGENT_CAP_FORMAT_KEY
 
-    marker, getter = {_WORKERS: (OWNER_CAP_FORMAT_KEY, get_max_workers),
-                      _PER_ROOT: (SUBAGENT_CAP_FORMAT_KEY, get_max_active_subagents_per_root)}[key]
+    marker, getter = _owner_number(key)
     path = cap_settings_path
     path.write_text(json.dumps({key: saved, **({marker: 1} if marked else {})}), encoding="utf-8")
     monkeypatch.delenv(key, raising=False)
@@ -1532,15 +1714,12 @@ def test_an_earlier_release_document_reads_its_saved_six_as_no_number(cap_settin
 
 
 @pytest.mark.parametrize("provenance", [False, True])
-@pytest.mark.parametrize("key, legacy", [(_WORKERS, 10), (_PER_ROOT, 6)])
+@pytest.mark.parametrize("key, legacy", [(_WORKERS, 10), (_PER_ROOT, 6), (_WAKE_MAX, 14400)])
 def test_legacy_worker_cap_projection_does_not_undo_migration(cap_settings_path, monkeypatch, provenance, key, legacy):
     from ouroboros import config
-    from ouroboros.runtime_limits import get_max_active_subagents_per_root, get_max_workers
     from ouroboros.settings_integrity import PROJECTED_SETTINGS_ENV
-    from ouroboros.settings_scales import OWNER_CAP_FORMAT_KEY, SUBAGENT_CAP_FORMAT_KEY
 
-    marker, getter = {_WORKERS: (OWNER_CAP_FORMAT_KEY, get_max_workers),
-                      _PER_ROOT: (SUBAGENT_CAP_FORMAT_KEY, get_max_active_subagents_per_root)}[key]
+    marker, getter = _owner_number(key)
     path = cap_settings_path
     path.write_text(json.dumps({key: legacy}), encoding="utf-8")
     inherited = {}

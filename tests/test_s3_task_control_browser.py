@@ -373,7 +373,8 @@ def test_s3_chat_card_dropdown_hurry_and_soft_stop(direct_server_with_data):
                 page.keyboard.press("Escape")
                 menu.wait_for(state="detached", timeout=10_000)
 
-                # The stable Chat DOM owns the deterministic viewport-flip proof.
+                # The stable Chat DOM owns the deterministic viewport-flip proof. The feed is one stacking context
+                # under the composer (style.css), so the lowest a card can be pressed is just above the composer.
                 page.evaluate(
                     """
                     () => {
@@ -381,9 +382,10 @@ def test_s3_chat_card_dropdown_hurry_and_soft_stop(direct_server_with_data):
                             '.chat-live-card[data-task-id="live-root"]',
                         );
                         window.__s3OriginalLiveStyle = live.getAttribute('style');
+                        const composer = document.getElementById('chat-input-area').getBoundingClientRect();
                         Object.assign(live.style, {
                             position: 'fixed', left: '16px', right: 'auto',
-                            bottom: '8px', top: 'auto', margin: '0', zIndex: '6',
+                            bottom: `${innerHeight - composer.top + 8}px`, top: 'auto', margin: '0',
                         });
                     }
                     """,
@@ -461,10 +463,13 @@ def test_s3_chat_card_dropdown_hurry_and_soft_stop(direct_server_with_data):
                             '.chat-live-card[data-task-id="live-root"]',
                         );
                         window.__s3ShortLiveStyle = live.getAttribute('style');
+                        // 150px is nearly all composer, which stands over the feed: set aside here so the card can be
+                        // pressed at all (restored below).
+                        document.getElementById('chat-input-area').style.visibility = 'hidden';
                         Object.assign(live.style, {
                             position: 'fixed', left: '8px', right: 'auto',
                             top: '0px', bottom: 'auto', width: '304px',
-                            margin: '0', zIndex: '6',
+                            margin: '0',
                         });
                         const trigger = live.querySelector('[data-cancel-run]');
                         live.style.top = `${70 - trigger.getBoundingClientRect().top}px`;
@@ -536,6 +541,7 @@ def test_s3_chat_card_dropdown_hurry_and_soft_stop(direct_server_with_data):
                         );
                         if (window.__s3ShortLiveStyle === null) live.removeAttribute('style');
                         else live.setAttribute('style', window.__s3ShortLiveStyle);
+                        document.getElementById('chat-input-area').style.removeProperty('visibility');
                     }
                     """,
                 )

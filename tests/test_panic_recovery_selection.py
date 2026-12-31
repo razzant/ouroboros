@@ -11,25 +11,9 @@ from ouroboros.control_actor import mind_control, owner_door
 from ouroboros.task_results import write_task_result
 from ouroboros.work_stop import panic_hold_id
 from supervisor import events_budget as eb
-from tests._queue_state import gateway as _gateway, make_queue_ready, read_state
+from tests._queue_state import add_panic_hold as _held, gateway as _gateway, make_queue_ready, read_state
 
 gateway = _gateway
-
-
-def _held(world, task_id, *, parent=None, chat_id=1, legacy=False):
-    root_id = parent or task_id
-    row = {"id": task_id, "root_task_id": root_id, "chat_id": chat_id, "type": "task", "_attempt": 1,
-           "admitted_dispatch": "none", "title": f"Work {task_id}"}
-    if parent:
-        row["parent_task_id"] = parent
-        row["delegation_role"] = "subagent"
-    write_task_result(world.root, task_id, "scheduled", root_task_id=root_id, chat_id=chat_id,
-                      **({"parent_task_id": parent, "delegation_role": "subagent"} if parent else {}))
-    eb.hold_budget_row(row, reason=eb.HOLD_PANIC)
-    if legacy:
-        row[eb.BUDGET_HOLD_KEY].update(reason=eb.HOLD_SAVED_WORK, door="panic", release="resume")
-    world.pending.append(row)
-    return row
 
 
 def _resume(world, row, token=None, **extra):
@@ -335,7 +319,7 @@ def test_aborted_update_keeps_checkpoint_cause_and_observed_panic_door(gateway, 
     monkeypatch.setattr(queue, "ACCEPTANCE_FENCES", {})
     monkeypatch.setattr(queue, "publish_queue_snapshot", lambda *, reason: reason == "update_abort_handoff")
 
-    def checkpoint(root, task, attempt, cause):
+    def checkpoint(root, task, attempt, cause, *, read):
         assert (root, attempt, cause) == (gateway.root, 1, "update_aborted")
         if readable:
             task["_working_recovery"] = {"source_task_id": tid, "from_attempt": attempt,

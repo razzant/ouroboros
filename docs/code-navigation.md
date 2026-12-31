@@ -125,16 +125,20 @@ requests can move, add or remove rows; an offset is not an immutable snapshot.
 Inventory includes visible nested Git repositories under their own ignore rules.
 References/callers start at admitted paths. Literal misses skip token-boundary
 checks; only token-matched sources are parsed and their facts used for selector
-ordering, on the same deadline. Definition parses admitted files that can hold
-the name (Python identifiers after NFKC); others stay `name_absent`. Other
-outline/impact operations keep eager preparation. `structural` has its own
-bounded walk and architecture reads pinned carriers: their universes can differ.
-`search_code` enumerates separately and reports time and file cutoffs even with no
-virtual hits. Long matches give one first-match window per reader
-line with a `read_file(start_line, start_char)` range or a translation gap.
-The reader uses Unicode/universal newlines, not ripgrep's LF lines: each reader
-line in an rg event spends a result slot. Empty lines use the whole-line form.
-Short-line output and native delivery limits stay unchanged.
+ordering, on the same deadline. Definition, callees and named symbols parse only
+files that can declare the name (Python: NFKC, after `def`/`class`; constants
+anywhere); others stay `name_absent` or `name_not_declared`. Other outline/impact
+operations keep eager preparation. `structural` has its own bounded walk and
+architecture reads pinned carriers: their universes can differ.
+`search_code` sends admitted files to ripgrep as it walks, batching by path length
+and file size. On a cutoff or failure it keeps matches and names the cause. Both
+backends count unlisted folders and archives apart from files: their contents are
+unknown. Matches under names that cannot be shown in UTF-8 are counted by file.
+Long matches give
+one first-match window per reader line with a `read_file(start_line, start_char)`
+range or a translation gap. The reader uses Unicode/universal newlines, not ripgrep's
+LF lines: each reader line in an rg event spends a result slot. Empty lines use the
+whole-line form.
 
 Replies state the actual method, scope and relevant coverage limits: skipped or
 oversized files, missing grammars, partial syntax trees, and applicable file,
@@ -143,10 +147,9 @@ Unknown grammar, generated code, dynamic names and configured module resolution
 remain explicit limits rather than evidence of absence.
 
 The inventory bounds enumeration to 20,000 entries and 45 seconds, and local
-fact reads to 2 MB per file. Occurrence and structural reads use the existing
-search transport's 1 MB limit. Occurrence views have a separate 20,000 selected
-row work limit; structural has the same row bound. Impact applies its selected
-row bound to occurrence-file summaries and matching import-candidate evidence,
+fact reads to 2 MB per file. Occurrence and structural reads share `search_code`'s
+1 MB file limit and each stop at 20,000 selected rows. Impact applies that bound
+to occurrence-file summaries and matching import-candidate evidence,
 so unrelated intermediate import specifiers do not spend the output budget.
 These bounds are disclosed when reached and are independent of page size.
 Directory rollups show at most
@@ -186,12 +189,10 @@ and requires a source parse under the existing query limits; it never certifies
 an empty or truncated import set. Source snippets and token occurrences are
 obtained at query time, and import joins are recomputed against current paths,
 so adding or removing a target can change impact without editing its importer.
-Older caches rebuild on first use; the cache remains disposable derived data.
 
 Local calls continue to feed digest's `Calls:` view. Tree-sitter call facts use the
 callee positions `callers` recognizes, so a computed callee such as `getters[key]()`
-records no call; schema 5 discards caches written by the earlier extractor.
-`symbol_definitions` remains
+records no call. `symbol_definitions` remains
 available to architecture ownership queries. A bare-symbol `owner_of` reads a
 current inventory with the same file admission and exclusions as the other
 inventory operations; population modules without an indexed outline (enumeration
@@ -203,8 +204,9 @@ header) from a path-only inventory of exactly that prefix, never a parse of the
 repository; walk, time, read, admission and inventory-exclusion limits make the reply incomplete, never an empty
 complete list. The existing import-text and
 relative-import helpers remain available to their architecture/review consumers.
-Restricted/scoped, path-only and name-prepared views never overwrite the shared
-inventory cache. A bounded full-source refresh keeps unvisited prior facts only in
-that disposable cache, never in current returned rows. Reuse checks current
-path/hash; a complete refresh removes deleted files. This avoids needless
-reparsing, not a new freshness guarantee. Retention/reset: [PERSISTENCE](PERSISTENCE.md).
+Reuse rechecks path/hash: an older or absent cache is slower, never wrong. Restricted/scoped,
+path-only and named views never overwrite it; scoped and named ones load it only after
+outlining 1/32 of its bytes. A whole view rewrites it once 1% of outlined bytes differ
+or, from a timeout until a complete rewrite, for any new outline.
+Facts of unvisited files stay only there; a complete rewrite drops deleted files.
+Retention/reset: [PERSISTENCE](PERSISTENCE.md).

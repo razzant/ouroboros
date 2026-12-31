@@ -17,8 +17,13 @@ What goes there is a scope (``SCOPES``), consented for one complete recipient in
   ``model_wait``, handed to the check by ``llm_claudexor``) or its own model set on its card (``metadata.lead``'s
   ``recipient``, ``owner_model``; a later choice of that very recipient keeps it, beside cited words as
   ``owner_recipient``). A consent for a work's conversation never carries its checks' data.
+- Routing rules: the chosen lead and its inheriting supervisor reach only the current recipient for the recorded
+  lead approval. The rules grant neither a manual model choice nor permission for another role.
 
 An earlier or incomplete record confers nothing and is never completed.
+Audio, PDF and video require an explicit extension for the same recipient and scope. Existing grants, the rules' lead
+approval among them, authorize their original data. The owner requests the extension with
+``recipient_confirmation.media_scope``.
 
 Saving. ``judge_settings_write`` runs in ``config.prepare_settings_for_persist`` under the document lock for every
 settings writer, ``judge_room_choice`` inside the room's own registry write (``composer_cognition``), and
@@ -67,11 +72,16 @@ MAIN_CHAT_SCOPE = "main_chat"  # a chat choice, not a model role
 ROOM_KEY = "model_recipients"  # a room's registry row: the recipients its own model may reach
 STARTED_KEY = "started_recipient"  # host-stamped start confirmation for this work's own recipient
 OWNER_RECIPIENT_KEY = "owner_recipient"  # in a cited lead: the owner's card confirmation it kept, apart from the words
+WORK_MEDIA_KEY = "media_recipient"  # extends an inherited grant without giving the work a base grant
 CONFIRMATION_FIELD = "recipient_confirmation"  # a request flag beside the change, never a setting
 UNCONFIRMED = "remote_recipient_unconfirmed"
 SEND_REFUSAL = "remote_scope_unconfirmed"
+MEDIA_REFUSAL = "remote_media_unconfirmed"
 CHECKER_CHOICES = ("keep", "send")
 IDENTITY = ("engine", "ssh_host", "engine_home", "store", "principal", "source")
+#: What a work may point one check at (``owner_citation.shown_rows``).
+_SHOWN_WORDS = ("; a work can also show its checks a message or a card answer of yours from another conversation, a private "
+                "one included, with what you wrote in that chat after it and how it was changed")
 #: What each scope carries there, as the owner reads it before confirming.
 SCOPES: Dict[str, str] = {
     "main": "Main's conversations, work in Main on its own model, the rooms that follow Main (a room set to follow it "
@@ -80,7 +90,7 @@ SCOPES: Dict[str, str] = {
                      "which can include other rooms' memory. Not Safety, other model roles or Projects.",
     "safety": "Safety checks of actions in every room and place: each action as the check reads it (what it would "
               "send or change, and where), the messages that led to it, your rules and the places' notes, and earlier "
-              "verdicts",
+              "verdicts" + _SHOWN_WORDS,
     "light": "Light's short jobs: memory drafts, names and translations, each with the text it needs",
     "vision": "Image reading: the images and the request about them",
     "consciousness": "Background consciousness and its turns in places: its wakes, the place conversations it answers "
@@ -89,12 +99,16 @@ SCOPES: Dict[str, str] = {
             "rooms' memory",
     "work": "This work's calls in this role until it ends: its conversation and the memory it can read",
     "work_safety": "This work's Safety checks until it ends: each action as the check reads it, the messages that led to "
-                   "it, your rules and the places' notes",
+                   "it, your rules and the places' notes" + _SHOWN_WORDS,
 }
 SETTINGS_SCOPES = ("main", "safety", "light", "vision", "consciousness", MAIN_CHAT_SCOPE)
+MEDIA_SCOPES = ("main", "vision", MAIN_CHAT_SCOPE, "room", "work")
+_MEDIA_CARRIES = "Audio, PDF and video sent for this model to read, with the request about them"
 FOLLOWING_ROLES = ("light", "safety", "vision", "consciousness")  # the slots an empty value lets follow Main
 _FIELD_MAX = 400
 _FINGERPRINT = re.compile(r"[0-9a-f]{32}")
+_NO_BASE = ("This work may no longer send this model anything on that server engine, and Media sharing only adds files to that "
+            "permission. Choose the model again and confirm what goes there first. Nothing was saved.")
 _CHANGED = "What goes to a server engine changed since it was shown: look at it again. Nothing was saved."
 _ANSWER: contextvars.ContextVar = contextvars.ContextVar("ouroboros_recipient_answer", default=None)
 _CHECKING: contextvars.ContextVar = contextvars.ContextVar("ouroboros_recipient_checking", default=False)
@@ -160,20 +174,39 @@ def normalize_grants(raw: Any) -> Tuple[List[Dict[str, str]], str]:
     for item in raw:
         found = complete(item)
         scope = item.get("scope") if isinstance(item, Mapping) else None
-        if found and scope in SETTINGS_SCOPES and not granted(grants, found, scope):
-            grants.append({**found, "scope": scope})
+        if found and scope in SETTINGS_SCOPES:
+            _merge_grant(grants, {**found, "scope": scope, **_media_field(item)})
     dropped = len(raw) - len(grants)
     return grants, (f"{SCOPES_KEY}: {dropped} entries are incomplete and confer nothing." if dropped else "")
 
 
-def granted(grants: List[Mapping[str, Any]], found: Optional[Mapping[str, Any]], scope: str) -> bool:
-    return any(grant.get("scope") == scope and same(grant, found) for grant in grants)
+def _media_field(record: Mapping[str, Any]) -> Dict[str, Any]:
+    return {"media": True} if record.get("media") is True else {}
 
 
-def room_consents(project: Mapping[str, Any]) -> List[Dict[str, str]]:
+def _matches(one: Mapping[str, Any], other: Optional[Mapping[str, Any]], media: bool = False) -> bool:
+    return same(one, other) and (not media or one.get("media") is True)
+
+
+def _merge_grant(grants: list, entry: dict) -> None:
+    for grant in grants:
+        if grant.get("scope") == entry.get("scope") and same(grant, entry):
+            if entry.get("media") is False:
+                grant.pop("media", None)
+            else:
+                grant.update(_media_field(entry))
+            return
+    grants.append(entry)
+
+
+def granted(grants: List[Mapping[str, Any]], found: Optional[Mapping[str, Any]], scope: str, *, media: bool = False) -> bool:
+    return any(grant.get("scope") == scope and _matches(grant, found, media) for grant in grants)
+
+
+def room_consents(project: Mapping[str, Any]) -> List[Dict[str, Any]]:
     """The complete recipients a room's own model may reach (``ROOM_KEY``)."""
     raw = project.get(ROOM_KEY) if isinstance(project, Mapping) else None
-    return [found for found in (complete(item) for item in raw) if found] if isinstance(raw, list) else []
+    return [{**found, **_media_field(item)} for item in raw if (found := complete(item))] if isinstance(raw, list) else []
 
 
 # --- engines and routes as settings tell them ---------------------------------------------------------------------
@@ -212,15 +245,31 @@ def _engine_active(known: Mapping[str, Mapping[str, Any]], found: Mapping[str, A
     facts = known.get(str(found.get("engine") or ""))
     return bool(facts and facts["enabled"] and facts["store"] and all(facts[k] == found.get(k) for k in ("ssh_host", "engine_home", "store", "principal")))
 
-def _scope_active(settings: Optional[Mapping[str, Any]], known: Mapping[str, Mapping[str, Any]], scope: str, found: Mapping[str, Any]) -> bool:
+def _scope_active(settings: Optional[Mapping[str, Any]], known: Mapping[str, Mapping[str, Any]], scope: str, found: Mapping[str, Any], *, media: bool = False) -> bool:
     grants = _standing(normalize_grants(_reader(settings)(SCOPES_KEY) or None)[0], known)
-    return granted(grants, found, scope) and any(route["scope"] == scope and same(route["recipient"], found) for route in routes(settings))
+    return granted(grants, found, scope, media=media) and any(route["scope"] == scope and same(route["recipient"], found) for route in routes(settings))
+
+
+def configured_recipient(connection: str, source: str) -> Optional[Dict[str, str]]:
+    """Resolve a trusted engine's stable identity from current local settings; no gateway or catalog I/O."""
+    return _configured_recipient(engines(_live_settings()), connection, source)
+
+
+def _configured_recipient(known: Mapping[str, Mapping[str, Any]], connection: str, source: str) -> Optional[Dict[str, str]]:
+    if not (facts := known.get(connection)) or not facts["enabled"]:
+        return None
+    return recipient(connection, facts["ssh_host"], facts["engine_home"], facts["store"], facts["principal"], source)
 
 def _reaches(known: Mapping[str, Mapping[str, Any]], model: str, use_local: bool) -> Optional[Dict[str, str]]:
     """The recipient ``model`` reaches on an active engine (trusted, accepting new sessions), else ``None``."""
-    if not (facts := known.get(_remote_engine(model, use_local))) or not facts["store"] or not facts["enabled"]:
-        return None
-    return recipient(facts["engine"], facts["ssh_host"], facts["engine_home"], facts["store"], facts["principal"], _source(model))
+    return _configured_recipient(known, _remote_engine(model, use_local), _source(model))
+
+
+def route_recipient(model: str, settings: Mapping[str, Any]) -> tuple[Optional[Dict[str, str]], str]:
+    """Recipient and saved label for a route on a trusted engine, without contacting the engine."""
+    known = engines(settings)
+    found = _reaches(known, model, False)
+    return (found, known[found["engine"]]["label"]) if found else (None, "")
 
 
 def _reader(settings: Optional[Mapping[str, Any]]) -> Callable[[str], Any]:
@@ -306,14 +355,14 @@ def _shown(known: Mapping[str, Mapping[str, Any]], sends: List[Dict[str, Any]]) 
         found = send["recipient"]
         entry = grouped.setdefault(tuple(found[key] for key in IDENTITY),
                                    {**found, "label": known[found["engine"]]["label"], "sends": []})
-        entry["sends"].append({key: value for key, value in send.items() if key != "recipient" and value})
+        entry["sends"].append({key: value for key, value in send.items() if key != "recipient" and (value or key == "media")})
     view: Dict[str, Any] = {"needed": bool(sends), "recipients": list(grouped.values())}
     return view
 
 
 def preview(before: Mapping[str, Any], after: Mapping[str, Any], *, engine: str = "", authority: bool = False,
             following: Tuple[str, ...] | Callable[[], Tuple[str, ...]] = (), pinnable: bool = True,
-            options_note: str = "") -> Dict[str, Any]:
+            options_note: str = "", media_scope: str = "") -> Dict[str, Any]:
     """What a settings change from ``before`` to ``after`` (effective settings) newly sends with no consent: each
     route that starts reaching an active engine's recipient there (or, asked by ``engine``, every route reaching it
     unconsented); ``checker`` when Safety is among them or its checker itself moves onto an active engine (``needed``
@@ -325,12 +374,17 @@ def preview(before: Mapping[str, Any], after: Mapping[str, Any], *, engine: str 
     old = {_key(route) for route in routes(before)}
     sends = []
     for route in routes(after):
-        if not granted(grants, route["recipient"], route["scope"]) \
-                and (route["recipient"]["engine"] == engine if engine else _key(route) not in old):
-            if route["scope"] == "main" and callable(following):
+        scope, found = route["scope"], route["recipient"]
+        # A role with no model of its own reads no original (``vision_media.media_route``): it has no extension to give.
+        selected = scope == media_scope and not route.get("follows") and (not engine or found["engine"] == engine)
+        base = granted(grants, found, scope)
+        rich = not granted(grants, found, scope, media=True) if selected else None
+        ordinary = (found["engine"] == engine if engine and not media_scope else _key(route) not in old)
+        if selected or (not base and ordinary):
+            if scope == "main" and callable(following):
                 following = following()
-            sends.append({**route, "carries": SCOPES[route["scope"]],
-                          "rooms_following": list(following) if route["scope"] == "main" else []})
+            sends.append({**route, **_carries(scope, base, rich),
+                          "rooms_following": list(following) if scope == "main" else []})
     view = _shown(known, sends)
     if any(send["scope"] == "safety" for send in sends) or _checker_moves_there(before, after, known):
         view["checker"] = _checker(before, after, authority, pinnable)
@@ -338,6 +392,14 @@ def preview(before: Mapping[str, Any], after: Mapping[str, Any], *, engine: str 
         view["options_note"] = options_note
     view["fingerprint"] = _fingerprint(view) if sends or "checker" in view else ""
     return view
+
+
+def _carries(scope: str, base: bool, media: Optional[bool]) -> Dict[str, Any]:
+    if media is None:
+        return {"carries": SCOPES[scope]}
+    if not media:
+        return {"carries": "Remove permission for audio, PDF and video for this choice. Any separate permissions stay as they are.", "media": False}
+    return {"carries": _MEDIA_CARRIES if base else f"{SCOPES[scope]}. {_MEDIA_CARRIES}", "media": True}
 
 
 def _checker_moves_there(before: Mapping[str, Any], after: Mapping[str, Any],
@@ -448,8 +510,8 @@ def normalize_answer(raw: Any) -> Optional[Dict[str, Any]]:
 
     if raw is None:
         return None
-    if not isinstance(raw, dict) or set(raw) - {"preview", "fingerprint", "checker", "engine"}:
-        raise ValueError(f"{CONFIRMATION_FIELD} must be an object: preview, fingerprint, checker, engine.")
+    if not isinstance(raw, dict) or set(raw) - {"preview", "fingerprint", "checker", "engine", "media_scope"}:
+        raise ValueError(f"{CONFIRMATION_FIELD} must be an object: preview, fingerprint, checker, engine, media_scope.")
     wants = raw.get("preview", False)
     fingerprint, checker, engine = (raw.get(key, "") for key in ("fingerprint", "checker", "engine"))
     if wants not in (True, False) or not all(isinstance(value, str) for value in (fingerprint, checker, engine)):
@@ -460,7 +522,18 @@ def normalize_answer(raw: Any) -> Optional[Dict[str, Any]]:
         raise ValueError(f"{CONFIRMATION_FIELD}: checker is keep or send; engine names a saved engine.")
     if wants == bool(fingerprint) or (wants and checker):
         raise ValueError(f"{CONFIRMATION_FIELD} asks for a preview (preview: true) or answers one (its fingerprint).")
-    return {"preview": wants, "fingerprint": fingerprint, "checker": checker, "engine": engine}
+    media_scope = raw.get("media_scope", "")
+    if media_scope not in ("", *MEDIA_SCOPES):
+        raise ValueError(f"{CONFIRMATION_FIELD}.media_scope must name the model choice being confirmed.")
+    return {"preview": wants, "fingerprint": fingerprint, "checker": checker, "engine": engine, **(
+        {"media_scope": media_scope} if media_scope else {})}
+
+
+def _selected_media(*scopes: str) -> str:
+    scope = (_ANSWER.get() or {}).get("media_scope", "")
+    if scope and scope not in scopes:
+        raise RecipientsUnconfirmed({"needed": False, "recipients": [], "fingerprint": ""}, _CHANGED)
+    return scope
 
 
 def current_answer() -> Optional[Dict[str, Any]]:
@@ -495,14 +568,29 @@ def _answered(view: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return answer
 
 
+def confirm_routing_recipients(recipients: list[dict], fingerprint: str) -> None:
+    """The standard Settings confirmation envelope for all exact destinations of a routing profile."""
+    view = {"needed": bool(recipients), "recipients": recipients, "fingerprint": fingerprint}
+    answer = current_answer()
+    if answer and (answer["engine"] or answer["checker"] or answer.get("media_scope")):  # no profile carries an original
+        raise RecipientsUnconfirmed(view, "Confirm this routing profile's recipients. Nothing was saved.")
+    if recipients and not answer:
+        raise RecipientsUnconfirmed(view, "Review where this routing profile sends data. Nothing was saved.")
+    _answered(view)
+
+
 # --- the three writers' judgements --------------------------------------------------------------------------------
 
-def _effective(document: Mapping[str, Any], *, present: bool = True) -> Dict[str, Any]:
+def _effective(document: Mapping[str, Any], *, present: bool = True, network: bool = False) -> Dict[str, Any]:
     """The settings a document runs on (defaults, environment, proposals, deployment policy), as routes read them."""
     from ouroboros import config
     from ouroboros.server_runtime import apply_runtime_provider_defaults
 
-    return apply_runtime_provider_defaults(config.settings_of_document(dict(document), present=present))[0]
+    raw = dict(document)
+    if network:
+        # Resolve proposals too without temporary Local choices, not just the lane on the resulting route.
+        raw.update(dict.fromkeys(("USE_LOCAL_MAIN", "USE_LOCAL_LIGHT", "USE_LOCAL_CONSCIOUSNESS", "USE_LOCAL_FALLBACK"), False))
+    return apply_runtime_provider_defaults(config.settings_of_document(raw, present=present))[0]
 
 
 def _saved_settings() -> Dict[str, Any]:
@@ -517,15 +605,13 @@ def _following_rooms() -> Tuple[str, ...]:
     """The active rooms that follow Main now, by name (shown with Main's scope; unreadable: none named)."""
     from ouroboros import config
     from ouroboros import projects_registry as registry
-    from ouroboros.composer_cognition import project_model_choice
-
     try:
         rows = registry.list_reserved_projects(config.SETTINGS_PATH.parent)
     except Exception:
         log.warning("Rooms unreadable: Main's preview names none of them", exc_info=True)
         return ()
     return tuple(str(row.get("name") or row.get("id") or "") for row in rows
-                 if row.get("lifecycle") == registry.PROJECT_ACTIVE and project_model_choice(row).get("kind") != "model")
+                 if row.get("lifecycle") == registry.PROJECT_ACTIVE and _follows_main(row))
 
 
 def _may_reach_a_server(*documents: Mapping[str, Any]) -> bool:
@@ -553,12 +639,12 @@ def _checker_route(settings: Mapping[str, Any]) -> tuple:
     return safety_configuration(dict(settings))[:3]
 
 
-def _keep_checker(prepared: Dict[str, Any], before: Mapping[str, Any], removed: set) -> bool:
-    """Safety's own slot set to the checker it has now, with the options it reads now; False when that would not
-    leave its resolved route exactly as it lands. Beside a kept old tier (``model_slots.retained_processing_pair``) no
-    role map is written: the pinned checker reads its tier as the document does, or it is not kept."""
-    from ouroboros.model_slots import (MODEL_PROCESSING_PREFERENCES_KEY, local_lane_label, normalize_model_role_options,
-                                       retained_processing_pair)
+def _keep_checker(prepared: dict, before: dict, removed: set, *, stored: Mapping) -> bool:
+    """Pin the checker and its options only if they still resolve as before. A retained common tier
+    fills gaps without authoring a row. Only a separate Fast entry needs a slot for its payer proof."""
+    from ouroboros.model_slots import (MODEL_PROCESSING_PREFERENCES_KEY, fast_roles, launch_fast_roles,
+                                       local_lane_label, normalize_model_role_options, retained_processing_pair)
+    from ouroboros.safety_config import _fast_row
     from ouroboros.settings_launch_inputs import has_role_map_layer, without_unset, write_role_map_edits
 
     try:
@@ -569,89 +655,207 @@ def _keep_checker(prepared: Dict[str, Any], before: Mapping[str, Any], removed: 
         effective = _effective(without_unset(prepared, removed))  # a launch entry stays inherited if it serves the pinned route
         for key, value in zip(_PIN_KEYS[1:], values):
             if kept and key == MODEL_PROCESSING_PREFERENCES_KEY:
+                if (value == "fast" and _fast_row(before) in (fast_roles(stored) | launch_fast_roles(stored))
+                        and "safety" not in launch_fast_roles(prepared)):
+                    write_role_map_edits(prepared, prepared, {key: {"safety": value}})
                 continue
-            if key not in prepared or has_role_map_layer(prepared, key):
-                current = normalize_model_role_options(key, effective.get(key))[0]
-                empty = 0 if type(value) is int else ""
-                if current.get("safety", empty) != value:
-                    write_role_map_edits(prepared, prepared, {key: {"safety": value or empty}})
-                continue
-            options = dict(normalize_model_role_options(key, prepared.get(key, before.get(key)))[0])
-            if options.get("safety") == value or (not value and "safety" not in options):
+            layered = key not in prepared or has_role_map_layer(prepared, key)
+            options = normalize_model_role_options(key, (effective if layered else prepared).get(key))[0]
+            empty = 0 if type(value) is int else ""
+            if options.get("safety", empty) == value:
                 continue  # Safety's own entry already says it: nothing more is written
-            options.pop("safety", None)
-            if value:
-                options["safety"] = value
-            prepared[key] = normalize_model_role_options(key, options)[1]
+            if layered or value:
+                write_role_map_edits(prepared, prepared, {key: {"safety": value}})
+            else:  # Only a whole map can express Auto by omission.
+                options.pop("safety", None)
+                prepared[key] = normalize_model_role_options(key, options)[1]
         return _checker_route(_effective(without_unset(prepared, removed))) == previous
     except ValueError:
         log.warning("Safety's checker could not be kept as it is", exc_info=True)
         return False
 
 
-def _clear_following_options(prepared: Dict[str, Any], before: Mapping[str, Any], after: Mapping[str, Any],
-                             removed: set) -> str:
-    """Do not carry an unchanged account or manual window to a different engine via an inherited role."""
-    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, normalize_model_role_options
+def _clear_rebound_options(prepared: Dict[str, Any], before: Mapping[str, Any], after: Mapping[str, Any],
+                           removed: set, explicit_options: Mapping[str, str]) -> str:
+    """Drop carried choices only where the stored network binding moves, including through Light to Safety."""
+    from ouroboros.model_slots import (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_ROLE_SETTINGS,
+                                       _parse_model_list, normalize_model_role_options)
+    from ouroboros.provider_models import parse_model_route, subscription_binding_mismatch
     from ouroboros.route_choice import following_route
     from ouroboros.settings_launch_inputs import has_role_map_layer, write_role_map_edits
 
-    def location(role, settings):
-        return _remote_engine(*following_route(role, read=settings.get))
+    def binding(model):
+        route = parse_model_route(model, use_local=False)
+        return route.kind, route.connection, _source(model) if route.kind == "claudexor" else ""
 
-    moved = [role for role in FOLLOWING_ROLES if _follows(role, after.get)
-             and location(role, before) != location(role, after)]
+    def model_of(role, settings):
+        return following_route(role, read=settings.get)[0]
+
+    def drops_account(old_model, new_model):
+        """Whether an account saved for ``old_model`` may not name one for ``new_model``: a subscription's never
+        crosses, and an API role's dormant one reaches only what a send takes unconfigured (This Mac, not Claude)."""
+        old, new = (parse_model_route(model, use_local=False) for model in (old_model, new_model))
+        return old.kind == "claudexor" or (new.kind == "claudexor" and bool(subscription_binding_mismatch(new, old)))
+
+    moved = [role for role in ("main", *FOLLOWING_ROLES)
+             if binding(model_of(role, before)) != binding(model_of(role, after))]
+    old_models, new_models = (_parse_model_list(settings.get(MODEL_ROLE_SETTINGS["fallback"]))
+                              for settings in (before, after))
+    old_chain, new_chain = ([binding(model) for model in models] for models in (old_models, new_models))
+    positions = [i for i in range(max(len(old_chain), len(new_chain))) if old_chain[i:i + 1] != new_chain[i:i + 1]]
     cleared = {}
     for key, label in ((MODEL_ACCOUNTS_KEY, "account"), (MODEL_CONTEXT_WINDOWS_KEY, "manual window")):
-        if not moved or key in removed:
+        if key in removed or (not moved and not positions):
             continue
         old, _ = normalize_model_role_options(key, before.get(key))
         new, _ = normalize_model_role_options(key, after.get(key))
-        reset = [role for role in moved if new.get(role) and new[role] == old.get(role)]
-        if reset:
-            for role in reset:
+        chosen = explicit_options.get(key)
+        empty = 0 if key == MODEL_CONTEXT_WINDOWS_KEY else ""
+        edits = {role: empty for role in moved if chosen not in ("", role) and new.get(role) and new[role] == old.get(role)
+                 and (key != MODEL_ACCOUNTS_KEY or drops_account(model_of(role, before), model_of(role, after)))}
+        if positions and chosen not in ("", "fallback"):
+            previous, kept = old.get("fallback", []), list(new.get("fallback", []))
+            for i in positions:
+                if (i < len(kept) and kept[i] and kept[i:i + 1] == previous[i:i + 1]
+                        and (key != MODEL_ACCOUNTS_KEY or drops_account(
+                            *(models[i] if i < len(models) else "" for models in (old_models, new_models))))):
+                    kept[i] = empty
+                    edits["fallback"] = kept
+        if edits:
+            for role in edits:
                 cleared.setdefault(role, []).append(label)
             if key not in prepared or has_role_map_layer(prepared, key):
-                empty = 0 if key == MODEL_CONTEXT_WINDOWS_KEY else ""
-                write_role_map_edits(prepared, prepared, {key: dict.fromkeys(reset, empty)})
+                write_role_map_edits(prepared, prepared, {key: edits})
             else:
-                prepared[key] = normalize_model_role_options(key, {role: value for role, value in new.items() if role not in reset})[1]
+                # The effective map can contain a deployment's checker in place of the profile's own.
+                saved = normalize_model_role_options(key, prepared[key])[0]
+                kept = {role: value for role, value in saved.items() if role not in edits}
+                if "fallback" in edits:
+                    kept["fallback"] = edits["fallback"]
+                prepared[key] = normalize_model_role_options(key, kept)[1]
     if not cleared:
         return ""
-    names = "; ".join(f"{_ROUTE_NAMES[role]}: {' and '.join(options)}" for role, options in cleared.items())
-    return (f"These choices won't follow to another engine ({names})."
+    names = "; ".join(f"{_ROUTE_NAMES.get(role, 'Fallback models')}: {' and '.join(options)}" for role, options in cleared.items())
+    return (f"These choices won't follow to another source or engine ({names})."
             + (" Keeping the current Safety checker also keeps its options." if "safety" in cleared else ""))
 
 
+def _clear_carried_fast(prepared: dict, stored: Mapping | None, removed: set, explicit: Mapping[str, str]) -> None:
+    """A role moving to another payer drops Fast. Replacing a key or engine behind an unchanged
+    route invalidates its proof in carried_role_fast, leaving the declared tier under owner control."""
+    from ouroboros.model_slots import (MODEL_PROCESSING_PREFERENCES_KEY as key, _configured_option_route,
+                                       normalize_model_role_options)
+    from ouroboros.provider_connections import _saved_fields
+    from ouroboros.provider_models import PROVIDER_KINDS, parse_model_route, same_payment_source
+    from ouroboros.safety_config import SAFETY_RECHECK_MODEL_KEY as checker, SAFETY_RECHECK_PROCESSING_KEY as second
+    from ouroboros.settings_integrity import settings_read_environ, skill_environ
+    from ouroboros.settings_launch_inputs import has_role_map_layer, without_unset, write_role_map_edits
+
+    document, launch = stored or {}, skill_environ()
+    if not any(document.get(k) or launch.get(k) for k in (key, second)):
+        return
+    with settings_read_environ(launch):
+        before = _effective(document, present=stored is not None)
+        after = _effective(without_unset(prepared, removed))
+
+    def reset(start, end, saved):
+        if saved and start == end:
+            return None
+        if start != end and not same_payment_source(start, end):
+            return ""
+        route = parse_model_route(end[0], use_local=end[1])
+        if route.kind == "claudexor" and route.connection:
+            from ouroboros.remote_placement import processing_recipient
+
+            changed = processing_recipient(route.connection, before) != processing_recipient(route.connection, after)
+        else:
+            changed = route.valid and route.kind in PROVIDER_KINDS and _saved_fields(before, route) != _saved_fields(after, route)
+        if changed:
+            # A launch-only tier would otherwise automatically authorize the replacement key.
+            return "fast" if start == end else ""
+        return None
+
+    if second not in removed and not explicit.get(second) and before.get(second) == after.get(second) == "fast":
+        if (tier := reset((before.get(checker), None), (after.get(checker), None), second in document)) is not None:
+            prepared[second] = tier
+    if key in removed or explicit.get(key) == "":
+        return
+    # The old global tier's projected fill is not an authored row.
+    old = saved_roles = normalize_model_role_options(key, document.get(key))[0]
+    if key not in document or has_role_map_layer(document, key):
+        old = normalize_model_role_options(key, launch.get(key))[0] | old
+    new = normalize_model_role_options(key, after.get(key))[0]
+    edits = {}
+    for role, value in old.items():
+        if explicit.get(key) == role:
+            continue
+        if role == "fallback":
+            kept = list(new.get(role, []))
+            positions = [i for i, tier in enumerate(value) if tier == "fast" and kept[i:i + 1] == [tier]]
+            starts, ends = ([_configured_option_route(f"fallback:{i}", view) for i in positions]
+                            for view in (before, after))
+            # A permutation of Fast rows keeps each row's choice, even if their tier array didn't change.
+            if sorted(starts) == sorted(ends):
+                starts = ends
+            for i, start, end in zip(positions, starts, ends):
+                if (tier := reset(start, end, role in saved_roles)) is not None:
+                    kept[i] = tier
+                    edits[role] = kept
+        elif value == new.get(role) == "fast":
+            start, end = (_configured_option_route(role, view) for view in (before, after))
+            if (tier := reset(start, end, role in saved_roles)) is not None:
+                edits[role] = tier
+    if edits:
+        write_role_map_edits(prepared, prepared, {key: edits})
+
+
 def judge_settings_write(stored: Optional[Mapping[str, Any]], prepared: Dict[str, Any], *,
-                         authority: bool = False, unset: Iterable[str] = ()) -> None:
+                         authority: bool = False, unset: Iterable[str] = (),
+                         explicit_options: Optional[Mapping[str, str]] = None) -> None:
     """``config.prepare_settings_for_persist``'s judgement of ``prepared`` replacing ``stored`` (``None``: no document
     yet), under the settings lock, as it lands (``unset`` removed afterwards); ``authority``: the door may move
     Safety's checker. Refuses or previews before anything is saved, else writes the record: the grants still standing
     and those the owner's answer confirmed."""
     from ouroboros.model_slots import retained_processing_pair
+    from ouroboros.remote_placement import carry_agent_fast
     from ouroboros.settings_launch_inputs import without_unset
 
     document, removed = (dict(stored) if isinstance(stored, Mapping) else {}), {*unset, SCOPES_KEY}
+    carry_agent_fast(prepared, document, removed)
     main_chat_only = _MAIN_CHAT_CHOICE.get()
-    if not main_chat_only and not _ANSWER.get() and not _may_reach_a_server(document, prepared):
+    if not main_chat_only:
+        _clear_carried_fast(prepared, stored, removed, explicit_options or {})
+    local_only = not main_chat_only and not _ANSWER.get() and not _may_reach_a_server(document, prepared)
+    if local_only:
+        from ouroboros.model_slots import MODEL_ROLE_SETTINGS
+
+        route_keys = tuple(MODEL_ROLE_SETTINGS[role] for role in ("main", *FOLLOWING_ROLES, "fallback"))
+        if not removed.intersection(route_keys) and all(prepared.get(key) == document.get(key) for key in route_keys):
+            _keep_stored(prepared, document)
+            return
+    present = isinstance(stored, Mapping)
+    candidate = without_unset(prepared, removed)
+    options_note = "" if main_chat_only else _clear_rebound_options(
+        prepared, _effective(document, present=present, network=True), _effective(candidate, network=True),
+        removed, explicit_options or {})
+    if local_only:
         _keep_stored(prepared, document)
         return
-    before = _effective(document, present=isinstance(stored, Mapping))
-    after = _effective(without_unset(prepared, removed))
+    before = _effective(document, present=present)
+    after = _effective(candidate)
     known = engines(after)
     kept_checker = None
     if main_chat_only:
         view = _main_chat_preview(before, after, known)
     else:
-        options_note = _clear_following_options(prepared, before, after, removed)
         pinnable = not removed & set(_PIN_KEYS) and str(before.get(_PIN_KEYS[0]) or "") == str(after.get(_PIN_KEYS[0]) or "")
         view = preview(before, after, engine=(_ANSWER.get() or {}).get("engine", ""), authority=authority,
-                       following=_following_rooms, pinnable=pinnable, options_note=options_note)
+                       following=_following_rooms, pinnable=pinnable, options_note=options_note,
+                       media_scope=_selected_media("main", "vision"))
         checker = view.get("checker", {})
         if checker.get("keep") and retained_processing_pair(prepared):
             kept_checker = dict(prepared)
-            if not _keep_checker(kept_checker, before, removed):
+            if not _keep_checker(kept_checker, before, removed, stored=document):
                 checker.update(keep=False, keep_reason=(
                     "Keeping this checker would change how it runs. Choose Safety's model and processing tier in "
                     "Settings › Models first, or send its checks with this change if offered."))
@@ -659,7 +863,8 @@ def judge_settings_write(stored: Optional[Mapping[str, Any]], prepared: Dict[str
     answer = _answered(view)
     if answer and answer["checker"] and "checker" not in view:  # an answer about Safety where none was asked
         raise RecipientsUnconfirmed(view, _CHANGED)
-    confirmed = [{**{key: found[key] for key in IDENTITY}, "scope": send["scope"]}
+    confirmed = [{**{key: found[key] for key in IDENTITY}, "scope": send["scope"],
+                  **({"media": send["media"]} if "media" in send else {})}
                  for found in view["recipients"] for send in found["sends"]] if answer else []
     if answer and "checker" in view:
         choice, checker = answer["checker"], view["checker"]
@@ -671,7 +876,7 @@ def judge_settings_write(stored: Optional[Mapping[str, Any]], prepared: Dict[str
         if choice == "keep":
             if kept_checker is not None:
                 prepared.update(kept_checker)
-            elif not _keep_checker(prepared, before, removed):
+            elif not _keep_checker(prepared, before, removed, stored=document):
                 raise RecipientsUnconfirmed(view, "Safety's checker cannot be kept exactly as it is (its model, place "
                                                   "and options). Nothing was saved.")
             confirmed = [grant for grant in confirmed if grant["scope"] != "safety"]
@@ -680,13 +885,23 @@ def judge_settings_write(stored: Optional[Mapping[str, Any]], prepared: Dict[str
 
 def _main_chat_preview(before: Mapping[str, Any], after: Mapping[str, Any],
                        known: Mapping[str, Mapping[str, Any]]) -> Dict[str, Any]:
-    """The composer may confirm only this chat's lead, including a repeated pick after a grant ceased to stand."""
+    """The composer may confirm only this chat's lead, including a repeated pick after a grant ceased to stand. A media
+    answer is for the choice saved now, whole: Rules chosen since keep the same model only as their fallback."""
+    from ouroboros.composer_cognition import main_chat_saved
+
     route = _main_chat_recipient(after, known)
     if route is None and (engine := _remote_engine(*_main_chat_route(after))):
         raise RecipientsUnconfirmed({"needed": True, "recipients": [], "fingerprint": ""}, _unavailable(engine))
     grants = normalize_grants(before.get(SCOPES_KEY))[0]
-    sends = ([{**route, "carries": SCOPES[MAIN_CHAT_SCOPE]}]
-             if route and not granted(grants, route["recipient"], MAIN_CHAT_SCOPE) else [])
+    selects_media = _selected_media(MAIN_CHAT_SCOPE)
+    if selects_media and main_chat_saved(before)[0] != main_chat_saved(after)[0]:
+        raise RecipientsUnconfirmed({"needed": False, "recipients": [], "fingerprint": ""}, _CHANGED)
+    sends = []
+    if route:
+        base = granted(grants, route["recipient"], MAIN_CHAT_SCOPE)
+        media = not granted(grants, route["recipient"], MAIN_CHAT_SCOPE, media=True) if selects_media else None
+        if media is not None or not base:
+            sends.append({**route, **_carries(MAIN_CHAT_SCOPE, base, media)})
     view = _shown(known, sends)
     view["fingerprint"] = _fingerprint(view) if sends else ""
     return view
@@ -695,33 +910,53 @@ def _main_chat_preview(before: Mapping[str, Any], after: Mapping[str, Any],
 def _write_grants(prepared: Dict[str, Any], stored: Mapping[str, Any], known: Mapping[str, Mapping[str, Any]],
                   confirmed: List[Dict[str, str]]) -> None:
     current = normalize_grants(stored.get(SCOPES_KEY))[0]
-    standing = _standing(current, known)
-    added = [grant for grant in confirmed if not granted(standing, grant, grant["scope"])]
-    if not added and standing == current:
+    standing = [dict(grant) for grant in _standing(current, known)]
+    for grant in confirmed:
+        _merge_grant(standing, grant)
+    if standing == current:
         _keep_stored(prepared, stored)  # unchanged, or a value that confers nothing and nothing replaces: as left
     else:
-        prepared[SCOPES_KEY] = json.dumps(standing + added, sort_keys=True, separators=(",", ":"))
+        prepared[SCOPES_KEY] = json.dumps(standing, sort_keys=True, separators=(",", ":"))
 
 
-def judge_room_choice(project: Dict[str, Any], choice: Mapping[str, Any]) -> None:
+def room_choice_engines(choice: Mapping[str, Any]) -> dict:
+    """One engine view for the whole room edit, before the registry lock. Local and API choices need none."""
+    if choice.get("kind") == "model" and _remote_engine(choice["model"], choice["use_local"]):
+        return engines(_saved_settings())
+    return {}
+
+
+def judge_room_choice(project: Dict[str, Any], choice: Mapping[str, Any], *, known: Optional[dict] = None) -> None:
     """Inside the room's own registry write (``composer_cognition.update_project_model_choice``), on its row as that
     lock reads it: its own model reaching an active engine's recipient this room has not consented to is previewed
     and refused unanswered; answered, the consent joins the row (``ROOM_KEY``) in the same write. A choice does
     not withdraw any earlier room grant. Nothing else is granted: no other room, no role."""
     model = str(choice.get("model") or "") if choice.get("kind") == "model" else ""
     engine = _remote_engine(model, bool(choice.get("use_local")))
-    known = engines(_saved_settings()) if engine else {}  # a room on this Mac or a key reads no settings here
+    if known is None:
+        known = room_choice_engines(choice)
     found = _reaches(known, model, False) if engine else None
     if engine and found is None:
         raise RecipientsUnconfirmed({"needed": True, "recipients": [], "fingerprint": ""}, _unavailable(engine))
     consents = room_consents(project)
-    sends = [] if found is None or any(same(found, item) for item in consents) else [{
+    base = any(same(found, item) for item in consents)
+    selects_media = _selected_media("room")
+    if selects_media:
+        from ouroboros.composer_cognition import project_model_choice
+
+        current = project_model_choice(project)
+        if current.get("kind") != "model" or current.get("model") != model or bool(current.get("use_local")) != bool(choice.get("use_local")):
+            raise RecipientsUnconfirmed({"needed": False, "recipients": [], "fingerprint": ""}, _CHANGED)
+    media = not any(_matches(item, found, True) for item in consents) if selects_media else None
+    sends = [] if found is None or (media is None and base) else [{
         "scope": "room", "role": "lead", "model": choice["model"], "room": str(project.get("id") or ""),
-        "room_name": str(project.get("name") or project.get("id") or ""), "carries": SCOPES["room"], "recipient": found}]
+        "room_name": str(project.get("name") or project.get("id") or ""), "recipient": found,
+        **_carries("room", base, media)}]
     view = _shown(known, sends)
     view["fingerprint"] = _fingerprint(view) if sends else ""
     if _answered(view):
-        project[ROOM_KEY] = consents + [found]
+        _merge_grant(consents, {**found, **({"media": media} if media is not None else {})})
+        project[ROOM_KEY] = consents
 
 
 def judge_work_switch(role: str, model: str, use_local: bool, *, root: Any, task_id: str, category: str = "",
@@ -746,14 +981,30 @@ def judge_work_switch(role: str, model: str, use_local: bool, *, root: Any, task
         raise RecipientsUnconfirmed({"needed": True, "recipients": [], "fingerprint": ""}, _CHANGED)
     meta = task.get("metadata") if isinstance(task, Mapping) and isinstance(task.get("metadata"), Mapping) else {}
     rtid = str((task.get("root_task_id") if isinstance(task, Mapping) else "") or meta.get("root_task_id") or task_id)
-    stands = found is None or (bool(purpose) and _consented(found, purpose, settings, known, root, task_id, category,
-                                                            own=own, task=task, role=role, room_task_id=rtid))
     scope = "work_safety" if purpose == "safety" else "work"
-    sends = [] if stands else [{"scope": scope, "role": role, "model": model, "carries": SCOPES[scope],
-                                "recipient": found}]
+    media = None
+    if _selected_media("work" if purpose == "lead" else "") and found:
+        from ouroboros.route_choice import lead_snapshot
+
+        choice = lead_snapshot(meta.get("lead")) or {}
+        if (choice.get("model"), bool(choice.get("use_local"))) != (model, use_local):
+            raise RecipientsUnconfirmed({"needed": False, "recipients": [], "fingerprint": ""}, _CHANGED)
+        raw_lead = meta.get("lead")
+        card = _card_recipient(raw_lead)
+        media = not (same(_work_media(raw_lead), found) or (card is not None and _matches(card, found, True)))
+    stands = found is None or (bool(purpose) and _consented(found, purpose, settings, known, root, task_id, category,
+                                                             own=own, task=task, role=role, room_task_id=rtid,
+                                                             ruled_model=model if media is not None else ""))
+    if media and not stands:  # the files switch is no choice of a model: confirming the words too would make it one
+        raise RecipientsUnconfirmed({"needed": False, "recipients": [], "fingerprint": ""}, _NO_BASE)
+    sends = [] if found is None or (stands and media is None) else [{
+        "scope": scope, "role": role, "model": model, "recipient": found, **_carries(scope, stands, media)}]
     view = _shown(known, sends)
     view["fingerprint"] = _fingerprint(view) if sends else ""
-    return {**found, "purpose": consent_purpose} if _answered(view) else None
+    if not _answered(view):
+        return None
+    return {**found, "purpose": consent_purpose, **_media_field(sends[0]),
+            **({"media_only": True} if media is not None else {})}
 
 
 # --- sending -------------------------------------------------------------------------------------------------------
@@ -871,20 +1122,20 @@ def _room_key(room: Optional[Mapping[str, Any]]) -> Optional[str]:
 
 def _follows_main(room: Mapping[str, Any]) -> bool:
     """A room with no choice of its own follows Main; one whose saved choice cannot be read is never taken to."""
-    from ouroboros.composer_cognition import normalize_model_choice
+    from ouroboros.composer_cognition import normalize_model_choice, ordinary_model_choice
 
     try:
-        return normalize_model_choice(room.get("model_choice")).get("kind") != "model"
+        return ordinary_model_choice(normalize_model_choice(room.get("model_choice"))).get("kind") == "main"
     except ValueError:
         return False
 
 
 def _room_admits(room: Optional[Mapping[str, Any]], found: Mapping[str, Any], settings: Optional[Mapping[str, Any]],
-                 known: Mapping[str, Mapping[str, Any]]) -> bool:
+                 known: Mapping[str, Mapping[str, Any]], *, media: bool = False) -> bool:
     """An active room's own consent, or Main's grant while that room follows Main; a closed, gone or unread room
     admits nothing and inherits nothing."""
-    return bool(room) and (any(same(found, item) for item in room_consents(room))
-                           or (_follows_main(room) and _scope_active(settings, known, "main", found)))
+    return bool(room) and (any(_matches(item, found, media) for item in room_consents(room))
+                           or (_follows_main(room) and _scope_active(settings, known, "main", found, media=media)))
 
 
 def _speaks_for_place(record: Any) -> bool:
@@ -966,23 +1217,68 @@ def _card_recipient(raw: Any) -> Optional[Dict[str, str]]:
     field = "" if not carrier else "recipient" if carrier["source"] == "owner" else OWNER_RECIPIENT_KEY if carrier["source"] in CITED_LEAD_SOURCES else ""
     rec = raw.get(field) if field else None
     found = complete(rec) if isinstance(rec, Mapping) and rec.get("purpose") == "work" else None
-    return found if found and _selected_recipient(carrier["model"], found, carrier["use_local"]) else None
+    return {**found, **_media_field(rec)} if found and _selected_recipient(carrier["model"], found, carrier["use_local"]) else None
 
-def _card_consent(root: Any, task_id: str) -> Optional[Dict[str, str]]:
-    from ouroboros.task_results import load_task_result
-    return _card_recipient(((load_task_result(root, task_id, strict=True) or {}).get("metadata") or {}).get("lead"))
+def _work_media(raw: Any) -> Optional[Dict[str, str]]:
+    from ouroboros.route_choice import lead_snapshot
+
+    lead = lead_snapshot(raw)
+    found = complete(raw.get(WORK_MEDIA_KEY)) if lead else None
+    return found if found and _selected_recipient(lead.get("model", ""), found, lead.get("use_local", False)) else None
+
+
+def change_work_media(raw: dict, confirmed: Mapping[str, Any]) -> dict:
+    """Apply the media-only answer to the same lead, independently of its text/image authority."""
+    updated = {key: value for key, value in raw.items() if key != WORK_MEDIA_KEY}
+    card = _card_recipient(raw)
+    if same(card, confirmed):
+        field = "recipient" if raw["source"] == "owner" else OWNER_RECIPIENT_KEY
+        updated[field] = {**complete(confirmed), "purpose": "work", **_media_field(confirmed)}
+    elif confirmed.get("media") is True:
+        updated[WORK_MEDIA_KEY] = complete(confirmed)
+    return updated
+
+
+def _ruled_approval(record: Any, role: str, model: str) -> Optional[str]:
+    """This exact lead's approval, or its frozen inheritance; empty withholds, None leaves ordinary consent alone."""
+    from ouroboros.route_choice import LEAD_KEY, LEAD_ROLE, lead_snapshot
+    from ouroboros.route_rules import APPROVAL_KEY, SOURCE
+
+    if not model or not isinstance(record, Mapping):
+        return None
+    if role.startswith("subagent:"):
+        from ouroboros.supervisor_route import supervisor_binding
+
+        cognitive, supervisor_role = supervisor_binding(dict(record))
+        if (role == supervisor_role and cognitive.get("source_role") == LEAD_ROLE
+                and cognitive.get("model") == model and cognitive.get("use_local_model") is False
+                and cognitive.get("chosen_by") != "delegator" and not cognitive.get("follows_role")
+                and APPROVAL_KEY in cognitive):
+            return str(cognitive[APPROVAL_KEY])
+        return None
+    meta = record.get("metadata") or {}
+    lead = lead_snapshot(meta.get(LEAD_KEY))
+    if (role in ("", LEAD_ROLE) and lead and lead["source"] == SOURCE
+            and lead["model"] == model and not lead["use_local"]):
+        return str(meta.get(APPROVAL_KEY) or "")
+    return None
+
 
 def _consented(found: Dict[str, str], purpose: str, settings: Optional[Mapping[str, Any]], known: Mapping[str, Mapping[str, Any]],
                root: Any, task_id: str, category: str, *, own: bool = True, waiter: Any = None,
                task: Optional[Mapping[str, Any]] = None, room_task_id: str = "", durable: bool = False,
-               role: str = "") -> bool:
+               role: str = "", media: bool = False, ruled_model: str = "") -> bool:
     """Active scope route+grant, active room consent, or (with ``own``) THIS work's own saved confirmation. Main's grant
     covers Main and the rooms following it: this work's ``main`` or ``lead`` calls in a room with its own choice need
     that room's consent or its own start stamp for that very room (a review on Main's model keeps Main's; a wait card's
     consent for the role is judged before). Its room is read once, where it lives now (``_room_now``: its root's for a
     helper). A work that speaks for a place needs consciousness' consent there too for any grant to count, and only a
-    stamp that stood for that place; its card stays its owner's own confirmation."""
+    stamp that stood for that place; its card stays its owner's own confirmation. Only actual sends, a return to a
+    work's primary and a media answer about that same primary supply ``ruled_model``, never a proposal to change it.
+    The rules' approval is that primary's base grant alone: an original (``media``) still needs the owner's extension."""
     if not _engine_active(known, found):
+        return False
+    if media and (purpose not in ("main", "lead", "vision") or role == "reviewer:main"):
         return False
     lives = bool(root and task_id) and (purpose == "lead" or (purpose == "main" and role != "reviewer:main"))
     if not lives and purpose not in SETTINGS_SCOPES:
@@ -994,24 +1290,42 @@ def _consented(found: Dict[str, str], purpose: str, settings: Optional[Mapping[s
     placed = not place or _scope_active(settings, known, "consciousness", found)  # the consent listing places
     if purpose in SETTINGS_SCOPES:
         follows = room is None or bool(room and _follows_main(room))  # Main's grant covers only rooms following Main
-        if placed and (_scope_active(settings, known, purpose, found) if follows else any(
-                same(found, item) for item in room_consents(room))):  # else that room's own consent
+        if placed and (_scope_active(settings, known, purpose, found, media=media) if follows else any(
+                _matches(item, found, media) for item in room_consents(room))):  # else that room's own consent
             return True
-        if not (own and purpose in ("main", "consciousness") and task_id):
+        if media or not (own and purpose in ("main", "consciousness") and task_id):
             return False
         if not lives:  # a role of its own or a review on Main's model: its stamp, read only now
             record = _task_record(root, task_id, waiter, task, durable=durable)
             room = _room_now(root, task_id, record, room_task_id) if root else {}
         return _started_consent(record, found, purpose, task_id, _room_key(room), place)
+    ruled = own and (approval := _ruled_approval(record, role, ruled_model)) is not None
+    if ruled:
+        from ouroboros.routing_policy import lead_approval
+
+        # The task document must hold the approval. A waiting packet's legacy ``id`` alone is not that receipt.
+        # Even a separately approved room scope cannot make a stale ruled primary follow a replaced engine.
+        stands = (placed and bool(approval) and record.get("task_id") == task_id
+                  and same(found, _reaches(known, ruled_model, False))
+                  and lead_approval({"model": ruled_model, "use_local": False}, settings=settings or {}) == approval)
+        if not (stands and media):
+            return stands
+        # The plugin's pick confirms no original: that takes the owner's own extension for this recipient, judged below.
     # Only inherited nanny cognition can produce `lead` on a subagent role (`_agent_purpose`). An owner call
     # has no text-lead stamp to lend; the Main chat's *active* consent must cover this exact recipient.
     nanny_in_main = (own and role.startswith("subagent:") and room is None and not place
                      and room_task_id not in ("", task_id))
     parent = _task_record(root, room_task_id, durable=durable) if nanny_in_main else None
     if _main_chat_call(root, parent):
-        return _scope_active(settings, known, MAIN_CHAT_SCOPE, found)
-    if placed and (_room_admits(room, found, settings, known) if room is not None else bool(
-            (origin := _lead_origin_scope(record)) and _scope_active(settings, known, origin, found))):
+        return _scope_active(settings, known, MAIN_CHAT_SCOPE, found, media=media)
+    start = (record.get("metadata") or {}).get(STARTED_KEY) if isinstance(record, Mapping) else None
+    started = _started_consent(record, found, "lead", task_id, _room_key(room), place)
+    origin = _lead_origin_scope(record) if room is None else ""
+    chat_start = media and started and isinstance(start, Mapping) and start.get("scope") == MAIN_CHAT_SCOPE
+    if chat_start and _scope_active(settings, known, MAIN_CHAT_SCOPE, found, media=True):
+        return True
+    if not chat_start and placed and (_room_admits(room, found, settings, known, media=media) if room is not None else
+                                     bool(origin) and _scope_active(settings, known, origin, found, media=media)):
         return True
     if not own:
         return False
@@ -1019,10 +1333,21 @@ def _consented(found: Dict[str, str], purpose: str, settings: Optional[Mapping[s
         # A nanny admitted on its parent's lead reads that same chat. Other children do not produce this purpose.
         start = (parent.get("metadata") or {}).get(STARTED_KEY) if isinstance(parent, Mapping) else None
         if (isinstance(start, Mapping) and start.get("scope") == MAIN_CHAT_SCOPE and not _speaks_for_place(parent)
-                and _started_consent(parent, found, "lead", room_task_id, "")):
+                and _started_consent(parent, found, "lead", room_task_id, "")
+                and (not media or _scope_active(settings, known, MAIN_CHAT_SCOPE, found, media=True))):
             return True
-    card = _card_recipient((record.get("metadata") or {}).get("lead")) if durable and isinstance(record, Mapping) else _card_consent(root, task_id)
-    return _started_consent(record, found, "lead", task_id, _room_key(room), place) or same(card, found)
+    from ouroboros.task_results import load_task_result
+
+    saved = record if durable else load_task_result(root, task_id, strict=True)
+    raw_lead = ((saved or {}).get("metadata") or {}).get("lead")
+    card = _card_recipient(raw_lead)
+    base = ruled or started or same(card, found)
+    if media:
+        if not placed or not (same(_work_media(raw_lead), found) or (card and _matches(card, found, True))):
+            return False
+        return base or (_room_admits(room, found, settings, known) if room is not None else
+                        bool(origin) and _scope_active(settings, known, origin, found))
+    return base
 
 def _live_settings() -> Optional[Dict[str, Any]]:
     """Live effective settings (None: no saved document yet); an unreadable existing document raises."""
@@ -1033,43 +1358,76 @@ def _live_settings() -> Optional[Dict[str, Any]]:
     return view[0] or None
 
 
-def _work_consent(role: str, found: Dict[str, str], waiter: Any) -> bool:
+def _work_consent(role: str, found: Dict[str, str], waiter: Any, *, media: bool = False) -> bool:
     """This work's own consent for ``role`` (a wait card's switch, held by its wait): its recipient for the purpose the
     call has now (a check's data only under a ``safety`` consent), while the switch still names it."""
     held = (getattr(waiter, "recipients", None) or {}).get(role) if waiter is not None else None
     purpose = "safety" if send_purpose(role) == "safety" else "work"
     switch = (getattr(waiter, "overrides", None) or {}).get(role) or {}
-    return (isinstance(held, Mapping) and held.get("purpose") == purpose and same(complete(held), found)
+    return (isinstance(held, Mapping) and held.get("purpose") == purpose and _matches(held, found, media)
             and _selected_recipient(str(switch.get("model") or ""), found, bool(switch.get("use_local"))))
 
 
-def admit_send(gateway: Any, target: Mapping[str, Any], role: str, *, waiter: Any = None) -> None:
+def _sent_model(target: Mapping[str, Any]) -> str:
+    """The route a send names, as a held policy pin and the rules' approval of its lead know it."""
+    return str((target.get("capability_route") or {}).get("model") or target.get("usage_model") or "")
+
+
+def admit_send(gateway: Any, target: Mapping[str, Any], role: str, *, waiter: Any = None, media: bool = False) -> None:
     """Before a model operation's upload to the server engine ``target`` names, through ``gateway``: its purpose
     must be consented for the recipient actually reached (``waiter``: this work's wait, holding a wait card's consent);
-    else ``ClaudexorUnavailable`` (``remote_scope_unconfirmed``) and nothing is sent."""
-    from ouroboros.usage_accounting import current_usage_scope
+    else ``ClaudexorUnavailable`` (``remote_scope_unconfirmed``) and nothing is sent. A prepared request's policy pin may
+    narrow the reached gateway; for a server lead it never substitutes for this work's current consent."""
+    from ouroboros.routing_policy import admit_subscription_gateway
 
     engine = str(target.get("connection") or "")
+    role = str(role or "").strip()
+    admit_subscription_gateway(gateway, _sent_model(target), role)  # enforce any already-held pin; never count it as work consent
+    if not engine or (role in ("model_router", "plugin_tool") and not media):
+        return  # a router or a plugin's tool stands on its own confirmed recipient, which covers no original
     tunnel = getattr(gateway, "tunnel", None) or {}
     found = recipient(engine if tunnel.get("connection") == engine else "", tunnel.get("ssh_host"),
                       tunnel.get("engine_home"), getattr(gateway, "store_identity", ""), tunnel.get("principal"),
                       target.get("source"))
+    _require_send(found, target, role, waiter, media)
+
+
+def media_refusal(target: Mapping[str, Any], role: str, *, waiter: Any = None) -> str:
+    """Before reading or encoding originals, check the configured remote recipient without opening its gateway."""
+    if not target.get("connection") or target.get("provider", "claudexor") != "claudexor":
+        return ""
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    try:
+        _require_send(None, target, role, waiter, True, configured=True)
+    except ClaudexorUnavailable as error:
+        return str(error)
+    return ""
+
+
+def _require_send(found, target, role, waiter, media, *, configured=False) -> None:
+    from ouroboros.usage_accounting import current_usage_scope
+
+    engine = str(target.get("connection") or "")
     role = str(role or "").strip()
     purpose = send_purpose(role)
     scope = current_usage_scope()
     try:  # this work's own consent is for exactly this role; any other is its purpose's
-        if found is not None:
+        if configured or found is not None:
             known = engines(settings := _live_settings())
-            if _engine_active(known, found):
-                if _work_consent(role, found, waiter):
+            if configured:
+                found = _configured_recipient(known, engine, str(target.get("source") or ""))
+            if found is not None and _engine_active(known, found):
+                if _work_consent(role, found, waiter, media=media):
                     return
                 own_id = str(getattr(scope, "task_id", "") or getattr(scope, "root_task_id", "") or "")
                 agent_purpose = "" if purpose else _agent_purpose(role, found, waiter, task_id=own_id)
                 purpose = purpose or agent_purpose
                 room_id = str(getattr(scope, "root_task_id", "") or own_id)  # its root's room: a helper is never bound
-                if purpose == "agent" or (bool(purpose) and _consented(
+                if (not media and purpose == "agent") or (bool(purpose) and _consented(
                         found, purpose, settings, known, getattr(scope, "drive_root", None), own_id,
-                        str(getattr(scope, "category", "") or ""), waiter=waiter, room_task_id=room_id, role=role)):
+                        str(getattr(scope, "category", "") or ""), waiter=waiter, room_task_id=room_id, role=role, media=media,
+                        ruled_model=_sent_model(target))):
                     return
         why = "is not confirmed for"
     except Exception:
@@ -1077,6 +1435,9 @@ def admit_send(gateway: Any, target: Mapping[str, Any], role: str, *, waiter: An
         why = "cannot be checked now for"
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
+    if media:
+        raise ClaudexorUnavailable(MEDIA_REFUSAL, f"Media sharing {why} {engine!r} with the source "
+                                   f"{target.get('source')!r}. Confirm audio, PDF and video where you choose this model.")
     words = {"main": "Main's conversation", "lead": "This work", "safety": "This Safety check", "light": "Light's job",
              "vision": "Image reading", "consciousness": "Background consciousness"}.get(purpose, "A call of this kind")
     raise ClaudexorUnavailable(SEND_REFUSAL, f"{words} {why} the engine {engine!r} with the source "
@@ -1090,7 +1451,8 @@ def admit_send(gateway: Any, target: Mapping[str, Any], role: str, *, waiter: An
 def work_choice_refusal(root: Any, task_id: str, model: str, use_local: bool, category: str = "", *, own: bool = False,
                         role: str = "", waiter: Any = None, task: Optional[Mapping[str, Any]] = None,
                         project_id: str = "", consciousness: bool = False, durable: bool = False,
-                        place: bool = False, main_chat: bool = False, owner_facing: Optional[bool] = None) -> str:
+                        place: bool = False, main_chat: bool = False, owner_facing: Optional[bool] = None,
+                        use_rules: bool = False) -> str:
     """Refusal sentence for a remote start, cited switch, tactical switch or card return/wait ("" when allowed). A start
     that will speak for a place (``place``) needs consciousness' consent there beside its own, as its sends will."""
     if not (engine := _remote_engine(model, use_local)):
@@ -1119,7 +1481,8 @@ def work_choice_refusal(root: Any, task_id: str, model: str, use_local: bool, ca
             wt = getattr(waiter, "task", None)
             rtid = str((wt.get("root_task_id") if isinstance(wt, Mapping) else "") or (task.get("root_task_id") if isinstance(task, Mapping) else "") or task_id)
             if (purpose := purpose or ap) and _consented(found, purpose, settings, known, root, task_id, category, own=own, waiter=waiter,
-                                                         task=task, room_task_id=rtid, durable=durable, role=check_role):
+                                                         task=task, room_task_id=rtid, durable=durable, role=check_role,
+                                                         ruled_model=model if use_rules else ""):
                 return ""
     except Exception:
         log.warning("Consent for a server engine unreadable; the request is refused", exc_info=True)
@@ -1127,22 +1490,22 @@ def work_choice_refusal(root: Any, task_id: str, model: str, use_local: bool, ca
     return ("This work's route reaches a server engine that requires confirmation for this context (or a valid saved confirmation for this work on the same recipient). Nothing changed."
             if for_owner else "This work's model would send its conversation to a server engine that is not confirmed for it. Your human confirms that where they choose the model (this room's or Main's model sheet, this work's card); a request in chat cannot confirm it. Nothing changed.")
 
-def verify_work_recipient(raw: Any, model: str = "", *, use_local: bool = False, purpose: str = "work") -> Optional[Dict[str, str]]:
-    """Verify a work-card ``raw_lead`` recipient (``model=''``) or a confirmed act recipient against active engines."""
-    if purpose != "work" or use_local:
+def verify_work_recipient(raw: Any, model: str, *, use_local: bool = False, purpose: str = "work") -> Optional[Dict[str, str]]:
+    """The recipient a card act confirmed, with its media answer, while ``model`` reaches that very one on an active
+    engine; else None. What a saved lead keeps is ``kept_consents``."""
+    if purpose != "work" or use_local or not isinstance(raw, Mapping) or raw.get("purpose") != "work":
         return None
-    found = (complete(raw) if isinstance(raw, Mapping) and raw.get("purpose") == "work" else None) if model else _card_recipient(raw)
-    if not found:
+    found = complete(raw)
+    if not found or not same(found, _reaches(engines(_live_settings()), model, False)):
         return None
-    known = engines(_live_settings())
-    ok = same(found, _reaches(known, model, False)) if model else _engine_active(known, found)
-    return {**found, "purpose": "work"} if ok else None
+    return {**found, "purpose": "work", **_media_field(raw)}
 
 def kept_consents(raw_lead: Any, stamp: Any, carrier: Mapping[str, Any]) -> Tuple[Dict[str, Dict[str, str]], bool]:
-    """What of this work's own consents stays with ``carrier``, its next lead: the owner's card confirmation in
-    ``raw_lead`` and its start ``stamp``, each only while it names the very recipient that carrier's model reaches now
-    on an active engine. The card stays the owner's: ``recipient`` on the owner's own card act, beside a cited choice
-    ``OWNER_RECIPIENT_KEY``, apart from its words. A model on no server engine keeps neither and reads nothing."""
+    """What of this work's own consents stays with ``carrier``, its next lead or the same one after Return or Wait: the
+    owner's card confirmation and media extension in ``raw_lead`` and its start ``stamp``, each only while it names the
+    very recipient that carrier's model reaches now on an active engine. The card stays the owner's: ``recipient`` on
+    the owner's own card act, beside a cited choice ``OWNER_RECIPIENT_KEY``, apart from its words. The extension still
+    grants no send alone (``_consented``). A model on no server engine keeps none and reads nothing."""
     from ouroboros.route_choice import CITED_LEAD_SOURCES
 
     model, local = str(carrier.get("model") or ""), bool(carrier.get("use_local"))
@@ -1153,7 +1516,10 @@ def kept_consents(raw_lead: Any, stamp: Any, carrier: Mapping[str, Any]) -> Tupl
     field = "recipient" if source == "owner" else OWNER_RECIPIENT_KEY if source in CITED_LEAD_SOURCES else ""
     held = _card_recipient(raw_lead) if field else None
     started = complete(stamp) if isinstance(stamp, Mapping) and stamp.get("purpose") == "work" else None
-    return ({field: {**held, "purpose": "work"}} if same(held, found) else {}), same(started, found)
+    card = {field: {**held, "purpose": "work"}} if same(held, found) else {}
+    if same(extension := _work_media(raw_lead), found):
+        card[WORK_MEDIA_KEY] = extension
+    return card, same(started, found)
 
 
 def started_recipient(model: str, use_local: bool, *, scope: str = "main", settings: Optional[Mapping[str, Any]] = None,
@@ -1225,7 +1591,7 @@ def engine_facts(settings: Optional[Mapping[str, Any]] = None) -> Dict[str, Dict
 __all__ = [
     "CHECKER_CHOICES", "CONFIRMATION_FIELD", "FOLLOWING_ROLES", "IDENTITY", "MAIN_CHAT_SCOPE", "OWNER_RECIPIENT_KEY", "ROOM_KEY", "STARTED_KEY", "RecipientPreview",
     "RecipientsUnconfirmed", "SCOPES", "SCOPES_KEY", "SEND_REFUSAL", "SETTINGS_SCOPES", "UNCONFIRMED", "admit_send", "main_chat_choice_write",
-    "checking", "complete", "current_answer", "engine_facts", "engines", "granted", "judge_room_choice", "judge_settings_write",
+    "checking", "complete", "configured_recipient", "current_answer", "engine_facts", "engines", "granted", "judge_room_choice", "judge_settings_write", "media_refusal",
     "judge_work_switch", "kept_consents", "normalize_answer", "normalize_grants", "owner_answer", "place_model_refusal", "preview", "recipient",
     "resolve_place_model", "room_consents", "routes", "same", "send_purpose", "started_recipient", "unconfirmed_words", "verify_work_recipient", "work_choice_refusal",
 ]

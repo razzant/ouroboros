@@ -1,10 +1,9 @@
 """Reusable imports and explicitly declared catalog inputs across reload/boot."""
 from __future__ import annotations
 
-import hashlib
 import json
+import os
 import pathlib
-import shutil
 import sys
 import types
 from concurrent.futures import ThreadPoolExecutor
@@ -177,87 +176,100 @@ def test_import_tree_reused_and_invalidated_by_code_and_dependencies(tmp_path, m
     assert len(copies) == 2
 
 
-def test_shared_tree_sweep_requires_no_current_identity_and_dead_owners(tmp_path, monkeypatch):
-    skill, _, drive = _prepare_extension(tmp_path, "owners", "def register(api): pass\n", [])
-    state = skill_state_dir(drive, skill.name)
-    tree, _ = staging._stage_extension_import_tree(skill, state_dir=state, entry_path=skill.skill_dir / "plugin.py")
-    staging.release_extension_import_tree(tree)
-    peer = 888888
-    (tree / "owners" / str(peer)).touch()
-    monkeypatch.setattr("ouroboros.platform_layer.pid_is_alive", lambda pid: pid == peer)
-    staging._sweep_stale_extension_imports(drive, skill.name)
-    assert tree.exists()  # creator dead, but a different worker uses these bytes
-    monkeypatch.setattr("ouroboros.platform_layer.pid_is_alive", lambda pid: False)
-    staging._sweep_stale_extension_imports(drive, skill.name, current=skill)
-    assert tree.exists()  # retain the current payload across boots
-    staging._sweep_stale_extension_imports(drive, skill.name)
-    assert not tree.exists()
+def _landed(skill, repo, drive, body: str):
+    """A new version of ``skill`` with its review, as an update leaves it."""
+    (skill.skill_dir / "plugin.py").write_text(body, encoding="utf-8")
+    current = find_skill(drive, skill.name, repo_path=str(repo))
+    save_review_state(drive, skill.name, SkillReviewState(status="pass", content_hash=current.content_hash))
+    return current
 
 
-def test_sweep_reclaims_a_displaced_equal_hash_installation_after_its_last_owner_exits(tmp_path, monkeypatch):
-    skill, repo, drive = _prepare_extension(tmp_path, "same_release", "def register(api): pass\n", [])
-    state = skill_state_dir(drive, skill.name)
-
-    def stage(loaded):
-        tree, _ = staging._stage_extension_import_tree(loaded, state_dir=state, entry_path=loaded.skill_dir / "plugin.py")
-        staging.release_extension_import_tree(tree)
-        return tree
-
-    old = stage(skill)
-    previous = skill.skill_dir.with_name(".previous")
-    skill.skill_dir.rename(previous)
-    shutil.copytree(previous, skill.skill_dir)
-    (skill.skill_dir / "new-empty-directory").mkdir()
-    landed = find_skill(drive, skill.name, repo_path=str(repo))
-    assert landed.content_hash == skill.content_hash
-    current = stage(landed)
-    assert old != current and (current / "skill" / "new-empty-directory").is_dir()
-
-    peer = 888888
-    (old / "owners" / str(peer)).touch()
-    monkeypatch.setattr("ouroboros.platform_layer.pid_is_alive", lambda pid: pid == peer)
-    assert loader.reload_all(drive, lambda: {}, repo_path=str(repo)) == {skill.name: None}
-    assert old.is_dir() and current.is_dir()
+def test_a_running_generation_leaves_no_file_of_its_own_and_keeps_every_copy(tmp_path, monkeypatch):
+    """A process that loaded the earlier version still imports from its copy after an update: no load, reload or
+    unload removes one, whoever is alive, and none writes a file of its process beside the shared bytes."""
     monkeypatch.setattr("ouroboros.platform_layer.pid_is_alive", lambda _pid: False)
-    assert loader.reload_all(drive, lambda: {}, repo_path=str(repo)) == {skill.name: None}
-    assert not old.exists() and current.is_dir() and previous.is_dir()
-
-
-def test_trees_under_the_earlier_two_digest_name_are_not_reused_and_leave_by_the_existing_sweep(tmp_path, monkeypatch):
-    """Earlier generations' ``sha256-<content>-<runtime>`` trees are never taken for the one-digest name; the sweep
-    keeps an older identity only while one of its owners lives: no migration or reaper."""
-    skill, repo, drive = _prepare_extension(tmp_path, "renamed", "def register(api): pass\n", [])
-    dead = {777001, 777003}  # the earlier server, and the worker that used only the idle tree
-
-    def earlier(runtime: bytes, worker: int) -> pathlib.Path:
-        tree = (skill_state_dir(drive, skill.name) / "__extension_imports"
-                / f"sha256-{skill.content_hash}-{hashlib.sha256(runtime).hexdigest()}")
-        staging._copy_extension_tree(skill, tree)  # the unchanged publisher, under the earlier name
-        complete = json.loads((tree / "complete.json").read_text(encoding="utf-8"))
-        (tree / "complete.json").write_text(json.dumps({**complete, "owner_pid": 777001}), encoding="utf-8")
-        (tree / "owners").mkdir()
-        (tree / "owners" / str(worker)).touch()
-        return tree
-
-    held, idle = earlier(b"an earlier runtime", 777002), earlier(b"an older runtime", 777003)
-    monkeypatch.setattr("ouroboros.platform_layer.pid_is_alive", lambda pid: pid not in dead)
-    copies, copytree = [], staging.shutil.copytree
-    monkeypatch.setattr(staging.shutil, "copytree", lambda *a, **kw: (copies.append(a), copytree(*a, **kw))[1])
+    skill, repo, drive = _prepare_extension(
+        tmp_path, "held", "def register(api):\n    api.register_tool('late', _late, description='', schema={})\n"
+        "def _late(ctx):\n    from . import sibling\n    return sibling.VALUE\n", ["tool"])
+    (skill.skill_dir / "sibling.py").write_text("VALUE = 'first'\n", encoding="utf-8")
+    skill = _landed(skill, repo, drive, (skill.skill_dir / "plugin.py").read_text(encoding="utf-8"))
 
     def reload():
-        assert loader.reload_all(drive, lambda: {}, repo_path=str(repo)) == {"renamed": None}
-        return pathlib.Path(loader._extensions["renamed"].import_root)
+        assert loader.reload_all(drive, lambda: {}, repo_path=str(repo)) == {"held": None}
+        return pathlib.Path(loader._extensions["held"].import_root)
 
-    current = reload()
-    assert current.name == staging.extension_import_identity(skill) and len(copies) == 1  # neither was reused
-    assert len(held.name) - len(current.name) == 65 and held.is_dir() and not idle.exists()
-    (skill.skill_dir / "plugin.py").write_text("def register(api): return None\n", encoding="utf-8")
-    changed = find_skill(drive, "renamed", repo_path=str(repo))
-    save_review_state(drive, "renamed", SkillReviewState(status="pass", content_hash=changed.content_hash))
-    assert reload() != current and held.is_dir() and not idle.exists()  # only a live owner keeps one now
-    dead.add(777002)
-    reload()
-    assert not held.exists() and current.is_dir()  # nothing holds it; ``current``'s creator (this process) lives
+    first = reload()
+    peer = loader._extension_modules["held"]  # another worker's module of this version
+    current = _landed(skill, repo, drive, "def register(api): pass\n")
+    second = reload()
+    assert second.name == staging.extension_import_identity(current) != first.name
+    with monkeypatch.context() as worker:
+        worker.setitem(sys.modules, peer.__name__, peer)
+        assert peer._late(None) == "first"  # its late import still finds the earlier copy
+    loader.unload_extension("held")
+    for tree in (first, second):
+        assert sorted(path.name for path in tree.iterdir()) == ["complete.json", "skill"]
+    # An earlier body reads this number after a rollback; without it, that body refuses to load the skill.
+    assert json.loads((second / "complete.json").read_text(encoding="utf-8"))["owner_pid"] == os.getpid()
+
+
+@pytest.mark.parametrize("isolated", [False, True], ids=["in-process", "out-of-process"])
+def test_a_start_sets_every_copy_it_did_not_load_aside_and_keeps_its_own(tmp_path, monkeypatch, isolated):
+    """The start only renames: the maintenance child deletes. What earlier bodies left (a live number among the
+    markers, both older names of a copy, markers in the copy still in use, a removed skill's copies) goes too."""
+    from ouroboros.task_custody import remove_custody_trash
+
+    monkeypatch.setattr("ouroboros.platform_layer.pid_is_alive", lambda _pid: True)
+    skill, repo, drive = _prepare_extension(tmp_path, "kept", "def register(api): pass\n", [],
+                                            extra_frontmatter="dependencies: [dummy_pkg]\n" if isolated else "")
+    if isolated:
+        _mark_isolated_deps_installed(drive, skill)
+    copies, gone = (skill_state_dir(drive, name) / "__extension_imports" for name in ("kept", "gone"))
+    older = [copies / f"sha256-{'0' * 64}", copies / f"sha256-{'0' * 64}-{'1' * 64}", copies / f"4242-{'a' * 32}",
+             gone / f"sha256-{'0' * 64}"]
+    for tree in older:
+        (tree / "skill").mkdir(parents=True)
+        (tree / "owners").mkdir()
+        (tree / "owners" / "4242").touch()
+        (tree / "complete.json").write_text('{"owner_pid": 4242}', encoding="utf-8")
+    assert loader.reload_all(drive, lambda: {}, repo_path=str(repo)) == {"kept": None}
+    current = copies / staging.extension_import_identity(skill)
+    (current / "owners").mkdir()
+    (current / "owners" / "4242").touch()
+    before = current.stat().st_ino
+    with monkeypatch.context() as start:
+        start.setattr(staging.shutil, "rmtree", lambda *a, **kw: pytest.fail("the start deleted a copy itself"))
+        staging.retire_extension_import_trees(drive)
+    assert list(copies.iterdir()) == [current] and current.stat().st_ino == before and not list(gone.iterdir())
+    assert sorted(path.name for path in current.iterdir()) == ["complete.json", "skill"]
+    assert remove_custody_trash(drive) == {"removed": len(older) + 1, "stuck": {}, "holds": []}
+    staging.retire_extension_import_trees(drive)  # the next start finds nothing to do
+    assert not list((drive / "state" / "custody_trash").iterdir()) and current.is_dir()
+    respelled = copies.parent.rename(copies.parent.with_name("KEPT"))  # as a Mac keeps a folder's first spelling
+    staging.retire_extension_import_trees(drive)
+    assert (respelled / "__extension_imports" / current.name / "skill").is_dir()
+
+
+def test_a_copy_that_cannot_move_waits_for_the_next_start_and_holds_no_other(tmp_path, monkeypatch):
+    """A folder in use on Windows refuses its rename: the start goes on, and that copy stays whole."""
+    _skill, _repo, drive = _prepare_extension(tmp_path, "stuck", "def register(api): pass\n", [])
+    copies = skill_state_dir(drive, "stuck") / "__extension_imports"
+    busy, free = copies / f"sha256-{'0' * 64}", copies / f"sha256-{'1' * 64}"
+    for tree in (busy, free):
+        (tree / "skill").mkdir(parents=True)
+    replace = pathlib.Path.replace
+
+    def refusing(self, target):
+        if self == busy:
+            raise PermissionError(13, "in use")
+        return replace(self, target)
+
+    with monkeypatch.context() as windows:
+        windows.setattr(pathlib.Path, "replace", refusing)
+        staging.retire_extension_import_trees(drive)
+    assert (busy / "skill").is_dir() and not free.exists()
+    staging.retire_extension_import_trees(drive)
+    assert not busy.exists()
 
 
 def test_catalog_reload_counts_and_declared_input_invalidation(tmp_path, monkeypatch):

@@ -60,7 +60,8 @@ from ouroboros import store
 from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID, WEB_UI_CHAT_ID, is_a2a_chat_id, project_chat_id
 from ouroboros.dialogue_read_budget import TEXT_BODY_BYTES as _BODY_SIZE
 from ouroboros.project_facts import sanitize_project_id
-from ouroboros.project_registry_recovery import history_generation
+from ouroboros.project_registry_recovery import history_generation, validated_registry
+from ouroboros.room_membership import HistoryReservations
 from ouroboros.store import StoreError, StoreLost, StoreMigrating
 from ouroboros.store_capture import capture
 
@@ -90,21 +91,40 @@ class ArchiveCursorChanged(LookupError):
     """A cursor this archive gave, whose room's selecting evidence has changed since: start again."""
 
 
-def registry_reservations(drive_root: Any) -> Optional[Set[int]]:
+def registry_reservations(drive_root: Any, *, indexed: bool = False) -> Optional[Set[int]] | Tuple[HistoryReservations, bool]:
     """The one readiness answer Main's history and this archive decide by: the chats the registry's strict
     identity read reserves, or ``None`` when that read fails on a confirmed profile (lost or unreadable).
+    Indexed history keeps the reservations and whether they are complete. A failed identity check can
+    still leave readable neighbours in that same document. Never retry the file to explain the failure.
     Dialogue history still importing, which first use waits for, raises ``StoreMigrating``; an unconfirmed
     profile generation (a Reset still cleaning up, an unreadable witness) raises ``StoreError``."""
-    from ouroboros.projects_registry import reserved_project_chat_ids
+    from ouroboros.project_admission import _registry_snapshot
+    from ouroboros.projects_registry import _reply_registry_identity, reserved_project_chat_ids, warn_unreadable_rooms
 
     try:
-        return reserved_project_chat_ids(drive_root, strict=True)
+        if not indexed:
+            return reserved_project_chat_ids(drive_root, strict=True)
+        stamp = _reply_registry_identity(drive_root)
+        raw, _ = _registry_snapshot(drive_root, allow_missing=True, require_known_absence=True)
     except (dialogue_history_evidence.ProjectHistoryImportPending, StoreMigrating) as exc:
         raise StoreMigrating(str(exc)) from exc
-    except Exception:
-        if history_generation(drive_root) != "current":
+    except Exception as error:
+        if indexed and not isinstance(error, (OSError, ValueError)):
+            raise
+        # Invalid JSON was read after the profile check. Only a failed open can be that check itself.
+        if (not indexed or isinstance(error, OSError)) and history_generation(drive_root) != "current":
             raise StoreError("Saved history is unavailable while profile initialization is unconfirmed") from None
-        return None
+        if not indexed:
+            return None
+        warn_unreadable_rooms(error)
+        return HistoryReservations(()), False
+    try:
+        return HistoryReservations(validated_registry(raw, identity_only=True)["projects"], stamp=stamp), True
+    except ValueError as error:
+        index = HistoryReservations.display(raw["projects"])
+        if not index.by_chat:
+            warn_unreadable_rooms(error)
+        return index, False
 
 
 def archive_needed(drive_root: Any) -> bool:

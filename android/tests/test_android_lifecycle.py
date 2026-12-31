@@ -16,6 +16,7 @@ STUBS = {
     "android/content/Intent.java": """package android.content; public class Intent {
         private String action; public Intent() {} public Intent(Object c, Class<?> cls) {}
         public String getAction() { return action; }
+        public Intent putExtra(String name, boolean value) { return this; }
         public Intent setAction(String value) { action=value; return this; }}""",
     "android/os/IBinder.java": "package android.os; public interface IBinder {}",
     "android/os/Looper.java": "package android.os; public class Looper {}",
@@ -57,7 +58,8 @@ STUBS = {
     "android/app/NotificationManager.java": """package android.app; public class NotificationManager {
         public static final int IMPORTANCE_LOW=2; public final java.util.List<String> messages=new java.util.ArrayList<>();
         public void createNotificationChannel(NotificationChannel c) {}
-        public void notify(int id,Notification n) { messages.add(n.text); }}""",
+        public void notify(int id,Notification n) { messages.add(n.text); }
+        public void cancel(int id) { messages.add("cancelled "+id); }}""",
     "android/app/Service.java": """package android.app; public class Service {
         public static final int START_STICKY=1, START_NOT_STICKY=2, STOP_FOREGROUND_REMOVE=1, STOP_FOREGROUND_DETACH=2;
         public final NotificationManager notifications=new NotificationManager();
@@ -68,9 +70,10 @@ STUBS = {
         public android.os.Looper getMainLooper() { return new android.os.Looper(); }
         public void onCreate() {} public void onDestroy() {}
         public int onStartCommand(android.content.Intent i,int flags,int id) { return 0; }
-        public void startForeground(int id,Notification n) { foregroundType=0; notifications.messages.add(n.text); }
-        public void startForeground(int id,Notification n,int type) { foregroundType=type; notifications.messages.add(n.text); }
-        public void stopForeground(int flags) {} public void stopSelf(int id) {}
+        public boolean held; public final java.util.List<Integer> ended=new java.util.ArrayList<>();
+        public void startForeground(int id,Notification n) { startForeground(id,n,0); }
+        public void startForeground(int id,Notification n,int type) { held=true; foregroundType=type; notifications.messages.add(n.text); }
+        public void stopForeground(int flags) { held=false; } public void stopSelf(int id) { ended.add(id); }
         public android.os.IBinder onBind(android.content.Intent i) { return null; }}""",
     "org/json/JSONObject.java": """package org.json; public class JSONObject {
         public JSONObject put(String key,Object value) { return this; }}""",
@@ -81,18 +84,28 @@ STUBS = {
     "ai/ouroboros/android/RuntimeClient.java": """package ai.ouroboros.android; class RuntimeClient {
         static final java.util.List<String> calls=new java.util.ArrayList<>();
         static final class Unconfirmed extends java.io.IOException { Unconfirmed(String m) { super(m); } }
-        static boolean stopped=true, healthFailure=false, controlFailure=false, panicUnconfirmed=false;
-        static Runnable onHealth;
-        static String startResult="running";
+        static boolean stopped=true, healthFailure=false, controlFailure=false, panicUnconfirmed=false,
+            unanswered=false, unsaved=false;
+        static Runnable onHealth, onStood, onStart, onCommand;
+        static String startResult="running", answered="";
+        static String stood() {
+            if (onStood!=null) { Runnable hook=onStood; onStood=null; hook.run(); }
+            return " 'none'";
+        }
         static String dnsConfiguration(java.util.List<java.net.InetAddress> values) { return ""; }
         static void updateDns(String value) {}
         static String control(String action,String intent) throws Exception {
+            answered=intent.substring((intent+" ").indexOf(' ')); intent=intent.split(" ")[0];
             calls.add(action+":"+intent);
+            if (action.equals("start") && onStart!=null) { Runnable hook=onStart; onStart=null; hook.run(); }
             if (action.equals("start")) {
                 if (controlFailure) throw new java.io.IOException("control-failure");
                 if (intent.equals("automatic") && stopped) return "stopped";
                 stopped=false; return startResult;
             } return "8765";
+        }
+        static void saveStop() throws Exception {
+            calls.add("panic:owner"); if (unsaved) throw new java.io.IOException("Permission denied");
         }
         static org.json.JSONObject request(String path,String method) throws Exception {
             return request(path,method,new org.json.JSONObject());
@@ -102,6 +115,8 @@ STUBS = {
         }
         static org.json.JSONObject request(String path,String method,org.json.JSONObject body) throws Exception {
             calls.add(path);
+            if (path.equals("/api/command") && onCommand!=null) { Runnable hook=onCommand; onCommand=null; hook.run(); }
+            if (path.equals("/api/command") && unanswered) throw new java.net.ConnectException("refused");
             if (path.equals("/api/command")) stopped=true;
             if (path.equals("/api/command") && panicUnconfirmed) throw new Unconfirmed("HTTP 503: panic_unconfirmed");
             if (path.equals("/api/health") && onHealth!=null) { Runnable hook=onHealth; onHealth=null; hook.run(); }
@@ -156,8 +171,41 @@ public class LifecycleTest {
                 require(RuntimeClient.calls.contains("/api/command"),"Panic not sent");
                 require(service.notifications.messages.stream().noneMatch(m->m.startsWith("Action failed")),
                     "an accepted but unconfirmed Panic was reported as a failed action");
-                require(service.notifications.messages.stream().anyMatch(m->m.startsWith("Stop requested.")),
+                require(service.notifications.messages.stream().anyMatch(m->m.startsWith("Stop saved.")),
                     "the unconfirmed Panic was not reported");
+            } else if (scenario.startsWith("overtaken_")) { // a slow root shell works for Start, and Stop is pressed meanwhile
+                boolean asking=scenario.endsWith("question");
+                Runnable stop=()-> { send(service,"panic",2); urgent.drain(); };
+                RuntimeClient.startResult="starting"; RuntimeClient.unanswered=true;
+                if (asking) RuntimeClient.onStood=stop; else RuntimeClient.onStart=stop;
+                send(service,"start",1); work.drain();
+                require(RuntimeClient.calls.equals(asking ? Arrays.asList("panic:owner","/api/command")
+                    : Arrays.asList("start:owner","panic:owner","/api/command")),
+                    "a start that may have taken the Stop for the one it answers opened a core");
+                require(asking || RuntimeClient.answered.equals(" 'none'"),"the launcher is not told what stood at Start");
+                require(service.notifications.messages.stream().noneMatch(m->m.startsWith("The core is starting")),
+                    "a stopped start was told as one going on");
+            } else if (scenario.startsWith("stop_")) { // saved first, then the core is asked, whatever became of the other
+                RuntimeClient.unsaved=scenario.contains("unsaved");
+                RuntimeClient.unanswered=!scenario.endsWith("confirmed"); // the core is starting, or hangs
+                send(service,"panic",1); urgent.drain();
+                require(RuntimeClient.calls.subList(RuntimeClient.calls.size()-2,RuntimeClient.calls.size())
+                    .equals(Arrays.asList("panic:owner","/api/command")),"not saved once and then asked once");
+                String told=RuntimeClient.unsaved ? "Stop was not confirmed." : "Stop saved.";
+                require(service.notifications.messages.stream().filter(m->m.startsWith("Stop ")).collect(java.util.stream.Collectors.toList())
+                    .stream().allMatch(m->m.startsWith(told)),"the wrong outcome was told");
+                require(service.notifications.messages.stream().anyMatch(m->m.startsWith("Stop "))==RuntimeClient.unanswered,
+                    "a stop the core confirmed needs no line, any other has one");
+                require(service.notifications.messages.stream().noneMatch(m->m.startsWith("Action failed")),
+                    "a Stop left the agent's own ongoing notification behind");
+            } else if (scenario.equals("overtaken_stop")) { // the core hangs on Stop, and Start is pressed meanwhile
+                RuntimeClient.unanswered=true; RuntimeClient.onCommand=()-> send(service,"start",2);
+                send(service,"panic",1); urgent.drain();
+                require(service.held && service.ended.equals(Arrays.asList(1)),"the older Stop took the Start's foreground");
+                require(service.notifications.messages.stream().noneMatch(m->m.startsWith("Stop ")),"an outdated Stop was told");
+                RuntimeClient.unanswered=false; work.drain();
+                require(service.notifications.messages.contains("cancelled 2"),"the last Stop's notice outlived a Start");
+                require(service.held && !RuntimeClient.stopped,"the newer Start did not go on");
             } else if (scenario.equals("starting_pending")) {
                 RuntimeClient.startResult="starting"; RuntimeClient.healthFailure=true;
                 send(service,"start",1); work.drain();
@@ -245,6 +293,22 @@ def test_start_observation_is_distinct_from_action_failure(lifecycle_java, scena
     lifecycle_java(scenario)
 
 
+@pytest.mark.parametrize("scenario", ["stop_confirmed", "stop_unanswered", "stop_unsaved_confirmed",
+                                      "stop_unsaved_unanswered"])
+def test_a_stop_is_saved_before_the_core_is_asked_and_neither_needs_the_other(lifecycle_java, scenario):
+    lifecycle_java(scenario)
+
+
+def test_an_older_stop_takes_nothing_from_a_newer_start(lifecycle_java):
+    lifecycle_java("overtaken_stop")
+
+
+@pytest.mark.parametrize("scenario", ["overtaken_question", "overtaken_start"])
+def test_a_stop_pressed_while_a_start_is_opening_ends_it(lifecycle_java, scenario):
+    """Before the start asked its shell to open a core none is opened; after it the launcher ends at that Stop's file."""
+    lifecycle_java(scenario)
+
+
 @pytest.mark.parametrize("scenario", ["foreground_special_only", "foreground_location"])
 def test_foreground_service_type_discloses_background_location_grant(lifecycle_java, scenario):
     lifecycle_java(scenario)
@@ -275,7 +339,8 @@ public class ReplyTest {
         RuntimeClient.port = Integer.parseInt(args[0]);
         try {
             System.out.println("OK " + (args[1].equals("GET") ? RuntimeClient.request("/api/state", "GET")
-                    : RuntimeClient.panic()));
+                    : args[1].equals("stood") ? RuntimeClient.stood()
+                    : args[1].equals("standing") ? RuntimeClient.standingStop() : RuntimeClient.panic()));
         } catch (RuntimeClient.Unconfirmed unconfirmed) {
             System.out.println("UNCONFIRMED " + unconfirmed.getMessage() + " | " + unconfirmed.getCause());
         } catch (Exception failed) {
@@ -359,7 +424,7 @@ def runtime_reply(tmp_path_factory):
         *map(str, output.rglob("*.java"))], capture_output=True, text=True, timeout=60)
     assert compiled.returncode == 0, compiled.stdout + compiled.stderr
 
-    def invoke(behaviour, method="POST"):
+    def invoke(behaviour, method="POST", **environ):
         core = None
         if behaviour == "refused":  # no core listens: the connection is never made
             with socket.socket() as probe:
@@ -371,7 +436,8 @@ def runtime_reply(tmp_path_factory):
             port = core.port
         try:
             result = subprocess.run([java, "-Djava.net.preferIPv4Stack=true", "-cp", str(output),
-                "ai.ouroboros.android.ReplyTest", str(port), method], capture_output=True, text=True, timeout=30)
+                "ai.ouroboros.android.ReplyTest", str(port), method], env={**os.environ, **environ},
+                capture_output=True, text=True, timeout=30)
         finally:
             if core is not None:
                 core.listener.close()
@@ -409,3 +475,28 @@ def test_a_sent_panic_whose_reply_never_came_whole_is_unconfirmed(runtime_reply,
 def test_a_status_read_cut_short_stays_an_ordinary_failure(runtime_reply, behaviour):
     printed, _ = runtime_reply(behaviour, method="GET")
     assert printed.startswith("FAILED "), printed
+
+
+@pytest.mark.parametrize("said,code,handed_on", [
+    ("none", 0, "OK  'none'"), ("7 1766600000", 0, "OK  '7 1766600000'"), ("", 0, "OK"),
+    ("Usage: core-control start|panic|port|status", 2, "OK"), ("1 2'; reboot; '", 0, "OK")])
+def test_start_hands_its_shell_only_an_answer_of_the_expected_shape(runtime_reply, tmp_path, said, code, handed_on):
+    """It goes back into a root command line. An older script knows no such question: that Start looks by itself."""
+    root = tmp_path / "su"
+    root.write_text(f"#!/bin/sh\ncat <<'END'\n{said}\nEND\nexit {code}\n", encoding="utf-8")
+    root.chmod(0o755)
+    printed, _ = runtime_reply("refused", method="stood", PATH=f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    assert printed == handed_on
+
+
+@pytest.mark.parametrize("first,code,shown", [
+    ("The stop is saved, but the core still answers: it has not ended yet.", 0, "OK {}\nLive core probe"),
+    ("Stopped with Panic. Use Start to resume.", 0, "OK {}\nLive core probe"),
+    ("Recorded runtime endpoint: http://127.0.0.1:", 0, "OK"), ("Invalid runtime port", 2, "OK null")])
+def test_the_notices_window_says_a_standing_stop_in_the_scripts_own_words(runtime_reply, tmp_path, first, code, shown):
+    assert first in (Path(__file__).resolve().parents[1] / "bootstrap/core-control").read_text(encoding="utf-8")
+    root = tmp_path / "su"
+    root.write_text(f"#!/bin/sh\necho '{first}'\necho 'Live core probe'\nexit {code}\n", encoding="utf-8")
+    root.chmod(0o755)
+    printed, _ = runtime_reply("refused", method="standing", PATH=f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    assert printed == shown.format(first)

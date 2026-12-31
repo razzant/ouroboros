@@ -182,7 +182,7 @@ def test_the_last_terminal_row_of_a_task_is_its_stamp_either_way(tmp_path):
     failed, retried = found["rows"][3], found["rows"][8]
     assert stamp_facts(tmp_path, ["both"], rows=[failed, retried])["both"]["status"] == "completed"
     swapped = stamp_facts(tmp_path, ["both"], rows=[retried, failed])["both"]
-    assert swapped["status"] == "failed" and swapped["outcome_phase"] == "error"
+    assert swapped["status"] == "failed" and swapped["outcome_phase"] == "cancelled"
     assert swapped["source_address"] == addr(rows[3])
 
 
@@ -252,7 +252,7 @@ def test_a_failed_task_stays_failed_in_the_stamp_of_a_page_that_says_done(tmp_pa
         {"chat_id": 1, "direction": "in", "ts": ts(1), "text": "Ship the migration", "client_message_id": "m1"},
         {"chat_id": 1, "direction": "out", "ts": ts(2), "task_id": "ship0001", "text": "Shipped."},
         terminal_row("ship0001", 3, "failed", reason_code="review_rejected",
-                     outcome_axes={"objective": {"status": "fail", "source": "acceptance"}}),
+                     outcome_axes={"objective": {"status": "fail", "source": "task_acceptance_review"}}),
     ])
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="root0001", current_chat_id=1)
     reply = json.loads(_chronicle_write(read_everything(ctx), kind="page", text="Done: the migration shipped and works.",

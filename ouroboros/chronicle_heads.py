@@ -511,7 +511,7 @@ def read_whole(store, source, wanted: Mapping[int, Tuple[Any, Any]]) -> Dict[int
     stored tail of the same ``source`` and each row's position, coordinate and identity. Later appends and
     publications do not matter: the journal's offset is not compared."""
     positions = sorted(wanted)
-    db = store._current(probe_lock=False, any_offset=True)
+    db = store._current(probe_lock=False, any_offset=True, passive=store._passive_capture())
     if db is None:
         raise HeadsUnproven("the chronicle index cannot be read without its lock")
     store_timing.count("chronicle.read")
@@ -537,3 +537,12 @@ def read_whole(store, source, wanted: Mapping[int, Tuple[Any, Any]]) -> Dict[int
                                         for pos, (seq, sha) in wanted.items()):
         raise HeadsUnproven("a stored tail fact is not the one its head was read from")
     return facts
+
+
+def defer_membership(derived: dict, proof: Any) -> None:
+    """Defer publication of answers to the capture's ``proof`` without moving the first membership read ahead of its
+    consumer."""
+    derived["membership_proof"] = proof
+    proof.callback(derived.pop, "membership_proof")
+    if membership := derived.get("membership"):  # a caller can already hold a membership snapshot
+        proof.enter_context(membership.rooms.defer_answers())

@@ -33,7 +33,7 @@ def _faulted_entry(mode, incoming, outgoing, repo_dir, drive_root, session_id, s
 
         def blocked_entry_log(path, value, *args, **kwargs):
             if value.get("type") == "worker_starting":
-                outgoing.put("before_lifeline")
+                outgoing.put(("before_lifeline", os.getpid()))
                 threading.Event().wait()
             return original(path, value, *args, **kwargs)
 
@@ -50,7 +50,7 @@ def _faulted_entry(mode, incoming, outgoing, repo_dir, drive_root, session_id, s
 
     if mode != "no_lifeline":
         process_custody.start_parent_lifeline(stop_socket=stop_socket, before_exit=callback, poll_sec=.05)
-    outgoing.put("ready")
+    outgoing.put(("ready", os.getpid()))
     threading.Event().wait()
 
 
@@ -188,18 +188,42 @@ def _ordinary_close_entry(wid, incoming, outgoing, repo_dir, drive_root, session
     threading.Event().wait()
 
 
-@pytest.mark.parametrize("mode", ["startup_log", "no_lifeline", "callback_hangs"])
-def test_native_worker_stop_does_not_require_lifeline_or_callback(tmp_path, monkeypatch, mode):
-    if mode == "suspended" and os.name == "nt":
-        pytest.skip("SIGSTOP is a POSIX failure injection")
+@pytest.mark.parametrize("method,mode", [
+    ("spawn", "startup_log"), ("spawn", "no_lifeline"), ("spawn", "callback_hangs"),
+    ("forkserver", "startup_log"), ("forkserver", "no_lifeline"), ("forkserver", "callback_hangs"),
+    ("forkserver", "missed_hold")])
+def test_native_worker_stop_does_not_require_lifeline_or_callback(tmp_path, monkeypatch, mode, method):
+    """The real launch uses the private proof before worker entry, also on the packaged Python without wrappers."""
+    from ouroboros import platform_process_target
+
+    missed = mode == "missed_hold"
+    if method == "forkserver":
+        if not platform.IS_LINUX:
+            pytest.skip("the pool uses a forkserver on Linux alone")
+        if not platform.can_hold_children():
+            pytest.skip("this system gives no process descriptors")
+        if mode == "no_lifeline" and os.uname().machine in {"x86_64", "aarch64"} and sys.maxsize > 2**32:
+            monkeypatch.delattr(os, "pidfd_open", raising=False)
+            monkeypatch.delattr(signal, "pidfd_send_signal", raising=False)
+            assert platform.can_hold_children(), "the packaged interpreter reaches pidfds through libc"
+        if missed:
+            def refuse(pid):
+                raise OSError("descriptor unavailable after a successful self probe")
+
+            monkeypatch.setattr(platform_process_target, "open_pidfd", refuse)
+            mode = "no_lifeline"
     monkeypatch.setattr(worker_process, "worker_main", _faulted_entry)
-    ctx = multiprocessing.get_context("spawn")
+    ctx = multiprocessing.get_context(method)
     incoming, outgoing = ctx.Queue(), ctx.Queue()
     proc = worker_process.spawn_worker_process(ctx, mode, incoming, outgoing, tmp_path, tmp_path)
     try:
-        assert outgoing.get(timeout=20) == ("before_lifeline" if mode == "startup_log" else "ready")
-        if mode == "suspended":
-            os.kill(proc.pid, signal.SIGSTOP)  # our still-custodied native child
+        if method == "forkserver":
+            child = platform.held_child(proc)
+            assert child.method == ("spawn" if missed else "forkserver")
+            assert child.began and (child.held is None) is missed and child.runs() is True
+            assert platform.child_births(proc)[0] == platform.process_start_time(proc.pid)
+        message = "before_lifeline" if mode == "startup_log" else "ready"
+        assert outgoing.get(timeout=20) == (message, proc.pid)
         start = time.monotonic()
         receipt = platform.request_process_tree_kill(proc)
         assert time.monotonic() - start < .5
@@ -208,7 +232,7 @@ def test_native_worker_stop_does_not_require_lifeline_or_callback(tmp_path, monk
         proc.join(timeout=3)
         assert not proc.is_alive(), receipt
         assert time.monotonic() - start < 3
-        if mode in {"startup_log", "no_lifeline", "suspended"}:
+        if mode in {"startup_log", "no_lifeline"}:
             assert receipt["native_request"]["requested"]
             if os.name != "nt":
                 assert proc.exitcode == -signal.SIGKILL
@@ -464,7 +488,6 @@ def test_ordinary_stop_channel_retirement_does_not_panic_owned_daemon(tmp_path, 
     from supervisor import worker_pool_lifecycle, workers
 
     monkeypatch.setattr(worker_process, "worker_main", _ordinary_close_entry)
-    monkeypatch.setattr(worker_pool_lifecycle, "_record_worker_processes", lambda: None)
     ctx = multiprocessing.get_context("spawn")
     incoming, outgoing = ctx.Queue(), ctx.Queue()
     proc = worker_process.spawn_worker_process(ctx, 0, incoming, outgoing, tmp_path, tmp_path)

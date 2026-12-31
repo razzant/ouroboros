@@ -1,176 +1,199 @@
 # 1. High-Level Architecture
 
-I map my launcher, server, client, supervisor and agent core across desktop, systemd, Android and the platform substrate. This chapter maps their topology, gateway, CLI/headless and devtools boundaries and data root. Launcher recovery needs an importable shell (§2). The server admits, routes, observes and kills with work bounded by logical change. Every focus runs in a custodied worker (§5 Conversation lane). Curated module directory: §1.1 (`docs/architecture/01-module-directory.md`).
-
-### Code navigation
-
-`query_code` returns source evidence and local syntax facts, never semantic binding. Operations, limits and rationale: [code navigation contract](../code-navigation.md).
-
-### Devtools boundary
-
-`devtools/` stays outside runtime imports and package discovery; review applies and outputs stay external. Throwaway benchmarks stamp `.ouroboros_isolated_benchmark` in their data root to disable JSONL rotation (`supervisor/state.py`). Each devtool's README keeps its module map and methodology: `devtools/benchmarks/cybergym/` pauses dispatch on typed gates (`cybergym_dispatch.py`); `devtools/benchmarks/cowork_bench/` keeps scoring authority in its audit (`METHODOLOGY.md`); `devtools/benchmarks/osworld/` splits runners from their owner leaves; `devtools/macos_wkwebview/` is the optional system-WKWebView composer check. `devtools/e2e_live/` is the live E2E stand (DEVELOPMENT "Live E2E stand").
-
-The [PLE adapter](../../devtools/benchmarks/ple/README.md) runs the same server and native task tree in an evaluator container, with fresh trial state, one injected model route and task-side MCP tools. Its entry builder exports a pinned source snapshot; runtime code never imports the adapter.
-
-### Gateway Boundary v1
-
-`ouroboros/gateway/` is the sole inbound browser/CLI boundary and `ouroboros/gateways/` holds thin outbound adapters without business logic; `files.py` and `host_service.py` stay separate trust boundaries. Handlers call runtime owners and never duplicate queue/review/settings/lifecycle policy, keeping UI free of agent-body imports and runtime free of ad-hoc browser contracts. `GET /api/contract` publishes endpoint/shape indexes (`docs/CLIENT_CONTRACT.md`) so replacement UIs need no core source. Owner settings writes go through `gateway/owner_settings.py::_owner_update_settings` (lock acquisition is a precondition; timeout refuses before writing) and `CommitBoundary` marks `saved` on both sides so post-commit failures name their step (§7). Frontend: `web/modules/api_client.js` (§11); extensions: `/api/extensions/<skill>/…` and namespaced WS.
-
-### CLI / Headless Boundary
-
-`ouroboros/cli.py` is a gateway client: streaming keeps answers, patches, results and JSONL on stdout, progress on stderr. `POST /api/tasks` admits managed roots (§4); the CLI requires `delegation_role=root`, and `schedule_subagent` alone creates children. Admission reserves id and slot off-loop under one queue lock; cancelling a waiter does not cancel admitted work. Unconfirmed persistence gives 503 `unconfirmed` and keeps the row. Attachments copy into the drive before enqueue; refs grant no host-path authority. Source `run` submits caller-relative paths through the checked numeric `cli_local_http` client (no proxy or redirect), including when `localhost` names the recorded IPv4 port. Unverified connections keep server-side path semantics; a fresh source start without that proof refuses relative task inputs.
-
-Workspace tasks default to `memory_mode=forked`; `shared` refuses external workspaces and runs forked in project scope. Stored `memory_mode` records the request and `drive_root` where it runs, so isolation never relies on relabelling. Forked/empty drives live at `data/state/headless_tasks/<task_id>/data`: forks copy `identity.md`, `WORLD.md` and `registry.md`, plus global knowledge topics and index only for non-project forks; never dialogue, scratchpad, mailbox or history; identity/world/scratchpad writes still land on the canonical root, context keeps repo governance and canonical shared memory, and `memory_export.json` is explicit (never auto-merged).
-
-`--detach` returns on admission; `--no-stream` polls. `run` exits 0 only on `_is_terminal_success`: completed, clean execution, no failed/degraded objective, artifacts finished. `--patch`/`--patch-out` read `workspace_patch.json` (omitted, no-op and failed stay distinct, §6). Partial cost awaits `_await_cost_finality`. Schedules enqueue ordinary tasks (§5); skill `scheduled_tasks` only suggest (`skill_schedule_suggestions.py`). Blank timezones use the DST-aware system zone (else fixed offset); the digest reaches tasks and consciousness.
-
-`packaged_cli` binds the launch tuple and explicit work-root paths to the caller before bootstrap or launch; it runs `ouroboros.cli` in the managed repo via embedded Python (explicit URLs win). Packaged `server` cannot bypass lifecycle; loopback `run --start` and `interactive --start` open the app if its data-root server is not ready. Linux launches it outside the terminal's process session. Builds may bundle Node, ripgrep and Git; launch-time selection never downloads: skills wait for reviewed Node (§6), generic launches stay PATH-first (`process_interpreters.resolve_process_node`: healthy PATH keeps argv/env; missing/dead PATH permits attested bundled prepend, never in a non-local executor), and `search_code` enumerates policy-approved files before ripgrep. Bundled consumers share `bundled_resource_bases()` order (`OUROBOROS_BUNDLE_DIR`, frozen root, interpreter ancestors, source checkout); server/CLI children run managed code, and ancestor lookup lets older launchers start newer checkouts. `embedded_python_env()` protects signed bundles: bytecode goes to `data/state/pycache.noindex`, user installs to `data/state/python-userbase` (`pip_install_target_args()` adds `--user` only there), outranking bundle `site-packages` and never pruned (recovery: delete and relaunch).
-
-The terminal joins app rooms over `/api` and `/ws` ([client contract](../CLIENT_CONTRACT.md#2-where-the-client-lives); module directory §1.1). `cli_rooms.py` uses the recorded main binding (`cli_local_http`) by default. Only verified loopback can match or attach a folder; nested checkouts require a choice. `cli_receipts.py` distinguishes a save receipt from routing feedback on the addressed row; room history resolves uncertain membership. The gateway still owns dialogue, decisions and work. [Terminal use and limits](../../README.md#talk-in-a-terminal).
-
-Workspace binding switches the contextual repo, never the system repo (BIBLE, prompts, review governance); `/api/tasks` and promotion share `workspace_admission.validate_workspace_root()`. Ordinary folders support file/process work; Git needs a worktree. Binding updates defaults, memory, lease, preflight and finalization without dropping top-level tools or the resident Body Map. The workspace executor routes processes, not a sandbox (`executor_ref` is host-owned/inherited; `docker_exec` refuses unmapped cwds; processes enter custody). Preflight writes `workspace_preflight.json` (`tools_on_path`/`tools_missing_from_path` record `shutil.which` presence, not executability, frozen in durable task metadata; failure writes an error summary, never a fictitious artifact).
-
-Directory delegated sessions submit `execution.workspaceKind=directory` on `agent` mode after negotiating `mutability.workspaceKinds` (`directory_strategy=direct|copy`, optional `scope_paths`): the engine owns copy/CAS/apply/discard; the host keeps before/after closure on its custody path (no second file engine; `delegate_directory.py`, §6), never judging file/GUI work from an empty text diff. Complete inputs live in the artifact store (`attachment_manifest` preview never substitutes for unreadable full immutable `attachment_manifest_ref`). Router continuations need explicit `predecessor_task_id` (`""` = fresh; §6). Self-modification, external workspace and genesis stay distinct; genesis `deliverable_manifest.json` gaps never fail a task; copy/ZIP captures need stable bytes; global/system installs stay policy-reviewed, and `sudo` runs non-interactively (`sudo -n`).
+What runs where, in the desktop app, as a Linux service or on Android: launcher, server, supervisor, the workers in which I think, the folder with all I know. Page, command line and phone reach me through one gateway. The server must do little, as everybody waits for it (§5); the launcher can repair a start only while it can be loaded itself (§2). My modules: §1.1 to §1.3.
 
 ### Runtime topology
 
-Host sign-in startup is an owner opt-in (Host computer, §3) whose only authority is the OS registration (`desktop_autostart.py`: Windows HKCU `Run`; macOS LaunchAgent with `--launch-intent automatic` and no `KeepAlive`; Linux systemd unit for deb/rpm, XDG autostart for AppImage/tar; only packaged launchers exporting a new enough `OUROBOROS_APP_VERSION`; states `unavailable`, `off`, `on`, `other_copy`, `disabled_by_os`; Panic and saved-pause keep authority; `context.py` records `runtime_env.autostart` and `keep_running_after_close`). `OUROBOROS_DESKTOP_KEEP_RUNNING` is offered when `OUROBOROS_DESKTOP_BACKGROUND=1` (Windows/macOS); both on gives a hidden sign-in start with an indicator (§9).
+In the desktop app `launcher.py` is the outer program: it shows the window, starts and restarts the server and cleans up after it. `server.py`, part of my body, serves the gateway and runs the supervisor, which gives tasks to a pool of worker processes, where I think. A live voice call, and a turn whose worker cannot start, run in the server itself. The default container, Colab, an installed Python package and a start from source run `server.py` without a launcher. The shared engine, Claudexor, runs outside coding agents such as Codex for me and keeps their accounts; the cleanup of a server or a worker spares it (§6.9, §9).
 
-`launcher.py` owns PID lock, bootstrap, server, presentation, restart and cleanup outside the managed repo; `server.py` is the self-editable inner runtime (readiness wait has no clock, §2). Opt-in systemd passes `--launch-intent automatic` so Panic survives, with no restart policy: the launcher owns restarts and the crash fuse ([packaging/systemd/README.md](../../packaging/systemd/README.md)). Spawn custody: POSIX starts a new session/group; Windows creates the server suspended in a kill-on-close Job and refuses without Job custody (only the shared daemon requests breakaway). `data/state/server_process.json` pins birth/command identity: signals re-prove identity, an unmeasurable or unconfirmed predecessor keeps its record and blocks the next generation, and forced cleanup/`kill_worker_tree` spare the daemon subtree (§9).
+**A message** of my human goes from the page over the WebSocket to the gateway. The supervisor saves it and gives the turn to a worker; tasks I start there wait for other workers. The server saves my answer and sends it to every open page (§5, §6.1).
 
-Every server entry (`server.main`, imported app lifespan) holds `<data>/state/server.lock` for life (`server_entrypoint.admit_data_root`), enforcing one server per data root regardless of repo, PID file or port (records and bindings stay evidence; pre-lock servers go undetected). Under the PID lock, each generation first runs `launcher_server_reaper.py` to reap this install's launcher-started strays on `/proc` hosts only (elsewhere it names the same-install candidates it cannot prove, kills none and stays silent when there are none; Windows does not sweep), never on panic or close.
+**Starting the server.** The launcher waits for it without a deadline while it lives. Before it starts one again, it looks whether a Panic, my human's emergency stop, is in force, and makes sure that the previous server has ended. After five unexpected ends within 120 seconds it gives up. A start by my human lifts a Panic, an automatic one does not (§2, §9).
 
-Durable custody (`process_custody.py`; §9): `spawn_supervised()` ledgers `task|session|daemon` in `process_ledger.jsonl`; the reaper kills dead-owner entries by strict `(pid, start_time, cmd_sha256)` or launch identity, never command class, so dev and packaged installs coexist (daemons stay; companions reap on uninstall or foreign generation; log-only default: `process_would_reap`). `start_parent_lifeline()` group-suicides Python entrypoints on spawner death; multiprocessing children await the parent sentinel. At start (`_orphaned_at_start`), `ppid` 1 is live for a multiprocessing child only as a direct `spawn`/`fork` child of PID 1 (ignoring env, so forkserver adoption stays orphaned), and for a plain subprocess only when `OUROBOROS_PARENT_PID` names it.
+**One server for one data folder,** because two would write to the same data. Every server holds `state/server.lock` for life. Holding it counts, not the file, which must not be deleted. A second server refuses: "another Ouroboros server serves this data directory". If the launcher cannot confirm the end of the server named in `state/server_process.json`, it starts none: look at that process before you delete the record.
 
-Lifecycle: each generation resolves its predecessor, checks Panic and starts the server; ready means the child's published endpoint, proven against its handle, answers health. `RESTART_EXIT_CODE` refreshes metadata/deps (§2); `MAX_CRASH_RESTARTS` within `CRASH_WINDOW_SEC` stops auto-restart; Panic cleans up and exits. Linux checks `DISPLAY`/`WAYLAND_DISPLAY` before pywebview (GTK needs a live display; Qt trusts env alone because probing constructs `QGuiApplication`, which can abort); on failure the launcher still supervises the server, prints the authoritative URL and opens the system browser best-effort. The browser (including a surviving console browser) is outside launcher custody and Emergency Stop; an individual GTK renderer's separate recovery is in §2.
+**Processes I start** enter `state/process_ledger.jsonl`, ordinary commands their own records. After a crash the next server ends orphaned ledger entries only by proven identity. Signal observations reuse the measured tree (§9).
 
-#### Android host (experimental)
+**Starting at sign-in** is my human's choice (§3.2) and is kept only in the system's own entry. Such a start lifts neither a Panic nor a saved Pause. The system is not told to restart me, because the launcher does that, and a second owner of restarts would undo a Quit. While work runs, the server asks the computer not to fall asleep; a closed lid still does it (§5.1 "Keeping the computer awake").
 
-`android/` shares this repo, Python core, SPA and update channels: the full core runs in an ARM64 GNU/Linux chroot on a Magisk-rooted device with remote LLM APIs (physical qualification limited to Pixel 10a; install/recovery/bridge: `docs/ANDROID_INSTALL.md`).
+Code: `launcher.py`, `server.py`, `server_entrypoint.py` (the lock), `launcher_server_reaper.py` (servers left behind), `process_custody.py`, `desktop_autostart.py`, `packaged_cli_install.py`, `stay_awake.py`.
 
-`android/install.py` provisions `/data/local/ouroboros-phone/rootfs`; `android/provision/` pins upstream inputs and installed dependencies. Inside Linux, `/opt/ouroboros/{repo,data,venv,tools,signing,launcher}` separates mutable source, personal state, venv, tools, personal APK key and immutable seed. `bootstrap/enter-linux` creates private mounts in Android's network namespace and sets `oom_score_adj=0` so root survives and the kernel can recover from OOM. `core-control` is a one-shot start/status entry, never another restart loop: it starts the common launcher with `--host-update` and `--seed-bundle` (§2), keeping any Panic marker on automatic entry.
+### Android host (experimental)
 
-`bootstrap/update-host` builds the APK (`host/build.py`, persistent `signing/host.keystore`), writes `data/state/android_host.json`, serializes under `android_host.lock` and keeps candidates in `data/android-builds/`. First it calls `provision/runtime.py::ensure_platform`, marking groups `platform_preparing` in `android-sdk/installation.json` before mutating and clearing only after success so an interrupted run or rolled-back Git tree never reads as prepared. `launcher_bootstrap.update_external_host` applies its own `runtime_limits.py` timeout (independent of tool/harness timeouts); the launcher's HTTP readiness window starts only after core spawn, and core health alone claims no native success. Failed or stale native evidence leaves adoption unresolved; ordinary startup keeps the available core and logs `native_update_failed`. Delegated access follows §6: a requested access profile does not prove the kernel can execute its sandbox, so the observed route is qualified.
+On an ARM64 phone rooted with Magisk the same Python core runs in a Linux chroot, with the same interface and updates (§8); `docs/ANDROID_INSTALL.md` covers installation and recovery. The Android app shows my interface and offers me a fixed list of operations on the phone. The list does not limit me, because `android-exec` runs any command as root. After a reboot and the first unlock the app asks for an automatic start, which leaves a Panic in force.
 
-APK `MainActivity` hosts the SPA while `CoreService` and `BootReceiver` run in `:native` at the same app UID so a WebView renderer replacement never owns the SDK bridge; `BOOT_COMPLETED` uses automatic core entry after unlock (no second core supervisor). `AndroidBridge` exposes typed, bounded operations (packages, Intents, ContentResolver, location, opt-in accessibility, notifications) over a root/host-UID socket; `android-exec` keeps arbitrary owner-root argv capability. Locally built, personally signed APKs sit outside publisher-artifact attestation.
+Before a start of the server the launcher builds a missing version of the app on the phone, for at most an hour; until that ends there is no server. If this fails, an ordinary start goes on and logs `native_update_failed`, so a server that answers proves nothing about the app; at the first start of an update the failure can roll the update back. A delegated run is refused when the phone's kernel cannot run the sandbox of its access profile.
 
-#### Platform substrate
+Code: `android/install.py`, `android/host/build.py`, `android/provision/runtime.py`, `launcher_bootstrap.py`, `runtime_limits.py`.
 
-`platform_layer.py` owns OS observations and lock/process primitives; callers own policy. Shared probes can use read-only descriptors; owner-aware POSIX sidecars on the enforced tier prefer writable descriptors for `LOCK_EX`. `kernel_file_locks_enforced` probes each directory once, never on a failed live hold: unsupported locks/`ENOLCK` select a recorded name tier (`O_EXCL` + identity recheck, no kernel exclusion; callers like money may refuse). Unprobeable directories stay enforced for that call; technical lock refusals fail closed. A hold requires matching readable descriptor/path inode identities. Only an enforced owner-aware POSIX recovery uses the completion marker, and only under a fresh same-inode flock; the stamp is evidence of an earlier hold, never present ownership. Confirmed death skips age grace for owner-aware stamps; permission denial does not prove death (format and legacy handling: [PERSISTENCE](../PERSISTENCE.md)). Refresh reports lost ownership (abandon work); release unlinks only the held identity (POSIX under hold; Windows after `LockFileEx` unlock and close, with bounded retry).
+### Platform substrate
 
-Birth ≠ PID presence: Linux uses boot-qualified ticks, ps time, then bare ticks (cross-boot collision limit; ledger keeps `start_time` + qualified sibling); macOS `process_identity` reads kernel `p_starttime`; Windows uses creation FILETIME and non-signalling handles. Unknown birth permits no kill. Win32 HANDLEs are full-width; false Job termination BOOL is failure. `shell_process.contained_popen` births Windows children suspended in non-breakaway Jobs; POSIX `WNOWAIT` retains leaders until `retire_tracked` measures no live members (Linux filters `/proc` via kernel `getpgid` and opens `stat` only for candidate members; `unsettled_tracked_children` batches exited held groups on Linux). Root results return; owner/idle/stop retire; Linux `tracked_start` retries pending retirements; unknown retains custody and blocks idle-worker exit. Panic uses held groups/Jobs; group records transfer no Job handle. Bundles: CLI / Headless Boundary; Node: `node_runtime` (lazy export); TCP keepalive: §6 Context fitting.
+**Locks.** Temporary locks expire by age or owner death. A Windows reader can prevent deletion. Early recovery while the owner lives needs its completed stamp and a fresh `LockFileEx` or `flock` on that file. Without kernel locks, only one process can create the name but the kernel does not protect the hold. Callers may refuse these name-only locks; the server must for its data folder. Never proceed on refusal or loss of a hold.
+
+**Processes.** Numbers are reused. Hold the process from launch or verify its birth, the time it started (§9 "Process custody"). A command's result comes back when it ends unless a descendant holds its output open. The host checks later for processes left running, for example at task end. On Windows their fate can stay unknown.
+
+Code: `platform_layer.py`, `platform_lock_stamp.py`, `process_identity.py`, `tools/shell_process.py`, `node_runtime.py` (the pinned Node).
+
+### Gateway Boundary v1
+
+Clients reach me only through `ouroboros/gateway/`. `ouroboros/gateways/` is the opposite direction, thin adapters to outside services (DEVELOPMENT §13). A handler calls the module responsible for the matter and repeats none of its rules, so that all clients meet the same ones. The interface imports none of my code: `GET /api/contract` publishes routes and shapes, `docs/CLIENT_CONTRACT.md` says what they mean, enough to write another interface.
+
+When a change of settings fails, the answer says in `saved` whether the values are stored; `null` means unknown. If they are, look at the step it names and do not send the change again (§7.1).
+
+Code: `gateway/owner_settings.py`; `gateway/files.py`, `gateway/host_service.py` and `gateway/peer_letters_api.py`, which guard rights of their own; `web/modules/api_client.js`, `web/modules/ws.js`.
+
+### CLI / Headless Boundary
+
+`ouroboros/cli.py` is a client of the gateway. `run` starts a root task through `POST /api/tasks` and writes the answer, or with `--patch` the patch, to stdout. An admitted task goes on when its client stops waiting. If the server cannot confirm that the task was saved, it answers 503 `unconfirmed` with the id: the task may run, even if a look for that id answers 404. Send it again only with the same id, which can never start it twice, never with a new one.
+
+If some attachments are refused, the task starts without them, unless the caller sent `allow_partial_attachments=false`; `attachment_manifest` gives the reasons. An attachment is opened only from the task's own copy, never at a path on the computer. `workspace_patch.json` names what a patch leaves out, such as an untracked `.env` or a new file over 5 MiB.
+
+**Exit codes.** 0: completed, files delivered, no error, limit, missed goal or unclear verdict, but perhaps nobody judged it, or only as `best_effort`; with `--detach`, only admitted. 1: any other end, a wait that ran out, a failed output, no patch where one was asked for. 2: refused, or the server was lost. 130: Ctrl+C. After 1, 2 or 130 the task may still run. Look at it with `ouroboros tasks show <id>` or stop it with `ouroboros tasks cancel <id>`: another `run` is another task, paid for again.
+
+**The packaged command** runs `ouroboros.cli` from my checkout with the package's Python. It refuses `server`, which belongs to the launcher; `--start` opens the app instead. Give it absolute paths in `--workspace` and `--attach`. A signed app must not be written into, so Python packages installed later go to `state/python-userbase`. They win over the app's own; deleting that folder removes them all.
+
+**The terminal** (`ouroboros interactive`) joins the rooms of the app; the conversation and the work stay on the server ([use and limits](../../README.md#talk-in-a-terminal)). A command talks to the server recorded on this computer, else to port 8765, or to the one named in `--url` or `OUROBOROS_URL`. A skill's `scheduled_tasks` are only suggestions. On Windows name a time zone in a schedule, or its first run after a change of the clocks is an hour off. An installed Python package: [uv](../DEPLOYMENT.md#python-package-installed-with-uv).
+
+Code: `cli.py`, `cli_rooms.py`, `cli_receipts.py`, `packaged_cli.py`, `launch_roots.py`, `skill_schedule_suggestions.py`, `process_interpreters.py` (which Node).
+
+### A task in somebody's folder
+
+A task bound to a workspace works there with its tools, while the BIBLE, the prompts and the rules of review still come from my body. An ordinary folder serves for files and commands; a folder with Git must be the root of a worktree. A folder that overlaps my own code or data is refused.
+
+**Memory.** Such a task runs on a data folder of its own with at most a copy of a part of my memory (`memory_mode`); in an outside chat it keeps the shared one. This does not shield my memory: a root task's requests still carry my shared identity, picture of the world and scratchpad, and what it changes in them is written to the shared ones too.
+
+**Where commands run** is decided by the executor the caller names in `executor_ref`, unless a managed deployment fixes one for all work. It is no sandbox, and outside a managed deployment it applies to commands alone: my file tools still work on the computer with the task's rights. Helpers inherit it, and none of my tools can choose one. If it is a container, a command in a folder not mapped into it is refused and never runs on the computer instead.
+
+**Delegating a folder without Git.** With `directory_strategy` `direct`, the default, edits land in the folder itself and cannot be fully rolled back; with `copy` they are applied when I accept them (§6.3).
+
+**Installing for the whole computer** is an ordinary act only in Pro and Cyber Pro; elsewhere Safety is told to call it suspicious, which returns the call for a second thought (§6.1).
+
+Code: `workspace_admission.py`, `workspace_executor.py`, `delegate_directory.py`.
 
 ### Data layout (`~/Ouroboros/`)
 
-Default root (overrides: §7). This tree orients; `docs/PERSISTENCE.md` registers each durable entity's writer, format, schema, retention and reset.
+A setting can name another folder (§7.1). The tree helps to find things and gives no right to delete them: `docs/PERSISTENCE.md` says how long each file in `data/` stays and what its deletion loses. "Kept" means never deleted by age. `scripts/regenerate_inventories.py --check` checks the names.
 
 ```
 ~/Ouroboros/
-├── .test-evidence/ ← taskless repo tests
-├── repo/ ← self-modifying git repo (§2)
-│   ├── ouroboros/
-│   ├── supervisor/
-│   ├── web/ ← SPA (`web/modules/`)
-│   ├── docs/ ← books, CHECKLISTS.md, contracts, guides, inventories/
-│   └── prompts/ ← SYSTEM.md, SAFETY.md, CONSCIOUSNESS.md
-├── data/ ← runtime data root
-│   ├── settings.json ← (§7)
-│   ├── task_results/ ← `<id>.json` import/export (store-authoritative); artifacts/<task_id>/.artifact_manifest.json, source_handles/delegated_readonly_inputs/ (§6)
-│   │   └── artifact_versions/<task_id>/ ← recovery history
-│   ├── task_drives/<task_id>/ ← scratch/manifests
-│   ├── task_trees/<root>/blackboard.jsonl ← pruned at root end
-│   ├── state/
-│   │   ├── state.json ← runtime state and cost projection (not monetary authority)
-│   │   ├── queue_snapshot.json ← PENDING/RUNNING projection, `worker_pool_disabled_reason` (§5)
-│   │   ├── peer_links.json ← links; peer_links/<id>/ receipts, peer/ sockets
-│   │   ├── current.sqlite ← current-facts authority (`.exported-<UTC>` retired)
-│   │   ├── usage.sqlite ← monetary authority (docs/USAGE_STORE.md)
-│   │   ├── usage_attempts.jsonl ← imported journal/downgrade export
-│   │   ├── usage_attempts.quarantine.jsonl ← proven-corrupt rows
-│   │   ├── usage_import_watermark.json
-│   │   ├── storage_measurement.json ← last two counts (not deletion authority)
-│   │   ├── test-durations.json
-│   │   ├── request_wire_compatibility.json ← exact-route wire evidence
-│   │   ├── capability_evidence.json
-│   │   ├── openrouter_models.json
-│   │   ├── extra-ca-bundle/<digest>.pem ← merged extra CA
-│   │   ├── process_ledger.jsonl ← (Runtime topology)
-│   │   ├── installation_scope.json
-│   │   ├── task_scopes/
-│   │   ├── panic_sweep_pending.json
-│   │   ├── obligations/ ← set import/export
-│   │   ├── migrations.json ← schema generations, dep fingerprint
-│   │   ├── body_adoption/ ← handoff, switch.py, installation_stop.py, lock
-│   │   ├── owned_processes.json ← ownership set, pending stops (§9)
-│   │   ├── server.lock ← server-lifetime DATA lock; never unlinked
-│   │   ├── server_port ← HTTP port handoff
-│   │   ├── server_port.bindings.json ← endpoint snapshot (not grant/custody)
-│   │   ├── server_process.json
-│   │   ├── advisory_review.json ← retired rows kept as stored
-│   │   ├── code_intel/<repo_key>/inventory.json ← no source
-│   │   ├── evolution_metrics_cache.json
-│   │   ├── evolution_campaign.json ← objective, progress, budget
-│   │   ├── evolution_checkpoints.jsonl
-│   │   ├── post_task_evolution_request.json ← idle-tick promotion signal
-│   │   ├── post_task_evolution_counter.json ← per-drive `every_n` counter
-│   │   ├── scheduled_tasks.json ← cron/one-shot, `kind:"notify"` (§5)
-│   │   ├── claudexor_rotation_provisioning.json
-│   │   ├── claudexor_route_health.json
-│   │   ├── route_health.json ← revision-bound API connection refusal episodes (§6)
-│   │   ├── subscription_census.json ← `.request` triggers read
-│   │   ├── subagent_last_delegation.json ← not dispatch authority
-│   │   ├── update_letter.json
-│   │   ├── update_material.json ← checked range for writer
-│   │   ├── projects.json ← durable tombstones
-│   │   ├── projects.json.committed ← witness/copy; freshness: `projects.json.lock` (§6)
-│   │   ├── project_task_bindings.json ← an older body's bindings (rows: current.sqlite); imported at boot
-│   │   ├── ui_preferences.json ← layout prefs, seen-revision ACKs
-│   │   ├── i18n/<tag>.json ← beside `<tag>.pending.json`
-│   │   ├── cancel_intents.json
-│   │   ├── terminal_deliveries.json ← dedupe, receipts, outbox
-│   │   ├── extension_companions.json
-│   │   ├── extension_reconcile/
-│   │   ├── review_continuations/ ← + corrupt/, archived/
-│   │   ├── review_migrations/ ← `<ts>-slots-to-pool.json` rollback snapshots
-│   │   ├── workspace_executor_processes/
-│   │   ├── headless_tasks/<task_id>/data ← forked/empty child drives
-│   │   ├── custody_staging/ ← unserved settlement copies
-│   │   ├── custody_trash/ ← settled drives, released files
-│   │   ├── betterleaks/ ← explicit installer
-│   │   ├── cx/ ← Claudexor: immutable `<version>-<sha12>/`, retained `node/<version>-<platform>.g-*`, install.lock
-│   │   ├── skill_grant_receipts.json ← (§13)
-│   │   └── skills/<name>/ ← per-skill state (PERSISTENCE.md)
-│   ├── claudexor/ ← owned Claudexor home (`CLAUDEXOR_CONFIG_DIR`)
-│   ├── memory/
-│   │   ├── identity.md
-│   │   ├── scratchpad.md ← rendered from `scratchpad_blocks.json`
-│   │   ├── dialogue_blocks.json ← with `dialogue_summary.md`
-│   │   ├── dialogue_meta.json ← chronicle import cursor, nominations
-│   │   ├── chronicle/ ← append-only `records.jsonl` authority, disposable `index.sqlite3`
-│   │   ├── WORLD.md
-│   │   ├── knowledge/ ← `patterns.md`, `improvement-backlog.md`
-│   │   ├── deep_review.md
-│   │   ├── registry.md ← optional hand-written source registry (`memory_map`); absent means nothing was recorded
-│   │   └── owner_mailbox/
-│   ├── projects/<id>/knowledge/
-│   ├── observability/ ← private CAS: `call_containers/<task>.sqlite` then `blobs/`; `calls/<task>/`, `packs/<task>.xz`
-│   ├── services/<task_id>/ ← `<service>.log`, `kept_outputs/` (§9)
-│   ├── logs/
-│   │   ├── chat.jsonl ← frozen at cutover
-│   │   ├── progress.jsonl ← frozen at cutover
-│   │   ├── chat_annotations.jsonl
-│   │   ├── events.jsonl ← lifecycle, `llm_round`/`llm_usage`, errors
-│   │   ├── tools.jsonl
-│   │   ├── supervisor.jsonl ← workers/supervisor, cancel trail
-│   │   └── task_reflections.jsonl ← early reflections, late-settlement rows
-│   ├── archive/ ← rotated logs, rescue snapshots, archived repos; never GC'd
-│   └── uploads/
-├── projects/ ← genesis (`OUROBOROS_SUBAGENT_PROJECTS_ROOT`), never GC'd
-├── subagent_worktrees/ ← (`OUROBOROS_SUBAGENT_WORKTREE_ROOT`), GC'd; `copies.noindex/`
-├── Deliverables/ ← bare `user_files` (`OUROBOROS_DELIVERABLES_ROOT`), never GC'd
-└── ouroboros.pid ← auto-released on crash
+├── .test-evidence/ ← test results without a task
+├── repo/ ← my running code
+ ├── ouroboros/
+ ├── supervisor/
+ ├── web/
+ ├── docs/
+ └── prompts/
+├── data/
+ ├── settings.json ← §7.1
+ ├── task_results/ ← `<id>.json` for import and export
+  ├── artifacts/<task_id>/ ← delivered files, and my human's files before a tool changed them
+  └── artifact_versions/<task_id>/ ← five earlier versions of each
+ ├── task_drives/<task_id>/ ← working files
+ ├── task_trees/<root>/blackboard.jsonl ← notes of a tree
+ ├── state/
+  ├── state.json ← server state
+  ├── queue_snapshot.json ← waiting and running tasks
+  ├── peer_links.json ← linked installations; secrets in peer_links/
+  ├── current.sqlite ← tasks, rooms, what is owed
+  ├── dialog.sqlite ← chat of all rooms
+  ├── usage.sqlite ← the one record of money
+  ├── usage_attempts.jsonl ← older money journal
+  ├── usage_attempts.quarantine.jsonl
+  ├── usage_import_watermark.json
+  ├── storage_measurement.json
+  ├── test-durations.json
+  ├── request_wire_compatibility.json ← request forms that worked
+  ├── capability_evidence.json ← limits of models
+  ├── openrouter_models.json
+  ├── extra-ca-bundle/<digest>.pem ← my human's certificates
+  ├── process_ledger.jsonl ← processes I started
+  ├── installation_scope.json ← mark of my processes (§9)
+  ├── task_scopes/ ← the same for a task
+  ├── panic_stop.flag ← a Panic in force
+  ├── panic_sweep_pending.json ← what it could not end
+  ├── obligations/ ← owed work, for import and export
+  ├── migrations.json
+  ├── body_adoption/ ← a body change at restart (§2)
+  ├── owned_processes.json ← stops not yet confirmed (§9)
+  ├── server.lock ← never delete
+  ├── server_port
+  ├── server_port.bindings.json
+  ├── server_process.json ← the launcher's server
+  ├── advisory_review.json ← my commit reviews
+  ├── code_intel/<repo_key>/inventory.json
+  ├── evolution_metrics_cache.json
+  ├── evolution_campaign.json ← goal and money spent
+  ├── evolution_checkpoints.jsonl
+  ├── post_task_evolution_request.json
+  ├── post_task_evolution_counter.json
+  ├── scheduled_tasks.json ← schedules and reminders
+  ├── claudexor_rotation_provisioning.json
+  ├── claudexor_route_health.json
+  ├── route_health.json ← refusals of an API connection
+  ├── subscription_census.json
+  ├── subagent_last_delegation.json
+  ├── update_letter.json
+  ├── update_material.json
+  ├── projects.json ← Projects, deleted ones too
+  ├── projects.json.committed ← its copy (§6.15)
+  ├── project_task_bindings.json
+  ├── ui_preferences.json
+  ├── i18n/<tag>.json ← translations
+  ├── cancel_intents.json ← requested Stops
+  ├── terminal_deliveries.json ← answers still owed
+  ├── extension_reconcile/ ← extensions to load anew
+  ├── review_continuations/ ← reviews to continue
+  ├── review_migrations/ ← the older reviewers
+  ├── workspace_executor_processes/ ← commands, services
+  ├── headless_tasks/<task_id>/data ← of a task that runs apart
+  ├── custody_staging/ ← results being taken over
+  ├── custody_trash/ ← awaits deletion
+  ├── pycache.noindex/
+  ├── python-userbase/ ← packages installed later
+  ├── betterleaks/ ← scanner for secrets
+  ├── cx/ ← builds of Claudexor
+  ├── skill_grant_receipts.json
+  └── skills/<name>/ ← state of a skill
+ ├── claudexor/ ← home of the engine
+ ├── skills/<source>/<name>/ ← installed skills
+ ├── memory/
+  ├── identity.md ← who I am
+  ├── scratchpad.md ← written from `scratchpad_blocks.json`
+  ├── dialogue_blocks.json ← folded chat of older versions
+  ├── dialogue_meta.json
+  ├── chronicle/ ← my tellings
+  ├── WORLD.md ← this computer
+  ├── knowledge/ ← general notes
+  ├── deep_review.md
+  ├── registry.md ← sources I wrote down
+  └── owner_mailbox/ ← messages to running tasks
+ ├── projects/<id>/knowledge/ ← notes about a Project
+ ├── observability/ ← private record of model calls
+ ├── services/<task_id>/
+ ├── logs/
+  ├── chat.jsonl ← before dialog.sqlite
+  ├── progress.jsonl ← likewise
+  ├── chat_annotations.jsonl
+  ├── events.jsonl ← tasks, model calls, errors
+  ├── tools.jsonl
+  ├── supervisor.jsonl ← workers, every Stop
+  ├── launcher.log ← read these three when I do not start
+  ├── server.log
+  ├── agent_stdout.log
+  └── task_reflections.jsonl ← nothing writes it now
+ ├── archive/ ← old logs, rescued edits; kept
+ ├── uploads/ ← my human's files
+ └── opened_files/ ← opened copies, with my human's edits
+├── projects/ ← new projects I created; kept
+├── subagent_worktrees/ ← copies of helpers, body candidates; perhaps with unsaved work; on macOS the ready copies they are cloned from
+├── Deliverables/ ← new files for my human; kept
+└── ouroboros.pid ← lock of the launcher
 ```
 
-`scripts/regenerate_inventories.py --show data-layout` probes each entry's last literal segment against repository paths and runtime literals, not full path ownership.
+### Code navigation
 
----
+`query_code` finds modules, definitions and places in the source. Finding nothing proves no absence, because files can be skipped and limits reached; the reply says so ([code navigation](../code-navigation.md)).
+
+### Devtools boundary
+
+`devtools/` holds tools for those who develop me: [benchmarks](../../devtools/benchmarks/README.md), a check of WKWebView, the live end-to-end stand. None of it is imported when I run or belongs to the Python package. The file `.ouroboros_isolated_benchmark` marks a data folder used for one benchmark: it stops the rotation of logs (`supervisor/state.py`) and lets the count of money in `state/state.json` be reset, so it must never be in a data folder in real use.

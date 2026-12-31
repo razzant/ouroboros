@@ -156,7 +156,8 @@ def test_a_resume_of_a_held_row_with_no_pause_keeps_its_refusal_and_says_what_ho
 
     again = queue.resume_budget_paused_task("plain")
     assert again["error"] == "task_not_budget_paused" and not again.get("ok")
-    assert again["message"] == f"Resume refused: it is not paused. {UNPROVEN[0]}.{UNPROVEN[1]}"
+    assert again["message"] == ("Resume refused: it has no pause that Resume can lift now. Check its current state. "
+                                f"{UNPROVEN[0]}.{UNPROVEN[1]}")
     assert again["project_admission_hold"]["label"] == UNPROVEN[0]
     status, body = _resume_over_http("plain")  # the same refusal reaches the owner's press whole, a conflict
     assert status == 409 and body["error"] == "task_not_budget_paused" and body["message"] == again["message"]

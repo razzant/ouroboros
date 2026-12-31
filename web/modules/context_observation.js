@@ -20,7 +20,7 @@ const at = (fact) => {
     return (Date.parse(stamp) || 0) + Number(fraction.slice(3, 6).padEnd(3, '0')) / 1000;
 };
 const identity = (fact) => `${fact.work}:${fact.task_attempt}:${fact.attempt_id}`;
-// A work the window took from the owner's Max runs in Low, temporarily, for the window, and is named Low; the owner's
+// A work the window took from the owner's Max runs in Low for this window, and is named Low; the owner's
 // choice stays Max beside it (`preferred_at_send`, owner 21.11.2026). Rows of 17-22 Nov 2026 named that state Max with
 // chapter maps (`applied` max, `books` maps): they read as Low. A row written since the books left every request
 // says `books` body_map; `whole`, `maps` and unmarked rows are from before, read in the words of their time (`causeOf`).
@@ -136,6 +136,9 @@ const said = (mode) => {
 const listed = (modes, modeWord) => (modes.length > 1
     ? fmt('{first} and {second}', { first: modes.slice(0, -1).map(modeWord).join(', '), second: modeWord(modes.at(-1)) }) : modeWord(modes[0]));
 
+/** Sentences already said, as one line: a finished phrase to the page's translator, which knows no line of its parts. */
+export const lineOf = (...said) => said.filter(Boolean).reduce((line, next) => (line ? fmt('{line} {next}', { line, next }) : next), '');
+
 // The recorded causes of a send that ran below the mode its work held at send (`causeOf` names each).
 const LOWERING = ['memory', 'request', 'route', 'window', 'after_start'];
 
@@ -204,8 +207,7 @@ export function contextShown(observation, preferred, modeWord = said) {
         return { actual: 'mixed', word: 'Mixed', lit: obs.modes, differs: true,
             label: fmt('Context: Mixed, {modes}, {chosen} chosen', { modes, chosen }),
             fact: { word: 'Mixed',
-                text: [fmt('Latest requests of works here: {modes}.', { modes }),
-                    time ? fmt('Newest at {time}.', { time }) : ''].filter(Boolean).join(' ') } };
+                text: lineOf(fmt('Latest requests of works here: {modes}.', { modes }), time ? fmt('Newest at {time}.', { time }) : '') } };
     }
     const mode = obs.modes[0];
     const word = modeWord(mode);
@@ -218,11 +220,11 @@ export function contextShown(observation, preferred, modeWord = said) {
     if (mode === preferred) {
         const sent = obs.latest?.preferred_at_send;
         const why = sent && sent !== mode && LOWERING.includes(obs.latest.cause) ? causeOf(obs.latest, preferred, modeWord) : '';
-        const text = [why, when.time, note].filter(Boolean).join(' ');
+        const text = lineOf(why, when.time, note);
         return { actual: mode, word, lit: [mode], differs: false, label: '', fact: text ? { word: when.word, text } : null };
     }
     const why = causeOf(obs.latest, preferred, modeWord);
-    const sentence = [why, when.time, note].filter(Boolean).join(' ');
+    const sentence = lineOf(why, when.time, note);
     return { actual: mode, word, lit: [mode], differs: true,
         label: fmt(obs.state === 'now' ? 'Context: {word} now, {chosen} chosen' : 'Context: {word} last, {chosen} chosen', { word, chosen }),
         fact: { word: when.word, text: sentence } };

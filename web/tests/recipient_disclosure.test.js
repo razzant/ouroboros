@@ -4,15 +4,15 @@
 // a save that asks, then sends the same change once more with the answer; Cancel sends nothing. The wait card and the
 // first-run Start use the same dialog. Synthetic previews of invented engines; no server is reached.
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
     CONFIRMATION_FIELD, PREVIEWED, UNCONFIRMED, blockedChecker, confirmRecipients, mountDisclosure, recipientsOf,
-    withRecipients,
+    mediaSharingChange, mediaSharingWords, readMediaSharing, withRecipients,
 } from '../modules/recipient_disclosure.js';
 import { sendDecision } from '../modules/model_wait.js';
 import { readCompletionAnswer } from '../modules/onboarding_agents_step.js';
 import { ElementStub } from './chat_dom_fixture.js';
+import { receipt, signedIn } from './helpers/setup_page.js';
 
 const doc = { createElement: (tag) => new ElementStub(tag, doc), byId: new Map() };
 const words = (node) => [node.textContent, ...(node.children || []).map(words)].join(' ');
@@ -63,6 +63,60 @@ test('each recipient is said whole: engine, address, home, the provider there, a
     container.querySelector('[data-checker="keep"]').checked = true;
     assert.deepEqual(view.answer(), { fingerprint: FINGERPRINT, checker: 'keep' });
     assert.equal(view.blocked, false);
+});
+
+test('plugin requests are grouped by destination, separated by role and keep the host’s exact data categories', () => {
+    // The rules' preview as routing_policy.py sends it: one row per model, its connection named in a label and a source.
+    const container = new ElementStub('section', doc);
+    const api = { label: 'openai-compatible', source: 'https://orchard.invalid' };
+    const lead = 'The full ordinary context for new work selected for this model.';
+    const rules = { needed: true, fingerprint: FINGERPRINT, recipients: [
+        { ...api, sends: [{ scope: 'router', role: 'Routing evaluator', model: 'openai-compatible::cirrus-small',
+            carries: 'The routing rules and the new request.', skill: 'tide:choose' }] },
+        { ...api, sends: [{ scope: 'lead', role: 'Lead model', model: 'openai-compatible::cirrus-large', carries: lead, option: 'large' }] },
+        { ...api, sends: [{ scope: 'lead', role: 'Lead model', model: 'openai-compatible::nimbus-large', carries: lead, option: 'nimbus' }] },
+        { label: 'This computer', source: 'Built-in local runtime', sends: [{ scope: 'plugin_tool', role: 'Plugin tool',
+            model: 'meadow-8b', carries: 'Messages prepared by this extension\'s tool.', skill: 'notes' }] },
+    ] };
+    const view = mountDisclosure(container, rules, { doc });
+    const parts = (node) => [...node.childNodes].map((part) => part.textContent);
+    const blocks = [...container.querySelectorAll('.recipient-engine')];
+    assert.deepEqual(blocks.map((block) => parts(block.querySelector('.recipient-engine-head'))),
+        [['OpenAI-compatible endpoint', '\u00a0·\u00a0https://orchard.invalid'], ['This computer', '\u00a0·\u00a0Built-in local runtime']]);
+    assert.deepEqual(blocks.map((block) => [...block.querySelectorAll('.recipient-send')].map(parts)), [
+        [['Router model', '\u00a0·\u00a0cirrus-small', ' ', 'The routing rules and the new request.'],
+            ['May lead new tasks', '\u00a0·\u00a0cirrus-large, nimbus-large', ' ', lead]],
+        [['Skill · notes', '\u00a0·\u00a0meadow-8b', ' ', 'Messages prepared by this extension\'s tool.']]]);
+    assert.deepEqual(blocks.map((block) => block.querySelector('.recipient-model-sends')?.tagName.toLowerCase()), ['ul', 'ul']);
+    // Only an engine has a provider behind it and a store: no empty part of one stands here.
+    const said = words(container);
+    assert.match(said, /Routing can use code, one or more model requests, or both/);
+    assert.match(said, /The tool can make several model requests\. The task pays for them/);
+    for (const absent of ['Provider there', 'Engine store', 'Where Safety checks actions']) assert.ok(!said.includes(absent), absent);
+    assert.deepEqual([view.answer(), view.blocked], [{ fingerprint: FINGERPRINT }, false]);
+});
+
+test('one labelled server host can contain distinct stores; each shows its own full store and model roles', () => {
+    const container = new ElementStub('section', doc);
+    const engine = { ...recipient, source: 'codex', principal: 'verified-principal' };
+    const send = (scope, model, carries) => ({ scope, model: `claudexor@orchard::codex=${model}`, carries });
+    const view = mountDisclosure(container, { fingerprint: FINGERPRINT, recipients: [
+        { ...engine, sends: [send('router', 'orchard-small', 'The routing rules and request.')] },
+        { ...engine, sends: [send('lead', 'orchard-large', 'The work’s ordinary context.')] },
+        { ...engine, store: 'store-orchard-1123456789bbbbbb', sends: [send('lead', 'orchard-other', 'The work’s ordinary context.')] },
+    ] }, { doc });
+    const blocks = [...container.querySelectorAll('.recipient-engine')];
+    assert.deepEqual(blocks.map((node) => [...node.querySelectorAll('.recipient-send')].map((row) => row.dataset.scope)),
+        [['router', 'lead'], ['lead']], 'share only the exact first recipient');
+    assert.deepEqual(blocks.map((node) => node.querySelector('.recipient-engine-store-id').textContent),
+        [STORE, 'store-orchard-1123456789bbbbbb']);
+    assert.doesNotMatch(words(blocks[0]), /orchard-other/);
+    assert.doesNotMatch(words(blocks[1]), /orchard-large|orchard-small/);
+    for (const node of blocks) {
+        assert.match(words(node), /Orchard box.*gardener@orchard\.invalid.*~\/\.claudexor\/v3.*Provider there:.*Codex/);
+        assert.equal(node.querySelector('.recipient-engine-store').tagName.toLowerCase(), 'details');
+    }
+    assert.deepEqual(view.answer(), { fingerprint: FINGERPRINT });
 });
 
 test('a checker that cannot stay is never preselected, and with neither answer open the dialog only explains', async () => {
@@ -166,16 +220,26 @@ test('the wait card sends its switch, shows what goes there, and goes again with
     assert.equal(posted.length, 1, 'declined: the switch is not sent again');
 });
 
-test('the first-run Start keeps the server\'s preview on its failure, and its glue goes again with the answer', () => {
+test('the first-run Start keeps the server\'s preview on its failure, and goes again with the answer', async (t) => {
     const failure = readCompletionAnswer({ status: 409, ok: false, parsed: true,
         data: { ok: false, saved: false, code: UNCONFIRMED, error: 'Not confirmed there.', recipients: PREVIEW } }).failure;
     assert.equal(failure.code, UNCONFIRMED);
     assert.equal(failure.recipients, PREVIEW);
     assert.equal(recipientsOf(Object.assign(new Error(failure.message), failure)), PREVIEW, 'as the wizard throws it');
     assert.equal(readCompletionAnswer({ status: 400, ok: false, parsed: true, data: { error: 'x' } }).failure.recipients, undefined);
-    // The wizard's one completion seam (an IIFE): the same payload again with the answer, through the shared dialog.
-    const wizard = readFileSync(new URL('../modules/onboarding_wizard.js', import.meta.url), 'utf8');
-    assert.match(wizard, /return withRecipients\(async \(confirmation\) => \{\s*const answer = await postCompletion\(ONBOARDING_COMPLETE_ENDPOINT,\s*confirmation \? \{ \.\.\.payload, \[CONFIRMATION_FIELD\]: confirmation \} : payload\);/);
+    // The real Start: its refusal is asked in the shared dialog, and the same request goes again with the answer.
+    const mainOnly = { needed: true, fingerprint: FINGERPRINT, recipients: [{ ...recipient, sends: [sends[0]] }] };
+    const answers = [{ status: 409, body: { ok: false, saved: false, code: UNCONFIRMED, error: 'Not confirmed there.', recipients: mainOnly } },
+        { body: receipt() }];
+    const shown = [];
+    const page = await signedIn({ server: (call) => (call === 'POST /api/onboarding/complete' ? answers.shift() : undefined),
+        ask: async (question) => { shown.push(question.title); question.content.mount(page.doc.createElement('section')); return true; } });
+    t.after(() => page.close());
+    await page.press('skip-btn');
+    await page.press('next-btn');
+    assert.deepEqual(shown, ['What goes to a server engine']);
+    assert.equal(page.posted.length, 2);
+    assert.deepEqual(page.posted[1], { ...page.posted[0], [CONFIRMATION_FIELD]: { fingerprint: FINGERPRINT } });
 });
 
 test('an engine\'s page reviews what routes there with no consent and confirms it with nothing else in the save', async () => {
@@ -197,6 +261,17 @@ test('an engine\'s page reviews what routes there with no consent and confirms i
         throw refusal({ needed: false, fingerprint: '', recipients: [] }, PREVIEWED); }, ask: dialog, doc });
     assert.equal(nothing.tone, 'muted');
     assert.equal(saved.length, 1, 'nothing to confirm: nothing is written');
+    saved.length = 0;
+    const elsewhere = await reviewEngineSends('orchard', 'Orchard box', { mediaScope: 'vision', save: async (body) => {
+        saved.push(body);
+        throw refusal({ needed: false, fingerprint: '', recipients: [] }, PREVIEWED);
+    }, ask: dialog, doc });
+    assert.deepEqual(elsewhere, { text: 'Vision has no model of its own on this engine.', tone: 'muted' });
+    assert.deepEqual(saved, [{ [CONFIRMATION_FIELD]: { preview: true, engine: 'orchard', media_scope: 'vision' } }],
+        'a press asks again and writes nothing');
+    const unread = await reviewEngineSends('orchard', 'Orchard box', { mediaScope: 'main',
+        save: async () => { throw refusal(PREVIEW, PREVIEWED); }, ask: dialog, doc });
+    assert.equal(unread.tone, 'warn', 'a preview that says neither way is still a failed check');
     saved.length = 0;
     const cancelled = await reviewEngineSends('orchard', 'Orchard box', { save, ask: async () => false, doc });
     assert.equal(cancelled.text, 'Nothing was changed.');
@@ -280,4 +355,57 @@ test('a checker moving only to another model of a confirmed provider names that 
     }
     assert.ok(!said.includes('Send its checks there too'));
     assert.deepEqual(view.answer(), { fingerprint: FINGERPRINT, checker: '' });
+});
+
+test('media status comes from its scoped preview, and the same disclosure names the opposite action', async () => {
+    const media = (change) => ({ needed: true, fingerprint: FINGERPRINT, recipients: [
+        { ...recipient, sends: [{ ...sends[0], media: change }] },
+    ] });
+    for (const [change, status, title, action] of [
+        [true, 'Off', 'Allow media sharing', 'Allow sharing'],
+        [false, 'On', 'Withdraw media sharing', 'Withdraw permission'],
+    ]) {
+        const preview = media(change);
+        const requests = [];
+        assert.equal(mediaSharingWords(await readMediaSharing(async (body) => {
+            requests.push(body);
+            throw refusal(preview, PREVIEWED);
+        }, 'main', 'orchard')), `Media sharing · ${status}`);
+        assert.deepEqual(requests, [{ preview: true, engine: 'orchard', media_scope: 'main' }]);
+        assert.equal(mediaSharingChange(preview, 'vision', 'orchard'), null);
+        assert.equal(mediaSharingChange(preview, 'main', 'elsewhere'), null);
+        await confirmRecipients({ preview, doc, dialog: async (options) => {
+            assert.equal(options.title, title);
+            assert.equal(options.confirmLabel, action);
+            // The heading and button already name the act: the line under them says only what Cancel leaves.
+            assert.equal(options.body, 'Nothing is saved until you confirm. Cancel changes nothing.');
+            options.content.mount(new ElementStub('section', doc));
+            return false;
+        } });
+    }
+    for (const bad of [PREVIEW, media('false'), { ...media(false), fingerprint: '' }]) {
+        assert.equal(mediaSharingWords(await readMediaSharing(async () => { throw refusal(bad, PREVIEWED); }, 'main')),
+            'Media sharing · Status unavailable');
+    }
+    // A named engine's empty preview says the choice's model runs elsewhere. Without an engine, as a refusal, in another
+    // shape or as a failed request it stays an unread status.
+    const empty = { needed: false, recipients: [], fingerprint: '' };
+    const read = (preview, code, engine = 'orchard') => readMediaSharing(async () => { throw refusal(preview, code); },
+        'main', engine);
+    assert.equal(mediaSharingWords(await read(empty, PREVIEWED)), 'Media sharing · Not used there');
+    for (const [preview, code, engine] of [[empty, UNCONFIRMED], [empty, PREVIEWED, ''], [{ ...empty, needed: true }, PREVIEWED],
+        [{ ...empty, fingerprint: FINGERPRINT }, PREVIEWED], [{ needed: false, fingerprint: '' }, PREVIEWED]]) {
+        assert.equal(await read(preview, code, engine), null, JSON.stringify([preview, code, engine]));
+    }
+    assert.equal(await readMediaSharing(async () => { throw new TypeError('Failed to fetch'); }, 'main', 'orchard'), null);
+    const refused = refusal(media(false));
+    assert.equal(await readMediaSharing(async () => { throw refused; }, 'main'), null);
+    assert.equal(await readMediaSharing(async () => ({ ok: true }), 'main'), null);
+    await assert.rejects(withRecipients(async () => ({ ok: true }), { mediaScope: 'main' }), /could not be checked/);
+    const receipt = { ok: true, task_id: 'test' };
+    assert.equal(await withRecipients(async () => receipt, { mediaScope: 'work', replay: true }), receipt);
+    let asked = 0;
+    await assert.rejects(withRecipients(async () => { throw refusal(media(true), PREVIEWED); },
+        { mediaScope: 'vision', ask: () => { asked += 1; } }));
+    assert.equal(asked, 0, 'a different scope cannot reach the confirmation button');
 });

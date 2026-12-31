@@ -18,7 +18,6 @@ import tempfile
 import time
 import urllib.error
 import urllib.parse
-import urllib.request
 from dataclasses import dataclass
 from functools import partial
 from typing import Iterable, Sequence
@@ -44,6 +43,7 @@ from ouroboros.launch_roots import TUPLE_KEYS, WORK_ROOT_KEYS, LaunchRoots, bind
 from ouroboros.launcher_bootstrap import (
     BootstrapContext, appimage_extracts_and_runs, bootstrap_repo, embedded_python_env,
 )
+from ouroboros.loopback_http import open_url
 from ouroboros.platform_layer import (
     BUNDLE_DIR_ENV,
     IS_MACOS,
@@ -60,7 +60,7 @@ from ouroboros.unindexed import bytecode_prefix
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 START_TIMEOUT_SEC = 90.0
-CALLER_DIR_ENV = "OUROBOROS_CLI_CALLER_DIR"  # the folder this command was called from, for the inner CLI's note paths
+CALLER_DIR_ENV = "OUROBOROS_CLI_CALLER_DIR"  # the folder this command was called from, for the file names given to it
 
 
 class PackagedCLIError(RuntimeError):
@@ -116,7 +116,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"ouroboros: {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
-        return 130
+        if argv is not None:
+            return 130
+        sys.excepthook = lambda *_: None  # the inner command has said it; this one dies of the signal too (``cli.main``)
+        raise
 
 
 def _set_global_bytecode_suppression(data_dir: pathlib.Path) -> None:
@@ -300,6 +303,8 @@ def _run_inner_cli(runtime: PackagedRuntime, args: Sequence[str]) -> int:
     finally:
         if previous is not None:
             signal.signal(signal.SIGINT, previous)
+    if proc.returncode == -signal.SIGINT:  # the inner command died of Ctrl+C: this one ends as it did
+        raise KeyboardInterrupt
     return int(proc.returncode)
 
 
@@ -378,13 +383,20 @@ def _find_command(args: Sequence[str]) -> tuple[int, str]:
 
 
 def _run_start_index(args: Sequence[str], command_idx: int) -> int | None:
-    value_options = {
+    value_options = {  # every option of the inner `run` that takes a value: --start may stand after any of them
         "--workspace",
+        "--project-id",
+        "--title",
         "--memory-mode",
         "--attach",
+        "--prompt-file",
         "--patch-out",
+        "--result-json-out",
         "--timeout",
         "--execution-timeout",
+        "--reasoning-effort",
+        "--disable-tools",
+        "--task-metadata-json",
         "--actor-id",
         "--delegation-role",
     }
@@ -479,7 +491,7 @@ def _wait_for_ready(base_url: str, runtime: PackagedRuntime, *, explicit_url: bo
 
 def _request_json(url: str, *, timeout: float) -> dict:
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
+        with open_url(url, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
     except urllib.error.URLError as exc:
         raise PackagedCLIError(str(exc)) from exc

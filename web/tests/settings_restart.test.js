@@ -3,8 +3,12 @@ import assert from 'node:assert/strict';
 
 import { readFileSync } from 'node:fs';
 
+import { STATE_READ_LIFETIME_MS } from '../modules/api_client.js';
 import { confirmAndSendRestart, restartConfirmBody } from '../modules/chat_activity.js';
+import { openConfirmDialog } from '../modules/confirm_dialog.js';
 import { summarizeChatLiveEvent } from '../modules/log_events.js';
+import { openAddSourceDialog } from '../modules/skill_dialogs.js';
+import { setup } from './dashboard_dom_fixture.js';
 
 const noActivities = async () => [];
 
@@ -94,6 +98,93 @@ test('Restart now on a disconnected socket reports not_connected, never queues',
         readActivities: noActivities,
     });
     assert.equal(outcome, 'not_connected');
+});
+
+// Restart reads the tasks before it asks: /api/state, which may answer late or never, up to its lifetime. The read, the
+// question and the form below are the real ones; only the answer is held.
+function pendingRestart(t) {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { document, routes } = setup(t);
+    document.body.appendChild(document.createElement('button')).focus();  // Restart, pressed by the keyboard
+    let answer;
+    routes.set('/api/state', () => new Promise((resolve) => { answer = resolve; }));
+    const sent = [];
+    const outcome = confirmAndSendRestart({ openConfirmDialog, ws: { send: (...message) => { sent.push(message); return { status: 'sent' }; } } });
+    const settle = async () => { for (let i = 0; i < 12; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
+    const tasks = { active_chat_activities: [], active_chat_activities_complete: true, works: [], works_complete: true };
+    const shown = () => document.body.querySelector('[role="dialog"]');
+    return { document, sent, outcome, shown,
+        press: (selector) => shown().parentElement.fire('click', { target: shown().querySelector(selector) }),
+        answered: () => { answer({ ok: true, status: 200, json: async () => tasks }); return settle(); },
+        expired: () => { t.mock.timers.tick(STATE_READ_LIFETIME_MS); return settle(); } };
+}
+
+for (const end of ['answered', 'expired']) {
+    test(`a Restart whose task read ${end} after a form was opened leaves the form and what is typed in it`, async (t) => {
+        const restart = pendingRestart(t);
+        const added = openAddSourceDialog({ api: {} });
+        const form = restart.shown(), revision = form.querySelector('[data-source-revision]');
+        revision.value = 'release/2.0';
+        revision.focus();
+        await restart[end]();
+        assert.deepEqual([restart.shown() === form, revision.value, restart.document.activeElement === revision], [true, 'release/2.0', true]);
+        assert.deepEqual([await restart.outcome, restart.sent], ['cancelled', []]);
+        await restart.press('[data-dialog-cancel]');
+        assert.equal(await added, null);
+    });
+}
+
+test('a form opened after the Restart press and closed again still outlives it: nothing is asked or sent', async (t) => {
+    const restart = pendingRestart(t);
+    const added = openAddSourceDialog({ api: {} });
+    await restart.press('[data-dialog-cancel]');
+    assert.equal(await added, null);
+    await restart.answered();
+    assert.deepEqual([restart.shown(), await restart.outcome, restart.sent], [null, 'cancelled', []]);
+});
+
+// The owner goes on with the keyboard while the tasks are read: an Enter meant for the control it has reached restarts
+// nothing. Left where Restart was pressed, it confirms as ever.
+for (const [moved, outcome, frames] of [[false, 'sent', 1], [true, 'cancelled', 0]]) {
+    test(`Enter as a late Restart question opens, the keyboard ${moved ? 'moved to another control' : 'left on Restart'}: ${outcome}`, async (t) => {
+        const restart = pendingRestart(t), { document } = restart;
+        if (moved) document.body.appendChild(document.createElement('button')).focus();
+        await restart.answered();
+        await restart.shown().parentElement.fire('click', { target: document.activeElement });  // what Enter does to a button
+        assert.deepEqual([await restart.outcome, restart.sent.length], [outcome, frames]);
+    });
+}
+
+// A window opened by showModal() during that read, the keyboard in its control.
+function openWindow(document, control) {
+    document.querySelectorAll = (selector) => document.body.querySelectorAll(selector);
+    const opened = document.createElement('dialog');
+    const matches = opened.matches.bind(opened);
+    opened.matches = (selector) => selector === ':modal' || matches(selector);
+    opened.setAttribute('open', '');
+    const held = document.body.appendChild(opened).appendChild(document.createElement(control));
+    held.focus();
+    return held;
+}
+
+test('a note being typed in a sheet opened during the read keeps the keyboard: Restart asks nothing and sends nothing', async (t) => {
+    const restart = pendingRestart(t);
+    const note = openWindow(restart.document, 'textarea');
+    await restart.answered();
+    assert.deepEqual([restart.shown(), restart.document.activeElement === note], [null, true]);
+    assert.deepEqual([await restart.outcome, restart.sent], ['cancelled', []]);
+});
+
+test('an archive opened during the read is a window, not a question: Restart is asked over it, on Cancel, and sent once', async (t) => {
+    const restart = pendingRestart(t);
+    const archive = openWindow(restart.document, 'button').parentElement;
+    await restart.expired();
+    const question = restart.shown();
+    assert.deepEqual([question?.parentElement.parentElement === archive, question?.querySelector('h3').textContent], [true, 'Restart agent']);
+    assert.equal(restart.document.activeElement === question.querySelector('[data-confirm-cancel]'), true, 'a key meant for the archive restarts nothing');
+    await restart.press('[data-confirm-ok]');
+    assert.equal(await restart.outcome, 'sent');
+    assert.deepEqual(restart.sent, [[{ type: 'command', cmd: '/restart', ui_control: { name: 'restart' } }, { queue: false }]]);
 });
 
 // #285 loud disclosure: the reload-failure event must be VISIBLE in the chat

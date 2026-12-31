@@ -381,6 +381,49 @@ def test_inspect_reports_previous_request_not_accumulated_or_cache_added_input(t
     assert "free_tokens" not in facts and "current_input_tokens" not in facts
 
 
+def test_inspect_reports_the_asking_answers_own_cache_read_and_no_other_answers(tmp_path):
+    """``cached_prefix`` of a native inspect holds the provider's counts of the very answer that asked, read as Main
+    reads its own: never an earlier answer's, never the episode's sum. A reported zero stays a zero and a count the
+    provider left out is "unknown". Where the cached count is not known to lie inside the input (a route that reports
+    the two apart, a gateway row with the read added on top) both stand as given and no place is derived."""
+    route = {"provider": "openrouter"}
+    asked = [  # the asking answer's usage; the cached count it reported (None: neither known); the units that read missed
+        ({**route, "prompt_tokens": 30_000, "cached_tokens": 29_999}, 29_999, "newest"),
+        ({**route, "prompt_tokens": 40_000, "cached_tokens": 0}, 0, "all"),
+        ({**route, "prompt_tokens": 50_000}, None, None),
+        ({**route, "prompt_tokens": 60_000, "cached_tokens": 0, "reported_tokens": {"prompt_tokens": 60_000}}, None, None),
+        (None, None, None),
+        ({**route, "prompt_tokens": 70_000, "cached_tokens": 69_999}, 69_999, "newest"),
+        ({"provider": "gigachat", "prompt_tokens": 80_000, "cached_tokens": 10_000}, 10_000, "unknown"),
+        ({"provider": "claudexor", "prompt_tokens": 40_000, "cached_tokens": 30_000,  # a launch: its requests' sum
+          "_density_input_tokens": 9_000}, 30_000, "launch"),
+        ({**route, "prompt_tokens": 90_001, "cached_tokens": 45_000}, 45_000, "unknown"),
+    ]
+    llm = UsageReviewer([
+        {"tool_calls": [_tool_call("read_file", {"path": "source.txt"}, "read")]},
+        *({"tool_calls": [_tool_call("compact_context", {"inspect": True}, f"inspect-{n}")]} for n in range(len(asked))),
+        {"content": _VERDICT},
+    ], [{**route, "prompt_tokens": 20_000, "cached_tokens": 19_000}, *(usage for usage, *_ in asked), {}])
+    executor = _executor(tmp_path, llm)
+    executor.execute()
+    for n, (usage, cached, missed) in enumerate(asked):
+        page = json.loads(_tool_result(llm.calls[-1], f"inspect-{n}"))
+        read, units = page["cached_prefix"], [row["unit_id"] for row in page["units"]]
+        assert len(units) == page["total"] == n + 1  # every completed tool turn of the send that answer read
+        if cached is None:
+            assert read == "unknown", usage
+            continue
+        previous = page["context"]["previous_request"]
+        assert (read["round"], read["input_tokens"], read["cached_tokens"]) == (n + 2, usage["prompt_tokens"], cached)
+        assert (previous["round"], previous["prompt_tokens"]) == (read["round"], read["input_tokens"])
+        assert (read["first_uncached_unit"], read["uncached_units"]) == {
+            "newest": (units[-1], 1), "all": (units[0], len(units))}.get(missed, ("unknown", "unknown"))
+        assert read["part_of_input"] is (missed != "unknown")
+    # Counts only: what a physical capture proves (exposure, its source) is never claimed for this observation.
+    observed = executor._inspection_ctx._last_context_observation
+    assert not {"cache_read", "exposed_units", "exposure_version", "physical_source_status"} & set(observed)
+
+
 @pytest.mark.parametrize("usage", [{}, {"prompt_tokens": 12, "reported_tokens": {"prompt_tokens": None}}, {"prompt_tokens": True}])
 def test_missing_usage_and_unknown_window_are_unknown_not_zero(tmp_path, monkeypatch, usage):
     from ouroboros import reviewer_window
@@ -481,7 +524,8 @@ def test_authored_keep_last_n_keeps_the_exact_requested_tail_without_helper(tmp_
     assert [m["tool_call_id"] for m in llm.calls[-1]["messages"] if m.get("role") == "tool"] == ["read-2", "read-3", "compact"]
 
 
-def test_restore_with_authored_note_retains_original_source_and_checkpoint_identity(tmp_path):
+@pytest.mark.parametrize("beside", [{"working_note": ""}, {}], ids=["with_a_note", "alone"])
+def test_a_restore_retains_original_source_and_checkpoint_identity(tmp_path, beside):
     restored = {}
 
     def compact(kwargs):
@@ -496,7 +540,7 @@ def test_restore_with_authored_note_retains_original_source_and_checkpoint_ident
 
     def restore(kwargs):
         assert not any(m.get("tool_call_id") == "read" for m in kwargs["messages"])
-        return {"tool_calls": [_tool_call("compact_context", {"working_note": "", "restore_unit_refs": [restored]}, "restore")]}
+        return {"tool_calls": [_tool_call("compact_context", {**beside, "restore_unit_refs": [restored]}, "restore")]}
 
     llm = UsageReviewer([
         {"tool_calls": [_tool_call("read_file", {"path": "source.txt"}, "read")]},
@@ -515,7 +559,7 @@ def test_restore_with_authored_note_retains_original_source_and_checkpoint_ident
 def test_native_discloses_unsupported_options_and_applies_the_valid_note(tmp_path):
     args = {"working_note": "The exact source remains recoverable.", "keep_unit_ids": [],
             "schema_names": ["read_file"], "review_notes": [{"note": "unsupported"}],
-            "review_transfers": [{"source": "unsupported"}]}
+            "review_transfers": [{"source": "unsupported"}], "view_address": ["memory:unsupported"]}
     llm = _ScriptedLLM([
         {"tool_calls": [_tool_call("read_file", {"path": "source.txt"}, "read")]},
         {"tool_calls": [_tool_call("compact_context", args, "compact")]},
@@ -525,7 +569,7 @@ def test_native_discloses_unsupported_options_and_applies_the_valid_note(tmp_pat
     result = executor.execute()
     visible = _tool_result(llm.calls[-1], "compact")
     assert "Not applied by native review" in visible
-    assert all(key in visible for key in ("schema_names", "review_notes", "review_transfers"))
+    assert all(key in visible for key in ("schema_names", "review_notes", "review_transfers", "view_address"))
     assert executor._view_receipt["status"] == "applied" and result.usage["native_view_changes"] == 1
     assert args["working_note"] in str(llm.calls[-1]["messages"])
     assert llm.calls[-1]["tools"] == llm.calls[0]["tools"]
@@ -641,3 +685,18 @@ def test_main_and_native_review_apply_one_request_to_the_same_notes(tmp_path, mo
     assert accounts(main) == accounts(reviewed) == (["Merged account.", "Second note."] if named
                                                     else ["Goal: a few generalizable fixes.", "Merged account.", "Second note."])
     assert all(second in rows and (goal in rows) is not bool(named) for rows in (main, reviewed))
+
+
+@pytest.mark.parametrize("rows, went", [
+    ({"a": {"state": "settled"}, "b": {"state": "released"}}, True),
+    ({"a": {"state": "unresolved"}, "b": None}, True),
+    ({"a": None, "b": {"state": "released"}}, False),
+    ({"a": {"state": "reserved"}}, False),
+    ({"a": {"state": "dispatched", "provider": "claudexor", "physical_failure": {
+        "stage": "raised_exception", "credit_create_refused_attempt_id": "a"}}}, False),
+    ({}, False),
+], ids=["an earlier one", "its outcome unknown", "unread", "reserved", "refused before the create", "none"])
+def test_a_failed_call_went_out_only_by_an_attempt_the_ledger_says_was_sent(rows, went):
+    from ouroboros.delegate_custody_usage import any_send_went
+
+    assert any_send_went(rows) is went

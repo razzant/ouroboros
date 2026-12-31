@@ -21,7 +21,6 @@ re-attempt's outcome (or the first errored response) instead of the refusal.
 
 from __future__ import annotations
 
-import asyncio
 import copy
 from typing import Any, Dict, List
 
@@ -99,11 +98,6 @@ def client(monkeypatch, tmp_path):
     # subject is the ladder, so the executor is a pass-through.
     monkeypatch.setattr(llm_attempt, "execute_physical_attempt",
                         lambda _request, send, **_kw: send())
-
-    async def _async_execute(_request, send, **_kw):
-        return await send()
-
-    monkeypatch.setattr(llm_attempt, "execute_physical_attempt_async", _async_execute)
     return LLMClient(api_key="or-fixture-key")
 
 
@@ -112,19 +106,6 @@ def _script(steps):
     calls: List[Dict[str, Any]] = []
 
     def create(**kwargs):
-        calls.append(kwargs)
-        step = steps[len(calls) - 1]
-        if isinstance(step, BaseException):
-            raise step
-        return _Resp(step)
-
-    return create, calls
-
-
-def _async_script(steps):
-    calls: List[Dict[str, Any]] = []
-
-    async def create(**kwargs):
         calls.append(kwargs)
         step = steps[len(calls) - 1]
         if isinstance(step, BaseException):
@@ -173,19 +154,6 @@ def test_body_rung_does_not_swallow_a_typed_refusal(client, refusal, first_body)
 
     assert excinfo.value is refusal
     assert len(calls) == 2  # the rung's one resend, and no more
-
-
-@pytest.mark.parametrize("refusal", _REFUSALS, ids=_REFUSAL_IDS)
-def test_async_body_rung_does_not_swallow_a_typed_refusal(client, refusal):
-    create, calls = _async_script([_BODY_429, refusal])
-
-    with pytest.raises(type(refusal)) as excinfo:
-        asyncio.run(
-            client._create_chat_completion_with_retries_async(create, _kwargs(), _target())
-        )
-
-    assert excinfo.value is refusal
-    assert len(calls) == 2
 
 
 @pytest.mark.parametrize("refusal", _REFUSALS, ids=_REFUSAL_IDS)

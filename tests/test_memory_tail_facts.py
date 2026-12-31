@@ -12,6 +12,8 @@ import copy
 import dataclasses
 import json
 import os
+import pathlib
+import re
 import shutil
 import sqlite3
 
@@ -48,6 +50,29 @@ def _stored(root):
     """The stored state and rows, read straight from the index file."""
     with sqlite3.connect(ChronicleStore(root).index_path) as db:
         return ChronicleStore(root).tail_state(), db.execute("SELECT * FROM tail_rows ORDER BY pos").fetchall()
+
+
+GOLDEN = pathlib.Path(__file__).with_name("fixtures") / "tail_facts_golden.json"
+
+
+def _facts_of(row):
+    return {"meta": json.loads(json.dumps(mi.row_meta(row))), "terminal": mi.terminal_status(row)}
+
+
+def test_what_is_stored_of_a_row_changes_only_with_its_version():
+    """A changed answer under the old number leaves every install its old facts for good: on 25 December the terminal rule
+    changed three hours after version 17, and nothing noticed (#6340). ``OURO_TAIL_FACTS_GOLDEN=write`` records new
+    answers and new kinds of row; a recorded row's answer it takes only with a raised ``_META_VERSION``."""
+    kept = json.loads(GOLDEN.read_text(encoding="utf-8"))
+    now = {"version": mi._META_VERSION, "rows": [{**item, **_facts_of(item["row"])} for item in kept["rows"]]}
+    changed = [item["name"] for item, was in zip(now["rows"], kept["rows"]) if "meta" in was and item != was]
+    assert not changed or now["version"] != kept["version"], f"raise memory_inventory._META_VERSION: {changed}"
+    if os.environ.get("OURO_TAIL_FACTS_GOLDEN") == "write":
+        GOLDEN.write_text(json.dumps(now, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        return
+    assert now == kept, "record the new version: OURO_TAIL_FACTS_GOLDEN=write"
+    stored = {key for item in kept["rows"] for key in item["meta"]}
+    assert set(mi._META_FIELDS) <= stored, "a new field needs a row that has it"
 
 
 def test_rows_are_projected_once_and_a_reader_projects_only_the_rows_appended_since(tmp_path, monkeypatch):
@@ -110,6 +135,44 @@ def test_a_replaced_dialogue_store_or_a_moved_frontier_is_never_answered_from_th
     assert mi.tail_owed(tmp_path) and _fill(tmp_path)["items"] == 5
     projected.clear()
     assert mi.rows_after_frontier(tmp_path) == _live(tmp_path) and projected == []
+
+
+def test_a_tail_stored_without_the_door_and_first_row_facts_is_read_live_and_both_are_said(tmp_path, monkeypatch):
+    """A command through the API door and a call's later recognition: the compact facts keep what their headings say, no
+    more of either, and the recognition stands in the room beside what it corrects, not inside its call's task line. A
+    tail an older version stored without them is another source: its rows are read live until the job refills it, so a
+    stored silence never reads as "nothing to say"."""
+    from ouroboros.dialogue_provenance import memory_row_header, row_author
+    from tests._memory_view_context import room_text
+
+    shared.world(tmp_path)
+    first = "row:1@2026-09-04T00:01:00+00:00#abcdef012345"
+    ds.append(tmp_path, "chat", shared.msg("2026-09-04T00:00:00+00:00", "Run it now.", source="web", client_message_id="door",
+                                           client_surface={"channel": "api_command", "ua": "a script"}))
+    ds.append(tmp_path, "chat", shared.msg("2026-09-04T00:02:00+00:00", "Send it before Friday.", source="live_call",
+                                           client_message_id="call:c1:i1:v2", host_fact={"kind": "call_transcript_revision"},
+                                           task_id="live-call", sender_label="voice",
+                                           version_of={"address": first, "version": 2}))
+    with monkeypatch.context() as old:  # what the version before these facts stored and showed
+        old.setattr(mi, "_META_VERSION", 16)
+        old.setattr(mi, "row_meta", lambda row: {key: value for key, value in ROW_META(row).items()
+                                                 if key not in ("client_surface", "version_of")})
+        assert _fill(tmp_path)["state"] == "done"
+        assert "Run it now." in room_text(tmp_path) and "API door" not in room_text(tmp_path)
+    assert mi.tail_owed(tmp_path)
+    for _read in ("live", "refilled"):
+        facts = {meta.get("client_message_id"): (address, meta) for address, meta, _pos in mi.rows_after_frontier(tmp_path)}
+        assert facts["door"][1]["client_surface"] == {"channel": "api_command"}
+        address, meta = facts["call:c1:i1:v2"]
+        assert meta["version_of"] == {"address": first}
+        assert memory_row_header(address, meta, author=row_author(meta)).endswith(f"; later version of {first}]")
+        line = next(line for line in room_text(tmp_path).splitlines() if "Run it now." in line)
+        head = re.match(r"\[09-04 00:00; User \[source=web; sent through the API door, sender not recorded\]; (r\d+#\w{4})\] ", line)
+        assert head and cc.full_address(tmp_path, head[1]) == cc.format_address(facts["door"][0]), line
+        said = next(line for line in room_text(tmp_path).splitlines() if "Send it before Friday." in line)
+        assert f"later version of {first}] Send it before Friday." in said, said
+        assert _fill(tmp_path)["state"] == "done"
+    assert not mi.tail_owed(tmp_path)
 
 
 def test_a_binding_made_after_the_facts_were_stored_moves_their_rows_and_writes_none(tmp_path, monkeypatch):

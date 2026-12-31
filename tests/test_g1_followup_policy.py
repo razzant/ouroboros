@@ -10,7 +10,7 @@ from tests.worker_pool_support import affirm_ready
 
 from ouroboros.cancel_intents import request_cancel, active_intent
 from ouroboros.task_results import write_task_result, load_task_result
-from ouroboros.tools.followup import _handle_schedule_followup
+from ouroboros.tools.followup import _handle_schedule_followup, _manage_schedules
 from ouroboros.usage_admission import task_billing_fields
 from supervisor import queue, queue_schedules as schedules
 from supervisor.followup_policy import observed_store, record_restart
@@ -94,6 +94,25 @@ def test_new_relation_required_and_unrecorded_legacy_keeps_its_own_wallet_until_
     resolved = row(root, 'legacy')['followup_relation']
     assert resolved['billing_group'] == BINDING and resolved['deadline_at'] == DEADLINE
     assert task_billing_fields(task, task['id'], 999.0, root, persist_initial=False)['billing_group_id'] == ORIGIN
+
+
+def test_a_refused_restore_leads_to_what_holds_the_schedule_and_to_what_is_missing(world):
+    """``manage_schedules`` may be called with its fields never seen, so the refusal alone tells the way on."""
+    ctx, root, _ = world
+    schedules._write_scheduled_tasks({'tasks': [{'id': 'legacy', 'source': 'task_followup',
+                                                 'task': {'metadata': {'origin_task_id': ORIGIN}}}]}, root)
+    stop(root)
+    queue.check_scheduled_tasks()
+
+    def ask(**extra):
+        return json.loads(_manage_schedules(ctx, action='restore', schedule_id='legacy', reason='go on', **extra))
+
+    first = ask()
+    assert first['status'] == 'stale_hold' and 'schedule.followup_hold in this answer' in first['detail']
+    hold = first['schedule']['followup_hold']
+    second = ask(expected_hold_id=hold['hold_id'])
+    assert second['status'] == 'relationship_required' and 'pass relation too' in second['detail']
+    assert ask(expected_hold_id=hold['hold_id'], relation='related')['status'] == 'hold_released'
 
 
 def test_unknown_related_resolution_cannot_invent_missing_origin(world):
@@ -405,7 +424,7 @@ def test_context_and_continue_expose_held_obligations_without_auto_release(world
     assert not view['one_shots'] and view['attention'][0]['id'] == registered['id']
     assert view['attention'][0]['status'] == 'consumed' and view['attention'][0]['hold_persisted']
     text = work_order_text(ORIGIN, 'owner_restart', {}, deadline_at=DEADLINE)
-    assert 'manage_schedules' in text and 'does not release their holds' in text and DEADLINE in text
+    assert 'manage_schedules' in text and 'releases no hold: a held one does not fire until it is restored' in text and DEADLINE in text
 
 
 def _assignment_world(world, monkeypatch, count=1):

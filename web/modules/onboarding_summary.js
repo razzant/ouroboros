@@ -1,227 +1,179 @@
-// The first-run wizard's Summary step: what the one Start saves, read before it is saved. The choices that shape the
-// first hour lead, one row each in the rail's order: the connections, the Main model, Access, Consciousness where it is
-// offered, Skills (the starter list paints its own row and Change into the node left for it) and the limits. Every
-// assignment Start saves stands behind one disclosure, each model role whole as the model and agent editors name it
-// (what it inherits, its account or rotation, processing, a window the owner set), local routing, the agents and the
-// reviewers. Late reads (sources, catalog, preview) repaint the rows and notes in place. The disclosure
-// opens by itself only when a note under the card starts asking to check the assignments, else it stays as the
-// owner left it. The step reads the wizard's draft and writes nothing of it.
-import { escapeHtmlAttr as escapeHtml, formatUsd2 } from './utils.js';
-import { resolveModelRoleAssignments } from './model_role_values.js';
-import { familyLabels } from './onboarding_agents_step.js';
-import { sourcePresentation } from './harness_presentation.js';
-import { languageBlockHtml } from './settings_language.js';
-import { apiConnections, apiProviderLabel, compoundSessionEffort, isLocalFilesystemSource, isSubscriptionSource, processingIntentLabel } from './route_editor_primitives.js';
-import { KIMI_CODE_PAY, kimiCodeSource } from './kimi_code_preset.js';
-import { computerLabel } from './computers.js';
-import { effortLabel } from './effort_levels.js';
-import { PACKET_ONLY_POOL_WARNING, packetOnlyReviewPool, reviewPoolRows } from './subagents_settings.js';
+// The Review step of first-run setup: how Ouroboros will work, one quiet row for each choice, before the one Start saves
+// it. A row says what was chosen and, muted under it, what holds it or what is still to come; its Change goes to the
+// step it was chosen on. The skills step paints its own two rows (Skills and a connection card's) into the node left
+// for them and the limits step hands over its three, so no choice is worded twice. Late reads rewrite only the rows
+// whose words moved. What waits for the person stands over the rows, and only then: the question about programs that give
+// no helper, and what Start goes on without until it is taken back. Under them stands a way out of a refused Start. What
+// the server fills in by itself (models by role, helpers, reviewers) is changed in Settings › Models and Agents.
+import { compactModel } from './harness_presentation.js';
+import { waitHtml } from './harness_login_steps.js';
+import { WITH_HELPERS, familyLabels } from './onboarding_agents_step.js';
+import { planName } from './onboarding_way.js';
+import { fluentIcon } from './page_icons.js';
+import { apiConnections, routeModelFields } from './route_editor_primitives.js';
+import { reviewPoolRows } from './subagents_settings.js';
+import { fmt, listWords, tx } from './i18n.js';
+import { escapeHtmlAttr as escapeHtml } from './utils.js';
 
-const trim = (value) => String(value || '').trim();
-const lower = (text) => text.charAt(0).toLowerCase() + text.slice(1);
-const rowsHtml = (rows) => rows.map(([label, value]) => `<div class="summary-kv"><strong>${escapeHtml(label)}</strong><span>${escapeHtml(value)}</span></div>`).join('');
-const INCLUDED_QUOTA = 'In Auto, Ouroboros tries accounts with subscription quota for the same model first.';
-const CODEX_CREDITS = 'Where supported, it can then use available Codex credits for that model with your permission.';
-
-export function subscriptionQuotaNote({ codex, fallback }) {
-    const wait = fallback ? 'tries the Fallback models before waiting for the reset' : 'waits for the reset';
-    return `${INCLUDED_QUOTA} ${codex ? `${CODEX_CREDITS} ` : ''}If no account can run the model, it ${wait}.`;
-}
-// The keys a draft can hold, in Accounts' words; a value beside the label replaces «configured».
-const KEY_ROWS = [['anthropicKey', 'Anthropic'], ['zaiKey', 'Z.ai (GLM)'], ['deepseekKey', 'DeepSeek'], ['minimaxKey', 'MiniMax'],
-    ['aimlapiKey', 'AI/ML API'], ['cloudruKey', 'Cloud.ru'], ['openaiKey', 'OpenAI'], ['openrouterKey', 'OpenRouter']];
-// A kind whose key's own note (the setup contract's field) says who routes its requests. Its field may stand folded in
-// More options or stay empty beside a key added under Accounts: Summary says it once before Start while a key can send.
+const trim = (value) => String(value ?? '').trim();
+// A kind whose key's own note (the setup contract's field) says who routes its requests: said once more before Start
+// while a key of it can send.
 const ROUTING_NOTES = { aimlapi: 'AIMLAPI_API_KEY' };
+// Why signed-in programs give no helper (`OnboardingProgramFailure`), said of one of them or of `several`.
+const CAUSES = {
+    empty: () => '{names} listed no models.',
+    unreadable: () => 'I could not read the models of {names}.',
+    incompatible: (several) => (several ? '{names} do not list a model my helpers need.' : '{names} does not list a model my helpers need.'),
+};
 
-function localArtifact(draft) {
-    // The direct file wins even if the draft still holds a filename from a Hub repository.
-    const source = trim(draft.LOCAL_MODEL_SOURCE);
-    const filename = source && !isLocalFilesystemSource(source) ? trim(draft.LOCAL_MODEL_FILENAME) : '';
-    return { source: filename ? `${source} / ${filename}` : source,
-        name: (filename || source).split(/[\\/]/).filter(Boolean).at(-1) || '' };
+/** One row: a glyph, what it is about, what was chosen with a quieter line under it, and Change. `value` and `note` are
+ *  finished words (`fmt`), or a name to be shown as written (`authored`). `change`: the attributes of its button, ''
+ *  for a row that is changed elsewhere. */
+export function reviewRowHtml({ icon, title, value, note = '', authored = false, change = '' }) {
+    return `<div class="review-row"><span class="review-row-icon">${fluentIcon(icon, 18)}</span>
+        <span class="review-row-title">${escapeHtml(title)}</span>
+        <span class="review-row-value"><b ${authored ? 'data-i18n-authored' : 'data-i18n-fmt="review"'}>${escapeHtml(value)}</b>${note
+            ? `<small data-i18n-fmt="review">${escapeHtml(note)}</small>` : ''}</span>
+        ${change ? `<button type="button" class="btn btn-ghost btn-sm" ${change} aria-label="${escapeHtml(`Change ${title}`)}">Change</button>` : ''}</div>`;
 }
-
-const noteHtml = (attr, text) => `<div class="wizard-inline-note" ${attr}${text ? '' : ' hidden'}>${escapeHtml(text)}</div>`;
 
 /**
- * The Summary step over the wizard's draft. `contract`: the setup contract (its model slots, provider profiles, local
- * routing choices and the step's words); `state`: the draft, read only; `consciousness`: that step (its row, and
- * Summary's lead where a first state is still to come); `localSlot(slot)`: the local runtime serves the role;
- * `accessLabel(mode)`: an Access level in words; `keyWords(key)`: a built-in key's choices in words; `reads()`: what the
- * wizard has read of this draft, `{ api, subscription, local, profile, connected, sources, draft, catalog, agents:
- * { snapshot, catalogKnown, seats, loaded, previewError }, mainBinding, tiers }`; `seats` maps an agent's id to its review
- * seat (`reviewSeat`); `loaded` false: the list is a placeholder its first preview has not answered (`previewError`: refused);
- * `tiers`: the kept old tier and the roles picked since (`{ tier, chosen }`), which Start fills as it shows (setupTiers).
+ * The step over the wizard's `env` (onboarding_wizard.js). `limitsRows()`: the rows of the limits step;
+ * `keySaid(stateKey)`: what a provider answered instead of taking its key; `reads()`: what the wizard has read.
  */
-export function createSummaryStep({ contract = {}, state, consciousness, localSlot, accessLabel, keyWords, reads }) {
-    const slots = contract.modelSlots || [];
-    const profiles = contract.providerProfiles || {};
+export function createSummaryStep({ bootstrap = {}, contract = {}, state, limitsRows, keySaid = () => '', reads, go = () => {},
+    recover = {}, failure = () => null }) {
     const meta = (contract.steps || []).find((step) => step.id === 'summary') || {};
-    let open = false;   // the assignments, as the owner left them
-    let shownNotes = {};
+    let confirmedFor = '';  // the helpers' list «without reviewers» was ticked for; another list asks again
 
-    // One model role as Start saves it. The route's effective lane decides: the local runtime, else the subscription
-    // the full descriptor read names (whether or not it serves this setup), else the API source, always in words; a
-    // Kimi Code key by its name and how it is paid, as the Main composer says it (chat_model_routes.js).
-    // `compact` keeps the source, the model and a pinned account: Main's row among the choices.
-    function assignment(role, read, localName, compact = false) {
-        const { slot, local, source, model, account, inherits, context, contextFrom, processing, inheritedProcessing } = role;
-        const remote = source.startsWith('remote:'), subscription = !local && isSubscriptionSource(source);
-        const [, engine, ...name] = remote ? source.split(':') : [];
-        const connections = subscription ? [] : apiConnections(read.draft, profiles);
-        const provider = subscription ? sourcePresentation(remote ? name.join(':') : source.slice(13), read.sources).label
-            : kimiCodeSource(source, connections) ? `${apiProviderLabel(source, profiles, connections)} · ${KIMI_CODE_PAY}`
-                : apiProviderLabel(source, profiles);
-        const facets = [local ? (localName ? `Local · ${localName}` : 'Local model')
-            : [remote && computerLabel(engine), provider, model].filter(Boolean).join(' · ')];
-        if (subscription && (account || !compact)) facets.push(account ? `Account: ${account}` : 'Auto rotation');
-        if (compact) return facets.join(' · ');
-        facets.push(`Processing: ${processingIntentLabel(processing, inheritedProcessing, { helper: slot === 'fallback' })}`);
-        if (context > 0) facets.push(`${context.toLocaleString('en-US')} tokens, ${contextFrom && subscription
-            ? `window setting from ${contextFrom === 'main' ? 'Main' : 'Light'}` : 'set by you'}`);
-        const from = slots.find((entry) => entry.slot === inherits)?.label.replace(/ Model$/, '') || 'Main';
-        return `${inherits ? `Uses ${from} · ` : ''}${facets.join(' · ')}`;
+    const isMain = (id, { thinks }) => thinks?.kind === 'subscription' && id === thinks.source;
+    const reviewers = ({ catalog }) => [...new Set(reviewPoolRows(catalog).map((row) => compactModel(routeModelFields(row.route || {}).model) || row.subagent_id))];
+    const programs = (ids, { agents }) => familyLabels(ids, agents.snapshot, { catalogKnown: agents.catalogKnown })
+        .map((label, index) => (ids[index] === 'codex' ? planName('codex') : label));
+
+    // Helpers are named as the list Start would save has them, so by nobody while there is no such list.
+    function signinRow(read) {
+        const { thinks, catalog, agents: { without, question, previewError, unchecked, asking } } = read;
+        const list = question || previewError || without.skip || catalog?.enabled === false ? [] : (catalog?.items || []).filter((row) => row.enabled !== false);
+        const names = programs([...new Set(list.map((row) => routeModelFields(row.route).harness))].filter((id) => id && !isMain(id, read) && !without.leftOut.includes(id)), read);
+        const said = (contract.providerFields || []).map(({ stateKey }) => trim(state[stateKey]) && keySaid(stateKey)).find(Boolean);
+        // While the list is asked for, the one at hand is not the one Start saves: nobody is named, and the line stays.
+        const note = [thinks?.error, said, thinks?.before && fmt('before: {name}', { name: thinks.before.name }),
+            !asking && names.length && fmt('helpers: {names}', { names: names.join(', ') }), unchecked && tx('accounts not checked')].filter(Boolean).join(' · ');
+        return { icon: 'key', title: 'Sign-in', value: thinks?.name || tx('Not chosen'), authored: Boolean(thinks?.name), step: 'accounts',
+            note: note || (asking && names.length ? '\u00a0' : '') };
     }
 
-    // A placeholder before the first successful preview carries no count or reviewer assignment.
-    const unread = ({ agents }) => agents.loaded === false ? (agents.previewError ? 'Could not be prepared' : 'Being prepared') : '';
+    const html = ({ step, ...row }) => reviewRowHtml({ ...row, change: step ? `data-review-change="${escapeHtml(step)}"` : '' });
+    const above = (read) => html(signinRow(read));
+    const below = () => limitsRows().map(html).join('');
 
-    function agentsValue(read) {
-        const labels = familyLabels(state.agentsConnected, read.agents.snapshot, { catalogKnown: read.agents.catalogKnown });
-        const count = (read.catalog?.items || []).length;
-        const actors = unread(read) || `${count} Available subagent${count === 1 ? '' : 's'}`;
-        if (!labels.length) return `${actors} · API/local access only`;
-        if (state.skipSubscriptionPresets) return `${actors} · ${labels.join(', ')} connected · automatic subscription preset skipped`;
-        return `${actors} · ${labels.join(', ')} connected`;
+    // What keeps the helpers from being ready, each cause once, then Try again and the one way on the host allows, always by
+    // the programs' names. While they are asked about again the words stay.
+    function questionHtml(read) {
+        const { question, asking } = read.agents;
+        if (!question) return '';
+        const said = Object.entries(CAUSES).map(([reason, words]) => [words, question.programs.filter((row) => row.reason === reason).map(({ harness }) => harness)])
+            .filter(([, ids]) => ids.length).map(([words, ids]) => fmt(words(ids.length > 1), { names: listWords(programs(ids, read)) })).join(' ') || tx('I could not get my helpers ready.');
+        const ways = `<button type="button" class="btn btn-default" data-review-again>Try again</button>${question.way
+            ? `<button type="button" class="btn btn-default" data-review-without data-i18n-fmt="review">${escapeHtml(fmt('Go on without {names}', { names: leftNames(question.way.names, read) }))}</button>` : ''}`;
+        return `<div class="review-answer review-ways" data-review-question><span data-i18n-fmt="review">${escapeHtml(said)}</span>${asking ? waitHtml(fmt('Asking again')) : ways}${question.detail
+            ? `<details class="ui-disclosure"><summary>Details</summary><pre class="ui-result-details" data-i18n-server>${escapeHtml(question.detail)}</pre></details>` : ''}</div>`;
     }
+    // The plan that thinks goes on thinking: only its helper is left out.
+    const leftNames = (ids, read) => listWords(programs(ids, read).map((name, index) => (isMain(ids[index], read) ? fmt('{name} as a helper', { name }) : name)));
 
-    // Its seat's computer and account are what the Agents editor reads for the row (`read.agents.seats`): the pin shown
-    // is the one the seat asks there, never the saved profile of another computer. A key or the local model names none.
-    const reviewer = (row, seat) => [seat?.target || row.route?.target_id || row.subagent_id,
-        ...(seat ? [`Computer: ${computerLabel(seat.engine)}`, seat.pin ? `Account: ${seat.pin}` : 'Auto rotation'] : []),
-        `Effort: ${effortLabel(compoundSessionEffort(row.route?.target_id)) || row.effort || 'Auto'}`,
-        `Processing: ${processingIntentLabel(row.processing_preference, '')}`].filter(Boolean).join(' · ');
-
-    function parts(read) {
-        const connected = read.subscription && !read.api
-            ? `${read.connected.filter((source) => state.agentsConnected.includes(source.credentialHarness))
-                .map((source) => sourcePresentation(source.id, read.connected).label).join(', ')} subscription · no API key`
-            : read.local && !read.api ? (profiles.local?.label || 'Local-first')
-                : profiles[read.profile]?.label || profiles.openrouter?.label || 'OpenRouter';
-        const local = localArtifact(read.draft);
-        // OPENAI_BASE_URL belongs to the built-in OpenAI key independently of which pair the compatible route selects.
-        const legacyAddress = trim(read.draft.OPENAI_BASE_URL);
-        const special = { zaiKey: trim(state.zaiPlan) === 'coding' ? 'configured · coding plan' : '',
-            openaiKey: legacyAddress ? `configured for the legacy address ${legacyAddress}` : '' };
-        const keys = KEY_ROWS.filter(([key]) => trim(state[key]))
-            .map(([key, label]) => [label, [special[key] || 'configured', ...keyWords(key)].join(' · ')]);
-        const roles = resolveModelRoleAssignments(read.draft, slots, localSlot, read.tiers).filter((role) => role.local || role.model);
-        const main = roles.find((role) => role.slot === 'main');
-        const usesSubscription = roles.some(({ local, source }) => !local && isSubscriptionSource(source));
-        const connections = apiConnections(read.draft, profiles);
-        const usesMembership = roles.some(({ local, source }) => !local && !isSubscriptionSource(source) && kimiCodeSource(source, connections));
-        const fallback = roles.some((role) => role.slot === 'fallback');
-        // Both wait for the reset, but a subscription's own pool is watched and continues by itself; a Kimi Code key is not
-        // watched: the work waits for the owner's Try again (after the Fallback, where one is chosen).
-        // Only the built-in Codex text route can use these credits. The wizard neither reads nor grants permission.
-        const usesCodex = roles.some(({ local, source }) => !local && source === 'subscription:codex');
-        const subscriptionWait = usesCodex ? subscriptionQuotaNote({ codex: true, fallback })
-            : fallback ? 'Tries the Fallback, then waits for the reset' : 'Waits for the reset, then continues';
-        const membershipWait = fallback ? 'Tries the Fallback, then waits for you to try again after the reset' : 'Waits for you to try again after the reset';
-        const quotaWait = usesSubscription && usesMembership
-            ? `Subscriptions: ${lower(subscriptionWait)}${usesCodex ? '' : '.'} Kimi Code key: ${lower(membershipWait)}`
-            : usesMembership ? membershipWait : subscriptionWait;
-        const routing = (contract.localRoutingModes || []).find((mode) => mode.value === state.localRoutingMode)?.label || 'Cloud models only';
-        return {
-            choices: [['Connected access', connected],
-                ...(read.local ? [['Local source', local.source]] : []),
-                ...keys,
-                ['Main model', main ? assignment(main, read, local.name, true) : 'None'],
-                ['Access level', accessLabel(state.runtimeMode)],
-                ...(trim(state.skillsRepoPath) ? [['Skills repo', trim(state.skillsRepoPath)]] : []),
-                ...consciousness.summaryRows()],
-            limits: [...(!read.quota && (read.api || !read.subscription) ? [['Total API budget', formatUsd2(state.totalBudget)],
-                ['Per-task API cap', formatUsd2(state.perTaskCostUsd)]] : []),
-                ...(usesSubscription || usesMembership ? [['When quota runs out', quotaWait]] : [])],
-            assignments: [...(read.local ? [['Local routing', routing]] : []),
-                ...slots.map((slot) => [slot.slot === 'consciousness' ? 'Consciousness model' : slot.label.replace(/ Model$/, ''),
-                    roles.filter((role) => role.slot === slot.slot).map((role) => assignment(role, read, local.name)).join(' → ') || 'None']),
-                ['Agents', agentsValue(read)],
-                ['Reviewers', unread(read) || reviewPoolRows(read.catalog).map((row) => reviewer(row, read.agents.seats?.get(row.subagent_id))).join('; ') || 'None — the main model reviews alone']],
-        };
+    // What Start goes on without, that the sign-ins stay where a read says so, and who checks the work, by name and only from
+    // the answer Start would save. Each sentence is translated by itself.
+    function withoutWords(read) {
+        const { without: { leftOut }, asking, ready, previewError } = read.agents, one = leftOut.length === 1, names = reviewers(read);
+        const signed = leftOut.every((id) => (state.agentsConnected || []).includes(id));
+        return [fmt('I start without {names}.', { names: leftNames(leftOut, read) }),
+            signed ? tx(one ? 'It stays signed in; you can add it later in Settings › Agents.' : 'They stay signed in; you can add them later in Settings › Agents.')
+                : tx(one ? 'You can add it later in Settings › Agents.' : 'You can add them later in Settings › Agents.'),
+            asking ? '' : ready ? (names.length ? fmt('My work is checked by {names}.', { names: listWords(names) }) : tx('My main model checks its own work.'))
+                : previewError ? tx('I could not choose who checks my work yet.') : ''].filter(Boolean).join(' ');
     }
-
-    function assignmentNotes(read) {
-        const recovery = state.recoveryPrepared ? `Automatic subscription presets were skipped. ${state.recoveryMain === read.mainBinding
-            ? 'Skipping kept the assigned reviewers if there was a saved list, and otherwise chose the Main model for them.' : 'Main changed; reviewers keep the assignments shown above.'} Check the assignments, then Start Ouroboros to save this draft. Later changes in Settings are manual.` : '';
-        return { 'data-review-pool-warning': packetOnlyReviewPool(read.catalog) ? PACKET_ONLY_POOL_WARNING : '', 'data-recovery-note': recovery };
+    function withoutHtml(read) {
+        const { without: { leftOut }, asking, question } = read.agents;
+        return leftOut.length ? `<div class="review-answer review-ways" data-review-left><span data-i18n-fmt="review">${escapeHtml(withoutWords(read))}</span>${asking && !question
+            ? waitHtml(fmt('Choosing who checks my work')) : ''}<button type="button" class="btn btn-default" data-review-back${state.saving ? ' disabled' : ''}>Take it back</button></div>` : '';
     }
+    // Taken back, they are asked about again: the place stays until the answer, and the focus in it.
+    const askHtml = (read) => questionHtml(read) + withoutHtml(read)
+        || (shown.ask && read.agents.asking ? `<div class="review-answer review-ways">${waitHtml(fmt('Asking again'))}</div>` : '');
 
     // The routing words of every kind an enabled, configured key of this draft serves, each once.
-    const routingNotice = (read) => [...new Set(apiConnections(read.draft, profiles)
+    const routingWords = (read) => [...new Set(apiConnections(read.draft, contract.providerProfiles || {})
         .filter((entry) => entry.enabled && entry.configured && ROUTING_NOTES[entry.kind])
         .map((entry) => trim((contract.providerFields || []).find((field) => field.settingKey === ROUTING_NOTES[entry.kind])?.note)))]
         .filter(Boolean).join(' ');
 
-    function rememberNotes(notes) {
-        const startsAsking = Object.entries(notes).some(([attr, text]) => text && !shownNotes[attr]);
-        shownNotes = notes;
-        if (startsAsking) open = true;
-        return startsAsking;
+    // The answers a refused Start can ask for and nothing else in setup gives (gateway/onboarding.py): a list that
+    // leaves nobody to review, and Main on Ultrafast moved to another model or account.
+    function wayOutHtml(read) {
+        const refused = failure() || {};
+        const alone = refused.code === 'empty_review_pool' || state.allowNoReviewers;
+        return [alone && `<label class="review-answer"><input type="checkbox" class="ui-checkbox" data-review-alone${state.allowNoReviewers ? ' checked' : ''}>
+                <span>Start without reviewers. My main model checks its own work.</span></label>`,
+            /\bUltrafast\b/.test(refused.text) && `<div class="review-answer"><span>Main was on Ultrafast, and it now runs somewhere else.</span>
+                <button type="button" class="btn btn-default btn-sm" data-review-speed>Use the default speed</button></div>`,
+            routingWords(read) && `<p class="sheet-note" data-routing-notice>${escapeHtml(routingWords(read))}</p>`].filter(Boolean).join('');
     }
 
+    const parts = (read) => ({ ask: askHtml(read), above: above(read), below: below(), out: wayOutHtml(read) });
+    let shown = {};
+    // Where the focus goes when its control is gone: to what waits for the person, else to the step's title.
+    const standing = (root) => root.querySelector(shown.ask ? '[data-review-part="ask"]' : '.step-title');
+
     return {
-        /** The step: its header, the card (the choices, the Skills node, the limits, the assignments' disclosure),
-         * the notes that ask to check the assignments, and the staged Language control. */
         html() {
-            const read = reads();
-            const { choices, limits, assignments } = parts(read);
-            const notes = assignmentNotes(read);
-            rememberNotes(notes);
-            return `
-            <div class="step-header">
-                <div>
-                    <h2 class="step-title">${escapeHtml(meta.title || 'Review before launch')}</h2>
-                    <p class="step-copy">${escapeHtml(consciousness.summaryLead() || meta.copy || '')}</p>
+            shown = {};
+            shown = parts(reads());
+            return `<h2 class="step-title" tabindex="-1">${escapeHtml(meta.title || 'Review')}</h2>
+                ${meta.copy ? `<p class="step-copy">${escapeHtml(meta.copy)}${bootstrap.consciousnessOffer?.offered ? ' I’ll write to you first.' : ''}</p>` : ''}
+                <div class="review-out" data-review-part="ask" tabindex="-1" aria-live="polite">${shown.ask}</div>
+                <div class="review-rows">
+                    <div data-review-part="above">${shown.above}</div>
+                    <div data-starter-skills="row"></div>
+                    <div data-review-part="below">${shown.below}</div>
                 </div>
-            </div>
-            <div class="summary-card">
-                <div class="summary-card-rows" data-summary-part="choices">${rowsHtml(choices)}</div>
-                <div data-starter-skills="row"></div>
-                <div class="summary-card-rows" data-summary-part="limits">${rowsHtml(limits)}</div>
-                <details class="ui-disclosure summary-assignments" data-summary-assignments${open ? ' open' : ''}>
-                    <summary>Models, agents and reviewers</summary>
-                    <div class="summary-card-rows" data-summary-part="assignments">${rowsHtml(assignments)}</div>
-                </details>
-            </div>
-            ${noteHtml('data-tone="warn" data-review-pool-warning', notes['data-review-pool-warning'])}
-            ${noteHtml('data-recovery-note', notes['data-recovery-note'])}
-            ${noteHtml('data-routing-notice', routingNotice(read))}
-            ${languageBlockHtml({ onboarding: true })}`;
+                <div class="review-out" data-review-part="out">${shown.out}</div>`;
         },
-        /** The owner's open or close of the assignments is kept across renders. */
         bind(root) {
-            const details = root.querySelector('[data-summary-assignments]');
-            details?.addEventListener('toggle', () => { if (details.isConnected) open = details.open; });
+            const rows = [...root.querySelectorAll('[data-review-part]')];
+            rows.forEach((part) => part.addEventListener('click', ({ target }) => {
+                const change = target.closest('[data-review-change]');
+                if (change) go(change.dataset.reviewChange);
+                else if (target.closest('[data-review-speed]')) void recover.mainAtDefaultSpeed?.();
+                else if (target.closest('[data-review-again]')) void recover.askAgain();
+                else if (target.closest('[data-review-without]')) void recover.goWithout(reads().agents.question.way.change);
+                else if (target.closest('[data-review-back]')) void recover.goWithout(WITH_HELPERS);
+            }));
+            rows.forEach((part) => part.addEventListener('change', ({ target }) => {
+                if (!target.closest('[data-review-alone]')) return;
+                confirmedFor = JSON.stringify(reads().catalog ?? null);
+                recover.allowNoReviewers?.(target.checked);
+            }));
+            rows.forEach((part) => part.addEventListener('toggle', ({ target }) => target.open && target.scrollIntoView?.({ block: 'nearest' }), true));
         },
-        /** Patch only the mounted Summary. The Language control and the disclosure retain their nodes. */
+        /** The eye and the focus go to what waits for the person, over the rows; without any, to the step's title. */
+        lead(root) {
+            root.scrollTop = 0;
+            standing(root)?.focus?.({ preventScroll: true });
+        },
+        /** Rewrites only what now reads otherwise, so a late read takes no press and no focus. */
         refresh(root) {
-            const details = root.querySelector('[data-summary-assignments]');
-            if (!details) return;
             const read = reads();
-            for (const [part, rows] of Object.entries(parts(read))) {
-                const host = root.querySelector(`[data-summary-part="${part}"]`);
-                if (host) host.innerHTML = rowsHtml(rows);
+            if (state.allowNoReviewers && JSON.stringify(read.catalog ?? null) !== confirmedFor) recover.allowNoReviewers?.(false);
+            for (const [name, markup] of Object.entries(parts(read))) {
+                const part = root.querySelector(`[data-review-part="${name}"]`);
+                if (!part || shown[name] === markup) continue;
+                const at = part.ownerDocument.activeElement, held = part.contains(at);
+                const press = held && at !== part && at.getAttributeNames().find((attribute) => attribute.startsWith('data-review-'));
+                part.innerHTML = shown[name] = markup;
+                if (held) (press && part.querySelector(`[${press}="${at.getAttribute(press)}"]`) || standing(root))?.focus({ preventScroll: true });
             }
-            const notes = assignmentNotes(read);
-            for (const [attr, text] of Object.entries(notes)) {
-                const host = root.querySelector(`[${attr}]`);
-                if (host && text !== shownNotes[attr]) Object.assign(host, { textContent: text, hidden: !text });
-            }
-            if (rememberNotes(notes)) details.open = true;
-            const routing = root.querySelector('[data-routing-notice]'), said = routingNotice(read);
-            if (routing && routing.textContent !== said) Object.assign(routing, { textContent: said, hidden: !said });
         },
     };
 }

@@ -52,6 +52,12 @@ VALID_SKILL_PERMISSIONS = frozenset(
         "realtime_provider",
         "live_conversation",
         "call_peer",
+        # Model routing (PluginAPI 2.8): register a router; ask the bound model; read the calling work's sources.
+        # The owner's routing policy binds each (a router it names, a skill's tool model and reads), so a
+        # declaration alone reaches no model and no source.
+        "model_router",
+        "ask_model",
+        "read_sources",
     }
 )
 _EVENT_TOPIC_RE = re.compile(r"^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$")
@@ -157,6 +163,8 @@ class SkillManifest:
     # MCP stdio servers from mcp_servers followed by optional_mcp_servers:
     # normalized {id, title, runtime, entry, task_session, browser_policy} items.
     mcp_servers: List[Dict[str, Any]] = field(default_factory=list)
+    # Optional App Cast producer, by exact declared task-session server id.
+    window_preview_mcp_server: str = ""
 
     def is_instruction(self) -> bool:
         return self.type == "instruction"
@@ -555,6 +563,7 @@ def _manifest_from_mapping(data: Dict[str, Any], *, body: str) -> SkillManifest:
         "always_in_context",
         "mcp_servers",
         "optional_mcp_servers",
+        "window_preview_mcp_server",
         "schema_version",
     }
     extras: Dict[str, Any] = {
@@ -683,6 +692,13 @@ def _manifest_from_mapping(data: Dict[str, Any], *, body: str) -> SkillManifest:
 
     env_from_settings = _string_list(data.get("env_from_settings"))
     runtime = str(data.get("runtime") or "").strip().lower()
+    servers = _parse_mcp_servers(data, runtime)
+    preview_server = data.get("window_preview_mcp_server", "")
+    if "window_preview_mcp_server" in data and not any(
+        server["id"] == preview_server and server["task_session"] for server in servers
+    ):
+        raise SkillManifestError("'window_preview_mcp_server' must name a declared task-session MCP server",
+                                 fix_hint="give its exact id or omit window_preview_mcp_server")
     return SkillManifest(
         name=str(data.get("name") or "").strip(),
         description=str(data.get("description") or "").strip(),
@@ -711,7 +727,8 @@ def _manifest_from_mapping(data: Dict[str, Any], *, body: str) -> SkillManifest:
         body=body,
         raw_extra=extras,
         schema_version=schema_version_int,
-        mcp_servers=_parse_mcp_servers(data, runtime),
+        mcp_servers=servers,
+        window_preview_mcp_server=preview_server,
     )
 
 

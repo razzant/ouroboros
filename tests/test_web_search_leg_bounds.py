@@ -259,8 +259,9 @@ def search_round(env, monkeypatch, backend, *, deadline=400.0, stage=None, spent
     elif stage == "claim":
         for module in (ua, search):  # the recovery driver's claim, then the direct leg's own
             def claim(*args, _claim=module.mark_dispatched, **kwargs):
-                _claim(*args, **kwargs)
+                stamp = _claim(*args, **kwargs)
                 spend()
+                return stamp
 
             monkeypatch.setattr(module, "mark_dispatched", claim)
     if dies_after_send:

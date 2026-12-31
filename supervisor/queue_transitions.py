@@ -1,10 +1,13 @@
-"""Queue-owned lifecycle TRANSITIONS that are not cancellation custody.
+"""Closes a root to new helpers during review, resumes paused work, stops Evolution and deletes a Project: the changes
+of the queue that are not cancellation.
+
+Queue-owned lifecycle TRANSITIONS that are not cancellation custody.
 
 Each cluster here is a queue-owned transition or read-side view of a task's
 ADMISSION or QUIESCENCE state, driven entirely through the queue module:
 
 - the acceptance FENCE (open/inspect/seal a root so no new subtask is admitted
-  while its acceptance review runs),
+  once its author ends the work),
 - explicit BUDGET resume of a zero-dispatch task and its root latch (the
   exact mid-run continuation's single-use GRANT and its revocation live in
   ``supervisor/budget_resume.py`` and are re-exported here),
@@ -378,8 +381,10 @@ def queued_admitted_dispatch(task: Any) -> bool:
 
 def pending_member_replay_safe(q: Any, member: Dict[str, Any]) -> Tuple[bool, str, str]:
     """Replay decision, existing refusal code, and the specific evidence behind a shared code."""
-    from supervisor.restart_retention import never_started, returned_before_body
     from ouroboros.owner_wait import governing_continuation
+    from ouroboros.task_results import load_task_result
+    from supervisor.continuation_admission import unissued_hint
+    from supervisor.restart_retention import never_started, returned_before_body
     from supervisor.schedule_occurrence import restore_verdict, schedule_refusal_basis
 
     if member.get("_owner_hold"):
@@ -411,8 +416,19 @@ def pending_member_replay_safe(q: Any, member: Dict[str, Any]) -> Tuple[bool, st
                      and pause.get("task_attempt") == 1
                      and int(member.get("_attempt") or 1) == 1 and pause.get("replay_safe") is True
                      and pause.get("physical_calls") == 0 and pause.get("cause") == "owner_pause")
-    if not (never_started(member) or legacy_saved_zero or prestart_zero or returned_before_body(member)):  # #2555
+    unstarted = never_started(member)
+    if not (unstarted or legacy_saved_zero or prestart_zero or returned_before_body(member)):  # #2555
         return False, "dispatch_outcome_unknown", "dispatch_unconfirmed"
+    if unstarted and "admission" in ((member.get("metadata") or {}).get("continuation") or {}):
+        # A saved wait can predate the dispatch mark on the card, even if Pause has since replaced that wait.
+        card = load_task_result(q.DRIVE_ROOT, member["id"], strict=True, body_only=True)
+        if not card:
+            return False, "dispatch_outcome_unknown", "resume_evidence_unavailable"
+        try:
+            hint = unissued_hint(member)
+            unissued_hint(card, hint["binding"], seed=True, receipted=True)
+        except (KeyError, TypeError, ValueError):
+            return False, "dispatch_outcome_unknown", "dispatch_unconfirmed"
     cost_fields = q.reconstruct_task_cost(
         str(member.get("id") or ""), fields=True,
         drive_root=pathlib.Path(member.get("budget_drive_root") or q.DRIVE_ROOT))
@@ -430,18 +446,28 @@ def pending_member_replay_safe(q: Any, member: Dict[str, Any]) -> Tuple[bool, st
 
 
 def resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_panic_hold_id: str = "",
-                              request_id: str = "", record_child_answer: Optional[Callable[[dict], None]] = None) -> Dict[str, Any]:
-    from ouroboros.owner_pause import paused_gap
+                              request_id: str = "", record_child_answer: Optional[Callable[[dict], None]] = None,
+                              asked: Optional[dict] = None) -> Dict[str, Any]:
+    """``asked``: the caller's own earlier reading of the Pause (``asked_pause``), the one this press then answers for."""
+    from ouroboros.owner_pause import asked_pause, paused_gap
     from ouroboros.delegate_resume import with_resume_decisions
     from ouroboros.pause_notices import gap_fact
+    from ouroboros.usage_origin import payer_root
     from ouroboros.work_stop import resume_asked, resume_outcome
     from supervisor.task_admission import remaining_project_hold
 
-    gap = paused_gap(_queue_module().DRIVE_ROOT, task_id)  # read before this Resume ends that Pause
-    answered = resume_asked(_queue_module(), task_id, selected_by=selected_by, request_id=request_id)
+    q = _queue_module()
+    # Before any wait for Q, so its row is found without it: a Pause accepted later is not this Resume's to lift. Read
+    # once, at each address a door lifts that Pause from.
+    row = (q.RUNNING.get(task_id) or {}).get("task") or next(
+        (item for item in list(q.PENDING) if str(item.get("id") or "") == task_id), None) or {}
+    asked = {**asked_pause((row.get("budget_drive_root") or q.DRIVE_ROOT, payer_root(row, q.DRIVE_ROOT)),
+                           str(row.get("root_task_id") or task_id)), **(asked or {})}
+    gap = paused_gap(asked, task_id)
+    answered = resume_asked(q, task_id, selected_by=selected_by, request_id=request_id, asked=asked)
     seen: List[Dict[str, str]] = []  # what this Resume's own census found; the Pause's record keeps its own
     outcome = with_resume_decisions(task_id, lambda: _resume_budget_paused_task(
-        task_id, selected_by=selected_by, gaps=seen, expected_panic_hold_id=expected_panic_hold_id),
+        task_id, selected_by=selected_by, gaps=seen, expected_panic_hold_id=expected_panic_hold_id, asked=asked),
         child=bool(selected_by), panic_selection=bool(expected_panic_hold_id))
     gap = {"membership_gaps": gap_fact(seen, gap.get("membership_gaps"))} if seen else gap
     if outcome.get("ok") or outcome.get("error") == "task_not_budget_paused":
@@ -453,19 +479,22 @@ def resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_p
 
 
 def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_panic_hold_id: str = "",
-                               gaps: Optional[List[Dict[str, str]]] = None) -> Dict[str, Any]:
+                               gaps: Optional[List[Dict[str, str]]] = None, asked: Optional[dict] = None) -> Dict[str, Any]:
     """Explicitly resume one budget-paused task and, if needed, its root latch.
 
     A replay-safe ZERO-dispatch row is released as before. An EXACT continuation gets a single-use
     ``grant_exact_budget_resume``, never a rerun. A lifted root fence releases a held row only after recording
     its selection. ``selected_by`` names the MODEL-issued request (owner Q9); an empty value is the owner's own
     act, which needs no root grant above itself. ``gaps`` receives the damaged rows each door's owner-Pause tree
-    census ties to no tree.
+    census ties to no tree. ``asked`` (``asked_pause``): the Pause it was pressed on; no door lifts a later one.
     """
     from ouroboros.control_actor import control_actor, observed_control_stop, resume_author
     from ouroboros.delegate_resume import names_start
+    from ouroboros.owner_pause import later_pause, read_fence
     from ouroboros.usage_origin import payer_root
-    from ouroboros.work_stop import SELECTION_KEY, clear_refusal, release_refusal, selection_record, unsafe_replay_response
+    from ouroboros.work_stop import (
+        SELECTION_KEY, clear_refusal, release_refusal, same_selection, selection_record, unsafe_replay_response,
+    )
     from supervisor.budget_resume import (
         observe_panic_resume_money, panic_resume_refusal, panic_selection_lock, panic_working_resume_refusal,
     )
@@ -481,7 +510,9 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
     )
 
     external = observation = current = panic_money = None
-    with q._queue_lock:
+    with contextlib.ExitStack() as picking:  # one hold: nothing lands between the first look at a row and its reading
+        q._queue_lock.acquire()  # by name: the lock records the place that took it, and enter_context's is contextlib
+        picking.callback(q._queue_lock.release)
         located = next((item for item in q.PENDING if str(item.get("id") or "") == task_id), None)
         if refusal := panic_resume_refusal(q, located, expected_panic_hold_id, selected_by):
             return refusal
@@ -490,33 +521,38 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
             return refusal
         if settling_pause(located):  # its source is still being saved: nothing to grant until it is
             return {"ok": False, "error": "pause_source_settling"}
-    if located is None:
-        # A member parked WARM under the owner's Pause (its stack retained while a
-        # started critic finishes) wakes on the fence; the owner's own Resume and
-        # a model's selection reach it here.
-        from supervisor.budget_resume import resume_warm_owner_pause_root
+        if located is None:
+            picking.close()  # the doors of a work the queue does not hold take their own locks
+            # A member parked WARM under the owner's Pause (its stack retained while a
+            # started critic finishes) wakes on the fence; the owner's own Resume and
+            # a model's selection reach it here.
+            from supervisor.budget_resume import resume_warm_owner_pause_root
 
-        warm = resume_warm_owner_pause_root(task_id, selected_by=selected_by, gaps=gaps)
-        if warm is not None:
-            return warm
-    if located is None and not selected_by:
-        from supervisor.owner_pause_resume import resume_terminal_tree
+            warm = resume_warm_owner_pause_root(task_id, selected_by=selected_by, gaps=gaps, asked=asked)
+            if warm is not None:
+                return warm
+            if not selected_by:
+                from supervisor.owner_pause_resume import resume_terminal_tree
 
-        tree = resume_terminal_tree(task_id, gaps=gaps)
-        if tree is not None:
-            return tree
-        # An answered root's Pause: its deferred late review resumes, or nothing is left.
-        from supervisor.budget_resume import resume_late_phase
+                tree = resume_terminal_tree(task_id, gaps=gaps, asked=asked)
+                if tree is not None:
+                    return tree
+                # An answered root's Pause: its deferred late review resumes, or nothing is left.
+                from supervisor.budget_resume import resume_late_phase
 
-        if names_start():
-            return {"ok": False, "error": "selection_authority_changed"}
-        late = resume_late_phase(task_id, gaps=gaps)
-        if late is not None:
-            return late
-    with q._queue_lock:
-        located = next((item for item in q.PENDING if str(item.get("id") or "") == task_id), None)
-        if refusal := panic_resume_refusal(q, located, expected_panic_hold_id, selected_by):
-            return refusal
+                if names_start():
+                    return {"ok": False, "error": "selection_authority_changed"}
+                late = resume_late_phase(task_id, gaps=gaps, asked=asked)
+                if late is not None:
+                    return late
+            q._queue_lock.acquire()
+            picking.callback(q._queue_lock.release)
+            located = next((item for item in q.PENDING if str(item.get("id") or "") == task_id), None)
+            if refusal := panic_resume_refusal(q, located, expected_panic_hold_id, selected_by):
+                return refusal
+        from supervisor.evolution_lifecycle import waits_for_checkout
+        if waits_for_checkout(located):  # before any grant: lifted here, its pause would leave it queued for good
+            return {"ok": False, "error": "evolution_packaged_body"}
         if located and located.get("_budget_pause_resume"):
             from supervisor.budget_resume import repark_after_active_start
             if refusal := repark_after_active_start(q, located):
@@ -536,20 +572,28 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
                      and located["_budget_pause"].get("exact_continuation"))
         located_state = copy.deepcopy(located)
         needs_selection = located is not None and budget_pause_fact(located) is not None
+        if exact or needs_selection:  # after this press's own changes: the stop it answers for, compared from here on
+            tree = str(located.get("root_task_id") or task_id)
+            fence_root = result_root if exact else located.get("budget_drive_root") or q.DRIVE_ROOT
+            try:
+                reading = None if exact else _held_selection_authority(q, located)
+                tree_fence = read_fence(fence_root, tree)  # last and whole: a Pause lifted again since is a later one too
+            except Exception:
+                log.warning("The stop a Resume of %s answers for was not read", task_id, exc_info=True)
+                return {"ok": False, "error": "owner_pause_custody_unreadable" if exact
+                        else "selection_observation_unavailable"}
+            if refusal := later_pause(asked, fence_root, tree, tree_fence):
+                return refusal
     if exact:
         from supervisor.budget_resume import observe_exact_resume
 
         # No harness round trip under Q. The grant re-locates the row before using this observation.
-        external, refusal = observe_exact_resume(q, located_state, task_id, result_root, gaps=gaps)
+        external, refusal = observe_exact_resume(q, located_state, task_id, result_root, gaps=gaps, fence=tree_fence)
         if refusal:
             return refusal
     elif needs_selection:
-        observation = observe_held_budget_selection(q, task_id)
-        authority = observation.get("authority") or {}
-        owner_fence = authority.get("owner_fence") or {}
-        candidate = authority.get("task") or {}
-        if (not selected_by and owner_fence.get("fence_id") and authority.get("root_actor")
-                and queued_admitted_dispatch(candidate)):
+        observation = observe_held_budget_selection(q, task_id, (located, reading))
+        if not selected_by and reading["own_tree_censused"] and "authority" in observation:
             from supervisor.budget_resume_unstarted import observe_admitted_retry
 
             observe_admitted_retry(q, observation, gaps=gaps)
@@ -569,6 +613,10 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
         if refusal := release_refusal(observed_control_stop(
                 q.DRIVE_ROOT, task, budget=q.BUDGET_ROOT_FENCES), resume_author()):
             return refusal
+        if resume_author().get("actor") == "host":  # the monthly limit's own press: the sum may be gone since its look
+            from supervisor.month_return import still_due
+            if not still_due(q, task):
+                return {"ok": False, "error": "selection_authority_changed"}
         pause = task.get("_budget_pause") if isinstance(task.get("_budget_pause"), dict) else None
         if pause and pause.get("exact_continuation"):
             if task is not located or (task != located_state and not confirmed_during_resume_observation(
@@ -585,7 +633,7 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
                 current = _held_selection_authority(q, task)
             except Exception:
                 return {"ok": False, "error": "selection_authority_unavailable"}
-            if task is not observation["candidate"] or current != observation["authority"]:
+            if task is not observation["candidate"] or not same_selection(observation["authority"], current, selected_by):
                 return {"ok": False, "error": "selection_authority_changed"}
             if current["cancel_pending"] or current["owner_restart"]:
                 return {"ok": False, "error": "selection_owner_held"}
@@ -640,9 +688,8 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
             # same fence until individually selected under its root grant (Q9).
             from supervisor.events_budget import HOLD_ROOT_FENCE_MEMBER_SELECTION, hold_budget_row
 
-            hold = hold_budget_row(
-                task, reason=HOLD_ROOT_FENCE_MEMBER_SELECTION,
-                extra={"root_task_id": root_task_id, "fence_id": fence["fence_id"]})
+            hold_budget_row(task, reason=HOLD_ROOT_FENCE_MEMBER_SELECTION,
+                            extra={"root_task_id": root_task_id, "fence_id": fence["fence_id"]})
             # Creating this hold changes authority. Observe again only AFTER
             # that mutation, and require the exact post-mutation state below.
             try:
@@ -655,11 +702,12 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
             return select_held_budget_row(q, task, hold, selected_by=selected_by, observation=observation, current=current)
         else:
             from ouroboros.presence_carrier import owner_resume_lift
+            from supervisor.budget_resume_unstarted import end_queue_pause
             if refusal := owner_resume_lift(task, result_root):  # the owner's Resume of a moved Presence turn (#2566)
                 return refusal
             resumed_at = utc_now_iso()
             prior_pause = dict(pause)
-            task.pop("_budget_pause", None)
+            end_queue_pause(task)
             task.pop("_budget_pause_hold", None)
             clear_refusal(task)
             if budget_resume_dispatch_allowed(q, task) is False:  # dispatch's own check: only a stale choice leaves
@@ -668,13 +716,17 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
             q.persist_queue_snapshot(reason="budget_pause_explicit_resume")
     if root_scope:
         observation = observe_held_budget_selection(q, task_id)
+        if observation.get("error"):  # nothing was read to compare
+            return {"ok": False, "error": observation["error"]}
         with q._queue_lock:
-            if observation.get("authority") != expected:
+            if not same_selection(expected, observation["authority"], selected_by):
                 return {"ok": False, "error": "selection_authority_changed"}
-            return select_held_budget_row(q, task, hold, selected_by=selected_by, observation=observation)
+            return select_held_budget_row(q, task, selection_record(task), selected_by=selected_by, observation=observation)
     try:
         from ouroboros.task_results import STATUS_SCHEDULED, write_task_result
+        from supervisor.task_admission import PRESTART_PROOF
 
+        proof = (observation or {}).get("prestart_proof")  # this record replaces the pause that stood as the proof
         write_task_result(
             pathlib.Path(payer_root(task, q.DRIVE_ROOT)),
             task_id,
@@ -685,6 +737,7 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
                 "status": "resumed",
                 "resumed_at": resumed_at,
                 "auto_resume": False,
+                **({PRESTART_PROOF: proof} if proof else {}),
             },
         )
     except Exception:

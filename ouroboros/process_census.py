@@ -55,6 +55,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from ouroboros import platform_layer as _pl
+from ouroboros.process_identity import birth_identity, same_birth
 
 SCOPE_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]*_SCOPE_[0-9a-f]{32}$")
 # A minted marker as a Windows environment reads it back: ``os.environ`` there upper-cases every name a process sets or
@@ -162,6 +163,7 @@ class _Row:
     epoch: float        # the same instant as seconds, for "born after the recorded leader"
     state: str = IDENTITY_ALIVE
     markers: Optional[set] = field(default_factory=set)  # None: environment unreadable
+    linux_birth: str = ""  # start ticks from the same stat as ppid and pgid, plus the boot ID when readable
 
     def __post_init__(self) -> None:
         self.birth = canonical_birth(self.birth)
@@ -172,6 +174,8 @@ class _Identity:
     state: str          # alive | zombie | absent | unreadable
     birth: str = ""     # canonical, like ``_Row.birth``
     pgid: int = 0
+    ppid: int = 0
+    linux_birth: str = ""
 
     def __post_init__(self) -> None:
         self.birth = canonical_birth(self.birth)
@@ -274,10 +278,19 @@ def _boot_epoch() -> Optional[float]:
 def parse_proc_stat(data: bytes, *, boot_epoch: float, hz: int) -> Tuple[str, int, int, float]:
     """``(state, ppid, pgid, birth_epoch)`` from one ``/proc/<pid>/stat`` body (comm is
     parenthesised and may hold spaces or ``)``, so fields follow the LAST ``)``)."""
+    return _stat_birth(data, boot_epoch, hz)[:4]
+
+
+def _stat_birth(data, boot_epoch, hz):
     fields = data.rpartition(b")")[2].split()
     state = fields[0].decode("ascii", "replace")
     ppid, pgid, start_ticks = int(fields[1]), int(fields[2]), int(fields[19])
-    return state, ppid, pgid, float(int(boot_epoch) + start_ticks // max(1, int(hz)))
+    return state, ppid, pgid, float(int(boot_epoch) + start_ticks // max(1, int(hz))), start_ticks
+
+
+def _token(ticks, boot):
+    # Losing the boot ID must never erase the subsecond part of the measurement.
+    return f"{ticks}.{boot or ''}"
 
 
 def _proc_identity(pid: int) -> _Identity:
@@ -294,11 +307,13 @@ def _proc_identity(pid: int) -> _Identity:
     if boot is None:
         return _Identity(IDENTITY_UNREADABLE)  # present, but no birth can be spelled: never a guessed one
     try:
-        state, _ppid, pgid, epoch = parse_proc_stat(data, boot_epoch=boot, hz=os.sysconf("SC_CLK_TCK"))
+        state, ppid, pgid, epoch, ticks = _stat_birth(data, boot, os.sysconf("SC_CLK_TCK"))
     except (ValueError, IndexError, OSError):
         return _Identity(IDENTITY_UNREADABLE)
     birth = lstart_text(epoch)
-    return _Identity(_state_letter(state), birth, pgid) if birth else _Identity(IDENTITY_UNREADABLE)
+    if not birth:
+        return _Identity(IDENTITY_UNREADABLE)
+    return _Identity(_state_letter(state), birth, pgid, ppid, _token(ticks, _pl._proc_boot_id()))
 
 
 def _proc_rows(assignments: set, wanted: set) -> Optional[Dict[int, _Row]]:
@@ -310,6 +325,7 @@ def _proc_rows(assignments: set, wanted: set) -> Optional[Dict[int, _Row]]:
     if boot is None or _birth_zone() is False:
         return None  # no boot time or zone, no comparable birth: the table is unknown, never guessed
     hz = os.sysconf("SC_CLK_TCK")
+    boot_id = _pl._proc_boot_id()
     rows: Dict[int, _Row] = {}
     for name in names:
         if not name.isdigit():
@@ -317,11 +333,11 @@ def _proc_rows(assignments: set, wanted: set) -> Optional[Dict[int, _Row]]:
         pid = int(name)
         try:
             with open(f"/proc/{pid}/stat", "rb") as handle:
-                state, ppid, pgid, epoch = parse_proc_stat(handle.read(), boot_epoch=boot, hz=hz)
+                state, ppid, pgid, epoch, ticks = _stat_birth(handle.read(), boot, hz)
         except (OSError, ValueError, IndexError):
             continue  # gone between listdir and read, or unreadable: not a row we can name
         rows[pid] = _Row(pid, ppid, pgid, lstart_text(epoch), epoch, _state_letter(state),
-                         _proc_markers(pid, assignments, wanted))
+                         _proc_markers(pid, assignments, wanted), _token(ticks, boot_id))
     return rows or None
 
 
@@ -335,6 +351,206 @@ def _proc_markers(pid: int, assignments: set, wanted: set) -> Optional[set]:
         return None  # gone, nondumpable or another user's: unknown, not "no"
     present = {entry.decode("utf-8", "replace") for entry in entries}
     return {marker for marker in wanted if f"{marker}={SCOPE_VALUE}" in present}
+
+
+def shows_marker(pid: int, markers: Iterable[str]) -> bool:
+    """Does whoever has ``pid`` show one of ``markers`` now (Linux, one addressed environment read)? Unreadable is no."""
+    wanted = set(markers)
+    return bool(_proc_markers(int(pid), wanted, wanted))
+
+
+def launch_token(entry: Mapping[str, Any]) -> dict:
+    """Import only boot-qualified launch evidence. Never sample a launch again."""
+    if _pl.IS_LINUX:
+        fingerprint = entry.get("fingerprint")
+        if not isinstance(fingerprint, Mapping):
+            fingerprint = {}
+        for token in (entry.get("linux_birth"), entry.get("kernel_birth"),
+                      fingerprint.get("start_time_boot"), fingerprint.get("start_time")):
+            if (parsed := birth_identity(token)) and parsed[0] == "linux_boot":
+                return {"linux_birth": token}
+    return {}
+
+
+def member_key(item: Mapping[str, Any]) -> tuple:
+    """The pid and lstart alone can describe two different members of one stop."""
+    token = item.get("linux_birth")
+    return int(item.get("pid") or 0), canonical_birth(item.get("birth")), token if isinstance(token, str) else ""
+
+
+def leader_member(group: Mapping[str, Any]) -> dict:
+    return {"pid": int(group.get("pgid") or 0), "birth": canonical_birth(group.get("leader_birth")),
+            **{key: group[key] for key in ("target", "linux_birth") if key in group}, **launch_token(group)}
+
+
+def member_matches(item: Mapping[str, Any], row) -> Optional[bool]:
+    """None when the recorded ticks cannot be compared. Empty ticks require independent proof at delivery."""
+    if row.birth != canonical_birth(item.get("birth")):
+        return False
+    if _pl.IS_LINUX and "linux_birth" in item and item["linux_birth"] != "":
+        # A later read may add a boot ID. Compare all the evidence originally
+        # measured, never discard an ID that was present at the first read.
+        match = same_birth(item["linux_birth"], row.linux_birth)
+        if match is None:
+            recorded, live = birth_identity(item["linux_birth"]), birth_identity(row.linux_birth)
+            if recorded and recorded[0] == "ticks" and live and live[0] == "linux_boot":
+                return recorded[1] == live[1]
+        return match
+    return True
+
+
+def _recorded_sources(items, groups):
+    return [(item, item) for item in items] + [(group, leader_member(group)) for group in groups]
+
+
+def pin_members(items, groups, members=None, refuted=()):
+    """Use the strongest recorded birth for each target before looking at a live number.
+
+    On discovery pin legacy copies once, so a rescan cannot adopt a replacement.
+    An absent or different first occupant leaves no ticks to pin. Block rebinding
+    that source with None, which cannot compare equal to any kernel birth.
+    An explicit empty field still requires a live link. Never qualify a new marker
+    sighting from an older record.
+    """
+    if not _pl.IS_LINUX:
+        return
+    records = _recorded_sources(items, groups)
+    tokens = {}
+    for item, identity in records:
+        pid, birth, _ = member_key(identity)
+        item.update(launch_token(item))
+        token = item.get("linux_birth")
+        if (parsed := birth_identity(token)) and parsed[0] in ("linux_boot", "ticks"):
+            tokens.setdefault((pid, birth, item.get("target")), set()).add(token)
+    for item, identity in records:
+        if "linux_birth" in item:
+            continue
+        pid, birth, _ = member_key(identity)
+        prior = tokens.get((pid, birth, item.get("target")))
+        if prior:
+            item["linux_birth"] = next(iter(prior)) if len(prior) == 1 else None
+        elif (pid, birth) in refuted:
+            item["linux_birth"] = None
+        elif members and (row := members.get(pid)) and row.linux_birth and birth == row.birth:
+            item["linux_birth"] = row.linux_birth
+
+
+class LinuxBindings:
+    """Restrict repeat readings of coarse captures and group leaders to the first birth.
+
+    Track the copies pin_members updates, including those later discharged. These
+    restrictions never enlist a process. A missing result leaves weak sources
+    unverified, while a completed pass can leave unseen sources for discovery.
+    """
+
+    def __init__(self, saved):
+        self.interrupted = saved is None
+        self.sources = {member_key(item)[:2]: item for item in saved or ()}
+
+    def track(self, items, groups):
+        if not _pl.IS_LINUX:
+            return
+        for item, identity in _recorded_sources(items, groups):
+            key = member_key(identity)[:2]
+            if key[0] <= 1 or not key[1] or "markers" in item:
+                continue
+            if "linux_birth" in identity:
+                # An interrupted source persists as an empty token in known_members.
+                # Keep it unverified without imposing its link requirement on a new mark.
+                if identity["linux_birth"] == "" and (
+                        self.interrupted or self.sources.get(key, {}).get("linux_birth", "") is None):
+                    item["linux_birth"] = None
+                    self.sources.setdefault(key, item)
+                continue
+            prior = self.sources.setdefault(key, item)
+            if self.interrupted or "linux_birth" in prior:
+                item["linux_birth"] = prior.get("linux_birth")
+
+    def records(self):
+        return [{"pid": pid, "birth": birth, "linux_birth": item["linux_birth"]}
+                for (pid, birth), item in self.sources.items() if "linux_birth" in item]
+
+
+def readable_members(members, *, bindings=False):
+    """Reject damaged Panic evidence before filtering or indexing can lose a restriction."""
+    if not isinstance(members, list):
+        return False
+    seen = set()
+    for item in members:
+        if not (isinstance(item, dict) and type(item.get("pid")) is int and item["pid"] > 1
+                and isinstance(item.get("birth"), str) and item["birth"].strip()):
+            return False
+        if bindings:
+            key = member_key(item)[:2]
+            if "linux_birth" not in item or key in seen:
+                return False
+            if item["linux_birth"] is not None:
+                parsed = birth_identity(item["linux_birth"])
+                if not parsed or parsed[0] not in ("linux_boot", "ticks"):
+                    return False
+            seen.add(key)
+        elif not isinstance(item.get("linux_birth", ""), str) or not (
+                isinstance(item.get("markers", []), list)
+                and all(isinstance(name, str) and is_scope_name(name) for name in item.get("markers", []))):
+            return False
+    return True
+
+
+def separate_proof(outcome, held_reason, origins, per_target):
+    """Only the public history combines different births on one PID. Keep retry evidence private."""
+    by_pid = {}
+    for (pid, _, _), targets in origins.items():
+        by_pid.setdefault(pid, set()).update(targets)
+    if by_pid:
+        outcome["origins"] = {pid: sorted(targets, key=str) for pid, targets in by_pid.items()}
+    known = []
+    for bucket in ("survivors", "unverified"):
+        for item in outcome[bucket]:
+            targets = (origins.get(member_key(item)) or per_target) if per_target else ()
+            private = {key: item.pop(key) for key in ("linux_birth", "markers", "held") if key in item}
+            for target in targets:
+                per_target[target][bucket].append(item)
+            if item["birth"]:
+                member = {"pid": item["pid"], "birth": item["birth"], **private}
+                if item.get("reason") == held_reason:
+                    member["held"] = True
+                known.append(member)
+                for target in targets:
+                    per_target[target]["known"].append(member)
+    if any("markers" in item or "linux_birth" in item or item.get("held") for item in known):
+        outcome["_retry_proof"] = merge_members((), known)
+
+
+def confirms_scope_link(pid: int, identity: _Identity, view: Mapping[str, Any], read: Any) -> bool:
+    """While the member is held, follow only census links that still reach an independent recorded root."""
+    members, seen = view["members"], set()
+
+    def live(number):
+        answer = read([number]).get(number)
+        row = members[number]
+        if (answer and answer.state == IDENTITY_ALIVE and answer.birth == row.birth
+                and (not row.linux_birth or row.linux_birth == answer.linux_birth)):
+            return answer
+        return None
+
+    while pid not in seen:
+        seen.add(pid)
+        row = members[pid]
+        if row.linux_birth and row.linux_birth != identity.linux_birth:
+            break
+        if identity.pgid == row.pgid and row.pgid in view["leaders"]:
+            leader = live(row.pgid)
+            if leader and leader.pgid == row.pgid:
+                return True
+        if not view["parents"] or identity.ppid != row.ppid or row.ppid not in members:
+            break
+        pid = row.ppid
+        identity = live(pid)
+        if not identity:
+            break
+        if pid in view["parents"]:
+            return True
+    return False
 
 
 # --- macOS/BSD: ps is the only kernel-state reader
@@ -459,7 +675,7 @@ def _ps_markers(pids: List[int], wanted: set, timeout: float = _CENSUS_TIMEOUT_S
     return found
 
 
-def leader_facts(pid: int) -> Tuple[int, str]:
+def leader_facts(pid: int, *, record: Optional[dict] = None) -> Tuple[int, str]:
     """``(pgid, birth)`` of a just-spawned session leader, zombie-visible: the shell may
     have exited before its row is written, and ``os.getpgid`` refuses a corpse (ESRCH on
     macOS). Every seam spawns with ``start_new_session``, so a leader the table no longer
@@ -467,6 +683,8 @@ def leader_facts(pid: int) -> Tuple[int, str]:
     unrecorded, which rule 2 treats as "cannot vouch for a live leader"."""
     identity = read_identities([pid]).get(int(pid))
     if identity is not None and identity.state in (IDENTITY_ALIVE, IDENTITY_ZOMBIE):
+        if record is not None and identity.linux_birth:
+            record["linux_birth"] = identity.linux_birth
         return (identity.pgid or int(pid)), identity.birth
     return int(pid), ""
 
@@ -526,20 +744,70 @@ def kept_by_service_teardown_outcome(row: Any) -> Optional[Dict[str, Any]]:
     }
 
 
+def member_record(view, pid, *, held=False):
+    """Write the same evidence before a stop and when keeping a service for later."""
+    member = {"pid": pid, "birth": view["members"][pid].birth}
+    if held:
+        member["held"] = True
+    if pid in view["linked"]:
+        member["linux_birth"] = view["linked"][pid]
+    if _pl.IS_LINUX and pid in view["marked"]:
+        member["markers"] = sorted(view["marked"][pid])
+    return member
+
+
+def _kept_members(found) -> List[Dict[str, Any]]:
+    return [member_record(found, pid) for pid, row in found["members"].items() if row.state == IDENTITY_ALIVE and row.birth]
+
+
+def member_marks(names: Any, previous: Optional[set] = None) -> set:
+    """Combine alternative marker sightings. An unreadable requirement stays unsatisfied."""
+    valid = set(names) if isinstance(names, list) and all(isinstance(name, str) and is_scope_name(name)
+                                                          for name in names) else set()
+    if previous is None:
+        return valid
+    return valid | previous if valid and previous else set()
+
+
+def merge_members(current, observed, judged=(), *, stale=False):
+    """Fold observations of one birth without borrowing proof from another in the same second.
+
+    A coarser copy can keep the one stronger token. A judgement of that copy alone cannot
+    discharge a stronger record that arrived meanwhile. Holds survive a matching observation.
+    """
+    saved = [m for m in current or () if isinstance(m, Mapping)]
+    answer = [m for m in observed or () if isinstance(m, Mapping)]
+    measured = {member_key(m) for m in judged or () if isinstance(m, Mapping)}
+    tokens = {}
+    for m in [*saved, *answer]:
+        pid, birth, token = member_key(m)
+        if token:
+            tokens.setdefault((pid, birth), set()).add(token)
+
+    def name(m):
+        pid, birth, token = member_key(m)
+        exact = tokens.get((pid, birth), ())
+        return pid, birth, next(iter(exact)) if not token and len(exact) == 1 else token
+
+    named, answered = {name(m) for m in saved}, {name(m) for m in answer}
+    merged = {}
+    for m in [*answer, *saved]:
+        key = name(m)
+        if key not in answered and member_key(m) in measured:
+            continue
+        item = merged.setdefault(key, {"pid": key[0], "birth": str(m.get("birth") or "")})
+        if m.get("held") or stale and key not in named:
+            item["held"] = True
+        if key[2] or "linux_birth" in m:
+            item["linux_birth"] = key[2]
+        if "markers" in m:
+            previous = set(item["markers"]) if "markers" in item else None
+            item["markers"] = sorted(member_marks(m["markers"], previous))
+    return list(merged.values())
+
+
 def _merge_known_members(existing: Any, *batches: Iterable[Mapping[str, Any]]) -> List[Dict[str, Any]]:
-    merged: List[Dict[str, Any]] = []
-    seen: set[tuple[int, str]] = set()
-    for batch in (existing or (), *batches):
-        for m in batch:
-            if not isinstance(m, Mapping):
-                continue
-            pid = int(m.get("pid") or 0)
-            birth = str(m.get("birth") or "")
-            key = (pid, canonical_birth(birth))
-            if pid > 1 and key not in seen:
-                seen.add(key)
-                merged.append({"pid": pid, "birth": birth})
-    return merged
+    return [m for m in merge_members((), [m for batch in (existing or (), *batches) for m in batch]) if m["pid"] > 1]
 
 
 def try_keep_task_scope(path: Any, drive_root: Any, task_id: str, row: Any, claimed: Mapping[str, Any],
@@ -563,8 +831,7 @@ def try_keep_task_scope(path: Any, drive_root: Any, task_id: str, row: Any, clai
         found = scope_members(table, markers=markers, groups=groups, captured=captured,
                               scope_start_epoch=float(claimed.get("minted_epoch") or 0.0),
                               exclude={os.getpid(), 1})
-        live_known = [{"pid": int(pid), "birth": r.birth} for pid, r in (found.get("members") or {}).items()
-                      if r.state == IDENTITY_ALIVE and r.birth]
+        live_known = _kept_members(found)
         unverified_captured = [dict(m) for m in (found.get("captured_unverified") or []) if isinstance(m, Mapping)]
         has_unverified = bool(unverified_captured) or any(
             r.state == IDENTITY_ALIVE and not r.birth for r in (found.get("members") or {}).values()
@@ -618,8 +885,7 @@ def _prune_kept_task_scope_inner(path: Any, record: Mapping[str, Any]) -> None:
                               scope_start_epoch=float(record.get("minted_epoch") or 0.0),
                               exclude={os.getpid(), 1})
         unverified_captured = [dict(m) for m in (found.get("captured_unverified") or []) if isinstance(m, Mapping)]
-        live_known = [{"pid": int(pid), "birth": r.birth} for pid, r in (found.get("members") or {}).items()
-                      if r.state == IDENTITY_ALIVE and r.birth]
+        live_known = _kept_members(found)
         has_unverified = bool(unverified_captured) or any(
             r.state == IDENTITY_ALIVE and not r.birth for r in (found.get("members") or {}).values()
         )
@@ -642,7 +908,8 @@ def _prune_kept_task_scope_inner(path: Any, record: Mapping[str, Any]) -> None:
         ids = read_identities([int(m["pid"]) for m in members])
         if not all(
             (ident := ids.get(int(m["pid"]))) is not None
-            and (ident.state == IDENTITY_ABSENT or (ident.state in (IDENTITY_ALIVE, IDENTITY_ZOMBIE) and canonical_birth(ident.birth) != canonical_birth(m.get("birth"))))
+            and (ident.state == IDENTITY_ABSENT or (ident.state in (IDENTITY_ALIVE, IDENTITY_ZOMBIE)
+                                                    and member_matches(m, ident) is False))
             for m in members
         ):
             return

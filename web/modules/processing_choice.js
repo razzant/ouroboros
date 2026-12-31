@@ -15,7 +15,7 @@
  * before the press, and the work's card says what its calls were actually asked, sent and served as.
  */
 import { openConfirmDialog } from './confirm_dialog.js';
-import { fmt, tr, translateString } from './i18n.js';
+import { fmt, tr, translateString, tx } from './i18n.js';
 import { hasMediaConditionalCharge, PRICE_UNKNOWN, priceWords } from './route_editor_primitives.js';
 import { escapeHtmlAttr as esc } from './ui_primitives.js';
 import { routeSource, shortName } from './chat_model_routes.js';
@@ -27,6 +27,23 @@ const WORDS = Object.freeze({ economy: 'Flex', standard: 'Standard', fast: 'Fast
 export const tierWord = (tier) => (WORDS[tier] ? tr(`processing.tier.${tier}`, WORDS[tier]) : tr('processing.default', 'Default'));
 /** Whether a tier is one the closed capsule and the card name: only one that is not Standard. */
 export const tierNamed = (tier) => tier === 'fast' || tier === 'economy' || tier === 'ultrafast';
+export const acceleratedTier = (tier) => tier === 'fast' || tier === 'ultrafast';
+
+// Only older servers omit the field. An empty target explicitly rules out a new acceleration.
+export const processingTarget = (fact) => fact?.processing_target === undefined ? undefined
+    : typeof fact.processing_target === 'string' ? fact.processing_target : '';
+
+/** Price preview only, for an active choice. The server alone can release a withheld tier. */
+export function tierOnRoute(choice, here, route) {
+    return acceleratedTier(choice) && (!route || !here || routeSource(route) !== routeSource(here)) ? '' : choice;
+}
+
+export function heldTierWords(tier, view) {
+    const words = { tier: tierWord(tier) };
+    return canChooseTier(tier, view)
+        ? fmt('Saved {tier} is unconfirmed on this connection. Choose {tier} here to use it or Default to clear it.', words)
+        : fmt('Saved {tier} cannot be confirmed here. Choose another model to set it or Default to clear it.', words);
+}
 // What each tier means, said once (its price is its endpoint's, never the catalog's Standard price).
 const MEANS = Object.freeze({
     economy: ['processing.means.economy', 'Requests slower processing at a discount when capacity is available.'],
@@ -59,7 +76,8 @@ const endpointsSay = (detail, tier) => (detail?.state !== 'ok' ? 'unknown'
  * endpoints.
  */
 export function tierSupport(index, route, tier, { account = '', detail = null } = {}) {
-    if (!route || !tier || tier === 'standard') return 'listed';
+    if (!tier || tier === 'standard') return 'listed';
+    if (!route) return 'unknown';
     const said = index?.tiers?.(route);
     if (!said) return 'unknown';
     if (said.ceiling && !said.ceiling.includes(tier)) return 'unlisted';
@@ -102,8 +120,9 @@ export function tierBinding(index, route, account = '', general = null) {
  * lists it, or where the route's transport is known to carry it (`carries`): there it is an attempt nothing confirms,
  * and is worded so; a transport that says nothing offers no Ultrafast. No list of model names decides any of it.
  */
-export function canChooseTier(tier, { supportOf = () => 'unknown', carries = () => false } = {}) {
+export function canChooseTier(tier, { supportOf = () => 'unknown', carries = () => false, target } = {}) {
     if (!tier || tier === 'standard') return true;
+    if (acceleratedTier(tier) && target === '') return false;
     const support = supportOf(tier);
     return support !== 'unlisted' && (tier !== 'ultrafast' || support === 'listed' || support === 'some' || carries(tier));
 }
@@ -117,7 +136,7 @@ export function redundantStandard(choice, inherited, { supportOf, ordinaryDefaul
 
 export function offeredTiers(view = {}) {
     const { choice = '', resolved = '' } = view;
-    return redundantStandard(choice, [resolved], view) ? []
+    return redundantStandard(choice || view.withheld, [resolved], view) ? []
         : TIERS.filter((tier) => tier === choice || tier === resolved || canChooseTier(tier, view));
 }
 
@@ -174,7 +193,8 @@ export function tierPriceWords(detail, tier, { media = false } = {}) {
 /**
  * One bound route's word on every tier, for the strip and for Settings: `supportOf(tier)`, `carries(tier)` (its
  * transport is known to carry it), `priceOf(tier)` (a key's tier says what its endpoints list or
- * that its price is unknown; a subscription names none) and `explain(tier)`. `account`: '' Auto, null not known.
+ * that its price is unknown; a subscription names none) and `explain(tier)`. `standardOnly`: its source says it sends
+ * no tier past Standard (`sourceCeiling`). `account`: '' Auto, null not known.
  */
 export function routeTiers({ index = null, route = null, account = '', detail = null, sourceLabel = '', media = false } = {}) {
     const { lane, ceiling } = index?.tiers?.(route) || {};
@@ -188,7 +208,7 @@ export function routeTiers({ index = null, route = null, account = '', detail = 
     const unsent = (tier) => !subscription && Boolean(ceiling) && !ceiling.includes(tier);
     // An ordinary-only host adapter has no tier field; a subscription or a model's endpoint list is not that proof.
     const ordinaryDefault = !subscription && ceiling?.length === 1 && ceiling[0] === 'standard';
-    return { supportOf, priceOf, accountLabel, ordinaryDefault, unsent, carries: (tier) => tierCarried(index, route, tier),
+    return { supportOf, priceOf, accountLabel, ordinaryDefault, standardOnly: ceiling?.length === 0, unsent, carries: (tier) => tierCarried(index, route, tier),
         explain: (tier) => tierExplanation(tier, { support: supportOf(tier), route, sourceLabel, price: priceOf(tier), unsent: unsent(tier) }) };
 }
 
@@ -211,10 +231,20 @@ export function tierChoices(base, said = null, selected = '') {
 }
 
 /** What Main's Ultrafast can reach, regardless of which models are running now. */
-export const MAIN_ULTRAFAST_SCOPE = 'Main requests this tier on its next calls. Running and new work that follows Main can also request it, even on a fallback model. A tier set for the work or fallback takes precedence. New subagents inherit the work’s tier unless they have one of their own.';
+export const MAIN_ULTRAFAST_SCOPE = 'Main requests this tier on its next calls. Running and new work that follows Main can request it only on this model and connection with the same account choice, including fallback calls. A tier set for the work or fallback takes precedence. New subagents inherit the work’s tier at this destination unless they have one of their own.';
 export const MAIN_ULTRAFAST_ROLES = 'Direct reviews using Main and Safety falling back to Main can also inherit its tier when they have no tier of their own.';
 export const PIN_OBSERVATION = 'Ultrafast will follow this named profile. The catalog shows its last observed account. A sign-in since that read may already have replaced it.';
-export const MAIN_ULTRAFAST_ROLLBACK = 'An older Ouroboros cannot read the settings file with Ultrafast saved for Main. Before rolling back, choose Standard or Default for Main.';
+export const MAIN_ULTRAFAST_ROLLBACK = 'An older Ouroboros reads Main’s Ultrafast as Default. Saving model settings there can remove it. After updating again, check Main and choose Ultrafast again if it is gone.';
+
+/** Whose tier the web search choice shows (`searchTierOffer`), `name` its connection. A saved Fast that is not sent now says so with the way out,
+ *  and once it is being cleared, that Save does it: the unavailable source is not named as in use. */
+export function searchTierWords({ id, spare }, inactive, name) {
+    const own = { connection: { own: name } };
+    if (!inactive) return spare ? tx('Fast will be cleared when you save.') : fmt('Applies to {connection}.', own);
+    if (!spare) return fmt('Choose Fast again to use it on {connection}.', own);
+    return id ? fmt('{connection} is unavailable, so Fast is not used now. Choose Route default to clear it.', own)
+        : tx('Fast is not used now. Choose Route default to clear it.');
+}
 
 /**
  * Before selecting Ultrafast for Main, the shared dialog names the route it is asked
@@ -356,7 +386,8 @@ export function createTierStrip({ doc = globalThis.document, id = 'tier', onChoo
         const shown = segs.filter((seg) => offered.includes(seg.dataset.tier));
         const focusable = shown.find((seg) => seg.dataset.tier === (chosen || view.resolved || 'standard')) || shown[1] || shown[0];
         const active = doc.activeElement;
-        const leaving = (!chosen && active === reset) || (segs.includes(active) && !shown.includes(active));
+        const canReset = Boolean(chosen || view.withheld);
+        const leaving = (!canReset && active === reset) || (segs.includes(active) && !shown.includes(active));
         if (!offered.includes(preview)) preview = '';
         // Move focus before hiding its control, including when Default makes the entire strip redundant.
         for (const seg of shown) seg.hidden = false;
@@ -377,7 +408,7 @@ export function createTierStrip({ doc = globalThis.document, id = 'tier', onChoo
             seg.setAttribute('aria-disabled', String(view.busy || !canChooseTier(tier, view)));
             seg.hidden = !shown.includes(seg);
         }
-        reset.hidden = !chosen;
+        reset.hidden = !canReset;
         reset.setAttribute('aria-disabled', busy);
         if (scopeLine.textContent !== view.scope) scopeLine.textContent = view.scope;
         // Every explanation a shown tier may say, each in a hidden copy stacked in the box's one cell.
@@ -398,7 +429,7 @@ export function createTierStrip({ doc = globalThis.document, id = 'tier', onChoo
         if (!made || made.hidden || made.getAttribute('aria-disabled') === 'true' || view.busy) return;
         const tier = made.dataset.tier;
         // A copied room tier can be pressed again to claim it as the room's own choice (clears processing_choice_copied).
-        if (tier === view.choice && !view.copied) return;
+        if (tier && tier === view.choice && !view.copied) return;
         onChoose(tier);
     };
     const onKey = (event) => {

@@ -40,7 +40,7 @@ def root(tmp_path, monkeypatch):
 def _reconcile_pass(monkeypatch):
     """One real reconcile pass, its unrelated steps idle."""
     monkeypatch.setattr(sm, "_periodic_zombie_reconcile", lambda **_kw: None)
-    monkeypatch.setattr(sm, "_run_drive_custody_pass", lambda *_a: None)
+    monkeypatch.setattr(sm, "_sweep_settled_mailboxes", lambda *_a: None)
     monkeypatch.setattr(sm, "_tick_maintenance_child", lambda: None)
     monkeypatch.setattr("supervisor.workspace_preparation.recover_interrupted_preparations", lambda *a, **k: None)
     monkeypatch.setattr("ouroboros.review_operation.retire_dead_review_pointers_softly", lambda *a, **k: None)
@@ -1156,7 +1156,6 @@ def custody_pass(open_generation, monkeypatch):
     monkeypatch.setattr(process_custody, "reap_orphaned_processes", lambda *a, **k: [])
     monkeypatch.setattr(process_scope, "settle_task_scopes", lambda *a, **k: None)
     monkeypatch.setattr(claudexor_exit_facts, "refresh_route_health", lambda: None)
-    monkeypatch.setattr(sm, "_installed_skill_names", lambda: None)
     monkeypatch.setattr(sm, "_reconcile_delegated_runs", lambda *a, **k: None)
     monkeypatch.setattr(sm, "_cursor_refresh_settled_terminals", lambda *a, **k: None)
 
@@ -1275,7 +1274,7 @@ def test_the_review_copies_pass_hands_its_prune_its_generation_token(root, open_
     stops = []
     monkeypatch.setattr(sm, "_startup_live_task_ids", lambda _root, include_pending=False: set())
     monkeypatch.setattr(review_checking_prune, "prune_review_checkouts",
-                        lambda _root, _live, *, views_since, stop: stops.append(stop) or {"rested": True})
+                        lambda _root, _live, *, stop, **_turn: stops.append(stop) or {"rested": True})
     generation = threading.Event()
     _finished_copy_pass(REVIEW_PASS, generation)
     [stop] = stops

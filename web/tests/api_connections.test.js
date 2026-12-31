@@ -1,7 +1,7 @@
 // Several API keys per provider (OUROBOROS_CONNECTIONS): every key the owner adds under Accounts is its own
 // source in each picker, spelled `kind@name::model` by the editor, and a saved choice whose key is turned
-// off or removed stays visible and is never swapped for another key. The Accounts rows render from the same
-// document. Fixtures follow the settings API contract (`_meta.connections`, masked row secrets).
+// off or removed stays visible and is never swapped for another key. A key's page draws its form from the
+// provider cards. Fixtures follow the settings API contract (`_meta.connections`, masked row secrets).
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
@@ -13,18 +13,16 @@ import {
 } from '../modules/route_editor_primitives.js';
 import { modelSourceGroups, sourceChoice, sourceFromChoice } from '../modules/model_roles.js';
 import { adoptConnectionLabels, connectionLabel, routeConnectionId } from '../modules/connection_labels.js';
-import { PROVIDER_CARDS, PROVIDER_SECRET_KEYS, connectionRowHtml, providerSettingsCard } from '../modules/settings_provider_cards.js';
+import { PROVIDER_CARDS, PROVIDER_SECRET_KEYS, connectionFieldsHtml } from '../modules/settings_provider_cards.js';
 import { otherKeyRows } from '../modules/settings_accounts.js';
 import { rowById } from '../modules/settings_rows.js';
 import { isQwenCloudRow } from '../modules/qwencloud_preset.js';
 
-// Setup retains the shared provider cards, each with its keys and forms.
-const renderSettingsPage = () => PROVIDER_CARDS.map(providerSettingsCard).join('');
 import {
-    cacheHintsNote, connectionNameFor, connectionRowFacts, connectionRows, connectionUsage,
+    cacheHintsNote, connectionNameFor, connectionRows, connectionUsage, keyHeads,
 } from '../modules/settings_connections.js';
 import { renderLiveCardMeta } from '../modules/chat_activity.js';
-import { buttonsIn } from './helpers/button_html.js';
+import { overlaid } from './helpers/overlay_page.js';
 
 const { contract } = JSON.parse(readFileSync(new URL('./fixtures/onboarding_bootstrap.json', import.meta.url)));
 const entry = (kind, name, { label = '', enabled = true, configured = true, source = 'settings' } = {}) => ({
@@ -76,6 +74,20 @@ test('the API keys group lists one source per enabled connection that holds its 
     assert.deepEqual(apiConnections({}).filter((connection) => connection.configured), []);
 });
 
+test('Source leads with Hopscotch only for profiled keys, and no two names read alike', () => {
+    const row = { kind: 'openai-compatible', label: 'Hopscotch', base_url: 'https://api.hopscotchlabs.ai/v1', api_key: 'k' };
+    const rows = [{ ...row, name: 'own', profile: 'hopscotch' }, { ...row, name: 'work', label: 'Team', profile: 'hopscotch' },
+        { ...row, name: 'led', label: 'Hopscotch · Team', profile: 'hopscotch' }, { ...row, name: 'manual' }];
+    const draft = { OUROBOROS_CONNECTIONS: rows };
+    for (const doc of [draft, { ...draft, _meta: { connections: rows.map((r) => entry(r.kind, r.name, r)) } }]) {
+        const args = { providers: configuredApiProviders(doc), connections: apiConnections(doc) };
+        for (const groups of [routeChoiceGroups(args), modelSourceGroups(args)]) {
+            assert.deepEqual(apiGroup(groups).filter((item) => item.value).map((item) => item.label),
+                ['Hopscotch', 'Hopscotch · Team', 'Hopscotch · Hopscotch · Team', 'OpenAI-compatible endpoint · Hopscotch']);
+        }
+    }
+});
+
 test('a saved key that cannot send stays selectable, says why, and is never replaced by another key', () => {
     const connections = apiConnections(SETTINGS);
     const providers = configuredApiProviders(SETTINGS);
@@ -92,6 +104,36 @@ test('a saved key that cannot send stays selectable, says why, and is never repl
     assert.equal(sourceChoice('openai-compatible@gigaagent'), 'api:openai-compatible@gigaagent');
     assert.ok(apiGroup(fallback).some((option) => option.value === 'api:openai-compatible@gigaagent' && /\(off\)$/.test(option.label)));
     assert.equal(sourceFromChoice('api:openrouter@claude-credits'), 'openrouter@claude-credits');
+});
+
+test('compact Source choices put the Kimi plan before the intact key name in Agents and Models', () => {
+    const label = 'Research · Pay as you go & Membership (off) · a very long team name';
+    const kind = 'openai-compatible';
+    const rows = [
+        { kind, name: 'personal', label, profile: 'kimi-code', base_url: 'https://api.kimi.ai/coding/v1', api_key: 'k' },
+        { kind, name: 'metered', label, profile: 'kimi-payg', base_url: 'https://api.moonshot.ai/v1', api_key: 'k' },
+        { kind, name: 'plain', label, base_url: 'https://api.moonshot.ai/v1' },
+    ];
+    const ids = rows.map((row) => `${row.kind}@${row.name}`);
+    const expected = [
+        { value: `api:${ids[0]}`, label: `Kimi Membership · ${label}`, authored: true },
+        { value: `api:${ids[1]}`, label: `Kimi Pay as you go · ${label}`, authored: true },
+        { value: `api:${ids[2]}`, label: `OpenAI-compatible endpoint · ${label}`, authored: true },
+    ];
+    const args = (doc) => ({ providers: configuredApiProviders(doc), connections: apiConnections(doc) });
+    const draft = { OUROBOROS_CONNECTIONS: rows };
+    const saved = { ...draft, _meta: { connections: rows.map((row) => entry(row.kind, row.name, row)) } };
+    for (const doc of [draft, saved]) {
+        assert.deepEqual(apiGroup(routeChoiceGroups(args(doc))).slice(0, -1), expected);
+        assert.deepEqual(apiGroup(modelSourceGroups(args(doc))).slice(0, -1), expected);
+        assert.equal(apiProviderLabel(ids[0], {}, args(doc).connections), `OpenAI-compatible endpoint · ${label} · membership key`);
+        assert.equal(apiProviderLabel(ids[1], {}, args(doc).connections), `OpenAI-compatible endpoint · ${label} · pay as you go`);
+    }
+    const off = args({ ...saved, OUROBOROS_CONNECTIONS: [rows[0], { ...rows[1], enabled: false }, rows[2]] });
+    assert.ok(!apiGroup(routeChoiceGroups(off)).some((option) => option.value === expected[1].value));
+    const held = { value: expected[1].value, label: `${expected[1].label} (off)` };
+    assert.deepEqual(apiGroup(routeChoiceGroups({ ...off, currentChoice: held.value })).find((option) => option.value === held.value), held);
+    assert.deepEqual(apiGroup(modelSourceGroups({ ...off, current: ids[1] })).find((option) => option.value === held.value), held);
 });
 
 test('an added key round-trips through the editor-authored spelling `kind@name::model`', () => {
@@ -180,11 +222,9 @@ test("a route names its key in the owner's words: the chip, and the task card's 
     }
 });
 
-test('setup renders one card per provider with its Default row, and an added row with its own fields', () => {
-    const html = renderSettingsPage();
-    assert.equal([...html.matchAll(/data-connection-add="([^"]+)"/g)].length, PROVIDER_CARDS.length);
-    assert.equal([...html.matchAll(/data-connection-row data-kind="[^"]+" data-builtin="1"/g)].length, PROVIDER_CARDS.length);
-    // The built-in key keeps its flat setting, with one input per key on the whole page.
+test('each provider key has one input, on its own page, and an added key\'s form carries its stored fields', () => {
+    const html = PROVIDER_CARDS.map((card) => connectionFieldsHtml(card)).join('');
+    // The built-in key keeps its flat setting, with one input per key.
     for (const field of contract.providerFields.filter((field) => field.inputType === 'password')) {
         assert.equal(html.split(`data-secret-setting="${field.settingKey}"`).length - 1, 1, field.settingKey);
     }
@@ -200,54 +240,34 @@ test('setup renders one card per provider with its Default row, and an added row
     assert.deepEqual([rowById('OUROBOROS_NETWORK_PASSWORD').page, rowById('OUROBOROS_SERVER_HOST').page], ['computer', 'computer']);
 
     const compatible = PROVIDER_CARDS.find((card) => card.kind === 'openai-compatible');
-    const row = connectionRowHtml(compatible, { uid: 'compatible-7', name: 'gigaagent', label: 'GigaAgent', enabled: false,
+    const form = connectionFieldsHtml(compatible, { uid: 'compatible-7', name: 'gigaagent', label: 'GigaAgent',
         values: { base_url: 'https://gigaagent.example.com/v1', api_key: 'ga-live-...' } });
-    assert.match(row, /data-uid="compatible-7" data-name="gigaagent" data-enabled="0"/);
-    assert.match(row, /<strong data-connection-title data-i18n-skip>GigaAgent<\/strong>/);
-    assert.match(row, /data-connection-label value="GigaAgent"/);
+    assert.match(form, /data-connection-label value="GigaAgent"/);
     // A row secret arrives masked and is kept as shown; it is no flat setting.
-    assert.match(row, /data-connection-field="api_key"[^>]*value="ga-live-\.\.\." data-applied-value="ga-live-\.\.\."[^>]*class="secret-input ui-control" type="password"/);
-    assert.match(row, /data-connection-field="base_url"[^>]*value="https:\/\/gigaagent\.example\.com\/v1"/);
-    assert.doesNotMatch(row, /data-secret-setting/);
-    assert.match(row, />Enable<\/button>/);
+    assert.match(form, /data-connection-field="api_key"[^>]*value="ga-live-\.\.\." data-applied-value="ga-live-\.\.\."[^>]*class="secret-input ui-control" type="password"/);
+    assert.match(form, /data-connection-field="base_url"[^>]*value="https:\/\/gigaagent\.example\.com\/v1"/);
+    assert.doesNotMatch(form, /data-secret-setting/);
     // Every field's accessible name says whose key it is.
-    assert.match(row, /aria-label="OpenAI Compatible GigaAgent API key"/);
-    const draft = connectionRowHtml(PROVIDER_CARDS[0], { uid: 'openrouter-8', draft: true });
-    assert.match(draft, /data-draft="1"/);
-    assert.match(draft, />New OpenRouter key</);
-    assert.match(draft, /placeholder="e\.g\. Claude credits"/);
+    assert.match(form, /aria-label="OpenAI Compatible GigaAgent API key"/);
+    assert.match(connectionFieldsHtml(PROVIDER_CARDS[0], { uid: 'openrouter-8', draft: true }), /placeholder="e\.g\. Claude credits"/);
     // Values are escaped where they are written.
-    assert.match(connectionRowHtml(PROVIDER_CARDS[0], { uid: 'x', label: '<b>"x"</b>' }), /value="&lt;b&gt;&quot;x&quot;&lt;\/b&gt;"/);
-    // Remove wears the danger tone every Remove of a saved thing wears (DESIGN principle 4); Test and Disable stay neutral.
-    for (const html of [row, draft, connectionRowHtml(PROVIDER_CARDS[0])]) {
-        assert.deepEqual(buttonsIn(html, 'data-connection-remove').map(({ tone, words }) => [tone, words]), [['btn-danger', 'Remove']]);
-        assert.deepEqual(['data-connection-test', 'data-connection-toggle'].map((act) => buttonsIn(html, act)[0]?.tone), ['btn-default', 'btn-default']);
-    }
+    assert.match(connectionFieldsHtml(PROVIDER_CARDS[0], { uid: 'x', label: '<b>"x"</b>' }), /value="&lt;b&gt;&quot;x&quot;&lt;\/b&gt;"/);
 });
 
-test('a row says what is true of its key now: status, use, and who provides it', () => {
-    assert.deepEqual(connectionRowFacts({ enabled: true, configured: true, source: 'settings', usedBy: ['Main', 'Fallback 2'] }),
-        { tone: 'ok', label: 'Ready', meta: 'Enabled · used by Main, Fallback 2' });
-    assert.deepEqual(connectionRowFacts({ enabled: true, configured: true, source: 'environment' }),
-        { tone: 'ok', label: 'Ready', meta: 'Provided by environment · not used by any role' });
-    assert.deepEqual(connectionRowFacts({ enabled: false, configured: true, usedBy: ['Fallback 2'] }),
-        { tone: 'neutral', label: 'Disabled', meta: 'Named by Fallback 2 · nothing is sent through it' });
-    assert.deepEqual(connectionRowFacts({ enabled: false }),
-        { tone: 'neutral', label: 'Disabled', meta: 'Not used by any role · nothing is sent through it' });
-    assert.deepEqual(connectionRowFacts({ enabled: true, configured: false, usedBy: ['Light'] }),
-        { tone: 'neutral', label: 'No key', meta: 'Used by Light' });
-    assert.deepEqual(connectionRowFacts({ draft: true, usedBy: ['Main'] }), { tone: 'neutral', label: 'Not saved', meta: '' });
-    // A built-in compatible row served by the legacy pair names that address and where it is edited.
-    const legacyAddress = 'http://127.0.0.1:8080/v1';
-    assert.deepEqual(connectionRowFacts({ configured: true, usedBy: ['Main'], legacyAddress }), { tone: 'ok', label: 'Ready',
-        meta: 'Legacy OpenAI Base URL http://127.0.0.1:8080/v1 with the OpenAI API key · change the address in Settings → Accounts and keys · used by Main' });
-    assert.deepEqual(connectionRowFacts({ configured: false, usedBy: ['Main'], legacyAddress }), { tone: 'neutral', label: 'No key',
-        meta: 'Legacy OpenAI Base URL http://127.0.0.1:8080/v1 with the OpenAI API key · change the address in Settings → Accounts and keys · used by Main' });
-    assert.equal(connectionRowFacts({ configured: true, source: 'environment', legacyAddress }).meta,
-        'Provided by environment · not used by any role');
-    assert.equal(connectionRowFacts({ enabled: false, legacyAddress }).label, 'Disabled');
-    assert.equal(connectionRowFacts({ draft: true, legacyAddress }).meta, '', 'an edited row says nothing it cannot vouch for');
+test('a key\'s own label and an unknown stored word are never asked of the translator; the field\'s name and the sentence are', () => {
+    const openai = PROVIDER_CARDS.find((card) => card.kind === 'openai');
+    const added = (row) => connectionFieldsHtml(openai, row, { choices: true });
+    const { page, asked } = overlaid(() => added({ uid: 'a', name: 'quill', label: 'Quill', values: { api_surface: 'quill-api' } })
+        + added({ uid: 'b', name: 'settings', label: 'Settings' }) + connectionFieldsHtml(openai));
+    assert.deepEqual(asked.filter((key) => /quill/i.test(key)), []);
+    const names = (field) => page.querySelectorAll(`[data-connection-field="${field}"]`).map((node) => node.getAttribute('aria-label'));
+    assert.deepEqual(names('api_key'), ['OpenAI Quill API key', 'OpenAI Settings API key', 'OpenAI API key']);
+    assert.deepEqual(page.querySelectorAll('.ui-segment-group').map((node) => node.getAttribute('aria-label')), ['OpenAI Quill API', 'OpenAI Settings API']);
+    assert.match(page.querySelector('[data-connection-choice-note]').textContent, /^Saved value “quill-api” is none of these\. Choose one\.$/);
+    for (const key of ['API key', 'API', 'OpenAI API key', 'Saved value “{value}” is none of these. Choose one.']) assert.ok(asked.includes(key), `${key} is asked for`);
+});
 
+test('which roles and agents name a key, and a learned refusal of cache hints', () => {
     const usage = connectionUsage({ ...SETTINGS, OUROBOROS_SUBAGENTS: { items: [
         { route: { kind: 'api_model', target_id: 'openrouter@claude-credits::openai/gpt-6' } },
         { route: { kind: 'agent_session', target_id: 'codex=gpt-6' } },
@@ -265,6 +285,26 @@ test('a row says what is true of its key now: status, use, and who provides it',
     assert.match(cacheHintsNote({ cache_hints: { refused: true, learned_at: '2026-10-20T10:00:00Z' } }),
         /^Cache hints: refused by this server since /);
     assert.equal(cacheHintsNote({ cache_hints: { refused: false } }), '');
+});
+
+test('Accounts names a saved Second check using its API key, and skips the local spelling', (t) => {
+    t.after(() => adoptConnectionLabels([]));
+    const id = 'openai-compatible@local-vllm';
+    const meta = (model) => keyHeads({ ...SETTINGS, OUROBOROS_MODEL_SAFETY_RECHECK: model })
+        .keys.find((key) => key.id === id).meta;
+    assert.equal(meta(`${id}::checker`), 'Second check');
+    assert.equal(meta(`${id}::checker (local)`), 'No role uses it');
+    assert.equal(meta(''), 'No role uses it');
+});
+
+test('the model of a key\'s last test stands in its head and is never asked of the translator', (t) => {
+    t.after(() => adoptConnectionLabels([]));
+    const id = 'openai-compatible@local-vllm';
+    const settings = { ...SETTINGS, _meta: { connections: CONNECTIONS.map((row) => ({ ...row, edit_revision: `r-${row.id}` })) } };
+    const tests = new Map([[id, { text: 'Works', tone: 'ok', revision: `r-${id}`, model: 'quill/glm-9' }]]);
+    const { page, asked } = overlaid(() => `<p>${keyHeads(settings, { tests }).keys.find((key) => key.id === id).meta}</p>`);
+    assert.match(page.textContent, /^Last Test model: quill\/glm-9 · /);
+    assert.deepEqual([asked.includes('Last Test model: {model}'), asked.filter((key) => /quill/.test(key))], [true, []]);
 });
 
 test('a new key takes a stored name from its label once; the setting reads safely', () => {
@@ -346,6 +386,19 @@ test('a QwenCloud key keeps the direct profile beside it and is a compatible pro
     assert.equal(profile([deepseek, { ...manual, kind: ' openai-compatible ' }]), 'deepseek', 'an old generic draft row reads as before');
 });
 
+// The table the server reads too (tests/test_hopscotch_connection.py): setup and the server judge a profiled key alike.
+for (const { case: name, rows, configured, profile } of JSON.parse(readFileSync(new URL('./fixtures/profiled_keys.json', import.meta.url)))) {
+    test(`which keys serve and what they propose: ${name}`, () => {
+        const doc = { OUROBOROS_CONNECTIONS: rows };
+        assert.deepEqual(configuredApiProviders(doc).map((entry) => entry.id.split('@')[1]).filter(Boolean).sort(), configured);
+        assert.equal(setupProviderProfile(doc), profile);
+        // Every reader finds a profiled key's row by the kind and name of its id, blanks or not (its page, its switch, setup).
+        for (const { id, kind, name: own } of apiConnections(doc).filter((key) => key.profile)) {
+            assert.equal(connectionRows(rows).filter((row) => row.kind === kind && row.name === own).length, 1, id);
+        }
+    });
+}
+
 // A subscription Main, this computer's or a named engine's, proposes no paid service role (server_runtime.
 // subscription_slot_defaults): Light keeps only a Light on Main's own source, Fallback the local lane's one label.
 test('Kimi Code readiness and subscription defaults require the exact draft connection', () => {
@@ -367,6 +420,24 @@ test('Kimi Code readiness and subscription defaults require the exact draft conn
     assert.equal(subscriptionSlotDefaults(main, 'openai-compatible@readable-name::light', options).light, 'openai-compatible@readable-name::light', 'a Light on the key itself stays');
     assert.equal(subscriptionSlotDefaults(main, '', { ...options, localFallback: true }).fallback, `${main} (local)`);
     assert.equal(subscriptionSlotDefaults(main.replace('readable-name', 'kimi-code'), '', options), null);
+});
+
+// A Kimi key's label ends with what pays, in the server's list and in a draft alike, whatever the key is called; its
+// effort rules ride only with the setup contract's table (kimi_code.effort_contract).
+test('a Kimi key names what pays in its label and carries effort rules only from the setup contract', () => {
+    const rows = [{ kind: 'openai-compatible', name: 'personal', label: 'Personal', profile: 'kimi-code', base_url: 'https://api.kimi.ai/coding/v1', api_key: 'k' },
+        { kind: 'openai-compatible', name: 'metered', label: 'Team', profile: 'kimi-payg', base_url: 'https://api.moonshot.ai/v1', api_key: 'k' },
+        { kind: 'openai-compatible', name: 'plain', label: 'Plain', base_url: 'https://compatible.example/v1' }];
+    const kimiEffort = { tiers: { low: 'low', high: 'high', max: 'max' }, profiles: { 'kimi-code': { adjustable: ['k3'], fixed: [], default: 'adjustable' } } };
+    const listed = { OUROBOROS_CONNECTIONS: rows, _meta: { connections: rows.map((row) => ({ id: `${row.kind}@${row.name}`, kind: row.kind,
+        name: row.name, configured: true, display: `OpenAI Compatible · ${row.label}` })) } };
+    for (const doc of [listed, { OUROBOROS_CONNECTIONS: rows }]) {
+        const keys = apiConnections(doc, { 'openai-compatible': { kimiEffort } }).filter((key) => key.name);
+        assert.deepEqual(keys.map((key) => [key.profile, key.label.split(' · ').slice(1).join(' · '), key.effort]), [
+            ['kimi-code', 'Personal · membership key', { ...kimiEffort.profiles['kimi-code'], tiers: kimiEffort.tiers }],
+            ['kimi-payg', 'Team · pay as you go', undefined], [undefined, 'Plain', undefined]]);
+        assert.equal(apiConnections(doc).find((key) => key.name === 'personal').effort, undefined, 'no table, no rules');
+    }
 });
 
 test('a subscription Main leaves Light and Fallback off any key', () => {

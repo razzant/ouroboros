@@ -1,4 +1,4 @@
-"""Gateway route collection.
+"""Builds the one table of /api/* routes and /ws; a handler missing here cannot be reached.
 
 This module is the Starlette route single source of truth for the browser
 boundary. Domain handlers live in sibling gateway modules; a few legacy
@@ -100,14 +100,14 @@ def _room_reading_routes(data_dir: pathlib.Path) -> list[BaseRoute]:
 def _setup_routes() -> list[BaseRoute]:
     """What the setup wizard asks before and at its Finish: the preview of its draft and the draft's own model
     catalog (neither saves), a connection card's token check (writes nothing), the one atomic owner-scoped completion
-    (D-8: it replaced the wizard's old POST /api/settings + POST /api/owner/runtime-mode pair) and the read-back of
-    one completion attempt."""
+    (D-8: it replaced the wizard's old POST /api/settings + POST /api/owner/runtime-mode pair), the read-back of
+    one completion attempt and the restart a first setup offers."""
     from ouroboros.gateway.onboarding import (
         api_onboarding_complete,
         api_onboarding_model_catalog,
         api_onboarding_subagents_preview,
     )
-    from ouroboros.gateway.onboarding_host import api_onboarding_attempt
+    from ouroboros.gateway.onboarding_host import api_onboarding_attempt, api_onboarding_restart
     from ouroboros.onboarding_connections import api_connection_identity, guard_completion
 
     return [
@@ -117,6 +117,7 @@ def _setup_routes() -> list[BaseRoute]:
         # A connection card's code names an account's owner: never from the Telegram Mini App (onboarding_connections).
         Route("/api/onboarding/complete", endpoint=guard_completion(api_onboarding_complete), methods=["POST"]),
         Route("/api/onboarding/complete", endpoint=api_onboarding_attempt, methods=["GET"]),
+        Route("/api/onboarding/restart", endpoint=api_onboarding_restart, methods=["POST", "DELETE"]),
     ]
 
 
@@ -210,36 +211,23 @@ def collect_routes(
         api_update_preflight,
         api_update_status,
     )
-    from ouroboros.gateway.projects import (
-        api_fs_dirs,
-        api_project_delete,
-        api_project_folder,
-        api_project_from_task,
-        api_project_update,
-        api_projects_create,
-        api_projects_list,
-    )
+    from ouroboros.gateway import projects
     from ouroboros.gateway.state import api_consciousness, api_contract, api_health, api_state
     from ouroboros.gateway.skill_publish import skill_publish_routes
     from ouroboros.gateway.task_reviews import task_review_routes
     from ouroboros.gateway.task_model import api_task_model
+    from ouroboros.gateway.window_preview import api_task_window_preview
     from ouroboros.gateway.tasks import (
-        api_task_artifact,
-        api_task_cancel,
-    api_task_hurry, owner_tree_control_routes,
-        api_task_resume,
-        api_task_events,
-        api_task_get,
-        api_tasks_create,
-        api_tasks_list,
+        api_task_artifact, api_task_cancel, api_task_hurry, api_task_resume,
+        api_task_events, api_task_get, api_tasks_create, api_tasks_list,
+        owner_tree_control_routes,
     )
     from ouroboros.gateway import desktop_autostart as desktop_host
-    from ouroboros.gateway.onboarding_host import api_onboarding_bootstrap, onboarding_page
+    from ouroboros.gateway.onboarding_host import api_onboarding, api_onboarding_bootstrap, onboarding_page
     from ouroboros.gateway.owner_effort import owner_composer_routes
     from ouroboros.gateway.safety_settings import api_owner_safety_rules, api_owner_safety_model, api_owner_safety_mode
     from ouroboros.gateway.settings import (
         api_acknowledge_capability,
-        api_onboarding,
         api_owner_auto_grant,
         api_owner_runtime_mode,
         api_settings_get,
@@ -254,7 +242,6 @@ def collect_routes(
     settings_handlers = settings_handlers or {}
     settings_get = settings_handlers.get("api_settings_get", api_settings_get)
     settings_post = settings_handlers.get("api_settings_post", api_settings_post)
-    onboarding = settings_handlers.get("api_onboarding", api_onboarding)
 
     routes: list[BaseRoute] = [
         *call_routes(),
@@ -306,7 +293,7 @@ def collect_routes(
         # The onboarding wizard PAGE (one host for desktop/browser/overlay); the
         # /api/onboarding sibling below stays the readiness probe + legacy body.
         Route("/onboarding", endpoint=onboarding_page, methods=["GET"]),
-        Route("/api/onboarding", endpoint=onboarding),
+        Route("/api/onboarding", endpoint=api_onboarding),
         # The same wizard bootstrap as JSON, for a client that renders its own setup.
         Route("/api/onboarding/bootstrap", endpoint=api_onboarding_bootstrap, methods=["GET"]),
         *_setup_routes(),
@@ -327,16 +314,19 @@ def collect_routes(
         Route("/api/owner/safety-model", endpoint=api_owner_safety_model, methods=["POST"]),
         Route("/api/owner/capability-ack", endpoint=api_acknowledge_capability, methods=["POST"]),
         Route("/api/model-catalog", endpoint=api_model_catalog),
-        Route("/api/projects", endpoint=api_projects_list, methods=["GET"]),
-        Route("/api/projects", endpoint=api_projects_create, methods=["POST"]),
-        Route("/api/projects/from-task", endpoint=api_project_from_task, methods=["POST"]),
-        Route("/api/projects/{project_id}/update", endpoint=api_project_update, methods=["POST"]),
-        Route("/api/projects/{project_id}/delete", endpoint=api_project_delete, methods=["POST"]),
-        Route("/api/projects/{project_id}/folder", endpoint=api_project_folder, methods=["GET", "POST"]),
-        Route("/api/fs/dirs", endpoint=api_fs_dirs, methods=["GET"]),
+        Route("/api/projects", endpoint=projects.api_projects_list, methods=["GET"]),
+        Route("/api/projects", endpoint=projects.api_projects_create, methods=["POST"]),
+        Route("/api/projects/page", endpoint=projects.api_projects_page, methods=["POST"]),
+        Route("/api/projects/resolve-folder", endpoint=projects.api_projects_resolve_folder, methods=["POST"]),
+        Route("/api/projects/from-task", endpoint=projects.api_project_from_task, methods=["POST"]),
+        Route("/api/projects/{project_id}/update", endpoint=projects.api_project_update, methods=["POST"]),
+        Route("/api/projects/{project_id}/delete", endpoint=projects.api_project_delete, methods=["POST"]),
+        Route("/api/projects/{project_id}/folder", endpoint=projects.api_project_folder, methods=["GET", "POST"]),
+        Route("/api/fs/dirs", endpoint=projects.api_fs_dirs, methods=["GET"]),
         Route("/api/tasks", endpoint=api_tasks_create, methods=["POST"]),
         Route("/api/tasks", endpoint=api_tasks_list, methods=["GET"]),
         Route("/api/tasks/{task_id}/artifacts/{name}", endpoint=api_task_artifact, methods=["GET"]),
+        Route("/api/tasks/{task_id}/window-preview", endpoint=api_task_window_preview, methods=["GET", "POST"]),
         Route("/api/tasks/{task_id}", endpoint=api_task_get, methods=["GET"]),
         Route("/api/tasks/{task_id}/events", endpoint=api_task_events, methods=["GET", "POST"]),
         Route("/api/tasks/{task_id}/cancel", endpoint=api_task_cancel, methods=["POST"]),

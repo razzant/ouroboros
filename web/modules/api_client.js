@@ -1,11 +1,7 @@
-import './api_types.js';
 import { nextRevisionOrder } from './chat_timeline_order.js';
 import { clearChatPreviews, documentScope, provenScope } from './chat_preview.js';
 
-/**
- * Single browser-side gateway client. Keep backend calls here so UI modules
- * depend on named boundary helpers rather than raw transport details.
- */
+/** The browser's gateway client. Keep transport here and give UI modules named helpers. */
 export async function apiFetch(url, init = {}) {
     return fetch(url, init);
 }
@@ -164,13 +160,23 @@ export async function fetchJson(url, init = {}, options = {}) {
     return data;
 }
 
+/** One request about a switch of the desktop app, within the request lifetime: `enabled` sets it, without one it is read.
+ *  Only a body that names the switch's `state` answers it; any other is `unreadable`, as in `fetchJson`. */
+const desktopSwitch = (url, { signal = null, enabled } = {}) => withinRequestLifetime(async (transport) => {
+    const init = enabled === undefined ? { cache: 'no-store' }
+        : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled }) };
+    const answer = await fetchJson(url, { ...init, signal: transport }, { requireBody: true });
+    if (typeof answer?.state !== 'string') throw Object.assign(new Error(''), { unreadable: true });
+    return answer;
+}, { signal });
+
 /** What the app's own pages declare on a settings write (CLIENT_CONTRACT "Declared settings origin"): the server
  *  records it and posts no Main row for the owner's own Save. Never a default of the shared fetch helpers. */
 export const APP_SETTINGS_ORIGIN = Object.freeze({ 'X-Ouroboros-Surface': 'app', 'X-Ouroboros-Actor': 'owner' });
 
 export function jsonPost(url, payload = {}, options = {}) {
     return fetchJson(url, {
-        method: 'POST',
+        method: 'POST', ...(options.keepalive && { keepalive: true }),  // a request that outlives its page
         headers: { 'Content-Type': 'application/json', ...options.headers },
         body: JSON.stringify(payload),
     }, options);
@@ -449,15 +455,15 @@ export async function fetchTaskDetail(taskId) {
 }
 
 /**
- * Strict task-detail read for consumers that must tell a genuinely absent
- * record (404 → null) apart from a failed read (rejects). The lenient
- * fetchTaskDetail above keeps its every-failure→null contract for reconcile
- * flows that treat all misses alike.
+ * Strict task-detail read: a genuinely absent record (404) is null and a failed read rejects, where the lenient
+ * fetchTaskDetail above answers every failure with null for the reconcile flows that treat all misses alike.
+ * `quizId` asks for that one question alone, with its room and wait.
  * @param {string} taskId
  * @returns {Promise<Object|null>} — Python contract: `ouroboros/gateway/contracts.py::TaskDetailResponse`.
  */
-export async function fetchTaskDetailStrict(taskId, { signal } = {}) {
-    const resp = await apiFetch(`/api/tasks/${encodeURIComponent(taskId)}`, signal ? { signal } : {});
+export async function fetchTaskDetailStrict(taskId, { signal, quizId } = {}) {
+    const url = `/api/tasks/${encodeURIComponent(taskId)}`;
+    const resp = await apiFetch(quizId ? `${url}?quiz_id=${encodeURIComponent(quizId)}` : url, signal ? { signal } : {});
     if (resp && typeof resp.json === 'function') {
         if (resp.ok !== false) return resp.json();
         if (resp.status === 404) return null;
@@ -547,10 +553,10 @@ export const skillSourcesApi = {
      * @param {'replace'|'keep'|'merge'} mode
      * @returns {Promise<Object>} — Python contract: `ouroboros/gateway/skill_source_contracts.py::SkillUpdateResponse`.
      */
-    updateSkill: (name, mode, digest, localDigest = '', { skipReview = false } = {}) => jsonPost(`/api/skills/${encodeURIComponent(name)}/update`,
-        { mode, digest, ...(localDigest ? { local_digest: localDigest } : {}), ...(skipReview ? { skip_review: true } : {}) }, STRICT),
+    updateSkill: (name, mode, digest, localDigest = '', { skipReview = false, author = '', version = '' } = {}) => jsonPost(`/api/skills/${encodeURIComponent(name)}/update`,
+        { mode, digest, ...(localDigest ? { local_digest: localDigest } : {}), ...(skipReview ? { skip_review: true } : {}), ...(author ? { author } : {}), ...(version ? { version } : {}) }, STRICT),
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/skill_source_contracts.py::SkillUninstallResponse`. */
-    uninstallSkill: (name) => jsonPost(`/api/skills/${encodeURIComponent(name)}/uninstall`, {}, STRICT),
+    uninstallSkill: (name, shown = '') => jsonPost(`/api/skills/${encodeURIComponent(name)}/uninstall`, shown ? { expected_content_hash: shown } : {}, { ...STRICT, keepalive: true }),
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/skill_source_contracts.py::StarterSkillsResponse`. */
     starterSkills: () => fetchJson('/api/onboarding/starter-skills', { cache: 'no-store' }),
 };
@@ -675,7 +681,8 @@ export const apiClient = {
     /** Live skill contributions (CLIENT_CONTRACT §11). @returns {Promise<Object>} — Python contract: `ouroboros/gateway/contributions.py::UiContributionsResponse`. */
     uiContributions: (init = {}) => fetchJson('/api/ui/contributions', { cache: 'no-store', ...init }),
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/ui_i18n_contracts.py::UiI18nResponse`. */
-    uiI18n: () => fetchJson('/api/ui/i18n', { cache: 'no-store' }),
+    // `last`: the tag this window last showed, for a start that cannot read the settings which hold the choice.
+    uiI18n: (last = '') => fetchJson('/api/ui/i18n', { cache: 'no-store', ...(last ? { headers: { 'X-Ouroboros-Language': last } } : {}) }, { requireBody: true }),
     /** @param {string|Object} payload — Python contract: `ouroboros/gateway/ui_i18n_contracts.py::UiI18nLanguageRequest`. */
     saveUiLanguage: (payload) => jsonPost('/api/ui/i18n/language', typeof payload === 'string' ? { language: payload } : payload),
     /** @param {Object} payload — Python contract: `ouroboros/gateway/ui_i18n_contracts.py::UiI18nMissingRequest`. */
@@ -688,13 +695,13 @@ export const apiClient = {
     exportI18nUrl: (language = '') => `/api/ui/i18n/export${language ? `?language=${encodeURIComponent(language)}` : ''}`,
     regenerateI18n: (payload = {}) => jsonPost('/api/ui/i18n/regenerate', payload),
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/contracts.py::DesktopAutostartResponse`. */
-    desktopAutostart: (init = {}) => fetchJson('/api/desktop/autostart', { cache: 'no-store', ...init }),
+    desktopAutostart: (init = {}) => desktopSwitch('/api/desktop/autostart', init),
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/contracts.py::DesktopAutostartResponse`. */
-    setDesktopAutostart: (enabled) => jsonPost('/api/desktop/autostart', { enabled: Boolean(enabled) }),
+    setDesktopAutostart: (enabled) => desktopSwitch('/api/desktop/autostart', { enabled: Boolean(enabled) }),
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/contracts.py::DesktopAutostartResponse`. */
-    desktopBackground: () => fetchJson('/api/desktop/background', { cache: 'no-store' }),
+    desktopBackground: () => desktopSwitch('/api/desktop/background'),
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/contracts.py::DesktopAutostartResponse`. */
-    setDesktopBackground: (enabled) => jsonPost('/api/desktop/background', { enabled: Boolean(enabled) }),
+    setDesktopBackground: (enabled) => desktopSwitch('/api/desktop/background', { enabled: Boolean(enabled) }),
     /** Windows hosting readiness on Settings → Host computer; `{supported: false}` off Windows. */
     windowsHostingStatus: (init = {}) => fetchJson('/api/windows-hosting/status', { cache: 'no-store', ...init }),
     /** Changes name `approval`: the preview (`windowsHostingPreview`, passive) the owner approved (desktop app on that PC, or a passkey). */
@@ -720,17 +727,6 @@ export const apiClient = {
         throw new Error('Unrecognized settings save reply.');
     }),
     /**
-     * Finish first-run onboarding in ONE atomic owner-scoped save (D-8):
-     * settings + runtime mode + safety default + the completion fact land
-     * together, or nothing does. The install-time agent preset and its marker
-     * ride the same write only when the response says `preset.applied` —
-     * `not_requested`, `skipped_by_owner` and `not_install_time` are ordinary
-     * successes that persist no preset.
-     * @param {Object} payload — Python contract: `ouroboros/gateway/contracts.py::OnboardingCompleteRequest`.
-     * @returns {Promise<Object>} — Python contract: `ouroboros/gateway/contracts.py::OnboardingCompleteResponse`.
-     */
-    completeOnboarding: (payload) => jsonPost('/api/onboarding/complete', payload),
-    /**
      * @param {Object} payload — Python contract: `ouroboros/gateway/contracts.py::OnboardingCompleteRequest`.
      * @returns {Promise<Object>} — Python contract: `ouroboros/gateway/contracts.py::OnboardingSubagentsPreviewResponse`.
      */
@@ -750,19 +746,16 @@ export const apiClient = {
      * @param {Object} choice — Python contract: `ouroboros/gateway/work_contracts.py::OwnerChatProcessingRequest`.
      * @returns {Promise<Object>} — Python contract: `ouroboros/gateway/work_contracts.py::OwnerChatProcessingResponse`. */
     ownerChatProcessing: (choice) => jsonPost('/api/owner/chat-processing', choice, { headers: APP_SETTINGS_ORIGIN }),
-    /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/contracts.py::OwnerSafetyModeResponse`. */
-    ownerSafetyMode: (mode) => jsonPost('/api/owner/safety-mode', { mode }),
     /** A log's newest rows; `view` 'compact' bounds each row and keeps its `ts` and `type` (ouroboros/gateway/logs.py). */
     logsTail: (name, limit = 2000, view = '') => fetchJson(`/api/logs/${encodeURIComponent(name)}?limit=${encodeURIComponent(limit)}${view ? `&view=${encodeURIComponent(view)}` : ''}`, { cache: 'no-store' }),
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/model_route_contracts.py::ResponseLimitAckResponse`. */
     ownerCapabilityAck: (payload) => jsonPost('/api/owner/capability-ack', payload),
-    /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/management_contracts.py::OpenAICompatibleModelsResponse`. */
-    openAICompatibleModels: (payload) => jsonPost('/api/openai-compatible/models', payload),
     /**
      * @param {Object} payload — Python contract: `ouroboros/gateway/contracts.py::ProviderTestRequest`.
      * @returns {Promise<Object>} — Python contract: `ouroboros/gateway/contracts.py::ProviderTestResponse`.
      */
-    providerTest: (payload) => jsonPost('/api/providers/test', payload),
+    providerTest: (payload, { signal } = {}) => fetchJson('/api/providers/test',
+        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal }),
     /** Saved remote engines with this installation's last observation of each; no host contact, no token. `runs`: the
      *  run ids a room's cards show, each answered by id with where its recorded run runs and its own session. */
     engineConnections: ({ runs = [], signal = null } = {}) => fetchJson(`/api/engine-connections${runs.length
@@ -820,12 +813,14 @@ export const apiClient = {
         items, ...(expectedContentHash ? { expected_content_hash: expectedContentHash } : {}),
         ...(enableAfterGrant ? { enable_after_grant: true } : {}),
     }, { headers: { Prefer: 'respond-async' } }),
-    /** Every active and deleting Project, uncapped (the sidebar reads it only when asked to look beyond its feed).
+    /** Every active and deleting Project (Costs, Show all and older servers).
      *  @returns {Promise<Object>} — Python contract: `ouroboros/gateway/client_contracts.py::ProjectListResponse`. */
     projectList: ({ signal } = {}) => fetchJson('/api/projects?all=1', { cache: 'no-store', signal }),
-    /** One room's spend on each day of the last `days` (7 or 30): `selector` is `project:<id>`, `main` or `unassigned`. The
-     *  breakdown's `view=project_days` answers that view alone (its rows and span total, or a typed refusal), never
-     *  reading the page's totals again for it.
+    /** ProjectPageRequest → ProjectPageResponse. Refuse redirects so only this endpoint can signal an older server. */
+    projectPage: (request, { signal } = {}) => fetchJson('/api/projects/page', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request), signal, redirect: 'error',
+    }, { requireBody: true }),
+    /** Daily spend and span total for project:<id>, main or unassigned (7 or 30 days), independent of page totals.
      *  @returns {Promise<Object>} — Python contract: `ouroboros/gateway/management_contracts.py::CostProjectDaysResponse`. */
     costProjectDays: (selector, days, { signal } = {}) => fetchJson(`/api/cost-breakdown?${new URLSearchParams({
         view: 'project_days', project_days: selector, days: String(days) })}`, { cache: 'no-store', signal }),
@@ -966,6 +961,11 @@ export const apiClient = {
         expected_base_sha: String(plan.base_sha || ''),
         expected_target_sha: String(plan.target_sha || ''),
         ...(confirmRecovery ? { confirm_recovery: true } : {}),
+    }, { requireBody: true, rejectOkFalse: true }).then(body => {
+        if (body?.status === 'manual' && strategy === 'manual') return body;
+        if (body?.status === 'restart_required' || (body?.status === 'ok' && body.restarting === true)) return body;
+        if (body?.status === 'assisted_started' && strategy !== 'replace') return body;
+        throw Object.assign(new Error('No usable update outcome in the response'), { unreadable: true });
     }),
 };
 

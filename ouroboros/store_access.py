@@ -1,4 +1,4 @@
-"""Context-local acquisition policy shared by the current store and its callers."""
+"""Context-local acquisition policy shared by the stores and their callers."""
 from __future__ import annotations
 
 import contextlib
@@ -8,6 +8,7 @@ import time
 _WAIT_BUDGET = contextvars.ContextVar("current_store_wait_budget", default=None)
 _ADMISSION_NO_WAIT = contextvars.ContextVar("current_store_admission_no_wait", default=False)
 _PUBLISHED_ONLY = contextvars.ContextVar("current_store_published_only", default=False)
+_PUBLISHED_DIALOGUE = contextvars.ContextVar("published_dialogue_only", default=False)
 _PUBLISHED_USAGE_ONLY = contextvars.ContextVar("published_usage_only", default=False)
 _SHARED_DEADLINE = contextvars.ContextVar("current_store_wait_deadline", default=None)
 
@@ -77,6 +78,16 @@ def published_transactions():
         yield
     finally:
         _PUBLISHED_ONLY.reset(token)
+
+
+@contextlib.contextmanager
+def published_dialogue_reads():
+    """Keep nested reads of a display publication from starting dialogue cutover."""
+    token = _PUBLISHED_DIALOGUE.set(True)
+    try:
+        yield
+    finally:
+        _PUBLISHED_DIALOGUE.reset(token)
 
 
 def published_usage_reads():

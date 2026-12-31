@@ -17,87 +17,9 @@ from ouroboros import delegate_engine_claims as claims, delegate_invocation as i
 from ouroboros.gateways.claudexor import ClaudexorUnavailable
 from ouroboros.gateways import claudexor_start_claims as wire
 from tests import _delegated_transport_shared as transport
+from tests._claim_engine_shared import BASE, CLAIM_ID, NOW, ClaimEngine, RegistrationClaimEngine, _continued_review, _tool
 from tests._delegated_transport_shared import _owned_gateway_uses_each_test_transport  # noqa: F401
 from tests.fixtures_usage_store import data_root  # noqa: F401
-
-NOW = "2026-12-13T12:01:01.000Z"
-CLAIM_ID = "sc-" + "1" * 32
-DIGEST = "sha256:" + "e" * 64
-BASE = "/v2/start-claims"
-
-
-class ClaimEngine(transport.Engine):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.pending = {}
-        self.claim_requests = []
-        self.settle_requests = []
-        self.support = True
-        self.after_issue = None
-        self.issue_state = "open"
-        self.before_create_reply = None
-        self.before_settle_reply = None
-        self.create_result = "lost"
-        self.settle_result = None
-
-    def __call__(self, request):
-        path = request.url.path
-        if path == "/v2/operations" and self.support:
-            return httpx.Response(200, json={"operations": [*transport.LOOKUPS, *(
-                {"method": method, "path": route} for method, route in wire.ROUTES)]})
-        if not path.startswith(BASE):
-            return super().__call__(request)
-        key = request.headers["Idempotency-Key"]
-        self.claim_requests.append(path)
-        body = json.loads(request.read())
-        if path == BASE + "/runs" or path.startswith(BASE + "/threads/"):
-            thread = path.split("/")[-2] if "/threads/" in path else None
-            claim_id = CLAIM_ID if not self.pending else f"sc-{len(self.pending) + 1:032x}"
-            echo = {"claimId": claim_id, "storeId": self.store,
-                    "operation": wire.TURN if thread else wire.RUN, "threadId": thread, "requestDigest": DIGEST}
-            assert key not in self.pending, "a new sender issued this key twice"
-            self.pending[key] = {"echo": echo, "body": body, "job": None, "sealed": False}
-            if self.after_issue is not None:
-                self.after_issue(key)
-            return httpx.Response(200, json={**echo, "state": self.issue_state, "issuedAt": NOW})
-        row = self.pending[key]
-        echo = row["echo"]
-        claim_id = echo["claimId"]
-        if path == f"{BASE}/{claim_id}/settle":
-            observe = body.pop("observeOnly", None)
-            assert observe in (None, True)
-            self.settle_requests.append((key, observe))
-            assert body == {name: value for name, value in echo.items() if name != "claimId"}
-            if self.before_settle_reply is not None:
-                self.before_settle_reply(observe)
-            if self.settle_result is not None:
-                code, alteration = self.settle_result
-                return httpx.Response(code, json={**echo, "status": "refused", "decidedAt": NOW, **alteration})
-            if row["job"] is None:
-                if observe:
-                    return httpx.Response(409, json={"code": "start_claim_pending", "retryable": True, "message": "pending"})
-                row["sealed"] = True
-                return httpx.Response(200, json={**echo, "status": "refused", "decidedAt": NOW})
-            addressed = ({"threadId": echo["threadId"], "turnId": "turn-1"} if echo["threadId"] else {})
-            return httpx.Response(200, json={**echo, "status": "accepted", "decidedAt": NOW,
-                                             "handle": self._handle(row["job"], **addressed)})
-        thread = echo["threadId"]
-        assert path == (f"{BASE}/{claim_id}/threads/{thread}/turns" if thread else f"{BASE}/{claim_id}/runs")
-        assert row["body"] == body and not row["sealed"], "create was for different bytes or an already sealed claim"
-        assert row["job"] is None, "a claimed create was re-sent"
-        self.creates.append((key, self.store, body))
-        if self.before_create_reply is not None:
-            return self.before_create_reply(key, body)
-        if self.create_result != "not_received":
-            row["job"] = self.accept(key, body, state="succeeded")
-        if self.create_result == "5xx":
-            return httpx.Response(503, json={"code": "unavailable", "message": "reply lost"})
-        raise httpx.ReadTimeout("the create reply was lost")
-
-
-def _tool(tmp_path, monkeypatch, engine_class=ClaimEngine):
-    monkeypatch.setattr(transport, "Engine", engine_class)
-    return transport._delegating(tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize("result", ["lost", "5xx"])
@@ -865,6 +787,9 @@ def test_assignment_claim_pending_or_accepted_cannot_reopen_first_start(tmp_path
     assert receipt["invocation_state"] == fate and len(engine.creates) == 1, receipt
     again = json.loads(registry.execute_result("delegate_start", {}).text)
     assert again["reason"] == "replacement_requires_settlement", again
+    # A continuation without words is no replacement: its own source decides, as its field says.
+    continued = json.loads(registry.execute_result("delegate_start", {"continue_from": "run-elsewhere"}).text)
+    assert continued["status"] != "started" and continued["reason"] != "replacement_requires_settlement", continued
     assert read_identity(tmp_path, task_id)["invocation_id"] == old and len(engine.creates) == 1
 
 
@@ -1292,50 +1217,6 @@ def test_ordinary_sender_lease_and_request_identity(tmp_path, monkeypatch, reque
         assert result["status"] == "started" and len(engine.creates) == len(engine.commands) == 1
 
 
-class RegistrationClaimEngine(ClaimEngine):
-    """Adds the addressed registry API to the same in-memory engine/store."""
-
-    PROJECT = "prj-temporary"
-    REGISTRY = "/v2/projects"
-
-    def __init__(self, tmp_path):
-        super().__init__(tmp_path)
-        self.projects, self.releases = {}, []
-
-    def __call__(self, request):
-        path, method = request.url.path, request.method
-        if path == "/v2/operations":
-            operations = super().__call__(request).json()["operations"]
-            return httpx.Response(200, json={"operations": [*operations,
-                {"method": "GET", "path": f"{self.REGISTRY}/:id/registration"},
-                {"method": "POST", "path": f"{self.REGISTRY}/:id/release"}]})
-        if path == self.REGISTRY:
-            if method == "GET":
-                return httpx.Response(200, json={"projects": [
-                    {"id": project, "root": root} for root, project in self.projects.items()]})
-            assert method == "POST" and request.headers["Idempotency-Key"]
-            root = json.loads(request.read())["root"]
-            created = root not in self.projects
-            return httpx.Response(200, json={"id": self.projects.setdefault(root, self.PROJECT),
-                                             "root": root, "storeId": self.store, "created": created})
-        if path.startswith(self.REGISTRY + "/"):
-            _, _, _, project, operation = path.split("/")
-            fields = json.loads(request.read()) if method == "POST" else request.url.params
-            root = fields["expectedRoot"]
-            assert fields["expectedStoreId"] == self.store and self.projects[root] == project
-            receipt = {"projectId": project, "root": root, "storeId": self.store}
-            if operation == "release":
-                assert method == "POST" and set(fields) == {"expectedRoot", "expectedStoreId"}
-                self.releases.append(project)
-                del self.projects[root]
-                return httpx.Response(200, json={**receipt, "state": "released"})
-            assert operation == "registration" and method == "GET"
-            candidate = fields.get("candidate")
-            return httpx.Response(200, json={**receipt, "state": "present",
-                **({"candidateMatch": "same" if candidate == root else "different"} if candidate else {})})
-        return super().__call__(request)
-
-
 def _shared_start_without_reply(root, engine, scope, workspace, task, key):
     """A different project's start in the registered folder; custody is committed before any wire send."""
     from ouroboros.task_results import write_task_result
@@ -1358,7 +1239,9 @@ def _shared_start_without_reply(root, engine, scope, workspace, task, key):
             wire.create(gateway, claim, request, key)
 
 
-def test_claim_refusal_releases_one_registration_and_its_two_uses_only_when_idle(tmp_path, monkeypatch):
+def test_claim_refusal_releases_one_registration_once_no_accepted_work_is_in_its_folder(tmp_path, monkeypatch):
+    """The creator's own unanswered claim holds its registration here; another project's running work there makes the
+    engine refuse the release; another project's START nobody accepted holds nothing on either side."""
     from ouroboros import delegate_registration_policy
     from ouroboros.task_results import write_task_result
 
@@ -1377,14 +1260,12 @@ def test_claim_refusal_releases_one_registration_and_its_two_uses_only_when_idle
     owner = c_record(tmp_path, creator)["task_id"]
     key = current.owed_key(project, {"daemon_store_id": engine.store})
 
-    def registration_rows(expected_uses, *, released=False):
+    def registration_rows(*, released=False):
         with store.open_store(tmp_path, write=False) as view:
             duties = view.set_rows(current.OWED)
-            uses = view.set_rows(current._USES)
         assert set(duties) == (set() if released else {key})
         if not released:
             assert (duties[key]["invocation_id"], duties[key]["registration_root"]) == (creator, folder)
-        assert uses == {key + "\n" + token: {"invocation_id": token} for token in expected_uses}
         assert engine.releases == ([project] if released else [])
         assert engine.projects == ({scope: "prj-existing"} if released else {scope: "prj-existing", folder: project})
 
@@ -1395,7 +1276,8 @@ def test_claim_refusal_releases_one_registration_and_its_two_uses_only_when_idle
         creator, "invocation_retained", "engine_claim_unsettled")
     assert engine.settle_requests[-1] == (creator, None)
     assert c_record(tmp_path, creator)["state"] == "pending"
-    registration_rows(())
+    registration_rows()
+    assert not engine.refused_releases, "its own unanswered claim holds it here: the engine is not asked"
 
     _shared_start_without_reply(tmp_path, engine, scope, folder, "live-owner", "live-use")
     job = engine.accept("live-use", engine.pending["live-use"]["body"], state="running")
@@ -1405,9 +1287,10 @@ def test_claim_refusal_releases_one_registration_and_its_two_uses_only_when_idle
     assert engine.pending[creator]["sealed"] and c_record(tmp_path, creator)["state"] == "failed_definite"
     live, = transport._held(tmp_path, "live-use")
     assert not live.settled and engine.settle_requests[-1] == ("live-use", True)
-    registration_rows(("live-use",))
+    registration_rows()
+    assert engine.refused_releases, "the engine refuses while the accepted run works in the folder"
 
-    # Once the live holder ends, only the other, still-unanswered start may hold the folder.
+    # Once that run ends, another start nobody accepted needs only the folder, which no release touches.
     _shared_start_without_reply(tmp_path, engine, scope, folder, "unknown-owner", "unknown-use")
     engine.commands[job]["state"] = "succeeded"
     write_task_result(tmp_path, "live-owner", "completed", root_task_id="live-owner")
@@ -1415,7 +1298,7 @@ def test_claim_refusal_releases_one_registration_and_its_two_uses_only_when_idle
     assert current.run(tmp_path, live.run_id).settled
     assert engine.settle_requests[-1] == ("unknown-use", True)
     assert c_record(tmp_path, "unknown-use")["state"] == "pending"
-    registration_rows(("live-use", "unknown-use"))
+    registration_rows(released=True)
 
     write_task_result(tmp_path, "unknown-owner", "completed", root_task_id="unknown-owner")
     closed, = transport._sweep(tmp_path, engine)
@@ -1423,9 +1306,9 @@ def test_claim_refusal_releases_one_registration_and_its_two_uses_only_when_idle
         "unknown-use", "invocation_closed", "refused")
     assert engine.settle_requests[-1] == ("unknown-use", None) and engine.pending["unknown-use"]["sealed"]
     assert custody.pending_invocations(tmp_path) == []
-    registration_rows((), released=True)
+    registration_rows(released=True)
     assert transport._sweep(tmp_path, engine) == []
-    registration_rows((), released=True)
+    registration_rows(released=True)
     [retired] = transport._rows(tmp_path, custody.PROJECT_RETIRED)
     assert (retired["project_id"], retired["removal_outcome"]) == (project, "removed")
     assert [request[0] for request in engine.creates] == [creator, "live-use", "unknown-use"]
@@ -2191,6 +2074,77 @@ def test_reset_only_retires_an_empty_review_reservation_after_its_sender_died(tm
     assert not engine.claim_requests and len(transport._rows(tmp_path, custody.START_UNSENT)) == 1
 
 
+@pytest.mark.parametrize("sender, claim, state", [
+    ("dead", "open", "failed_definite"), ("dead", "consumed", "started"), ("dead", "", "failed_definite"),
+    ("alive", "open", "pending")], ids=["refused", "accepted", "never-saved", "still-sending"])
+def test_an_ended_reviews_lost_claim_ends_by_its_own_decision(tmp_path, monkeypatch, sender, claim, state):
+    """A start that creates only through a claim ends by it once its sender is proven gone: the engine seals its refusal,
+    which closes the start, or names the run it accepted; a claim never saved created nothing and closes it with no
+    settlement asked. A sender that may still create is only watched."""
+    from ouroboros import delegate_custody_reconcile, review_operation
+    from ouroboros.task_results import write_task_result
+
+    engine = ClaimEngine(tmp_path)
+    body = _pending(tmp_path, engine, scope="plan_review")["request"]
+    write_task_result(tmp_path, "t-owner", "completed", result="done")
+    if claim:
+        with engine.gateway() as gateway:
+            issued = wire.issue(gateway, wire.TURN, "th-1", body, "pending")
+        assert custody.emit(tmp_path, custody.ENGINE_CLAIM, {"invocation_id": "pending", "task_id": "t-owner",
+            inv.CLAIM: {name: value for name, value in issued.items() if name != "state"}})
+    if claim == "consumed":
+        engine.pending["pending"]["job"] = engine.accept("pending", body, state="succeeded")
+    monkeypatch.setattr(delegate_custody_reconcile, "attach_only_gateway", engine.gateway)
+    server = dict(review_operation.controller_identity(), pid=99999)  # not the process that recorded this start
+    monkeypatch.setattr(review_operation, "controller_identity", lambda: server)
+    monkeypatch.setattr(review_operation, "controller_state", lambda _sender: sender)
+
+    outcomes = delegate_custody_reconcile.look_up_ended_review_starts(tmp_path, lambda _task: False, lambda: True)
+    assert [row["action"] for row in outcomes] == {
+        "failed_definite": ["invocation_closed"], "started": ["accepted_start_bound"], "pending": []}[state]
+    assert c_record(tmp_path, "pending")["state"] == state and not engine.creates and not engine.lookups
+    assert engine.settle_requests == ([("pending", True if sender == "alive" else None)] if claim else [])
+    assert all("start_lookup" not in row for row in custody.pending_invocations(tmp_path))
+
+
+def test_an_accepted_claims_kept_receipt_beside_a_failed_read_is_no_new_answer(tmp_path, monkeypatch):
+    """The engine accepted the start and no longer keeps its command: that stands until another release serves. A read that
+    release does not answer yet repeats the kept receipt, says nothing new, and the start is asked for again."""
+    from ouroboros import delegate_custody_reconcile
+    from ouroboros.gateways.claudexor import ClaudexorGateway
+    from ouroboros.task_results import write_task_result
+    from tests import _delegated_transport_shared as transport
+
+    engine = ClaimEngine(tmp_path)
+    body = _pending(tmp_path, engine, scope="plan_review")["request"]
+    write_task_result(tmp_path, "t-owner", "completed", result="done")
+    with engine.gateway() as gateway:
+        issued = wire.issue(gateway, wire.TURN, "th-1", body, "pending")
+    assert custody.emit(tmp_path, custody.ENGINE_CLAIM, {"invocation_id": "pending", "task_id": "t-owner",
+        inv.CLAIM: {name: value for name, value in issued.items() if name != "state"}})
+    monkeypatch.setattr(delegate_custody_reconcile, "attach_only_gateway", engine.gateway)
+
+    def look():
+        outcomes = delegate_custody_reconcile.look_up_ended_review_starts(tmp_path, lambda _task: False, lambda: True)
+        return outcomes, [row["start_lookup"] for row in custody.pending_invocations(tmp_path)], len(engine.settle_requests)
+
+    engine.settle_result = (200, {"status": "accepted_unavailable", "acceptedAs": {"kind": "job", "id": "job-1"},
+                                  "turnId": "turn-1", "reason": "generation_unavailable"})
+    outcomes, [said], asked = look()
+    assert (outcomes, said["reason"], asked) == ([], "accepted_start_unbound", 1) and look() == ([], [said], 1)
+    monkeypatch.setattr(transport, "CLAUDEXOR_MIN_VERSION", "99.0.0")
+    engine.settle_result = (503, {})
+    assert look() == ([], [said], 2)
+    with monkeypatch.context() as moved:  # greeted, then its descriptor moved: the claim's own store was not asked at all
+        greeted = iter([engine.store])
+        moved.setattr(ClaudexorGateway, "store_identity", property(lambda _gateway: next(greeted, "")))
+        assert look() == ([], [said], 2)
+    engine.settle_result = None
+    engine.pending["pending"]["job"] = engine.accept("pending", body, state="succeeded")
+    [bound], left, asked = look()
+    assert (bound["action"], left, asked) == ("accepted_start_bound", [], 3) and not engine.creates
+
+
 @pytest.mark.parametrize("match", [True, False])
 def test_remote_stop_placeholder_allows_only_the_same_accepted_job_to_be_recovered(tmp_path, match):
     from ouroboros.execution_domain import REMOTE_ENGINE
@@ -2405,10 +2359,10 @@ def test_fresh_review_sender_returns_its_exact_start_even_before_claim_entry(tmp
         raise store.StoreBusy("fixture store busy", reason="contention")
 
     @contextmanager
-    def admit(*args):
+    def admit(*args, wait=True):
         with monkeypatch.context() as patch:
             patch.setattr(inv, "_read", busy)
-            with real_admit(*args):
+            with real_admit(*args, wait=wait):
                 yield
 
     def read(*args, **kwargs):
@@ -2474,6 +2428,100 @@ def test_fresh_review_sender_returns_its_exact_start_even_before_claim_entry(tmp
     assert closed["action"] == "invocation_closed" and closed["reason"] == "engine_claim_not_issued"
     assert c_record(tmp_path, key)["state"] == "failed_definite"
     assert not engine.claim_requests and not engine.creates and not engine.cancels
+
+
+@pytest.mark.parametrize("arrival", [
+    "ordinary-after-start-row", "claimed-issue-wait-exit", "claimed-after-issue", "claimed-create-wait",
+])
+def test_a_stop_before_a_fresh_reviews_next_engine_effect_prevents_it(tmp_path, monkeypatch, arrival):
+    from ouroboros import execution_domain, owner_pause, review_operation
+    from ouroboros.cancel_intents import cancel_pending, request_cancel
+    from ouroboros.review_execution import ReviewRouteUnavailable, SessionInvocation, run_delegated_review_session
+    from ouroboros.subagents import DelegationRoute
+    from ouroboros.task_results import write_task_result
+
+    task = "review-owner"
+    write_task_result(tmp_path, task, "running", root_task_id=task, task_attempt=1)
+    engine = ClaimEngine(tmp_path)
+    engine.support = arrival.startswith("claimed")
+    monkeypatch.setattr(execution_domain, "seat_gateway", lambda *_a, **_k: ({}, engine.gateway()))
+    stops = []
+
+    def stop(*_args):
+        assert not stops
+        intent = request_cancel(tmp_path, task, reason="owner Stop", source="owner", requested_by="owner",
+                                requested_stop_policy="immediate")
+        assert intent["request_id"] and cancel_pending(tmp_path, task, strict=True)
+        stops.append(intent["request_id"])
+
+    if arrival == "claimed-issue-wait-exit":
+        admit = owner_pause.admitted_again
+
+        def admit_then_stop(**kwargs):
+            admit(**kwargs)
+            if not kwargs.get("create"):
+                stop()
+
+        monkeypatch.setattr(owner_pause, "admitted_again", admit_then_stop)
+    elif arrival == "claimed-after-issue":
+        engine.after_issue = stop
+    elif arrival == "claimed-create-wait":
+        start = owner_pause.operation_start
+
+        @contextmanager
+        def stop_on_create_admission(*args, **kwargs):
+            with start(*args, **kwargs):
+                # admitted_again passes both explicitly, including on its plain create path.
+                if kwargs.get("arm_review") is True and "wait" in kwargs:
+                    stop()
+                yield
+
+        monkeypatch.setattr(owner_pause, "operation_start", stop_on_create_admission)
+
+    state = {}
+    invocation = SessionInvocation(
+        task, "scope_review", "seat", 10, operation_id="review-op", retry_state=state,
+        session_route=DelegationRoute("some-route"),
+        pending_invocation_checkpoint=stop if arrival == "ordinary-after-start-row" else None,
+    )
+    operation = review_operation.ReviewOperation(
+        parent=SimpleNamespace(task_id=task, task={"root_task_id": task}, tool_context=None, canonical_root=tmp_path),
+        request=invocation, task_id=task, result_root=tmp_path, wait_only=True)
+    operation.continuation_author = None
+    refusal = None
+    with review_operation.bind_review_operation(operation):
+        try:
+            run_delegated_review_session(prompt="Read this frozen subject", root=str(tmp_path), custody_drive=tmp_path,
+                                         invocation=invocation)
+        except ReviewRouteUnavailable as exc:
+            refusal = exc
+
+    issued = arrival in {"claimed-after-issue", "claimed-create-wait"}
+    assert len(stops) == 1
+    assert not engine.creates and not engine.settle_requests, (engine.creates, engine.settle_requests)
+    assert engine.claim_requests == ([BASE + "/runs"] if issued else [])
+    code = "review_claim_author_fenced" if arrival == "claimed-after-issue" else "stopped"
+    assert refusal is not None and refusal.code == code, refusal
+    [request] = transport._rows(tmp_path, custody.START_REQUESTED)
+    key = request["invocation_id"]
+    record = c_record(tmp_path, key)
+    assert not record.get("run_id") and not transport._rows(tmp_path, custody.STARTED, key)
+    if issued:
+        assert refusal.engine_claim == "unknown" and state["pending_invocation_id"] == key
+        assert record["state"] == "pending" and record[inv.CLAIM]["store_id"] == engine.store
+        assert record[inv.CLAIM_RETURNED] is True
+        assert not transport._rows(tmp_path, custody.START_UNSENT, key)
+        assert not transport._rows(tmp_path, custody.START_FAILED, key)
+    else:
+        assert record["state"] == "failed_definite" and "pending_invocation_id" not in state
+        closing = custody.START_UNSENT if engine.support else custody.START_FAILED
+        [closed] = transport._rows(tmp_path, closing, key)
+        assert closed["reason"] == code and closed["definite"] is True
+        if engine.support:
+            assert refusal.engine_claim == "unsent" and record[inv.CLAIM] is None
+        else:
+            from ouroboros.review_custody import _worker_exception_operation_state
+            assert _worker_exception_operation_state(refusal, state) == "not_dispatched"
 
 
 @pytest.mark.parametrize("other_run_id", ["run-1", "different-run"])
@@ -2648,48 +2696,6 @@ def test_review_claim_rejoins_with_its_measured_remote_body(tmp_path, monkeypatc
     assert usage_store.read_usage_records(tmp_path) == usage
     assert stamps == ["paid"] and len(bodies) == len(engine.creates) == len(engine.commands) == 1
     assert engine.settle_requests == [(key, None)] and not engine.lookups and not engine.cancels
-
-
-def _continued_review(root, engine, monkeypatch, *, already_entered=False, surface="scope_review",
-                      credit_approval=None, window_sec=180):
-    from datetime import timedelta
-
-    from ouroboros import execution_domain, review_custody, review_ledger
-    from ouroboros.review_continuation import PREFIX
-    from ouroboros.review_execution import SessionInvocation, run_delegated_review_session
-    from ouroboros.task_results import write_task_result
-    from ouroboros.tools import review_helpers, review_subject
-
-    task, key, slot, operation = "review-owner", "continued-start", "seat", PREFIX + "decision"
-    write_task_result(root, task, "running", root_task_id=task, task_attempt=1)
-    subject_reads = []
-    subject = {"kind": review_subject.SUBJECT_KIND_INDEX}
-    monkeypatch.setattr(review_ledger, "load_record", lambda _root, record_id: (
-        {"task_id": task, "surface": "commit_gate", "subject": subject} if record_id == "original-review" else None))
-    monkeypatch.setattr(review_subject, "require_live_index_reader", lambda *a: subject_reads.append(a))
-    monkeypatch.setattr(review_helpers, "review_wave_budget_gate", lambda *_a, **_k: None)
-    monkeypatch.setattr(execution_domain, "seat_gateway", lambda *_a, **_k: ({}, engine.gateway()))
-    request = {"prompt": "Read the recorded index", "mode": "ask", "access": "readonly",
-               "scope": {"kind": "project", "root": str(root)}, "primaryHarness": "some-route",
-               "harnesses": ["some-route"], "authPreference": "subscription", "model": "review-model"}
-    if credit_approval is not None:
-        request.update(primaryHarness="codex", harnesses=["codex"], creditApproval=credit_approval)
-    with engine.gateway() as gateway:
-        mode = claims.opt_in(gateway)
-    end = review_custody.utc_now() + timedelta(seconds=-60 if already_entered else window_sec)
-    assert custody.record_start_requested(root, task_id=task, root_task_id=task, invocation_id=key,
-        idempotency_key=key, request=request, route=request["primaryHarness"], daemon_store_id=engine.store,
-        source="deep_self_review" if surface == "deep_self_review" else f"review_substrate:{surface}",
-        operation_id=operation, surface=surface,
-        slot_id=slot, generation_end_at=end.isoformat(),
-        handoff=inv.HANDOFF_UNSENT, **mode)
-
-    def run(state):
-        return run_delegated_review_session(prompt=request["prompt"], root=str(root), custody_drive=root,
-            invocation=SessionInvocation(task, surface, slot, 10, retry_state=state, reconcile_only=True,
-                                         first_send_only=True, operation_id=operation, review_record_id="original-review"))
-
-    return task, key, request, run, subject_reads
 
 
 @pytest.mark.parametrize("change", ["expired", "clear", "budget"])
@@ -3117,3 +3123,56 @@ def test_owed_remote_stop_does_not_search_a_new_registration(tmp_path, monkeypat
     assert read["action"] == "invocation_retained" and not engine.cancels
     assert read["claim_resolution"]["accepted_as"]["id"] == job
     assert len(engine.creates) == 1 and c_record(tmp_path, "pending")["state"] == "pending"
+
+
+@pytest.mark.parametrize(("target", "scope", "held"), [
+    pytest.param("review-parent", "cascade", True, id="ancestor-cascade"),
+    pytest.param("review-parent", "single", False, id="parent-single"),
+    pytest.param("other-root", "cascade", False, id="other-tree"),
+])
+def test_ancestor_stop_before_child_review_post(tmp_path, monkeypatch, target, scope, held):
+    from ouroboros import execution_domain
+    from ouroboros.cancel_intents import active_intent, cancel_pending, request_cancel
+    from ouroboros.review_execution import ReviewRouteUnavailable, SessionInvocation, run_delegated_review_session
+    from ouroboros.subagents import DelegationRoute
+    from ouroboros.task_results import write_task_result
+    from ouroboros.usage_accounting import UsageScope, usage_scope
+
+    root, parent, child = "review-root", "review-parent", "review-owner"
+    for task, above, tree in [
+        (root, "", root), (parent, root, root), (child, parent, root), ("other-root", "", "other-root"),
+    ]:
+        write_task_result(tmp_path, task, "running", root_task_id=tree, parent_task_id=above, task_attempt=1)
+
+    engine = ClaimEngine(tmp_path)
+    engine.support = False
+    engine.on_accept = lambda job: engine.bind_run(job, "succeeded")
+    monkeypatch.setattr(execution_domain, "seat_gateway", lambda *_a, **_k: ({}, engine.gateway()))
+    state, checkpoints = {}, []
+
+    def stop(token):
+        request_cancel(tmp_path, target, scope=scope, reason="owner Stop", source="owner",
+                       requested_by="owner", requested_stop_policy="immediate")
+        assert active_intent(tmp_path, target, strict=True)["scope"] == scope
+        assert not cancel_pending(tmp_path, child, strict=True)
+        assert not engine.creates
+        checkpoints.append(token)
+
+    invocation = SessionInvocation(child, "scope_review", "seat", 10, operation_id="review-op", retry_state=state,
+                                   session_route=DelegationRoute("some-route"), pending_invocation_checkpoint=stop)
+    launch = dict(prompt="Read this frozen subject", root=str(tmp_path), custody_drive=tmp_path, invocation=invocation)
+    with usage_scope(UsageScope(drive_root=tmp_path, task_id=child, root_task_id=root, parent_task_id=parent)):
+        if held:
+            with pytest.raises(ReviewRouteUnavailable) as refusal:
+                run_delegated_review_session(**launch)
+        else:
+            result = run_delegated_review_session(**launch)
+
+    [token] = checkpoints
+    if held:
+        assert not engine.creates
+        assert refusal.value.code == "stopped"
+        assert c_record(tmp_path, token)["state"] == "failed_definite"
+        assert "pending_invocation_id" not in state
+    else:
+        assert len(engine.creates) == 1 and result["text"] == "the complete answer"

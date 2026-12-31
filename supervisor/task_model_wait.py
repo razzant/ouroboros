@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import copy
+import time
 from typing import Any
+from ouroboros.physical_attempt_context import OBSERVED, call_ledger_state
 from ouroboros.model_wait import quota_waited_seconds  # noqa: F401 -- historical supervisor import surface
 
 
@@ -14,6 +16,68 @@ def model_waiting(meta: dict) -> bool:
     return any(isinstance(row, dict) and row.get("state") == "waiting"
                and row.get("task_attempt") == attempt
                for row in (task.get("model_waits") or {}).values())
+
+
+def connection_wait(meta: dict, now: float | None = None) -> str:
+    """The kind of this attempt's live wait to reach its own model (``loop_transport``): ``connection_wait``
+    redials by itself, ``consent_wait`` needs the owner; "" for none."""
+    now = time.time() if now is None else now
+    attempt = int(meta.get("attempt") or (meta.get("task") or {}).get("_attempt") or 1)
+    leases = meta.get("active_operation_leases")
+    return next((row["kind"] for row in (list(leases.values()) if isinstance(leases, dict) else ())
+                 if isinstance(row, dict) and row.get("kind") in ("connection_wait", "consent_wait")
+                 and float(row.get("until_ts") or 0) > now and row.get("task_attempt") in (None, attempt)), "")
+
+
+def model_request(meta: dict, now: float | None = None) -> dict:
+    """Show a helper's active call even before a first wait. Only a matching ledger frame proves host dispatch.
+    A wait's last outcome stays with its round, even if the lease expires during the next attempt.
+    Its forecast holds only while waiting. Finished calls and other task attempts contribute no dispatch evidence.
+    """
+    task = meta.get("task") or {}
+    attempt = int(meta.get("attempt") or task.get("_attempt") or 1)
+    fact = meta.get("model_request")
+    if not isinstance(fact, dict) or fact.get("task_attempt") != attempt:
+        fact = {}
+    history = {key: fact[key] for key in ("lost_answers", "last_ended_request", "cause", "since") if key in fact}
+    call = meta.get("active_llm_call")
+    if isinstance(call, dict) and call.get("task_attempt") == attempt and call.get("round_id"):
+        from ouroboros.peer_roster import iso_from_epoch
+
+        retry = call["round_id"] == fact.get("round_id")
+        if not retry and not task.get("parent_task_id"):
+            return {}  # only helpers publish ordinary calls in the queue
+        state = call.get("unmeasured_ledger_state")
+        if state not in ("dispatched", "released"):
+            state = call_ledger_state(call, meta.get("context_attempt"))
+        return {"state": "new_attempt" if retry else "active_call", **(history if retry else {}),
+                "attempt_started_at": iso_from_epoch(call.get("started_at")),
+                "ledger_state": state, "request_dispatched": None if state == "unobserved" else state in OBSERVED,
+                **({"provider_receipt": "unconfirmed"} if state == "dispatched" else {})}
+    if fact and (waiting := connection_wait(meta, now)):
+        forecast = {key: fact[key] for key in ("waiting_for", "next_try_at", "wait_ends_at") if key in fact}
+        return {"state": waiting, **history, **forecast}
+    return {}
+
+
+def published_waits(meta: dict, now: float | None = None) -> dict:
+    """What a RUNNING row's certified pulse tells of its own model call or wait (``model_request``), and
+    ``awaits``, the works its tools wait for in its slot."""
+    now = time.time() if now is None else now
+    leases = meta.get("active_operation_leases")
+    awaits = sorted({str(task_id) for lease in (list(leases.values()) if isinstance(leases, dict) else ())
+                     if isinstance(lease, dict) and float(lease.get("until_ts") or 0) > now
+                     for task_id in lease.get("wait_for_tasks") or ()})
+    return {"model_request": model_request(meta, now), "awaits": awaits}
+
+
+def row_pulse(running: dict) -> dict:
+    """Under Q: what moves with every call of a RUNNING row while its task stands still, its heartbeat and
+    ``published_waits``. ``queue.alive`` carries it, so an ordinary call never rewrites the saved queue;
+    ``queue_observation`` gives its readers both on the row."""
+    rows = {task_id: meta if isinstance(meta, dict) else {} for task_id, meta in running.items()}
+    return {"heartbeats": {task_id: meta.get("last_heartbeat_at") for task_id, meta in rows.items()},
+            "row_waits": {task_id: facts for task_id, meta in rows.items() if any((facts := published_waits(meta)).values())}}
 
 
 def handle_task_model_wait(event: dict, ctx: Any) -> None:

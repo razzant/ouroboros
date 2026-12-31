@@ -109,7 +109,7 @@ def no_real_server(monkeypatch):
     def refused(*_args, **_kwargs):
         raise OSError("no server in these tests")
 
-    monkeypatch.setattr(lb.urllib.request, "urlopen", refused)
+    monkeypatch.setattr(lb, "open_url", refused)
     monkeypatch.setattr(lb, "signin_startup_on", lambda port: True)
 
 
@@ -140,9 +140,9 @@ def make(monkeypatch):
     monkeypatch.setattr(lb, "_MACOS", False, raising=False)  # an open acts at once; macOS's turn: tests below
     monkeypatch.setattr(lb, "_active", None)
 
-    def factory(*, indicator=FakeIndicator, answer=None):
+    def factory(*, indicator=FakeIndicator, answer=None, **due):
         monkeypatch.setattr(lb, "indicator_class", lambda: indicator)
-        background = lb.Background(lambda: background.events.append("exit"), lambda: 1, threading.Event())
+        background = lb.Background(lambda: background.events.append("exit"), lambda: 1, threading.Event(), **due)
         background.events = []
         created.append(background.shutdown)
         window = Window(answer)
@@ -194,6 +194,46 @@ def test_first_close_asks_once_and_stores_the_answer(settings, monkeypatch, make
     assert close(background, window) is False and window.calls.count("hide") == 2
     assert len([call for call in window.calls if call[0] == "ask"]) == 1, "asked once per install"
     assert background.events == []
+
+
+@pytest.mark.parametrize("gesture", ["close", "quit"])
+@pytest.mark.parametrize("answer", [True, False])  # what a question would have been told
+def test_leaving_before_the_first_setup_is_saved_asks_and_writes_nothing(settings, monkeypatch, make, gesture, answer):
+    """The question's answer creates settings.json, and its absence is what gives the next start a new install's
+    defaults: a person who only looked at setup and closed the window would lose them, whatever they answered."""
+    from ouroboros.gateway.onboarding import preset_eligible
+    from ouroboros.launcher_onboarding import first_setup_due
+
+    background, window = make(answer=answer, first_setup=first_setup_due)
+    if gesture == "quit":
+        background.request_quit()
+    else:
+        assert close(background, window) is False  # the window stays until the closer exits
+    wait_for(lambda: background.events == ["exit"])
+    assert window.calls == [] and background.owner_exit.is_set(), "this close is the owner's Quit"
+    assert not settings.exists() and preset_eligible({})
+
+    # Setup finished while its window stood: the ordinary first close is back, asked at that very window.
+    background, window = make(answer=True, first_setup=first_setup_due)
+    settings.write_text(json.dumps({"OPENAI_API_KEY": "sk-fixture"}), encoding="utf-8")
+    assert close(background, window) is False
+    wait_for(lambda: "hide" in window.calls)
+    assert stored(settings) == "true" and background.events == []
+
+
+@pytest.mark.parametrize("case", ["a saved document without a provider", "a provider in the environment"])
+def test_an_install_that_is_not_new_still_answers_its_first_close(settings, monkeypatch, make, case):
+    """A used install whose key was removed, and one an operator configured through the environment."""
+    from ouroboros.launcher_onboarding import first_setup_due
+
+    if case.startswith("a saved"):
+        settings.write_text(json.dumps({"TOTAL_BUDGET": 10}), encoding="utf-8")
+    else:
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-fixture")
+    background, window = make(answer=False, first_setup=first_setup_due)
+    close(background, window)
+    wait_for(lambda: background.events == ["exit"])
+    assert stored(settings) == "false"
 
 
 @pytest.mark.parametrize("answer", [False, None])  # Quit, or the dialog dismissed
@@ -322,7 +362,7 @@ def test_tray_quit_is_a_plain_exit_without_panic(settings, monkeypatch, tmp_path
     def no_http(*_args, **_kwargs):
         raise AssertionError("Quit must not reach the server's Panic")
 
-    monkeypatch.setattr(lb.urllib.request, "urlopen", no_http)
+    monkeypatch.setattr(lb, "open_url", no_http)
     background, window = make()
     background.request_quit()
     assert background.shutdown.is_set() and background.quit.is_set()  # latched before the call returns
@@ -334,7 +374,7 @@ def test_tray_panic_needs_neither_server_reply_nor_registered_fallback(settings,
     from ouroboros import server_control
     background, window = make()
     stopped = threading.Event()
-    monkeypatch.setattr(lb.urllib.request, "urlopen", lambda *a, **kw: pytest.fail("Panic must not connect"))
+    monkeypatch.setattr(lb, "open_url", lambda *a, **kw: pytest.fail("Panic must not connect"))
     monkeypatch.setattr(server_control, "execute_panic_stop", lambda *a, **kw: stopped.set())
     assert not hasattr(background, "panic_fallback")
     background.request_panic()
@@ -405,7 +445,7 @@ def test_a_quiet_start_needs_sign_in_startup_on_as_the_os_reports_it(settings, m
 
     choose(settings, "true")
     background, _window = make()
-    monkeypatch.setattr(lb.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(lb, "open_url", urlopen)
     monkeypatch.setattr(lb, "signin_startup_on", SIGN_IN)
     assert background.start_hidden("owner") is False and asked == [], "a manual launch never asks and is shown"
     assert background.start_hidden("automatic") is hidden
@@ -786,7 +826,7 @@ def test_the_state_line_reads_the_servers_own_activity(monkeypatch, body, line):
         return Answer(body if isinstance(body, bytes) else json.dumps(body).encode())
 
     monkeypatch.setattr(lb, "_bindings_seen", "")
-    monkeypatch.setattr(lb.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(lb, "open_url", urlopen)
     assert lb.status_line(1) == line
 
 
@@ -800,9 +840,30 @@ def test_the_state_line_asks_for_no_bindings_map_it_never_reads(monkeypatch):
         return Answer(json.dumps({**projection(work("working")), "task_bindings_revision": next(revisions)}).encode())
 
     monkeypatch.setattr(lb, "_bindings_seen", "")
-    monkeypatch.setattr(lb.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(lb, "open_url", urlopen)
     assert [lb.status_line(1) for _ in range(4)] == ["Ouroboros: working on 1 task"] * 4
     assert asked == ["", "?bindings_since=r1", "?bindings_since=r1", ""]
+
+
+def test_windows_form_closing_asks_nothing_before_the_first_setup_is_saved(settings, monkeypatch, make):
+    """Windows decides in its own handler: the same rule must hold there."""
+    forms = types.ModuleType("System.Windows.Forms")
+    forms.CloseReason = SimpleNamespace(UserClosing="user")
+    for name in ("System", "System.Windows"):
+        package = types.ModuleType(name)
+        package.__path__ = []
+        monkeypatch.setitem(sys.modules, name, package)
+    monkeypatch.setitem(sys.modules, "System.Windows.Forms", forms)
+    from ouroboros import launcher_tray
+
+    background, window = make(indicator=launcher_tray.WindowsTray, answer=True, first_setup=lambda: True)
+    window.native = SimpleNamespace(FormClosing=Hook())
+    background._attach_native()
+    user = SimpleNamespace(CloseReason="user", Cancel=False)
+    window.native.FormClosing.handlers[-1](None, user)
+    assert user.Cancel is True, "the form stays until the closer exits"
+    wait_for(lambda: background.events == ["exit"])
+    assert window.calls == [] and not settings.exists()
 
 
 def test_windows_form_closing_decides_with_the_close_reason(settings, monkeypatch, make):
@@ -1479,7 +1540,7 @@ def test_desktop_panic_consciousness_confirm_uses_one_native_dialog_and_private_
             "after_panic": {"why": "panic", "choice": True, "held": 2, "basis": basis},
         }).encode("utf-8"))
 
-    monkeypatch.setattr(lb.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(lb, "open_url", fake_urlopen)
 
     # Cancel in the native dialog: safe cancellation, no pipe write.
     res_cancel = lb.request_panic_consciousness_start(
@@ -1504,7 +1565,7 @@ def test_desktop_panic_consciousness_confirm_uses_one_native_dialog_and_private_
     ]
     dialogs.clear()
     pipe_lines.clear()
-    monkeypatch.setattr(lb.urllib.request, "urlopen", lambda *_a, **_kw: FakeResp(json.dumps({
+    monkeypatch.setattr(lb, "open_url", lambda *_a, **_kw: FakeResp(json.dumps({
         "to": "on", "lines": held_lines, "places": [],
         "after_panic": {"why": "held", "choice": True, "held": 1, "basis": basis},
     }).encode("utf-8")))
@@ -1526,7 +1587,7 @@ def test_desktop_panic_consciousness_confirm_uses_one_native_dialog_and_private_
     ):
         dialogs.clear()
         pipe_lines.clear()
-        monkeypatch.setattr(lb.urllib.request, "urlopen",
+        monkeypatch.setattr(lb, "open_url",
                             lambda *_a, _p=payload, **_kw: FakeResp(json.dumps(_p).encode("utf-8")))
         ans = lb.request_panic_consciousness_start(
             8765, lambda title, msg: dialogs.append((title, msg)) or True, lambda raw: pipe_lines.append(raw) or True)

@@ -52,6 +52,8 @@ def _overlap(intervals):
 
 
 def _causal_path(actors, edges, complete):
+    """``seconds`` stays None unless every interval and edge was seen, because a wait can go unseen and tasks that ran
+    side by side do not add up; ``observed_seconds`` is only the part that was seen."""
     intervals = {actor["id"]: _interval(actor) for actor in actors}
     lengths = {key: end - start for key, value in intervals.items() if value for start, end in [value]}
     paths = {key: [key] for key in lengths}
@@ -89,7 +91,8 @@ def _causal_path(actors, edges, complete):
             "coverage": "complete" if known else "missing_intervals_or_edges", "rejected_edges": gaps}
 
 
-def fold_tree(root_task_id, actors, *, edges=(), waits=(), usage=(), coverage=None, mind_comparison=None, refused_starts=None):
+def fold_tree(root_task_id, actors, *, edges=(), waits=(), usage=(), coverage=None, mind_comparison=None, refused_starts=None,
+              unpriced_starts=0):
     """Fold immutable actor/attempt identities; ancestry alone supplies no causal edge."""
     actors = list({row["id"]: copy.deepcopy(row) for row in actors}.values())
     intervals = [value for row in actors if (value := _interval(row)) is not None]
@@ -125,8 +128,9 @@ def fold_tree(root_task_id, actors, *, edges=(), waits=(), usage=(), coverage=No
         "actor_intervals": actors, "selected_waits": list(waits), "causal_edges": list(edges),
         "parallelism": _overlap(intervals),
         "longest_causal_path": _causal_path(actors, edges, coverage.get("causal_edges") == "complete"),
-        "cost": {"known_final_usd": float(known_total), "unknown_attempts": unknown_costs,
-                 "total_usd": float(known_total) if costs and not unknown_costs and coverage.get("usage") == "complete" else None,
+        "cost": {"known_final_usd": float(known_total), "unknown_attempts": unknown_costs, "unpriced_starts": unpriced_starts,
+                 "total_usd": (float(known_total) if costs and not unknown_costs and unpriced_starts == 0
+                               and coverage.get("usage") == "complete" else None),
                  "attempts": costs}, "supervisor_context_pressure": pressures,
         "mind_comparison": {"source": "task.swarm_comparison", "author": "mind", "value": mind_comparison}
             if mind_comparison is not None else {"state": "not_recorded", "author": "mind"}}
@@ -209,6 +213,19 @@ def refresh_for_task(root, task, *, _refreshed=None):
         # This hook also runs during provider exception handling; its chain may
         # contain credentials, so retain only the local failure type.
         log.warning("swarm receipt revision unavailable (%s)", type(exc).__name__)
+
+
+def repair_open_receipt(root, task_id):
+    """After a write of fields no receipt reads (a task's file and mail custody). A fold there can only carry what an
+    earlier publication missed, so a provisional receipt gets it; a closed tree is not folded again for each helper."""
+    from ouroboros.task_store import receipt_closed
+
+    try:
+        if receipt_closed(root, str(task_id)):
+            return
+    except Exception as exc:  # unknown is not closed: the refresh below answers for itself
+        log.warning("swarm receipt state unavailable (%s)", type(exc).__name__)
+    refresh_for_task(root, task_id)
 
 
 def usage_changed(root, task_ids):

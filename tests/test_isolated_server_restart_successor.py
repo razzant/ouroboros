@@ -246,8 +246,8 @@ def test_a_reused_pid_under_a_successor_row_is_never_signalled(tmp_path, contain
     data_root = tmp_path / "data"
     sleeper = _foreign_sleeper(container)
     measured = process_custody.process_fingerprint(sleeper.pid)
-    _record(data_root, _row(sleeper.pid, {**measured, "start_time": "Thu Jan  1 00:00:00 1970",
-                                          "start_time_boot": ""}))
+    another = "darwin-start:1.000000" if sys.platform == "darwin" else "1." + "0" * 32
+    _record(data_root, _row(sleeper.pid, {**measured, "start_time_boot": another}))
     server = IsolatedServer(tmp_path / "clone", data_root, data_root / "settings.json")
     unconfirmed = server.stop()
     assert sleeper.poll() is None, "the reused pid was not signalled"

@@ -13,11 +13,12 @@ from __future__ import annotations
 from collections import Counter
 from typing import Any, Callable, Dict
 
-from ouroboros.provider_models import CONNECTIONS_KEY, PROVIDER_KINDS
-from ouroboros import qwencloud
-from ouroboros.compatible_profiles import key_move_profile
+from ouroboros.provider_models import CONNECTIONS_KEY, PROVIDER_KINDS, clean_key, ollama_keep_alive
+from ouroboros import hopscotch, qwencloud
+from ouroboros.compatible_profiles import key_move_profile, profile_of
 from ouroboros.secret_masking import (
-    MCP_RESPONSE_ONLY_FIELDS, looks_masked_mcp_secret, looks_masked_settings_secret,
+    MCP_RESPONSE_ONLY_FIELDS, PASSWORD_SECRET_SETTING_KEYS, legacy_prefix_echo,
+    looks_masked_mcp_secret, looks_masked_settings_secret,
     mask_mcp_url, mask_prefixed_secret, mask_settings_secret, rehydrate_mcp_url,
 )
 from ouroboros.settings_launch_inputs import (
@@ -27,8 +28,9 @@ from ouroboros.settings_launch_inputs import (
 
 
 def rehydrate_rows(incoming: Any, current: Any, *, identity: Callable[[dict], Any],
-                   prepare: Callable[[dict], dict], masked: Callable[[dict], bool],
-                   restore: Callable[[dict, dict, Any], dict], ambiguous: Callable[[Any], Exception]) -> list:
+                   prepare: Callable[[dict, list], dict], masked: Callable[[dict], bool],
+                   restore: Callable[[dict, dict, Any], dict], ambiguous: Callable[[Any], Exception],
+                   posted_out: list | None = None) -> list:
     """Restore each incoming row's placeholders from the one saved row of its identity."""
     if not isinstance(incoming, list):
         return []
@@ -41,11 +43,14 @@ def rehydrate_rows(incoming: Any, current: Any, *, identity: Callable[[dict], An
     for row in incoming:
         if not isinstance(row, dict):
             continue
-        clone = prepare(row)
-        key = identity(clone)
+        key = identity(row)
         matches = saved.get(key, []) if key else []
+        clone = prepare(row, matches)
         if masked(clone) and (len(matches) > 1 or claims.count(key) > 1):
             raise ambiguous(key)
+        if posted_out is not None:
+            # Authorship and launch checks must see the same markers, before restoration supplies real secrets.
+            posted_out.append(dict(clone))
         out.append(restore(clone, matches[0] if len(matches) == 1 else {}, key))
     return out
 
@@ -105,17 +110,28 @@ class MCPSecretIdentityAmbiguous(ValueError):
         )
 
 
-def rehydrate_mcp_servers(incoming: Any, current: Any) -> list:
+def rehydrate_mcp_servers(incoming: Any, current: Any, *, posted_out: list | None = None) -> list:
     """Restore masked MCP tokens/URLs/header values from the ONE saved server with the same
     identity (the loader's ``id``, ``slug`` or ``name``); several claimants raise
     ``MCPSecretIdentityAmbiguous``."""
     from ouroboros.mcp_client import canonical_server_id, raw_server_id
-    from ouroboros.mcp_headers import restore_headers
+    from ouroboros.mcp_headers import MCPHeaderPlaceholderUnmatched, restore_headers
 
-    def prepare(entry: dict) -> dict:
+    def prepare(entry: dict, matches: list) -> dict:
         clone = {key: value for key, value in entry.items() if key not in MCP_RESPONSE_ONLY_FIELDS}
         if clone.get("id"):
             clone["id"] = canonical_server_id(clone.get("id"))
+        token = clone.get("auth_token")
+        # Status counted four trimmed characters. Check a legacy Settings echo's
+        # recipient even when the echo also looks like a status mask.
+        if any(legacy_prefix_echo(token, old.get("auth_token")) for old in matches):
+            if len(matches) == 1:
+                saved = _compared_row("MCP_SERVERS", matches[0])
+                url = rehydrate_mcp_url(clone.get("url"), matches[0].get("url"))
+                edited = _compared_row("MCP_SERVERS", {**clone, "url": url})
+                if any(saved[k] != edited[k] for k in ("url", "transport", "auth_header")):
+                    raise MCPHeaderPlaceholderUnmatched("Enter the token again for the changed MCP server.")
+            clone["auth_token"] = "***"
         return clone
 
     def restore(clone: dict, existing: dict, server_id: Any) -> dict:
@@ -128,7 +144,7 @@ def rehydrate_mcp_servers(incoming: Any, current: Any) -> list:
         return clone
 
     return rehydrate_rows(incoming, current, identity=raw_server_id, prepare=prepare, masked=_masked_mcp,
-                          restore=restore, ambiguous=MCPSecretIdentityAmbiguous)
+                          restore=restore, ambiguous=MCPSecretIdentityAmbiguous, posted_out=posted_out)
 
 
 def _masked_mcp(row: dict) -> bool:
@@ -146,12 +162,12 @@ def _connection_identity(row: dict) -> tuple:
 
 
 def _secret_fields(row: dict) -> tuple:
-    """``(row_field, flat_key)`` of a row's secrets; the flat key picks the placeholder class.
+    """``(row_field, flat_key)`` of a row's secrets, each field once; the flat key picks the placeholder class.
     A row of an unknown kind masks every field any kind treats as secret."""
     spec = PROVIDER_KINDS.get(str(row.get("kind") or "").strip())
     if spec is not None:
         return tuple((field, flat) for field, flat, secret in spec.fields if secret)
-    return tuple({(field, flat) for spec in PROVIDER_KINDS.values() for field, flat, secret in spec.fields if secret})
+    return tuple({field: flat for spec in PROVIDER_KINDS.values() for field, flat, secret in spec.fields if secret}.items())
 
 
 def mask_connections(rows: Any) -> list:
@@ -161,9 +177,10 @@ def mask_connections(rows: Any) -> list:
     for row in rows if isinstance(rows, list) else []:
         if isinstance(row, dict):
             clone = dict(row)
-            for field, flat in _secret_fields(clone):
-                if str(clone.get(field) or ""):
-                    clone[field] = mask_settings_secret(flat, clone[field])
+            for field, flat in _secret_fields(row):
+                if value := str(row.get(field) or ""):
+                    unset = profile_of(row) == hopscotch.PROFILE and not value.strip()  # its form's reading of blanks
+                    clone[field] = "" if unset else mask_settings_secret(flat, value)
             out.append(clone)
     return out
 
@@ -235,10 +252,19 @@ class ProfileKeyMoved(ConnectionSecretIdentityAmbiguous):
                             "Enter the key again and save; nothing was saved.")
 
 
-def rehydrate_connections(incoming: Any, current: Any) -> list:
+def rehydrate_connections(incoming: Any, current: Any, *, posted_out: list | None = None) -> list:
     """Restore each row's masked secrets from the ONE saved row with the same kind and name.
 
-    A placeholder with no saved row behind it (a new or renamed row) is no secret: it saves empty."""
+    A placeholder with no saved row behind it (a new or renamed row) is no secret: it saves empty.
+    A kept secret returns exactly as saved; a provider key typed now is saved clean (``clean_key``)."""
+    def prepare(row: dict, matches: list) -> dict:
+        clone = dict(row)
+        for field, flat in _secret_fields(row):
+            if flat not in PASSWORD_SECRET_SETTING_KEYS and any(
+                    legacy_prefix_echo(row.get(field), old.get(field)) for old in matches):
+                clone[field] = "***"
+        return clone
+
     def restore(row: dict, existing: dict, identity: Any) -> dict:
         for field, flat in _secret_fields(row):
             if field in row and looks_masked_settings_secret(flat, row[field]):
@@ -246,10 +272,12 @@ def rehydrate_connections(incoming: Any, current: Any) -> list:
                     error = QwenCloudKeyMoved if profile == qwencloud.PROFILE else ProfileKeyMoved
                     raise error(identity)
                 row[field] = str(existing.get(field) or "")
+            elif field in row:
+                row[field] = clean_key(field, row[field])
         return row
 
-    return rehydrate_rows(incoming, current, identity=_connection_identity, prepare=dict, masked=_masked_connection,
-                          restore=restore, ambiguous=ConnectionSecretIdentityAmbiguous)
+    return rehydrate_rows(incoming, current, identity=_connection_identity, prepare=prepare, masked=_masked_connection,
+                          restore=restore, ambiguous=ConnectionSecretIdentityAmbiguous, posted_out=posted_out)
 
 
 def _masked_connection(row: dict) -> bool:
@@ -290,8 +318,8 @@ class InvalidSettingsList(ValueError):
         self.code = code
 
 
-def read_list_edits(body: dict, effective: dict) -> dict[str, list]:
-    """Validate the posted lists and return their original secret spellings for the authorship check."""
+def read_list_edits(body: dict, effective: dict, masked: set | None = None) -> dict[str, list]:
+    """Validate the posted lists and keep their placeholders for the authorship check."""
     from ouroboros.mcp_headers import validate_changed_headers
     from ouroboros.provider_connections import normalize_connections
 
@@ -317,8 +345,14 @@ def read_list_edits(body: dict, effective: dict) -> dict[str, list]:
             if not isinstance(posted, list) or not all(isinstance(item, dict) for item in posted):
                 raise InvalidSettingsList("MCP_SERVERS must be a list of server objects.", "MCP_CONFIG_ERROR")
             restore = rehydrate_mcp_servers
-        incoming[key] = posted
-        body[key] = restore(posted, effective.get(key))
+        incoming[key] = []
+        body[key] = restore(posted, effective.get(key), posted_out=incoming[key])
+        if key == CONNECTIONS_KEY and masked is not None:
+            # Only a legacy echo is rewritten to a standard marker before restoration. Other rows may still land.
+            for index, (sent, prepared, kept) in enumerate(zip(posted, incoming[key], body[key])):
+                for field, _ in _secret_fields(sent):
+                    if sent.get(field) != prepared.get(field) and sent[field] != kept.get(field):
+                        masked.add(f"{key}[{index}].{field}")
         if key == "MCP_SERVERS":
             try:
                 validate_changed_headers(body[key], effective.get(key))
@@ -338,9 +372,19 @@ def _compared_row(key: str, row: dict) -> dict:
         compared = {**canonical_row(row), "enabled": row.get("enabled", True),
                     "kind": str(row.get("kind") or "").strip(), "name": str(row.get("name") or "").strip(),
                     CONSENT_FIELD: consent_token(row.get(CONSENT_FIELD)) or None}
-        if compared["kind"] == "gigachat" and isinstance(value := compared.get("verify_ssl_certs"), (bool, str)):
+        if compared["kind"] == "openai-compatible":
+            # Outer padding affects neither the key nor the address the editor/runtime use.
+            for field in ("api_key", "base_url"):
+                if isinstance(value := compared.get(field), str):
+                    compared[field] = value.strip()
+            compared["ollama_keep_alive"] = ollama_keep_alive(row.get("ollama_keep_alive"))
+        if compared["kind"] == "gigachat":
+            if str(row.get("credentials") or "").strip() and str(row.get("password")).isspace():
+                compared["password"] = ""  # the editor shows an unused blank password as empty
             # GigaChat's route reads these known spellings alike; the editor posts a string for a JSON bool.
-            if (word := str(value).strip().lower()) in ("0", "false", "no", "off"):
+            value = row.get("verify_ssl_certs")
+            word = str(value).strip().lower() if isinstance(value, (bool, str)) else ""
+            if word in ("0", "false", "no", "off"):
                 compared["verify_ssl_certs"] = False
             elif word in ("1", "true", "yes", "on"):
                 compared["verify_ssl_certs"] = True

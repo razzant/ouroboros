@@ -196,6 +196,25 @@ def test_schedule_never_reads_dialogue_and_a_render_reads_the_room_once(tmp_path
         ow.task_owner_words(tmp_path, ROOT, task={"id": ROOT})
 
 
+@pytest.mark.parametrize("facts, shown", [
+    ({"kind": "file", "unavailable": "missing"}, "notes.txt (unavailable)"),
+    ({"mime": "text/plain", "unavailable": "missing"}, "notes.txt (text/plain, unavailable)"),
+    ({"size": 0}, "notes.txt (0 bytes)"),
+    ({}, "notes.txt"),
+])
+def test_a_file_recorded_without_its_type_or_size_stays_named_and_the_words_still_render(tmp_path, facts, shown):
+    """A missing upload can leave just a name and an unavailable marker (#6740).
+    Keep the message and show only the attachment facts the host recorded."""
+    from ouroboros.chat_uploads import retained_attachments_note
+
+    file = {"name": "notes.txt", **facts}
+    line = f"[Host-retained attachments: {shown}]"
+    assert retained_attachments_note([file]) == line
+    ctx = _ctx(tmp_path, directives=[{"source": "owner_mailbox", "content": "See the file", "attachments": [file]}])
+    text = ow.render_owner_words(ow.directive_owner_rows(ctx), audience="child", root_task_id=ROOT, gaps=[])
+    assert f"\nSee the file\n{line}" in text
+
+
 def test_a_handoff_renders_the_rooms_rows_live_dated_in_the_unions_order_and_every_ingress_branch(tmp_path, monkeypatch):
     """The set a handoff renders, in order: the tree's rows, the rows held as context, the bound room's rows read
     here, the Project's origin row, the rows marks in force target — each under its reference and the time its room
@@ -206,6 +225,7 @@ def test_a_handoff_renders_the_rooms_rows_live_dated_in_the_unions_order_and_eve
     from ouroboros.chat_chain import row_address
     from ouroboros.chronicle_store import ChronicleStore
     from ouroboros.owner_relay import inject_relay, stamped_refs, words_unseen_in
+    from ouroboros.store import StoreError
 
     origin = build_owner_message_ref(chat_id=1, client_message_id="msg-o", ts=_at(0), text="Start the Quotas project")
     room = _project(tmp_path, origin={"ref": origin, "text": "Start the Quotas project", "snapshot": {"projectable": True}})
@@ -245,7 +265,8 @@ def test_a_handoff_renders_the_rooms_rows_live_dated_in_the_unions_order_and_eve
     monkeypatch.setattr("ouroboros.chat_chain.room_rows", _raising(OSError("locked")))
     rows, absent, gaps = ow.work_words(ctx)
     assert ([row["carrier"] for row in rows], absent) == (["ctx", "went to other01", "origin", "marked"], "")
-    assert gaps == [f"[Host fact: my human's rows of room {room} could not be read here (OSError); chat_history reads that room.]"]
+    reader = f"the host's memory_read(room_id='{room}', rows=true) reads that room"  # whose reader it is, for every audience
+    assert gaps == [f"[Host fact: my human's rows of room {room} could not be read here (OSError); {reader}.]"]
     assert ow.render_owner_words(rows, audience="child", gaps=gaps).endswith("Main room words\n\n" + gaps[0])
     monkeypatch.setattr("ouroboros.chat_chain.room_rows",
                         lambda root, room_id, gaps=None, **_kw: gaps.add("appearances_deriving") or iter(()))
@@ -253,9 +274,14 @@ def test_a_handoff_renders_the_rooms_rows_live_dated_in_the_unions_order_and_eve
     rows, _absent, gaps = ow.work_words(ctx)
     assert [row["carrier"] for row in rows] == ["ctx", "went to other01", "marked"] and gaps == [
         f"[Host fact: my human's rows of room {room} read here may lack some (Rows this room shows but that were "
-        "written elsewhere are still being indexed); chat_history reads that room.]",
-        f"[Host fact: the origin rows the Project retained for room {room} could not be read here (KeyError); "
-        "chat_history reads that room.]"]
+        f"written elsewhere are still being indexed); {reader}.]",
+        f"[Host fact: the origin rows the Project retained for room {room} could not be read here (KeyError); {reader}.]"]
+    # Bindings that cannot be read now leave the room unknown: one line in place of a Project's rows and Main's marks.
+    monkeypatch.setattr("ouroboros.projects_registry.project_chat_for_task_tree", _raising(StoreError("bindings")))
+    rows, _absent, gaps = ow.work_words(ctx)
+    assert [row["carrier"] for row in rows] == ["ctx", "went to other01"] and gaps == [
+        "[Host fact: the room of this work could not be read here (its task bindings cannot be read now); "
+        "the host's memory_read(room_id='*') lists every open room.]"]
     monkeypatch.undo()
     # Every ingress branch, through its own seam. A root in Main: the door; owner mail with its chat row held and
     # without one; an answer with its row; a card frame; a direct delivery with a dated payload, an undated one
@@ -427,6 +453,312 @@ def test_governing_capture_keeps_a_held_replys_author_and_unresolved_memberships
     assert by_ref[reply_ref]["author"] == ow.reply_target(foreign, {"address": reply_ref})["author"]
     assert by_ref[reply_ref]["address"] == reply_ref
     assert all(s.get("read_gap") and "read" not in s for s in by_ref.values())
+
+
+def _marked_replies(tmp_path, scope):
+    """A Project work, and in Main four messages of my human's under marks: a reply to a long message of mine, a typed
+    "yes" beside a pressed option, a typed answer without a press and a reply to an earlier message of their own."""
+    from ouroboros import dialogue_store as ds
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.chronicle_store import ChronicleStore
+
+    def reply(row, role, label):
+        return {"address": format_address(row_address(row)), "role": role, "author_label": label, "kind": "message",
+                "snippet": row["text"][:60] + "…", "chars": len(row["text"])}
+    room = _project(tmp_path)
+    mine = {**_in_row("I could publish the notes myself. " + "A detail of another work. " * 40 + "MY_LAST_LINE", "mine"),
+            "direction": "out"}
+    rule = _in_row("Rules for every project. " + "One more rule. " * 40 + "THEIR_LAST_RULE", "rule", ts=_at(1))
+    card = {"quiz_id": "q7", "question": "Who publishes? " + "The story of the card. " * 30 + "CARD_LAST_LINE", "state": "answered",
+            "options": ["Nobody", "The host"], "option_details": ["We wait", "Only within the team"], "assumption": "CARD_ASSUMPTION"}
+    answers = [
+        _in_row("Publish them yourself. But never write to customers.", "theirs", ts=_at(2), reply_to=reply(mine, "assistant", "Ouroboros")),
+        {**_in_row("yes", "press", ts=_at(3)), "type": "quiz_answer", "task_id": "asker", "quiz": {**card, "answered_index": 1, "comment": "yes"}},
+        {**_in_row("the 1st", "typed", ts=_at(4)), "type": "quiz_answer", "task_id": "asker", "quiz": {**card, "quiz_id": "q8", "comment": "the 1st"}},
+        _in_row("Keep them everywhere", "keep", ts=_at(5), reply_to=reply(rule, "user", "You"))]
+    _chat(tmp_path, mine, rule, *answers, _in_row("Words in this project", "here", ts=_at(6), chat_id=room))
+    store = ChronicleStore(tmp_path)
+    for row in answers:
+        target = row_address(ds.accepted_row(tmp_path, 1, row["client_message_id"]).row)
+        assert store.mark(target, "I act on this", MIND, room_id=str(room if scope == "room" else 1), scope=scope).ok
+    return room, reply(mine, "assistant", "Ouroboros")["address"], store
+
+
+@pytest.mark.parametrize("scope", ["global", "room"])
+def test_a_global_mark_brings_their_words_whole_and_my_old_text_in_a_line(tmp_path, scope):
+    """A mark quotes a part, so the condition in the rest of my human's message must reach a helper and a session. My own
+    old message or card about another work must not come whole: a real order carried a hundred thousand characters of
+    such. A mark of this very room brings it whole, and so do reviewers, whose marks stand without quotes."""
+    from ouroboros.owner_relay import task_words_text
+    from ouroboros.subagent_work_order import continuation_words_tail
+
+    _room, asked, _store = _marked_replies(tmp_path, scope)
+    child = {"id": "helper", "parent_task_id": ROOT, "root_task_id": ROOT, "metadata": {"delegation_role": "subagent"}}
+    ctx = _ctx(tmp_path, metadata={"root_task_id": ROOT}, directives=[{"source": "initial_user", "content": "Fix it"}])
+    order = ow.governing_words_for_schedule(ctx, session=True)
+    whole = scope == "room"
+    for told in (task_words_text(tmp_path, child), ow.render_owner_words(order[ow.ROOM_FIELD], audience="session"),
+                 continuation_words_tail(ctx, {})):
+        assert "Publish them yourself. But never write to customers." in told and "Words in this project" in told
+        assert "THEIR_LAST_RULE" in told  # an earlier instruction of theirs is never shortened
+        assert [part in told for part in ("MY_LAST_LINE", "CARD_LAST_LINE", "CARD_ASSUMPTION")] == [whole] * 3
+        assert (f"customers.\n[Reply to Ouroboros {asked} (message): I could publish" in told) is not whole
+        for line in (" Options: 1. Nobody; 2. The host. (host record: my human pressed option 2: Only within the team)]",
+                     "[Answer to a card of Ouroboros, task asker, quiz q8 of task asker: Who publishes? "):
+            assert (line in told) is not whole
+    assert "MY_LAST_LINE" in ow.work_words_text(ctx) and "CARD_ASSUMPTION" in ow.work_words_text(ctx)  # reviewers
+
+
+@pytest.mark.parametrize("malformed,child,bound", [(True, False, ROOT), (False, False, ROOT),
+                                                  (False, True, ROOT), (False, True, "grandparent")])
+def test_a_plan_uses_one_verified_project_for_the_dialogue_and_owner_words(tmp_path, malformed, child, bound):
+    from ouroboros.projects_registry import create_project
+    from ouroboros.tools.plan_dialogue import attach_own_dialogue
+    from tests._store_shared import seed_result
+
+    ctx = _ctx(tmp_path, task_id="helper" if child else ROOT, chat_id=1, metadata={"root_task_id": ROOT},
+               directives=[{"source": "initial_user", "content": "Tree instruction"}])
+    registered = _project(tmp_path, task_id=bound)
+    other = create_project(tmp_path, "other", name="Unrelated project")["chat_id"]
+    seed_result(tmp_path, ROOT, {"status": "running", "chat_id": 1})
+    if child:
+        ctx.task_metadata["parent_task_id"] = "middle"
+        seed_result(tmp_path, "middle", {"status": "running", "parent_task_id": bound, "root_task_id": ROOT})
+        if bound != ROOT:
+            seed_result(tmp_path, bound, {"status": "running", "parent_task_id": ROOT, "root_task_id": ROOT})
+    bindings = load_bindings(tmp_path)
+    bindings["bindings"][bound]["project_chat_id"] = str(registered) if malformed else other
+    save_bindings(tmp_path, bindings)
+    _chat(tmp_path, _in_row("Before the move", "written-in-main", task_id=bound),
+          _in_row("Unrelated request", "other", chat_id=other),
+          _in_row("Registered request", "right", chat_id=registered), _in_row("Private Main message", "main"))
+
+    manifest = attach_own_dialogue(ctx, tmp_path, {}, "plan", persist=True)
+    words, own = manifest["owner_words"], manifest["own_dialogue"]
+    assert "Tree instruction" in words and "Private Main message" not in words
+    assert "Unrelated request" not in words + own["text"]
+    assert f"chat:{other}" not in {item["locator"] for item in manifest["related_rooms"]}
+    assert "Unrelated project" not in {item["label"] for item in manifest["related_rooms"]}
+    if malformed:
+        assert own == {"chat_id": None, "gap": "own_room_unavailable", "text": ""}
+        for text in (words, ow.owner_words_text(ctx)):
+            assert "the room of this work could not be read" in text
+            assert "Tree instruction" in text and "Registered request" not in text
+    else:
+        assert own["chat_id"] == registered
+        assert "Registered request" in own["text"] and "Registered request" in words
+        assert "Before the move" in own["text"] and "Before the move" in words
+        assert "Before the move" not in str(ow.project_words(tmp_path, other))
+
+
+def test_a_related_room_keeps_its_own_address_when_another_binding_names_it_by_mistake(tmp_path):
+    from ouroboros.projects_registry import create_project
+    from ouroboros.tools.plan_dialogue import attach_own_dialogue
+    from tests._store_shared import seed_result
+
+    parent_chat = _project(tmp_path, task_id="middle")
+    root_chat = create_project(tmp_path, "rootproject")["chat_id"]
+    seed_result(tmp_path, ROOT, {"status": "running", "chat_id": root_chat})
+    bindings = load_bindings(tmp_path)
+    bindings["bindings"]["middle"]["project_chat_id"] = root_chat
+    save_bindings(tmp_path, bindings)
+    ctx = _ctx(tmp_path, task_id="helper", metadata={"parent_task_id": "middle", "root_task_id": ROOT})
+    manifest = attach_own_dialogue(ctx, tmp_path, {}, "plan")
+    assert manifest["own_dialogue"]["chat_id"] == parent_chat
+    assert {row["locator"] for row in manifest["related_rooms"]} == {"chat:1", f"chat:{root_chat}"}
+
+
+@pytest.mark.parametrize("chat", [1, 0, 1_200_000_000_001])
+def test_a_plan_keeps_unbound_dialogue_out_of_its_owner_words(tmp_path, chat):
+    from ouroboros.chat_chain import row_address
+    from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.tools.plan_dialogue import attach_own_dialogue
+
+    ctx = _ctx(tmp_path, chat_id=chat)
+    marked = _in_row("Main reminder", "marked")
+    _chat(tmp_path, marked, _in_row("Only in dialogue", "another", chat_id=chat))
+    assert ChronicleStore(tmp_path).mark(row_address(marked), "Remember this", MIND, room_id="1").ok
+    manifest = attach_own_dialogue(ctx, tmp_path, {}, "plan")
+    assert manifest["own_dialogue"]["chat_id"] == chat and "Only in dialogue" in manifest["own_dialogue"]["text"]
+    assert "Main reminder" in manifest["owner_words"] and "Only in dialogue" not in manifest["owner_words"]
+
+
+def test_a_plan_keeps_main_marks_when_the_reservations_document_is_broken(tmp_path, monkeypatch):
+    from ouroboros.chat_chain import row_address
+    from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.project_registry_recovery import registry_path
+    from ouroboros.tools import plan_dialogue as plan
+    from tests._store_shared import seed_result
+
+    ctx = _ctx(tmp_path, chat_id=1, directives=[{"source": "initial_user", "content": "Tree instruction"}])
+    seed_result(tmp_path, ROOT, {"status": "running", "chat_id": 1})
+    marked = _in_row("Main reminder", "marked")
+    _chat(tmp_path, marked, _in_row("Only in dialogue", "another"))
+    assert ChronicleStore(tmp_path).mark(row_address(marked), "Remember this", MIND, room_id="1").ok
+    registry_path(tmp_path).write_text('{"projects":[', encoding="utf-8")
+    calls = []
+    resolve, reservations = plan.work_room, plan._project_maps
+    monkeypatch.setattr(plan, "work_room", lambda *a, **kw: calls.append("room") or resolve(*a, **kw))
+    monkeypatch.setattr(plan, "_project_maps", lambda root: calls.append("maps") or reservations(root))
+    monkeypatch.setattr(plan, "read_room_source", lambda *a, **kw: pytest.fail("no verified reservations"))
+    monkeypatch.setattr(plan, "related_rooms", lambda *a, **kw: pytest.fail("no verified reservations"))
+    monkeypatch.setattr(ow, "_room_of", lambda *a: pytest.fail("the work's address was already read"))
+
+    manifest = plan.attach_own_dialogue(ctx, tmp_path, {}, "ask", persist=True)
+    assert calls == ["room", "maps"]
+    assert manifest["own_dialogue"] == {"chat_id": 1, "gap": "own_room_unavailable", "text": ""}
+    assert manifest["related_rooms"] == [] and manifest["related_rooms_gap"]
+    words = manifest["owner_words"]
+    assert "Tree instruction" in words and "Main reminder" in words
+    assert "Only in dialogue" not in words and "the room of this work could not be read" not in words
+
+
+@pytest.mark.parametrize("fault", [
+    "lost", "pending", "web", "broken",
+    pytest.param({"id": "bad/id", "chat_id": 7}, id="invalid-id"),
+    pytest.param({"id": "other", "chat_id": "7"}, id="text-chat"),
+    pytest.param({"id": "other", "chat_id": True}, id="boolean-chat"),
+    pytest.param({"id": "other", "chat_id": 2**63}, id="oversized-chat"),
+    pytest.param({"id": "known", "chat_id": 7}, id="duplicate-id"),
+    pytest.param({"id": "other", "chat_id": 8}, id="duplicate-chat"),
+])
+def test_a_main_plan_never_mirrors_unstamped_rows_from_an_unconfirmed_registry(tmp_path, fault):
+    from ouroboros.chat_chain import row_address
+    from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.project_registry_recovery import registry_path, witness_path
+    from ouroboros.tools.plan_ask import attachment_manifest
+    from ouroboros.tools.plan_dialogue import attach_own_dialogue, render_dialogue
+    from tests import _dialogue
+    from tests._store_shared import seed_result
+
+    ctx = _ctx(tmp_path, chat_id=1, directives=[{"source": "initial_user", "content": "Tree instruction"}])
+    seed_result(tmp_path, ROOT, {"status": "running", "chat_id": 1})
+    marked = _in_row("Main reminder", "marked")
+    _chat(tmp_path, marked)
+    assert ChronicleStore(tmp_path).mark(row_address(marked), "Remember this", MIND, room_id="1").ok
+    _chat(tmp_path, _in_row("Private Project row", "old", chat_id=7, source="web" if fault == "web" else ""))
+    if fault == "lost":
+        witness_path(tmp_path).touch()
+    elif fault == "pending":
+        _dialogue.seed(tmp_path, live={"chat": [_in_row("Awaiting import", "pending")]})
+    elif fault == "broken":
+        registry_path(tmp_path).write_text('{"projects":[', encoding="utf-8")
+    elif isinstance(fault, dict):
+        registry_path(tmp_path).write_text(json.dumps({"projects": [{"id": "known", "chat_id": 8}, fault]}), encoding="utf-8")
+
+    plan = attach_own_dialogue(ctx, tmp_path, {}, "ask", persist=True)
+    assert plan["own_dialogue"] == {"chat_id": 1, "gap": "own_room_unavailable", "text": ""}
+    assert plan["related_rooms"] == [] and plan["related_rooms_gap"]
+    assert "Tree instruction" in plan["owner_words"] and "Main reminder" in plan["owner_words"]
+    assert "Private Project row" not in str(plan)
+    conversation, pointers = render_dialogue(plan)
+    assert "own room source unavailable" in conversation and "related rooms could not be checked" in pointers
+
+    locators = ["chat:1", "chat:1::lines=2-3"]
+    manifest = attachment_manifest(ctx, locators, state_root=tmp_path, task_id=ROOT,
+                                   system_root=tmp_path, active_root=tmp_path)
+    assert not manifest["attached"]
+    assert [item["locator"] for item in manifest["omissions"] if item["reason"].startswith("chat_unreadable:")] == locators
+
+
+def test_a_first_main_plan_keeps_the_dialogue_beside_an_unregistered_workspace(tmp_path):
+    from ouroboros.project_registry_recovery import registry_path
+    from ouroboros.tools.plan_dialogue import attach_own_dialogue
+    from tests._store_shared import seed_result
+
+    (tmp_path / "projects/proj_local/knowledge").mkdir(parents=True)
+    seed_result(tmp_path, ROOT, {"status": "running", "chat_id": 1, "project_id": "proj_local"})
+    _chat(tmp_path, _in_row("Here in Main", "main", source="web"), _in_row("Earlier mirror", "old", chat_id=7))
+    plan = attach_own_dialogue(_ctx(tmp_path), tmp_path, {}, "ask")
+    own = plan["own_dialogue"]
+    assert own["chat_id"] == 1 and own["label"] == "Main"
+    assert "Here in Main" in own["text"] and "Earlier mirror" in own["text"]
+    assert not plan.get("related_rooms_gap") and not registry_path(tmp_path).exists()
+
+
+def test_a_main_plan_cannot_borrow_a_displays_earlier_empty_map(tmp_path):
+    from ouroboros.project_registry_recovery import registry_path
+    from ouroboros.room_membership import history_reservations
+    from ouroboros.store_bindings import one_read
+    from ouroboros.tools.plan_dialogue import attach_own_dialogue
+
+    ctx = _ctx(tmp_path, chat_id=1)
+    _chat(tmp_path, _in_row("Main row", "first"), _in_row("Project row", "other", chat_id=7))
+    with one_read():
+        assert not history_reservations(tmp_path).by_chat
+        registry_path(tmp_path).write_text('{"projects":[{"id":"other","chat_id":7}]}', encoding="utf-8")
+        stale = attach_own_dialogue(ctx, tmp_path, {}, "ask")
+    assert stale["own_dialogue"]["gap"] and stale["related_rooms_gap"]
+    fresh = attach_own_dialogue(ctx, tmp_path, {}, "later")
+    assert "Main row" in fresh["own_dialogue"]["text"] and "Project row" not in str(fresh)
+
+
+@pytest.mark.parametrize("drive", ["direct", "symlink", "relative", "context", "metadata"])
+def test_a_plan_never_reads_project_words_through_a_rejected_history_map(tmp_path, drive):
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.project_registry_recovery import registry_path
+    from ouroboros.room_membership import history_reservations
+    from ouroboros.store_bindings import one_read
+    from ouroboros.tools.plan_ask import attachment_manifest, state_location
+    from ouroboros.tools.plan_dialogue import attach_own_dialogue
+    from tests._store_shared import seed_result
+
+    real = tmp_path / "real"
+    real.mkdir()
+    ctx = _ctx(real, chat_id=1, directives=[{"source": "initial_user", "content": "Tree instruction"}])
+    if drive == "symlink":
+        ctx.drive_root = tmp_path / "link"
+        try:
+            ctx.drive_root.symlink_to(real, target_is_directory=True)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                pytest.skip("This Windows account cannot create directory symlinks")
+            raise
+    elif drive == "relative":  # a second spelling even without symlink privileges
+        ctx.drive_root = real / ".." / real.name
+    elif drive in {"context", "metadata"}:
+        ctx.drive_root = tmp_path / "execution"
+        ctx.drive_root.mkdir()
+        ctx.budget_drive_root = str(real if drive == "context" else ctx.drive_root)
+        if drive == "metadata":
+            ctx.task_metadata["budget_drive_root"] = str(real)
+    state_root, task_id = state_location(ctx)
+    assert state_root == (real if drive == "context" else ctx.drive_root)
+    seed_result(real, ROOT, {"status": "running", "chat_id": 1})
+    _chat(real, _in_row("Legacy room words", "first"), _in_row("Other project", "other", chat_id=7))
+    with one_read():
+        assert not history_reservations(real.resolve()).by_chat
+        # Address 1 itself belongs to a legacy Project. An empty map would mirror chat 7 into it.
+        registry_path(real).write_text('{"projects":[{"id":"old","chat_id":1},{"id":"other","chat_id":7}]}',
+                                       encoding="utf-8")
+        stale = attach_own_dialogue(ctx, state_root, {}, "ask")
+        attached = attachment_manifest(ctx, ["chat:1"], state_root=state_root, task_id=task_id,
+                                       system_root=tmp_path, active_root=tmp_path)
+    assert "Other project" not in stale["owner_words"]
+    assert stale["own_dialogue"]["gap"] and stale["related_rooms_gap"]
+    assert "Tree instruction" in stale["owner_words"] and "the room of this work could not be read" in stale["owner_words"]
+    assert "Other project" not in str(stale)
+    assert not attached["attached"] and attached["omissions"][0]["reason"].startswith("chat_unreadable:")
+    fresh = attach_own_dialogue(ctx, state_root, {}, "later", persist=True)
+    assert "Legacy room words" in fresh["owner_words"] and "Legacy room words" in fresh["own_dialogue"]["text"]
+    assert "Other project" not in str(fresh)
+    own = fresh["own_dialogue"]
+    assert read_actor_source_bytes(state_root, task_id, own["source_ref"]) == own["text"].encode()
+
+
+def test_a_row_that_the_room_brings_whole_takes_no_short_line_from_its_mark(tmp_path):
+    """One message under two carriers: the room's copy keeps what it answers, and the mark's short line adds nothing."""
+    from ouroboros import dialogue_store as ds
+    from ouroboros.chat_chain import row_address
+    from ouroboros.owner_relay import task_words_text
+
+    room, asked, store = _marked_replies(tmp_path, "global")
+    reference = {"address": asked, "role": "assistant", "author_label": "Ouroboros", "kind": "message", "snippet": "I could…", "chars": 1}
+    _chat(tmp_path, _in_row("Do it here", "both", ts=_at(7), chat_id=room, reply_to=reference))
+    assert store.mark(row_address(ds.accepted_row(tmp_path, room, "both").row), "Here too", MIND, room_id=str(room), scope="global").ok
+    told = task_words_text(tmp_path, {"id": "helper", "parent_task_id": ROOT, "root_task_id": ROOT,
+                                      "metadata": {"delegation_role": "subagent"}})
+    assert told.count("Do it here") == 1 and "Do it here\n[Reply to" not in told and "MY_LAST_LINE" in told
 
 
 def test_carried_coordinates_do_not_enter_the_shared_governing_field_or_its_fallback(tmp_path):
@@ -746,6 +1078,99 @@ def test_module_imports_no_model_client():
         "ouroboros.llm", "ouroboros.llm_openai_compatible"]
 
 
+def _spoken(root, room, second, text, *, item="i1", version=1, of=None):
+    """A call's utterance as ``live_conversation.caption`` stores it: its first recognition, an ordinary inbound row, or
+    (``version`` ``of`` it) a later one, the host's row beside it. Returns the stored row."""
+    from ouroboros import dialogue_store as ds
+    from ouroboros.chat_chain import format_address, row_address
+
+    row = {"chat_id": room, "direction": "in", "ts": _at(second), "text": text, "source": "live_call", "sender_label": "voice",
+           "client_message_id": f"call:c1:{item}" + (f":v{version}" if of else ""),
+           **({"version_of": {"address": format_address(row_address(of)), "version": version},
+               "host_fact": {"kind": "call_transcript_revision"}} if of else {})}
+    return ds.append(root, "chat", row).row
+
+
+@pytest.mark.parametrize("route", ["room", "mark"])
+def test_speech_in_a_call_is_named_as_recognized_speech_beside_its_later_recognitions(tmp_path, route):
+    """My human's speech in a call reaches a helper, a session and a reviewer in its place among their words, never as a
+    verbatim message of theirs (their decision of 7 November 2026) and never without the recognitions that corrected it,
+    each naming its utterance: another one can stand between them. A typed message keeps its own stamp. Every reader of a
+    stamp finds these rows like any other: a review that carried them is not told that it did not see them, and a
+    session's record gives them back whole."""
+    from ouroboros import dialogue_store as ds
+    from ouroboros.owner_relay import stamped_refs
+
+    room = _project(tmp_path) if route == "room" else 1
+    heard = _spoken(tmp_path, room, 10, "Send the report to Maria on Friday.")
+    _spoken(tmp_path, room, 11, "And thank her.", item="i2")
+    _spoken(tmp_path, room, 12, "Send no report.", version=2, of=heard)
+    _spoken(tmp_path, room, 13, "Do not send the report to Maria before Friday.", version=3, of=heard)
+    ds.append(tmp_path, "chat", {"chat_id": room, "direction": "in", "ts": _at(30), "text": "Typed: attach the table.",
+                                 "source": "web", "client_message_id": "typed"})
+    if route == "mark":
+        from ouroboros.chat_chain import row_address
+
+        marks = [{"id": f"m{n}", "room_id": "1", "target_ref": {**row_address(row), "kind": "chat_row"}} for n, row in enumerate(
+            entry.row for entry in ds.iter_rows(tmp_path, "chat") if not entry.row.get("version_of"))]
+        rows, gaps = ow._live_words(tmp_path, 0, None, marks)
+    else:
+        rows, gaps = ow._live_words(tmp_path, room, None, [])
+    label = {"room": "room_message", "mark": "marked_message"}[route]
+    first = f"owner's speech in a live call as a program recognized it, not verbatim · {label}"
+    later = "a program's later recognition of the owner's speech, not a new message · call_transcript_revision of call:c1:i1"
+    said = [(10, first, "call:c1:i1", "Send the report to Maria on Friday."), (11, first, "call:c1:i2", "And thank her."),
+            (12, later, "call:c1:i1:v2", "Send no report."),
+            (13, later, "call:c1:i1:v3", "Do not send the report to Maria before Friday."),
+            (30, f"owner · {label}", "typed", "Typed: attach the table.")]
+    if route == "mark":  # a marked utterance brings its own corrections with it, a marked correction the later ones
+        corrected = [entry.row for entry in ds.iter_rows(tmp_path, "chat") if entry.row.get("version_of")][0]
+        mark = {"id": "m9", "room_id": "1", "target_ref": {**row_address(corrected), "kind": "chat_row"}}
+        assert [row["text"] for row in ow._live_words(tmp_path, 0, None, [mark])[0]] == [said[2][3], said[3][3]]
+        said = [said[0], *said[2:4], said[1], said[4]]
+    expected = [f"[{_at(second)} · {source} · chat {room} / {ref}]\n{text}" for second, source, ref, text in said]
+    recorded, _marker = ow.task_governing_words({ow.FIELD: json.loads(json.dumps(rows))})
+    for given in (rows, recorded):  # as read now, and as a session's record keeps them by value
+        for audience in ("child", "session", "reviewer", "plan"):
+            text = ow.render_owner_words(given, audience=audience, gaps=gaps)
+            assert text.split("\n", 2)[2].split("\n\n") == expected, text
+            assert stamped_refs(text) == {f"chat {room} / {ref}" for _second, _source, ref, _text in said}
+    if route == "room":
+        assert [line["line"] for line in ow.project_words(tmp_path, room)] == expected
+
+
+def test_a_correction_that_cannot_be_read_costs_none_of_the_words_already_read(tmp_path, monkeypatch):
+    """A marked utterance was corrected twice and the second correction cannot be read now: its first two readings
+    stand, and the gap names what is missing."""
+    from ouroboros import dialogue_store as ds
+    from ouroboros.chat_chain import row_address
+
+    heard = _spoken(tmp_path, 1, 10, "Send the report.")
+    _spoken(tmp_path, 1, 12, "Send no report.", version=2, of=heard)
+    _spoken(tmp_path, 1, 13, "Send no report before Friday.", version=3, of=heard)
+    read = ds.rows_by_client_id
+
+    def broken(root, client_id, **options):
+        if client_id.endswith(":v3"):
+            raise OSError("fixture: unreadable")
+        return read(root, client_id, **options)
+
+    monkeypatch.setattr(ds, "rows_by_client_id", broken)
+    mark = {"id": "m1", "room_id": "1", "target_ref": {**row_address(heard), "kind": "chat_row"}}
+    rows, gaps = ow._live_words(tmp_path, 0, None, [mark])
+    assert [row["text"] for row in rows] == ["Send the report.", "Send no report."]
+    assert len(gaps) == 1 and "a later recognition of the row that mark m1 targets could not be read here (OSError)" in gaps[0]
+
+
+def test_a_session_scheduled_before_keeps_its_recorded_speech_bytes(tmp_path):
+    """A record an older version wrote froze the speech under the room's label; its work order is a function of that
+    record and its fingerprint binds the recovery, so those bytes stay as they were launched."""
+    recorded = {"text": "Send the report to Maria on Friday.", "source": "room_message", "carrier": "room", "task_id": "",
+                "ts": _at(10), "ref": "chat 5 / call:c1:i1", "row_sha256": "a" * 64}
+    assert ow.words_block(recorded) == (f"[{_at(10)} · owner · room_message · chat 5 / call:c1:i1]\n"
+                                        "Send the report to Maria on Friday.")
+
+
 def test_live_speech_is_citable_but_not_an_owner_source(tmp_path):
     from ouroboros.owner_continue import CORPUS_INITIAL_SOURCES, CORPUS_OWNER_SOURCES
     from ouroboros.loop_messages import owner_reply_owed
@@ -875,24 +1300,28 @@ def test_a_damaged_binding_copy_makes_the_words_unknown_never_absent(tmp_path):
 
 
 def test_one_unreadable_mark_costs_only_itself_and_an_unreadable_mark_store_one_line(tmp_path, monkeypatch):
-    """Marks in force [good, raising, good]: the rows both good marks target are in the words, and one gap line names
-    the mark whose target could not be read, by its id. The other side: the mark store itself unreadable is one gap
-    line, and the rows of the tree and the room stay."""
+    """Marks in force [good, raising, good, answered by no row]: the rows both good marks target are in the words, and
+    one gap line each names the two others by the mark's id, its target's address and what the read said. A resolver
+    that returns no row is as much a gap as one that raises. The lines offer no reader: a reviewer and an external
+    session have none for a mark. The other side: the mark store itself unreadable is one gap line, and the rows of
+    the tree and the room stay."""
     from ouroboros import chronicle_store, dialogue_store as ds
-    from ouroboros.chat_chain import resolve_row, row_address
+    from ouroboros.chat_chain import format_address, resolve_row, row_address
     from ouroboros.chronicle_store import ChronicleStore
 
     room = _project(tmp_path)
     _chat(tmp_path, _in_row("Room words", "cm-room", ts=_at(1), chat_id=room),
-          *(_in_row(f"Marked {n}", f"cm-{n}", ts=_at(n + 1)) for n in (1, 2, 3)))
-    targets = {n: row_address(dict(ds.accepted_row(tmp_path, 1, f"cm-{n}").row)) for n in (1, 2, 3)}
+          *(_in_row(f"Marked {n}", f"cm-{n}", ts=_at(n + 1)) for n in (1, 2, 3, 4)))
+    targets = {n: row_address(dict(ds.accepted_row(tmp_path, 1, f"cm-{n}").row)) for n in (1, 2, 3, 4)}
     for n, target in targets.items():
         assert ChronicleStore(tmp_path).mark(target, f"keep {n}", MIND, room_id=str(room), record_id=f"mark-{n}").ok
     ctx = _ctx(tmp_path, metadata={"root_task_id": ROOT}, directives=[{"source": "initial_user", "content": "Fix it"}])
 
-    def resolve(root, target, *args, **kwargs):  # the second mark's target cannot be read here
+    def resolve(root, target, *args, **kwargs):  # the second mark's target cannot be read, the fourth's has no row
         if target.get("row_sha256") == targets[2]["row_sha256"]:
             raise ValueError("torn target")
+        if target.get("row_sha256") == targets[4]["row_sha256"]:
+            return None, {"status": "row_missing"}
         return resolve_row(root, target, *args, **kwargs)
 
     with monkeypatch.context() as broken:
@@ -900,11 +1329,10 @@ def test_one_unreadable_mark_costs_only_itself_and_an_unreadable_mark_store_one_
         rows, _absent, gaps = ow.work_words(ctx)
     assert [(row["carrier"], row["text"]) for row in rows] == [
         ("ctx", "Fix it"), ("room", "Room words"), ("marked", "Marked 1"), ("marked", "Marked 3")]
-    assert gaps == ["[Host fact: the row that mark mark-2 targets could not be read here (ValueError); "
-                    "memory_read reads that mark and its target.]"]
+    assert gaps == [f"[Host fact: the row that mark mark-{n} targets ({format_address(targets[n])}) could not be read "
+                    f"here ({why}).]" for n, why in ((2, "ValueError"), (4, "row_missing"))]
     with monkeypatch.context() as broken:
         broken.setattr(chronicle_store.ChronicleStore, "active_marks", _raising(OSError("locked")))
         rows, _absent, gaps = ow.work_words(ctx)
     assert [(row["carrier"], row["text"]) for row in rows] == [("ctx", "Fix it"), ("room", "Room words")]
-    assert gaps == ["[Host fact: the rows that marks in force target could not be read here (OSError); "
-                    "memory_read reads a mark and its target.]"]
+    assert gaps == ["[Host fact: the rows that marks in force target could not be read here (OSError).]"]

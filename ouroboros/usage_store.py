@@ -4,7 +4,8 @@ Contract: docs/USAGE_STORE.md. One ``attempts`` row per physical id, updated on 
 ``summaries`` holds exact scope/key buckets, maintained transactionally by
 ``_usage_rows.summary_delta`` (subtract old, add new; Decimal arithmetic on decimal text).
 ``bindings`` holds earliest root/group caps; ``dirty_owners`` holds stale projections;
-``one_shots`` holds single-row identities; ``meta`` holds schema, tier, import and publication facts.
+``one_shots`` holds single-row identities; ``meta`` holds schema, tier, import and publication facts, and
+what the sums of local days cover (``usage_days``).
 
 Nothing on an ordinary path aggregates the ``attempts`` table: admission, sends,
 displays and status read summary rows and addressed rows (one attempt by id,
@@ -37,7 +38,7 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequ
 
 from ouroboros import _usage_open_sets as _open_sets
 from ouroboros._usage_money import (
-    LiteralFloat, billing_group_key, decimal_of, durable_literals, exact_money, exceeds_limit, monetary_scope_key,
+    CASH_COLUMNS, LiteralFloat, billing_group_key, decimal_of, durable_literals, exact_money, exceeds_limit, monetary_scope_key,
     render_cash, rounded_cash,
 )
 from ouroboros._usage_rows import (
@@ -55,10 +56,11 @@ from ouroboros.store_connections import remaining_wait
 from ouroboros.store_access import published_usage_reads
 from ouroboros.usage_ledger import (
     HTTP_REFUSED, LEDGER_REL, LOCK_REL, QUARANTINE_REL, USAGE_LOCK_TIMEOUT_SEC, UsageAccountingError, UsageExportInProgress,
-    UsageLedgerCorrupt, UsageLockUnavailable,
-    _named_lock, _number, is_one_shot_kind, known_model_outcome, late_receipt_eligible, validate_row_fields,
+    UsageLedgerCorrupt, UsageLockUnavailable, WAIT_INTERRUPTION_CAUSES,
+    _named_lock, _number, corrected_revision, is_one_shot_kind, known_model_outcome, late_receipt_eligible, validate_row_fields,
     validate_transition,
 )
+from ouroboros.usage_days import DAY_SCOPE, DAYS_META, DayReads, born_days, day_delta, day_of
 from ouroboros.usage_period_reads import ATTEMPT_ROW as ATTEMPT_ROW, PeriodReads
 from ouroboros.utils import append_jsonl, utc_now_iso
 
@@ -331,7 +333,7 @@ def _bucket_of(record: Any) -> Bucket:
             processing[name] = {label: [int(count[0]), int(count[1])] for label, count in pair.items()}
     return Bucket(
         rows=record["rows"],
-        cash=tuple(Decimal(record[name]) for name in ("settled", "confirmed", "estimated", "reserved", "unresolved")),
+        cash=tuple(Decimal(record[name]) for name in CASH_COLUMNS),
         counts=json.loads(record["attempt_counts"]), unknown=record["unknown_unmetered"],
         priced=record["priced_rows"], tracked_nonfinal=record["tracked_nonfinal_rows"],
         accounting_open=record["accounting_open_rows"], non_final=record["non_final_rows"],
@@ -358,7 +360,7 @@ def _derived(row: Dict[str, Any], previous: Optional[Dict[str, Any]], revision: 
     }
 
 
-class Txn(PeriodReads):
+class Txn(PeriodReads, DayReads):
     """One store transaction: reads, the cash view the admission rules use
     (``summary``/``exceeds_limit``, the historical writer-view API) and writes.
     Summary buckets read or written here are cached for the transaction."""
@@ -451,7 +453,7 @@ class Txn(PeriodReads):
 
         ``priced`` asks every attempt of the seat for what its bill says: released unsent; settled with a
         final, non-partial sum (accounting can also book estimates, but these are not measurements);
-        or a subscription call settled without a sum, credit selection or explicit paid service basis.
+        or a subscription call settled without a sum, ``cost_unsettled``, credit selection or explicit paid service basis.
         Open attempts, abandoned settlements and missing required bills leave the seat unmeasured.
         Each attempt must yield 0 or 1: MIN would skip a NULL from a legacy row with no kind.
         ``usd`` is the known subtotal (zero for a non-abandoned settlement without a sum), not a
@@ -465,7 +467,7 @@ class Txn(PeriodReads):
             "MIN(CASE WHEN state='released' THEN 1 WHEN state IS NOT 'settled' OR settle_reason IS 'abandoned' THEN 0 "
             "WHEN cost_usd IS NULL THEN (kind IS 'subscription_session' OR provider IS 'claudexor') AND NOT EXISTS ("
             "SELECT 1 FROM attempts own WHERE own.attempt_id=attempts.attempt_id AND ("
-            "json_array_length(own.extra, '$.credit_admissions')>0 OR EXISTS ("
+            "json_extract(own.extra, '$.cost_unsettled') OR json_array_length(own.extra, '$.credit_admissions')>0 OR EXISTS ("
             "SELECT 1 FROM json_each(own.extra, '$.attempt_execution') e "
             "WHERE CASE WHEN e.type='object' THEN json_array_length(e.value, '$.creditAdmissions')>0 OR "
             "json_extract(e.value, '$.processingCostBasis.kind') IN ('cash', 'paid_credits') ELSE 0 END))) "
@@ -584,11 +586,13 @@ class Txn(PeriodReads):
 
     # -- the historical writer-view API (admission rules)
     def totals(self, root_task_id: Optional[str] = None, billing_group_id: Optional[str] = None) -> tuple:
+        """One root's cash, one group's, or, without an address, the money the limit in force counts
+        (``limit_bucket``): a reader that wants all of it asks for ``bucket("global")`` by name."""
         if root_task_id is not None and billing_group_id is not None:
             raise ValueError("select one monetary axis")
         if billing_group_id is not None:
             return self.bucket("group", billing_group_id).cash
-        return self.bucket("global").cash if root_task_id is None else self.bucket("root", root_task_id).cash
+        return self.limit_bucket().cash if root_task_id is None else self.bucket("root", root_task_id).cash
 
     def summary(self, root_task_id: Optional[str] = None, *, billing_group_id: Optional[str] = None) -> dict:
         return render_cash(self.totals(root_task_id, billing_group_id))
@@ -602,17 +606,26 @@ class Txn(PeriodReads):
         if not self.writable or self.committed:
             raise UsageAccountingError("usage store transaction is not writable")
         credit_pair = {"credit_admissions", "credit_operation_id"}
-        supported = {"physical_failure", "provider_receipt_binding", "transport_outcome", "model_response"} | credit_pair
+        supported = {"physical_failure", "provider_receipt_binding", "transport_outcome", "model_response",
+                     "interruption_cause"} | credit_pair
         if not fields or set(fields) - supported:
             raise ValueError("unsupported physical evidence fields")
         if "transport_outcome" in fields and (fields["transport_outcome"] != HTTP_REFUSED or "physical_failure" not in fields):
             raise ValueError("transport refusal requires its physical failure evidence")
-        record = self.conn.execute("SELECT extra, revision FROM attempts WHERE attempt_id=?",
+        record = self.conn.execute("SELECT extra, revision, state FROM attempts WHERE attempt_id=?",
                                    (str(attempt_id),)).fetchone()
         if record is None or record["revision"] != expected_revision:
             return False
         extra = json.loads(record["extra"])
         immutable = set()
+        if "interruption_cause" in fields:
+            if fields["interruption_cause"] not in WAIT_INTERRUPTION_CAUSES:
+                raise ValueError("unknown interruption cause")
+            if (record["state"] != "dispatched" or known_model_outcome(extra)
+                    or "physical_failure" in extra or "interruption_cause" in extra):
+                if len(fields) == 1:
+                    return extra.get("interruption_cause") == fields["interruption_cause"]
+                immutable.add("interruption_cause")  # keep a late answer's own evidence
         if "physical_failure" in extra:
             immutable.update(("physical_failure", "transport_outcome"))
         if credit_pair & extra.keys():
@@ -683,8 +696,9 @@ class Txn(PeriodReads):
         revision = int(previous["revision"]) + 1 if previous else 1
         materialized = durable_literals({**{key: value for key, value in row.items() if key != "revision"},
                                          "seq": seq, "ts": str(row.get("ts") or utc_now_iso())})
-        from ouroboros.usage_origin import stamp_root_cause
-        stamp_root_cause(self, materialized)
+        if previous is None or not is_one_shot_kind(str(previous.get("kind") or "")):  # a corrected one-shot keeps its own cause
+            from ouroboros.usage_origin import stamp_root_cause
+            stamp_root_cause(self, materialized)
         validate_row_fields(materialized, seq)
         validate_transition(materialized, None if previous is None else str(previous.get("state") or ""),
                             late_receipt_eligible(previous), seq, previous_row=previous)
@@ -715,15 +729,10 @@ class Txn(PeriodReads):
             if updated != 1:
                 raise UsageAccountingError(f"usage attempt changed under its writer: {attempt_id}")
         stored = self.attempt(attempt_id)
-        touched = self._apply(previous, -1) | self._apply(stored, 1)
-        for scope, key in touched:
-            bucket = self._buckets[(scope, key)]
-            if bucket.rows:
-                self.conn.execute(
-                    f"INSERT OR REPLACE INTO summaries ({','.join(_SUMMARY_COLUMNS)}) "
-                    f"VALUES ({','.join('?' * len(_SUMMARY_COLUMNS))})", _bucket_record(scope, key, bucket))
-            else:
-                self.conn.execute("DELETE FROM summaries WHERE scope=? AND key=?", (scope, key))
+        days = self.days_meta()
+        touched = self._apply(previous, -1, days, stamps["_ts_reserved"], stamps["_ts_dispatched"]) if stamps else set()
+        touched |= self._apply(stored, 1, days, columns["ts_reserved"], columns["ts_dispatched"])
+        self.save_buckets(touched)
         bind_root_attribution(self.conn, stored, materialize_root_cap=not root_caps_backfill_pending(self.meta("import")))
         for owner in dict.fromkeys((str(stored.get("task_id") or ""), str(stored.get("root_task_id") or ""))):
             if owner:
@@ -740,14 +749,30 @@ class Txn(PeriodReads):
                           (_json(self._marker),))
         return stored
 
-    def _apply(self, row: Optional[Dict[str, Any]], sign: int) -> set:
-        if row is None:
-            return set()
+    def save_buckets(self, touched: Iterable[Tuple[str, str]]) -> None:
+        """Write these buckets of this transaction back. One without rows leaves, except a day that still carries
+        something: while its calls are being counted, a day can hold a changed price without the call it belongs to."""
+        for scope, key in touched:
+            bucket = self._buckets[(scope, key)]
+            if bucket.rows or (scope == DAY_SCOPE and bucket != Bucket()):
+                self.conn.execute(
+                    f"INSERT OR REPLACE INTO summaries ({','.join(_SUMMARY_COLUMNS)}) "
+                    f"VALUES ({','.join('?' * len(_SUMMARY_COLUMNS))})", _bucket_record(scope, key, bucket))
+            else:
+                self.conn.execute("DELETE FROM summaries WHERE scope=? AND key=?", (scope, key))
+
+    def _apply(self, row: Dict[str, Any], sign: int, days: Optional[Dict[str, Any]], reserved: Any, dispatched: Any) -> set:
+        """Add a row to every summary it counts in, or take it back (``sign``). Its day is one of them while this store
+        keeps days (``days``, ``days_meta``'s answer); the stamps are the ledger's own for this call."""
         delta = summary_delta(row)
         touched = set()
         for scope, key, cap in summary_keys(row):
             self.bucket(scope, key).add(delta, sign, cap=cap if scope in {"root", "group"} else None)
             touched.add((scope, key))
+        if days is not None:
+            address = (DAY_SCOPE, day_of(days, row.get("kind"), reserved, dispatched, row.get("ts")))
+            self.bucket(*address).add(day_delta(row, delta), sign)
+            touched.add(address)
         return touched
 
     def recorded_one_shot(self, row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -1234,7 +1259,7 @@ def _build(tmp: pathlib.Path, tier: str, records: Sequence[Dict[str, Any]], prov
     revisions: Dict[str, int] = {}
     bindings = BindingIndex()
     causes = {}
-    header = None
+    header, corrected = None, set()
     for row in records:
         bindings.fold(row)
         if row.get("root_task_id") and row.get("consciousness_cause"):
@@ -1244,7 +1269,9 @@ def _build(tmp: pathlib.Path, tier: str, records: Sequence[Dict[str, Any]], prov
             header = row
             continue
         first.setdefault(attempt_id, int(row["seq"]))
-        revisions[attempt_id] = revisions.get(attempt_id, 0) + 1
+        if revision := corrected_revision(row):
+            corrected.update(filter(None, (row.get("task_id"), row.get("root_task_id"))))
+        revisions[attempt_id] = revision or revisions.get(attempt_id, 0) + 1
         if state in {"reserved", "dispatched"}:
             stamps.setdefault(attempt_id, {})[f"_ts_{state}"] = str(row.get("ts") or "")
         last[attempt_id] = row
@@ -1257,6 +1284,7 @@ def _build(tmp: pathlib.Path, tier: str, records: Sequence[Dict[str, Any]], prov
             (*_open_sets.INDEXES.values(), _open_sets.WORKING_DDL)) + ";")
         conn.execute(f"PRAGMA application_id = {_APPLICATION_ID[tier]}")
         buckets: Dict[Tuple[str, str], Bucket] = {}
+        days = born_days()
         for attempt_id, row in sorted(last.items(), key=lambda item: int(item[1]["seq"])):
             materialized = durable_literals(row)
             columns = _encode(materialized)
@@ -1268,6 +1296,8 @@ def _build(tmp: pathlib.Path, tier: str, records: Sequence[Dict[str, Any]], prov
             delta = summary_delta(stored)
             for scope, key, cap in summary_keys(stored):
                 buckets.setdefault((scope, key), Bucket()).add(delta, cap=cap if scope in {"root", "group"} else None)
+            day = day_of(days, stored.get("kind"), columns["ts_reserved"], columns["ts_dispatched"], stored.get("ts"))
+            buckets.setdefault((DAY_SCOPE, day), Bucket()).add(day_delta(stored))
             if is_one_shot_kind(str(stored.get("kind") or "")):
                 conn.execute("INSERT INTO one_shots VALUES (?,?,?,?,?,?,?,?)", (
                     attempt_id, *(str(stored.get(key) or "") for key in (
@@ -1284,13 +1314,14 @@ def _build(tmp: pathlib.Path, tier: str, records: Sequence[Dict[str, Any]], prov
         # The visible one-time import also seeds stale completed projections.
         from ouroboros.terminal_cost_reconciliation import imported_projection_debt
 
-        owners = list(imported_projection_debt(tmp.parent.parent, buckets,
-                                               degraded=bool(provenance.get("quarantine_present"))))
+        # A corrected session stays owed: a result nested below a matching total may still state the old amount.
+        owners = list({*corrected, *imported_projection_debt(tmp.parent.parent, buckets,
+                                                             degraded=bool(provenance.get("quarantine_present")))})
         conn.executemany("INSERT INTO dirty_owners (owner_id, revision) VALUES (?, ?)",
                          [(owner, last_seq) for owner in owners])
         counts = {"attempts": len(last), "summaries": sum(1 for bucket in buckets.values() if bucket.rows),
                   "bindings": len(bound), "dirty_owners": len(owners), "epoch": epoch, "last_seq": last_seq}
-        meta = {"schema_version": SCHEMA_VERSION, "lock_tier": tier, "publication_marker": [epoch, last_seq],
+        meta = {"schema_version": SCHEMA_VERSION, "lock_tier": tier, "publication_marker": [epoch, last_seq], DAYS_META: days,
                 "import": {**provenance, "header": durable_literals(header) if header else None, "counts": counts}}
         conn.executemany("INSERT INTO meta (key, value) VALUES (?, ?)",
                          [(key, _json(value)) for key, value in meta.items()])

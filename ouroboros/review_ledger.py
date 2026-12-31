@@ -1,11 +1,8 @@
-"""Durable records for commit-gate and review_change operations.
+"""Durable records of review rounds (ARCHITECTURE §6.10 "Review ledger record").
 
-A record (``state/review_ledger/<record_id>.json``, contract v1 stamped through
-``contracts.schema_versions``) states what was reviewed, who was asked, what each seat
-was asked to run and observed to run, what came back and how the gate read it
-(ARCHITECTURE §6 "Review ledger record"). The hot index (``index.jsonl`` beside it) is a
-bounded projection appended after the record and its retained sources exist
-(ARCHITECTURE §10.1 "Continuity data-flow map").
+``state/review_ledger/<record_id>.json`` (v1 via ``contracts.schema_versions``) keeps the subject,
+each seat's requested and observed execution, answers and verdict. The bounded hot index beside it
+(``index.jsonl``) adds a projection only after the sources and record exist (§10.1 "Continuity data-flow map").
 
 Honesty rules enforced here: ``unknown`` is a value, never zero or a blank (an observed model nobody
 reported is not a distinct model); a ``pending`` record (revision 0: opened at its wave's reservation,
@@ -38,7 +35,11 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional
 from ouroboros.contracts.schema_versions import read_schema_version, with_schema_version
 from ouroboros.review_dispatch import fit_withheld, panel_submission_facts
 from ouroboros.review_execution_projection import (
-    api_reply_model, api_review_dispatch_evidence, distinct_model_facts, ledger_seat_model, normalize_model_name, plan_unparseable_ledger_row,
+    api_reply_model, api_review_dispatch_evidence, distinct_model_facts, ledger_execution_fields,
+    ledger_seat_model, normalize_model_name, plan_unparseable_ledger_row,
+)
+from ouroboros.review_session_usage import (
+    incomplete_review_cash, pending_run_reference, retained_run_fields, review_cost_facts,
 )
 from ouroboros.utils import append_jsonl, iter_jsonl_objects, json_dumps_utf8, utc_now_iso, write_text_atomic
 
@@ -157,16 +158,16 @@ def index_path(drive_root: Any) -> pathlib.Path:
 
 @contextlib.contextmanager
 def _ledger_lock(drive_root: Any) -> Iterator[None]:
-    """Exclusive lock around compare-revision-then-write; failure permits no mutation."""
+    """Exclusive lock around compare-revision-then-write; failure permits no mutation and names its ``reason``."""
     from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
 
-    lock_path = pathlib.Path(drive_root) / "locks" / LEDGER_LOCK_NAME
-    try:
-        fd = acquire_exclusive_file_lock(lock_path, timeout_sec=4.0, stale_sec=90.0, owner_aware_stale=True)
-    except Exception:
-        fd = None
+    lock_path, held, fd = pathlib.Path(drive_root) / "locks" / LEDGER_LOCK_NAME, {}, None
+    with contextlib.suppress(Exception):
+        fd = acquire_exclusive_file_lock(lock_path, timeout_sec=4.0, stale_sec=90.0, owner_aware_stale=True, outcome=held)
     if fd is None:
-        raise OSError(f"review ledger lock unavailable at {lock_path}")
+        error = OSError(f"review ledger lock unavailable at {lock_path}")
+        error.reason = held.get("reason", "unknown")  # ``maintenance_jobs.contention`` needs a reported lock conflict
+        raise error
     try:
         yield
     finally:
@@ -326,7 +327,7 @@ def _write_and_index(drive_root: Any, path: pathlib.Path, payload: Dict[str, Any
     write_text_atomic(path, json_dumps_utf8(payload, ensure_ascii=False, indent=2) + "\n")
     _keep_preflight_head(drive_root, *_places_head(drive_root, payload, previous))  # first: a rotation never archives the seed
     _rotate_index_if_needed(drive_root)
-    append_jsonl(index_path(drive_root), index_row(drive_root, payload))
+    append_jsonl(index_path(drive_root), index_row(drive_root, payload), ensure_record_boundary=True)
 
 
 def write_record(drive_root: Any, record: Any) -> Dict[str, Any]:
@@ -524,10 +525,12 @@ def newest_rotation_ts(drive_root: Any, gap_reasons: set[str] | None = None) -> 
 
 
 def _index_rows(drive_root: Any, *, task_id: str = "", surface: str = "", limit: Optional[int] = None,
-                hot_only: bool = False, exact_task: bool = False, gap_reasons: set[str] | None = None) -> List[Dict[str, Any]]:
-    seen: Dict[str, int] = {}
-    out: List[Dict[str, Any]] = []
-    for path in [index_path(drive_root)] + ([] if hot_only else [*reversed(_index_segments(drive_root, gap_reasons))]):
+                hot_only: bool = False, exact_task: bool = False, gap_reasons: set[str] | None = None, segments: Any = None) -> List[Dict[str, Any]]:
+    def paths():  # the archive is listed once the hot index was read: a rotation in between repeats a row, never hides one
+        yield index_path(drive_root)
+        yield from () if hot_only else reversed(_index_segments(drive_root, gap_reasons)) if segments is None else segments
+    seen, out = {}, []
+    for path in paths():
         rows: List[Dict[str, Any]] = []
         try:  # with ``gap_reasons`` an unreadable segment is its reason beside the rows read (in it too), else the caller's
             rows.extend(iter_jsonl_objects(path, gap_reasons=gap_reasons))
@@ -552,29 +555,19 @@ def _index_rows(drive_root: Any, *, task_id: str = "", surface: str = "", limit:
     return out
 
 
-def task_record_page(drive_root: Any, task_id: str, *, offset: int = 0, limit: int = 20,
-                     hot_only: bool = False) -> tuple:
-    """Exact-task index page and next offset; stop after one matching lookahead row."""
-    rows = _index_rows(drive_root, task_id=task_id, exact_task=True, limit=offset + limit + 1, hot_only=hot_only)
-    end = offset + limit
-    return rows[offset:end], end if len(rows) > end else None
-
-
 def recent_records(drive_root: Any, task_id: str = "", limit: int = 20, *, hot_only: bool = False, surface: str = "",
-                   gap_reasons: set[str] | None = None, exact_task: bool = False) -> List[Dict[str, Any]]:
+                   gap_reasons: set[str] | None = None) -> List[Dict[str, Any]]:
     """Newest-first index rows (junction for context assembly): the hot index, then archived segments newest-first,
-    one row per record at its highest revision. ``task_id`` matches the record's task OR root task (``exact_task``:
-    its own task alone, filtered before ``limit``); empty matches all; ``surface`` keeps one surface's records.
-    ``hot_only`` reads the bounded hot index alone (``INDEX_MAX_BYTES``) and leaves archived segments unopened.
-    If supplied, ``gap_reasons`` collects parse gaps from the segments actually read."""
+    one row per record at its highest revision. ``task_id`` matches the record's task OR root task (one task's own, whole:
+    ``review_history.task_rows``); empty matches all; ``surface`` keeps one surface's records. ``hot_only`` reads the
+    bounded hot index alone (``INDEX_MAX_BYTES``). ``gap_reasons`` collects parse gaps from the segments actually read."""
     return _index_rows(drive_root, task_id=task_id, surface=surface, limit=max(1, int(limit)),
-                       hot_only=hot_only, exact_task=exact_task, gap_reasons=gap_reasons)
+                       hot_only=hot_only, gap_reasons=gap_reasons)
 
 
 def surface_records(drive_root: Any, surface: str) -> List[Dict[str, Any]]:
-    """Every index row of one surface, newest first, one per record at its highest revision: the whole index
-    (hot and archived) in ONE read. A reader that answers many lookups memoizes the result under
-    ``index_stamp`` instead of reading the index once per lookup."""
+    """Every index row of one surface, newest first, one per record at its highest revision: the whole index in ONE
+    read, which a reader of many lookups memoizes under ``index_stamp``."""
     return _index_rows(drive_root, surface=str(surface or ""))
 
 
@@ -763,6 +756,13 @@ def _part_verdict(seat: Dict[str, Any], part: str) -> Optional[str]:
     return str(answer.get("verdict") or "").upper()
 
 
+def _uncounted_criticals(seat: Dict[str, Any]) -> List[tuple]:
+    """``(part, row)`` of each critical FAIL the seat states in a part that gives no verdict (``discarded``)."""
+    return [(part, row) for part, answer in (seat.get("answers") or {}).items()
+            if isinstance(answer, dict) and answer.get("status") != ANSWER_RESPONDED for row in answer.get("discarded") or ()
+            if (row.get("verdict"), row.get("severity")) == (VERDICT_FAIL, "critical")]
+
+
 def row_verdict(seat: Dict[str, Any]) -> str:
     """FAIL when any assigned part FAILed, PASS when every assigned part PASSed, else the seat's own status word
     (``unanswered`` for a seat that spoke without a usable answer to one of its parts)."""
@@ -814,9 +814,9 @@ def reduce_verdict(rows: List[Dict[str, Any]], *, gate_blocked: bool = False, ga
     """Reduce assigned seats to the shared aggregate; additional seats remain in ``per_row`` only. A change wave asks
     ``PARTS``; a single-question wave (a result, a skill) its one question, so no coupling can leave it unperformed.
     Order is refusal, adviser-only ``no_counted_reviewers``, open custody, quorum, unanswered coupling, FAIL, gate
-    block, then PASS. ``reason`` names the branch and the record preserves the open state. ``recorded``
-    (``_recorded_decisions``) keeps an older body's recorded decisions for seats whose ``answers`` the rows no longer
-    carry, instead of re-deriving them."""
+    block, a critical finding no verdict counts, then PASS. ``reason`` names the branch and the record preserves the
+    open state. ``recorded`` (``_recorded_decisions``) keeps an older body's recorded decisions for seats whose
+    ``answers`` the rows no longer carry, instead of re-deriving them."""
     recorded = recorded or {}
     per_row = {str(seat.get("seat_id") or ""): row_verdict(seat) for seat in rows}
     per_row.update(recorded.get("per_row") or {})
@@ -849,6 +849,8 @@ def reduce_verdict(rows: List[Dict[str, Any]], *, gate_blocked: bool = False, ga
         aggregate, reason = VERDICT_FAIL, "critical_findings"
     elif gate_blocked:
         aggregate, reason = VERDICT_NOT_PERFORMED, f"gate_block:{gate_reason}" if gate_reason else "gate_block"
+    elif any(_uncounted_criticals(seat) for seat in counted):
+        aggregate, reason = VERDICT_NOT_PERFORMED, "critical_not_counted"
     elif per_question[main_part] == VERDICT_PASS:
         aggregate, reason = VERDICT_PASS, "pass"
     else:
@@ -885,16 +887,14 @@ def apply_severity_policy(answer: Dict[str, Any], policy: Any) -> Dict[str, Any]
     return changed
 
 
-# The gate's own words for a wave that reduced to NOT_PERFORMED, keyed by the
-# ``reason`` above; the commit gate's block message and ``review_status``'s
-# reason line say the same thing about the same code.
+# The one set of words for a wave that reduced to NOT_PERFORMED, keyed by the ``reason`` above, for every reader.
 NOT_PERFORMED_PHRASES: Dict[str, str] = {
     "coupling_not_performed": "the coupling question (Part 2) was answered by no seat",
     "change_unanswered": "no seat answered the change (Part 1) with a PASS/FAIL verdict",
+    "critical_not_counted": "a critical finding stands in an uncountable answer; no PASS forms over it: read it, then ask again or decide",
     "review_late_result_pending": "physical review operation(s) remain unresolved",
     "no_counted_reviewers": "only additional reviewers were seated; their opinions are heard but never counted",
-    "result_unanswered": "no seat answered the result question with a PASS/FAIL verdict",
-    "skill_unanswered": "no seat answered the skill question with a PASS/FAIL verdict",
+    **{f"{part}_unanswered": f"no seat answered the {part} question with a PASS/FAIL verdict" for part in SINGLE_QUESTION_PARTS},
 }
 
 
@@ -942,21 +942,21 @@ def typed_critical_items(listed: Any) -> List[Dict[str, Any]]:
 def _apply_raw(seat: Dict[str, Any], raw: Dict[str, Any]) -> None:
     """One answer onto its seat; ``_apply_execution`` always follows with what ran, its model and cost kind."""
     from ouroboros.helper_receipt import service_gap_fact  # a start's failed preparation: kept past an outcome-less end
-    from ouroboros.review_records import TYPED_FAILURE_FACT_KEYS, review_failure_facts
-    from ouroboros.review_session_usage import incomplete_review_cash
+    from ouroboros.review_records import TYPED_FAILURE_FACT_KEYS, review_failure_facts, unvoted_words
 
     outcome = raw.get("outcome") or {}
     status = str(outcome.get("status") or raw.get("status") or seat["status"])
     answered = status in ANSWERED_STATUSES
     usage = raw.get("usage") or {}
     dispatched = api_review_dispatch_evidence(usage, operation_state=raw.get("operation_state") or "")
-    if dispatched is True or (dispatched is not False and (raw.get("delegated_run_id") or usage.get("delegated_run_id"))):
+    run = raw.get("delegated_run_id") or usage.get("delegated_run_id")
+    if dispatched is True or (dispatched is not False and run):
         seat["physical_dispatch_observed"] = True
+        if run:
+            seat.setdefault("usage_ref", {"delegated_run_id": run})
     elif dispatched is False:
         seat.pop("physical_dispatch_observed", None)
-    if (answered and seat["requested"]["route"] != "agent_session"
-            and dispatched is not False
-            and (named := api_reply_model(usage))):
+    if answered and seat["requested"]["route"] != "agent_session" and dispatched is not False and (named := api_reply_model(usage)):
         seat.update(reported_model=named, observed_model=named)
     answers = outcome.get("answers") or (raw.get("answers") if isinstance(raw.get("answers"), dict) else {})
     bare = not outcome and "answers" not in raw  # a record without ``answers``
@@ -980,7 +980,7 @@ def _apply_raw(seat: Dict[str, Any], raw: Dict[str, Any]) -> None:
                 parts_answered=[p for p in seat["parts"] if seat["answers"][p]["status"] == ANSWER_RESPONDED],
                 usd=None if (incomplete := incomplete_review_cash(usage)) else raw.get("cost_usd"),
                 cost_kind="unknown" if incomplete else "",  # reset on every new answer
-                raw_text=str(raw.get("raw_text") or (raw.get("error") if not answered else "") or ""),
+                raw_text=str(raw.get("raw_text") or unvoted_words(usage) or (raw.get("error") if not answered else "") or ""),
                 critical_count=sum(int(seat["answers"][p].get("critical") or 0) for p in seat["parts"]),
                 operation_state=str(raw.get("operation_state") or ("settled" if answered else status)))
     # Only this answer says these: a legacy terminal keeps no earlier pending interpretation, a settling answer no pending timeout's
@@ -1010,25 +1010,13 @@ def _apply_raw(seat: Dict[str, Any], raw: Dict[str, Any]) -> None:
 
 
 def _apply_execution(seat: Dict[str, Any], executions: Dict[str, Any], since_ts: str) -> None:
-    from ouroboros.reviewer_slot_config import review_cost_facts  # last line: the cost kind follows the route the seat ran on
+    """The cost kind follows the route the seat ran on."""
     requested = seat["requested"]
     execution = executions.get(seat["seat_id"]) if isinstance(executions, dict) else None
     if seat["operation_state"] == "not_dispatched":  # any route: nothing was witnessed sending
         seat["effective"] = {**dict.fromkeys(seat["effective"], ""), "source": "not_dispatched"}
     elif isinstance(execution, dict) and not (since_ts and str(execution.get("ts") or "") < since_ts):
-        effective = dict(execution.get("effective") or {})  # an explicit '' route is proven unsent (released before its send); a missing key is a legacy row
-        seat["effective"] = {"route": str(effective.get("route") or "") if "route" in effective else str(requested["route"]), "model": str(effective.get("model") or ""),
-                             "effort": str(execution.get("effort") or requested["effort"]),
-                             "profile": str(effective.get("profile_id") or requested["profile"]),
-                             "delivery": requested["delivery"], "verdict_method": str(effective.get("verdict_method") or ""),
-                             "source": "reviewer_slot_last_execution",
-                             **({"provider": effective["provider"]} if "provider" in effective else {})}
-        if execution.get("capability_delta"):
-            seat["capability_delta"] = list(execution["capability_delta"])
-        if effective.get("physical_dispatch_observed") is True:
-            seat["physical_dispatch_observed"] = True
-        if seat.get("usd") == execution.get("cost_usd") and execution.get("cost_kind") in {"measured", "unknown"}:
-            seat["cost_kind"] = execution["cost_kind"]  # this operation's classified amount, including zero or a gap
+        seat.update(ledger_execution_fields(seat, execution))
         if _answered(seat):
             if execution.get("reported_model"):
                 seat["reported_model"] = execution["reported_model"]
@@ -1082,9 +1070,9 @@ def _retain_wave_sources(drive_root: Any, task_id: str, record_id: str, rows: Li
 
 def _retain_seat_text(drive_root: Any, task_id: str, record_id: str, seat: dict, *, retain=True) -> None:
     """Pending notes remain historical evidence; only terminal answers/failures are current sources."""
-    if retain and seat.get("raw_text"):
+    if retain and (seat.get("raw_text") or seat.get("status") == "parse_failure"):  # an empty answer keeps an empty source
         pending = seat_open(seat)
-        role = "pending" if pending else "response" if seat.get("status") in ANSWERED_STATUSES else "failure"
+        role = "pending" if pending else "response" if seat.get("status") in {*ANSWERED_STATUSES, "parse_failure"} else "failure"
         seat.setdefault("historical_source_refs" if pending else "source_refs", []).append(retain_text_source(
             drive_root, task_id, record_id=record_id, seat_id=seat["seat_id"], role=role,
             part=",".join(seat["parts"]), text=seat["raw_text"]))
@@ -1353,9 +1341,7 @@ def settle_pending_payload(prior: Dict[str, Any], fresh: Dict[str, Any]) -> Dict
         if kept is None or row is None:
             rows.append(row if kept is None else kept)
             continue
-        # A drain can return an old PENDING snapshot after another collector saved an answer. An operation identity is immutable:
-        # a different producer cannot replace this seat, and a seat an explicit continuation reopened takes only its own
-        # successor's row. A closed seat naming its operation keeps its facts (its answer, its proved $0) against a row no producer collected this write.
+        # A stale drain cannot reopen an answer or erase its proved $0. A continued seat takes only its successor's row.
         kept_op, row_op, kept_open = kept.get("operation_id"), row.get("operation_id"), seat_open(kept)
         # The dispatching row stays when another producer answered it, an unnamed projection meets a superseded or closed
         # named seat, an older body recorded the seat's decision without ``answers`` (never re-answered), or it would reopen.
@@ -1370,6 +1356,8 @@ def settle_pending_payload(prior: Dict[str, Any], fresh: Dict[str, Any]) -> Dict
         alone = ("outcome", *TYPED_FAILURE_FACT_KEYS, *(("service_gap",) if row_verdict(row) == VERDICT_NOT_DISPATCHED else ()))
         merged = {**{k: v for k, v in kept.items() if k not in alone}, **row,
                   **{field: kept[field] for field in ROW_PROVENANCE_FIELDS if field in kept}, **_settled_sources(kept, row)}
+        if prior.get("review_wave_id") == fresh.get("review_wave_id"):
+            merged.update(retained_run_fields(kept, row))
         rows.append(merged)
     prior_verdict, fresh_verdict = prior.get("verdict") or {}, fresh.get("verdict") or {}
     settled["rows"], surface, gate_reason = rows, settled.get("surface"), str(fresh_verdict.get("reason") or "")
@@ -1387,16 +1375,18 @@ def settle_pending_payload(prior: Dict[str, Any], fresh: Dict[str, Any]) -> Dict
 
 def seat_findings(triad_raw: Iterable[Dict[str, Any]],
                   additional: set) -> tuple:
-    """(critical, advisory, additional) FAIL items, each attributed to its seat
-    and the PART it answered (``answers`` by part; a record without ``answers``
-    is a packet seat whose ``parsed_items`` are the change's)."""
+    """(critical, advisory, additional) FAIL items, each attributed to its seat and the PART it answered
+    (``answers`` by part; a record without ``answers`` is a packet seat whose ``parsed_items`` are the
+    change's). A critical one that no verdict counts is advice that says so, as in the commit gate's list."""
+    from ouroboros.triad_review import uncounted_finding
+
     critical, advisory, extra = [], [], []
     for raw in triad_raw:
         seat = str(raw.get("slot_id") or "")
         answers = raw.get("answers") if isinstance(raw.get("answers"), dict) else None
         if answers:
-            items = [(part, item) for part in ALL_PARTS for item in (answers.get(part) or {}).get("findings") or []
-                     if isinstance(item, dict)]
+            items = [(part, item) for part in ALL_PARTS for item in (answers.get(part) or {}).get("findings") or [] if isinstance(item, dict)]
+            items += [(part, uncounted_finding(part, answers[part], row)) for part, row in _uncounted_criticals(raw)]
         else:
             items = [(PART_CHANGE, item) for item in raw.get("parsed_items") or []
                      if isinstance(item, dict) and str(item.get("verdict") or "FAIL").upper() == "FAIL"]
@@ -1466,13 +1456,21 @@ def settle_from_collected(drive_root: Any, record_id: str, raws: Iterable[Dict[s
         rows, applied, closed_verdicts = [], [], {}
         for row in prior.get("rows") or []:
             seat, sid = json.loads(json.dumps(row, default=str)), str(row.get("seat_id") or "")
-            raw = by_slot.get(sid)
-            if raw is not None and seat_open(seat):
+            rows.append(seat)
+            if (raw := by_slot.get(sid)) is not None and seat_open(seat):
+                if seat_open(raw):  # no answer or vote: only this run's execution and price can advance
+                    if (ref := pending_run_reference(seat, raw, wave)) and (accept is None or accept(prior, seat, raw)):
+                        executions = collected_slot_execution(seat, raw, surface=surface, record_id=record_id)
+                        if receipt := executions.get(sid):
+                            seat.update(usage_ref=ref, usd=receipt["cost_usd"], cost_kind=receipt["cost_kind"])
+                            _apply_execution(seat, executions, "")
+                            seat.update(retained_run_fields(row, seat))
+                    continue
                 op, raw_op = str(seat.get("operation_id") or ""), str(raw.get("operation_id") or "")
                 out = raw.get("outcome") if isinstance(raw.get("outcome"), dict) else {}
                 st, op_st = str(out.get("status") or raw.get("status") or ""), str(raw.get("operation_state") or "")
                 ok = (bool(seat.get("additional")) and bool(op) and op == raw_op and bool(st) and st != "pending"
-                      and op_st not in _OPEN_SEAT_STATES and (not raw.get("late_result_pending") or op_st == "custody_lost")
+                      and (not raw.get("late_result_pending") or op_st == "custody_lost")
                       and str(out.get("operation_id") or op) == op and str(out.get("slot_id") or sid) == sid
                       and not (raw.get("review_wave_id") and wave and str(raw["review_wave_id"]) != wave)
                       if settled_mixed else (not op or op == raw_op or (not raw_op and not seat.get("superseded_operation_ids"))))
@@ -1481,15 +1479,17 @@ def settle_from_collected(drive_root: Any, record_id: str, raws: Iterable[Dict[s
                         raw = {**raw, "answers": {p: apply_severity_policy(a, policy) for p, a in raw["answers"].items()}}
                     seat["source_refs"] = []
                     _apply_raw(seat, raw)
-                    _apply_execution(seat, collected_slot_execution(seat, raw, surface=str(prior.get("surface") or ""), record_id=record_id), "")
+                    _apply_execution(seat, collected_slot_execution(seat, raw, surface=surface, record_id=record_id), "")
+                    seat.update(retained_run_fields(row, seat, actor=raw, wave=wave))
                     applied.append({**raw, "answers": seat["answers"]} if out.get("answers") or "critical_findings" in raw else raw)
                     closed_verdicts[sid] = row_verdict(seat)
                     _retain_seat_text(drive_root, task_id, record_id, seat, retain=retain)
                     seat.update(_settled_sources(row, seat))
                     seat.pop("raw_text", None)
-            rows.append(seat)
         still_open = any(seat_open(r) for r in counted_roster(rows, surface) if surface == "commit_gate" or not r.get("additional"))
         if not applied and (still_open or settled_mixed):
+            if rows != prior["rows"]:
+                return {**prior, "rows": rows, "cost": record_cost(rows)}
             raise RecordUnchanged()
         before = dict(prior.get("verdict") or {})
         found = dict(zip(HEAVY_VERDICT_FIELDS, seat_findings(applied, {str(s.get("seat_id") or "") for s in rows if s.get("additional")})))
@@ -1592,9 +1592,8 @@ __all__ = [
     "surface_records", "build_rows", "build_wave_record", "RecordUnchanged", "record_cost",
     "distinct_model_facts", "find_reusable", "index_path", "index_row", "ledger_dir", "ledger_root", "load_record",
     "mark_provenance_unknown", "new_record_id", "normalize_model_name", "note_author_decision",
-    "note_commit_landing", "panel_facts", "read_source", "read_selected_source", "task_record_page",
+    "note_commit_landing", "panel_facts", "read_source", "read_selected_source",
     "recent_records", "record_path", "record_sources_resolvable", "reduce_verdict", "retain_text_source", "reuse_key_digest",
     "counted_roster", "record_revision", "revise_record", "row_verdict", "rows_from_plan", "seat_findings", "seat_open", "open_additional_seats", "settle_from_collected",
-    "seat_text_source", "settle_pending_payload", "single_question_part",
-    "CouplingOutcome", "coupling_outcome", "seat_parts", "source_ref_resolvable", "write_record",
+    "seat_text_source", "settle_pending_payload", "single_question_part", "CouplingOutcome", "coupling_outcome", "seat_parts", "source_ref_resolvable", "write_record",
 ]

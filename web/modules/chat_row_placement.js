@@ -2,12 +2,14 @@
 // and on replay (DESIGN "Unread"). A row's task_id names a task; by itself
 // it says neither who speaks, nor whether the row stands alone, nor whether it ends that task.
 import { cardRowSummary as summarizeCardRow, isNonTerminalMediaHistoryRow, positiveTaskTerminalFact } from './chat_activity.js';
-import { normalizeLogTs, taskDoneIsTerminal } from './log_events.js';
-import { blocksLiveCardRowReplacement, clearAnchoredCardRows, conflictsStoredIdentity, detachAnchoredCardRow, exactRowAnchor,
+import { endWords } from './helper_words.js';
+import { childFailureText, childLineCause, normalizeLogTs, taskDoneIsTerminal } from './log_events.js';
+import { blocksLiveCardRowReplacement, CHILD_REPORT_PARTS, clearAnchoredCardRows, conflictsStoredIdentity, detachAnchoredCardRow, exactRowAnchor,
     historyNodeIsProtected, historyStamps, itemMatchesExactAnchor, mergeHistoricalTimelineItem, mountedLineAnchor, pendingRowKey,
-    rowAddressStem, sortBySource } from './chat_history_replay.js';
+    rowAddressStem, sortBySource, sourceOrder } from './chat_history_replay.js';
 import { captureLiveCardProjection, liveCardProjectionChanged, updateLiveTimelineItem } from './chat_render_batch.js';
 import { serviceStopCardRow } from './task_checkpoints.js';
+import { deliveredAnswerCause } from './task_reason_words.js';
 import { compareTimelineOrder, timelineTime } from './chat_timeline_order.js';
 export { anchorCard } from './chat_timeline_order.js';
 
@@ -16,6 +18,10 @@ const taskKey = value => String(value || '').trim();
 const CARD_ROW_PHASES = new Map([['timeline', 'warn'], ['reviews', 'result']]);
 
 export function placedCardRow(msg) {
+    // A refusal a work waits on (model_wait.js) is said whole by that work's card: where this room has the card, the
+    // notice is a line of it; anywhere else (a Project work's portal in Main shows no lines) it stays the System line it is.
+    const waiting = msg?.system_type === 'model_capability_notice' && taskKey(msg.about_work_task_id);
+    if (waiting) return { placement: 'timeline', phase: CARD_ROW_PHASES.get('timeline'), taskId: waiting, opensCard: false, ownRoom: true };
     const taskId = taskKey(msg?.task_id);
     if (!taskId) return null;
     const system = msg.role === 'system' && msg.narration !== true && !msg.lifecycle && !msg.lifecycle_virtual
@@ -90,10 +96,10 @@ export function createPlacedCardAnchors({ repaint, updateCount, withStableViewpo
 
     return {
         // Own progress can be a card's first line. A receipt that only names a task needs its card already here.
-        attach(msg, rawTs = '', options = {}) {
+        attach(msg, rawTs = '') {
             const placed = placedCardRow(msg);
             if (!placed) return undefined;
-            const { taskId, placement, opensCard } = placed, prior = get(taskId);
+            const { taskId, placement, opensCard, ownRoom } = placed, prior = get(taskId, ownRoom);
             if (!prior && !opensCard) return undefined;
             if (leaveFallback(msg) === false) return false;
             return withStableViewport(() => {
@@ -103,7 +109,7 @@ export function createPlacedCardAnchors({ repaint, updateCount, withStableViewpo
                 if (opensCard && msg.cancelable === true) observeCancel(taskId, msg);
                 const changed = fresh && repaint(record);
                 updateCount(record);
-                show(record, rawTs, options);
+                show(record, rawTs);
                 if (fresh && placement === 'reviews') readReviews(taskId);
                 if (fresh && !msg.history_id && record.finished && msg.terminal_receipt) syncHistory();
                 return Boolean(changed || liveCardProjectionChanged(before, record));
@@ -239,7 +245,8 @@ export const childLineKey = (childId, row, ts = row.ts) => `subagent-line:${chil
 // What a row says for itself, without the ending its page stamped on it (that ending is the answer's): its words and every
 // fact its identity is read by.
 const ROW_WORDS = ['role', 'system_type', 'is_progress', 'source', 'text', 'content', 'notice', 'narration', 'ts', 'task_id',
-    'row_address', 'history_id', 'history_position', 'stored_history_id', 'pending_row', 'reply_author_label', 'reply_author_default'];
+    'row_address', 'history_id', 'history_position', 'stored_history_id', 'pending_row', 'reply_author_label', 'reply_author_default',
+    'delivery_id', 'task_attempt', 'terminal_origin'];
 const ownWords = row => Object.fromEntries(ROW_WORDS.filter(key => row[key] !== undefined).map(key => [key, row[key]]));
 
 // A report with a known attempt keeps that placement on this card. A later page's
@@ -256,8 +263,11 @@ export function bindLiveChildAnswer(record, evt, attemptOf, previousAttempt) {
     record.answerRow = { ...row, [reportPlacement]: attempt };
 }
 
+/** The attempt an answer was placed under, where its row names none (`takeChildAnswer`, `bindLiveChildAnswer`). */
+export const placedAttempt = answer => answer?.[reportPlacement];
+
 const savedWordLine = (record, id) => id && record.items.find(item => item.historyId === id);
-const compatibleAttempt = (a, b) => a == null || b == null || a === b;
+export const compatibleAttempt = (a, b) => a == null || b == null || a === b;
 // With no exact saved match, use the address or live occurrence. Neither equates two different saved ids or attempts.
 const lineOf = (record, row, held, attempt) => record.items.filter(item => item !== held
     && !(item.historyId && row.history_id) && !conflictsStoredIdentity(item, rowId(row)) && compatibleAttempt(item[reportPlacement], attempt)
@@ -347,6 +357,136 @@ export function takeChildAnswer(record, row, attemptOf, ending = record.replayed
         if (saved && !row.history_id) adopt(record, line, { history_id: saved, history_position: line.historyPosition });
     }
     return words ? { words, own: false, keep } : null;
+}
+
+// How each attempt of a child ended stands beside that answer: a line per ending, and one ending's words on the folded card.
+
+/** The attempt a row names, or its projected clock's and outcome's (`sourceOnly`: none but its own source's). */
+export function attemptOf(row, sourceOnly = false) {
+    const witness = row?.terminal_time?.attempt;
+    // The normal supervisor task_done frame names its physical owner instead of flattening its ordinal.
+    const owner = row?.execution_owner;
+    const ownerAttempt = row?.task_id && owner?.task_id === row.task_id ? owner.task_attempt : undefined;
+    // A child's words saved without an end name the attempt whose ending their page shows on them (CLIENT_CONTRACT §5).
+    // A projected clock (or outcome_attempt on legacy words) names today's ending, never the older report.
+    return [row?.task_attempt, row?._attempt, !sourceOnly && witness?.task_attempt, !sourceOnly && witness?._attempt,
+        ownerAttempt, !sourceOnly && row?.outcome_attempt]
+        .find(attempt => Number.isSafeInteger(attempt) && attempt >= 0);
+}
+
+const partWords = part => part.slice(part.indexOf('\n') + 1);  // without its label line
+/** Whether `cut` is `whole` with its middle taken out on the wire (utils.py truncate_for_log): it keeps both ends, around a line of three
+ * dots. Such a line may also be the report's own; a cut without one is a beginning alone. `said`: whether its row calls it cut, which rows
+ * state since 23 June 2026 and of an error since 25 December; where a row is silent, both ends tell. */
+function cutFrom(whole, cut, said) {
+    const dots = [...cut.matchAll(/\n(?=\.\.\.\n)/g)];
+    return dots.length ? said !== false && dots.some(({ index: at }) => at > 0 && whole.length > cut.length - 5
+        && whole.startsWith(cut.slice(0, at)) && whole.endsWith(cut.slice(at + 5))) : Boolean(said) && whole.startsWith(cut);
+}
+
+/** Whether two tellings of a child's ending say the same: every part that both carry is equal, or one is the other's cut. Undefined where
+ * they share none but a trace, which is the same for every run that called no tool. */
+export function sameTelling(one, other) {
+    const both = CHILD_REPORT_PARTS.filter(part => one?.[part] && other?.[part]);
+    const agree = part => {
+        const words = partWords(one[part]), others = partWords(other[part]);
+        return words === others || cutFrom(others, words, one[`${part}Cut`]) || cutFrom(words, others, other[`${part}Cut`]);
+    };
+    return both.every(agree) && (both.some(part => part !== 'trace') || undefined);
+}
+
+/** Whether a numbered ending and one whose row names no attempt are the same. Their words decide; where they cannot, an end told without
+ * words is the one whose report was read under its number, and a number above 1 told later than the other's result or error is another
+ * attempt's: one line too many costs less than lost words. */
+const sameEnding = (numbered, ordinal, plain) => sameTelling(numbered.report, plain.report)
+    ?? (!numbered.report && plain.report?.attempt === ordinal
+        || !(ordinal > 1 && (plain.report?.result || plain.report?.error) && sourceOrder(numbered.sourceTs, plain.sourceTs) > 0));
+
+/** One status slot per attempt. Only pending legacy rows adopt an ordinal, never as final evidence; an unnumbered status no later than another line is
+ * past, and so is a start no later than an unnumbered ending. That ending shares the line of a numbered one it repeats and leaves the card it closed.
+ * `concludes`: the ending is the task's own, so nothing of the task waits past it, whatever the time of the row it was read on. */
+export function childEndingSlot(record, attempt, ts, current, summary, hasOwnAnswer, concludes) {
+    const prefix = `subagent-lifecycle:${record.groupId}:`, legacy = `${prefix}unknown`, slot = attempt == null ? legacy : `${prefix}${attempt}`;
+    const { terminal } = summary, told = { report: summary.report, sourceTs: ts }, end = record.replayedEnding;
+    const lines = record.items.filter(line => line.dedupeKey?.startsWith(prefix)), endings = lines.filter(line => line.childCause);
+    const ordinal = line => (line.dedupeKey === legacy ? -1 : Number(line.dedupeKey.slice(prefix.length)));
+    const held = lines.find(line => line.dedupeKey === slot) || terminal && endings.find(line => attempt == null
+        ? sameEnding(line, ordinal(line), told) : line.dedupeKey === legacy && sameEnding(told, attempt, line));
+    const others = lines.filter(line => line !== held), dedupeKey = held?.dedupeKey || slot;
+    // An ended record never runs again: once a page or task_done told the task's end, only an interruption is news, or a start numbered above that end.
+    if (!terminal && (!current || held?.childCause || end && summary.phase !== 'warn' && !(attempt > end.attempt)
+            || others.some(line => !(sourceOrder(ts, line.sourceTs) > 0) && (attempt == null || line.dedupeKey === legacy && line.childCause)))) return null;
+    if (attempt == null && record.finished && endings.some(line => line.dedupeKey !== legacy)) current = false;
+    // An interruption (`warn`) was told: it waits for nothing and stays a line of its own.
+    const waiting = current ? others.filter(line => !line.childCause && line.phase !== 'warn') : [];
+    const adopted = !held && waiting.find(line => line.dedupeKey === legacy && !(sourceOrder(line.sourceTs, ts) > 0));
+    if (adopted) adopted.dedupeKey = slot;
+    // An attempt that left no ending of its own is over once a later one starts or ends: a later number, or a later time where either has none.
+    const over = waiting.filter(line => line !== adopted && (attempt != null && line.dedupeKey !== legacy ? ordinal(line) < attempt
+        : concludes || sourceOrder(line.sourceTs, ts) <= 0));
+    if (over.length) Object.assign(record, { items: record.items.filter(line => !over.includes(line)), _timelineDirty: true });
+    if (!terminal) return { dedupeKey };
+    const before = held?.childCause, earlier = before && sourceOrder(ts, held.sourceTs) < 0;
+    // A notice, task_done, stored record or repainted outcome tells an attempt's ending in any order. The newest stands and closes an open card; the other
+    // lends only what it alone states: a stop's actor, lasting proof that a cut-short ending's answer was delivered or, if earlier, an unconfirmed delivery.
+    const [ending, other] = earlier ? [before, summary.childCause] : [summary.childCause, before];
+    const { cancel_origin, terminal_delivery, finalization_recovery, terminal_origin, subagent_event } = attempt != null && current && before ? other : {};
+    const sameStop = subagent_event === 'cancelled' && ending.subagent_event === 'cancelled', unproven = !deliveredAnswerCause(ending);
+    const proof = { finalization_recovery, terminal_origin, subagent_event };
+    const lent = { ...(sameStop && ending.cancel_origin === undefined && cancel_origin && { cancel_origin }),
+        ...(unproven && (deliveredAnswerCause({ ...ending, ...proof }) ? proof
+            : earlier && !ending.terminal_delivery && terminal_delivery?.state && { terminal_delivery })) };
+    const lends = Object.keys(lent).length > 0 || Boolean(earlier && current && !record.finished), timelineOnly = !current || Boolean(earlier && !lends);
+    const result = held?.report?.preview || summary.report?.preview;  // told again over an earlier frame: its line's report, none of that frame's cause
+    const retold = earlier && { ...Object.fromEntries(['error', ...Object.keys(summary.childCause)].map(key => [key])), ...(result && { result }), ...before };
+    return { dedupeKey, timelineOnly, stands: Boolean(held) && !endings.some(line => ordinal(line) > ordinal(held)),
+        lentCause: lends ? { ...retold, ...lent } : null, childCauseTs: earlier && lends ? held.sourceTs : '',
+        clearsChildPreview: !timelineOnly && !hasOwnAnswer && !held?.report && others.some(line => line.childCause) };
+}
+
+export const selectedChildAttempt = record => Math.max(record.cardAttempt ?? -1, record.childAttempt ?? -1,
+    attemptOf(record.answerRow) ?? -1);
+
+export function noteChildFailure(record, evt, summary) {
+    const selected = selectedChildAttempt(record), failure = summary.childFailure;
+    // An unnumbered end names no attempt's failure; words that name no cause (priority 0) it may say of the card's own.
+    const attempt = attemptOf(evt) ?? (failure?.priority === 0 ? selected : -1);
+    if (!summary.terminal || attempt < selected) return;
+    if (failure === undefined || record.childFailure?.attempt !== attempt) record.childFailure = null;
+    if (evt.result || evt.trace_summary) record.childReport = attempt;
+    if (failure && failure.priority >= (record.childFailure?.priority || 0)) {
+        record.childFailure = { attempt, priority: failure.priority, source: failure.source };
+    }
+}
+
+/** Whether the child's own answer on its card stands for this attempt: one that names no other, nor was placed under it. */
+export const answeredBy = (record, attempt) => {
+    const answer = record.answerRow, placed = placedAttempt(answer);
+    return Boolean(answer) && ((placed == null ? attemptOf(answer) : attemptOf(answer, true) ?? placed) ?? attempt) === attempt;
+};
+const reportedBy = (record, attempt) => record.childReport === attempt || answeredBy(record, attempt);
+
+/** The ending that stands says nothing, or no more than that no cause was recorded: an older frame or a read of that attempt lends the
+ *  card's line the report or the error it brings, and one that names no attempt only if its line is that ending's (`stands`). Answers
+ *  whether the line now says it. */
+export function lendEarlierWords(record, { dedupeKey, stands, report, childFailure: failure, phase, activityPreview, activityLead }, attempt) {
+    const selected = selectedChildAttempt(record), held = record.childFailure;
+    const line = record.items.find(item => item.dedupeKey === dedupeKey);
+    const said = held ? held.attempt !== selected || held.priority !== 0 : line?.report || childLineCause(line?.childCause || {}).lead;
+    if (!report || said || !(attempt == null ? stands : attempt >= selected) || reportedBy(record, selected)
+            || record.phaseEl?.dataset.phase !== phase) return false;
+    if (report.result || report.trace) record.childReport = selected;
+    if (failure?.priority) record.childFailure = { attempt: selected, priority: failure.priority, source: failure.source };
+    endWords(record, { activityPreview, activityLead, attempt });
+    return true;
+}
+
+export function childFailureLine(record) {
+    const failure = record.childFailure, attempt = selectedChildAttempt(record);
+    // Words that name no cause are said last: the attempt's own report, a row or a result, stands before them.
+    const reported = reportedBy(record, attempt);
+    return record.isSubagent && record.finished && record.phaseEl?.dataset.phase !== 'done'
+        && failure?.attempt === attempt && (failure.priority || !reported) ? childFailureText(failure.source) : null;
 }
 
 /**

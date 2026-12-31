@@ -1,4 +1,4 @@
-"""The native GigaChat lane.
+"""Speaks to GigaChat through its own library, one function call a turn.
 
 GigaChat owns its own transport library and its own message vocabulary: one
 function call per turn, tool results as ``function``-role messages carrying JSON,
@@ -12,10 +12,12 @@ from __future__ import annotations
 import contextvars
 import json
 import logging
+import os
+import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros._usage_response import _bounded_response_metadata_label, preserve_round_finish, sdk_choice_has_finish_reason
-from ouroboros.deadline_utils import physical_dispatch_timeout
+from ouroboros.deadline_utils import llm_transport_timeout_sec, physical_dispatch_timeout
 from ouroboros.model_concurrency import limit_physical_send
 
 from ouroboros.event_usage import REPORTED_TOKENS_KEY, token_count
@@ -26,6 +28,7 @@ from ouroboros.llm_attempt import (
     _physical_candidate,
     attach_processing_receipt,
     bound_reply_allowance,
+    require_physical_dispatch_window,
 )
 from ouroboros.transport_custody import single_physical_send_active
 
@@ -33,60 +36,120 @@ log = logging.getLogger(__name__)
 
 _TEXT_JOIN = ""  # what a message's blocks are folded with (``_gigachat_text``)
 
-# True only while one accounted ``client.chat`` runs on its sender thread.
-_ACCOUNTED_SEND: contextvars.ContextVar[bool] = contextvars.ContextVar("gigachat_accounted_send", default=False)
+# The caller's socket timeout (seconds) while one accounted ``client.chat`` runs on its sender thread, else None.
+_ACCOUNTED_TIMEOUT: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar(
+    "gigachat_accounted_timeout", default=None
+)
+_SENT_TOKEN: contextvars.ContextVar[Any] = contextvars.ContextVar("gigachat_sent_token", default=None)
+_TOKEN_WAIT_POLL_SEC = 0.1
+
+
+class _TokenLock:
+    """The SDK holds its RLock across OAuth, including a refresh after 401.
+
+    Only a contending sender polls its own dispatch window. The request hook
+    checks again before sending, and chat POSTs stay outside the lock.
+    """
+
+    def __init__(self, lock: Any):
+        self._lock = lock
+
+    def __enter__(self) -> bool:
+        if _ACCOUNTED_TIMEOUT.get() is None:
+            return self._lock.acquire()
+        wait = 0.0
+        while not self._lock.acquire(timeout=wait):
+            remaining = require_physical_dispatch_window()
+            wait = min(_TOKEN_WAIT_POLL_SEC, remaining) if remaining is not None else _TOKEN_WAIT_POLL_SEC
+        return True
+
+    def __exit__(self, *exc) -> None:
+        self._lock.release()
 
 
 def _bound_library_request(request: Any) -> None:
     """httpx request hook: narrow each library request of an accounted send as it starts (#572).
 
-    The library takes its socket timeout (the caller's, else its own default) when
-    it builds its HTTP clients and sends none per request, while one
-    ``client.chat`` may make several requests: an OAuth token request, the chat
-    request and, after a 401, another token request and the same sealed bytes
-    again. Each keeps that timeout narrowed to the caller's bounds left as it
-    starts; a spent window or a Stop refuses it before its bytes. The value bounds
-    each socket wait (connect, write, every read), not a request's total wall time.
-    Requests outside an accounted send are untouched.
+    The cached library client is built once with the route's default timeout
+    and sends none per request, while one ``client.chat`` may make several
+    requests: an OAuth token request, the chat request and, after a 401,
+    another token request and the same sealed bytes again. Each takes the
+    caller's effective timeout (``_ACCOUNTED_TIMEOUT``) narrowed to the
+    caller's bounds left as it starts; a spent window or a Stop refuses it
+    before its bytes. The value bounds each socket wait (connect, write, every
+    read), not a request's total wall time. Requests outside an accounted send
+    are untouched.
     """
-    if not _ACCOUNTED_SEND.get():
+    call_timeout = _ACCOUNTED_TIMEOUT.get()
+    if call_timeout is None:
         return
     import httpx
 
-    request.extensions["timeout"] = physical_dispatch_timeout(
-        httpx.Timeout(**request.extensions["timeout"])).as_dict()
+    request.extensions["timeout"] = physical_dispatch_timeout(httpx.Timeout(call_timeout)).as_dict()
+
+
+def _is_model_post(request: Any) -> bool:
+    """A chat POST on the library's ``_client``: password auth's POST /token there has no body, and OAuth has a
+    client of its own; the model POST has buffered JSON."""
+    return request.method == "POST" and bool(request.content)
+
+
+def _trace_model_post(request: Any) -> None:
+    """httpx request hook: the bound attempt's send facts, started over by each model POST (a 401's repeat too)."""
+    if _is_model_post(request):
+        from ouroboros.net_transport import send_trace
+
+        request.extensions.update(send_trace())
+
+
+def observe_model_posts(client: Any) -> Any:
+    """``client`` (the library's), its model POSTs traced while an attempt's facts are bound; nothing else changes."""
+    http = getattr(client, "_client", None)
+    hooks = getattr(http, "event_hooks", None)
+    if isinstance(hooks, dict) and _trace_model_post not in hooks.get("request", ()):
+        http.event_hooks = {**hooks, "request": [*hooks.get("request", ()), _trace_model_post]}
+    return client
 
 
 def _reject_single_send_401(response: Any) -> None:
     """Surface the first chat refusal before the SDK can refresh and resend."""
-    if not (_ACCOUNTED_SEND.get() and single_physical_send_active() and response.status_code == 401):
+    if _ACCOUNTED_TIMEOUT.get() is None or not single_physical_send_active() or response.status_code != 401:
         return
     request = response.request
-    # Password auth also uses this client, but its POST /token has no body.
-    # OAuth uses a separate client; the model POST has buffered JSON.
-    if request.method != "POST" or not request.content:
+    if not _is_model_post(request):
         return
     import httpx
+    from ouroboros.net_transport import note_dropped_error
 
     message = "GigaChat chat POST rejected with HTTP 401"
     try:
         response.read()
     except httpx.RequestError as exc:
         # Status is observed even if no response body could be read.
+        note_dropped_error(exc)
         message += f"; response body unavailable ({type(exc).__name__})"
     raise httpx.HTTPStatusError(message, request=request, response=response)
 
 
 def _bind_library_requests(client: Any) -> Any:
-    """Hook the private HTTP clients the library builds lazily, ``_client`` and ``_auth_client``.
+    """Bind the token wait and the library's two lazy HTTP clients, ``_client`` and ``_auth_client``.
 
     Consumer-proven on the pinned ``gigachat`` 0.2.3 only. A synthetic stand-in
     without them keeps its construction timeout. A library client without them is
     logged as a gap: caller deadlines then narrow none of its socket timeouts.
+    The trace comes last: a request refused before its bytes leaves the facts of the one before it.
     """
+    from ouroboros.net_tls import freeze_http11_alpn
+
     bound = 0
     for name in ("_client", "_auth_client"):
         http = getattr(client, name, None)
+        transports = [getattr(http, "_transport", None), *(getattr(http, "_mounts", None) or {}).values()]
+        for transport in transports:
+            pool = getattr(transport, "_pool", None)
+            if pool is not None and not getattr(pool, "_http2", False):
+                freeze_http11_alpn(getattr(pool, "_ssl_context", None))
+                freeze_http11_alpn(getattr(pool, "_proxy_ssl_context", None))
         hooks = getattr(http, "event_hooks", None)
         if isinstance(hooks, dict):
             updated = dict(hooks)
@@ -97,10 +160,105 @@ def _bind_library_requests(client: Any) -> Any:
             if updated != hooks:
                 http.event_hooks = updated
             bound += 1
-    if bound < 2 and type(client).__module__.split(".")[0] == "gigachat":
+    if bound < 2 and any(cls.__module__.split(".")[0] == "gigachat" for cls in type(client).__mro__):
         log.warning("GigaChat library client %s exposes %d of 2 HTTP clients: caller deadlines do not narrow "
                     "the socket timeouts of the rest, which keep their construction values", type(client).__name__, bound)
-    return client
+    lock = getattr(client, "_sync_token_lock", None)
+    if lock is not None and not isinstance(lock, _TokenLock):
+        client._sync_token_lock = _TokenLock(lock)
+    return observe_model_posts(client)
+
+
+_GIGACHAT_SDK_TLS_OPTIONS = {
+    "GIGACHAT_CA_BUNDLE_FILE": "ca_bundle_file",
+    "GIGACHAT_CERT_FILE": "cert_file",
+    "GIGACHAT_KEY_FILE": "key_file",
+}
+_publication_lock = threading.Lock()
+
+
+def _reset_publication_lock() -> None:
+    global _publication_lock
+    _publication_lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_publication_lock)
+
+
+def _gigachat_env_tls_paths() -> Dict[str, str]:
+    # Fold case variants in os.environ order first so a later empty key overrides an earlier non-empty one (as Settings does).
+    folded = {key.upper(): val for key, val in os.environ.items() if key.upper() in _GIGACHAT_SDK_TLS_OPTIONS}
+    return {key: val for key, val in folded.items() if val}
+
+
+def _gigachat_sdk_tls(
+    paths: Optional[Dict[str, str]] = None, *, ignore_ca_bundle: bool = False
+) -> Dict[str, Tuple[str, Any]]:
+    from ouroboros.net_tls import _file_identity
+
+    selected = paths if paths is not None else _gigachat_env_tls_paths()
+    return {
+        key: (val, _file_identity(val))
+        for key, val in selected.items()
+        if not (ignore_ca_bundle and key == "GIGACHAT_CA_BUNDLE_FILE")
+    }
+
+
+def _gigachat_trust(verify: bool) -> tuple:
+    """Resolve the owner's bundle, the SDK's case-insensitive TLS settings and any default roots in use."""
+    from ouroboros.net_tls import default_ssl_roots
+    from ouroboros.net_transport import extra_ca_bundle
+
+    bundle = extra_ca_bundle()
+    sdk = _gigachat_sdk_tls(ignore_ca_bundle=bool(bundle))
+    roots = default_ssl_roots() if verify and not bundle and "GIGACHAT_CA_BUNDLE_FILE" not in sdk else None
+    return bundle, sdk, roots
+
+
+def gigachat_client_options(target: Dict[str, Any], *, trust: Optional[tuple] = None) -> Dict[str, Any]:
+    """What every client of the library is built with, the sender's and the model list's: the connection's own address,
+    trust and auth."""
+    from ouroboros.net_tls import default_ssl_context, ssl_context_for_bundle
+
+    verify = bool(target.get("verify_ssl_certs", True))
+    kwargs: Dict[str, Any] = {
+        "scope": str(target.get("scope") or "GIGACHAT_API_PERS"),
+        "verify_ssl_certs": verify,
+    }
+    bundle, sdk, roots = trust if trust is not None else _gigachat_trust(verify)
+    has_ignored_sdk_ca = bool(bundle and not sdk and "GIGACHAT_CA_BUNDLE_FILE" in _gigachat_env_tls_paths())
+    # With a client certificate httpx calls load_cert_chain() on the supplied context. Keep that context private.
+    # When an overridden GIGACHAT_CA_BUNDLE_FILE exists in env, keep the explicit ca_bundle_file path so the
+    # library's Settings precedence matches without handing out a shared context alongside ca_bundle_file.
+    if verify and not sdk and not has_ignored_sdk_ca:
+        kwargs["ssl_context"] = ssl_context_for_bundle(bundle) if bundle else default_ssl_context(roots)
+    else:
+        for env_key, option in _GIGACHAT_SDK_TLS_OPTIONS.items():
+            if entry := sdk.get(env_key):
+                if entry[0]:
+                    kwargs[option] = entry[0]
+        if bundle:
+            kwargs["ca_bundle_file"] = bundle
+    # The target's auth is the connection's own and the only one. The library fills an auth field the caller omits
+    # from ``GIGACHAT_*`` in the process environment (the built-in account's, beside a named connection) and tries
+    # an authorization key and an access token before a user and password. An init argument outranks that
+    # environment, ``""`` as well as a value (Provider Test's own form): the token, the key, the user and the
+    # password are the target's own, so a connection never takes another account's field from the environment.
+    for source, destination in (("api_key", "credentials"), ("base_url", "base_url")):
+        if value := str(target.get(source) or ""):
+            kwargs[destination] = value
+    kwargs.setdefault("credentials", "")
+    kwargs["user"] = str(target.get("user") or "")
+    kwargs["password"] = str(target.get("password") or "")
+    # One rule, the one readiness and the cache identity share: the effective token (``gigachat_effective_access_token``)
+    # — an explicit field even when empty, a named connection isolated from the environment, the built-in one pinned
+    # to what readiness checked — is constructed here, so the library never re-infers it from an environment this
+    # caller did not read.
+    from ouroboros.credential_refusal import gigachat_effective_access_token
+
+    kwargs["access_token"] = gigachat_effective_access_token(target)
+    return kwargs
 
 
 class _GigaChatLaneMixin:
@@ -114,6 +272,8 @@ class _GigaChatLaneMixin:
         target: Dict[str, Any],
         timeout: Optional[float] = None,
         max_retries: Optional[int] = None,
+        *,
+        trust: Optional[tuple] = None,
     ):
         """Build a GigaChat library client for the given target."""
         try:
@@ -123,40 +283,35 @@ class _GigaChatLaneMixin:
                 "The 'gigachat' package is required to use gigachat:: models. "
                 "Install it with: pip install gigachat"
             ) from exc
-        kwargs: Dict[str, Any] = {
-            "scope": str(target.get("scope") or "GIGACHAT_API_PERS"),
-            "verify_ssl_certs": bool(target.get("verify_ssl_certs", True)),
-        }
-        from ouroboros.net_transport import extra_ca_bundle
-
-        bundle = extra_ca_bundle()
-        if bundle:
-            kwargs["ca_bundle_file"] = bundle
-        # The target's auth is the connection's own and the only one. The library fills an auth field the caller omits
-        # from ``GIGACHAT_*`` in the process environment (the built-in account's, beside a named connection) and tries
-        # an authorization key and an access token before a user and password. An init argument outranks that
-        # environment, ``""`` as well as a value (Provider Test's own form): the token, the key, the user and the
-        # password are the target's own, so a connection never takes another account's field from the environment.
-        for source, destination in (("api_key", "credentials"), ("base_url", "base_url")):
-            if value := str(target.get(source) or ""):
-                kwargs[destination] = value
-        kwargs.setdefault("credentials", "")
-        kwargs["user"] = str(target.get("user") or "")
-        kwargs["password"] = str(target.get("password") or "")
-        # One rule, the one readiness and the cache identity share: the effective token (``gigachat_effective_access_token``)
-        # — an explicit field even when empty, a named connection isolated from the environment, the built-in one pinned
-        # to what readiness checked — is constructed here, so the library never re-infers it from an environment this
-        # caller did not read.
-        from ouroboros.credential_refusal import gigachat_effective_access_token
-
-        kwargs["access_token"] = gigachat_effective_access_token(target)
+        kwargs = gigachat_client_options(target, trust=trust)
         if timeout and timeout > 0:
             kwargs["timeout"] = float(timeout)
         if max_retries is not None:
             kwargs["max_retries"] = max_retries
-        return GigaChat(**kwargs)
+        if trust is None:  # the probe owns its client outright
+            return GigaChat(**kwargs)
 
-    def _get_gigachat_client(self, target: Dict[str, Any], timeout: Optional[float] = None):
+        class SharedGigaChat(GigaChat):
+            # In 0.2.3 a late 401 clears the *current* token before acquiring the refresh lock.
+            # Expire just the object used for this POST. A sibling's replacement stays usable,
+            # and the SDK still owns refresh, its lock and the decision whether to retry.
+            @property
+            def token(self):
+                current = self._access_token
+                if _ACCOUNTED_TIMEOUT.get() is not None:
+                    _SENT_TOKEN.set(current)
+                return current.access_token if current else None
+
+            def _reset_token(self):
+                if _ACCOUNTED_TIMEOUT.get() is None:
+                    return super()._reset_token()
+                rejected = _SENT_TOKEN.get()
+                if rejected is not None:
+                    rejected.expires_at = 1  # milliseconds since epoch; zero means no expiry
+
+        return SharedGigaChat(**kwargs)
+
+    def _get_gigachat_client(self, target: Dict[str, Any]):
         """Build (and cache) a GigaChat library client for the given target.
 
         Auth is the target's own connection: an authorization key (``credentials``
@@ -165,19 +320,22 @@ class _GigaChatLaneMixin:
         (empty included), so no other account's ``GIGACHAT_*`` auth from the
         environment answers for it. The library
         exchanges a key for a short-lived access token and refreshes it
-        automatically, so caching the client across calls is safe. Any other
-        ``GIGACHAT_*`` setting present in the environment (e.g.
-        ``GIGACHAT_PROFANITY_CHECK``) is picked up by the library itself —
+        automatically, so caching the client across calls is safe. The SDK's TLS
+        path variables (``GIGACHAT_CA_BUNDLE_FILE``, ``GIGACHAT_CERT_FILE``,
+        ``GIGACHAT_KEY_FILE``) are resolved and passed explicitly on cached
+        construction, with ``OUROBOROS_EXTRA_CA_BUNDLE`` taking ``ca_bundle_file``
+        precedence; any other ``GIGACHAT_*`` setting present in the environment
+        (e.g. ``GIGACHAT_PROFANITY_CHECK``) is picked up by the library itself —
         except transport retries: ``max_retries=0`` is passed explicitly (an
         init argument outranks ``GIGACHAT_MAX_RETRIES``), because one
         ``client.chat`` is one accounted physical attempt and a retry belongs
         to the host's own ladder, re-prepared and re-measured. The SDK's 401
         refresh still repeats the sealed bytes on ordinary calls; a strict
         single send surfaces the first refusal instead.
-        A caller-supplied per-request ``timeout`` becomes part of the cache key
-        (the library takes it at construction), so the safety-supervisor timeout
-        SSOT bounds this lane too (v6.54.3); each request of a send is further
-        narrowed to the caller's absolute bounds (``_bound_library_request``)."""
+        The client is built with the route's default timeout (never the
+        library's own thirty seconds); ``_bound_library_request`` gives each
+        request its send's own, so shrinking task deadlines reuse one client
+        and its OAuth access token."""
         from ouroboros.credential_refusal import gigachat_effective_access_token, require_gigachat_auth
 
         require_gigachat_auth(target)  # no usable auth: refuse before a client holds the environment's instead
@@ -187,8 +345,7 @@ class _GigaChatLaneMixin:
         scope = str(target.get("scope") or "GIGACHAT_API_PERS")
         base_url = str(target.get("base_url") or "")
         verify = bool(target.get("verify_ssl_certs", True))
-        timeout_key = float(timeout) if timeout and timeout > 0 else None
-        from ouroboros.net_transport import extra_ca_bundle
+        from ouroboros.net_transport import way_out
 
         # The connection and its effective access token are part of the client's identity: an explicit field (empty
         # included) outranks the environment, a named connection isolates itself from it, and the built-in one keeps
@@ -197,13 +354,86 @@ class _GigaChatLaneMixin:
         # built-in client's operator token whenever every other field matched.
         connection = str(target.get("connection") or "")
         token = gigachat_effective_access_token(target)
-        cache_key = (credentials, user, password, scope, base_url, verify, timeout_key, extra_ca_bundle(),
-                     connection, token)
+        cache_key = (credentials, user, password, scope, base_url, verify, connection, token, way_out(target))
+        clients = self._gigachat_clients
+        observed = clients.get(cache_key)
+        trust = _gigachat_trust(verify)
+        if observed is not None and observed[0] == trust:
+            return observed[1]
+        from ouroboros.net_tls import (
+            _file_identity,
+            _paths_walk_identities,
+            _take_uncacheable,
+            _walk_identities_changed,
+            default_ssl_roots,
+        )
 
-        if cache_key not in self._gigachat_clients:
-            self._gigachat_clients[cache_key] = _bind_library_requests(
-                self._new_gigachat_client(target, timeout=timeout, max_retries=0))
-        return self._gigachat_clients[cache_key]
+        bundle, sdk, roots = trust
+        sdk_paths = {k: v[0] for k, v in sdk.items() if v[0]}
+        resolved_paths = {
+            k: (os.path.realpath(path) if sdk[k][1] is not None else path)
+            for k, path in sdk_paths.items()
+        }
+        resolved_sdk = {
+            k: (resolved_paths[k], _file_identity(resolved_paths[k]))
+            for k in sdk_paths
+        }
+        resolvable = [path for k, path in resolved_paths.items() if sdk[k][1] is not None]
+        resolved_sdk_walk = _paths_walk_identities(resolvable) if resolvable else ()
+
+        has_roots_file = bool(
+            verify and sdk and not bundle and "GIGACHAT_CA_BUNDLE_FILE" not in sdk
+            and roots and roots[0] != "ssl_cert_dir"
+        )
+        use_file_roots = bool(has_roots_file and roots[2] is not None)
+        if use_file_roots:
+            root_walk_before = _paths_walk_identities((roots[1],))
+            resolved_root = os.path.realpath(roots[1])
+            resolved_root_ident = _file_identity(resolved_root)
+            root_resolved_walk = _paths_walk_identities((resolved_root,))
+        else:
+            root_walk_before = ()
+            resolved_root = ""
+            resolved_root_ident = None
+            root_resolved_walk = ()
+
+        _take_uncacheable()
+        build_trust = (bundle, resolved_sdk, roots)
+        client = _bind_library_requests(self._new_gigachat_client(
+            target, timeout=llm_transport_timeout_sec(), max_retries=0, trust=build_trust))
+        shared_ctx_uncacheable = _take_uncacheable()
+        if (
+            shared_ctx_uncacheable
+            or any(sdk[k][1] is None or resolved_sdk[k][1] != sdk[k][1] for k in sdk_paths)
+            or (has_roots_file and not use_file_roots)
+            or _gigachat_sdk_tls(ignore_ca_bundle=bool(bundle)) != sdk
+            or any(_file_identity(path) != resolved_sdk[k][1] for k, path in resolved_paths.items())
+            or (resolvable and _walk_identities_changed(resolved_sdk_walk, _paths_walk_identities(resolvable)))
+            or (
+                use_file_roots and (
+                    resolved_root_ident != roots[2]
+                    or _file_identity(resolved_root) != resolved_root_ident
+                    or _walk_identities_changed(root_walk_before, _paths_walk_identities((roots[1],)))
+                    or _walk_identities_changed(root_resolved_walk, _paths_walk_identities((resolved_root,)))
+                    or default_ssl_roots() != roots
+                )
+            )
+        ):
+            return client
+        # Only publication is serialized. A concurrent builder may already have installed
+        # this client generation, or another one which this call must not displace unless
+        # re-reading trust outside the lock confirms this build is still current.
+        while True:
+            with _publication_lock:
+                winner = clients.get(cache_key)
+                if winner is not None and winner[0] == trust:
+                    return winner[1]
+                if winner is observed:
+                    clients[cache_key] = (trust, client)
+                    return client
+                observed = winner
+            if _gigachat_trust(verify) != trust:
+                return client
 
     @staticmethod
     def _gigachat_text(content: Any) -> str:
@@ -328,16 +558,11 @@ class _GigaChatLaneMixin:
         max_tokens: int,
         tool_choice: str,
         temperature: Optional[float] = None,
-        no_proxy: bool = False,
         timeout: Optional[float] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-        # The gigachat library owns its own httpx transport and proxy handling;
-        # no_proxy (a macOS fork-safety flag for the OpenAI/requests paths) does
-        # not apply here.
-        del no_proxy
         target["requested_reasoning_effort"] = reasoning_effort
 
-        client = self._get_gigachat_client(target, timeout=timeout)
+        client = self._get_gigachat_client(target)
         from ouroboros.llm_messages import system_spans
 
         # Where the fold puts each block of the leading system message, which placement keeps first and as it is
@@ -374,12 +599,16 @@ class _GigaChatLaneMixin:
         candidate = bound_reply_allowance(target, _physical_candidate(stamp_clock_note(payload)))
         request = _attempt_request(target, candidate, source="llm.gigachat")
 
+        effective_timeout = llm_transport_timeout_sec(timeout)
+
         def send():
-            token = _ACCOUNTED_SEND.set(True)
+            token = _ACCOUNTED_TIMEOUT.set(effective_timeout)
+            generation = _SENT_TOKEN.set(None)
             try:
                 return client.chat(candidate)
             finally:
-                _ACCOUNTED_SEND.reset(token)
+                _SENT_TOKEN.reset(generation)
+                _ACCOUNTED_TIMEOUT.reset(token)
 
         completion = _execute_candidate(
             request,

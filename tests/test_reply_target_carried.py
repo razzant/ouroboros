@@ -662,6 +662,72 @@ def test_held_owner_row_carries_the_captured_source_without_rewriting_its_addres
         assert receiver._owner_directives[0]["reply_to"] == captured
 
 
+LETTER = "**Beginning**\nThe exact middle of the letter.\nThe final line."
+
+
+def _letter_reply_turn(root, captured="letter"):
+    """The room turn a Reply on a letter part opened: the saved owner row with its public reference alone, and a corpus
+    seeded from the delivery reference of the ``captured`` part."""
+    from ouroboros.chat_references import delivery_reply, ingress_reply, stored_reply
+    from tests._dialogue import confirm_first_use
+    from tests._owner_relay_shared import context
+    from tests._peer_letter_reply import _row, _selection
+
+    confirm_first_use(root)
+    card = _row(root, text=LETTER, state="done", reply="given", answer="The words of another part.")
+    accepted = {part: ingress_reply(root, _selection(card, part), web_chat_id=1) for part in ("letter", "answer")}
+    owner = dialogue_store.append(root, "chat", {
+        "chat_id": 1, "direction": "in", "source": "web", "user_id": 1, "ts": "2026-12-21T10:11:13+00:00",
+        "client_message_id": "letter-reply", "text": "Which month?", "reply_to": stored_reply(accepted["letter"])}).row
+    ctx = context(root, owner)
+    ctx.task_metadata["reply_reference"] = delivery_reply(stored_reply(accepted[captured]), accepted[captured])
+    _initialize_owner_directives(ctx, [{"role": "user", "content": owner["text"]}])
+    return ctx, owner
+
+
+@pytest.mark.parametrize("carried", [False, True], ids=["relay", "carriage"])
+@pytest.mark.parametrize("explicit", [False, True], ids=["carry-rows", "quote-rows"])
+def test_a_letter_reply_opening_hands_on_its_captured_part_without_rereading_the_letter(
+        tmp_path, monkeypatch, carried, explicit):
+    from ouroboros import peer_letter_reply as peer
+    from ouroboros.owner_relay import _rows_to_carry, inject_relay, owner_row_address, owner_source_row, quote_rows
+    from tests._owner_relay_shared import context
+
+    parent, owner = _letter_reply_turn(tmp_path)
+    # From here the letter cannot be read: only the corpus's capture of this exact part can still give its words.
+    monkeypatch.setattr(peer, "resolve_row", lambda *_a, **_k: pytest.fail("the captured part needs no reread"))
+    if explicit:
+        address = owner_row_address(owner)
+        [quote], error = quote_rows(parent, [address])
+        assert not error
+    else:
+        _, address, quote, *_rest = _rows_to_carry(parent, tmp_path)[0]
+    internal = quote["owner_row"]["_owner_reply_target"]
+    assert internal["text"] == LETTER and internal[peer.CAPTURE]["key"] == owner["reply_to"]["address"]
+    assert quote["reply_to"] == owner["reply_to"] == quote["owner_row"]["reply_to"], "the public preview stands"
+    assert owner_source_row(quote["owner_row"]) == owner and owner_row_address(quote["owner_row"]) == address
+    receiver = context(tmp_path)
+    receiver.task_id = "receiver"
+    frames = []
+    entry = {"owner_rows": [quote["owner_row"]], "source_task_id": "teller", "text": "note",
+             "relay": {"relay_id": "letter-source", "quotes": [quote]},
+             **({"host_carried": {"went_to": ""}} if carried else {})}
+    inject_relay(receiver, entry, frames)
+    [source] = [row for row in governing_words_for_schedule(receiver)[FIELD] if row["source"] == REPLY_TARGET]
+    assert source["text"] == LETTER and source[peer.CAPTURE]["key"] == owner["reply_to"]["address"]
+    # The middle line is in no public preview (the snippet is the first line), so only the capture can print it.
+    assert any("The exact middle of the letter." in frame["content"] for frame in frames)
+
+
+def test_a_letter_reply_opening_never_takes_another_parts_capture(tmp_path):
+    from ouroboros.owner_relay import owner_row_address, quote_rows
+
+    parent, owner = _letter_reply_turn(tmp_path, captured="answer")
+    [quote], error = quote_rows(parent, [owner_row_address(owner)])
+    assert not error and "_owner_reply_target" not in quote["owner_row"]
+    assert quote["reply_to"] == owner["reply_to"]
+
+
 @pytest.mark.parametrize("case", ["short", "native", "session", "other-room", "elsewhere", "unreadable", "unavailable"])
 def test_a_context_carriage_bounds_its_passage_source_only_where_this_model_reads_that_row(tmp_path, case):
     """Past the cap a carried passage's source leaves its middle out only where this model's own read returns that

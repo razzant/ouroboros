@@ -16,6 +16,7 @@ from starlette.applications import Starlette
 from starlette.routing import Route
 from starlette.testclient import TestClient
 
+from tests._shell_navigation import close_place
 from tests._workspace_git import git, git_repository
 from tests.launcher_network_guard import deny_real_network
 from tests.settings_browser_helpers import commit_row, open_settings, settings_page
@@ -327,7 +328,7 @@ def test_token_and_code_copy_are_separate_owner_choices(github_settings):
     before = document.read_bytes(), (repo / ".git" / "config").read_bytes()
     public.click()
     page.wait_for_function("() => Boolean(window.releaseCopyPreview)")
-    page.locator('[data-nav-page="chat"]').first.click()
+    close_place(page)
     expect(page.locator("#page-chat.active")).to_be_visible()
     page.evaluate("""async () => {
         window.releaseCopyPreview();

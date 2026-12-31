@@ -1,5 +1,5 @@
 """Additive stored-row identity shared by live chat and attachment frames."""
-from typing import Any, Literal
+from typing import Any, Literal, Union
 
 try:
     from typing import NotRequired, TypedDict
@@ -8,9 +8,20 @@ except ImportError:  # Python 3.10
 
 
 class ReplyExcerpt(TypedDict):
-    """Sender-reported rendered words and their zero-based UTF-16 position within the addressed body."""
+    """Sender-reported rendered words and their zero-based UTF-16 position within the addressed body; ``None``: a chat
+    reported the passage and not where it stands."""
     text: str
-    start_utf16: int
+    start_utf16: Union[int, None]  # not ``int | None``: the published schema types only this spelling
+
+
+PeerLetterReplyPart = Literal["letter", "question", "answered", "answer"]
+
+
+class PeerLetterReplySelection(TypedDict):
+    """A whole part of a sender-side letter card. The Web acceptance resolves both fields in the sending room."""
+
+    row_address: str
+    letter_part: PeerLetterReplyPart
 
 
 class ChatInbound(TypedDict):
@@ -26,7 +37,7 @@ class ChatInbound(TypedDict):
     chat_id: NotRequired[int]
     project_id: NotRequired[str]
     reply_excerpt: NotRequired[ReplyExcerpt]
-    reply_to: NotRequired[str]  # Host resolves the selected row/card at acceptance.
+    reply_to: NotRequired[Union[str, PeerLetterReplySelection]]  # Host resolves the selected row/card at acceptance.
     # raw surface observables at send time; client_surface.normalize_client_surface keeps their closed key set
     client_surface: NotRequired[dict]
     # The data-profile scope the serving document proves (server_web.data_profile_scope digest, stamped as the
@@ -43,10 +54,10 @@ class ChatInbound(TypedDict):
     # itself, and refuses the frame (``reason_code: model_choice_changed``) when that choice is no longer the one
     # named; the accepted row keeps what it assigned, and a repeat of its id takes that. Never a model of its own.
     new_work: NotRequired[str]
-    # With attachments: the model the room's capsule showed when Send was pressed (``{model, use_local, witness}``),
-    # before any upload; ``witness`` is the state body's ``media_recipients`` word for that route. A video, audio or
-    # PDF original goes natively only when the acceptance reads that same model and recipient as the room's
-    # (``composer_cognition.accepted_web_choices``); otherwise the message is kept and its original withheld.
+    # With attachments: the client's observed room recipient at Send (``{model, use_local, witness}``), from the
+    # ``media_recipients`` read for that room. The host compares it with the room's own choice before allowing a video,
+    # audio or PDF original. Absent or stale keeps the message and file reference. An addressed work Reply uses
+    # its separately bound work recipient (``composer_cognition.accepted_web_choices``).
     attachment_recipient: NotRequired[dict]
 
 
@@ -60,11 +71,23 @@ class ConnectionProfileOutbound(TypedDict):
     profile_scope: str
 
 
+class TransportMetadata(TypedDict, total=False):
+    """Generic external transport provenance for bridge skills."""
+
+    kind: str
+    conversation_id: str
+    sender_label: str
+
+
 class ChatReplyReference(TypedDict, total=False):
     """A ``reference_from_row`` reference as the host resolved it; an unresolved one has the base form
     ``{address, unresolved: true}``, and a browser ``task:`` address without a card also keeps ``work_task_id: ""``."""
     address: str
+    row_address: str  # physical progress row for a peer_letter reference; its part key is not a reader address
     row_sha256: str  # full digest of a resolved row; older references only carry the display address
+    letter_part: PeerLetterReplyPart
+    letter_id: str
+    question_id: str  # question/answered parts only
     chat_id: int
     role: Literal["user", "assistant", "system"]
     quote_role: Literal["user"]  # ink of the owner's recorded card answer on its System row
@@ -96,6 +119,7 @@ class ChatReferenceFields(TypedDict, total=False):
     row_client_message_id: str  # a row's own saved name (outgoing or host-fact ingress); never the owner's submission id
     reply_author_label: str  # whom a Reply to this row names: You, Ouroboros, System or the recorded speaker
     reply_author_default: Literal[True]  # host-derived role label; an equal supplied name is literal
+    forwarded_from: str  # an inbound row that forwards a message: the writer its connector names, "" when it names none
     reply_to: ChatReplyReference
     relay: dict[str, Any]
     reply_to_relay: str
@@ -131,6 +155,10 @@ class HostNotice(TypedDict, total=False):
     values: dict[str, str]  # literal values for template slots (n is a decimal string for plural selection)
     terms: dict[str, HostNoticeTerm]  # only these named slots use a translated selector label
     parts: list[HostNoticePart]  # multiple clauses in one row, instead of top-level template/values/terms
+    # A row of several lines instead (a Stop's receipt; then no other notice fields, including code): a literal
+    # string said as written ("" a blank line, the agent's own words) or clauses joined by one space; the row's
+    # ``text`` is exactly their English joined by newlines, which a reader that cannot say every clause shows.
+    lines: list[Union[str, list[HostNoticePart]]]
     step_text: str  # English fallback from host_notice.STEPS, never stored
     line: str  # host projection for this language; the window re-renders on dictionary changes
     phrase: str  # that line's phrase alone, sent beside it; a reader that sets the step under the phrase reads it

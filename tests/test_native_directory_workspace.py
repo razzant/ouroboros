@@ -304,12 +304,12 @@ def test_cli_and_comparison_verify_the_held_directory_output(tmp_path, monkeypat
     with task_file_client(drive) as http:
         reader, requests = use_cli_http(monkeypatch, http)
         public = reader.request("GET", "/api/tasks/child")
-        assert cli._patch_from_result(reader, "child", public, strict=False) == ""
+        assert cli._patch_bytes_from_result(reader, "child", public, strict=False) == b""
         assert ("HEAD", f"/api/tasks/child/artifacts/{held['name']}") in requests
         assert "patch status: ready |" in _compare_subagent_patches(parent, ["child"])
         Path(held["path"]).write_bytes(b"altered output")
         with pytest.raises(cli.PatchCLIError):
-            cli._patch_from_result(reader, "child", public, strict=False)
+            cli._patch_bytes_from_result(reader, "child", public, strict=False)
         assert "patch status: failed" in _compare_subagent_patches(parent, ["child"])
     assert source.read_bytes() == b"recorded output"
 
@@ -353,6 +353,71 @@ def test_native_directory_capture_fails_when_it_cannot_hold_an_output(tmp_path, 
         message = _integrate_subagent_patch(parent, task_id="child", decision=decision, reason="Read the findings")
         assert "INTEGRATE_CAPTURE_FAILED" in message and f"registered output {named['name']}" in message, message
     assert not load_effective_task_result(drive, "child").get("child_result_disposition")
+
+
+@pytest.mark.parametrize("first", ["there", "locked_for_a_moment", "freed", "a_link_now", "an_index_now"])
+def test_a_registered_output_one_look_could_not_open_is_still_the_tasks(tmp_path, monkeypatch, first):
+    """A file locked for a moment was left out of the snapshot, and the other one looked like all the task had made. One
+    that is no longer in the store is no output to hold, and neither is a link in its place, or a file the store reads
+    as the index of a database that came later."""
+    import sqlite3
+
+    from ouroboros.confined_files import ConfinedDirectory
+
+    workspace, drive, task, _parent, output_ctx = _setup(tmp_path, monkeypatch)
+    names = ["first.db-shm", "first.db"] if first == "an_index_now" else ["first.txt", "second.txt"]
+    for folder, name in zip(("one", "two"), names):
+        (workspace / folder).mkdir()
+        (workspace / folder / name).write_text(name, encoding="utf-8")
+        if name == "first.db":
+            (workspace / folder / name).unlink()
+            with sqlite3.connect(workspace / folder / name) as made:
+                made.execute("create table t (x)")
+            made.close()
+        stored = task_artifacts_dir(drive, "child") / copy_file_to_task_artifacts(output_ctx, workspace / folder / name)["name"]
+        if name == names[0] and first in ("freed", "a_link_now"):
+            stored.unlink()
+            if first == "a_link_now":
+                stored.symlink_to(tmp_path / "elsewhere.txt")
+                (tmp_path / "elsewhere.txt").write_text("not the task's", encoding="utf-8")
+    opened, locks = ConfinedDirectory.open_for_read, ["first.txt"] if first == "locked_for_a_moment" else []
+
+    def locked_once(self, name):
+        if name in locks:
+            locks.remove(name)
+            raise PermissionError("fixture: locked for a moment")
+        return opened(self, name)
+
+    monkeypatch.setattr(ConfinedDirectory, "open_for_read", locked_once)
+    finalize_task_artifacts(drive, task)
+    manifest = json.loads((task_artifacts_dir(drive, "child") / "workspace_patch.json").read_text(encoding="utf-8"))
+    assert manifest["status"] == "ready"
+    kept = names[first in ("freed", "a_link_now", "an_index_now"):]
+    assert [row["name"] for row in manifest["registered_outputs"]] == kept
+
+
+@pytest.mark.parametrize("fault", ["unreadable", "damaged"])
+def test_native_directory_capture_fails_when_the_list_of_its_outputs_does_not_read(tmp_path, monkeypatch, fault):
+    """A list that did not read says nothing of what was made: no ``ready`` result without the files, and why."""
+    from ouroboros import utils
+
+    workspace, drive, task, _parent, output_ctx = _setup(tmp_path, monkeypatch)
+    (workspace / "out.txt").write_text("made", encoding="utf-8")
+    copy_file_to_task_artifacts(output_ctx, workspace / "out.txt")
+    if fault == "damaged":
+        (task_artifacts_dir(drive, "child") / ".artifact_manifest.json").write_text("{", encoding="utf-8")
+    else:
+        read = utils.read_json_strict
+
+        def unread(path, **kwargs):
+            if path.name == ".artifact_manifest.json":
+                raise PermissionError("fixture: the list is unreadable")
+            return read(path, **kwargs)
+
+        monkeypatch.setattr(utils, "read_json_strict", unread)
+    finalize_task_artifacts(drive, task)
+    row = load_task_result(drive, "child")
+    assert row["artifact_status"] == "failed" and fault in row["artifact_error"], row
 
 
 def test_native_directory_bundle_verifies_members(tmp_path, monkeypatch):

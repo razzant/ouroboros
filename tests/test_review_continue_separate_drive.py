@@ -16,20 +16,12 @@ from ouroboros.review_state import load_state, update_state
 from ouroboros.task_results import write_task_result
 from ouroboros.task_store import patch_document
 from ouroboros.tools.preflight_review import _handle_review_status
-from tests._review_session_route_shared import FakeGateway, _terminal_detail
+from tests._review_session_route_shared import SUCCESSOR, FakeGateway, _child, _successor, _terminal_detail
 from tests.test_receptive_commit_review import _produce, until
 from tests.test_review_explicit_continuation import (  # noqa: F401 -- shared fixtures
     _commit_call, _commit_json, _git, _owned_gateway_uses_each_test_transport,
     _scope, author, fake_route, stopped_wave,
 )
-
-SUCCESSOR = "synthetic-successor"
-
-
-def _child(canonical, task):
-    root = canonical / "state" / "headless_tasks" / task / "data"
-    root.mkdir(parents=True, exist_ok=True)
-    return root
 
 
 def _start(a, placement):
@@ -40,21 +32,6 @@ def _start(a, placement):
     write_task_result(root, predecessor, "running", chat_id=7)
     first = _commit_json(_commit_call(a))
     return canonical, predecessor, root, first
-
-
-def _successor(a, canonical, predecessor, root, *, separate=True, link="valid", successor=SUCCESSOR):
-    write_task_result(canonical, predecessor, "completed", chat_id=7)
-    write_task_result(canonical, successor, "running", chat_id=7)
-    binding = {"successor_task_id": successor}
-    patch_document(canonical, successor, lambda row: {**row, "metadata": {**(row.get("metadata") or {}),
-        "continuation": {"predecessor_task_id": predecessor}}})
-    if link != "missing":
-        patch_document(canonical, predecessor, lambda row: {**row, "continued_by": {
-            "successor_task_id": successor, "binding": binding,
-            "binding_sha256": binding_sha(binding) if link == "valid" else "tampered", "state": "admitted"}})
-    a.ctx.task_id = successor
-    a.ctx.drive_root = _child(canonical, successor) if separate else root
-    return a.ctx.drive_root
 
 
 @pytest.mark.parametrize("placement", ["child", "pooled"])
@@ -662,6 +639,69 @@ def test_a_successors_drain_holds_its_continued_worker():
     assert [row["operation_id"] for row in drained["settled"]] == ["continued"] and not drained["unsettled"]
 
 
+def test_a_call_ended_by_one_seat_holds_a_cold_sleep_until_the_other_seats_start_is_sent(stopped_wave, monkeypatch):  # noqa: F811
+    """One chosen seat's busy read ends the call while the other chosen seat is still before its reviewer. That start is
+    recorded under the predecessor, so only the call itself can tell a cold sleep, which would close its send (#6605)."""
+    from ouroboros import delegate_custody, model_sleep, owner_pause, tool_custody
+    from ouroboros.review_wave import start_observed
+    from ouroboros.store import StoreBusy
+    from ouroboros.tools import review_change_custody
+
+    a = stopped_wave
+    _two_session_seats(a, monkeypatch)
+    canonical, predecessor, root, first = _start(a, "child")
+    ref, offers = first["review_reference"], first["continuable_seats"]
+    _successor(a, canonical, predecessor, root)
+    collect, read = review_change_custody.collect_recorded_commit_actor, delegate_custody.invocation_record
+    preparing, release, starts = threading.Event(), threading.Event(), {}
+
+    def collector(ctx, surface, slot_id, retry_key):
+        a.producers.append(threading.current_thread())  # the fixture joins it before its fakes go
+        starts[threading.get_ident()] = slot_id
+        return collect(ctx, surface, slot_id, retry_key)
+
+    def record(drive, token, **kwargs):
+        seat = starts.pop(threading.get_ident(), "")  # a collector's first read of its own start
+        if seat == "third":
+            preparing.set()
+            assert release.wait(60)
+        elif seat == "second" and not release.is_set():
+            assert preparing.wait(60)
+            raise StoreBusy("synthetic contention", reason="contention")
+        return read(drive, token, **kwargs)
+    monkeypatch.setattr(review_change_custody, "collect_recorded_commit_actor", collector)
+    monkeypatch.setattr(delegate_custody, "invocation_record", record)
+
+    def call(chosen):
+        with owner_pause.tool_handoff(a.ctx, "commit_reviewed"):
+            return a.git._commit_reviewed(a.ctx, review_reference=ref, continue_seats=[_choice(offer) for offer in chosen])
+
+    def as_the_loop_calls_it(operation_id, chosen):
+        future, let_go = tool_custody.submit_tool_future(
+            a.ctx, operation_id, "commit_reviewed", start_observed, call, chosen)
+        try:
+            return future.result(60)
+        finally:
+            let_go()
+
+    with _scope(a, SUCCESSOR):
+        try:
+            ended = as_the_loop_calls_it("ended-by-second", offers)
+            blockers, sent = model_sleep.cold_blockers(a.ctx), len(a.engine.posts)
+        finally:
+            release.set()
+        assert blockers == [{"kind": "member_custody", "detail": "commit_reviewed ended-by-second"}], (blockers, ended)
+        assert sent == 2, (sent, ended)
+        until(lambda: not model_sleep.cold_blockers(a.ctx))
+        tokens = {row["seat_id"]: row["continuations"][-1]["invocation_id"]
+                  for row in load_record(canonical, ref["review_record_id"])["rows"] if row.get("continuations")}
+        assert [key for _body, key in a.engine.posts[2:]] == [tokens["third"]], ended
+        whole = as_the_loop_calls_it("whole", [offer for offer in offers if offer["seat_id"] == "second"])
+        assert model_sleep.cold_blockers(a.ctx) == [], "a whole collection leaves nothing to wait for"
+    assert "CONTINUED-SEAT-ANSWER" in whole, whole
+    assert [key for _body, key in a.engine.posts[2:]] == [tokens["third"], tokens["second"]]
+
+
 @pytest.mark.parametrize("fenced", ["successor", "predecessor"])
 def test_a_choice_meets_the_deciding_successors_budget_fence(stopped_wave, fenced):  # noqa: F811
     """The successor's budget pause refuses its choice at $0 and nothing is decided; its ended predecessor's does not."""
@@ -853,7 +893,9 @@ def test_maintenance_of_old_and_two_generation_duties_keeps_active_choice_and_ne
     assert not continuable_seats(unknown_settled)
 
 
-def test_duty_free_initial_wave_ended_before_start_or_at_unsent_handoff_exposes_not_dispatched_to_s2(stopped_wave, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("given_up_first", [False, True])
+def test_duty_free_initial_wave_ended_before_start_or_at_unsent_handoff_exposes_not_dispatched_to_s2(
+        stopped_wave, monkeypatch, given_up_first):  # noqa: F811
     """Initial wave with ZERO predecessor OWED_SET duties: exercises pre-decision refusal/crash hygiene, S stopping before
     START_REQUESTED, S2 stopping at HANDOFF_UNSENT vs S3 at ambiguous HANDOFF_ENTERED, and reference-only reads with 0 posts."""
     from types import SimpleNamespace
@@ -955,17 +997,24 @@ def test_duty_free_initial_wave_ended_before_start_or_at_unsent_handoff_exposes_
     assert len(owed_s2) == 1 and owed_s2[0]["left_review"]["task_id"] == s2
     write_task_result(canonical, s2, "failed", chat_id=7)
 
-    # The START's retirement meets contention after its roster row was stamped unsent: that pass discharges nothing
-    # and sends nothing (duty, record and START stay owed), and the next pass retires and settles it below.
-    real_emit, marks = delegate_custody.emit, len(published)
-    monkeypatch.setattr(delegate_custody, "emit", lambda root, kind, *rest, **kw: kind != delegate_custody.START_FAILED
-                        and real_emit(root, kind, *rest, **kw))
-    assert replay_owed_late_reviews(canonical) == {"settled": 0, "waiting": 0, "retired": 0, "failed": 1}
-    monkeypatch.setattr(delegate_custody, "emit", real_emit)
-    with store.open_store(canonical, write=False) as txn:
-        assert [row["left_review"]["task_id"] for row in txn.set_rows(OWED_SET).values()] == [s2]
-    assert load_record(canonical, record_id)["state"] == "pending" and len(published) == marks
-    assert delegate_custody.invocation_record(canonical, tok_s2)["state"] == "pending" and len(a.engine.posts) == posts_before
+    if given_up_first:  # the pass over ended reviews' starts came first (#5843): the duty still settles the carried seat
+        from ouroboros.delegate_engine_claims import retire_reserved_start
+
+        [reserved] = [row for row in delegate_custody.pending_invocations(canonical) if row["invocation_id"] == tok_s2]
+        assert retire_reserved_start(canonical, reserved, wait=False)
+        assert load_record(canonical, record_id)["state"] == "pending"
+    else:
+        # The START's retirement meets contention after its roster row was stamped unsent: that pass discharges nothing
+        # and sends nothing (duty, record and START stay owed), and the next pass retires and settles it below.
+        real_emit, marks = delegate_custody.emit, len(published)
+        monkeypatch.setattr(delegate_custody, "emit", lambda root, kind, *rest, **kw: kind != delegate_custody.START_FAILED
+                            and real_emit(root, kind, *rest, **kw))
+        assert replay_owed_late_reviews(canonical) == {"settled": 0, "waiting": 0, "retired": 0, "failed": 1}
+        monkeypatch.setattr(delegate_custody, "emit", real_emit)
+        with store.open_store(canonical, write=False) as txn:
+            assert [row["left_review"]["task_id"] for row in txn.set_rows(OWED_SET).values()] == [s2]
+        assert load_record(canonical, record_id)["state"] == "pending" and len(published) == marks
+        assert delegate_custody.invocation_record(canonical, tok_s2)["state"] == "pending" and len(a.engine.posts) == posts_before
     report_2 = replay_owed_late_reviews(canonical)
     assert report_2 == {"settled": 1, "waiting": 0, "retired": 0, "failed": 0} and len(a.engine.posts) == posts_before
     assert delegate_custody.invocation_record(canonical, tok_s2)["state"] == "failed_definite"

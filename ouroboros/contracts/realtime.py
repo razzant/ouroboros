@@ -24,12 +24,34 @@ def sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+# A saved model the selected engine does not offer: the host's own words for it, one constant English template whose
+# only slot is the model as its refusal quotes it (``ProviderCatalog.model``).
+MODEL_UNAVAILABLE = "{model} is not in this engine's catalog"
+
+
 class RealtimeSetupError(ValueError):
     """A typed refusal; never permission to shorten or relabel the input."""
 
-    def __init__(self, code: str, detail: str):
+    def __init__(self, code: str, detail: str, *, model_id: str = "", notice: dict | None = None):
         self.code = code
+        self.model_id = model_id  # the model a ``model_unavailable`` refusal names, as stored; "" for any other
+        self._notice = notice
         super().__init__(f"{code}: {detail}")
+
+    @classmethod
+    def closed(cls, code: str, template: str, **values: str):
+        """A refusal the host words from a constant template and literal values: the same unchanged English ``detail``
+        and, beside it, the phrase a reader says in its language (values are never looked up)."""
+        return cls(code, template.format(**values), notice={"code": code, "template": template, "values": values})
+
+    @property
+    def notice(self) -> dict | None:
+        """The refusal's typed phrase beside its unchanged English (a ``CallNotice``): the fixed code, the host's
+        constant template and the model as a literal value. Other producers can attach a phrase at the point of
+        refusal; without one, the original detail stands as written."""
+        if self.code != "model_unavailable" or not self.model_id:
+            return self._notice
+        return {"code": self.code, "template": MODEL_UNAVAILABLE, "values": {"model": repr(self.model_id)}}
 
 
 class RealtimeControl(RealtimeSetupError):
@@ -213,7 +235,8 @@ class ProviderCatalog:
         for model in self.models:
             if (model.id == model_id) if model_id else model.default:
                 return model
-        raise RealtimeSetupError("model_unavailable", f"{model_id!r} is not in this engine's catalog")
+        # The English stays the template filled with the quoted model, as it always read (Settings' Save, Talk).
+        raise RealtimeSetupError("model_unavailable", MODEL_UNAVAILABLE.format(model=repr(model_id)), model_id=model_id)
 
 
 @dataclass(frozen=True)

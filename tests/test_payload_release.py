@@ -229,6 +229,23 @@ def test_raw_test_streams_may_go_but_only_by_the_authors_exact_choice(finished):
     assert _propose(root, files=[{"path": stream, "role": "the run's full stdout", "loss": "its exact log"}])["ok"]
 
 
+def test_a_persons_earlier_version_may_go_by_the_same_exact_choice(finished):
+    """The bytes are the person's, not a record of the work: a presentation rewritten every day must have a way out."""
+    root, store_dir, _ = finished
+    kept = "source_handles/previous_versions/fix-" + "0" * 16 + ".PATCH"  # a person's own patch is no record of the work
+    (store_dir / kept).parent.mkdir(parents=True, exist_ok=True)
+    (store_dir / kept).write_bytes(b"p" * 90_000)
+    rows, answer = [{"path": kept, "role": "the patch before the change", "loss": "its former text"}], {"result": ["task_result"]}
+    # A message that changed one file has no report and no method; beside a snapshot of the work both are still asked for.
+    mixed = _propose(root, files=[*rows, {"path": SNAP, "role": "snapshot", "loss": "the measurement"}], retained=answer)
+    assert {row["path"] for row in mixed["refused"]} == {"retained.report", "retained.method"}, mixed
+    assert _propose(root, files=rows, retained={})["error"] == "PROPOSAL_REFUSED"
+    assert _propose(root, files=rows, retained=answer)["ok"]
+    owner = _ready(root)
+    _choose(owner, root)
+    assert _outcome(owner, root) == ("deleting", None, None) and not (store_dir / kept).exists()
+
+
 def _material(store_dir, data: bytes, *, digest=None, mode=0o444):
     sha = digest or hashlib.sha256(data).hexdigest()
     rel = f"source_handles/tool_results/result-material-{sha[:16]}-{sha}.bin"
@@ -800,7 +817,7 @@ def test_the_compressor_never_publishes_a_file_back_after_the_release(finished):
         return task_custody.task_custody_lock(root, TASK, timeout_sec=0)
 
     with task_custody.task_custody_lock(root, TASK, timeout_sec=1):  # the release holds it
-        assert artifact_storage._compress_macos(path, before, None, False, serial) == "busy"
+        assert artifact_storage._compress_macos(path, before, None, serial) == "busy"
 
     def released_first():  # the owner's release took the lock first and moved the file after the hash
         os.rename(path, store_dir / "moved-away")
@@ -915,10 +932,12 @@ def test_a_reused_named_evidence_generation_publishes_what_it_still_holds(finish
 # ---- releases against a finished task and its actual custody records ----
 
 @pytest.fixture
-def real_finished(tmp_path):
+def real_finished(tmp_path, monkeypatch):
     """Real task/queue/custody/Continue readers; no stub of tree_hold or terminal proof."""
+    from datetime import datetime, timezone
+
+    from ouroboros import task_status
     from ouroboros.task_results import write_task_result
-    from ouroboros.utils import utc_now_iso
     from tests._shared import write_queue_document
 
     root = tmp_path / "data"
@@ -931,7 +950,15 @@ def real_finished(tmp_path):
     assert store_actor_source_bytes(root, TASK, **CARRIER_ARGS) == CARRIER_REF
     write_task_result(root, TASK, "completed", result="synthetic measurement complete",
                       root_task_id=TASK, delegation_role="root", reason_code="final_message")
-    write_queue_document(root / "state" / "queue_snapshot.json", {"ts": utc_now_iso(), "pending": [], "running": []})
+    # No supervisor renews this fixture's heartbeat. Date the real queue checks at publication.
+    stamp = datetime.now(timezone.utc)
+    write_queue_document(root / "state" / "queue_snapshot.json", {"ts": stamp.isoformat(), "pending": [], "running": []})
+    observe = task_status.queue_snapshot_observation
+
+    def at_publication(snapshot, *, boot=False, now=None):
+        return observe(snapshot, boot=boot, now=stamp.timestamp() if now is None else now)
+
+    monkeypatch.setattr(task_status, "queue_snapshot_observation", at_publication)
     assert pr.holds(root, TASK, read_document(root, TASK), lambda _task: False) == ""
     return root, store_dir
 

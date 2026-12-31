@@ -1,4 +1,6 @@
-"""Route capability metadata and the per-call effort disclosure slot.
+"""Asks the catalogs of OpenRouter and the engine what a route accepts, such as which effort.
+
+Route capability metadata and the per-call effort disclosure slot.
 
 A route's capabilities are discovered, not declared: OpenRouter model metadata
 answers what a model accepts, and an exact route's own rejections are adapted by
@@ -12,6 +14,7 @@ negotiated declaration, without inventing a model row or a capability claim.
 from __future__ import annotations
 
 import contextvars
+import json
 import logging
 import pathlib
 import threading
@@ -25,8 +28,8 @@ from ouroboros.gateways.claudexor import ClaudexorUnavailable, operation_query_s
 # The moved warnings keep the logger identity they were emitted under.
 log = logging.getLogger("ouroboros.llm")
 
-# Effort clamp/projection disclosure slot: a ContextVar isolates threads AND
-# concurrent asyncio tasks (same isolation contract as the reasoning pin note).
+# Effort clamp/projection disclosure slot: a ContextVar isolates concurrent calls
+# (same isolation contract as the reasoning pin note).
 _EFFORT_CLAMP_CVAR = contextvars.ContextVar("ouroboros_effort_clamp_note", default=None)
 
 
@@ -91,6 +94,24 @@ def read_optional_operations(read) -> list:
         return []
 
 
+def metadata_gateway(engine: str = "", *, timeout_sec: float | None = None):
+    """The engine a metadata read asks: the named remote engine (attached when needed), else the owned one."""
+    if engine:
+        from ouroboros import remote_engines
+
+        return remote_engines.gateway(engine, timeout_sec=timeout_sec)
+    return read_owned_gateway(**({} if timeout_sec is None else {"timeout_sec": timeout_sec}))
+
+
+def turn_engine_identity(gateway) -> str:
+    """The engine identity shared by live-turn and inline-input proofs; empty for the owned engine."""
+    ref = getattr(gateway, "engine_ref", None)
+    if not (isinstance(ref, dict) and ref.get("kind") == "remote"):
+        return ""
+    keys = ("connection", "ssh_host", "engine_home", "store", "principal")
+    return json.dumps([str(ref.get(key) or "") for key in keys])
+
+
 def model_catalog(source: str, credential_profile_id: str | None = None, *,
                   requested_model: str | None = None, timeout_sec: float | None = None, engine: str = "",
                   for_dispatch: bool = False) -> dict:
@@ -98,14 +119,10 @@ def model_catalog(source: str, credential_profile_id: str | None = None, *,
     evidence owner interprets the envelope. An elapsed budget reads nothing more. ``engine`` names
     the remote engine whose catalog answers (``remote_engines``), "" the owned one. An operation catalog
     the engine answered unreadably (``malformed_response``) declares no ``includeAdmission``: the exact
-    model is read by membership as from an engine without it; every other negotiation failure propagates."""
+    model is read by membership as from an engine without it; every other negotiation failure propagates.
+    ``includeModelLimits``, declared apart from it, lets the rows state the limits an earlier answer gave."""
     started = time.monotonic()
-    if engine:
-        from ouroboros import remote_engines
-
-        gateway = remote_engines.gateway(engine, timeout_sec=timeout_sec)
-    else:
-        gateway = read_owned_gateway(**({} if timeout_sec is None else {"timeout_sec": timeout_sec}))
+    gateway = metadata_gateway(engine, timeout_sec=timeout_sec)
 
     def budget() -> dict:
         if timeout_sec is None:
@@ -129,7 +146,15 @@ def model_catalog(source: str, credential_profile_id: str | None = None, *,
                         operations=operations, require_eligible=True, timeout_sec=budget().get("timeout_sec", 3.0))
                     if approval is not None:
                         hint["credit_client"] = approval["client"]
-        return gateway.list_source_models(source, credential_profile_id, **hint, **budget())
+            if operation_query_supported(operations, method="GET", path="/v2/model-sources/:id/models",
+                                         name="includeModelLimits", value="true"):
+                hint["include_model_limits"] = True
+        from ouroboros import claudexor_model_source as claude
+
+        def read_catalog():
+            return gateway.list_source_models(source, credential_profile_id, **hint, **budget())
+
+        return claude.catalog_with_cache_options(engine, gateway, read_catalog) if source == claude.SOURCE_ID else read_catalog()
     finally:
         gateway.close()
 
@@ -350,7 +375,7 @@ class _CapabilityPolicyMixin:
         return pending if isinstance(pending, dict) else None
 
     def _pop_effort_clamp_disclosure(self) -> Optional[Dict[str, Any]]:
-        """The pending clamp record for THIS call's context (thread or asyncio task)."""
+        """The pending clamp record for THIS call's context."""
         pending = _EFFORT_CLAMP_CVAR.get()
         _EFFORT_CLAMP_CVAR.set(None)
         return pending if isinstance(pending, dict) else None

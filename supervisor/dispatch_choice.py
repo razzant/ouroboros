@@ -1,18 +1,19 @@
-"""Choosing queued work for free capacity: one predicate read in cost order, and a pass that stops at k.
+"""Choosing queued work for free capacity with one predicate read in cost order.
 
 A queued row starts only when every gate passes, and the chooser reads the launch's own gates with the launch's own
 functions, so it never takes a row the launch would refuse (S01: a row the launch refused by its own facts was chosen
 and refused about once a tick for days, three SQLite reads a look and forty looks a tick). Gates, cheapest first:
 
-1. memory (``worker_assignment._candidate_ineligible``, under Q): claims and holds, depth, the root's latch and
-   cancellation fence, the direct actor and the Presence carrier, the per-root child limit and the one-writer lane;
+1. memory (``worker_assignment._candidate_ineligible``, under Q): new roots held by Restart, claims
+   and holds, depth, the root's latch and cancellation fence, the direct actor and the Presence carrier,
+   the per-root child limit and the one-writer lane;
    its stat reads (a moved room's binding before the lane, a copied root's verdict, Off/Panic, the writer gate) and the
    paid route at the limit (the tick's answer, read off Q before it) only for a row every memory gate before them passed;
-2. store (``_screen``, outside Q): the agent restart's holds, an evolution's campaign authority, a saved-work
+2. store (``_screen``, outside Q): Restart ancestry and continuation authority, an evolution's campaign authority, a saved-work
    successor's answer the outbox holds or cannot read (``working_checkpoint.final_answer_registered``, which its mark
    refuses too: chosen anyway, it would take the slot every pass), a schedule's control
-   (``followup_policy.scheduled_start``), the owner Pause and the row's own sleep (``owner_pause._validate_launch``),
-   read in one short transaction per store (``store_hot_facts.read_ahead``) beside the reads only schedules,
+   (``followup_policy.start_allowed``), the owner Pause and the row's own sleep (``owner_pause._validate_launch``),
+   read in one short transaction per store per batch (``store_hot_facts.read_ahead``) beside the reads only schedules,
    evolution and a restart need; once a move, whether a moved row keeps its own resource
    (``project_placement.pending_resource``: the copy records), which gives its folder lane under Q in step 3; and how
    the row's folders are spelled and identified (``project_lease``), kept on it under Q in step 3 for its lane;
@@ -31,22 +32,20 @@ schedule's table hold and the restart boundary, reads again, and revalidates mem
 refusal at the put (``resume_admits``) forgets the chooser's kept admission, so the next pass can repair the
 selection; the launch's other refusals keep it (``run_pass``).
 
-``run_pass``: ``worker_pool_lifecycle.admissible_starts`` says how many new processes the pass may start; with no idle
-worker and no start it chooses nothing and reads nothing. Otherwise one walk in queue order (``queue._queue_sort_key``:
-type priority, then ``_queue_seq``) stops at the rows it can use: one per idle worker (the owner's cap on acting tasks,
-when set, counts them) and, while processes may start, as many as the booting slots and those starts can carry. With
-no idle worker a start is one probe row until the walk chose work that needs a new process; only then is the machine
-read (``pool_admission``, once, outside Q), and a further walk collects what the starts it admitted may carry. A
-refusal is not kept as a hold: the next pass asks again. C2's kept admissions are bounded by the queue and forgotten
-with their row (``_forget``).
+``run_pass`` looks for work for idle workers and, if growth is possible, one more than the booting slots can take.
+Only excess demand with no idle place calls for a machine reading (once, outside Q). Starts must fit both when
+sized and when growth runs. With neither an idle place nor possible growth the project chooser does no work.
+Both lanes walk in queue order (priority, then ``_queue_seq``). A refusal spends no slot. Contention preserves
+the row's folder and child place for this walk only. C2's kept admissions leave with their row (``_forget``).
 
 A walk reads one lane's rows (``lane``): the project pool's, or my human's returned turns, which the conversation
 lane's carriers take with the same predicate (``conversation_lane.resumes_on_lane``,
 ``worker_assignment._assign_returned_turns``).
 
-Disclosed residual (§10 invariant 24): with free capacity the memory gates still walk the held prefix, O(P) a pass,
-and a superseded selection beyond the rows a pass reaches waits for a pass that reaches it; the tick's cancel hygiene
-keeps one ``statuses`` SELECT, read before Q (``store_hot_facts.statuses_ahead``), and its cancel-intent projection read.
+Cost (§10 invariant 24): memory holds take one walk. Store refusals widen the project walk geometrically:
+O(log P) live queue projections for P consecutive refusals, including schedule contention for independent roots.
+Only within one Q hold can a choice extend the projection. A superseded selection beyond the walk waits.
+Cancel hygiene still reads statuses and intents.
 """
 
 from __future__ import annotations
@@ -56,6 +55,7 @@ import logging
 import os
 import pathlib
 from contextlib import ExitStack
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -63,9 +63,8 @@ from ouroboros.task_carrier import LANE_CONVERSATION, LANE_PROJECT
 
 log = logging.getLogger(__name__)
 
-# The walk; a second only when its rows were refused after it (store gates, a refused claim); one more when the
-# pass's reading of the machine admitted more starts than the one probe row the walk was sized with.
-_ROUNDS = 3
+# Widen the memory walk after refusals. Speculative store reads stay in small batches.
+_LOOKAHEAD = 16
 _ADMITTED: Dict[str, Tuple[tuple, str]] = {}  # row id -> (identity, actor): C2 admitted it under this identity
 _UNREAD_MOVES: Dict[str, Dict[str, Any]] = {}  # row id -> the move whose own resource failed to read: said once
 _LANE_WAIT_ERRORS: set = set()  # each distinct failure of ``lane_waits``, warned once
@@ -192,8 +191,7 @@ def _restart_holds(row: Dict[str, Any], held: Dict[int, bool]) -> bool:
 
 
 def _own_refusal(queue: Any, row: Dict[str, Any], held: Dict[int, bool]) -> str:
-    """Outside Q: the launch's refusals that read beyond the row's pause and fence, in cost order ("" when none)."""
-    metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+    """Outside Q: Restart, Evolution and saved-work refusals ("" when none)."""
     if _restart_holds(row, held):
         return "agent_restart"
     error = _pool()._evolution_assignment_error(row)  # "" for any other row, read only for an evolution
@@ -206,19 +204,47 @@ def _own_refusal(queue: Any, row: Dict[str, Any], held: Dict[int, bool]) -> str:
 
         if final_answer_registered(_drive(queue, row), _tid(row)):
             return "answer_registered"
-    if metadata.get("schedule_id"):
-        from supervisor.followup_policy import scheduled_start
-        from supervisor.queue_schedules import automatic_acquisitions
-
-        with automatic_acquisitions(), scheduled_start(queue.DRIVE_ROOT, row) as allowed:
-            if not allowed:
-                return "schedule_control"
     return ""
 
 
+def _schedule_refusal(root, task, schedules):
+    """Observe the table once per walk, outside Q. Only a change needs an audited, freshly locked refresh.
+    A launch never uses this observation: it reads the table again before the marks and at the put."""
+    from ouroboros.store import acquisition_budget
+    from supervisor import followup_policy as policy
+    from supervisor import queue_schedules as store
+    from supervisor.schedule_occurrence import contention
+
+    with store.automatic_acquisitions(), acquisition_budget(0):
+        if not schedules:
+            try:
+                with store.schedule_table_transaction(root):
+                    data = store.load_schedule_store(root)
+            except Exception as exc:
+                schedules["failure"] = "deferred" if contention(exc) else "unreadable"
+                log.debug("Schedule table unavailable for this walk", exc_info=True)
+                return schedules["failure"]
+            schedules["rows"] = {r["id"]: r for r in reversed(data["tasks"]) if isinstance(r.get("id"), str)}
+            schedules["data"] = data
+        if "failure" in schedules:
+            return schedules["failure"]
+        row = schedules["rows"].get(str(task["metadata"]["schedule_id"]))
+        view = policy.policy_view(root, schedules["data"], row) if row is not None else None
+        if row is not None and policy.restriction_change(row, view)[1]:
+            with policy.scheduled_start(root, task, screening=True) as allowed:
+                return "" if allowed else "schedule_control"
+        if not policy.start_allowed(root, task, row, view):
+            return "schedule_control"
+        if row is None:
+            return ""
+        # Probe the origin before reserving a worker. Launch takes the guard again for authority.
+        with policy.control_guard(root, row):
+            return ""
+
+
 def _actor_reads(queue: Any, row: Dict[str, Any], drives: Dict[str, Any],
-                 actors: Optional[Dict[tuple, str]] = None) -> Tuple[str, list]:
-    """Outside Q: the physical actor of the row's root (its retry lineage: one body read a hop, once a pass per root
+                 actors: Optional[Dict[tuple, str | None]] = None) -> Tuple[str | None, list]:
+    """Outside Q: the physical actor of the row's root (its retry lineage: one body read a hop, once a batch per root
     through ``actors``) and the rows C2 reads for the row; ``drives`` is a copy of where tasks keep their money rows."""
     from ouroboros.cancel_intents import _validated_single_cancel_target
 
@@ -227,11 +253,14 @@ def _actor_reads(queue: Any, row: Dict[str, Any], drives: Dict[str, Any],
     if root == _tid(row):
         return root, own
     key = (os.path.abspath(drive), root)
-    if actors is None or key not in actors:
-        actor = _validated_single_cancel_target(drive, root)
-        if actors is not None:
-            actors[key] = actor
-    actor = actors[key] if actors is not None else actor
+    if actors is None:
+        actors = {}
+    if key not in actors:
+        actors[key] = None  # even if the read fails, do not repeat it for every selected child
+        actors[key] = _validated_single_cancel_target(drive, root)
+    actor = actors[key]
+    if actor is None:
+        return None, []
     drives_read = {drive, pathlib.Path(drives.get(actor) or drive)}
     selector = _app_stop_retry_selector(row)
     if selector and selector != actor:
@@ -289,44 +318,73 @@ def _retry_selection_unstopped(queue, row, actor, drives, facts, intents) -> Opt
 
 
 def _screen(queue: Any, rows: List[Dict[str, Any]], undecided: List[Dict[str, Any]],
-            plans: Dict[int, Dict[str, Any]]) -> Dict[str, Any]:
+            plans: Dict[int, Dict[str, Any]], schedules: dict, failed: dict) -> Dict[str, Any]:
     """Outside Q: each candidate's store gates, and the facts C2 is decided from under Q for every undecided row."""
     from ouroboros import store_hot_facts
     from ouroboros.owner_pause import OwnerPauseRefused, _validate_launch
     from ouroboros.project_lease import folder_file_ids, read_spellings
     from ouroboros.project_placement import keeps_own_resource, pending_resource, prepare_moved_workspace
-    from ouroboros.store import StoreBusy
+    from ouroboros.store import acquisition_budget
+    from supervisor.schedule_occurrence import contention
 
     refused, actors, requests, open_rows, held, selections = {}, {}, [], [], {}, {}
     drives: Optional[Dict[str, Any]] = None
-    lineage: Dict[tuple, str] = {}
+    lineage: Dict[tuple, str | None] = {}
+    selection_reads = {}
     for row in undecided:
         try:
             if _restart_holds(row, held):
                 continue  # a row the pending Restart holds is neither decided nor repaired, as the chooser skipped it
             selections[id(row)] = row.get("_resume_selection")
+            if failed and os.path.abspath(_drive(queue, row)) in failed:
+                continue
             drives = _drives(queue) if drives is None else drives
-            actors[id(row)], wanted = _actor_reads(queue, row, drives, lineage)
+            with acquisition_budget(0):
+                actors[id(row)], wanted = _actor_reads(queue, row, drives, lineage)
+            selection_reads[id(row)] = wanted
             requests += wanted
-        except Exception:
+        except Exception as exc:
+            if contention(exc):
+                failed[os.path.abspath(_drive(queue, row))] = "deferred"
             log.debug("Retry lineage of %s unreadable; its selection waits this pass", row.get("id"), exc_info=True)
     for row in rows:
         try:
             reason = _own_refusal(queue, row, held)
-        except StoreBusy:
-            reason = "deferred"  # contention: the same row is still demand, asked again next pass
-        except Exception:
+            meta = row.get("metadata")
+            if not reason and isinstance(meta, dict) and meta.get("schedule_id"):
+                reason = _schedule_refusal(queue.DRIVE_ROOT, row, schedules)
+        except Exception as exc:
             log.debug("Store gates of %s unreadable; it waits this pass", row.get("id"), exc_info=True)
-            reason = "unreadable"
+            reason = "deferred" if contention(exc) else "unreadable"
         if reason:
             refused[id(row)] = reason
-            continue
+            if reason != "deferred":
+                continue
         requests += [(_drive(queue, row), _root(row)), (_drive(queue, row), _tid(row))]
         open_rows.append(row)
-    facts = store_hot_facts.read_ahead(requests) if requests else {}
+    # Remember a failed store for this walk, but let each of its writers reach its own place in the queue.
+    if failed:
+        requests = [(drive, tid) for drive, tid in requests if os.path.abspath(drive) not in failed]
+    with acquisition_budget(0):  # a contended store must not delay every other start on the supervisor thread
+        facts = store_hot_facts.read_ahead(requests) if requests else {}
+    for (root, _), fact in facts.items():
+        if isinstance(fact, Exception) and root not in failed:
+            failed[root] = "deferred" if contention(fact) else "unreadable"
+    if failed:  # Unknown is neither a launch nor a stale grant to revoke.
+        for row in open_rows:
+            if reason := failed.get(os.path.abspath(_drive(queue, row))):
+                refused[id(row)] = reason
+        # The root actor can be in a different store. A launch-only batch has no selection reads to invalidate.
+        for key, wanted in selection_reads.items():
+            missing = {os.path.abspath(drive) for drive, _ in wanted} & failed.keys()
+            if missing:
+                actors.pop(key, None)
+                if refused.get(key, "deferred") == "deferred":
+                    refused[key] = "unreadable" if any(failed[path] == "unreadable" for path in missing) else "deferred"
+        open_rows = [row for row in open_rows if refused.get(id(row)) != "unreadable"]
     intents: dict = {}
     retry_unstopped = {id(row): _retry_selection_unstopped(queue, row, actors[id(row)], drives, facts, intents)
-                       for row in undecided if id(row) in actors}
+                       for row in undecided if actors.get(id(row)) is not None}
     placements, workspace_checks = {}, {}
     for row in open_rows:  # a moved row's own resource: the copy records, read here and never under Q
         basis = pending_resource(row)
@@ -346,17 +404,22 @@ def _screen(queue: Any, rows: List[Dict[str, Any]], undecided: List[Dict[str, An
     file_ids = folder_file_ids(name for spelled in spellings.values() for name in spelled)
     with store_hot_facts.serving(facts):
         for row in open_rows:
+            if failed and os.path.abspath(_drive(queue, row)) in failed:
+                continue
             source = SimpleNamespace(task_id=_tid(row), root_task_id=row.get("root_task_id"),
                                      budget_drive_root=row.get("budget_drive_root") or queue.DRIVE_ROOT)
             try:
                 _validate_launch(source, plans[id(row)]["root_resume"])
-            except OwnerPauseRefused as exc:
-                refused[id(row)] = f"owner_pause:{exc}"
-            except Exception:
-                log.debug("Launch fences of %s unreadable; it waits this pass", row.get("id"), exc_info=True)
-                refused[id(row)] = "unreadable"
-    return {"refused": refused, "actors": actors, "facts": facts, "placements": placements, "spellings": spellings,
-            "file_ids": file_ids, "workspace_checks": workspace_checks,
+            except Exception as exc:
+                if contention(exc):
+                    refused[id(row)] = "deferred"
+                elif isinstance(exc, OwnerPauseRefused):
+                    refused[id(row)] = f"owner_pause:{exc}"
+                else:
+                    log.debug("Launch fences of %s unreadable; it waits this pass", row.get("id"), exc_info=True)
+                    refused[id(row)] = "unreadable"
+    return {"refused": refused, "actors": actors, "facts": facts if undecided else {},
+            "placements": placements, "spellings": spellings, "file_ids": file_ids, "workspace_checks": workspace_checks,
             "retry_unstopped": retry_unstopped, "selections": selections}
 
 
@@ -426,12 +489,30 @@ def _root_resume(queue: Any, row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return resume if not latch or selected else None
 
 
-def _collect(queue: Any, remaining: float, invalid_ids: set, limit: int, excluded: set,
-             decided: set, carried: Any = (), lane: str = LANE_PROJECT) -> Optional[tuple]:
+class _Children:
+    """Under one Q hold, with folder holders supplied separately, the gates need only this root's
+    subagents. Keep the actual metas, including waiting parents, for acting and depth checks."""
+
+    def __init__(self, running):
+        self.by_root = {}
+        for meta in running:
+            self.add(meta)
+
+    def add(self, meta):
+        row = meta.get("task") if isinstance(meta, dict) else None
+        if isinstance(row, dict) and row.get("delegation_role") == "subagent":
+            self.by_root.setdefault(str(row.get("root_task_id") or "").strip(), []).append(meta)
+
+    def of(self, row):
+        return self.by_root.get(str(row.get("root_task_id") or "").strip(), ())
+
+
+def _collect(queue: Any, remaining: float, invalid_ids: set, limit: int,
+             unseen: set, carried: Any = (), lane: str = LANE_PROJECT) -> Optional[tuple]:
     """Under Q: up to ``limit`` rows of ``lane`` the memory gates (then their few stat reads) admit, in queue order,
-    each seen by the lanes and child limits of the rows before it and of the rows an earlier walk of this pass chose
-    for growth (``carried``), and every row of ``lane`` it passes whose selection C2 must decide (not yet this pass,
-    ``decided``, and no admission kept); None when a malformed depth could not be terminalized."""
+    beside what runs and what an earlier batch chose for growth (``carried``), and every row of ``lane`` it passes
+    whose selection C2 must decide. Only the screened choices in ``_decide`` can hold a folder or child place.
+    None when a malformed depth could not be terminalized."""
     from ouroboros.project_lease import lane_holders
     from supervisor.conversation_lane import resumes_on_lane
 
@@ -441,21 +522,25 @@ def _collect(queue: Any, remaining: float, invalid_ids: set, limit: int, exclude
     plans: Dict[int, Dict[str, Any]] = {}
     with queue._queue_lock:
         started = wa._started_projection()
-        running, chosen = started + [{"task": row, "lane": lane} for row in carried], set()
-        holders = lane_holders(running, _pool().PENDING)
-        index, memo = None, {}
+        running = started + [{"task": row, "lane": lane} for row in carried]
+        children = _Children(running)
+        chosen = {_tid(row) for row in carried}
+        holders = lane_holders(running, _pool().PENDING) if lane == LANE_PROJECT else {}
+        index, memo, ancestry = None, {}, {}
         for row in list(_pool().PENDING):
             if len(picked) >= limit:
                 break
+            if id(row) not in unseen:
+                continue
+            unseen.remove(id(row))
             if resumes_on_lane(row) != (lane == LANE_CONVERSATION):
                 continue  # the other lane's row: its own walk decides and repairs it
-            if id(row) not in decided and _repairable(row):
+            if _repairable(row):
                 index = _index(queue) if index is None else index
-                decided.add(id(row))
                 if _app_stop_retry_selector(row) or not _kept(queue, row, index, memo):
                     undecided.append(row)
-            if wa._candidate_ineligible(queue, row, remaining, running, selected=chosen, refused=excluded,
-                                        holders=holders, unresolved_invalid_id_set=invalid_ids):
+            if wa._candidate_ineligible(queue, row, remaining, children.of(row), selected=chosen,
+                                        holders=holders, unresolved_invalid_id_set=invalid_ids, ancestry=ancestry):
                 continue
             depth_error = _pool()._normalize_pending_task_depth(row)
             if depth_error:
@@ -463,17 +548,16 @@ def _collect(queue: Any, remaining: float, invalid_ids: set, limit: int, exclude
                     log.error("Assignment blocked: invalid task depth could not be terminalized for %s", row.get("id"))
                     return None
                 _pool().PENDING[:] = [item for item in _pool().PENDING if item is not row]
+                ancestry.clear()
                 queue.persist_queue_snapshot(reason="invalid_task_depth")
                 continue
             plans[id(row)] = {"root_resume": _root_resume(queue, row)}
             picked.append(row)
             chosen.add(_tid(row))
-            running.append({"task": row, "lane": lane})
-            holders = lane_holders(running, _pool().PENDING)
     return picked, undecided, plans
 
 
-def _refresh_lane_file_ids(queue: Any, remaining: float, invalid_ids: set, excluded: set) -> None:
+def _refresh_lane_file_ids(queue: Any, remaining: float, invalid_ids: set) -> None:
     """Re-observe live folder IDs off Q only when the chooser has pooled demand before considering folders."""
     from ouroboros.project_lease import folder_file_ids, folders_to_refresh, keep_file_ids
     from supervisor.conversation_lane import resumes_on_lane
@@ -485,8 +569,10 @@ def _refresh_lane_file_ids(queue: Any, remaining: float, invalid_ids: set, exclu
         observed = list(folders_to_refresh(started, pending))
         if not observed:
             return  # no folder evidence to refresh: only the chooser needs to test the queued rows
+        ancestry = {}
+        children = _Children(started)
         if not any(not resumes_on_lane(row) and not wa._candidate_ineligible(
-                queue, row, remaining, started, refused=excluded, holders={},
+                queue, row, remaining, children.of(row), holders={}, ancestry=ancestry,
                 unresolved_invalid_id_set=invalid_ids, stat=False) for row in pending):
             return
     file_ids = folder_file_ids(name for _, folders in observed for name in folders)
@@ -496,15 +582,15 @@ def _refresh_lane_file_ids(queue: Any, remaining: float, invalid_ids: set, exclu
 
 
 def _folder_answers(row: Dict[str, Any]) -> bool:
-    """Whether the folder ``row``'s lane reads (``project_lease.lane_folder``) still answers for the room memory admitted
+    """Whether the folder ``row``'s lane reads (``project_lease.lane_wait``) still answers for the room memory admitted
     it to: no admitted room row, an intent that keeps its own folder, that room's recorded folder, or the serving
     checkout body work edits in place, which no room changes. A move gives a queued row its new room at once
     (``mark_task_project``) and its folder facts only at the chooser's next look."""
-    from ouroboros.project_lease import lane_folder, same_folder, serving_body
+    from ouroboros.project_lease import lane_folder, moved_turn_room, same_folder, serving_body
 
     project = (row.get("_project_admission") or {}).get("project")
     intent = (row.get("metadata") or {}).get("resource_intent") if isinstance(row.get("metadata"), dict) else None
-    folder = lane_folder(row)
+    folder = lane_folder(row) or moved_turn_room(row)
     return (not isinstance(project, dict) or isinstance(intent, dict) and intent.get("kind") == "explicit_resource"
             or folder == serving_body() or same_folder(row, folder, str(project.get("working_dir") or "").strip()))
 
@@ -527,11 +613,12 @@ def lane_waits() -> Dict[str, Dict[str, Any]]:
         started, pending = wa._started_projection(), list(_pool().PENDING)
         holders = lane_holders(started, pending)
         projects = folder_projects(started + pending) if holders else {}
-        waits = {}
+        children = _Children(started)
+        waits, ancestry = {}, {}
         for row in pending if holders else ():
             wait = {} if resumes_on_lane(row) else lane_wait(row, holders, projects)
             if wait and _folder_answers(row) and not wa._candidate_ineligible(
-                    queue, row, float("inf"), started, holders={}, stat=False):
+                    queue, row, float("inf"), children.of(row), holders={}, stat=False, ancestry=ancestry):
                 waits[_tid(row)] = wait
         return waits
     except Exception as error:
@@ -542,20 +629,53 @@ def lane_waits() -> Dict[str, Dict[str, Any]]:
         return {}
 
 
+def startable(rows: List[Dict[str, Any]]) -> bool:
+    """Under Q: whether the chooser's memory gates would take one of these queued rows now, had it a place and memory
+    for it. A claimed row counts, its worker is starting."""
+    from ouroboros.project_lease import lane_holders
+    from supervisor import queue
+
+    if not rows:
+        return False
+    wa = _assignment()
+    running, started = list(_pool().RUNNING.values()), wa._started_projection()
+    holders = lane_holders(started, _pool().PENDING)
+    children = _Children(started)
+    ancestry = {}
+
+    def taken(row: Dict[str, Any]) -> bool:  # a claimed row as its own launch rechecks it: beside RUNNING, never beside itself
+        token = (row.get(wa._LAUNCH_CLAIM) or {}).get("token") or ""
+        return not wa._candidate_ineligible(queue, row, float("inf"), running if token else children.of(row),
+                                            holders=None if token else holders, stat=False, own_claim=token,
+                                            ancestry=ancestry)
+
+    return any(taken(row) for row in rows)
+
+
 def _decide(queue: Any, rows: List[Dict[str, Any]], undecided: List[Dict[str, Any]], screened: Dict[str, Any],
-            remaining: float, invalid_ids: set, carried: Any = (), *, lane: str = LANE_PROJECT) -> List[Dict[str, Any]]:
+            remaining: float, invalid_ids: set, carried: list, *,
+            lane: str = LANE_PROJECT, idle=(), off_q=None) -> tuple:
     """Under Q: C2 for every undecided row, from step 2's read (an admission kept, a superseded selection repaired
     after the read-ahead is left); then the candidates still queued, still admitted by memory, unrefused by step 2
     and admitted by C2. An evolution without its campaign authority is cancelled, as the chooser cancelled it. A moved
     row's own resource step 2 read gives its folder lane first (``settle_resource``); one still unread waits. Each
-    row's folders as step 2 read them spelled are kept on it first (``project_lease.keep_spellings``)."""
+    row's folders as step 2 read them spelled are kept on it first (``project_lease.keep_spellings``).
+    Offer each choice to an idle worker before considering the next. Return uncovered and contended work:
+    both count against later writers and child limits, but only a successful claim spends an idle slot."""
     from ouroboros import store_hot_facts
-    from ouroboros.project_lease import keep_file_ids, keep_spellings
+    from ouroboros.project_lease import (
+        add_chosen_root,
+        keep_file_ids,
+        keep_spellings,
+        lane_holders,
+        moved_turn_room,
+        wait_folders,
+    )
     from ouroboros.project_placement import pending_resource, settle_resource
     from supervisor.events_budget import budget_resume_dispatch_allowed
 
     wa = _assignment()
-    live, admitted, stale, chosen = {id(item) for item in _pool().PENDING}, [], [], set()
+    live, stale = {id(item) for item in _pool().PENDING}, {}
     for row in rows:
         if id(row) in live and id(row) in screened.get("spellings", {}):
             spelled = screened["spellings"][id(row)]
@@ -569,7 +689,6 @@ def _decide(queue: Any, rows: List[Dict[str, Any]], undecided: List[Dict[str, An
             settle_resource(row, *screened["placements"][id(row)])
     index = _index(queue) if undecided or any(_carrier(row) for row in rows) else ({}, {})
     memo: Dict[tuple, str] = {}
-    running = wa._started_projection() + [{"task": row, "lane": lane} for row in carried]
     with store_hot_facts.serving(screened["facts"], strict=True):
         for row in undecided:
             actor = screened["actors"].get(id(row))
@@ -585,68 +704,154 @@ def _decide(queue: Any, rows: List[Dict[str, Any]], undecided: List[Dict[str, An
                 _ADMITTED[_tid(row)] = (_identity(queue, row, index, actor, memo), actor)
             elif verdict is False:
                 prior = _app_stop_recheck(narrowed, row, actor) if unstopped is True else None
-                stale.append((row, "", prior))
-        for row in rows:
-            reason = screened["refused"].get(id(row), "")
-            if id(row) not in live or any(row is item for item, _why, _prior in stale):
-                continue
-            if wa._candidate_ineligible(queue, row, remaining, running, selected=chosen,
-                                        unresolved_invalid_id_set=invalid_ids, stat=False):
-                continue
-            if reason or _carrier(row) and not _kept(queue, row, index, memo):
-                if reason.startswith("evolution_authority:"):
-                    stale.append((row, reason, None))
-                continue
-            if pending_resource(row) is not None:
-                continue  # its folder lane needs its own resource, unread: a later pass decides it
-            admitted.append(row)
-            chosen.add(_tid(row))
-            running.append({"task": row, "lane": lane})
-    for row, reason, prior in stale:
-        if reason:
+                stale[id(row)] = (row, prior)
+    for row, prior in stale.values():
+        _repair(queue, row, prior)
+
+    running = wa._started_projection() + [{"task": row, "lane": lane} for row in carried]
+    children = _Children(running)
+    chosen = {_tid(row) for row in carried}
+    holders, ancestry, admitted, contended = None, {}, [], []
+    for row in rows:
+        reason = screened["refused"].get(id(row), "")
+        if id(row) not in live or id(row) in stale:
+            continue
+        if reason and reason != "deferred" and not reason.startswith("evolution_authority:"):
+            continue
+        if holders is None and lane == LANE_PROJECT and (wait_folders(row) or moved_turn_room(row)):
+            rebuild_on = set()
+            holders = lane_holders(running, _pool().PENDING, rebuild_on=rebuild_on)
+        if wa._candidate_ineligible(queue, row, remaining, children.of(row), selected=chosen, ancestry=ancestry,
+                                    holders=holders or {}, unresolved_invalid_id_set=invalid_ids, stat=False):
+            continue
+        if reason.startswith("evolution_authority:"):
             if _pool()._cancel_unauthorized_evolution(row, reason.split(":", 1)[1]):
                 _pool().PENDING[:] = [item for item in _pool().PENDING if item is not row]
+                ancestry.clear()
+                holders = None
                 queue.persist_queue_snapshot(reason="evolution_authority_rejected")
+            continue
+        if pending_resource(row) is not None:
+            continue
+        if reason == "deferred":
+            contended.append(row)  # even an unread selection keeps its place, without permission to launch
+        elif _carrier(row) and not _kept(queue, row, index, memo):
+            continue
+        elif idle:
+            deferred = set()
+            before = len(_pool().PENDING)
+            outcome = wa._claim_worker_launch(queue, row, idle[0], deferred=deferred, off_q=off_q)
+            if outcome is False:
+                if len(_pool().PENDING) != before:
+                    live = {id(item) for item in _pool().PENDING}
+                    holders = None
+                    ancestry.clear()
+                if id(row) not in live or _tid(row) not in deferred:
+                    continue  # refusal releases the place to the very next candidate
+                contended.append(row)
+            else:
+                if outcome is True:  # inline put; otherwise the admission lane owns the claim
+                    wa._bind_running(queue, row, idle[0])
+                idle.pop(0)
+            holders = None  # a launch can rebind the folder or remove the row from PENDING
         else:
-            _repair(queue, row, prior)
-    return admitted
+            admitted.append(row)
+        chosen.add(_tid(row))
+        running.append({"task": row, "lane": lane})
+        children.add(running[-1])
+        if holders is not None and not add_chosen_root(holders, row, rebuild_on):
+            holders = None
+    return admitted, contended
+
+
+def _screen_window(queue, collected, limit, unseen, schedules, failed, min_batches):
+    """Stop at the first opening. If the decision rejects it (e.g. a deferred writer took its folder),
+    double the minimum batches before the next cut, keeping individual reads small.
+    Only the first batch supplies C2 facts and actors for the whole window. Later batches check launch
+    gates alone and cannot overwrite that snapshot. An unread actor cannot be an opening."""
+    rows, undecided, plans = collected
+    size = max(limit, _LOOKAHEAD)
+    if len(rows) <= size:
+        return (rows, undecided, _screen(queue, rows, undecided, plans, schedules, failed)), min_batches
+    screened, opening = {}, False
+    for start in range(0, len(rows), size):
+        batch = rows[start:start + size]
+        part = _screen(queue, batch, [] if start else undecided, plans, schedules, failed)
+        # A busy launch store cannot turn an unreadable selection in another store into demand.
+        for key, reason in part["refused"].items():
+            if reason == "deferred" and screened.get("refused", {}).get(key) == "unreadable":
+                part["refused"][key] = "unreadable"
+        for key, values in part.items():
+            screened.setdefault(key, {}).update(values)
+        end = start + size
+        if end >= len(rows):
+            break
+        opening = opening or any(id(row) not in screened["refused"] and (
+            id(row) not in screened["selections"] or screened["actors"].get(id(row)) is not None)
+            for row in batch)
+        if opening and end >= min_batches * size:
+            # C2 already screened the tail's selections. An unreadable actor rules its row out
+            # for this walk; recollection could see only its busy launch store and reserve a place.
+            unseen.update(id(row) for row in rows[end:] if screened["refused"].get(id(row)) != "unreadable")
+            rows = rows[:end]
+            min_batches *= 2
+            break
+    return (rows, undecided, screened), min_batches
 
 
 def choose(queue: Any, remaining: float, invalid_ids: Any = (), *, limit: int = 1,
-           excluded: Any = (), lane: str = LANE_PROJECT) -> Optional[List[Dict[str, Any]]]:
-    """Up to ``limit`` queued rows of ``lane`` every gate admits now, in queue order, claiming nothing (selections it
-    passes are decided and repaired as in a pass); None when the pass must stop (a malformed depth whose terminal could
-    not be written). The caller holds no lock."""
+           offer_turn: Callable | None = None) -> Optional[List[Dict[str, Any]]]:
+    """Preview up to ``limit`` project rows, or offer returned turns under the same Q hold that revalidated them.
+    Offer the first turn before screening the tail. None if malformed depth could not be terminalized."""
+    from supervisor.conversation_lane import resumes_on_lane
     from supervisor.queue import bindings_before_q
 
-    invalid_ids, excluded = set(invalid_ids), set(excluded)
+    invalid_ids = set(invalid_ids)
+    lane = LANE_CONVERSATION if offer_turn else LANE_PROJECT
+    with queue._queue_lock:
+        unseen = {id(row) for row in _pool().PENDING if not offer_turn or resumes_on_lane(row)}
+    if not unseen:
+        return []
+    if offer_turn:
+        limit = len(unseen)
     with bindings_before_q(_pool().DRIVE_ROOT):  # the choice's one read of the task bindings, before Q (its walk's
         # placement reads under Q and the revalidation are served from it)
         if lane == LANE_PROJECT:
-            _refresh_lane_file_ids(queue, remaining, invalid_ids, excluded)
-        collected = _collect(queue, remaining, invalid_ids, limit, excluded, set(), lane=lane)
-        if collected is None:
-            return None
-        rows, undecided, plans = collected
-        if not rows and not undecided:
-            return []
-        screened = _screen(queue, rows, undecided, plans)
-        with queue._queue_lock:
-            return _decide(queue, rows, undecided, screened, remaining, invalid_ids, lane=lane)
+            _refresh_lane_file_ids(queue, remaining, invalid_ids)
+        chosen, carried, schedules, failed = [], [], {}, {}
+        width = 1 if offer_turn else limit
+        min_batches = 1
+        while unseen and len(chosen) < limit:
+            collected = _collect(queue, remaining, invalid_ids, width, unseen, carried, lane)
+            if collected is None:
+                return None
+            if not collected[0] and not collected[1]:
+                break
+            active, on_miss = _screen_window(queue, collected, limit - len(chosen), unseen, schedules, failed, min_batches)
+            with ExitStack() as off_q, queue._queue_lock:
+                ready, busy = _decide(queue, *active, remaining, invalid_ids, carried, lane=lane)
+                if offer_turn:
+                    for row in ready:
+                        offer_turn(row, off_q)
+                else:
+                    carried.extend(ready + busy)
+            chosen.extend(ready)
+            min_batches = 1 if ready else on_miss
+            width *= 2
+        return chosen[:limit]
 
 
 def _capacity(queue: Any, reading: Any) -> Tuple[list, int, int]:
     """Under Q: the idle project workers this pass may hand rows to (within the owner's cap on acting tasks, when one
     is set), the booting slots, and how many rows growth may carry: booting slots and new starts, only while starts >
-    0. Before the pass reads the machine (``reading`` None) a start is one probe row, offered only when no worker is
-    idle, to learn whether chosen work needs a new process at all; after the reading ``admissible_starts`` says."""
+    0. A probe asks about one new start. Admission already discounts idle slots and boots from the cap."""
     from supervisor.pool_admission import PROBE
     from supervisor.worker_pool_lifecycle import acting_room, admissible_starts, idle_project_slots, usable_booting
 
     idle, room = idle_project_slots(), acting_room()
     idle = idle if room is None else idle[:room]
     booting = usable_booting()
-    starts = admissible_starts(PROBE if reading is None and not idle else reading)
+    starts = admissible_starts(PROBE if reading is None else reading)
     return idle, booting, booting + starts if starts else 0
 
 
@@ -657,8 +862,9 @@ def run_pass(queue: Any, remaining: float, invalid_ids: Any) -> Optional[Tuple[C
 
     The machine is read at most once a pass, outside Q, and only when the walk chose more work than the idle and
     booting processes carry (the probe row): a pass whose work fits reads nothing. The reading then sizes growth, and
-    one more walk collects what further starts it admitted may carry."""
+    further batches collect what the starts it admitted may carry."""
     from supervisor import pool_admission
+    from supervisor.worker_pool_lifecycle import admissible_starts
 
     wa = _assignment()
     invalid_ids = set(invalid_ids)
@@ -668,63 +874,58 @@ def run_pass(queue: Any, remaining: float, invalid_ids: Any) -> Optional[Tuple[C
         if not _pool().PENDING or not idle and not growth_room:
             return (lambda: 0), None  # nothing to reuse and nothing to start: no choice is made and nothing is read
         _forget(_pool().PENDING)
+        unseen = {id(row) for row in _pool().PENDING}
     from supervisor.queue import bindings_before_q
 
     with bindings_before_q(_pool().DRIVE_ROOT):  # the pass's one read of the task bindings, before Q, once it has
         # capacity: the walk's placement reads under Q, the decisions and the launches are served from it
         wanted: List[Dict[str, Any]] = []
-        excluded: set = set()
-        _refresh_lane_file_ids(queue, remaining, invalid_ids, excluded)
-        deferred: set = set()
-        decided: set = set()
-        for _round in range(_ROUNDS):
+        contended = []
+        _refresh_lane_file_ids(queue, remaining, invalid_ids)
+        schedules, failed = {}, {}
+        width, min_batches = 1, 1
+        while True:
             with queue._queue_lock:
-                idle = _capacity(queue, reading)[0]
-            limit = len(idle) + max(0, growth_room - len(wanted))
-            collected = _collect(queue, remaining, invalid_ids, limit, excluded | {_tid(row) for row in wanted}, decided,
-                                 wanted)
+                idle, booting, growth_room = _capacity(queue, reading)
+            if idle and wanted:  # a boot opened: offer it the earlier rows with all checks afresh
+                unseen.update(map(id, wanted))
+                wanted.clear()
+            demand = len(wanted) + len(contended)
+            if reading is None and not idle and growth_room and demand > booting:
+                sample = pool_admission.read()
+                with queue._queue_lock:
+                    reading = replace(sample, initial_starts=admissible_starts(sample))
+                continue
+            limit = len(idle) + max(0, growth_room - demand)
+            if not unseen or not limit:
+                break
+            carried = contended + wanted
+            collected = _collect(queue, remaining, invalid_ids, max(limit, width), unseen, carried)
             if collected is None:
                 return None
-            rows, undecided, plans = collected
-            if not rows and not undecided:
+            if not collected[0] and not collected[1]:
                 break
-            screened = _screen(queue, rows, undecided, plans)
+            active, on_miss = _screen_window(queue, collected, limit, unseen, schedules, failed, min_batches)
             with ExitStack() as off_q, queue._queue_lock:
-                admitted = _decide(queue, rows, undecided, screened, remaining, invalid_ids, wanted)
-                refused = [row for row in rows if not any(row is item for item in admitted)]
-                excluded |= {_tid(row) for row in refused if screened["refused"].get(id(row)) != "deferred"}
-                wanted += [row for row in refused if screened["refused"].get(id(row)) == "deferred"]
-                idle = _capacity(queue, reading)[0]
-                for row in admitted:
-                    if not idle:
-                        if len(wanted) < growth_room:
-                            wanted.append(row)
-                        continue
-                    outcome = wa._claim_worker_launch(queue, row, idle[0], deferred=deferred, off_q=off_q)
-                    if outcome is False:
-                        refused.append(row)
-                        if _tid(row) in deferred:
-                            wanted.append(row)  # contention deferred it: the same work retries, still demand
-                        else:
-                            excluded.add(_tid(row))
-                        continue
-                    if outcome is True:  # the inline path put it; bind it here under the same Q hold
-                        wa._bind_running(queue, row, idle[0])
-                    idle.pop(0)
-            grew = False
-            if reading is None and not idle and len(wanted) > booting:  # chosen work needs a new process: read, once
-                reading = pool_admission.read()
-                with queue._queue_lock:
-                    idle, booting, room = _capacity(queue, reading)
-                grew, growth_room = room > growth_room, room
-            if not grew and (not refused or not idle and len(wanted) >= growth_room):
-                break
+                idle = [] if wanted else _capacity(queue, reading)[0]
+                available = len(idle)
+                ready, busy = _decide(queue, *active, remaining, invalid_ids, carried, idle=idle, off_q=off_q)
+                contended.extend(busy)
+                if growth_room:
+                    wanted.extend(ready)
+            min_batches = 1 if ready or len(idle) < available else on_miss
+            width = 1 if ready else 2 * max(limit, width)
+
+        # Contended claims retain ready workers. Extra rows seen by lookahead cannot buy capacity.
+        capacity = len(idle) + growth_room
+        wanted.extend(contended)
 
         def residual() -> int:
             """Under Q: the chosen rows no idle worker took that are still queued and unclaimed (growth's demand)."""
             live = {id(item) for item in _pool().PENDING}
-            return sum(1 for row in wanted if id(row) in live and not row.get(wa._LAUNCH_CLAIM)
-                       and _pool().repo_writer_task_allowed(row))
+            still_wanted = sum(1 for row in wanted if id(row) in live and not row.get(wa._LAUNCH_CLAIM)
+                               and _pool().repo_writer_task_allowed(row))
+            return min(still_wanted, capacity)
 
         return residual, reading
 
@@ -753,7 +954,7 @@ def resume_read(queue: Any, row: Dict[str, Any], *, cancel_guard=None) -> Option
     except Exception:
         log.debug("Retry lineage of %s unreadable at the put", _root(row), exc_info=True)
         return None
-    if cancel_guard is not None and actor != selector:
+    if actor is None or cancel_guard is not None and actor != selector:
         return None  # the chooser repairs the obsolete choice; a new actor needs its own selection
     facts = store_hot_facts.read_ahead(requests)
     return ((actor, facts, (controls, version) if cancel_guard is not None else None)

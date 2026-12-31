@@ -503,7 +503,7 @@ def test_write_admits_one_ordinary_main_task_and_records_the_request(door, tmp_p
                  "expected_revision=0", "text_file=", 'vcs_read(root="system_repo"', "max_bytes=4321)",
                  "No check facts for this range are recorded.", f'save_as="update-material-{BASE[:8]}-{TARGET[:8]}.txt"',
                  "input_files", f"full range is {BASE}..{TARGET} before using it or giving it to a helper",
-                 "if it moved, or the read refuses its byte budget", "never substitute the newer range or a partial read",
+                 "if it moved, or the read comes back cut", "never substitute the newer range or a partial read",
                  f"git log --format='%H %s%n%n%b' {BASE}..{TARGET}"):
         assert part in task["text"], part
     for template in ("120 words", "ONE short paragraph", "Name the commits or PRs", "no headings"):
@@ -2025,7 +2025,7 @@ def test_the_advertised_material_budget_is_exactly_what_the_reader_admits(tmp_pa
     """A long range whose bodies carry newlines, quotes and backslashes: its canonical JSON exceeds its
     raw bytes by more than the former +4096 allowance. The check records the reader's own count; the
     Runtime pointer and the request advertise it; the real query_data returns the whole text at exactly
-    that budget and refuses one byte less."""
+    that budget and, at one byte less, its beginning beside the budget that returns the whole."""
     import re
 
     monkeypatch.setattr("ouroboros.update_qualification.post_merge_checks",
@@ -2056,8 +2056,9 @@ def test_the_advertised_material_budget_is_exactly_what_the_reader_admits(tmp_pa
     assert whole.status == "ok", whole.text[:300]
     assert json.loads(whole.text)["data"] == document["text"]
     for short in (budget - 1, raw, raw + 4096):  # the reader's floor, and both former recipes
-        refused = read(short)
-        assert refused.status == "error" and f"at least {budget}" in refused.text, short
+        part = json.loads(read(short).text)
+        assert part["cut"]["complete"] is False and f"at least {budget} " in part["cut"]["rest"], short
+        assert document["text"].startswith(part["data"]) and len(part["data"]) < len(document["text"]), short
     # The request's own save_as keeps those exact bytes as a file that a read-only helper can be handed (input_files).
     import hashlib
 

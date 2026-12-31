@@ -41,6 +41,7 @@ import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros import body_switch
+from ouroboros.launch_roots import packaged_body
 from ouroboros.utils import append_jsonl, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -74,7 +75,10 @@ def _arm_deferred_path(data_dir: Any) -> pathlib.Path:
 
 
 def read(data_dir: Any) -> Dict[str, Any]:
-    """The current handoff, or ``{}`` when none exists or it cannot be read."""
+    """The current handoff, or ``{}`` when none exists or it cannot be read. An installed package has none: a handoff on
+    its data root is a source checkout's, which alone settles it with the pin and pointer in its own Git (#6067)."""
+    if packaged_body():
+        return {}
     try:
         handoff = body_switch.read_handoff(str(helper_dir(data_dir)))
         return handoff if isinstance(handoff, dict) else {}
@@ -86,7 +90,9 @@ def transition_pending(data_dir: Any) -> bool:
     """Whether an adoption transition is still open on this data root (its handoff in a pending phase); a handoff that
     exists but cannot be read counts as open. A boot reads it before its finalization: ``settle_on_boot`` archives
     outcomes it did not accept too, so a boot that inherited one leaves its speculative engine warm-up to the first
-    caller (``server_boot.pending_transition``)."""
+    caller (``server_boot.pending_transition``). A checkout's is not an installed package's (``read``)."""
+    if packaged_body():
+        return False
     try:
         handoff = body_switch.read_handoff(str(helper_dir(data_dir)))
     except FileNotFoundError:
@@ -162,6 +168,9 @@ def authorize(ctx: Any, commit: str, *, reason: str) -> Dict[str, Any]:
     """Authorize adopting the bound candidate's exact ``commit`` at the restart named ``reason``."""
     from ouroboros import body_candidate
 
+    if packaged_body():
+        refused = body_candidate.packaged_refusal(ctx)
+        raise AdoptionRefused(refused.code, refused.text)
     if not body_candidate.is_bound(ctx):
         raise AdoptionRefused("ADOPTION_NO_CANDIDATE", "this task is not bound to a body candidate.")
     row = body_candidate.find(body_candidate.owner_id(ctx))
@@ -214,14 +223,25 @@ def official_relation_text(relation: Dict[str, Any]) -> str:
             " commit(s) are not here (history, not content).")
 
 
+def tests_text(tests: Dict[str, Any]) -> str:
+    """What an adoption's test evidence leaves to say in one sentence; ``""`` for a green run or an older handoff."""
+    from ouroboros.preflight_whose import summary
+
+    if tests.get("missing"):
+        return f"It is adopted without qualifying tests, as Cyber Pro allows: {tests['missing']}."
+    said = summary(tests.get("not_this_change"))
+    return f"None of its red tests is known to be this change's: {said}." if said else ""
+
+
 def authorize_row(data_dir: pathlib.Path, row: Dict[str, Any], commit: str, *, reason: str,
                   runtime_mode: str = "advanced", task_id: str = "", ctx: Any = None) -> Dict[str, Any]:
     """The checks and the durable handoff; shared by the tool and the evolution supervisor path."""
     from ouroboros import body_candidate
     from ouroboros.tools.release_sync import is_development_marker
 
-    if refusal := _body_refusal():  # a managed deployment's serving program is its administrator's
-        raise AdoptionRefused("managed_by_deployment", refusal)
+    owner, refusal = _body_owner()
+    if refusal:  # the serving program is its administrator's or its package installer's
+        raise AdoptionRefused(owner, refusal)
     serving, candidate = pathlib.Path(str(row["repo_dir"])), pathlib.Path(str(row["path"]))
     resolved = _git(candidate, "rev-parse", "--verify", f"{str(commit).strip()}^{{commit}}", check=False)
     if resolved.returncode != 0 or not str(commit).strip():
@@ -278,9 +298,9 @@ def authorize_row(data_dir: pathlib.Path, row: Dict[str, Any], commit: str, *, r
             "ADOPTION_SWITCH_SET_DIRTY",
             "the serving checkout has later work at paths this commit changes; it is kept as it is: "
             + dirty.splitlines()[0])
-    from ouroboros.preflight_qualification import adoption_test_evidence
+    from ouroboros.preflight_qualification import HOW, adoption_test_evidence
 
-    # Existing green evidence of exactly this commit; adoption never runs the battery itself. A
+    # Existing evidence of exactly this commit; adoption never runs the battery itself. A
     # selected run may qualify only a reviewed delta (Cyber Pro's unreviewed commits keep full).
     try:  # an unreadable declared widening leaves full evidence only
         local = None if unreviewed else {"onto": old, "paths": paths,
@@ -288,9 +308,11 @@ def authorize_row(data_dir: pathlib.Path, row: Dict[str, Any], commit: str, *, r
     except (OSError, subprocess.SubprocessError):
         local = None
     try:
-        qualification = adoption_test_evidence(data_dir, candidate, cand, ctx=ctx, local=local)
+        qualification = adoption_test_evidence(data_dir, candidate, cand, ctx=ctx, onto=old, local=local)
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
-        raise AdoptionRefused("ADOPTION_TESTS_REQUIRED", str(exc)) from exc
+        if runtime_mode != "cyber_pro":
+            raise AdoptionRefused("ADOPTION_TESTS_REQUIRED", f"{exc}; {HOW}") from exc
+        qualification = {"missing": str(exc)}  # said in the answer and at boot; Cyber Pro's author decides (owner, 22.12)
 
     relation = official_relation(serving, cand, data_dir)  # dated history against the last-checked official tip
     from supervisor.git_ops import bootstrap_transition_lock
@@ -539,16 +561,16 @@ def arm(data_dir: Any, *, worker_exits: Any, live_children: Any, owned_stop: Any
         return ""
 
 
-def _body_refusal() -> str:
-    from ouroboros.deployment_policy import body_replacement_refusal
+def _body_owner() -> tuple[str, str]:
+    from ouroboros.deployment_policy import body_owner, body_replacement_refusal
 
-    return body_replacement_refusal()
+    return body_owner(), body_replacement_refusal()
 
 
 def _body_status() -> str:
-    from ouroboros.deployment_policy import BODY_STATUS
+    from ouroboros.deployment_policy import BODY_STATUS, body_status
 
-    return BODY_STATUS
+    return body_status() or BODY_STATUS  # a policy that closed the record at a boot may be gone at a later one
 
 
 def _arm_locked(data_dir: Any, *, worker_exits: Any, live_children: Any,
@@ -557,6 +579,7 @@ def _arm_locked(data_dir: Any, *, worker_exits: Any, live_children: Any,
     handoff = read(data_dir)
     if handoff.get("phase") != "authorized" or not handoff.get("restart_bound"):
         return str(handoff.get("phase") or "")
+    owner, refusal = _body_owner()
     stop = owned_stop if isinstance(owned_stop, dict) else {}
     census = worker_exits if isinstance(worker_exits, dict) else None
     blockers = [name for name, blocked in (
@@ -566,7 +589,7 @@ def _arm_locked(data_dir: Any, *, worker_exits: Any, live_children: Any,
         ("owned_work_unconfirmed", stop.get("state") != "completed" or bool(stop.get("unconfirmed"))),
         ("panic_stop", body_switch.installation_panic(data_dir)),
         ("managed_update_active", _managed_update_active(data_dir)),
-        ("managed_by_deployment", bool(_body_refusal())),  # a handoff authorized before this deployment was managed
+        (owner, bool(refusal)),  # a handoff authorized before this body had another owner
     ) if blocked]
     directory = str(helper_dir(data_dir))
     if blockers:
@@ -595,21 +618,6 @@ def _managed_update_active(data_dir: Any) -> bool:
         return True
 
 
-def bound_candidate_file(data_dir: Any, rel_path: str) -> Optional[bytes]:
-    """``rel_path`` as the NEXT generation will read it, when this restart carries a bound adoption
-    that changes it; ``None`` otherwise (the landed checkout's own file is then the answer).
-
-    For an exit-tail owner whose contract is "what the landed checkout selects" (the engine pin):
-    an adoption lands after this generation's exit, so its candidate commit is that checkout.
-    """
-    handoff = read(data_dir)
-    if handoff.get("phase") != "authorized" or not handoff.get("restart_bound"):
-        return None
-    if not any(row.get("path") == rel_path for row in handoff.get("switch") or []):
-        return None
-    return _candidate_bytes(handoff, rel_path)
-
-
 def _candidate_bytes(handoff: Dict[str, Any], rel_path: str) -> Optional[bytes]:
     from supervisor.git_ops import _run_git_process_bounded, host_git_env
     from ouroboros.update_channels import get_rescue_git_timeout_sec
@@ -624,12 +632,14 @@ def _candidate_bytes(handoff: Dict[str, Any], rel_path: str) -> Optional[bytes]:
 
 def candidate_file_state(data_dir: Any, rel_path: str) -> Tuple[str, Optional[bytes]]:
     """``rel_path`` in a bound adoption's candidate, told apart for a reader that must not guess: ``("none", None)``
-    without a bound adoption, ``("untouched", None)`` when the candidate does not change it (the candidate derives
+    without a bound adoption of this body, ``("untouched", None)`` when the candidate does not change it (it derives
     from HEAD, so HEAD's file is the answer), ``("changed", bytes)``, and ``("unknown", None)`` when the candidate
     removed it or reading it failed (a Git timeout included): no answer may be assumed then."""
     from ouroboros.git_observation import local_git_objects
     from ouroboros.installation_stop import confirm_absent
 
+    if packaged_body():
+        return "none", None
     directory = helper_dir(data_dir)
     try:
         handoff = body_switch.read_handoff(str(directory))
@@ -794,11 +804,14 @@ def finalize_on_boot(data_dir: Any, repo_dir: Any, *, supervisor_ready: bool,
     _archive(data_dir, handoff, "adopted")
     kept = sorted({*(loaded.get("later_edits") or []), *(handoff.get("later_edit_kept") or [])})
     relation = dict(handoff.get("official_relation") or {})  # as authorized: a later check never rewrites it
+    tests = dict(handoff.get("tests") or {})
+    said = tests_text(tests)
     return _settled(handoff, "adopted", f"Adopted candidate commit {cand} on {handoff.get('branch')}; previous commit "
                                         f"{str(handoff.get('old') or '')[:12]}."
                                         + (f" Later local edits were kept at: {', '.join(kept)}." if kept else "")
+                                        + (f" {said}" if said else "")
                                         + (" " + official_relation_text(relation) if relation else ""),
-                    sha=head, tests=dict(handoff.get("tests") or {}), created_tag=str(handoff.get("created_tag") or ""),
+                    sha=head, tests=tests, created_tag=str(handoff.get("created_tag") or ""),
                     **({"official_relation": relation} if relation else {}))
 
 
@@ -917,15 +930,15 @@ def settle_on_boot(data_dir: Any, repo_dir: Any, *, supervisor_ready: bool) -> D
 
         branch = _git(repo_dir, "symbolic-ref", "-q", "--short", "HEAD", check=False).stdout.strip()
         _record_checkout_facts({"current_branch": branch, "current_sha": result["sha"]})
-        tier = str(result["tests"].get("tier") or "")
+        tier = str(result["tests"].get("tier") or ("no" if result["tests"].get("missing") else "unrecorded"))
         if tier != "full":
             # This boot's automatic push needs full evidence; ordinary later pushes are separate.
             # Neither the branch nor a tag is pushed and nothing schedules it later: the intent stays
             # on record, withheld rather than failed or done.
             result["publication"] = {"status": "withheld", "branch": branch, "sha": result["sha"],
-                                     "tier": tier or "unrecorded",
+                                     "tier": tier,
                                      **({"created_tag": result["created_tag"]} if result.get("created_tag") else {})}
-            published(f"Publication withheld: this adoption rests on {tier or 'unrecorded'} test evidence "
+            published(f"Publication withheld: this adoption rests on {tier} test evidence "
                       "and the automatic post-adoption push needs a full run, so nothing was pushed.")
             _log(data_dir, "body_adoption_publication",
                  {"id": result["adoption_id"], "cand": result["sha"], "old": result["previous"]}, **result["publication"])

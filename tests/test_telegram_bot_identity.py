@@ -20,7 +20,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-
 from starlette.applications import Starlette
 from starlette.routing import Route
 from starlette.testclient import TestClient
@@ -532,6 +531,56 @@ def test_a_reply_answer_is_named_by_its_bot_chat_and_message(quiz_world):
 
     world.run(steps)
     assert _quiz_block(world)["request_id"] == f"tg:{A_ID}:m:42:31"
+
+
+@pytest.mark.parametrize("saved", [A, B])
+def test_a_file_reply_hands_the_asking_works_recipient_to_its_letter_only_on_the_saved_bot(
+        quiz_world, core_settings, monkeypatch, saved):
+    """The polled Reply with a clip, through the host's acceptance, up to the letter the asking work reads: its original
+    may go to that work's own model. While Settings name another bot, the words and the file arrive without that."""
+    import shutil
+
+    from ouroboros import skill_builtin
+    from ouroboros.owner_mailbox import drain_owner_entries
+    from supervisor import queue
+    from tests._vision_media_fixtures import GEMINI, MP4, OTHER
+
+    world, bundle = quiz_world, quiz_world.data / "bundle"
+    shutil.copytree(world.data / "skills" / "native" / "telegram", bundle / "telegram",
+                    ignore=shutil.ignore_patterns(skill_builtin.SEED_MARKER))
+    monkeypatch.setattr(skill_builtin, "bundled_skills_dir", lambda: bundle)
+    monkeypatch.setenv("OUROBOROS_MODEL", GEMINI)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "dummy-key")
+    core_settings.SETTINGS_PATH.write_text(json.dumps({KEY: saved}), encoding="utf-8")
+    queue.RUNNING["asker"]["task"]["metadata"] = {"lead": {"source": "room", "model": OTHER, "use_local": False}}
+
+    async def steps():
+        methods = world.bots.respond
+
+        def respond(http_method, path, form):
+            if path.startswith("/file/bot"):
+                return 200, MP4, "video/mp4"
+            if path.endswith("/getFile"):
+                return 200, b'{"ok": true, "result": {"file_path": "videos/clip.mp4"}}', "application/json"
+            return methods(http_method, path, form)
+
+        world.bots.respond = respond
+        world.use(A)
+        await world.plugin._make_quiz(world.api)(QUESTION)
+        reply = _owner(31, "", reply=100)
+        reply["message"].update(caption="as in this clip", video={
+            "file_id": "v1", "file_name": "clip.mp4", "mime_type": "video/mp4", "file_size": len(MP4)})
+        await world.deliver(A, reply)
+
+    world.run(steps)
+    block = _quiz_block(world)
+    (letter,) = drain_owner_entries(world.data, "asker")
+    assert block["comment"] == "as in this clip" and "as in this clip" in letter["text"]
+    assert [row["status"] for row in letter["attachment_manifest"]] == ["staged"]
+    pin = letter.get("_attachment_route")
+    assert pin == block.get("_attachment_route")
+    assert (pin and (pin["model"], pin["task_id"])) == ((OTHER, "asker") if saved == A else None)
+    assert not any(secret in json.dumps(block) for secret in ("SECRET", "dummy-key"))
 
 
 def test_a_token_saved_while_polling_moves_polling_to_its_bot_and_keeps_each_bots_ids(world):
@@ -1308,6 +1357,7 @@ def test_the_monitors_health_fallback_reads_once_after_its_degraded_lead(core_se
     """Review 23.11: while the Mini App was up, a failed health check read «Retrying: Retrying health checks…». The two
     reasons the monitor words with its fallback sentence render as the degraded lead, then that sentence, once."""
     import ast
+
     from ouroboros.utils import atomic_write_json
 
     source = (Path(__file__).resolve().parents[1] / "skills/telegram/scripts/companion.py").read_text(encoding="utf-8")
@@ -1355,17 +1405,20 @@ def test_a_companion_wait_reads_as_its_cause_and_next_automatic_attempt(core_set
             monkeypatch.setattr(companion, "_VERIFY_GRACE_SEC", 0.0)
         monkeypatch.setattr(companion, "probe_public_gateway_once", AsyncMock(side_effect=[outcome] * 3))
         interruption = contextlib.nullcontext() if wait == "host_absent" else pytest.raises(companion.ShutdownRequested)
+        sidecar = companion.TelegramProxySidecar("fixture", 42, 8765)
+        context = companion._GenerationContext(
+            menu=object(), settings_observer=observer, owner=42, button_text="Ouroboros",
+            core_port=8765, status=status, stop_event=stop, server_task=server, sidecar=sidecar, pacing=pacing)
         try:
             with interruption:
                 if wait in {"registering", "host_absent"}:
+                    url = sidecar.set_public_url("https://calm-lake-1.trycloudflare.com/")
                     result = await companion._wait_for_public_verification(
-                        "https://calm-lake-1.trycloudflare.com/", object(), observer, 42, status, stop, server)
+                        url, SimpleNamespace(returncode=None), context)
                     assert result is companion._GenerationResult.RECONNECT
                 else:
                     pacing.limit_confirmed()
-                    await companion._wait_out_creation_limit(companion._GenerationContext(
-                        menu=object(), settings_observer=observer, owner=42, button_text="Ouroboros",
-                        core_port=8765, status=status, stop_event=stop, server_task=server, pacing=pacing))
+                    await companion._wait_out_creation_limit(context)
         finally:
             server.cancel()
             await asyncio.gather(server, return_exceptions=True)
