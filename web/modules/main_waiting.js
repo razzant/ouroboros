@@ -166,7 +166,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         // The message stands only while the census says the task needs the owner, so its chip is the owner's move.
         record = { groupId: id, bubble, root, phaseEl, sender, title, reason, controls, timelineEl, reference: null,
             systemWaits: new Set(), onCard: new Map(), suppressed: new Set(),
-            phaseSecondaryEl: null, row, available: true, finished: false, ownerMove: true };
+            phaseSecondaryEl: null, row, available: true, finished: false, retired: false, ownerMove: true };
         records.set(id, record);
         // The time it is first seen: a blocker is a current fact, so it stands at the live edge.
         stampNodeTimestamp(bubble, new Date().toISOString());
@@ -267,13 +267,18 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         return [head, end(room), end(attempt)].filter(Boolean).join(' ');
     }
     function paintReason(record) {
-        const text = reasonOf(record);
+        // A retired row asks nothing: the need it named left with the work, and absence from a complete list
+        // alone does not say how the work ended.
+        const text = record.retired ? '' : reasonOf(record);
         if (record.reason.textContent !== text) record.reason.textContent = text;
         record.reason.hidden = !text;
     }
 
     function paint(record) {
         const row = record.row;
+        // A complete attention list that no longer names the task retires its row: it stops asking for action
+        // (its need, its controls, its phase and its waits) while it stays in the feed until a rest removes it.
+        const retired = record.retired === true;
         if (record.reference && record.referenceProject !== row.project_id) {
             record.reference.remove();
             record.reference = null;
@@ -283,10 +288,11 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         const expired = Boolean(close) || row.deadline_expired === true || row.attention_reason === 'deadline_expired';
         record.expired = expired;
         // A distinct request on the same task (a sign-in or model access it waits for) still needs the owner.
-        record.ownerMove = !expired || record.systemWaits.size > 0
-            || (row.attention_reason === 'model_access' && !Object.keys(row.model_waits || {}).length);
-        if (record.close && record.close.offer !== close) { record.close.remove(); record.close = null; }
-        if (close && !record.close) {
+        // A retired row is no owner's move: the complete list dropped its work, so nothing here waits on the owner.
+        record.ownerMove = !retired && (!expired || record.systemWaits.size > 0
+            || (row.attention_reason === 'model_access' && !Object.keys(row.model_waits || {}).length));
+        if (record.close && (retired || record.close.offer !== close)) { record.close.remove(); record.close = null; }
+        if (!retired && close && !record.close) {
             record.title.id ||= `owner-action-name-${nameSeq += 1}`;
             record.close = createTaskCloseButton(record.groupId, { onSettled: refresh, nameId: record.title.id,
                 tokenNow: () => connected && record.available && closeExpiredOffer(record.row.close_expired, record.groupId) === close ? close : '',
@@ -310,8 +316,10 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         // place: its Project reference leads to no room until a census names it again.
         if (record.reference) record.reference.disabled = !record.available;
         syncParkedPhase(record, connected ? row.phase : 'unknown', row);
-        if (expired && record.resume) { record.resume.remove(); record.resume = null; }
-        if (canResume(record) && !record.resume && !expired) {
+        // A retired row claims no phase: the list's silence does not say how the work ended.
+        record.phaseEl.hidden = retired;
+        if ((expired || retired) && record.resume) { record.resume.remove(); record.resume = null; }
+        if (!retired && canResume(record) && !record.resume && !expired) {
             record.resume = createTaskResumeButton(record.groupId, { canResume: () => canResume(record), onSettled: refresh });
             record.controls.append(record.resume);
         }
@@ -322,8 +330,10 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
             record.resume.disabled = !resumeEligible(record.groupId, () => canResume(record));
         }
         // A Stop an earlier read granted leaves with that grant once the deadline has passed; it never lingers disabled.
-        if (!hasStop(row) && record.stop && (expired || record.stopWasExact)) { record.stop.remove(); record.stop = null; }
-        if (hasStop(row) && !record.stop) {
+        // A retired row withdraws its Stop with the rest of its ask.
+        if (retired && record.stop) { record.stop.remove(); record.stop = null; }
+        else if (!hasStop(row) && record.stop && (expired || record.stopWasExact)) { record.stop.remove(); record.stop = null; }
+        if (!retired && hasStop(row) && !record.stop) {
             record.stop = stopControl(record.groupId, { row: () => record.row,
                 allowed: () => connected && record.available && hasStop(record.row),
                 stopOnly: () => record.row.cancelable !== true && record.row.mirrorStop === true,
@@ -339,7 +349,12 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         }
         if (!waits.observe(record.groupId, row)) waits.refresh(record.groupId);
         const waitHost = record.root.querySelector('.model-waits');
-        if (waitHost) setWaitInert(waitHost, !connected || !record.available || !record.waitReady);
+        if (waitHost) {
+            // A retired row withdraws its waits' ask with the rest (a retry still pending says no more of it);
+            // a merely withheld row keeps its editor, inert.
+            waitHost.hidden = retired;
+            setWaitInert(waitHost, retired || !connected || !record.available || !record.waitReady);
+        }
     }
 
     // ---- the pill: what waits, oldest first
@@ -845,6 +860,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
                     const record = recordFor(row);
                     record.leaving?.();
                     record.leaving = null;
+                    record.retired = false;  // named again: the row asks once more
                     record.row = row;
                     record.available = true;
                     record.waitReady = online() && data?.supervisor_ready !== false;
@@ -856,6 +872,9 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
                     if (panicCovered.has(id)) { removeAction(id, record); continue; }
                     record.available = false;
                     withholdCardWaits(record);
+                    // A complete list that no longer names the work says it no longer waits: the row retires and
+                    // stops asking. An incomplete list or a lost connection proves nothing, so it keeps the ask.
+                    if (actionsComplete) record.retired = true;
                     if (record.bubble.isConnected) paint(record);
                     if (actionsComplete) retireAction(id, record);
                 }
