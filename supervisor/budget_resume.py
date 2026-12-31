@@ -1358,18 +1358,18 @@ def revoke_exact_budget_resume(task: Dict[str, Any], reason: str, *, door: str =
     from supervisor import queue as q
     from supervisor.exact_resume_publication import restore_released_hold
 
-    handoff = task.get("_budget_pause_resume") if isinstance(task.get("_budget_pause_resume"), dict) else None
-    if handoff is None:
+    if not isinstance(handoff := task.get("_budget_pause_resume"), dict):
         return False
     task_id = str(task.get("id") or "")
     result_root = pathlib.Path(payer_root(task, q.DRIVE_ROOT))  # where its grant was written: its payer's record
-    prior_pause = dict(handoff.get("pause") or {}) if isinstance(handoff.get("pause"), dict) else {}
+    prior_pause = dict(handoff["pause"]) if isinstance(handoff.get("pause"), dict) else {}
     expected_pause_id = str(handoff.get("pause_id") or "").strip()
     handoff_grant_id = str(handoff.get("grant_id") or "")
 
     def refuse_handoff(cause, detail, grant=None):
-        # The refusal retires the carrier. Its saved stop still binds this pause even when the grant cannot be read.
-        task["_budget_pause"] = prior_pause
+        # A consumed grant stays beside a later park. Its own locator is only a fallback.
+        if not isinstance(task.get("_budget_pause"), dict) or not task["_budget_pause"].get("checkpoint"):
+            task["_budget_pause"] = prior_pause
         hold_budget_row(task, reason=cause, detail=detail,
                         extra={"pause_id": expected_pause_id, "grant_id": handoff_grant_id})
         restore_released_hold(task, handoff, grant, result_root, door)
@@ -1380,8 +1380,9 @@ def revoke_exact_budget_resume(task: Dict[str, Any], reason: str, *, door: str =
     try:
         row = budget_pause_row(result_root, task_id)
     except Exception:
-        log.warning("Exact resume grant revocation could not read the pause row for %s",
-                    task_id, exc_info=True)
+        log.warning("Exact resume grant revocation could not read the pause row for %s", task_id, exc_info=True)
+        row = None
+    if not isinstance(row, dict):
         return refuse_handoff(HOLD_RECORD_UNREADABLE_AT_REVOKE, str(reason or ""))
     current_pause_id = str(row.get("pause_id") or "")
     row_state = str(row.get("state") or "")

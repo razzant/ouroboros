@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import logging
 
-from ouroboros.budget_pause import STATE_PAUSED, STATE_RESUME_GRANTED, exact_pause_marker
+from ouroboros.budget_pause import BUDGET_HOLD_KEY, STATE_PAUSED, STATE_PAUSING, STATE_RESUME_GRANTED, exact_pause_marker
 from ouroboros.owner_pause import recovered_start_over_latch
 from ouroboros.utils import utc_now_iso
 from ouroboros.work_stop import (
@@ -27,7 +27,7 @@ def apply_handoff(q, task, handoff, grant, prior_pause, lift, *, actor, observed
     so does the receipt of a park ``park_rows`` (read, recorded) confirm, or the notice of one it supersedes before
     its confirmation, whose ticket this grant retires."""
     from ouroboros.presence_carrier import lift_allowance
-    from supervisor.events_budget import BUDGET_HOLD_KEY, hold_root_resume_descendants
+    from supervisor.events_budget import hold_root_resume_descendants
     from supervisor.park_confirmation import retire_park_ticket
 
     task_id = task["id"]
@@ -101,19 +101,19 @@ def restore_released_hold(task, handoff, grant, result_root, door=""):
     if not saved_warm_sleep(task.get("_budget_pause") or {}):
         return
     pause_id = pause_ids(task)[0]
-    provisional = grant is None
-    if provisional:
-        grant = handoff
+    # An older handoff beside an already parked checkpoint never supplies its rollback.
+    provisional = grant is None and handoff.get("pause_id") in (None, "", pause_id)
+    grant = handoff if provisional else grant or {}
     stop = None
     if (pause_id and grant.get("pause_id") == pause_id and grant.get("authority") == "explicit_resume"
             and not grant.get("consumed_at")):
         stop = grant.get("released_hold")
         if stop is None and handoff.get("pause_id") == pause_id and grant.get("grant_id") == handoff.get("grant_id"):
             stop = handoff.get("released_hold")  # an older grant saved it only in its own queue snapshot
-    _restore_warm_hold(task, stop, result_root, door, fallback=handoff if provisional else None)
+    _restore_hold(task, stop, result_root, door, fallback=handoff if provisional else None)
 
 
-def _restore_warm_hold(task, stop, result_root, door="", *, fallback=None, verified_rollback=False):
+def _restore_hold(task, stop, result_root, door="", *, fallback=None, verified_rollback=False):
     from ouroboros.store import acquisition_budget
     from supervisor import queue as q
     from supervisor.events_budget import HOLD_PANIC, project_hold_result
@@ -149,46 +149,62 @@ def refreshed_marker(task, pause, row):
     return marker
 
 
-def _current_warm_pause(task, row, previous):
-    """A later sleep supersedes the withdrawn grant even before it has any grant of its own."""
+def _current_pause(task, row, previous, warm):
+    """The same checkpoint needs its own grant proof. A later checkpoint has its own pause policy."""
+    point = (task.get("_budget_pause") or {}).get("checkpoint") or {}
     generation = row.get("pause_generation")
-    if not (saved_warm_sleep(row) and row.get("pause_id") and type(generation) is int and generation > 0
-            and row.get("task_attempt") == (task.get("_attempt") or 1) and row.get("source_ref")):
+    if not (isinstance(point, dict) and point.get("pause_id") and row.get("pause_id")
+            and row.get("task_attempt") == point.get("task_attempt") == (task.get("_attempt") or 1)
+            and row.get("source_ref") and row.get("exact_continuation") is True
+            and type(generation) is int and type(point.get("pause_generation")) is int
+            and point["pause_generation"] > 0):
         return False
-    if previous is not None and not isinstance(previous, dict):
+    later = row["pause_id"] != point["pause_id"]
+    if later:
+        if generation <= point["pause_generation"] or reason_policy(str(row.get("reason")))["cause"] == "refusal":
+            return False
+        if not warm and row.get("reason") == "sleep":
+            sleep = row.get("sleep")
+            if not isinstance(sleep, dict) or sleep.get("mode") != "cold" or not sleep.get("sleep_id"):
+                return False
+    elif not warm or generation != point["pause_generation"] or row["source_ref"] != point.get("source_ref"):
         return False
-    later = bool(previous and previous.get("pause_id") and row["pause_id"] != previous["pause_id"]
-                 and type(previous.get("pause_generation")) is int and generation > previous["pause_generation"] > 0)
+    if previous is not None and (not isinstance(previous, dict) or any(
+            previous.get(k) not in (None, point[k]) for k in ("pause_id", "pause_generation"))):
+        return False
     if "grant" not in row:
-        return (previous is None or later) and row.get("state") == STATE_PAUSED and not row.get("resume_generation")
+        return ((previous is None or later) and not row.get("resume_generation")
+                and (row.get("state") == STATE_PAUSED or not warm and row.get("state") == STATE_PAUSING))
     grant = row["grant"]
     if not isinstance(grant, dict):
         return False
-    stop = grant.get("released_hold")
     if not (row["pause_id"] == grant.get("pause_id") and generation == grant.get("pause_generation")
-            and grant.get("authority") == "explicit_resume" and grant.get("grant_id") and not grant.get("consumed_at")
+            and grant.get("grant_id") and grant.get("authority") and not grant.get("consumed_at")
             and row.get("state") == (STATE_PAUSED if grant.get("revoked_at") else STATE_RESUME_GRANTED)
             and type(grant.get("generation")) is int and grant["generation"] > 0
             and row.get("resume_generation") == grant["generation"]):
         return False
+    if later and previous and grant["grant_id"] == previous.get("grant_id"):
+        return False
+    if not warm:
+        return "released_hold" not in grant
+    if grant.get("authority") != "explicit_resume":
+        return False
+    stop = grant.get("released_hold")
     if "released_hold" not in grant and previous and grant["grant_id"] == previous.get("grant_id"):
         stop = hold_fact(task)  # legacy grant, only its own handoff can supply the stop
     if not (isinstance(stop, dict) and retains_direct_wait(stop.get("reason")) and stop.get("held_at")
             and stop.get("root_task_id") == (task.get("root_task_id") or task["id"])):
         return False
-    if previous is None:
+    if previous is None or later:
         return True
     if not previous.get("grant_id"):  # an incomplete handoff can only confirm the same stop
-        return row["pause_id"] == (task["_budget_pause"].get("checkpoint") or {}).get("pause_id") and stop == hold_fact(task)
-    if not (previous.get("pause_id") and type(previous.get("pause_generation")) is int
-            and type(previous.get("grant_generation")) is int):
+        return stop == hold_fact(task)
+    if type(previous.get("grant_generation")) is not int:
         return False
     if grant["grant_id"] == previous["grant_id"]:
-        return (row["pause_id"] == previous["pause_id"] and row["pause_generation"] == previous["pause_generation"]
-                and grant["generation"] == previous["grant_generation"]
-                and hold_fact(task) in (stop, previous.get("restart")))
-    return later or (row["pause_id"] == previous["pause_id"] and generation == previous["pause_generation"]
-                     and grant["generation"] > previous["grant_generation"])
+        return grant["generation"] == previous["grant_generation"] and hold_fact(task) in (stop, previous.get("restart"))
+    return grant["generation"] > previous["grant_generation"]
 
 
 def recover_unpublished_hold(task, row, result_root):
@@ -211,16 +227,24 @@ def recover_unpublished_hold(task, row, result_root):
     if not isinstance(row, dict) or not row:
         return None
     before = hold_fact(task)
-    pending = provisional_warm_hold(task)
+    pending, warm = provisional_warm_hold(task), saved_warm_sleep(row)
+    if not (selecting or pending or warm and "grant" in row):
+        return False
     previous = (pause.get("provisional_grant") or {}) if pending else None
-    if not _current_warm_pause(task, row, previous):
-        return None if pending else False
-    if pending or "grant" in row:
+    if not _current_pause(task, row, previous, warm):
+        return None if pending or selecting else False
+    if warm and (pending or "grant" in row):
         stop = row["grant"].get("released_hold", before) if "grant" in row else None
-        _restore_warm_hold(task, stop, result_root, verified_rollback=pending)
-    changed = hold_fact(task) is not before
-    if (selecting or changed) and row["pause_id"] != (pause.get("checkpoint") or {}).get("pause_id"):
+        _restore_hold(task, stop, result_root, verified_rollback=pending)
+    if (selecting or pending or hold_fact(task) is not before) and row["pause_id"] != pause["checkpoint"]["pause_id"]:
         task["_budget_pause"] = refreshed_marker(task, pause, row)
+        if pending and not warm:
+            # Only the provisional rollback belonged to the old sleep. The new marker
+            # decides whether a subsequent Restart can hold it (door_can_replace).
+            task.pop(BUDGET_HOLD_KEY)
+            if restart := previous.get("restart"):
+                _restore_hold(task, restart, result_root)
+    changed = hold_fact(task) is not before
     if changed or task.get("_budget_pause") is not pause:
         mark_dirty_locked("warm_resume_stop_restored")
     return changed

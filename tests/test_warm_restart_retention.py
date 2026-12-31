@@ -227,11 +227,10 @@ def test_failed_warm_revocation_keeps_the_stop_beside_the_refusal_after_boot(tmp
     assert saved["_budget_pause_resume"]["by"]["actor"] == ("owner" if press else "ouroboros")
 
 
-def _sleep_again_before_snapshot(root, workers, ctx, limit, monkeypatch):
-    """The launch barrier saves the first grant. Its worker runs and sleeps again before the next tick.
-    Shutdown converts that sleep in the store, then loses its queue write."""
+def _consume_before_snapshot(root, workers, ctx, limit, monkeypatch):
+    """The launch barrier saves the first grant. Its worker runs before the next tick."""
     from supervisor import queue_publication
-    from tests._budget_pause_exact_helpers import _idle_worker, _save_warm_sleep
+    from tests._budget_pause_exact_helpers import _idle_worker
 
     sent = []
     _idle_worker(workers, sent)
@@ -244,16 +243,20 @@ def _sleep_again_before_snapshot(root, workers, ctx, limit, monkeypatch):
     monkeypatch.setattr(owner_wait, "rebind_restored_route", lambda *_a, **_k: (None, "max"))
     budget_pause.resume_paused_loop(limit.tools, saved, [], {}, {}, set(), budget_remaining_usd=5.0)
     assert budget_pause.budget_pause_row(root, ctx.task_id)["grant"]["consumed_at"]
+
+
+def _sleep_again_before_snapshot(root, workers, ctx, limit, monkeypatch):
+    """Shutdown converts the next sleep in the store, then loses its queue write."""
+    from tests._budget_pause_exact_helpers import _save_warm_sleep
+
+    _consume_before_snapshot(root, workers, ctx, limit, monkeypatch)
     wait = _save_warm_sleep(root, ctx.task_id)
     assert restart_retention.park_saved_running_rows(workers.RUNNING, workers.PENDING, (), root) == [ctx.task_id]
     workers.WORKERS.clear()
     return "sleep-" + wait["wait_id"]
 
 
-@pytest.mark.parametrize("door", ["saved_sleep_recovery", "owner_restart_hold", "panic_hold"])
-def test_spent_panic_cannot_select_a_later_sleep_before_its_first_grant(tmp_path, monkeypatch, door):
-    """A source read can fail after Resume discovers the newer pause. Retry must still answer its own stop."""
-    from ouroboros import artifacts
+def _resume_after_panic(tmp_path, monkeypatch):
     from ouroboros.control_actor import owner_door
     from ouroboros.work_stop import panic_hold_id
 
@@ -266,10 +269,10 @@ def test_spent_panic_cannot_select_a_later_sleep_before_its_first_grant(tmp_path
     spent = panic_hold_id(workers.PENDING[0])
     with owner_door("api_task_resume"):
         assert spent and queue.resume_budget_paused_task(tid, expected_panic_hold_id=spent)["ok"]
-    pause_id = _sleep_again_before_snapshot(tmp_path, workers, ctx, limit, monkeypatch)
-    second = budget_pause.budget_pause_row(tmp_path, tid)
-    assert second["pause_id"] == pause_id and "grant" not in second
+    return queue, state, workers, ctx, limit, spent
 
+
+def _restore_with_failed_read(queue, workers, monkeypatch):
     def unreadable(*_args):
         raise OSError("withdrawal read failed")
 
@@ -278,6 +281,84 @@ def test_spent_panic_cannot_select_a_later_sleep_before_its_first_grant(tmp_path
         failure.setattr(budget_pause, "budget_pause_row", unreadable)
         assert queue.restore_pending_from_snapshot() == 1
     [held] = workers.PENDING
+    return held
+
+
+@pytest.mark.parametrize(("reason", "both", "door"), [
+    ("budget", True, ""), ("budget", False, ""), ("authority", False, "owner_restart_hold"),
+    ("authority", False, "panic_hold"), ("cold", False, "panic_hold"),
+])
+def test_failed_withdrawal_of_spent_panic_respects_the_next_exact_pause(tmp_path, monkeypatch, reason, both, door):
+    """A snapshot can hold the first handoff alone or beside the next park of the same worker."""
+    from ouroboros.control_actor import owner_door
+    from ouroboros.work_stop import panic_hold_id
+    from supervisor.events_budget import install_exact_budget_pause
+    from tests._budget_pause_exact_helpers import _fast_hold, _quiet_external, _supervisor_ctx, cold_park
+
+    queue, state, workers, ctx, limit, spent = _resume_after_panic(tmp_path, monkeypatch)
+    tid = ctx.task_id
+    _consume_before_snapshot(tmp_path, workers, ctx, limit, monkeypatch)
+    if reason == "cold":
+        cold_park(tmp_path, monkeypatch, workers, queue, tid)
+    else:
+        _fast_hold(monkeypatch, budget_pause)
+        _quiet_external(monkeypatch, budget_pause)
+        rail, scope = ((budget_pause.RAIL_GLOBAL_EXHAUSTED, "global") if reason == "budget"
+                       else (budget_pause.RAIL_CONTROL_AUTHORITY, "task"))
+        with pytest.raises(budget_pause.BudgetPauseRequested) as parked:
+            budget_pause.request_pause(limit, rail=rail, scope=scope, reason_text="second pause")
+        budget_pause.end_dispatch_fence(tid)
+        if both:
+            checkpoint = budget_pause.exact_pause_marker(parked.value.pause)["checkpoint"]
+            install_exact_budget_pause(_supervisor_ctx(tmp_path, workers, queue, [], []), tid, checkpoint)
+        else:
+            workers.RUNNING.clear()  # the store has the source but the park event never arrived
+    workers.WORKERS.clear()
+    second = budget_pause.budget_pause_row(tmp_path, tid)
+    assert second["pause_generation"] == 2 and "grant" not in second
+    if both:
+        assert workers.PENDING[0]["_budget_pause_resume"]["pause_generation"] == 1
+        assert queue.persist_queue_snapshot(reason="paused_again")
+    held = _restore_with_failed_read(queue, workers, monkeypatch)
+    if both:
+        assert held["_budget_pause"]["checkpoint"]["pause_id"] == second["pause_id"]
+    else:
+        assert panic_hold_id(held) == spent
+    if door:
+        assert restart_retention.retained_pending(held, sleep_hold_reason=door)
+    fresh = panic_hold_id(held) if door == "panic_hold" else ""
+    if door == "panic_hold":
+        assert fresh and fresh != spent
+    with owner_door("api_task_resume"):
+        stale = queue.resume_budget_paused_task(tid, expected_panic_hold_id=spent)
+        assert stale.get("error") == "panic_selection_changed", stale
+        if reason == "budget":
+            with monkeypatch.context() as empty:
+                empty.setattr(state, "budget_remaining", lambda *_a, **_k: 0.0)
+                empty.setattr("ouroboros.usage_admission.global_limit_refusals",
+                              lambda works, **_k: dict.fromkeys(works, True))
+                assert queue.resume_budget_paused_task(tid)["error"] == "budget_still_exhausted"
+            assert budget_hold_fact(held) is None
+        assert "grant" not in budget_pause.budget_pause_row(tmp_path, tid)
+        answer = queue.resume_budget_paused_task(tid, expected_panic_hold_id=fresh)
+    assert answer["ok"] and answer.get("released_hold", "") == door, answer
+    assert held["_budget_pause_resume"]["pause_id"] == second["pause_id"]
+
+
+@pytest.mark.parametrize("door", ["saved_sleep_recovery", "owner_restart_hold", "panic_hold"])
+def test_spent_panic_cannot_select_a_later_sleep_before_its_first_grant(tmp_path, monkeypatch, door):
+    """A source read can fail after Resume discovers the newer pause. Retry must still answer its own stop."""
+    from ouroboros import artifacts
+    from ouroboros.control_actor import owner_door
+    from ouroboros.work_stop import panic_hold_id
+
+    queue, _, workers, ctx, limit, spent = _resume_after_panic(tmp_path, monkeypatch)
+    tid = ctx.task_id
+    pause_id = _sleep_again_before_snapshot(tmp_path, workers, ctx, limit, monkeypatch)
+    second = budget_pause.budget_pause_row(tmp_path, tid)
+    assert second["pause_id"] == pause_id and "grant" not in second
+
+    held = _restore_with_failed_read(queue, workers, monkeypatch)
     assert panic_hold_id(held) == spent
     assert restart_retention.retained_pending(held, sleep_hold_reason=door)
     fresh = panic_hold_id(held) if door == "panic_hold" else ""
@@ -294,7 +375,8 @@ def test_spent_panic_cannot_select_a_later_sleep_before_its_first_grant(tmp_path
 
     with owner_door("api_task_resume"):
         if door == "saved_sleep_recovery":
-            for unknown in (None, {}, {**second, "grant": None}, {**second, "pause_generation": 1}):
+            for unknown in (None, {}, {**second, "grant": None}, {**second, "pause_generation": 1},
+                            {**second, "task_attempt": 2}, {**second, "source_ref": None}):
                 with monkeypatch.context() as failure:
                     failure.setattr(budget_pause, "budget_pause_row", lambda *_: unknown)
                     refused = queue.resume_budget_paused_task(tid, expected_panic_hold_id=spent)
