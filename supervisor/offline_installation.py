@@ -302,8 +302,8 @@ def bind(args, source: Path) -> None:
         raise ValueError("The launcher names another checkout.")
     _validate_paths(args, source)
     os.environ.update({"OUROBOROS_" + var: str(getattr(args, key)) for key, var in _PATHS.items()})
-    _select_local_git(args, source)
     _check_binding(args)
+    _select_local_git(args, source)
 
 
 def _check_binding(args) -> None:

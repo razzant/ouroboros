@@ -407,6 +407,29 @@ def test_expanded_dialogue_keeps_its_identity_across_writes_and_journal_changes(
     assert steps["threads"][name]["chat"]["rows"] == 1
     _save(c.receipt, c.record)
     tx = _finish(c, c.future, c.record)
+    # A Windows writer and the offline reader can use different CPython releases.
+    from types import SimpleNamespace
+
+    with monkeypatch.context() as patch:
+        original = handoff.offline._regular
+        stat = database.stat()
+        values = {k: getattr(stat, k) for k in ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")}
+        values["st_dev"] = 0x12345678
+        observed = SimpleNamespace(name="nt", path=handoff.os.path, fstat=lambda fd: SimpleNamespace(**values))
+        patch.setattr(handoff, "os", observed)
+        patch.setattr(handoff.offline, "_regular", lambda path: SimpleNamespace(**values) if path == database else original(path))
+        old, _ = handoff._expanded_dialogue(database, publishing=True)
+        values["st_birthtime_ns"] = values["st_ctime_ns"]
+        values["st_dev"] |= 0xABCD << 32
+        assert handoff._expanded_dialogue(database, publishing=False)[0] == old
+        values["st_dev"] ^= 1
+        assert handoff._expanded_dialogue(database, publishing=False)[0] != old
+        values["st_dev"] ^= 1
+        values["st_birthtime_ns"] += 1
+        assert handoff._expanded_dialogue(database, publishing=False)[0] != old
+        observed.fstat = lambda fd: SimpleNamespace(st_dev=0x12345678, st_ino=values["st_ino"])
+        with pytest.raises(ValueError, match="was replaced"):
+            handoff._expanded_dialogue(database, publishing=False)
     size = database.stat().st_size
     dialogue_store.append(root, "chat", {"chat_id": 1, "text": "later" * 65536}, emit_live=False)
     close_store()

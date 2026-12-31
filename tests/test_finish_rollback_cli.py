@@ -194,7 +194,7 @@ def test_finish_rollback_without_settings_in_a_fresh_interpreter(tmp_path):
          evolution_mode_enabled=False, evolution_owner_stopped=True, bg_consciousness_enabled=False,
          bg_consciousness_stop_source="panic", managed_update_attempt=link)
     (state / "state.last_good.json").write_bytes((state / "state.json").read_bytes())
-    (state / "panic_stop.flag").write_bytes(b"held\n")
+    (state / "panic_stop.flag").write_bytes(b"panic\n")
     marker = repo / ".git/ouroboros-update-tx.json"
     binding = dict(profile=str(profile), repo=str(repo), install_id="c" * 32,
                    initialization_id=generation, attempt_id=attempt)
@@ -269,5 +269,6 @@ def test_finish_rollback_without_settings_in_a_fresh_interpreter(tmp_path):
     proof = json.loads((folder / "observation.json").read_bytes())
     assert proof["observation"] == decision and proof["preview_sha256"] == token
     assert proof["stage"] == "before_marker_removal"
+    assert (state / "panic_stop.flag").read_bytes() == b"panic\n"
     assert base in (folder / "README.txt").read_text(encoding="utf-8")
     cli("refused", *apply)

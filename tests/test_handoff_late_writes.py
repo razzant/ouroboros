@@ -822,6 +822,9 @@ def test_first_binding_after_no_export_needs_the_writer_header_and_a_real_append
     tx = _land(c)
     assert "prefixes" not in tx["rollback_handoff"]
     _verify(c, tx)
+    _, watermark = usage_journal.legacy_candidates(([], {}, {}), set())
+    profiles._save(c.root / usage_journal.IMPORT_REL, watermark)
+    _verify(c, tx)
     profiles._save(c.bindings, {"bindings": {}})
     _verify(c, tx, refused=True)
     profiles._save(c.bindings, doc)
@@ -862,3 +865,42 @@ def test_bind_can_stamp_a_kept_file_without_replacing_its_header(exported, monke
         _verify(c, tx)
     profiles._save(c.bindings, dict(doc, retained="changed"))
     _verify(c, tx, refused=True)
+
+
+@pytest.mark.parametrize("platform,first,second", [
+    ("nt", 0x12345678, 0xABCD12345678), ("nt", 0xABCD12345678, 0x12345678),
+    ("posix", 0x12345678, 0xABCD12345678),
+])
+def test_persisted_volume_serials_on_retired_and_frozen_stores(exported, monkeypatch, platform, first, second):
+    """The offline reader may use another CPython than the one that prepared the handoff."""
+    from types import SimpleNamespace
+
+    c = exported
+    dialogue = c.root / launch_roots.DIALOGUE_STORE_REL
+    dialogue.write_bytes(b"dialogue")
+    steps, root = c.record["steps"], str(c.root)
+    steps["threads"][root] = {k: {"rows": 0} for k in dialogue_store.STREAMS}
+    steps["dialogue"][root] = {k: {"rows": 0, "from": 0, "to": 0} for k in dialogue_store.STREAMS}
+    steps["dispatch_notices"] = {"rows": 0, "from": 0, "to": 0}
+    _, usage = _export_usage(c, _payments("a"), {"completed": True})
+    devices = dict.fromkeys((c.retired, usage, dialogue), first)
+    original = handoff.offline._regular
+
+    def regular(path):
+        info = original(path)
+        if path not in devices:
+            return info
+        return SimpleNamespace(st_dev=devices[path], st_ino=info.st_ino, st_size=info.st_size,
+                               st_mtime_ns=info.st_mtime_ns, st_ctime_ns=info.st_ctime_ns)
+
+    monkeypatch.setattr(handoff, "os", SimpleNamespace(**{**vars(handoff.os), "name": platform}))
+    monkeypatch.setattr(handoff.offline, "_regular", regular)
+    tx = _land(c)
+    _verify(c, tx)
+    for path in devices:
+        devices[path] = second
+        _verify(c, tx, refused=platform == "posix")
+        devices[path] = second ^ 1
+        _verify(c, tx, refused=True)
+        devices[path] = first
+    _verify(c, tx)

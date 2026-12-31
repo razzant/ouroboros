@@ -101,7 +101,7 @@ def case(tmp_path, monkeypatch, capsys):
     c.receipt = root / "state/switch_receipt.json"
     c.receipt.write_bytes(b'{"preserve":true}')
     c.panic = root / "state/panic_stop.flag"
-    c.panic.write_bytes(b"held")
+    c.panic.write_bytes(b"panic")
     (root / "state/install.json").write_text(json.dumps({"id": "1" * 32, "root": str(root)}))
     for name in ("state.initialized.json", "state.json"):
         (root / "state" / name).write_text(json.dumps({"phase": "complete", "initialization_id": "2" * 32}))
@@ -194,8 +194,16 @@ def test_preview_and_locked_completion_preserve_exact_original(case):
     text = (folder / "README.txt").read_text()
     assert STASH in text and "refs/rescue/later" in text and "before_marker_removal" == proof["stage"]
     assert b"private-settings-value" not in b"".join(_files(folder).values())
-    assert c.receipt.read_bytes() == b'{"preserve":true}' and c.panic.read_bytes() == b"held"
+    assert c.receipt.read_bytes() == b'{"preserve":true}' and c.panic.read_bytes() == b"panic"
     assert c.run("--apply", token)["status"] == "refused"
+
+
+def test_managed_deployment_refuses_before_even_the_git_version_probe(case, monkeypatch):
+    monkeypatch.setattr(deployment_policy, "body_replacement_refusal", lambda: "managed by deployment")
+    monkeypatch.setattr(git_ops, "_run_git_process_bounded", _never)
+    report = case.run()
+    assert report["status"] == "refused" and report["message"] == "managed by deployment"
+    assert case.marker.read_bytes() == case.raw
 
 
 def test_checkout_ignores_personal_ignore_file_and_preserves_literal_names(case):

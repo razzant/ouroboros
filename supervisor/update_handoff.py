@@ -489,6 +489,12 @@ def _profile(root, paths, tx, source=None, *, observing=False):
     return profile, previous
 
 
+def _store_stamp(identity):
+    """Only persisted proofs cross interpreters. Windows CPython before 3.12
+    reported the low 32 bits of the volume serial. Keep local checks exact."""
+    return (identity[0] & 0xFFFFFFFF, *identity[1:]) if os.name == "nt" else identity
+
+
 def _existing_stores(root, previous, current, tx, profile):
     """No databases, or the original facts and usage pair. Never open SQLite under another owner's locks."""
     base = tx["pre_update_sha"]
@@ -508,7 +514,7 @@ def _existing_stores(root, previous, current, tx, profile):
     _require((previous or paths[-1] not in files and marks.get("observed_state_sha", base) == base)
              and (current == base or paths[-1] in files), "Cannot date the two original stores.")
     profile["dialogue_absent_at_boot"] = True
-    profile["store_identity_sha256"] = _digest([generation, [files[path] for path in paths[:2]]])
+    profile["store_identity_sha256"] = _digest([generation, [_store_stamp(files[path]) for path in paths[:2]]])
 
 
 def _return_readers(root, repo, target, observation, *, inline):
@@ -851,7 +857,7 @@ def _retired(path, name):
              "Invalid retired store address.")
     info = offline._regular(path.with_name(name))  # metadata only, never open a database
     _require(info.st_size > 0, "The retired store is empty.")
-    return utils.file_identity(info)
+    return _store_stamp(utils.file_identity(info))
 
 
 def _facts(root, step, retired):
@@ -1372,8 +1378,9 @@ def _expanded_dialogue(path, *, publishing):
         if offline.present(sidecar):
             sibling = offline._regular(sidecar)
             _require(suffix != "-wal" or wal or not sibling.st_size, "The dialogue store was not handed off.")
-    born = getattr(info, "st_birthtime_ns", getattr(info, "st_birthtime", None))
-    return (info.st_dev, info.st_ino, born, page), info.st_size
+    # The proof can outlive the interpreter. Windows exposed creation as ctime before 3.12.
+    born = utils.change_stamp_ns(info, windows=True) if os.name == "nt" else getattr(info, "st_birthtime", None)
+    return _store_stamp((info.st_dev, info.st_ino, born, page)), info.st_size
 
 
 def _steps(root, receipt, readers, wake, kind, *, proof, require_root_dialogue=False):
@@ -1405,7 +1412,7 @@ def _steps(root, receipt, readers, wake, kind, *, proof, require_root_dialogue=F
         for drive, name in drives.items():
             path = drive / launch_roots.DIALOGUE_STORE_REL
             if needs["dialogue"]:
-                dialogue[name] = utils.file_identity(offline._regular(path))  # frozen behind the JSONL export
+                dialogue[name] = _store_stamp(utils.file_identity(offline._regular(path)))  # frozen behind JSONL
             else:
                 identity, size = _expanded_dialogue(path, publishing=proof is None)
                 floor = size if proof is None else prior["live_dialogue"][name]
@@ -1441,7 +1448,7 @@ def _steps(root, receipt, readers, wake, kind, *, proof, require_root_dialogue=F
         marker = prior.get("usage_marker") if prior is not None else None
         money, had_marker, watermark = _money(root, steps["money"], had_marker=marker, verifying=proof is not None)
         # An old reader can finish its first import. Only a pre-existing watermark must match.
-        if watermark is not None and (proof is None or "usage_import" in prior):
+        if watermark is not None and (proof is None or "usage_import" in (prior or {})):
             prefixes["usage_import"] = watermark
         # An absent journal and absent marker need no prefix entry.
         if money is not None or had_marker:
