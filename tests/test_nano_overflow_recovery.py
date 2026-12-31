@@ -403,17 +403,22 @@ WORDS = "Use last week's numbers for the west region"
 
 
 @pytest.fixture
-def long_work(work, monkeypatch):
+def long_work(work, monkeypatch, tmp_path):
     """``begin(window)`` starts the task on a primary of ``window`` tokens that hold the reply too, nothing read yet, in the
     mode its start chose or in ``mode``, as a work restored in it; ``readings(n)`` are ``n`` turns that each read one more
     file, a range each (a read I chose) unless ``chosen=False``; ``live(turn, *replies)`` runs the loop on a provider that
     answers with ``replies`` in order, asking ``turn(size, kwargs)`` first about every request: it may refuse one, which
     spends no reply. The work has lived when every reply was given. ``lines`` are the host's lines to my human."""
-    from ouroboros import config, context, context_fit
+    from ouroboros import capability_evidence as ce, config, context, context_fit
     from ouroboros.context_measurement import estimate_context_prompt_tokens
     from supervisor import terminal_delivery
 
     monkeypatch.setenv("OUROBOROS_MAX_ROUNDS", "40")
+    # The work's window store is its own: the one store at the host data dir (``canonical_evidence_root``) belongs to
+    # no work, and every test of a process shares it. A refusal's window observation (``context_window.record_refusal``)
+    # written under this route's scope would reach the next work on the route as a window already learned from a refusal
+    # (#6684): the case below passed only after its sibling, whose numberless refusal left that observation behind.
+    monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path / "evidence")
     routed, work.lines = context._context_fit_route, []
     monkeypatch.setattr(terminal_delivery, "enqueue_terminal_delivery_outcome",
                         lambda _root, event, event_queue=None: work.lines.append(event["text"]) or "queued")
@@ -653,10 +658,13 @@ def test_a_round_goes_by_the_providers_word_once_it_was_asked_and_until_nothing_
 
 @pytest.mark.parametrize("stated", [False, True], ids=["without-a-number", "one-token-under-each-request"])
 def test_a_provider_that_refuses_everything_gets_a_request_a_reading_at_most_and_none_is_left_whole(long_work, stated):
-    """What bounds a round: the reads open only on a refusal nobody answered yet, and each retry is smaller by one of them
-    at least. Without a number the shown ones go at once and then the one that just came; a provider that names a limit one
-    token under each request gets them one by one. Then nothing can yield any more, nothing more goes out, and the round ends
-    with its refusal."""
+    """What bounds a round: the reads open only on a refusal nobody answered yet, and once the round's own passes have
+    spent what they may shed, each retry is smaller by one of them at least. Without a number the shown ones go at once
+    and then the one that just came. A provider that names a limit one token under each request also pays the passes'
+    own smaller requests — the host's rows, then the books — each still carrying every reading, before the reads open
+    one by one; a real provider answers the first of those, the request already under the limit it stated. Then nothing
+    can yield any more, nothing more goes out, and the round ends with its refusal. Each case answers its provider from
+    an empty window store of its own (#6684): a sibling's refusal window must not reach this one."""
     from ouroboros.context_measurement import estimate_context_prompt_tokens
 
     refused, answered = [], []
@@ -672,7 +680,7 @@ def test_a_provider_that_refuses_everything_gets_a_request_a_reading_at_most_and
                                                                 reasoning_effort="medium")
     with pytest.raises(AssertionError, match="the work ended with 1 replies"):
         work.live(turn, *work.readings(5, size=17_000), loop_world.DONE)
-    assert refused[0] == [0, 1, 2, 3, 4] and refused[-1] == [] and len(refused) <= 5 + 2
+    assert refused[0] == [0, 1, 2, 3, 4] and refused[-1] == [] and len(refused) <= 5 + 3
     assert stated or refused[-2] == [4]
 
 
