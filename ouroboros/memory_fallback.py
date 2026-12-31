@@ -54,6 +54,7 @@ from ouroboros.memory_coverage import open_words, owner_words, whose
 from ouroboros.memory_floor import crowded_by_memory
 from ouroboros.memory_inventory import VIEW_TRACE_KEY, OpenSegment, ShortageFact, shortage_from_trace
 from ouroboros.memory_view_account import kept_quotes
+from ouroboros.recorded_text import display_text
 from ouroboros.utils import extract_trailing_json_object, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -702,8 +703,8 @@ def _part_input(root: pathlib.Path, store: ChronicleStore, unit: FallbackUnit, b
                       + (f" — {moved}: keep its stated author and meaning" if moved else
                          " — prior helper account, retain its attributed meaning" if author.get("kind") == "legacy_helper" else "")
                       + "\n" + _indented(member.get("current_text"))
-                      + "".join(f"\nquote ({q.get('speaker')}, {q.get('address')}): {q.get('text')}"
-                                + (f"\n(said to {q['answered']})" if q.get("answered") else "")
+                      + "".join(f"\nquote ({q.get('speaker')}, {q.get('address')}): {display_text(q['text'])}"
+                                + (f"\n(said to {display_text(q['answered'])})" if q.get("answered") else "")
                                 for q in quoted[member["id"]]))
         rendered[member["id"]] = blocks[-1]
 

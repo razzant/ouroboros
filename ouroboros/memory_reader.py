@@ -53,6 +53,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from ouroboros.chronicle_store import AUTHOR_KINDS, KINDS, ChronicleStore, draft_signer, is_late_review_mark
 from ouroboros.contracts.plugin_api import MemoryReadError
+from ouroboros.recorded_text import recorded_json, sha256_recorded
 
 CONTRACT = "ouroboros.memory/1"
 DEFAULT_LIMIT, MAX_LIMIT = 50, 500
@@ -182,7 +183,7 @@ def _bound_start(params: Mapping[str, Any], bound: str, code: str, message: str,
 
 def _fingerprint(value: Any) -> str:
     """What binds a cursor over a derived list: the digest of the whole list as read, not a summary of it."""
-    return hashlib.sha256(_field_text(value)[0].encode()).hexdigest()[:32]
+    return sha256_recorded(_field_text(value)[0])[:32]
 
 
 # --- addresses -------------------------------------------------------------------------------------
@@ -317,7 +318,7 @@ def _field_text(value: Any) -> Tuple[str, str]:
     """``(text, representation)`` of one stored value: a string as itself, anything else as its JSON."""
     if isinstance(value, str):
         return value, "text"
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str), "json"
+    return recorded_json(value, separators=(",", ":"), default=str), "json"
 
 
 def _period_projection(span: Any, address: Mapping[str, Any], budget: List[int], *, stated: bool = False) -> Any:
@@ -831,7 +832,7 @@ def _bound(revision: Optional[str], current: str) -> None:
 def _field_document(value: Any, field: Any, revision: Optional[str], context: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
     """One stored value read whole by ranges: a string as text, anything else as JSON; revision = sha256 of that text."""
     text, form = _field_text(_field_value(value, field))
-    current = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    current = sha256_recorded(text)
     _bound(revision, current)
     return text, {**context, "revision": current, "current_revision": current, "field": field, "representation": form}
 

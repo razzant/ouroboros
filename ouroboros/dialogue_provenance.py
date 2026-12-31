@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from collections import Counter
 from collections.abc import Mapping
 from pathlib import Path
@@ -10,6 +9,7 @@ from typing import Any, Callable, Collection, Iterable, List, Literal, Tuple
 
 from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID, WEB_UI_CHAT_ID
 from ouroboros.host_notice import mind_text as notice_text, project_notice_skill, project_notice_words, standalone_host_row
+from ouroboros.recorded_text import display_text, has_surrogate, recorded_json
 from ouroboros.utils import one_line
 
 # A recorded author who is not my human (#3873), written only by ``recorded_author``, the host's one constructor:
@@ -70,13 +70,13 @@ def admission_note(record: Any) -> dict:
             "origin": dict(_mapping(note.get("origin")))} if author else {}
 
 
-def _note_facts(origin: Any, tied: Any) -> list[str]:
+def _note_facts(origin: Any, tied: Any, *, dumps=recorded_json) -> list[str]:
     """What stands beside a received note's words, as data: the return address its sender declared, and the open
     Projects that tied for its folder, which is why the host kept it in Main."""
     claim = {str(key): value for key, value in sorted(_mapping(origin).items()) if isinstance(value, str) and value}
     projects = ", ".join(f"{_text(row.get('name'))} ({_text(row.get('project_id'))})"
                          for row in tied or () if isinstance(row, Mapping))
-    address = f"return address the sender declared, not verified: {json.dumps(claim, ensure_ascii=False)}"
+    address = f"return address the sender declared, not verified: {dumps(claim)}"
     kept = f"it landed in Main because these open Projects tie for its folder: {projects}"
     return [*([address] if claim else []), *([kept] if projects else [])]
 
@@ -581,15 +581,15 @@ def program_source(row: Any) -> str:
     return "place_machine" if isinstance(row, Mapping) and place_machine_actor(row) else ""
 
 
-def program_speaker(label: str) -> str:
+def program_speaker(label: str, *, dumps=recorded_json) -> str:
     """Sign the program separately and render the connector's label as single-line data, not a host instruction."""
-    return f'Program {json.dumps(" ".join(label.split()), ensure_ascii=False)}' if label.strip() else "Unnamed program"
+    return f'Program {dumps(" ".join(label.split()))}' if label.strip() else "Unnamed program"
 
 
-def dialogue_speaker(entry: Mapping[str, Any]) -> str:
+def dialogue_speaker(entry: Mapping[str, Any], *, dumps=recorded_json) -> str:
     name = recorded_speaker_name(entry)
     if place_machine_actor(entry):
-        return program_speaker(name)
+        return program_speaker(name, dumps=dumps)
     return name or (
         "author not recorded" if row_provenance(entry) == "place" else "User")  # "User" is my human's own door
 
@@ -673,7 +673,7 @@ def reaction_target_excerpt(target: Mapping[str, Any]) -> str:
     return _text(_mapping(target.get("excerpt")).get("text"))
 
 
-def _reaction_target(fact: Mapping[str, Any], lead: str = "on", *, excerpt: bool = True) -> str:
+def _reaction_target(fact: Mapping[str, Any], lead: str = "on", *, excerpt: bool = True, dumps) -> str:
     """Name the target; ``is_self`` means the connected account's message, not the owner's.
     With ``excerpt=False``, only mark that the excerpt exists. The reaction row's address
     reads it even if the target row is absent."""
@@ -685,13 +685,13 @@ def _reaction_target(fact: Mapping[str, Any], lead: str = "on", *, excerpt: bool
     if name and author.get("is_self") is not True:
         words += f" from {name}"
     if text := reaction_target_excerpt(target):
-        words += (f": {json.dumps(text, ensure_ascii=False)} "
+        words += (f": {dumps(text)} "
                   f"({'excerpt, truncated' if quoted.get('truncated') is True else 'excerpt'})" if excerpt
                   else " (excerpt by address)")
     return words + ("; its conversation is not resolved" if target.get("resolution") == "unresolved" else "")
 
 
-def reaction_words(fact: Mapping[str, Any], *, excerpt: bool = True) -> str:
+def reaction_words(fact: Mapping[str, Any], *, excerpt: bool = True, dumps=recorded_json) -> str:
     """Render one arriving reaction (a provider delta or an actor snapshot).
     Its values do not give the message's or actor's whole state. Absence implies nothing;
     a gesture proves neither agreement nor reading. ``excerpt`` goes to ``_reaction_target``."""
@@ -702,16 +702,16 @@ def reaction_words(fact: Mapping[str, Any], *, excerpt: bool = True) -> str:
         said = f"counts observed: {listed}" if listed else "no counts reported"
     else:
         said = {"add": f"added {new}", "remove": f"removed {old}", "replace": f"changed {old} to {new}"}.get(str(change), "")
-    return f"{said} {_reaction_target(fact, excerpt=excerpt)}"
+    return f"{said} {_reaction_target(fact, excerpt=excerpt, dumps=dumps)}"
 
 
-def reaction_action_words(action: Mapping[str, Any], state: str = "") -> str:
+def reaction_action_words(action: Mapping[str, Any], state: str = "", *, dumps=recorded_json) -> str:
     """My own reaction receipt as words: an operation with its provider outcome, never speech. It reads as
     done only when its ``state`` (the receipt's delivery state) and ``effect`` both say so; an unknown earlier
     value stays unsaid. Its ``target`` is the address the request named, never proof of which message the
     provider changed."""
     old, new = _reaction_values(action.get("old")), _reaction_values(action.get("new"))
-    target, effect = _reaction_target(action, "requested on"), action.get("effect")
+    target, effect = _reaction_target(action, "requested on", dumps=dumps), action.get("effect")
     said = {"add": f"added reaction {new}", "remove": f"removed reaction {old}",
             "set": f"set reaction {new}" if new else "cleared reactions"}.get(str(action.get("operation")), "unknown reaction operation")
     said = f"{said}, {target}"
@@ -728,7 +728,7 @@ def reaction_action_words(action: Mapping[str, Any], state: str = "") -> str:
     return f"{said} (accepted by the provider)" if state == "accepted" else said
 
 
-def reaction_note(entry: Mapping[str, Any], *, excerpt: bool = True) -> str:
+def reaction_note(entry: Mapping[str, Any], *, excerpt: bool = True, dumps=recorded_json) -> str:
     """Label a typed reaction or receipt, else ``""``; derived on read, never speech.
     ``excerpt=False`` leaves incoming target words by address; my receipts stay whole."""
     transport = _mapping(entry.get("transport"))
@@ -737,8 +737,8 @@ def reaction_note(entry: Mapping[str, Any], *, excerpt: bool = True) -> str:
         return ""
     if entry.get("type") == "presence_delivery":
         state = _text(_mapping(transport.get("delivery")).get("state"))
-        return f"[Reaction action, not speech: {reaction_action_words(fact, state)}]"
-    return f"[Reaction, not speech: {reaction_words(fact, excerpt=excerpt)}]" if entry.get("direction") == "in" else ""
+        return f"[Reaction action, not speech: {reaction_action_words(fact, state, dumps=dumps)}]"
+    return f"[Reaction, not speech: {reaction_words(fact, excerpt=excerpt, dumps=dumps)}]" if entry.get("direction") == "in" else ""
 
 
 def wordless_reaction(row: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -748,23 +748,24 @@ def wordless_reaction(row: Mapping[str, Any]) -> Mapping[str, Any]:
     return {} if words else reaction_fact(_mapping(row.get("transport")).get("message"))
 
 
-def _with_reaction(entry: Mapping[str, Any], text: str, *, excerpt: bool = True) -> str:
+def _with_reaction(entry: Mapping[str, Any], text: str, *, excerpt: bool = True, dumps=recorded_json) -> str:
     """A reaction fact follows any speech and never stands in for it.
     With ``excerpt=False``, only a reaction without words of its own leaves its excerpt by address."""
-    note = reaction_note(entry, excerpt=excerpt or bool(text))
+    note = reaction_note(entry, excerpt=excerpt or bool(text), dumps=dumps)
     return (f"{text}\n{note}" if text else note) if note else text
 
 
 def dialogue_text(entry: Mapping[str, Any], *, model_reply: bool = False, reaction_excerpt: bool = True,
-                  parent_reader: str = "", place_body: str | None = None, root: Any = None) -> str:
+                  parent_reader: str = "", place_body: str | None = None, root: Any = None,
+                  dumps: Callable[..., str] = recorded_json) -> str:
     """Keep speech distinct from observed delivery and reaction facts.
 
-    Task summaries without text use ``_host_facts_text`` in history, search and memory.
+    All embedded JSON uses ``dumps``: search keeps raw code points, display escapes lone halves.
     A notice's next step and raw details follow its phrase (``host_notice``).
     A wake may pass a shorter proved place body or reply-parent view; metadata and the exact
     address still use the original entry. ``reaction_excerpt`` goes to ``_with_reaction``."""
     if entry.get("type") == "task_summary" and not _text(entry.get("text")):
-        return _host_facts_text(entry)
+        return _host_facts_text(entry, dumps=dumps)
     from ouroboros.answer_facts import card_answer_row  # D15->D09 is lazy-only
     from ouroboros.chat_uploads import attachment_ref_delivery_block
     from ouroboros.presence_message_facts import place_row_notes
@@ -773,32 +774,30 @@ def dialogue_text(entry: Mapping[str, Any], *, model_reply: bool = False, reacti
     delivery = attachment_ref_delivery_block(entry.get("attachments")) if entry.get("source") == "skill:telegram" else ""
     if declared_author(entry) or project_notice_skill(entry):
         content = "\n".join((agent_note_text(entry), *(f"[{fact}]" for fact in _note_facts(
-            entry.get("agent_note_origin"), _mapping(entry.get("agent_note_routing")).get("candidates")))))
+            entry.get("agent_note_origin"), _mapping(entry.get("agent_note_routing")).get("candidates"), dumps=dumps))))
     else:
         content = (place_body if place_body is not None else
                    "" if delivery and entry.get("text_placeholder") else str(entry.get("text", "")))
-    text = _with_reaction(entry, content, excerpt=reaction_excerpt) + notice_text(entry)
+    text = _with_reaction(entry, content, excerpt=reaction_excerpt, dumps=dumps) + notice_text(entry)
     if delivery:
         text = "\n\n".join(part for part in (text, delivery) if part)
-    transport = _mapping(entry.get("transport"))
-    message = _mapping(transport.get("message"))
+    message = _mapping(_mapping(entry.get("transport")).get("message"))
     if entry.get("type") == "presence_delivery" and message:
-        text += "\n[Delivery details: " + json.dumps(dict(message), ensure_ascii=False, sort_keys=True) + "]"
-    elif facts := "\n\n".join(filter(None, (place_row_notes(entry), place_message_facts(entry, parent_reader=parent_reader)))):
+        text += "\n[Delivery details: " + dumps(dict(message), sort_keys=True) + "]"
+    elif facts := "\n\n".join(filter(None, (place_row_notes(entry), place_message_facts(entry, parent_reader=parent_reader, dumps=dumps)))):
         text += ("\n\n" if text else "") + facts
     evidence = entry.get("late_evidence")  # an old task-acceptance late-settlement row; nothing writes one now
     if entry.get("type") == "acceptance_late_settlement" and isinstance(evidence, Mapping):
-        text += "\n[Late review evidence: " + json.dumps(dict(evidence), ensure_ascii=False, sort_keys=True) + "]"
+        text += "\n[Late review evidence: " + dumps(dict(evidence), sort_keys=True) + "]"
     source = entry.get("context_source_ref")
     if entry.get("direction") == "in" and isinstance(source, Mapping):
         locator = {key: value for key, value in source.items() if key not in {"read", "canonical_root"}}
         text += ("\n[Context recorded with this event, not new speech or current provider truth: "
-                 "memory_read(source_ref=" + json.dumps(locator, ensure_ascii=False, sort_keys=True,
-                                                      separators=(",", ":")) + ")]")
-    return text + relation_text(entry, model=model_reply) + private_contact_text(entry)
+                 "memory_read(source_ref=" + dumps(locator, sort_keys=True, separators=(",", ":")) + ")]")
+    return text + relation_text(entry, model=model_reply, dumps=dumps) + private_contact_text(entry, dumps=dumps)
 
 
-def place_message_facts(entry: Mapping[str, Any], *, parent_reader: str = "") -> str:
+def place_message_facts(entry: Mapping[str, Any], *, parent_reader: str = "", dumps=recorded_json) -> str:
     """Show the connector's facts beside an inbound row's words, a place's or Main's, otherwise ``""``.
     Call utterances keep their opening's facts (``presence_call.call_utterance``).
     A cut names the whole recorded context (``chat_chain.context_address``).
@@ -816,9 +815,8 @@ def place_message_facts(entry: Mapping[str, Any], *, parent_reader: str = "") ->
         from ouroboros.chat_chain import context_address
 
         address = context_address(entry if isinstance(entry, dict) else dict(entry))  # a projection keeps its body
-        source = "memory_read(source_ref=" + json.dumps(address, ensure_ascii=False, sort_keys=True,
-                                                        separators=(",", ":")) + ")"
-    return connector_facts(message, text=str(entry.get("text") or ""), sender=dialogue_speaker(entry), source=source,
+        source = "memory_read(source_ref=" + dumps(address, sort_keys=True, separators=(",", ":")) + ")"
+    return connector_facts(message, text=str(entry.get("text") or ""), sender=dialogue_speaker(entry, dumps=dumps), source=source,
                            parent_reader=parent_reader)
 
 
@@ -832,7 +830,7 @@ def private_contact(row: Mapping[str, Any]) -> Mapping[str, Any]:
     return _mapping(row.get("presence_contact") or _mapping(row.get("quiz")).get("presence_contact"))
 
 
-def private_contact_text(row: Mapping[str, Any]) -> str:
+def private_contact_text(row: Mapping[str, Any], *, dumps: Callable[..., str] = recorded_json) -> str:
     """The audience and exact source of a private contact row, as a labelled line after its words: it went
     to the owner alone and was never said in the conversation that occasioned it, whose words stay external
     context. The owner's own answer keeps their authority; the source conversation never gains any. Its
@@ -841,7 +839,7 @@ def private_contact_text(row: Mapping[str, Any]) -> str:
     contact = private_contact(row)
     if not contact:
         return ""
-    quoted = {key: json.dumps(str(contact[key]), ensure_ascii=False) for key in (
+    quoted = {key: dumps(str(contact[key])) for key in (
         "label", "conversation_id", "provider", "source_event_id", "thread_id", "url") if _text(contact.get(key))}
     facts = "; ".join(f"{key} {value}" for key, value in quoted.items() if key != "label")
     label = quoted.get("label", "its source conversation")
@@ -858,7 +856,7 @@ def relay_quotes(entry: Mapping[str, Any]) -> List[Mapping[str, Any]]:
     return [_mapping(quote) for quote in quotes if _text(_mapping(quote).get("text"))]
 
 
-def excerpt_citation(ref: Mapping[str, Any]) -> str:
+def excerpt_citation(ref: Mapping[str, Any], *, dumps=recorded_json) -> str:
     """Label the sender's complete citation independently of source speech and newly typed words."""
     excerpt = _mapping(ref.get("excerpt"))
     at = excerpt.get("start_utf16", "")  # None: a chat gave the passage, and where it stands is not known
@@ -867,7 +865,7 @@ def excerpt_citation(ref: Mapping[str, Any]) -> str:
     author = ref.get("author") or ref.get("author_label") or "author not recorded"
     return (f"[Sender-selected passage of {author} at {ref['address']}; client-reported rendered text, "
             f"UTF-16 offset {'unknown' if at is None else at}, citation only] "
-            + json.dumps(excerpt["text"], ensure_ascii=False))
+            + dumps(excerpt["text"]))
 
 
 def program_reply_locator(ref: Mapping[str, Any]) -> str:
@@ -900,7 +898,7 @@ def program_reply_text(target: Mapping[str, Any], *, root: Any = None,
                 or accepted.get("row_sha256") != row_address(row)["row_sha256"]):
             return missing
         # Programs' literal bubbles preserve text except the browser's newline normalization.
-        body = agent_note_text(row).replace("\r\n", "\n").replace("\r", "\n").encode("utf-16-le")
+        body = agent_note_text(row).replace("\r\n", "\n").replace("\r", "\n").encode("utf-16-le", "surrogatepass")
         text, offset = selection.get("text"), selection.get("start_utf16")
         if isinstance(text, str) and text.strip() and type(offset) is int and 0 <= offset <= len(body) // 2:
             picked = text.encode("utf-16-le")
@@ -911,7 +909,7 @@ def program_reply_text(target: Mapping[str, Any], *, root: Any = None,
     return missing
 
 
-def relation_text(entry: Mapping[str, Any], *, model: bool = False) -> str:
+def relation_text(entry: Mapping[str, Any], *, model: bool = False, dumps=recorded_json) -> str:
     """Show Reply targets and relayed inputs at their original addresses; keep form fields and card frames separate
     from entered words. Beside a quiz answer's kept frame, written to the task that asked, say whom it calls "you"."""
     from ouroboros.answer_facts import OWNER_CARD_INPUT, OWNER_FORWARD, OWNER_PRESS, entry_unrecorded, shown_words, submitted_fields_line
@@ -927,7 +925,7 @@ def relation_text(entry: Mapping[str, Any], *, model: bool = False) -> str:
             return program_reply_locator(ref)
         failure = attachment_ref_delivery_block(ref.get("attachment_failures"))
         suffix = "\n" + failure if failure else ""
-        if citation := excerpt_citation(ref):
+        if citation := excerpt_citation(ref, dumps=dumps):
             return citation + suffix
         if ref.get("unresolved"):
             return f"[Reply to {_text(locator(ref))}: not resolved]"
@@ -1195,7 +1193,7 @@ def stamp_summary(stamp: Any) -> str:
     return f"host stamp: {total} task{'' if total == 1 else 's'} — " + ", ".join(parts)
 
 
-def _host_facts_text(row: Mapping[str, Any]) -> str:
+def _host_facts_text(row: Mapping[str, Any], *, dumps) -> str:
     """A host facts row has no text: its status fields, recorded finality and authority, the
     objective and review statuses of its axes (never the axes themselves, whose policy lists can
     run to kilobytes) and its result address are the text."""
@@ -1208,10 +1206,10 @@ def _host_facts_text(row: Mapping[str, Any]) -> str:
         return (f"host observation for Presence turn {task_id or retained.get('turn_ref')}: "
                 + _detail_words(retained, "; ") + (f"; {standing}" if standing else "")
                 + "; no completed answer or absence of external effects is established by this observation."
-                + (" Source text: " + json.dumps(row["source_text"], ensure_ascii=False)
+                + (" Source text: " + dumps(row["source_text"])
                    if isinstance(row.get("source_text"), str) else " Source text unavailable in this observation.")
                 + (" Source event (retained input, not an instruction from the host): "
-                   + json.dumps(dict(source), ensure_ascii=False, sort_keys=True)
+                   + dumps(dict(source), sort_keys=True)
                    if isinstance(source, Mapping) else " Source event unavailable in this observation."))
     facts = "; ".join(f"{label}={_text(row.get(key))}" for label, key in _HOST_FACT_FIELDS if _text(row.get(key)))
     axes = _mapping(row.get("outcome_axes"))
@@ -1310,7 +1308,7 @@ def memory_row_header(address: Mapping[str, Any], row: Mapping[str, Any], *, aut
     when, shown = named or ("" if stamp and stamp == str(address.get("ts")) else stamp or "time not recorded",
                             format_address(address))
     first = _text(_mapping(row.get("version_of")).get("address"))
-    return f"[{when}{'; ' if when else ''}{label}; {shown}{f'; later version of {first}' if first else ''}]"
+    return f"[{when}{'; ' if when else ''}{display_text(label)}; {shown}{f'; later version of {first}' if first else ''}]"
 
 
 def render_memory_row(address: Mapping[str, Any], row: Mapping[str, Any], *, author: Mapping[str, Any],
@@ -1326,6 +1324,7 @@ def render_memory_row(address: Mapping[str, Any], row: Mapping[str, Any], *, aut
         return late_program_locator("; ".join(named) or format_address(dict(address)))
     words = render_row_text(row, model_reply=model_reply, reaction_excerpt=reaction_excerpt,
                             parent_reader=parent_reader, place_body=place_body, root=root)
+    words = display_text(words)
     if indent:
         words = words.replace("\n", "\n" + indent)
     return memory_row_header(address, row, author=author, named=named) + " " + words
@@ -1430,7 +1429,7 @@ class RoomLabelResolver:
             if chat_id in self._by_chat:
                 self._ambiguous.add(chat_id)
             else:
-                self._by_chat[chat_id] = " ".join(str(project.get("name") or "").split())
+                self._by_chat[chat_id] = display_text(" ".join(str(project.get("name") or "").split()))
         for chat_id in self._ambiguous:
             self._by_chat.pop(chat_id, None)
 
@@ -1467,7 +1466,7 @@ class RoomLabelResolver:
         """Return an honest display label; no missing value defaults to Main."""
         chat_id, unresolved = self._chat_id(entry)
         if chat_id is None:
-            return f"Unresolved room [chat_id={unresolved}]"
+            return f"Unresolved room [chat_id={display_text(unresolved)}]"
         if chat_id == WEB_UI_CHAT_ID:
             return "Main"
         if chat_id == HIDDEN_CHAT_ID:
@@ -1541,18 +1540,16 @@ class RoomLabelResolver:
         elif not place.conversation_id:  # an account-wide place: the conversation names itself under it
             label = f"{label} · {own}"
         parts = [label, _audience(scalars), f"thread {clean(thread)[:64]}" if thread not in {"", "0"} else ""]
-        return " · ".join(part for part in parts if part) + f" [chat_id={chat_id}]"
+        return display_text(" · ".join(part for part in parts if part)) + f" [chat_id={chat_id}]"
 
 
 def _derives(facts: Mapping[str, Any], chat_id: int) -> bool:
     """Whether a row's transport facts name this exact place room (``presence_runner._stable_numeric_id``)."""
     from ouroboros.presence_bindings import conversation_key
-    from ouroboros.presence_runner import _stable_numeric_id
+    from ouroboros.presence_runner import presence_chat_id
 
-    provider, account, conversation, thread = (
-        facts.get(key) for key in ("provider", "account_id", "conversation_id", "thread_id"))
-    return bool(provider and conversation) and _stable_numeric_id(
-        "presence-conversation", conversation_key(provider, account, conversation, thread)) == chat_id
+    key = conversation_key(*(facts.get(k) for k in ("provider", "account_id", "conversation_id", "thread_id")))
+    return bool(facts.get("provider") and facts.get("conversation_id")) and not has_surrogate(key) and presence_chat_id(key) == chat_id
 
 
 def _audience(scalars: Mapping[str, Any]) -> str:

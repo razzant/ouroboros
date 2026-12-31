@@ -24,6 +24,7 @@ from ouroboros.llm_attempt import _VALID_CACHE_TTLS
 from ouroboros.local_request_pages import paged_rows
 from ouroboros.provider_models import connection_id, normalize_model_identity, parse_model_route
 from ouroboros.reasoning_artifacts import ECHO_OWNER_KEY
+from ouroboros.recorded_text import display_text
 from ouroboros.review_history_view import REVIEW_CONTEXT_INDEX_KEY, REVIEW_HISTORY_MESSAGE_KEY
 from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY
 from ouroboros.usage_accounting import current_physical_attempt_context
@@ -270,7 +271,7 @@ def own_lane_image_marker(lane: str, caption: str = "") -> str:
     llama.cpp lane has no vision handler; the GigaChat lane flattens content to
     text), not evidence about what the model can see.
     """
-    suffix = f" — {caption}" if caption else ""
+    suffix = f" — {display_text(caption)}" if caption else ""
     return f"[image omitted: our {lane} transport lane cannot carry images{suffix}]"
 
 

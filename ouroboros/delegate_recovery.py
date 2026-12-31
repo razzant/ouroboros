@@ -10,7 +10,6 @@ Stop reaches late-bound runs without POSTs.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import os
@@ -33,8 +32,9 @@ from ouroboros.delegate_restart_records import transaction_path as _restart_tran
 from ouroboros.delegate_restart_records import write as _write_restart_transaction
 from ouroboros.installation_stop import confirm_absent
 from ouroboros.platform_layer import IS_WINDOWS
+from ouroboros.recorded_text import recorded_json
 from ouroboros.subagent_work_order import work_order_fingerprint
-from ouroboros.utils import append_jsonl, atomic_write_json, utc_now_iso
+from ouroboros.utils import append_jsonl, atomic_write_json, sha256_text, utc_now_iso
 
 log = logging.getLogger(__name__)
 
@@ -54,10 +54,7 @@ _restart_ack_lock = threading.Lock()  # a reader cannot mistake an in-flight one
 
 
 def _canonical_hash(value: Any) -> str:
-    return hashlib.sha256(
-        json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
-        .encode("utf-8")
-    ).hexdigest()
+    return sha256_text(recorded_json(value, sort_keys=True, separators=(",", ":"), default=str))
 
 
 def authority_fingerprint_from_task(task: Mapping[str, Any]) -> str:

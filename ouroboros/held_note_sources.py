@@ -389,6 +389,7 @@ def render(root: Any, room: int, link: Mapping[str, Any], lower: int, upper: int
     from ouroboros.memory_view_events import route_names
     from ouroboros.memory_view_legacy import INDENT
     from ouroboros.memory_view_rows import row_name
+    from ouroboros.recorded_text import display_text
 
     rows: List[Row] = []
     unproven, lineage = 0, None
@@ -409,7 +410,7 @@ def render(root: Any, room: int, link: Mapping[str, Any], lower: int, upper: int
             line = f"{header} is shown whole {where}" + (
                 f"; {reader(room, text, text)} reads it" if reader else "")
         else:
-            line = header + " " + spoken(row).replace("\n", "\n" + INDENT)
+            line = header + " " + display_text(spoken(row)).replace("\n", "\n" + INDENT)
         rows.append(Row(seq, text, INDENT + line, drawn))
     return rows, unproven
 

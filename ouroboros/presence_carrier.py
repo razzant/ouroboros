@@ -51,6 +51,7 @@ from ouroboros.presence_runner import (
     PresenceTurnLease, PresenceTurnResult, _configured_gate, _task_id, presence_chat_id, presence_event_identity,
     run_presence_turn,
 )
+from ouroboros.recorded_text import display_text
 
 log = logging.getLogger(__name__)
 
@@ -1145,7 +1146,7 @@ class _SavedCarrier:
             ctx._presence_returned = True
             ready = getattr(ctx, "_delivery_candidate", None) if answer_ready else None
             if ready is not None and ready.full_text.strip() and not ready.quiet and not getattr(ctx, "_completion_selected", None):
-                messages.append({"role": "assistant", "content": ready.full_text})
+                messages.append({"role": "assistant", "content": display_text(ready.full_text)})
                 unsent = "\nYour answer above stood ready when the application stopped. It was not sent."
         note = reentry_note(self.binding, ctx, parked_by=self.parked_by, observation=observation) + unsent
         note += allowance_lift_line(ctx)

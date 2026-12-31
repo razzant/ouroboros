@@ -63,14 +63,15 @@
   this check and may join a prior fragment. Only `require_lock` refuses on lock timeout; a receipt that
   releases source data adds `record_integrity`: unconfirmed unless the file end moved by exactly its row,
   so an unlocked writer's interleaved bytes never confirm it. Confirmation does not include an fsync.
-- **POSIX name bytes** — JSON is UTF-8, a file name need not be. `utils.json_dumps_utf8` serves the seams that carry
-  paths (`machine_json` rows and state, dialogue rows, task, review and log responses (`UTF8JSONResponse`), history pages
-  (encoded directly), retained Presence reentry snapshots and source pages, result views with their digests,
-  ranges and Continue hashes, review and receipt records with path-set hashes, completion snapshots, the CLI): it escapes
-  each such byte (`\udc80`–`\udcff`) as `\udcXX` after serializing, so a literal backslash text stays distinct and
-  ordinary UTF-8 text and hashes are unchanged; any other lone surrogate still fails a strict encoder. In UTF-8 prose
-  (review subjects, tool results, verification and finalization text) `utils.path_for_prose` quotes such a name, or one
-  starting with `"`, as a JSON string literal; structured records and lookups keep the original value.
+- **POSIX name bytes** — `utils.json_dumps_utf8` escapes `\udc80`–`\udcff` after JSON serialization,
+  preserving literal backslashes, UTF-8 and hashes. Strict input rejects other lone halves. This covers
+  `machine_json` state and logs, dialogue, `UTF8JSONResponse`, history,
+  results, ranges, Continue hashes, reviews and receipts with path-set hashes, completion snapshots and
+  the CLI. `utils.path_for_prose` quotes these names and those starting with `"` as JSON. Lookups stay raw.
+- **Recorded words** — `recorded_text.recorded_json` escapes lone halves in memory views, transcripts, masked
+  Safety evidence, Presence reentry and chronicle replay. Raw text hashes use `surrogatepass`.
+  New records allow POSIX bytes only in verified quotes and host keys (`covers.conversation`,
+  `over.scope.conversations`). Downgrades can show gaps but retain the journal.
 - **Evidence reads** (`evidence_packs.py`): `task_source` handles read loose, then `sources.sqlite`, then packs.
   Task blobs normally probe call containers without waiting, then loose files, shared views and own sidecars
   (promotion checks direct copies first), then shared indexes. Normal container hits skip `blobs/`. Taskless reads

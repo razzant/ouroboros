@@ -27,9 +27,9 @@ def test_search_renders_only_the_transport_filtered_rows(monkeypatch):
     rendered = []
     real_text = dprov.dialogue_text
 
-    def counting_text(entry):
+    def counting_text(entry, **kwargs):
         rendered.append(entry)
-        return real_text(entry)
+        return real_text(entry, **kwargs)
 
     monkeypatch.setattr(dprov, "dialogue_text", counting_text)
 

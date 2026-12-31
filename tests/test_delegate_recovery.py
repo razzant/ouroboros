@@ -787,6 +787,30 @@ def test_authority_fingerprint_reads_metadata_executor_ref_fallback(tmp_path):
     assert fp_top != fp_empty
 
 
+def test_start_and_recovery_bind_the_original_objective_with_an_ordinary_prompt():
+    import hashlib
+
+    from ouroboros import delegate_recovery as recovery, subagent_work_order as orders
+    from ouroboros.recorded_text import display_text
+
+    prompt = "Inspect the files"
+    fingerprints = set()
+    for objective in ("Café", "Café-\udcff", r"Café-\udcff"):
+        contract = {"objective": objective}
+        task = {"id": "helper", "task_constraint": {}, "task_contract": contract}
+        ctx = SimpleNamespace(task_id=task["id"], task_contract=contract)
+        brief, authority = orders.start_binding_fingerprints(ctx, prompt)
+        assert brief == hashlib.sha256(prompt.encode()).hexdigest()
+        assert authority == recovery.authority_fingerprint_from_task(task)
+        fingerprints.add(authority)
+        instructions = orders.assignment_instructions(ctx).encode()
+        assert json.loads(instructions.split(b"\n")[1])["objective"] == objective
+        digest, body = next(orders.work_order_versions(task))
+        assert display_text(objective) in body and hashlib.sha256(body.encode()).hexdigest() == digest
+    assert len(fingerprints) == 3
+    assert recovery._canonical_hash({"objective": "Café"}) == hashlib.sha256('{"objective":"Café"}'.encode()).hexdigest()
+
+
 @pytest.mark.parametrize("door", ["restart", "source-launcher", "quit", "child-fails-before-receipt", "legacy-target"])
 def test_launcher_exit_42_returns_work_only_to_the_start_it_lends_to(composed, monkeypatch, door):
     """Real lifecycle, receipt, queue restore, holder adoption and worker PUT; no native processes are started."""

@@ -6,7 +6,6 @@ from ouroboros.config import runtime_setting
 from ouroboros.tool_access_reads import canonical_runtime_path, canonical_runtime_reader as _canonical_runtime_reader
 
 import hashlib
-import json
 import logging
 import os
 import pathlib
@@ -42,17 +41,9 @@ from ouroboros.context_input_selection import (
 )
 from ouroboros.context_health import (
     _iter_recent_jsonl as _iter_recent_jsonl,
-)
-from ouroboros.context_health import (
     _STRAY_PROBE_CACHE as _STRAY_PROBE_CACHE,
-)
-from ouroboros.context_health import (
     _stray_server_note as _stray_server_note,
-)
-from ouroboros.context_health import (
     build_health_invariants as build_health_invariants,
-)
-from ouroboros.context_health import (
     safe_read as safe_read,
 )
 from ouroboros.contracts.task_contract import task_input_sources
@@ -769,7 +760,7 @@ from ouroboros.context_sections import (  # noqa: E402,F401 — existing public 
     _SHARED_UNDERSTANDING_GAP,
 )
 from ouroboros.context_sections import revision_line  # noqa: E402
-from ouroboros.section_floor import HostSection, capture_sections, labelled_section, report_text  # noqa: E402
+from ouroboros.section_floor import HostSection, labelled_section, report_text  # noqa: E402
 
 
 _SECTION_BUDGETS = {"scratchpad": SCRATCHPAD_SECTION_BUDGET_CHARS, "identity": 80_000, "registry": 30_000,
@@ -1164,8 +1155,6 @@ def _capture_context_core(
             semi_stable_parts.append(deep_review)
             shown_readers += ("deep_review",)
 
-    semi_stable_text = "\n\n".join(semi_stable_parts)
-
     from ouroboros.tool_access_roots import RoomFolderUnavailable
     from ouroboros.tools.tool_resolution import active_repo_dir_for
     try:
@@ -1285,28 +1274,21 @@ def _capture_context_core(
     dynamic_parts.extend([*held, held_notes.HELPER_NOTE] if held and helper else held)
 
     attachment_facts: dict = {}
-    return _ContextCore(
+    return _ContextCore.captured(
+        stable=semi_stable_parts, head=head_parts, dynamic=dynamic_parts,
+        opening=_first_user_content(task, env, attachment_facts=attachment_facts), supplements=supplementary_messages,
         base_prompt=base_prompt,
         base_prompt_source=base_prompt_source,
         bible_source=bible_source, bible_md=bible_md,
         body_map=body_map, body_map_parts=body_map_parts,
         development_md=development_md,
-        semi_stable_text=semi_stable_text,
-        dynamic_text="\n\n".join(dynamic_parts),
-        semi_stable_sections=capture_sections(semi_stable_parts, prefix="stable"),
-        dynamic_head_sections=capture_sections(head_parts, prefix="head"),
-        dynamic_sections=capture_sections(dynamic_parts, prefix="dynamic"),
         section_root=_section_root_for(env, ctx, task), section_task_id=str(task.get("id") or ""),
-        user_content_json=json.dumps(_first_user_content(task, env, attachment_facts=attachment_facts),
-                                     ensure_ascii=False, sort_keys=True),
         initial_attachment_facts=attachment_facts,
         development_required=required,
         reference_books=books,
         reference_book_errors=book_gaps,
         delegated_focus=is_child,
-        dynamic_head_text="\n\n".join(head_parts),
         memory_view=view if budget_capture is None else None, memory_view_sequence=view.chronicle_sequence,
-        supplementary_messages_json=json.dumps(supplementary_messages, ensure_ascii=False, sort_keys=True),
         opening_program_address=admission_note(task).get("row_address", ""),
         connections=connections,
         held_note_resume=held_resume,

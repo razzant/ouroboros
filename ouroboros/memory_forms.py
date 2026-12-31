@@ -765,10 +765,10 @@ def mark_reply_protection(lane1, task, replied=-1, told=()):
     from ouroboros.chat_chain import format_address
     from ouroboros.owner_words import REPLY_TARGET, task_governing_words
     from ouroboros.task_carrier import ADMITTED_OPENING_REF
-    from ouroboros.utils import sha256_text
+    from ouroboros.recorded_text import sha256_recorded
 
     governing, _absence = task_governing_words(task)  # a Reply's target rides there by its address (``REPLY_TARGET``)
-    owner_ids = {g.get("ref") or sha256_text(g.get("text") or "") for g in governing
+    owner_ids = {g.get("ref") or sha256_recorded(g.get("text") or "") for g in governing
                  if g.get("source") != REPLY_TARGET and (g.get("ref") or g.get("text"))}
     targets = {g["ref"] for g in governing if g.get("source") == REPLY_TARGET and g.get("ref")}
     meta = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}

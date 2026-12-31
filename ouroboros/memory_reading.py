@@ -35,13 +35,13 @@ One predicate for every reader (BIBLE P1, "the unread is named"):
 from __future__ import annotations
 
 import bisect
-import hashlib
 import logging
 import threading
 from collections import Counter
 from operator import itemgetter
 from typing import AbstractSet, Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+from ouroboros.recorded_text import sha256_recorded as _digest
 from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
 
 STAMP = "read_spans"
@@ -134,10 +134,6 @@ def row_keys(meta: Mapping[str, Any]) -> Tuple[str, List[str]]:
 
     facts = place_row_facts(meta)
     return str(facts.get("source_event_id") or ""), message_keys(facts.get("message"), facts.get("conversation_id") or "")
-
-
-def _digest(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).hexdigest()
 
 
 # --- recording ------------------------------------------------------------------------------------
@@ -400,7 +396,39 @@ def _drawn_records(snapshot: Any, gone: Mapping[str, Sequence[str]]) -> List[str
     return [*(r["id"] for r in _room_whole(snapshot, gone)), *story]
 
 
-def _sent_gists(snapshot: Any, messages: Sequence[Any]) -> Dict[str, Dict[str, Any]]:
+def _literal_gists(snapshot, messages, gone, drawn):
+    """Attribute identical-looking words by the selected form, only in the delivered system view.
+
+    The loop records its accepted conversation before provider layout changes. A copied line
+    elsewhere in the request cannot stand for the view. Ordinary gists need no second render.
+    """
+    from ouroboros.memory_view import FloorLevel
+    from ouroboros.memory_view_work import model_room
+
+    leading = messages[0] if messages and isinstance(messages[0], Mapping) else {}
+    if leading.get("role") != "system":
+        return set()
+    seen = set()
+
+    def observe(lines, kind="framing", sources=(), form="whole", room_id=None):
+        if lines and sources and form in ("whole", "gist") and kind in (
+                "task_fact", "task_gist", "work", "conversation_task", "conversation_gist", "conversation_fold"):
+            source = sources[-1] if kind == "conversation_fold" else sources[0]
+            work = source.get("work_id") or source.get("task")
+            if work in drawn and drawn[work] in " ".join(lines[0].split()):
+                seen.add(work)
+        return lines
+
+    room, _ = model_room(snapshot, FloorLevel(tuple((gone or {}).items())), witness=observe)
+    content = leading.get("content")
+    if isinstance(content, list):
+        # The changing context is the last system block, after the common text and story.
+        block = content[-1] if content and isinstance(content[-1], Mapping) else {}
+        content = block.get("text") if block.get("type") == "text" else None
+    return seen if room and isinstance(content, str) and room in content else set()
+
+
+def _sent_gists(snapshot: Any, messages: Sequence[Any], gone=None) -> Dict[str, Dict[str, Any]]:
     """The finished works whose own gist this request carried whole: ``«summary»``, as every form of the view draws
     a gist (a task's line, a work's line), stands whole in the request's host-built text, white space aside. A work
     drawn as a bare line, or whose gist was cut to its first sentence, is not among them; of several works with one
@@ -429,10 +457,13 @@ def _sent_gists(snapshot: Any, messages: Sequence[Any]) -> Dict[str, Dict[str, A
     # The text names no work. Works whose summaries are the same words are told apart only by how many copies
     # the request holds: a copy for each credits each, fewer credit none of them (which one it was is not known).
     drawn = {work: "«" + " ".join(str(entry["gist"].get("summary") or "").split()) + "»" for work, entry in found.items()}
+    literals = {work: text for work, text in drawn.items() if "[JSON literal] " in text}
+    proved = _literal_gists(snapshot, messages, gone, literals) if literals else set()
     sharing = Counter(drawn.values())
     return {work: {**{key: entry["gist"][key] for key in ("pos", "finish_attempt") if key in entry["gist"]},
                    "replies": entry["replies"]} for work, entry in found.items()
-            if isinstance(entry["gist"].get("pos"), int) and sent.count(drawn[work]) >= sharing[drawn[work]]}
+            if isinstance(entry["gist"].get("pos"), int) and (
+                work in proved if work in literals else sent.count(drawn[work]) >= sharing[drawn[work]])}
 
 
 def note_view(ctx: Any, usage: Optional[Dict[str, Any]] = None, messages: Optional[Sequence[Any]] = None) -> None:
@@ -501,7 +532,7 @@ def note_view(ctx: Any, usage: Optional[Dict[str, Any]] = None, messages: Option
                 # Crediting again only merges: a later position, a union of replies.
                 level = (noted, tuple(sorted((step, tuple(ids)) for step, ids in gone.items())))
                 if not noted or getattr(ctx, "_gists_noted", None) != level:
-                    for work, gist in _sent_gists(snapshot, messages or ()).items():
+                    for work, gist in _sent_gists(snapshot, messages or (), gone).items():
                         kept = record["gists"].get(work)
                         if kept is None or gist["pos"] >= int(kept["pos"]):  # the later gist, with its own attempt
                             kept = record["gists"][work] = {**gist, "replies": kept["replies"] if kept else {}}

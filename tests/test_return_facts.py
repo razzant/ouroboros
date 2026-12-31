@@ -362,6 +362,7 @@ def test_my_humans_word_reaching_a_running_root_brings_the_facts_before_it_and_o
     from ouroboros.owner_mailbox import write_owner_message
 
     _rows(tmp_path, _owner("Evening.", T0, cmid="a"), _arrival(place, "tomas", "Rollout moved to Monday.", T0 + 60),
+          _arrival(place, "sam", "File caf\udce9", T0 + 64, display_name="Sam\udcf0"),
           {"ts": _iso(T0 + 70), "direction": "out", "chat_id": 1, "text": "My own progress.", "task_id": "main-root"},
           _owner("From the phone at night.", T0 + 80, chat_id=PHONE_ROOM, cmid="t"),
           _owner("Morning, what happened?", T0 + 36000, cmid="b"))
@@ -376,6 +377,7 @@ def test_my_humans_word_reaching_a_running_root_brings_the_facts_before_it_and_o
     assert "«Rollout moved to Monday.»" not in line and "\nThe full facts (places, people and their newest " in line
     facts = _kept(tmp_path, line)
     assert "«Rollout moved to Monday.»" in facts, "the full facts stand at the line's reader"
+    assert r"Sam\udcf0" in facts and r"File caf\udce9" in facts and "[JSON literal]" in facts
     assert getattr(ctx, rf.REACH_KEY)["seq"] == _word(tmp_path, "b").seq + 1, "its reach moves to the word"
     assert "My human's words elsewhere since then:" in facts and "«From the phone at night.»" in facts
     assert "My own progress." not in facts, "the root's own rows are its transcript's"

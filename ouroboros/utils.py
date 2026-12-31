@@ -408,7 +408,7 @@ def write_text_atomic(path: pathlib.Path, content: str, *, fsync: bool = False, 
 _POSIX_SURROGATE_RE = _re.compile(r"[\udc80-\udcff]")
 
 
-def json_dumps_utf8(value: Any, **kwargs: Any) -> str:
+def json_dumps_utf8(value: Any, *, _surrogates=_POSIX_SURROGATE_RE, **kwargs: Any) -> str:
     """Keep POSIX name bytes in structured JSON, not in its UTF-8 carrier.
 
     Escape after serialization so a literal backslash sequence remains distinct.
@@ -416,7 +416,7 @@ def json_dumps_utf8(value: Any, **kwargs: Any) -> str:
     still fail at a strict UTF-8 boundary; this is not a prose encoder.
     """
     text = json.dumps(value, **kwargs)
-    return text if text.isascii() else _POSIX_SURROGATE_RE.sub(lambda match: f"\\u{ord(match[0]):04x}", text)
+    return text if text.isascii() else _surrogates.sub(lambda match: f"\\u{ord(match[0]):04x}", text)
 
 
 def path_for_prose(path: str) -> str:
@@ -1332,6 +1332,8 @@ def sanitize_task_for_event(
     task: Dict[str, Any], drive_logs: pathlib.Path, threshold: int = 4000,
 ) -> Dict[str, Any]:
     """Sanitize task event logs while persisting full oversized text."""
+    from ouroboros.recorded_text import sha256_recorded
+
     try:
         sanitized = task.copy()
 
@@ -1376,7 +1378,7 @@ def sanitize_task_for_event(
             return sanitized
 
         text_len = len(text)
-        text_hash = sha256_text(text)
+        text_hash = sha256_recorded(text)
         sanitized["text_len"] = text_len
         sanitized["text_sha256"] = text_hash
 

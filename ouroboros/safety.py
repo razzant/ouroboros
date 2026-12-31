@@ -15,15 +15,15 @@ import re
 import time
 from typing import Tuple, Dict, Any, List, Optional
 
-from ouroboros.config import get_runtime_mode, get_safety_call_timeout_sec, get_safety_max_tokens, get_safety_mode
+from ouroboros.config import SETTINGS_DEFAULTS, get_runtime_mode, get_safety_call_timeout_sec, get_safety_max_tokens, get_safety_mode, runtime_setting
 from ouroboros.model_slots import SafetySlotWatch, safety_route, safety_slot_watch
 from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
 from ouroboros.llm import LLMClient
 from ouroboros.loop_llm_call import classify_llm_exception
 from ouroboros.pricing import emit_llm_usage_event, normalize_usage_cost
 from ouroboros.provider_models import provider_for_model
+from ouroboros.recorded_text import display_text, recorded_json
 from ouroboros.utils import sanitize_tool_result_for_log, utc_now_iso
-from ouroboros.config import SETTINGS_DEFAULTS, runtime_setting
 from ouroboros.settings_integrity import runtime_catalog_settings
 from ouroboros.deployment_policy import (
     RELEASE_AFTER_DANGEROUS, RELEASE_UNJUDGED, REPEAT_AFTER_DANGEROUS, checker, organization_rules, safety_exit_open,
@@ -44,9 +44,8 @@ from ouroboros.remote_recipients import SEND_REFUSAL, checking  # what a check m
 from ouroboros.safety_gates import (
     PROCESS_LEDGER_TOOLS, SAFE_SHELL_COMMANDS as SAFE_SHELL_COMMANDS, WRITE_CONDITIONAL_TOOLS,  # noqa: F401
     _normalize_resolved_python_subject, _normalize_safe_shell_subject,
-    _split_shell_command as _split_shell_command, is_safe_workspace_write, redact_process_text,  # noqa: F401
+    _split_shell_command as _split_shell_command, is_safe_workspace_write, redact_process_text, session_host_facts,  # noqa: F401
 )
-from ouroboros.safety_gates import session_host_facts
 from ouroboros.secret_masking import (UNVERIFIED_SETTING_REFERENCE as _UNVERIFIED_SETTING_REFERENCE,  # noqa: F401 - fixture seam
                                      MaskingFailed, call_mask_walk,
                                      configured_secret_values, masked_form_value, masked_setting_references,
@@ -396,8 +395,9 @@ _SAFETY_SUBJECT_CHAR_BUDGET = 250_000  # complete call reviewed verbatim; oversi
 def _render_subject_json(arguments: Any, *, compact: bool = False, **mask) -> str:
     """Serialize the redacted value as the check prompt embeds it (``compact``: no insignificant whitespace)."""
     safe_args = _redact_secrets_in_arguments(arguments, **mask)
+    dumps = recorded_json if mask.get("host") else json.dumps
     try:
-        rendered = json.dumps(safe_args, default=repr, ensure_ascii=False, **({"separators": (",", ":")} if compact else {"indent": 2}))
+        rendered = dumps(safe_args, default=repr, ensure_ascii=False, **({"separators": (",", ":")} if compact else {"indent": 2}))
     except Exception:
         rendered = repr(safe_args)
     # Render lone surrogates from parsed JSON escapes before the provider encodes UTF-8.
@@ -417,7 +417,7 @@ class _Assessment(tuple):
     flag carries what its reading read (``sources``, ``returned_sources``) and my human's rows as its bundle was built
     from them (``owners``, an ``OwnerView``)."""
     def __new__(cls, allowed, message, *, status="", verdicts=(), destination="", cause="", sources=None, owners=None):
-        result = super().__new__(cls, (allowed, message))
+        result = super().__new__(cls, (allowed, display_text(message) if verdicts else message))
         result.status, result.verdicts, result.destination, result.cause = status, tuple(verdicts), destination, cause
         result.sources, result.owners = sources or {}, owners
         return result

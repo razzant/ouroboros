@@ -28,6 +28,7 @@ import sqlite3
 import stat
 from typing import Any, Callable, Iterable, Optional
 
+from ouroboros.recorded_text import recorded_json
 from ouroboros.store import StoreError
 from ouroboros.tools.plan_spec import (
     _TASK_LOCATOR_PREFIX,
@@ -511,7 +512,7 @@ def own_source_retention(root: pathlib.Path, task_id: str) -> Callable[[bytes], 
 
 def json_record(value: Any) -> str:
     """Keep a JSONL selector stable for readers that split on Unicode line endings as well as LF."""
-    line = json.dumps(value, ensure_ascii=False, default=str)
+    line = recorded_json(value, default=str)
     for char in ("\u0085", "\u2028", "\u2029"):
         line = line.replace(char, f"\\u{ord(char):04x}")
     return line

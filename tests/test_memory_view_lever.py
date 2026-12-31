@@ -591,6 +591,45 @@ def test_inspect_retains_ordinary_instead_of_selected_low_and_preserves_prompt(t
     assert before == (json.dumps(messages), mv.snapshot_json(snapshot), p.low_projection.system_content_json)
 
 
+def test_inspect_select_and_restore_keep_raw_conversation_keys_and_image_metadata(tmp_path, monkeypatch):
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.tools.compact_context import RECEIPT_ROW_PREFIX
+
+    keys = ["telegram:bot:caf\udce9", r"telegram:bot:caf\udce9"]
+    p, snap = plan()
+    groups = tuple(dict(conversation(i, words=2), key=key) for i, key in enumerate(keys))
+    snap = replace(snap, conversations=groups)
+    p = floor.select_view(replace(p, core=replace(p.core, memory_view=canonical_view(snap))), "max", [])
+    ctx = SimpleNamespace(context_fit_plan=p, active_context_mode="max", task_id="view-task", drive_root=tmp_path)
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="},
+             "_caption": "東京\udce9", "_source_path": "files/\udce9.png", "_admitted_path": r"files/\udce9.png"}
+    messages = [*p.messages_for("max"), {"role": "user", "content": [image]}]
+    record_context_view(ctx, messages, [], fit_measurement={"accepted": True})
+    wire = _compact_context(ctx, inspect=True)
+    shown = json.loads(wire.encode("utf-8"))
+    assert "東京" in wire
+    addresses = [unit.get("view_address") for unit in shown["units"]]
+    assert all("F6a:" + key in addresses for key in keys)
+    source = json.loads(read_actor_source_bytes(tmp_path, ctx.task_id, shown["ordinary_memory"]["source"]))
+    assert {s["key"] for part in source["blocks"]["room"]["parts"] for s in part.get("sources", [])
+            if "key" in s} >= set(keys)
+    picture = next(unit for unit in shown["units"] if unit.get("pictures") == [image["_caption"]])
+    checkpoint = shown["restore_checkpoint"]
+    assert json.loads(read_actor_source_bytes(tmp_path, ctx.task_id, checkpoint))["messages"] == messages
+    ref = {"checkpoint_ref": checkpoint, "unit_id": picture["unit_id"], "raw_sha256": picture["raw_sha256"]}
+    selected = ["F6a:" + keys[0]]
+    assert "requested" in _compact_context(ctx, view_address=selected, restore_unit_refs=[ref])
+    restored = _run_round_compaction(messages, _context(tmp_path, ctx, [], monkeypatch))
+    assert ctx._context_view_receipt["status"] == "applied"
+    notice = next(row["content"] for row in restored if str(row.get("content")).startswith(RECEIPT_ROW_PREFIX))
+    receipt = json.loads(notice.split("\n", 1)[1].encode("utf-8"))
+    assert receipt["memory_view"]["view_address"] == selected
+    body = next(block["text"] for row in restored if isinstance(row.get("content"), list)
+                for block in row["content"] if block.get("_context_capsule", {}).get("retention") == "source_view")
+    descriptor = json.loads(body.split("\n", 2)[2].encode("utf-8"))[0]["content"][0]
+    assert descriptor["text"] == image["_caption"] and descriptor["original"] == image["_source_path"]
+
+
 def test_retained_map_reads_completely_across_observations_without_transcript_offsets(tmp_path, monkeypatch):
     import hashlib
     from ouroboros import memory_form_facts

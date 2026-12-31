@@ -10,6 +10,7 @@ from typing import Any, Iterator, Mapping, NamedTuple
 from ouroboros.delegated_owner_projection import (WORK_ORDER_PROJECTION, capture_rows, project_authority, project_objective,
                                                   project_rows, start_anchors, start_bodies, told_rows, unseen_start_rows,
                                                   with_card_facts)
+from ouroboros.recorded_text import display_text, recorded_json
 
 log = logging.getLogger(__name__)
 
@@ -221,7 +222,7 @@ def assignment_instructions(ctx: Any, *, start_rows: dict | None = None, prompt_
             start_rows["gaps"] = gaps  # for this start's own tail, never its record (``start_owner_evidence``)
     return (
         "HOST TASK CONTRACT AUTHORITY (normalized JSON; predecessor is a brief):\n"
-        + json.dumps(contract, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        + recorded_json(contract, sort_keys=True, separators=(",", ":"))
         + ("\n\nThe predecessor brief omits evidence; its source names get_task_result. "
            "Ask the launching task (nanny or root) for the full report; it can reply through delegate_answer. "
            "Without a question channel, return input_required for a new run with the answers."
@@ -401,9 +402,9 @@ def _render_external_work_order(task: Mapping[str, Any], *, historical_forms: bo
             rendered.append(owner_words)  # verbatim, its own heading; absent for a task scheduled before it
     rendered.append(
         "HOST AUTHORITY BINDING (facts, not instructions to widen)\n"
-        + _text(json.dumps(authority, ensure_ascii=False, sort_keys=True))
+        + recorded_json(authority, sort_keys=True)
     )
-    return "\n\n".join(rendered)
+    return display_text("\n\n".join(rendered))
 
 
 def _historical_forms(task: Mapping[str, Any]) -> bool:

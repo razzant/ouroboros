@@ -1,6 +1,8 @@
 """Every memory reader retains where a reported message went and what is known."""
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from ouroboros.dialogue_provenance import row_author
@@ -107,3 +109,64 @@ def test_attachment_and_mail_receipt_facts_do_not_disappear_from_memory(tmp_path
     assert "report.pdf" in memory.chat_history(count=10, search="report.pdf")
     legacy = {**row, "type": ""}
     assert "Delivery details:" not in _history_line(legacy)
+
+
+def test_search_and_snapshot_use_the_original_delivery_details(tmp_path):
+    from ouroboros import dialogue_store
+    from ouroboros.memory import chat_history_filter
+
+    row = {**_row("accepted"), "type": "presence_delivery", "text": ""}
+    details = row["transport"]["message"] = {"filename": "report-\udcff.txt"}
+    dialogue_store.append(tmp_path, "chat", row)
+    matched = []
+    assert chat_history_filter({}, "report", root=tmp_path, on_match=lambda _, text: matched.append(text))(row)
+    assert json.dumps(details, ensure_ascii=False) in matched[0]  # the search snapshot hashes this text
+    memory = Memory(tmp_path)
+    page = memory.chat_history(search="\udcff")
+    assert page.startswith("Showing 1 of 1") and r"report-\udcff.txt" in page.encode().decode()
+    assert memory.chat_history(search=r"\udcff").startswith("(no messages matching query)")
+
+
+def test_search_and_snapshot_keep_raw_json_fields_of_wordless_events(tmp_path):
+    from ouroboros import dialogue_store
+    from ouroboros.memory import chat_history_filter
+
+    for value in ("Café-\udcff", r"Café-\udcff"):
+        events = [
+            {"type": "task_summary", "summary_kind": "host_task_facts", "task_id": "turn",
+             "presence_recovery": {"recorded_status": "running"}, "source_text": value, "source_event": {"text": value}},
+            {"type": "place_arrival", "direction": "in", "context_source_ref": {"path": value},
+             "transport": {"message": {"reaction": {"schema_version": 1, "change": "add",
+                            "target": {"message_id": "7", "excerpt": {"text": value}}}}}},
+            {"type": "acceptance_late_settlement", "late_evidence": {"detail": value}},
+        ]
+        matched = []
+        matches = chat_history_filter({}, "Café", root=tmp_path, on_match=lambda _, text: matched.append(text))
+        for event in events:
+            row = {"ts": "2026-01-02T03:04:05Z", "chat_id": 73, "direction": "system", "text": "", **event}
+            dialogue_store.append(tmp_path, "chat", row)
+            assert matches(row)
+        assert [text.count(json.dumps(value, ensure_ascii=False)) for text in matched] == [2, 2, 1]
+    memory = Memory(tmp_path)
+    for needle, shown in [("\udcff", r'"Café-\udcff"'), (r"\udcff", r'"Café-\\udcff"')]:
+        page = memory.chat_history(search=needle)
+        assert page.startswith("Showing 3 of 3") and page.encode().decode().count(shown) == 5
+
+
+def test_private_contact_search_distinguishes_a_recorded_byte_from_literal_backslash_text(tmp_path):
+    from ouroboros import dialogue_store
+    from ouroboros.memory import chat_history_filter
+
+    contact = {"task_id": "work", "binding_id": "desk", "source_event_id": "event", "label": "Café-\udcff"}
+    row = {"ts": "2026-01-02T03:04:05Z", "chat_id": 1, "direction": "out", "type": "main_notice",
+           "task_id": "work", "text": "Private update", "presence_contact": contact}
+    dialogue_store.append(tmp_path, "chat", row)
+    dialogue_store.append(tmp_path, "chat", {**row, "presence_contact": {**contact, "label": r"Café-\udcff"}})
+    matched = []
+    assert chat_history_filter({}, "Café", root=tmp_path, on_match=lambda _, text: matched.append(text))(row)
+    assert '"Café-\udcff"' in matched[0]  # the snapshot fingerprints the original label
+    memory = Memory(tmp_path)
+    byte = memory.chat_history(search="\udcff")
+    literal = memory.chat_history(search=r"\udcff")
+    assert byte.startswith("Showing 1 of 1") and r'"Café-\udcff"' in byte.encode().decode()
+    assert literal.startswith("Showing 1 of 1") and r'"Café-\\udcff"' in literal.encode().decode()

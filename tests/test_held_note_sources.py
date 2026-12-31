@@ -231,6 +231,24 @@ def _selection(root, position, upper):
         {"source": SOURCE, "to": "room:1", "from_seq": position},)),), (), "", upper)
 
 
+def test_shared_work_order_keeps_the_linked_speaker_address_and_words_through_utf8_storage(root):
+    from ouroboros.observability import read_blob_ref, write_blob
+    from ouroboros.subagent_work_order import compile_external_work_order, prepare_start_prompt
+
+    connect_place(root, connector="fixture", provider="chat", account_id="T", scope="account", place_id="t-account")
+    start = _row(root, "Résumé\nфайл-\udcff and \\udcff", sender_label="Zoë\udcfe")
+    ctx, upper = _ctx(root), sources.chat_upper(root)
+    [address] = _addresses(root, start, upper)
+    order = compile_external_work_order({"id": ctx.task_id, "objective": "Read the update."})
+    request = {"prompt": order}
+    prepare_start_prompt(ctx, request, None, selection=_selection(root, start, upper))
+    prompt = read_blob_ref(root, write_blob(root, request))["prompt"]
+    assert prompt.startswith(order) and r"Zoë\udcfe" in prompt
+    assert f"; {address}] Résumé\n{INDENT}" + r'[JSON literal] "файл-\udcff and \\udcff"' in prompt
+    [piece], _ = sources.owed_pieces(root, _heard(start), {}, (), {}, (), {}, lambda _: False, upper=upper)
+    assert sources.measures(piece, reader=None)[-1] == json_chars(prompt.removeprefix(order + "\n\n"))
+
+
 def test_an_external_start_carries_its_rows_whole_below_its_end_or_names_them_withheld(root):
     connect_place(root, connector="fixture", provider="chat", account_id="T", scope="account", place_id="t-account")
     _row(root, "EARLY: before the link.")

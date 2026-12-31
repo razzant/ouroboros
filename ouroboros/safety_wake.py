@@ -8,18 +8,16 @@ from collections import Counter
 from copy import deepcopy
 from functools import lru_cache, partial
 
+from ouroboros.recorded_text import has_surrogate, recorded_json, sha256_recorded as _digest
+
 VERSION = 2
 STAMP = "wake_opening_sha256"
 CAPTURE_MASK_GAP = "observation_mask_unavailable"
 CHECK_MASK_GAP = "current_mask_unavailable"
 
 
-def _digest(text):
-    return hashlib.sha256(text.encode()).hexdigest()
-
-
 def _wire(data):
-    return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
+    return recorded_json(data, separators=(",", ":")).encode()
 
 
 def view_digest(shown):
@@ -249,8 +247,8 @@ def _walk(value, mask, field="", path=()):
             quote = value["quote"]
             text, at = quote.get("text"), quote.get("position")
             if not (not value.get("reply_gap") and isinstance(words, str) and isinstance(text, str) and text
-                    and parent == clean.get("reply") and text in words
-                    and (at is None or (type(at) is int and at >= 0 and words.encode("utf-16-le")[
+                    and parent == clean.get("reply") and not has_surrogate(text) and text in words
+                    and (at is None or (type(at) is int and at >= 0 and words.encode("utf-16-le", "surrogatepass")[
                         2 * at:].startswith(text.encode("utf-16-le"))))):
                 clean["quote"] = {"gap": "quote not verified in this view"}
         return clean
@@ -267,7 +265,7 @@ def _check_links(before, after, *, event=None):
     sources = {prefix + k: (before.get(k), after.get(k)) for k in ("text", "caption")}
     if event is not None:
         sources["event.text"] = event
-    wires = {k: old.encode("utf-16-le") for k, (old, new) in sources.items() if isinstance(old, str) and old == new}
+    wires = {k: old.encode("utf-16-le", "surrogatepass") for k, (old, new) in sources.items() if isinstance(old, str) and old == new}
     for link in after["links"]:
         wire = wires.get(link.get("source"), b"")
         at, length = link.get("offset"), link.get("length")
@@ -627,12 +625,8 @@ def prepare_call(data, place, args, witnesses, secrets):
     # redaction, never to the names used for routing or owner confirmation below.
     hidden = set(names.values())
     if unresolved:
-        for value in _argument_ids(args):
-            try:
-                if value and _digest(data["captured_at"] + value) in unresolved:
-                    hidden.add(value)
-            except UnicodeEncodeError:
-                continue  # A lone surrogate cannot match an identifier from the UTF-8 capture.
+        hidden.update(value for value in _argument_ids(args)
+                      if value and _digest(data["captured_at"] + value) in unresolved)
         hidden.update(value for record in witnesses["records"].places.values()
                       for value in (record.account_id, record.conversation_id, record.thread_id)
                       if value and _digest(data["captured_at"] + value) in unresolved)

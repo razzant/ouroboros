@@ -220,6 +220,29 @@ def test_a_strict_refusal_is_not_recorded_and_leaves_the_row_in_place(tmp_path, 
 
 # --- optional facts: copied, never interpreted ---------------------------------------------------
 
+def test_page_escapes_the_host_stamp_but_keeps_the_terminal_source(tmp_path):
+    from ouroboros import dialogue_store
+    from ouroboros.recorded_text import display_text
+
+    path = "Café-\udcff/answer.undelivered.txt"
+    row = _project_row("end", {"status": "failed", "task_id": "end"}, {}, {"chat_id": 1},
+                       delivery={"state": "exhausted", "preserved_path": path})
+    assert path in row["reason_detail"]
+    old = {"ts": ts(1), "chat_id": 1, "direction": "system", "type": "task_summary", "task_id": "old",
+           "summary_kind": "host_task_facts", "text": "", "status": "recorded-\udce9"}
+    for item in (old, row):
+        dialogue_store.append(tmp_path, "chat", item)
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="reader", current_chat_id=1)
+    reply = json.loads(_chronicle_write(read_everything(ctx), kind="page", text="Delivery pending.",
+                                        covers={"from": addr(old), "to": addr(row)}))
+    assert reply["ok"], reply
+    first, last = ChronicleStore(tmp_path).get(reply["node_id"])["host_stamp"]["tasks"]
+    assert first["status"] == display_text(old["status"])
+    assert last["review_verdict"] == display_text(row["reason_detail"])
+    assert last["result_ref"] == row["result_ref"] and last["source_address"] == addr(row)
+    assert chat_chain.resolve_row(tmp_path, addr(row))[0]["terminal_delivery"]["preserved_path"] == path
+
+
 def test_optional_facts_are_copied_from_the_source_and_the_axes_stay_there(tmp_path):
     verdict = "Rejected:  «тест не прошёл» — the fix\tbroke login.\n"
     denials = [{"tool": "run_shell", "reason": "x" * 400} for _ in range(100)]

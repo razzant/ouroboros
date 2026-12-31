@@ -473,14 +473,18 @@ class RoomResolver:
         return rooms
 
     @classmethod
-    def from_selection(cls, root, *, lineage, bindings, reserved):
-        """Borrow lineage_in (including misses), its normalized bindings from the same transaction
-        (omit only unbound keys) and reservations by Project id. None may change during the walk.
-        Supply missing ids to both lookups without changing the caller's reservations."""
+    def from_selection(cls, root, *, lineage, bindings, reserved, history_chats=None):
+        """Borrow lineage_in (including misses), normalized bindings (omit only unbound keys) and
+        reservations by Project id, unchanged during the walk. Supply missing ids to both launch
+        lookups without changing the caller's map. Read lineage and bindings in one transaction,
+        except history may lend earlier pinned bindings and checked chats without launch checks."""
         if lineage is None or bindings is None or reserved is None:
             raise TypeError("Task rooms need lineage, bindings and reservations")
         rooms = cls(root, strict=True)
         rooms._answers, rooms._local, rooms._selected, rooms.reserved = {}, lineage, bindings, reserved
+        if history_chats is not None:
+            rooms._projects = history_chats
+            return rooms
         rooms._reply_homes = {}
         for pid, project in reserved.items():
             if "id" not in project:

@@ -135,12 +135,16 @@ def test_explicit_hidden_room_keeps_its_address_and_never_becomes_main(tmp_path)
 def test_unicode_separators_remain_inside_one_physical_jsonl_record(tmp_path):
     import json
     from ouroboros.dialogue_evidence import read_room_source, chat_evidence_reader
+    from ouroboros.tools.plan_dialogue import dialogue_view
     from ouroboros.tools.plan_evidence import resolve_evidence
 
-    original = 'A is cheaper\u2028B is flexible\u2029Keep both\u0085Owner explanation\nOrdinary newline'
+    original = 'A is cheaper\u2028B is flexible\u2029Keep both\u0085Owner explanation\nFile caf\udce9 and literal caf\\udce9'
     dialogue_store.append(tmp_path, "chat", {'direction': 'in', 'chat_id': 1, 'text': original})
     source = read_room_source(tmp_path, 1)
     assert source['rows'][0]['text'] == original and source['text'].count('\n') == 2
+    inline, _, facts = dialogue_view(source)
+    assert facts["conversation_first_inline_line"] == 2
+    assert r'[JSON literal] "File caf\udce9 and literal caf\\udce9"' in inline.encode().decode()
     manifest = resolve_evidence(['chat:1::lines=2-2'], active_root=tmp_path, allowed_roots=[],
                                 resolve_chat=chat_evidence_reader(tmp_path))
     assert json.loads(manifest['attached'][0]['text'])['text'] == original
