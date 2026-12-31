@@ -1360,3 +1360,87 @@ def test_a_contended_stop_request_never_overwrites_a_launchs_newer_owed_row(tmp_
     if then == "next start":
         owned_shutdown.finish_unconfirmed_stops(tmp_path)
         assert _CHILD not in rows and world.native == [], "the next start's retry ends what A owes"
+
+
+# --- #6017: the set's way out of a ledger row whose removal was lost ---
+
+
+def test_a_record_whose_ledger_row_is_already_gone_leaves_the_set(tmp_path):
+    """#6017: a compaction's removal of the row was lost, so the row is gone for good and no sweep used to start from
+    the set to ask about the record again. Where the ledger is swept the set is read too: the recorded birth proves the
+    process gone and the record owes no stop, so it leaves."""
+    from ouroboros import owned_shutdown
+
+    data = tmp_path / "data"
+    pid = 4_000_090  # above any pid this host hands out: nothing here reads or signals a process
+    row = _ledger_row(pid, "a birth")
+    assert owned_shutdown.record_ledgered_process(data, row)  # the set names it; the ledger holds no row for it
+    assert f"pid-{pid}" in _by_id(data)
+    assert owned_shutdown.forget_records_of_gone_rows(data) == [f"pid-{pid}"]
+    assert f"pid-{pid}" not in _by_id(data)
+
+
+def test_a_record_whose_ledger_row_survives_stays(tmp_path):
+    """A row the ledger still names is the sweep's own path to judge; the set cleanup does not drop its record from
+    under that."""
+    from ouroboros import owned_shutdown, process_custody
+    from ouroboros.utils import append_jsonl
+
+    data = tmp_path / "data"
+    pid = 4_000_091
+    row = _ledger_row(pid, "a birth")
+    assert append_jsonl(process_custody.ledger_path(data), row)  # the ledger still names this key
+    assert owned_shutdown.record_ledgered_process(data, row)
+    assert owned_shutdown.forget_records_of_gone_rows(data) == []
+    assert f"pid-{pid}" in _by_id(data)
+
+
+@pytest.mark.parametrize("field", ["stop_requested_at", "unconfirmed_since"])
+def test_a_record_that_still_owes_a_stop_stays(tmp_path, field):
+    """A stop the record owes is retried by the next start, so this sweep does not drop it even with its row gone."""
+    from ouroboros import owned_shutdown
+
+    data = tmp_path / "data"
+    pid = 4_000_092
+    row = _ledger_row(pid, "a birth")
+    assert owned_shutdown.record_ledgered_process(data, row)
+    record_id = f"pid-{pid}"
+    stamped = owned_shutdown._stamp(data, field, lambda entry: entry.get("record_id") == record_id)
+    assert [entry["record_id"] for entry in stamped] == [record_id]
+    assert owned_shutdown.forget_records_of_gone_rows(data) == []
+    assert record_id in _by_id(data)
+
+
+def test_a_record_whose_process_may_still_run_stays(tmp_path):
+    """The recorded birth cannot prove the process gone — the pid is alive and the identity is unmeasured — so the
+    record stays: a record that cannot be judged stays."""
+    from ouroboros import owned_shutdown
+
+    proc = _sleeper()  # a real live process at the row's pid
+    try:
+        data = tmp_path / "data"
+        row = {"pid": proc.pid, "pgid": 0, "fingerprint": {}, "purpose": "worker:0",
+               "scope": "session", "owner_task": "", "session_id": "s"}
+        assert owned_shutdown.record_ledgered_process(data, row)
+        assert owned_shutdown.forget_records_of_gone_rows(data) == []
+        assert f"pid-{proc.pid}" in _by_id(data)
+    finally:
+        _reap(proc)
+
+
+def test_another_drives_record_is_not_judged_by_this_sweep(tmp_path):
+    """The sweep reads one drive's ledger; a record of another drive's ledger is not judged by it, and stays."""
+    from ouroboros import owned_shutdown
+
+    data = tmp_path / "data"
+    drive = data / "task_drives" / "t1"
+    drive.mkdir(parents=True)
+    pid = 4_000_094
+    row = _ledger_row(pid, "a birth")
+    assert owned_shutdown.record_ledgered_process(drive, row)  # the child drive's record, named by the set
+    record_id = f"pid-{pid}"
+    assert record_id in _by_id(data)  # installation_root maps the child drive to the parent's set
+    assert owned_shutdown.forget_records_of_gone_rows(data) == []  # the parent sweep does not read the child's ledger
+    assert record_id in _by_id(data)
+    assert owned_shutdown.forget_records_of_gone_rows(drive) == [record_id]  # the child's own sweep judges it
+    assert record_id not in _by_id(data)
