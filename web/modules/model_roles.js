@@ -1,4 +1,4 @@
-// The shared Models editor for Settings and onboarding. Model strings remain
+// The Models editor for Settings and model waits. Model strings remain
 // the routing authority; account and context choices belong to the exact role.
 // Catalog arrival only enriches choices. It never authors an assignment.
 import { apiClient, fetchJson } from './api_client.js';
@@ -9,10 +9,10 @@ import { accountRows, bindStatusSurface, claudexorStatus, enginePhase } from './
 import { ENGINE_AWAITED, parseModelSource, composeModelSource, catalogEntryIdentity, apiConnections, configuredApiProviders, indexProfilesByHarness,
     profileOptionsFor, routeChoiceGroups, selectHtml, optionsOf, mintStableId, unavailableConnectionState, sourceChoice,
     sourceFromChoice, MODEL_PROCESSING_PREFERENCES_KEY, MODEL_ACCOUNTS_KEY, PROCESSING_CHOICES,
-    processingSelectHtml, processingIntentLabel, catalogModelOptions, catalogRouteModelOption, routeCatalogPick,
+    processingSelectHtml, processingIntentLabel, catalogModelOptions, catalogRouteModelOption, routeCatalogPick, moveDraftFast, FAST_RESET_NOTE,
     modelPriceWords, withoutPrice, tierPriced, KEY_PROBLEM_WORDS, PRICE_UNKNOWN,
     isSubscriptionSource, subscriptionDraftBinding, refusedModelPin, engineModelSources, remoteCatalogItems, remoteProfileOptions, remoteProfiles } from './route_editor_primitives.js';
-import { buildModelIndex, describeRoute, modelContextNote, routeNoteInto, routeWords, smallMainWindow, windowWords } from './chat_model_routes.js';
+import { buildModelIndex, describeRoute, modelContextNote, routeNoteInto, routeWords, shortSourceLabel, smallMainWindow, windowWords } from './chat_model_routes.js';
 import { sourcePresentation } from './harness_presentation.js';
 import { CLAUDE_SOURCE_ID, CLAUDE_SOURCE_KEY, claudeMainStep } from './claude_model_source.js';
 import { rowById } from './settings_rows.js';
@@ -190,8 +190,18 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
     // In Settings a refresh may change the route described around a draft, never the source its options were chosen on.
     const currentOptionSource = (row) => roleOptionSource(row, rows, localSlot);
     const draftOptionSource = (row) => row.optionSource ?? currentOptionSource(row);
-    const following = (edited) => followerOptions(rows, effectiveSource, edited, (entry) => host()?.querySelector(`[data-model-role="${entry.id}"] [data-model-role-context]`), () => getDoc()?.activeElement);
-    const heldOption = (row, field) => modelRoleOption(row, rows, field, localSlot, retained);
+    // Fast follows the paying connection, including Local. A dormant account still belongs to its network source.
+    function followingFast(skip) {
+        const before = rows.filter(row => row !== skip && (row.processing_preference === 'fast' || row._uiFastSource))
+            .map(row => [row, draftOptionSource(row)]);
+        return () => { for (const [row, from] of before) moveDraftFast(row, from, currentOptionSource(row)); };
+    }
+    function following(edited) {
+        const options = followerOptions(rows, effectiveSource, edited, (entry) => host()?.querySelector(`[data-model-role="${entry.id}"] [data-model-role-context]`), () => getDoc()?.activeElement);
+        const fast = followingFast();
+        return () => { fast(); return options(); };
+    }
+    const heldOption = (row, field) => modelRoleOption(row, rows, field, localSlot, retained, inactive);
     const tierOf = (row) => row.processing_preference || retainedTierOf(row, rows, retained, localSlot);  // as a Save keeps it
     const heldLocal = (row) => modelRoleLocal(row, rows, localSlot, inheritedRow(row));
     const hasAccount = row => !heldLocal(row) && isSubscriptionSource(effectiveSource(row));
@@ -221,7 +231,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         const state = !remoteEnginesKnown ? '' : !entry ? tx('It is not among the connected computers, so nothing is sent.')
             : entry.state === 'connected' ? '' : tx('Check it in Settings › Claudexor engines to list its models.');
         if (row.slot.slot !== 'main') return fmt('Only Main may answer on another computer: choose another source for {role}.', { role: { own: row.slot.label } });
-        const fallbacks = rows.filter((entry) => entry.slot.slot === 'fallback').map((entry) => composeModelSource(entry.source, entry.model));
+        const fallbacks = rows.filter((entry) => entry.slot.slot === 'fallback').map(modelRoleValue);
         return fmt('Answers on {computer}: its requests go to that computer under its accounts while the tools it calls '
             + 'run on {here}. It is never moved to another computer, {here} included; an Emergency Stop here may '
             + `leave a request running there until it ends. {fallback}${state && ' {state}'}`, { computer: where, here: MAC_NAME, fallback: mainFallbackWords(where, fallbacks), state });
@@ -285,9 +295,18 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             && (!sourceId(row) || !row.account || item.credential_profile_id === row.account
                 || (scoped && !item.credential_profile_id)));
     }
-    // A fallback with no tier of its own keeps its caller's (model_slots.task_processing_preference): Main's or a lead's.
-    const mainTier = () => (mainRow() ? tierOf(mainRow()) : modelRoleMap(settings[MODEL_PROCESSING_PREFERENCES_KEY]).main) || '';
-    const roleTier = (row, held = heldOption(row, 'processing_preference')) => held || (row.slot.slot === 'fallback' ? mainTier() : '');
+    // Main's Fast follows the payer. Ultrafast also requires the confirmed model and subscription pin.
+    function mainTierOn(row) {
+        const main = mainRow() || modelRoleRow(settings, { slot: 'main' }, settings.OUROBOROS_MODEL);
+        const tier = inactive(main) ? '' : tierOf(main);
+        if (tier === 'ultrafast' && (modelRoleValue(main) !== modelRoleValue(row) || (hasAccount(row) && main.account !== row.account))) return '';
+        return ['fast', 'ultrafast'].includes(tier) && (!main.model || !row.model || currentOptionSource(main) !== currentOptionSource(row)) ? '' : tier;
+    }
+    const inactive = row => tierOf(row) === 'ultrafast' ? row.ultrafastWithheld
+        : tierOf(row) === 'fast' && (row.fastWithheld || (Boolean(row.fastPick) && row.fastPick !== currentOptionSource(row)));
+    const tierSummary = (row, effective) => inactive(row) ? (row.ultrafastWithheld ? 'Ultrafast · inactive' : 'Fast · inactive')
+        : processingIntentLabel(row.processing_preference, effective);
+    const roleTier = (row, held = heldOption(row, 'processing_preference')) => inactive(row) ? '' : held || (row.slot.slot === 'fallback' ? mainTierOn(row) : '');
     // What a row's route says of each tier (processing_choice.js `routeTiers`); a subscription draft without a model
     // reads only its transport. A key's row is told by the general catalog. A subscription row's accounts are told
     // by the read of its own source and account alone, and only while that read is this moment's: it answered, it is
@@ -355,10 +374,21 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         const tiers = rowTiers(row);
         return tiers && responseModel(row) ? tierBinding(tiers.index, tiers.route, tiers.account, indexOf(catalog)) : '';
     };
-    const tierIdentity = (row) => JSON.stringify([rowBinding(row), sourceRevision(row)]);
+    const tierIdentity = (row) => JSON.stringify([rowBinding(row), sourceRevision(row),
+        remoteOf(row) && settings._meta?.tokens?.[MODEL_PROCESSING_PREFERENCES_KEY]]);
     // Main's page alone offers Ultrafast, beyond one already stored; any other row keeps what it holds.
     const tierOptions = (row, said = rowTiers(row)) => tierChoices(only && row.slot.slot === 'main' ? tierBase(row) : PROCESSING_CHOICES,
         only || said?.standardOnly ? said : null, tierOf(row));
+    function processingSelect(row, attrs = '', tiers = rowTiers(row)) {
+        const choices = tierOptions(row, tiers);
+        const held = inactive(row) && row.ultrafastWithheld;
+        if (held) {
+            choices.unshift({ value: 'withheld', label: tierSummary(row), disabled: true });
+            if (!rowBinding(row)) choices.find(option => option.value === 'ultrafast').disabled = true;
+        }
+        return processingSelectHtml(attrs, held ? 'withheld' : tierOf(row), {
+            withheld: !held && inactive(row), inheritedLabel: inheritedProcessingLabel(row), choices });
+    }
     /** The question before Main's draft takes Ultrafast, for the route it has now. A yes stands only for the binding
      *  it was asked for, and only while the row still has it when the answer comes. */
     async function confirmUltrafast(row, carry = false) {
@@ -375,7 +405,8 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         if (!current()) return false;
         const tiers = rowTiers(row);
         if (!carry && !canChooseTier('ultrafast', tiers)) return false;
-        const yes = await askUltrafast({ model: tiers.said.short, source: [tiers.said.sourceLabel, tiers.accountLabel].filter(Boolean).join(' · '),
+        const source = tiers.said.lane === 'remote' ? shortSourceLabel(tiers.said) : tiers.said.sourceLabel;
+        const yes = await askUltrafast({ model: tiers.said.short, source: [source, tiers.accountLabel].filter(Boolean).join(' · '),
             explain: tiers.explain('ultrafast'), priceSaid: Boolean(tiers.priceOf('ultrafast')), pinned: Boolean(tiers.account), doc: getDoc() });
         const confirmed = Boolean(yes) && current() && (carry || canChooseTier('ultrafast', rowTiers(row) || {}));
         if (confirmed) row.ultrafastFor = asked;
@@ -401,8 +432,8 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
     function detailsHtml(row) {
         if (!showContext) return '';
         const effectiveTier = roleTier(row);
-        return `<details class="model-role-details ui-disclosure"><summary><span>${only ? 'More: processing, context window, max output' : 'Context &amp; processing'} · <span data-processing-summary>${escapeHtml(processingIntentLabel(row.processing_preference, effectiveTier))}</span></span></summary>
-            <label class="ui-field" data-processing-field>Processing ${processingSelectHtml(`data-model-role-processing aria-label="${escapeHtml(row.slot.label)} processing" aria-describedby="${escapeHtml(inputIdFor(row))}-processing-note"`, tierOf(row), { inheritedLabel: inheritedProcessingLabel(row), choices: tierOptions(row) })}</label>
+        return `<details class="model-role-details ui-disclosure"><summary><span>${only ? 'More: processing, context window, max output' : 'Context &amp; processing'} · <span data-processing-summary>${escapeHtml(tierSummary(row, effectiveTier))}</span></span></summary>
+            <label class="ui-field" data-processing-field>Processing ${processingSelect(row, `data-model-role-processing aria-label="${escapeHtml(row.slot.label)} processing" aria-describedby="${escapeHtml(inputIdFor(row))}-processing-note"`)}</label>
             <div class="ui-field-help">Uses the same model and reasoning effort. An explicit native service choice takes precedence.</div>
             <div class="ui-field-help" id="${escapeHtml(inputIdFor(row))}-processing-note" data-processing-capability></div>
             <div class="model-role-context">
@@ -445,7 +476,9 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
                 ${field('Source', source)}${field('Model', model)}${only ? `<div class="ui-field model-role-field" data-model-role-account-field ${hasAccount(row) ? '' : 'hidden'}><span>Account</span>${account}</div>` : account}
                 ${isFallback && !only ? `<span class="model-role-order">${order}<button type="button" class="btn btn-danger" data-model-remove aria-label="Remove fallback">Remove</button></span>` : ''}
             </div>${local}
-            <div class="model-role-notes"><span id="${statusId}" class="model-role-meta ui-field-help" data-model-role-status></span><button type="button" class="btn btn-default btn-sm" data-model-role-retry aria-describedby="${statusId}" hidden>Read again</button><span class="model-role-meta ui-field-help" data-model-route-note></span>${only ? '' : detailsHtml(row)}</div>
+            <div class="model-role-notes">
+                ${only && showContext ? '<span class="model-role-meta ui-field-help" role="status" data-fast-reset hidden></span>' : ''}
+                <span id="${statusId}" class="model-role-meta ui-field-help" data-model-role-status></span><button type="button" class="btn btn-default btn-sm" data-model-role-retry aria-describedby="${statusId}" hidden>Read again</button><span class="model-role-meta ui-field-help" data-model-route-note></span>${only ? '' : detailsHtml(row)}</div>
             <div class="ui-status ui-field-help" id="${escapeHtml(hostId)}-${escapeHtml(row.id)}-error" data-model-role-error data-tone="error" hidden></div>${claude}
             ${only ? `${mainNote && row.slot.slot === 'main' ? `<p class="model-role-copy" id="${escapeHtml(hostId)}-main-note" data-main-follow-note>${escapeHtml(MAIN_FOLLOW_NOTE)}</p>` : ''}${only.actions || ''}${detailsHtml(row)}` : ''}
         </div>`;
@@ -586,25 +619,49 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             local ? [] : catalogPrograms(rowCatalog, {source: sourceId(row), profile: row.account, sources: descriptors()}));
             if (showContext) Object.assign(node.querySelector('[data-model-context-note]'), { textContent: modelContextNote(row.windowPreview) }).removeAttribute('data-i18n-authored');
             routeNoteInto(node.querySelector('[data-model-route-note]'), row.windowPreview);  // what its server showed of its template
+            const tiers = showContext ? rowTiers(row) : null;
             if (showContext) {
-                const tiers = rowTiers(row);
                 const select = node.querySelector('[data-model-role-processing]');
                 const field = node.querySelector('[data-processing-field]');
                 const focused = select === getDoc()?.activeElement;
                 const hidden = Boolean(only && redundantStandard(tierOf(row), [effectiveTier], tiers || undefined));
+                if (only) {
+                    const reset = node.querySelector('[data-fast-reset]');
+                    const cleared = entry => entry._uiFastSource && !entry.processing_preference;
+                    let message = '';
+                    if (inactive(row) && row.ultrafastWithheld) {
+                        const check = local ? 'Choose a source that offers Ultrafast.'
+                            : remote ? 'Check the server and account in Claudexor engines.'
+                                : sourceId(row) ? 'Check the selected subscription account.' : 'Check the API connection in Accounts and keys.';
+                        message = 'Main uses the route default. Ultrafast needs confirmation for this exact destination. '
+                            + (canChooseTier('ultrafast', tiers || {}) && rowBinding(row)
+                                ? 'Under More › Processing, choose Ultrafast again or clear it with Route default, then save.'
+                                : `${check} Under More › Processing, choose Route default to clear Ultrafast, then save.`);
+                    }
+                    else if (inactive(row)) message = 'Fast is inactive. Choose Fast again under More › Processing to use it on this connection.';
+                    else if (cleared(row)) {
+                        message = FAST_RESET_NOTE;
+                        if (!hidden && canChooseTier('fast', tiers || {})) message += ' You can choose Fast again under More › Processing.';
+                    } else if (rows.some(cleared)) message = 'Fast was reset for other models that changed connections.';
+                    reset.hidden = !message;
+                    writeText(reset, message);
+                }
                 if (hidden && focused) field.closest('details')?.querySelector('summary')?.focus();
                 field.hidden = hidden;
                 // a kept old tier reads as the Models-wide tier it was; the select shows it as the tier a Save keeps
-                node.querySelector('[data-processing-summary]').textContent = processingIntentLabel(row.processing_preference, effectiveTier);
+                node.querySelector('[data-processing-summary]').textContent = tierSummary(row, effectiveTier);
                 // A role's page offers what its route says; the whole list of roles keeps each role's tiers as they are,
                 // but on a source that says it sends none.
-                const options = optionsOf(processingSelectHtml('', tierOf(row), { inheritedLabel: inheritedProcessingLabel(row), choices: tierOptions(row, tiers) }));
+                const options = optionsOf(processingSelect(row, '', tiers));
                 writeHtml(select, options);
-                if (!focused) select.value = tierOf(row);  // a kept old tier moves with the route that takes it
+                if (!focused || inactive(row) || select.value === 'withheld') select.value = inactive(row) ? 'withheld' : tierOf(row);  // a kept old tier moves with the route that takes it
                 // The tier the role runs on, its own or the one it inherits, as its route says it (and its price by key).
                 const note = node.querySelector('[data-processing-capability]');
                 note.textContent = field.hidden ? translateString('Standard is the only listed tier for this route.')
                     : tiers && (effectiveTier || tiers.said.lane === 'api') ? tiers.explain(effectiveTier) : '';
+                if (!field.hidden && tiers && row.source === 'inherit' && settings._meta?.role_fast_withheld && inheritedRow(row)?.model) {
+                    note.textContent = [fmt('Applies to {connection}.', { connection: { own: shortSourceLabel(tiers.said, { connections }) } }), note.textContent].filter(Boolean).join(' ');
+                }
                 note.dataset.i18nSkip = '';  // composed through tr()/fmt(): it names a model and its source
                 // Asked again when the held answers were dropped for another connection under the same value.
                 const asking = `${tiers?.route.model}|${tierStore.detailEpoch?.() ?? ''}`;
@@ -633,6 +690,10 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             let price = ownRoute && !subscription && (listedPrice || apiProviders.some(({ id }) => id === provider))
                 ? modelPriceWords(listedPrice ? withoutPrice(currentItem(row), { media: row.slot.slot === 'vision' }) : null,
                     { unit: true, kind }) : '';
+            // The same endpoint quote as More › Processing, never the ordinary model rate for a special tier.
+            if (only && routed && kind === 'openrouter' && tierPriced(effectiveTier) && tiers && !tiers.unsent(effectiveTier)) {
+                price = tiers.priceOf(effectiveTier).replace(/\.$/, '');
+            }
             if (showContext && listedPrice && price && !effectiveTier && kind === 'openrouter') price = fmt('Catalog rate · {price}', { price });
             const unlisted = rowCatalog?.read_state === 'ok' && !rowCatalog.items.length;
             // A local role may keep a cloud id in its slot: its window is the local model's own row, never that id's.
@@ -837,8 +898,9 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
                 if (field) field.value = row.responseEdit.value;
             }
             node.querySelector('[data-model-local]')?.addEventListener('change', (event) => {
-                const before = draftOptionSource(row);
+                const before = draftOptionSource(row), followers = following([row]);
                 tickLocal(rows.filter((entry) => entry.slot === row.slot), event.target.checked);
+                followers();
                 if (only && before !== (row.optionSource = currentOptionSource(row))) {
                     // A lane toggle is not a choice of another network source or a reset of the stored window.
                     row.bySource = { ...row.bySource, [before]: [row.account, row.context] };
@@ -853,6 +915,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
                 const before = draftOptionSource(row), followers = following([row]);
                 row.bySource = { ...row.bySource, [before]: [row.account, row.context] };
                 row.source = sourceFromChoice(event.target.value); row.model = ''; row.routeValue = ''; row.account = ''; row.context = 0;
+                delete row.anchor;
                 const after = currentOptionSource(row);
                 if (only) Object.assign(row, { optionSource: after, accountSource: effectiveSource(row) });
                 delete row.bySource[after];
@@ -901,7 +964,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
                 if (capNote) capNote.textContent = 'Route changed; open details to read its maximum, or apply a new value.';
                 if (row.source === 'inherit' && row.model) row.source = before;
                 if (!row.model && !['main', 'fallback'].includes(row.slot.slot)) row.source = 'inherit';
-                // A head its anchor's id carries stays part of its subscription's or engine's id: typing never moves its source (#3404).
+                // A head already in the model id stays part of that id while typing (#3404).
                 const own = picked === undefined && row.model.includes('::') ? composeModelSource(row.source, row.model, row.anchor) : '';
                 if (own && own !== row.model.trim()) row.routeValue = own;
                 else if (picked !== undefined || row.model.includes('::')) {
@@ -934,17 +997,21 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             });
             node.querySelector('[data-model-role-processing]')?.addEventListener('change', async (event) => {
                 const picked = event.target.value;
-                if (picked && !tierOptions(row).some((option) => option.value === picked && !option.disabled)) {
-                    event.target.value = tierOf(row);
+                if ((picked === 'fast' && (draftOptionSource(row) !== currentOptionSource(row) || !modelRoleTarget(row, rows)?.model))
+                    || (picked && !tierOptions(row).some((option) => option.value === picked && !option.disabled))) {
+                    event.target.value = inactive(row) ? 'withheld' : tierOf(row);
                     return;
                 }
                 // Main's Ultrafast asks first; a cancel leaves the draft, and its select, as they were.
                 if (picked === 'ultrafast' && row.slot.slot === 'main' && !(await confirmUltrafast(row))) {
-                    if (!destroyed) event.target.value = tierOf(row);
+                    if (!destroyed) event.target.value = inactive(row) ? 'withheld' : tierOf(row);
                     return;
                 }
                 // The owner's pick, Default too: no kept old tier fills this role any more.
-                Object.assign(row, { processing_preference: picked, tierChosen: true, tierPickedHere: true }); changed(row.slot.slot, false, true); updateCatalogViews();
+                delete row._uiFastSource;
+                row.fastPick = picked === 'fast' ? currentOptionSource(row) : '';
+                Object.assign(row, { processing_preference: picked, fastWithheld: false, ultrafastWithheld: false, tierChosen: true, tierPickedHere: true });
+                changed(row.slot.slot, false, true); updateCatalogViews();
             });
             for (const [selector, delta] of [['[data-model-up]', -1], ['[data-model-down]', 1]]) {
                 node.querySelector(selector)?.addEventListener('click', () => {
@@ -970,7 +1037,9 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         if (!group) return;
         bindRoleControls(group);
         group.querySelector('[data-model-local]')?.addEventListener('change', (event) => {
+            const followers = following([]);
             tickLocal(rows.filter((row) => row.slot === slot), event.target.checked);
+            followers();
             changed(slot.slot); updateCatalogViews(); for (const row of visibleRows()) void refreshRow(row);
         });
         group.querySelector('[data-model-add]')?.addEventListener('click', () => {
@@ -1021,8 +1090,18 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             const sameResponse = drawn?.responseEdit && current && drawn.responseEdit.route === routeOf(current);
             if (sameResponse && !keep) Object.assign(current, { responseEdit: drawn.responseEdit, bindingRevision: drawn.bindingRevision });
             const kept = drawn && current && (keep || roleFormRoute(drawn) === roleFormRoute(current)) ? drawn : null;
+            // A read under this draft rebuilds its siblings. Keep showing the effect of this edit on their Fast.
+            const siblings = keep && kept && followingFast(current);
+            if (keep && kept && !kept.tierPickedHere && kept.processing_preference === 'ultrafast'
+                && current.processing_preference === 'ultrafast' && roleFormRoute(kept) === roleFormRoute(current)) {
+                kept.ultrafastWithheld = current.ultrafastWithheld;
+            }
             if (kept) rows[rows.indexOf(current)] = Object.assign(kept, { slot: current.slot }, keep ? {} : { ...current, id: kept.id, anchor: undefined, tierChosen: current.tierChosen });
-            if (!keep && current) Object.assign(kept || current, { optionSource: currentOptionSource(kept || current),
+            if (siblings) {
+                if (fallback) tickLocal(rows.filter(row => row !== kept && row.slot === fallback), kept.local);
+                siblings();
+            }
+            if (!keep && current) Object.assign(kept || current, { optionSource: currentOptionSource(kept || current), _uiFastSource: undefined, fastPick: '', tierPickedHere: false, ultrafastFor: null,
                 accountSource: effectiveSource(kept || current), savedAccountSource: effectiveSource(kept || current), savedContext: current.context, bySource: undefined, windowSources: undefined });
             loaded = true;
             const node = kept && host()?.querySelector(`[data-model-role="${kept.id}"]`);
@@ -1091,7 +1170,10 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             const row = only && loaded ? soleRow() : null;
             if (!row) return null;
             const optionSource = draftOptionSource(row);
-            return { value: modelRoleValue(row), account: savedAccount(row), accountSource: row.accountSource, tier: tierOf(row), tierChosen: Boolean(row.tierChosen),
+            // A saved choice over a retired tier cannot itself renew an acceleration.
+            const tierChosen = ['fast', 'ultrafast'].includes(row.processing_preference) ? row.tierPickedHere && !inactive(row) : row.tierChosen;
+            return { value: modelRoleValue(row), account: savedAccount(row), accountSource: row.accountSource, tier: tierOf(row), tierChosen: Boolean(tierChosen),
+                ultrafastWithheld: row.ultrafastWithheld,
                 context: Number(row.context || 0), processing: row.processing_preference, local: Boolean(row.local), optionSource, windowChosen: Boolean(row.windowSources?.has(optionSource)),
                 errors: rowErrors(row).map(({ message }) => message), slot: row.slot, localLane: Boolean(localFallbackValue(row, rows, connections)),
                 // the revision of the key its route sends to, as this page shows it ('' none, null not named)
@@ -1104,8 +1186,9 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             const row = only && loaded ? soleRow() : null;
             if (!row || row.slot.slot !== 'main' || row.processing_preference !== 'ultrafast') return false;
             const entry = this.entry();
-            if (read && ['value', 'account', 'local', 'processing'].every((key) => read[key] === entry[key])) return false;
-            return row.ultrafastFor !== tierIdentity(row) || (read?.processing !== 'ultrafast' && !canChooseTier('ultrafast', rowTiers(row) || {}));
+            if (read && !row.tierPickedHere && ['value', 'account', 'local', 'processing'].every((key) => read[key] === entry[key])) return false;
+            return row.ultrafastFor !== tierIdentity(row) || ((read?.processing !== 'ultrafast' || read.ultrafastWithheld)
+                && !canChooseTier('ultrafast', rowTiers(row) || {}));
         },
         confirmUltrafast: (carry = false) => confirmUltrafast(soleRow(), carry),
         /** Whether the role's route now offers Ultrafast to be asked about (so `confirmUltrafast()` opens its

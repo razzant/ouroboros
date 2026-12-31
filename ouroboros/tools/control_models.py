@@ -376,6 +376,7 @@ def request_work_model(ctx, choice: dict) -> SwitchOutcome:
     from ouroboros.lead_fact import CITING
     from ouroboros.owner_model import apply_current, eligibility
     from ouroboros.owner_mailbox import drain_owner_entries, KIND_TASK_MESSAGE
+    from ouroboros.settings_tier_boot import CODE as PROCESSING_PENDING
 
     actor = str(ctx.task_id or "")
     stored = load_task_result(canonical_data_root(ctx), actor)
@@ -401,9 +402,11 @@ def request_work_model(ctx, choice: dict) -> SwitchOutcome:
             outcome = json.loads(entry["text"])["outcome"]
             text = json.dumps(outcome, ensure_ascii=False)
             if not outcome.get("ok"):
+                failure = ToolResult(status="error", code="TOOL_REPORTED_FAILURE", text=text)
+                if outcome.get("error") == PROCESSING_PENDING and outcome.get("saved") is False:
+                    return SwitchOutcome(publish_no_effect(ctx, failure), "refused")
                 # A failed wake or queue publication may follow the durable primary write.
-                return SwitchOutcome(_publish_tool_result(ctx, ToolResult(
-                    status="error", code="TOOL_REPORTED_FAILURE", text=text)), "unconfirmed")
+                return SwitchOutcome(_publish_tool_result(ctx, failure), "unconfirmed")
             apply_current(ctx)
             return SwitchOutcome(text, "applied", **target)
         if time.monotonic() >= deadline:
@@ -443,6 +446,7 @@ def cited_switch_outcome(ctx, *, model: str, owner_words: str, scope: str, proje
     from ouroboros.gateway.owner_effort import BindingRefused, _write_main_route, write_main_chat_model
     from ouroboros.gateway.owner_settings import settings_document_mutation
     from ouroboros.composer_cognition import update_project_model_choice, update_projects_model_choice
+    from ouroboros.settings_tier_boot import ProcessingUpdatePending
     from ouroboros.tools.control_routing import _inherited_project_scope
     from ouroboros.deployment_policy import DeploymentPolicyRefusal
     from ouroboros.remote_recipients import RecipientsUnconfirmed
@@ -535,7 +539,7 @@ def cited_switch_outcome(ctx, *, model: str, owner_words: str, scope: str, proje
                 result = _write_main_route(None, choice, origin=origin)
             if choice["kind"] == "model" and (not batch_rooms or int((result or {}).get("updated_count") or 0) > 0):
                 record_model_recent(root, choice["model"], choice["use_local"])
-    except BindingRefused as exc:
+    except (BindingRefused, ProcessingUpdatePending) as exc:
         return refused(str(exc))
     except ValueError as exc:
         if result is None:

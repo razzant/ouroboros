@@ -153,6 +153,7 @@ def _vision_query_with_timeout(client: Any, *, model_role: str = "vision",
 @model_waitable(client_parameter="client")
 def _vision_query_attempt(client: Any, *, model_role: str = "vision",
                           processing_preference: Optional[str] = None,
+                          processing_connection: tuple[str, str] | None = None,
                           follow_settings_slot: bool = True, **kwargs: Any) -> tuple[str, dict]:
     """Run one Vision send in a tracked child, subject to the parent's clocks."""
     from ouroboros.provider_models import provider_for_model
@@ -196,6 +197,8 @@ def _vision_query_attempt(client: Any, *, model_role: str = "vision",
         raise TimeoutError("VLM task execution window exhausted before child dispatch")
     child_timeout = None if window is None else window + NESTED_SETTLEMENT_MARGIN_SEC
     child_end = None if end is None else end + NESTED_SETTLEMENT_MARGIN_SEC
+    if processing_connection:
+        kwargs["processing_connection"] = processing_connection
     return run_vision_child(child_timeout=child_timeout, child_end_ts=child_end, subscription=subscription,
                             model_role=model_role, processing_preference=processing_preference, **kwargs)
 

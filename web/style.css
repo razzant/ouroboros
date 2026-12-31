@@ -6703,6 +6703,12 @@ textarea:not(:placeholder-shown) + .chat-drop-hint,
 .chat-composer-chip[data-tone="bad"] .chat-chip-dot { background: var(--status-error-fg); }
 /* "+N" is the narrowest capsule, so it still fits the room a 320 px phone's capsules leave. */
 .chat-chip-more { padding: 0 var(--space-2); }
+/* Where Linux WebKitGTK puts a pasted screenshot for one task (composer_paste.js): it takes the focus, so it is
+   rendered, but never seen, pressed or given room in the field. Keys that reach it keep their spaces. */
+.composer-native-paste {
+    position: fixed; inset: 0 auto auto 0; width: 1px; height: 1px; overflow: hidden;
+    opacity: 0; pointer-events: none; white-space: pre-wrap;
+}
 
 .chat-attachment-preview {
     display: none;
@@ -6801,10 +6807,6 @@ textarea.chat-input::placeholder { color: var(--text-meta); opacity: 1; }
     height: var(--composer-control-height);
 }
 
-.chat-send-group[data-busy="1"] {
-    opacity: 0.72;
-}
-
 .chat-send-inline {
     --press: var(--press-solid);
     border: 1px solid transparent;
@@ -6828,7 +6830,18 @@ textarea.chat-input::placeholder { color: var(--text-meta); opacity: 1; }
 .chat-send-inline svg { display: block; }
 .chat-send-inline:not(:disabled):hover { background: var(--tone-crimson-hover); }
 .chat-send-inline:not(:disabled):active { filter: var(--press); }
-.chat-send-inline:disabled { box-shadow: none; }
+/* While Send is held a press falls to its group and selects no word there: let go once Send is free, it is no click on
+   the Send or Talk the button became. */
+.chat-send-inline:disabled { box-shadow: none; pointer-events: none; }
+.chat-send-group[data-busy="1"] { -webkit-user-select: none; user-select: none; }
+.chat-send-group[data-busy="1"]:not([data-pasting="1"]) { opacity: 0.72; }
+/* `Pasting` lasts a moment: it stands in the width the button had (composer.js), a longer word cut by an ellipsis.
+   Only the button itself: a conversation feature measures its own face in a copy after it. */
+.chat-send-group[data-pasting="1"] > .chat-send-inline:first-child {
+    background: var(--status-neutral-bg); color: var(--status-neutral-fg); transition: none;
+    display: block; width: var(--chat-send-held); padding-inline: 0;
+    overflow: hidden; text-overflow: ellipsis; text-align: center; white-space: nowrap;
+}
 
 /* Owner capsules (DESIGN "Composer owner controls"): Model, Subagents, Context and Effort, each a glass
    capsule of the pills' height (glyph · name · value) that opens inline into its strip. Siblings of the

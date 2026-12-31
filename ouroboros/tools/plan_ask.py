@@ -275,7 +275,8 @@ def attachment_manifest(ctx: Any, attach: List[str], *, state_root: pathlib.Path
         list(attach or []), active_root=active_root, allowed_roots=_readable_roots(ctx, system_root, active_root),
         resolve_task=plan_evidence.task_evidence_reader(state_root), deny_paths=_evidence_deny_paths(ctx),
         own_stores=plan_evidence.own_task_stores(ctx), admit=plan_evidence.evidence_read_admission(ctx, system_root),
-        retain=plan_evidence.own_source_retention(state_root, task_id), resolve_chat=plan_chat_reader(state_root, task_id))
+        retain=plan_evidence.own_source_retention(state_root, task_id),
+        resolve_chat=plan_chat_reader(state_root, task_id, ctx=ctx))
     manifest["declared"] = list(attach or [])
     return manifest
 

@@ -239,6 +239,7 @@ def _save_locked(drive_root: pathlib.Path, decision_id: str, task_id: str, quiz_
         _owner_update_settings,
         fields_on_saved_document,
     )
+    from ouroboros.settings_tier_boot import CODE, ProcessingUpdatePending
 
     claim = sr.claim_save(drive_root, task_id, quiz_id, request_id)
     if not claim.get("ok"):
@@ -276,6 +277,10 @@ def _save_locked(drive_root: pathlib.Path, decision_id: str, task_id: str, quiz_
             log.warning("Secret saved; a later settings step failed: %s", type(exc).__name__)
         else:
             sr.release_save(drive_root, task_id, quiz_id, request_id, previous)
+            if isinstance(exc, ProcessingUpdatePending):
+                return (*_refusal(409, CODE, "The update hasn't finished. This attempt saved no keys and granted no access. "
+                                  "Try again after Update succeeds.", decision_id,
+                                  sr_block(drive_root, task_id, quiz_id), root=drive_root), {})
             if isinstance(exc, SettingsDocumentUnreadable):
                 return (*_refusal(409, "settings_unreadable", "Settings exist but could not be read, so nothing was "
                                   "saved or overwritten. Repair the settings file, then check status.", decision_id,

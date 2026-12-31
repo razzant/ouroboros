@@ -906,15 +906,15 @@ def anthropic_web_search_server_tool(
 
     import anthropic
     import os
-    from ouroboros.model_slots import resolve_processing_preference
+    from ouroboros.search_routes import search_processing_preference
     from ouroboros.usage_accounting import current_usage_scope
     from dataclasses import replace
 
     if target is None:
         base_url = os.environ.get("ANTHROPIC_BASE_URL") or "https://api.anthropic.com"
-        target = {"provider": "anthropic", "usage_model": model, "resolved_model": model,
+        target = {"provider": "anthropic", "usage_model": model, "resolved_model": model, "_explicit_settings": True,
                   "api_key": api_key, "base_url": base_url.rstrip("/") + "/v1"}
-    target = {**target, "processing_preference": resolve_processing_preference("websearch", override=processing_preference)}
+    target = {**target, "processing_preference": search_processing_preference(target, model, processing_preference)}
     # Messages.create adds /v1/messages; keep any prefix on the chosen endpoint.
     messages_base = target["base_url"].rstrip("/")
     if not messages_base.endswith("/v1"):
@@ -932,12 +932,14 @@ def anthropic_web_search_server_tool(
         messages=[{"role": "user", "content": query}],
     )
     apply_processing_preference(target, payload)
-    from ouroboros.net_transport import observe_sends, trust_ssl_context
-    trust = trust_ssl_context()
+    from ouroboros.net_tls import ssl_context_for_bundle
+    from ouroboros.net_transport import extra_ca_bundle, observe_sends
+
+    bundle = extra_ca_bundle()
     http_cls = getattr(anthropic, "DefaultHttpxClient", None)
-    if trust is not None and http_cls is not None:
+    if bundle is not None and http_cls is not None:
         # The SDK's own Default client keeps env proxies and takes the trust bundle as ``verify``.
-        client_kwargs["http_client"] = http_cls(verify=trust)
+        client_kwargs["http_client"] = http_cls(verify=ssl_context_for_bundle(bundle))
     client = observe_sends(anthropic.Anthropic(**client_kwargs))
     def send(**candidate):
         # The stable Messages SDK exposes beta speed only through extra_body.

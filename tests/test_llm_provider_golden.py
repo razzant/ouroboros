@@ -30,6 +30,7 @@ import hashlib
 import json
 import os
 import pathlib
+import ssl
 import sys
 import tempfile
 
@@ -49,8 +50,9 @@ from ouroboros.llm import LLMClient  # noqa: E402
 
 FIXTURE_DIR = REPO / "tests" / "fixtures" / "llm_golden"
 
-# Every environment name any route reads. Cleared before each case so a host
-# export can never leak into a recorded projection.
+# Every environment name any route reads. Cleared before each case in any letter
+# case, as GigaChat's library reads its own, so a host export can never leak into
+# a recorded projection.
 _ROUTE_ENV_NAMES = (
     "OPENROUTER_API_KEY",
     "OPENAI_API_KEY",
@@ -70,9 +72,17 @@ _ROUTE_ENV_NAMES = (
     "GIGACHAT_CREDENTIALS",
     "GIGACHAT_USER",
     "GIGACHAT_PASSWORD",
+    "GIGACHAT_ACCESS_TOKEN",
     "GIGACHAT_BASE_URL",
     "GIGACHAT_SCOPE",
     "GIGACHAT_VERIFY_SSL_CERTS",
+    "GIGACHAT_CERT_FILE",
+    "GIGACHAT_KEY_FILE",
+    "GIGACHAT_KEY_FILE_PASSWORD",
+    "GIGACHAT_CA_BUNDLE_FILE",
+    "OUROBOROS_EXTRA_CA_BUNDLE",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
     "LOCAL_MODEL_PORT",
     "OUROBOROS_OR_PROVIDER",
     "OUROBOROS_RETURN_REASONING",
@@ -140,7 +150,14 @@ def _digest(payload: Any) -> str:
 
 
 def _jsonable(value: Any) -> Any:
-    return json.loads(json.dumps(value, default=str))
+    return json.loads(json.dumps(value, default=_projected_object))
+
+
+def _projected_object(value: Any) -> Any:
+    """What the record keeps of an object JSON has no form for: a TLS context by its checks, never by its address."""
+    if isinstance(value, ssl.SSLContext):
+        return {"verify_mode": value.verify_mode.name, "check_hostname": value.check_hostname}
+    return str(value)
 
 
 class _Recorder:
@@ -345,13 +362,23 @@ def _install_fakes(stack: contextlib.ExitStack, recorder: _Recorder, spec: Dict[
     stack.enter_context(mock.patch.object(requests, "Session", _FakeSession))
 
     # The gigachat library is optional; a synthetic module keeps the lane
-    # replayable on a host (or CI runner) that never installed it.
+    # replayable on a host (or CI runner) that never installed it. A chat runs the
+    # request hooks the route put on the library's HTTP client, so the recorded
+    # timeout is the one its request carries, beside the client's own.
     class _FakeGigaChat:
         def __init__(self, **kwargs: Any) -> None:
             self.observed = _jsonable(kwargs)
+            self._client = types.SimpleNamespace(event_hooks={"request": [], "response": []})
+            self._auth_client = types.SimpleNamespace(event_hooks={"request": [], "response": []})
 
         def chat(self, payload: Dict[str, Any]) -> Any:
-            step = recorder.record("gigachat.chat", payload=payload, client=self.observed)
+            request = httpx.Request(
+                "POST", "https://gigachat.fixture.invalid/chat/completions", content=_canonical(payload),
+                extensions={"timeout": httpx.Timeout(self.observed["timeout"]).as_dict()})
+            for hook in self._client.event_hooks["request"]:
+                hook(request)
+            step = recorder.record("gigachat.chat", payload=payload, client=self.observed,
+                                   timeout=request.extensions["timeout"])
             if step.get("kind") == "error":
                 _raise_step(step)
             return _gigachat_completion(step.get("body") or {})
@@ -551,8 +578,8 @@ def _observe(spec: Dict[str, Any]) -> Dict[str, Any]:
     with contextlib.ExitStack() as stack:
         env = stack.enter_context(mock.patch.dict(os.environ, {}, clear=False))
         del env
-        for name in _ROUTE_ENV_NAMES:
-            os.environ.pop(name, None)
+        for name in [key for key in os.environ if key.upper() in _ROUTE_ENV_NAMES]:
+            del os.environ[name]
         os.environ["OUROBOROS_DATA_DIR"] = str(root)
         os.environ["OUROBOROS_SETTINGS_PATH"] = str(root / "settings.json")
         os.environ["TOTAL_BUDGET"] = str(spec.get("total_budget", 1000))

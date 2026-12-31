@@ -77,6 +77,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Optional, Tuple
 
+from ouroboros import utils
 from ouroboros.store_access import published_dialogue_reads
 
 log = logging.getLogger(__name__)
@@ -111,8 +112,9 @@ class Publication:
 
 
 def encode(value: Any) -> bytes:
-    """The same bytes ``JSONResponse`` renders (NaN refused, so a bad value fails as it did)."""
-    return json.dumps(value, ensure_ascii=False, allow_nan=False, indent=None, separators=(",", ":")).encode("utf-8")
+    """Compact UTF-8 JSON with POSIX name bytes escaped and non-finite numbers refused."""
+    text = utils.json_dumps_utf8(value, ensure_ascii=False, allow_nan=False, indent=None, separators=(",", ":"))
+    return text.encode("utf-8")
 
 
 def wire_bindings(bindings: Any) -> Dict[str, Dict[str, Any]]:
@@ -274,8 +276,6 @@ def _bindings_revision(root: str) -> Any:
 
 def _file_stamps(paths) -> Tuple[Any, ...]:
     """The identity of each service file the body reads; one changed within the clock tick proves nothing."""
-    from ouroboros import utils
-
     started, stamps = time.time_ns(), []
     for path in paths:
         try:

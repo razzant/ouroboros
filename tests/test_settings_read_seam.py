@@ -212,6 +212,81 @@ def test_the_one_read_that_writes_is_the_migrating_context_compatibility_read(is
     assert isolated_settings.read_bytes() == after_first, "the migration is not idempotent"
 
 
+@pytest.mark.parametrize("as_text", [False, True])
+def test_locked_boot_keeps_legacy_tier_spelling_until_a_save(isolated_settings, monkeypatch, as_text):
+    import hashlib
+    from ouroboros import config, projects_registry, provider_connections, settings_integrity
+    from ouroboros.model_slots import MODEL_ROLE_SETTINGS, MODEL_PROCESSING_PREFERENCES_KEY as tiers
+    from ouroboros.model_slots import PROCESSING_PREFERENCE_KEY as legacy, normalize_model_role_options
+    from ouroboros.safety_config import SAFETY_RECHECK_PROCESSING_KEY as second
+
+    chat = "OUROBOROS_MAIN_CHAT_PROCESSING"
+    rows = {**dict.fromkeys(MODEL_ROLE_SETTINGS, "fast"), "fallback": ["fast", "", "economy", "fast", "standard"]}
+    old = {tiers: json.dumps(rows, sort_keys=True, separators=(",", ":")) if as_text else rows,
+           legacy: "fast", chat: "fast", second: "fast", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "full",
+           "UNRELATED": ["a", None, "fast"]}
+    _seed(isolated_settings, old)
+    before = isolated_settings.read_bytes()
+    monkeypatch.setattr(projects_registry, "_load", lambda *a, **kw: pytest.fail("Tier storage read the room registry"))
+    first = config.load_settings(strict=True)
+    with monkeypatch.context() as pinned:
+        pinned.setenv(config.SETTINGS_INTEGRITY_ENV, hashlib.sha256(before).hexdigest())
+        assert config.load_settings(strict=True, migrate=True) == first
+    assert isolated_settings.read_bytes() == before
+
+    assert config.load_settings(strict=True, migrate=True) == first
+    assert isolated_settings.read_bytes() == before
+
+    config.save_settings({**old, "TOTAL_BUDGET": 23})
+    disk = json.loads(isolated_settings.read_bytes())
+    prior, _ = normalize_model_role_options(tiers, disk[tiers])
+    assert prior == {**dict.fromkeys(MODEL_ROLE_SETTINGS, ""), "fallback": ["", "", "economy", "", "standard"]}
+    assert all(disk[key] is None for key in (legacy, chat, second))
+    assert disk["UNRELATED"] == old["UNRELATED"] and "_role_acceleration" not in first
+    logical = {**old, tiers: json.dumps(rows, sort_keys=True, separators=(",", ":")), "TOTAL_BUDGET": 23}
+    assert settings_integrity.read_settings_json_strict(isolated_settings) == logical
+    assert settings_integrity.read_settings_json_verified(isolated_settings) == logical
+    assert config.settings_of_document(disk) == config.settings_of_document(logical)
+    assert config.coerce_settings_raw(disk) == config.coerce_settings_raw(logical)
+    stamp = provider_connections.settings_snapshot()
+    assert not provider_connections.recorded_role_fast(stamp)
+    assert config.load_settings(migrate=True) == config.settings_of_document(logical)
+    assert provider_connections.settings_snapshot() == stamp
+
+
+def test_other_boot_migrations_keep_mixed_tier_spelling_without_authorizing_fast(isolated_settings):
+    from ouroboros import config
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers, send_processing_options
+
+    model = "claudexor::codex=fixture"
+    raw = {"OUROBOROS_MODEL": model, tiers: {"main": "fast", "light": None},
+           "_role_acceleration": {"light": "fast"}, "OUROBOROS_CONTEXT_MODE": "low"}
+    _seed(isolated_settings, raw)
+    view = config.load_settings(migrate=True, strict=True)
+    assert json.loads(view[tiers]) == {"main": "fast", "light": "fast"}
+    assert not send_processing_options({}, model, False, "main")["processing_preference"]
+    disk = json.loads(isolated_settings.read_bytes())
+    assert disk[tiers] == raw[tiers] and disk["_role_acceleration"] == raw["_role_acceleration"]
+    assert disk["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"] == "full" and disk["OUROBOROS_CONTEXT_MODE"] == "max"
+
+
+def test_old_writer_replaces_only_the_tiers_it_still_names():
+    from ouroboros import config
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers
+    from ouroboros.safety_config import SAFETY_RECHECK_PROCESSING_KEY as second
+
+    saved = {tiers: {"main": "ultrafast", "safety": "fast", "fallback": ["fast", "fast"]}, second: "fast"}
+    disk = json.loads(config.serialize_settings(saved))
+    assert disk[tiers] == {"main": None, "safety": None, "fallback": [None, None]} and disk[second] is None
+    assert config.role_tier_document(disk) == saved
+    # A stale companion cannot restore a removed slot, a shortened chain or a blank picked in an old editor.
+    disk[tiers] = {"main": "", "fallback": ["economy"]}
+    disk[second] = "standard"
+    assert config.role_tier_document(disk) == {tiers: disk[tiers], second: "standard"}
+    assert "_role_acceleration" not in json.loads(config.serialize_settings(disk))
+    assert json.loads(config.coerce_settings_raw({tiers: {"main": None}})[tiers]) == {"main": ""}
+
+
 def test_owner_read_settings_raw_applies_the_same_normalization_as_load_settings(
         isolated_settings):
     """The seam: "raw" means "without the RATCHETS", never "without the migrations".
@@ -422,7 +497,7 @@ def test_a_catalog_posted_through_the_generic_save_persists_the_roster(monkeypat
     saved: dict = {}
 
     def _fake_write(payload, *, allow_elevation=False, allow_context_lowering=False,
-                    authored_keys=(), boundary=None, expected_digest="", if_unchanged=None, unset=()):
+                    authored_keys=(), boundary=None, expected_digest="", if_unchanged=None, unset=(), recovery=None):
         saved.clear()
         saved.update(payload)
         if boundary is not None:
@@ -569,12 +644,11 @@ def test_an_unreadable_settings_file_never_compares_equal(monkeypatch):
 
 
 def test_every_settings_writer_puts_the_one_serializers_bytes_on_disk(isolated_settings):
-    """One serializer, one spelling. Each of the five writers, driven through its real
-    entry point, leaves exactly ``serialize_settings(document).encode("utf-8")`` on disk:
-    the three prologue-routed savers produce identical bytes for identical content, and
-    the two exempt writers — the context-pair migration, the one READ that writes
-    (``migrate=True``), and the Colab generator for the Drive root — produce the serializer's bytes
-    for what they persist. The writers once disagreed on ``ensure_ascii``, and a writer
+    """One serializer, one spelling. Drive every writer, including both locked boot
+    upgrades and the Colab generator for the Drive root. The three prologue-routed
+    savers produce identical bytes for identical content. Every path leaves exactly
+    ``serialize_settings(document).encode("utf-8")`` on disk.
+    The writers once disagreed on ``ensure_ascii``, and a writer
     that re-derived the JSON text itself agreed with the serializer only by coincidence:
     mutate the serializer and that writer keeps its old spelling while the others follow.
     So besides the bytes, each writer is required to CALL the serializer.
@@ -616,8 +690,12 @@ def test_every_settings_writer_puts_the_one_serializers_bytes_on_disk(isolated_s
     _save_settings(isolated_settings, dict(document))
     on_disk["packaged_cli._save_settings"] = isolated_settings.read_bytes()
 
-    # The migrating read is the one read that writes: an ambiguous Low makes it persist.
-    _seed(isolated_settings, {**document, "OUROBOROS_CONTEXT_MODE": "low"})
+    # Exercise each upgrade in isolation so one cannot repair a wrong spelling from the other.
+    _seed(isolated_settings, {**document, "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"light": "fast"}})
+    cfg.load_settings(migrate=True)
+    on_disk["safety_config._migrate_consciousness_safety"] = isolated_settings.read_bytes()
+    assert "_role_acceleration" not in json.loads(isolated_settings.read_bytes())
+    _seed(isolated_settings, {**document, "OUROBOROS_CONTEXT_MODE": "low", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "full"})
     cfg.load_settings(migrate=True)
     on_disk["context_mode_compat.normalize_and_persist_context_mode_compat"] = (
         isolated_settings.read_bytes())
@@ -630,7 +708,8 @@ def test_every_settings_writer_puts_the_one_serializers_bytes_on_disk(isolated_s
                                          "packaged_cli._save_settings")]
     assert routed[0] == routed[1] == routed[2]
     for name, written in on_disk.items():
-        assert written == cfg.serialize_settings(json.loads(written)).encode("utf-8"), (
+        raw_migration = name.startswith(("safety_config.", "context_mode_compat."))
+        assert written == cfg.serialize_settings(json.loads(written), preserve_tier_encoding=raw_migration).encode("utf-8"), (
             f"{name}: the file is not exactly the serializer's bytes for the document it "
             "holds: something between serialize_settings and the disk re-derived the text, "
             "added a trailing newline or translated a newline")
@@ -662,6 +741,24 @@ def test_every_settings_writer_puts_the_one_serializers_bytes_on_disk(isolated_s
     assert cfg.serialize_settings(document) == (
         '{\n  "TOTAL_BUDGET": 10.0,\n  "OUROBOROS_EVOLUTION_PERSISTENT_OBJECTIVE": "приоритет"\n}'
     ), "the one on-disk spelling changed: UTF-8 (ensure_ascii=False), two-space indent, no trailing newline"
+
+
+def test_only_settings_and_start_can_ask_to_save_a_provider_an_unfinished_update_needs():
+    """A ``RecoveryRequest`` is what lets a write ask that question and take its answer. A tool, a skill, boot or
+    another owner control that made one would answer for the owner."""
+    import ast
+
+    repo = pathlib.Path(__file__).resolve().parents[1]
+    doors = set()
+    for path in (repo / "server.py", repo / "launcher.py", *(repo / "ouroboros").rglob("*.py"),
+                 *(repo / "supervisor").rglob("*.py")):
+        source = path.read_text(encoding="utf-8")
+        if "RecoveryRequest" in source:
+            doors.update((path.relative_to(repo).as_posix(), node.name) for node in ast.walk(ast.parse(source))
+                         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                         and calls_function(node, "RecoveryRequest"))
+    assert doors == {("ouroboros/gateway/settings.py", "_api_settings_post_locked"),
+                     ("ouroboros/gateway/onboarding.py", "api_onboarding_complete")}
 
 
 # What makes ``launch_roots.read_witness`` answer ``unreadable``: a directory where the

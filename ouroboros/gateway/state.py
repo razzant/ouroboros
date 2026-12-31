@@ -19,6 +19,7 @@ from ouroboros import get_version
 from ouroboros.gateway._helpers import json_exception, request_drive_root
 from ouroboros.launch_roots import packaged_body, packaged_commit
 from ouroboros.post_task_checkpoint import post_task_synthesis_is_open, post_task_synthesis_is_terminal
+from ouroboros.task_store import TaskDocumentDecodeError
 
 log = logging.getLogger(__name__)
 _OBJECT_NAME = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")  # a whole SHA-1 or SHA-256 name as Git writes it
@@ -243,7 +244,7 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: 
     from ouroboros.config import load_settings
     from ouroboros.composer_cognition import main_chat_choice, main_cognition
     from ouroboros.model_slots import processing_tiers
-    from ouroboros.route_choice import configured_references
+    from ouroboros.route_choice import configured_references, live_route_scope
     from ouroboros.routing_policy import public_settings as model_routing_settings
     from ouroboros.subagent_runtime import subagents_availability
     from ouroboros.settings_setup_contract import resolve_total_budget_usd
@@ -252,6 +253,11 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: 
     from supervisor.workers import PENDING, RUNNING
 
     settings = load_settings()
+    with live_route_scope():
+        main_route = configured_references()["main"]
+        main_pair = main_route["model"], main_route["use_local"]
+        main_chat = main_chat_choice(settings, withheld=True, main=main_pair)
+        tiers = processing_tiers(settings, main_pair)
     st = load_state()
     bg_known, bg_value = control_value(st, "bg_consciousness_enabled")
     bg_enabled = bool(bg_value) if bg_known else None  # unknown is never shown as off (#1307)
@@ -275,16 +281,19 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: 
         if direct[1] is not True:  # the probe's own reading, which its key holds
             _gap(activity_availability, explained=True)
     decision_owners, work_facts, park_limits = [], {}, []
+    question_reads = {}  # the census's part of what ``main_decisions_snapshot`` completes
     observed_at = time.time()
     room = accounting.get("remaining_known_usd")  # None: no limit, or not known now
     activities = _chat_activities_snapshot_safe(
         drive_root, task_bindings, direct_turns=direct_turns, availability=activity_availability, authors=authors,
         decision_owners=decision_owners, work_facts=work_facts, park_clock=(observed_at, park_limits),
         folder_waits=folder_waits, spent={str(drive_root): None if room is None else room <= 0},
+        question_reads=question_reads,
     )
     accounting["month"]["waiting"] = sum(bool((row.get("stop") or {}).get("returns_on")) for row in decision_owners)
     panic_recovery, panic_complete = _panic_recovery(decision_owners, work_facts)
-    close_unconfirmed = any(facts.get("close_unconfirmed") for facts in work_facts.values())  # ``_expired_parks``
+    # A Close that a damaged record withholds (``_expired_parks``) waits for a write, not for another read.
+    close_unconfirmed = any(facts.get("close_unconfirmed") is True for facts in work_facts.values())
     census_complete = activity_availability["complete"] and not activity_availability["explained"]
     from ouroboros.gateway.main_decisions import main_decisions_snapshot
     from ouroboros.gateway.state_publication import checkout_identities, map_revision, wire_bindings
@@ -293,6 +302,7 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: 
     recovery_rooms = {row["task_id"]: {} for row in panic_recovery}
     decisions = main_decisions_snapshot(drive_root, decision_owners, task_bindings, activities_complete=census_complete,
                                        bindings_complete=bindings_complete, verdicts=verdicts,
+                                       question_reads=question_reads,
                                        recovery_rooms=recovery_rooms, expired=frozenset(
                                            tid for tid, facts in work_facts.items() if facts.get("deadline_expired")))
     for row in panic_recovery:
@@ -316,7 +326,8 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: 
         # the owner can reach, however long ago its work ended (after the recent slice, in the same message order).
         waiting = {int(chat) for chat, room in (works.get("rooms") or {}).items()
                    if room.get("amber") and str(chat).isdigit()}
-        projects = projects_summary(root, include_pinned=True, sidebar_rows=listable, by_message=True, keep=waiting)
+        projects = projects_summary(root, include_pinned=True, sidebar_rows=listable, by_message=True, keep=waiting,
+                                    main_route=main_pair)
         project_listable_count = len(listable)
     except Exception:
         projects, messages_revision = [], None
@@ -337,9 +348,6 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: 
 
     main_visible_revision = main_room_revision(request_drive_root(request))
     core, builtin = checkout if checkout is not None else checkout_identities(_builtin_dir(request))  # off the loop
-    main_route = configured_references()["main"]
-    main_chat = {key: value for key, value in main_chat_choice(settings, withheld=True).items()
-                 if key not in ("processing_route", "processing_connection")}
     return {
         "st": st,
         "runtime_identity": _runtime_repo_identity(st, core),
@@ -365,8 +373,8 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: 
         "subagents_availability": subagents_availability(settings),
         "main_route": main_route,
         "computers": _computers(),
-        "processing_tiers": processing_tiers(settings),
-        # The page reads the choice and whether a saved Ultrafast is withheld; the destination stays with the host.
+        "processing_tiers": tiers,
+        # The page reads the choice and whether a saved tier is withheld; the destination stays with the host.
         "main_chat": main_chat,
         "model_routing": model_routing_settings(settings, catalog=model_catalog),
         # The recipient each shown route's original goes to, as an opaque word the page returns at Send
@@ -385,8 +393,9 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: 
                                 for row in direct_turns if row.get("kind") != "presence"],
         "active_chat_activities": activities,
         "active_chat_activities_complete": census_complete,
-        # A failed Evolution read does not become reusable just because the independent census succeeded.
+        # A failed Evolution or question read does not become reusable just because the independent census succeeded.
         "census_reusable": (publication.get("reusable", False) and activity_availability["complete"]
+                            and not question_reads.get("unread")
                             and project_listable_count is not None and main_visible_revision is not None
                             and not close_unconfirmed and accounting_available and not evolution_pause_unconfirmed
                             and evolution_state.get("cost_accounting_status") != "unavailable"),
@@ -450,9 +459,17 @@ def _direct_turns_snapshot_safe(*, availability=None, lane_rows=None) -> list:
 
         registry = get_direct_activity_registry()
         rows = registry.snapshot() if availability is None else registry.snapshot(availability=availability)
-        listed = {row.get("activity_id") for row in rows}
+        listed = {row.get("activity_id"): row for row in rows}
         lane = lane_turn_rows() if lane_rows is None else lane_rows
-        return rows + [row for row in lane if row.get("activity_id") not in listed]
+        for row in lane:
+            actor = listed.get(row.get("activity_id"))
+            if actor is None:
+                rows.append(row)
+            elif (row.get("processing") and actor.get("task_attempt", row.get("task_attempt")) == row.get("task_attempt")
+                  and (not actor.get("lead") or actor["lead"] == row["lead"])):
+                # The registry supplies the inline phase and waits. Only the lane has the card's payer token.
+                actor.update(lead=row["lead"], processing=row["processing"])
+        return rows
     except Exception:
         _gap(availability)
         return []
@@ -503,18 +520,17 @@ def _task_hot_facts(drive_root: Any, task_id: str) -> dict:
 
 
 def _task_activity_facts(drive_root: Any, task_id: str) -> dict:
-    """Outcome, finalizing, retry and question facts of one census row.
-
-    The hot row answers the post-task phase (``late_phase``, ``finalizing``) and the card on every call. The
-    body is read only when the row's signature ``(write_seq, updated_at)`` moved, and only for the facts that
-    live nowhere else: ``status`` as written, ``reason_code``, ``timeout_retry_from``, ``original_task_id``,
-    ``delegated_runs_unreconciled``, ``model_waits`` (its handoff rows), ``outcome_axes``/``cancel_origin``, an
-    answered root's ``late_work`` title and answer time, the card's ``detached``, the routing row (``chat_id``,
-    ``_is_direct_chat``, ``queued_at``), the wake's own title, the waited quiz and the latest Resume attempt.
-    ``{}`` is an absent document; a read that could not answer is ``{"unavailable": True}``."""
+    """Read the phase and card from each hot snapshot. Reuse the other facts of this census row
+    only at the signed document's (write_seq, updated_at), including the model-wait handoffs,
+    the waited question's own publication witness and the latest Resume attempt.
+    An absent task returns ``{}``. Retry ``unavailable`` at the same revision unless ``invalid`` proves
+    damage to the stored record itself."""
+    from ouroboros.project_dialogue import question_for_display
+    from ouroboros.presence_owner_contact import private_main_contact
     from ouroboros.task_store import read_document
-    from ouroboros.store_hot_facts import read
+    from ouroboros.store_hot_facts import read, read_invalid
     from ouroboros.task_activity_facts import card_facts, recorded_wake_title
+    from ouroboros.task_results import _admit_stored
 
     memo_id = (str(pathlib.Path(drive_root).resolve()), task_id)
     try:
@@ -522,7 +538,7 @@ def _task_activity_facts(drive_root: Any, task_id: str) -> dict:
         key = (hot["write_seq"], hot["updated_at"]) if hot else None
     except Exception:
         _FINALIZING_MEMO.pop(memo_id, None)
-        return {"unavailable": True}
+        return {"unavailable": True, "invalid": read_invalid(drive_root, task_id, {})}
     if key is None:
         _FINALIZING_MEMO.pop(memo_id, None)
         return {}
@@ -531,17 +547,23 @@ def _task_activity_facts(drive_root: Any, task_id: str) -> dict:
         return _with_hot(memo[1], hot)
     try:
         data, key = read_document(drive_root, task_id, signed=True)
-        if not isinstance(data, dict):
-            return {"unavailable": True}
+    except TaskDocumentDecodeError:
+        return {"unavailable": True, "invalid": True}
     except Exception:
         return {"unavailable": True}
+    try:
+        _admit_stored(data if isinstance(data, dict) else {}, task_id, strict=True, noun="task result authority")
+    except ValueError:
+        return {"unavailable": True, "invalid": True}
     checkpoint = data.get("root_phase_checkpoint")
     synthesis = str(checkpoint.get("post_task_synthesis") or "") if isinstance(checkpoint, dict) else ""
     wait = data.get("owner_wait") if isinstance(data.get("owner_wait"), dict) else {}
     quizzes = data.get("owner_quiz") if isinstance(data.get("owner_quiz"), dict) else {}
-    quiz = quizzes.get(str(wait.get("quiz_id") or ""), {})
-    # Outcome knowledge does not end live activity: a failed answer can still
-    # have open post-task work. Carry the same canonical axes as history/detail.
+    quiz_id = wait.get("quiz_id")
+    quiz = question_for_display(quizzes.get(quiz_id)) if isinstance(quiz_id, str) else None
+    if quiz is None or quiz.get("quiz_id") != quiz_id:
+        quiz = {}
+    # History's outcome axes: a failed answer can still have open post-task work.
     from ouroboros.outcomes import normalize_outcome_axes
 
     display = {key: data[key] for key in ("status", "reason_code", "timeout_retry_from", "original_task_id",
@@ -550,16 +572,14 @@ def _task_activity_facts(drive_root: Any, task_id: str) -> dict:
         from ouroboros.deployment_policy import served_waits
 
         display["model_waits"] = served_waits(data["model_waits"])
-    if data.get("status") or data.get("outcome_axes"):
-        display["outcome_axes"] = normalize_outcome_axes(data)
+    display["outcome_axes"] = normalize_outcome_axes(data)  # strict admission above requires a status
     for name in ("cancel_origin", "finalization_recovery"):  # the stop and the adopted answer the status fold reads beside the axes
         if isinstance(data.get(name), dict):
             display[name] = dict(data[name])
     if synthesis:
         display["root_phase_checkpoint"] = {"post_task_synthesis": synthesis}
     if _answer_stored(synthesis):
-        # An answered root whose late work remains names it where no card does:
-        # Activity shows it beside that work's controls.
+        # Activity names the answered root beside its late work's controls when no card does.
         from ouroboros.projects_registry import task_presentation_name
         from ouroboros.terminal_time import terminal_time_fact
 
@@ -568,12 +588,14 @@ def _task_activity_facts(drive_root: Any, task_id: str) -> dict:
         display["late_work"] = {"title": task_presentation_name(data), "answered_at": (answered["occurred_at"] if answered["source"] == "executor_terminal" else None) or ""}
     facts = {"card": card_facts(data), "display": display, "resume_attempt": data.get("resume_attempt"),
              "attempt": _stored_attempt(data, task_id),
-             "recorded_wake_title": recorded_wake_title(data, task_id),
+             "recorded_wake_title": recorded_wake_title(data if data.get("task_id") == task_id else {**data, "task_id": task_id}, task_id),
              # An answered root's census row carries only its own routing identity.
              "row": {key: data[key] for key in ("chat_id", "project_id", "_is_direct_chat", "queued_at")
                      if key in data},
              "owner_wait": {key: wait[key] for key in ("quiz_id", "state", "resume_reason", "reason")
                             if key in wait},
+             "wait_unavailable": not isinstance(data.get("owner_wait"), (dict, type(None))),
+             "private": private_main_contact(quiz, task_id),
              # The census pointer is the same complete row history and the live delivery carry
              # (project_dialogue.project_question_pointer): display fields ride along.
              "quiz": {key: quiz[key] for key in ("quiz_id", "state", "asked_at", "wait_for_answer", "question",
@@ -581,9 +603,9 @@ def _task_activity_facts(drive_root: Any, task_id: str) -> dict:
                                                  "recommended_index", "answered_index", "comment", "wait_ended_at",
                                                  "host_facts", "materials", "closed_reason", "closed_at",
                                                  "closed_by_task_id", "closed_actor", "closed_request_id", "delivery",
-                                                 "secret_request", "secret_outcome", "secret_save")
-                      if isinstance(quiz, dict) and key in quiz}}
-    if isinstance(quiz, dict) and quiz.get("attachments"):  # a Telegram Reply's files as its card states them
+                                                 "secret_request", "secret_outcome", "secret_save",
+                                                 "publication_chat_id", "publication_evidence") if key in quiz}}
+    if quiz.get("attachments"):  # a Telegram Reply's files as its card states them
         from ouroboros.chat_uploads import answer_files
 
         facts["quiz"]["attachments"] = answer_files(quiz["attachments"])  # never the stored refs: no id, path or link
@@ -744,7 +766,8 @@ def _ended_tail(drive_root: Any, root_id: str) -> tuple:
 
 
 def _answered_root_phase(drive_root: Any, root_id: str, facts: dict, reviews: Any, members: bool, *, synthesis=None) -> tuple:
-    """``(phase, work facts)`` of an answered root under the owner's Pause; phase ``""`` when no row shows it.
+    """``(phase, work facts)`` of an answered root under the owner's Pause; ``"unknown"`` when its hot row or fence
+    cannot be read, ``""`` when no row shows it.
 
     The fence's own census is the truth of "Paused": reviewers already launched finish separately and never keep the
     tree Pausing. With no member left, what they left holds a requested Pause: a run typed live is the Pause settling
@@ -756,6 +779,8 @@ def _answered_root_phase(drive_root: Any, root_id: str, facts: dict, reviews: An
     from ouroboros.work_stop import owner_fence_state
 
     state = owner_fence_state(drive_root, {"root_task_id": root_id}, root_id)
+    if state == "unknown" or facts.get("unavailable"):
+        return "unknown", {}
     if state == "paused":
         return "budget_paused", {}
     in_flight = post_task_synthesis_in_flight(drive_root, root_id) if synthesis is None else root_id in synthesis
@@ -825,6 +850,7 @@ def _owner_inputs(row):
 def copy_activity_inputs(drive_root, *, direct_turns=None, availability=None, owners_only=False, note_waits=False,
                          authors=None, folder_waits=None):
     """Copy census inputs. ``owners_only`` (a history page's) samples Q first and opens stores after its release."""
+    from ouroboros.lead_fact import running_route_inputs
     from ouroboros.post_task_checkpoint import post_task_model_waits
     from supervisor import queue as queue_mod
     from supervisor.owner_pause_control import warm_paused_member
@@ -855,8 +881,7 @@ def copy_activity_inputs(drive_root, *, direct_turns=None, availability=None, ow
                     or (meta.get("task") or {}).get("_attempt") or 1),
                     "model_activity": (meta.get("active_llm_call") or {}).get("model_activity"),
                     "_queue_attempt": meta.get("attempt"),  # unlike _attempt above, never defaulted
-                    "context_attempt": meta.get("context_attempt"), "lead": meta.get("lead"),
-                    "_lead_request_id": meta.get("_lead_request_id"), "processing_last": meta.get("processing_last"),
+                    "context_attempt": meta.get("context_attempt"), **running_route_inputs(meta),
                     "turn_phase": meta.get("turn_phase"), "_census_carrier": "worker" if meta.get(
                         "worker_id") is not None else "",
                     "_placement_folder_wait": (dict(meta.get("_placement_folder_wait") or {}) if folder_waits is None
@@ -894,9 +919,9 @@ def copy_activity_inputs(drive_root, *, direct_turns=None, availability=None, ow
 def _chat_activities_snapshot_safe(drive_root: Any, task_bindings: Any = None, *, direct_turns=None, availability=None,
                                   decision_owners=None, owners_only: bool = False, question_details: bool = True,
                                   work_facts=None, park_clock=None, copied=None, synthesis=None, authors=None,
-                                  folder_waits=None, spent=None) -> list:
+                                  folder_waits=None, spent=None, question_reads=None) -> list:
     """Copy live owners first, then read their control/phase facts in one store transaction. ``spent``: whether a
-    payer's limit is reached, as the caller has already read it."""
+    payer's limit is reached, as the caller has already read it. ``question_reads``: see ``_row_details``."""
     from ouroboros.store_hot_facts import snapshot
 
     direct_rows, pending_rows, fence_rows, running_rows, late_owners, presence_rows = copied if copied is not None else (
@@ -920,7 +945,8 @@ def _chat_activities_snapshot_safe(drive_root: Any, task_bindings: Any = None, *
     with nullcontext() if owners_only else snapshot(requests):  # which work is current needs no per-row control facts
         return _chat_activities_snapshot(drive_root, task_bindings, direct_rows, pending_rows, fence_rows,
                                          running_rows, late_owners, availability, decision_owners, owners_only,
-                                         question_details, work_facts, presence_rows, park_clock, synthesis=synthesis)
+                                         question_details, work_facts, presence_rows, park_clock, synthesis=synthesis,
+                                         question_reads=question_reads)
 
 
 def _presence_turns_snapshot_safe(drive_root: Any, *, availability=None, listed=frozenset(), authors=None) -> list:
@@ -1014,7 +1040,8 @@ def _expired_parks(drive_root, activities, parks, park_clock, work_facts) -> Non
     Stop the census granted. A queued park or answered root (``late``) may carry exactly ``expired_park_close.observe``'s
     Close offer; neither a warm park (its worker owns its settlement) nor a row whose control was not read (``unread``:
     only its copied deadline is known) gets one. A Close the reading could neither offer nor withhold for a confirmed
-    reason is ``close_unconfirmed``: read again, never a whole Panic list (#4788)."""
+    reason is ``close_unconfirmed``, never a whole Panic list (#4788): ``True`` is read again, ``"damaged"`` is a stored
+    record's own defect and stands until a write."""
     from supervisor import queue
     from supervisor.expired_park_close import observe
 
@@ -1022,14 +1049,16 @@ def _expired_parks(drive_root, activities, parks, park_clock, work_facts) -> Non
     closures: Dict[Any, Any] = {}  # this publication's memo: one custody read per tree, one queue copy
     for task_id, mode in parks.items():
         late, door = mode == "late", mode in {"pending", "late"}
+        damaged = False
         try:  # the door reads the live queue of this same data root; any other root has no door here
             same = door and pathlib.Path(queue.DRIVE_ROOT).resolve() == pathlib.Path(drive_root).resolve()
             seen = observe(queue, task_id, late=late, now=park_clock[0], closures=closures) if same else {}
-        except Exception:
+        except Exception as exc:
             log.debug("The expired park of %s was not observed; its Close is withheld", task_id, exc_info=True)
+            damaged = isinstance(exc, TaskDocumentDecodeError)
             seen = {"unread": True}
         if (seen.get("unread") or seen.get("unconfirmed")) and work_facts is not None:
-            work_facts.setdefault(task_id, {})["close_unconfirmed"] = True
+            work_facts.setdefault(task_id, {})["close_unconfirmed"] = "damaged" if damaged else True
         if late:  # an answered root's deadline lives on its own record, which only the door reads
             if seen.get("limit") is not None:
                 park_clock[1].append(seen["limit"])
@@ -1075,7 +1104,8 @@ def _fold_running_direct_row(act: Optional[dict], row: Dict[str, Any], work_fact
 
 def _chat_activities_snapshot(drive_root, task_bindings, direct_rows, pending_rows, fence_rows,
                               running_rows, late_owners, availability, decision_owners, owners_only,
-                              question_details=True, work_facts=None, presence_rows=(), park_clock=None, *, synthesis=None) -> list:
+                              question_details=True, work_facts=None, presence_rows=(), park_clock=None, *, synthesis=None,
+                              question_reads=None) -> list:
     """Combine direct turns, managed roots and live inline Presence in one list.
 
     Leave ``active_direct_turns`` unchanged for compatibility. The client gets managed phases
@@ -1113,6 +1143,9 @@ def _chat_activities_snapshot(drive_root, task_bindings, direct_rows, pending_ro
             from ouroboros.work_stop import parked_stop_view
             from ouroboros.lead_fact import lead_processing_fields
 
+            # The census wire uses 0 for a missing address. Only an explicit 0 proves a hidden action.
+            if question_reads is not None and row.get("project_id") and row.get("chat_id") is None:
+                question_reads.setdefault("unaddressed", set()).add(task_id)
             if phase == "unknown":  # explained (``_gap``) only by an authority read as invalid (``read_invalid``)
                 _gap(availability, explained=read_invalid(drive_root, task_id, row))
             if phase in {"budget_paused", "budget_pausing"}:
@@ -1144,7 +1177,7 @@ def _chat_activities_snapshot(drive_root, task_bindings, direct_rows, pending_ro
                     log.debug("Parked deadline control unavailable for %s", task_id, exc_info=True)
             return {
                 "activity_id": task_id,
-                **(lead_processing_fields(row.get("lead"), row, queued=phase == "queued") if root else {}),
+                **(lead_processing_fields(row.get("lead"), row, queued=phase == "queued") if root and not owners_only else {}),
                 "detached": card_facts(row)["detached"],
                 "chat_id": int(row.get("chat_id") or 0),
                 "project_id": str(row.get("project_id") or ""),
@@ -1210,6 +1243,7 @@ def _chat_activities_snapshot(drive_root, task_bindings, direct_rows, pending_ro
                                             park={"budget_paused": "pending", "unknown": "unread"}.get(phase, "")))
         from ouroboros.post_task_checkpoint import post_task_synthesis_in_flight
         from ouroboros.gateway.work_projection import tree_review_reads
+        from ouroboros.store_hot_facts import read_invalid
         for task_id, row, started_at in running_rows:
             if task_id in census_ids:  # a conversation turn the lane carries is already its own direct row,
                 if not owners_only:
@@ -1256,24 +1290,37 @@ def _chat_activities_snapshot(drive_root, task_bindings, direct_rows, pending_ro
                                            "cancel_pending": bool(started and not owners_only
                                                                   and cancel_pending(drive_root, task_id))}
         visible = {row["activity_id"]: row for row in activities}
+        phase_read_failed = False
         for root_id, latch in fence_rows.items():
-            # An answered root under the owner's Pause whose late work is the tree's
-            # remaining work: its answer stays Done while the Pause ends its upkeep
-            # and a review's unsent preparation waits for Resume.
+            # A paused root stays Done while its upkeep ends and unsent review preparation waits for Resume.
             if latch.get("cause") != "owner_pause" or root_id in visible:
                 continue
             facts = _task_hot_facts(drive_root, root_id)  # the body only for a root shown below (its row)
-            reviews = tree_review_reads(drive_root, root_id)  # the tree census's review questions, one read
-            if root_id in active_roots and not (
-                    facts.get("finalizing") or (post_task_synthesis_in_flight(drive_root, root_id)
-                                                if synthesis is None else root_id in synthesis) or reviews()):
-                continue  # the logical fence alone is no second actor; genuine late work stays
             members = any(str(item.get("root_task_id") or "") == root_id for item in pending_rows) or any(
                 str(item.get("root_task_id") or "") == root_id for _tid, item, _at in running_rows)
-            phase, extra = _answered_root_phase(drive_root, root_id, facts, reviews, members, synthesis=synthesis)
-            if not phase:
+            try:
+                reviews = tree_review_reads(drive_root, root_id)  # the tree census's review questions, one read
+                if root_id in active_roots and not (
+                        facts.get("unavailable") or facts.get("finalizing")
+                        or (post_task_synthesis_in_flight(drive_root, root_id) if synthesis is None
+                            else root_id in synthesis) or reviews()):
+                    continue  # the logical fence alone is no second actor; genuine late work stays
+                phase, extra = _answered_root_phase(drive_root, root_id, facts, reviews, members, synthesis=synthesis)
+            except Exception as exc:
+                # A second read of the root cannot explain a failed review or fence observation.
+                log.debug("Answered root phase unavailable for %s", root_id, exc_info=True)
+                damaged = isinstance(exc, TaskDocumentDecodeError)
+                phase_read_failed |= not damaged
+                _gap(availability, explained=damaged)
                 continue
-            row = dict(_task_activity_facts(drive_root, root_id).get("row") or {})
+            if not phase or phase == "unknown":
+                if phase == "unknown":  # its row or fence was not read, which no damage of its body explains
+                    _gap(availability, explained=read_invalid(drive_root, root_id, {}))
+                continue
+            stored = _task_activity_facts(drive_root, root_id)
+            if question_reads is not None and stored.get("unavailable") and not stored.get("invalid"):
+                question_reads["unread"] = True
+            row = dict(stored.get("row") or {})
             visible[root_id] = _activity(root_id, row, phase, _epoch_or_zero(row.get("queued_at")),
                                          live=bool(extra.get("running")), park="late" if not extra else "")
             if work_facts is not None and extra:  # its late work still runs, or only what nobody can confirm holds it
@@ -1294,6 +1341,8 @@ def _chat_activities_snapshot(drive_root, task_bindings, direct_rows, pending_ro
                 activities.append(_activity(task_id, row, "finalizing", _epoch_or_zero(row.get("queued_at")),
                                             root=_census_is_root(task_id, task, availability)))
         if park_clock is not None and parks:
+            if phase_read_failed:  # Keep copied deadlines without offering Close. Late deadlines need their own read.
+                parks = {tid: "unread" if mode == "pending" else mode for tid, mode in parks.items()}
             _expired_parks(drive_root, activities, parks, park_clock, work_facts)
     except Exception:
         _gap(availability)
@@ -1318,57 +1367,49 @@ def _chat_activities_snapshot(drive_root, task_bindings, direct_rows, pending_ro
                     activity[key] = binding[key]
     if owners_only:
         return [row for row in activities if row.get("activity_id") in census_ids]
-    try:
-        from ouroboros.project_dialogue import owner_wait_projection, project_question_pointer
-        from ouroboros.projects_registry import list_reserved_projects
-
-        projects = {str(row["id"]): row for row in list_reserved_projects(drive_root)} if question_details else {}
-    except Exception:
-        # Without the registry no row's question can be resolved: every row
-        # discloses that instead of reading as "no question pending".
-        log.debug("Required-question activity detail unavailable", exc_info=True)
-        for activity in activities:
-            activity["required_question_unavailable"] = True
-        projects = {}  # Known wait state survives missing optional Project detail.
     queue_actors = {str(row.get("id") or ""): (row, row.get("_attempt")) for row in pending_rows}
     queue_actors.update({tid: (row, row.get("_queue_attempt")) for tid, row, _ in running_rows})
-    for activity in activities:
-        try:
-            from ouroboros.task_activity_facts import enrich_activity, merge_activity_display
-            facts = _task_activity_facts(drive_root, str(activity.get("activity_id") or ""))
-            if question_details:
-                enrich_activity(activity, facts, projects)
-            merge_activity_display(activity, facts, queue_actors.get(activity.get("activity_id")))
-            _own_attempt(activity, facts, queue_actors.get(activity.get("activity_id")), work_facts)
-            if not question_details:
-                continue
-            wait = facts.get("owner_wait", {})
-            if not wait.get("quiz_id"):
-                continue
-            # The waited quiz's own id rides along: Main's work list goes to that exact question
-            # (a Main task has no Project pointer to carry it).
-            activity["owner_wait"] = {**owner_wait_projection(wait["quiz_id"], wait, facts.get("quiz")),
-                                      "quiz_id": str(wait["quiz_id"]),
-                                      "quiz_state": (facts.get("quiz") or {}).get("state", "unknown")}
-            pointer = project_question_pointer(
-                {"task_id": activity["activity_id"], "quiz_id": wait["quiz_id"], "wait_for_answer": True},
-                facts.get("quiz"), projects.get(str(activity.get("project_id") or "")), wait,
-            )
-        except Exception:
-            # Optional display detail cannot disprove the copied live-id census,
-            # but a row that MAY be blocked on an answer must say it is unknown.
-            log.debug("Required-question activity detail unavailable", exc_info=True)
-            activity["required_question_unavailable"] = True
-            continue
-        if pointer:
-            activity["required_question"] = pointer
-        else:
-            # A recorded quiz wait with no readable Project pointer: the wait is
-            # real, its detail is not; disclose rather than animate.
-            activity["required_question_unavailable"] = True
+    _row_details(drive_root, activities, queue_actors, question_details, work_facts, question_reads)
     if decision_owners is not None:
         decision_owners.extend(activities)  # waits belong to their emitting owner, including children
     return [row for row in activities if row.get("activity_id") in census_ids]
+
+
+def _row_details(drive_root: Any, activities: list, queue_actors: dict, question_details: bool, work_facts: Any,
+                 question_reads: dict | None) -> None:
+    """Keep the work and wait facts even without a room. The state publisher joins them to its
+    questions and actions after SQLite. Standalone censuses finish the rows here."""
+    from ouroboros.gateway.main_decisions import activity_questions
+    from ouroboros.project_dialogue import owner_wait_projection
+    from ouroboros.task_activity_facts import merge_activity_display
+
+    details = []
+    for activity in activities:
+        task_id = activity.get("activity_id")
+        actor = queue_actors.get(task_id)
+        try:
+            facts = _task_activity_facts(drive_root, str(task_id or ""))
+            merge_activity_display(activity, facts, actor)
+            _own_attempt(activity, facts, actor, work_facts)
+            if not question_details:
+                continue
+            wait, quiz = facts.get("owner_wait", {}), facts.get("quiz", {})
+            if quiz_id := wait.get("quiz_id"):
+                activity["owner_wait"] = {**owner_wait_projection(quiz_id, wait, quiz), "quiz_id": str(quiz_id),
+                                          "quiz_state": quiz.get("state", "unknown")}
+        except Exception:
+            log.debug("Required-question activity detail unavailable", exc_info=True)
+            facts = {"unavailable": True}
+        if facts.get("unavailable") or facts.get("wait_unavailable"):
+            activity["required_question_unavailable"] = True
+        if facts.get("unavailable") and not facts.get("invalid") and question_reads is not None:
+            question_reads["unread"] = True
+        if question_details:
+            details.append((activity, facts))
+    if details and question_reads is None:
+        activity_questions(drive_root, details)
+    elif details:
+        question_reads["details"] = details
 
 
 def current_work_in_room(drive_root: Any, task_bindings: Any, matches: Callable[[Any, dict], bool], *, copied=None) -> list:

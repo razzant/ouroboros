@@ -34,8 +34,8 @@ the boot's one dialogue call included, and a child the door ended is journaled `
 (a refusal before any child writes no row); ``stop`` remains the terminal, one-way door of Close, Restart, Quit,
 Panic and Fault.
 
-Lanes: trash, WAL checkpoint, child-ref promotion, the body's Git store and finished drives each have one child of
-their own (``OWN_LANES``); a long promotion backlog or repack cannot hold the ordinary jobs, and they cannot hold it. Only
+Lanes: trash, WAL checkpoint, child-ref promotion, the body's Git store, finished drives and finished tasks' call records
+each have one child of their own (``OWN_LANES``); a long backlog there cannot hold the ordinary jobs, and they cannot hold it. Only
 manual runs without a lane use the whole catalog. The promotion lane reads the promotion inventory, the other own
 lanes no store facts.
 
@@ -58,11 +58,11 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
 
-from ouroboros import (body_git_store, delegate_capture_job, delegate_pending, delegate_result_taken,
+from ouroboros import (body_git_store, call_record_fold, delegate_capture_job, delegate_pending, delegate_result_taken,
                        dialogue_conversation_index, dialogue_word_index, drive_pass, evidence_index_retry,
                        historical_retirement, maintenance_jobs, maintenance_retirement, plan_collection_job,
                        record_compression, room_appearances, room_messages, store, store_checkpoint, subagent_metrics,
-                       task_store)
+                       store_bindings, task_store)
 from ouroboros.held_launches import end_held_launches, settle_held_launch, still_ending
 from ouroboros.startup_historical_audit import _REPORT_BYTES, finish_maintenance_job, read_job_report, spawn_maintenance_job
 
@@ -370,9 +370,8 @@ def _hot_facts_run(root: pathlib.Path, should_stop: Callable[[], bool]) -> Dict[
     return {"state": str(row.get("state") or "unknown"), "items": int(row.get("done") or 0)}
 
 
-# name -> (due(root, row, store facts, child), run(root, should_stop)); the child runs them in this
-# order. ``child`` is False for the server's look: a job may then decline to be a reason to spawn
-# (it still runs whenever the child runs for another reason).
+# In child order, each job supplies due(root, row, facts, child) and run(root, should_stop).
+# When child=False a job can defer to the next child launched for another reason.
 JOBS: Dict[str, tuple] = {
     # Captures already addressed by the server must not queue behind a history import.
     "delegate_capture": (delegate_capture_job.due, delegate_capture_job.run),
@@ -389,6 +388,7 @@ JOBS: Dict[str, tuple] = {
     "dialogue_conversations": (dialogue_conversation_index.due,
                                _resumable("dialogue_conversations", "ouroboros.dialogue_conversation_index")),
     "hot_facts": (_hot_facts_due, _hot_facts_run),
+    "binding_keys": (store_bindings.index_due, _resumable("binding_keys", "ouroboros.store_bindings", "fill_index")),
     "list_order": (task_store.list_order_due, _resumable("list_order", "ouroboros.task_store", "settle_list_order")),
     "ended_plan_asks": (plan_collection_job.due, plan_collection_job.run),
     "custody_trash": (_trash_due, _trash_run),  # before retirement: a removed drive's bytecode goes in the same pass
@@ -402,12 +402,14 @@ JOBS: Dict[str, tuple] = {
     "wal_checkpoint": (store_checkpoint.due, store_checkpoint.run),  # the WAL logs' backlog (its own lane)
     "body_git": (body_git_store.due, body_git_store.run),  # the managed checkout's object store (its own lane)
     drive_pass.NAME: (drive_pass.due, drive_pass.run),  # finished works' drives (its own lane, which asks the server)
+    call_record_fold.NAME: (call_record_fold.due, call_record_fold.run),  # finished tasks' call records, dense (its own lane)
 }
 JOB_NAMES = tuple(JOBS)
 # The lanes beside the ordinary one, each with a child of its own; only the promotion lane reads store facts (the
 # promotion inventory, ``_store_facts``).
 OWN_LANES = {"trash": ("custody_trash",), "checkpoint": (store_checkpoint.NAME,), "promotion": ("child_ref_promotion",),
-             "body_git": (body_git_store.NAME,), drive_pass.LANE: (drive_pass.NAME,)}
+             "body_git": (body_git_store.NAME,), drive_pass.LANE: (drive_pass.NAME,),
+             call_record_fold.LANE: (call_record_fold.NAME,)}
 LANES = ("ordinary", *OWN_LANES)
 # A job whose physical fact can show, before its row is read, that it has no work: while that fact says so, the
 # dispatcher's look reads no row for it, so a quiet install, or one whose stores keep no WAL log, opens no store.
@@ -889,13 +891,9 @@ class MaintenanceChildren:
     request with no lane every lane but the checkpoint's."""
 
     def __init__(self) -> None:
-        self.ordinary, self.trash = MaintenanceChild("ordinary"), MaintenanceChild("trash")
-        self.checkpoint = MaintenanceChild("checkpoint")
-        self.ordinary.sibling, self.trash.sibling = self.trash, self.ordinary
-        self.promotion, self.body_git = MaintenanceChild("promotion"), MaintenanceChild("body_git")
-        self.drives = MaintenanceChild(drive_pass.LANE)
-        self.drives.sibling = self
-        self._lanes = (self.ordinary, self.trash, self.checkpoint, self.promotion, self.body_git, self.drives)
+        self._lanes = tuple(MaintenanceChild(lane) for lane in LANES)
+        self.__dict__.update(zip(LANES, self._lanes))  # each lane under its own name
+        self.ordinary.sibling, self.trash.sibling, self.drives.sibling = self.trash, self.ordinary, self
 
     def request(self, *, retry: bool = False, lane: Optional[str] = None) -> None:
         """Ask every lane but the checkpoint's and the drives' to look (RETRY also rechecks trash), or LANE's alone:

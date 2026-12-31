@@ -91,6 +91,87 @@ def test_a_current_question_reaches_its_rooms_turn_through_the_state_composition
     assert payload["work_summary"]["turn"] == 1
 
 
+@pytest.mark.parametrize("broken", [["open"], {"status": "open"}, [], {}, None, False, "damaged"])
+def test_bad_waited_quiz_state_preserves_sibling_questions_and_works(gateway, monkeypatch, broken):  # noqa: F811
+    from ouroboros import utils
+
+    monkeypatch.setattr(utils, "_RACY_NS", 0)
+    project, task = _project_task(gateway, "asker")
+    block = {"question": "Which route?", "options": ["River"], "publication_chat_id": project["chat_id"],
+             "publication_evidence": "history"}
+    write_task_result(gateway.root, "asker", "running", chat_id=project["chat_id"], owner_quiz={
+        "good": {**block, "quiz_id": "good", "state": "open"},
+        "bad": {**block, "quiz_id": "bad", "state": broken},
+    }, owner_wait={"quiz_id": "bad", "state": "waiting"})
+    gateway.running["asker"] = {"task": task, "attempt": 3}
+    gateway.running["sibling"] = {"task": {"id": "sibling", "chat_id": 1}, "attempt": 1}
+    write_task_result(gateway.root, "sibling", "running", chat_id=1)
+
+    body = _state(gateway)
+    assert {work["work_id"] for work in body["works"]} == {"asker", "sibling"}
+    assert body["works_complete"] and body["main_attention_complete"]
+    assert [row["quiz_id"] for row in body["current_questions"]] == ["good"]
+    assert body["current_questions_gaps"] == [
+        {"reason": "question_form_unavailable", "task_id": "asker", "quiz_id": "bad"}]
+    assert not body["current_questions_complete"] and body["work_summary"]["counts"]["working"] >= 1
+    asker = next(row for row in body["active_chat_activities"] if row["activity_id"] == "asker")
+    assert asker["owner_wait"] == {"quiz_id": "bad", "owner_wait_state": "waiting", "quiz_state": "unknown"}
+    assert asker["required_question_unavailable"] and "required_question" not in asker
+    held = gateway.client.app.state.state_publication.held
+    _state(gateway)
+    assert gateway.client.app.state.state_publication.held is held
+
+
+def test_legacy_project_question_without_state_is_open_in_list_wait_and_count(gateway):  # noqa: F811
+    from ouroboros.main_room_state import main_room_snapshot
+
+    project, task = _project_task(gateway, "legacy")
+    block = {"quiz_id": "q", "question": "Where?", "options": ["River"], "wait_for_answer": True,
+             "publication_chat_id": project["chat_id"], "publication_evidence": "history"}
+    write_task_result(gateway.root, "legacy", "running", chat_id=project["chat_id"], owner_quiz={"q": block},
+                      owner_wait={"quiz_id": "q", "state": "waiting"})
+    gateway.running["legacy"] = {"task": task, "attempt": 3}
+    body = _state(gateway)
+    [question], [actor] = body["current_questions"], body["active_chat_activities"]
+    assert body["current_questions_complete"] and question["project_id"] == project["id"]
+    assert question["quiz_state"] == actor["required_question"]["quiz_state"] == actor["owner_wait"]["quiz_state"] == "open"
+    assert main_room_snapshot(gateway.root)["open_questions"] == "1"
+    assert "state" not in load_task_result(gateway.root, "legacy")["owner_quiz"]["q"]
+
+
+def test_hidden_wait_needs_its_own_main_publication_to_use_the_reserved_project(gateway):  # noqa: F811
+    from ouroboros import dialogue_store, projects_registry
+    from ouroboros.owner_wait import set_owner_wait
+
+    root = gateway.root
+    write_task_result(root, "hidden", "running", chat_id=0)
+    contact = {"task_id": "hidden", "binding_id": "place", "source_event_id": "event"}
+    for qid, chat, private in (("shared", 1, None), ("elsewhere", 7, None), ("private", 1, contact)):
+        record_asked(root, "hidden", quiz_id=qid, question="Proceed?", options=["Yes"], wait_for_answer=True,
+                     chat_id=1, presence_contact=private)
+        record_publication(root, "hidden", qid, chat)
+    dialogue_store.append(root, "chat", {"chat_id": 1, "ts": "2026-11-30T09:00:00+00:00", "direction": "out",
+                                         "type": "quiz", "task_id": "hidden", "quiz": {"quiz_id": "shared"},
+                                         "client_message_id": "quiz_publication:hidden:shared"}, feed=True)
+    projects_registry._registry_path(root).write_text(json.dumps({
+        "projects": [{"id": "garden", "chat_id": 1, "name": "Garden"}]}), encoding="utf-8")
+    gateway.running["hidden"] = {"task": {"id": "hidden", "chat_id": 0}, "attempt": 1}
+    for qid in ("shared", "elsewhere", "private"):
+        set_owner_wait(root, "hidden", {"quiz_id": qid, "state": "waiting", "wait_id": qid})
+        body = _state(gateway)
+        [actor] = body["active_chat_activities"]
+        questions = {row["quiz_id"]: row for row in body["current_questions"]}
+        assert actor["chat_id"] == 0 and questions["private"]["native"] and "elsewhere" not in questions
+        assert actor["owner_wait"]["quiz_id"] == qid
+        if qid == "shared":
+            pointer = actor["required_question"]
+            assert pointer["project_id"] == questions[qid]["project_id"] == "garden"
+            assert pointer["row_address"] == questions[qid]["row_address"]
+            assert "publication_evidence" not in pointer and "publication_chat_id" not in pointer
+        else:
+            assert actor["required_question_unavailable"] and "required_question" not in actor
+
+
 def test_state_carries_current_model_access_and_budget_resume_controls(gateway):  # noqa: F811
     project, task = _project_task(gateway, "access-task")
     wait = {"wait_id": "sign-in", "revision": 1, "task_attempt": 3, "state": "waiting",
@@ -213,8 +294,15 @@ def test_unavailable_current_question_index_is_incomplete_not_empty_truth(gatewa
     assert _state(gateway)["current_questions_complete"] is True
     with store.open_store(gateway.root, write=False) as txn:
         revision = txn.revision()
+    members = obligations.members_in
+
+    def unavailable(txn, name, **kwargs):
+        if name == "owner_questions":
+            raise getattr(store, damage)(damage)
+        return members(txn, name, **kwargs)
+
     with monkeypatch.context() as patched:
-        patched.setattr(obligations, "members", lambda *a: (_ for _ in ()).throw(getattr(store, damage)(damage)))
+        patched.setattr(obligations, "members_in", unavailable)
         # The damage moves no revision the publication probes, so the app's held body of the first read may
         # answer this one (#2848). A fresh publisher, as a new app has, produces it from the damaged index.
         app_state = gateway.client.app.state
@@ -225,6 +313,7 @@ def test_unavailable_current_question_index_is_incomplete_not_empty_truth(gatewa
     assert payload["current_questions"] == []
     assert payload["current_questions_complete"] is False
     assert payload["current_questions_gaps"] == [{"reason": "question_index_unavailable"}]
+    assert payload["works_complete"] and payload["work_summary"]["confirmed"]  # separate from question coverage
     assert payload["main_attention_complete"] is True
     assert load_task_result(gateway.root, "old-task")["owner_quiz"]["format"]["state"] == "open"
     with store.open_store(gateway.root, write=False) as txn:
@@ -259,6 +348,48 @@ def test_unreadable_live_wait_revision_discloses_gap_instead_of_old_controls(gat
     assert payload["main_attention_complete"] is False
     assert payload["main_attention_gaps"] == [{"reason": "model_wait_action_unknown",
                                                "task_id": task["id"], "wait_id": "main"}]
+
+
+def test_unreadable_handoff_keeps_other_actions_and_retries_at_the_same_revision(gateway, monkeypatch):  # noqa: F811
+    from ouroboros import store, task_store, utils
+
+    monkeypatch.setattr(utils, "_RACY_NS", 0)
+    _, task = _project_task(gateway, "access")
+    wait = {"wait_id": "sign-in", "revision": 1, "task_attempt": 3, "state": "waiting",
+            "reason": "auth", "requires_owner_action": True}
+    mutate_wait(gateway.root, "access", "sign-in", lambda _: wait)  # only the handoff holds this action
+    gateway.running["access"] = {"task": task, "attempt": 3, "started_at": 1.0}
+    _, parked = _project_task(gateway, "budget")
+    parked["_budget_pause"] = {"status": "paused_before_dispatch", "reason": "budget",
+                               "replay_safe": True, "auto_resume": False}
+    gateway.pending.append(parked)
+    assert _attention_rows(_state(gateway), "access")[0]["model_waits"] == {"sign-in": wait}
+    mutate_wait(gateway.root, "access", "sign-in", lambda _: {**wait, "revision": 2})
+    reads, read = [], task_store.read_document
+
+    def busy_once(root, task_id, **kwargs):
+        if task_id == "access" and kwargs.get("signed"):
+            reads.append(task_id)
+            if len(reads) == 1:
+                raise store.StoreBusy("one failed observation")
+        return read(root, task_id, **kwargs)
+
+    monkeypatch.setattr(task_store, "read_document", busy_once)
+    partial = _state(gateway)
+    publisher = gateway.client.app.state.state_publication
+    failed = publisher.held
+    assert reads == ["access"] and partial["active_chat_activities_complete"] and partial["current_questions_complete"]
+    assert not partial["main_attention_complete"] and not failed.census_reusable
+    assert partial["main_attention_gaps"] == [{"reason": "model_wait_action_unknown", "task_id": "access"}]
+    [other] = partial["main_attention"]
+    assert other["task_id"] == "budget" and other["can_resume"]
+    healed = _state(gateway)
+    fresh = publisher.held
+    assert fresh.key == failed.key and fresh.generation != failed.generation
+    assert healed["main_attention_complete"] and not healed["main_attention_gaps"]
+    assert _attention_rows(healed, "access")[0]["model_waits"] == {"sign-in": {**wait, "revision": 2}}
+    assert _attention_rows(_state(gateway), "budget") == [other]
+    assert publisher.held is fresh and reads == ["access", "access"]
 
 
 def _registries(root, pending=(), fences=None, running=None):

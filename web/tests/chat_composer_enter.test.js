@@ -330,7 +330,7 @@ function deferredSaveRoom({ savedReply = null, uploads = null, status = 'sent', 
         if (String(url) === '/api/owner/effort-range') return new Promise((resolve) => pending.push(resolve));
         if (uploads && String(url).startsWith('/api/chat/upload')) {
             if (options?.method === 'DELETE') { deleted.push(JSON.parse(options.body).filename); return { ok: true, json: async () => ({}) }; }
-            const data = await uploads();
+            const data = await uploads(options.body.get('file'));
             return { ok: data.ok !== false, json: async () => data };
         }
         return { ok: true, json: async () => ({ active_chat_activities: [], active_chat_activities_complete: true, supervisor_ready: true }) };
@@ -395,6 +395,101 @@ function deferredSaveRoom({ savedReply = null, uploads = null, status = 'sent', 
         close() { instance.destroy(); restoreDom(env.prior); },
     };
 }
+
+// The field in a window of an older Linux WebKitGTK (composer_paste.js). The returned gesture is a paste whose event lists
+// nothing, after which the engine leaves the image in the focused target; `read` answers the page's read of it.
+function gtkPaste(f, read) {
+    const load = globalThis.fetch;
+    globalThis.fetch = (url, options) => (String(url).startsWith('blob:') ? read() : load(url, options));
+    document.defaultView = window;
+    document.location = { origin: 'http://local' };
+    window.pywebview = { platform: 'gtkwebkit2' };
+    f.input.closest = (selector) => document.body.querySelector(selector);
+    f.input.focus();
+    return () => {
+        const event = { isTrusted: true, clipboardData: { items: [], types: ['Files'], getData: () => '' } };
+        for (const fn of f.input.listeners.get('paste')) fn(event);
+        assert.notEqual(document.activeElement, f.input);
+        document.activeElement.append(Object.assign(document.createElement('img'), { src: 'blob:http://local/1' }));
+    };
+}
+const screenshot = () => new Response(new Blob([Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=', 'base64')], { type: 'image/png' }));
+const sendState = () => { const send = document.byId.get('chat-send'); return [send.textContent, send.disabled]; };
+const badges = () => document.byId.get('chat-attachment-preview').querySelectorAll('[data-attachment-remove]').length;
+
+test('a pasted screenshot holds Send until it is staged, but not a typed Panic', async () => {
+    const stored = `${'0'.repeat(32)}_clipboard.png`, uploads = [];
+    const f = deferredSaveRoom({ uploads(file) {
+        uploads.push(file);
+        return { ok: true, filename: stored, display_name: file.name, mime: file.type,
+            view: { name: file.name, kind: 'image', available: true, size: file.size, url: `/api/files/download?upload=${stored}` } };
+    } });
+    let finish;
+    const paste = gtkPaste(f, () => new Promise((resolve) => { finish = () => resolve(screenshot()); }));
+    try {
+        paste();
+        assert.deepEqual(sendState(), ['Pasting', true], 'held by the gesture itself');
+        await f.settle();
+        assert.ok(f.instance.composer.hasPendingWork());
+        f.type('See the screenshot');
+        document.byId.get('chat-send').click();
+        f.press();
+        assert.deepEqual([f.frames.length, f.input.value], [0, 'See the screenshot']);
+        f.type('/panic');
+        f.press();
+        assert.deepEqual(f.frames.map((frame) => frame.content), ['/panic'], 'Panic goes at once');
+        f.type('See the screenshot');
+        finish();
+        await f.settle();
+        assert.deepEqual([sendState(), badges(), f.frames.length, uploads.length], [['Send', false], 1, 1, 0], 'read, it is only staged');
+        f.press();
+        await f.settle();
+        assert.match(uploads[0].name, /^clipboard-\d+\.png$/);
+        assert.deepEqual(f.frames[1].attachments, [{ filename: stored, display_name: uploads[0].name, mime: 'image/png' }]);
+    } finally { f.close(); }
+});
+
+test('a paste that could not be read says so on the field, after the next image is staged', async () => {
+    const f = deferredSaveRoom();
+    const reads = [];
+    const paste = gtkPaste(f, () => new Promise((resolve, reject) => reads.push({ resolve, reject })));
+    try {
+        paste();
+        await f.settle();
+        paste();
+        await f.settle();
+        reads.shift().reject(new TypeError('Load failed'));
+        await f.settle();
+        assert.deepEqual(sendState(), ['Pasting', true], 'one hold until the last is staged');
+        reads.shift().resolve(screenshot());
+        await f.settle();
+        assert.deepEqual([sendState(), badges()], [['Send', false], 1]);
+        assert.ok(document.byId.get('chat-send-failure').textContent.trim());
+    } finally { f.close(); }
+});
+
+test('an image pasted while an earlier message waits for its settings joins the next draft', async () => {
+    const f = deferredSaveRoom();
+    let finish;
+    const paste = gtkPaste(f, () => new Promise((resolve) => { finish = () => resolve(screenshot()); }));
+    const held = () => { const { busy, pasting } = document.body.querySelector('.chat-send-group').dataset; return [busy, pasting]; };
+    try {
+        f.beginSave();
+        f.type('first');
+        f.press();
+        paste();
+        await f.settle();
+        assert.deepEqual([sendState(), held()], [['Saving', true], ['1', '0']], 'the send\'s own word and look come first');
+        f.resolveSave(true);
+        await f.settle();
+        assert.deepEqual(f.frames.map((frame) => [frame.content, frame.attachments]), [['first', undefined]]);
+        assert.deepEqual([sendState(), held(), badges()], [['Pasting', true], ['1', '1'], 0]);
+        finish();
+        await f.settle();
+        assert.deepEqual([sendState(), held(), badges(), f.frames.length], [['Send', false], ['0', '0'], 1, 1]);
+    } finally { f.close(); }
+});
 
 test('an accepted Panic during the settings save stops the pending send before it sends', async () => {
     const restoreBus = panicBus();

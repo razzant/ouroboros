@@ -29,6 +29,7 @@ from ouroboros.server_routing_context import (
     _project_id_for_registered_chat,
     _reserved_project_for_chat,
     _root_results_exist,
+    _routing_projects,
     _scoped_task_metadata,
 )
 
@@ -1318,20 +1319,12 @@ def _route_owner_message(bridge: Any, ctx: Any, incoming: Dict[str, Any]) -> Non
         settle_after_receipt(ctx, routed_to_task, client_message_id, delivery_status, origin_ref, bridge=bridge)  # #5099
         return
 
-    try:
-        from ouroboros.projects_registry import list_projects
-
-        has_projects = bool(list_projects(ctx.DRIVE_ROOT, dialogue_facts=False))
-    except Exception:
-        log.warning("Unable to inspect Projects for owner routing", exc_info=True)
-        has_projects = True
-    # Unknown roots, like unknown Projects, go to the decision lane, which is told so. So does any
-    # root's record: Main without Projects reads a stop and its open Continue as Main with them does.
-    needs_decision_lane = ("work_reply_fallback" in task_metadata or bool(project_id) or has_projects
-                           or bool(roots.rows()) or bool(roots.gap) or _root_results_exist(ctx))
-    if needs_decision_lane:
+    project_window = None if project_id else _routing_projects(ctx.DRIVE_ROOT, foreground=True)
+    # Probe the root index only when nothing else calls for a decision, including an unknown list.
+    if ("work_reply_fallback" in task_metadata or project_window is None or project_window[1] != 0
+            or roots.rows() or roots.gap or _root_results_exist(ctx)):
         task_metadata = _decision_turn_metadata(ctx, chat_id, client_message_id, task_metadata, roots,
-                                                decided_project_id=project_id, foreground=True)
+                                                decided_project_id=project_id, foreground=True, project_window=project_window)
 
     if realtime_turn is not None:
         # A live call keeps a thread of this process (``executor=inline_call``): its host port is process-local.

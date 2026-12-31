@@ -337,6 +337,7 @@ def record_started_custody(
         profile_id=route.profile_id,
         effort=route.effort,
         processing_preference=(processing or {}).get("requested"),
+        processing_source=(processing or {}).get("choice") or {},
         prompt_cache_ttl=dict(prompt_cache_ttl) if isinstance(prompt_cache_ttl, Mapping) and prompt_cache_ttl else None,
         project_id=project_id,
         project_owned=project_owned,

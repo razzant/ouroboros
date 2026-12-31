@@ -51,13 +51,13 @@ Code: `room_membership.py`, `projects_registry.py` (`mirrored_answer`), `project
 
 #### Questions and quiz cards
 
-A question stands in the room of its work, which the host looks up and never takes from a `project_id` in the question. One from a Project also has a copy in Main until it is settled. One from the hidden chat, which no room shows (§12), appears in Main only with proof that it was published in Main. A work can go on while its question stays open. `GET /api/state` lists the open ones, and settled ones still owed a delivery, and says if something could not be read (`current_questions_complete`). A question missing there is not proved closed.
+Questions follow their work's current room (§6.15), never a `project_id` on the form. Work can continue or end with questions open. Main mirrors Project questions. Hidden authors (§12) need proof of publication there. Private Presence questions stay in Main and appear in the work's confirmed Project.
 
-**Sending an answer.** The page keeps the draft and the sent answer, but nothing from a field for secrets, in this browser, or only in the open window if the browser cannot store them. If the request breaks off, the server fails or 15 seconds pass, the outcome is unknown until the server's record shows it: the page then only checks and never resends by itself, also after a reload. **Retry same answer** first reads the question and sends the same bytes once if it is still open. **Forget** deletes only this browser's copy, not a saved answer. Only a definite refusal gives the words back for a new answer, and only if no other sending of it is still in doubt.
+`GET /api/state` lists open questions and settled ones awaiting delivery. With gaps, `current_questions_complete` is false and counts unconfirmed. Omission proves neither closure nor delivery. My human can dismiss uncertain delivery. List and counts read members and fields together so changing askers cannot hide both questions. They share the room rule (§6.15) with waits and detail. Failed reads prevent reuse.
 
-**When a form may be used.** A press needs proof that the question is still open, newer than the last break of the connection or return to the page; without it the page reads the question first. A question that my human or I close without an answer always gets a reason. The card shows it, and at most one work, chosen by the host, is told.
+**Sending an answer.** This browser keeps drafts and sent answers except secret fields, in memory alone if storage fails. After a broken request, server failure or 15 seconds, only the server record can settle the outcome. Even after reload the page checks but never resends on its own. **Retry same answer** rereads the question and sends identical bytes once if still open. **Forget** deletes only the browser copy. Only a definite refusal with no other send in doubt returns the draft for editing.
 
-The server retries what it still has to deliver, but never repeats a late answer whose delivery is in doubt; a line on the card says so.
+**Using a form.** A press needs proof the question is open, newer than the last disconnect or return to the page. Otherwise the page reads it first. When my human or I close a question unanswered, the card shows why and the host tells at most one work. The server retries owed deliveries except late answers whose delivery is in doubt. The card says so.
 
 Code: `gateway/main_decisions.py`, `owner_quiz.py`, `quiz_submission.js`, `state_snapshots.js`, `panic_recovery.js` (works held by a Panic). Fields: CLIENT_CONTRACT §7.
 
@@ -81,11 +81,11 @@ Above the input stand four choices, saved per room: **Model**, **Subagents**, **
 
 Under Model, **By my rules** lets my human's rules choose the model of each new work in the room, once, before its first request. The choice holds until they make another, changes no running work and switches off Ultrafast. The word `Swarm` on a message records a wish and does not prove that helpers ran.
 
-**Files** are held without a limit on number or size and uploaded on Send, which needs an open connection. A document that I send is as a rule kept as an unchangeable copy, and a large one travels only as its address. If a photo or video could not be saved, it shows live, but the history keeps only its caption or label.
+**Files** are held without a limit on number or size and uploaded on Send, which needs an open connection. When Linux WebKitGTK lists no file for a pasted screenshot, I take the local PNG from a hidden field filled by that gesture, without asking for clipboard access. `Pasting` holds Send and Talk, but not `/panic`. A document that I send is as a rule kept as an unchangeable copy, and a large one travels only as its address. If a photo or video could not be saved, it shows live, but the history keeps only its caption or label.
 
 **Voice.** Dictation, calls and the microphone test in one page never listen at the same time. The browser's built-in speech recognition is used only if my human chose it.
 
-Code: `composer.js`, `composer_model.js`, `capsule.js`, `processing_choice.js`, `composer_fold.js`, `context_observation.js`, `window_file_drop.js`, `chat_uploads.py`, `chat_media.js`.
+Code: `composer.js`, `composer_model.js`, `capsule.js`, `processing_choice.js`, `composer_fold.js`, `context_observation.js`, `window_file_drop.js`, `composer_paste.js`, `chat_uploads.py`, `chat_media.js`.
 
 ### Direct turns and the activity block
 

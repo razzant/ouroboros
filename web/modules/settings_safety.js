@@ -5,10 +5,11 @@
 // written by the row helper through the owner endpoint (its writer `safetyRules`) and read again by Ouroboros and the
 // Supervisor from the next task or turn.
 import { APP_SETTINGS_ORIGIN, apiClient } from './api_client.js';
-import { recheckFromSettings, saveCheckerSettings } from './consciousness_api.js';
+import { parseRoster, recheckFromSettings, saveCheckerSettings } from './consciousness_api.js';
 import { API_PROVIDER_LABELS } from './harness_presentation.js';
-import { API_PROVIDER_ORDER, PROCESSING_CHOICES, composeModelSource, compoundSessionEffort, optionsOf, parseModelSource, processingSelectHtml, subscriptionDraftBinding } from './route_editor_primitives.js';
-import { modelCatalog } from './model_catalog_store.js';
+import { API_PROVIDER_ORDER, FAST_RESET_NOTE, PROCESSING_CHOICES, composeModelSource, compoundSessionEffort, moveDraftFast, optionsOf, parseModelSource, processingSelectHtml, subscriptionDraftBinding } from './route_editor_primitives.js';
+import { CONNECTION_CONDITION, modelCatalog } from './model_catalog_store.js';
+import { fastConfirmed, fastConnectionGuard, fastWarning } from './model_role_values.js';
 import { canChooseTier, routeTiers, tierChoices } from './processing_choice.js';
 import { commitSetting, outcomeLine, paintWithRow, settingsReadMessage, settingsSnapshot } from './settings_controls.js';
 import { deploymentOf, safetyExitsNote } from './settings_policy.js';
@@ -39,15 +40,21 @@ export function effectiveSupervisorWords(settings = {}) {
     return 'The Light model';
 }
 
+function legacyAgentRow(rowId, settings = {}) {
+    const id = String(rowId || '').trim();
+    if (!id) return null;
+    return parseRoster(settings?.OUROBOROS_SUBAGENTS)?.items.find((item) => String(item?.subagent_id || '').trim() === id) || null;
+}
+
+function legacyRowFastState(rowId, row, settings = {}) {
+    const id = String(rowId || '').trim();
+    const metaState = id ? settings?._meta?.available_subagents?.fast?.[id] : undefined;
+    if (metaState === 'active' || metaState === 'held' || metaState === 'unbound') return metaState;
+    return String(row?.processing_preference || '').trim() === 'fast' ? 'unbound' : '';
+}
+
 /** An Agents row by the handle the roster shows (its route's model), else its stored id. */
-export function agentRowHandle(rowId, settings = {}) {
-    let items = [];
-    try {
-        const raw = settings.OUROBOROS_SUBAGENTS;
-        const value = typeof raw === 'string' ? JSON.parse(raw || '{}') : raw;
-        items = Array.isArray(value?.items) ? value.items : [];
-    } catch { items = []; }
-    const row = items.find((item) => String(item?.subagent_id || '') === rowId);
+export function agentRowHandle(rowId, settings = {}, row = legacyAgentRow(rowId, settings)) {
     return row?.route?.target_id ? modelName(row.route.target_id) : rowId;
 }
 
@@ -61,14 +68,20 @@ export function secondCheckWords(recheck, settings = {}) {
     if (dedicated) {
         const account = String(settings?.[SAFETY_RECHECK_ACCOUNT_KEY] ?? '').trim();
         const tier = String(settings?.[SAFETY_RECHECK_PROCESSING_KEY] ?? '').trim();
-        return fmt(['{model}', account && 'account {account}', tier].filter(Boolean).join(' · '), { model: modelName(dedicated), account });
+        return fmt(['{model}', account && 'account {account}',
+            tier === 'fast' && settings._meta?.role_fast_withheld?.includes('safety_recheck') ? 'Fast · inactive' : tier].filter(Boolean).join(' · '), { model: modelName(dedicated), account });
     }
     if (!recheck?.rowId) return 'Off';
     if (recheck.offReason === 'row_disabled') return 'Off: the legacy marked agent is disabled';
     if (recheck.offReason === 'delegation_off') return 'Off: Delegation is off in Agents';
     if (recheck.offReason === 'remote_engine') return 'Off: the legacy marked agent runs on a remote engine';
     if (recheck.offReason === 'placement_unreadable') return 'Off: engine placement map is unreadable';
-    return fmt('{agent} (from Agents)', { agent: agentRowHandle(recheck.rowId, settings) });
+    const row = legacyAgentRow(recheck.rowId, settings);
+    const agent = agentRowHandle(recheck.rowId, settings, row);
+    const fastState = legacyRowFastState(recheck.rowId, row, settings);
+    if (fastState === 'active') return fmt('{agent} · Fast (from Agents)', { agent });
+    if (fastState) return fmt('{agent} · Fast · inactive (from Agents)', { agent });
+    return fmt('{agent} (from Agents)', { agent });
 }
 
 /**
@@ -306,9 +319,11 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
             </label>
             <label class="ui-field"><span>Processing</span>
                 ${processingSelectHtml('id="settings-safety-recheck-processing" data-recheck-processing disabled', '', { inheritedLabel: 'Default' })}
+                <span class="ui-field-help" role="status" data-fast-reset hidden>${FAST_RESET_NOTE}</span>
             </label>
             <div class="ui-action-row">
                 <button type="button" class="btn btn-save" data-editor-save disabled>Save</button>
+                <button type="button" class="btn btn-default" data-editor-discard hidden>Discard changes</button>
                 <button type="button" class="btn btn-default" data-recheck-off hidden disabled>Turn off</button>
                 <span class="ui-result" data-editor-result role="status" aria-live="polite"></span>
             </div>
@@ -319,6 +334,7 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
     const accountInput = container.querySelector('[data-recheck-account]');
     const procSelect = container.querySelector('[data-recheck-processing]');
     const saveBtn = container.querySelector('[data-editor-save]');
+    const discardBtn = container.querySelector('[data-editor-discard]');
     const offBtn = container.querySelector('[data-recheck-off]');
     const result = container.querySelector('[data-editor-result]');
     const legacyNote = container.querySelector('[data-recheck-legacy]');
@@ -333,6 +349,8 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
     let anchor = '';
     let readSeq = 0, intentSeq = 0;
     let lastSource = '', pendingSources = null;
+    const tierDraft = {};
+    let fastPickedOn = null;
     const say = (words) => setResult(result, words || {});
     const currentSource = () => {
         const composed = buildSecondCheckRoute(sourceSelect.value, modelInput.value, anchor);
@@ -351,12 +369,19 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
             pendingSources = catalog.readSources().finally(() => { pendingSources = null; });
         }
     };
-    const syncProcessing = (selected = procSelect.value) => {
+    const tierValue = () => procSelect.value === 'withheld' ? 'fast' : procSelect.value;
+    const syncProcessing = (selected = tierValue()) => {
+        const withheld = selected === 'fast' ? tierDraft.withheld : false;
         const options = optionsOf(processingSelectHtml('', selected, {
-            inheritedLabel: 'Default', choices: tierChoices(PROCESSING_CHOICES, sourceTiers(), selected),
+            withheld, inheritedLabel: 'Default', choices: tierChoices(PROCESSING_CHOICES, sourceTiers(), selected),
         }));
         if (procSelect.innerHTML !== options) procSelect.innerHTML = options;
-        procSelect.value = selected;
+        procSelect.value = withheld ? 'withheld' : selected;
+        const note = container.querySelector('[data-fast-reset]');
+        note.hidden = !withheld && (!tierDraft._uiFastSource || Boolean(selected));
+        note.textContent = withheld === 'saved'
+            ? 'Choose Fast again to use it on a dedicated Second check.'
+            : withheld ? 'Choose Fast again to use it on this connection.' : FAST_RESET_NOTE;
     };
     const ensureSourceOption = (value) => {
         if (!value || [...(sourceSelect.options || [])].some((o) => o.value === value)) return;
@@ -372,11 +397,13 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
     const syncDisabled = () => {
         const on = locked();
         sourceSelect.disabled = modelInput.disabled = accountInput.disabled = procSelect.disabled = saveBtn.disabled = offBtn.disabled = on;
+        discardBtn.disabled = saving;
     };
     const syncOff = () => {
         const hasLegacy = Boolean(baseline && !String(baseline[SAFETY_RECHECK_MODEL_KEY] ?? '').trim()
             && recheckFromSettings(baseline).rowId);
         offBtn.hidden = fixed || !baseline || (!modelInput.value.trim() && !hasLegacy);
+        discardBtn.hidden = !dirty;
     };
     const adopt = (settings) => {
         baseline = settings;
@@ -384,26 +411,21 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
         fixedNote.hidden = !fixed;
         const dedicated = String(settings?.[SAFETY_RECHECK_MODEL_KEY] ?? '').trim();
         const recheck = recheckFromSettings(settings || {});
-        let legacyRow = null;
-        if (!fixed && !dedicated && recheck.rowId) {
-            try {
-                const raw = settings?.OUROBOROS_SUBAGENTS;
-                const parsed = typeof raw === 'string' ? JSON.parse(raw || '{}') : raw;
-                legacyRow = (parsed?.items || []).find((item) => String(item?.subagent_id || '') === recheck.rowId) || null;
-            } catch { legacyRow = null; }
-        }
+        const legacyRow = !fixed && !dedicated && recheck.rowId ? legacyAgentRow(recheck.rowId, settings) : null;
         const legacyActive = Boolean(legacyRow && !recheck.offReason);
+        const legacyFastState = legacyActive ? legacyRowFastState(recheck.rowId, legacyRow, settings) : '';
         legacyNote.hidden = !legacyRow;
         if (legacyRow) {
-            const agent = agentRowHandle(recheck.rowId, settings);
+            const agent = agentRowHandle(recheck.rowId, settings, legacyRow);
             const eff = String(legacyRow.effort || '').trim() || 'low';  // as the host runs the mark: no effort is low (safety_evidence)
+            const fastTag = legacyFastState === 'active' ? ', Fast' : legacyFastState ? ', Fast · inactive' : '';
             // A level the model's name carries is the one sent, now and after Save; the route grammar reads `@default` as `claudexor::`.
             const { source, model } = splitSecondCheckRoute(legacyRow.route?.target_id);
             const named = source.startsWith('subscription:') && compoundSessionEffort(`claudexor::${source.slice(13)}=${model}`);
             if (legacyActive && !named && eff !== 'high') {
-                legacyNote.textContent = fmt('Currently using legacy Agents mark ({agent}, {effort} effort). Saving here switches to High effort; leave unsaved to keep your current Agents mark, or choose Turn off.', { agent, effort: { own: eff } });
+                legacyNote.textContent = fmt(`Currently using legacy Agents mark ({agent}${fastTag}, {effort} effort). Saving here switches to High effort; leave unsaved to keep your current Agents mark, or choose Turn off.`, { agent, effort: { own: eff } });
             } else if (legacyActive) {
-                legacyNote.textContent = fmt(`Currently using legacy Agents mark ({agent}). ${named ? 'The model name sets {effort} effort. ' : ''}Save here to manage it directly, or choose Turn off.`, { agent, effort: { own: named } });
+                legacyNote.textContent = fmt(`Currently using legacy Agents mark ({agent}${fastTag}). ${named ? 'The model name sets {effort} effort. ' : ''}Save here to manage it directly, or choose Turn off.`, { agent, effort: { own: named } });
             } else {
                 legacyNote.textContent = fmt('Legacy Agents mark ({agent}) is currently off ({why}). Save a model here to turn Second check on, or choose Turn off to clear the mark.', { agent, why: { own: secondCheckWords(recheck, settings) } });
             }
@@ -419,7 +441,12 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
             accountInput.value = dedicated ? String(settings?.[SAFETY_RECHECK_ACCOUNT_KEY] ?? '')
                 : (legacyActive ? String(legacyRow?.route?.credential_profile_id || '') : '');
             const proc = dedicated ? String(settings?.[SAFETY_RECHECK_PROCESSING_KEY] ?? '')
-                : (legacyActive ? String(legacyRow?.processing_preference || '') : '');
+                : (legacyActive ? (legacyFastState ? 'fast' : String(legacyRow?.processing_preference || '')) : '');
+            delete tierDraft._uiFastSource;
+            fastPickedOn = null;
+            tierDraft.withheld = dedicated
+                ? Boolean(settings._meta?.role_fast_withheld?.includes('safety_recheck'))
+                : (legacyFastState === 'active' ? 'saved' : Boolean(legacyFastState));
             syncProcessing(PROCESSING_CHOICES.includes(proc) ? proc : '');
             opened = fields();
         } else syncProcessing();
@@ -443,28 +470,68 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
         adopt(settings);
         return settings;
     }
+    const guardKeys = () => {
+        const keys = [SAFETY_RECHECK_MODEL_KEY, SAFETY_RECHECK_ACCOUNT_KEY, SAFETY_RECHECK_PROCESSING_KEY];
+        if (recheckFromSettings(draftBaseline).rowId) keys.push('OUROBOROS_SUBAGENTS');
+        return keys;
+    };
     const buildIfUnchanged = () => {
         const tokens = draftBaseline?._meta?.tokens;
         if (!tokens || typeof tokens !== 'object') return null;
-        const keys = [SAFETY_RECHECK_MODEL_KEY, SAFETY_RECHECK_ACCOUNT_KEY, SAFETY_RECHECK_PROCESSING_KEY];
-        if (recheckFromSettings(draftBaseline).rowId) keys.push('OUROBOROS_SUBAGENTS');
+        const keys = guardKeys();
         const map = Object.fromEntries(keys.filter((k) => tokens[k]).map((k) => [k, tokens[k]]));
         return Object.keys(map).length ? map : null;
     };
     const write = async (payload, ifUnchanged = buildIfUnchanged()) => {
         if (locked()) return;
+        const model = payload[SAFETY_RECHECK_MODEL_KEY];
+        const source = splitSecondCheckRoute(model).source;
+        const isFast = payload[SAFETY_RECHECK_PROCESSING_KEY] === 'fast';
+        const chosen = isFast && fastPickedOn === source;
+        if (Array.isArray(draftBaseline?._meta?.role_fast_withheld) && guardKeys().some((k) => !ifUnchanged?.[k])) {
+            say({ text: 'Could not verify the settings to save together. Reopen the page before saving.', tone: 'warn' });
+            return;
+        }
+        if (chosen && source !== sourceSelect.value) {
+            say({ text: 'Check the source and choose Fast again.', tone: 'warn' });
+            return;
+        }
+        const fast = isFast && source !== 'local'
+            ? fastConnectionGuard(draftBaseline?._meta?.connections, [model]) : undefined;
+        if (fast && !fast.matches(baseline)) {
+            say({ text: 'Not saved. The API key changed or could not be verified. Discard changes and check the connection.', tone: 'warn' });
+            return;
+        }
+        const matches = (latest, guard = fast) => Boolean(latest)
+            && (!chosen || fastConfirmed(latest, 'safety_recheck', draftBaseline, SAFETY_RECHECK_PROCESSING_KEY))
+            && (!guard || guard.matches(latest)) && !recheckFromSettings(latest).rowId
+            && Object.keys(payload).every(k => String(latest[k] ?? '').trim() === String(payload[k] ?? '').trim());
+        if (fast?.revision) ifUnchanged = { ...ifUnchanged, [CONNECTION_CONDITION]: fast.revision };
+        const finish = async (receipt = null, error = '') => {
+            if (!chosen) dirty = false;
+            const current = await read();
+            if (gone) return;
+            const verifiedFast = chosen && fast ? fast.withReceipt(receipt, {
+                proof: current,
+                tierKey: SAFETY_RECHECK_PROCESSING_KEY,
+                beforeToken: draftBaseline?._meta?.tokens?.[SAFETY_RECHECK_PROCESSING_KEY] || '',
+            }) : fast;
+            if (chosen && !matches(current, verifiedFast)) return say(fastWarning(true, error));
+            fastPickedOn = null;
+            dirty = false;
+            if (chosen) adopt(current);
+            say(error ? { text: fmt('Saved, with a follow-up error: {message}', { message: error }), tone: 'warn' }
+                : { text: payload[SAFETY_RECHECK_MODEL_KEY]
+                ? 'Saved · applies from the next task'
+                : 'Saved · Second check is off from the next task', tone: 'ok' });
+        };
         saving = true;
         syncDisabled();
         saveBtn.setAttribute('aria-busy', 'true');
         try {
-            await save(payload, { ifUnchanged, headers: APP_SETTINGS_ORIGIN });
-            if (gone) return;
-            dirty = false;
-            await read();
-            if (gone) return;
-            say({ text: payload[SAFETY_RECHECK_MODEL_KEY]
-                ? 'Saved · applies from the next task'
-                : 'Saved · Second check is off from the next task', tone: 'ok' });
+            const answer = await save(payload, { ifUnchanged, headers: APP_SETTINGS_ORIGIN,
+                ...(chosen ? { roleOptions: 'safety_recheck' } : {}) });
+            if (!gone) await finish(answer);
         } catch (err) {
             if (gone) return;
             const body = err?.body || err?.payload || {};
@@ -472,23 +539,17 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
             const saved = body.saved === true || err?.saved === true;
             const msg = body.error || err?.message || String(err);
             if (saved) {
-                dirty = false;
-                await read();
-                if (gone) return;
-                say({ text: fmt('Saved, with a follow-up error: {message}', { message: msg }), tone: 'warn' });
+                await finish(body, msg);
             } else if (err?.status === 409 && code === 'settings_changed_elsewhere') {
-                dirty = false;
                 await read();
                 if (gone) return;
-                say({ text: fmt('Changed elsewhere. {message}', { message: msg }), tone: 'danger' });
-            } else if (!err?.status && !body.error && !saved) {
+                say({ text: dirty ? 'Changed elsewhere. Discard changes to see the saved settings.'
+                    : fmt('Changed elsewhere. {message}', { message: msg }), tone: 'danger' });
+            } else if ((!err?.status && !body.error) || body.saved === null) {
                 say({ text: 'Outcome unknown — checking saved settings…', tone: 'warn' });
                 const latest = await read();
                 if (gone) return;
-                const matched = Boolean(latest) && !recheckFromSettings(latest).rowId && [
-                    SAFETY_RECHECK_MODEL_KEY, SAFETY_RECHECK_ACCOUNT_KEY, SAFETY_RECHECK_PROCESSING_KEY,
-                ].every((k) => String(latest[k] ?? '').trim() === String(payload[k] ?? '').trim());
-                if (matched) {
+                if (matches(latest)) {
                     dirty = false;
                     adopt(latest);
                     say({ text: payload[SAFETY_RECHECK_MODEL_KEY]
@@ -511,8 +572,37 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
             }
         }
     };
-    const onInput = () => { ++intentSeq; dirty = fields().some((value, i) => value !== opened[i]); say(null); syncOff(); syncProcessing(); readSources(); };
-    const readDraft = () => [buildSecondCheckRoute(sourceSelect.value, modelInput.value, anchor), accountInput.value.trim(), procSelect.value];
+    const onInput = (event) => {
+        if (event.target === sourceSelect) anchor = '';
+        // Show the payer of a full route before a new tier pick. Leave typing and the caret alone until change.
+        if (event.target === modelInput && (event.type === 'change' || event.inputType === 'insertFromPaste')) {
+            const route = buildSecondCheckRoute(sourceSelect.value, modelInput.value, anchor);
+            if (route && route === modelInput.value.trim()) {
+                const { source, model } = splitSecondCheckRoute(route);
+                if (model && model !== route) {
+                    ensureSourceOption(source);
+                    sourceSelect.value = source;
+                    modelInput.value = model;
+                    anchor = route;
+                }
+            }
+        }
+        if (event.target === procSelect) {
+            if (procSelect.value === 'fast' && currentSource() !== sourceSelect.value) {
+                syncProcessing(tierDraft.processing_preference || '');
+                say({ text: 'Check the source and choose Fast again.', tone: 'warn' });
+                return;
+            }
+            tierDraft.withheld = false;
+            delete tierDraft._uiFastSource;
+            fastPickedOn = procSelect.value === 'fast' ? currentSource() : null;
+        }
+        tierDraft.processing_preference = tierValue();
+        moveDraftFast(tierDraft, lastSource, currentSource());
+        syncProcessing(tierDraft.processing_preference);
+        ++intentSeq; dirty = Boolean(fastPickedOn) || fields().some((value, i) => value !== opened[i]); say(null); syncOff(); readSources();
+    };
+    const readDraft = () => [buildSecondCheckRoute(sourceSelect.value, modelInput.value, anchor), accountInput.value.trim(), tierValue()];
     const onSave = async () => {
         if (locked()) return;
         const intent = ++intentSeq;
@@ -539,6 +629,15 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
         ++intentSeq;
         return write({ [SAFETY_RECHECK_MODEL_KEY]: '', [SAFETY_RECHECK_ACCOUNT_KEY]: '', [SAFETY_RECHECK_PROCESSING_KEY]: '' });
     };
+    const onDiscard = async () => {
+        if (saving || !dirty) return;
+        const intent = ++intentSeq, latest = await read();
+        if (gone || intent !== intentSeq) return;
+        if (!latest) return say({ text: 'Could not read the saved settings. Try again.', tone: 'danger' });
+        dirty = false;
+        adopt(latest);
+        say(null);
+    };
     const onShown = (event) => {
         if (event.detail?.path !== 'permissions/second-check') return;
         if (dirty && !result.textContent) say(NOT_SAVED);  // kept as it was left
@@ -546,9 +645,11 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
     };
     sourceSelect.addEventListener('change', onInput);
     modelInput.addEventListener('input', onInput);
+    modelInput.addEventListener('change', onInput);
     accountInput.addEventListener('input', onInput);
     procSelect.addEventListener('change', onInput);
     saveBtn.addEventListener('click', onSave);
+    discardBtn.addEventListener('click', onDiscard);
     offBtn.addEventListener('click', onOff);
     globalThis.window?.addEventListener?.('ouro:settings-page-shown', onShown);
     const disposeTiers = catalog.subscribe(() => syncProcessing());
@@ -559,9 +660,11 @@ export function mountSecondCheckPage(container, { ctx, save = saveCheckerSetting
         disposeTiers();
         sourceSelect.removeEventListener('change', onInput);
         modelInput.removeEventListener('input', onInput);
+        modelInput.removeEventListener('change', onInput);
         accountInput.removeEventListener('input', onInput);
         procSelect.removeEventListener('change', onInput);
         saveBtn.removeEventListener('click', onSave);
+        discardBtn.removeEventListener('click', onDiscard);
         offBtn.removeEventListener('click', onOff);
         globalThis.window?.removeEventListener?.('ouro:settings-page-shown', onShown);
     } };

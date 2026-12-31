@@ -153,6 +153,69 @@ def test_a_name_that_refuses_its_probe_mid_release_is_contention_only_on_windows
     assert outcome == {"reason": "contention" if windows else "permission", "errno": 13}
 
 
+@pytest.mark.parametrize("code, refusals, reason, creates", [
+    (5, 1, "acquired", 2), (5, 99, "permission", 5), (None, 99, "permission", 5),
+    (32, 99, "contention", 1), (33, 99, "contention", 1),
+])
+def test_a_zero_wait_writer_can_require_proof_of_windows_contention(tmp_path, monkeypatch, code, refusals, reason, creates):
+    lock, outcome = tmp_path / "queue.lock", {}
+    seen = refuse_creates(monkeypatch, lock, refusals)
+    pauses = []
+    monkeypatch.setattr(platform.time, "sleep", pauses.append)
+    opened = os.open
+
+    def deny_probe(path, flags, *args, **kwargs):
+        if str(path) == str(lock) and not flags & os.O_CREAT:
+            error = PermissionError(13, "Permission denied")
+            error.winerror = code
+            raise error
+        return opened(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", deny_probe)
+    fd = platform.acquire_exclusive_file_lock(lock, timeout_sec=0, confirm_contention=True, outcome=outcome)
+    try:
+        assert (outcome["reason"], seen) == (reason, ["create"] * creates)
+        assert (fd is not None) == (reason == "acquired")
+        if reason == "contention":  # a sharing/lock violation is already proof
+            assert not pauses
+        else:
+            assert len(pauses) == creates - 1 and min(pauses) >= 0.01 and sum(pauses) <= 0.1
+    finally:
+        platform.release_exclusive_file_lock(lock, fd)
+
+
+def test_only_the_opted_in_writer_waits_out_a_pending_windows_delete(tmp_path, monkeypatch):
+    """Create and probe both see ACCESS_DENIED until the last handle closes."""
+    lock, outcome, pauses = tmp_path / "queue.lock", {}, []
+    refuse_creates(monkeypatch, lock, 0)
+    opened = os.open
+
+    def pending(path, flags, *args, **kwargs):
+        if str(path) == str(lock) and sum(pauses) < 0.035:
+            error = PermissionError(13, "access denied")
+            error.winerror = 5
+            raise error
+        return opened(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(platform.time, "sleep", pauses.append)
+    monkeypatch.setattr(os, "open", pending)
+    take = partial(platform.acquire_exclusive_file_lock, lock, timeout_sec=0, outcome=outcome)
+    assert take() is None and outcome["reason"] == "contention" and not pauses
+    fd = take(confirm_contention=True)
+    try:
+        assert fd is not None and outcome["reason"] == "acquired" and 0.035 <= sum(pauses) <= 0.1
+    finally:
+        platform.release_exclusive_file_lock(lock, fd)
+
+
+def test_an_unreadable_lock_identity_is_never_proof_of_a_holder(tmp_path, monkeypatch):
+    lock, outcome = tmp_path / "queue.lock", {}
+    seen = refuse_creates(monkeypatch, lock, 1, b"pid=1\n")
+    monkeypatch.setattr(platform, "_lock_identity", lambda fd: ())
+    assert platform.acquire_exclusive_file_lock(lock, timeout_sec=0, confirm_contention=True, outcome=outcome) is None
+    assert seen == ["create"] and outcome["reason"] == "identity_unreadable" and lock.read_bytes() == b"pid=1\n"
+
+
 @pytest.mark.parametrize(("windows", "timeout", "refusals", "left", "asked", "reason", "code"), [
     pytest.param(True, 0, 1, None, ["create"] * 2, "acquired", None, id="windows-deleted"),
     pytest.param(True, 0, 1, b"pid=1 ts=0\n", ["create"] * 2, "contention", None, id="windows-next-holder"),

@@ -288,16 +288,23 @@ def _addressed_rows(rows: list, ids: set[str], chats: set[int]) -> Iterable[dict
 _SIDEBAR_LIFECYCLES = (PROJECT_ACTIVE, PROJECT_DELETING)
 
 
-def display_row(raw: Any, *, sidebar: bool = False) -> dict | None:
-    """One identifiable reservation. The sidebar only counts rows it excludes, without reading their fields."""
+def display_chat_id(raw: Any) -> int | None:
+    """Check a display identity without copying the record. Only a missing chat gets a legacy address."""
     if not isinstance(raw, dict):
         return None
     pid = raw.get("id")
     if not isinstance(pid, str) or not pid or sanitize_project_id(pid) != pid:
         return None
-    row = {"lifecycle": PROJECT_ACTIVE, "chat_id": project_chat_id(pid), **raw}
-    if type(row["chat_id"]) is not int or row["chat_id"] <= 0:
-        return None  # invalid identity cannot mint a substitute chat reservation
+    chat = raw["chat_id"] if "chat_id" in raw else project_chat_id(pid)
+    return chat if type(chat) is int and chat > 0 else None
+
+
+def display_row(raw: Any, *, sidebar: bool = False) -> dict | None:
+    """One identifiable reservation. The sidebar only counts rows it excludes, without reading their fields."""
+    chat = display_chat_id(raw)
+    if chat is None:
+        return None
+    row = {"lifecycle": PROJECT_ACTIVE, "chat_id": chat, **raw}
     if sidebar and row["lifecycle"] not in _SIDEBAR_LIFECYCLES:
         return row
     if not isinstance(row["lifecycle"], str):
@@ -312,13 +319,27 @@ def display_row(raw: Any, *, sidebar: bool = False) -> dict | None:
     return row
 
 
-def display_candidates(root: Any, *, ids: Iterable[str] = (), chat_ids: Iterable[int] = ()) -> list[dict]:
+def _check_display_source(root, present, records):
+    """An empty selection can only stand for a readable document or an unwitnessed absence."""
+    from ouroboros.project_registry_recovery import witness_path
+
+    if not present and witness_path(root).exists():
+        raise FileNotFoundError("Project registry is missing beside its commit witness")
+    if records and not any(display_chat_id(raw) is not None for raw in records):
+        raise ValueError("Project registry contains no readable room")
+
+
+def display_candidates(root: Any, *, ids: Iterable[str] = (), chat_ids: Iterable[int] = (),
+                       require_readable: bool = False) -> list[dict]:
     """Display matches in file order, retaining duplicates and every lifecycle. Document errors propagate."""
     wanted, chats = _batch_keys(ids, str), _batch_keys(chat_ids, int)
     if not wanted and not chats:
         return []
-    data, _ = _registry_snapshot(root, allow_missing=True)
-    return [row for raw in _addressed_rows(data["projects"], wanted, chats) if (row := display_row(raw)) is not None]
+    data, present = _registry_snapshot(root, allow_missing=True)
+    rows = [row for raw in _addressed_rows(data["projects"], wanted, chats) if (row := display_row(raw)) is not None]
+    if require_readable and not rows:
+        _check_display_source(root, present, data["projects"])
+    return rows
 
 
 def _read_mark_claims(rows: list, requested: set[str], stamped: set[int]) -> Iterable[dict]:
@@ -349,6 +370,10 @@ def read_mark_rooms(root: Any, ids: Iterable[str], chat_ids: Iterable[int]) -> t
     return active, {row["chat_id"]: row["id"] for row in rows}
 
 
+class InvalidRoomRoute(ValueError):
+    """The prepared registry lacks the bound Project or its reservation fails the routing check."""
+
+
 def reserved_project_for_chat(drive_root: Any, chat_id: int, *, rows: Optional[list] = None) -> dict:
     """Strict execution chat routing: every row's identity, then the matched room's routing; ``rows`` is a
     ``reserved_rooms`` read the caller already holds.
@@ -357,8 +382,23 @@ def reserved_project_for_chat(drive_root: Any, chat_id: int, *, rows: Optional[l
     """
     if rows is None and type(chat_id) is int:
         return by_chats(drive_root, (chat_id,)).get(chat_id, {})
-    rows = reserved_rooms(drive_root) if rows is None else rows
-    return next((_routing_row(row) for row in rows if row["chat_id"] == chat_id), {})
+    candidates = reserved_rooms(drive_root) if rows is None else rows
+    selected = next((row for row in candidates if row["chat_id"] == chat_id), None)
+    if selected is None:
+        return {}
+    try:
+        return _routing_row(selected)
+    except ValueError as exc:
+        if rows is None:
+            raise
+        raise InvalidRoomRoute(str(exc)) from exc
+
+
+def routed_reservation(root, chat, *, rows):
+    """A strict walk only uses prepared rows. None would silently start a second read."""
+    if rows is None:
+        raise RuntimeError("Room reservations were not prepared")
+    return reserved_project_for_chat(root, chat, rows=rows) or None
 
 
 def display_registry_snapshot(drive_root: Any, *, require_readable: bool = False, sidebar: bool = False,
@@ -373,12 +413,10 @@ def display_registry_snapshot(drive_root: Any, *, require_readable: bool = False
     ``prove_absence`` asks that evidence of the sidebar's completeness alone: the same rows, and
     a missing file complete only on first use (a lost or unconfirmed registry proves no absence).
     """
-    from ouroboros.projects_registry import PROJECT_TOMBSTONED, _registry_witness_path
+    from ouroboros.projects_registry import PROJECT_TOMBSTONED
 
     data, present = _registry_snapshot(
         drive_root, allow_missing=True, require_known_absence=require_known_absence)
-    if require_readable and not present and _registry_witness_path(drive_root).exists():
-        raise FileNotFoundError("Project registry is missing beside its commit witness")
     rows, tombstones, invalid_lifecycle = [], 0, False
     for raw in data["projects"]:
         row = display_row(raw, sidebar=sidebar)
@@ -392,12 +430,12 @@ def display_registry_snapshot(drive_root: Any, *, require_readable: bool = False
             continue
         rows.append(row)
     complete = (present or require_readable) and len(data["projects"]) == len(rows) + tombstones
-    if require_readable and not rows and not complete:
+    if require_readable and not rows:
+        _check_display_source(drive_root, present, data["projects"])
         if invalid_lifecycle:
             raise ValueError("Project registry contains a room with an invalid lifecycle")
-        if tombstones:
+        if not complete:
             raise ValueError("Project registry contains unreadable sidebar rows")
-        raise ValueError("Project registry contains no readable room")
     if prove_absence and complete and not present:
         try:
             complete = could_be_first_registry(drive_root)
@@ -445,6 +483,17 @@ def validate_project_admission(view: Any) -> dict:
     return view
 
 
+def child_project_lineage(task_id: str, metadata: dict, *, row: Optional[dict] = None) -> list[str]:
+    """Use the same host IDs at preparation and admission, in nearest-first order.
+
+    The worker already has the row's nonempty parent and root overlaid on metadata.
+    An old root retry's root names the prior attempt. Client retry labels name no room.
+    """
+    row = row or {}
+    ids = [task_id, *(row.get(key) or metadata.get(key) for key in ("parent_task_id", "root_task_id"))]
+    return list(dict.fromkeys(str(value) for value in ids if value))
+
+
 def lineage_project(drive_root: Any, identities: Any, *, bindings_snapshot: Optional[dict] = None) -> str:
     """The room the nearest bound identity of a lineage names now, else ``""``.
 
@@ -473,6 +522,7 @@ def task_project_membership(drive_root: Any, task: dict, *, bindings_snapshot: O
     task's room. Its children and the owner's related work read their lineage like any work.
     """
     from ouroboros.dialogue_provenance import presence_metadata_binding, presence_record_metadata
+    from ouroboros.store_binding_rows import checked_binding
     from ouroboros.store_bindings import projection
 
     metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
@@ -489,10 +539,7 @@ def task_project_membership(drive_root: Any, task: dict, *, bindings_snapshot: O
     for identity in identities:
         if not identity or identity not in bindings:
             continue
-        row = bindings[identity]
-        bound = row.get("project_id") if isinstance(row, dict) else None
-        if not isinstance(bound, str) or not bound or sanitize_project_id(bound) != bound:
-            raise ValueError("Project binding is unavailable")
+        bound = checked_binding(bindings[identity], identity)["project_id"]
         if not pid:
             pid = bound
         known = known or bound == pid

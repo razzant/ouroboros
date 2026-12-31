@@ -17,6 +17,7 @@ from hashlib import sha256
 from typing import Any, BinaryIO, Dict, Iterable, List, Literal, Optional, Sequence, Tuple  # noqa: F401
 from uuid import uuid4
 
+from ouroboros.artifact_storage import compress_in_place
 from ouroboros.contracts.task_constraint import normalize_task_constraint  # noqa: F401
 from ouroboros.post_task_checkpoint import (
     canonical_keeps_replica_ending, project_replica_task_result_fields, replica_attempt_matches,
@@ -371,14 +372,19 @@ def _retry_child_task_refs_locked(parent: pathlib.Path, child: pathlib.Path, tas
                 kept = {"late_attempt_results": _with_late(current.get("late_attempt_results"), late)} if late else {}
                 return {**(selected if replica is not None else {}), **patch, **kept, "status": selected["status"]}
 
-            def preserve_capture_owner(txn, current, document):
-                from ouroboros.task_custody import CustodyBusy
+            def accept_replica(txn, current, document):
+                if capture_basis is not None:
+                    from ouroboros.task_custody import CustodyBusy
 
-                held, debt = capture_basis
-                if (not _same_startup_capture_owner(held, current)
-                        or _startup_capture_state(held) != _startup_capture_state(current)
-                        or txn.get_row("pending_drives", task_id) != debt):
-                    raise CustodyBusy(f"replica capture owner changed for {task_id}")
+                    held, debt = capture_basis
+                    if (not _same_startup_capture_owner(held, current)
+                            or _startup_capture_state(held) != _startup_capture_state(current)
+                            or txn.get_row("pending_drives", task_id) != debt):
+                        raise CustodyBusy(f"replica capture owner changed for {task_id}")
+                if own and not keeps_ending and _ended(replica):
+                    from ouroboros.obligations import owe_project_letters
+
+                    return owe_project_letters(txn, current, document, replica=late_source)
                 return document
 
             # Only the worker's own clock is stamped over the projector's field; a foreign attempt's and a kept ending's stay their own.
@@ -386,7 +392,7 @@ def _retry_child_task_refs_locked(parent: pathlib.Path, child: pathlib.Path, tas
             try:
                 return write_task_result(parent, task_id, source["status"], _field_projector=project,
                                          strict_existing_dict=True, _terminal_time_source=replica,
-                                         _last_word=preserve_capture_owner if capture_basis is not None else None,
+                                         _last_word=accept_replica if replica is not None else None,
                                          **clock)
             except _RefPublicationChanged:
                 continue
@@ -400,7 +406,7 @@ def _child_result_adopted(child: pathlib.Path, result: Dict[str, Any]) -> bool:
     from ouroboros.task_custody import copied_child_drive
 
     source = copied_child_drive(result)
-    return (("result" in result or bool(result.get("late_attempt_results")))
+    return (_ended(result) and ("result" in result or bool(result.get("late_attempt_results")))
             and source is not None and source.resolve(strict=False) == child.resolve(strict=False))
 
 
@@ -885,6 +891,7 @@ def _file_artifact(kind: str, path: pathlib.Path, **facts: Any) -> Dict[str, Any
 def _memory_export_artifact(directory, payload, task, *, fsync=False, staging=None):
     path = directory / "memory_export.json"
     atomic_write_json(staging or path, payload, trailing_newline=True, fsync=fsync)
+    compress_in_place(staging or path)  # before it is measured, as a patch is
     row = _file_artifact("memory_export", staging or path, memory_mode=str(task.get("memory_mode") or ""))
     return {**row, "path": str(path), "name": path.name}
 

@@ -227,7 +227,8 @@ class _Lister:
         if gaps:
             from ouroboros.room_appearances import GAP_DETAILS  # D15->D17 is lazy-only
 
-            head += "".join(f"; incomplete: {GAP_DETAILS.get(kind, kind)}" for kind in sorted(gaps))
+            details = {**GAP_DETAILS, **chat_chain.ROOM_RULE_GAPS}
+            head += "".join(f"; incomplete: {details.get(kind, kind)}" for kind in sorted(gaps))
         head += (f"; untold rows: {sum(len(run) for run in runs)} in {_n(len(runs), 'run')}" if runs else
                  "; untold rows: none observed" if gaps else "; untold rows: none")
         index = _position_map(every)  # one map for this room read, passed to each of its runs

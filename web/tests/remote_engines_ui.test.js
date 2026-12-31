@@ -419,7 +419,8 @@ test('a remote Claude subscription agent gets the source and tier declared by it
     const local = [{ id: 'codex', label: 'Mac-only models' }, { id: 'claude', label: 'Mac Claude', processingPreferences: ['standard', 'fast'] }];
     const remote = { id: 'claude', label: 'Server Claude', credentialHarness: 'claude', processingPreferences: [],
         models: [{ id: 'm', label: 'Server model', value: 'claudexor@vps::claude=m' }] };
-    const paint = (read) => availableSubagentRowMarkup(row, { computers, modelSources: local.slice(0, 1), sourceDescriptors: local,
+    const paint = (read) => availableSubagentRowMarkup(row, { computers, loadedItems: [row], fastRead: { statuses: { r1: 'active' } },
+        modelSources: local.slice(0, 1), sourceDescriptors: local,
         sourcesKnown: true, remoteEngines: read && [{ ...REMOTE[0], ...read }] });
     const field = (html, name) => html.match(new RegExp(`data-subagent-field="${name}"[^>]*>([\\s\\S]*?)</select>`))[1];
     const served = paint({ sources: [remote] });

@@ -7,6 +7,7 @@ the action a mark is tied to and the changes a running work is told: ``mark_anch
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -16,8 +17,8 @@ from ouroboros.dialogue_provenance import quote_parts, quote_words, render_row_t
 from ouroboros.knowledge import focus_signature
 from ouroboros.mark_anchors import anchor_problem
 from ouroboros.memory_view_marks import mark_sources, named_marks
-from ouroboros.tools.chronicle_coverage import (_NotActivated, _activated, _arg_error, _failure, _not_activated, _published,
-                                                _refused, _reply, _room, _root, _source_bytes, _unconfirmed_write)
+from ouroboros.tools.chronicle_coverage import (_NotActivated, _arg_error, _failure, _not_activated, _published, _refused,
+                                                _reply, _room, _root, _source_bytes, _unconfirmed_write, _writing_store)
 from ouroboros.tools.registry import ToolEntry
 from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
 
@@ -97,7 +98,7 @@ def _release_marks(ctx: Any, store: ChronicleStore, author: Dict[str, Any], ids:
         except ChronicleWriteUnconfirmed as exc:
             unconfirmed.append({"id": mark, "record_ids": exc.record_ids, "detail": str(exc)})
             continue
-        except (OSError, TimeoutError) as exc:
+        except (OSError, sqlite3.Error) as exc:
             refused.append({"id": mark, "reason": "unavailable", "detail": str(exc)})
             continue
         if result.ok:
@@ -121,7 +122,7 @@ def _memory_mark(ctx: Any, text: str = "", node_id: str = "", address: str = "",
 
     try:
         root = _root(ctx)
-        store, author = _activated(root), focus_signature(ctx)
+        store, author = _writing_store(ctx, root), focus_signature(ctx)
         if release_ids is not None:
             if any((mark_id, visibility, node_id, address, task_id, source_ref, text, quote, anchor)):
                 return _arg_error(ctx, "release_ids takes only one reason, without a mark target or view change")
@@ -153,7 +154,7 @@ def _memory_mark(ctx: Any, text: str = "", node_id: str = "", address: str = "",
                 else _unconfirmed_write(ctx, "mark", exc))
     except ValueError as exc:
         return _arg_error(ctx, str(exc))
-    except (OSError, TimeoutError) as exc:
+    except (OSError, sqlite3.Error) as exc:
         return _failure(ctx, exc)
     if not result.ok:
         return _published(ctx, result)
@@ -163,7 +164,7 @@ def _memory_mark(ctx: Any, text: str = "", node_id: str = "", address: str = "",
                         "room_id": record.get("room_id"), "scope": record.get("scope"),
                         "visibility": record.get("visibility"), "sequence": record.get("sequence"),
                         "resident_marks": _resident_marks(ctx),
-                        **(_beside(root, store, record) if record.get("kind") == "mark" else {})},
+                        **(_beside(root, ChronicleStore(root), record) if record.get("kind") == "mark" else {})},
                   meta={"memory_mark_id": mark, "memory_mark_operation": str(record.get("kind") or "")})
 
 

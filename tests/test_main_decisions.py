@@ -277,7 +277,7 @@ def test_unavailable_index_or_member_is_not_complete_empty(tmp_path, monkeypatch
     assert main_decisions_snapshot(tmp_path, [], {})["current_questions_complete"] is True
     record_asked(tmp_path, "task", quiz_id="q", question="?", options=["a", "b"])
     with monkeypatch.context() as patched:
-        patched.setattr(obligations, "members", lambda *a: (_ for _ in ()).throw(store.StoreBusy("busy")))
+        patched.setattr(obligations, "members_in", lambda *a, **kw: (_ for _ in ()).throw(store.StoreBusy("busy")))
         snapshot = main_decisions_snapshot(tmp_path, [], {})
     assert snapshot["current_questions_complete"] is False
     assert snapshot["current_questions_gaps"] == [{"reason": "question_index_unavailable"}]
@@ -361,6 +361,48 @@ def test_corrupt_registry_and_unconfirmed_binding_are_not_complete_empty(tmp_pat
     projects_registry._registry_path(tmp_path).write_text("unreadable")
     snapshot = main_decisions_snapshot(tmp_path, [], {})
     assert snapshot["current_questions_complete"] is False and snapshot["main_attention_complete"] is False
+
+
+def test_a_corrupt_registry_keeps_an_unbound_main_question_and_leaves_rooms_that_need_it_a_gap(tmp_path):
+    """The registry holds back only what depends on it. An unbound Main author's question and a private one stay
+    Main's in a census that says it is incomplete. Work bound to a Project, work born in one, and a hidden author's
+    question published in Main, which a legacy Project can reserve, are gaps until the registry is readable."""
+    from ouroboros import projects_registry
+
+    project = create_project(tmp_path, "project", name="Current Project")
+    contact = {"task_id": "hidden", "binding_id": "place", "source_event_id": "event"}
+    for task_id, fields in (("plain", {"chat_id": 1}), ("moved", {"chat_id": 1}), ("hidden", {"chat_id": 0}),
+                            ("born", {"chat_id": project["chat_id"], "project_id": project["id"]})):
+        write_task_result(tmp_path, task_id, "running", **fields)
+        # The private question follows an ordinary one, whose unknown room must not take it along.
+        for quiz_id in ("q", "then-private") if task_id == "hidden" else ("q",):
+            record_asked(tmp_path, task_id, quiz_id=quiz_id, question="Which format?", options=["PDF", "HTML"],
+                         presence_contact=contact if quiz_id == "then-private" else None)
+            record_publication(tmp_path, task_id, quiz_id, fields["chat_id"] or 1)
+    projects_registry.bind_task_to_project(tmp_path, "moved", project["id"], origin={"absent": "system"})
+
+    def shown():
+        snapshot = main_decisions_snapshot(tmp_path, [], {})
+        return snapshot, {(row["task_id"], row["quiz_id"]): row.get("project_id", "")
+                          for row in snapshot["current_questions"]}
+
+    path = projects_registry._registry_path(tmp_path)
+    readable = path.read_text(encoding="utf-8")
+    path.write_text("unreadable", encoding="utf-8")
+    snapshot, rows = shown()
+    assert rows == {("plain", "q"): "", ("hidden", "then-private"): ""}
+    assert all(row["native"] and row["chat_id"] == 1 for row in snapshot["current_questions"])
+    assert snapshot["current_questions_complete"] is False
+    registry, *held = snapshot["current_questions_gaps"]
+    assert registry == {"reason": "project_registry_unavailable"}
+    assert sorted(held, key=lambda gap: gap["task_id"]) == [
+        {"reason": "question_source_unavailable", "task_id": task_id} for task_id in ("born", "hidden", "moved")]
+
+    path.write_text(readable, encoding="utf-8")
+    snapshot, rows = shown()
+    assert snapshot["current_questions_complete"] is True and snapshot["current_questions_gaps"] == []
+    assert rows == {("plain", "q"): "", ("hidden", "q"): "", ("hidden", "then-private"): "",
+                    ("moved", "q"): project["id"], ("born", "q"): project["id"]}
 
 
 @pytest.mark.parametrize("reason,automatic,source,expected", [
@@ -453,7 +495,9 @@ def test_main_actions_require_a_known_room_even_in_a_partial_census(tmp_path):
                  {**parked, "activity_id": "descendant", "chat_id": 1, "parent_task_id": "bad-parent"}])
     rows.extend({**parked, "activity_id": f"context-{chat}", "chat_id": chat, "project_id": project["id"]}
                 for chat in (0, -7, 9))
-    snapshot = main_decisions_snapshot(tmp_path, rows, {}, activities_complete=False)
+    reads = {}
+    snapshot = main_decisions_snapshot(tmp_path, rows, {}, activities_complete=False, question_reads=reads)
+    assert reads == {}  # a missing Project on a prepared walk is a value gap
     assert {row["task_id"]: row.get("project_id") for row in snapshot["main_attention"]} == {
         "native": None, "project": project["id"], "leased": "", "leases-a-room-folder": ""}
     assert snapshot["main_attention_complete"] is False
@@ -478,6 +522,13 @@ def _parked(task_id, **fields):
     """A parked census row that only Resume continues, addressed to Main unless ``fields`` say otherwise."""
     return {"activity_id": task_id, "chat_id": 1, "phase": "budget_paused", "pause_cause": "budget",
             "can_resume": True, "cancelable": True, **fields}
+
+
+def rooms_unreadable(patching):
+    """The one strict room rule cannot be prepared: the store refuses its bindings and ancestry."""
+    from ouroboros.projects_registry import RoomResolver
+
+    patching.setattr(RoomResolver, "for_tasks", lambda *_a, **_kw: (_ for _ in ()).throw(store.StoreBusy("busy")))
 
 
 def _lease_lane(root):
@@ -687,13 +738,13 @@ def test_unreadable_bindings_keep_a_row_at_its_own_registered_project_address(tm
     """The branch's independent positive control, apart from any nested row: a row whose own census address IS
     a registered Project's (its chat is that room's, with that Project's ID, no ancestry) is still that
     Project's action in the partial census. The same ID addressed to another registered room, or to a chat no
-    room reserves, is offered nowhere. (A row with no chat ID at all, a shape the census never emits, keeps its
-    scope's room here exactly as in the complete census.)"""
+    room reserves, is offered nowhere. Neither does the Project ID alone prove an address."""
     outer = project_task(tmp_path)
     other = create_project(tmp_path, "other-room", name="Other room")
     rows = [_parked("own", project_id=outer["id"], chat_id=outer["chat_id"]),
             _parked("elsewhere", project_id=outer["id"], chat_id=other["chat_id"]),
-            _parked("unreserved", project_id=outer["id"], chat_id=424242)]
+            _parked("unreserved", project_id=outer["id"], chat_id=424242),
+            _parked("no-address", project_id=outer["id"], chat_id=None)]
     unread = main_decisions_snapshot(tmp_path, rows, {}, bindings_complete=False)
     assert [(row["task_id"], row["project_id"], row["chat_id"]) for row in unread["main_attention"]] == [
         ("own", outer["id"], outer["chat_id"])]
@@ -705,8 +756,6 @@ def test_hidden_and_unreadable_neighbours_never_borrow_a_placed_rows_room(tmp_pa
     """The same lane or the same converted branch at another address is another chat's work and stays out,
     without a gap. A row whose bindings or ancestry cannot be read is a gap of its own beside the rows that
     could be placed; it is never shown in Main for want of proof and never hides its neighbours."""
-    from ouroboros import projects_registry
-
     project = project_task(tmp_path)
     lane = _lease_lane(tmp_path)
     lineage = _converted_branch(tmp_path, project)
@@ -718,9 +767,8 @@ def test_hidden_and_unreadable_neighbours_never_borrow_a_placed_rows_room(tmp_pa
     assert snapshot["main_attention_complete"] is True and snapshot["main_attention_gaps"] == []
 
     # The store stops answering lineage: neither row's room can be proven, so neither is shown.
-    monkeypatch.setattr(projects_registry, "_TASK_LINEAGE", {})
     with monkeypatch.context() as unreadable:
-        unreadable.setattr(projects_registry, "_read_lineage", lambda *_a, **_kw: None)
+        rooms_unreadable(unreadable)
         blind = main_decisions_snapshot(tmp_path, rows, {})
     assert blind["main_attention"] == [] and blind["main_attention_complete"] is False
     assert blind["main_attention_gaps"] == [{"reason": "action_room_unknown", "task_id": "survey"},
@@ -1003,15 +1051,70 @@ def test_retained_descendant_question_converges_after_ancestor_conversion(tmp_pa
 
 
 def test_unreadable_ancestor_never_hides_a_retained_main_ask_as_unbound(tmp_path, monkeypatch):
-    from ouroboros import projects_registry
-
     write_task_result(tmp_path, "child", "completed", chat_id=1, parent_task_id="unreadable", root_task_id="root")
     record_asked(tmp_path, "child", quiz_id="q", question="Still pending?", options=["Yes"], chat_id=1)
     record_publication(tmp_path, "child", "q", 1)
-    monkeypatch.setattr(projects_registry, "_read_lineage", lambda *a, **_kw: None)
-    snapshot = main_decisions_snapshot(tmp_path, [], {})
+    with monkeypatch.context() as unreadable:
+        rooms_unreadable(unreadable)
+        snapshot = main_decisions_snapshot(tmp_path, [], {})
     assert snapshot["current_questions_complete"] is False
     assert snapshot["current_questions_gaps"] == [{"reason": "question_source_unavailable", "task_id": "child"}]
+    # Read, an ancestry the store does not hold binds nothing: the question is Main's own.
+    assert [row["native"] for row in main_decisions_snapshot(tmp_path, [], {})["current_questions"]] == [True]
+
+
+def test_a_hidden_authors_question_stands_in_main_only_once_published_there(tmp_path):
+    """Chat 0 is no room: a question from it is Main's by its own recorded publication, unknown anywhere else."""
+    write_task_result(tmp_path, "hidden", "running", chat_id=0)
+    for quiz_id, chat_id in (("here", 1), ("elsewhere", 7)):
+        record_asked(tmp_path, "hidden", quiz_id=quiz_id, question="Go on?", options=["Yes"], chat_id=chat_id)
+        record_publication(tmp_path, "hidden", quiz_id, chat_id)
+    snapshot = main_decisions_snapshot(tmp_path, [], {})
+    assert [(row["quiz_id"], row["chat_id"], row["native"]) for row in snapshot["current_questions"]] == [("here", 1, True)]
+    assert snapshot["current_questions_gaps"] == [{"reason": "question_source_unavailable", "task_id": "hidden"}]
+
+
+def test_a_refused_room_is_its_own_gap_and_only_a_failed_read_asks_again(tmp_path, monkeypatch):
+    """An id the prepared rule does not hold and a read it could not do may answer later at the same revision; a value
+    the stored data itself says may not. Each way only the refused question, action or Panic label lacks its room."""
+    from ouroboros import projects_registry
+
+    for task_id in ("asker", "neighbour", "helper"):
+        write_task_result(tmp_path, task_id, "running", chat_id=1)
+    for task_id in ("asker", "neighbour"):
+        record_asked(tmp_path, task_id, quiz_id="q", question="Go on?", options=["Yes"], chat_id=1)
+        record_publication(tmp_path, task_id, "q", 1)
+    from ouroboros.store_binding_rows import InvalidBinding
+    resolve = projects_registry.RoomResolver.__call__
+
+    def refusing(self, task_id, *hints):
+        if task_id == refused:
+            raise error(task_id)
+        return resolve(self, task_id, *hints)
+
+    def read():
+        reads, panic = {}, {"helper": {}}
+        found = main_decisions_snapshot(tmp_path, [_parked("helper")], {}, recovery_rooms=panic, question_reads=reads)
+        return ({row["task_id"] for row in found["current_questions"]}, [row["task_id"] for row in found["main_attention"]],
+                panic["helper"], found["current_questions_gaps"], found["main_attention_gaps"], reads)
+
+    whole = ({"asker", "neighbour"}, ["helper"], {"chat_id": 1}, [], [], {})
+    assert read() == whole
+    with monkeypatch.context() as patched:
+        patched.setattr(projects_registry.RoomResolver, "__call__", refusing)
+        for error in (KeyError, store.StoreBusy, ValueError, InvalidBinding):
+            reads = {} if error is InvalidBinding else {"unread": True}
+            refused = "asker"
+            gap = [{"reason": "question_source_unavailable", "task_id": "asker"}]
+            assert read() == ({"neighbour"}, ["helper"], {"chat_id": 1}, gap, [], reads), error
+            refused = "helper"
+            gap = [{"reason": "action_room_unknown", "task_id": "helper"}]
+            assert read() == ({"asker", "neighbour"}, [], {}, [], gap, reads), error
+    # A damaged registry is stored data too: its repair moves the revision, another read of this one does not help.
+    projects_registry._registry_path(tmp_path).write_text("unreadable", encoding="utf-8")
+    *_shown, question_gaps, action_gaps, reads = read()
+    assert {"reason": "project_registry_unavailable"} in question_gaps and {"reason": "project_registry_unavailable"} in action_gaps
+    assert reads == {}
 
 
 def _published(root, asker, quiz_id, chat_id, at, *, named=True):
@@ -1031,12 +1134,52 @@ def _published(root, asker, quiz_id, chat_id, at, *, named=True):
     return format_address(row_address(row))
 
 
+def test_offer_follows_the_registered_chat_only_for_an_exact_recorded_binding(gateway):  # noqa: F811
+    """The same old chat now belongs to another Project. Only the moved task carries that
+    number in its explicit binding. Its public map and the original card address stay put."""
+    from ouroboros.owner_wait import set_owner_wait
+    from ouroboros.projects_registry import _registry_path, bind_task_to_project
+
+    root = gateway.root
+    old = create_project(root, "garden", name="Garden")
+    other = create_project(root, "library", name="Library")
+    gateway.pending.append(_budget_parked(root, "moved", chat_id=1))
+    address = _published(root, "moved", "route", 1, 0)
+    set_owner_wait(root, "moved", {"quiz_id": "route", "wait_id": "w", "state": "waiting"})
+    bind_task_to_project(root, "moved", old["id"], origin={"absent": "system"})
+    path = _registry_path(root)
+    registry = json.loads(path.read_text(encoding="utf-8"))
+    chats = {old["id"]: other["chat_id"], other["id"]: old["chat_id"]}
+    for project in registry["projects"]:
+        project["chat_id"] = chats[project["id"]]
+    path.write_text(json.dumps(registry), encoding="utf-8")
+    old_address = {"chat_id": old["chat_id"], "project_id": old["id"]}
+    gateway.pending.append(_budget_parked(root, "context", **old_address))
+
+    payload = read_state(gateway)
+    assert payload["task_bindings"]["moved"] == old_address
+    assert payload["main_attention_complete"] and payload["current_questions_complete"]
+    [action] = payload["main_attention"]
+    [question] = payload["current_questions"]
+    assert (action["task_id"], action["project_id"], action["chat_id"]) == ("moved", old["id"], other["chat_id"])
+    for pointer in (question, action["required_question"]):
+        assert (pointer["project_id"], pointer["project_chat_id"], pointer["row_address"]) == (
+            old["id"], other["chat_id"], address)
+
+    # A real binding to this Project still cannot vouch for a different actor address.
+    wrong = _parked("moved", project_id=old["id"], chat_id=17)
+    assert not main_decisions_snapshot(root, [wrong], payload["task_bindings"])["main_attention"]
+    stale = _parked("moved", **old_address)
+    assert not main_decisions_snapshot(root, [stale], {}, bindings_complete=False)["main_attention"]
+
+
 def test_a_census_copy_names_its_cards_own_row_as_published_from_one_named_lookup(gateway, monkeypatch):  # noqa: F811
     """Main's counter and a waiting work's ``required_question`` show a Project question before any history page: each
     names the card's own row for its Reply, as published, from one lookup of the cards' names, also for work moved
     from Main to a Project after asking. A card published before cards were named, or standing in another room than
     its publication, gets none here (its opening reads the detail): the census never reads an asker's history."""
     from ouroboros import dialogue_store as ds
+    from ouroboros.owner_quiz import mark_discharged, record_answered
     from ouroboros.owner_wait import set_owner_wait
     from ouroboros.projects_registry import bind_task_to_project
 
@@ -1068,3 +1211,338 @@ def test_a_census_copy_names_its_cards_own_row_as_published_from_one_named_looku
     assert not [keys for keys in probes if ("task_id", "asker") in keys or ("task_id", "moved") in keys]
     assert len([keys for keys in probes if keys and all(column == "client_message_id" and value.startswith(
         "quiz_publication:") for column, value in keys)]) == 1  # the counter and the waiting work: one lookup
+    # Its answer delivered, the question is no longer current; the row that still waits on it keeps its card's address.
+    record_answered(root, "asker", quiz_id="route", option_index=0, request_id="owner")
+    mark_discharged(root, "asker", "route")
+    state = read_state(gateway)
+    waiting = next(row for row in state["active_chat_activities"] if row["activity_id"] == "asker")
+    assert "route" not in {row["quiz_id"] for row in state["current_questions"]}
+    assert (waiting["required_question"]["quiz_state"], waiting["required_question"]["row_address"]) == ("answered", question)
+
+    # A different block under the waited key cannot lend its delivery evidence to this pair.
+    from ouroboros.owner_quiz import _mutate_projection
+    _mutate_projection(root, "asker", lambda quizzes: quizzes["route"].update(quiz_id="second"))
+    waiting = next(row for row in read_state(gateway)["active_chat_activities"] if row["activity_id"] == "asker")
+    assert "required_question" not in waiting and waiting["required_question_unavailable"]
+    assert waiting["owner_wait"]["quiz_state"] == "unknown"
+
+
+def _poll(server):
+    """One ``GET /api/state`` with the key and the generation of the body the publication holds for it."""
+    payload = read_state(server)
+    held = server.client.app.state.state_publication.held
+    return payload, held.key, held.generation
+
+
+@pytest.mark.parametrize("source", ["members", "documents", "registry", "rooms", "route", "route_value",
+                                    "bindings", "lineage", "address", "address_busy", "unnamed"])
+def test_state_reads_a_failed_question_source_again_at_the_same_revision(gateway, monkeypatch, source):  # noqa: F811
+    """A source that fails after the probe (the batch as a whole twice) is told in that answer and read by the next GET
+    of the same revision, whose whole answer is then reused. That a card published before cards were named has no
+    address is such an answer from the start."""
+    from ouroboros import dialogue_store as ds, project_admission, projects_registry, store_binding_rows, store_bindings, task_store, utils
+
+    monkeypatch.setattr(utils, "_RACY_NS", 0)  # the fixture's files are already settled
+    root = gateway.root
+    project = create_project(root, "converted")
+    write_task_result(root, "moved", "completed", chat_id=1)
+    address = _published(root, "moved", "route", 1, 0, named=source != "unnamed")
+    reconcile_terminal(root, "moved")
+    projects_registry.bind_task_to_project(root, "moved", project["id"], origin={"absent": "system"})
+    task_gap = {"reason": "question_source_unavailable", "task_id": "moved"}
+    # The failing read, the call that meets it, its error, how often, and what the first answer says of it.
+    owner, name, meets, error, times, told = {
+        "members": (obligations, "members_in", lambda _txn, asked, **_kw: asked == "owner_questions",
+                    store.StoreBusy, 1, [{"reason": "question_index_unavailable"}]),
+        "documents": (task_store, "question_documents", lambda *_a, **_kw: True,
+                      store.StoreBusy, 2, [{"reason": "question_source_unavailable"}]),
+        "registry": (project_admission, "_strict_admission_snapshot", lambda *_a, **_kw: True,
+                     ValueError, 1, [{"reason": "project_registry_unavailable"}, task_gap]),
+        "rooms": (projects_registry.RoomResolver, "for_tasks", lambda *_a, **_kw: True, store.StoreBusy, 1, [task_gap]),
+        "route": (project_admission, "reserved_project_for_chat", lambda *_a, **kw: kw.get("rows") is not None,
+                  store.StoreBusy, 1, [task_gap]),
+        "route_value": (project_admission, "reserved_project_for_chat", lambda *_a, **kw: kw.get("rows") is not None,
+                        ValueError, 1, [task_gap]),
+        "bindings": (store_bindings, "slim_rows_in", lambda _txn, ids: "moved" in ids, ValueError, 1, [task_gap]),
+        "lineage": (store_binding_rows, "capture_lineage", lambda _txn, ids: "moved" in ids, ValueError, 1, [task_gap]),
+        "address": (ds, "iter_probes", lambda _root, _stream, keys, **_kw: (
+            "client_message_id", "quiz_publication:moved:route") in list(keys), ValueError, 1, []),
+        "address_busy": (ds, "iter_probes", lambda _root, _stream, keys, **_kw: (
+            "client_message_id", "quiz_publication:moved:route") in list(keys), store.StoreBusy, 1, []),
+        "unnamed": (None, "", None, None, 0, []),
+    }[source]
+    failed = []
+    if owner:
+        real = getattr(owner, name)
+
+        def read(*args, **kwargs):
+            if len(failed) < times and meets(*args, **kwargs):
+                failed.append(error(source))
+                raise failed[-1]
+            return real(*args, **kwargs)
+        monkeypatch.setattr(owner, name, read)
+
+    (first, *held), (second, *read_again), (third, *reused) = _poll(gateway), _poll(gateway), _poll(gateway)
+    assert len(failed) == times
+    assert held[0] == read_again[0] == reused[0], "every GET is of one revision"
+    assert ("stores", None) not in held[0] and ("usage", None) not in held[0], "the probe itself read its stores"
+    assert first["active_chat_activities_complete"] is True and first["current_questions_gaps"] == told
+    shown = [[(row["quiz_id"], row["project_chat_id"], row.get("row_address")) for row in body["current_questions"]]
+             for body in (first, second)]
+    assert shown == [[] if told else [("route", project["chat_id"], None)],
+                     [("route", project["chat_id"], None if source == "unnamed" else address)]]
+    assert second["current_questions_complete"] is True and second["current_questions_gaps"] == []
+    assert (held[1] == read_again[1]) is (source == "unnamed")
+    assert reused == read_again and third == second
+
+
+@pytest.mark.parametrize("failure", ["document", "exception", "unavailable"])
+def test_a_waiting_row_whose_facts_were_not_read_says_so_and_is_read_again(gateway, monkeypatch, failure):  # noqa: F811
+    """While the store cannot give its facts the row may be blocked on an answer: it says that, never "no question",
+    and the next GET of the same revision names the question and its card. A wait its stored document cannot say is
+    the same doubt, but an answer worth reusing: only a write mends it. The question itself stands throughout."""
+    from ouroboros import task_store, utils
+    from ouroboros.gateway import state
+    from ouroboros.owner_wait import set_owner_wait
+
+    monkeypatch.setattr(utils, "_RACY_NS", 0)
+    root = gateway.root
+    project = create_project(root, "survey")
+    write_task_result(root, "asker", "running", project_id=project["id"], chat_id=project["chat_id"])
+    question = _published(root, "asker", "route", project["chat_id"], 0)
+    set_owner_wait(root, "asker", {"quiz_id": "route", "wait_id": "w1", "state": "waiting"})
+    gateway.running["asker"] = {"task": {"id": "asker", "project_id": project["id"], "chat_id": project["chat_id"]}}
+
+    def poll():
+        payload, *held = _poll(gateway)
+        [row] = payload["active_chat_activities"]
+        assert [asked["row_address"] for asked in payload["current_questions"]] == [question]
+        return (row.get("required_question_unavailable"), (row.get("required_question") or {}).get("row_address"),
+                payload["current_questions_gaps"]), held
+
+    real = task_store.read_document
+    with monkeypatch.context() as busy:
+        if failure == "document":
+            busy.setattr(task_store, "read_document", lambda *args, **kwargs: (_ for _ in ()).throw(
+                store.StoreBusy("facts")) if kwargs.get("signed") else real(*args, **kwargs))
+        else:
+            def fail(*args):
+                if failure == "exception":
+                    raise ValueError("task facts could not be read")
+                return {"unavailable": True}
+
+            busy.setattr(state, "_task_activity_facts", fail)
+        told, held = poll()
+    assert told == (True, None, [])
+    answer, read_again = poll()
+    assert answer == (None, question, []) and read_again[0] == held[0] and read_again[1] != held[1]
+    assert poll() == (answer, read_again)
+    with store.open_store(root, write=True) as txn:
+        document = {**json.loads(txn.body_text("asker")), "owner_wait": []}
+        txn.conn.execute("UPDATE task_bodies SET body=? WHERE task_id='asker'", (json.dumps(document),))
+    state._FINALIZING_MEMO.clear()  # written past the store's own signature
+    damaged = poll()
+    assert damaged[0] == (True, None, [{"reason": "question_source_unavailable", "task_id": "asker"}])
+    assert poll() == damaged
+
+
+def test_wait_and_action_share_the_current_room_but_quote_the_original_publication(gateway, monkeypatch):  # noqa: F811
+    from ouroboros import project_admission, utils
+    from ouroboros.owner_wait import set_owner_wait
+    from ouroboros.projects_registry import RoomResolver
+
+    monkeypatch.setattr(utils, "_RACY_NS", 0)
+    root = gateway.root
+    old = create_project(root, "outer")
+    nearer = create_project(root, "nearer")
+    lineage = _converted_branch(root, nearer)
+    address = _published(root, "helper", "route", 1, 0)
+    set_owner_wait(root, "helper", {"quiz_id": "route", "wait_id": "w", "state": "waiting"})
+    gateway.pending.append({"id": "helper", "chat_id": old["chat_id"], "project_id": old["id"], **lineage,
+                            "_budget_pause_hold": {"reason": "owner_restart_hold", "selected": False,
+                                                   "dispatchable": False}})
+    gateway.running["root"] = {"task": {"id": "root", "root_task_id": "root", "chat_id": 1}}
+    failures = []
+
+    def unavailable(*args, **kwargs):
+        failures.append(1)
+        raise ValueError("registry temporarily unavailable")
+
+    with monkeypatch.context() as busy:
+        busy.setattr(project_admission, "_strict_admission_snapshot", unavailable)
+        failed, key, generation = _poll(gateway)
+    assert failures == [1]
+    assert not failed["current_questions"] and not failed["main_attention"]
+    assert not failed["current_questions_complete"] and not failed["main_attention_complete"]
+    resolve = RoomResolver.__call__
+
+    def refuse_action(self, task_id, *hints, **kwargs):
+        if task_id == "helper" and hints:
+            raise ValueError("cannot read the action's room")
+        return resolve(self, task_id, *hints, **kwargs)
+
+    with monkeypatch.context() as busy:
+        busy.setattr(RoomResolver, "__call__", refuse_action)
+        partial, same, retry = _poll(gateway)
+    assert same == key and retry != generation and partial["current_questions_complete"]
+    assert partial["main_attention_gaps"] == [{"reason": "action_room_unknown", "task_id": "helper"}]
+    body, same, fresh = _poll(gateway)
+    assert key == same and fresh != retry and _poll(gateway)[1:] == (key, fresh)
+    [action] = body["main_attention"]
+    [question] = body["current_questions"]
+    assert action["project_id"] == action["required_question"]["project_id"] == question["project_id"] == nearer["id"]
+    assert action["required_question"]["row_address"] == question["row_address"] == address
+
+
+def test_private_main_wait_keeps_its_own_address_and_no_project_pointer(gateway, monkeypatch):  # noqa: F811
+    from ouroboros import project_admission
+    from ouroboros.owner_wait import set_owner_wait
+    from ouroboros.projects_registry import _registry_path, bind_task_to_project
+
+    root = gateway.root
+    project = create_project(root, "room")
+    write_task_result(root, "asker", "running", chat_id=17)
+    bind_task_to_project(root, "asker", project["id"], origin={"absent": "system"})
+    record_asked(root, "asker", quiz_id="q", question="Proceed?", options=["Yes"], chat_id=1,
+                 presence_contact={"task_id": "asker", "binding_id": "place", "source_event_id": "event"})
+    record_publication(root, "asker", "q", 1)
+    set_owner_wait(root, "asker", {"quiz_id": "q", "wait_id": "w1", "state": "waiting"})
+    gateway.running["asker"] = {"task": {"id": "asker", "chat_id": 17}}
+    client = gateway.client
+    home = {"state": "known", "chat_id": 1, "project_id": ""}
+    path = "/api/tasks/asker?quiz_id=q"
+    assert client.get(path).json()["question_rooms"]["q"] == {**home, "also_project_ids": [project["id"]]}
+    with monkeypatch.context() as busy:
+        busy.setattr(project_admission, "_strict_admission_snapshot",
+                     lambda *_a, **_k: (_ for _ in ()).throw(OSError("temporarily unavailable")))
+        assert client.get(path).json()["question_rooms"]["q"] == home
+        failed = read_state(gateway)
+    assert not failed["current_questions_complete"]
+    healthy = read_state(gateway)
+    registry = _registry_path(root)
+    data = json.loads(registry.read_text(encoding="utf-8"))
+    data["projects"][0]["working_dir"] = False
+    registry.write_text(json.dumps(data), encoding="utf-8")
+    detail = client.get(path)
+    assert detail.status_code == 200 and detail.json()["question_rooms"]["q"] == home
+    for payload in (failed, healthy, read_state(gateway)):
+        [row] = payload["active_chat_activities"]
+        [question] = payload["current_questions"]
+        assert row["owner_wait"]["quiz_id"] == "q" and "required_question" not in row
+        assert question["native"] and "project_id" not in question
+        assert not ({"details", "unread", "published", "private"} & row.keys())
+
+
+def test_closed_question_is_outside_a_damaged_siblings_gap(gateway, monkeypatch):  # noqa: F811
+    """A client that missed A's closure can retire it from the next census even if B is unreadable."""
+    from ouroboros.owner_quiz import _mutate_projection, mark_discharged, record_closed
+
+    root = gateway.root
+    chat = project_task(root)["chat_id"]
+    _published(root, "task", "a", chat, 0)
+    before = read_state(gateway)
+    assert before["current_questions_complete"]
+    assert [row["quiz_id"] for row in before["current_questions"]] == ["a"]
+    assert [item["quiz_id"] for item in before["rooms"][str(chat)]["turn"]] == ["a"]
+
+    assert record_closed(root, "task", quiz_id="a", actor="owner", reason="", request_id="other-device")["ok"]
+    mark_discharged(root, "task", "a")
+    _published(root, "task", "b", chat, 1)
+    _mutate_projection(root, "task", lambda quizzes: quizzes["b"].update(delivery=[]))
+    after = read_state(gateway)
+    assert not after["current_questions_complete"] and after["current_questions"] == []
+    assert after["current_questions_gaps"] == [
+        {"reason": "question_form_unavailable", "task_id": "task", "quiz_id": "b"}]
+    assert not after["rooms"].get(str(chat), {}).get("turn")
+
+    # Even the only remaining candidate needs its task's room to narrow the gap.
+    rooms_unreadable(monkeypatch)
+    reads = {}
+    failed = main_decisions_snapshot(root, [], {}, question_reads=reads)
+    assert failed["current_questions_gaps"] == [{"reason": "question_source_unavailable", "task_id": "task"}]
+    assert reads == {"unread": True}
+
+
+@pytest.mark.parametrize(("key", "identity"), [("b", {}), ("b", {"quiz_id": "a"}), ("", {"quiz_id": ""})])
+def test_damaged_question_needs_matching_identity_to_narrow_the_gap(tmp_path, key, identity):
+    block = {"state": "open", "publication_chat_id": 1, "publication_evidence": "history"}
+    write_task_result(tmp_path, "task", "running", chat_id=1, owner_quiz={
+        "a": {**block, "quiz_id": "a"}, key: {**block, **identity, "delivery": []}})
+    body = main_decisions_snapshot(tmp_path, [], {})
+    assert [row["quiz_id"] for row in body["current_questions"]] == ["a"]
+    assert body["current_questions_gaps"] == [{"reason": "question_source_unavailable", "task_id": "task"}]
+
+
+@pytest.mark.parametrize("damage", ["kind", "container"])
+def test_healthy_question_survives_damaged_next_answer_delivery_with_separate_gap(gateway, monkeypatch, damage):  # noqa: F811
+    from ouroboros import utils
+    from ouroboros.owner_quiz import record_answered
+    from ouroboros.owner_wait import set_owner_wait
+
+    monkeypatch.setattr(utils, "_RACY_NS", 0)
+    root = gateway.root
+    project = create_project(root, "survey")
+    write_task_result(root, "asker", "running", project_id=project["id"], chat_id=project["chat_id"])
+    healthy = _published(root, "asker", "route", project["chat_id"], 0)
+    _published(root, "asker", "next", project["chat_id"], 1)
+    record_answered(root, "asker", quiz_id="next", option_index=0, request_id="r-next")
+    set_owner_wait(root, "asker", {"quiz_id": "route", "wait_id": "w1", "state": "waiting"})
+    gateway.running["asker"] = {"task": {"id": "asker", "project_id": project["id"], "chat_id": project["chat_id"]}}
+
+    with store.open_store(root, write=True) as txn:
+        document = json.loads(txn.body_text("asker"))
+        block = document["owner_quiz"]["next"]
+        if damage == "kind":
+            block["delivery"]["kind"] = []
+        else:
+            block["delivery"] = []
+        txn.conn.execute("UPDATE task_bodies SET body=? WHERE task_id='asker'", (json.dumps(document),))
+        txn.touch("asker")
+
+    assert "asker" in obligations.members(root, "owner_questions")
+    payload, key, generation = _poll(gateway)
+    [question] = payload["current_questions"]
+    [row] = payload["active_chat_activities"]
+    assert (question["task_id"], question["quiz_id"], question["row_address"], question["owner_wait_state"]) == (
+        "asker", "route", healthy, "waiting")
+    assert not payload["current_questions_complete"]
+    assert payload["current_questions_gaps"] == [
+        {"reason": "question_form_unavailable", "task_id": "asker", "quiz_id": "next"}]
+    assert row["required_question"]["row_address"] == healthy
+    assert _poll(gateway)[1:] == (key, generation)
+
+
+@pytest.mark.parametrize(("native", "damage"), [
+    pytest.param(False, {"state": ["open"]}, id="lifecycle"),
+    pytest.param(False, {"delivery": {"kind": [], "state": "delivered"}}, id="publication-kind"),
+    pytest.param(False, {"delivery": {"kind": "publication", "state": {}}}, id="publication-state"),
+    pytest.param(False, {"materials": [{"name": "brief", "size": float("nan")}]}, id="material"),
+    pytest.param(True, {"secret_request": {"fields": [{"id": float("inf")}]}}, id="native-secret"),
+])
+def test_damaged_waited_question_is_a_stable_gap_in_state(gateway, monkeypatch, native, damage):  # noqa: F811
+    from ouroboros import utils
+
+    monkeypatch.setattr(utils, "_RACY_NS", 0)
+    root = gateway.root
+    project = {} if native else create_project(root, "survey")
+    room = {"chat_id": project.get("chat_id", 1), "project_id": project.get("id", "")}
+    block = {"state": "open", "question": "Which route?", "options": ["River", "Weir"],
+             "publication_chat_id": room["chat_id"], "publication_evidence": "history"}
+    # Private delivery details and Main's omitted materials never reach this response.
+    good = {**block, "quiz_id": "good",
+            "delivery": {"kind": "publication", "state": "delivered", "attempts": float("-inf")}}
+    if native:
+        good["materials"] = [{"size": float("nan")}]
+    write_task_result(root, "asker", "running", **room, owner_wait={"quiz_id": "bad", "state": "waiting"},
+                      owner_quiz={"good": good, "bad": {**block, "quiz_id": "bad", **damage}})
+    gateway.running["asker"] = {"task": {"id": "asker", **room}}
+
+    body, key, generation = _poll(gateway)
+    assert [row["quiz_id"] for row in body["current_questions"]] == ["good"]
+    assert not body["current_questions_complete"] and body["works_complete"]
+    assert body["current_questions_gaps"] == [
+        {"reason": "question_form_unavailable", "task_id": "asker", "quiz_id": "bad"}]
+    [actor] = body["active_chat_activities"]
+    assert actor["owner_wait"]["quiz_id"] == "bad"
+    assert actor["required_question_unavailable"] and "required_question" not in actor
+    assert _poll(gateway)[1:] == (key, generation)

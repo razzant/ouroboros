@@ -19,24 +19,71 @@ import pathlib
 from collections import Counter
 
 
-def root_present_fields(root, task_id, task, stored, *, settled=False):
+def work_bindings(root, ids):
+    """Read the works' placements together. Keep a damaged binding distinct from an unbound task."""
+    from ouroboros.projects_registry import binding_address
+    from ouroboros.store_bindings import slim_rows
+
+    keys = {tid: tid.strip() for tid in ids}
+    try:
+        rows = slim_rows(root, keys.values())
+    except Exception as exc:
+        return {}, dict.fromkeys(keys, type(exc).__name__)
+    bound, gaps = {}, {}
+    for tid, key in keys.items():
+        if key not in rows:
+            continue
+        pid, chat = binding_address(rows[key])
+        if pid:
+            bound[tid] = {"chat_id": chat or None, "project_id": pid}
+        if not chat:
+            gaps[tid] = "ValueError"
+    return bound, gaps
+
+
+def name_work_rooms(root, rows, bound, gaps):
+    """The move wins over the queue. Only then read the names, once, without dialogue activity."""
+    from ouroboros.project_facts import sanitize_project_id
+    from ouroboros.project_routing_reads import display_reservations
+    from ouroboros.projects_registry import PROJECT_ACTIVE
+
+    by_project = {}
+    for row in rows:
+        tid = row["task_id"]
+        row.update(bound.get(tid, {}))
+        if tid in gaps:
+            row.setdefault("unavailable", {})["project"] = gaps[tid]
+            if tid not in bound:
+                continue
+        pid = sanitize_project_id(row["project_id"])
+        if pid:
+            by_project.setdefault(pid, []).append(row)
+        else:
+            row["project_name"] = ""
+    if not by_project:
+        return
+    try:
+        projects = display_reservations(root, by_project, require_readable=True)
+    except Exception as exc:
+        for group in by_project.values():
+            for row in group:
+                row.setdefault("unavailable", {}).setdefault("project", type(exc).__name__)
+        return
+    for pid, group in by_project.items():
+        project = projects.get(pid)
+        name = str(project.get("name") or "") if project and project["lifecycle"] == PROJECT_ACTIVE else ""
+        for row in group:
+            row["project_name"] = name
+            if project is None and row["task_id"] in bound:
+                # A move proves that a reservation should exist. A workspace id alone does not.
+                row.setdefault("unavailable", {}).setdefault("project", "LookupError")
+
+
+def root_present_fields(task, stored, *, settled=False):
     """Enrich the roster using the task document it has already read."""
     from ouroboros.project_admission import project_hold_fact
-    from ouroboros.projects_registry import get_project
-    from ouroboros.store import StoreError
-    from ouroboros.store_bindings import projection
 
     fields = {}
-    if root is not None:
-        try:
-            binding = projection(root).get(task_id)  # the slim map: one read per roster (store_bindings.one_read)
-            binding = binding if isinstance(binding, dict) else {}
-            if binding:
-                fields.update(project_id=binding["project_id"], chat_id=binding.get("project_chat_id"))
-            project = get_project(root, fields.get("project_id") or task.get("project_id") or "") or {}
-            fields["project_name"] = str(project.get("name") or "")
-        except StoreError as exc:
-            fields["unavailable"] = {"project": type(exc).__name__}
     if settled:
         fields["recorded_status"] = stored["status"]
         return fields

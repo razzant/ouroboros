@@ -223,7 +223,7 @@ async def _query_model(
     session_access: str = "", checking_source: dict = None, preflight_execution: dict = None,
     processing_preference: str | None = None, parts: Any = None,
     additional: bool = False, severity_policy: dict = None, engine: str = "", authored_frames: dict = None,
-    host_sources: dict = None,
+    host_sources: dict = None, held_processing: tuple | None = None,
 ):
     slot = None
     try:
@@ -302,7 +302,7 @@ async def _query_model(
             route=slot_route,
             session_target=session_target if delegated else "",
             session_profile=session_profile,
-            processing_preference=processing_preference,
+            processing_preference=processing_preference, held_processing=held_processing,
             subagent_id=str(subagent_id or ""),
             # Explicit both ways for an api row: the slot's own delivery fact.
             native_retrieval_override=None if delegated else bool(native_retrieval),
@@ -380,6 +380,7 @@ async def _multi_model_review_async(content: str, prompt: str,
     row_local = _row_vector("use_local", lambda idx: None)
     # None is an unbound historical row; a captured empty preference stays empty.
     row_processing = _row_vector("processing_preferences", lambda idx: None)
+    row_held = _row_vector("held_processing", lambda idx: None)
     row_access = _row_vector("session_accesses", lambda idx: "")
     row_engines = _row_vector("engines", lambda idx: "")  # '' = the owned engine (an absent tail too)
     # One brief per seat (PR-3 B): a retrieving row carries ITS OWN two-part
@@ -446,7 +447,7 @@ async def _multi_model_review_async(content: str, prompt: str,
                      session_root=row_roots[idx] or session_root,
                      effort=row_efforts[idx], session_target=row_targets[idx],
                      session_profile=row_profiles[idx], surface=surface,
-                     processing_preference=row_processing[idx],
+                     processing_preference=row_processing[idx], held_processing=row_held[idx],
                      session_policy=row_policies[idx] or session_policy, usage_attribution=usage_attribution,
                      parts=_row_vector("parts", lambda idx: ())[idx],
                      additional=_row_vector("additional", lambda idx: False)[idx],

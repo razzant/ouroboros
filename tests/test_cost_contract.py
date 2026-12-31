@@ -1273,9 +1273,8 @@ def test_the_meter_puts_every_door_back_past_a_module_that_refuses(tmp_path, mon
 
 
 # ---- Registrations P: independent of k and of the number of rooms with dialogue -------------------
-# For whole requests use the opt-in stand: Main's history key expansion, the
-# ingress has_projects read, full memory view and state activity/question details
-# are not exercised by these isolated reader calls.
+# For whole requests use the opt-in stand. These calls isolate the Main window
+# from its ingress gate, history key expansion, memory view and state details.
 
 class RegistrationGrowth(Exception):
     """Only the measured scan of the named reader may satisfy its strict xfail."""
@@ -1287,7 +1286,7 @@ _REGISTRATION_BOUNDARIES = ("main", "dialogue", "project", "pointer", "results",
                             "memory", "bindings", "cold", "warm", "changed")
 # First consumers past shared registry machinery. Each must lose one document length.
 _REGISTRY_READS = {
-    "main": "server_routing_context._main_routing_manifest",
+    "main": "project_routing_reads.routing_window",
     "dialogue": "server_routing_context._recent_routing_dialogue",
     "project": "message_ingress.reopen_for_owner_message",
     "pointer": "server_routing_context._latest_project_task_result",
@@ -1298,7 +1297,7 @@ _REGISTRY_READS = {
     "fence": "project_admission.project_admission_guard",
     "sidebar": "projects_registry.list_sidebar_projects",
     "reservations": "projects_registry.readable_rooms",
-    "questions": "main_decisions.main_decisions_snapshot",
+    "questions": "main_decisions.registry",
     "history": "room_archive.registry_reservations",
     "memory": "memory_inventory._membership_facts",
     "cold": "projects_registry._project_thread_lens",

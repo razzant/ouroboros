@@ -17,6 +17,7 @@ from ouroboros import usage_accounting as ua
 from ouroboros.llm_claudexor import ClaudexorModelError, ClaudexorModelNotDispatched
 from ouroboros.tools import vision, vision_process
 from tests._openrouter_wire import _keepalive_wire, isolated  # noqa: F401 - fixture
+from tests._safety_fixtures import settings_install as settings_install
 from tests._usage_store_testing import ledger_rows
 from tests._vision_media_fixtures import chat as chat  # noqa: F401 - fixture
 
@@ -24,6 +25,36 @@ MODEL = "claudexor::fixture=image-model"
 ROUTE = {"source": "fixture", "model": "image-model", "credentialProfileId": "account-exact",
          "accountFingerprint": "fingerprint-exact"}
 REF = {"resourceId": "resource-exact", "sha256": "sha256:" + "a" * 64, "sizeBytes": 100}
+
+
+def _install_fast_wire(events_path):
+    """Standalone child bootstrap. Keep the SDK and its real request, seal the network before loading the client."""
+    import json
+    import os
+
+    import httpx
+    import pytest
+    from tests._socket_seal import block_network_except_socketpair
+
+    patch = pytest.MonkeyPatch()
+    block_network_except_socketpair(patch, lambda *_a, **_kw: pytest.fail("No network in the Vision child"))
+    authorization = "Bearer " + os.environ["OPENAI_API_KEY"]
+    from ouroboros import pricing, usage_accounting as ua
+    from ouroboros.process_custody import current_custody_session_id
+    from tests._openrouter_wire import _COMPLETION, _keepalive_wire
+
+    def reply(request):
+        body = json.loads(request.content)
+        assert request.url.path == "/v1/chat/completions" and body["model"] == "vision"
+        assert request.headers["authorization"] == authorization
+        with open(events_path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"kind": "send", "pid": os.getpid(), "session": current_custody_session_id(),
+                                     "tier": body.get("service_tier", "absent")}) + "\n")
+        return httpx.Response(200, json={**_COMPLETION, "model": body["model"]})
+
+    _keepalive_wire(patch, reply)
+    pricing.estimate_cost_optional = ua.estimate_cost_optional = lambda *_a, **_kw: None
+    ua._reservation_cost = lambda *_a, **_kw: 1.0
 
 
 def _install_child_fixture(mode, events_path):
@@ -194,8 +225,14 @@ def child_fixture(tmp_path, monkeypatch):
             assert payload.stat().st_mode & 0o777 == 0o600
             assert payload.parent.stat().st_mode & 0o777 == 0o700
         child_argv = list(argv)
-        child_argv[2] = (f"import runpy; runpy.run_path({__file__!r})['_install_child_fixture']"
-                         f"({state['mode']!r}, {str(events)!r}); " + argv[2])
+        if state["mode"] == "launch_fast":
+            from inspect import getsource
+
+            bootstrap = getsource(_install_fast_wire) + f"\n_install_fast_wire({str(events)!r})\n"
+        else:
+            bootstrap = (f"import runpy; runpy.run_path({__file__!r})['_install_child_fixture']"
+                         f"({state['mode']!r}, {str(events)!r}); ")
+        child_argv[2] = bootstrap + argv[2]
         try:
             if state.get("window_from_checkpoint"):
                 with monkeypatch.context() as patch:
@@ -427,7 +464,8 @@ def test_killed_child_retains_exact_operation_checkpoint(child_fixture):
 
 @pytest.mark.parametrize("reserve,bound", [(0, False), (65536, True)])
 def test_strict_child_schema_rejects_false_capture_and_wrong_receipt(reserve, bound):
-    assert set(vision_process._CAPTURE["properties"]) == {field.name for field in fields(ua.PhysicalAttemptCapture)}
+    stored = {field.name for field in fields(ua.PhysicalAttemptCapture)}
+    assert set(vision_process._CAPTURE["properties"]) == stored | {"connection_revision"}
     assert set(vision_process._CONTEXT["properties"]) == {field.name for field in fields(ua.PhysicalAttemptContext)}
     capture = asdict(ua.PhysicalAttemptCapture("a", MODEL, "claudexor", "released", "opaque"))
     capture["physical_context"] = asdict(ua.PhysicalAttemptContext(
@@ -469,6 +507,22 @@ def test_strict_child_schema_rejects_false_capture_and_wrong_receipt(reserve, bo
     capture["effort"] = None
     capture["state"] = "free"
     with pytest.raises(Exception):
+        vision_process._read_receipt(receipt, "ours")
+
+
+def test_vision_refusal_carries_the_revision_to_the_wait_only():
+    from ouroboros.model_slots import WaitTier
+
+    model, revision = "openai::vision", "api:openai#" + "a" * 32
+    attempt = ua.PhysicalAttemptCapture("a", model, "openai", "released", "opaque", connection_revision=revision)
+    capture = vision_process._capture_row(attempt)
+    receipt = {"receipt_id": "ours", "custody": None, "capture": capture}
+    restored = vision_process._restore_capture(vision_process._read_receipt(receipt, "ours")["capture"])
+    wait = WaitTier(dict(model=model, processing_preference="fast", processing_connection=None))
+    assert wait.refused(SimpleNamespace(physical_attempt_capture=restored)).revision == revision
+    assert "connection_revision" not in asdict(restored)
+    capture["connection_revision"] = None
+    with pytest.raises(ValidationError):
         vision_process._read_receipt(receipt, "ours")
 
 
@@ -516,6 +570,140 @@ def _child_here(argv, **_kwargs):
     with contextlib.redirect_stdout(out), mock.patch.dict(vision_routing._CANDIDATE_IMAGES, clear=True):
         contextvars.Context().run(vision_process.child_main, argv[-1])
     return SimpleNamespace(stdout=out.getvalue(), stderr="", returncode=0)
+
+
+@pytest.mark.parametrize("rotate", [False, True])
+def test_vision_child_checks_the_parents_fast_binding_at_dispatch(monkeypatch, settings_install, rotate):
+    from ouroboros.llm import LLMClient
+    from ouroboros.provider_connections import processing_account
+    from ouroboros.tools import shell
+    from tests._task_settings_helpers import save_role_choices
+
+    model = "openai::vision"
+    settings_install.write_text(json.dumps({
+        "OPENAI_API_KEY": "fixture", "OUROBOROS_MODEL_VISION": model,
+        "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"vision": "fast"}}))
+    original = save_role_choices({"vision": (model, False)})["vision"][-1]
+    sent = []
+
+    def child(argv, **_kwargs):
+        if rotate:
+            save_role_choices({}, OPENAI_API_KEY="replacement")
+        return _child_here(argv)
+
+    def remote(_client, target, *_args, **_kwargs):
+        sent.append((processing_account(target), target["processing_preference"]))
+        return {"content": "ok"}, {}
+
+    monkeypatch.setattr(shell, "_tracked_subprocess_run", child)
+    monkeypatch.setattr(LLMClient, "_chat_remote", remote)
+    vision._vision_query_with_timeout(LLMClient(), model=model, prompt="Describe", images=[])
+    [(account, tier)] = sent
+    assert (account != original) is rotate
+    assert tier == ("" if rotate else "fast")
+
+
+@pytest.mark.parametrize("rewrite", [False, True])
+def test_real_vision_child_checks_launch_fast_on_the_exact_document(child_fixture, monkeypatch, rewrite):
+    _check_real_vision_fast(child_fixture, monkeypatch, rotate=False, rewrite=rewrite)
+
+
+def test_real_vision_child_uses_reconfirmed_fast_after_key_rotation(child_fixture, monkeypatch):
+    _check_real_vision_fast(child_fixture, monkeypatch, rotate=True, rewrite=False)
+
+
+def _check_real_vision_fast(child_fixture, monkeypatch, *, rotate, rewrite):
+    from ouroboros import config, subagent_runtime
+    from ouroboros.llm import LLMClient
+    from ouroboros.process_custody import current_custody_session_id
+    from ouroboros.provider_connections import live_connection_account, processing_revision, settings_snapshot
+    from ouroboros.settings_integrity import PROJECTED_PROPOSALS_ENV, PROJECTED_SETTINGS_ENV
+    from ouroboros.tools import shell
+    from tests._task_settings_helpers import save_role_choices
+    from tests._vision_media_fixtures import PNG
+
+    state, events, data = child_fixture
+    state["mode"] = "launch_fast"
+    monkeypatch.setattr(config, "DATA_DIR", data)
+    monkeypatch.setattr(config, "SETTINGS_PATH", data / "settings.json")
+    for key in ("OPENAI_API_KEY", "OPENAI_API_SURFACE", "OPENAI_BASE_URL", "OUROBOROS_CONNECTIONS",
+                "OPENAI_ORG_ID", "OPENAI_PROJECT_ID", "OPENAI_CUSTOM_HEADERS",
+                PROJECTED_SETTINGS_ENV, PROJECTED_PROPOSALS_ENV, config.SETTINGS_INTEGRITY_ENV):
+        monkeypatch.delenv(key, raising=False)
+    model, session = "openai::vision", current_custody_session_id()
+    config.SETTINGS_PATH.write_text(json.dumps({
+        "OUROBOROS_MODEL_VISION": model, "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"vision": "fast"}}))
+
+    def document_revision():
+        return f"proc:{session[:12]}:openai:document:" + ":".join(map(str, settings_snapshot()[1:]))
+
+    choice = {"vision": (model, False)}
+    if rotate:
+        old = save_role_choices(choice, OPENAI_API_KEY="synthetic-old")["vision"][-1]
+        task = subagent_runtime.apply_task_start_settings()
+        assert task.environ["OPENAI_API_KEY"] == "synthetic-old"
+        expected_key = "synthetic-new"
+        parent_revision = save_role_choices(choice, OPENAI_API_KEY=expected_key)["vision"][-1]
+        assert parent_revision.startswith("api:openai#") and parent_revision != old
+    else:
+        task = None
+        expected_key = "synthetic-launch"
+        monkeypatch.setenv("OPENAI_API_KEY", expected_key)
+        proof = save_role_choices(choice)["vision"]
+        assert proof[-1] == processing_revision(f"proc:{session[:12]}:openai:env")
+        parent_revision = processing_revision(document_revision())
+    tracked = shell._tracked_subprocess_run
+
+    def launch(argv, **kwargs):
+        raw = Path(argv[-1]).read_bytes()
+        for secret in (expected_key, "synthetic-old"):
+            assert secret.encode() not in raw and secret not in str(argv)
+        payload = json.loads(raw)
+        assert payload["processing_preference"] == "fast"
+        assert payload["processing_connection"] == [parent_revision, ""]
+        if rewrite:  # Same payer and settings, different document after the parent captured its choice.
+            config.SETTINGS_PATH.write_bytes(config.SETTINGS_PATH.read_bytes() + b" ")
+        assert kwargs["env"]["OPENAI_API_KEY"] == expected_key
+        keep = ("PATH", "SYSTEMROOT", "PYTHONPATH", "PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX",
+                "OUROBOROS_DATA_DIR", "OUROBOROS_SETTINGS_PATH",
+                "OPENAI_API_KEY", "TOTAL_BUDGET", PROJECTED_SETTINGS_ENV, PROJECTED_PROPOSALS_ENV)
+        kwargs["env"] = {k: v for k, v in kwargs["env"].items() if k in keep or k.startswith("OURO_PROC_CONTAINER_")}
+        return tracked(argv, **kwargs)
+
+    monkeypatch.setattr(shell, "_tracked_subprocess_run", launch)
+    with config.task_settings_scope(task):
+        text, _ = vision._vision_query_with_timeout(LLMClient(), model=model, prompt="Describe",
+                                                    images=[vision._image_payload_from_bytes(PNG, "image/png")], timeout=60)
+    [send] = _events(events)
+    assert state["timeouts"] == [60 + config.NESTED_SETTLEMENT_MARGIN_SEC]
+    assert text == "ok" and send["pid"] != os.getpid() and send["session"] == session
+    assert send["tier"] == ("absent" if rewrite else "priority")
+    capture = ua.last_physical_attempt_capture()
+    assert (capture.provider, capture.model) == ("openai", "openai/vision")
+    assert capture.submitted_processing_mode == ("" if rewrite else "priority")
+    assert capture.connection_revision == (live_connection_account(model) if rotate else document_revision())
+    assert (processing_revision(capture.connection_revision) == parent_revision) is not rewrite
+
+
+def test_vision_child_keeps_the_recipient_when_following_remote_main(monkeypatch, settings_install):
+    from ouroboros.llm import LLMClient
+    from ouroboros.tools import shell
+    from tests._task_settings_helpers import save_role_choices
+
+    model, digest = "claudexor@lab::codex=reader", "a" * 64
+    settings_install.write_text(json.dumps({"OUROBOROS_MODEL": model, "OUROBOROS_MODEL_VISION": "",
+                                            "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"main": "fast"}}))
+    monkeypatch.setattr("ouroboros.remote_placement.processing_recipient", lambda *_: digest)
+    save_role_choices({"main": (model, False)})
+    monkeypatch.setattr(shell, "_tracked_subprocess_run", _child_here)
+    monkeypatch.setattr(LLMClient, "_resolve_remote_target", lambda *_: {
+        "provider": "claudexor", "connection": "lab", "source": "codex", "resolved_model": "reader"})
+    seen = []
+    monkeypatch.setattr(LLMClient, "_chat_remote", lambda _, target, *args, **kw:
+                        (seen.append(target) or {"content": "ok"}, {}))
+    vision._vision_query_with_timeout(LLMClient(), model=model, prompt="Describe", images=[])
+    [target] = seen
+    assert (target["processing_preference"], target["_processing_recipient"]) == ("fast", digest)
 
 
 @pytest.mark.parametrize("rank", ["owner action", "owner's turn", "background", "none written"])

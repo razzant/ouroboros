@@ -22,7 +22,7 @@ from ouroboros.context_anchor import (CONTEXT_REFUSAL_ROUND_KEY, _failed_capture
 from ouroboros.context_budget import (  # one rung order; dispatch stays in this driver
     BOOK_YIELD_PASSES, MAIN_REPLY_RESERVE_TOKENS, READ_PASSES, REFUSAL_PASSES, REQUIRED_BOOK_UNFIT_KEY, WHOLE_CATEGORY)
 from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY, FRESH_FACTS_KEY, SIZE_REFUSAL_KEY, remember_size_refusal
-from ouroboros.extension_late_result import return_account, return_processing_preference, take_letter_send
+from ouroboros.extension_late_result import return_account, return_processing_options, take_letter_send
 from ouroboros.llm import LLMClient
 from ouroboros.model_slots import local_lane_label, send_processing_options, task_model_role
 from ouroboros.loop_routes import fallback_candidates as _route_candidates, skipped_denial, working_messages_on_model_switch
@@ -914,7 +914,7 @@ def _dispatch_round_model(
                 physical_context=(with_attempt_prefix(_physical_context_for_fit(disposition, plan), ctx.accumulated_usage) if disposition is not None else None),
                 candidate_predicate=candidate_predicate, physical_fit_predicate=hint.for_low(hint(admit), hint.prior_max), model_role=role,
                 **send_opts,
-                **({"processing_preference": return_processing_preference(ctx)} if restricted else send_processing_options(
+                **(return_processing_options(ctx) if restricted else send_processing_options(
                     getattr(ctx.tools._ctx, "task_metadata", {}), ctx.active_model, ctx.active_use_local, role,
                     overrides=waiter.overrides if waiter else None,
                     account=(send_opts["model_account_override"] if send_opts.get("model_account_override") is not None
@@ -1037,7 +1037,7 @@ def _reprepare_waiting_main(ctx: _RoundModelCallContext, kwargs: dict, max_token
         kwargs["model_account_override"] = replacement_account(ctx, role, account, (model, use_local), choice=choice)
     leave_max(ctx)  # the call goes on: the new request starts from the Low fold and decides my ask again; a sent one stays told
     revalidate_restored(ctx.tools._ctx, (getattr(ctx, "fallback_source", None) or (None, ctx.messages))[1])  # after the wait: linked rows heard now
-    previous_model = str(ctx.active_model or "")
+    previous = (str(ctx.active_model or ""), ctx.active_use_local)
     observed = kwargs.pop("_model_observed_route", None)
     native_reset = bool(observed and observed.pop("_native_reset", False))
     # Waiting kwargs can contain a caption/off projection. Keep the canonical
@@ -1079,14 +1079,14 @@ def _reprepare_waiting_main(ctx: _RoundModelCallContext, kwargs: dict, max_token
     prepared_attempt(ctx, choice)
     if "processing_preference" in kwargs and not getattr(ctx.tools._ctx, "_late_report_ref", ""):
         from ouroboros.model_slots import moved_send_processing_options
-        kwargs.pop("processing_connection", None)
         kwargs.update(moved_send_processing_options(
             getattr(ctx.tools._ctx, "task_metadata", None), kwargs["processing_preference"], model, use_local, role,
+            previous=previous, connection=kwargs.pop("processing_connection", None),
             overrides=waiter.overrides if waiter else None, account=kwargs.get("model_account_override")))
     if round_deferral is not None:
         round_deferral.defer_allowed = _fallback_route_follows(ctx)  # a Switch changes the next send's leave, not a spent walk
     _fit_route_tool_ceiling(ctx)  # an owner's switch may land on a route with a schema ceiling
-    if model != previous_model:
+    if model != previous[0]:
         ctx.tools._ctx._pending_handover_reason = "model_wait"
     _project_wake_input(ctx)
     from ouroboros.loop_messages import _unsent_facts_row, append_context_facts, seal_refused_retry

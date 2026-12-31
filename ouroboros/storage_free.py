@@ -150,15 +150,9 @@ def _eligible_after(instant: Optional[float], days: int) -> Optional[str]:
 
 def _run_finished(run: pathlib.Path) -> bool:
     """A test-run record whose run ended: its result is written, or its supervisor is provably gone."""
-    from ouroboros.platform_layer import pid_provably_gone
+    from ouroboros.safe_test_supervisor import launcher_lives
 
-    if (run / "result.json").is_file():
-        return True
-    try:
-        pid = json.loads((run / "owner.json").read_text(encoding="utf-8")).get("supervisor_pid")
-        return isinstance(pid, int) and not isinstance(pid, bool) and pid_provably_gone(pid)
-    except (OSError, ValueError, AttributeError):
-        return False
+    return launcher_lives(run) is False
 
 
 def _ask_trash() -> None:

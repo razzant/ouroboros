@@ -35,12 +35,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import pathlib
+from contextlib import contextmanager
 from typing import Any, Dict, Optional, Tuple
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from ouroboros.gateway._helpers import UTF8JSONResponse, request_drive_root, request_json_or, run_sync_to_completion
+from ouroboros.store_access import published_dialogue_reads
 from ouroboros.task_results import resolve_task_lineage, validate_task_id
 
 log = logging.getLogger(__name__)
@@ -819,11 +821,25 @@ _FINAL_ROWS = {"quiz_answer": ({"owner_quiz_answer"}, "answered"),
                "quiz_closed": ({"owner_question_close", "model_question_close"}, "closed")}
 
 
+def _question_document(drive_root: pathlib.Path, task_id: str, quiz_id: str) -> Optional[Dict[str, Any]]:
+    """Distinguish an unknown task (None) from a known unreadable one ({}), even on a history miss."""
+    from ouroboros.gateway.main_decisions import question_map
+    from ouroboros.task_store import question_documents
+
+    document = question_documents(drive_root, [task_id]).get(task_id)
+    if document:
+        try:
+            questions = question_map(task_id, document)
+        except ValueError:
+            return {}
+        if quiz_id in questions and (not isinstance(questions[quiz_id], dict)
+                                     or questions[quiz_id].get("quiz_id") != quiz_id):
+            return {}
+    return document
+
+
 def _recorded_quiz(drive_root: pathlib.Path, decision_id: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    """The task's document and the question's record as one read finds them, ``{}`` for either that is not there. The
-    record is that document's projection block, else, once that bounded projection let a settled answer or closure go
-    (``owner_quiz._QUIZ_CAP``), the one its canonical history row keeps (``_FINAL_ROWS``), less the delivery that row
-    froze when written (today's is not known there). A read that fails raises (unknown, never absent)."""
+    """Upload retention checks the full document and, after eviction, the stored row."""
     from ouroboros import dialogue_store as ds
     from ouroboros.task_store import read_document
 
@@ -834,40 +850,104 @@ def _recorded_quiz(drive_root: pathlib.Path, decision_id: str) -> Tuple[Dict[str
         return document, dict(quiz)
     if not task_id or not ds.present(drive_root):
         return document, {}
+    return document, _archived_quiz(drive_root, task_id, quiz_id)
+
+
+def _archived_quiz(drive_root: pathlib.Path, task_id: str, quiz_id: str, *, strict: bool = False) -> Dict[str, Any]:
+    """The canonical row keeps a settled answer or closure beyond ``owner_quiz._QUIZ_CAP``,
+    without proof of today's delivery. Only the display readers need proof of absence."""
+    from ouroboros import dialogue_store as ds
+
     ids = [("client_message_id", f"{kind}:{task_id}:{quiz_id}") for kind in _FINAL_ROWS]
-    for entry in ds.probe_rows(drive_root, "chat", ids, limit=8):
+    damaged = False
+    for entry in ds.probe_rows(drive_root, "chat", ids, limit=8, existing_only=strict):
         row, kept = entry.row, entry.row.get("quiz")
         sources, state = _FINAL_ROWS.get(row.get("type"), ((), ""))
-        if (row.get("source") in sources and row.get("direction") == "system" and row.get("task_id") == task_id
-                and isinstance(kept, dict) and kept.get("quiz_id") == quiz_id and kept.get("state") == state):
-            return document, {key: value for key, value in kept.items() if key != "delivery"}
-    return document, {}
+        if row.get("source") not in sources or row.get("direction") != "system" or row.get("task_id") != task_id:
+            continue
+        if isinstance(kept, dict) and kept.get("quiz_id") == quiz_id and kept.get("state") == state:
+            return {key: value for key, value in kept.items() if key != "delivery"}
+        damaged = True  # another copy may still prove the outcome
+    if strict and damaged:
+        raise LookupError("the question's final record is unreadable")
+    return {}
 
 
-def _absence_unproven(drive_root: pathlib.Path) -> bool:
-    """Whether this indexed miss is NOT a definite absence: the canonical chat store's import coverage of the whole
-    stream says the history it would hold is still coming (``dialogue_import.coverage``: a reader that found no rows
-    there must say "still importing", never "no rows"). One indexed probe per state, read-only and bounded: it never
-    starts the archive import, scans the store or forces a migration, so a planned-but-unimported cutover, a pending
-    segment or a segment that never imported leaves the miss unproven. A root with no store and no chain files has
-    nothing to import, and its absence IS proven."""
-    from ouroboros import dialogue_import
+def _absence_unproven(drive_root: pathlib.Path, identity: Optional[tuple]) -> bool:
+    """Only chat archives settled questions. A skipped line or a file outside the import
+    ledger leaves a miss open. Boot owns import and stamp updates."""
+    from ouroboros import dialogue_import, dialogue_store as ds
+    from ouroboros.store import file_identity
 
-    return not bool(dialogue_import.coverage(drive_root, "chat").get("imported"))
+    target = ds.path(drive_root)
+    if identity is None:
+        from ouroboros.dialogue_history_evidence import _pending_dialogue_files
+        from ouroboros.installation_stop import confirm_absent
+
+        if _pending_dialogue_files(drive_root, streams=("chat",)):
+            return True
+        confirm_absent(target)  # cutover could have moved the files during inspection
+        return False
+    # Without the probed ledger, coverage would check a fresh root's files across both streams.
+    if dialogue_import.legacy_replan_owed(drive_root, only_stream="chat") or file_identity(target) != identity:
+        return True
+    coverage = dialogue_import.coverage(drive_root, "chat")
+    return not coverage.get("imported") or bool(coverage.get("gaps"))
 
 
-def _proven_quiz(drive_root: pathlib.Path, decision_id: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    """``_recorded_quiz`` whose missing record is a proven absence. A miss the still-importing history leaves open
-    (``_absence_unproven``) raises, like a read that failed. After complete coverage both are read once more, so a
-    record that arrived between the two reads comes with the document of its own read; a hit pays for no extra read."""
-    document, quiz = _recorded_quiz(drive_root, decision_id)
+def _proven_quiz(drive_root: pathlib.Path, decision_id: str) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+    """After a miss, prove coverage and read both sources again against the same archive.
+    A question that arrived meanwhile comes with the wait from its own read."""
+    from ouroboros import dialogue_store as ds, store_import
+    from ouroboros.store import file_identity
+
+    _, task_id, quiz_id = _parse_quiz_decision_id(decision_id)
+
+    def read():
+        document = _question_document(drive_root, task_id, quiz_id)
+        quiz = ((document or {}).get("owner_quiz") or {}).get(quiz_id)
+        if quiz:
+            return document, quiz, None
+        identity = file_identity(ds.path(drive_root))
+        quiz = _archived_quiz(drive_root, task_id, quiz_id, strict=True) if identity is not None else {}
+        return document, quiz, identity
+
+    document, quiz, identity = read()
+    if quiz:
+        return document, quiz
+    if _absence_unproven(drive_root, identity):
+        raise LookupError("the question's history is incomplete")
+    document, quiz, checked = read()
     if not quiz:
-        if _absence_unproven(drive_root):
-            raise LookupError("the question's history is still importing")
-        document, quiz = _recorded_quiz(drive_root, decision_id)
+        if checked != identity:
+            raise LookupError("the question's history changed during the read")
+        if document == {} or (document is None and store_import.occupied_reason(drive_root, task_id)):
+            raise LookupError("the task is known, but the body that may have held the question is not there to read")
     return document, quiz
 
 
+def _display_question(drive_root: pathlib.Path, decision_id: str) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+    """GET and rejoin share the same read-only interpretation of a stored lifecycle."""
+    document, quiz = _proven_quiz(drive_root, decision_id)
+    if quiz:
+        from ouroboros.project_dialogue import question_for_display
+
+        quiz = question_for_display(quiz)
+        if quiz is None:
+            raise LookupError("the question's state is unreadable")
+    return document, quiz
+
+
+@contextmanager
+def _question_read():
+    """One store wait per request, including archive rechecks and the card's address."""
+    from ouroboros.gateway.main_decisions import _one_wait
+
+    with published_dialogue_reads(), _one_wait():
+        yield
+
+
+@_question_read()
 def question_response(drive_root: pathlib.Path, task_id: str, quiz_id: str) -> JSONResponse:
     """``GET /api/tasks/{task_id}?quiz_id=``: one question as its task's detail states it (its block, its room, the
     task's wait) from the stored document alone: no effective result, reviews, files or cost are worked out for it. A
@@ -875,35 +955,33 @@ def question_response(drive_root: pathlib.Path, task_id: str, quiz_id: str) -> J
     result learned since, as history does (``quiz_history_view``). 404 is a proven absence, or an empty id, which names
     no question and reads nothing; 503 a record that cannot be read now, also a miss whose task is known (its index row
     stands, or the import set its file aside) but has no body to read. It writes nothing and no outcome is cached."""
-    from ouroboros import store_import, task_store
     from ouroboros.chat_uploads import public_quiz_block
     from ouroboros.gateway.main_decisions import addressed_question_rooms
     from ouroboros.secret_requests import consent_result_pending, quiz_history_view
     from ouroboros.store import StoreMigrating
 
+    headers = {"Cache-Control": "no-store"}
     try:
-        document, quiz = _proven_quiz(drive_root, f"quiz:{task_id}:{quiz_id}") if quiz_id else ({}, {})
+        decision_id = f"quiz:{task_id}:{quiz_id}"
+        document, quiz = _display_question(drive_root, decision_id) if quiz_id else ({}, {})
         if consent_result_pending(quiz):
             project, _evidence = quiz_history_view(drive_root, lambda _task_id: {"quizzes": {quiz_id: quiz}})
             quiz = project({"task_id": task_id, "quiz": quiz}, None)
         if quiz:
-            wait = document.get("owner_wait")
-            status, payload = 200, {
+            wait = (document or {}).get("owner_wait")
+            # Stored numbers can include NaN or infinity. Encoding is part of the read.
+            return UTF8JSONResponse({
                 "task_id": task_id, "owner_quiz": {quiz_id: public_quiz_block(quiz)},
                 "question_rooms": addressed_question_rooms(drive_root, task_id, {quiz_id: quiz}),
                 **({"owner_wait": {key: wait[key] for key in ("quiz_id", "state", "resume_reason") if key in wait}}
-                   if isinstance(wait, dict) else {})}
-        elif quiz_id and not document and (task_store.exists(drive_root, task_id)
-                                           or store_import.occupied_reason(drive_root, task_id)):
-            raise LookupError("the task is known, but the body that may have held the question is not there to read")
-        else:
-            status, payload = _refused("quiz not found" if document or not quiz_id else "task not found", 404)
+                   if isinstance(wait, dict) else {})}, headers=headers)
+        status, payload = _refused("quiz not found" if document or not quiz_id else "task not found", 404)
     except StoreMigrating:
         status, payload = _refused("the task store is importing; retry shortly", 503, reason_code="migrating")
     except Exception:
         log.debug("question unavailable: %s/%s", task_id, quiz_id, exc_info=True)
         status, payload = _refused("the question could not be read", 503)
-    return UTF8JSONResponse(payload, status_code=status, headers={"Cache-Control": "no-store"})
+    return UTF8JSONResponse(payload, status_code=status, headers=headers)
 
 
 def answer_holds_uploads(drive_root: pathlib.Path, body: Dict[str, Any], refs: list) -> bool:
@@ -921,6 +999,7 @@ def answer_holds_uploads(drive_root: pathlib.Path, body: Dict[str, Any], refs: l
     return any(isinstance(ref, dict) and ref.get("upload") in new for ref in quiz.get("attachments") or ())
 
 
+@_question_read()
 def rejoin_decision(drive_root: pathlib.Path, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
     """The bundled bridge's read of one Reply's answer (``rejoin``), before it receives the Reply's file again or
     after an unknown outcome: 200 with the receipt a replay of this request returns (``duplicate``) when this
@@ -935,16 +1014,24 @@ def rejoin_decision(drive_root: pathlib.Path, body: Dict[str, Any]) -> Tuple[int
     if set(body) - {"request_id", "decision_id", "rejoin"} or not request_id or not _parse_quiz_decision_id(decision_id)[1]:
         return _refused("a rejoin names only its request and question", 400, reason_code="rejoin_invalid")
     try:
-        _document, quiz = _proven_quiz(drive_root, decision_id)
+        _document, quiz = _display_question(drive_root, decision_id)
+        state, winner = quiz.get("state"), quiz.get("request_id")
+        # An older card can show the answer without proving whose request recorded it.
+        if state == "answered" and (not isinstance(winner, str) or not winner or len(winner) > _REQUEST_ID_MAX
+                                    or winner != winner.strip()):
+            raise LookupError("the answering request is unknown")
+        won = state == "answered" and winner == request_id
+        payload = (_quiz_decision_receipt(decision_id, {"ok": won, "duplicate": won}, quiz)
+                   if state in {"answered", "closed"} else {})
+        if payload:
+            JSONResponse(payload)  # The bridge must be able to encode the stored winner, even on a conflict.
     except Exception:
         return _refused("The answer record could not be read.", 503, reason_code="quiz_answer_unconfirmed")
-    if quiz.get("state") != "answered" or str(quiz.get("request_id") or "") != request_id:
-        final = _quiz_decision_receipt(decision_id, {}, quiz) if quiz.get("state") in {"answered", "closed"} else {}
+    if not won:
         return _refused("this request is not the recorded answer", 404, reason_code="request_not_recorded",
-                        **({"state": quiz["state"]} if quiz.get("state") else {}),
-                        **{key: value for key, value in final.items()
+                        **({"state": state} if state else {}),
+                        **{key: value for key, value in payload.items()
                            if key not in {"ok", "decision_id", "state", "duplicate"}})
-    payload = _quiz_decision_receipt(decision_id, {"ok": True, "duplicate": True}, quiz)
     payload.update({key: True for key in ("answered_after_terminal", "delivery_after_terminal") if quiz.get(key) is True})
     return 200, payload
 

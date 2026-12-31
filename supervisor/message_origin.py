@@ -146,7 +146,7 @@ def message_origin(root, chat_id, task_id="", *, event=None):
             # A Project's work speaks for its Project wherever it is delivered (its notes in Main too).
             resolver = RoomResolver(root)
             hints = {key: str(event[key]) for key in _HINTS if event.get(key)}
-            if project_chat := resolver(task_id, hints.get("parent_task_id", ""), hints.get("root_task_id", "")):
+            if project_chat := resolver(task_id, hints.get("parent_task_id"), hints.get("root_task_id"), history=False):
                 label = _project_label(root, project_chat)
                 return {"label": label} if label else {}
             work = _work_root(resolver, task_id, hints) if type(chat_id) is int and (

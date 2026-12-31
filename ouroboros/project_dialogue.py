@@ -19,6 +19,9 @@ from ouroboros.answer_facts import (
     press_record, pressed_option_record, retained_card_input, retained_reads_more, submitted_fields_line,
     unavailable_submission, unrecorded_entry_input,
 )
+from ouroboros.binding_keys import (
+    owner_message_ref_is_valid, projectable_ref, source_ref_identity as _source_ref_identity,
+)
 from ouroboros.outcome_ending import DISPLAY_PHASE, FELL_SHORT, outcome_ending, recorded_phase
 from ouroboros.owner_source import same_answer_submission
 from ouroboros.chat_annotations import (  # noqa: F401 — receipt readers and writers use this public surface
@@ -27,7 +30,7 @@ from ouroboros.chat_annotations import (  # noqa: F401 — receipt readers and w
 )
 from ouroboros.pause_notices import SAFETY_RECORD_UNWRITABLE
 from ouroboros.review_records import recorded_author_stop
-from ouroboros.room_membership import room_membership  # noqa: F401 — public compatibility surface
+from ouroboros.room_membership import HistoryBindings, history_reservations, opening_address, room_membership  # noqa: F401 — public compatibility surface
 from ouroboros.task_finalization import TERMINAL_ORIGIN_HOST_SALVAGE, provider_incident_line, schedule_report_run
 from ouroboros.terminal_outbox import FIRST_SEND_UNCONFIRMED
 from ouroboros import dialogue_store
@@ -55,6 +58,18 @@ QUESTION_STATUS = {
     "unknown": "Status unavailable",
 }
 _QUIZ_LIFECYCLE = {"open", "answered", "expired_terminal", "superseded", "closed"}
+
+
+def question_for_display(block: Any) -> dict | None:
+    """Only a missing lifecycle field means a legacy open question. A damaged one proves no state."""
+    from ouroboros.owner_quiz import STATE_OPEN
+
+    if not isinstance(block, dict):
+        return None
+    if "state" not in block:
+        return {**block, "state": STATE_OPEN}
+    state = block["state"]
+    return block if isinstance(state, str) and state in _QUIZ_LIFECYCLE else None
 
 
 def owner_wait_projection(quiz_id: str, owner_wait: Any, block: Any) -> Dict[str, Any]:
@@ -106,15 +121,16 @@ def project_question_pointer(row: Dict[str, Any], block: Any, project: Any,
     project = project if isinstance(project, dict) else {}
     if not task_id or not quiz_id or not project.get("id") or not project.get("chat_id"):
         return None
-    state = str(block.get("state") or "")
-    known = block.get("quiz_id") == quiz_id and state in _QUIZ_LIFECYCLE
+    # The published row alone cannot reopen a question whose current block is gone.
+    current = question_for_display(block) if block.get("quiz_id") == quiz_id else None
+    state = current["state"] if current else "unknown"
     facts = owner_wait_projection(quiz_id, owner_wait, block or quiz)
     # The block drops its required flag when its bound closes; the durable row keeps it.
     still_required = bool(block.get("wait_for_answer")) if block else bool(quiz.get("wait_for_answer"))
     name = str(project.get("name") or "Project")
-    lead = question_status(state if known else "unknown", facts, still_required)
+    lead = question_status(state, facts, still_required)
     delivery = question_delivery_projection(block)
-    if known and state in {"answered", "closed"} and delivery.get("state") == "owed":
+    if state in {"answered", "closed"} and delivery.get("state") == "owed":
         # An accepted late answer whose dispatch witness ended with its process: no retry knows more.
         reason = delivery.get("reason_code")
         lead = QUESTION_STATUS["closure_pending" if state == "closed" else "answer_unknown"
@@ -136,7 +152,7 @@ def project_question_pointer(row: Dict[str, Any], block: Any, project: Any,
                             if isinstance(option, dict) and option.get("recommended") is True), None)
     pointer: Dict[str, Any] = {
         "role": "system", "system_type": "project_question_pointer", "task_id": task_id,
-        "quiz_id": quiz_id, "quiz_state": state if known else "unknown",
+        "quiz_id": quiz_id, "quiz_state": state,
         "project_id": str(project["id"]), "project_name": name,
         "project_chat_id": int(project["chat_id"]), "chat_id": WEB_UI_CHAT_ID,
         "ts": str(block.get("asked_at") or row.get("ts") or ""),
@@ -151,7 +167,7 @@ def project_question_pointer(row: Dict[str, Any], block: Any, project: Any,
         **({"recommended_index": recommended} if recommended is not None else {}),
         **secret_facts(quiz, block),  # a secret request's copy keeps its form
         **facts,
-        **({"source_status": "unavailable"} if not known else {}),
+        **({"source_status": "unavailable"} if current is None else {}),
     }
     if still_required:
         pointer["wait_for_answer"] = True
@@ -191,48 +207,24 @@ def build_owner_message_ref(*, chat_id: int, client_message_id: str, ts: str, te
     }
 
 
-def owner_message_ref_is_valid(ref: Any) -> bool:
-    """Whether a source ref has the complete host-minted owner-row identity."""
-    if not isinstance(ref, dict) or not {
-        "chat_id", "client_message_id", "ts", "text_sha256",
-    }.issubset(ref):
-        return False
-    digests = [ref["text_sha256"]] + ([ref["row_sha256"]] if "row_sha256" in ref else [])
-    return bool(
-        isinstance(ref.get("chat_id"), int)
-        and not isinstance(ref.get("chat_id"), bool)
-        and isinstance(ref.get("client_message_id"), str)
-        and isinstance(ref.get("ts"), str) and ref.get("ts")
-        and all(isinstance(digest, str) and len(digest) == 64 and
-                all(char in "0123456789abcdef" for char in digest) for digest in digests)
-    )
-
-
-def lens_bindings(bindings: Dict[Any, Any], project_chat_id: Any) -> List[Dict[str, Any]]:
-    """One Project lens's binding rows, in order, by the canonical room rule: a ``project_chat_id`` read as the lens's
-    integer, a legacy numeric string too. A malformed row (raw ``bindings`` keep them; ``project_task_bindings`` drops
-    them), or a room no integer reads, the row's or the lens's, selects none."""
-    same: List[Dict[str, Any]] = []
-    for row in bindings.values():
-        try:
-            if isinstance(row, dict) and int(row.get("project_chat_id") or 0) == int(project_chat_id or 0):
-                same.append(row)
-        except (TypeError, ValueError):
-            continue
-    return same
-
-
-def projectable_ref(binding: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """The binding's ``source_ref`` while its opening may show in the Project (``source_projectable``), else None."""
-    return ref if isinstance(ref := binding.get("source_ref"), dict) and binding.get("source_projectable", True) is True else None
+def lens_bindings(bindings: Dict[Any, Any] | HistoryBindings, project_chat_id: Any) -> List[Dict[str, Any]]:
+    """Indexed reads already placed each opening by reservation. A raw historical lens still
+    admits numeric strings and skips unreadable rows, in binding order."""
+    if isinstance(bindings, HistoryBindings):
+        return list(bindings.openings.values()) if bindings.chat == project_chat_id else []
+    chat = opening_address(project_chat_id)
+    return [row for row in bindings.values() if isinstance(row, dict) and chat is not None
+            and opening_address(row.get("project_chat_id")) == chat]
 
 
 def source_refs_for_project(drive_root: Any, project_chat_id: int, *, bindings=None) -> List[Dict[str, Any]]:
-    """Canonical owner-row references held by bindings for one Project lens (``lens_bindings``)."""
-    from ouroboros.projects_registry import project_task_bindings
+    """Canonical owner-row references held by bindings for one Project lens (``lens_bindings``): of the map its caller
+    holds, else of that lens's rows alone, read now (``store_bindings.select_bindings``; typed errors when it cannot)."""
+    if bindings is None:
+        from ouroboros.store_bindings import select_bindings
 
-    same = lens_bindings(project_task_bindings(drive_root) if bindings is None else bindings, project_chat_id)
-    return [dict(ref) for ref in physical_origin_refs(drive_root, same) if ref]
+        bindings = select_bindings(drive_root, project_chats=(project_chat_id,)).rows
+    return [dict(ref) for ref in physical_origin_refs(drive_root, lens_bindings(bindings, project_chat_id)) if ref]
 
 
 def physical_origin_refs(root: Any, bindings: List[Dict[str, Any]]) -> List[Optional[Dict[str, Any]]]:
@@ -248,7 +240,7 @@ def physical_origin_refs(root: Any, bindings: List[Dict[str, Any]]) -> List[Opti
 
 
 def project_origin_rows(drive_root: Any, project_chat_id: int, *, bindings=None, gaps=None, gap_notices=None,
-                        on_unreadable=None) -> List[Dict[str, Any]]:
+                        snapshot=None, indexed=False, on_unreadable=None) -> List[Dict[str, Any]]:
     """Origin rows a Project lens can SYNTHESIZE when the canonical row is gone.
 
     A cross-thread binding retains the opening message (``source_text``), attachment refs,
@@ -258,8 +250,8 @@ def project_origin_rows(drive_root: Any, project_chat_id: int, *, bindings=None,
     its one original is readable and visible: the read's older partial addresses
     resolve together (``owner_message_entries``, room-and-checksum ones included),
     an exact address one by one (``resolve_owner_message_source``); a recorded
-    visibility with an exact address reads no chat. The room's rows come with their copies by the room index
-    (``store_bindings.room_rows``), supplied rows get theirs (``with_texts``); a store that cannot answer raises.
+    visibility with an exact address reads no chat. ``room_rows`` joins copies by the selected tasks
+    or by room for a raw snapshot. Supplied rows use ``with_texts``. Store failures propagate.
     ``on_unreadable`` reports a recorded ``HistoryGap`` or the original read error for date corrections."""
     from ouroboros.chat_chain import source_row_id
     from ouroboros.host_notice import record_origin_gap
@@ -268,8 +260,15 @@ def project_origin_rows(drive_root: Any, project_chat_id: int, *, bindings=None,
     from ouroboros.store_bindings import room_address, room_rows, with_texts
 
     bound = []
-    for row in room_rows(drive_root, project_chat_id) if bindings is None else with_texts(drive_root, bindings):
-        same_chat = room_address(row.get("project_chat_id")) == int(project_chat_id or 0)  # an exact room, never coerced
+    if indexed:
+        snapshot = history_reservations(drive_root).openings(drive_root, project_chat_id)
+    placed = isinstance(snapshot, HistoryBindings)
+    if placed and (snapshot.chat != project_chat_id or bindings is not None):
+        raise StoreError("Conflicting Project history selections")
+    selected = (with_texts(drive_root, bindings) if bindings is not None else
+                room_rows(drive_root, project_chat_id, snapshot=snapshot, selected=snapshot.tasks if placed else None))
+    for row in selected:
+        same_chat = placed or room_address(row.get("project_chat_id")) == int(project_chat_id or 0)
         ref, text = row.get("source_ref"), row.get("source_text")
         if same_chat and row.get("source_text_unreadable"):  # store_bindings.COPY_UNREADABLE
             record_origin_gap(gaps, gap_notices, "origin_unreadable", task=row.get("task_id"))
@@ -418,18 +417,6 @@ def bound_room_chat(rooms: Callable[..., int], row: Dict[str, Any]) -> int:
     ``projects_registry.RoomResolver``), 0 when it lives in none: a row that
     carries only its task id resolves through the task's own recorded lineage."""
     return int(rooms(row.get("task_id"), row.get("parent_task_id"), row.get("root_task_id")) or 0)
-
-
-def _source_ref_identity(ref: Dict[str, Any]) -> Optional[tuple]:
-    try:
-        chat_id = int(ref.get("chat_id") or 0)
-    except (TypeError, ValueError):
-        return None
-    key = (chat_id, str(ref.get("client_message_id") or ""), str(ref.get("ts") or ""),
-           str(ref.get("text_sha256") or ""))
-    if "row_sha256" in ref:
-        return (*key, ref["row_sha256"]) if owner_message_ref_is_valid(ref) else None
-    return key
 
 
 def _entry_source_identities(entry: Dict[str, Any]) -> set:
@@ -1368,10 +1355,15 @@ def _run_lives_in_its_project(
     try:
         from ouroboros.projects_registry import get_reserved_project, project_binding_for_task
 
+        placed = (result.get("root_phase_checkpoint") or {}).get("project_result")
+        if isinstance(placed, dict) and placed.get("bound_chat"):
+            return placed["project_id"] == project_id  # the strict presentation read proved a live room
+        project_chat = (get_reserved_project(drive_root, project_id, strict=True) or {}).get("chat_id")
+        if isinstance(placed, dict):
+            return type(placed["chat_id"]) is int and placed["chat_id"] == project_chat
         chat_id = result.get("chat_id")
         if chat_id is None:
             chat_id = task.get("chat_id")
-        project_chat = (get_reserved_project(drive_root, project_id, strict=True) or {}).get("chat_id")
         if chat_id is not None and project_chat is not None and int(chat_id) == int(project_chat):
             return True
         binding = project_binding_for_task(drive_root, task_id, strict=True) or {}
@@ -1421,19 +1413,10 @@ def project_completion_delivery_outcome(
     result: Dict[str, Any], task_done_event: Dict[str, Any],
     *, event_queue: Any = None, source_delivery: Optional[dict] = None, receipts: Optional[dict] = None,
 ) -> tuple:
-    """Owe Main's answer for Project roots, including conversations moved from Main.
-
-    A direct conversation born inside a Project stays there. Only its durable,
-    ingress-bound source can prove that a direct turn was transferred from Main;
-    current chat addressing and project existence cannot establish that origin.
-
-    Answers ``(durability, live_send_queued)``: one of ``MAIN_MIRROR_OWED`` /
-    ``MAIN_MIRROR_INELIGIBLE`` / ``MAIN_MIRROR_UNKNOWN``, resting on the OWED
-    registration and never on the live queue (a registered row the queue refused
-    is replayed from the outbox; a send the registry could not record is not
-    available), plus the live-queue boolean. Canonical readiness retains the
-    exact event, destination and retry timing until a send returns or the first send is recorded unconfirmed;
-    a bounded outbox eviction cannot retire it. External delivery is at-least-once.
+    """An addressed event keeps its token, payload and clock until a receipt or unconfirmed first send.
+    A direct turn needs a Main origin in the binding. Registration alone proves no room membership.
+    Return (durability, queued). A queue refusal leaves registered debt for replay. An unreadable
+    scope cannot establish ineligibility. External delivery remains at-least-once.
     """
     tid = str(task_id or "").strip()
     task = task if isinstance(task, dict) else {}
@@ -1441,7 +1424,7 @@ def project_completion_delivery_outcome(
     if not tid:
         return MAIN_MIRROR_INELIGIBLE, False
     try:
-        from ouroboros.projects_registry import project_binding_for_task, task_presentation_snapshot
+        from ouroboros import projects_registry as projects
 
         # Once publication was addressed, later Project deletion/rebinding cannot
         # invalidate the already accepted Main debt or change its exact content.
@@ -1450,10 +1433,18 @@ def project_completion_delivery_outcome(
         if isinstance(retained, dict) and isinstance(retained.get("event"), dict):
             return _enqueue_main_completion(drive_root, tid, retained["event"], event_queue=event_queue, receipts=receipts)
 
-        if any(bool(row.get("_is_direct_chat")) for row in (evt, task, result, task_done_event)
-               if isinstance(row, dict)):
-            binding = project_binding_for_task(drive_root, tid, strict=True) or {}
-            source = binding.get("source_ref")
+        placed = (result.get("root_phase_checkpoint") or {}).get("project_result", {})
+        if placed is None:
+            return MAIN_MIRROR_UNKNOWN, False
+        direct = any(bool(row.get("_is_direct_chat")) for row in (evt, task, result, task_done_event)
+                     if isinstance(row, dict))
+        if placed:
+            if placed["project_id"] != result.get("project_id"):
+                return MAIN_MIRROR_UNKNOWN, False
+            if not placed["project_id"] or ((placed["direct"] or direct) and not placed["from_main"]):
+                return MAIN_MIRROR_INELIGIBLE, False
+        elif direct:
+            source = (projects.project_binding_for_task(drive_root, tid, strict=True) or {}).get("source_ref")
             if not owner_message_ref_is_valid(source) or source["chat_id"] != 1:
                 return MAIN_MIRROR_INELIGIBLE, False
         from ouroboros.task_results import resolve_task_lineage
@@ -1470,32 +1461,28 @@ def project_completion_delivery_outcome(
         status = str(result.get("status") or task_done_event.get("status") or "").lower()
         if not lineage["is_root_task"] or status not in SETTLED_STATUSES:
             return MAIN_MIRROR_INELIGIBLE, False
-        snapshot = task_presentation_snapshot(
-            drive_root, tid, task=task, result=result,
-            project_id=str(result.get("project_id") or task.get("project_id") or ""),
-            strict=True,
-        )
+        snapshot = projects.task_presentation_snapshot(drive_root, tid, task=task, result=result, strict=True,
+            project_id=str(result.get("project_id") or task.get("project_id") or ""))
         if not snapshot["project_id"] or not snapshot["project_routable"]:
-            # Owner decision 3A: a run whose project id was DERIVED from a
-            # workspace has no room, so Main stays silent instead of offering a
-            # Project reference that lands in an empty duplicate of itself. The same
-            # holds once a project is deleting or tombstoned.
+            # A bound room missing since the card was written is a gap. Only deletion closes its door.
+            if placed.get("bound_chat") is not None:
+                project = projects.get_reserved_project(drive_root, placed["project_id"], strict=True)
+                if not project or project["lifecycle"] == projects.PROJECT_ACTIVE:
+                    return MAIN_MIRROR_UNKNOWN, False
             return MAIN_MIRROR_INELIGIBLE, False
         membership = _run_lives_in_its_project(drive_root, tid, snapshot["project_id"], task, result)
         if membership is None:
             return MAIN_MIRROR_UNKNOWN, False
-        if not membership:
-            # The room exists but holds none of this run's work: its id was only
-            # registered AFTER admission, or a mid-flight bind failed fail-soft.
-            # Offering "Open the Project" would reproduce the reported defect —
-            # a Main row leading into an empty room.
+        if not membership:  # a late registration may hold no work by this root
             return MAIN_MIRROR_INELIGIBLE, False
         # Text preserves only the labelled salvage excerpt, never a cut of the authored answer (which rides whole
         # in its typed key or not at all). The Project reference is the sole door, so the text invites nothing;
         # promising the same action in prose would duplicate it. Salvaged bytes exist nowhere else in this row.
         from ouroboros.terminal_projection import completion_notice, current_answer_delivery
         excerpt = _completion_excerpt(result, chat_id=1, salvage_only=True)
-        delivery = current_answer_delivery(drive_root, {**result, "task_id": tid}, source_delivery, receipts=receipts)
+        chat = (placed["bound_chat"] or placed["chat_id"]) if placed else None
+        delivery = current_answer_delivery(drive_root, {**result, "task_id": tid}, source_delivery,
+                                           receipts=receipts, destination_chat_id=chat)
         clause = terminal_delivery_clause(delivery)
         source_clause = f"Source Project: {clause}" if clause else ""
         said = lambda **view: _join_cause_clauses([_completion_verdict(result, task_done_event, **view), source_clause])

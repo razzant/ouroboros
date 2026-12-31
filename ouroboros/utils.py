@@ -899,7 +899,7 @@ def _closed_segments(path: pathlib.Path, live_stat: Any, *, strict: bool,
     moves, names are listed again and only that newest, the names not captured before and a kept stat naming the live
     inode are stat'ed. A reused stat is the one taken when its name was first listed: its size is exact (a closed
     segment's bytes never change; compression keeps them), its identity may predate a re-identification in place (macOS
-    compression: ``ditto`` + ``os.replace``), so a consumer that compares physical identity verifies with ``fstat``.
+    compression: a new file + ``os.replace``), so a consumer that compares physical identity verifies with ``fstat``.
     Confined readers supply the held directory's revision and IO seams; their cache key cannot reuse an ordinary
     path-based capture. Both use this existing per-chain metadata cache, never a body cache."""
     inspect = stat or pathlib.Path.stat

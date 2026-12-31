@@ -21,6 +21,7 @@ def _apply(evt: dict) -> dict:
         return {"ok": False, "error": "self_pause_refused"}
     if action == "switch_model":
         from ouroboros.owner_model import request, ModelActRefused
+        from ouroboros.settings_tier_boot import CODE, ProcessingUpdatePending
 
         if actor != task_id:
             return {"ok": False, "error": "model_actor_mismatch"}
@@ -28,6 +29,8 @@ def _apply(evt: dict) -> dict:
         try:
             return request(task_id, {"request_id": nonce, "action": "set", "model": evt["model"],
                                      "use_local": bool(evt.get("use_local")), "cited": evt["cited"]}, source=source)
+        except ProcessingUpdatePending as exc:
+            return {"ok": False, "error": CODE, "saved": False, "detail": str(exc)}
         except ModelActRefused as exc:
             return {"ok": False, "error": exc.code}
     reason = str(evt.get("reason") or "")

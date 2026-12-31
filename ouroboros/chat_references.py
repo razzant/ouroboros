@@ -828,18 +828,20 @@ def visible_source_reply(root, ref, chat_id, *, reply=None, row=None, display_ro
                         return {}
                     bindings = _origin_bindings(rooms.bindings, source.get("ts"),
                                                 str(source.get("client_message_id") or ""), written)
-                    refs = source_refs_for_project(root, room, bindings=bindings)
+                    selected = rooms.index.select(bindings, room, subset=True)
+                    refs = source_refs_for_project(root, room, bindings=selected)
                     if not room_membership(room, projects, refs, rooms)(written, source):
                         return {}
                 return reference_from_row(source, root)
             if isinstance(reply, dict) and destinations <= projects:
                 # A verified copy from another drive is visible only where its binding projects it.
                 candidates = _origin_bindings(rooms.bindings, parse_address(reply.get("address"))["ts"])
-                bindings = [b for b in candidates.values()
+                bindings = {tid: b for tid, b in candidates.items()
                             if owner_message_ref_is_valid(ref_row := b.get("source_ref")) and ref_row.get("row_sha256")
-                            and (not ref or ref_row == ref) and format_address(ref_row) == reply.get("address")]
-                if all(project_origin_rows(root, room, bindings=bindings) for room in destinations):
-                    return dict(reply)
+                            and (not ref or ref_row == ref) and format_address(ref_row) == reply.get("address")}
+                def origins(room):
+                    return project_origin_rows(root, room, snapshot=rooms.index.select(bindings, room, subset=True))
+                return dict(reply) if all(map(origins, destinations)) else {}
         except (OSError, ValueError, StoreError):
             pass  # an unknown room or source cannot attest its visibility
         return {}
@@ -1323,15 +1325,20 @@ def question_key(row) -> tuple | None:
     return key if all(key) else None
 
 
+def _chat_history_complete(root) -> bool:
+    """True once chat has no unimported files, pending/mismatched segments, or skipped lines."""
+    from ouroboros import dialogue_import, dialogue_store as ds
+
+    if not ds.present(root) or dialogue_import.legacy_replan_owed(root, only_stream="chat"):
+        return False
+    coverage = ds.range_coverage(root, "chat")
+    return bool(coverage["imported"]) and not coverage["gaps"]
+
+
 def published_question(root, task: str, quiz_id: str, cache=None):
-    """The card ``quiz_id`` of ``task`` as published (``message_bus.send_quiz``): one exact lookup of its name, else,
-    for a card published before cards were named, the asker's cards — read once per ``cache`` (a read's) for every
-    question of that asker, a legacy question published as two different rows, in one room or two, quoting nowhere
-    (``published_question_addresses``'s rule; one row read twice is one); None when neither holds it.
-    That read needs the whole chat history readable (no archive still importing, no skipped line: ``range_coverage``,
-    checked once per ``cache`` before any scan, since an import that ends mid-scan proves nothing); otherwise it
-    finds no card. Without ``cache`` the fallback stops at its first exact hit: an ordinary single lookup reads no more
-    of the asker's history than before."""
+    """The card ``quiz_id`` of ``task`` as published: one named lookup, else its asker's rows.
+    With ``cache`` (a page read), legacy cards are read once per asker only while chat history is
+    complete, dropping ambiguous duplicates; without ``cache``, fallback stops at the first hit."""
     from ouroboros import dialogue_store as ds
 
     for entry in ds.iter_probes(root, "chat", [("client_message_id", f"quiz_publication:{task}:{quiz_id}")]):
@@ -1342,9 +1349,8 @@ def published_question(root, task: str, quiz_id: str, cache=None):
             if question_key(entry.row) == (task, quiz_id):
                 return entry
         return None
-    if ("chat_whole",) not in cache:  # a legacy card not read yet may be the same question in another room
-        coverage = ds.range_coverage(root, "chat")
-        cache[("chat_whole",)] = coverage["imported"] and not coverage["gaps"]
+    if ("chat_whole",) not in cache:  # an unread tail, archive or gap may hold a second copy
+        cache[("chat_whole",)] = _chat_history_complete(root)
     if ("asker_cards", task) not in cache:
         cards = cache[("asker_cards", task)] = {}
         addresses: dict = {}
@@ -1359,16 +1365,18 @@ def published_question(root, task: str, quiz_id: str, cache=None):
 
 
 def published_question_addresses(root, questions, *, legacy=frozenset()) -> dict:
-    """``(asker, quiz id) -> row address`` of each ``(asker, quiz id, publication chat)`` question whose card is one
-    row, standing in the chat its proven ``publication_chat_id`` fixed: where it was published, whatever room shows
-    it now, so a work moved to a Project still quotes its card in Main. One lookup of the cards' names
-    (``quiz_publication:<asker>:<quiz>``); for the ``legacy`` keys (one task's current questions in its detail, never
-    a census), a card published before cards were named is sought among its asker's rows once the whole chat history
-    is readable (``published_question``'s rule). Two different rows, in one room or two, are no address; one row read
-    twice (an archive and its import) is one. Unreadable is no address: the question stands, never a guessed one."""
+    """Name a card only by a unique row in its witnessed publication chat, even after a move.
+    The census probes only exact names; conflicting witnesses are never probed. A detail may also
+    seek current ``legacy`` cards once chat history is complete. Unreadable lookups raise."""
     from ouroboros import dialogue_store as ds
 
-    wanted = {(str(task), str(quiz)): chat for task, quiz, chat in questions if task and quiz and type(chat) is int}
+    wanted = {}
+    for task, quiz, chat in questions:
+        if task and quiz and type(chat) is int:
+            key = (str(task), str(quiz))
+            if wanted.setdefault(key, chat) != chat:
+                wanted[key] = None  # conflicting witnesses cannot name a row
+    wanted = {key: chat for key, chat in wanted.items() if chat is not None}
     seen: dict = {}
 
     def take(entry, keys, named=False):
@@ -1376,27 +1384,22 @@ def published_question_addresses(root, questions, *, legacy=frozenset()) -> dict
         if key in keys and (not named or entry.row.get("client_message_id") == "quiz_publication:%s:%s" % key):
             seen.setdefault(key, {})[format_address(row_address(entry.row))] = entry.row.get("chat_id")
 
-    try:
-        names = [("client_message_id", f"quiz_publication:{task}:{quiz}") for task, quiz in sorted(wanted)]
-        for entry in ds.iter_probes(root, "chat", names) if names else ():
-            take(entry, wanted, named=True)
-        unnamed = {key for key in wanted if key not in seen and key in legacy}
-        if unnamed and (coverage := ds.range_coverage(root, "chat"))["imported"] and not coverage["gaps"]:
-            for entry in ds.iter_probes(root, "chat", [("task_id", task) for task in sorted({k[0] for k in unnamed})]):
-                take(entry, unnamed)
-    except (OSError, StoreError):
-        return {}
+    names = [("client_message_id", f"quiz_publication:{task}:{quiz}") for task, quiz in sorted(wanted)]
+    for entry in ds.iter_probes(root, "chat", names) if names else ():
+        take(entry, wanted, named=True)
+    unnamed = {key for key in wanted if key not in seen and key in legacy}
+    if unnamed and _chat_history_complete(root):
+        for entry in ds.iter_probes(root, "chat", [("task_id", task) for task in sorted({k[0] for k in unnamed})]):
+            take(entry, unnamed)
     return {key: address for key, rows in seen.items() if len(rows) == 1
-            for address, chat in rows.items() if chat == wanted[key]}
+            for address, chat in rows.items() if type(chat) is int and chat == wanted[key]}
 
 
 def name_question_copies(root, copies) -> None:
-    """Each census copy ``(pointer, proven publication chat)`` of a Project question (Main's counter, a waiting work),
-    shown before any history page, carries its card's ``row_address`` by one lookup of their names, so its Reply quotes
-    that row from the first show; a copy that lookup cannot place keeps none (its opening reads the detail)."""
+    """One named lookup for Main and waiting works. A copy without proof cannot borrow another's address."""
     found = published_question_addresses(root, [(row["task_id"], row["quiz_id"], chat) for row, chat in copies])
-    for row, _chat in copies:
-        if address := found.get((row["task_id"], row["quiz_id"])):
+    for row, chat in copies:
+        if type(chat) is int and (address := found.get((row["task_id"], row["quiz_id"]))):
             row["row_address"] = address
 
 
@@ -1535,15 +1538,14 @@ def _strict_room(root, chat_id, cache, *, strict_transient=False):
     to the room rule and to the homes it checks; None while that authority cannot be read. The refs are the room
     rule's deferred read (``room_membership``): a Project's origins, only for an owner row nothing else places there."""
     if ("strict_room", chat_id) not in cache:
-        from ouroboros.project_admission import reserved_rooms
         from ouroboros.project_dialogue import source_refs_for_project
         from ouroboros.projects_registry import RoomResolver
 
         try:
-            rows = reserved_rooms(root)
-            rooms = RoomResolver(root, strict=True, reserved={row["id"]: row for row in rows})
-            refs = functools.cache(lambda: source_refs_for_project(root, chat_id, bindings=rooms.bindings))
-            cache[("strict_room", chat_id)] = {row["chat_id"] for row in rows}, refs, rooms
+            rooms = RoomResolver(root, strict=True, indexed=True)
+            refs = functools.cache(lambda: source_refs_for_project(
+                root, chat_id, bindings=rooms.index.select(rooms.bindings, chat_id)))
+            cache[("strict_room", chat_id)] = rooms.index.by_chat.keys(), refs, rooms
         except (OSError, ValueError, TypeError, KeyError, StoreError) as exc:
             if strict_transient and isinstance(exc, (StoreBusy, StoreMigrating)):
                 raise
@@ -1562,7 +1564,7 @@ def _question_quote(root, chat_id, asker: str, quiz_id: str, facts, cache) -> di
     title = next((" ".join(line.split()) for line in lines if line.strip()), "")
     if not title:
         return {}  # no words to show: no "Attachment" stands in for a question's title
-    project = next((row for row in facts[2].reserved.values() if row["chat_id"] == where["chat_id"]), {})
+    project = facts[2].index.room(where["chat_id"]) or {}
     if where["state"] == "found":
         room = {}
     elif where["chat_id"] == 1:

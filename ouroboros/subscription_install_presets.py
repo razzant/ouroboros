@@ -501,11 +501,11 @@ def _runtime_main(settings: Mapping[str, Any]) -> str:
 
 
 def role_route_binding(settings: Mapping[str, Any], role: str = "main") -> Dict[str, Any]:
-    """Main's (or Light's) model as a catalog row runs it — the reachable route in full identity
-    (the ``(local)`` label), a managed source's account pin and any processing the row can store — or ``{}``
-    without access."""
+    """A proposed row keeps the reachable role's lane, account pin and portable tier.
+    A role's acceleration requires its payer witness. Copying it here would give a new
+    helper or reviewer its own unconditional override."""
     from ouroboros.model_slots import (
-        MODEL_ACCOUNTS_KEY, PROCESSING_PREFERENCES, model_role_option, resolve_processing_preference,
+        ACCELERATED_TIERS, MODEL_ACCOUNTS_KEY, model_role_option, resolve_processing_preference,
     )
     from ouroboros.provider_models import provider_for_model
 
@@ -520,8 +520,9 @@ def role_route_binding(settings: Mapping[str, Any], role: str = "main") -> Dict[
         pin = processing = ""
     if pin and provider_for_model(model) == "claudexor":
         route["credential_profile_id"] = pin
-    # Main Ultrafast reaches new helpers through the work that starts them.
-    return {"route": route, **({"processing_preference": processing} if processing in PROCESSING_PREFERENCES else {})}
+    if processing and processing not in ACCELERATED_TIERS:
+        return {"route": route, "processing_preference": processing}
+    return {"route": route}
 
 
 def _row_binding(settings: Mapping[str, Any], role: str) -> Dict[str, Any]:
@@ -551,7 +552,7 @@ def factory_review_rows(doc: Mapping[str, Any], *, recovery: bool = False) -> Li
     OpenRouter uses its three defaults on Main's connection, even before setup.
     With access configured but Main unreachable, mint nothing and let the read name the setting.
     Direct providers normally use DIRECT_PROVIDER_REVIEW_ROLES (Main alone, or Main and two
-    Lights for MiniMax). Each role keeps its full binding even on a shared model. A blank or
+    Lights for MiniMax). Each role keeps its pin and portable tier even on a shared model. A blank or
     other-provider Light uses the provider's shipped Light without overrides.
 
     Recovery requires a reachable Main that fits a row. Outside OpenRouter it uses Main alone,
@@ -689,8 +690,8 @@ def compile_available_subagents(
     one composition policy. A minted ACTOR row carries no ``effort`` — Auto, so
     the owner's effort range decides — unless its model id spells the level
     (``_EFFORT_IN_MODEL_ID``); reviewer seats keep their explicit levels. An
-    API/local row runs its role's whole binding (``role_route_binding``), and a
-    row's identity is that whole binding, its route however spelled
+    API/local row uses ``role_route_binding``. Its identity includes every
+    option the row actually carries, its route however spelled
     (``_row_identity``): rows alike in every setting are one,
     a Light on Main's model with its own account pin or processing is a second.
     Main is read as the runtime runs it (a saved blank is the shipped Main); a

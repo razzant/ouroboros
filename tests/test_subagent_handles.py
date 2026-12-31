@@ -290,7 +290,7 @@ def _post_settings(monkeypatch, body, stored=None):
         return {**SETTINGS_DEFAULTS, **saved}
 
     def _fake_write(payload, *, allow_elevation=False, allow_context_lowering=False,
-                    authored_keys=(), boundary=None, expected_digest="", if_unchanged=None, unset=()):
+                    authored_keys=(), boundary=None, expected_digest="", if_unchanged=None, unset=(), recovery=None):
         saved.clear()
         saved.update(payload)
         if boundary is not None:

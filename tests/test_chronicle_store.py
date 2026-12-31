@@ -2,6 +2,7 @@
 import ast
 import hashlib
 import json
+import os
 import pathlib
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
@@ -9,8 +10,13 @@ from contextlib import closing
 
 import pytest
 
-from ouroboros import chronicle_store
+from ouroboros import chronicle_store, store as sqlite
+from ouroboros.chronicle_rules import ChronicleBusy
 from ouroboros.chronicle_store import ChronicleStore, PublishResult, correction_line
+from ouroboros.platform_layer import release_exclusive_file_lock
+from ouroboros.tools import chronicle_coverage as coverage
+from ouroboros.tools.chronicle import _chronicle_write, _memory_mark, _memory_read
+from tests._chronicle_busy import _Pauses, _can_begin, _work
 from tests._chronicle_pages import fixed_ids_and_clock
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
@@ -109,6 +115,74 @@ def test_concurrent_writers_and_index_corruption_preserve_records(tmp_path):
     assert len(store.room_records("r")) == 16
     store.index_path.write_bytes(b"not a sqlite database")
     assert {r["id"] for r in store.room_records("r")} == {r["id"] for r in records}
+
+
+@pytest.mark.parametrize("damage", ["unsupported format", "missing column"])
+def test_a_damaged_schema_is_rebuilt_from_the_journal_on_the_next_write(tmp_path, damage):
+    store = ChronicleStore(tmp_path)
+    first = note(store)
+    if damage == "unsupported format":
+        with store.index_path.open("r+b") as index:
+            index.seek(44)  # SQLite's schema format number
+            index.write((5).to_bytes(4, "big"))
+    else:
+        with closing(sqlite3.connect(store.index_path)) as index:
+            index.executescript("DROP TABLE records; CREATE TABLE records(id TEXT PRIMARY KEY);")
+    second = note(store, "next")
+    assert store.records("r") == [first, second]
+
+
+@pytest.mark.parametrize("fault", [sqlite3.DatabaseError("file is not a database"),
+                                   sqlite.StoreOpenUnavailable("cannot inspect SQLite file (EACCES)")])
+def test_only_proven_damage_at_connect_rebuilds_the_projection_once(tmp_path, monkeypatch, fault):
+    ctx, store, _ = _work(tmp_path)
+    writer, original = coverage._writing_store(ctx, tmp_path), store.records()
+    connect, opens, pauses = sqlite.counted_connect, [], _Pauses(monkeypatch)
+    before, index = store.log_path.read_bytes(), store.index_path.stat()
+
+    def fail_first(target, path, **kwargs):
+        if path == store.index_path:
+            opens.append(path.exists())
+            if len(opens) == 1:
+                raise fault
+        return connect(target, path, **kwargs)
+
+    with monkeypatch.context() as opening:
+        opening.setattr(sqlite, "counted_connect", fail_first)
+        if isinstance(fault, sqlite.StoreOpenUnavailable):
+            with pytest.raises(sqlite.StoreOpenUnavailable):
+                note(writer)
+            assert opens == [True] and os.path.samestat(index, store.index_path.stat())
+            assert store.log_path.read_bytes() == before
+        else:
+            original.append(note(writer))
+            assert opens == [True, False]
+    assert not pauses.slept and store.records() == original
+
+
+@pytest.mark.parametrize("fault", ["disk I/O error", "attempt to write a readonly database",
+                                   "database or disk is full", "not authorized", "no such table: locked"])
+def test_schema_open_failure_preserves_the_index_and_reports_the_error(tmp_path, monkeypatch, fault):
+    ctx, store, ids = _work(tmp_path)
+    before, index = store.log_path.read_bytes(), store.index_path.stat()
+    execute, calls = sqlite._StoreConnection.executescript, []
+    pauses = _Pauses(monkeypatch)
+
+    def fail(db, script):
+        if script == chronicle_store._SCHEMA:
+            calls.append(fault)
+            raise sqlite3.OperationalError(fault)
+        return execute(db, script)
+
+    monkeypatch.setattr(sqlite._StoreConnection, "executescript", fail)
+    monkeypatch.setattr(ChronicleStore, "_current", lambda self, **kwargs: None)
+    for call in (lambda: _chronicle_write(ctx, kind="note", text="lost"),
+                 lambda: _memory_mark(ctx, task_id="task0001", text="lost"),
+                 lambda: _memory_read(ctx, node_id=ids[0])):
+        calls.clear()
+        assert f"chronicle unavailable: OperationalError: {fault}" in call()
+        assert calls == [fault] and not pauses.slept
+        assert os.path.samestat(index, store.index_path.stat()) and store.log_path.read_bytes() == before
 
 
 def test_marks_release_is_explicit_and_room_projection_does_not_change_sources(tmp_path):
@@ -477,6 +551,18 @@ def test_a_note_is_covered_by_reference_once(tmp_path):
     assert again.reason == "already_sealed"
     assert store.write_note(room_id="r", task_id="t1", text="x", author=LIGHT).reason == "invalid"
     assert store.write_note(room_id="r", task_id="", text="x", author=MIND).reason == "invalid"
+
+
+def test_a_candidate_page_sees_a_note_correction_earlier_in_the_same_transaction(tmp_path):
+    store = ChronicleStore(tmp_path)
+    ident = note(store)["id"]
+    offer = page(store, f"note:{ident}", author=LIGHT, metadata={"candidate": True}).record
+    before = store.log_path.read_bytes()
+    result = store.publish([
+        {"kind": "correction", "room_id": "r", "target_id": ident, "text": "Updated.", "author": MIND},
+        {"kind": "decision", "room_id": "r", "target_id": offer["id"], "accepted": True, "reason": "read", "author": MIND}])
+    assert (result.reason, result.conflict_ids) == ("revision_conflict", (ident,))
+    assert store.log_path.read_bytes() == before and not store.sealed_row_refs("r")
 
 
 def test_parts_fold_adjacent_records_of_one_level_once(tmp_path):
@@ -1023,7 +1109,7 @@ def _old_readings(store, named):
             "folded_members": {key: store.folded_members(named[key]) for key in ("era", "inner", "outer")},
             "sealed": {room: sorted(store.sealed_row_refs(room)) for room in rooms},
             "heads": {room: store.room_head(room) for room in rooms},
-            "acting": [store.acting_pages(), store.acting_parts(), store.waiting_drafts()],
+            "acting": [store.acting_pages(), store.acting_parts(), [row[:2] for row in store.waiting_drafts()]],
             "told": store.telling_selections([record["id"] for record in records]),
             "marks": store.active_marks(), "tables": _index_tables(store, "page_rows", "folded", "told")}
 
@@ -1309,7 +1395,7 @@ def test_a_helpers_telling_drafts_at_once_over_rows_and_offers_over_the_minds_re
     draft = telling(store, rooms={"a": ["a7"]}, over=[own["id"]], author=CHILD, room="a").record
     # Over rows and its own draft it acts at once, a signed draft the mind has not met.
     assert store.interpret([draft])[0]["status"] == "draft" and store.holder_of(own["id"]) == draft["id"]
-    assert "a7" in store.sealed_row_refs("a") and ("a", draft["ts"]) in store.waiting_drafts()
+    assert "a7" in store.sealed_row_refs("a") and ("a", draft["ts"], draft["id"]) in store.waiting_drafts()
     # Over a record the mind wrote it is an offer: stored, signed, readable by id, and it takes nothing.
     offer = telling(store, rooms={"a": ["a8"]}, over=[mine[0]["id"]], author=CHILD, room="a")
     rival = telling(store, over=[mine[0]["id"]], author={**CHILD, "task_id": "kid2"}, room="a")  # two offers never collide
@@ -1317,7 +1403,7 @@ def test_a_helpers_telling_drafts_at_once_over_rows_and_offers_over_the_minds_re
     assert store.interpret([offer.record])[0]["status"] == "candidate" and store.get(offer.record["id"])["author"] == CHILD
     assert store.holder_of(mine[0]["id"]) is None and "a8" not in store.sealed_row_refs("a")
     assert [r["id"] for r in store.room_records("a", kinds=("telling",))] == [draft["id"]]
-    assert [room for room, _ts in store.waiting_drafts()] == ["a", "a"]  # the page and the draft telling; no offer waits
+    assert [(room, ident) for room, _ts, ident in store.waiting_drafts()] == [("a", own["id"]), ("a", draft["id"])]  # no offer waits
     assert telling(store, over=[offer.record["id"]]).reason == "invalid"  # a pending offer does not act
     by_hand = store.publish([{**body(offer.record), "id": "by-hand", "metadata": {}}])
     assert by_hand.reason == "not_integrator" and store.get("by-hand") is None
@@ -1393,7 +1479,7 @@ def test_a_journal_with_tellings_reads_the_same_from_the_index_a_capture_and_a_r
     ids = [record["id"] for record in store.records()] + ["absent"]
     tables = _index_tables(store, "page_rows", "held_by", "folded", "told")
     outside = _telling_readings(store, named, ids)
-    assert all(tables.values()) and outside["drafts"] == [("b", draft.record["ts"])]
+    assert all(tables.values()) and outside["drafts"] == [("b", draft.record["ts"], draft.record["id"])]
     entered, real = [], ChronicleStore._index
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(ChronicleStore, "_index", lambda self: entered.append(1) or real(self))
@@ -1443,3 +1529,71 @@ def test_store_imports_no_writer_view_or_model_code():
     assert {"ouroboros.platform_layer", "ouroboros.utils", "ouroboros.chronicle_rules"} <= store
     # The rules read the projection only through the store that inherits them: they never import it.
     assert not [name for name in rules if name.startswith("ouroboros.chronicle_store")]
+
+
+@pytest.mark.parametrize("fault", ["permission", "disk I/O error", "no such table: locked"])
+def test_only_a_lock_known_to_be_held_is_waited_for(tmp_path, monkeypatch, fault):
+    ctx, store, _ids = _work(tmp_path)
+    mine, pauses, tries, before = coverage._writing_store(ctx, tmp_path), _Pauses(monkeypatch), [], store.log_path.read_bytes()
+
+    def no_lock(_path, *, outcome, **_options):
+        tries.append(fault)
+        outcome.update(reason=fault)
+
+    def no_index(_db):
+        tries.append(fault)
+        raise sqlite3.OperationalError(fault)
+
+    if fault == "permission":
+        monkeypatch.setattr(chronicle_store, "acquire_exclusive_file_lock", no_lock)
+    else:
+        monkeypatch.setattr(chronicle_store, "backfill_page_views", no_index)
+    with pytest.raises((TimeoutError, sqlite3.OperationalError)) as refused:
+        mine.write_note(room_id="1", task_id="t1", text="lost", author=MIND)
+    assert not isinstance(refused.value, ChronicleBusy) and tries == [fault] and not pauses.slept
+    assert store.log_path.read_bytes() == before
+
+
+@pytest.mark.parametrize("fault", [sqlite3.OperationalError("database is locked"),
+                                   sqlite3.DatabaseError("database disk image is malformed")])
+def test_a_write_that_reached_the_journal_is_never_repeated(tmp_path, monkeypatch, fault):
+    ctx, store, _ids = _work(tmp_path)
+    pauses, before = _Pauses(monkeypatch), len(store.log_path.read_bytes().splitlines())
+    index = store.index_path.stat()
+
+    def fail_after_the_append(_db, _key, _value):
+        raise fault
+
+    with monkeypatch.context() as patched:
+        patched.setattr(ChronicleStore, "_set_state", staticmethod(fail_after_the_append))
+        answer = json.loads(_memory_mark(ctx, task_id="task0001", text="appended"))
+    assert answer["reason"] == "write_unconfirmed" and not pauses.slept
+    assert os.path.samestat(index, store.index_path.stat())
+    assert len(store.log_path.read_bytes().splitlines()) == before + 1
+    assert [record["id"] for record in store.records() if record.get("text") == "appended"] == answer["record_ids"]
+
+
+@pytest.mark.parametrize("after", ["index close", "publication unlock"])
+def test_busy_during_cleanup_keeps_the_unconfirmed_id_and_never_replays(tmp_path, monkeypatch, after):
+    ctx, store, _ids = _work(tmp_path)
+    before, pauses = store.log_path.stat().st_size, _Pauses(monkeypatch)
+    close = sqlite._StoreConnection.close
+
+    def close_index(db):
+        close(db)
+        if store.log_path.stat().st_size > before:
+            raise sqlite3.OperationalError("database is locked")
+
+    def unlock(path, fd):
+        release_exclusive_file_lock(path, fd)
+        raise ChronicleBusy("publication lock busy")
+
+    with monkeypatch.context() as fault:
+        if after == "index close":
+            fault.setattr(sqlite._StoreConnection, "close", close_index)
+        else:
+            fault.setattr(chronicle_store, "release_exclusive_file_lock", unlock)
+        answer = json.loads(_chronicle_write(ctx, kind="note", text="once"))
+    assert answer["reason"] == "write_unconfirmed" and not pauses.slept
+    assert not store.lock_path.exists() and _can_begin(store)
+    assert [record["id"] for record in store.records(kinds=["note"])] == answer["record_ids"]

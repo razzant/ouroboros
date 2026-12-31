@@ -1020,7 +1020,7 @@ def _lineage_copies(ctx: Any, root: pathlib.Path, *, first_order: bool = False) 
     """Verified bytes on a separate inode, with ROOT's new-file mode, not the source's mode or times. A clone is
     atomic; a bounded stream refuses a changing source (``artifacts.copy_artifact_file``). Reserved task-relative
     container paths and files held only inside them (run captures) are never copied in any mode: use ``read_file``
-    or an explicit selection. An uncompressed record eligible for ``record_compression`` always streams: APFS
+    or an explicit selection. An uncompressed record ``record_compression.in_scope`` names always streams: APFS
     clones otherwise keep the source shared while they live (permanently before macOS 14). Cloning an already
     compressed record keeps its compression."""
     from ouroboros.artifact_storage import compression_supported, is_compressed

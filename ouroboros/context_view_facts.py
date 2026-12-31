@@ -360,12 +360,13 @@ def mode_words(plan, mode):
     (a rebind, a refusal) is a measured Max; a route whose requests are prepared within a limit meanwhile
     (``response_limits.preparation_limit``) says that number. A first send that a refusal recorded on its connection lowered (the Body
     Map at its parts, every telling kept) is the same Low for this window; its cause is that refusal, which stated no window.
-    Whatever the mode, a view that shortens this conversation says since when its untold rows stand whole (``talk_since``)."""
+    Whatever the mode, a view that shortens this conversation says from which of its untold rows on they all stand whole
+    (``talk_since``), what this very request brings aside: a place in the conversation, named by that row's minute."""
     facts = (plan.projection(mode).memory_facts or {}) if hasattr(plan, "projection") else {}
     since = (facts.get("floor") or {}).get("talk_since")
     return _mode_words(plan, mode, facts) + (
-        "" if since is None else f"; what I have not told of this conversation stands whole since {since}" if since
-        else "; the newest row I have not told of this conversation does not stand whole")
+        "" if since is None else f"; this input aside, the untold talk here is whole from its {since} row on" if since
+        else "; this input aside, even the newest row of the untold talk here is short")
 
 
 def _mode_words(plan, mode, facts):
@@ -828,7 +829,8 @@ _ROOM = {"work": "finished works standing as lines", "task_gist": "task gist lin
          "project_words": "my human's words in this room", "origin": "my human's words that started this work",
          "note": "my notes", "notes": "my notes", "room_record": "this room's records", "told_records": "this room's records",
          "room_rows": "this room's rows by count", "conversation_gist": "far works' gists"}
-_PIECES = {"owner_words": "my human's words for this work", "late_reviews": "late reviews", "marks": "marks"}
+_PIECES = {"owner_words": "my human's words for this work", "late_reviews": "late reviews", "marks": "marks",
+           "room_gap": "room placement gaps"}
 _RECORDS = {"story_record", "story_quotes", "account", "legacy", "room_record", "note", "conversation_note"}
 _UNTOLD = {"room_row", "work", "task_fact", "task_gist"}  # this room's rows and works that no telling holds, dated by their source
 ROOMS_BASIS = ("estimated tokens of my memory in my shortest tellings, by room; what stands, not what a telling would free; "

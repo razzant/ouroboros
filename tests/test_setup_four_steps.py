@@ -8,12 +8,14 @@ from __future__ import annotations
 import json
 import math
 import pathlib
+import re
 import subprocess
 from types import SimpleNamespace
 
 import pytest
 
 from ouroboros.preflight_node import resolve_node
+from ouroboros.remote_placement import AGENT_REVISIONS
 from ouroboros.settings_setup_contract import (
     BUDGET_TIMEZONE_KEY, CONSCIOUSNESS_DAILY_KEY, MONTHLY_BUDGET_FACTS, MONTHLY_BUDGET_KEY, MONTHLY_BUDGET_RAISED_AT_KEY,
     MONTHLY_BUDGET_SINCE_KEY, ONBOARDING_ATTEMPT_KEY, ONBOARDING_COMPLETED_KEY,
@@ -88,7 +90,13 @@ def test_a_newcomer_saves_what_the_seven_steps_saved_and_a_month(onboarding, cas
     four = _saved(onboarding)
     assert (four.pop(MONTHLY_BUDGET_KEY), four.pop(BUDGET_TIMEZONE_KEY)) == (200.0, "Asia/Tokyo")
     assert four.pop(MONTHLY_BUDGET_SINCE_KEY)
+    # Each Start mints its own opaque revision for every agent it saves: the agents are the same, the values never are.
+    revised = [document.pop(AGENT_REVISIONS) for document in (seven, four)]
     assert four == seven
+    agents = {row["subagent_id"] for row in json.loads(four[SUBAGENTS_SETTING])["items"]}
+    assert agents and [set(revisions) for revisions in revised] == [agents, agents]
+    minted = [value for revisions in revised for value in revisions.values()]
+    assert all(re.fullmatch("[0-9a-f]{32}", value) for value in minted) and len(set(minted)) == len(minted)
     # What the steps that left used to say still stands, and the way that thinks is the one chosen.
     assert (four["OUROBOROS_RUNTIME_MODE"], four["TOTAL_BUDGET"], four["OUROBOROS_PER_TASK_COST_USD"]) == ("advanced", 200.0, 50.0)
     assert four["OUROBOROS_ONBOARDING_CONSCIOUSNESS"] == "on" and four[MAIN] == draft[MAIN]

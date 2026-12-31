@@ -619,7 +619,8 @@ def test_a_session_start_carries_its_rows_own_tier_from_the_real_producer_throug
 
     real = shared._transport_snapshot
     monkeypatch.setattr(shared, "_transport_snapshot", lambda route, access=None: {
-        **real(route, access), **({"processing_preference": own} if own else {}), "work_processing": "fast"})
+        **real(route, access), **({"processing_preference": own} if own else {}), "work_processing": "fast",
+        "processing_chosen_on": [f"claudexor::{route.route_id}={route.model}", False]})
     stub = LostAcknowledgment()
     _select_transport_access(monkeypatch, "readonly")
     monkeypatch.setenv("OUROBOROS_SUBAGENT_HARNESS", "some-route=weak-model:low")

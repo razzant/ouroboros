@@ -656,7 +656,7 @@ def test_unsent_receipts_and_new_stop_episodes_do_not_inherit_delivery(tmp_path,
 
     monkeypatch.setattr(delivery, "_DELIVERED_MESSAGE_IDS", deque(maxlen=256))
     bound = {"chat": 9}
-    monkeypatch.setattr(delivery, "_bound_project_chat_id", lambda *_a: bound["chat"])
+    monkeypatch.setattr(delivery, "terminal_project_room", lambda *_a: (bound["chat"], {}))
     text = "Preserved applied output."
     write_task_result(
         tmp_path, "origin-seven", "cancelled", result=text,

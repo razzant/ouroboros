@@ -192,7 +192,7 @@ The host counts imports, knowledge changes and unlisted direct turns. To fit 512
 
 **All skip** starting or resuming helpers, taking their patches, messages between works or to my human in the app, browser clicks (even Submit), fills and selections, and reads declared by a reviewed skill manifest or configured MCP server. `readOnlyHint: true` is the server's claim.
 
-**Outside Cyber Pro** only my human changes levels, checkers and rules. Browser pages cannot post to these controls. In Cyber Pro I may change them, usually for later work.
+**Outside Cyber Pro** only my human changes levels, rules, checkers and whose Fast each uses. Browser pages cannot set them. In Cyber Pro I may, usually for later work.
 
 Code: `safety.py` (`TOOL_POLICY`), `safety_evidence.py`, `safety_wake.py`, `owner_citation.py`, `safety_config.py`.
 
@@ -220,6 +220,6 @@ A deployment can disable the card and DANGEROUS repeat. That repeat alerts my hu
 
 **No verdict** normally holds the call (`SAFETY_UNAVAILABLE`), including failed masks, unverifiable wake records and overflow. The checker may have a smaller window. Arguments stay whole. My human's card can release an unflagged message or MCP call. In Cyber Pro other unflagged calls, even GitHub comments, usually run with `SAFETY_NOTE`. A missing checker or failed local stand-in can let even unflagged messages pass with that note, except on wake views, an explicit checker or my own life at "+ Commands".
 
-**After a flag** an optional second checker (`OUROBOROS_MODEL_SAFETY_RECHECK`, absent on managed checks) reads the same brief without the verdict. Its verdict, if any, replaces the first.
+**After a flag** the optional unmanaged second checker (`OUROBOROS_MODEL_SAFETY_RECHECK`, else a marked agent here) reads the same brief blind at its own tier (§6.2). Its verdict wins if it answers.
 
 Code: `prompts/SAFETY.md` (rules), `safety.py`, `safety_records.py` (work flags).

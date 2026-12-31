@@ -1237,7 +1237,7 @@ export function createChatInstance({
             // The proactively-coined LLM name; becomes the card title when set.
             suggestedName: '',
             reviewOwnerDetailObserved: false,
-            // A census or recovery can repaint a card outside a frame.
+            refreshState: refreshHeaderControlState,
             paintMeta: () => { renderLiveCardMeta(record); drawTextBubble.follow(record.groupId); },
             paintTimeline: renderLiveCardTimeline,
             paintNotes: () => { updateLiveCardCount(record); if (record.root.isConnected) ensureLiveCardVisible(record); },

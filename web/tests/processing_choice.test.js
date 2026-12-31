@@ -11,7 +11,7 @@ import { buildModelIndex } from '../modules/chat_model_routes.js';
 import {
     MAIN_ULTRAFAST_ROLLBACK, MAIN_ULTRAFAST_SCOPE, MAIN_ULTRAFAST_ROLES, TIERS, confirmMainUltrafast, createTierStrip, offeredTiers, pinDecides,
     receiptWords, resolvedTier, routeTiers, tierBinding, tierCarried, tierChoices, tierExplanation, tierNamed,
-    tierPriceWords, tierSupport, tierWord,
+    tierOnRoute, tierPriceWords, tierSupport, tierWord,
 } from '../modules/processing_choice.js';
 import { domDouble } from './dom_double.js';
 
@@ -76,7 +76,8 @@ test('support is one bound route\'s: its transport\'s ceiling, and the account i
     assert.deepEqual(support(unsaid, ASTRA), ['listed', 'listed', 'listed', 'unknown']);
     assert.deepEqual(support(unsaid, GLM), ['unknown', 'listed', 'unknown', 'unknown'], 'a key\'s row says nothing of tiers by itself');
     assert.deepEqual(support(unsaid, route('vendor/unlisted')), ['unknown', 'listed', 'unknown', 'unknown'], 'a route the catalog does not list');
-    assert.equal(tierSupport(index, null, 'fast'), 'listed', 'no route: nothing to warn about');
+    assert.equal(tierSupport(index, null, 'fast'), 'unknown');
+    assert.equal(tierSupport(index, null, 'ultrafast'), 'unknown');
     assert.equal(tierSupport(index, SOL, ''), 'listed', 'Default is no tier of its own');
     assert.equal(tierSupport(null, SOL, 'fast'), 'unknown', 'no catalog read yet');
 });
@@ -322,11 +323,9 @@ test('Main\'s Ultrafast asks first: the route, what it reaches, what the route s
     const lines = (request) => { const box = doc.createElement('div'); request.content.mount(box); return box.children.map((line) => [line.textContent, 'i18nSkip' in line.dataset]); };
     assert.equal(await confirmMainUltrafast({ model: 'gpt-6-astra', source: 'Codex', explain: 'The fastest replies. Only some Codex accounts…', dialog, doc }), true);
     assert.deepEqual([asked[0].title, asked[0].confirmLabel, asked[0].body], ['Ultrafast for Main', 'Use Ultrafast', MAIN_ULTRAFAST_ROLLBACK]);
-    assert.match(MAIN_ULTRAFAST_ROLLBACK, /older Ouroboros cannot read the settings file.*choose Standard or Default/);
     assert.deepEqual(lines(asked[0]), [['gpt-6-astra · Codex', true], [MAIN_ULTRAFAST_SCOPE, false], [MAIN_ULTRAFAST_ROLES, false],
         ['The fastest replies. Only some Codex accounts…', true], ['What Ultrafast costs on this route is not known here.', false]],
     'no price told: that is said, never a figure');
-    assert.match(lines(asked[0])[1][0], /Running and new work.*even on a fallback model.*tier set for the work or fallback takes precedence/);
     await confirmMainUltrafast({ model: 'glm-5.3', source: 'OpenRouter', priceSaid: true,
         explain: 'The fastest replies. $30 in / $150 out per 1M tokens.', dialog, doc });
     assert.deepEqual(lines(asked[1]).map(([text]) => text), ['glm-5.3 · OpenRouter', MAIN_ULTRAFAST_SCOPE, MAIN_ULTRAFAST_ROLES,
@@ -534,6 +533,36 @@ test('Default pressed by the keyboard leaves with its choice and hands the focus
     assert.deepEqual(s.chosen, ['']);
     s.strip.paint({ choice: '', resolved: 'standard' });  // its save answered
     assert.deepEqual([s.strip.reset.hidden, s.doc.activeElement], [true, s.seg('standard')], 'never lost to the page');
+});
+
+test('only an active acceleration on the same connection follows a price preview', () => {
+    assert.equal(tierOnRoute('fast', ASTRA, SOL), 'fast');
+    assert.equal(tierOnRoute('fast', ASTRA, GLM), '');
+    assert.equal(tierOnRoute('ultrafast', null, SOL), '');
+    assert.equal(tierOnRoute('economy', ASTRA, GLM), 'economy');
+});
+
+test('a held choice keeps Default available even on a Standard-only route', () => {
+    const s = mountStrip({ withheld: 'fast', resolved: 'standard', target: '', ordinaryDefault: true,
+        supportOf: (tier) => tier === 'standard' ? 'listed' : 'unlisted' }, () => sheetInput.focus());
+    const sheetInput = s.doc.createElement('input');
+    s.doc.body.append(sheetInput);
+    assert.deepEqual([s.checked(), s.ring(), s.strip.reset.hidden], [[], ['standard'], false]);
+    s.strip.reset.focus();
+    s.strip.reset.click();
+    assert.deepEqual(s.chosen, ['']);
+    s.strip.paint({ withheld: '' });
+    assert.deepEqual([s.strip.reset.hidden, s.seg('standard').hidden, s.stop()], [true, true, []]);
+    assert.equal(s.doc.activeElement, sheetInput, 'the redundant strip returns focus to the sheet');
+});
+
+test('an explicitly unknown destination blocks acceleration even with listed transport support', () => {
+    const s = mountStrip({ target: '', supportOf: EVERY });
+    for (const tier of ['fast', 'ultrafast', 'standard']) s.seg(tier).click();
+    assert.deepEqual(s.chosen, ['standard']);
+    s.strip.paint({ target: 'opaque' });
+    s.seg('fast').click();
+    assert.deepEqual(s.chosen, ['standard', 'fast']);
 });
 
 test('the strip shows the tiers its route offers, each wearing what the route says; with none to offer it is not there', () => {

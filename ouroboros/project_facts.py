@@ -220,13 +220,7 @@ def folder_owner(projects: Iterable[Dict[str, Any]], folder: str) -> Dict[str, A
 
 
 def _bound_project_id(task_id: str) -> str:
-    """Project a task is DURABLY bound to, read at the canonical DATA_DIR, else "".
-
-    Fail-OPEN, exactly like ``_registered_project_for_workspace``: this runs on
-    the hot resolution path of every context build, and an unreadable bindings
-    store must not stop the work. The one caller that AUTHORIZES creating a
-    project (``ensure_project_scope``) reads the same binding strictly instead.
-    """
+    """Best-effort display lookup. A context build may use the last known room."""
     if not task_id:
         return ""
     try:
@@ -259,8 +253,11 @@ def resolve_project_id(task: Dict[str, Any]) -> str:
     if not isinstance(task, dict):
         return ""
     bound = _bound_project_id(str(task.get("id") or task.get("task_id") or "").strip())
-    if bound:
-        return bound
+    return bound or unbound_project_id(task)
+
+
+def unbound_project_id(task: dict) -> str:
+    """The scope of the execution before any move. Only a workspace without an admission needs a folder lookup."""
     pid = sanitize_project_id(task.get("project_id"))
     if pid:
         return pid

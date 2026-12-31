@@ -1,11 +1,9 @@
-// The one agents catalog; a switched-on row marked Reviewer is in the review pool. A card is a head and a form: setup draws both
-// for every row and saves them with its Finish; Settings draws the heads as a list and one form on an agent's page,
-// where every change is one write of the roster (settings_controls.js writeEntry).
+// Setup reads the roster for its preview. Settings shows the list and saves one agent at a time through writeEntry.
 
 import { apiClient, apiFetch } from './api_client.js';
 import {
-    FILTERS, createReviewersChoice, createRosterPresses, namedSentence, patchAgentsList, projectAgentsList, renderAgentsListHtml,
-    renderListAboveHtml, renderListBelowHtml, renderListFactsHtml, rosterId, rosterResult, storedRoster, toggleHtml,
+    FILTERS, agentName, carryPlace, createReviewersChoice, createRosterPresses, disclosureKind, focusSnapshot, namedSentence, patchAgentsList, projectAgentsList, renderAgentsListHtml,
+    renderListAboveHtml, renderListBelowHtml, renderListFactsHtml, restoreFocus, rosterId, rosterResult, storedRoster, toggleHtml,
 } from './agents_list_view.js';
 import {
     FACET_ACCOUNTS, FACET_CATALOG, FACET_QUOTA, READ_OK, accountRows,
@@ -15,11 +13,11 @@ import { markRecheckRow, recheckFromSettings } from './consciousness_api.js';
 import { harnessIdentityMarkup, identityPartsHtml } from './harness_presentation.js';
 import {
     EFFORT_CHOICES, ROUTE_KIND_AGENT_SESSION, ROUTE_KIND_API_MODEL,
-    compoundSessionEffortConflict, isModelContextSelector, modelContextSelectorError, modelFamilySelectorError, apiConnections, configuredApiProviders, changeRouteChoice, routeModelFields,
+    compoundSessionEffortConflict, modelContextSelectorError, modelFamilySelectorError, apiConnections, configuredApiProviders, changeRouteChoice, routeModelFields,
     routeModelInputHtml, routeCatalogPick, routeTargetFromModel, routeSupportsAccount,
     encodeRouteChoice, indexProfilesByHarness, mintStableId, profileOptionsFor,
-    routeChoiceGroups, selectHtml, serializeRouteSpec, sessionModelOptions, subagentHandle, updateRouteControlOptions,
-    PROCESSING_CHOICES, processingDetailsHtml, processingIntentLabel, accountScopedModelCatalog,
+    routeChoiceGroups, selectHtml, serializeRouteSpec, sessionModelOptions, updateRouteControlOptions,
+    PROCESSING_CHOICES, accountScopedModelCatalog,
     splitSessionTarget, tierPriced, withoutPrice, ENGINE_AWAITED } from './route_editor_primitives.js';
 import { catalogPrograms } from './model_program.js';
 import { modelChooserHtml, bindModelChoosers } from './model_chooser.js';
@@ -35,11 +33,14 @@ import {
     sessionRouteVerdict, reviewPoolRows, reviewPoolCopies, reviewCopiesText,
 } from './subagent_status_primitives.js';
 import { bindRecheckMarks, recheckMarkHtml, syncRecheckState } from './safety_recheck.js';
-import { CODECS, CONFIRMS, bindSettingRows, landed, paintWithRow, settingsReadMessage, settingsRow, settingsSnapshot, writeEntry } from './settings_controls.js';
+import { CODECS, CONFIRMS, bindSettingRows, landed, paintWithRow, settingsReadMessage, settingsReadSnapshot, settingsRow, sinceWords, writeEntry } from './settings_controls.js';
 import { registerSettingsPage } from './settings_pages.js';
-import { agentShowsEngine, awayAccountHtml, awayEngine, awayModels, bindComputerField, comparisonRow, computerFieldHtml, draftedComputerSettings, fieldComputers, keepLegacyEngine, patchModelNote, readFieldEngines, sameAgentEngineAs as sameEngineAs, saveAgentSettings, withoutLegacyPin } from './agent_computer_field.js';
+import {
+    FAST_CHANGED, agentFastObserved, agentFastRead, agentFastStatus, agentProcessingHtml, agentRateRow, agentTierEdit, moveAgentProcessing, pickAgentProcessing,
+    agentShowsEngine, awayAccountHtml, awayEngine, awayModels, bindComputerField, computerFieldHtml, draftedComputerSettings,
+    fieldComputers, keepLegacyEngine, patchModelNote, readFieldEngines, sameAgentEngineAs as sameEngineAs, saveAgentSettings, withoutLegacyPin,
+} from './agent_computer_field.js';
 import { AGENT_COMPUTERS_KEY, NEW_SESSIONS_KEY } from './computers.js';
-import { restoreFocusWithoutReveal } from './scroll_fade.js';
 import { rowById, rowsOf } from './settings_rows.js';
 import { revealNewRow } from './ui_helpers.js';
 import { createHint } from './ui_hint.js';
@@ -236,24 +237,19 @@ export function reviewPoolErrors(setting, { judged = false, allowEmpty = false }
         : 'No row is marked Reviewer. Mark at least one row, or tick “Save without reviewers”.'];
 }
 
-const reviewCostKey = (row, inherited) => JSON.stringify([
-    row?.route?.kind || '', String(row?.route?.target_id || ''), row?.processing_preference || inherited || '',
+const reviewCostKey = (row, state) => JSON.stringify([
+    row.subagent_id, row.route.kind, row.route.target_id, row.processing_preference || state.processingPreference, agentFastStatus(row, state),
 ]);
 const UNKNOWN_COST = Object.freeze({ usd_per_review: null, basis: 'unknown' });
 
-// Each review fact has the one place its meaning gives it (docs/DESIGN.md §6):
-// the mark itself is the checkbox; a marked row switched off is a current
-// exception under the head; a marked twin's repeat stays visible; the measured
-// price or seat is the row's Review cost in Details, the model's published
-// tariff its Model tariff there, and a marked API row says one of them beside
-// its delivery choice (the measured cost once it has one); the last review is
-// history in Details.
+// Details keeps the measured review cost and the published tariff separate. Delivery shows the
+// measured cost when known, the tariff otherwise (docs/DESIGN.md §6).
 function reviewCost(row, state, { line = false } = {}) {
-    const cost = state.reviewCosts?.get(reviewCostKey(row, state.processingPreference)) || null;
+    const cost = state.reviewCosts?.get(reviewCostKey(row, state)) || null;
     return line ? reviewMoneyLine(row, cost, modelTariff(row, state)) : reviewCostText(row, cost);
 }
 const catalogForRow = (row, state) => state.rowCatalog?.(row) ?? state.modelCatalog;
-const modelTariff = (row, state) => modelTariffText(row, catalogForRow(row, state) || {}, state.processingPreference);
+const modelTariff = (row, state) => modelTariffText(agentRateRow(row, state), catalogForRow(row, state) || {}, state.processingPreference);
 // The delivery line shows the tariff: composed words the translation overlay leaves alone.
 const tariffMark = (row, state) => (modelTariff(row, state) && reviewCost(row, state, { line: true }) === modelTariff(row, state)
     ? ' data-i18n-fmt="model price"' : '');
@@ -406,31 +402,6 @@ function connectedHarnessIds(snapshot) {
         .map((row) => String(row.harness || '')));
 }
 
-// The row disclosures whose open state outlives a repaint, by kind.
-const DISCLOSURES = { details: 'data-subagent-details', processing: 'data-processing-details' };
-const disclosureKind = (node) => Object.keys(DISCLOSURES).find((kind) => node?.hasAttribute?.(DISCLOSURES[kind])) || '';
-
-function focusSnapshot(host, doc) {
-    const active = doc?.activeElement;
-    if (!active || !host?.contains?.(active)) return null;
-    const row = active.closest?.('[data-subagent-row]');
-    return {
-        rowId: row?.dataset?.subagentRow || '', field: active.matches?.('[data-source-picker]') ? 'route' : active.dataset?.subagentField || '',
-        summary: active.tagName === 'SUMMARY' ? disclosureKind(active.parentElement) : '',
-        action: ['data-subagent-remove', 'data-subagent-duplicate', 'data-editor-discard', 'data-editor-save'].find(key => active.hasAttribute?.(key)),
-        start: typeof active.selectionStart === 'number' ? active.selectionStart : null, end: typeof active.selectionEnd === 'number' ? active.selectionEnd : null,
-    };
-}
-
-function restoreFocus(host, saved) {
-    const row = saved.rowId ? host.querySelector?.(`[data-subagent-row="${saved.rowId}"]`) : host;  // a control of the list itself stands in no row
-    let field = saved.field ? row?.querySelector?.(`[data-subagent-field="${saved.field}"]`)
-        : saved.summary ? row?.querySelector?.(`[${DISCLOSURES[saved.summary]}] > summary`) : saved.action && row?.querySelector?.(`[${saved.action}]`);
-    if (saved.action === 'data-editor-discard' && field?.hidden) field = row.querySelector('[data-editor-save]');
-    if (field?.focus) restoreFocusWithoutReveal(field);
-    if (saved.start !== null && field?.setSelectionRange) field.setSelectionRange(saved.start, saved.end);
-}
-
 // Session access choices; one list, so a further native profile lands in one place.
 const ACCESS_CHOICES = [{ value: 'full', label: 'Full system access' }, { value: 'workspace_write', label: 'Workspace write' }, { value: 'readonly', label: 'Read only' }];
 const ACCESS_HELP = 'Full system access (the default) can reach outside the working folder. The selected agent must support it. Explicit task restrictions still apply.';
@@ -460,15 +431,7 @@ function rowDetailsHtml(row, state, rowKey) {
             </details>`;
 }
 
-/** An agent's name where rows carry no number: its model in short, then the facets its handle spells (effort, access, pin). */
-export function agentName(row, state = {}) {
-    const target = String(row?.route?.target_id || '').trim();
-    const model = String(routeModelFields(row?.route || {}, state.modelSources).model || '').trim();
-    const { harness, model: named } = splitSessionTarget(target);  // a window is part of the name: `<model>/1m`
-    const window = row?.route?.kind === ROUTE_KIND_AGENT_SESSION && isModelContextSelector(harness, named) ? `/${named.trim().split('/')[1]}` : '';
-    const short = model.slice(model.lastIndexOf('/') + 1) + window || (row?.route?.kind === ROUTE_KIND_AGENT_SESSION ? target : '');
-    return short ? short + subagentHandle(comparisonRow(row, state.computers), state.processingPreference).slice(target.length) : 'New agent';
-}
+export { agentName };
 // Sentences number the cards of setup ("Subagent 2"); a page of Settings has no numbers and names the agent instead, as the
 // rows beside it do (`seat`: agents_list_view.js projectAgentsList).
 const namedRows = (text, state, seat = (row) => row) => namedSentence(text, (card) => agentName(seat(state.setting.items[card - 1]), state));
@@ -511,7 +474,7 @@ function reviewLinesHtml(row, state, index) {
             <div class="available-subagent-meta" data-subagent-review-notes${repeat ? '' : ' hidden'}>${escapeHtml(repeat)}</div>`;
 }
 
-/** Setup stacks an agent's form parts; Settings lays them out in cards. */
+/** The page and the row template share the same form controls. */
 function subagentFormParts(row, state, index) {
     const ordinal = index + 1;
     const rowKey = row._uiKey || row.subagent_id;
@@ -549,7 +512,7 @@ function subagentFormParts(row, state, index) {
                 ${state.computers?.engines && showEngine ? computerFieldHtml(row, state.computers, ordinal, field) : ''}
                 <div class="ui-field available-subagent-field available-subagent-field-model">Model ${session
                     ? modelChooserHtml(`data-subagent-field="model" aria-label="Agent session model for Subagent ${ordinal}"`, shownModel, `actor-${rowKey}-models`, modelOptions, { placeholder: 'Engine default model', programs: away || work ? [] : catalogPrograms(native, {harness: split.harness, profile: pin}) })
-                    : routeModelInputHtml(`data-subagent-field="model" aria-label="${showEngine ? 'Subscription' : 'API'} model for Subagent ${ordinal}"`, row.route, tierPriced(row.processing_preference || state.processingPreference)
+                    : routeModelInputHtml(`data-subagent-field="model" aria-label="${showEngine ? 'Subscription' : 'API'} model for Subagent ${ordinal}"`, row.route, tierPriced(agentRateRow(row, state).processing_preference || state.processingPreference)
                         ? items.map((item) => withoutPrice(item, { tiered: true })) : items, `actor-${rowKey}-models`, {programs: split.subscription && !away ? catalogPrograms(catalog, {source: split.source, profile: row.route.credential_profile_id, sources: state.modelSources}) : []})}</div>${there ? there.noteHtml : ''}
                 ${away ? awayAccountHtml(row, state.computers, ordinal, field) : showEngine
                     ? field('Account', selectHtml(`data-subagent-field="account" aria-label="Account for Subagent ${ordinal}"`, [{ label: '', options: profileOptions }], row.route.credential_profile_id || ''))
@@ -562,12 +525,13 @@ function subagentFormParts(row, state, index) {
                 <textarea class="ui-control" data-subagent-field="recommended_use" rows="1" aria-label="Description for Subagent ${ordinal}"${asked ? ` aria-describedby="actor-${escapeHtml(rowKey)}-meta actor-${escapeHtml(rowKey)}-recommended_use-help"` : ` placeholder="${ASK_PURPOSE}"`}>${escapeHtml(row.recommended_use)}</textarea>
                 ${asked ? `<span class="ui-field-help" id="actor-${escapeHtml(rowKey)}-recommended_use-help">${ASK_PURPOSE}</span>` : ''}</label>`,
         meta: `<div id="actor-${escapeHtml(rowKey)}-meta" class="available-subagent-meta ui-field-help" data-subagent-meta${meta.qualifier ? ' data-availability-qualifier' : ''}${meta.tone ? ` data-tone="${escapeHtml(meta.tone)}"` : ''}${meta.text ? '' : ' hidden'}>${escapeHtml(meta.text)}</div>`,
-        more: `${processingDetailsHtml(`data-subagent-field="processing_preference" aria-label="Processing for Subagent ${ordinal}"`, row.processing_preference, state.processingPreference, { helper: true, source: there ? there.descriptor : !session && split.subscription && state.sourcesKnown && (state.sourceDescriptors ?? state.modelSources)?.find((entry) => entry.id === split.source) })}
+        more: `${agentProcessingHtml(row, state, ordinal, there ? there.descriptor
+            : !session && split.subscription && state.sourcesKnown && (state.sourceDescriptors ?? state.modelSources)?.find((entry) => entry.id === split.source))}
             ${rowDetailsHtml(row, state, rowKey)}`,
     };
 }
 
-/** Setup's card: the head, then the form. */
+/** The row template also supplies fresh controls for in-place catalog updates in Settings. */
 export function availableSubagentRowMarkup(row, state, index = 0) {
     const rowKey = row._uiKey || row.subagent_id;
     const invalid = Boolean(row._uiAttempted) && rowErrors(row, index, new Set()).length > 0;
@@ -637,21 +601,27 @@ export function availableSubagentsRenderSignature(state, nowMs = Date.now()) {
     ]);
 }
 
-// App-lifetime agent drafts, page titles, the Duplicate seed and the list's pending focus.
+// App-lifetime agent drafts, page titles, the Duplicate seed, the list's pending focus and a form going on under its own address.
 const DRAFTS = new Map();
 const NAMES = new Map();
 const titleByName = ({ entry, ctx }) => { if (NAMES.has(entry)) ctx?.setLiteralTitle?.(NAMES.get(entry)); };  // it may name an account
 let seed = null;
 let reveal = '';
+let continued = null;
 const GONE = new Error('The agent is no longer on the list.');
 const LIVE_FLAGS = ['enabled', 'review_eligible', 'rechecks_flags'];
+// A draft must show the same live fields that its Save will take from the latest read. `drafted` marks were chosen on the
+// form of a new agent while it was being added: they stay the form's own until saved.
+function keepLive(row, stored, { fast, ordinary }, drafted = row._uiDrafted) {
+    for (const key of fast || ordinary ? LIVE_FLAGS : [...LIVE_FLAGS, 'processing_preference']) {
+        if (drafted?.includes(key)) continue;
+        if (stored[key] === undefined) delete row[key];
+        else row[key] = stored[key];
+    }
+    return row;
+}
 
-/**
- * One editor instance. Setup draws every card (head and form) and saves with its Finish; with
- * `page` (Settings: `{ entry, ctx, reload }`) it draws the list of heads (`entry` '') or one
- * agent's page ('new', or its id). `page.adopted` hears that a roster is loaded; `page.release`
- * lets a level that stayed aside for the reviewers' choice go.
- */
+/** Settings draws the list or a single agent's page. Setup uses the draft for proposals. */
 export function createAvailableSubagentsEditor({
     hostId = 'available-subagents-editor',
     doc = () => (typeof document === 'undefined' ? null : document),
@@ -669,21 +639,18 @@ export function createAvailableSubagentsEditor({
     let hints = [];
     const disposeHints = () => { hints.forEach((hint) => hint.destroy()); hints = []; };
     const state = {
-        loaded: false, destroyed: false, parseError: '', setting: { enabled: true, items: [] }, source: '', diagnostics: [],
+        loaded: false, destroyed: false, draftVersion: 0, parseError: '', setting: { enabled: true, items: [] }, source: '', diagnostics: [],
         dirty: false, saveAttempted: false, baseline: baseline === 'generated' ? 'generated' : 'saved', automatic: false,
         statusError: '', catalogKnown: false, accountsKnown: false, quotaKnown: false, snapshot: null, nativeSessionAccountScope,
         apiModels: [], modelSources: [], sourcesKnown: false, sourceProblem: '', modelCatalogNote: '', processingPreference: '',
         // Sources with a stored key, and every connection for a saved one's label (setSourceContext).
         providers: [], connections: [], providerProfiles: {},
         signature: '', statusDisposer: null, previewSignature: '', previewGeneration: 0,
-        // GET /api/review-pool facts about the SAVED catalog; prices are keyed by
-        // the loaded route so an edited row never shows its old route's price.
+        // GET /api/review-pool prices belong to the saved route and tier.
         reviewPool: null, reviewCosts: new Map(), loadedItems: [], loadedFingerprint: '', allowEmptyReviewPool: false,
         // `${_uiKey}:${kind}` of each open row disclosure: a repaint or a reload re-opens it.
         openDisclosures: new Set(),
-        // Settings: the list's filter, the Reviewer caption of the saved strictness, the agent this
-        // page edits (an unsaved one by `unsavedId`), and the last write's result, which stays
-        // through a repaint.
+        // Settings keeps its filter, agent and last write result through a repaint.
         filter: FILTERS.some(([key]) => key === page?.filter) ? page.filter : 'all', tickCaption: '', entryId: '', unsavedId: '', result: null,
         listProjection: null,
     };
@@ -799,8 +766,6 @@ export function createAvailableSubagentsEditor({
             if (judged && !structural) shown.push(...rowErrs);
             const el = container.querySelector(`[data-subagent-row="${row._uiKey || row.subagent_id}"]`);
             if (!el) return;
-            const processingSummary = el.querySelector('[data-processing-summary]');
-            if (processingSummary) processingSummary.textContent = processingIntentLabel(row.processing_preference, state.processingPreference, { helper: true });
             el.toggleAttribute('data-invalid', judged);
             syncReasoningFacets(el, row, index, state, { markDirty, paint });  // a replacement control gets the same validation wiring
             el.querySelectorAll('[data-subagent-field]').forEach((field) => {
@@ -862,6 +827,7 @@ export function createAvailableSubagentsEditor({
     }
 
     function markDirty({ structural = false } = {}) {
+        state.draftVersion++;
         state.dirty = true;
         // Text and fixed choices hold their draft; status keeps the same nodes.
         state.signature = structural ? '' : availableSubagentsRenderSignature(state);
@@ -877,55 +843,86 @@ export function createAvailableSubagentsEditor({
         _uiKey: mintStableId('actor_row', state.setting.items.map((item) => item._uiKey)),
     });
 
-    // Settings: one write of the roster. A fresh read, the one entry changed, and the same body
-    // again after the last-reviewer question (writeEntry); every write is the checker's
-    // transaction, and `edit` changes what no single entry holds (the roster's own switch, the one
-    // re-check mark, the copies, who reviews), guarded by what else it reads (`dependencies`). A
-    // list never saved is written as shown, without an agent page's unsaved form. The list then
-    // shows what the write left, or found already so, and the page what the server holds. What it
-    // says is told where it was asked (`tell`), else in the list's or the page's own line (`presses`).
-    async function write(id, change, { edit = null, name = '', busy = null, settle = null, tell = null, companions = null, dependencies = [AGENT_COMPUTERS_KEY] } = {}) {
+    // Confirmations repeat the same transaction with the original tier selection and guards.
+    async function write(id, change, { edit = null, name = '', busy = null, settle = null, tell = null, companions = null, fast = null, ordinary = false, dependencies = [AGENT_COMPUTERS_KEY] } = {}) {
         const doc = getDoc(), choosing = Boolean(settle) && listView;
         const held = busy && doc?.activeElement === busy ? focusSnapshot(host(), doc) || busy : null;  // disabling drops its focus
         const press = presses.begin(busy, tell);
-        let outcome, found = null;  // what the read said of a list it found already so; one that is sent is the owner's from then on
+        let outcome, sent, found = null;
         try {
             outcome = await writeEntry(KEY, id, change, { name, ask: page.ctx.ask, companions,
                 list: (value) => (parseAvailableSubagentsSetting(value).error ? null : storedRoster(value)),
                 shown: () => (page.entry ? JSON.parse(state.loadedFingerprint || 'null') : buildAvailableSubagentsSetting(state.setting)),
-                checker: (input) => { found = null; return saveAgentSettings(input, edit ? dependencies : []); },
+                checker: (input) => {
+                    found = null;
+                    if (fast) sent = { row: input.body[KEY].items.find(row => row.subagent_id === id), computer: input.body[AGENT_COMPUTERS_KEY]?.[id] };
+                    return saveAgentSettings({ ...input, fast, ordinary }, edit ? dependencies : []);
+                },
                 edit: edit && ((stored, fresh) => { found = fresh._meta?.available_subagents; return edit(stored, fresh); }) });
-        } catch (error) { if (error !== GONE) throw error; outcome = { state: 'changed_elsewhere' }; }
+        } catch (error) { if (error !== GONE && error !== FAST_CHANGED) throw error; outcome = { state: 'changed_elsewhere' }; }
         finally { press.answered(); }  // from here on a redraw shows it as it is stored
         const accepted = landed(outcome) || outcome.code === 'no_changes';
+        const conflict = (fast || ordinary) && outcome.state === 'changed_elsewhere';
+        const lost = fast && sent && page.entry !== 'new' && outcome.state === 'unknown';
+        if (lost) fast.lost = sent;
+        if (conflict && fast) fast.stale = true;
+        if (accepted) settle?.();
+        if (state.destroyed) return outcome;
         if (!choosing) { state.html = ''; state.listProjection = null; }  // live switches return to their stored values
-        if (accepted) { settle?.(); if (listView) load(outcome.list, rosterFacts(found)); }
+        if (accepted && listView) load(outcome.list, rosterFacts(found));
         // A choice or a list already drawn from its accepted write is free with this answer, before the next read.
         if (choosing || (listView && accepted)) void page.reload();
-        else if (!settle || accepted) await page.reload();  // a failed form Save leaves this exact draft in place
+        else if (!settle || accepted || conflict || lost) await page.reload();
+        if (lost && !fast.lost) outcome.state = 'observed';  // openEntry already reported the confirming read
+        if (conflict || lost) paint();  // keep the warning even if the read failed
         press.free(accepted || outcome.state === 'unknown');  // turned down, it goes back to what is stored, even where that read failed
         if (held && doc.activeElement === doc.body) { if (held === busy) busy.focus?.(); else restoreFocus(host(), held); }
-        press.tell(rosterResult(settle && outcome.state === 'changed_elsewhere'
-            ? { state: 'refused', message: tx('Settings changed elsewhere. Your draft is still here.') } : outcome));
+        if (outcome.state !== 'observed') press.tell(rosterResult(settle && outcome.state === 'changed_elsewhere'
+            ? { state: 'refused', message: tx(fast ? 'Settings changed. Check the connection and choose Fast again.' : 'Settings changed elsewhere. Your draft is still here.') } : outcome));
         return outcome;
     }
 
-    // An agent page's Save: the form goes into its own entry of the list read afresh. A saved
-    // agent keeps the on/off and the marks the server holds (its switches write those); a new one
-    // brings its own.
     async function saveEntry(button) {
         const row = current();
         state.saveAttempted = row._uiAttempted = true;
         if (renderValidation()) return;
-        const [fresh, next] = [!live(row), canonicalRow(row)];
+        const fresh = !live(row), next = canonicalRow(row), version = state.draftVersion;
+        const tier = agentTierEdit(row), { fast, ordinary, settle } = tier;
+        if (fast?.lost) return page.reload();
         const outcome = await write(row.subagent_id, (before) => {
             if (Boolean(before) === fresh) throw GONE;  // removed elsewhere, or its new id was taken: nothing is put back
-            if (before) for (const flag of LIVE_FLAGS) { delete next[flag]; if (before[flag] !== undefined) next[flag] = before[flag]; }
-            return next;
-        }, { busy: button, companions: draftedComputerSettings(row), settle: () => { state.dirty = false; } });
+            return before ? keepLive(next, before, tier, row._uiDrafted) : next;
+        }, { busy: button, fast, ordinary, companions: draftedComputerSettings(row, fast), settle: () => {
+            const form = current(), edited = version !== state.draftVersion, left = DRAFTS.get(page.entry) === row;
+            settle(form);
+            if (!fresh && form) delete form._uiDrafted;
+            if (!fresh && edited) return;
+            if (left) DRAFTS.delete(page.entry);
+            if (fresh) install(form || row, next);
+            if (!edited) state.dirty = false;
+            else if (left) DRAFTS.set(page.entry, row);
+        } });
         if (!fresh || !landed(outcome) || state.destroyed) return;
+        if (state.dirty) return goOn(row.subagent_id, sinceWords(outcome, true, rosterResult(outcome)));
         reveal = row.subagent_id;
         page.ctx.openSettings('agents');
+    }
+
+    // A new agent's Save landed: this page is that agent's from here on, and what was typed since is its unsaved form.
+    function install(form, saved) {
+        form._uiDrafted = ['enabled', 'review_eligible'].filter((key) => form[key] !== saved[key]);
+        page.entry = saved.subagent_id;
+        state.unsavedId = '';
+    }
+
+    // The form goes on under the agent's own address with its place, caret and open parts, as a new MCP server's does. Out
+    // of sight, or while the list with this agent could not be read, it stays where it is.
+    function goOn(id, result) {
+        presses.say(result);
+        if ((page.shown && !page.shown()) || !state.loadedItems.some((item) => item.subagent_id === id)) return void paint();
+        continued = { id, result, open: [...state.openDisclosures].map((key) => key.split(':').at(-1)) };
+        carryPlace(host(), getDoc(), `agents/${id}`, (path) => page.ctx.openSettings(path, { instead: true }));  // drawn before this returns
+        continued = null;
     }
 
     function bindRows(container) {
@@ -942,13 +939,14 @@ export function createAvailableSubagentsEditor({
                 row.recommended_use = String(event.target.value || '');
                 markDirty();
             });
-            // The switch and the Reviewer mark: setup holds each as a draft like every other field
-            // (stored only when it is not the default); in Settings a saved agent's is one write of
-            // that entry, never of a form.
+            // On a saved agent each switch writes just its own flag.
             for (const [field, base] of [['enabled', true], ['review_eligible', false]]) {
                 rowElement.querySelector(`[data-subagent-field="${field}"]`)?.addEventListener('change', (event) => {
                     const on = Boolean(event.target.checked);
-                    if (live(row)) return void write(row.subagent_id, { [field]: on }, { busy: event.target });
+                    if (live(row)) {
+                        if (row._uiDrafted) row._uiDrafted = row._uiDrafted.filter((key) => key !== field);
+                        return void write(row.subagent_id, { [field]: on }, { busy: event.target });
+                    }
                     if (on === base) delete row[field];
                     else row[field] = on;
                     if (field === 'review_eligible' && page) scoped.openContexts(row, false);  // read only if the local seat changed
@@ -969,13 +967,17 @@ export function createAvailableSubagentsEditor({
                     else state.openDisclosures.delete(key);
                 });
             });
+            const routeChanged = () => {
+                moveAgentProcessing(row, state);
+                scoped.read(row);
+                markDirty({ structural: true });
+                paint();
+            };
             rowElement.querySelector('[data-subagent-field="route"]')?.addEventListener('change', (event) => {
                 row.route = changeRouteChoice(row.route, event.target.value);
                 if (row.route.kind !== ROUTE_KIND_AGENT_SESSION) delete row.access;
                 modelPicked(row);  // the owner's pick of a named model retires the pin, a window draft goes
-                scoped.read(row);
-                markDirty({ structural: true });
-                paint();
+                routeChanged();
             });
             rowElement.querySelector('[data-subagent-field="model"]')?.addEventListener('input', (event) => {
                 const contextEdit = editContextModel(row, state, event.target.value);
@@ -983,16 +985,15 @@ export function createAvailableSubagentsEditor({
                 const saved = state.loadedItems.find((item) => item.subagent_id === row.subagent_id);
                 const picked = routeCatalogPick(event, row.route.target_id, undefined, saved?.route.target_id);
                 if (picked === null) return;
-                const previous = encodeRouteChoice(row), showedEngine = agentShowsEngine(row.route);
+                const previous = encodeRouteChoice(row), local = routeModelFields(row.route).local;
                 row.route.target_id = picked ?? routeTargetFromModel(row.route, event.target.value, undefined, row._uiAnchor ??= row.route.target_id);
                 // Its anchor: the route before its first edit, a pick from the list or a route spelled in full; typing never moves it (#3404).
                 if (picked || row.route.target_id === event.target.value.trim()) row._uiAnchor = row.route.target_id;
                 modelPicked(row);  // the owner's pick of a named model retires the pin, a window draft goes
                 const sourceChanged = previous !== encodeRouteChoice(row);
-                if (sourceChanged) { delete row.route.credential_profile_id; scoped.read(row); }
-                const structural = sourceChanged || showedEngine !== agentShowsEngine(row.route);
-                markDirty({ structural });
-                if (structural) paint(); else renderValidation(); // keeps the disclosed id current, caret intact
+                if (sourceChanged) delete row.route.credential_profile_id;
+                if (sourceChanged || local !== routeModelFields(row.route).local) routeChanged();
+                else markDirty();
             });
             rowElement.querySelector('[data-subagent-field="model"]')?.addEventListener('change', () => delete row._uiContextModelEdit);
             rowElement.querySelector('[data-subagent-field="account"]')?.addEventListener('change', (event) => {
@@ -1004,24 +1005,26 @@ export function createAvailableSubagentsEditor({
                 markDirty({ structural: true });
                 paint();
             });
-            bindComputerField(rowElement, row, () => { delete row._uiContextModelEdit; scoped.read(row); markDirty({ structural: true }); paint(); });
-            // Processing, Access and Delivery: a plain choice, stored unless it is the default (inherit; Reads the work itself).
-            for (const field of ['processing_preference', 'access', 'delivery']) {
+            bindComputerField(rowElement, row, () => { delete row._uiContextModelEdit; routeChanged(); }, state.computers);
+            rowElement.querySelector('[data-subagent-field="processing_preference"]')?.addEventListener('change', (event) => {
+                pickAgentProcessing(row, event.target.value, state);
+                markDirty({ structural: true });
+                paint();  // the offered prices, the inactive option and the summary change together
+            });
+            for (const field of ['access', 'delivery']) {
                 rowElement.querySelector(`[data-subagent-field="${field}"]`)?.addEventListener('change', (event) => {
                     const value = String(event.target.value || '');
                     if (value && value !== 'native') row[field] = value;
                     else delete row[field];
                     markDirty();
-                    if (field === 'processing_preference') paint();  // its suggestions' prices follow the tier
                 });
             }
             bindReasoningFacets(rowElement, row, state, { markDirty, paint });
             rowElement.querySelector('[data-subagent-duplicate]')?.addEventListener('click', () => {
                 if (state.setting.items.length >= MAX_AVAILABLE_SUBAGENTS) return;
-                // A copy IS the same engine, so it is born a judged draft: its card names the twin
-                // until one engine field changes. The owner made the copy, so it carries no
-                // factory or migration origin.
+                // A copy has a new id. It has no Fast choice, re-check mark or migration origin.
                 const { minted_from: _origin, rechecks_flags: _recheck, ...source } = withoutLegacyPin(row, canonicalRow(row));
+                if (source.processing_preference === 'fast') delete source.processing_preference;
                 const copy = { ...source, ...mintRowKeys(), _uiAttempted: true };
                 if (page) { seed = copy; page.ctx.openSettings('agents/new'); return; }  // an unsaved agent's own page
                 state.setting.items.splice(state.setting.items.indexOf(row) + 1, 0, copy);
@@ -1083,7 +1086,7 @@ export function createAvailableSubagentsEditor({
             host()?.querySelector(`[data-agents-filter="${state.filter}"]`)?.focus({ preventScroll: true });
         };
         const listProjection = listView ? projectAgentsList(state, {
-            readProblem, diagnostics, pool, errors, atLimit: atLimit(state), said, agentName, unloadedHtml: unloaded,
+            readProblem, diagnostics, pool, errors, atLimit: atLimit(state), said, unloadedHtml: unloaded,
         }) : null;
         const listMarkup = listProjection ? renderAgentsListHtml(listProjection) : '';
         if (listView) {
@@ -1229,22 +1232,40 @@ export function createAvailableSubagentsEditor({
         revealNewRow(row, row?.querySelector?.('[data-subagent-field="recommended_use"], [data-subagent-field="open"], [data-subagent-field="reviews"]'));
     }
 
-    // An agent's page over the list just read: its unsaved form stays (this page's, or the one kept when it was left); a new agent takes keys the list does not hold.
+    // An agent's page over the list just read: its unsaved form stays (this page's, or the one kept when it was left); a new agent takes keys the list does not hold. One whose own id is on the list was added by its Save, even if that answer was late or lost.
     function openEntry(draft) {
         const items = state.setting.items;
         if (page.entry === 'new') {
-            const { subagent_id: _id, _uiKey: _key, ...form } = seed || draft || { recommended_use: '', route: { kind: ROUTE_KIND_API_MODEL, target_id: '' } };
+            const form = seed || draft || { recommended_use: '', route: { kind: ROUTE_KIND_API_MODEL, target_id: '' } };
             seed = null;
-            items.push({ ...form, ...mintRowKeys() });
-            Object.assign(state, { entryId: items.at(-1).subagent_id, unsavedId: items.at(-1).subagent_id, dirty: true });
-            return;
+            const added = form.subagent_id && items.find((item) => item.subagent_id === form.subagent_id);
+            if (!added) {
+                const taken = !form.subagent_id || items.some((item) => item._uiKey === form._uiKey);
+                items.push(taken ? { ...form, ...mintRowKeys() } : form);
+                Object.assign(state, { entryId: items.at(-1).subagent_id, unsavedId: items.at(-1).subagent_id, dirty: true });
+                return;
+            }
+            install(form, added);
+            draft = form;
         }
         state.entryId = page.entry;
         const at = items.findIndex((row) => row.subagent_id === page.entry);
         if (at < 0 || !draft) return;
-        const stored = Object.fromEntries(LIVE_FLAGS.filter((flag) => items[at][flag] !== undefined).map((flag) => [flag, items[at][flag]]));
-        const { enabled: _on, review_eligible: _mark, rechecks_flags: _recheck, ...form } = draft;
-        items[at] = { ...form, ...stored, _uiKey: items[at]._uiKey };
+        const stored = items[at], tier = agentTierEdit(draft), { fast } = tier;
+        const form = keepLive({ ...draft, _uiKey: stored._uiKey }, stored, tier);
+        const sameRow = row => JSON.stringify(canonicalRow(stored)) === JSON.stringify(canonicalRow(row));
+        if (continued?.id === page.entry) {
+            state.result = continued.result;
+            continued.open.forEach((kind) => state.openDisclosures.add(`${stored._uiKey}:${kind}`));
+        }
+        if (fast?.lost && agentFastObserved(fast, stored, state) && sameRow(fast.lost.row)) {
+            delete fast.lost;
+            tier.settle(form);
+            const changed = !sameRow(form) || Boolean(form._uiContextWindow);
+            state.result = sinceWords({ state: 'observed' }, changed);
+            if (!changed) return;
+        }
+        items[at] = form;
         state.dirty = true;
     }
 
@@ -1264,14 +1285,14 @@ export function createAvailableSubagentsEditor({
         const loadedFingerprint = loadedSetting ? JSON.stringify(loadedSetting) : '';
         const keepPool = Boolean(state.html && wasLoaded && state.loaded && loadedFingerprint === state.loadedFingerprint);
         Object.assign(state, {
-            loadedItems: loadedSetting?.items || [], loadedFingerprint,
+            loadedItems: parsed.setting?.items.map((row) => ({ ...row, route: { ...row.route } })) || [], loadedFingerprint,
             reviewPool: keepPool ? state.reviewPool : null,
             reviewCosts: keepPool ? state.reviewCosts : new Map(),
             allowEmptyReviewPool: false, source: String(source || ''), proposed: proposed === true,
             automatic: automatic === true, diagnostics, dirty: false, saveAttempted: false, signature: '',
         });
         if (page) { state.setting.items.forEach((row) => NAMES.set(row.subagent_id, agentName(row, state))); titleByName(page); }
-        if (page?.entry && state.loaded) { openEntry(draft || DRAFTS.get(page.entry)); DRAFTS.delete(page.entry); }  // the form lives in this page now
+        if (page?.entry && state.loaded) { openEntry(draft || DRAFTS.get(page.entry)); if (current()) DRAFTS.delete(page.entry); }  // the form lives in this page now
         paint();
         page?.adopted?.();
         return { loaded: state.loaded, error: state.parseError };
@@ -1411,7 +1432,11 @@ export function createAvailableSubagentsEditor({
             state.processingPreference = '';
             state.tickCaption = reviewerTickCaption(settings?.OUROBOROS_RUNTIME_MODE);
             setSourceContext({ settings, providerProfiles: settings?._meta?.setup_contract?.providerProfiles });
-            if (page) { state.computers = fieldComputers(settings); if (page.entry) readFieldEngines(state, settings, () => paint({ discoveryOnly: true })); }  // the Engine field and what that engine serves: Settings only
+            if (page) {
+                state.computers = fieldComputers(settings);
+                state.fastRead = agentFastRead(settings);
+                if (page.entry) readFieldEngines(state, settings, () => paint({ discoveryOnly: true }));
+            }
             const loaded = load(availableSubagentsLoadValue(settings), {
                 ...rosterFacts(settings?._meta?.available_subagents), proposed: ['', null, undefined].includes(settings?.[KEY]) });
             if (page?.entry && loaded.loaded) scoped.openContexts(current(), false);
@@ -1432,7 +1457,7 @@ export function createAvailableSubagentsEditor({
             const costs = state.reviewPool?.row_costs || {};
             // A saved row the read did not price (it failed, or the pool has an error) is unknown, never free.
             state.reviewCosts = new Map(state.reviewPool ? state.loadedItems.map((row) => [
-                reviewCostKey(row, state.processingPreference), costs[row.subagent_id] || UNKNOWN_COST]) : []);
+                reviewCostKey(row, state), costs[row.subagent_id] || UNKNOWN_COST]) : []);
             paint({ discoveryOnly: true });
         },
         get allowEmptyReviewPool() { return ALLOW_EMPTY_REVIEW_POOL in availableSubagentsSavePayload(state); },
@@ -1441,7 +1466,6 @@ export function createAvailableSubagentsEditor({
         get loaded() { return state.loaded; }, get destroyed() { return state.destroyed; },
         get dirty() { return state.dirty; }, get parseError() { return state.parseError; },
         get unsavedChoice() { return Boolean(reviewers?.changed); },
-        setProcessingPreference(value) { state.processingPreference = String(value || ''); paint({ discoveryOnly: true }); },
         setSourceContext,
     };
 }
@@ -1521,14 +1545,15 @@ function mountAgents(container, { path, view = '', ctx }) {
         fold = fold || (foldRows ? bindSettingRows(foldRows) : null);
         fold?.paint();
     };
-    // Until it has loaded, the page follows every read: one that lands is adopted, the switch says what the others say.
-    const follow = () => { if (editor.loaded) return; if (settingsSnapshot()) adopt(settingsSnapshot()); else paintSwitch(); };
+    // Only a full GET pairs each Fast status with its roster token. A write receipt cannot update both.
+    const follow = () => { if (editor.loaded) return; if (settingsReadSnapshot()) adopt(settingsReadSnapshot()); else paintSwitch(); };
     let reading = null, outdated = null, poolAsk = null;
     const read = async () => {
         let settings;
         // A failed read keeps what the page showed (the next showing reads again); with nothing shown yet it says so.
-        try { settings = await ctx.readSettings(); } catch { if (!editor.loaded) editor.load(undefined); return; }
-        if (editor.destroyed || reading === outdated) return;  // the page was left, or a write landed, while the read was out
+        try { settings = await ctx.readSettings({ acceptedOnly: true }) || settingsReadSnapshot(); }
+        catch { if (!editor.loaded) editor.load(undefined); return; }
+        if (!settings || editor.destroyed || reading === outdated) return;
         adopt(settings);
         editor.refreshCatalogs({ descriptors: Boolean(entry) });
         const ask = poolAsk = {};  // a reply that a newer list (page.adopted) or a later read overtook is dropped

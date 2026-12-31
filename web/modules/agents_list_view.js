@@ -1,25 +1,39 @@
 // Pure projection, markup, and minimal in-place patching for the Settings › Agents list view, with the
 // one choice it holds, who reviews (createReviewersChoice), and the stored roster: what a write goes into
-// (storedRoster), what it says (rosterResult) and what its press holds until it is answered (createRosterPresses).
+// (storedRoster), what it says (rosterResult), what its press holds until it is answered (createRosterPresses) and where the
+// reader stands across a redraw (focusSnapshot).
 // One projection drives both full list markup and discovery-only patching so the cached HTML
 // never claims untouched chrome changed, surviving controls/disclosures keep their elements and
 // focus, filtered rows stay in roster order, and inactive zero-count filter chips stay omitted
 // (Reviewers stays while there are agents: the first one is chosen there).
 
-import { comparisonRow } from './agent_computer_field.js';
+import { agentFastStatus, agentRateRow, comparisonRow } from './agent_computer_field.js';
 import { observeLayout } from './capsule.js';
 import { harnessIdentityMarkup, identityPartsHtml, META_PART_SEPARATOR } from './harness_presentation.js';
-import { fmt } from './i18n.js';
+import { fmt, tx } from './i18n.js';
 import { madeOf } from './i18n_phrases.js';
-import { DEFAULT_API_PROVIDER, connectionParts, routeModelFields } from './route_editor_primitives.js';
+import { DEFAULT_API_PROVIDER, ROUTE_KIND_AGENT_SESSION, connectionParts, isModelContextSelector, routeModelFields, splitSessionTarget, subagentHandle } from './route_editor_primitives.js';
 import { outcomeLine, setButtonBusy } from './settings_controls.js';
-import { isRestoringFocus } from './scroll_fade.js';
+import { isRestoringFocus, restoreFocusWithoutReveal } from './scroll_fade.js';
 import { modelTariffText, rowIdentity, rowStatus } from './subagent_status_primitives.js';
 import { noticesBelow } from './toast.js';
 import { revealNewRow } from './ui_helpers.js';
 import { setResult } from './ui_primitives.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { doorNameHtml, doorSignHtml } from './page_icons.js';
+
+/** An agent's name where rows carry no number: its model in short, then the facets its handle spells (effort, access, pin). */
+export function agentName(row, state = {}) {
+    const target = String(row?.route?.target_id || '').trim();
+    const model = String(routeModelFields(row?.route || {}, state.modelSources).model || '').trim();
+    const { harness, model: named } = splitSessionTarget(target);  // a window is part of the name: `<model>/1m`
+    const window = row?.route?.kind === ROUTE_KIND_AGENT_SESSION && isModelContextSelector(harness, named) ? `/${named.trim().split('/')[1]}` : '';
+    const short = model.slice(model.lastIndexOf('/') + 1) + window || (row?.route?.kind === ROUTE_KIND_AGENT_SESSION ? target : '');
+    if (!short) return 'New agent';
+    const seat = comparisonRow(row, state.computers), fast = agentFastStatus(seat, state);
+    const suffix = fast === 'saved' ? tx('saved') : ['held', 'unbound', 'stale'].includes(fast) ? tx('inactive') : '';
+    return short + subagentHandle(seat, state.processingPreference).slice(target.length) + (suffix ? ` · ${suffix}` : '');
+}
 
 export const FILTERS = [
     ['all', 'All'],
@@ -58,7 +72,7 @@ export function listRate(row, state) {
     if (connectionParts(provider).kind !== DEFAULT_API_PROVIDER
         || !(state.providers || []).some((entry) => entry.id === provider)
         || catalog?.read_state !== 'ok') return '';
-    return modelTariffText(row, catalog, state.processingPreference, { rate: true });
+    return modelTariffText(agentRateRow(row, state), catalog, state.processingPreference, { rate: true });
 }
 
 /**
@@ -201,7 +215,7 @@ function reviewersNow(items, proposed) {
  */
 export function projectAgentsList(state, {
     readProblem = '', diagnostics = [], pool = {}, errors = [], atLimit = false,
-    said = (text) => text, agentName, unloadedHtml = '',
+    said = (text) => text, unloadedHtml = '',
 } = {}) {
     const items = state.setting?.items || [];
     const loaded = Boolean(state.loaded);
@@ -470,6 +484,41 @@ export function rosterResult(outcome) {
     if (outcome?.state === 'changed_elsewhere') return { text: 'The list changed elsewhere. This is how it stands now.', tone: 'warn' };
     const line = outcomeLine({ control: { kind: 'switch' }, writer: 'checker' }, { ...outcome, token: '' });
     return line ? { text: line.note ? fmt('{line}. {message}', { line: { own: line.text }, message: line.note }) : line.text, tone: line.tone, details: line.details } : {};
+}
+
+// The row disclosures whose open state outlives a repaint, by kind.
+const DISCLOSURES = { details: 'data-subagent-details', processing: 'data-processing-details' };
+export const disclosureKind = (node) => Object.keys(DISCLOSURES).find((kind) => node?.hasAttribute?.(DISCLOSURES[kind])) || '';
+
+export function focusSnapshot(host, doc) {
+    const active = doc?.activeElement;
+    if (!active || !host?.contains?.(active)) return null;
+    const row = active.closest?.('[data-subagent-row]');
+    return {
+        rowId: row?.dataset?.subagentRow || '', field: active.matches?.('[data-source-picker]') ? 'route' : active.dataset?.subagentField || '',
+        summary: active.tagName === 'SUMMARY' ? disclosureKind(active.parentElement) : '',
+        action: ['data-subagent-remove', 'data-subagent-duplicate', 'data-editor-discard', 'data-editor-save'].find(key => active.hasAttribute?.(key)),
+        start: typeof active.selectionStart === 'number' ? active.selectionStart : null, end: typeof active.selectionEnd === 'number' ? active.selectionEnd : null,
+    };
+}
+
+export function restoreFocus(host, saved) {
+    const row = saved.rowId ? host.querySelector?.(`[data-subagent-row="${saved.rowId}"]`) : host;  // a control of the list itself stands in no row
+    let field = saved.field ? row?.querySelector?.(`[data-subagent-field="${saved.field}"]`)
+        : saved.summary ? row?.querySelector?.(`[${DISCLOSURES[saved.summary]}] > summary`) : saved.action && row?.querySelector?.(`[${saved.action}]`);
+    if (saved.action === 'data-editor-discard' && field?.hidden) field = row.querySelector('[data-editor-save]');
+    if (field?.focus) restoreFocusWithoutReveal(field);
+    if (saved.start !== null && field?.setSelectionRange) field.setSelectionRange(saved.start, saved.end);
+}
+
+/** A form that goes on under another address (`go` opens its page and draws it at once) keeps its scroll, its field and its caret. */
+export function carryPlace(host, doc, path, go) {
+    const held = focusSnapshot(host, doc), top = host?.closest?.('.settings-page')?.scrollTop;
+    go(path);
+    const opened = doc?.querySelector?.(`[data-settings-page="${path}"]`);
+    if (!opened) return;
+    opened.scrollTop = top || 0;
+    if (held) restoreFocus(opened, { ...held, rowId: '' });
 }
 
 // A switch stands on one side in both of its forms, the one seen and the one read aloud.

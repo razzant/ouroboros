@@ -322,6 +322,7 @@ function mountList(container, { ctx = {} }) {
     const otherRows = new Map();  // each row keeps its field, caret and result while the skills list arrives
     let reveal = '';
     let gone = false;
+    const lifetime = new AbortController();
     // Each head keeps its nodes by its provider or key (kept_rows.js), so a read, a program the inventory adds or a
     // neighbour's new words never take the head a reader is on or pressing (#3345). A control drawn anew in its own
     // head (an Install that became Install & connect) takes the focus back, without scrolling to it; one no longer
@@ -572,7 +573,9 @@ function mountList(container, { ctx = {} }) {
         const checked = input.checked;
         switching.set(id, checked);
         paintKeySwitch(input, checked, true);
-        const outcome = await setKeyEnabled({ kind, name }, checked, { ask: ctx.ask, revision });
+        const outcome = await setKeyEnabled({ kind, name }, checked, {
+            ask: ctx.ask, revision, recovery: { current: () => !gone && onScreen(), signal: lifetime.signal },
+        });
         switching.delete(id);
         if (gone) return;
         const keys = apiConnections(settings || {});
@@ -651,6 +654,7 @@ function mountList(container, { ctx = {} }) {
     const unsaved = () => [...otherRows.values()].some(({ secrets }) => secrets.unsaved());
     return { unsaved, unmount() {
         gone = true;
+        lifetime.abort();
         if (list === mine) list = null;
         offStore();
         stopFollowing();

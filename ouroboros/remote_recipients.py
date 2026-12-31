@@ -639,12 +639,12 @@ def _checker_route(settings: Mapping[str, Any]) -> tuple:
     return safety_configuration(dict(settings))[:3]
 
 
-def _keep_checker(prepared: Dict[str, Any], before: Mapping[str, Any], removed: set) -> bool:
-    """Safety's own slot set to the checker it has now, with the options it reads now; False when that would not
-    leave its resolved route exactly as it lands. Beside a kept old tier (``model_slots.retained_processing_pair``) no
-    role map is written: the pinned checker reads its tier as the document does, or it is not kept."""
-    from ouroboros.model_slots import (MODEL_PROCESSING_PREFERENCES_KEY, local_lane_label, normalize_model_role_options,
-                                       retained_processing_pair)
+def _keep_checker(prepared: dict, before: dict, removed: set, *, stored: Mapping) -> bool:
+    """Pin the checker and its options only if they still resolve as before. A retained common tier
+    fills gaps without authoring a row. Only a separate Fast entry needs a slot for its payer proof."""
+    from ouroboros.model_slots import (MODEL_PROCESSING_PREFERENCES_KEY, fast_roles, launch_fast_roles,
+                                       local_lane_label, normalize_model_role_options, retained_processing_pair)
+    from ouroboros.safety_config import _fast_row
     from ouroboros.settings_launch_inputs import has_role_map_layer, without_unset, write_role_map_edits
 
     try:
@@ -655,20 +655,20 @@ def _keep_checker(prepared: Dict[str, Any], before: Mapping[str, Any], removed: 
         effective = _effective(without_unset(prepared, removed))  # a launch entry stays inherited if it serves the pinned route
         for key, value in zip(_PIN_KEYS[1:], values):
             if kept and key == MODEL_PROCESSING_PREFERENCES_KEY:
+                if (value == "fast" and _fast_row(before) in (fast_roles(stored) | launch_fast_roles(stored))
+                        and "safety" not in launch_fast_roles(prepared)):
+                    write_role_map_edits(prepared, prepared, {key: {"safety": value}})
                 continue
-            if key not in prepared or has_role_map_layer(prepared, key):
-                current = normalize_model_role_options(key, effective.get(key))[0]
-                empty = 0 if type(value) is int else ""
-                if current.get("safety", empty) != value:
-                    write_role_map_edits(prepared, prepared, {key: {"safety": value or empty}})
-                continue
-            options = dict(normalize_model_role_options(key, prepared.get(key, before.get(key)))[0])
-            if options.get("safety") == value or (not value and "safety" not in options):
+            layered = key not in prepared or has_role_map_layer(prepared, key)
+            options = normalize_model_role_options(key, (effective if layered else prepared).get(key))[0]
+            empty = 0 if type(value) is int else ""
+            if options.get("safety", empty) == value:
                 continue  # Safety's own entry already says it: nothing more is written
-            options.pop("safety", None)
-            if value:
-                options["safety"] = value
-            prepared[key] = normalize_model_role_options(key, options)[1]
+            if layered or value:
+                write_role_map_edits(prepared, prepared, {key: {"safety": value}})
+            else:  # Only a whole map can express Auto by omission.
+                options.pop("safety", None)
+                prepared[key] = normalize_model_role_options(key, options)[1]
         return _checker_route(_effective(without_unset(prepared, removed))) == previous
     except ValueError:
         log.warning("Safety's checker could not be kept as it is", exc_info=True)
@@ -727,7 +727,9 @@ def _clear_rebound_options(prepared: Dict[str, Any], before: Mapping[str, Any], 
             if key not in prepared or has_role_map_layer(prepared, key):
                 write_role_map_edits(prepared, prepared, {key: edits})
             else:
-                kept = {role: value for role, value in new.items() if role not in edits}
+                # The effective map can contain a deployment's checker in place of the profile's own.
+                saved = normalize_model_role_options(key, prepared[key])[0]
+                kept = {role: value for role, value in saved.items() if role not in edits}
                 if "fallback" in edits:
                     kept["fallback"] = edits["fallback"]
                 prepared[key] = normalize_model_role_options(key, kept)[1]
@@ -738,6 +740,75 @@ def _clear_rebound_options(prepared: Dict[str, Any], before: Mapping[str, Any], 
             + (" Keeping the current Safety checker also keeps its options." if "safety" in cleared else ""))
 
 
+def _clear_carried_fast(prepared: dict, stored: Mapping | None, removed: set, explicit: Mapping[str, str]) -> None:
+    """A role moving to another payer drops Fast. Replacing a key or engine behind an unchanged
+    route invalidates its proof in carried_role_fast, leaving the declared tier under owner control."""
+    from ouroboros.model_slots import (MODEL_PROCESSING_PREFERENCES_KEY as key, _configured_option_route,
+                                       normalize_model_role_options)
+    from ouroboros.provider_connections import _saved_fields
+    from ouroboros.provider_models import PROVIDER_KINDS, parse_model_route, same_payment_source
+    from ouroboros.safety_config import SAFETY_RECHECK_MODEL_KEY as checker, SAFETY_RECHECK_PROCESSING_KEY as second
+    from ouroboros.settings_integrity import settings_read_environ, skill_environ
+    from ouroboros.settings_launch_inputs import has_role_map_layer, without_unset, write_role_map_edits
+
+    document, launch = stored or {}, skill_environ()
+    if not any(document.get(k) or launch.get(k) for k in (key, second)):
+        return
+    with settings_read_environ(launch):
+        before = _effective(document, present=stored is not None)
+        after = _effective(without_unset(prepared, removed))
+
+    def reset(start, end, saved):
+        if saved and start == end:
+            return None
+        if start != end and not same_payment_source(start, end):
+            return ""
+        route = parse_model_route(end[0], use_local=end[1])
+        if route.kind == "claudexor" and route.connection:
+            from ouroboros.remote_placement import processing_recipient
+
+            changed = processing_recipient(route.connection, before) != processing_recipient(route.connection, after)
+        else:
+            changed = route.valid and route.kind in PROVIDER_KINDS and _saved_fields(before, route) != _saved_fields(after, route)
+        if changed:
+            # A launch-only tier would otherwise automatically authorize the replacement key.
+            return "fast" if start == end else ""
+        return None
+
+    if second not in removed and not explicit.get(second) and before.get(second) == after.get(second) == "fast":
+        if (tier := reset((before.get(checker), None), (after.get(checker), None), second in document)) is not None:
+            prepared[second] = tier
+    if key in removed or explicit.get(key) == "":
+        return
+    # The old global tier's projected fill is not an authored row.
+    old = saved_roles = normalize_model_role_options(key, document.get(key))[0]
+    if key not in document or has_role_map_layer(document, key):
+        old = normalize_model_role_options(key, launch.get(key))[0] | old
+    new = normalize_model_role_options(key, after.get(key))[0]
+    edits = {}
+    for role, value in old.items():
+        if explicit.get(key) == role:
+            continue
+        if role == "fallback":
+            kept = list(new.get(role, []))
+            positions = [i for i, tier in enumerate(value) if tier == "fast" and kept[i:i + 1] == [tier]]
+            starts, ends = ([_configured_option_route(f"fallback:{i}", view) for i in positions]
+                            for view in (before, after))
+            # A permutation of Fast rows keeps each row's choice, even if their tier array didn't change.
+            if sorted(starts) == sorted(ends):
+                starts = ends
+            for i, start, end in zip(positions, starts, ends):
+                if (tier := reset(start, end, role in saved_roles)) is not None:
+                    kept[i] = tier
+                    edits[role] = kept
+        elif value == new.get(role) == "fast":
+            start, end = (_configured_option_route(role, view) for view in (before, after))
+            if (tier := reset(start, end, role in saved_roles)) is not None:
+                edits[role] = tier
+    if edits:
+        write_role_map_edits(prepared, prepared, {key: edits})
+
+
 def judge_settings_write(stored: Optional[Mapping[str, Any]], prepared: Dict[str, Any], *,
                          authority: bool = False, unset: Iterable[str] = (),
                          explicit_options: Optional[Mapping[str, str]] = None) -> None:
@@ -746,10 +817,14 @@ def judge_settings_write(stored: Optional[Mapping[str, Any]], prepared: Dict[str
     Safety's checker. Refuses or previews before anything is saved, else writes the record: the grants still standing
     and those the owner's answer confirmed."""
     from ouroboros.model_slots import retained_processing_pair
+    from ouroboros.remote_placement import carry_agent_fast
     from ouroboros.settings_launch_inputs import without_unset
 
     document, removed = (dict(stored) if isinstance(stored, Mapping) else {}), {*unset, SCOPES_KEY}
+    carry_agent_fast(prepared, document, removed)
     main_chat_only = _MAIN_CHAT_CHOICE.get()
+    if not main_chat_only:
+        _clear_carried_fast(prepared, stored, removed, explicit_options or {})
     local_only = not main_chat_only and not _ANSWER.get() and not _may_reach_a_server(document, prepared)
     if local_only:
         from ouroboros.model_slots import MODEL_ROLE_SETTINGS
@@ -780,7 +855,7 @@ def judge_settings_write(stored: Optional[Mapping[str, Any]], prepared: Dict[str
         checker = view.get("checker", {})
         if checker.get("keep") and retained_processing_pair(prepared):
             kept_checker = dict(prepared)
-            if not _keep_checker(kept_checker, before, removed):
+            if not _keep_checker(kept_checker, before, removed, stored=document):
                 checker.update(keep=False, keep_reason=(
                     "Keeping this checker would change how it runs. Choose Safety's model and processing tier in "
                     "Settings › Models first, or send its checks with this change if offered."))
@@ -801,7 +876,7 @@ def judge_settings_write(stored: Optional[Mapping[str, Any]], prepared: Dict[str
         if choice == "keep":
             if kept_checker is not None:
                 prepared.update(kept_checker)
-            elif not _keep_checker(prepared, before, removed):
+            elif not _keep_checker(prepared, before, removed, stored=document):
                 raise RecipientsUnconfirmed(view, "Safety's checker cannot be kept exactly as it is (its model, place "
                                                   "and options). Nothing was saved.")
             confirmed = [grant for grant in confirmed if grant["scope"] != "safety"]

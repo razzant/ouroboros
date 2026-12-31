@@ -364,14 +364,21 @@ def test_preparation_captures_the_current_tree_when_it_runs_not_when_requested(e
 
 def test_a_parent_sees_what_its_writer_waits_for_and_what_its_copy_took(env):
     """A requested writer says in its parent's wait whether its own folder waits, is being copied or is ready, and since
-    when; a child without a folder of its own says none of it. The admitted child keeps how long its copy took."""
+    when; a child without a folder of its own says none of it. The admitted child keeps how long its copy took, and
+    tells which files Git does not track went into the project's store with it (#6854)."""
     from ouroboros.tools.control import _wait_for_task
+    from ouroboros.tools.control_task_results import _subtask_outcome_summary
+    from ouroboros.workspace_copies import untracked_facts
+
+    def projection(tid):
+        text = _wait_for_task(SimpleNamespace(drive_root=env.data), tid, timeout_sec=0)
+        return json.loads(text.partition("[CHILD_PROJECTION]")[2].partition("[/CHILD_PROJECTION]")[0])
 
     def seen(tid):
-        text = _wait_for_task(SimpleNamespace(drive_root=env.data), tid, timeout_sec=0)
-        found = json.loads(text.partition("[CHILD_PROJECTION]")[2].partition("[/CHILD_PROJECTION]")[0])
-        return found["execution_observation"]
+        return projection(tid)["execution_observation"]
 
+    size = 6 * 1024 * 1024
+    (env.source / "clip.mov").write_bytes(b"\0" * size)
     env.gen._width[prep.COPY_LANE] = 1  # one copy at a time: the next order waits its turn
     with env.copy_blocked():
         assert env.dispatch_returns(env.request("first", root="r1"))
@@ -396,6 +403,10 @@ def test_a_parent_sees_what_its_writer_waits_for_and_what_its_copy_took(env):
     row, [record] = env.row("first"), [entry for entry in trees.list_worktrees() if entry["task_id"] == "first"]
     assert row["status"] == STATUS_SCHEDULED and own_folder_wait(row) == {}
     assert row["workspace_copy"]["provisioning_sec"] == record["provisioning_sec"] > 0
+    assert record["untracked_files"] == {"count": 1, "bytes": size, "largest": [{"path": "clip.mov", "bytes": size}]}
+    told = untracked_facts(record["untracked_files"])  # the full handoff says the same
+    assert projection("first")["own_copy"] == json.loads(_subtask_outcome_summary(row))["own_copy"] == told
+    assert "own_copy" not in projection("existing")
 
 
 def test_head_moved_while_queued_keeps_the_typed_base_refusal(env):

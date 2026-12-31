@@ -42,7 +42,6 @@ IS_LINUX = sys.platform.startswith("linux")
 
 PATH_SEP = ";" if IS_WINDOWS else ":"
 SHUTDOWN_SIGNALS = (signal.SIGINT, signal.SIGTERM)
-_SUBPROCESS_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if IS_WINDOWS else 0
 WINDOWS_CREATE_SUSPENDED = getattr(subprocess, "CREATE_SUSPENDED", 0x4)
 _PATH_BOOTSTRAPPED = False
 
@@ -330,10 +329,12 @@ def acquire_exclusive_file_lock(
     recover_released: bool = False,
     refuse_name_tier_errnos: frozenset = frozenset(),
     writable_stale_probe: bool = False,
+    confirm_contention: bool = False,
     outcome: Optional[dict] = None,
 ) -> Optional[int]:
     """Both options recover completed, released kernel holds. Otherwise recover_released keeps age expiry
-    and owner_aware_stale protects a stamped PID until proven gone. No recorded outcome means unknown."""
+    and owner_aware_stale protects a stamped PID until proven gone. No recorded outcome means unknown.
+    confirm_contention spaces the four Windows zero-time probes so a pending deletion can finish."""
     def report(reason, error=None):
         if outcome is not None:
             outcome.update(reason=reason, errno=getattr(error, "errno", None))
@@ -425,25 +426,29 @@ def acquire_exclusive_file_lock(
                             lock_path.unlink()
                             continue  # only our own eviction outlives the deadline
             except Exception as exc:
-                # Windows refuses opens while the name is delete-pending or a DELETE handle
-                # is not shared by CPython's open. That, like a vanished name, is contention.
+                # A Windows delete can deny opens. A caller retrying only known holds needs a sharing violation
+                # or a fresh create after that denial; ordinary callers keep polling through delete-pending.
                 name_gone = isinstance(exc, FileNotFoundError) and (evicting or probe is None)  # not inside the probe
                 deleting = probe is None and IS_WINDOWS and isinstance(exc, PermissionError)
                 winerror = getattr(exc, "winerror", None) if evicting else None  # the deletion's; 32: open elsewhere
                 permission_refused = permission_refused and name_gone and not evicting  # else the failure answers
-                if deleting or winerror == 32 or (name_gone and not permission_refused):
+                if deleting and confirm_contention and getattr(exc, "winerror", None) not in (32, 33):
+                    permission_refused = True
+                    report("permission", exc)
+                elif deleting or winerror == 32 or (name_gone and not permission_refused):
                     report("contention", exc)
                 elif not (IS_WINDOWS and permission_refused):  # there the create's own refusal stands
                     report("permission" if isinstance(exc, PermissionError) else "unknown", exc)
                     log.debug("Failed to inspect/remove stale lock %s", lock_path, exc_info=True)
             if (permission_refused or winerror == 5) and repeats:  # a deletion or a denial: only a new create tells
                 repeats -= 1
+                if confirm_contention:
+                    time.sleep(0.02)  # leave a scheduler tick for the last handle to close, at most 80 ms in all
                 continue
         except Exception as exc:
             log.warning("Failed to acquire lock at %s", lock_path, exc_info=True)
             return report("unknown", exc)
-        remaining = deadline - time.monotonic()
-        if remaining > 0:
+        if (remaining := deadline - time.monotonic()) > 0:
             time.sleep(min(poll_sec, remaining))
         if not time.monotonic() < deadline:  # contention polls only inside the deadline
             return None
@@ -573,10 +578,7 @@ def _broadcast_windows_environment_change() -> None:
 
 
 def _hidden_run(command: list[str], **kwargs):
-    if _SUBPROCESS_NO_WINDOW:
-        kwargs = dict(kwargs)
-        kwargs["creationflags"] = kwargs.get("creationflags", 0) | _SUBPROCESS_NO_WINDOW
-    return subprocess.run(command, **kwargs)
+    return subprocess.run(command, **merge_hidden_kwargs(kwargs))
 
 
 # PID file locking.
@@ -1316,16 +1318,14 @@ def install_shutdown_signal_handlers(handler) -> None:
 
 def subprocess_hidden_kwargs() -> dict:
     """Return kwargs to suppress Windows console windows."""
-    if IS_WINDOWS:
-        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
-    return {}
+    return merge_hidden_kwargs({})
 
 
 def merge_hidden_kwargs(kwargs: dict) -> dict:
     """Merge Windows hidden-window flags without dropping caller flags."""
     result = dict(kwargs)
-    if hidden := subprocess_hidden_kwargs():
-        result["creationflags"] = result.get("creationflags", 0) | hidden.get("creationflags", 0)
+    if IS_WINDOWS:
+        result["creationflags"] = result.get("creationflags", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     return result
 
 

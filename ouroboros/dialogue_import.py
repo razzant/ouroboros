@@ -55,6 +55,7 @@ from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Tu
 
 from ouroboros import dialogue_store as ds
 from ouroboros import room_messages, store, store_journal
+from ouroboros.installation_stop import confirm_absent
 from ouroboros.store import StoreBusy
 from ouroboros.utils import jsonl_append_lock_path, utc_now_iso
 
@@ -247,38 +248,50 @@ def _archive_seen(root: pathlib.Path) -> Tuple[List[int], Dict[str, List[Any]]]:
     return stamp, _archive_tails(root)
 
 
-def _archive_tails(root: pathlib.Path) -> Dict[str, List[Any]]:
+def _archive_tails(root: pathlib.Path, *, only_stream: Optional[str] = None) -> Dict[str, List[Any]]:
     """Each stream's archive segment count and newest name: one directory listing, no stat."""
-    tails: Dict[str, List[Any]] = {stream: [0, ""] for stream in ds.STREAMS}
+    tails: Dict[str, List[Any]] = {name: [0, ""] for name in ds.STREAMS if only_stream is None or name == only_stream}
     try:
         with os.scandir(root / "archive") as entries:
             for entry in entries:
-                for stream in ds.STREAMS:
+                for stream in tails:
                     if entry.name.startswith(f"{stream}_") and entry.name.endswith(".jsonl"):
                         tails[stream][0] += 1
                         tails[stream][1] = max(tails[stream][1], entry.name)
     except FileNotFoundError:
-        pass
+        if only_stream is not None:
+            raise  # the proof reader just saw this directory
     return tails
 
 
-def legacy_replan_owed(root: pathlib.Path, *, remember_stamp: bool = False) -> bool:
+def legacy_replan_owed(root: Any, *, remember_stamp: bool = False, only_stream: Optional[str] = None) -> bool:
     """After the first cutover a boot plans the chains again only when another body wrote them:
     a non-empty live file (a store-unaware body appended) or archive segments the last plan did
     not see (one rotated them). The archive is listed only after its directory's stamp moved since
     the plan or the last check (one stat against one meta row, whatever the archive holds); a move
     that brought no segment lets cutover remember the stamp; proof readers never write. A frozen segment
-    that changed size is found by the import."""
-    for stream in ds.STREAMS:
+    that changed size is found by the import. A single-stream proof checks missing paths strictly
+    and can never advance the shared stamp, since another stream may have changed."""
+    root = pathlib.Path(root)
+    for stream in (ds.STREAMS if only_stream is None else (only_stream,)):
+        source = root / ds.LIVE_REL[stream]
         try:
-            if (root / ds.LIVE_REL[stream]).stat().st_size:
+            if source.stat().st_size:
                 return True
         except FileNotFoundError:
-            continue
-    with ds.transaction(root, write=False) as conn:
+            if only_stream is not None:
+                confirm_absent(source)
+    with ds.transaction(root, write=False, existing_only=only_stream is not None) as conn:
         recorded_stamp, recorded_tails = ds._meta(conn, "archive_stamp"), ds._meta(conn, "archive_tails")
-    if recorded_stamp is not None and _archive_stamp(root) == recorded_stamp:
+    stamp = _archive_stamp(root)
+    if only_stream is not None and not stamp:
+        confirm_absent(root / "archive")
         return False
+    if stamp == recorded_stamp:
+        return False
+    if only_stream is not None:
+        tail = _archive_tails(root, only_stream=only_stream)[only_stream]
+        return bool(tail[0]) and tail != (recorded_tails or {}).get(only_stream)
     stamp, tails = _archive_seen(root)  # the stamp again, right before the listing it vouches for
     if tails != recorded_tails:
         return True
@@ -469,7 +482,7 @@ def import_segment(root: Any, stream: str, name: str) -> Dict[str, Any]:
     when this segment completes the archive. A segment already imported (by this process or
     another) is left alone; one whose size is not the ledger's is recorded ``mismatch`` and
     skipped."""
-    from ouroboros.room_appearances import write_facts
+    from ouroboros.room_appearances import import_speakers, write_facts
 
     root = pathlib.Path(root)
     with ds.transaction(root, write=False) as conn:
@@ -528,13 +541,22 @@ def import_segment(root: Any, stream: str, name: str) -> Dict[str, Any]:
     if stream == "chat":
         from ouroboros.projects_registry import RoomResolver
 
+        rooms = RoomResolver(root, strict=True)
         try:
-            messages = room_messages.classified((line.row for line, *_ in parsed), RoomResolver(root, strict=True))
+            messages = room_messages.classified((line.row for line, *_ in parsed), rooms)
         except store.StoreError:
             # The task-store bootstrap itself can import dialogue (upgrade receipts). It cannot
             # answer lineage yet; preserve the import and leave its message coverage to maintenance.
             messages = []
             log.debug("Imported message lineage left to maintenance", exc_info=True)
+        # Batch the reads the two write_facts passes need. A miss here leaves write_facts
+        # to decide per row, never discarding the dates we already know for ordinary messages.
+        if speakers := import_speakers(line.row for line, *_ in parsed):
+            try:
+                if not rooms.warm(speakers):
+                    log.debug("Imported appearance lineage unavailable for the segment")
+            except store.StoreError:
+                log.debug("Imported appearance lineage left to individual reads", exc_info=True)
         for row in messages:
             dated.extend((chat, str(row.get("ts") or "")) for chat in (ds.facts(row)["chat_id"], *write_facts(root, row)[1]))
     # Imported rows are derived as they land (``room_appearances.import_keys``): the mark may then pass them.

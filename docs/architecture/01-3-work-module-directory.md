@@ -133,7 +133,7 @@ deployment_extensions.py — an administrator's required and trusted extensions 
 **Projects, chats, task records and work folders.** `ouroboros/projects_registry.py` is the way in for Projects. Task facts lie in `state/current.sqlite` (`ouroboros/store.py`, written by `task_results.py`), chats in `state/dialog.sqlite` (`dialogue_store.py`).
 
 ```
-projects_registry.py, project_registry_recovery.py, project_registry_layout.py, project_closure.py, project_pages.py — saved Projects and rooms, paged reads (§6.15)
+projects_registry.py, project_registry_recovery.py, project_registry_layout.py, project_closure.py, project_pages.py, project_routing_reads.py — Projects, pages and routing hints (§6.15)
 project_admission.py, project_lease.py, project_placement.py, project_naming.py — starts, writer order, moves and names (§6.15)
 project_folder.py, project_sources.py, project_volume.py — attach, clone or change a working folder (§3.1)
 project_folders.py — find rooms by folder (§6.15)
@@ -145,7 +145,8 @@ chat_annotations.py, routing_wait.py, promotion_intent.py — receipts of where 
 owner_words.py, owner_citation.py, unanswered_owner_mail.py — my human's words: carried on, proved, or left unanswered (§10 invariant 26)
 work_sources.py — what of a work a model router may read (§13)
 store.py, store_access.py, store_connections.py, store_capture.py, store_journal.py, store_checkpoint.py, store_timing.py — SQLite connections, journals and locks (USAGE_STORE)
-store_import.py, store_empty.py, store_hot_facts.py, store_task_cards.py, store_bindings.py, maintenance_jobs.py — import and tables of the current store (PERSISTENCE)
+store_import.py, store_empty.py, store_hot_facts.py, store_task_cards.py, maintenance_jobs.py — current store (PERSISTENCE)
+store_bindings.py, store_binding_rows.py, binding_keys.py, store_binding_index.py — Project placement and opening lookup (§6.15, PERSISTENCE)
 install_identity.py — name the installation; who may change stored folders (PERSISTENCE)
 task_results.py, task_store.py, task_reads.py, task_result_schema.py, task_status.py — task records and a task's real status (§6.1)
 outcome_ending.py, tool_error_words.py, terminal_time.py, pause_notices.py — how and when a work ended or paused, in plain words (§3.1, §5.1)

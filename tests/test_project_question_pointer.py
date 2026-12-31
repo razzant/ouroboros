@@ -13,6 +13,7 @@ from ouroboros.owner_quiz import quiz_states, record_asked, record_answered, rec
 from ouroboros.owner_wait import set_owner_wait
 from ouroboros.projects_registry import create_project
 from ouroboros.task_results import write_task_result, STATUS_RUNNING
+from tests._queue_state import gateway  # noqa: F401
 from tests.test_quiz_answer import _tool_ctx, _escalate, _decision_app, _post
 
 
@@ -83,6 +84,64 @@ def test_real_escalation_bridge_history_detail_and_answer(tmp_path, monkeypatch)
     assert main[0]["quiz_state"] == "answered" and main[0]["text"] == "You answered in Question Project"
     assert reconcile_terminal(tmp_path, "task-1") == []
     assert quiz_states(tmp_path, "task-1")[qid]["option_details"][1] == "Multiple writers over network"
+
+
+def test_history_opens_only_a_matching_legacy_block_without_state(gateway):  # noqa: F811
+    root = gateway.root
+    project = create_project(root, "survey", name="Survey")
+    room = project["chat_id"]
+    legacy = {"quiz_id": "old", "question": "Which route?", "options": ["River", "Weir"],
+              "publication_chat_id": room, "publication_evidence": "history"}
+    blocks = {"old": legacy, "mismatch": legacy}
+    for i, state in enumerate((None, False, 0, "", [], {}, "waiting")):
+        qid = f"bad-{i}"
+        blocks[qid] = {**legacy, "quiz_id": qid, "state": state}
+    write_task_result(root, "asker", STATUS_RUNNING, project_id=project["id"], chat_id=room, owner_quiz=blocks)
+    for i, qid in enumerate([*blocks, "lost"]):
+        ds.append(root, "chat", {"type": "quiz", "direction": "out", "chat_id": room, "task_id": "asker",
+                                "ts": f"2026-09-09T00:00:{i:02d}Z", "text": legacy["question"],
+                                "quiz": {"quiz_id": qid, "state": "open", "options": legacy["options"]}})
+
+    detail = gateway.client.get("/api/tasks/asker?quiz_id=old").json()["owner_quiz"]["old"]
+    history = json.loads(_assemble_history_response(root, 1, 20, 0))["messages"]
+    pointers = {row["quiz_id"]: row for row in history if row["system_type"] == "project_question_pointer"}
+    assert set(pointers) == {*blocks, "lost"}
+    old = pointers.pop("old")
+    assert old["quiz_state"] == detail["state"] == "open" and "source_status" not in old
+    assert old["text"] == "Unanswered in Survey"
+    for row in pointers.values():
+        assert row["quiz_state"] == "unknown" and row["source_status"] == "unavailable"
+        assert row["text"] == "Status unavailable in Survey" and row["options"] == legacy["options"]
+    assert "state" not in quiz_states(root, "asker")["old"]
+
+
+@pytest.mark.parametrize("kind, source, outcome", [
+    ("quiz_answer", "owner_quiz_answer", {"answered_index": 0}),
+    ("quiz_closed", "owner_question_close", {"closed_reason": "Plans changed"}),
+])
+def test_archived_decision_without_state_cannot_reopen_a_project_question(tmp_path, kind, source, outcome):
+    from ouroboros.gateway.history_contracts import ChatHistoryResponse
+    from ouroboros.gateway.schema import validate_ingress
+
+    room = create_project(tmp_path, "survey", name="Survey")["chat_id"]
+    published = {"quiz_id": "q", "state": "open", "options": [{"label": "River"}, {"label": "Weir"}]}
+    ds.append(tmp_path, "chat", {"type": "quiz", "direction": "out", "chat_id": room, "task_id": "asker",
+                                 "ts": "2026-09-09T00:00:00Z", "text": "Which route?", "quiz": published})
+    ds.append(tmp_path, "chat", {"type": kind, "direction": "system", "source": source, "chat_id": room,
+                                 "ts": "2026-09-09T00:00:01Z", "task_id": "asker", "client_message_id": f"{kind}:asker:q",
+                                 "quiz": {"quiz_id": "q", **outcome}})
+
+    main = json.loads(_assemble_history_response(tmp_path, 1, 10, 0))
+    [pointer] = [row for row in main["messages"] if row["system_type"] == "project_question_pointer"]
+    assert pointer["quiz_state"] == "unknown" and pointer["source_status"] == "unavailable"
+    assert pointer["text"] == "Status unavailable in Survey" and outcome.keys().isdisjoint(pointer)
+    # The native card keeps the published ask without attesting its state or importing an unreadable outcome.
+    native = json.loads(_assemble_history_response(tmp_path, room, 10, 0))
+    [card] = [row["quiz"] for row in native["messages"] if row.get("msg_type") == "quiz"]
+    assert card == published
+    for page in (main, native):
+        assert not validate_ingress(page, ChatHistoryResponse)
+        assert not any(row["system_type"] == kind for row in page["messages"]), "no invalid replay frame"
 
 
 def test_pointer_quota_and_dedup(tmp_path):
@@ -425,15 +484,19 @@ def test_readable_question_detail_carries_no_unavailable_flag(tmp_path, monkeypa
 def test_census_wait_facts_survive_optional_project_detail_and_resume(
     tmp_path, monkeypatch, project_bound, registry_unavailable,
 ):
-    from ouroboros import projects_registry
+    from ouroboros import project_admission
 
     project = create_project(tmp_path, "wait-room", name="Wait room") if project_bound else {}
     gs = _census_row_with_quiz_wait(
         tmp_path, monkeypatch, project_id=project.get("id", ""), chat_id=project.get("chat_id", 1),
     )
     if registry_unavailable:
-        monkeypatch.setattr(projects_registry, "list_reserved_projects",
-                            lambda *_: (_ for _ in ()).throw(OSError("registry unreadable")))
+        snapshot = project_admission._registry_snapshot
+        monkeypatch.setattr(
+            project_admission, "_registry_snapshot",
+            lambda *args, **kwargs: (_ for _ in ()).throw(OSError("registry unreadable"))
+            if kwargs.get("require_known_absence") else snapshot(*args, **kwargs),
+        )
     waiting = gs._chat_activities_snapshot_safe(tmp_path, direct_turns=[])[0]
     assert waiting["owner_wait"] == {"quiz_id": "q1", "owner_wait_state": "waiting", "quiz_state": "open"}
     assert bool(waiting.get("required_question_unavailable")) is (registry_unavailable or not project_bound)

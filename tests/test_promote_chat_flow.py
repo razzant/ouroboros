@@ -3034,7 +3034,7 @@ def test_a_certain_refusal_is_recorded_while_the_bindings_cannot_be_read(swarm_h
         raise StoreBusy("reading the bindings", reason="contention")
 
     with monkeypatch.context() as unreadable:
-        for reader in ("task_row", "_current"):
+        for reader in ("task_row", "_read", "_current"):
             unreadable.setattr(store_bindings, reader, busy)
         evt, outcome = _host_promote(host, monkeypatch, **asked)
     assert (outcome["status"], outcome["reason"]) == ("needs_manual_target", reason)
@@ -3110,7 +3110,7 @@ def test_a_binder_failing_after_its_commit_is_no_proof_of_an_unbound_start(swarm
                 return display(*args, **kwargs)
 
             broken.setattr(store_bindings, "display", counted_map)
-            for reader in () if readable else ("task_row", "_current"):
+            for reader in () if readable else ("task_row", "_read", "_current"):
                 broken.setattr(store_bindings, reader, failing(StoreBusy("reading the bindings", reason="contention")))
             return bound
 

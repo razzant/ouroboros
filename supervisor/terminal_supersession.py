@@ -15,6 +15,7 @@ import logging
 import pathlib
 from typing import Any, Dict, List, Tuple
 
+from ouroboros.store import StoreError, acquisition_budget, published_transactions
 from ouroboros.task_finalization import TERMINAL_ORIGIN_HOST_NOTICE
 from ouroboros.terminal_outbox import evict_over_cap, owe_bundled_rows
 
@@ -50,25 +51,25 @@ def _owing_time(row: dict) -> float | None:
     return _td()._instant(row.get("notice_owed_at") or row.get("registered_at"))
 
 
-def _routed_chat(drive_root: Any, row: Dict[str, Any], *, strict: bool = False) -> str:
-    """The chat the send handler routes this owed row to now (``events_chat_delivery._send_message``):
-    a room-fixed type keeps its own, any other goes to its task tree's current Project room (the shared
-    resolver, with the row's lineage) before the chat it was born in."""
+def _routed_chat(drive_root: Any, row: Dict[str, Any], *, strict: bool = False) -> str | None:
+    """Use the named sender's rule. A failed read under the outbox lock cannot retire an older notice."""
     from ouroboros.project_dialogue import ROOM_FIXED_ROW_TYPES
-    from supervisor.log_addressing import resolve_project_chat
+    from supervisor.message_bus import terminal_project_room
 
-    meta = row.get("progress_meta") if isinstance(row.get("progress_meta"), dict) else {}
-    room = 0
-    if str(row.get("system_type") or "") not in ROOM_FIXED_ROW_TYPES:
-        lineage = (row.get("task_id"), meta.get("parent_task_id") or row.get("parent_task_id"),
-                   meta.get("root_task_id") or row.get("root_task_id"))
+    try:
+        room = 0
+        if str(row.get("system_type") or "") not in ROOM_FIXED_ROW_TYPES:
+            with acquisition_budget(0):
+                room, _ = terminal_project_room(drive_root, row)
+        chat = room or row.get("chat_id")
+        if type(chat) not in (int, str):
+            raise StoreError("The notice's room is unconfirmed")
+        return str(int(chat))
+    except (OSError, StoreError, ValueError):
         if strict:
-            from ouroboros.projects_registry import RoomResolver
-
-            room = RoomResolver(drive_root, current=True)(*lineage)
-        else:
-            room = resolve_project_chat(drive_root, *lineage)
-    return str(room or row.get("chat_id"))
+            raise
+        log.debug("The notice stays owed: room unavailable", exc_info=True)
+        return None
 
 
 def _supersede(notice: str, stop_id: str, rows: List[str], pending: Dict[str, Any],
@@ -132,24 +133,24 @@ def _retained_proof(drive_root: Any, task_id: str, *, strict: bool = False) -> T
     return stop, receipt["delivered_chat_id"], since
 
 
-def _matching_stop(root, row, proof, *, strict: bool = False):
+def _matching_stop(root, row, proof, *, strict: bool = False, routed_chat=None):
     stop, chat, since = proof
     stamped = _owing_time(row)
     if stop and stamped is not None and stamped < since:
-        if str(chat) == _routed_chat(root, row, strict=strict):
+        room = str(routed_chat) if routed_chat is not None else _routed_chat(root, row, strict=strict)
+        if str(chat) == room:
             return stop
     return ""
 
 
-def _stop_for_recovered_notice(root, did, row, delivered):
+def _stop_for_recovered_notice(root, did, row, delivered, *, routed_chat=None):
     """A refused registration may leave an older notice outside the Stop's original locked sweep."""
-    from ouroboros.store import acquisition_budget, published_transactions
-
     tid = str(row.get("task_id") or "")
     if _replaceable(did, row, tid) and any(
             item.startswith((f"cancel:{tid}:", f"cascade:{tid}:")) for item in delivered):
         with acquisition_budget(0), published_transactions():
-            stop = _matching_stop(root, row, _retained_proof(root, tid, strict=True), strict=True)
+            stop = _matching_stop(root, row, _retained_proof(root, tid, strict=True), strict=True,
+                                  routed_chat=routed_chat)
         if stop in delivered:
             return stop
     return ""
@@ -162,14 +163,19 @@ def supersede_recovered_notice(root, did, pending, delivered, exhausted, superse
     return None
 
 
-def live_notice_superseded(root, event, *, born_at) -> bool:
-    """If recovery cannot write its disposition now, positive Stop proof still forbids a live notice."""
+def live_notice_superseded(root, event, *, born_at, routed_chat=None) -> bool:
+    """A Stop can land after the handler read pending. Check its mark or proof at the sender's room."""
     did, tid = event["delivery_id"], str(event.get("task_id") or "")
     if not _replaceable(did, event, tid):
         return False
     td = _td()
-    delivered = td._delivered_rows(td._read_registry(root), strict=True)
-    return bool(_stop_for_recovered_notice(root, did, {**event, "notice_owed_at": born_at}, delivered))
+    registry = td._read_registry(root)
+    mark = td._mapping_rows(registry, "superseded", strict=True).get(did)
+    if isinstance(mark, dict) and mark.get("superseded_by"):
+        return True
+    delivered = td._delivered_rows(registry, strict=True)
+    return bool(_stop_for_recovered_notice(root, did, {**event, "notice_owed_at": born_at}, delivered,
+                                           routed_chat=routed_chat))
 
 
 def supersede_recorded_stops(drive_root: Any, rows: List[Dict[str, Any]], *, may_send=None) -> List[Dict[str, Any]]:
@@ -180,16 +186,28 @@ def supersede_recorded_stops(drive_root: Any, rows: List[Dict[str, Any]], *, may
     which must be where the notice is routed now (``_routed_chat``), and when the Stop was requested,
     which the notice's owing must precede. A missing, unreadable or different fact keeps the notice
     owed. Reads the current owed rows and one result per task with such a notice; the registry lock
-    rechecks every row. Returns the rows still owed."""
-    td, proofs, proven = _td(), {}, {}
+    rechecks every row. Withhold an unreadable decision from this pass only."""
+    td, proofs, proven, held = _td(), {}, {}, set()
     for row in rows:
         did, tid = row["delivery_id"], str(row.get("task_id") or "")
         if not _replaceable(did, row, tid):
             continue
         if tid not in proofs:
-            proofs[tid] = _retained_proof(drive_root, tid)
-        if stop := _matching_stop(drive_root, row, proofs[tid]):
-            proven[did] = (stop, row)
+            try:
+                with acquisition_budget(0), published_transactions():
+                    proofs[tid] = _retained_proof(drive_root, tid, strict=True)
+            except (OSError, StoreError, ValueError):
+                proofs[tid] = None
+        if proofs[tid] is None:
+            held.add(did)
+            continue
+        try:
+            if stop := _matching_stop(drive_root, row, proofs[tid], strict=True):
+                proven[did] = (stop, str(proofs[tid][1]), row)
+        except (OSError, StoreError, ValueError):
+            held.add(did)
+    if held:
+        rows = [row for row in rows if row["delivery_id"] not in held]
     if not proven:
         return rows
     moved: List[Dict[str, Any]] = []
@@ -201,10 +219,11 @@ def supersede_recorded_stops(drive_root: Any, rows: List[Dict[str, Any]], *, may
         delivered = td._delivered_rows(current, strict=True)
         pending = td._mapping_rows(current, "pending", strict=True)
         exhausted, superseded = (td._mapping_rows(current, key, strict=True) for key in ("exhausted", "superseded"))
-        for notice, (stop, read) in proven.items():
+        for notice, (stop, reached, read) in proven.items():
             row = pending.get(notice)
+            # Placement can change while the outbox lock is busy, even when the owed row is identical.
             if (stop in delivered and notice not in delivered and isinstance(row, dict)
-                    and {**row, "delivery_id": notice} == read):
+                    and {**row, "delivery_id": notice} == read and _routed_chat(drive_root, row) == reached):
                 moved.append(_supersede(notice, stop, delivered, pending, exhausted, superseded))
         if not moved:
             return None
@@ -246,7 +265,6 @@ def filter_schedule_report_debt(drive_root: Any, rows: List[Dict[str, Any]], *, 
     and receipt repairs are still deliveries. A proven private report is superseded by the saved result,
     keeping its exact payload and any separate custody/Stop receipts in the same outbox.
     """
-    from ouroboros.store import acquisition_budget
     from ouroboros.task_finalization import TERMINAL_ORIGIN_HOST_NOTICE, schedule_report_run
     from ouroboros.task_results import load_task_result
     from supervisor.events_chat_delivery import _remembered_delivery

@@ -6,13 +6,15 @@ import json
 import sys
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from ouroboros import llm, pricing, usage_accounting as ua
 from ouroboros.llm_attempt import _canonical_candidate_bytes
 from ouroboros.tools import search as search_module
+from tests._openrouter_wire import _COMPLETION, _OR, _keepalive_wire, _socket_wire
 from tests.test_web_search import (
-    _FakeStream, _make_completed_event, _make_event,
+    _FakeStream, _event_stream, _make_completed_event, _make_event,
     ctx as _search_ctx, mock_openai as _search_mock_openai, patch_env as _search_patch_env,
 )
 from tests.test_usage_accounting import data_root as _usage_data_root
@@ -147,7 +149,8 @@ def test_anthropic_search_refusal_reprices_same_native_body_as_standard(helpers,
         return 0.01 if request.submitted_processing_mode == "fast" else 0.04
 
     monkeypatch.setattr(ua, "_reservation_cost", reservation)
-    response = llm.anthropic_web_search_server_tool(api_key="test", model="model", query="query")
+    response = llm.anthropic_web_search_server_tool(api_key="test", model="model", query="query",
+                                                    processing_preference="fast")
     first, second = state.sent
     assert second == {**first, "speed": "standard"}
     assert first == {"model": "model", "messages": [{"role": "user", "content": "query"}],
@@ -183,6 +186,169 @@ def _auto_search_from(monkeypatch, provider):
     monkeypatch.setenv("OUROBOROS_WEBSEARCH_MODEL", "")
     monkeypatch.setattr("ouroboros.search_routes._package_discoverable", lambda name: True)
     monkeypatch.setattr(search_module, "_web_search_ddgs", lambda *a, **k: pytest.fail("unexpected DDGS search"))
+
+
+def _fast_search_slot(monkeypatch, model):
+    monkeypatch.setenv("OUROBOROS_PROCESSING_PREFERENCE", "")
+    monkeypatch.setenv("OUROBOROS_MODEL_PROCESSING_PREFERENCES", '{"websearch":"fast"}')
+    monkeypatch.setenv("OUROBOROS_WEBSEARCH_BACKEND", "auto")
+    monkeypatch.setenv("OUROBOROS_WEBSEARCH_MODEL", model)
+
+
+@pytest.mark.parametrize("provider,field", [("anthropic", "speed"), ("openrouter", "service_tier")])
+@pytest.mark.parametrize("role_choice", [True, False], ids=["role", "legacy-launch"])
+def test_a_one_off_search_key_cannot_inherit_fast(helpers, monkeypatch, provider, field, role_choice):
+    root, state = helpers
+    _auto_search_from(monkeypatch, provider)
+    if role_choice:
+        _fast_search_slot(monkeypatch, f"{provider}::model")
+    call = getattr(llm, f"{provider}_web_search_server_tool")
+    kwargs = {"search_context_size": "low"} if provider == "openrouter" else {}
+    call(api_key="one-off", model="model", query="query", **kwargs)
+    [body], [row] = state.sent, ledger(root)
+    assert state.clients[0]["api_key"] == "one-off" and field not in body
+    assert not row.get("processing_preference") and not row.get("submitted_processing_mode")
+    assert not ua.last_physical_attempt_capture().connection_revision
+
+
+@pytest.mark.parametrize("selection", ["", "openai::same", "openai@missing::same"])
+@pytest.mark.parametrize("role_choice", [True, False], ids=["role", "legacy-launch"])
+def test_only_blank_auto_chooses_its_tier_source_by_availability(helpers, ctx, monkeypatch, selection, role_choice):
+    from ouroboros.search_routes import SEARCH_MODELS, resolve_web_search_route
+
+    root, state = helpers
+    _auto_search_from(monkeypatch, "openrouter")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    if role_choice:
+        _fast_search_slot(monkeypatch, selection)
+    else:
+        monkeypatch.setenv("OUROBOROS_WEBSEARCH_MODEL", selection)
+    settings = {"OUROBOROS_WEBSEARCH_MODEL": selection, "OPENROUTER_API_KEY": "router-key"}
+    primary = resolve_web_search_route(settings=settings, preview=True)["primary"]
+    assert primary == (selection or f"openrouter::{SEARCH_MODELS['openrouter']}")
+    result = json.loads(search_module._web_search(ctx, "query"))
+    assert result["route"]["primary"] == primary
+    assert result["route"]["unavailable"][0]["unavailable_reason"] == "no_credentials"
+    assert result["answer"] == "answer" and result["backend"] == "openrouter_server_tool"
+    [row], [body] = ledger(root), state.sent
+    assert body.get("service_tier") == (None if selection else "priority")
+    assert row.get("processing_preference", "") == ("" if selection else "fast")
+
+
+def test_fast_on_a_named_search_key_never_pays_for_a_substitute(helpers, ctx, monkeypatch):
+    from ouroboros.provider_models import CONNECTIONS_KEY
+
+    root, state = helpers
+    _auto_search_from(monkeypatch, "openrouter")
+    _fast_search_slot(monkeypatch, "vendor/blue")
+    monkeypatch.setenv(CONNECTIONS_KEY, json.dumps([
+        {"kind": "openrouter", "name": name, "api_key": f"{name}-key"} for name in ("one", "two")]))
+    state.body = {"error": {"code": 429, "type": "rate_limit_error"}, "usage": {"cost": 0},
+                  "openrouter_metadata": {"attempt": 0, "attempts": []}}
+    assert json.loads(search_module._web_search(ctx, "first"))["answer"] == "answer"
+    monkeypatch.setenv("OUROBOROS_WEBSEARCH_MODEL", "openrouter@one::vendor/blue")
+    for name in ("two", "one"):
+        assert json.loads(search_module._web_search(ctx, name, model=f"openrouter@{name}::vendor/red"))["answer"] == "answer"
+    assert [client["api_key"] for client in state.clients] == ["router-key", "messages-key", "two-key", "one-key"]
+    # Rows with no requested or submitted tier omit the processing fields (usage_accounting).
+    assert [row.get("processing_preference", "") for row in ledger(root)] == ["fast", "", "", "fast"]
+    assert [body.get("service_tier", body.get("speed")) for body in state.sent] == ["priority", None, None, "priority"]
+
+
+@pytest.mark.parametrize("provider,model,wire_model,field,fast", [
+    ("openrouter", "vendor/red", "vendor/red", "service_tier", "priority"),
+    ("anthropic", "anthropic::claude-sonnet-5.5", "claude-sonnet-5-5", "speed", "fast"),
+])
+def test_direct_search_adapter_matches_the_resolved_connection(
+        helpers, ctx, monkeypatch, provider, model, wire_model, field, fast):
+    from ouroboros.provider_models import CONNECTIONS_KEY
+
+    root, state = helpers
+    _auto_search_from(monkeypatch, "openrouter")
+    _fast_search_slot(monkeypatch, f"{provider}@work::saved")
+    monkeypatch.setenv(CONNECTIONS_KEY, json.dumps([{"kind": provider, "name": "work", "api_key": "selected-key"}]))
+    search = getattr(search_module, f"_web_search_{provider}")
+    for connection in ("", "work"):
+        assert json.loads(search(ctx, "query", model=model, connection=connection))["answer"] == "answer"
+    assert [(body["model"], body.get(field)) for body in state.sent] == [(wire_model, None), (wire_model, fast)]
+    assert [row.get("processing_preference", "") for row in ledger(root)] == ["", "fast"]
+
+
+def _search_wire(monkeypatch, data_root, ctx, answer):
+    from ouroboros.provider_models import CONNECTIONS_KEY
+
+    ctx.task_metadata["budget_drive_root"] = str(data_root)
+    monkeypatch.setenv(CONNECTIONS_KEY, json.dumps([{"kind": "openai", "name": "work", "api_key": "selected-key"}]))
+    monkeypatch.setattr(ua, "estimate_cost_optional", lambda *a, **k: None)
+    monkeypatch.setattr(pricing, "estimate_cost_optional", lambda *a, **k: None)
+    _keepalive_wire(monkeypatch, answer)
+    _socket_wire(monkeypatch, answer)
+
+
+@pytest.mark.parametrize("selection", ["", "openai@work::saved"])
+def test_auto_does_not_move_fast_when_a_refused_search_key_disappears(data_root, ctx, patch_env, monkeypatch, selection):
+    from ouroboros.provider_models import CONNECTIONS_KEY
+
+    _fast_search_slot(monkeypatch, selection)
+    monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "authorization: Bearer other")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "router-key")
+    posts = []
+
+    def answer(request):
+        posts.append((request.headers["authorization"], json.loads(request.content).get("service_tier")))
+        if len(posts) == 1:
+            assert str(request.url) == "https://api.openai.com/v1/responses"
+            monkeypatch.delenv("OPENAI_API_KEY")
+            monkeypatch.setenv(CONNECTIONS_KEY, "[]")
+            return httpx.Response(401, json={"error": {"type": "authentication_error", "code": "invalid_api_key"}})
+        assert str(request.url) == f"{_OR}/chat/completions"
+        return httpx.Response(200, json=_COMPLETION)
+
+    _search_wire(monkeypatch, data_root, ctx, answer)
+    result = json.loads(search_module._web_search(ctx, "query"))
+    assert result["answer"] == "ok"
+    key = "selected-key" if selection else "sk-test-key"
+    assert posts == [(f"Bearer {key}", "priority"), ("Bearer router-key", None)]
+    assert [row.get("processing_preference", "") for row in ledger(data_root)] == ["fast", ""]
+
+
+@pytest.mark.parametrize("project", [None, "project-a"])
+def test_responses_search_retries_standard_on_the_same_named_key(data_root, ctx, patch_env, monkeypatch, project):
+    _fast_search_slot(monkeypatch, "openai@work::saved")
+    monkeypatch.delenv("OPENAI_ORG_ID", raising=False)
+    monkeypatch.delenv("OPENAI_PROJECT_ID", raising=False)
+    custom = "Authorization: Bearer other\nX-Api-Key: other\nX-Trace: kept"
+    monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", custom + (f"\nOpenAI-Project: {project}" if project else ""))
+    posts = []
+
+    def answer(request):
+        assert str(request.url) == "https://api.openai.com/v1/responses"
+        posts.append((request.headers, json.loads(request.content)))
+        if len(posts) == 1:
+            monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", custom + "\nopenai-project: project-b")
+            monkeypatch.setenv("OPENAI_ORG_ID", "org-b")
+            return httpx.Response(400, json={"error": {"code": "unsupported_service_tier", "param": "service_tier"}})
+        return _event_stream(
+            {"type": "response.output_text.delta", "delta": "found"},
+            {"type": "response.completed", "response": {
+                "status": "completed", "output": [], "usage": {"input_tokens": 5, "output_tokens": 2}}})
+
+    _search_wire(monkeypatch, data_root, ctx, answer)
+    for model in ("openai@work::request", "openai::request"):
+        assert json.loads(search_module._web_search(ctx, "query", model=model))["answer"] == "found"
+    assert [h.get_list("authorization") for h, _ in posts] == [
+        ["Bearer selected-key"], ["Bearer selected-key"], ["Bearer sk-test-key"]]
+    assert [h.get("openai-project") for h, _ in posts] == [project, project, "project-b"]
+    assert [h.get("openai-organization") for h, _ in posts] == [None, None, "org-b"]
+    assert all("x-api-key" not in h and h["x-trace"] == "kept" for h, _ in posts)
+    first, retry, other = [body for _, body in posts]
+    assert first["model"] == "request" and first["service_tier"] == "priority"
+    assert retry == {**first, "service_tier": "default"} and "service_tier" not in other
+    refused, accepted, builtin = ledger(data_root)
+    assert refused["settle_reason"] == "processing_not_started"
+    assert [(row.get("processing_preference", ""), row.get("submitted_processing_mode", ""))
+            for row in (refused, accepted, builtin)] == [("fast", "priority"), ("fast", "default"), ("", "")]
+    ctx._standard_retry_mark.assert_called_once()
 
 
 @pytest.mark.parametrize("provider,returned_body", [
@@ -288,6 +454,9 @@ def test_uncharged_router_body_refusal_can_reach_the_next_search_source(helpers,
     result = json.loads(search_module._web_search(ctx, "query"))
     assert result["answer"] == "answer" and len(state.sent) == 2
     first, second = ledger(root)
+    # Even a headless launch's retired Fast belongs to the original Auto choice.
+    assert state.sent[0]["service_tier"] == "priority" and "speed" not in state.sent[1]
+    assert first["processing_preference"] == "fast" and not second.get("processing_preference")
     assert [(leg["source"], leg["ledger_attempt_ids"]) for leg in result["legs_tried"]] == [
         ("openrouter", [first["attempt_id"]]), ("anthropic", [second["attempt_id"]])]
     # The typed refusal permits another leg. Its quote alone cannot establish a free upstream call.
@@ -404,6 +573,7 @@ def test_anthropic_search_keeps_the_selected_key_with_its_messages_endpoint(help
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://builtin.invalid/prefix")
     monkeypatch.setenv(CONNECTIONS_KEY, json.dumps([{"kind": "anthropic", "name": "work", "api_key": "selected-key"}]))
     selection = "anthropic@work::same" if named else "anthropic::same"
+    monkeypatch.setenv("OUROBOROS_WEBSEARCH_MODEL", selection)
     result = json.loads(search_module._web_search(ctx, "query", model=selection))
     [sdk], [sent], [row], [event] = state.clients, state.sent, ledger(root), ctx.pending_events
     assert (sdk["api_key"], sdk["base_url"]) == (
@@ -442,7 +612,8 @@ def test_standard_search_gets_its_own_budget_admission(helpers, monkeypatch):
     monkeypatch.setattr(ua, "_reservation_cost", price)
     with ua.usage_scope(ua.UsageScope(drive_root=root, task_id="helper", root_task_id="helper", root_limit_usd=0.02)):
         with pytest.raises(ua.BudgetExceeded):
-            llm.anthropic_web_search_server_tool(api_key="test", model="model", query="query")
+            llm.anthropic_web_search_server_tool(api_key="test", model="model", query="query",
+                                                 processing_preference="fast")
     assert len(state.sent) == 1
     finals = {row["attempt_id"]: row for row in ledger(root)}.values()
     assert [(row["task_id"], row["state"]) for row in finals] == [("helper", "settled"), ("sibling", "settled")]

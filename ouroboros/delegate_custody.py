@@ -32,8 +32,7 @@ from ouroboros.delegate_custody_usage import (
 from ouroboros.remote_stops import incident_after
 from ouroboros.utils import utc_now_iso
 log = logging.getLogger(__name__)
-# The harness's own terminal vocabulary — one definition for the tool, the settler and
-# the reconciler (a second copy is how a "cancelled" run stayed live on one branch).
+# Share the harness's terminal vocabulary: a second copy once kept a cancelled run live.
 TERMINAL_STATES = frozenset({"succeeded", "failed", "cancelled", "interrupted"})
 # The terminal states in which the run DID reach its contract write and DID act, so
 # absent containment evidence is a missing proof rather than "too early to tell".
@@ -289,6 +288,7 @@ class RunCustody:
     _recovered_cancel = ""  # Serialized only on a lookup-only run that actually had a control handoff.
     registration_outcome: str = ""
     project_resolution: Dict[str, Any] = field(default_factory=dict)
+    processing_source: Dict[str, Any] = field(default_factory=dict)
 
     def restrict_registration_owner(self) -> None:
         from ouroboros.execution_domain import registration_engine

@@ -54,6 +54,11 @@ def _clear_proxy_env(monkeypatch):
     monkeypatch.setattr("urllib.request.getproxies", lambda: {})
 
 
+def _use_default_roots(monkeypatch):
+    for name in ("SSL_CERT_FILE", "SSL_CERT_DIR", "OUROBOROS_EXTRA_CA_BUNDLE"):
+        monkeypatch.delenv(name, raising=False)
+
+
 def _way(client, url):
     """The proxy ``client`` sends ``url`` through ("" for none) and whether a send there can be cut."""
     pool = client._transport_for_url(httpx.URL(url))._pool
@@ -400,28 +405,31 @@ def test_cached_client_transports_carry_sdk_pool_limits(monkeypatch):
 
 def test_cached_clients_keep_env_proxy_mounts_on_proxied_installs(monkeypatch):
     """With HTTP(S)_PROXY configured the cached clients are built WITHOUT an
-    explicit transport: httpx enables env-proxy mounts only when no transport
-    is passed, so the keepalive transport would break proxy routing."""
-    monkeypatch.setattr(
-        "urllib.request.getproxies", lambda: {"https": "http://127.0.0.1:3128"}
-    )
+    explicit transport so httpx env-proxy mounts survive, while still sharing
+    the process-scoped default SSLContext via ``verify``."""
+    _use_default_roots(monkeypatch)
+    behind_a_proxy(monkeypatch, schemes=("https",))
     captured = {}
+    client_kwargs = {}
 
     class FakeOpenAI:
         def __init__(self, **kwargs):
             captured.update(kwargs)
 
-    def _must_not_build(**_kwargs):
-        raise AssertionError("proxied installs must keep SDK default construction")
+    def _capture_default_client(**kwargs):
+        client_kwargs.update(kwargs)
+        return {"default_client_kwargs": kwargs}
 
     monkeypatch.setitem(
         sys.modules,
         "openai",
-        types.SimpleNamespace(OpenAI=FakeOpenAI, DefaultHttpxClient=_must_not_build),
+        types.SimpleNamespace(OpenAI=FakeOpenAI, DefaultHttpxClient=_capture_default_client),
     )
     LLMClient._new_remote_client(_target())
 
-    assert "http_client" not in captured
+    assert "transport" not in client_kwargs
+    assert client_kwargs.get("verify") is net_transport.default_ssl_context()
+    assert captured.get("http_client") == {"default_client_kwargs": client_kwargs}
     assert captured.get("max_retries") == 0
 
 
@@ -484,19 +492,32 @@ def test_windows_own_reading_is_the_corrected_one(monkeypatch):
 
 def test_system_only_proxy_with_empty_env_disables_keepalive_client(monkeypatch):
     """A system-proxy install (macOS SystemConfiguration / Windows registry —
-    surfaced by urllib.request.getproxies() with NO proxy env vars) must keep
-    SDK default construction: the detection mirrors httpx, so the explicit
-    transport is skipped and the install keeps its only working egress."""
+    surfaced by urllib.request.getproxies() with NO proxy env vars) skips the
+    explicit keepalive transport so httpx keeps its system proxy mounts, while
+    still passing the process-shared default SSLContext via ``verify``."""
+    _use_default_roots(monkeypatch)
     for name in (
         "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
         "http_proxy", "https_proxy", "all_proxy",
     ):
         monkeypatch.delenv(name, raising=False)
+    sys_proxies = lambda: {"http": "http://sysproxy.local:8080"}
+    monkeypatch.setattr("urllib.request.getproxies", sys_proxies)
+    monkeypatch.setattr("httpx._utils.getproxies", sys_proxies)
     monkeypatch.setattr(
-        "urllib.request.getproxies", lambda: {"http": "http://sysproxy.local:8080"}
+        net_transport,
+        "remote_httpx_transport",
+        lambda **_kw: (_ for _ in ()).throw(AssertionError("must not attach explicit keepalive transport under proxy")),
     )
     assert net_transport.env_proxies_configured() is True
-    assert net_transport.keepalive_http_client() is None
+    client = net_transport.keepalive_http_client()
+    assert client is not None
+    try:
+        proxy_transport = client._transport_for_url(httpx.URL("http://example.com"))
+        assert type(proxy_transport._pool).__name__ == "HTTPProxy"
+        assert proxy_transport._pool._ssl_context is net_transport.default_ssl_context()
+    finally:
+        client.close()
 
 
 def test_transport_factory_survives_httpx_without_socket_options(monkeypatch):

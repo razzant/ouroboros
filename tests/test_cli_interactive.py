@@ -365,5 +365,7 @@ def test_live_delivery_retires_the_active_retry_without_resending(tmp_path):
             _leave(tty)
     [(path, body)] = _posts(gateway)
     assert path == "/api/decisions" and body["decision_id"] == "quiz:answer-task:quiz-a" and body["comment"] == previous
-    assert sum(path == "/api/tasks/answer-task" for method, path, _ in gateway.requests if method == "GET") == 2
+    assert [path for method, path, _ in gateway.requests if method == "GET" and path.startswith("/api/tasks/")] == [
+        "/api/tasks/answer-task?quiz_id=quiz-a",
+    ] * 2
     assert not gateway.frames

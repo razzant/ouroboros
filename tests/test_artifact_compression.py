@@ -21,43 +21,35 @@ def _identity(raw):
     return {"size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
 
 
-def _fake_ditto(monkeypatch, run):
-    # Replace this module's binding, not subprocess.run used by Git and fixtures; a private file shares no block.
+def _macos_with(monkeypatch, write):
+    """The macOS path on any platform, WRITE(path, temporary, before) in its writer's place; a private file shares no block."""
     monkeypatch.setattr(storage, "sys", SimpleNamespace(platform="darwin"))
-    monkeypatch.setattr(storage, "subprocess", SimpleNamespace(
-        run=run, DEVNULL=subprocess.DEVNULL, SubprocessError=subprocess.SubprocessError))
+    monkeypatch.setattr(storage, "_write_compressed", write)
     monkeypatch.setattr(storage, "_clone_lives", lambda path: False)
 
 
-@pytest.mark.parametrize("failure", ["unavailable", "timeout", "sha256"])
+@pytest.mark.parametrize("failure", ["unavailable", "sha256"])
 def test_failed_compression_preserves_original_and_removes_temporary(tmp_path, monkeypatch, failure):
-    from ouroboros.config import ARTIFACT_COMPRESSION_TIMEOUT_SEC
-
     path = tmp_path / "workspace.patch"
     raw = b"diff --git a/result.txt b/result.txt\n" * 4096
     path.write_bytes(raw)
     before, calls = path.stat(), []
 
-    def refused(command, **kwargs):
-        calls.append(command)
-        assert command[:2] == ["/usr/bin/ditto", "--hfsCompression"]
-        assert kwargs["timeout"] == ARTIFACT_COMPRESSION_TIMEOUT_SEC and kwargs["check"]
-        assert not kwargs.get("shell", False)
-        temporary = pathlib.Path(command[-1])
-        assert temporary.parent == path.parent and temporary != path
-        temporary.write_bytes(raw[:-1] if failure == "size" else b"X" + raw[1:])
+    def refused(source, temporary, _before):
+        calls.append(temporary)
+        assert source == path and temporary.parent == path.parent and temporary != path
+        temporary.write_bytes(b"X" + raw[1:])
         if failure == "unavailable":
             raise OSError("compression unavailable")
-        if failure == "timeout":
-            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        return _identity(raw)
 
-    _fake_ditto(monkeypatch, refused)
+    _macos_with(monkeypatch, refused)
     assert storage.compress_in_place(path) is False
     assert len(calls) == 1
     assert path.read_bytes() == raw and path.stat().st_ino == before.st_ino
     assert artifacts.stream_artifact_file(path, expected=_identity(raw)) == _identity(raw)
     assert list(tmp_path.iterdir()) == [path]
-    _assert_swept_after_a_hard_kill(tmp_path, pathlib.Path(calls[0][-1]).name)
+    _assert_swept_after_a_hard_kill(tmp_path, calls[0].name)
 
 
 def _assert_swept_after_a_hard_kill(tmp_path, temporary_name):
@@ -90,8 +82,7 @@ def test_unsupported_platform_keeps_ordinary_bytes(tmp_path, monkeypatch, platfo
     path.write_bytes(raw)
     before, touched = path.stat(), []
     monkeypatch.setattr(storage, "sys", SimpleNamespace(platform=platform))
-    monkeypatch.setattr(storage, "subprocess", SimpleNamespace(
-        run=lambda *_a, **_k: touched.append("ditto"), DEVNULL=None, SubprocessError=subprocess.SubprocessError))
+    monkeypatch.setattr(storage, "_write_compressed", lambda *_a: touched.append("written"))
     monkeypatch.setattr(os, "fsync", lambda fd: touched.append("fsync"))
     monkeypatch.setattr(os, "replace", lambda *_a: touched.append("replace"))
     assert storage.compression_outcome(path) == "unsupported" and storage.compress_in_place(path) is False
@@ -101,8 +92,11 @@ def test_unsupported_platform_keeps_ordinary_bytes(tmp_path, monkeypatch, platfo
 @pytest.mark.skipif(sys.platform != "darwin", reason="native APFS compression proof")
 def test_native_compression_syncs_its_verified_replacement_before_it_takes_the_name(tmp_path, monkeypatch):
     """A record may be another owner's only retained copy (a reviewer thread's archive): the compressed sibling's
-    bytes are synced before it replaces the record, then its folder. This shows the host's own sync requests in
-    order (``ditto``'s own I/O is not observed); it is no power-loss test."""
+    bytes are synced before it replaces the record, then its folder. On macOS they lie in the resource fork, a stream
+    that a sync of the file does not promise. This shows the host's own sync requests in order; it is no power-loss
+    test."""
+    import fcntl
+
     from ouroboros import store
 
     path = tmp_path / "record.jsonl"
@@ -113,7 +107,8 @@ def test_native_compression_syncs_its_verified_replacement_before_it_takes_the_n
 
     def synced(fd):
         info = os.fstat(fd)
-        events.append(("fsync", stat.S_ISDIR(info.st_mode), info.st_ino))
+        named = fcntl.fcntl(fd, 50, bytes(1024)).split(b"\0")[0]  # F_GETPATH
+        events.append(("fork" if named.endswith(b"/rsrc") else "fsync", stat.S_ISDIR(info.st_mode), info.st_ino))
         return fsync(fd)
 
     def replaced(source, target):
@@ -129,26 +124,122 @@ def test_native_compression_syncs_its_verified_replacement_before_it_takes_the_n
     assert after.st_ino != before.st_ino and after.st_flags & stat.UF_COMPRESSED and path.read_bytes() == raw
     published = events.index(("replace", after.st_ino, path))
     assert ("fsync", False, after.st_ino) in events[:published], events  # its bytes, before the name
+    assert any(event[0] == "fork" for event in events[:published]), events
     assert ("folder", path.parent) in events[published:], events  # then the entry
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="native APFS compression proof")
-def test_a_replacement_that_cannot_be_synced_never_replaces_the_record(tmp_path, monkeypatch):
+@pytest.mark.parametrize("refused_at", [1, 2], ids=["fork", "file"])
+def test_a_replacement_that_cannot_be_synced_never_replaces_the_record(tmp_path, monkeypatch, refused_at):
     import errno
 
     path = tmp_path / "record.jsonl"
     raw = b'{"seq":1}\n' * 20000
     path.write_bytes(raw)
-    before, replaced = path.stat(), []
+    before, replaced, asked, fsync = path.stat(), [], [], os.fsync
 
     def refused(fd):
-        raise OSError(errno.EIO, "flush refused")
+        asked.append(fd)
+        if len(asked) == refused_at:
+            raise OSError(errno.EIO, "flush refused")
+        return fsync(fd)
 
     monkeypatch.setattr(os, "fsync", refused)
     monkeypatch.setattr(os, "replace", lambda *args: replaced.append(args))
     assert storage.compression_outcome(path) == "failed"
     assert replaced == [] and path.read_bytes() == raw and path.stat().st_ino == before.st_ino
     assert list(tmp_path.iterdir()) == [path]  # the verified, unsynced sibling went with the refusal
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="native APFS compression proof")
+def test_a_result_over_half_a_gibibyte_is_compressed_like_any_other(tmp_path):
+    """``ditto --hfsCompression``, the writer before this one, left every file over 512 MiB plain with exit 0, so the largest
+    patches never became smaller. Past its first 12 MB the file is a hole: its size is beyond that limit, and little is
+    written for the proof."""
+    path = tmp_path / "workspace.patch"
+    with open(path, "wb") as patch:
+        patch.write(b"+a line of a very large patch\n" * 400_000)
+        patch.truncate((512 << 20) + storage.FLOOR_BYTES + 1)
+    before = storage.stream_artifact_file(path)
+    assert storage.compression_outcome(path) == "compressed"
+    assert storage.is_compressed(path.lstat()) and storage.stream_artifact_file(path) == before
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="native APFS compression proof")
+@pytest.mark.parametrize("size", [storage.FLOOR_BYTES, storage.FLOOR_BYTES + 1, 5 * storage.FLOOR_BYTES - 1, (1 << 20) + 7])
+def test_every_block_reads_back_whatever_its_length_and_content(tmp_path, size):
+    """Blocks that shrink stand beside blocks that do not, and the last one has any length."""
+    text, noise = b"+a compressible line\n" * 8192, os.urandom(2 * storage.FLOOR_BYTES + 5)
+    raw = (text[:storage.FLOOR_BYTES] + noise + text * 8)[:size]
+    path = tmp_path / "record.log"
+    path.write_bytes(raw)
+    outcome = storage.compression_outcome(path)
+    assert path.read_bytes() == raw
+    assert outcome == "compressed" and storage.is_compressed(path.lstat())
+    with open(path, "ab") as writer:  # the system expands it before the first write
+        writer.write(b"tail")
+    assert path.read_bytes() == raw + b"tail"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="native APFS compression proof")
+def test_a_file_that_only_begins_with_what_shrinks_stays_as_it_is(tmp_path):
+    """The floor asks its first block alone; here all the others make up for what that one saves."""
+    path = tmp_path / "record.bin"
+    path.write_bytes(bytes(4600) + os.urandom(101 * storage.FLOOR_BYTES - 4600))
+    holes = tmp_path / "holes.bin"
+    with open(holes, "wb") as sparse:
+        sparse.write(b"a line\n" * 20)
+        sparse.truncate(64 << 20)  # it takes one block; its compressed form would take more
+    before = [storage.file_identity(file.lstat()) for file in (path, holes)]
+    assert storage.compression_outcome(path) == storage.compression_outcome(holes) == "no_gain"
+    assert [storage.file_identity(file.lstat()) for file in (path, holes)] == before
+    assert sorted(tmp_path.iterdir()) == [holes, path]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="native APFS compression proof")
+def test_what_a_file_carries_beside_its_bytes_survives_and_its_own_resource_fork_is_never_replaced(tmp_path):
+    raw = b"+a compressible line\n" * 8192
+    path, forked = tmp_path / "record.log", tmp_path / "forked.log"
+    for file in (path, forked):
+        file.write_bytes(raw)
+    subprocess.run(["/usr/bin/xattr", "-w", "user.note", "kept", str(path)], check=True)
+    os.chflags(path, stat.UF_HIDDEN)
+    fork = os.path.join(forked, "..namedfork", "rsrc")
+    with open(fork, "wb") as stream:
+        stream.write(b"the file's own")
+    assert storage.compression_outcome(path) == "compressed"
+    assert subprocess.run(["/usr/bin/xattr", "-p", "user.note", str(path)], check=True, capture_output=True,
+                          text=True).stdout.strip() == "kept"
+    assert path.stat().st_flags == stat.UF_COMPRESSED | stat.UF_HIDDEN
+    assert storage.compression_outcome(forked) == "no_gain"
+    with open(fork, "rb") as stream:
+        assert stream.read() == b"the file's own" and forked.read_bytes() == raw
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="native APFS compression proof")
+def test_a_file_whose_resource_fork_cannot_be_asked_for_stays(tmp_path, monkeypatch):
+    """No answer is not "it has none": the fork would be replaced, and only the file's own bytes are compared."""
+    import errno
+
+    path = tmp_path / "record.log"
+    path.write_bytes(b"+a compressible line\n" * 8192)
+    before, library = storage.file_identity(path.lstat()), ctypes.CDLL
+
+    class Refusing:
+        def __init__(self, real):
+            self.real, self.getxattr = real, self
+
+        def __call__(self, *_args):
+            ctypes.set_errno(errno.EIO)
+            return -1
+
+        def __getattr__(self, name):
+            return getattr(self.real, name)
+
+    monkeypatch.setattr(ctypes, "CDLL", lambda name, **kw: Refusing(library(name, **kw)) if name is None else library(name, **kw))
+    monkeypatch.setattr(storage, "_clone_lives", lambda _path: False)
+    assert storage.compression_outcome(path) == "failed"
+    assert storage.file_identity(path.lstat()) == before and list(tmp_path.iterdir()) == [path]
 
 
 def _write_patch(tmp_path, monkeypatch, writer):
@@ -185,12 +276,13 @@ def test_both_patch_writers_publish_measured_final_bytes(tmp_path, monkeypatch, 
     if mode == "native" and sys.platform != "darwin":
         pytest.skip("native APFS compression proof")
     if mode in {"refused", "corrupt"}:
-        def refused(command, **_kwargs):
+        def refused(source, temporary, _before):
             if mode == "refused":
                 raise OSError("compression unavailable")
-            raw = pathlib.Path(command[-2]).read_bytes()
-            pathlib.Path(command[-1]).write_bytes(b"X" + raw[1:])
-        _fake_ditto(monkeypatch, refused)
+            raw = source.read_bytes()
+            temporary.write_bytes(b"X" + raw[1:])
+            return _identity(raw)
+        _macos_with(monkeypatch, refused)
     elif mode == "unsupported":
         monkeypatch.setattr(storage, "sys", SimpleNamespace(platform="linux"))
 

@@ -9,6 +9,7 @@ directions; no test calls a model or the network.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 
 import pytest
@@ -18,6 +19,7 @@ from ouroboros.chronicle_store import ChronicleStore
 from ouroboros.tools.chronicle import _chronicle_write, _memory_read, publish_covered_page
 from ouroboros.tools.registry import ToolContext
 from tests import _memory_inventory_shared as shared
+from tests._chronicle_busy import WRITER, _Pauses, _work
 from tests.test_memory_reading_follows_delivery import _append, _ctx, _finish, read
 from tests.test_memory_view_room import MAIN_TASK, _addr, _install, _ts, _view
 
@@ -1412,6 +1414,116 @@ def test_an_account_stands_on_the_versions_its_author_read_and_a_later_revision_
     assert current["ok"] and store.get(current["node_id"])["sources"][0]["revision"] == fix.record["id"]
 
 
+@pytest.mark.parametrize("kind", ["account", "telling"])
+def test_a_peer_correcting_my_sources_during_a_busy_write_stays_beside_it(tmp_path, monkeypatch, kind):
+    ctx, store, _ = _work(tmp_path)
+    first, second = [store.publish_page(room_id="1", text=f"Page {n}.", author=WRITER, covers={
+        "rows": [f"row{n}"], "stream_span": [n, n]}).record["id"] for n in range(2)]
+    mine = store.correct(second, "My addition.", WRITER).record["id"]
+    note = store.write_note(room_id="1", task_id=ctx.task_id, text="My note.", author=WRITER).record["id"]
+    versions, later = {first: first, second: mine, note: note}, {}
+    args = ({"sources": [first, {"id": second}, note]} if kind == "account" else
+            {"over": [first, {"tellings_of": {"room_id": "1"}}], "cite": [note]})
+    with contextlib.ExitStack() as reader:
+        reader.enter_context(store._index())
+
+        def meanwhile(n):
+            reader.close()
+            for ident, revision in versions.items():
+                later[ident] = store.correct(ident, "Another task's addition.", shared.MIND,
+                                             expected_revision=revision).record["id"]
+
+        pauses = _Pauses(monkeypatch, meanwhile)
+        saved = old(ctx, kind, **args)
+    assert saved["ok"] and len(pauses.slept) == 1
+    shown = store.interpret([store.get(saved["node_id"])])[0]
+    refs = shown["sources"] if kind == "account" else [*shown["over"]["tellings"], *shown["cite"]]
+    assert {ref["id"]: ref["revision"] for ref in refs} == versions
+    assert all(ref["later_corrections"] == [later[ref["id"]]] for ref in refs)
+    # Knowing my original does not let me name the peer's correction until I read it.
+    explicit = {"sources" if kind == "account" else "cite": [{"id": note, "revision": later[note]}]}
+    assert old(ctx, kind, **explicit)["reason"] == "not_read"
+    read(ctx, node_id=note)
+    assert old(ctx, kind, **explicit)["ok"]
+
+
+@pytest.mark.parametrize("kind", ["page", "telling"])
+def test_a_busy_seal_checks_only_the_notes_it_takes(tmp_path, monkeypatch, kind):
+    from ouroboros import dialogue_store
+
+    ctx, store, _ = _work(tmp_path)
+    note, other = [store.write_note(room_id="1", task_id=task, text="Check the count.", author=WRITER).record["id"]
+                   for task in (ctx.task_id, "other001")]
+    mine = store.correct(note, "Twelve crates.", WRITER).record["id"]
+    if kind == "page":  # the task selector takes its note without naming it
+        dialogue_store.append(tmp_path, "chat", shared.msg(_ts(1), "Counted.", direction="out", task_id=ctx.task_id))
+        args = {"covers": {"task_ids": [ctx.task_id]}}
+    else:
+        args = {"over": [{"note_ids": [note]}]}
+
+    def while_busy(target, revision):
+        with contextlib.ExitStack() as reader:
+            reader.enter_context(store._index())
+
+            def meanwhile(n):
+                reader.close()
+                assert store.correct(target, "One was empty.", shared.MIND, expected_revision=revision).ok
+
+            pauses = _Pauses(monkeypatch, meanwhile)
+            result = old(ctx, kind, **args)
+        assert len(pauses.slept) == 1
+        return result
+
+    refused = while_busy(note, mine)
+    assert not refused["ok"] and refused["reason"] == "revision_conflict" and refused["conflict_ids"] == [note]
+    assert not store.sealed_row_refs("1") and not store.records(kinds=[kind])
+    assert old(ctx, kind, **({"covers": {"note_ids": [note]}} if kind == "page" else args))["reason"] == "not_read"
+    assert "One was empty." in read(ctx, node_id=note)
+    saved = while_busy(other, other)
+    assert saved["ok"] and f"note:{note}" in store.sealed_row_refs("1") and f"note:{other}" not in store.sealed_row_refs("1")
+
+
+@pytest.mark.parametrize("route", ["decision", "batch", "telling"])
+def test_accepting_an_offer_never_seals_a_note_corrected_during_the_wait(tmp_path, monkeypatch, route):
+    parent, store, _ = _work(tmp_path)
+    kid = ctx_for(tmp_path, "kid00001", meta=CHILD)
+    pages = [store.publish_page(room_id="1", author=WRITER, text=f"Page {n}.",
+                                covers={"rows": [f"row{n}"], "stream_span": [n, n]}).record["id"] for n in range(2)]
+    notes = [store.write_note(room_id="2", task_id="other001", author=WRITER, text=f"Count {n}.").record["id"]
+             for n in range(2)]
+    assert store.correct(notes[0], "Twelve.", WRITER).ok  # read before the offer
+    offers = []
+    for n, (page, note) in enumerate(zip(pages, notes)):
+        read(kid, call_id=f"p{n}", node_id=page)
+        read(kid, call_id=f"n{n}", node_id=note)
+        offer = tell(kid, text=f"Count {n}.", over=[page, {"room_id": "2", "note_ids": [note]}])
+        assert offer["offer"] and store.get(offer["node_id"])["over"]["rooms"] == {"2": [f"note:{note}"]}
+        read(parent, call_id=f"o{n}", node_id=offer["node_id"])
+        offers.append(offer["node_id"])
+
+    before = store.newest_sequence()
+    with contextlib.ExitStack() as reader:
+        reader.enter_context(store._index())
+
+        def meanwhile(n):
+            reader.close()
+            assert store.correct(notes[1], "One was empty.", shared.MIND).ok
+
+        pauses = _Pauses(monkeypatch, meanwhile)
+        if route == "telling":
+            refused = tell(parent, text="Both counts.", over=offers, accept=offers, reason="checked")
+        else:
+            targets = {"target_id": offers[1]} if route == "decision" else {"target_ids": offers}
+            refused = old(parent, "decision", accepted=True, reason="checked", **targets)
+    assert len(pauses.slept) == 1
+    assert not refused["ok"] and refused["reason"] == "revision_conflict" and refused["conflict_ids"] == [notes[1]]
+    correction, = store.records(after_seq=before)
+    assert correction["kind"] == "correction" and refused["current_revision"] == correction["id"]
+    assert not store.sealed_row_refs("2") and all(store.holder_of(page) is None for page in pages)
+    assert old(parent, "decision", target_id=offers[0], accepted=True, reason="still current")["ok"]
+    assert store.sealed_row_refs("2") == {f"note:{notes[0]}"}
+
+
 def test_a_call_that_carries_no_reading_record_is_answered_typed_and_keeps_its_own_work(tmp_path):
     """A call resumed from before the floor carries an empty record: no crash. Its own work's rows and its opening
     are its own all the same; anything else is refused ``not_read`` with the readers."""
@@ -1428,3 +1540,54 @@ def test_a_call_that_carries_no_reading_record_is_answered_typed_and_keeps_its_o
     assert left["count"] == 1 and left["from"] == _addr(foreign) and sha(own) in ChronicleStore(tmp_path).sealed_row_refs("1")
     refused = old(ctx, "page", covers={"from": _addr(foreign), "to": _addr(foreign)})
     assert (refused["ok"], refused["reason"]) == (False, "not_read") and refused["left_open"][coverage.UNREAD_LEFT]["readers"]
+
+
+def test_a_telling_told_anew_after_the_wait_has_no_second_allowance(tmp_path, monkeypatch):
+    """Another writer took one of its records in the pause: the telling meets that, is told anew over the rest
+    (``chronicle_telling.write_telling``) and finds the index busy again."""
+    ctx, store, _ids = _work(tmp_path)
+    pages = [store.publish_page(room_id="1", text=f"page {n}", author=WRITER, covers={
+        "mode": "range", "rows": [f"row{n}"], "stream_span": [n, n]}).record["id"] for n in range(2)]
+    publish, published = ChronicleStore.publish_telling, []
+    with contextlib.ExitStack() as reader:
+        def publishing(mine, **telling):
+            published.append([each["id"] for each in telling["tellings"]])
+            reader.enter_context(store._index())
+            return publish(mine, **telling)
+
+        def meanwhile(n):
+            if n == 1:
+                reader.close()
+                assert publish(store, room_id="1", text="another's", author=WRITER, tellings=pages[:1]).ok
+
+        monkeypatch.setattr(ChronicleStore, "publish_telling", publishing)
+        pauses = _Pauses(monkeypatch, meanwhile, PAUSE_SEC=20)
+        refused = _chronicle_write(ctx, kind="telling", text="mine", over=pages)
+    assert "ChronicleBusy" in refused and published == [pages, pages[1:]] and sum(pauses.slept) == 60
+    assert [record["text"] for record in store.records() if record["kind"] == "telling"] == ["another's"]
+
+
+def test_a_racing_duplicate_still_reports_the_saved_telling_if_its_revision_cannot_be_read(tmp_path, monkeypatch):
+    ctx, store, _ = _work(tmp_path)
+    page = store.publish_page(room_id="1", text="Source.", author=WRITER,
+                              covers={"mode": "range", "rows": ["row"], "stream_span": [0, 0]}).record
+    publish, readers = ChronicleStore.publish_telling, []
+
+    def unreadable(reader, *args, **kwargs):
+        readers.append(reader._wait)
+        raise OSError("unavailable")
+
+    def concurrent(self, **kwargs):
+        # A different publisher wins between the initial lookup and publication of the same telling.
+        saved = publish(store, **kwargs)
+        assert saved.ok
+        repeated = publish(self, **kwargs)
+        assert repeated.reason == "unchanged" and repeated.record == saved.record
+        monkeypatch.setattr(ChronicleStore, "interpret", unreadable)
+        return repeated
+
+    monkeypatch.setattr(ChronicleStore, "publish_telling", concurrent)
+    reply = tell(ctx, text="Kept.", over=[page["id"]])
+    assert reply["ok"] and reply["reason"] == "unchanged" and readers == [None]
+    assert f"saved: telling {reply['node_id']}" in reply["effect"] and "OSError" in reply["effect"]
+    assert len(store.records(kinds=["telling"])) == 1

@@ -340,7 +340,7 @@ HTTP_SHAPES: dict[str, Shape] = {
         note="writes nothing; the declared function of a built-in skill's connection card names the token's account"),
     "POST /api/onboarding/complete": Shape(
         "200:OnboardingCompleteResponse 400,403,409,500,503:SettingsWriteRefusal|OnboardingPresetFailureResponse",
-        "OnboardingCompleteRequest", note="atomic setup writer. For an untouched posted proposal set generatedSubagents to recheck session models. On 503 retry Preview or offer skipSubscriptionPresets (can_skip) or skipSubscriptionPresetsFor (can_exclude). Finish Reset first on 409 reset_interrupted"),
+        "OnboardingCompleteRequest", note="atomic setup writer. For an untouched posted proposal set generatedSubagents to recheck session models. On 503 retry Preview or offer skipSubscriptionPresets (can_skip) or skipSubscriptionPresetsFor (can_exclude). Finish Reset first on 409 reset_interrupted. 409 processing_recovery_confirmation_required: ask its message, then repeat the same body with its token"),
     "GET /api/onboarding/complete": Shape(
         "200:OnboardingAttemptResponse 400:ErrorResponse", query="attempt",
         note="read-only; what became of the completion attempt whose attempt_id is given"),
@@ -354,7 +354,7 @@ HTTP_SHAPES: dict[str, Shape] = {
         note="masked secrets read back as placeholders; sending a placeholder keeps the stored value; main_memory_budget=1 answers the read-only Models meter; websearch_preview=1 sends nothing and carries a skill Source's confirmation_token"),
     "POST /api/settings": Shape(
         "200:SettingsSaveResponse 400,403,409,502,503:SettingsWriteRefusal 500:SettingsPostCommitFailureResponse", "SettingsSaveRequest",
-        note="partial setting keys; if_unchanged checks per-key tokens; unset restores omission; restart_state includes running values; 409 reset_interrupted: finish Reset first; 409 websearch_confirmation_required: preview the skill Source and repeat its token"),
+        note="partial setting keys; if_unchanged checks per-key tokens; unset restores omission; restart_state includes running values; 409 reset_interrupted: finish Reset first; 409 websearch_confirmation_required: preview the skill Source and repeat its token; 409 processing_recovery_confirmation_required: ask its message, then repeat the same body with its token"),
     "POST /api/settings/secret": Shape("200:SettingsSecretResponse 400,404,409:ErrorResponse", "SettingsSecretRequest",
                                        note="reveals one stored secret, no-store; writes nothing"),
     "GET /api/settings/github-origin": Shape("200:GitHubOriginStatus 409,503:SettingsWriteRefusal",
@@ -909,7 +909,8 @@ HTTP_SHAPES: dict[str, Shape] = {
     "GET /api/update/remote-impact": Shape(
         "200:RemoteImpactResponse", query="target engine", note="what a code change to target does to connected "
         "computers (the same report the door says in Main), read before Restore, Replace or Update Apply is confirmed; "
-        "engine=1 (Restore) adds this computer's own engine (engine): passive, one attach-only handshake, never a start"),
+        "records: the saved calls that version cannot read; engine=1 (Restore) adds this computer's own engine (engine): "
+        "passive, one attach-only handshake, never a start"),
     "GET /api/claudexor/maintenance/harnesses": Shape(
         "200:ClaudexorMaintenanceInventory 400,503:ClaudexorMaintenanceProblem", query="harness fresh checkLatest",
         note=f"passive; an engine refusal keeps the engine's status; {_ENGINE}"),

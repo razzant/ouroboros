@@ -544,6 +544,24 @@ def test_the_census_selection_covers_exactly_the_sources_the_census_scans():
     assert covered == {p.relative_to(root).as_posix() for p in census._runtime_paths()}
 
 
+def test_a_changed_source_of_the_core_selects_the_reason_code_guard(repo):
+    """#6805: the guard reads ouroboros/ as text, so a new reason code without a recorded decision was red only
+    after the merge. A changed, new or deleted source there selects it; one the guard does not read does not, a
+    full run names no witness, and a tree without the guard skips it."""
+    guard = selection.REASON_CODE_GUARD
+    write(repo, guard)
+    for change in ("ouroboros/leaf.py", "ouroboros/new_producer.py", "ouroboros/tools/gone.py"):
+        result = selection.select_from_paths(repo, [change], base="base")
+        assert result.tier == "selected" and guard in result.files, change
+        assert (guard, "reason-code guard: a Python source it reads changed") in result.reasons, change
+    for change in ("supervisor/controls.py", "scripts/context_gate.py", "ouroboros/claudexor_runtime_pin.json"):
+        assert guard not in selection.select_from_paths(repo, [change], base="base").files, change
+    full = selection.select_from_paths(repo, ["ouroboros/leaf.py", "pyproject.toml"], base="base")
+    assert full.tier == "full" and not any("reason-code guard" in reason for _, reason in full.reasons)
+    (repo / guard).unlink()
+    assert guard not in selection.select_from_paths(repo, ["ouroboros/leaf.py"], base="base").files
+
+
 def test_reviewed_tool_binds_widening_and_force_uses_full(repo, monkeypatch):
     from types import SimpleNamespace
     from ouroboros.tools import git, review_helpers

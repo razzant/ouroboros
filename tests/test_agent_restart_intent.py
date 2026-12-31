@@ -1098,24 +1098,44 @@ def test_retry_labels_grant_nothing_but_an_exact_existing_resume_keeps_its_autho
     assert runtime.restart.agent_restart_holds(parked), "intent grants no replacement for a revoked Resume"
 
 
-def test_no_agent_intent_leaves_other_doors_with_their_existing_policies(runtime, monkeypatch):
-    from supervisor import worker_chat_lane as chat
+def test_no_agent_intent_leaves_other_doors_with_their_existing_policies(tmp_path, monkeypatch):
+    from supervisor import git_ops, message_bus, update_merge, worker_chat_lane as chat
+    from tests._restart_saved_work_helpers import restart_runtime
+    from tests.conversation_carrier_support import dispatched_tasks, install_lane_spare, lane_rows
 
-    runtime.queue.RETURNS_NAMED["door"] = "managed_update"
+    runtime = restart_runtime(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    monkeypatch.setattr(git_ops, "REPO_DIR", repo)
+    monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path)
+    tx = {"phase": "assisted_resolution", "task_id": "requester", "attempt_id": "apply",
+          "pre_update_sha": "a" * 40, "target_sha": "b" * 40, "pre_update_branch": "ouroboros"}
+    update_merge.write_update_tx(tx)
+    gate = update_merge.assisted_writer_gate_reason(tx)
+    runtime.workers.close_repo_writer_admission(gate, tx["attempt_id"])
+    assert runtime.workers.repo_writer_admission_closed() == gate
+    assert not runtime.restart.agent_restart_pending() and not runtime.queue.RETURNS_NAMED
     admitted = enqueue(runtime, "existing-update-policy")
-    assert admitted in runtime.queue.PENDING
-    from supervisor import message_bus
-    from tests.conversation_carrier_support import install_lane_spare, lane_rows
+    assert admitted in runtime.queue.PENDING and not runtime.workers.repo_writer_task_allowed(admitted)
 
     monkeypatch.setattr(runtime.workers, "_get_chat_agent", lambda: pytest.fail("the server constructed an agent"))
     monkeypatch.setattr(message_bus, "get_bridge", lambda: SimpleNamespace(send_chat_action=lambda *a, **k: None))
     spare = install_lane_spare(runtime.workers)
-    chat.handle_chat_direct(7, "ordinary conversation during update")
+    text = "ordinary conversation during update"
+    chat.handle_chat_direct(7, text)
     [row] = lane_rows(runtime.workers).values()
-    assert row["task"]["text"] == "ordinary conversation during update", \
-        "Update's own conversation gate remains the admission authority"
-    assert row["worker_id"] == spare.wid
-    runtime.workers.RUNNING.pop(row["task"]["id"])
+    assert row["task"]["text"] == text and row["worker_id"] == spare.wid
+    [sent] = dispatched_tasks(spare)
+    assert (sent["id"], sent["text"]) == (row["task"]["id"], text)
+    assert runtime.queue.PENDING == [admitted]
+
+    assert update_merge.clear_update_tx() and runtime.workers.open_repo_writer_admission(gate)
+    assert not runtime.workers.repo_writer_admission_closed()
+    ready = install_lane_spare(runtime.workers, wid=91)
+    runtime.queue.name_queue_returns(None, "owner_restart")
+    assert not runtime.restart.agent_restart_pending()
+    waiting = chat.handle_chat_direct(7, "after the owner's Restart list")
+    assert waiting and waiting["worker_id"] is None and not ready.in_q and ready.busy_task_id is None
 
 
 @pytest.mark.parametrize("fault", ["none", "closed", "save_failed"])

@@ -9,7 +9,8 @@ from ouroboros.deployment_policy import choice_refusal
 from ouroboros.gateway._helpers import request_json_or
 from ouroboros.gateway.owner_settings import (
     MANAGED_BY_DEPLOYMENT, _owner_audit, _owner_update_settings, owner_write_guard, record_settings_change,
-    settings_document_mutation, unsaved_error, BindingRefused, CommitBoundary, settings_receipt, post_commit_failure_response, settings_roster_error,
+    settings_document_mutation, unsaved_error, BindingRefused, CommitBoundary, SettingsChangedElsewhere,
+    settings_receipt, post_commit_failure_response, settings_roster_error,
 )
 
 from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY, MODEL_ROLE_SETTINGS
@@ -26,6 +27,7 @@ SAFETY_MODEL_KEYS = frozenset({
     "OUROBOROS_SUBAGENTS",
 })
 _ROLE_MAPS = {MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY}
+_RECHECK_ROLE = "safety_recheck"
 _ROLE_COMPANIONS = ({MODEL_ROLE_SETTINGS["vision"]}, {MODEL_ROLE_SETTINGS["consciousness"], "USE_LOCAL_CONSCIOUSNESS"})
 
 
@@ -90,12 +92,23 @@ async def api_owner_safety_model(request: Request) -> JSONResponse:
 
 
 def _api_owner_safety_model_sync(request: Request, body: Any) -> JSONResponse:
+    from ouroboros.safety_config import SAFETY_RECHECK_KEYS, SAFETY_RECHECK_MODEL_KEY, SAFETY_RECHECK_PROCESSING_KEY
+
     settings = body.get("settings") if isinstance(body, dict) else None
     if not isinstance(settings, dict) or not settings:
         return unsaved_error("'settings' must contain Safety Supervisor model or catalog settings only", 400)
     keys = settings.keys()
     role = ""
-    if "role_options" in body:
+    if body.get("role_options") == _RECHECK_ROLE:
+        # Older editors always echo the whole triple, even when only the model changed.
+        if (keys != set(SAFETY_RECHECK_KEYS) or not str(settings[SAFETY_RECHECK_MODEL_KEY]).strip()
+                or settings[SAFETY_RECHECK_PROCESSING_KEY] != "fast"):
+            return unsaved_error("Send the second checker's model, account and selected Fast tier together.", 400)
+        condition = body.get("if_unchanged")
+        if not isinstance(condition, dict) or not all(condition.get(key) for key in keys):
+            return unsaved_error("Reload Settings before saving the second checker.", 409, code="settings_changed_elsewhere")
+        role = _RECHECK_ROLE
+    elif "role_options" in body:
         from ouroboros.gateway.owner_authorship import role_map_request
 
         try:
@@ -139,12 +152,16 @@ def _api_owner_safety_model_sync(request: Request, body: Any) -> JSONResponse:
         return unsaved_error(refusal, 403, code=MANAGED_BY_DEPLOYMENT)  # role maps and the catalog: the write's own judge
     from ouroboros.configured_subagents import normalize_configured_subagents
     from ouroboros.config import safety_configuration
-    from ouroboros.gateway.settings import ALLOW_EMPTY_REVIEW_POOL
+    from ouroboros.gateway.settings import ALLOW_EMPTY_REVIEW_POOL, agent_choice_request
     from ouroboros.model_slots import normalize_processing_preference
-    from ouroboros.safety_config import SAFETY_RECHECK_KEYS, SAFETY_RECHECK_PROCESSING_KEY
 
     settings = dict(settings)
     try:
+        from ouroboros.gateway.owner_authorship import role_fast_request
+
+        choices = role_fast_request(body["role_fast"], "main" if project_tier else role, settings) if "role_fast" in body else ()
+        if role == _RECHECK_ROLE:
+            choices = (_RECHECK_ROLE,)  # this scoped triple already means an explicit Fast selection
         for key, value in settings.items():
             if (key in MODEL_ROLE_SETTINGS.values() or key in SAFETY_RECHECK_KEYS) and not isinstance(value, str):
                 raise ValueError(f"{key} must be a string")
@@ -155,14 +172,16 @@ def _api_owner_safety_model_sync(request: Request, body: Any) -> JSONResponse:
         if "OUROBOROS_SUBAGENTS" in settings:
             canonical = normalize_configured_subagents(settings["OUROBOROS_SUBAGENTS"])[1]
             settings["OUROBOROS_SUBAGENTS"] = canonical
-        if not role:
+        if not role or role == _RECHECK_ROLE:
             safety_configuration(settings)
         # What Main or a role that follows it would newly send to a server engine: judged under the write with the
         # owner's ``recipient_confirmation`` beside ``settings`` (gateway.settings._run_settings_writer); this door may
         # move the checker, so its answer may send Safety's checks there (remote_recipients).
         return _persist(request, settings, "safety_model", {"changed_settings": sorted(settings)},
+                        agent_choice=agent_choice_request(body, settings),
                         if_unchanged=body.get("if_unchanged"), allow_empty=body.get(ALLOW_EMPTY_REVIEW_POOL) is True,
-                        project_retained_main_tier=project_tier, role_options=role)
+                        project_retained_main_tier=project_tier, role_options=role, role_fast=choices,
+                        fast_bind_id=body.get("fast_bind_id", ""))
     except BindingRefused:
         raise  # The shared owner guard preserves the Main binding's typed refusal.
     except (TypeError, ValueError) as exc:
@@ -171,16 +190,18 @@ def _api_owner_safety_model_sync(request: Request, body: Any) -> JSONResponse:
 
 def _persist(request: Request, changes: dict, action: str, audit: dict, *, response: dict | None = None,
              if_unchanged: dict | None = None, allow_empty: bool = False,
-             project_retained_main_tier: bool = False, role_options: str = "") -> JSONResponse:
+             project_retained_main_tier: bool = False, role_options: str = "", role_fast: tuple = (),
+             agent_choice: dict | None = None, fast_bind_id: str = "") -> JSONResponse:
     """One Safety owner write; its committed old → new is the shared settings record, and the
     endpoint's own action keeps only what was asked."""
     from ouroboros.config import apply_settings_to_env
     from ouroboros.gateway.owner_authorship import check_role_map_sources, role_maps_in_force
 
     def merge(current):
-        fields = role_maps_in_force(current, changes, role_options) if role_options else changes
+        scoped_maps = role_options and role_options != _RECHECK_ROLE
+        fields = role_maps_in_force(current, changes, role_options) if scoped_maps else changes
         proposed = {**current, **fields}
-        if role_options:
+        if scoped_maps:
             check_role_map_sources(role_options, current, proposed, if_unchanged or {})
         if action == "safety_model":
             from ouroboros.config import load_settings_lock_held
@@ -192,20 +213,36 @@ def _persist(request: Request, changes: dict, action: str, audit: dict, *, respo
 
             # Saving the dedicated Second check (a model or explicit Off) retires any legacy Agents recheck mark
             # atomically from the merged roster (whether submitted alongside or kept from current) so Off never
-            # falls back to a surviving rechecks_flags row and two authorities never coexist.
-            if SAFETY_RECHECK_MODEL_KEY in fields and proposed.get("OUROBOROS_SUBAGENTS"):
-                try:
-                    raw_sub = proposed["OUROBOROS_SUBAGENTS"]
-                    legacy = parse_configured_subagents(raw_sub)
-                    if any(item.rechecks_flags for item in legacy.items):
-                        import json as _json
-                        doc = _json.loads(raw_sub) if isinstance(raw_sub, str) else dict(raw_sub)
-                        doc["items"] = [{k: v for k, v in item.items() if k != "rechecks_flags"}
-                                        for item in (doc.get("items") or ())]
-                        proposed["OUROBOROS_SUBAGENTS"] = normalize_configured_subagents(doc)[1]
-                except ValueError:
-                    if "OUROBOROS_SUBAGENTS" in fields:
-                        raise
+            # falls back to a surviving rechecks_flags row and two authorities never coexist. Conditional dedicated
+            # saves require the roster token before retiring a legacy mark installed concurrently by another client,
+            # even when the same POST also submits an explicit unmarked roster.
+            if SAFETY_RECHECK_MODEL_KEY in fields:
+                from ouroboros.remote_placement import agent_catalog_view
+
+                def _legacy_marked(doc: dict, *, submitted: bool = False) -> bool:
+                    if not doc.get("OUROBOROS_SUBAGENTS"):
+                        return False
+                    try:
+                        raw_sub = agent_catalog_view(doc)["OUROBOROS_SUBAGENTS"]
+                        return any(item.rechecks_flags for item in parse_configured_subagents(raw_sub).items)
+                    except ValueError:
+                        if submitted:
+                            raise
+                        return False
+
+                current_marked = _legacy_marked(current)
+                proposed_marked = _legacy_marked(proposed, submitted="OUROBOROS_SUBAGENTS" in fields)
+                if (current_marked or proposed_marked) and (if_unchanged is not None or role_options == _RECHECK_ROLE):
+                    if not (if_unchanged or {}).get("OUROBOROS_SUBAGENTS"):
+                        raise SettingsChangedElsewhere("Reload Settings before saving the second checker.")
+                if proposed_marked:
+                    import json as _json
+
+                    raw_sub = agent_catalog_view(proposed)["OUROBOROS_SUBAGENTS"]
+                    doc = _json.loads(raw_sub) if isinstance(raw_sub, str) else dict(raw_sub)
+                    doc["items"] = [{k: v for k, v in item.items() if k != "rechecks_flags"}
+                                    for item in (doc.get("items") or ())]
+                    proposed["OUROBOROS_SUBAGENTS"] = normalize_configured_subagents(doc)[1]
 
             # Include operator-provided access, but leave compatibility writes to the admitted write's prologue.
             stored = load_settings_lock_held(persist_upgrades=False)
@@ -230,8 +267,10 @@ def _persist(request: Request, changes: dict, action: str, audit: dict, *, respo
     try:
         with settings_document_mutation():
             receipt = _owner_update_settings(merge, authored_keys=tuple(changes), allow_safety_lowering=True,
+                                             **(agent_choice or {}),
                                              if_unchanged=if_unchanged, boundary=boundary,
-                                             project_retained_main_tier=project_retained_main_tier, role_options=role_options)
+                                             project_retained_main_tier=project_retained_main_tier,
+                                             role_options=role_options, role_fast=role_fast, fast_bind_id=fast_bind_id)
             record_settings_change(request, receipt)
             boundary.at("environment projection")
             from ouroboros.config import load_settings
@@ -242,7 +281,7 @@ def _persist(request: Request, changes: dict, action: str, audit: dict, *, respo
         if action == "safety_model":  # the roster is saved here too: its pool is warned of as by the generic save
             from ouroboros.subagent_runtime import review_pool_save_warning
             if warning := review_pool_save_warning(current):
-                answer["warnings"] = [warning]
+                answer.setdefault("warnings", []).append(warning)
         return JSONResponse(answer)
     except Exception as exc:
         if boundary.committed:

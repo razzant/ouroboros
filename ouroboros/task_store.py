@@ -81,6 +81,10 @@ def signed_body(root: Any, task_id: str) -> tuple:
     return (json.loads(body) if body is not None else None), stamp
 
 
+class TaskDocumentDecodeError(json.JSONDecodeError):
+    """Malformed JSON in a captured task body or handoff. Only a write can change those bytes."""
+
+
 def read_document(root: Any, task_id: str, *, txn: Optional[Txn] = None, signed: bool = False) -> Any:
     """One coherent document; implicit reads decode only after releasing the store.
 
@@ -96,7 +100,11 @@ def read_document(root: Any, task_id: str, *, txn: Optional[Txn] = None, signed:
     with open_store(root, write=False) as txn:
         stamp = signature(root, task_id, txn=txn) if signed else None
         raw = txn.raw(task_id)
-    document = store.materialize(task_id, *raw)
+    try:
+        document = store.materialize(task_id, *raw)
+    except json.JSONDecodeError as exc:
+        # A decode failure during acquisition (e.g. store metadata) says nothing about this document.
+        raise TaskDocumentDecodeError(exc.msg, exc.doc, exc.pos) from exc
     return (document, stamp) if signed else document
 
 
@@ -657,41 +665,110 @@ def documents_by_ids(root: Any, task_ids: Iterable[str]) -> Dict[str, Dict[str, 
 
 
 _NOTE_KEYS = ("task_id", "status", "working_notes")
+_QUESTION_KEYS = ("task_id", "status", "owner_quiz", "owner_wait")
 
 
 def working_note_documents(root: Any, task_ids: Iterable[str]) -> Dict[str, Dict[str, Any]]:
-    """Only identity, status and the working-notes pointer, from one current-body snapshot.
-
-    JSON1 selects inside SQLite; Python receives no result text, handoffs or card overlays.
-    Multi-path extraction preserves JSON types. A TEXT body SQLite does not take as RFC 8259
-    JSON (``json_valid`` 0, on every supported SQLite: the NaN/Infinity ``machine_json`` writes,
-    or a damaged body) travels whole and ``json.loads`` reads it as the full reader does, so a
-    non-finite value keeps its pointer and an undecodable body refuses only its own row.
-    Existing rows with missing, undecodable or non-object bodies remain empty documents for
-    strict admission to refuse, rather than disappearing as absent.
-    """
+    """Only identity, status and the working-notes pointer, from one current-body snapshot."""
     ids = sorted({str(task_id) for task_id in task_ids})
     if not ids:
         return {}
-    select = """SELECT t.task_id, CASE WHEN json_valid(b.body) THEN
-        CASE WHEN json_type(b.body) = 'object' THEN
-            '' || json_extract(b.body, '$.task_id', '$.status', '$.working_notes')
-        END END AS view, CASE WHEN typeof(b.body) = 'text' AND NOT json_valid(b.body) THEN b.body END AS raw
-        FROM tasks AS t LEFT JOIN task_bodies AS b ON b.task_id = t.task_id
-        WHERE t.task_id IN (SELECT value FROM json_each(?))"""
     with open_store(root, write=False) as txn:
-        pages = [rows for _page, rows in _pages(txn, ids, select, ("task_id", "view", "raw"))]
-    return {row["task_id"]: _note_document(row["view"], row["raw"]) for page in pages for row in page.rows()}
+        pages = _field_pages(txn, ids, _NOTE_KEYS)
+    return _field_documents(pages, _NOTE_KEYS)
 
 
-def _note_document(view: Optional[str], raw: Optional[str]) -> Dict[str, Any]:
-    if view is not None:
-        return dict(zip(_NOTE_KEYS, json.loads(view)))
+class QuestionIndexUnavailable(RuntimeError):
+    """The owner_questions set could not be read inside the task snapshot."""
+
+
+def question_documents(root: Any, task_ids: Optional[Iterable[str]] = None) -> Dict[str, Dict[str, Any]]:
+    """Body identity, status, questions and wait, keyed by stored id for the caller to admit.
+
+    With no ids, capture owner_questions members and tasks whose flag boot has yet to derive
+    in the same snapshot as their fields. Only the quiz blocks say which questions are current.
+    Even a member without a task row gets {}. An explicit id can still read its body if the
+    index row was lost. Only an id missing from both tables is omitted. A missing or unreadable
+    body gives {}. Only membership failures raise QuestionIndexUnavailable.
+    """
+    from ouroboros import obligations
+
+    if task_ids is not None:
+        ids = sorted({str(task_id) for task_id in task_ids})
+        if not ids:
+            return {}
+    with open_store(root, write=False) as txn:
+        if task_ids is None:
+            try:
+                members = obligations.members_in(txn, "owner_questions")
+                # A separate probe uses tasks_underived_flags. OR with the 1s would walk all tasks.
+                underived = txn.conn.execute("SELECT task_id FROM tasks WHERE has_owner_questions IS NULL")
+                ids = list(members)
+                ids.extend(tid for (tid,) in underived if tid not in members)
+            except Exception as exc:
+                raise QuestionIndexUnavailable("could not read owner_questions") from exc
+        pages = _field_pages(txn, ids, _QUESTION_KEYS, include_unindexed=task_ids is not None)
+    return _field_documents(pages, _QUESTION_KEYS, required=ids if task_ids is None else ())
+
+
+def _field_pages(txn: Txn, ids: List[str], keys: Tuple[str, ...], *, include_unindexed: bool = False) -> List[Captured]:
+    """Capture named body fields together for decoding after the snapshot closes.
+
+    Multi-path extraction preserves JSON types. TEXT outside strict JSON (including the
+    NaN/Infinity ``machine_json`` writes) travels whole. Even a string that passes json_valid
+    can contain invalid UTF-8. Carry question fields in hex to isolate damage to one row,
+    keeping the compact text encoding of working-note pointers.
+    """
+    paths = ", ".join(f"'$.{key}'" for key in keys)
+    extract = f"json_extract(b.body, {paths})"
+    view = f"'' || {extract}"
+    if keys == _QUESTION_KEYS:
+        # A quiz can precede the first status. Neither field, when written, may be JSON null.
+        view = f"""CASE WHEN typeof(b.body) = 'text' AND json_type(b.body, '$.owner_quiz') IS NOT 'null'
+                      AND json_type(b.body, '$.status') IS NOT 'null' THEN hex({extract}) END"""
+    if include_unindexed:
+        # Seek both halves by the requested id. The body's own id still has to pass admission.
+        identity, source = "ids.value", """FROM json_each(?) AS ids
+            LEFT JOIN tasks AS t ON t.task_id = ids.value
+            LEFT JOIN task_bodies AS b ON b.task_id = ids.value
+            WHERE t.task_id IS NOT NULL OR b.task_id IS NOT NULL"""
+    else:
+        identity, source = "t.task_id", """FROM tasks AS t LEFT JOIN task_bodies AS b ON b.task_id = t.task_id
+            WHERE t.task_id IN (SELECT value FROM json_each(?))"""
+    select = f"""SELECT {identity} AS task_id, CASE WHEN json_valid(b.body) THEN
+        CASE WHEN json_type(b.body) = 'object' THEN {view} END END AS view,
+        CASE WHEN typeof(b.body) = 'text' AND NOT json_valid(b.body) THEN hex(b.body) END AS raw
+        {source}"""
+    return [rows for _page, rows in _pages(txn, ids, select, ("task_id", "view", "raw"))]
+
+
+def _field_documents(pages: List[Captured], keys: Tuple[str, ...], *,
+                     required: Iterable[str] = ()) -> Dict[str, Dict[str, Any]]:
+    documents = {task_id: {} for task_id in required}
+    for page in pages:
+        for task_id, view, raw in page.tuples():
+            documents[task_id] = _field_document(keys, view, raw)
+    return documents
+
+
+def _field_document(keys: Tuple[str, ...], view: Optional[str], raw: Optional[str]) -> Dict[str, Any]:
     try:
-        document = json.loads(raw) if raw is not None else None
+        if view is not None:
+            if keys == _QUESTION_KEYS:
+                view = bytes.fromhex(view).decode("utf-8")
+            fields = dict(zip(keys, json.loads(view)))
+        else:
+            document = json.loads(bytes.fromhex(raw).decode("utf-8")) if raw is not None else None
+            if not isinstance(document, dict):
+                return {}
+            if keys == _QUESTION_KEYS and any(document.get(k, False) is None for k in ("status", "owner_quiz")):
+                return {}
+            fields = {key: document.get(key) for key in keys}
     except (ValueError, RecursionError):
         return {}
-    return {key: document.get(key) for key in _NOTE_KEYS} if isinstance(document, dict) else {}
+    if keys == _QUESTION_KEYS and all(value is None for value in fields.values()):
+        return {}
+    return fields
 
 
 def origin_documents(root: Any, origin: str) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, str]]:

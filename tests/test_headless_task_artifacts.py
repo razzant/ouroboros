@@ -800,6 +800,22 @@ def test_memory_export_includes_nested_memory_files(tmp_path):
     assert export["files"]["knowledge/patterns/cli.md"] == "pattern\n"
 
 
+@pytest.mark.parametrize("staged", [False, True])
+def test_a_memory_export_is_compressed_before_it_is_measured(tmp_path, monkeypatch, staged):
+    """It can hold a hundred megabytes of text and stays for good, like a patch."""
+    from ouroboros import headless
+
+    order = []
+    monkeypatch.setattr(headless, "compress_in_place", lambda path: order.append(("compressed", path, path.exists())))
+    measure = headless._file_artifact
+    monkeypatch.setattr(headless, "_file_artifact", lambda kind, path, **facts: order.append(("measured", path)) or measure(
+        kind, path, **facts))
+    written = tmp_path / (".memory_export.json.staged" if staged else "memory_export.json")
+    row = headless._memory_export_artifact(tmp_path, {"files": {"identity.md": "id"}}, {"id": "t"}, staging=written if staged else None)
+    assert order == [("compressed", written, True), ("measured", written)]
+    assert (row["name"], row["path"]) == ("memory_export.json", str(tmp_path / "memory_export.json"))
+
+
 def test_startup_prune_removes_only_old_terminal_child_drives(tmp_path):
     data = tmp_path / "data"
     terminal_dir = data / "state" / "headless_tasks" / "oldterminal"

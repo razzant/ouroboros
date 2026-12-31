@@ -626,8 +626,12 @@ def test_translated_tier_fits_beside_model(direct_server_with_data, engine, tmp_
             page.add_init_script(f"({PROBE})()")
             _open_chat(page, data["url"], width=1440)
             choice = {"kind": "model", "model": f"claudexor::codex={model}", "use_local": False}
-            assert _post(page, "/api/owner/chat-model", {"project_id": project, **choice})["model_choice"] == choice
-            assert _post(page, "/api/owner/chat-processing", {"project_id": project, "processing": "fast"})["processing_choice"] == "fast"
+            saved = _post(page, "/api/owner/chat-model", {"project_id": project, **choice})
+            assert saved["model_choice"] == choice and saved["processing_target"], saved
+            fast = {"project_id": project, "processing": "fast", "if_target": saved["processing_target"]}
+            with page.expect_response(lambda r: r.url.endswith("/api/owner/chat-processing")) as reply:
+                assert _post(page, "/api/owner/chat-processing", fast)["processing_choice"] == "fast"
+            assert reply.value.status == 200
             page.wait_for_function("document.documentElement.lang === 'ru'")
             _phase(page, "narrow")
             page.click(f'.nav-project-row[data-project-id="{project}"]')

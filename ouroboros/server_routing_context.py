@@ -397,6 +397,35 @@ def _is_child_result(facts: Dict[str, Any]) -> bool:
         facts.get("delegation_role") or "") == "subagent"
 
 
+def _awaiting_project(root, row: dict) -> bool:
+    """The admitted Project alone proves no placement. A previous writer may have replaced the phase."""
+    phase = row.get("root_phase_checkpoint")
+    if not isinstance(phase, dict):
+        # Older orphan repair could record the split ending before copy-back supplied its phase.
+        child = row.get("child_drive_root") or row.get("drive_root")
+        if not child or child == str(root) or row.get("status") not in ("completed", "failed"):
+            return False
+        from ouroboros.task_custody import copied_child_drive
+
+        if copied_child_drive(row) is not None:
+            return False
+    elif "project_result" in phase:
+        placed = phase["project_result"]
+        return not isinstance(placed, dict) or placed.get("project_id") != row.get("project_id")
+    from ouroboros.obligations import PROJECT_LETTERS
+    from ouroboros.store import StoreError, open_store
+
+    try:
+        with open_store(root, write=False, wait_sec=0) as txn:
+            letters = txn.get_row(PROJECT_LETTERS, row["task_id"])
+            if letters is None:
+                # Copy-back may have placed the result elsewhere and paid the debt since we read the body.
+                return txn.row(row["task_id"], "project_id") != row.get("project_id")
+    except StoreError:
+        return True
+    return (letters.get("placement") or {}).get("project_id") != row.get("project_id")
+
+
 def _recent_root_results(ctx: Any, project_id: str = "") -> tuple:
     """``(rows, omissions)``: the newest ROOT results a routing turn may continue,
     optionally narrowed to ONE project.
@@ -439,7 +468,7 @@ def _recent_root_results(ctx: Any, project_id: str = "") -> tuple:
         except Exception as exc:  # this row alone: its reference's named gap, never the window's
             finals.append(_unreadable_result(task_id, exc))
             continue
-        if row is not None:
+        if row is not None and (not project_id or (row.get("project_id") == project_id and not _awaiting_project(ctx.DRIVE_ROOT, row))):
             finals.append(_task_result_ground_truth(row))
     roots, children = counted if counted is not None else (None, None)
     return finals, {
@@ -520,51 +549,54 @@ def _not_a_root_result(row: Dict[str, Any]) -> bool:
 
 
 def _latest_project_task_result(ctx: Any, project_id: str) -> Optional[Dict[str, Any]]:
-    """Newest ROOT task result bound to ``project_id`` (a child's is never the room's
-    last-result pointer: the hint offers roots only, ``_is_child_result``) WITHOUT replaying the whole
-    store (DEVELOPMENT "Projection over replay"). The registry row's durable
-    ``last_task_result_id`` pointer (stamped at project-task finalization) is
-    read FIRST — one indexed row read, immune to how many newer foreign
-    results exist. Only when the pointer is absent or stale (missing/foreign
-    row) does the fallback run: the project's root rows newest first by the
-    durable ``ts`` (``newest_root_ids``: its own index, never every root), read
-    in that order until the first that is not a promote's emitted stub. Only the
-    ABSENT-pointer case writes the pointer back: a non-empty pointer that failed
-    to resolve is usually a split-drive result in flight (finalization stamps
-    the pointer before the canonical copy-back lands), so overwriting it from
-    the scan would permanently regress it to an older result — serve the scan
-    hit and let the pointer resolve itself."""
+    """One pointed root, otherwise the newest usable one by (ts, id) in this Project's index.
+    A missing result can still be in flight. Repair only a missing pointer or proven child/stub
+    and only if the writer still sees the same value.
+    """
     from ouroboros.projects_registry import get_project, update_project
     from ouroboros.task_results import load_task_result
     from ouroboros.task_store import newest_root_ids
 
+    if not project_id:
+        return None
     try:
         pointer = str((get_project(ctx.DRIVE_ROOT, project_id, dialogue_facts=False) or {}).get(
             "last_task_result_id") or "").strip()
     except Exception:
         pointer = ""
+    observed = pointer
     if pointer:
         pointed = load_task_result(ctx.DRIVE_ROOT, pointer)
         if isinstance(pointed, dict) and str(pointed.get("project_id") or "") == project_id:
-            if not _not_a_root_result(pointed):
+            if _not_a_root_result(pointed):
+                pointer = ""  # a child or stub can be repaired
+            elif not _awaiting_project(ctx.DRIVE_ROOT, pointed):
                 return pointed
-            pointer = ""  # a child-stamped pointer is provably wrong, not in flight: heal it
         log.debug(
             "project last-task-result pointer for %r is stale (%s); "
             "falling back to the bounded scan", project_id, pointer,
         )
 
-    row = None
-    for task_id in newest_root_ids(ctx.DRIVE_ROOT, project_id=project_id):
-        candidate = load_task_result(ctx.DRIVE_ROOT, task_id)
-        if candidate is None or _not_a_root_result(candidate):
-            continue
-        row = candidate
-        break
-    if row is not None and not pointer:
+    # Grow the indexed prefix only past unusable entries. A healthy first hit reads one id.
+    examined, limit, row = set(), 1, None
+    while row is None:
+        ids = newest_root_ids(ctx.DRIVE_ROOT, limit=limit, project_id=project_id)
+        for task_id in ids:
+            if task_id in examined:  # a move may have changed the prefix since the previous read
+                continue
+            examined.add(task_id)
+            candidate = load_task_result(ctx.DRIVE_ROOT, task_id)
+            if (candidate and candidate.get("project_id") == project_id and not _not_a_root_result(candidate)
+                    and not _awaiting_project(ctx.DRIVE_ROOT, candidate)):
+                row = candidate
+                break
+        if len(ids) < limit:
+            break
+        limit *= 2
+    if row is not None and not pointer and row.get("status") not in ("requested", "scheduled", "running", "cancel_requested"):
         try:
-            update_project(ctx.DRIVE_ROOT, project_id, last_task_result_id=str(
-                row.get("task_id") or row.get("id") or ""))
+            update_project(ctx.DRIVE_ROOT, project_id, expected_result_id=observed,
+                           last_task_result_id=str(row.get("task_id") or row.get("id") or ""))
         except Exception:
             log.debug("project last-task-result pointer write-back failed", exc_info=True)
     return row
@@ -628,20 +660,31 @@ def _recent_routing_dialogue(root: pathlib.Path, dialogue_rows: list, gaps: set)
             })
 
 
-def _main_routing_manifest(ctx: Any, roots: Optional[RootSnapshot] = None, *, foreground: bool = False) -> Dict[str, Any]:
+def _routing_projects(root, *, foreground: bool) -> tuple[list[dict], int | None, bool]:
+    """The gate and manifest share even a failed read. Unknown size still calls for a decision."""
+    from ouroboros.project_routing_reads import routing_window
+    from ouroboros.store import StoreError
+
+    try:
+        return routing_window(root, foreground=foreground)
+    except Exception as exc:
+        if isinstance(exc, StoreError) and not foreground:
+            raise
+        log.warning("Unable to inspect Projects for owner routing", exc_info=True)
+        return [], None, False
+
+
+def _main_routing_manifest(ctx: Any, roots: Optional[RootSnapshot] = None, *, foreground: bool = False,
+                           project_window: tuple | None = None) -> Dict[str, Any]:
     """Routing identities and exact readers; the memory view owns spoken rows."""
-    from ouroboros.projects_registry import list_projects
     from ouroboros.store import StoreBusy, StoreMigrating
 
     root = pathlib.Path(ctx.DRIVE_ROOT)
     dialogue_rows, gaps = [], set()
-    try:
-        with acquisition_budget(0) if foreground else nullcontext():
-            active_projects = list_projects(root)
-    except (StoreBusy, StoreMigrating):
-        if not foreground:
-            raise
-        active_projects = list_projects(root, dialogue_facts=False)
+    if project_window is None:
+        project_window = _routing_projects(root, foreground=foreground)
+    active_projects, total_active, activity_unavailable = project_window
+    if activity_unavailable:
         gaps.add("Project dialogue activity unavailable at foreground intake; using registry order")
     projects = [{
         "project_id": str(row.get("id") or ""),
@@ -659,18 +702,22 @@ def _main_routing_manifest(ctx: Any, roots: Optional[RootSnapshot] = None, *, fo
     try:
         # Either the writer's slot or a retained retry can be committing; even an empty slot cannot make this wait safe.
         with acquisition_budget(0) if foreground else nullcontext():
-            _recent_routing_dialogue(root, dialogue_rows, gaps)
+            if total_active is None:
+                gaps.add("Project reservations unavailable; recent dialogue rooms unknown")
+            else:
+                _recent_routing_dialogue(root, dialogue_rows, gaps)
     except (StoreBusy, StoreMigrating):
         if not foreground:
             raise
         gaps.add("recent dialogue unavailable at foreground intake")
     return {
-        "projects": projects[:40],
+        **({"error": "routing_manifest_unavailable"} if total_active is None else {}),
+        "projects": projects,
         "root_tasks": roots[:40],
         "final_results": [_result_reference(row) for row in finals],
         "recent_canonical_dialogue": dialogue_rows,
         "omissions": {
-            "projects": max(0, len(projects) - 40),
+            "projects": None if total_active is None else total_active - len(projects),
             "root_tasks": None if snapshot.gap else max(0, len(roots) - 40),
             **result_omissions,
             # A bounded read cannot count bytes/rows it deliberately did not
@@ -690,7 +737,7 @@ NEW_WORK_RULE = ("My human sent these words as new work. This turn answers them.
 
 def _decision_turn_metadata(ctx: Any, chat_id: int, client_message_id: str, task_metadata: Any,
                             roots: Optional[RootSnapshot] = None, *, decided_project_id: Optional[str] = None,
-                            foreground: bool = False) -> Any:
+                            foreground: bool = False, project_window: tuple | None = None) -> Any:
     """Enrich a chat turn's metadata with the structural facts the decision turn
     needs: the RUNNING tasks in THIS chat (so it can tell_task the right one
     instead of spawning a duplicate) and the originating message id (for idempotent
@@ -714,9 +761,10 @@ def _decision_turn_metadata(ctx: Any, chat_id: int, client_message_id: str, task
         # commonly use a real provider chat id rather than Web's numeric ``1``;
         # keying this decision to ``chat_id == 1`` made their canonical router see
         # neither Projects nor globally addressable roots.
-        main_manifest = _main_routing_manifest(ctx, roots, foreground=foreground) if is_main_lane else {}
+        main_manifest = _main_routing_manifest(
+            ctx, roots, foreground=foreground, project_window=project_window) if is_main_lane else {}
         if main_manifest and not (
-            main_manifest.get("projects") or main_manifest.get("root_tasks")
+            main_manifest.get("error") or main_manifest.get("projects") or main_manifest.get("root_tasks")
             or main_manifest.get("final_results")
             or (main_manifest.get("omissions") or {}).get("final_results_error")
         ):
@@ -848,15 +896,9 @@ def _project_id_for_registered_chat(ctx: Any, chat_id: int) -> str:
     reserved chat cannot be resurrected through ordinary routing.
     """
     try:
-        from ouroboros.projects_registry import list_projects
+        from ouroboros.project_routing_reads import active_project_id_for_chat
 
-        cid = int(chat_id or 0)
-        for project in list_projects(ctx.DRIVE_ROOT, dialogue_facts=False):
-            try:
-                if int(project.get("chat_id") or 0) == cid:
-                    return str(project.get("id") or "").strip()
-            except (TypeError, ValueError):
-                continue
+        return active_project_id_for_chat(ctx.DRIVE_ROOT, int(chat_id or 0))
     except Exception:
         log.debug("Project chat_id lookup failed", exc_info=True)
     return ""

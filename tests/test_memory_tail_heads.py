@@ -627,17 +627,20 @@ def test_bulk_whole_facts_allow_extension_and_publication_but_refuse_unproved_ro
 
 
 def test_whole_read_batches_in_one_snapshot_then_decodes_off_connection(filled, monkeypatch):
+    from ouroboros.store import acquisition_budget
+
     chronicle, tail = filled
     source = tail["source"]
     exact = {row[0]: row for row in chronicle.tail_facts(source)[1] if row[0] in {11, 12, 16}}
     assert sorted(exact) == [11, 12, 16]
     wanted = {pos: tuple(exact[pos][1:3]) for pos in reversed(sorted(exact))}
-    opened, statements, decoded = [], [], []
+    opened, statements, decoded, waits = [], [], [], []
     current, load = chronicle._current, heads._load
 
     def observe_open(**kwargs):
         db = current(**kwargs)
         opened.append(db)
+        waits.append(db.execute("PRAGMA busy_timeout").fetchone()[0])
         db.set_trace_callback(lambda sql: statements.append((sql, db.in_transaction)))
         return db
 
@@ -656,6 +659,13 @@ def test_whole_read_batches_in_one_snapshot_then_decodes_off_connection(filled, 
     assert [in_transaction for sql, in_transaction in statements if "tail_rows" in sql] == [True, True]
     assert not any(sql.upper().startswith(("BEGIN", "COMMIT", "END", "ROLLBACK")) for sql, _ in statements)
     assert decoded == [[11, 12], [16]]
+    assert 10000 < waits[-1] <= 11000  # a normal second pass can wait out the writer's longest drain
+    with capture(chronicle.data_root, read_only=True, view_plan=inventory.tail_read_plan(heads=True)):
+        assert heads.read_whole(chronicle, source, wanted) == exact
+        assert 0 < waits[-1] <= 5000
+        with acquisition_budget(0):
+            assert heads.read_whole(chronicle, source, wanted) == exact
+            assert waits[-1] == 0
 
     _sql(chronicle, "UPDATE tail_rows SET meta='{' WHERE pos=16")
     decoded.clear()

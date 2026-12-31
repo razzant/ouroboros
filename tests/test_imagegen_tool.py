@@ -600,7 +600,7 @@ def test_proxy_routed_install_keeps_env_proxy_mounts(monkeypatch, tmp_path, bund
     # attached (httpx would drop the env-proxy mounts). The real ``verify_kwargs`` gives the mount the
     # setting's trust context: certifi's anchors plus the owner's CA, with no setting an ordinary one.
     import ssl
-    from ouroboros import config, net_transport
+    from ouroboros import config, net_tls, net_transport
     from tests._throwaway_ca import throwaway_ca
 
     for name in ("SSL_CERT_FILE", "SSL_CERT_DIR", "OUROBOROS_EXTRA_CA_BUNDLE"):
@@ -608,7 +608,7 @@ def test_proxy_routed_install_keeps_env_proxy_mounts(monkeypatch, tmp_path, bund
     # The merged bundle is written under the data root; the file's stand-in ``verify_kwargs`` is undone.
     monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
     monkeypatch.setattr(net_transport, "_merged_bundle_cache", {})
-    monkeypatch.setattr(net_transport, "_ssl_context_cache", {})
+    monkeypatch.setattr(net_tls, "_ssl_context_cache", {})
     anchors = set(httpx.create_ssl_context().get_ca_certs(binary_form=True))
     ca_pem = None
     if bundle:

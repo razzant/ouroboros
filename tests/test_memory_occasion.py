@@ -165,7 +165,7 @@ def test_a_refused_line_leaves_the_occasion_to_the_next_ending_and_light_its_dra
 
 def _facts(room, *, asked=0, mode="max", role="integrator", room_id="1"):
     return {"role": role, "room_id": room_id, "floor": {"mode": mode, "allowance_tokens": 7},
-            "max_room": {"allowance": room, "parts": [["core", 9], ["assignment", asked]]}}
+            "max_room": {"allowance": room, "parts": [["core", 9], ["knowledge", 5], ["scratchpad", 3], ["assignment", asked]]}}
 
 
 def _start(root, snapshot, facts, *, role="main", metadata=None, fork=False):
@@ -190,7 +190,8 @@ def test_only_what_outgrew_the_room_of_an_integrating_start_is_an_occasion(tmp_p
     _install(tmp_path)
     snapshot, _text = _view(tmp_path, MAIN_TASK)
     tokens, newest = occasion.new_talk(snapshot, -1)
-    fact = {"since": -1, "at": "", "newest": newest, "tokens": tokens, "before": 0, "room": tokens - 1}
+    fact = {"since": -1, "at": "", "newest": newest, "tokens": tokens, "before": 0, "room": tokens - 1, "marks": [0, 0],
+            "beside": {"knowledge": 5, "scratchpad": 3}}
 
     def left(facts, snapshot=snapshot, role="main", **lead):
         metadata = {"lead": {"source": "room", "model": "m", "use_local": False, **lead}} if lead else {}
@@ -250,6 +251,81 @@ def test_the_first_look_says_that_all_of_it_is_new():
     assert "(2026-12-25T15:30)" in later
 
 
+def test_the_work_reads_what_my_marks_took_of_the_room_and_nothing_when_i_kept_none(tmp_path):
+    """Marks stand whole in every view until I release them, so the work that tidies my memory reads what they weighed at
+    the start that opened it, by the price of that start's facts row, whatever I marked since; late reviews are no marks of
+    mine. It also reads that my human's standing words stay: a mark on their row brings it to my helpers and reviewers."""
+    from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.context_view_facts import resident_marks
+    from tests import _memory_inventory_shared as shared
+
+    _install(tmp_path)
+    store, by = ChronicleStore(tmp_path), {"kind": "task", "task_id": "x"}
+    store.mark(by, "Ship on Friday, not before.", shared.MIND, room_id="1")
+    snapshot, _text = _view(tmp_path, MAIN_TASK)
+    start = _start(tmp_path, snapshot, _facts(1))
+    then = resident_marks(tmp_path, start.context_fit_plan)
+    store.mark(by, "Marked after that start.", shared.MIND, room_id="1")
+    assert resident_marks(tmp_path, start.context_fit_plan)["marks"] == 2
+    count, weight = occasion.outgrown(start)["marks"]
+    assert (count, weight) == (then["marks"], then["tokens"]) and count == 1 and weight > 0
+    late = replace(snapshot, marks=[{**mark, "late_review": True} for mark in snapshot.marks])
+    assert occasion.outgrown(_start(tmp_path, late, _facts(1)))["marks"] == [0, 0]
+    kept = occasion.opening({**LOOK, "marks": [311, 81_325]}, "t1")
+    assert all(said in kept for said in ("311", "81,325", "memory_mark", "standing rules, permissions and limits stay"))
+    for look in (LOOK, {**LOOK, "marks": [0, 0]}):  # a trace an earlier body wrote; a start that kept none
+        assert "mark" not in occasion.opening(look, "t1")
+
+
+def test_the_work_reads_what_else_of_mine_stands_whole_and_which_heads_are_the_heaviest(body, monkeypatch):
+    """In ten days one note's head grew to 22 thousand tokens and stood whole in 82 works of its room a day; no work about
+    my memory saw it, since none of them tells it. The line names the index, the scratchpad and the heaviest heads: only
+    notes that stand somewhere, by the size above their first ``## ``. A shelf that cannot be measured costs the work
+    this one fact, and an ending that writes no line reads no note."""
+    from ouroboros import held_notes, knowledge
+
+    def note(topic, head, claims=("room:1",), below=""):
+        metadata = f"claims: [{', '.join(repr(name) for name in claims)}]\n" if claims else ""
+        address = knowledge.resolve_knowledge_address(body.root, topic, "global")
+        assert knowledge.write_knowledge_note(address, f"---\ntype: note\n{metadata}---\n{head}\n\n## Before\n\n{below}", writer="turn").ok
+
+    for size, topic in enumerate(("small", "work/second", "work/third"), 1):
+        note(topic, "Word. " * 100 * size, below="Old. " * 9_000 * (size == 1))
+    note("linked", "Word. " * 400, claims=())  # a held head's link holds it
+    note("carrier", "See [it](linked.md).")
+    note("nowhere", "Word. " * 9_000, claims=())
+    assert occasion.open_look(body.root, HIS, {**LOOK, "beside": {"knowledge": 79_180, "scratchpad": 18_447}}) == ""
+    text = body.rows()["memory-his-work"]["task"]["text"]
+    assert "the index of notes included, 79,180 tokens; my scratchpad 18,447 tokens; heads of notes" in text
+    assert "my human's standing words first" in text
+    named = text[text.index("the heaviest ") + 13:text.index(". What still guides me")]
+    sizes = [_price("Word. " * 100 * words + "\n\n") for words in (4, 3, 2)]  # the text above ``## ``, as the start prices it
+    assert named == f"'linked' {sizes[0]:,}, 'work/third' {sizes[1]:,}, 'work/second' {sizes[2]:,}"
+    for look in (LOOK, {**LOOK, "beside": {}, "heads": []}):  # a trace an earlier body wrote; nothing beside the talk
+        assert "No telling shrinks" not in occasion.opening(look, "t1")
+
+    def unread(_root):
+        raise RuntimeError("a note no one can read")
+    asked = []
+    monkeypatch.setattr(held_notes, "heaviest_heads", lambda root: asked.append(root) or unread(root))
+    assert occasion.open_look(body.root, {**HIS, "id": "late"}, LOOK) == "looked_since" and not asked
+    body.queue.mutate_scheduled_task("delete", "memory-his-work", reason="told", actor="owner", drive_root=body.root)
+    assert occasion.open_look(body.root, {**HIS, "id": "next"}, {**LOOK, "since": LOOK["newest"], "newest": 90}) == "" and asked
+    assert "heads of notes" not in body.rows()["memory-next"]["task"]["text"]
+
+
+def test_an_ending_overtaken_while_it_measures_my_notes_writes_no_second_line(body, monkeypatch):
+    from ouroboros import held_notes
+
+    def overtaken(_root):
+        monkeypatch.setattr(held_notes, "heaviest_heads", lambda _root: [])
+        assert occasion.open_look(body.root, {**HIS, "id": "first"}, LOOK) == ""
+        return []
+    monkeypatch.setattr(held_notes, "heaviest_heads", overtaken)
+    assert occasion.open_look(body.root, {**HIS, "id": "second"}, LOOK) == "looked_since"
+    assert list(body.rows()) == ["memory-first"] and body.frontier() == LOOK["newest"]
+
+
 @pytest.mark.parametrize("outgrew", [True, False])
 def test_a_start_keeps_its_own_occasion_for_the_end_of_its_work(tmp_path, monkeypatch, outgrew):
     """The fact is counted on the view a real start captured, when its loop begins, and rides in the work's trace, where a
@@ -278,11 +354,13 @@ def test_a_start_keeps_its_own_occasion_for_the_end_of_its_work(tmp_path, monkey
                               drive_logs=memory.drive_root / "logs", emit_progress=lambda *_a, **_kw: None,
                               incoming_messages=queue.Queue(), task_id=MAIN_TASK["id"], drive_root=memory.drive_root)[2]
     assert tokens > 1 and trace["memory_view"] == ctx.memory_view_facts
-    assert trace.get(occasion.LOOK) == ({"since": -1, "at": "", "newest": newest, "tokens": tokens, "before": 0, "room": 1}
-                                        if outgrew else None)
+    parts = dict((ctx.memory_view_facts.get("max_room") or {}).get("parts") or ())
+    assert trace.get(occasion.LOOK) == ({"since": -1, "at": "", "newest": newest, "tokens": tokens, "before": 0, "room": 1,
+                                         "marks": [0, 0], "beside": {name: parts[name] for name in ("knowledge", "scratchpad")
+                                                                     if name in parts}} if outgrew else None)
 
 
-@pytest.mark.parametrize("trace,drafted,outcome", [({occasion.LOOK: LOOK}, 0, "line_written"),
+@pytest.mark.parametrize("trace,drafted,outcome", [({occasion.LOOK: {**LOOK, "marks": [2, 90]}}, 0, "line_written"),
                                                    ({occasion.LOOK: {**LOOK, "since": 7}}, 1, "looked_since"), ({}, 1, None)])
 def test_after_a_work_the_line_stands_in_place_of_lights_draft(body, monkeypatch, trace, drafted, outcome):
     from ouroboros import memory_fallback, post_task_synthesis
@@ -298,3 +376,5 @@ def test_after_a_work_the_line_stands_in_place_of_lights_draft(body, monkeypatch
               if row["type"] == "memory_look"] if (logs / "events.jsonl").exists() else []
     assert (len(drafts), len(body.rows())) == (drafted, 1 - drafted)
     assert [row["outcome"] for row in events] == ([outcome] if outcome else [])
+    if outcome == "line_written":  # what my marks took rides from the start to the event and to the work's first words
+        assert events[0]["marks"] == [2, 90] and "2 of them took 90 of that room" in next(iter(body.rows().values()))["task"]["text"]

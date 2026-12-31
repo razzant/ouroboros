@@ -1,7 +1,5 @@
 """Synthetic subscription inventory and the real setup transaction over a temporary settings file."""
 
-import json
-
 import pytest
 from starlette.applications import Starlette
 from starlette.routing import Route
@@ -90,9 +88,9 @@ class _Harness:
         self.calls = calls
 
     def saved(self) -> dict:
-        if not self.settings_path.exists():
-            return {}
-        return json.loads(self.settings_path.read_text(encoding="utf-8"))
+        from ouroboros.settings_integrity import read_settings_json_strict
+
+        return read_settings_json_strict(self.settings_path) or {}
 
 
 @pytest.fixture

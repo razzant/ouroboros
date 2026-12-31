@@ -78,14 +78,16 @@ export function engineImpactText(engine) {
  * `{supported, lines}`), as the paragraph the confirmation adds after its body: '' when the target keeps them
  * (`supported`) or says nothing, the heading and the server's plain lines otherwise, and a failed read said, never
  * blocking. `target` is a ref or sha; '' lets the server use the update's own target. `engine` (Restore) asks the
- * server for this computer's engine too and puts that paragraph first; Update and Replace say the engine in their
- * own effects and never ask for it (no second handshake).
+ * server for this computer's engine too and puts that paragraph first; Update and Replace say the engine in their own
+ * effects and never ask for it (no second handshake). `records` (Restore and Replace, which land on that version exactly;
+ * an update merges and keeps what reads them) says the saved calls it cannot read.
  */
-export async function remoteImpactText(api, target = '', { engine = false } = {}) {
+export async function remoteImpactText(api, target = '', { engine = false, records = engine } = {}) {
     let answer;
     try { answer = await api.updateRemoteImpact(target, { engine }); } catch { return `\n\n${tx(`${engine ? ENGINE_IMPACT_UNREAD : REMOTE_IMPACT_UNREAD}.`)}`; }
-    const said = !engine ? '' : (answer && typeof answer === 'object' && 'engine' in answer
-        ? engineImpactText(answer.engine) : `\n\n${tx(ENGINE_IMPACT_HEADING)}\n${tx(ENGINE_IMPACT_UNCHECKED)}`);
+    const calls = !records ? '' : saidLines(answer?.records?.lines).map((line) => `\n\n${tx(line)}`).join('');
+    const said = (!engine ? '' : answer && typeof answer === 'object' && 'engine' in answer
+        ? engineImpactText(answer.engine) : `\n\n${tx(ENGINE_IMPACT_HEADING)}\n${tx(ENGINE_IMPACT_UNCHECKED)}`) + calls;
     const lines = saidLines(answer?.lines);
     if (answer?.supported !== false || !lines.length) return said;
     return `${said}\n\n${tx(REMOTE_IMPACT_HEADING)}\n${lines.join('\n')}`;

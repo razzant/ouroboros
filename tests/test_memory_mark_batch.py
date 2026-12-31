@@ -1,20 +1,26 @@
 """memory_mark: batch release has one reason and accounts for every id, including partial failures; the tool's
 own text names who sees a mark."""
+import contextlib
 import errno
 import inspect
 import json
 import os
+from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 
+from ouroboros import chronicle_store, store as sqlite
 from ouroboros.chronicle_store import ChronicleStore
+from ouroboros.deadline_utils import utc_now
+from ouroboros.platform_layer import acquire_exclusive_file_lock
 from ouroboros.tools.chronicle import _chronicle_write, _memory_mark, _memory_read, chronicle_tools
 from ouroboros.tools.registry import ToolContext
+from tests._chronicle_busy import _Pauses, _can_begin, _work
 
 
 def marks(root):
-    ctx = ToolContext(repo_dir=root, drive_root=root, task_id="root0001", current_chat_id=1)
-    ids = [json.loads(_memory_mark(ctx, task_id="task0001", text=f"mark {i}"))["mark_id"] for i in range(3)]
+    ctx, _, ids = _work(root)
     return ctx, ids
 
 
@@ -244,3 +250,189 @@ def test_a_marked_row_of_my_human_travels_to_the_work_readers_and_my_own_view_sh
     assert "Keep the old cookie name" in by_address  # the row itself, read by its own address after the release
     assert json.loads(_memory_mark(ctx, address=rows["cm-1"], text="For every work", scope="global"))["ok"]
     assert carried("work0003") == [("marked", ts, "Keep the old cookie name")]  # a global mark: every work
+
+
+@pytest.mark.parametrize("end", ["stop", "deadline", "budget"])
+def test_freeing_the_lock_as_the_wait_ends_never_admits_a_late_release(tmp_path, monkeypatch, end):
+    ctx, store, ids = _work(tmp_path)
+    original = ChronicleStore.release_mark
+    attempts = []
+    with contextlib.ExitStack() as reader:
+        def release(mine, mark, *args):
+            if mark == ids[1]:
+                reader.enter_context(store._index())
+            return original(mine, mark, *args)
+
+        def acquire(*args, **kw):
+            attempts.append(1)
+            return acquire_exclusive_file_lock(*args, **kw)
+
+        def meanwhile(n):
+            reader.close()
+            if end == "stop":
+                # Even if the Stop is seen only once, it ends this call.
+                reasons = iter(("cancelled",))
+                ctx.model_wait_context = SimpleNamespace(control_reason=lambda: next(reasons, None))
+            if end == "deadline":
+                ctx.task_metadata["deadline_at"] = (utc_now() - timedelta(seconds=1)).isoformat()
+                ctx.model_wait_context = SimpleNamespace(control_reason=lambda: None)
+
+        monkeypatch.setattr(ChronicleStore, "release_mark", release)
+        monkeypatch.setattr(chronicle_store, "acquire_exclusive_file_lock", acquire)
+        pauses = _Pauses(monkeypatch, meanwhile, PAUSE_SEC=60 if end == "budget" else 1)
+        answer = json.loads(_memory_mark(ctx, release_ids=ids, reason="done"))
+    assert len(pauses.slept) == 1 and len(attempts) == 2
+    assert answer["released_ids"] == ids[:1] and answer["reason"] == "partial"
+    assert [each["id"] for each in answer["refused"]] == ids[1:]
+    assert "nothing was written" not in str(answer)
+    assert [mark["id"] for mark in store.active_marks()] == ids[1:]
+
+
+@pytest.mark.parametrize("end", ["stop", "deadline"])
+def test_a_control_that_changed_during_begin_exclusive_prevents_the_append(tmp_path, monkeypatch, end):
+    ctx, store, ids = _work(tmp_path)
+    before, begins = store.log_path.read_bytes(), []
+    execute = sqlite._StoreConnection.execute
+
+    def after_begin(db, sql, *args):
+        result = execute(db, sql, *args)
+        if sql == "BEGIN EXCLUSIVE":
+            begins.append(1)
+            if end == "stop":
+                ctx.model_wait_context = SimpleNamespace(control_reason=lambda: "cancelled")
+            else:
+                ctx.task_metadata["deadline_at"] = (utc_now() - timedelta(seconds=1)).isoformat()
+        return result
+
+    monkeypatch.setattr(sqlite._StoreConnection, "execute", after_begin)
+    answer = json.loads(_memory_mark(ctx, release_ids=ids, reason="done"))
+    assert begins == [1] and not answer["released_ids"] and [row["id"] for row in answer["refused"]] == ids
+    assert store.log_path.read_bytes() == before and _can_begin(store) and not store.lock_path.exists()
+
+
+@pytest.mark.parametrize("ends_it, waited", [("nothing", 60), ("a Stop", 20), ("controls nobody can read", 60), ("the deadline", 1)])
+def test_a_batch_has_one_allowance_which_a_stop_or_the_deadline_ends(tmp_path, monkeypatch, ends_it, waited):
+    ctx, store, ids = _work(tmp_path)
+    pauses, before = _Pauses(monkeypatch, PAUSE_SEC=20), store.log_path.read_bytes()
+    if ends_it == "the deadline":  # already inside the time kept for the final answer
+        ctx.task_metadata["deadline_at"] = (utc_now() + timedelta(seconds=100)).isoformat()
+    elif ends_it != "nothing":
+        ctx.model_wait_context = SimpleNamespace(control_reason=lambda: {"a Stop": "cancelled" if pauses.slept else None}[ends_it])
+    with store._index():
+        answer = json.loads(_memory_mark(ctx, release_ids=ids, reason="done"))
+    assert [(each["id"], each["reason"]) for each in answer["refused"]] == [(ident, "unavailable") for ident in ids]
+    cause = "cancelled" if ends_it == "a Stop" else "expired"
+    assert all(cause in each["detail"] for each in answer["refused"]), answer
+    assert sum(pauses.slept) == waited and store.log_path.read_bytes() == before
+    ctx.model_wait_context = None
+    assert json.loads(_memory_mark(ctx, release_ids=ids, reason="done"))["released_ids"] == ids
+
+
+@pytest.mark.parametrize("task, scope, stopped", [("child", "cascade", True), ("child", "single", False),
+                                                  ("root0001", "single", True)])
+@pytest.mark.parametrize("when", ["asleep", "before append"])
+def test_immediate_stop_reaches_only_the_member_it_covers_before_the_sweep(
+        tmp_path, monkeypatch, task, scope, stopped, when):
+    from ouroboros import config
+    from ouroboros.cancel_intents import request_cancel
+    from ouroboros.task_results import write_task_result
+
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    ctx, store, _ = _work(tmp_path)
+    lead = ctx.task_id
+    write_task_result(tmp_path, lead, "running", root_task_id=lead)
+    if task != lead:
+        ctx.task_metadata.update(root_task_id=lead, parent_task_id=lead, delegation_role="subagent")
+        write_task_result(tmp_path, task, "running", **ctx.task_metadata)
+    ctx.task_id, ctx.root_task_id = task, lead
+    ctx.task_lifecycle_bound = True
+    ctx.model_wait_context = SimpleNamespace(control_reason=lambda: None)  # the loop hasn't observed the Stop
+    trial, trials = ChronicleStore._trial, []
+
+    def stop():
+        request_cancel(tmp_path, lead, source="test", reason="owner Stop", requested_stop_policy="immediate", scope=scope)
+
+    def before_append(self, *args):
+        result = trial(self, *args)
+        trials.append(result)
+        if when == "before append":
+            stop()
+        return result
+
+    with contextlib.ExitStack() as reader:
+        reader.enter_context(store._index())
+
+        def pause(n):
+            reader.close()
+            if when == "asleep":
+                stop()
+
+        monkeypatch.setattr(ChronicleStore, "_trial", before_append)
+        pauses = _Pauses(monkeypatch, pause)
+        answer = _memory_mark(ctx, task_id="task0001", text="new mark")
+    assert len(pauses.slept) == 1 and len(trials) == (0 if stopped and when == "asleep" else 1)
+    assert ("cancelled" in answer if stopped else json.loads(answer)["ok"]), answer
+    assert [r["text"] for r in store.active_marks()].count("new mark") == int(not stopped)
+
+
+@pytest.mark.parametrize("target, fault, expected", [
+    ("parent", "once", "cancelled"), ("sibling", "once", "saved"),
+    ("parent", "held", "expired"), ("parent", "uninspectable", "stop_unreadable"),
+])
+def test_a_busy_parent_lookup_cannot_hide_a_cascade_at_append(tmp_path, monkeypatch, target, fault, expected):
+    """The control arrives during the trial. The tree root alone cannot decide whether it covers this helper."""
+    from ouroboros import cancel_stop_observation, config
+    from ouroboros.cancel_intents import request_cancel
+    from ouroboros.task_results import write_task_result
+
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    ctx, store, ids = _work(tmp_path)
+    root = ctx.task_id
+    for task, parent in ((root, ""), ("parent", root), ("child", "parent"), ("sibling", root)):
+        write_task_result(tmp_path, task, "running", root_task_id=root, parent_task_id=parent)
+    ctx.task_id, ctx.task_lifecycle_bound = "child", True
+    ctx.task_metadata.update(parent_task_id="parent", root_task_id=root, delegation_role="subagent")
+    before, trial, read = store.log_path.read_bytes(), ChronicleStore._trial, cancel_stop_observation._stop_row
+    requested, probes = [], []
+
+    def during_trial(self, *args):
+        result = trial(self, *args)
+        if not requested:
+            requested.append(request_cancel(tmp_path, target, source="test", reason="Stop",
+                                            requested_stop_policy="immediate", scope="cascade"))
+        return result
+
+    def lookup(txn, task_id, **kwargs):
+        if requested and task_id == ctx.task_id:
+            probes.append(store.lock_path.exists())
+            if fault != "once" or not pauses.slept:
+                reason = "uninspectable" if fault == "uninspectable" else "contention"
+                raise sqlite.StoreBusy("cannot read parent", reason=reason)
+        return read(txn, task_id, **kwargs)
+
+    def between(_n):
+        assert not store.lock_path.exists() and _can_begin(store)
+
+    monkeypatch.setattr(ChronicleStore, "_trial", during_trial)
+    monkeypatch.setattr(cancel_stop_observation, "_stop_row", lookup)
+    pauses = _Pauses(monkeypatch, between, PAUSE_SEC=20)
+    answer = json.loads(_memory_mark(ctx, release_ids=ids, reason="done"))
+    assert probes[:2] == ([True] if fault == "uninspectable" else [True, False])
+    assert sum(pauses.slept) == {"once": 20, "held": 60, "uninspectable": 0}[fault]
+    if expected == "saved":
+        assert answer["released_ids"] == ids and [r["target_id"] for r in store.records(kinds=["mark_release"])] == ids
+    else:
+        assert not answer["released_ids"] and [r["id"] for r in answer["refused"]] == ids
+        assert all(expected in row["detail"] for row in answer["refused"]), answer
+        assert store.log_path.read_bytes() == before
+
+
+def test_only_standalone_attribution_can_lack_a_current_task_row(tmp_path, monkeypatch):
+    ctx, store, ids = _work(tmp_path)
+    pauses, before = _Pauses(monkeypatch), store.log_path.read_bytes()
+    ctx.task_lifecycle_bound = True
+    refused = json.loads(_memory_mark(ctx, release_ids=ids, reason="done"))
+    assert [row["id"] for row in refused["refused"] if "stop_unreadable" in row["detail"]] == ids
+    assert store.log_path.read_bytes() == before and not pauses.slept
+    ctx.task_lifecycle_bound = False
+    assert json.loads(_memory_mark(ctx, release_ids=ids, reason="done"))["released_ids"] == ids

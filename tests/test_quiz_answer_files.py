@@ -206,9 +206,38 @@ def test_a_rejoin_reads_only_this_requests_record_and_keeps_unknown_copies(tmp_p
     def unreadable(*_args, **_kwargs):
         raise OSError("store busy")
 
+    with monkeypatch.context() as failed:
+        failed.setattr("ouroboros.task_store.question_documents", unreadable)
+        assert td.rejoin_decision(tmp_path, {**body, "rejoin": True})[0] == 503
     monkeypatch.setattr("ouroboros.task_store.read_document", unreadable)
-    assert td.rejoin_decision(tmp_path, {**body, "rejoin": True})[0] == 503
+    assert td.rejoin_decision(tmp_path, {**body, "rejoin": True})[0] == 200
     assert td.answer_holds_uploads(tmp_path, body, [_upload(tmp_path)]) is True, "an unknown record keeps a copy"
+
+
+def test_a_rejoin_needs_a_usable_recorded_request_id_to_decide_who_answered(tmp_path):
+    from tests._store_shared import seed_result
+
+    # The integer 7 must neither win as "7" nor prove a different request won.
+    ids = [None, "", "  ", 7, " 7", "x" * 129]
+    blocks = {str(i): {"quiz_id": str(i), "state": "answered", "request_id": value, "comment": "B"}
+              for i, value in enumerate(ids)}
+    seed_result(tmp_path, "asker", {"status": "running", "owner_quiz": blocks})
+    for quiz_id in blocks:
+        status, receipt = td.rejoin_decision(tmp_path, {
+            "request_id": "7", "decision_id": f"quiz:asker:{quiz_id}", "rejoin": True})
+        assert (status, receipt) == (503, {"error": "The answer record could not be read.",
+                                          "reason_code": "quiz_answer_unconfirmed"}), quiz_id
+
+
+def test_rejoin_does_not_return_an_unencodable_receipt_for_either_request(tmp_path):
+    from tests._store_shared import seed_result
+
+    block = {"quiz_id": "q", "state": "answered", "request_id": "winner", "comment": float("nan")}
+    seed_result(tmp_path, "asker", {"status": "running", "owner_quiz": {"q": block}})
+    for request_id in ("winner", "other"):
+        status, receipt = td.rejoin_decision(tmp_path, {
+            "request_id": request_id, "decision_id": "quiz:asker:q", "rejoin": True})
+        assert (status, receipt.get("reason_code")) == (503, "quiz_answer_unconfirmed")
 
 
 def test_the_files_are_copied_before_the_readers_admission_lock(tmp_path, monkeypatch):
@@ -875,8 +904,7 @@ def test_an_unconfirmed_file_letter_is_repeated_only_at_its_own_address(tmp_path
 
 def test_a_rejoin_miss_is_not_an_absence_while_the_history_import_is_incomplete(tmp_path):
     """The boundary BEFORE any SQL store exists, kept separate from the cutover's ledger branch: a root holding the
-    frozen chat chain and no store yet cannot prove an indexed miss to be an absence, because
-    ``dialogue_import.coverage`` answers it from ``dialogue_store.holds_dialogue_files`` (``imported`` False), so the
+    frozen chat chain and no store yet cannot prove an indexed miss to be an absence, so the
     bridge is told the record could not be read — it downloads nothing and re-answers nothing — while the same
     question against a fresh root that holds no chain file IS a proven absence. Nothing here opens or creates a
     store first: the rejoin read is this root's first touch, and a read never imports."""
@@ -902,6 +930,7 @@ def test_a_rejoin_miss_re_read_after_the_import_lands_is_the_record_not_an_absen
     """An indexed miss taken while an import is still owed is not judged on its own: when the coverage read says
     the import landed, the miss is read once more and the row that arrived meanwhile is the record — the replay's
     200, not a 404 absence. The stub runs the ordinary import; a hit pays for no extra read."""
+    from contextvars import copy_context
     from ouroboros import dialogue_import
     from tests._dialogue import seed
 
@@ -917,10 +946,10 @@ def test_a_rejoin_miss_re_read_after_the_import_lands_is_the_record_not_an_absen
     assert td.rejoin_decision(tmp_path, body)[1]["reason_code"] == "quiz_answer_unconfirmed", \
         "the owed import leaves the miss unproven"
 
-    real_coverage = dialogue_import.coverage
+    real_coverage, importer = dialogue_import.coverage, copy_context()
 
     def coverage_with_the_import_landing(root, stream, seq=None):
-        dialogue_import.run_dialogue_import(root)  # the ordinary job: the owed segment lands here
+        importer.run(dialogue_import.run_dialogue_import, root)  # the job runs outside the read-only request
         return real_coverage(root, stream, seq)
 
     monkeypatch.setattr(dialogue_import, "coverage", coverage_with_the_import_landing)

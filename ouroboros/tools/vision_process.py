@@ -84,7 +84,7 @@ _CAPTURE = _object({
 _CAPTURE["properties"].update(  # Older receipts may omit these physical request facts.
     prompt_tokens_exact=_NULL_INT, context_window_tokens_exact=_NULL_INT, api_surface=_STRING,
     settled_price={"type": ["object", "null"]},
-    density_scope={"type": ["string", "null"]},
+    density_scope={"type": ["string", "null"]}, connection_revision=_STRING,
 )
 # The wire digest alone identifies the images of older self-describing candidates.
 _CAPTURE["properties"]["candidate_image_digests"] = {
@@ -162,7 +162,9 @@ def _capture_row(capture: Any) -> dict | None:
     if not isinstance(capture, PhysicalAttemptCapture):
         return None
     digests = candidate_images(capture)
-    return {**asdict(capture), "candidate_image_digests": None if digests is None else sorted(digests)}
+    # Only this private receipt carries the refused API connection back to the parent's wait.
+    return {**asdict(capture), "candidate_image_digests": None if digests is None else sorted(digests),
+            **({"connection_revision": capture.connection_revision} if capture.connection_revision else {})}
 
 
 _BEFORE_PRIVATE_REPLACE: contextvars.ContextVar = contextvars.ContextVar("_vision_before_private_replace", default=None)
@@ -217,6 +219,8 @@ def child_main(payload_path: str) -> None:
 
     payload_file = Path(payload_path)
     kwargs = json.loads(payload_file.read_text(encoding="utf-8"))
+    if kwargs.get("processing_connection"):
+        kwargs["processing_connection"] = tuple(kwargs["processing_connection"])
     receipt_id = kwargs.pop("_receipt_id")
     raw_scope = kwargs.pop("_usage_scope", None)
     subscription = kwargs.pop("_subscription")
@@ -487,6 +491,7 @@ def run_vision_child(*, child_timeout: Optional[float], subscription: bool,
     from ouroboros.deadline_utils import dispatch_window_remaining_sec
     from ouroboros.model_concurrency import owner_awaits
     from ouroboros.model_wait import ModelWaitInterrupted, current_model_wait
+    from ouroboros.process_custody import current_custody_session_id
     from ouroboros.tools.shell import _tracked_subprocess_run
     from ouroboros.tools.shell_process import CommandStopped
 
@@ -668,7 +673,11 @@ def run_vision_child(*, child_timeout: Optional[float], subscription: bool,
             if stop is not None and stop() is True:
                 raise ModelWaitInterrupted("cancelled", role=role)
             executable = sys.executable or os.environ.get("OUROBOROS_AGENT_PYTHON") or "python3"
-            script = "from ouroboros.tools.vision_process import child_main; import sys; child_main(sys.argv[1])"
+            # Check Fast against this boot. Only this launch gets the id, so Restart still starts a new generation.
+            script = ("import sys; from ouroboros.process_custody import adopt_session_id; "
+                      "adopt_session_id(sys.argv[1]); "
+                      "from ouroboros.tools.vision_process import child_main; child_main(sys.argv[2])")
+            command = [executable, "-c", script, current_custody_session_id(), str(payload_path)]
             if check_implicit_api:
                 from ouroboros.route_choice import live_route_scope
                 with live_route_scope():
@@ -676,7 +685,7 @@ def run_vision_child(*, child_timeout: Optional[float], subscription: bool,
                     child_env = config.runtime_environ()
             else:
                 child_env = config.runtime_environ()
-            result = _tracked_subprocess_run([executable, "-c", script, str(payload_path)],
+            result = _tracked_subprocess_run(command,
                                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                              text=True, timeout=child_timeout, stop=stop if child_end_ts is None else stop_or_expire,
                                              env=child_env)

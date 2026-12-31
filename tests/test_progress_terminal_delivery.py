@@ -14,8 +14,9 @@ from ouroboros.task_results import load_task_result, write_task_result
 from supervisor import events_chat_delivery, message_bus, progress_delivery, queue, terminal_delivery, worker_process, workers
 from supervisor.event_observation import ObservedEventQueue
 from supervisor.worker_chat_lane import conversation_exception_terminal
+from tests._chat_delivery import host as _host
 from tests._dialogue import chat_rows, progress_rows
-from tests.test_progress_delivery import _answer, _step, _sweep, host as _host
+from tests.test_progress_delivery import _answer, _step, _sweep
 from tests.test_telegram_notifications import _load as telegram_notifier
 
 host = _host  # register the shared real-bus fixture without shadowing an import

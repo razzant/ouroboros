@@ -178,7 +178,7 @@ export function projectPreviewCheck(scope, storage) {
         }
         return {
             chats: [...saved.values()].map(room => room.chat),
-            confirm(answer, newer, unavailable) {
+            applyCatalogProof(answer, newer, unavailable) {
                 if (!saved.size || answer.complete !== true || provenScope(answer.profile_scope) !== scope) return;
                 const byChat = new Map(answer.projects.map(row => [row.chat_id, row]));
                 let canErase = false;

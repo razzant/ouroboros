@@ -81,9 +81,15 @@ def inspect_subagent(subagent_id: str, *, request_kind: str = "text", drive_root
             result["availability"] = {"state": "unknown", "reason": "work_engine_unobserved"}
             return result
         harness, _, model = route.target_id.partition("=")
-    elif provider_for_model(route.target_id) == "claudexor":
+    elif (provider := provider_for_model(route.target_id)) == "claudexor":
         harness, model = parse_claudexor_model(route.target_id)
     else:
+        if provider == "openrouter":
+            from ouroboros.subagent_runtime import run_processing
+            from ouroboros.supervisor_route import row_processing
+
+            # Project this row before any work inheritance, with its own payer proof from the same read.
+            actor["processing_on_route"] = run_processing({"route": actor["route"], **row_processing(row, settings)})
         return result
     model = model or None
     profile = "" if "row_account" in start else route.credential_profile_id  # another engine's pin names none here

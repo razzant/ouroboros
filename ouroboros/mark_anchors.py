@@ -131,13 +131,11 @@ def matches(anchor: Dict[str, Any], tool: str, args: Any) -> bool:
 
 def _room_key(ctx: Any, root: Any) -> int:
     """The project room the task's lineage is bound to now (0 for none): cheap, cached per bindings."""
-    from ouroboros.project_dialogue import bound_room_chat
     from ouroboros.projects_registry import RoomResolver
 
     task_id = str(getattr(ctx, "task_id", "") or "")
     meta = getattr(ctx, "task_metadata", {}) or {}
-    return bound_room_chat(RoomResolver(root), {"task_id": task_id, "parent_task_id": meta.get("parent_task_id"),
-                                                "root_task_id": meta.get("root_task_id")}) if task_id else 0
+    return RoomResolver(root)(task_id, meta.get("parent_task_id"), meta.get("root_task_id"), history=False)
 
 
 def _anchored_marks(ctx: Any) -> List[Dict[str, Any]]:

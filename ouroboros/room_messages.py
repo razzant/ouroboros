@@ -58,11 +58,16 @@ def counts(row: Any, child=lambda _row: False) -> bool:
 
 
 def classified(rows: Iterable[Any], rooms: Any) -> List[Any]:
-    """Count with history's recovered lineage, using only indexed task facts, before any writer lock.
-    An unavailable lineage read leaves the caller's coverage owed; it never certifies a guessed root.
-    A speaker without a typed role may be a child an older body wrote with its role only in ``metadata``:
-    dating alone reads that scalar (``_legacy_roles``); the room rule's lineage stays body-free."""
-    from ouroboros.store import StoreError
+    """Recover only the speaker's role before any writer lock. A failed read leaves coverage owed."""
+    return _messages_and_role_keys(rows, rooms)[0]
+
+
+def _messages_and_role_keys(rows: Iterable[Any], rooms: Any, *, share_roles: bool = True) -> Tuple[List[Any], set[str]]:
+    """Messages and the task keys probed for their roles. The typed lookup strips ids as
+    RoomResolver.lineage does. Legacy metadata and the set of rows sharing a recovered role
+    (even a row stamped root in the same batch) use the original id. With ``share_roles=False``
+    only rows missing their own role use the recovered one."""
+    from ouroboros.store import StoreBusy, StoreError, StoreMigrating
 
     candidates = [row for row in rows if counts(row)]
     wanted = set()
@@ -74,43 +79,102 @@ def classified(rows: Iterable[Any], rooms: Any) -> List[Any]:
 
     for row in candidates:
         counts(row, collect)  # asks only for the speaker of possible card content, never an owner or delivery
-    if wanted and not rooms.warm(wanted):
-        raise StoreError("message lineage unavailable")
-    untyped = {tid for tid in wanted if not rooms.lineage(tid).get("delegation_role")}
+    if not wanted:
+        return candidates, wanted
+    keys = {tid.strip() for tid in wanted} - {""}
+    try:
+        typed = _role_rows(rooms.root, keys)
+    except Exception as exc:
+        if isinstance(exc, (StoreBusy, StoreMigrating)) and rooms.current:
+            raise
+        raise StoreError("message lineage unavailable") from exc
+    untyped = {tid for tid in wanted if tid.strip() not in typed}
     legacy = _legacy_roles(rooms, untyped) if untyped else {}
     if legacy is None:
         raise StoreError("message lineage unavailable")
-    return [row for row in candidates if counts(row, lambda entry: (
-        str(entry.get("task_id") or "") in wanted
-        and is_task_card_message({**rooms.lineage(entry["task_id"]), **legacy.get(str(entry["task_id"]), {})})))]
+    children = {tid for tid in wanted if is_task_card_message(typed.get(tid.strip()) or legacy.get(tid))}
+
+    def recovered_child(row):
+        return (share_roles or not row.get("delegation_role")) and str(row.get("task_id") or "") in children
+
+    if children:
+        candidates = [row for row in candidates if counts(row, recovered_child)]
+    return candidates, keys
 
 
-# A role an older body kept only in the task's ``metadata``, for tasks without a typed one: one statement, and
-# only the scalar leaves SQLite, never the task document.
-_LEGACY_ROLE = ("SELECT task_id, json_extract(body, '$.metadata.delegation_role') AS delegation_role "
-                "FROM task_bodies WHERE task_id IN (SELECT value FROM json_each(?))")
+def _role_rows(root: Any, task_ids: Iterable[str], *, legacy: bool = False) -> Dict[str, Dict[str, str]]:
+    """Drive primary-key seeks with direct binds because older json_each can shorten an id at NUL.
+    Each source has one snapshot. Only keys and roles leave SQLite, decoded after release."""
+    from ouroboros.store import open_store
+    from ouroboros.store_binding_index import task_batches
+
+    ids = sorted(task_ids)
+    if not ids:
+        return {}
+    table, role = "tasks", "delegation_role"
+    if legacy:
+        table, role = "task_bodies", "json_extract(body, '$.metadata.delegation_role')"
+    pages = []
+    with open_store(root, write=False) as txn:
+        for keys in task_batches(ids):
+            values = ",".join(["(?)"] * len(keys))
+            sql = (f"SELECT task_id, {role} AS delegation_role FROM (VALUES {values}) AS wanted "
+                   f"CROSS JOIN {table} ON task_id=wanted.column1")
+            pages.append(capture(txn.conn, sql, keys, ("task_id", "delegation_role")))
+    return {str(tid): {"delegation_role": str(role)} for page in pages for tid, role in page.tuples() if role}
 
 
 def _legacy_roles(rooms: Any, task_ids: Iterable[str]) -> Optional[Dict[str, Dict[str, str]]]:
-    """``{task id: {"delegation_role": role}}`` for those that keep one in ``metadata``; ``None`` when the store
-    cannot answer now (a body that is not JSON among them, too), except that a strict reader keeps contention typed,
-    as the lineage read does (``projects_registry._read_lineage``)."""
-    from ouroboros.store import StoreBusy, open_store
+    """Dating and search share metadata roles. Only contention propagates to a current reader.
+    Other failures return None so dating defers and search retains the matches."""
+    from ouroboros.store import StoreBusy
 
     try:
-        with open_store(rooms.root, write=False) as txn:
-            captured = capture(txn.conn, _LEGACY_ROLE, (json.dumps(sorted(task_ids)),),
-                               ("task_id", "delegation_role"))
-        records = captured.tuples()
-    except StoreBusy as exc:
-        if rooms.strict and exc.reason == "contention":
+        return _role_rows(rooms.root, task_ids, legacy=True)
+    except Exception as exc:
+        if isinstance(exc, StoreBusy) and rooms.current and exc.reason == "contention":
             raise
         log.debug("legacy task role read failed", exc_info=True)
         return None
-    except Exception:
-        log.debug("legacy task role read failed", exc_info=True)
-        return None
-    return {str(tid): {"delegation_role": str(role)} for tid, role in records if role}
+
+
+def placement_tasks(rows: Iterable[Any]) -> set[str]:
+    """Batch hints only. Place speech stays put, private contact follows work, and a direct
+    Reply can name work even when the message itself has no task. Membership still decides."""
+    from ouroboros.dialogue_provenance import row_provenance
+    from ouroboros.presence_owner_contact import private_main_row
+    from ouroboros.room_membership import TARGET_ROOM
+
+    keys = set()
+    for row in rows:
+        if row_provenance(row) == "place" and row.get("type") != "task_summary" and not private_main_row(row):
+            continue
+        if tid := row.get("task_id"):
+            keys.add(str(tid).strip())
+            keys.add(str(row.get("parent_task_id") or "").strip())
+        reply = row.get("reply_to") if row.get("direction") == "in" else None
+        if isinstance(reply, dict) and not reply.get("unresolved") and "telegram_room_chat_id" not in reply:
+            if reply.get("work_task_id") or reply.get("target_home") != TARGET_ROOM:
+                target = reply.get("task_id")
+                address = str(reply.get("address") or "")
+                if reply.get("target_home") is None and address.startswith("task:"):
+                    target = address[5:]  # legacy work card (room_membership._target_facts)
+                keys.add(str(reply.get("work_task_id") or target or "").strip())
+    return keys - {""}
+
+
+def _for_placement(entries: Iterable[Any], rooms: Any, *, share_roles: bool = True) -> List[Any]:
+    """Batch lineage only for role keys still named in placement. A child's words can drop
+    out while its delivery, a row naming it as parent or a direct Reply still needs its room."""
+    from ouroboros.store import StoreError
+
+    messages, tasks = _messages_and_role_keys((entry.row for entry in entries), rooms, share_roles=share_roles)
+
+    if tasks:
+        tasks.intersection_update(placement_tasks(messages))
+    if tasks and not rooms.warm(tasks):
+        raise StoreError("message lineage unavailable")
+    return messages
 
 
 def note(conn: Any, times: Iterable[Tuple[Any, str]]) -> None:
@@ -131,13 +195,13 @@ def _advance(conn: Any) -> None:
                  "SET value=CAST(value AS INTEGER)+1", (REVISION_KEY,))
 
 
-def shown(entries: Iterable[Any], projects: Any, rooms: Any) -> List[Tuple[int, str]]:
+def shown(entries: Iterable[Any], projects: Any, rooms: Any, *, share_roles: bool = True) -> List[Tuple[int, str]]:
     """``(room, time)`` of each message among ``entries`` (``ds.Row``) for every Project the room rule shows it in:
     what ``room_appearances`` owes the rooms it derives for a row after its write (or an older body's rows)."""
     from ouroboros.room_membership import row_rooms
 
     pairs: List[Tuple[int, str]] = []
-    for row in classified((entry.row for entry in entries), rooms):
+    for row in _for_placement(entries, rooms, share_roles=share_roles):
         try:
             written = int(row.get("chat_id", 1))
         except (TypeError, ValueError):
@@ -211,6 +275,35 @@ def project_snapshot(root: Any, chat_ids: Iterable[int]) -> Tuple[Optional[Dict[
     return _dates_by_chat(dates, revision, wanted), facts
 
 
+def project_activity(root, unchecked: set[int], *, complete: Optional[bool], addressed: bool) -> tuple[set[int], bool]:
+    """Probe quiet Projects together. Only an imported, gap-free snapshot proves inactivity.
+    Pages already checked coverage before reading their facts. Other lists recheck missing rooms
+    alongside coverage: an archive import can commit while the caller reads bindings."""
+    from ouroboros import dialogue_store as ds
+
+    active_chats = set()
+    if unchecked:
+        sql = ("SELECT rooms.chat_id FROM json_each(?) AS q CROSS JOIN rooms ON rooms.chat_id=q.value "
+               "WHERE rooms.revision OR rooms.last_seq IS NOT NULL OR rooms.activity_at<>'' OR EXISTS("
+               "SELECT 1 FROM dialogue INDEXED BY dialogue_room WHERE stream='progress' "
+               "AND dialogue.chat_id=rooms.chat_id AND seq>=0 AND seq<?)")
+        encoded, upper = json.dumps(sorted(unchecked)), ds._bound(None)
+        try:
+            with ds.transaction(root, write=False) as conn:
+                active_chats.update(int(r[0]) for r in conn.execute(sql, (encoded, upper)))
+                if complete is None and not unchecked.issubset(active_chats):
+                    for stream in ds.STREAMS:
+                        ds._raise_unimported(ds._unimported(conn, root, stream, 0, upper))
+                        if ds._gaps(conn, stream, 0, upper):
+                            raise ds.StoreError("dialogue history has gaps; room activity is unknown")
+                    complete = True
+        except ds.StoreError:
+            if addressed:
+                raise
+            complete = False
+    return active_chats, bool(complete)
+
+
 def dated(project: Any, times: Dict[int, str]) -> Tuple[str, str]:
     """A Project's list time and what it is: ``(its newest message's time, "message")``, or ``(its creation,
     "created")`` while it has none. One pair, so a first message stamped in its room's creation second still moves it."""
@@ -251,14 +344,14 @@ def newest(root: Any, chat: int, *, binding: Optional[dict] = None, upper: Optio
     A maintenance read collects gaps alongside proven dates. A direct read propagates the failure."""
     from ouroboros import chat_chain, dialogue_store as ds, room_appearances
     from ouroboros.project_dialogue import project_origin_rows
-    from ouroboros.projects_registry import RoomResolver, _binding_chat, reserved_rooms
+    from ouroboros.projects_registry import RoomResolver, reserved_rooms
+    from ouroboros.room_membership import HistoryReservations, history_address
 
-    class HistoryRooms(RoomResolver):
-        def binding_chat(self, task_id):
-            # Read current facts strictly, but place old speech as history does, without rerouting it.
-            return _binding_chat(self.bindings.get(task_id))
-
-    rooms = HistoryRooms(root, strict=True, reserved={row["id"]: row for row in reserved_rooms(root)})
+    # Current store facts, historical placement. A new binding dates only its admitted delta.
+    index = HistoryReservations(reserved_rooms(root))
+    rooms = RoomResolver(root, current=True, indexed=True, reserved=index)
+    if binding is not None and history_address(binding, rooms.reserved) != chat:
+        return ""
     keys, identities, admits, upper = chat_chain.room_keys(
         root, chat, binding=binding, upper=upper, strict=True, resolver=rooms)
 
@@ -274,17 +367,21 @@ def newest(root: Any, chat: int, *, binding: Optional[dict] = None, upper: Optio
                 errors.append(ds.HistoryGap(room_appearances.REPLY_TARGET_UNREADABLE))
         except ds.HistoryGap as gap:  # a target in a mismatched segment
             errors.append(gap)
-    origins = project_origin_rows(root, chat, bindings=[binding] if binding is not None else None,
-                                  on_unreadable=unreadable)
+    if binding is None:
+        origins = project_origin_rows(root, chat, snapshot=index.select(rooms.bindings, chat), on_unreadable=unreadable)
+    else:
+        origins = project_origin_rows(root, chat, bindings=[{**binding, "project_chat_id": chat}], on_unreadable=unreadable)
     retained = max((str(row["ref"].get("ts") or "") for row in origins), default="")
     with ds.transaction(root, write=False) as conn:
         times = _times(conn, keys, upper)
     times.update((seq, str(entry.row.get("ts") or "")) for seq, entry in identities.items())
     order = sorted((seq for seq in times if times[seq] > retained), key=lambda seq: (times[seq], seq), reverse=True)
     for start in range(0, len(order), _PAGE):
-        page = {**ds.rows_at(root, "chat", order[start:start + _PAGE]), **identities}
-        counted = {id(row) for row in classified((entry.row for entry in page.values()), rooms)}
-        for seq in order[start:start + _PAGE]:
+        positions = order[start:start + _PAGE]
+        page = ds.rows_at(root, "chat", [seq for seq in positions if seq not in identities])
+        page.update((seq, identities[seq]) for seq in positions if seq in identities)
+        counted = {id(row) for row in _for_placement(page.values(), rooms)}
+        for seq in positions:
             entry = page.get(seq)
             if entry is None:
                 raise ds.StoreLost("Message disappeared during dating")

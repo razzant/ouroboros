@@ -211,9 +211,9 @@ def test_a_helper_on_mains_route_is_one_row_however_the_route_is_spelled():
                             "USE_LOCAL_MAIN": True, "LOCAL_MODEL_SOURCE": "/models/m.gguf"})
     assert (local["primary-builder"], local["analysis-critic"]) == (f"{glm} (local)", glm)
     processed = {"OPENROUTER_API_KEY": "k", "OUROBOROS_MODEL": glm,
-                 "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"main": "fast"}}
+                 "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"main": "economy"}}
     rows = {row["subagent_id"]: row for row in factory_actor_rows(processed)}
-    assert rows["primary-builder"]["processing_preference"] == "fast"
+    assert rows["primary-builder"]["processing_preference"] == "economy"
     critic = rows["analysis-critic"]
     assert critic["route"]["target_id"] == glm and not critic.get("processing_preference")
     named = _actor_targets(_doc(BYOK, OPENROUTER_API_KEY="k", OUROBOROS_MODEL="google/gemini-4-hydrogen",

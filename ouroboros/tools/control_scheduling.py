@@ -617,12 +617,11 @@ def _child_project(ctx: ToolContext, metadata: Dict[str, Any], current_task_id: 
     A move binds the moved root alone, and a running worker keeps the room it started in
     (``ctx.project_id``): the room the lineage's nearest binding names now wins, else that
     scope. An unreadable or damaged binding refuses this call before anything is prepared."""
-    from ouroboros.project_admission import lineage_project
+    from ouroboros.project_admission import child_project_lineage, lineage_project
     from ouroboros.supervisor_route import cognitive_parent_context
 
-    lineage = [current_task_id, *(metadata.get(key) for key in (
-        "original_task_id", "timeout_retry_from", "parent_task_id", "root_task_id"))]
     try:
+        lineage = child_project_lineage(current_task_id, metadata)
         bound = lineage_project(status_drive_root, lineage)
     except Exception as exc:  # the store's typed errors and a damaged row alike: not an unbound lineage
         return "", _publish_scheduling_refusal(
@@ -983,15 +982,13 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
     if refusal:
         return refusal
     try:
-        from ouroboros.supervisor_route import capture_cognitive_route, work_effort, work_tier
+        from ouroboros.supervisor_route import capture_cognitive_route, with_work_tier, work_effort
 
         _require_room_subagents()
         settings = runtime_subagent_settings(settings_reader=_ctl().load_settings)
         configured_subagent, legacy_selection = select_subagent_snapshot(
-            settings, work_tier=work_tier(acting, settings),
-            subagent_id=str(params.get("subagent_id") or ""), access=params.get("access"),
-            legacy_model_lane=params.get("model_lane"),
-            legacy_executor=params.get("executor"),
+            settings, subagent_id=str(params.get("subagent_id") or ""), access=params.get("access"),
+            legacy_model_lane=params.get("model_lane"), legacy_executor=params.get("executor"),
             legacy_model_lane_supplied="model_lane" in params,
             legacy_executor_supplied="executor" in params,
         )
@@ -1001,6 +998,7 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
             configured_subagent, computer_label = computer_candidate(ctx, configured_subagent, params)
         except ValueError as exc:
             return _computer_schedule_refusal(ctx, exc)
+        configured_subagent = with_work_tier(acting, configured_subagent, settings)
         parent_cognitive_route = capture_cognitive_route(
             acting, configured_subagent, settings, **({"supervisor": params["supervisor"]} if "supervisor" in params else {}))
         if level := work_effort(acting):  # an Auto leaf's start at dispatch, whichever supervisor cognition it gets
@@ -1040,7 +1038,8 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
         return _publish_scheduling_refusal(ctx, "error", "TOOL_ARG_ERROR", folder_error)
     try:
         write_root = _mapped_param_write_root(ctx, params) if computer_label else ""
-        choice = confirm_computer(ctx, configured_subagent, computer_label, door="schedule_subagent", args=params,
+        choice = confirm_computer(ctx, configured_subagent, computer_label, door="schedule_subagent",
+                                  args=params, supervisor=parent_cognitive_route,
                                   geometry=(workspace_root, workspace_mode, str(Path(write_root).resolve()) if write_root else ""))
     except ValueError as exc:
         return _computer_schedule_refusal(ctx, exc)

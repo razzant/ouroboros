@@ -638,19 +638,23 @@ Offer new Ultrafast only on a transport known to carry it. Keep saved choices an
 Standard alone only when inherited processing already means Standard. An own choice is filled, with Default beside
 it; an inherited one wears a ring. With no tier requested the route decides (OpenRouter: its workspace default).
 
-Below, say who takes the choice: a room's new work at admission (the Main chat's too),
-a card's work from its next call, and new subagents without their own tier. Hover or focus
-previews in space kept for the longest explanation. A key's rate or range needs a complete priced endpoint list for
-that model and tier, else “Price unknown”. A press saves in place; a proven refusal before generation can continue on
-Standard, and the card shows the receipt.
+Show the scope below. A room sets new work, a card the next call and new helpers without a tier.
+Fast and Ultrafast stay on their connection. Show a held choice with Default to clear it.
+Reserve the longest hover or focus preview. Show “Price unknown” without complete endpoint prices for
+that model and tier. Save in place. A refusal before generation may retry on Standard. Show its receipt.
 
-**Ultrafast asks first** with model, account, price or uncertainty and scope. Main's (enabled or moved, Settings › Models): Main,
-inheriting work and fallbacks, new helpers, direct Main review and Safety falling back to Main unless overridden; before rollback
-choose Standard or Default; a changed route, pin, account or key voids it; Auto follows its pool; confirm in Models or switch the
-waiting task. The Main chat's binds new work at admission, past later chip picks: Auto follows its pool; a named profile follows
-its name, so a later sign-in can pay, said first. A replaced API connection leaves old work at its ordinary tier, even
-if confirmed for new work. No room copies Ultrafast (a new room copies Main Chat's visible ordinary tier once — including Main's ordinary tier when Main Chat follows Main — and drops that copied seed on model change or return to Main). A role hides
-redundant Standard-only processing, not overrides or distinct inherited defaults. Blank Consciousness, Light and Vision inherit Main's ordinary tier and window, not its account. Blank Safety inherits route, account, window and tier via Light then Main. An explicit model or local-lane break ends inheritance. Show known effective windows inline, explain them in More and distinguish them from settings in summaries (ARCHITECTURE §6.2).
+**Ultrafast asks first** with model, account, price or uncertainty and scope. Enable or move Main's in Settings › Models.
+It covers inheriting work and fallbacks on the confirmed route, new helpers, direct Main review and Safety following Main
+unless overridden. A different route, pin, account or key needs fresh confirmation. Confirm in Models or switch only
+the waiting task. Only a legacy literal `"main":"ultrafast"` needs Standard or Default before rollback.
+Main chat binds work at admission despite later chip picks. Explain first that Auto follows its pool and a named
+profile its name, so a later sign-in can pay. Replacing an API connection
+leaves old work at its ordinary tier even after reconfirmation. Rooms never copy Ultrafast. A new room copies Main Chat's visible
+ordinary tier once (Main's if following) and drops that seed on model change or return to Main.
+Hide redundant Standard-only role choices. Keep overrides and distinct inherited defaults. Blank Consciousness, Light and Vision
+inherit Main's ordinary tier and window without its account. Blank Safety inherits route, account, window and tier via Light then Main.
+A model or local-lane break ends inheritance. Show effective windows where known, explain in More and distinguish from settings
+in summaries (ARCHITECTURE §6.2).
 
 Each is a neutral **capsule** of the pills' height — glyph, name, value: `Main gpt-6-astra`, `Subagents Auto`,
 `Context Max`, `Effort X-High`; the name in secondary ink at 500, the value in meta ink at 600,
@@ -3105,17 +3109,13 @@ cannot be observed, an account not proven, the cases of the owner-action System
 message under Quiz card), never while it goes on by itself. Completed steps remain intact; a held worker slot and its
 effect on the queue are stated only when the host reports that fact.
 
-Quota waits offer auto-continue (on by default) and show the reset or say it is unknown.
-Sign-in opens Accounts locally or the named remote engine's page. API key and billing
-refusals name the connection and open Accounts without login or a reset promise.
-Each supports Retry and the shared model/account editor; Stop uses the
-work's existing controls. A replacement affects the named role until its task or review operation
-ends; an unchecked "Also save this role in Settings" checkbox separately
-requests persistence. Fallback Local stays shared by its Settings group:
-changing Local for one waiting fallback makes the replacement task-only, its
-persistence checkbox cleared and disabled with an explanation while Apply
-remains available. Model and account changes can still be saved when the shared
-Local value is unchanged; permanent group-wide Local changes remain in Models.
+Quota waits offer auto-continue (default on) and a reset time or “unknown”. Sign-in opens local Accounts or the named
+remote engine's page. Key and billing refusals name the connection and open Accounts without promising login or reset.
+Offer Retry and the shared model/account editor. Keep the work's Stop control. A switch lasts for this role's task or review.
+“Also save this role in Settings” starts unchecked. For Main, checking it explains before Apply that changing connections
+clears Fast and moving Ultrafast requires confirmation in Settings › Models.
+Local is shared across fallbacks. Changing it here switches only this task. Clear and disable persistence, explain why and
+keep Apply available. Model and account changes can still be saved with Local unchanged. Permanent Local changes belong in Models.
 A work on a model of its own (its room's, or one the owner gave it) waits on no
 role of Settings: its row is named `This work's model` and offers no "Also save
 this role in Settings".
@@ -3284,7 +3284,8 @@ An unanswered Remove/Free holds its flow; a lost POST never replays. A refused
 plan offers Check again. Say what is unknown, underway or done. After Stop, show
 unconfirmed exit beside observed removals. Results lead with problems; every item is reachable.
 **Folders**: two columns (one on phones). Each measured place opens to its
-reason, removers if any and parts. Model calls have no remover. Free disk space is
+reason, removers if any and parts. Nothing removes model calls; their line says what
+is compressed. Free disk space is
 secondary, dated separately: a count never promises free space. An environment goes whole.
 `Folders of deleted projects`: a read-only fold under the groups, no key, share,
 headline or action. Folders sit under their place or outside the total; one row
@@ -3406,9 +3407,9 @@ that begins like exactly one other provider's is sent nowhere: “This looks lik
 and `Keep OpenAI`, never a switch by itself. Where the install sends a provider's key to an address of its own, or keeps
 that key switched off, setup asks nothing by itself: a Test in Settings does.
 
-Models and Agents edit assignments; connections widen choices. Apply confirms Max output tokens for the displayed route. A route change keeps typed values for their original route until edited again. Context window stays editable. Each role shows its choice and opens a compact Source / Model / Account row (§7 "Settings"). Its job stands below it, never on hover, and under Main `model_roles.MAIN_FOLLOW_NOTE` before Save. A model suggestion and the line under a role show the catalog's
-published price per 1M tokens where it states a whole one the role pays (not on Fast or Flex), never sorting or
-filtering the list; an entry priced only for text off-peak says `Estimated for text, off-peak · USD only`, no
+Models and Agents edit assignments; connections widen choices. Apply confirms Max output tokens for the displayed route. A route change keeps typed values for their original route until edited again. Context window stays editable. Each role shows its choice and opens a compact Source / Model / Account row (§7 "Settings"). Its job stands below it, never on hover, and under Main `model_roles.MAIN_FOLLOW_NOTE` before Save. Suggestions and roles show complete rates per 1M tokens.
+Prices never sort or filter the list. For Fast, Flex and Ultrafast only the role page shows Processing’s rate
+from a complete endpoint list. A text-only off-peak rate reads `Estimated for text, off-peak · USD only`, no
 figure, except under Vision, whose calls send images; there, as under any API role without a price it pays, the
 line says `Price unknown`, and an AI/ML API role with its key, listed or not, on any tier and after a catalog's read note, `Counted when AI/ML API reports a price`. The line also says the model's window in the list's words (`$4 in / $20 out per 1M
 tokens · 1M window`): the one its route is sized with, else the catalog's, else none. Under a local route a line of its own says, dated, what its server showed of its chat template (the ordinary request refused and rebuilt; a template without tools, as its server states it, as Ouroboros measured it or by a tool call and its result refused: conversation only) and the one step that removes it on that kind of server (`route_notes`; no model names). Setup's limits step says Dashboard › Costs' one line for its draft:
@@ -3627,19 +3628,19 @@ sign-in step is answered in the page's sign-in row. A failed list keeps the last
 count, times and codes stay among the page's facts, raw errors behind Details. A server that answers with something
 missing from its list is a fact without the mark (`1 failing`), since no press mends it.
 
-**A current choice is its role and its value.** A role that holds one choice (Main model) is a card whose head
-names the role and what it does, then one door row: the value in the primary ink at the title size, under it the
-mark of its source and `Source · how it pays`, and a chevron; one line under the row says what a change does to
-running work. The source's mark is its one picture: no tile, globe or glyph of its own stands beside the value. A
-role of a list (Other work) is a row: its name over what it does, its value at the end.
+**A current choice is its role and value.** A single choice (Main model) gets a card headed by role and purpose.
+One door row shows the value in primary ink at title size over the source mark and `Source · how it pays`, with a chevron.
+The mark is the only picture. One line below explains the effect on running work. In lists (Other work), put the role
+above its purpose and the value at the end.
 
-**No page-wide Save, no page draft.** Switches (even in lists), strips and choices write on press; text on blur;
-Escape drops it. Show `Saved`, and for non-secrets the prior value and `Undo`. Repeat Remove's warning of a copy
-elsewhere even after a lost reply. Name delays as the server does: next model call or wake, new tasks (and next
-owned Claudexor start), app or local model restart. Pending restart shows both values. Refusal keeps text and
-says why. Ask before raising Access, lowering Safety, opening to the network, enabling automatic grants,
-updating the local runtime past the verified version or removing. Multi-field editors, whole lists (§5 “List
-editors”) and Your rules keep their own Save.
+**No page-wide Save or draft.** Switches (including lists), strips and choices write on press, text on blur. Escape drops it.
+Show `Saved`, plus prior value and `Undo` for non-secrets. Repeat Remove's warning of another copy even after a lost reply.
+Use server timing (next call or wake, new tasks and next owned Claudexor start, app or local model restart). Pending restart
+shows both values. Explain refusals and keep text. Confirm higher Access, lower Safety, network exposure, automatic grants,
+local runtime updates past the verified version and removal. Multi-field editors, whole lists (§5) and Your rules keep Save.
+
+Role and second-checker drafts explain a Fast reset on connection change. Returning restores Fast unless edited.
+Preview inherited Fast only on the same connection. Keep a stale second-checker draft available to discard.
 
 **Claudexor engines** (a Settings page beside Accounts and keys): an engine runs Claude Code, Codex,
 Cursor and subscription models with its own computer's sign-ins; models paid by key use none and are called from this

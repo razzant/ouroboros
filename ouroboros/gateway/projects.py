@@ -315,6 +315,14 @@ async def _new_room_settings() -> dict | JSONResponse:
                              "error_code": "settings_unreadable"}, status_code=409)
 
 
+def _answered_row(entry: dict) -> dict:
+    """A registry row as a client reads it: its tier as new work asks it now, without the place it was chosen on."""
+    from ouroboros.composer_cognition import project_processing_fields
+
+    row = {key: value for key, value in entry.items() if not key.startswith("processing_") or key == "processing_choice_cleared"}
+    return {**row, **project_processing_fields(entry)}
+
+
 def _explicit_id(body: dict) -> str:
     """The ID a request names by either alias; a blank one names none."""
     return str(body.get("id") or "").strip() or str(body.get("project_id") or "").strip()
@@ -514,7 +522,7 @@ async def api_projects_create(request: Request) -> JSONResponse:
                 return _project_exists(prepared, actual_name=entry.get("name") or pid)
             if not entry["created"]:
                 # A source-less replay returns the existing folder and historical source unchanged.
-                return JSONResponse({"project": entry})
+                return JSONResponse({"project": _answered_row(entry)})
             stamped = entry
             if not clone_facts:
                 # A concurrent folder choice stands: bind a source stamp to this row, or fill only blanks.
@@ -533,7 +541,7 @@ async def api_projects_create(request: Request) -> JSONResponse:
                                                   "See its Working folder…"
                                                   + (f" The prepared folder remains at {prepared}." if prepared else ""),
                                          "reason_code": exc.reason}, status_code=409)
-            payload: dict = {"project": {**(stamped or entry), "created": entry["created"]}}
+            payload: dict = {"project": {**_answered_row(stamped or entry), "created": entry["created"]}}
             if init_git_warnings:
                 from ouroboros.utils import append_jsonl
                 payload["init_git_warnings"] = init_git_warnings
@@ -599,7 +607,7 @@ async def api_project_update(request: Request) -> JSONResponse:
         entry = await run_sync_to_completion(save)
         if entry is None:
             return JSONResponse({"error": "project is no longer active"}, status_code=409)
-        return JSONResponse({"project": entry})
+        return JSONResponse({"project": await run_in_threadpool(_answered_row, entry)})
     except Exception as exc:
         return json_exception(exc)
 
@@ -872,7 +880,7 @@ async def api_project_from_task(request: Request) -> JSONResponse:
         )
         if outcome["project"].get("created"):
             await run_in_threadpool(_emit_naming_reason, drive_root, task_id, project_name, reason)
-        return JSONResponse(outcome)
+        return JSONResponse({**outcome, "project": await run_in_threadpool(_answered_row, outcome["project"])})
     except ProjectAdmissionError as exc:
         return JSONResponse({"error": str(exc), "reason_code": exc.reason}, status_code=409)
     except Exception as exc:
