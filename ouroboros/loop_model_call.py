@@ -894,7 +894,7 @@ def _dispatch_round_model(
                     getattr(ctx.tools._ctx, "task_metadata", {}), task_type=ctx.task_type),
                 configured_api_child=is_configured_api_child(ctx.tools._ctx), helper_ctx=ctx.tools._ctx,
                 physical_send_claim=ctx.physical_send_claim, response_meta_out=output_recovery.response_facts(ctx.tools._ctx),
-                **({"overload_trial": ctx.overload_trial} if ctx.overload_trial else {}),
+                ordinary_round=True, **({"overload_trial": ctx.overload_trial} if ctx.overload_trial else {}),
                 max_tokens=int(max_tokens or getattr(getattr(disposition, "measurement", None), "raised_reply_tokens", 0) or MAIN_REPLY_RESERVE_TOKENS),
                 **({"local_consideration": True} if restricted else {}),
                 tools_optional=lambda: catalogue_optional(ctx),  # read at each physical attempt

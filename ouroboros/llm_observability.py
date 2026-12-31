@@ -871,7 +871,7 @@ def record_main_response(
     call_ids: Dict[str, Any], model: str, display_model: str, provider: str,
     use_local: bool, request_ref: Dict[str, Any], physical: Any,
     host_route: Dict[str, Any], model_account_override: Optional[str],
-    rejected_trial: bool = False, later_output_limit: str = "",
+    rejected_trial: bool = False, later_output_limit: str = "", ordinary_round: bool = False,
     persist: Any = persist_observed_call, writer: Any = persist_call, now: Any = utc_now_iso,
 ) -> Dict[str, Any]:
     """Persist the Main call's response projection and append its call metadata to ``accumulated_usage``, its
@@ -882,6 +882,11 @@ def record_main_response(
 
     accumulated_usage[PROCESSING_LAST_KEY] = usage.get("processing")
     recipient = usage.pop("_media_recipient", None)  # whom a Claudexor reply's originals reached: this call's fact only
+    from ouroboros._usage_response import OUTPUT_LIMIT_FINISH_REASONS, response_finish_reason
+    # Forced closing may take one complete request at a cut; an ordinary turn starts none.
+    cut_calls = ordinary_round and msg.get("tool_calls") and any(
+        str(value or "").strip().lower() in OUTPUT_LIMIT_FINISH_REASONS
+        for value in (response_finish_reason(usage, msg)[1], later_output_limit))
     response_ref = persist(
         drive_root,
         task_id=task_id,
@@ -894,7 +899,7 @@ def record_main_response(
         manifest={
             "first_answer_at": accumulated_usage.setdefault("first_answer_at", now()),
             **({"rejected_trial": True} if rejected_trial else {}),
-            **({"later_output_limit": later_output_limit} if later_output_limit else {}),
+            **({"cut_calls_not_started": True} if cut_calls else {}),
             **call_ids,
             "model": model,
             "resolved_model": display_model,

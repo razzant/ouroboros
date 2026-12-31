@@ -310,6 +310,24 @@ def test_lost_trial_does_not_authorize_an_incomplete_spare_tool(main_call, monke
     assert "tool-5" not in str(run.uploads[-1][0]["messages"])
 
 
+@pytest.mark.parametrize('ordinary,finish,later,expected', [
+    (True, 'length', '', 'visible progress'), (True, 'tool_calls', 'length', 'visible progress'),
+    (True, 'tool_calls', '', 'complete answer'), (False, 'length', '', 'complete answer'),
+])
+def test_salvage_distinguishes_ordinary_cuts_from_forced_closing(tmp_path, ordinary, finish, later, expected):
+    from ouroboros.llm_observability import record_main_response
+    from ouroboros.observability import latest_llm_response_text
+
+    msg = {'role': 'assistant', 'content': 'visible progress', 'tool_calls': [
+        {'id': 'end', 'type': 'function', 'function': {'name': 'finish_task',
+         'arguments': json.dumps({'action': 'finish', 'answer': 'complete answer'})}}]}
+    record_main_response(tmp_path, task_id='task-one', llm_call_id='llm_case', msg=msg,
+        usage={'response_finish_reason': finish}, accumulated_usage={}, call_ids={'round': 1},
+        model=MODEL, display_model=MODEL, provider='claudexor', use_local=False, request_ref={},
+        physical=None, host_route={}, model_account_override=None, ordinary_round=ordinary, later_output_limit=later)
+    assert latest_llm_response_text(tmp_path, 'task-one') == expected
+
+
 @pytest.mark.parametrize('limited', [True, False])
 def test_rejected_spare_answer_is_not_salvage(main_call, monkeypatch, clock, limited):
     from ouroboros.observability import latest_llm_response_text

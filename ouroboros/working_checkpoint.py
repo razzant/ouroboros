@@ -938,7 +938,9 @@ def resume_from_working(tools: Any, state: Dict[str, Any], messages: list, trace
         usage.setdefault("_vision_caption_memo", {key: words for key, words in (
             saved.get("_vision_caption_memo") or {}).items() if not key.startswith("cut_failure|")})
     from ouroboros.loop_output_exhaustion import RECORD_KEYS as OUTPUT_RECOVERY_KEYS
-    from ouroboros.loop_trial import CLAIM, TICKET
+    from ouroboros.loop_trial import CLAIM, POLICY, TICKET
+    if POLICY in saved:  # an idle retry keeps the original setting too
+        usage[POLICY] = saved[POLICY]
     for key in (*OUTPUT_RECOVERY_KEYS, CLAIM, TICKET):
         if record := saved.get(key):
             usage[key] = dict(record)

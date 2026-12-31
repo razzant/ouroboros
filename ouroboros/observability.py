@@ -1365,15 +1365,13 @@ def latest_llm_response_text(drive_root: pathlib.Path, task_id: str) -> str:
             except (OSError, ValueError):
                 continue
             message, usage = payload.get("message"), payload.get("usage")
-            from ouroboros._usage_response import CONTENT_REFUSAL_FINISH_REASONS, OUTPUT_LIMIT_FINISH_REASONS, response_finish_reason, usage_reply_usability
-            finish = str(response_finish_reason(usage, message)[1] or "").strip().lower()
-            if (finish in CONTENT_REFUSAL_FINISH_REASONS
+            from ouroboros._usage_response import CONTENT_REFUSAL_FINISH_REASONS, response_finish_reason, usage_reply_usability
+            if (str(response_finish_reason(usage, message)[1] or "").strip().lower() in CONTENT_REFUSAL_FINISH_REASONS
                     or usage_reply_usability(usage, message) == "unusable"
                     or payload.get("status") == "failed" or isinstance((usage or {}).get("provider_error"), dict)):
                 continue  # rejected replies are evidence only, even when they contain a finish_task answer
             from ouroboros.loop_completion_schema import answer_in_finish_call
-            cut = finish in OUTPUT_LIMIT_FINISH_REASONS or str(manifest.get("later_output_limit") or "").strip().lower() in OUTPUT_LIMIT_FINISH_REASONS
-            if not cut and (answer := answer_in_finish_call(message)) != "":  # cut calls are NOT STARTED
+            if not manifest.get("cut_calls_not_started") and (answer := answer_in_finish_call(message)) != "":
                 return answer or ""  # it chose to say nothing, and no older text speaks for it
             content = message.get("content") if isinstance(message, dict) else None
             text = str(content or "").strip()

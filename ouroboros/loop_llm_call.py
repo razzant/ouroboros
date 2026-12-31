@@ -1324,7 +1324,7 @@ def call_llm_with_retry(
     local_consideration: bool = False, letter_send: Any = None,
     processing_connection: tuple[str, str] | None = None, work_role: str = "", first_attempt: int = 0,
     tools_optional: Callable = bool, continuation_retry=None, round_entry: bool = False, acting_account: Optional[Callable] = None,
-    helper_ctx: Any = None, overload_trial=None,
+    helper_ctx: Any = None, overload_trial=None, ordinary_round: bool = False,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[float]]:
     """Call one model. A replacement keeps the refused attempt's position, limits and pauses (``first_attempt``).
     ``max_tokens`` bounds the ask (a strict shrink takes the failed send's allowance). The candidate holds the sent
@@ -1473,7 +1473,7 @@ def call_llm_with_retry(
             rejected = overload_trial and overload_trial.rejects(usage, msg, response_finish_reason(usage, msg)[1], later_output_limit)
             response_ref = record_main_response(
                 drive_root, task_id=task_id, llm_call_id=llm_call_id,
-                rejected_trial=bool(rejected), later_output_limit=later_output_limit,
+                rejected_trial=bool(rejected), later_output_limit=later_output_limit, ordinary_round=ordinary_round,
                 msg=msg, usage=usage, accumulated_usage=accumulated_usage, call_ids=call_ids,
                 model=model, display_model=display_model, provider=provider, use_local=use_local,
                 request_ref=request_ref, physical=physical, host_route=host_route,

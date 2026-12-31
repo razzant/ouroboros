@@ -349,8 +349,9 @@ def exhausted_loss(limit, model, rows, waiter):
             and ticket["lost"] == pending.get("physical_attempt_id")):
         return False
     recovery = RecoveryRoutes(usage, index, llm=limit.llm)
-    acting = _acting_binding(slot, model)
-    if not recovery.holds(acting)[1] and not held_acting_key(usage, index, *acting[:2], limit.llm):
+    local = bool(getattr(slot, 'active_use_local', False))
+    if not held_acting_key(usage, index, model, local, limit.llm) and not (
+            (acting := _acting_binding(slot, model)) and recovery.holds(acting)[1]):
         return False
     for name, role, local, _ in rows:
         binding = _prepared_binding(slot, name, local, role, waiter)

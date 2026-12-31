@@ -4,8 +4,8 @@ A host-driven switch renders its facts once, from what the host recorded: both b
 the triggering attempt's own failure, the answering call's own money and the primary's last
 accepted call with the binding it answered on. Observations are changed, dated,
 non-generating metadata at natural round boundaries; cadence bounds that work independently
-of retry cooldown. The mind chooses whether to return; only an accepted real response
-records a route transition.
+of retry cooldown. The mind chooses whether to return unless the owner enabled a timed
+overload trial (loop_trial.py). Only an accepted real response records a route transition.
 """
 from __future__ import annotations
 
