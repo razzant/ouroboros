@@ -1003,10 +1003,20 @@ def _settled_row(current, seats, record, *, close_stop_hold=False):
                      else (current.status, current.phase))
     stop_held = not close_stop_hold and _owes_stop_read(roster) and (
         not current.owed_roster_publication or _stop_read_hold(current))
+    late = record is None or any(_row_is_pending(row) for row in roster) or stop_held
+    # A row taking its settled projection holds no work in flight: the open wave's pending handback pair
+    # (``review_late_result_pending`` + its REVIEW_PENDING instruction, written together by
+    # ``git_review_cycle._finalize_pending_review``) ends here, so a later collection's merge — which keeps an
+    # existing value an empty write cannot replace (``review_state_records._merge_attempt``) — never carries the
+    # finished wave's stale "still in flight" narrative into the returned outcome (#6775). The override reason is
+    # the late trace that stays (``review_overrides._went_on_over``); a row still holding custody keeps its pair.
+    ended = ((status, phase) != (current.status, current.phase) and not late
+             and current.block_reason == "review_late_result_pending")
     return replace(current, triad_raw_results=list(rows.values()), scope_raw_result=wrapper,
-                   late_result_pending=(record is None or any(_row_is_pending(row) for row in roster)
-                                        or stop_held),
+                   late_result_pending=late,
                    status=status, phase=phase,
+                   block_reason="" if ended else current.block_reason,
+                   block_details="" if ended else current.block_details,
                    finished_ts=current.finished_ts or (_utc_now() if status != current.status else ""),
                    review_record_id=current.review_record_id if record is None else record["record_id"])
 
