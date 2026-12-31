@@ -1416,7 +1416,7 @@ def _adoption_problem(drive: Any, row: dict, task: Mapping[str, Any], *, returni
     if row.get("cause") not in _ALLOWED_CAUSES or int(row.get("new_attempt") or 0) != int(task.get("_attempt") or 1):
         return "successor_binding_mismatch"
     if returning and any(holder.get("status") == "adopted" for holder in row["holders"]):
-        return ""  # this same attempt took these runs over under that proof and only returns to them, in any server
+        return ""  # the attempt returns to what it adopted under that proof, in any server; other holders owe their own
     if row.get("cause") == CAUSE_WORKER_CRASH:
         return "" if _made_here(row) and not records.receiver_revoked() else "successor_generation_mismatch"
     tx_id = str(row.get("restart_transaction_id") or "")
@@ -1452,10 +1452,9 @@ def _adopt_holder(ctx: Any, task: Mapping[str, Any], row: dict, holder: dict, id
     identity.update(pending_metadata)
     said: dict = {}  # what the start's own answer said beside the binding adopted here: its replay's, else as saved
     replayed = bool(pending) and not saved
-    if replayed:
-        # No task row is substituted for this invocation's immutable saved binding.
-        if problem := _adoption_problem(drive, row, task):
-            return {**identity, "status": "refused", "reason": problem}
+    if (replayed or saved and holder.get("status") != "adopted") and (problem := _adoption_problem(drive, row, task)):
+        return {**identity, "status": "refused", "reason": problem}  # a returning sibling proves no first adoption
+    if replayed:  # no task row is substituted for this invocation's immutable saved binding
         from ouroboros.tools.delegate import exact_start
         from ouroboros.delegate_shared import delegate_payload
 
@@ -1537,13 +1536,14 @@ def adopt_handoff(ctx: Any, task: Mapping[str, Any]) -> dict[str, Any]:
             receipts.append({**identity, "status": "refused",
                              "reason": holder.get("veto_reason", "holder_refused")})
             continue
+        returning = saved and holder.get("status") == "adopted"  # this attempt's own: a failed read does not undo that
         try:
             receipt = _adopt_holder(ctx, task, row, holder, identity, saved=saved)
         except Exception:
             receipt = {**identity, "status": "deferred", "reason": "adoption_record_unwritable"}
         if len(row["holders"]) == 1 and receipt.get("reason") == "custody_unreadable":
             return {"status": "recovery_required", "reason": "custody_unreadable"}
-        holder["status"] = receipt["status"]
+        holder["status"] = "adopted" if returning and receipt["status"] == "deferred" else receipt["status"]
         if receipt.get("reason"):
             holder["deferred_reason"] = receipt["reason"]
         receipts.append(receipt)
