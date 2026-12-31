@@ -20,7 +20,7 @@ import re
 import threading
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from contextvars import copy_context
 from functools import cache
 from itertools import islice, pairwise
@@ -682,17 +682,108 @@ def _checked_room_origins(root, bindings, gaps):
     return confirmed, found.values()
 
 
-def main_chat_probes(stored_rooms, projects, *, chat_stream=True):
-    """Ordinary Main candidates and bridge appearances. With no reservations only Main's
-    own storage and the positive inbound bridge probes can be identified independently."""
-    physical = [r["chat_id"] for r in stored_rooms if r["chat_id"] >= 0]
-    ordinary = (r for r in physical if r not in projects) if projects is not None else (1,)
-    keys = [("chat_id", r) for r in ordinary] + [("chat_id", None)]
-    if chat_stream:
-        bridges = sorted(projects) if projects is not None else physical
-        keys.extend(("telegram_inbound_chat", r) for r in bridges)
-        keys.append(("appearance", "room:1"))
-    return keys
+_PENDING = ("SELECT base, base + size AS stop FROM import_ledger INDEXED BY ledger_state "
+            "WHERE stream=? AND state='pending'")
+
+
+def import_floor(root: pathlib.Path, source: str, *, snapshot=None) -> int:
+    """A re-cutover can keep an earlier base and extend past a later segment. Only pending ends count."""
+    with (nullcontext(snapshot) if snapshot is not None else ds.transaction(root, write=False)) as conn:
+        return conn.execute(f"SELECT coalesce(max(stop), 0) FROM ({_PENDING})", (source,)).fetchone()[0]
+
+
+def pending_floor(spans, before=None) -> int:
+    """Rightmost pending end in [0, before). A range ending at before overlaps if it starts below this cut."""
+    before = ds._bound(before)
+    return min(before, max((stop for base, stop in spans if base < before), default=0))
+
+
+def pending_imports(root, source, *, before=None):
+    """The backward paging floor and spans that can acquire new addresses (None until cutover is planned)."""
+    from ouroboros.store_capture import capture
+
+    with ds.transaction(root, write=False) as conn:
+        if not ds._planned(conn, root):
+            return 0, None
+        spans = capture(conn, _PENDING, (source,), ("base", "stop"))
+    pending = tuple(spans.tuples())
+    return pending_floor(pending, before), pending
+
+
+def _distinct_chats(conn, seek, first, last):
+    """Jump to the next address in the index, skipping repeats. NULL ends the walk."""
+    seek += " AND chat_id<=:last"
+    return conn.execute(
+        f"WITH RECURSIVE room(chat_id) AS (SELECT ({seek} AND chat_id>=:first ORDER BY chat_id LIMIT 1) UNION ALL "
+        f"SELECT ({seek} AND chat_id>room.chat_id ORDER BY chat_id LIMIT 1) FROM room WHERE chat_id IS NOT NULL) "
+        "SELECT json_group_array(chat_id) FROM room WHERE chat_id IS NOT NULL",
+        {"first": first, "last": last}).fetchone()[0]
+
+
+def main_addresses(physical, projects, inbound):
+    """Ordinary addresses and potential Telegram collisions. Intersect before any probe LIMIT so other
+    conversations cannot displace a collision. Only the room rule can distinguish a web tg: id from a DM.
+    With unreadable reservations only Main itself and the independent bridge probes are known.
+    With no reliable inbound list (None), keep the full set that could have bridge rows."""
+    if projects is None:
+        return [1], physical if inbound is None else inbound
+    if not projects:
+        return physical, ()
+    bridges = projects if inbound is None else (chat for chat in inbound if chat in projects)
+    return (chat for chat in physical if chat not in projects), bridges
+
+
+def main_room_probes(root, projects, streams=("chat",), *, browser=False):
+    """Main's keys by stream and, for memory, the last reserved chat coordinate for appearance gaps.
+
+    Freeze the requested stream ends first. Later arrivals can add harmless addresses but cannot enter
+    the frozen page. An archive can still fill earlier coordinates. Browser readers hold their import
+    floor with these keys. Other readers keep all reservations while chat rows can still arrive,
+    including across a skill's conversation pages. Memory also checks place chats and room zero.
+    """
+    from ouroboros.room_membership import ReservedChatIds
+    from ouroboros.store_capture import capture
+
+    low, high = ds.PLACE_ROOMS
+    rooms = "SELECT chat_id, last_seq FROM rooms"
+    need_bridges = "chat" in streams and (projects is None or bool(projects))
+    with ds.transaction(root, write=False) as conn:
+        planned = need_bridges and (browser or ds._planned(conn, root))
+        if browser:
+            stored = capture(conn, f"{rooms} WHERE chat_id>0 AND chat_id<? UNION ALL {rooms} WHERE chat_id>?",
+                             (low, high), ("chat_id", "last_seq"))
+        else:
+            stored = capture(conn, f"{rooms} WHERE chat_id>=0", columns=("chat_id", "last_seq"))
+        places = "[]"
+        if browser and "progress" in streams:
+            places = _distinct_chats(conn, "SELECT chat_id FROM dialogue INDEXED BY dialogue_room "
+                                     "WHERE stream='progress'", low, high)
+        inbound = "[]"
+        if need_bridges:
+            # Older stores use dialogue_inbound until maintenance builds the selective index.
+            inbound = None
+            if planned and ds.has_telegram_inbound_index(conn) and (
+                    browser or not import_floor(root, "chat", snapshot=conn)):
+                first, last = 0, (1 << 63) - 1  # all nonnegative SQLite addresses without a proven range
+                if isinstance(projects, ReservedChatIds):
+                    first, last = min(projects.first, last), min(projects.last, last)
+                inbound = _distinct_chats(conn, "SELECT chat_id FROM dialogue INDEXED BY dialogue_telegram_inbound "
+                                          f"WHERE stream='chat' AND {ds._TELEGRAM_INBOUND}", first, last)
+
+    rows = stored.tuples()
+    ordinary, bridges = main_addresses((chat for chat, _ in rows), projects,
+                                       json.loads(inbound) if inbound is not None else None)
+    keys = [("chat_id", chat) for chat in ordinary] + [("chat_id", None)]
+    probes = {stream: keys.copy() for stream in streams}
+    if "chat" in probes:
+        probes["chat"].extend(("telegram_inbound_chat", chat) for chat in bridges)
+        probes["chat"].append(("appearance", "room:1"))
+    if browser and "progress" in probes:
+        probes["progress"].extend(("chat_id", chat) for chat in json.loads(places) if chat not in projects)
+    last = -1
+    if not browser and projects and "chat" in streams:
+        last = max((seq for chat, seq in rows if seq is not None and chat in projects), default=-1)
+    return probes, last
 
 
 def room_keys(root: Any, room_id: Any, *, stream: str = "chat", lower: int = 0, upper: Optional[int] = None,
@@ -716,7 +807,7 @@ def room_keys(root: Any, room_id: Any, *, stream: str = "chat", lower: int = 0, 
     checked = current and gaps is not None
     resolver = resolver if resolver is not None else RoomResolver(root, strict=strict, indexed=True)
     index = resolver.index or history_reservations(root, resolver.reserved, strict)
-    projects = index.by_chat.keys()
+    projects = index.chat_ids
     selection = None
     if chat in projects:
         if binding is not None:
@@ -751,12 +842,10 @@ def room_keys(root: Any, room_id: Any, *, stream: str = "chat", lower: int = 0, 
     identities = {}
     upper = ds.stream_end(root, stream) if upper is None else upper
     if chat == 1 and chat not in projects:
-        stored_rooms = ds.rooms(root)
-        keys = main_chat_probes(stored_rooms, projects, chat_stream=stream == "chat")
+        probes, last_collision = main_room_probes(root, projects, (stream,))
+        keys = probes[stream]
         if checked and strict and stream == "chat":
             # Only a Project's physical chat rows may be missed by Main's ordinary and inbound probes.
-            last_collision = max((r["last_seq"] for r in stored_rooms
-                                  if r["chat_id"] in projects and r["last_seq"] is not None), default=-1)
             collision_upper = min(upper, last_collision + 1)
             if lower < collision_upper:
                 from ouroboros.room_appearances import APPEARANCES_DERIVING, pending_below

@@ -1349,8 +1349,8 @@ def _registration_sample(root, size, axis):
         return work_reply._admissible(room, task, {}, project=project)
 
     def history():
-        # Project page candidate selection. Main's extra Telegram probes are
-        # measured separately in tests._registration_stand (main_history).
+        # Project page candidate selection. test_history_addressed measures Main's page
+        # and quiet after reads. The registration stand also measures main_history.
         from ouroboros.gateway.history_paging import room_lens
 
         reserved, refs, bindings, rooms, complete = _project_history_context(root, target, strict=True)

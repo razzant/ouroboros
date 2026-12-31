@@ -958,7 +958,7 @@ def test_a_period_in_mixed_main_probes_only_the_projects_in_each_page(tmp_path, 
 
     def record(conn, stream, keys, **bounds):
         keys = tuple(keys)
-        bridge_keys.append(sum(column == "telegram_inbound_chat" for column, _ in keys))
+        bridge_keys.append({chat for column, chat in keys if column == "telegram_inbound_chat"})
         return probe(conn, stream, keys, **bounds)
 
     monkeypatch.setattr(ds, "_probe_seqs", record)
@@ -967,7 +967,9 @@ def test_a_period_in_mixed_main_probes_only_the_projects_in_each_page(tmp_path, 
     assert list(cc.iter_room_rows(tmp_path, "1", period=period, upper=upper)) == expected
     walked = _pages(len(rows) - 2880)  # the period's days and the one before, of the four these minutes span
     assert statements == [cc._ORDERED_STAMPS] * walked and walked == 4
-    assert bridge_keys == [16]  # the reserved chats of the period's own 80 rows; no other page is asked about its rooms
+    # The bridge index and this page's addresses intersect at three arrivals and the chat whose first
+    # bridge row lies past upper. The frozen coordinates above exclude that row.
+    assert bridge_keys == [{chat} | {row["chat_id"] for row in rows[5420:] if row["direction"] == "in"}]
     assert len(decodes) == len(expected)
 
 
@@ -1020,7 +1022,8 @@ def test_a_period_resamples_main_after_each_full_indexed_page(tmp_path, monkeypa
     expected = _whole(tmp_path, 1)
     assert len(expected) == (5 * size if dense_suffix else 20)
 
-    bridge_counts, probe, transaction = [], ds._probe_seqs, ds.transaction
+    bridges = {row["chat_id"] for row in rows if row["direction"] == "in"}
+    probe, transaction = ds._probe_seqs, ds.transaction
     active = 0
 
     @contextlib.contextmanager
@@ -1042,7 +1045,9 @@ def test_a_period_resamples_main_after_each_full_indexed_page(tmp_path, monkeypa
 
     def record(conn, stream, keys, **bounds):
         keys = tuple(keys)
-        bridge_counts.append(sum(column == "telegram_inbound_chat" for column, _ in keys))
+        pending = bounds.get("only")
+        selected = sorted(chat for column, chat in keys if column == "telegram_inbound_chat")
+        assert selected == sorted(bridges if pending is None else bridges.intersection(pending.values()))
         return probe(conn, stream, keys, **bounds)
 
     monkeypatch.setattr(ds, "transaction", leases)
@@ -1053,8 +1058,6 @@ def test_a_period_resamples_main_after_each_full_indexed_page(tmp_path, monkeypa
     ordered, indexed = cc._ORDERED_STAMPS, cc._STAMPS
     if dense_suffix:
         assert statements[:3] == [ordered, indexed, ordered] and statements.count(indexed) == 1
-        assert bridge_counts.count(len(projects)) == 1
-        assert all(count <= size for count in bridge_counts if count != len(projects))
     else:
         assert statements == [ordered, indexed] * 3
 

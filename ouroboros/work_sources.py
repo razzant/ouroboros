@@ -24,7 +24,7 @@ from ouroboros.answer_facts import (
     ANSWER_ACCEPTED_AT, OWNER_FORWARD, OWNER_PRESS, host_written_card, is_card_input_row, living_card_input, option_answer,
     press_record, pressed_option_record, quoted_part, row_source, submitted_fields_line,
 )
-from ouroboros.chat_chain import resolve_row, room_keys, row_address, source_row_id
+from ouroboros.chat_chain import pending_imports, resolve_row, room_keys, row_address, source_row_id
 from ouroboros.chat_references import (
     _author, _legacy_progress_text, excerpt_source_text, project_answer_text, published_question, question_key,
     reply_identity, reply_role, reply_target, resolve_history_row, saved_decisions, telegram_chat_row, visible_source_reply,
@@ -532,13 +532,18 @@ class _WorkSources:
                 raise ValueError("not_found")
             reserved = {row["id"]: row for row in list_reserved_projects(self.root, strict=True)}
             resolver, uncertain = RoomResolver(self.root, strict=True, reserved=reserved), set()
+            # The invocation reuses this address list. A newly imported chat can be missing
+            # in an unfinished segment even when a later page sees a clean ledger.
+            pending = pending_imports(self.root, "chat")[1] if self.source_room == 1 else ()
+            if pending is None:  # A stopped cutover has not assigned the archive its spans yet.
+                pending = ((0, self.opening_seq),)
             keys, origins, admits, _ = room_keys(self.root, self.source_room, strict=True, resolver=resolver,
                                                  upper=self.opening_seq, gaps=uncertain)
-            self._page_candidates = keys, tuple(origins), admits, uncertain
+            self._page_candidates = keys, tuple(origins), admits, uncertain, pending
         return self._page_candidates
 
     def _conversation_page(self, before: int) -> tuple[list, str | None, list]:
-        keys, seqs, admits, uncertain = self._conversation_probes()
+        keys, seqs, admits, uncertain, pending = self._conversation_probes()
         batch = dialogue_store.probe_rows(self.root, "chat", keys, before=before, limit=_PAGE_ROWS,
                                           max_bytes=_PAGE_BYTES, existing_only=True, seqs=seqs)
         lower = batch[-1].seq if batch else 0
@@ -561,7 +566,10 @@ class _WorkSources:
                 rows.append(self._row(row, text, author=named[seq]["label"] if seq in named else ""))
         previous = self._page_ref(lower) if batch and dialogue_store.has_probe_rows(
             self.root, "chat", keys, lower=0, before=lower, seqs=seqs) else None
-        incomplete = bool(uncertain or not coverage["imported"] or coverage["gaps"])
+        # A page without a predecessor also answers for the prefix it did not return.
+        start = lower if previous else 0
+        incomplete = bool(uncertain or not coverage["imported"] or coverage["gaps"]
+                          or any(base < before and start < stop for base, stop in pending))
         if previous is None and lower and not incomplete:
             oldest = dialogue_store.range_coverage(self.root, "chat", upper=lower)
             incomplete = not oldest["imported"] or bool(oldest["gaps"])
