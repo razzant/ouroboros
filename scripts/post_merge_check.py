@@ -377,6 +377,19 @@ def _defined_prefix(source: str, names: list[str]) -> list[str]:
     return found
 
 
+def _whole_module_ids(ids, read_source) -> dict[str, str]:
+    """{id: its module} for the ids whose container is their whole module: the tree's module defines none of an id's
+    names, so `container_args` falls back to the module itself. A bare module id names no test, and an unreadable
+    module says nothing; both stay out. Names end where the parameters begin, as `container_args` reads them."""
+    whole = {}
+    for nodeid in ids:
+        path, _, rest = nodeid.partition("::")
+        source = read_source(path) if rest else None
+        if source is not None and not _defined_prefix(source, rest.split("[", 1)[0].split("::")):
+            whole[nodeid] = path
+    return whole
+
+
 def run_pytest(args, directory: Path, *, cwd: Path | None = None, env: dict | None = None) -> int:
     """One `scripts/run_tests.py` session of `args` in the checkout `cwd`, evidence in `directory`.
 
@@ -419,7 +432,9 @@ def _confirmed_probe_session(session: dict | None) -> bool:
 
 
 def check_ids(ids, directory: Path, *, read_source, run=run_pytest) -> dict[str, str]:
-    """Historical outcomes: a missing module is absent; an unreadable one or an unconfirmed session is unknown."""
+    """Historical outcomes: a missing module is absent; so is a test the probed tree's module does not define, when
+    the confirmed session ran that module whole and clean and holds no row for the id (#6942). An unreadable module
+    or an unconfirmed session is unknown."""
     unreadable = set()
 
     @cache
@@ -435,8 +450,15 @@ def check_ids(ids, directory: Path, *, read_source, run=run_pytest) -> dict[str,
     if args:
         session = fresh_pytest_export(directory, lambda: run(args, directory), read_session)
         pending = [nodeid for nodeid in ids if nodeid not in result]
-        result.update(outcomes(session, pending, whole=True) if _confirmed_probe_session(session)
-                      else dict.fromkeys(pending, "unknown"))
+        confirmed = _confirmed_probe_session(session)
+        answers = outcomes(session, pending, whole=True) if confirmed else dict.fromkeys(pending, "unknown")
+        result.update(answers)
+        if confirmed and (whole := _whole_module_ids(pending, source)):
+            silent = set(session["collection"]) | set(session["collection_skips"])  # modules that collected nothing
+            reported = {row["nodeid"] for row in session["rows"]}
+            result.update({nodeid: "absent" for nodeid, module in whole.items()
+                           if answers[nodeid] == "unknown" and module not in silent
+                           and not any(_inside(row, nodeid) for row in reported)})
     return result
 
 
