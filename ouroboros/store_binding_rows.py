@@ -288,19 +288,43 @@ def lineage_facts(record: tuple) -> tuple[str, dict, bool]:
     return str(tid), facts, bool(status) and status != "requested"
 
 
-def lineage_in(txn: Any, task_ids: Iterable[str], follow_roots: bool = True) -> dict[str, dict]:
+class ParentPaths(dict):
+    """Parent walks in one transaction can share links and survive a failed step.
+
+    A key with None is prepared only for a binding lookup (a root or an unread
+    task). A resolver can stop at its binding. Following it as a known miss
+    would let an unproved path fall through to the admitted chat.
+    """
+
+    def prepare_bindings(self, starts):
+        """After the walks, include their starting keys and their fallback roots."""
+        for tid in starts:
+            if root := (self.setdefault(tid, None) or {}).get("root_task_id"):
+                self.setdefault(root, None)
+
+    def __getitem__(self, tid):
+        row = super().__getitem__(tid)
+        if row is None:
+            raise InvalidBinding("Task lineage is unavailable")
+        return row
+
+
+def lineage_in(txn: Any, task_ids: Iterable[str], follow_roots: bool = True,
+               paths: ParentPaths | None = None) -> dict[str, dict]:
     """Named tasks and their parents, including {} for each missing task.
 
     By default visit roots too. A room walk without hints needs only the starting
     task's root binding after the parent chain, so it can leave root facts unread.
     A binding can precede its task. Follow exact stored links once, even through a cycle.
     Only binding keys lose leading and trailing whitespace. These small columns need decoding
-    while the transaction is open to choose the next generation.
+    while the transaction is open to choose the next generation. With a shared
+    destination, retain each proven link even if the next generation fails.
     """
-    facts = {}
-    wanted = set(task_ids)
+    facts = {} if paths is None else paths
+    wanted = set(task_ids) if paths is None else {tid for tid in task_ids if tid not in paths}
     while wanted:
-        facts.update((tid, {}) for tid in wanted)
+        if paths is not None:
+            paths.update(dict.fromkeys(wanted))
         links = set()
         for record in capture_lineage(txn, wanted).tuples():
             tid, row, _ = lineage_facts(record)
@@ -308,5 +332,8 @@ def lineage_in(txn: Any, task_ids: Iterable[str], follow_roots: bool = True) -> 
             links.add(row["parent_task_id"])
             if follow_roots:
                 links.add(row["root_task_id"])
+        for tid in wanted:
+            if facts.get(tid) is None:
+                facts[tid] = {}  # Only a successful read proves absence.
         wanted = {tid for tid in links if tid and tid not in facts}
     return facts
