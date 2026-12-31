@@ -8,7 +8,9 @@ occupancy never invalidates admission; each pass parses registry and bindings on
 from __future__ import annotations
 
 import copy
-from contextlib import contextmanager
+import os
+import stat
+from contextlib import ExitStack, contextmanager, nullcontext
 from typing import Any, Collection, Iterable, Optional
 
 from ouroboros.contracts.chat_id_policy import project_chat_id
@@ -17,9 +19,10 @@ from ouroboros.project_facts import (
     project_name_key, same_project_name, sanitize_project_id,
 )
 from ouroboros.project_registry_recovery import (
-    PROJECT_ACTIVE, PROJECT_DELETING, could_be_first_registry, read_document, registry_path,
-    routing_row as _routing_row, validated_registry,
+    PROJECT_ACTIVE, PROJECT_DELETING, could_be_first_registry, history_generation as _history_generation,
+    read_document, registry_path, routing_row as _routing_row, validated_registry, writer_owns,
 )
+from ouroboros.utils import file_identity
 
 
 class ProjectAdmissionError(RuntimeError):
@@ -195,22 +198,24 @@ def holds_for_reader(data: Any, reader: str = "", *, reader_dispatch: dict | Non
             **({"project_admission_hold": dict(hold)} if isinstance(hold, dict) and hold else {})}
 
 
-def _registry_snapshot(drive_root: Any, *, allow_missing: bool = False,
-                       require_known_absence: bool = False) -> tuple[dict, bool]:
-    """Read one revision. An absence-sensitive reader admits ENOENT only as first use.
-
-    Only a confirmed profile generation reads or proves the registry: a Reset still cleaning up, and an
-    initialization witness that cannot be read or parsed, leave every room's authority unconfirmed -- a
-    readable, valid primary cannot re-establish which profile owns it."""
-    from ouroboros.launch_roots import RESETTING, read_witness
+def _confirmed_registry_path(drive_root: Any):
+    """A readable registry cannot override a pending Reset or a damaged initialization witness."""
     path = registry_path(drive_root)
-    status = read_witness(drive_root)[0]
-    if status == RESETTING:
+    generation = _history_generation(drive_root)
+    if generation == "reset_pending":
         raise FileNotFoundError(f"Reset cleanup is unconfirmed for {path}")
-    if status not in ("missing", "ok"):
+    if generation != "current":
         raise FileNotFoundError(f"Profile initialization is unconfirmed for {path}")
+    return path
+
+
+def _registry_snapshot(drive_root: Any, *, allow_missing: bool = False,
+                       require_known_absence: bool = False, pin=None) -> tuple[dict, bool]:
+    """Read one revision. An absence-sensitive reader admits ENOENT only as first use."""
+    path = _confirmed_registry_path(drive_root)
     try:
-        with path.open(encoding="utf-8") as source:
+        stream = path.open(encoding="utf-8")
+        with (pin(stream) if pin else stream) as source:
             return read_document(source), True
     except FileNotFoundError:
         if not allow_missing:
@@ -775,7 +780,7 @@ def project_admission_guard(drive_root: Any, view: dict, *, snapshot: Optional[t
     released hold judges the work's own binding itself.
     """
     validate_project_admission(view)
-    pid, prior = view["project_id"], view["project"]
+    pid = view["project_id"]
     if snapshot is None:
         data, present = _strict_admission_snapshot(
             drive_root, allow_missing=not view.get("registry_present", True), identity_only=True)
@@ -786,8 +791,53 @@ def project_admission_guard(drive_root: Any, view: dict, *, snapshot: Optional[t
         indexed, present = snapshot
         if not present and view.get("registry_present", True):
             raise FileNotFoundError("Project registry is unavailable")
-    rows = indexed.values()
-    current = indexed.get(pid)
+    yield _checked_admission(view, indexed.get(pid), indexed.values(), admitted=admitted, bound=bound)
+
+
+def _writer_document(drive_root: Any, view: Optional[dict]) -> dict:
+    """Under the writer lock, reuse only the revision we checked, before normalizing the target."""
+    if view is not None:
+        pid = validate_project_admission(view)["project_id"]
+        with ExitStack() as hold:
+            opened = None
+
+            def pin(source):
+                nonlocal opened
+                # Prevent inode reuse on POSIX. On Windows an open handle would prevent replacement.
+                if os.name != "nt":
+                    hold.enter_context(source)
+                try:
+                    opened = os.fstat(source.fileno())
+                except OSError:
+                    pass  # no identity: keep the old strict reload
+                return source if os.name == "nt" else nullcontext(source)
+
+            raw, present = _registry_snapshot(drive_root, allow_missing=not view.get("registry_present", True),
+                                              require_known_absence=True, pin=pin)
+            data = validated_registry(raw, identity_only=True, preserve_raw=True)
+            rows = data["projects"]
+            _checked_admission(view, next((row for row in rows if row["id"] == pid), None), rows)
+            # Reset has a separate lock. A displaced predecessor could still publish during the check.
+            if present and _still_current(_confirmed_registry_path(drive_root), opened):
+                return data
+        # Drop the whole first revision before decoding another on volumes without stable identities.
+        del raw, data, rows
+    return _strict_admission_snapshot(drive_root, allow_missing=True, identity_only=True, preserve_raw=True)[0]
+
+
+def _still_current(path, opened) -> bool:
+    if not (opened and opened.st_ino and stat.S_ISREG(opened.st_mode) and writer_owns(path)):
+        return False
+    try:
+        return file_identity(opened) == file_identity(path.lstat())
+    except OSError:
+        return False
+
+
+def _checked_admission(view: dict, current: Optional[dict], rows: Collection[dict], *,
+                       admitted: bool = False, bound: bool = False) -> Optional[dict]:
+    """Compare a validated basis with its reservation and, for a folder, all reservations in file order."""
+    prior = view["project"]
     current = None if current is None else _routing_row(current)
     if current is not None and current["lifecycle"] != PROJECT_ACTIVE:
         gone = "is being" if current["lifecycle"] == PROJECT_DELETING else "was"
@@ -796,8 +846,7 @@ def project_admission_guard(drive_root: Any, view: dict, *, snapshot: Optional[t
     if prior is None and current is None and bound:
         raise ProjectAdmissionError("project_routing_fence_changed", "The registered Project is missing.")
     if prior is None and admitted:
-        yield None
-        return
+        return None
     keys = ("id", "chat_id", "lifecycle", "routing_incarnation", "created_at")
     if not view.get("frozen"):
         keys += ("routing_generation", "working_dir")
@@ -812,10 +861,10 @@ def project_admission_guard(drive_root: Any, view: dict, *, snapshot: Optional[t
         from ouroboros.project_facts import _normalized_workspace
 
         claims = view["workspace_claims"]
-        # The task folder and every active room folder resolve again under Q, so a
+        # The task folder and every active room folder resolve again under the caller's lock, so a
         # symlink swap before this read cannot admit a second identity for one
         # folder; a swap after admission stays unfenced. The census is whole-registry strict.
         if (_normalized_workspace(claims["workspace"]) != claims["workspace"]
                 or select_folder_scope(rows, claims["workspace"], recheck=True) != (view["project_id"], claims["owners"])):
             raise ProjectAdmissionError("project_routing_fence_changed", "Project folder ownership changed during preparation.")
-    yield current
+    return current

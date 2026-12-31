@@ -540,6 +540,20 @@ def writer_lock(path, timeout=4.0):
             _HELD.reset(token)
 
 
+def writer_owns(path: Path) -> bool:
+    """A qualified writer pins its name. An ordinary lock can expire during a slow admission check."""
+    writer = _HELD.get()
+    if writer is None or writer.path != path:
+        return False
+    if writer.enforced:
+        return True
+    try:
+        held = os.fstat(writer.fd)
+        return bool(held.st_ino) and os.path.samestat(held, _lock_path(path).lstat())
+    except OSError:
+        return False
+
+
 def _local_identity(path, fd):
     directory, lock = path.parent.stat(), os.fstat(fd)
     source = Path(__file__)

@@ -8,6 +8,7 @@ from tests import _dialogue as dialogue_test
 from tests._dialogue import advance_room_revision
 
 import json
+import os
 import threading
 from types import SimpleNamespace
 
@@ -1039,3 +1040,203 @@ def test_named_project_consumers_keep_healthy_neighbor_available(room, tmp_path,
             assert registry.get_project(room.root, pid, strict=True)["name"] == "Updated"
     rows = json.loads(registry._registry_path(room.root).read_text(encoding="utf-8"))["projects"]
     assert next(row for row in rows if row["id"] == "other") == raw
+
+
+@pytest.mark.parametrize("operation", ["bind", "create", "update"])
+@pytest.mark.parametrize("status", ["resetting", "unreadable"])
+def test_writer_checks_profile_again_after_resolving_folder_claims(room, tmp_path, monkeypatch, operation, status):
+    from ouroboros import launch_roots, project_facts
+
+    folder, other = tmp_path / "folder", tmp_path / "other"
+    folder.mkdir()
+    other.mkdir()
+    registry.update_project(room.root, "target", working_dir=str(folder))
+    registry.update_project(room.root, "other", working_dir=str(other))
+    basis = registry.project_scope_admission(room.root, workspace_root=str(folder))
+    path = registry._registry_path(room.root)
+    before = path.read_bytes()
+    witness, normalize = launch_roots.read_witness, project_facts._normalized_workspace
+    trigger = normalize(str(other))
+    seen = False
+
+    def resolving(value):
+        nonlocal seen
+        result = normalize(value)
+        seen |= result == trigger
+        return result
+
+    resetting = status == "resetting"
+    late = (launch_roots.RESETTING if resetting else status, {})
+    monkeypatch.setattr(project_facts, "_normalized_workspace", resolving)
+    monkeypatch.setattr(launch_roots, "read_witness", lambda root: late if seen else witness(root))
+    with pytest.raises(FileNotFoundError, match="Reset cleanup" if resetting else "Profile initialization"):
+        if operation == "bind":
+            registry.bind_task_to_project(room.root, "b", "target", origin={"absent": "system"}, admission_basis=basis)
+        elif operation == "update":
+            registry.update_project(room.root, "target", name="Renamed", admission_basis=basis)
+        else:
+            registry.create_project(room.root, "fresh", admission_basis=basis)
+    assert seen and path.read_bytes() == before
+    seen = False
+    assert registry.project_task_bindings(room.root, strict=True) == {}
+
+
+def test_writer_checks_basis_and_edits_its_own_target_without_rewriting_neighbors(room, tmp_path):
+    registry.create_project(room.root, "legacy", name="Legacy")
+    raw = corrupt_neighbor(room.root, routing_generation="broken", extra={"x": None})
+    path = registry._registry_path(room.root)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    legacy = data["projects"][-1]
+    assert legacy["id"] == "legacy"
+    legacy.pop("working_dir", None)
+    legacy.pop("routing_generation", None)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    basis = registry.project_admission_view(room.root, "legacy")
+    registry.update_project(room.root, "target", name="Renamed", admission_basis=basis)
+    rows = {row["id"]: row for row in json.loads(path.read_text(encoding="utf-8"))["projects"]}
+    assert rows["target"]["name"] == "Renamed" and rows["other"] == raw and rows["legacy"] == legacy
+    folder = tmp_path / "moved"
+    folder.mkdir()
+    registry.update_project(room.root, "legacy", working_dir=str(folder))
+    before = path.read_bytes()
+    with pytest.raises(registry.ProjectAdmissionError) as error:
+        registry.update_project(room.root, "target", name="Too late", admission_basis=basis)
+    assert error.value.reason == "project_routing_fence_changed" and path.read_bytes() == before
+
+
+def test_an_absent_registry_is_still_first_use_at_the_write_boundary(tmp_path, monkeypatch):
+    from ouroboros import project_admission
+
+    basis = registry.project_admission_view(tmp_path, "fresh", allow_unregistered=True)
+    check = project_admission.could_be_first_registry
+
+    def late_evidence(root):
+        first = check(root)
+        if first:
+            (root / "projects" / "prior").mkdir(parents=True)
+        return first
+
+    monkeypatch.setattr(project_admission, "could_be_first_registry", late_evidence)
+    with pytest.raises(FileNotFoundError):
+        registry.update_project(tmp_path, "fresh", name="Lost", admission_basis=basis)
+    assert (tmp_path / "projects" / "prior").is_dir() and not registry._registry_path(tmp_path).exists()
+
+
+@pytest.fixture
+def name_lock(room, monkeypatch):
+    """A volume where POSIX unlink works but the platform has to serialize writers by name alone."""
+    from ouroboros import platform_layer
+
+    if os.name != "posix":
+        pytest.skip("Reclaiming an open lock by name requires POSIX unlink")
+    lock = registry._registry_path(room.root).with_name("projects.json.lock")
+    enforced = platform_layer.kernel_file_locks_enforced
+    monkeypatch.setattr(platform_layer, "kernel_file_locks_enforced",
+                        lambda path, **kw: False if path == lock else enforced(path, **kw))
+    return lock
+
+
+def test_lost_writer_name_requires_a_fresh_read_even_if_the_primary_is_unchanged(room, name_lock, monkeypatch):
+    import contextvars
+    from ouroboros import project_admission, project_registry_recovery
+
+    basis = registry.project_admission_view(room.root, "target")
+    peer, read = contextvars.copy_context(), project_admission.read_document
+    reads = []
+
+    def reclaim():
+        with project_registry_recovery.writer_lock(registry._registry_path(room.root)):
+            pass
+
+    def read_then_lose_name(stream):
+        data = read(stream)
+        reads.append(os.fstat(stream.fileno()))
+        if len(reads) == 1:
+            os.utime(name_lock, ns=(0, 0))
+            peer.run(reclaim)
+            assert not name_lock.exists()
+        return data
+
+    monkeypatch.setattr(project_admission, "read_document", read_then_lose_name)
+    _, changed = registry.update_project(room.root, "target", admission_basis=basis, return_changed=True)
+    assert not changed and len(reads) == 2 and os.path.samestat(*reads)
+
+
+@pytest.mark.parametrize("operation", ["bind", "create", "update"])
+def test_writer_observes_deletion_when_a_peer_reclaims_its_lock(room, name_lock, tmp_path, monkeypatch, operation):
+    import contextvars
+    from ouroboros import project_facts
+
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    target = registry.update_project(room.root, "target", working_dir=str(folder))
+    basis = registry.project_scope_admission(room.root, workspace_root=str(folder))
+    normalize = project_facts._normalized_workspace
+    peer = contextvars.copy_context()  # same installation, outside the writer's reentrant hold
+    reclaimed = False
+
+    def resolving(value):
+        nonlocal reclaimed
+        result = normalize(value)
+        if not reclaimed and result == basis["workspace_claims"]["workspace"]:
+            reclaimed = True
+            os.utime(name_lock, ns=(0, 0))
+            deleted = peer.run(registry.begin_project_deletion, room.root, "target")
+            assert deleted["lifecycle"] == "deleting" and not name_lock.exists()
+        return result
+
+    monkeypatch.setattr(project_facts, "_normalized_workspace", resolving)
+    if operation == "update":
+        assert registry.update_project(room.root, "target", name="Renamed", admission_basis=basis) is None
+    elif operation == "bind":
+        with pytest.raises(ValueError, match="deleting"):
+            registry.bind_task_to_project(room.root, "b", "target", target["chat_id"],
+                                          origin={"absent": "system"}, admission_basis=basis)
+    else:
+        with pytest.raises(registry.ProjectAdmissionError) as error:
+            registry.create_project(room.root, "target", name="Target", admission_basis=basis)
+        assert error.value.reason == "project_routing_fence" and error.value.lifecycle == "deleting"
+    saved = registry.get_reserved_project(room.root, "target", strict=True)
+    assert reclaimed and (saved["lifecycle"], saved["name"]) == ("deleting", "Target")
+    assert registry.project_task_bindings(room.root, strict=True) == {}
+
+
+def test_writer_sees_a_displaced_predecessors_late_commit(room, name_lock, tmp_path, monkeypatch):
+    import contextvars
+    from ouroboros import project_facts, utils
+
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    path = registry._registry_path(room.root)
+    registry.update_project(room.root, "target", working_dir=str(folder))
+    basis = registry.project_scope_admission(room.root, workspace_root=str(folder))
+    replace, normalize = utils.replace_atomic, project_facts._normalized_workspace
+    peer = contextvars.copy_context()
+    published = []
+
+    def delayed_replace(src, dst, **kwargs):
+        if dst != path or published:
+            return replace(src, dst, **kwargs)
+        # The new writer takes the name. The old one finally commits during the new one's folder check.
+        first = name_lock.stat()
+        os.utime(name_lock, ns=(0, 0))
+
+        def resolving(value):
+            result = normalize(value)
+            if not published and result == basis["workspace_claims"]["workspace"]:
+                second = name_lock.stat()
+                assert not os.path.samestat(first, second)
+                published.append(replace(src, dst, **kwargs))
+                assert os.path.samestat(second, name_lock.stat())
+            return result
+
+        with monkeypatch.context() as slow:
+            slow.setattr(project_facts, "_normalized_workspace", resolving)
+            answer = peer.run(registry.update_project, room.root, "target", name="Renamed", admission_basis=basis)
+        assert published == [True] and answer is None
+        return True
+
+    monkeypatch.setattr(utils, "replace_atomic", delayed_replace)
+    registry.begin_project_deletion(room.root, "target")
+    saved = registry.get_reserved_project(room.root, "target", strict=True)
+    assert published == [True] and (saved["lifecycle"], saved["name"]) == ("deleting", "Target")

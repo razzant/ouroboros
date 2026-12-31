@@ -1510,6 +1510,34 @@ def test_registration_growth_by_reader(registration_samples, axis, tag):
     _registration_law(registration_samples("base"), registration_samples(axis), tag)
 
 
+@pytest.mark.parametrize("base, rooms", [(64, 512), pytest.param(20, 2000, marks=pytest.mark.integration)])
+def test_project_writers_decode_the_registry_once_per_hold(tmp_path, base, rooms):
+    """With a warm binding map and a prepared basis, decode the registry once per hold on identifiable files."""
+    from tests import _project_write_cost as cost
+
+    before, after = (cost.measure(tmp_path / str(size), size) for size in (base, rooms))
+    print("PROJECT_WRITE_COST " + json.dumps([before, after], sort_keys=True))
+    for tag in before["parts"]:
+        breaches = contract_breaches(cost.unrelated(before, tag), cost.unrelated(after, tag), rooms // base)
+        assert not breaches, (tag, breaches)
+    for sample in (before, after):
+        cost.check(sample)
+
+
+def test_project_writers_with_a_cold_binding_map(tmp_path):
+    """Report cold dating separately: it can still read all bindings. Keep the same writer and publication law."""
+    from tests import _project_write_cost as cost
+
+    samples = [cost.measure(tmp_path / str(size), size, cold=True) for size in (64, 512)]
+    print("COLD_PROJECT_WRITE_COST " + json.dumps(samples, sort_keys=True))
+    for sample in samples:
+        cost.check(sample)
+    for tag in samples[0]["parts"]:
+        if tag != "bind:dialog":
+            breaches = contract_breaches(*(cost.unrelated(sample, tag) for sample in samples), 8)
+            assert not breaches, (tag, breaches)
+
+
 def test_registration_scan_controls(tmp_path, monkeypatch):
     """One indexed SELECT could replace a scan. One unindexed SELECT or one more decode cannot."""
     from tests._registration_root import BASE
