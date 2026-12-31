@@ -365,6 +365,11 @@ export const ROWS = [
     // Settings › Models (settings_models.js): the rows around the roles, then the fold; how images reach a model stands
     // under Vision model among the roles. The roles themselves are lines the page draws (HAND_WRITTEN). Context is
     // the room's: the door shows the install's value and opens Main.
+    { id: 'OUROBOROS_RETURN_AFTER_OVERLOAD', keys: ['OUROBOROS_RETURN_AFTER_OVERLOAD'], page: 'models', fold: false,
+        name: 'Return to the primary model after overload', meta: 'After the delay reported by Claudexor, try the primary once on the next new request.',
+        more: 'For new tasks. When Claudexor reports an overload with a retry time, a fallback can keep working. Only a complete reply switches the task back. No extra request is sent to check availability. If an answer is lost, the usual recovery rules apply and another request may cost money.',
+        control: { kind: 'switch' }, aliases: ['Fallback', 'Retry-After', 'Automatic return'],
+        writer: 'generic', codec: 'bool', confirm: '', hiddenWhen: '' },
     { id: 'OUROBOROS_IMAGE_INPUT_MODE', keys: ['OUROBOROS_IMAGE_INPUT_MODE'], page: 'models', fold: false,
         name: 'Images for models', meta: 'Auto asks a vision model to describe them.',
         more: 'Auto sends images unless the model says it has no vision; then a vision model writes a caption, or a short note takes the image’s place. Always send sends them even then; an image the provider refuses becomes a note. Always describe replaces every image with a caption. Leave out replaces it with a note and starts no caption work. The local model and GigaChat cannot carry images in any mode.',

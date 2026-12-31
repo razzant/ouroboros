@@ -1216,22 +1216,22 @@ class _ModelInvocation:
                        if self.detail.get("state") == "cancelled" else result.get("problem") or {})
             identity = {"model_role": self.role, "operation_id": self.operation_id, "route": route}
             _note_limit_failure(problem)  # a provider limit asks the subscription census for a read
-            if problem.get("code") == "processing_unavailable" and _proved_processing_refusal(result):
+            if (processing := problem.get("code") == "processing_unavailable") and _proved_processing_refusal(result):
                 error = _ClaudexorProcessingRefused(problem, **identity)
             else:
-                # A cancelled operation ended by that alone, whatever body the engine still holds of it.
-                begun = None if self.detail.get("state") == "cancelled" else begun_reply(result)
+                begun = None if self.detail.get("state") == "cancelled" else begun_reply(result)  # cancellation owns its end
                 if reply_end(begun) == REPLY_LOST:
                     problem = {**problem, "message": LOST_REPLY_WORDS.format(begun)}
                 error = ClaudexorModelError(problem, **identity)
                 error.begun_reply = begun
-                if problem.get("code") == "processing_unavailable":
-                    error.processing_refusal_conflict = True
+                error.processing_refusal_conflict = processing
                 error.content_policy_denial = _typed_denial(self, result)
                 error.engine_content_refusal = _typed_engine_content_refusal(self, result)
             error.physical_attempt_capture = self.capture
             error.usage = usage
             error.provider_response_received = (self.detail.get("dispatch") or {}).get("state") == "response_received"
+            if error.provider_response_received and error.failure_cause == "overload" and result.get("outcome") == "failed":
+                error.overload_without_work = result.get("nativeContinuation") is None and claudexor_no_model_work(result)
             raise self.bind_credit_error(error)
         message = result.get("message")
         if rejection == "message":

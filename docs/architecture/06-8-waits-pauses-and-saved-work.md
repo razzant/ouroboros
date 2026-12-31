@@ -41,6 +41,8 @@ Code: `model_wait.py` (the wait and the clock), `gateway/task_model_wait.py` (ch
 
 **After a lost answer** the same route needs a fresh, free reachability check before retry. A configured fallback needs none. A `[SYSTEM NOTICE]` records the unknown outcome and unreported cost. An accepted, readable operation is only looked up on its own engine.
 
+**A saved overload return** (§6.2) remembers the deadline and which round already opened. Restoring that round is not an occasion to switch. Before dispatch of the trial and its immediate alternatives the working checkpoint records the reservation. After interruption only a ledger release proves it did not leave. Without that proof the restored work reports the uncertainty and sends nothing, since it did not hear the live call end. Code: `working_checkpoint.py`, `loop_trial.py`.
+
 **Who still needs the answer?** After a loss or provider timeout a configured API child checks before retrying and after a queue wait. It stops only if the last author after any Continue finished normally and no reader, scheduled task, standing deferral, later mail or Resume remains. Doubt keeps it going. It accepts replies in flight.
 
 **One repeat after a timeout.** If the provider reports a timeout after output starts, that child may repeat the identical request once. If it fails, the parent decides.

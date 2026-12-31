@@ -88,6 +88,10 @@ Code: `model_slots.py` (who follows whom), `route_choice.py`, `credential_refusa
 
 **When the acting route fails,** configured fallbacks take turns unless the work is bound to one route or waiting on its primary. Usually the first to answer takes over. If it later fails, the host tries the primary first.
 
+**One automatic return, off by default.** Settings › Models › Fallback models has the switch `Return to the primary model after overload` (`OUROBOROS_RETURN_AFTER_OVERLOAD`) for new work. On an integrating turn, Claudexor must report a received overload of the primary with a positive Retry-After and no evidence of work, and an automatic fallback must answer. A lost connection, an account's quota and a failure on the spare alone do not qualify. The clock starts at the refusal. No timer starts a call.
+
+The next eligible new round at or after that time tries the same primary first (§6.12). An explicit route choice or a change of binding cancels the plan. Auto stays Auto; the account that served one request is not a pin. The work stays on the spare until the primary returns a usable whole reply. Progress names the trial and its result; `primary_return_results` keeps the link to the original refusal. Code: `loop_trial.py`, `primary_route_observation.py`.
+
 **My choice.** `switch_model` moves my work between the models of Main and Light. Another model needs my human's cited words or, in Cyber Pro, `primary="set"`. `primary="return"` sends the next request to the primary. `primary="wait"` holds the work there: overloads are repeated, a refusal of access waits on a card, a refusal of content ends the work, and only another failure, such as a malformed request, goes to the fallbacks. The hold survives a restart. In Cyber Pro a primary of my own never replaces a model that my human chose for this very work, nor overrides rules that keep the work on this computer.
 
 **When a direct API refuses a key or a payment** and no fallback takes over, the work as a rule waits on a card with Retry, Switch and Stop, if the refusal proves that no work had begun and no earlier send of the call is unresolved.

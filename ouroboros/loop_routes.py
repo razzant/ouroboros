@@ -247,6 +247,9 @@ def walk_route_hold(binding: tuple, recovery: Any) -> tuple[str, str] | None:
     from ouroboros.failure_classification import format_wait_duration
     from ouroboros.route_health import refused_key_in_round
 
+    from ouroboros.loop_trial import return_hold
+    if reason := return_hold(binding, recovery):
+        return "overload_return", reason
     if binding[2] is None:  # the send's own check refuses that pin
         return "account", "its pinned account does not fit this route"
     left, refused = recovery.holds(binding)

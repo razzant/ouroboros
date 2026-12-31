@@ -101,6 +101,10 @@ def update_primary_departure_cause(usage: dict, slot: Any, *, model: str, use_lo
 
 def _spare_closing(usage: dict | None, failure: dict | None = None, *, tool_ctx: Any = None, waiter: Any = None) -> str:
     """Omit primary="wait" when departed from primary on a content refusal (waiting cannot cure content refusal)."""
+    from ouroboros.loop_trial import TICKET
+    if (pending := (usage or {}).get(TICKET)) and not pending.get("spent"):
+        return (f"At adoption, automatic return was enabled: the next fresh request after {pending['until']} may try the "
+                "same primary once. No test generation. An explicit route choice supersedes that plan.")
     return _SPARE_CLOSING_NO_WAIT if primary_departed_on_content_refusal(usage, tool_ctx, waiter, failure=failure) else _SPARE_CLOSING
 
 
@@ -538,7 +542,7 @@ def tell_fallback_trial(messages: list, *, tool_ctx, model: str, use_local: bool
         f"[SYSTEM NOTICE]\n[Fallback route] At {utc_now_iso()} the host {selected}. "
         f"The task's primary then was {_route_words(lead)} (role {primary['role']}{'; ' + chooser if chooser else ''}). "
         f"The primary's payment: {_payment_basis(*lead[:2])}.{past} The selected route's payment: {_payment_basis(*binding[:2])}. "
-        "That selection required no action to stay on the route and scheduled no automatic return. "
+        "Selection alone schedules no automatic return. "
         "This is a record of that request, not a later route decision or instruction."))
     return row
 
