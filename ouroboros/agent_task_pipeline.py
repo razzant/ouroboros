@@ -428,8 +428,8 @@ def recover_pending_root_post_task_synthesis(
                 continue
             checkpoint = (authority or stored).get("root_phase_checkpoint") or {}
             phase = str(checkpoint.get("post_task_synthesis") or "")
-            phase = "pending_once" if phase == "refresh" else phase  # an earlier version's cost request, nothing ran (#6997)
-            if not _post_task_synthesis_is_open(phase):
+            missed = phase == "refresh" and checkpoint.get("project_result", False) is None  # an ending marked by #6997's version
+            if not missed and not _post_task_synthesis_is_open(phase):
                 waits = {} if task_id in rest.letters or terminal_projection_owed(task_id, authority) else {"on": "nothing_owed"}
                 if not waits:
                     _settle_terminal_projection(governing_root, task_id, task=task, event_queue=event_queue, waits=waits)
@@ -1232,7 +1232,7 @@ def _owns_ending(task, first, current, text, fields, *, legacy_finish=False):
     from ouroboros.budget_pause import LIVE_PAUSE_STATES
     from ouroboros.terminal_time import terminal_time_fact
 
-    phase = current.get("root_phase_checkpoint") or {}
+    phase = {k: v for k, v in (current.get("root_phase_checkpoint") or {}).items() if v != "refresh"}  # no phase (#6997)
     if (first is False or not _attempt_matches(task, current, legacy_finish=legacy_finish)
             or (task.get("_skip_post_task_synthesis") and phase)
             or (current.get("budget_pause") or {}).get("state") in LIVE_PAUSE_STATES):

@@ -106,9 +106,9 @@ def result_placement(env, task):
                 document["_project_scope_none"] = True
             if document.get("chat_id") is None and task.get("chat_id") is not None:
                 document["chat_id"] = task["chat_id"]
-            checkpoint = document.get("root_phase_checkpoint")
-            document["root_phase_checkpoint"] = {"post_task_synthesis": "pending_once",
-                **({k: v for k, v in checkpoint.items() if v != "refresh"} if isinstance(checkpoint, dict) else {}), "project_result": None}
+            checkpoint = document.get("root_phase_checkpoint") or {}
+            document["root_phase_checkpoint"] = {"post_task_synthesis": "pending_once", **{  # no earlier version's word (#6997)
+                k: v for k, v in checkpoint.items() if (k, v) != ("post_task_synthesis", "refresh")}, "project_result": None}
             if not split:
                 owe_project_letters(txn, current, document)
         return document
@@ -828,8 +828,8 @@ def set_root_post_task_checkpoint(
         existing = load_task_result(authority_root, task_id, strict=strict) or {}
         checkpoint = existing.get("root_phase_checkpoint")
         saved = str(checkpoint.get("post_task_synthesis") or "") if isinstance(checkpoint, dict) else ""
-        if status == "refresh" and saved in ("", "refresh"):
-            return None  # no phase yet: the word itself, saved as one, hid the ending's debt (#6997)
+        if status == "refresh" and not post_task_synthesis_is_terminal(saved):
+            return None  # nothing final to refresh yet; the word saved as a phase hid the ending's debt (#6997)
         effective_status = saved if status == "refresh" else str(status)
         cost_fields: Dict[str, Any] = {"cost_final": False, "cost_with_children_partial": True}
         accounting = None

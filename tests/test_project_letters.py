@@ -398,6 +398,12 @@ def test_a_name_given_during_the_turn_leaves_its_ending_owed(room, monkeypatch):
         **row["root_phase_checkpoint"], "post_task_synthesis": "refresh"})
     recover()
     assert ran == ["named", "running-over-an-update", "left-behind"]
+    # Only an executor's own ending owes after-work: a turn my human stopped, or one that skips it, closes without a call.
+    for tid in ("cancelled", "skipped"):
+        write_task_result(root, tid, "running", chat_id=1, root_phase_checkpoint={"post_task_synthesis": "refresh"})
+    write_task_result(root, "cancelled", "cancelled", result="Stopped.")
+    assert _end(root, "skipped", _skip_post_task_synthesis=True)["status"] == "completed"
+    assert {"cancelled", "skipped"} <= set(obligations.members(root, "synthesis"))
     recover()
     assert len(ran) == 3 and not obligations.members(root, "project_letters")
 
