@@ -8,15 +8,16 @@ body work edits it in place. Works with no shared folder run at the same time; o
 among its running works and can wait for it itself. Spending limits are not a lane's concern.
 
 Lanes belong to trees (``lane_holders``): a writing subagent waits for its in-place folder and its tree's folder
-(``wait_folders``). A live in-place writer keeps its actual folder for its running or sleeping tree even if the root moves.
-A delegated run that writes a folder itself keeps it for its tree until custody proves the run's end, whatever its
-author does meanwhile: asleep, paused, stopped or gone (``read_writers``).
+(``wait_folders``). A live in-place writer keeps its actual folder for its tree while it runs, its root moved, gone or
+a chat turn. A delegated run that writes a folder itself keeps it for its tree until custody proves the run's end,
+whatever its author does meanwhile: asleep, paused, stopped or gone (``read_writers``).
 A read-only subagent waits for none and keeps none. A conversation-lane turn (an
 owner's room turn, a wake, a Presence body) holds none: it answers beside the room's work, so a Resume or Continue
 it grants starts at once. Taken to the background it keeps the works that start later out of its room's folder while
 it is at work there. It waits for none of those that were there beside it in its chat, for one of them may be waiting
-for it; another turn taken there from the chat it does wait for, or for a helper of one, while either is at work. What
-waits or sleeps, warm or cold, keeps no such turn out, so no two of them wait for each other.
+for it; another turn taken there from the chat it does wait for, or for a helper of one, while either is at work, and
+for a delegated run that writes there, whoever asked for it. What waits or sleeps, warm or cold, keeps no such turn
+out, so no two of them wait for each other.
 
 A held lane uses the folder a row's tools bind to. A pending move's ``_placement_folder`` is what it waits for
 at readmission, not what the sleeping tree holds. Without an external folder, an explicit ``system_repo`` intent
@@ -24,8 +25,8 @@ holds the serving checkout only on an in-place (non-Git) install, as read once o
 Rows share a lane by recorded name, the volume's
 kept spelling, or an observed directory file ID (#5153, including volumes that preserve the caller's spelling).
 The chooser reads file IDs off Q, refreshing previously compared rows and lane holders before using them again;
-an unreadable ID is no alias proof. It reads the delegated writers there too, and a launch reads them again once it
-has its claim. Readmission binds only a folder the chooser read (``spellings_read``). The
+an unreadable ID is no alias proof. It reads the delegated writers there too, and each launch reads them again for
+itself after its choice. Readmission binds only a folder the chooser read (``spellings_read``). The
 row's own path stays what its tools bind and its wait names. These comparisons do no I/O under Q and folders
 never nest. Task-owned roots (body candidates on a Git install, acting children's copies,
 folderless scratch) and read-only focuses hold none. It orders background starts; it promises no protection
@@ -36,9 +37,7 @@ Git install, and a folderless project root writing ``root="system_repo"`` on an 
 
 from __future__ import annotations
 
-import contextlib
 import pathlib
-import time
 from typing import Any, Dict, Iterable, Set
 
 from ouroboros.task_carrier import LANE_CONVERSATION
@@ -46,8 +45,8 @@ from ouroboros.task_carrier import LANE_CONVERSATION
 _SERVING_BODY: list = [None]  # this process's one reading (``note_serving_body``): the checkout, "" or None (unread)
 _SPELLINGS = "_folder_spellings"  # on a row: {folder string: that folder's physical spelling} (``keep_spellings``)
 _FILE_IDS = "_folder_file_ids"  # in memory only; not a queue/restore authority
-_WRITERS = {"began": 0.0, "rows": (), "unread": False}  # the newest reading of delegated writers (``read_writers``)
-_UNREAD = ("unread",)  # the ``lane_holders`` key that says it failed
+_WRITERS: Dict[str, Dict[str, Any]] = {}  # drive: the chooser's last reading of its delegated writers
+_UNREAD = ("unread",)  # the ``lane_holders`` key that names the drives whose last reading failed
 
 
 def note_serving_body(repo_dir: Any) -> str:
@@ -169,6 +168,19 @@ def wants_folder(task: Any) -> bool:
     return not resumes_on_lane(task) and bool(wait_folders(task) or moved_turn_room(task))
 
 
+def _admitted_room(task: dict) -> str:
+    """The folder of the room a top-level row was last admitted to (its move's, ``mark_task_project``), else ``""``."""
+    admitted = task.get("_project_admission") if _is_lane_occupant(task) else None
+    room = admitted.get("project") if isinstance(admitted, dict) else None
+    return str(room.get("working_dir") or "").strip() if isinstance(room, dict) else ""
+
+
+def may_want_folder(task: dict) -> bool:
+    """``wants_folder``, or a queued root whose room has a folder: a move just made takes that folder's lane only once
+    the chooser looks at the row, which is after it read who writes there."""
+    return wants_folder(task) or bool(_admitted_room(task))
+
+
 def folder_spellings(folders: Iterable[str]) -> Dict[str, str]:
     """Off the queue lock (it reads the filesystem): each folder string, and the path admission resolves it to, to
     that folder's physical spelling: resolved, then as its volume keeps it (``workspace_admission.kept_path``: on
@@ -203,9 +215,7 @@ def read_spellings(task: Any) -> Dict[str, str]:
         return {}
     folders = list(wait_folders(task))
     if _is_lane_occupant(task):
-        admitted = task.get("_project_admission") if isinstance(task.get("_project_admission"), dict) else {}
-        room = admitted.get("project") if isinstance(admitted.get("project"), dict) else {}
-        folders += [recorded_folder(task), str(room.get("working_dir") or "").strip()]
+        folders += [recorded_folder(task), _admitted_room(task)]
     return folder_spellings(dict.fromkeys(folders))
 
 
@@ -261,9 +271,8 @@ def folders_to_refresh(running: Iterable[Any], pending: Iterable[Any]) -> Iterab
 
     running, pending = list(running), list(pending)
     sleepers = _sleepers(pending)
-    roots = _live_lane_roots(running, sleepers)
     for item in running:
-        if folder := _running_folder(item, roots) or moved_turn_room(item):
+        if folder := _running_folder(item) or moved_turn_room(item):
             yield _as_task(item), (folder,)
     for row in pending:
         if isinstance(row, dict) and not resumes_on_lane(row):
@@ -273,30 +282,60 @@ def folders_to_refresh(running: Iterable[Any], pending: Iterable[Any]) -> Iterab
                 yield row, folders
 
 
-def read_writers(queue: Any, drives: Iterable[Any]) -> None:
-    """Off Q (taken only to keep the answer): each delegated run or unanswered start that may still write a folder of
-    this computer itself (``delegate_custody_current.direct_writers``), from the custody of the pool's drive and each other
-    of ``drives``, as a row of its tree naming that folder, which ``lane_holders`` counts from now on. Another install's
-    custody is never read. The reading that began last is the one kept. One that fails raises, and until a later one
-    succeeds the rows last read still count and nothing that wants a folder starts (``candidate_is_leasable``)."""
-    from ouroboros.delegate_custody_current import direct_writers, open_held_and_pending
+def writer_rows(runs: dict, starts: Iterable[dict]) -> list:
+    """These delegated runs and unanswered starts that may still write a folder of this computer themselves
+    (``delegate_directory.direct_writers``), each as a row of its author's tree naming that folder."""
+    from ouroboros.delegate_directory import direct_writers
     from ouroboros.execution_domain import is_remote_ref, recorded_ref
-    from ouroboros.install_identity import StoreForeign
 
-    began, rows, unread = time.monotonic(), [], True
-    try:
-        for root in {pathlib.Path(drive) for drive in (queue.DRIVE_ROOT, *drives) if drive}:
-            with contextlib.suppress(StoreForeign):
-                rows += [{"root_task_id": record.get("root_task_id") or record.get("task_id"),
-                          "workspace_root": folder, "workspace_mode": "external"}
-                         for _name, record, folder in direct_writers(*open_held_and_pending(root))
-                         if folder and not is_remote_ref(recorded_ref(record))]
-        spell_folders(rows)
-        unread = False
-    finally:
+    return [{"root_task_id": record.get("root_task_id") or record.get("task_id"),
+             "workspace_root": folder, "workspace_mode": "external"}
+            for _name, record, folder in direct_writers(runs, starts)
+            if folder and not is_remote_ref(recorded_ref(record))]
+
+
+def read_writers(queue: Any, *, keep: bool = False) -> Dict[str, Dict[str, Any]]:
+    """Who may write a folder through a delegated run (``writer_rows``): a reading ``{stamp, rows, error}`` of the
+    custody on the pool's own drive (``""``), on every other a listed row pays from (``_payer``) and on any that last
+    named a writer, whether or not a row still names it. Q is taken only to copy or keep. The reading waits for no
+    lock, and custody that stands as last read is neither parsed nor its folders looked up again. A drive that cannot
+    answer keeps its last rows beside its ``error`` (``candidate_is_leasable``); another install's is never read.
+    ``keep`` is the chooser's, on its one thread: every look at the lanes counts what it kept (``lane_holders``).
+    A launch reads for itself alone."""
+    from ouroboros.delegate_custody_current import open_direct_work
+    from ouroboros.install_identity import StoreForeign
+    from ouroboros.store import acquisition_budget
+
+    pool, readings = str(queue.DRIVE_ROOT), {}
+    with queue._queue_lock:
+        drives = {"", *map(_payer, (*queue.RUNNING.values(), *queue.PENDING))} - {pool}
+        drives.update(drive for drive, last in _WRITERS.items() if last["rows"])
+        known = {drive: _WRITERS.get(drive) or {"stamp": None, "rows": ()} for drive in drives}
+    for drive, last in known.items():
+        try:
+            with acquisition_budget(0):
+                stamp, runs, starts = open_direct_work(pathlib.Path(drive or pool), last["stamp"])
+            rows = last["rows"] if runs is None else writer_rows(runs, starts)
+            if rows and runs is not None:
+                spell_folders(rows)
+            readings[drive] = {"stamp": stamp, "rows": rows, "error": None}
+        except StoreForeign:
+            continue
+        except Exception as unread:
+            readings[drive] = {**last, "error": unread}
+    if keep:
         with queue._queue_lock:
-            if began >= _WRITERS["began"]:
-                _WRITERS.update(began=began, unread=unread, rows=_WRITERS["rows"] if unread else rows)
+            _WRITERS.clear()
+            _WRITERS.update(readings)
+    return readings
+
+
+def _payer(item: Any) -> str:
+    """The drive whose custody records a row's delegated runs (``usage_origin.payer_root``), ``""`` for the pool's."""
+    from ouroboros.usage_origin import payer_root
+
+    task = _as_task(item)
+    return str(payer_root(task, "")) if isinstance(task, dict) else ""
 
 
 def _names(task: Any, folder: str) -> tuple:
@@ -337,6 +376,14 @@ def _asleep(task: Dict[str, Any]) -> bool:
     return isinstance(marker, dict) and marker.get("reason") == "sleep"
 
 
+def _wakes_by_itself(task: Dict[str, Any]) -> bool:
+    """Asleep, and neither a stop that waits for a Resume nor a refusal of its saved work keeps it so: the wake pass
+    returns no other (``sleep_wake``)."""
+    from ouroboros.work_stop import continuation_refusal, held_for_release
+
+    return _asleep(task) and not held_for_release(task) and not continuation_refusal(task)
+
+
 def _sleepers(pending: Iterable[Any]) -> dict[int, tuple[dict, str, bool]]:
     """Pooled sleepers by row identity: the row, its actual folder, and accepted cold custody."""
     from ouroboros.sleep_custody import carrier_keeps_custody
@@ -358,11 +405,6 @@ def sleeping_folder(task: dict) -> str:
 
 def _pooled(item: Any) -> bool:
     return not isinstance(item, dict) or item.get("lane") != LANE_CONVERSATION
-
-
-def _live_lane_roots(running: Iterable[Any], sleepers: dict) -> set[str]:
-    return ({_tree(item) for item in running if _is_lane_occupant(item) and _pooled(item)}
-            | {_tree(task) for task, _, _ in sleepers.values()})
 
 
 def moved_turn_room(task: Any) -> str:
@@ -387,14 +429,15 @@ def _at_work(item: Any) -> bool:
     return _pooled(item) and not waits_on_its_process(item)
 
 
-def _running_folder(item: Any, roots: set[str]) -> str:
-    """The root's running/claimed/selected lane, or the actual shared path a live child can write."""
+def _running_folder(item: Any) -> str:
+    """The root's running/claimed/selected lane, or the actual shared path a live child can write: it may still start a
+    delegated writer there, whatever became of its root."""
     if not _pooled(item):
         return ""
     if _is_lane_occupant(item):
         return lane_folder(item)
-    task, tree = _as_task(item), _tree(item)
-    return recorded_folder(task) if tree and tree in roots and not _reads_only(task) else ""
+    task = _as_task(item)
+    return recorded_folder(task) if isinstance(task, dict) and not _reads_only(task) else ""
 
 
 def _hold_writer(holders: Dict[tuple, Set[str]], item: Any, folder: str) -> None:
@@ -418,41 +461,48 @@ def add_chosen_root(holders: Dict[tuple, Set[str]], task: dict, rebuild_on: set[
 
 
 def lane_holders(running: Iterable[Any], pending: Iterable[Any], *, reacquire: bool = True,
-                 rebuild_on: set[str] | None = None) -> Dict[tuple, Set[str]]:
+                 rebuild_on: set[str] | None = None,
+                 writers: Dict[str, Dict[str, Any]] | None = None) -> Dict[tuple, Set[str]]:
     """The trees (root ids) holding each folder's lane and its spelling or file ID aliases (``_lanes``); the
     caller holds the queue lock.
-    Running roots, their in-place writers and every tree's delegated writers (``read_writers``) hold their actual
-    folders. The separate ``"acting"`` key names running, claimed, chosen or delegated writers for arbitration between
-    already held lanes, ``"moved"`` the trees at work of chat turns taken to the background (``moved_turn_room``). A
-    queued root keeps its execution folder for accepted cold custody or while asleep with a running or claimed member. A
-    tree whose members are only queued takes its lanes back together or not at all, once one that is not parked waits
-    beside the sleeper, the first queued such tree first: only when no other tree holds any
-    of them, so a tree that released its lanes takes them back only once all are free. Two sleeping trees whose
-    helpers write in place into each other's folders wait for each other until a wake, a Stop or a Resume of one of
-    them (disclosed: reserving helpers' folders as well cost parked writers their wake sources). A read-only helper
-    neither keeps nor takes back its tree's lane. ``reacquire=False`` reports only current holders; native waits can
-    find a live tree's held path without resolving aliases for the rest of the queue. For ``add_chosen_root``,
-    fill ``rebuild_on`` with trees whose selection can also affect a sleeper, a live writer or a moved turn."""
+    Running roots, in-place writers and every tree's delegated writers (``writers``: a launch's own ``read_writers``,
+    else what the chooser kept) hold their actual folders. The separate ``"acting"`` key names running, claimed, chosen
+    or delegated writers for arbitration between already held lanes, ``"moved"`` whom a chat turn taken to the
+    background waits for: the trees at work of others (``moved_turn_room``) and delegated writers. A queued root keeps
+    its execution folder for accepted cold custody or while asleep with a running or claimed member. A tree whose
+    members are only queued takes its lanes back together or not at all, once one that is not parked, or that sleeps
+    and may wake by itself (``_wakes_by_itself``), waits beside the sleeper, the first queued such tree first: only when
+    no other tree holds any of them, so a tree that released its lanes takes them back only once all are free. Two
+    sleeping trees whose helpers write in place into each other's folders wait for each other until a wake, a Stop or a
+    Resume of one of them (disclosed: reserving helpers' folders as well cost parked writers their wake sources). A
+    read-only helper neither keeps nor takes back its tree's lane. ``reacquire=False`` reports only current holders;
+    native waits can find a live tree's held path without resolving aliases for the rest of the queue. For
+    ``add_chosen_root``, fill ``rebuild_on`` with trees whose selection can also affect a sleeper, a live writer or a
+    moved turn."""
     running, pending = list(running or ()), [task for task in pending or () if isinstance(task, dict)]
     holders: Dict[tuple, Set[str]] = {}
     sleepers = _sleepers(pending)
-    roots = _live_lane_roots(running, sleepers)
     moved = {_tree(item) for item in (*running, *pending) if moved_turn_room(item)}
-    for item in (*running, *_WRITERS["rows"]):
-        folder, room = _running_folder(item, roots), moved_turn_room(item) if _at_work(item) else ""
+    for item in running:
+        folder, room = _running_folder(item), moved_turn_room(item) if _at_work(item) else ""
         _hold_writer(holders, item, folder)
         for lane in _lanes(item, room):  # never ``"acting"``: the trees already there go on
             holders.setdefault(lane, set()).add(_tree(item))
         for lane in _lanes(item, room or folder) if _tree(item) in moved and _at_work(item) else ():
             holders.setdefault(lane + ("moved",), set()).add(_tree(item))
-    if _WRITERS["unread"]:
-        holders[_UNREAD] = set()
+    for drive, reading in (_WRITERS if writers is None else writers).items():
+        for row in reading["rows"]:
+            for lane in _lanes(row, row["workspace_root"]):
+                for key in (lane, lane + ("acting",), lane + ("moved",)):
+                    holders.setdefault(key, set()).add(_tree(row))
+        if reading["error"] is not None:
+            holders.setdefault(_UNREAD, set()).add(drive)
     acting = {_tree(item) for item in running if not _reads_only(item)}
     if rebuild_on is not None:
-        rebuild_on.update(roots, acting, moved)
+        rebuild_on.update(acting, moved, (_tree(task) for task, _, _ in sleepers.values()))
     queued, returning = {}, []  # returning: queued-only trees, in order
     for task in pending if sleepers and reacquire else ():
-        if not _reads_only(task) and not isinstance(task.get("_budget_pause"), dict):  # a parked member starts nothing
+        if not _reads_only(task) and (_wakes_by_itself(task) or not isinstance(task.get("_budget_pause"), dict)):
             queued.setdefault(_tree(task), set()).add(str(task.get("id") or ""))
     for task, folder, cold in sleepers.values():
         if not folder:
@@ -474,7 +524,7 @@ def _folder_holders(candidate: Any, holders: Dict[tuple, Set[str]]) -> Set[str]:
     that does not hold a folder waits for every holder of it, a cold one included; one already holding it (a sleeper
     returning, a member of its tree) waits only for those acting in it now, never for another merely cold holder, so
     earlier holders of one folder never lock each other. A chat turn taken to the background waits in its room's folder
-    for the others taken there and their helpers, at work (``"moved"``)."""
+    for the others taken there and their helpers, at work, and for delegated writers (``"moved"``)."""
     tree, blockers = _tree(candidate), set()
     for folder in wait_folders(candidate):
         keys = _keys(candidate, folder)
@@ -489,16 +539,22 @@ def _folder_holders(candidate: Any, holders: Dict[tuple, Set[str]]) -> Set[str]:
 
 def candidate_is_leasable(candidate: Dict[str, Any], holders: Dict[tuple, Set[str]]) -> bool:
     """True when ``candidate`` may be assigned now under the one-writer rule: never beside another tree that holds
-    the folder it waits on (``lane_holders``, ``_folder_holders``), nor into any while who writes is unread."""
+    the folder it waits on (``lane_holders``, ``_folder_holders``), nor into any while the custody on the pool's drive
+    or on the one it pays from cannot be read. Another payer's damage holds only that payer's rows."""
     holders = holders or {}
-    return not _folder_holders(candidate, holders) and not (_UNREAD in holders and wants_folder(candidate))
+    unread = holders.get(_UNREAD) or ()
+    return not _folder_holders(candidate, holders) and not (
+        unread and wants_folder(candidate) and ("" in unread or _payer(candidate) in unread))
 
 
 def folder_projects(rows: Iterable[Any]) -> Dict[tuple, str]:
-    """Map each ``(tree, lane path or file ID)`` to its first row's Project for ``lane_wait`` attribution."""
+    """Map each ``(tree, lane path or file ID)`` to its first row's Project for ``lane_wait`` attribution, and
+    ``(tree,)`` to its root's, else its first row's: a delegated run may write a folder no listed row of it names."""
     projects: Dict[tuple, str] = {}
     for item in rows or ():
         row = _as_task(item)
+        if isinstance(row, dict) and (_is_lane_occupant(row) or (_tree(row),) not in projects):
+            projects[(_tree(row),)] = _task_project_id(row)
         folders = ((lane_folder(row), sleeping_folder(row), moved_turn_room(row)) if _is_lane_occupant(row)
                    else (recorded_folder(row),) if isinstance(row, dict) and not _reads_only(row) else ())
         for folder in folders:
@@ -518,8 +574,8 @@ def lane_wait(candidate: Dict[str, Any], holders: Dict[tuple, Set[str]], project
         return {}
     folder = lane_folder(candidate) or moved_turn_room(candidate)  # its own string, whichever spelling the holder records
     named = [(blockers[0], identity) for _, identity in _keys(candidate, folder) if (blockers[0], identity) in projects]
-    return {"lane": "folder", "task_id": blockers[0], "project_id": projects[named[0]] if named else "",
-            "folder": folder}
+    return {"lane": "folder", "task_id": blockers[0],
+            "project_id": projects[named[0]] if named else projects.get((blockers[0],), ""), "folder": folder}
 
 
 def task_lane_project_state(running: Any, pending: Any, tid: Any) -> dict:
@@ -603,6 +659,7 @@ __all__ = [
     "lane_holders",
     "lane_wait",
     "mark_task_project",
+    "may_want_folder",
     "note_serving_body",
     "read_spellings",
     "read_writers",
@@ -615,4 +672,5 @@ __all__ = [
     "task_lane_project_state",
     "wait_folders",
     "wants_folder",
+    "writer_rows",
 ]

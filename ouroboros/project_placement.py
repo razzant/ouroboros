@@ -846,14 +846,18 @@ def prepare_moved_workspace(drive_root: Any, task: dict, *, repo_dir: Any) -> tu
     return requested, str(resolved or ""), ""
 
 
-def readmit_placement(drive_root: Any, task: dict, *, running: Any, pending: Any) -> bool:
+def readmit_placement(drive_root: Any, task: dict, *, running: Any, pending: Any, writers: dict | None = None,
+                      apply: bool = True) -> bool:
     """Under Q, wait for the lane of the folder the selected resource works in before changing execution resources.
 
     ``running``: what holds lanes now, RUNNING with the launches claimed beside it
-    (``worker_assignment._started_projection``); a mapping is read by its values. It binds a folder only as the
-    chooser read it off Q for this row (#5153, ``project_lease.spellings_read``): one its room chose after that read
-    leaves the row as it was for the next pass to read. The chooser also validates a moved Git root off Q, where
-    it can compare the directory Git reports even if its spelling was not known before Git answered."""
+    (``worker_assignment._started_projection``); a mapping is read by its values. ``writers``: who writes there through
+    a delegated run (``project_lease.lane_holders``). A claim does not ``apply`` the move: the row then holds the folder
+    it moves to, and its launch, which reads those writers itself, applies it or leaves it to a later pass.
+    It binds a folder only as the chooser read it off Q for this row (#5153, ``project_lease.spellings_read``): one its
+    room chose after that read leaves the row as it was for the next pass to read. The chooser also validates a moved
+    Git root off Q, where it can compare the directory Git reports even if its spelling was not known before Git
+    answered."""
     from ouroboros.project_admission import project_admission_guard
     from ouroboros.project_lease import (
         candidate_is_leasable, keep_spellings, lane_holders, recorded_folder, spellings_read,
@@ -869,11 +873,12 @@ def readmit_placement(drive_root: Any, task: dict, *, running: Any, pending: Any
     if not refresh_pending_placement(drive_root, task, binding=binding, lane=False):
         return False
     running = list(running.values() if hasattr(running, "values") else running or ())
-    holders = lane_holders(running, pending)
+    holders = lane_holders(running, pending, writers=writers)
     # My human's returned turn takes no folder lane, as on its lane (``resumes_on_lane``) and as a fresh turn; pooled
     # work waits for the folder the resource below selects, whichever room holds it.
     pooled = not resumes_on_lane(task)
-    pinned, body = keeps_own_resource(drive_root, task)  # the launch reads it afresh, as it always did
+    known = None if apply else known_resource(task, binding)  # the launch reads it afresh, as it always did
+    pinned, body = known or keeps_own_resource(drive_root, task)
     task[_OWN] = {**_resource_basis(task, binding), "own": pinned, "body": body}  # the chooser's next pass reads it
     reading = spellings_read(task)  # its folders as the chooser read them off Q before it chose this row
     # Placement pins room identity; readmission consumes its current generation.
@@ -888,14 +893,14 @@ def readmit_placement(drive_root: Any, task: dict, *, running: Any, pending: Any
                 raise WorkspaceRootError(error)
             workspace = {"root": folder, "mode": "external" if folder else ""}
         selected = recorded_folder({**task, "workspace_root": workspace["root"], "workspace_mode": workspace["mode"]})
-        if unread or selected and selected not in reading or pooled and not candidate_is_leasable(
-                {**task, "_placement_folder": selected}, holders):
-            # Update only the next destination, never the sleeping tree's held execution folder.
+        ready = not (unread or selected and selected not in reading or pooled and not candidate_is_leasable(
+            {**task, "_placement_folder": selected}, holders))
+        if ready and apply:
+            _apply_placement(task, binding, project, workspace, body)
+            keep_spellings(task, reading)  # now as any row keeps it: the folders its volume spells otherwise
+        else:  # only the next destination, never the sleeping tree's held execution folder
             task["_placement_folder"] = placement_folder(drive_root, task, project, own=pinned)
-            return False
-        _apply_placement(task, binding, project, workspace, body)
-        keep_spellings(task, reading)  # now as any row keeps it: the folders its volume spells otherwise
-    return True
+    return ready
 
 
 def _apply_placement(task: dict, binding: dict, project: dict, workspace: dict, body: bool) -> None:

@@ -166,8 +166,8 @@ def test_only_the_tasks_own_delegation_is_its_delegation(
         other = {"id": "other", "workspace_root": str(shared), "workspace_mode": "external"}
 
         def writers():
-            project_lease.read_writers(queue, ())
-            return [row["root_task_id"] for row in project_lease._WRITERS["rows"]]
+            project_lease.read_writers(queue, keep=True)
+            return [row["root_task_id"] for row in project_lease._WRITERS[""]["rows"]]
 
         dc.record_started(tmp_path, dc.RunCustody(run_id="run-seat", source="review_substrate", **there),
                           shape={"access": "readonly", "mode": "ask"})

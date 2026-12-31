@@ -274,9 +274,10 @@ def _supervisor_ctx(tmp_path, workers, queue, persisted, pushed):
     )
 
 
-def cold_park(root, monkeypatch, workers, queue, task_id, *, tree="", **selected):
-    """Arm and take a real cold sleep of RUNNING ``task_id`` (member of ``tree``), then park it in PENDING."""
-    from ouroboros import budget_pause as bp, model_sleep
+def cold_park(root, monkeypatch, workers, queue, task_id, *, tree="", keeps_runs=False, **selected):
+    """Arm and take a real cold sleep of RUNNING ``task_id`` (member of ``tree``), then park it in PENDING.
+    ``keeps_runs``: the body takes the runs it leaves behind, as the supervisor's pass does while the park waits."""
+    from ouroboros import budget_pause as bp, model_sleep, sleep_custody
     from supervisor.events_budget import install_exact_budget_pause
 
     ctx, limit = _loop_ctx(root, task_id)
@@ -284,6 +285,10 @@ def cold_park(root, monkeypatch, workers, queue, task_id, *, tree="", **selected
     ctx.task_metadata = {"root_task_id": tree or task_id}
     _fast_hold(monkeypatch, bp)
     _quiet_external(monkeypatch, bp)
+    if keeps_runs:
+        body = SimpleNamespace(ensure_runs=lambda _runs, *, task_id="": True, identity=lambda: {"runtime_id": "body"})
+        monkeypatch.setattr(bp, "_hold_control_reason",
+                            lambda _ctx: (sleep_custody.reconcile(queue, runtime=body), "")[1])
     armed = model_sleep.request_sleep(ctx, model_sleep.selectors(ctx, **selected), model_sleep.MODE_COLD)
     assert armed["reason"] == "sleep_armed", armed
     try:

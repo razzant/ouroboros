@@ -66,12 +66,30 @@ def direct_writer_ended(entry) -> bool:
     return bool(reported or entry.settled and not entry.ledger_recorded)
 
 
+def writes_directly(record) -> bool:
+    """Whether the run of a custody entry, its facts or a start's request writes a folder itself: an ``in_place`` Git
+    writer or a ``direct`` folder run."""
+    ref = record.get("resource_ref") if isinstance(record, dict) else getattr(record, "resource_ref", None)
+    shape = (ref.get("workspace_kind"), ref.get("strategy")) if isinstance(ref, dict) else ()
+    return shape in (("git", IN_PLACE), ("directory", "direct"))
+
+
+def direct_writers(runs, starts):
+    """``(name, record, folder)`` of each of these runs and pending starts, whoever asked for it, that writes a folder
+    itself (``writes_directly``) and whose end is not proven (``direct_writer_ended``); ``folder`` is "" where its
+    record names none. A reader, a review's seat among them, and a writer of a private copy are none."""
+    going = ((f"run {rid}", vars(entry)) for rid, entry in runs.items() if not direct_writer_ended(entry))
+    for name, record in (*going, *((f"start {row.get('invocation_id') or 'unknown'}", row) for row in starts)):
+        if writes_directly(record):
+            yield name, record, record.get("target_root") or record.get("execution_root") or ""
+
+
 def live_direct_writers(root, task_id, target, *, anyone=False) -> list:
-    """Why TASK_ID, or ``anyone``, may still be writing TARGET, read once from current custody: each of its own runs that
-    writes a folder directly (``delegate_custody_current.direct_writers``) at TARGET, or for TASK_ID at no recorded
-    target, and whose end is not proven (``direct_writer_ended``), and each such start still pending. An unreadable
-    read is itself the answer; a run an earlier kill left unreconciled counts only while custody still shows it so."""
-    from ouroboros.delegate_custody_current import direct_writers, open_held_and_pending, task_snapshot
+    """Why TASK_ID, or ``anyone``, may still be writing TARGET, read once from current custody: each of its own runs
+    and pending starts that writes a folder itself with no proven end (``direct_writers``) at TARGET, or for TASK_ID at
+    no recorded target. An unreadable read is itself the answer; a run an earlier kill left unreconciled counts only
+    while custody still shows it so."""
+    from ouroboros.delegate_custody_current import open_held_and_pending, task_snapshot
     from ouroboros.workspace_copies import same_directory
 
     try:

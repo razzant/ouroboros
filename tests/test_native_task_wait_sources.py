@@ -507,6 +507,31 @@ def test_accepted_cold_custody_keeps_the_folder_only_for_work_with_a_project_as_
         assert armed["reason"] == "sleep_armed" and armed["gives_up"].startswith(f"The turn in your folder {shared}")
 
 
+@pytest.mark.parametrize("mode", ["warm", "cold"])
+def test_work_never_sleeps_on_a_task_queued_behind_its_own_delegated_writer(tmp_path, mode):
+    """#6932: a run of mine that writes a folder keeps it while I sleep, whatever lane that sleep gives up. I am told so
+    before I wait for another work queued there. A wait for work elsewhere, or for that run too, begins at once, and so
+    does any once the run ended."""
+    from ouroboros.tools.control_task_results import _await_messages
+    from tests.test_sleep_tree_lease import IN_PLACE, _delegated
+
+    shared, other = str(tmp_path / "shared"), str(tmp_path / "other")
+    _child(tmp_path, "sleeper", parent="")
+    for task_id in ("neighbor", "elsewhere"):
+        _child(tmp_path, task_id, "scheduled", parent="", project_id="room-b")
+    _queue(tmp_path, _queued_root("neighbor", shared), _queued_root("elsewhere", other))
+    prove_its_end = _delegated(tmp_path, "sleeper", shared, IN_PLACE)
+
+    def wait(**selected):  # unscoped work with no folder of its own: its sleep keeps no lane
+        return _await_messages(_ctx(tmp_path, "sleeper"), mode=mode, **selected)
+
+    assert f"a delegated run of yours still writes in {shared}" in wait(tasks=["neighbor"])
+    assert json.loads(wait(tasks=["elsewhere"]))["reason"] == "sleep_armed"
+    assert json.loads(wait(tasks=["neighbor"], runs=["run-1"]))["reason"] == "sleep_armed"
+    assert prove_its_end()
+    assert json.loads(wait(tasks=["neighbor"]))["reason"] == "sleep_armed"
+
+
 @pytest.mark.parametrize("root_asleep", [False, True])
 def test_a_helper_never_sleeps_on_another_rooms_work_queued_for_its_roots_folder(tmp_path, root_asleep):
     """The tree holds its root's folder whatever copy a helper works in: the helper reads it from its root's queue row,

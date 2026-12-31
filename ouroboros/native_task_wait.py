@@ -206,10 +206,12 @@ def _published_held_folders(snapshot: dict, tree_id: str) -> list[str]:
     return paths(lane_holders(running, pending))
 
 
-def tree_folder_waits(ctx: Any, tree_id: str, own: Optional[str], task_ids: Any) -> Tuple[str, Dict[str, tuple]]:
+def tree_folder_waits(ctx: Any, tree_id: str, own: Optional[str], task_ids: Any,
+                      writes: Any = ()) -> Tuple[str, Dict[str, tuple]]:
     """One held folder relevant to this wait, and each target's folders (aliases named as the held path).
 
-    A root supplies its own folder; a helper reads the tree's lanes from the queue. After a move a helper may
+    A root supplies its own folder; a helper reads the tree's lanes from the queue; ``writes`` are the folders this
+    task's own delegated runs keep, whatever lane its sleep does. After a move a helper may
     see both the new root and an old writer: refuse only if a target needs one of their folders. A missing queue
     or unlisted target leaves the sleep unarmed because the dependency is unknown."""
     from ouroboros.project_lease import (
@@ -223,15 +225,17 @@ def tree_folder_waits(ctx: Any, tree_id: str, own: Optional[str], task_ids: Any)
     from ouroboros.tools.control_task_results import _status_root
     from supervisor.conversation_lane import resumes_on_lane
 
-    if own != "":  # the lanes below read whether this process's serving checkout is edited in place
-        note_serving_body(getattr(ctx, "serving_repo_dir", None) or getattr(ctx, "repo_dir", None))
+    if own == "" and not writes:
+        return "", {}
+    # The lanes below read whether this process's serving checkout is edited in place.
+    note_serving_body(getattr(ctx, "serving_repo_dir", None) or getattr(ctx, "repo_dir", None))
     root = _status_root(ctx)
-    snapshot = {} if own == "" else _load_queue_snapshot(root)
+    snapshot = _load_queue_snapshot(root)
     if snapshot.get("_snapshot_missing") or snapshot.get("_snapshot_invalid"):
         raise ValueError("the queue cannot be read to tell whether a selected task waits for this tree's folder; "
                          "wait in the slot or retry the sleep")
     # A restored retry keeps its logical tree ID even when the queue has only the physical id.
-    held = _published_held_folders(snapshot, tree_id) if own is None else [own] if own else []
+    held = [*writes, *(_published_held_folders(snapshot, tree_id) if own is None else [own] if own else ())]
     if not held:
         return "", {}
     bindings, waits = None, {}

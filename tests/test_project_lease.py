@@ -59,20 +59,23 @@ def _acting(folder=""):
 
 def test_a_running_top_level_row_holds_its_folders_lane_whatever_its_room_or_scope():
     """Owner 08.12.2026 (#4538): works wait for each other only over a shared folder, so the Project no longer
-    matters. The production RUNNING meta shape and a bare task dict both hold; a Project's work with no folder, a
-    helper and a room's conversation turn hold none."""
+    matters. The production RUNNING meta shape and a bare task dict both hold; a Project's work with no folder and a
+    room's conversation turn hold none. A helper holds the folder it writes in place for its tree, whatever became of
+    its root: it may still start a delegated writer there (#6932)."""
     shared, other = "/work/shared", "/work/other"
     running = [
         _meta(_in("alpha", "a1", shared)),  # production shape
         _in("", "plain", other),  # a bare dict, unscoped: its folder is its lane all the same
         _meta(_in("beta", "b1")),  # a Project's work with no folder: no lane
-        _meta(_in("alpha", "kid", shared, role="subagent", root="z1")),  # swarm member: its tree holds the lane
+        _meta(_in("alpha", "kid", shared, role="subagent", root="z1")),  # its root is gone from the queue
+        {"task": _in("alpha", "next", other, role="subagent", root="z1"), "lane": "project"},  # its launch only claimed
         {**_meta(_in("delta", "turn", "/work/turn")), "lane": "conversation"},  # answers beside the room's work
         "garbage",
         None,
     ]
-    assert lane_holders(running, []) == {("folder", shared): {"a1"}, ("folder", shared, "acting"): {"a1"},
-                                         ("folder", other): {"plain"}, ("folder", other, "acting"): {"plain"}}
+    assert lane_holders(running, []) == {
+        ("folder", shared): {"a1", "z1"}, ("folder", shared, "acting"): {"a1", "z1"},
+        ("folder", other): {"plain", "z1"}, ("folder", other, "acting"): {"plain", "z1"}}
 
 
 def test_the_production_running_shape_keeps_a_second_writer_out_of_its_folder():
@@ -348,11 +351,18 @@ def test_the_lane_is_its_trees_while_a_sleeping_root_waits_on_live_members():
     assert not candidate_is_leasable(foreign_kid, holders), "another tree's child waits too"
     woken = {**{k: v for k, v in root.items() if k != "_budget_pause"}, "_budget_pause_resume": {"pause": sleep}}
     assert lane_holders([], [woken, kid]) == {lane: {"root"}}, "woken, not yet started: a queued child keeps it"
-    for parked in ({"reason": "sleep"}, {"reason": "owner"}):  # it starts nothing there, and its wake may need this lane
-        assert lane_holders([], [root, {**kid, "_budget_pause": parked}]) == {}
+    asleep, restarted = {**kid, "_budget_pause": sleep}, {**kid, "_budget_pause_hold": {"reason": "saved_work_hold"}}
+    assert lane_holders([], [root, asleep]) == {lane: {"root"}}, "or asleep: it may wake"
+    assert lane_holders([], [root, restarted]) == {lane: {"root"}}, "or queued through a restart"
+    for held in ({**kid, "_budget_pause": {"reason": "owner"}},  # a Pause, an app stop, saved work it cannot go on from
+                 {**asleep, "_budget_pause_hold": {"reason": "saved_sleep_recovery"}},
+                 {**kid, "_budget_pause": {**sleep, "refusal": {"reason": "pause_source_missing"}}}):
+        assert lane_holders([], [root, held]) == {}, f"only a Resume brings this member back there: {held}"
     assert lane_holders([], [root, foreign]) == {}, "nothing of its tree alive: the sleep alone keeps nothing"
     assert candidate_is_leasable(foreign, {}) and candidate_is_leasable(foreign_kid, {})
-    assert lane_holders([_meta(kid)], [{**root, "_budget_pause": {"reason": "owner"}}]) == {}, "a Pause keeps its rule"
+    paused = {**root, "_budget_pause": {"reason": "owner"}}
+    assert lane_holders([], [paused, kid]) == {}, "a Pause keeps its rule"
+    assert lane_holders([_meta(kid)], [paused]) == holders, "and its helper at work the folder it writes in"
     assert lane_holders([_meta(foreign)], []) == {lane: {"foreign"}, acting: {"foreign"}}
     assert lane_holders([{**_meta(foreign), "lane": "conversation"}], []) == {}
     # A released tree takes its lane back only once it is free, never beside another tree: no two trees wait
@@ -372,15 +382,15 @@ def test_a_delegated_writer_holds_its_folder_and_acts_there_for_its_tree(monkeyp
     from ouroboros import project_lease
 
     shared = "/work/shared"
-    lane, acting = ("folder", shared), ("folder", shared, "acting")
+    lane = ("folder", shared)
 
     def writing(*trees):
-        monkeypatch.setitem(project_lease._WRITERS, "rows", [
-            {"root_task_id": tree, "workspace_root": shared, "workspace_mode": "external"} for tree in trees])
+        monkeypatch.setitem(project_lease._WRITERS, "", {"stamp": None, "error": None, "rows": [
+            {"root_task_id": tree, "workspace_root": shared, "workspace_mode": "external"} for tree in trees]})
 
     writing("a")
     holders = lane_holders([], [])
-    assert holders == {lane: {"a"}, acting: {"a"}}
+    assert holders == {lane: {"a"}, lane + ("acting",): {"a"}, lane + ("moved",): {"a"}}
     assert candidate_is_leasable(_in("p", "a", shared), holders), "its author comes back to it"
     assert candidate_is_leasable(_in("p", "a-kid", shared, role="subagent", root="a"), holders)
     assert not candidate_is_leasable(_in("p", "b", shared), holders)

@@ -34,7 +34,8 @@ selection; the launch's other refusals keep it (``run_pass``).
 
 ``run_pass`` looks for work for idle workers and, if growth is possible, one more than the booting slots can take.
 Only excess demand with no idle place calls for a machine reading (once, outside Q). Starts must fit both when
-sized and when growth runs. With neither an idle place nor possible growth the project chooser does no work.
+sized and when growth runs. With neither an idle place nor possible growth nothing is chosen: only who writes in the
+folders its startable rows wait for is read again, for what the queue shows of them (``lane_waits``).
 Both lanes walk in queue order (priority, then ``_queue_seq``). A refusal spends no slot. Contention preserves
 the row's folder and child place for this walk only. C2's kept admissions leave with their row (``_forget``).
 
@@ -88,7 +89,7 @@ def _warn_once(text: str, error: Exception) -> None:
     said = f"{type(error).__name__}: {error}"
     if said not in _LANE_WAIT_ERRORS:
         _LANE_WAIT_ERRORS.add(said)
-        log.warning(text, said, exc_info=True)
+        log.warning(text, said, exc_info=error)
 
 
 def _tid(row: Dict[str, Any]) -> str:
@@ -564,17 +565,17 @@ def _collect(queue: Any, remaining: float, invalid_ids: set, limit: int,
     return picked, undecided, plans
 
 
-def _observe_lanes(queue: Any, remaining: float, invalid_ids: set) -> None:
+def _observe_lanes(queue: Any, remaining: float, invalid_ids: set, *, place: bool = True) -> None:
     """Off Q, before the chooser considers folders and only while a pooled row could start: re-observe live folder IDs
-    and, when such a row wants a folder, who may still write one through a delegated run (``read_writers``)."""
+    and, when such a row may want a folder, who may still write one through a delegated run (``read_writers``).
+    Without a ``place`` for one nothing is chosen, and only those writers are read."""
     from ouroboros.project_lease import (
         folder_file_ids,
         folders_to_refresh,
         keep_file_ids,
+        may_want_folder,
         read_writers,
-        wants_folder,
     )
-    from ouroboros.store import acquisition_budget
     from supervisor.conversation_lane import resumes_on_lane
     from supervisor.schedule_occurrence import contention
 
@@ -582,22 +583,19 @@ def _observe_lanes(queue: Any, remaining: float, invalid_ids: set) -> None:
     with queue._queue_lock:
         pending = _pool().PENDING
         started = wa._started_projection()
-        observed = list(folders_to_refresh(started, pending))
+        observed = list(folders_to_refresh(started, pending)) if place else []
         ancestry, children = {}, _Children(started)
-        ready = (wants_folder(row) for row in pending if (observed or wants_folder(row)) and not resumes_on_lane(row)
+        ready = (may_want_folder(row) for row in pending
+                 if (observed or may_want_folder(row)) and not resumes_on_lane(row)
                  and not wa._candidate_ineligible(queue, row, remaining, children.of(row), holders={}, stat=False,
                                                   ancestry=ancestry, unresolved_invalid_id_set=invalid_ids))
         first = next(ready, None)  # None: no pooled row here could start
         wanted = first or any(ready)  # the walk ends at the first that wants a folder
     if first is None:
         return
-    if wanted:
-        try:
-            with acquisition_budget(0):
-                read_writers(queue, _drives(queue).values())
-        except Exception as error:
-            if not contention(error):
-                _warn_once("Delegated writers unreadable (%s); work that wants a folder waits", error)
+    for reading in read_writers(queue, keep=True).values() if wanted else ():
+        if reading["error"] is not None and not contention(reading["error"]):
+            _warn_once("Delegated writers unreadable (%s); work that wants a folder waits", reading["error"])
     file_ids = folder_file_ids(name for _, folders in observed for name in folders)
     with queue._queue_lock:
         for row, folders in observed:
@@ -890,10 +888,13 @@ def run_pass(queue: Any, remaining: float, invalid_ids: Any) -> Optional[Tuple[C
     reading = None
     with queue._queue_lock:
         idle, booting, growth_room = _capacity(queue, reading)
-        if not _pool().PENDING or not idle and not growth_room:
-            return (lambda: 0), None  # nothing to reuse and nothing to start: no choice is made and nothing is read
-        _forget(_pool().PENDING)
         unseen = {id(row) for row in _pool().PENDING}
+        if place := bool(unseen and (idle or growth_room)):
+            _forget(_pool().PENDING)
+    if not place:  # nothing to reuse and nothing to start: no choice is made
+        if unseen:
+            _observe_lanes(queue, remaining, invalid_ids, place=False)
+        return (lambda: 0), None
     from supervisor.queue import bindings_before_q
 
     with bindings_before_q(_pool().DRIVE_ROOT):  # the pass's one read of the task bindings, before Q, once it has

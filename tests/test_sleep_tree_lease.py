@@ -275,14 +275,15 @@ def test_a_delegated_writer_keeps_its_folder_after_its_author_stopped_running(tm
     monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 5.0)
     shared, other, roots = _folder(tmp_path), tmp_path / "other-folder", tmp_path / "roots-folder"
     other.mkdir(), roots.mkdir()
-    if author == "helper":  # it writes a folder of its own, its root another one
+    writer, tree = ("kid", "root") if author == "helper" else ("root", "")
+    if tree:  # it writes a folder of its own, its root another one
         _run(workers, {**_task(tmp_path, "root"), "workspace_root": str(roots)})
-        _run(workers, _task(tmp_path, "kid", tree="root"))
-        cold_park(tmp_path, monkeypatch, workers, queue, "kid", tree="root")
-    elif author == "root":
-        _run(workers, _task(tmp_path, "root"))
-        cold_park(tmp_path, monkeypatch, workers, queue, "root")
-    prove_its_end = _delegated(tmp_path, "kid" if author == "helper" else "root", shared, ref, tree="root")
+    _run(workers, _task(tmp_path, writer, tree=tree))
+    prove_its_end = _delegated(tmp_path, writer, shared, ref, tree="root")  # started while its author works
+    if author == "gone":
+        workers.RUNNING.pop(writer)
+    else:
+        cold_park(tmp_path, monkeypatch, workers, queue, writer, tree=tree, keeps_runs=True)
     workers.PENDING += [_task(tmp_path, "foreign", status="scheduled"),
                         {**_task(tmp_path, "elsewhere", status="scheduled"), "workspace_root": str(other)}]
     sent = []
@@ -298,6 +299,120 @@ def test_a_delegated_writer_keeps_its_folder_after_its_author_stopped_running(tm
     workers.WORKERS[0].busy_task_id = None
     workers.assign_tasks()
     assert [task["id"] for task in sent] == ["elsewhere", "foreign"]
+
+
+@pytest.mark.parametrize("root", ["gone", "a chat turn"])
+def test_a_writing_helper_keeps_its_folder_whatever_became_of_its_root(tmp_path, monkeypatch, root):
+    """#6932: a helper goes on after its root ended, or works for a chat turn, which holds no lane. The folder it writes
+    in place stays its tree's before it starts a run there, for it may at any moment, and after it left one at work."""
+    queue, state, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 5.0)
+    if root == "a chat turn":
+        _run(workers, {**_task(tmp_path, "root"), "_is_direct_chat": True})
+        workers.RUNNING["root"]["lane"] = "conversation"
+    _run(workers, _task(tmp_path, "kid", tree="root"))
+    workers.PENDING.append(_task(tmp_path, "foreign", status="scheduled"))
+    sent = []
+    _idle_worker(workers, sent)
+    workers.assign_tasks()
+    assert sent == []
+    prove_its_end = _delegated(tmp_path, "kid", _folder(tmp_path), IN_PLACE, tree="root")
+    workers.RUNNING.pop("kid")
+    workers.assign_tasks()
+    assert sent == []
+    assert prove_its_end()
+    workers.assign_tasks()
+    assert [task["id"] for task in sent] == ["foreign"]
+
+
+def test_a_chat_turn_sent_to_the_background_waits_for_any_delegated_writer_in_its_rooms_folder(tmp_path, monkeypatch):
+    """#6932: whoever asked for the run, gone from the queue or not, and by whatever path the run names the folder. The
+    turn itself names it only by its room."""
+    from supervisor import dispatch_choice
+
+    queue, _state, workers = _install_queue(tmp_path, monkeypatch)
+    shared = _folder(tmp_path)
+    prove_its_end = _delegated(tmp_path, "author", f"{shared}/../room-folder", DIRECT)
+    turn = {**_task(tmp_path, "turn", status="scheduled"), "workspace_root": "", "workspace_mode": "",
+            "_is_direct_chat": True, "detached_at": 1.0,
+            "_project_admission": {"project_id": "room", "project": {"id": "room", "working_dir": shared}}}
+    workers.PENDING.append(turn)
+    assert dispatch_choice.choose(queue, 5.0, ()) == []
+    with queue._queue_lock:
+        assert dispatch_choice.lane_waits() == {
+            "turn": {"lane": "folder", "task_id": "author", "project_id": "", "folder": shared}}
+    assert prove_its_end()
+    assert dispatch_choice.choose(queue, 5.0, ()) == [turn]
+
+
+def test_a_payers_custody_is_read_wherever_a_row_names_it_and_its_damage_holds_only_its_own_work(tmp_path, monkeypatch):
+    """#6932: a run is recorded on the drive its author pays from, which a row may name only in its metadata. Its writer
+    counts there, also once no row names that drive. While that custody cannot be read, only the work it pays waits."""
+    from ouroboros import delegate_custody_current
+    from supervisor import dispatch_choice, worker_assignment
+
+    queue, _state, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(worker_assignment, "_PAID_AT_LIMIT", {"paid": False})  # its payer has the money
+    shared, payer = _folder(tmp_path), tmp_path / "payer"
+    payer.mkdir()
+    _run(workers, {**_task(payer, "author"), "workspace_root": "", "workspace_mode": "", "budget_drive_root": "",
+                   "metadata": {"budget_drive_root": str(payer)}})
+    prove_its_end = _delegated(payer, "author", shared, IN_PLACE)
+    foreign = _task(tmp_path, "foreign", status="scheduled")
+    workers.PENDING.append(foreign)
+    assert dispatch_choice.choose(queue, 5.0, ()) == []
+    workers.RUNNING.pop("author")
+    assert dispatch_choice.choose(queue, 5.0, ()) == []
+    assert prove_its_end()
+    assert dispatch_choice.choose(queue, 5.0, ()) == [foreign]
+    paid = _task(payer, "paid", status="scheduled")  # it works in a folder of its own
+    workers.PENDING.append(paid)
+    assert dispatch_choice.choose(queue, 5.0, (), limit=2) == [foreign, paid]
+    real = delegate_custody_current.open_direct_work
+
+    def unreadable(root, seen=None):
+        if root == payer:
+            raise OSError("custody unreadable")
+        return real(root, seen)
+
+    monkeypatch.setattr(delegate_custody_current, "open_direct_work", unreadable)
+    assert dispatch_choice.choose(queue, 5.0, (), limit=2) == [foreign]
+
+
+def test_a_full_pool_goes_on_naming_the_writer_a_work_waits_for_and_reads_its_custody_once(tmp_path, monkeypatch):
+    """#6932: with no worker free nothing is chosen, yet the queue says whom a work waits for, with that tree's Project.
+    Custody that stands as read costs no parsing and no look at its folders; its change shows at the next tick."""
+    from ouroboros import delegate_custody_current, project_lease
+    from supervisor import dispatch_choice
+
+    queue, state, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 5.0)
+    shared, desk = _folder(tmp_path), tmp_path / "desk"
+    desk.mkdir()
+    _run(workers, {**_task(tmp_path, "author", project="writers"), "workspace_root": str(desk)})
+    prove_its_end = _delegated(tmp_path, "author", shared, IN_PLACE)
+    workers.PENDING.append(_task(tmp_path, "foreign", status="scheduled"))
+    _idle_worker(workers, [])
+    workers.WORKERS[0].busy_task_id = "author"
+    calls = []
+
+    def counted(owner, name):
+        real = getattr(owner, name)
+        monkeypatch.setattr(owner, name, lambda rows: calls.append(name) or real(rows))
+
+    def waits():
+        workers.assign_tasks()
+        with queue._queue_lock:
+            return dispatch_choice.lane_waits()
+
+    counted(delegate_custody_current, "_decode_all")
+    counted(project_lease, "spell_folders")
+    said = {"foreign": {"lane": "folder", "task_id": "author", "project_id": "writers", "folder": shared}}
+    assert [waits() for _tick in range(4)] == [said] * 4
+    assert calls == ["_decode_all", "spell_folders"]
+    assert prove_its_end()
+    calls.clear()
+    assert waits() == {} and calls == ["_decode_all"]
 
 
 def test_only_a_run_or_start_that_may_write_the_folder_itself_holds_it(tmp_path, monkeypatch):
@@ -344,11 +459,11 @@ def test_unreadable_custody_holds_only_the_work_that_wants_a_folder(tmp_path, mo
     sent = []
     _idle_worker(workers, sent)
 
-    def unreadable(_root):
+    def unreadable(_root, _seen=None):
         raise OSError("custody unreadable")
 
     with monkeypatch.context() as broken:
-        broken.setattr(delegate_custody_current, "open_held_and_pending", unreadable)
+        broken.setattr(delegate_custody_current, "open_direct_work", unreadable)
         workers.assign_tasks()
         assert [task["id"] for task in sent] == ["folderless"]
         workers.WORKERS[0].busy_task_id = None

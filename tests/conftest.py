@@ -1072,7 +1072,7 @@ def _isolate_restart_generation(monkeypatch, request):
         request.node.stash[_LAUNCHER_FIRST_IMPORTED] = True
     monkeypatch.setattr(delegate_recovery, "_restart_parent", None)
     monkeypatch.setattr(project_lease, "_SERVING_BODY", [None])
-    monkeypatch.setattr(project_lease, "_WRITERS", {"began": 0.0, "rows": (), "unread": False})
+    monkeypatch.setattr(project_lease, "_WRITERS", {})
     monkeypatch.setattr(queue, "RETURNS_NAMED", {})
     monkeypatch.setattr(queue, "UNREAD_RECEIPTS", {})  # a host admission's unread receipts and withdrawals: this test's
     monkeypatch.setattr(queue, "WITHDRAWING", {})

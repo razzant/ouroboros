@@ -416,6 +416,52 @@ def test_real_assignment_acquires_destination_before_changing_folder(host, tmp_p
     assert workers.RUNNING["one"]["task"]["project_id"] == "room"
 
 
+@pytest.mark.parametrize("started", ["before the pass", "after its read", "after its claim"])
+def test_moved_work_never_starts_in_a_folder_a_delegated_run_writes(host, tmp_path, monkeypatch, started):  # noqa: F811
+    """#6932: whenever an engine run starts writing the destination, the moved work keeps its folder and its move,
+    unsent and unmarked, until that run's proven end; then it starts there."""
+    from ouroboros import project_placement
+    from supervisor import dispatch_choice, workers
+    from tests.test_main_project_consistency import admit_main
+    from tests.test_project_hold_recovery import worker
+    from tests.test_sleep_tree_lease import IN_PLACE, _delegated
+
+    task, folder, ends = admit_main(host, tid="one"), tmp_path / "destination", []
+    folder.mkdir()
+    create_project(host.root, "room", working_dir=str(folder))
+    before = task.get("workspace_root")
+    move_task_to_project(host.root, "one", "room", origin=ORIGIN, basis=placement_basis(host.root, "one", "room"),
+                         running=workers.RUNNING, pending=host.pending)
+    sent = worker(host, monkeypatch)
+
+    def start():
+        if not ends:
+            ends.append(_delegated(host.root, "author", folder, IN_PLACE))
+
+    def then_start(owner, name):
+        real = getattr(owner, name)
+
+        def step(*args, **kwargs):
+            done = real(*args, **kwargs)
+            start()
+            return done
+
+        monkeypatch.setattr(owner, name, step)
+
+    if started == "before the pass":
+        start()
+    elif started == "after its read":
+        then_start(dispatch_choice, "_screen")
+    else:
+        then_start(project_placement, "readmit_placement")
+    workers.assign_tasks()
+    assert ends and not sent and task.get("workspace_root") == before
+    assert not task.get("placement_applied_at") and "_launch_claim" not in task
+    assert ends[0]()
+    workers.assign_tasks()
+    assert [(row["id"], row["workspace_root"]) for row in sent] == [("one", str(folder))]
+
+
 def test_real_admission_never_adopts_shared_origin(host):  # noqa: F811
     from ouroboros.project_dialogue import build_owner_message_ref
     from supervisor.events_project_routing import _handle_promote_chat_to_task

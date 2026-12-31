@@ -292,9 +292,9 @@ def open_held_runs(root):
     return held_runs(root, _MAYBE_OPEN)
 
 
-def _capture_open_work(root):
+def _capture_open_work(root, also=_MAYBE_OPEN):
     with store.open_store(root, write=False) as txn:
-        held = _capture_held(txn, root, _MAYBE_OPEN)
+        held = _capture_held(txn, root, also)
         starts = txn.conn.execute("SELECT id, facts FROM obligations WHERE set_name='custody_open' "
                                   "AND id GLOB 'invocation:*' ORDER BY id").fetchall()
     return held, starts
@@ -308,19 +308,19 @@ def open_held_and_pending(root):
     return _read_held(root, *held), current_rows(root, [json_loads(row["facts"]) for row in starts])
 
 
-def direct_writers(runs, starts):
-    """``(name, record, folder)`` of each of these runs and pending starts, whoever asked for it, that writes a folder
-    itself (an ``in_place`` Git writer or a ``direct`` folder run) and whose end is not proven
-    (``delegate_directory.direct_writer_ended``); ``folder`` is "" where its record names none. A reader, a review's
-    seat among them, and a writer of a private copy are none."""
-    from ouroboros.delegate_directory import IN_PLACE, direct_writer_ended
+def open_direct_work(root, seen=None):
+    """``open_held_and_pending`` of the runs that write a folder themselves, with the stamp of every row it read: while
+    that equals ``seen`` nothing is parsed and the runs are None. Below the stamped schema there is no stamp."""
+    from ouroboros.delegate_directory import writes_directly
+    from ouroboros.delegate_pending import current_rows
 
-    for name, record in (*((f"run {rid}", vars(entry)) for rid, entry in runs.items() if not direct_writer_ended(entry)),
-                         *((f"start {request.get('invocation_id') or 'unknown'}", request) for request in starts)):
-        ref = record.get("resource_ref")
-        shape = (ref.get("workspace_kind"), ref.get("strategy")) if isinstance(ref, dict) else ()
-        if shape in (("git", IN_PLACE), ("directory", "direct")):
-            yield name, record, record.get("target_root") or record.get("execution_root") or ""
+    (listing, raw), starts = _capture_open_work(root, "")
+    stamp = (listing[0], [tuple(row) for row in starts]) if listing is not None else None
+    if stamp is not None and stamp == seen:
+        return stamp, None, ()
+    held = _held_facts(root, listing) if stamp is not None else {rid: _parsed(text) for rid, text in raw.items()}
+    direct = {rid: facts for rid, facts in held.items() if writes_directly(facts)}
+    return stamp, _decode_all(direct), current_rows(root, [json_loads(row["facts"]) for row in starts])
 
 
 def open_work_custody(root):
