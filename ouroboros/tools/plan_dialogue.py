@@ -52,12 +52,12 @@ _RELATED_READ_ERRORS = (StoreError, OSError, TypeError, ValueError, OverflowErro
 
 
 def _related_snapshot(root, task_id, tree_id, relatives, gaps):
-    """One binding revision: use the enclosing capture's map or select only these keys.
-    Independent paths survive a failed read while the transaction holds. An unread
-    link can still have a binding, but a failed selection proves no absences."""
+    """Use the enclosing binding revision or select each path's keys in one transaction.
+    Only a proved miss needs a task link. Independent paths and candidates survive
+    a failed read while the transaction holds."""
     from ouroboros import store_bindings, task_store
     from ouroboros.store import open_store
-    from ouroboros.store_binding_rows import ParentPaths, lineage_in
+    from ouroboros.store_binding_rows import ParentPaths
 
     def capture(kind, read, *args):
         try:
@@ -70,35 +70,33 @@ def _related_snapshot(root, task_id, tree_id, relatives, gaps):
     def siblings(rows):
         return tuple(tid for tid, in rows.tuples() if tid != task_id and tid not in relatives)
 
+    def select(keys):
+        return capture("address", store_bindings.slim_rows_in, keys)
+
     pinned = store_bindings.scoped_projection(root)
-    direct = selected = None
-    facts = ParentPaths()
+    paths = ParentPaths(pinned, relatives)
+    selected = None
     try:
         with open_store(root, write=False) as txn:
             # A broken parent path must not hide a readable root, or vice versa.
-            for tid in relatives:
-                capture("task_record", lineage_in, (tid,), False, facts)
-            if pinned is None and relatives:
-                facts.prepare_bindings(relatives)
-                direct = capture("address", store_bindings.slim_rows_in, {tid.strip() for tid in facts} - {""})
+            for tid in relatives - paths.ready:
+                capture("task_record", paths.walk, tid, select)
             rows = task_store.plan_candidates(txn, tree_id)
-            if pinned is None and (candidates := siblings(rows)):
-                selected = store_bindings.slim_rows_in(txn, candidates)
+            if pinned is None:
+                candidates = siblings(rows)
+                if unseen := set(candidates) - paths.direct.keys():
+                    selected = store_bindings.slim_rows_in(txn, unseen)
         if pinned is not None:
             candidates = siblings(rows)
     except _RELATED_READ_ERRORS:
-        if gaps is None or (pinned is None and direct is None):
+        if gaps is None or (pinned is None and not paths.direct):
             raise
         gaps.add("task_record")
         candidates = ()
-    if pinned is not None:
-        facts.prepare_bindings(relatives)
-        return facts, candidates, pinned
-    bindings = direct.slim(isolate_errors=True) if direct is not None else {}
+    bindings = paths.finish()
     if selected is not None:
         bindings.update(selected.slim(isolate_errors=True))
-    # No relative can use its admitted chat without a binding check.
-    return facts if direct is not None else None, candidates, bindings
+    return paths.links, paths.ready, candidates, bindings
 
 
 def related_rooms(ctx: Any, root: pathlib.Path, own_chat: int | None, *, project_maps=None,
@@ -114,21 +112,19 @@ def related_rooms(ctx: Any, root: pathlib.Path, own_chat: int | None, *, project
     relatives = {lineage["parent_task_id"], lineage["root_task_id"]} - {"", task_id}
     chats = {1}
     try:
-        facts, candidates, bindings = _related_snapshot(root, task_id, tree_id, relatives, gaps)
+        facts, ready, candidates, bindings = _related_snapshot(root, task_id, tree_id, relatives, gaps)
     except _RELATED_READ_ERRORS:
         if gaps is None:
             raise
         gaps.add("address")
-        facts, candidates, bindings = None, (), {}
+        facts, ready, candidates, bindings = {}, (), (), {}
     # A Project is created before its binding. Capture reservations last when they aren't already lent.
     projects, reserved = project_maps if project_maps is not None else _project_maps(root)
     rooms = RoomResolver.from_selection(root, lineage=facts, bindings=bindings, reserved=reserved,
-                                        history_chats=projects.keys()) if facts is not None else None
+                                        history_chats=projects.keys())
     # A second task may independently prove the same registered room.
     deferred = set()
-    for tid in relatives:
-        if rooms is None or (facts.get(tid) is None and tid not in bindings):
-            continue
+    for tid in ready:
         try:
             chat = rooms(tid, history=False) or task_room_record(root, tid, gaps=gaps).get("chat_id")
             if chat is not None and (address := int(chat)) in projects:

@@ -957,7 +957,8 @@ def test_related_rooms_keeps_one_binding_revision_even_when_a_writer_moves_a_sib
     def labels(gaps=None):
         return {p["label"] for p in related_rooms(ctx, root, None, gaps=gaps)}
 
-    def fail(*args):
+    def fail(txn, ids):
+        assert txn.conn.in_transaction and set(ids) == {"root"}
         raise store.StoreError("temporary lineage failure")
 
     with monkeypatch.context() as scoped, store_bindings.one_read() if pinned else nullcontext():
@@ -969,7 +970,9 @@ def test_related_rooms_keeps_one_binding_revision_even_when_a_writer_moves_a_sib
         assert labels() == {"Main", "parent", "before"}
         if not pinned:
             scoped.setattr(task_store, "plan_candidates", candidates)
-        scoped.setattr(store_binding_rows, "lineage_in", fail)
+        scoped.setattr(store_binding_rows, "capture_lineage", fail)
+        with pytest.raises(store.StoreError):
+            labels()
         gaps = set()
         assert labels(gaps) == {"Main", "parent", "before" if pinned else "after"} and gaps == {"task_record"}
     assert labels() == {"Main", "parent", "after"}
@@ -1030,7 +1033,7 @@ def test_candidate_selection_failure_keeps_proven_relatives_and_main(harness, mo
         assert tree_id == "root" and hasattr(txn, "conn")
         raise store.StoreError("private candidate outage")
 
-    proven = {"Main", "Earlier  room", "Old parent"}
+    proven, queried = {"Main", "Earlier  room", "Old parent"}, set()
     if failure == "selection":
         monkeypatch.setattr(task_store, "plan_candidates", fail_candidates)
     else:
@@ -1047,6 +1050,8 @@ def test_candidate_selection_failure_keeps_proven_relatives_and_main(harness, mo
         capture = store_binding_rows.capture_lineage
 
         def fail_one_branch(txn, ids):
+            ids = tuple(ids)
+            queried.update(ids)
             if broken in ids:
                 raise store.StoreError("private candidate outage")
             return capture(txn, ids)
@@ -1056,38 +1061,52 @@ def test_candidate_selection_failure_keeps_proven_relatives_and_main(harness, mo
         proven.add("Room sibling")
         if failure == "root":
             proven.remove("Earlier  room")
-    if failure == "bound_ancestor":
-        proven.remove("Old parent")
-        with_ancestor = proven | {"Room ancestor"}
-        for scope in (nullcontext(), store_bindings.one_read()):
-            with scope:
-                assert {p["label"] for p in related_rooms(ctx, root, 2, gaps=set())} == with_ancestor
-        captured = attach_own_dialogue(ctx, root, {}, "with-ancestor", persist=True)
-        assert {p["label"] for p in captured["related_rooms"]} == with_ancestor
-        assert "Own discussion" in captured["own_dialogue"]["text"]
-        assert "private candidate outage" not in render_dialogue(captured)[1]
-        save_bindings(root, {"bindings": {tid: row for tid, row in bindings.items() if tid != "ancestor"}})
-    for scope in (nullcontext(), store_bindings.one_read()):
-        with scope:
-            with pytest.raises(store.StoreError):
-                related_rooms(ctx, root, 2)
-            gaps = set()
-            assert {p["label"] for p in related_rooms(ctx, root, 2, gaps=gaps)} == proven and gaps
 
-    def check_partial(fingerprint):
+    def check_plan(fingerprint, expected, *, partial):
         captured = attach_own_dialogue(ctx, root, {}, fingerprint, persist=True)
-        assert captured["related_rooms_gap"] and {p["label"] for p in captured["related_rooms"]} == proven
+        assert bool(captured.get("related_rooms_gap")) is partial
+        assert {p["label"] for p in captured["related_rooms"]} == expected
         conversation, pointers = render_dialogue(captured)
-        assert "the list of related rooms could not be checked in full" in pointers and "private candidate outage" not in pointers
-        assert all(label in pointers for label in proven)
+        assert ("the list of related rooms could not be checked in full" in pointers) is partial
+        assert ("related rooms could not be checked" in pointers) is partial
+        assert "private candidate outage" not in pointers and all(label in pointers for label in expected)
         return captured, conversation + pointers
 
-    captured, _ = check_partial(_ASK)
-    if failure == "bound_ancestor":
+    def check_rooms(expected, fingerprint, *, partial, needed=None):
+        for scope in (nullcontext(), store_bindings.one_read()):
+            with scope:
+                queried.clear()
+                if partial:
+                    with pytest.raises(store.StoreError):
+                        related_rooms(ctx, root, 2)
+                else:
+                    assert {p["label"] for p in related_rooms(ctx, root, 2)} == expected
+                    assert queried == needed
+                queried.clear()
+                gaps = set()
+                assert {p["label"] for p in related_rooms(ctx, root, 2, gaps=gaps)} == expected
+                assert bool(gaps) is partial and (needed is None or queried == needed)
+        queried.clear()
+        captured, rendered = check_plan(fingerprint, expected, partial=partial)
+        assert needed is None or queried == needed
+        return captured, rendered
+
+    if failure in ("ancestor", "bound_ancestor"):
+        if failure == "bound_ancestor":
+            proven.remove("Old parent")
+        expected = proven if failure == "ancestor" else proven | {"Room ancestor"}
+        needed = {"root"} if failure == "ancestor" else {"old-parent", "root"}
+        captured, _ = check_rooms(expected, "with-binding", partial=False, needed=needed)
         assert "Own discussion" in captured["own_dialogue"]["text"]
+        if failure == "ancestor":
+            return
+        save_bindings(root, {"bindings": {tid: row for tid, row in bindings.items() if tid != "ancestor"}})
+    captured, _ = check_rooms(proven, _ASK, partial=True)
+    if failure == "bound_ancestor":
+        assert "ancestor" in queried and "Own discussion" in captured["own_dialogue"]["text"]
         # Without our binding the same unreadable link also blocks our own address.
         save_bindings(root, {"bindings": {"sibling": bindings["sibling"]}})
-        unplaced, rendered = check_partial("unplaced")
+        unplaced, rendered = check_plan("unplaced", proven, partial=True)
         own = unplaced["own_dialogue"]
         assert own["chat_id"] is None and own["gap"] and own["text"] == ""
         assert not own.get("locator") and not own.get("source_ref") and "own room source unavailable" in rendered

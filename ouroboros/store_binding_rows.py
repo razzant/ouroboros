@@ -186,6 +186,10 @@ class _TaskCapture:
             rows.extend(page.tuples())
         return rows
 
+    def has_rows(self) -> bool:
+        """Only the empty aggregate proves a miss. Leave the captured facts encoded."""
+        return any(page.text != "[]" for page in self.pages)
+
 
 class _Rows:
     """One aggregate step per batch (``store_capture``), with retained copies only when asked.
@@ -288,52 +292,86 @@ def lineage_facts(record: tuple) -> tuple[str, dict, bool]:
     return str(tid), facts, bool(status) and status != "requested"
 
 
-class ParentPaths(dict):
-    """Parent walks in one transaction can share links and survive a failed step.
+class ParentPaths:
+    """Prepare each room walk up to its nearest binding in one read.
 
-    A key with None is prepared only for a binding lookup (a root or an unread
-    task). A resolver can stop at its binding. Following it as a known miss
-    would let an unproved path fall through to the admitted chat.
+    Walks share exact links, but only a completed walk can use its own admitted
+    chat. A link on another path alone says nothing about this start's root hint.
     """
 
-    def prepare_bindings(self, starts):
-        """After the walks, include their starting keys and their fallback roots."""
-        for tid in starts:
-            if root := (self.setdefault(tid, None) or {}).get("root_task_id"):
-                self.setdefault(root, None)
+    def __init__(self, pinned, starts):
+        self.pinned = pinned
+        self.direct: dict[str, _Rows | None] = {}
+        # These placements survive even if the task store cannot open.
+        self.ready = {tid for tid in starts if tid in pinned} if pinned is not None else set()
+        self.links = dict.fromkeys(self.ready)
 
-    def __getitem__(self, tid):
-        row = super().__getitem__(tid)
-        if row is None:
-            raise InvalidBinding("Task lineage is unavailable")
-        return row
+    def _bound(self, tid, select) -> bool | None:
+        """A held key stops the walk even on a damaged value. None means the read failed."""
+        if not (key := tid.strip()):
+            return False
+        if self.pinned is not None:
+            return key in self.pinned
+        if key not in self.direct:
+            self.direct[key] = select((key,))
+        rows = self.direct[key]
+        if rows is None:
+            return None
+        return rows.captured is not None and rows.captured.has_rows()
+
+    def walk(self, txn, start, select):
+        """Follow exact parent links. Only an unbound chain needs the start's root hint."""
+        tid, seen = start, set()
+        while tid and tid not in seen:
+            seen.add(tid)
+            held = self._bound(tid, select)
+            if held is None:
+                return
+            if held:
+                self.links[tid] = None  # Prepared for binding lookup only.
+                break
+            if tid not in self.links:
+                self.links[tid] = None
+                self.links.update(lineage_in(txn, (tid,), False))
+            if (row := self.links[tid]) is None:
+                return  # An earlier walk could not read this link.
+            tid = row.get("parent_task_id")
+        else:
+            root = self.links[start].get("root_task_id")
+            if root and root not in seen and self._bound(root, select) is None:
+                return
+        self.ready.add(start)
+
+    def finish(self):
+        """Add binding-only keys after all walks so a hint cannot hide another walk's links."""
+        for tid in self.ready:
+            if root := (self.links[tid] or {}).get("root_task_id"):
+                self.links.setdefault(root, None)
+        if self.pinned is not None:
+            return self.pinned
+        bindings = {}
+        for rows in self.direct.values():
+            if rows is not None:
+                bindings.update(rows.slim(isolate_errors=True))
+        return bindings
 
 
-def lineage_in(txn: Any, task_ids: Iterable[str], follow_roots: bool = True,
-               paths: ParentPaths | None = None) -> dict[str, dict]:
-    """Named tasks and their parents, including {} for each missing task.
+def lineage_in(txn: Any, task_ids: Iterable[str], follow_links: bool = True) -> dict[str, dict]:
+    """Named tasks, including {} for each missing task. By default visit parents and roots too.
 
-    By default visit roots too. A room walk without hints needs only the starting
-    task's root binding after the parent chain, so it can leave root facts unread.
-    A binding can precede its task. Follow exact stored links once, even through a cycle.
-    Only binding keys lose leading and trailing whitespace. These small columns need decoding
-    while the transaction is open to choose the next generation. With a shared
-    destination, retain each proven link even if the next generation fails.
+    Follow exact stored links once, even through a cycle. Only binding keys lose leading
+    and trailing whitespace. Decode these small columns in the transaction to choose
+    the next generation. ParentPaths chooses each generation itself.
     """
-    facts = {} if paths is None else paths
-    wanted = set(task_ids) if paths is None else {tid for tid in task_ids if tid not in paths}
+    facts = {}
+    wanted = set(task_ids)
     while wanted:
-        if paths is not None:
-            paths.update(dict.fromkeys(wanted))
+        facts.update((tid, {}) for tid in wanted)
         links = set()
         for record in capture_lineage(txn, wanted).tuples():
             tid, row, _ = lineage_facts(record)
             facts[tid] = row
-            links.add(row["parent_task_id"])
-            if follow_roots:
-                links.add(row["root_task_id"])
-        for tid in wanted:
-            if facts.get(tid) is None:
-                facts[tid] = {}  # Only a successful read proves absence.
+            if follow_links:
+                links.update((row["parent_task_id"], row["root_task_id"]))
         wanted = {tid for tid in links if tid and tid not in facts}
     return facts
