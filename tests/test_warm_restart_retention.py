@@ -1837,13 +1837,10 @@ def test_an_update_given_up_in_this_process_returns_its_sleep_and_lends_a_later_
         assert held["reason"] == reason
 
 
-@pytest.mark.parametrize("restart", ["asked for since", "an earlier process left", "already applied"])
-def test_an_owner_restart_outranks_an_update_given_up_in_this_process(update, restart):
-    """The update was given up here, which alone would let the sleep it stopped go on. A Restart my human asked for
-    since, or one an earlier process left unapplied and the update's receipt carries, still holds it for Resume."""
+def _restart_after_abort(update, restart, park):
     from ouroboros import delegate_restart_records as records
 
-    assert update.stop(after=update.sleep) == []
+    assert update.stop(after=park) == []
     assert update.workers.open_repo_writer_admission_after_update_abort()
     update.serve()
     if restart == "asked for since":
@@ -1856,6 +1853,13 @@ def test_an_owner_restart_outranks_an_update_given_up_in_this_process(update, re
         records.write(update.root, {**delegate_recovery.active_restart_transaction(update.root),
                                     "carried_owner_restart": earlier["transaction_id"]})
     update.workers.assign_tasks()
+
+
+@pytest.mark.parametrize("restart", ["asked for since", "an earlier process left", "already applied"])
+def test_an_owner_restart_outranks_an_update_given_up_in_this_process(update, restart):
+    """The update was given up here, which alone would let the sleep it stopped go on. A Restart my human asked for
+    since, or one an earlier process left unapplied and the update's receipt carries, still holds it for Resume."""
+    _restart_after_abort(update, restart, update.sleep)
     if restart == "already applied":
         assert [row["id"] for row in update.sent] == ["saved-warm"]
         return
@@ -1863,6 +1867,25 @@ def test_an_owner_restart_outranks_an_update_given_up_in_this_process(update, re
     assert not update.sent and not restart_returns.awaited_update(row)
     assert budget_hold_fact(row)["reason"] == "owner_restart_hold"
     assert update.queue.resume_budget_paused_task("saved-warm")["error"] == "external_runs_unsettled"
+
+
+@pytest.mark.parametrize(("restart", "reason"), [
+    ("asked for since", "owner"), ("an earlier process left", "review"), ("already applied", "owner")])
+def test_a_restart_after_abort_keeps_the_question_or_review_under_its_own_door(update, restart, reason):
+    _restart_after_abort(update, restart, update.ask if reason == "owner" else
+                         lambda: update.ask(review_binding="independent-review"))
+    if restart == "already applied":
+        [sent] = update.sent
+        assert sent["_owner_wait_resume"]["wait_id"] == update.wait["wait_id"]
+        return
+    [row] = update.workers.PENDING
+    assert not update.sent
+    if restart == "asked for since":
+        assert restart_returns.awaited_update(row) and row["_owner_wait_resume"]["wait_id"] == update.wait["wait_id"]
+        assert row["_attempt"] == 1 and not budget_hold_fact(row)
+    else:
+        assert budget_hold_fact(row)["door"] == "owner_restart"
+        assert row["_working_recovery"]["wait_id"] == update.wait["wait_id"]
 
 
 @pytest.mark.parametrize("reader", [False, True])
@@ -1918,6 +1941,44 @@ def test_a_confirmed_update_returns_a_sleep_only_over_sessions_that_are_its_own(
         [row] = update.workers.PENDING
         assert budget_hold_fact(row)["reason"] == "saved_sleep_recovery" and not restart_returns.awaited_update(row)
     assert not any(run(update.root, name).settled for name in ("first-session", "own-session", "own-quiet"))
+
+
+@pytest.mark.parametrize("case", ["applied", "aborted", "unmarked", "other loss", "after cancel"])
+def test_only_a_yielding_peer_observation_loss_allows_the_sender_to_return(update, case):
+    """A lost link leaves the local question answerable. No return clears an incident or settles the letter."""
+    from ouroboros import delegate_custody as custody
+    from ouroboros.delegate_collection import record_observation_loss
+    from ouroboros.delegate_custody_current import run
+
+    update.open("letter", letter=True)
+    letter = run(update.root, "letter")
+    if case == "unmarked":
+        assert custody.record_containment_fault(update.root, letter, "peer_observation_lost")
+    else:
+        if case == "after cancel":
+            assert custody.record_containment_fault(update.root, letter, "cancel_unverified")
+        # The observer still holds its earlier read when the cancellation lands.
+        record_observation_loss(update.root, letter, peer_error=None if case == "other loss" else OSError("link paused"))
+    fault = run(update.root, "letter").containment_fault
+    assert fault["reason"] == {"after cancel": "cancel_unverified", "other loss": "run_absence_identity_unproven"}.get(
+        case, "peer_observation_lost")
+    assert update.stop(after=update.sleep) == []
+    if case == "aborted":
+        assert update.workers.open_repo_writer_admission_after_update_abort()
+        update.serve()
+    else:
+        update.start_next(phase="pending_boot_smoke", merge_commit=update.head)
+        assert update.finalize()["finalized"]
+    update.workers.assign_tasks()
+    if case in ("applied", "aborted"):
+        [sender] = update.sent
+        assert sender["_attempt"] == 1 and sender["_owner_wait_resume"]["wait_id"] == update.wait["wait_id"]
+        assert sum("own-question" in str(row.get("content")) for row in update.first_prompt()) == 1
+    else:
+        [held] = update.workers.PENDING
+        assert not update.sent and budget_hold_fact(held)["reason"] == "saved_sleep_recovery"
+    kept = run(update.root, "letter")
+    assert not kept.settled and kept.containment_fault == fault
 
 
 @pytest.mark.parametrize(("adopted", "ending"), [

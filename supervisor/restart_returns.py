@@ -912,12 +912,15 @@ def settle_update_waits(q: Any, *, stop_requested=None) -> None:
                         continue
                 asked = {"look": look, "returns": {"queue_ids": [task_id]}}
                 door = ""
-                if (seen.get("_owner_wait_resume") or {}).get("reason") == "sleep":
+                reason = (seen.get("_owner_wait_resume") or {}).get("reason")
+                if reason == "sleep" or not gated and reason in ("owner", "review"):
                     # An abort has no boot_door. Carry the unspent restriction into Resume too, even between
                     # publishing this process's owner Restart and raising its stop latch.
                     active = look.decision()
                     preparing = (_preparing_here(active) and active.get("door") == "owner_restart"
                                  and not active.get("door_applied_at"))
+                    if preparing and reason != "sleep":
+                        continue  # Restart selects questions and reviews itself. Leave the exact wait for its cut.
                     if preparing or _owner_restriction(look):
                         door = "owner_restart"
                 if not door and not gated and (deadline := q._task_deadline_ts(seen)) and deadline <= time.time():

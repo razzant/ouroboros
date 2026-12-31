@@ -179,6 +179,8 @@ def test_a_granted_warm_return_moved_into_a_room_still_writes_in_its_body(body, 
     move_task_to_project(data, "one", "room", origin=ORIGIN, basis=placement_basis(data, "one", "room"),
                          running=pool.RUNNING, pending=pool.PENDING)
     assert refresh_pending_placement(data, task, lane=True) and task["project_id"] == "room"
+    if direct:
+        assert task["chat_id"] == task["_project_admission"]["project"]["chat_id"]
     agent, ctx = _started(serving, data, task, monkeypatch)
     monkeypatch.setattr(owner_wait, "rebind_restored_route", lambda *_a: (None, "max"))
     budget_pause.resume_paused_loop(agent.tools, budget_pause.load_budget_pause(ctx), [], {}, {}, set(),
@@ -206,6 +208,9 @@ def test_a_wait_an_update_returned_keeps_the_folder_its_sessions_write(host, tmp
     contract = copy.deepcopy(task["task_contract"])
     move_task_to_project(host.root, "one", "room", origin=ORIGIN, basis=placement_basis(host.root, "one", "room"),
                          running={}, pending=[task])
+    if sessions:
+        presence = {**copy.deepcopy(task), "_is_direct_chat": True, "_presence_turn": True, "chat_id": 77}
+        assert refresh_pending_placement(host.root, presence, lane=True) and presence["chat_id"] == 77
     expected = str(started_in if sessions else destination)
     assert refresh_pending_placement(host.root, task, lane=True) and task["project_id"] == "room"
     assert queued_lane_folders(host.root, task)[0] == (expected,)

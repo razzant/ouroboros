@@ -122,7 +122,7 @@ Code: `supervisor/worker_health.py`, `supervisor/task_reaper.py`.
 
 ### Saved states after a crash or a restart
 
-The archive recovery pass retries unread saves (§6.8) every 20 seconds. A lost save usually holds the task (`saved_work_unverified`). It also retries unread endings of returned waits after worker exit. Neither dispatch nor expiry precedes that check.
+Every 20 seconds, archive recovery retries unread saves (§6.8) and, after confirmed worker exit, unread endings of returned waits. Neither dispatch nor expiry precedes that check. An unproved exit leaves a saved sleep for a fresh boot check and explicit Resume. A verified ending wins. A lost save usually holds the task (`saved_work_unverified`).
 
 **Restart and Update name returns** before stopping workers and can add names afterward (§9). Update needs the first list to proceed. Without it my Restart holds work for Resume and my human's cancels unnamed running work. A late question or review keeps its wait under a verified name. A turn of my human cut before its first save starts again if the ledger proves no call and the outbox no registered answer. Deep self-review and live calls end.
 

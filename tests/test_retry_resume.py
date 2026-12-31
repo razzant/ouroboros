@@ -832,11 +832,67 @@ def test_only_the_proved_split_attempt_can_end_over_its_own_retained_sleep(tmp_p
     ending = load_task_result(drive, tid, strict=True)
     assert current["task_attempt"] == 1
     assert split_attempt_fields(tmp_path, drive, None, current, ending)["task_attempt"] == 2
+    assert not split_attempt_fields(tmp_path, drive, task, current, ending)  # a live executor cannot lift this pause
     for changed in ({"_owner_hold": True}, {"status": "cancel_requested"}, {"resource_limit": {"reason": "panic_hold"}},
+                    {"owner_pause": {"state": "paused"}}, {"budget_pause": {**pause, "grant": {"grant_id": "held"}}},
+                    {"resource_limit": {"status": "budget_hold", "reason": "owner"}},
                     {"budget_pause": {**pause, "reason": "owner"}}, {"budget_pause": {**pause, "task_attempt": 3}},
                     {"owner_wait": {**current["owner_wait"], "wait_id": "another"}}):
         assert not split_attempt_fields(tmp_path, drive, None, {**current, **changed}, ending)
     assert not split_attempt_fields(tmp_path, drive, None, current, {**ending, "execution_handoff": "another"})
+    assert not split_attempt_fields(tmp_path, drive, None, current, {**ending, "drive_root": str(tmp_path)})
+
+
+@pytest.mark.parametrize(("unread", "hold"), [
+    ("split", "saved_sleep_recovery"), ("owner", "owner_restart_hold"), ("replica", "panic_hold")])
+def test_archive_retries_a_missed_assignment_under_the_saved_sleep(tmp_path, monkeypatch, unread, hold):
+    """The worker ended before its start was mirrored. Only the inner drive comparison fails on both passes."""
+    import os
+    from ouroboros import server_maintenance, terminal_time
+    from ouroboros.task_store import patch_document
+    from supervisor import restart_returns
+    from supervisor.restart_retention import park_saved_pause
+    from tests._budget_pause_exact_helpers import _save_warm_sleep
+
+    q, pool, task, drive, text, _ = _saved_split_retry(tmp_path, monkeypatch, ended=True)
+    tid = task["id"]
+    _save_warm_sleep(tmp_path, tid, attempt=2)
+    parked = park_saved_pause(task, 2, tmp_path, pause_source="restart", sleep_hold_reason=hold)
+    pool.RUNNING.clear()
+    pool.PENDING.append(parked)
+    monkeypatch.setattr(restart_returns, "AWAITING_UPDATE", set())
+    current = load_task_result(tmp_path, tid, strict=True)
+    assert current["task_attempt"] == 1 and current["resource_limit"]["reason"] == hold
+    # Give the replica its own spelling so the earlier queue and receipt comparisons still succeed.
+    replica_path = str(drive) + os.sep + "."
+    if unread == "replica":
+        patch_document(drive, tid, lambda row: {**row, "drive_root": replica_path})
+    pair = {"split": (drive, tmp_path), "owner": (str(tmp_path.resolve()), tmp_path),
+            "replica": (replica_path, drive)}[unread]
+    same_drive = terminal_time.same_drive
+    failures = []
+
+    def missing(recorded, root):
+        if (recorded, root) != pair:
+            return same_drive(recorded, root)
+        failures.append(q._queue_lock._is_owned())
+        return None
+
+    returns = server_maintenance._hold_split_returns(tmp_path)
+    report = {"recovered": [], "unresolved": [], "errors": []}
+    with monkeypatch.context() as gap:
+        gap.setattr(terminal_time, "same_drive", missing)
+        server_maintenance._check_split_returns(tmp_path, returns, report)
+        assert report["unresolved"] == [tid] and failures
+        before = len(failures)
+        _retry_splits(q)
+        assert len(failures) > before and not any(failures)
+        assert restart_returns.split_check_owed(parked) and budget_hold_fact(parked)["reason"] == hold
+        assert load_task_result(tmp_path, tid, strict=True) == current
+    _retry_splits(q)
+    result = load_task_result(tmp_path, tid, strict=True)
+    assert (result["task_attempt"], result["result"]) == (2, text)
+    assert not pool.RUNNING and not restart_returns.split_check_owed(parked)
 
 
 @pytest.mark.parametrize("change", ["generation", "row", "removed"])

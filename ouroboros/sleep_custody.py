@@ -367,10 +367,17 @@ def _own_starts(root: Any, task: dict, result: dict, attempt: int, *, returning:
     contract, authority = recorded_authority(root, task, result)
 
     def own(run: Any) -> bool:
-        if run.standing_incident or (int(run.request_event.get("task_attempt") or 1) != attempt
-                                     and adopted.isdisjoint((run.run_id, run.invocation_id))):
+        letter = returning and _letter(run)
+        started = run.request_event.get("task_attempt") or 1
+        if run.standing_incident:
+            # Only a marked loss of observation yielded to any Stop. The sender can return without the link.
+            fault = run.containment_fault
+            if not (letter and started == attempt and fault.get("reason") == "peer_observation_lost"
+                    and fault.get("yields") is True):
+                return False
+        if int(started) != attempt and adopted.isdisjoint((run.run_id, run.invocation_id)):
             return False
-        if returning and _letter(run):
+        if letter:
             return bool(run.invocation_id and run.engine_ref.get("place_id") and run.engine_ref.get("link_id"))
         return run.authority_fingerprint == authority and bool(
             run.selected_subagent_id and run.config_fingerprint and run.work_order_fingerprint)
