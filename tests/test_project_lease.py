@@ -348,6 +348,8 @@ def test_the_lane_is_its_trees_while_a_sleeping_root_waits_on_live_members():
     assert not candidate_is_leasable(foreign_kid, holders), "another tree's child waits too"
     woken = {**{k: v for k, v in root.items() if k != "_budget_pause"}, "_budget_pause_resume": {"pause": sleep}}
     assert lane_holders([], [woken, kid]) == {lane: {"root"}}, "woken, not yet started: a queued child keeps it"
+    for parked in ({"reason": "sleep"}, {"reason": "owner"}):  # it starts nothing there, and its wake may need this lane
+        assert lane_holders([], [root, {**kid, "_budget_pause": parked}]) == {}
     assert lane_holders([], [root, foreign]) == {}, "nothing of its tree alive: the sleep alone keeps nothing"
     assert candidate_is_leasable(foreign, {}) and candidate_is_leasable(foreign_kid, {})
     assert lane_holders([_meta(kid)], [{**root, "_budget_pause": {"reason": "owner"}}]) == {}, "a Pause keeps its rule"
@@ -362,6 +364,34 @@ def test_the_lane_is_its_trees_while_a_sleeping_root_waits_on_live_members():
     first = lane_holders([], [root, kid, other, other_kid])
     assert first == {lane: {"root"}} and candidate_is_leasable(kid, first)
     assert not candidate_is_leasable(other_kid, first)
+
+
+def test_a_delegated_writer_holds_its_folder_and_acts_there_for_its_tree(monkeypatch):
+    """#6932: an open engine run that writes a folder itself counts there as its tree's running writer does, whether or
+    not the queue still lists its author (``read_writers`` keeps the reading ``lane_holders`` counts)."""
+    from ouroboros import project_lease
+
+    shared = "/work/shared"
+    lane, acting = ("folder", shared), ("folder", shared, "acting")
+
+    def writing(*trees):
+        monkeypatch.setitem(project_lease._WRITERS, "rows", [
+            {"root_task_id": tree, "workspace_root": shared, "workspace_mode": "external"} for tree in trees])
+
+    writing("a")
+    holders = lane_holders([], [])
+    assert holders == {lane: {"a"}, acting: {"a"}}
+    assert candidate_is_leasable(_in("p", "a", shared), holders), "its author comes back to it"
+    assert candidate_is_leasable(_in("p", "a-kid", shared, role="subagent", root="a"), holders)
+    assert not candidate_is_leasable(_in("p", "b", shared), holders)
+    # A tree that only keeps the folder, asleep beside a helper working in a copy, comes back to it once nobody writes.
+    back = _in("p", "b", shared, _budget_pause_resume={"pause": {"reason": "sleep"}})
+    copier = _meta(_in("p", "b-kid", role="subagent", root="b"))
+    assert not candidate_is_leasable(back, lane_holders([copier], [back]))
+    writing("a", "b")  # two trees that already write there: neither adds a writer, nor does a third
+    assert not any(candidate_is_leasable(_in("p", tree, shared), lane_holders([], [])) for tree in "abc")
+    writing()
+    assert candidate_is_leasable(back, lane_holders([copier], [back]))
 
 
 def test_a_chat_turn_taken_to_the_background_keeps_its_rooms_folder_from_the_next_work():

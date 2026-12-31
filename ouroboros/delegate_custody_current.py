@@ -308,6 +308,21 @@ def open_held_and_pending(root):
     return _read_held(root, *held), current_rows(root, [json_loads(row["facts"]) for row in starts])
 
 
+def direct_writers(runs, starts):
+    """``(name, record, folder)`` of each of these runs and pending starts, whoever asked for it, that writes a folder
+    itself (an ``in_place`` Git writer or a ``direct`` folder run) and whose end is not proven
+    (``delegate_directory.direct_writer_ended``); ``folder`` is "" where its record names none. A reader, a review's
+    seat among them, and a writer of a private copy are none."""
+    from ouroboros.delegate_directory import IN_PLACE, direct_writer_ended
+
+    for name, record in (*((f"run {rid}", vars(entry)) for rid, entry in runs.items() if not direct_writer_ended(entry)),
+                         *((f"start {request.get('invocation_id') or 'unknown'}", request) for request in starts)):
+        ref = record.get("resource_ref")
+        shape = (ref.get("workspace_kind"), ref.get("strategy")) if isinstance(ref, dict) else ()
+        if shape in (("git", IN_PLACE), ("directory", "direct")):
+            yield name, record, record.get("target_root") or record.get("execution_root") or ""
+
+
 def open_work_custody(root):
     """Activity's open runs and ordinary unbound starts at the same read boundary.
 

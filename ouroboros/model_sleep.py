@@ -928,8 +928,9 @@ def _cold_sleep_words(ctx: Any, chosen: Dict[str, Any]) -> str:
         return ("If your work ends while you sleep, you are closed with it and your saved words and files are kept; "
                 "name your parent's task or set a wake time to be woken instead.")
     folder = "" if execution_owner(ctx).get("lane") == LANE_CONVERSATION else _own_lane_folder(ctx)
-    return (f"The turn in your folder {folder} goes with this process unless a writing helper of yours still runs: "
-            "another work may write there before you wake (commit first, or sleep warm to keep it).") if folder else ""
+    return (f"The turn in your folder {folder} goes with this process unless a writing helper of yours still runs or a "
+            "delegated run of yours still writes there: another work may write there before you wake (commit first, or "
+            "sleep warm to keep it).") if folder else ""
 
 
 #: What an arming answer adds to its reason when there is any; each waiting tool's answer carries them.

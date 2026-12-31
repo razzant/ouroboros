@@ -16,11 +16,11 @@ Strict batches and addressed summaries need valid, unique ids and chats througho
 
 **Background trees take turns in the same real folder** across rooms. The later root queues with its reason in `lane_wait`. Read-only helpers never wait for a folder. A helper that writes can queue without a stated reason. Other trees run together even across dependencies. This orders starts without locking files.
 
-- A conversation turn neither waits for nor holds the folder. Once it goes to the background, later trees wait for it.
+- A conversation turn neither waits for nor holds the folder. Once it goes to the background, later trees wait for it unless it sleeps.
 - Nested folders count separately.
 - A root switching to my serving checkout after it starts is exempt (`in_place` in Cyber Pro).
 
-**Sleep and Pause.** A root sleeping warm keeps its process and folder. A sleeping background turn holds no folder. Cold sleep releases the folder, as does a Pause or money limit that ends the process. Another tree may write before I return, so I commit first or sleep warm. Only an engine run for a Project root or a write-capable helper running or selected to start keeps it through cold sleep. Sleep is refused when the awaited task queues for the folder the sleeper would keep. This misses a folder held only by a helper, so two trees can wait for each other until one wakes or stops. A Stop during sleep usually saves the task's last text and folder changes (possibly another work's) with its result or says why it couldn't.
+**Sleep and Pause.** A root sleeping warm keeps its process and folder. Cold sleep releases the folder, as does a Pause or money limit that ends the process, and another tree may write before I return (§6.8). Through cold sleep an engine run for a Project root or a write-capable helper running or selected to start keeps it. A delegated run that writes it directly (§6.3), or a start of one not yet answered, keeps it for its author's tree until its end is proven, even after a Pause or the author's end. While these records cannot be read, no work that needs a folder starts. Sleep is refused when the awaited task queues for the folder the sleeper would keep. This misses a folder held only by a helper, so two trees can wait for each other until one wakes or stops. A Stop during sleep usually saves the task's last text and folder changes (possibly another work's) with its result or says why it couldn't.
 
 **Deleting** through the app (`POST /api/projects/{project_id}/delete`, unavailable to my tools) bars new work, ends even waiting and sleeping work and leaves a tombstone. Until all work ends the host retries, with the reason in `delete_error` while `deleting`. History, folder and memory stay. Reusing the name inherits no notes.
 

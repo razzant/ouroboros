@@ -722,7 +722,8 @@ def _launch_attempt(queue, candidate, worker, token: str, *, lane: bool, generat
     contention, an unresolved commit or an unwritten row mark (None: still demand, this process
     retries it) ends the attempt with the same unsent row (the lane retries after a slice; the
     inline path defers to the next pass); False is a refusal. On the lane the put follows a
-    memory-only revalidation under Q. A closed reserving generation refuses before the marks; marks
+    memory-only revalidation under Q; who writes the folder it wants through a delegated run is read again
+    once its claim keeps other trees out. A closed reserving generation refuses before the marks; marks
     it committed while open finish their put. Once the put is entered the worker
     owns the task, even if the put raised: it is bound RUNNING/busy, so Stop, completion and
     worker health settle it before reuse.
@@ -730,11 +731,12 @@ def _launch_attempt(queue, candidate, worker, token: str, *, lane: bool, generat
     import copy
     from types import SimpleNamespace
     from ouroboros.owner_pause import launch_admission
+    from ouroboros.project_lease import candidate_is_leasable, lane_holders, read_writers, wants_folder
     from ouroboros.project_placement import execution_placement, placement_blocked
     from supervisor.followup_policy import scheduled_start
     from supervisor.queue_schedules import automatic_acquisitions
     from supervisor.queue_timeouts import _pending_continuation, deadline_marker
-    from supervisor.dispatch_choice import _app_stop_retry_selector, _root_resume, resume_admits, resume_read
+    from supervisor.dispatch_choice import _app_stop_retry_selector, _drives, _root_resume, resume_admits, resume_read
 
     witness = _unsent(candidate)
     with ExitStack() as after_launch, automatic_acquisitions():
@@ -744,9 +746,13 @@ def _launch_attempt(queue, candidate, worker, token: str, *, lane: bool, generat
         with scheduled_start(queue.DRIVE_ROOT, candidate) as allowed:
             if not allowed:
                 return False
+        if foldered := lane and wants_folder(candidate):  # after the claim: what an author began before it left RUNNING
+            read_writers(queue, _drives(queue).values())
         with queue._queue_lock:
             if (placement_blocked(queue.DRIVE_ROOT, candidate)
-                    or lane and not _launch_claim_held(queue, candidate, worker, token)):
+                    or lane and not _launch_claim_held(queue, candidate, worker, token)
+                    or foldered and not candidate_is_leasable(
+                        candidate, lane_holders(_pool().RUNNING.values(), _pool().PENDING))):
                 return False
             resume = _root_resume(queue, candidate)
         # The root's launch lock and its control reads (owner Pause, sleep grants) wait for nothing

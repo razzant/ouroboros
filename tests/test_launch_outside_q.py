@@ -569,6 +569,53 @@ def test_detached_turn_blocks_second_writer_in_shared_folder_before_drive_start(
     assert env.pending_ids() == ["second-writer"] and second.get("admitted_dispatch") != "possible"
 
 
+@pytest.mark.parametrize("meanwhile", ["a writer", "unreadable custody", "a busy store"])
+def test_a_launch_reads_the_delegated_writers_again_once_it_has_its_claim(env, monkeypatch, meanwhile):
+    """An author records its engine run before it leaves RUNNING, so a choice may have read custody too early (#6932).
+    The claimed launch reads it again. A writer recorded since keeps it out until that run's proven end, unreadable
+    custody until the next reading; nothing is marked or put. A busy store is only waited out."""
+    from ouroboros import delegate_custody as custody
+    from ouroboros import delegate_custody_current
+
+    worker, delivered = install_worker(env, monkeypatch)
+    row = accepted_root(env)
+    row.update(workspace_root=str(env.source), workspace_mode="external")
+    release = occupy_lane(env.gen)
+    workers.assign_tasks()  # custody names no writer yet
+    assert row.get("_launch_claim") and worker.busy_task_id == row["id"]
+    late = {"run_id": "late", "task_id": "author"}
+    if meanwhile == "a writer":
+        assert custody.record_started(env.data, custody.RunCustody(
+            **late, root_task_id="author", route_id="fake", invocation_id="late-start", execution_root=str(env.source),
+            target_root=str(env.source), resource_ref={"workspace_kind": "git", "strategy": "in_place"}))
+    else:
+        real, failures = delegate_custody_current.open_held_and_pending, [
+            store.StoreBusy("held", reason="contention") if meanwhile == "a busy store" else OSError("unreadable")]
+
+        def read(root):
+            if failures:
+                raise failures.pop()
+            return real(root)
+
+        monkeypatch.setattr(delegate_custody_current, "open_held_and_pending", read)
+    release.set()
+    assert env.gen.wait_idle(_WAIT_SEC)
+    if meanwhile == "a busy store":
+        assert delivered_ids(delivered) == [row["id"]] and worker.busy_task_id == row["id"]
+        return
+    assert delivered_ids(delivered) == [] and worker.busy_task_id is None and env.pending_ids() == [row["id"]]
+    assert env.row(row["id"]).get("admitted_dispatch") != "possible" and worker_assignment._unsent(row) is None
+    if meanwhile == "a writer":
+        release = occupy_lane(env.gen)  # a claim made now would stay visible
+        workers.assign_tasks()
+        assert "_launch_claim" not in row and worker.busy_task_id is None
+        release.set()
+        assert custody.emit(env.data, custody.SETTLED, {**late, "state": "succeeded"})
+    workers.assign_tasks()
+    assert env.gen.wait_idle(_WAIT_SEC)
+    assert delivered_ids(delivered) == [row["id"]]
+
+
 @pytest.mark.parametrize("control", ["none", "stop", "pause"])
 def test_a_returned_owner_turns_lane_launch_keeps_the_reservation_marks_and_revalidation(env, monkeypatch, control):
     """A conversation carrier takes a returned owner turn through queued work's own reservation, marks on the admission

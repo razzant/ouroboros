@@ -68,26 +68,19 @@ def direct_writer_ended(entry) -> bool:
 
 def live_direct_writers(root, task_id, target, *, anyone=False) -> list:
     """Why TASK_ID, or ``anyone``, may still be writing TARGET, read once from current custody: each of its own runs that
-    writes a folder directly (an ``in_place`` Git writer or a ``direct`` folder run) at TARGET, or for TASK_ID at no
-    recorded target, and whose end is not proven (``direct_writer_ended``), and each such start still pending. An unreadable
+    writes a folder directly (``delegate_custody_current.direct_writers``) at TARGET, or for TASK_ID at no recorded
+    target, and whose end is not proven (``direct_writer_ended``), and each such start still pending. An unreadable
     read is itself the answer; a run an earlier kill left unreconciled counts only while custody still shows it so."""
-    from ouroboros.delegate_custody_current import open_held_and_pending, task_snapshot
+    from ouroboros.delegate_custody_current import direct_writers, open_held_and_pending, task_snapshot
     from ouroboros.workspace_copies import same_directory
-
-    def writes_target(record) -> bool:
-        fact = record.get if isinstance(record, dict) else partial(getattr, record)
-        ref, where = fact("resource_ref", None), fact("target_root", "") or fact("execution_root", "")
-        shape = (ref.get("workspace_kind"), ref.get("strategy")) if isinstance(ref, dict) else ()
-        return shape in (("git", IN_PLACE), ("directory", "direct")) and (
-            same_directory(where, target) if where else fact("task_id", "") == task_id)
 
     try:
         read = open_held_and_pending(root) if anyone else task_snapshot(root, task_id)
         runs, starts = read if anyone else (read["runs"], read["pending"])
     except Exception as exc:  # a store that cannot answer leaves every such writer unknown
         return [f"its delegated custody is unreadable ({type(exc).__name__})"]
-    return [*(f"run {rid}" for rid, entry in runs.items() if not direct_writer_ended(entry) and writes_target(entry)),
-            *(f"start {request.get('invocation_id') or 'unknown'}" for request in starts if writes_target(request))]
+    return [name for name, record, where in direct_writers(runs, starts)
+            if (same_directory(where, target) if where else record.get("task_id") == task_id)]
 
 
 def in_place_writers(root, task) -> dict:

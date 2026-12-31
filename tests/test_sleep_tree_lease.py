@@ -6,6 +6,7 @@ tool, model and run start passes (``owner_pause.launch_admission``), the assignm
 its tree-scoped folder lane (``project_lease.lane_holders``), the sleep-wake pass and its grant,
 and the queue snapshot's restore. A cold root's children start and run; its tree keeps the lane
 while they live and a foreign root working in that folder waits; the owner's Pause still holds them.
+A delegated engine run that writes a folder itself keeps it for its tree until custody proves its end (#6932).
 Each guard is shown firing beside the case it lets through.
 """
 
@@ -16,8 +17,11 @@ from types import SimpleNamespace
 import pytest
 
 from tests._budget_pause_exact_helpers import (
-    _fast_hold, _install_queue, _loop_ctx, _quiet_external, _supervisor_ctx, cold_park,
+    _fast_hold, _idle_worker, _install_queue, _loop_ctx, _quiet_external, _supervisor_ctx, cold_park,
 )
+
+IN_PLACE = {"workspace_kind": "git", "strategy": "in_place"}
+DIRECT = {"workspace_kind": "directory", "strategy": "direct"}
 
 
 def _folder(root) -> str:
@@ -65,6 +69,16 @@ def _eligible(queue, workers, task):
 def _writing(root, workers, task_id, tree):
     """A running native child in the middle of a write: its tool call is handed off and unreturned."""
     return _run(workers, _task(root, task_id, tree=tree, launch_handoffs={"op-1": {"tool": "write_file"}}))
+
+
+def _delegated(root, task_id, folder, ref, *, tree="", run_id="run-1", **engine):
+    """An engine run of ``task_id`` open in custody and working in ``folder`` as ``ref`` says. Call it to prove its end."""
+    from ouroboros import delegate_custody as custody
+
+    assert custody.record_started(root, custody.RunCustody(
+        run_id=run_id, task_id=task_id, root_task_id=tree or task_id, route_id="fake", invocation_id=f"{run_id}-start",
+        execution_root=str(folder), target_root=str(folder), resource_ref=ref, **engine))
+    return lambda: custody.emit(root, custody.SETTLED, {"run_id": run_id, "task_id": task_id, "state": "succeeded"})
 
 
 def _admission(rows):
@@ -247,3 +261,98 @@ def test_a_restart_keeps_a_cold_roots_lane_and_its_live_children(tmp_path, monke
     assert not _eligible(queue, workers, rows["foreign"]), "a foreign root in the folder still waits"
     workers.PENDING.remove(rows["kid"])
     assert _eligible(queue, workers, rows["foreign"]), "once the tree has no live member the lane is free"
+
+
+@pytest.mark.parametrize("author, ref", [("helper", IN_PLACE), ("helper", DIRECT), ("root", DIRECT), ("gone", IN_PLACE)],
+                         ids=["helper-git", "helper-folder", "root-folder", "gone-git"])
+def test_a_delegated_writer_keeps_its_folder_after_its_author_stopped_running(tmp_path, monkeypatch, author, ref):
+    """#6932: an engine run goes on writing a folder while its author sleeps, or after its row left the queue. Another
+    tree waits for that folder until custody proves the run's end, and its card is told whose it is; the run's own
+    tree and work in another folder start."""
+    from supervisor import dispatch_choice
+
+    queue, state, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 5.0)
+    shared, other, roots = _folder(tmp_path), tmp_path / "other-folder", tmp_path / "roots-folder"
+    other.mkdir(), roots.mkdir()
+    if author == "helper":  # it writes a folder of its own, its root another one
+        _run(workers, {**_task(tmp_path, "root"), "workspace_root": str(roots)})
+        _run(workers, _task(tmp_path, "kid", tree="root"))
+        cold_park(tmp_path, monkeypatch, workers, queue, "kid", tree="root")
+    elif author == "root":
+        _run(workers, _task(tmp_path, "root"))
+        cold_park(tmp_path, monkeypatch, workers, queue, "root")
+    prove_its_end = _delegated(tmp_path, "kid" if author == "helper" else "root", shared, ref, tree="root")
+    workers.PENDING += [_task(tmp_path, "foreign", status="scheduled"),
+                        {**_task(tmp_path, "elsewhere", status="scheduled"), "workspace_root": str(other)}]
+    sent = []
+    _idle_worker(workers, sent)
+    workers.assign_tasks()
+    assert [task["id"] for task in sent] == ["elsewhere"], "the writer's folder is taken, another one is not"
+    with queue._queue_lock:
+        assert dispatch_choice.lane_waits() == {"foreign": {
+            "lane": "folder", "task_id": "root", "project_id": "" if author == "gone" else "room", "folder": shared}}
+    assert _eligible(queue, workers, _task(tmp_path, "sibling", tree="root", status="scheduled")), "its own tree goes on"
+    assert not _eligible(queue, workers, _task(tmp_path, "foreign-kid", tree="foreign", status="scheduled"))
+    assert prove_its_end()
+    workers.WORKERS[0].busy_task_id = None
+    workers.assign_tasks()
+    assert [task["id"] for task in sent] == ["elsewhere", "foreign"]
+
+
+def test_only_a_run_or_start_that_may_write_the_folder_itself_holds_it(tmp_path, monkeypatch):
+    """A reader, a private copy, another computer's folder and another folder hold nothing here. A start nobody answered
+    yet does, by whatever path it names the folder, until custody drops it."""
+    from ouroboros import delegate_custody as custody
+
+    queue, state, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 5.0)
+    shared = _folder(tmp_path)
+    (tmp_path / "other-folder").mkdir()
+    _delegated(tmp_path, "author", shared, {}, run_id="reader")
+    _delegated(tmp_path, "author", shared, {"workspace_kind": "git", "strategy": "copy"}, run_id="copy")
+    _delegated(tmp_path, "author", tmp_path / "other-folder", IN_PLACE, run_id="elsewhere")
+    _delegated(tmp_path, "author", shared, DIRECT, run_id="remote", engine_ref={"kind": "remote", "connection": "box"})
+    sent = []
+    _idle_worker(workers, sent)
+
+    def assign(task_id):
+        workers.PENDING.append(_task(tmp_path, task_id, status="scheduled"))
+        workers.assign_tasks()
+        workers.RUNNING.clear()
+        workers.WORKERS[0].busy_task_id = None
+        return [task["id"] for task in sent]
+
+    assert assign("first") == ["first"]
+    assert custody.emit(tmp_path, custody.START_REQUESTED, {
+        "task_id": "author", "root_task_id": "author", "invocation_id": "unanswered", "request": {"prompt": "work"},
+        "target_root": f"{shared}/../room-folder", "execution_root": f"{shared}/../room-folder", "resource_ref": DIRECT})
+    assert assign("second") == ["first"], "whether the engine took this start is not known"
+    assert custody.emit(tmp_path, custody.START_FAILED, {
+        "task_id": "author", "invocation_id": "unanswered", "definite": True, "error": "refused"})
+    workers.assign_tasks()
+    assert [task["id"] for task in sent] == ["first", "second"]
+
+
+def test_unreadable_custody_holds_only_the_work_that_wants_a_folder(tmp_path, monkeypatch):
+    from ouroboros import delegate_custody_current
+
+    queue, state, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 5.0)
+    folderless = {**_task(tmp_path, "folderless", status="scheduled"), "workspace_root": "", "workspace_mode": ""}
+    workers.PENDING += [_task(tmp_path, "writer", status="scheduled"), folderless]
+    sent = []
+    _idle_worker(workers, sent)
+
+    def unreadable(_root):
+        raise OSError("custody unreadable")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(delegate_custody_current, "open_held_and_pending", unreadable)
+        workers.assign_tasks()
+        assert [task["id"] for task in sent] == ["folderless"]
+        workers.WORKERS[0].busy_task_id = None
+        workers.assign_tasks()
+        assert len(sent) == 1, "nothing proves the folder free yet"
+    workers.assign_tasks()
+    assert [task["id"] for task in sent] == ["folderless", "writer"], "one good reading is enough"
