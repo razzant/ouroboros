@@ -940,11 +940,11 @@ def test_the_mode_says_since_when_this_conversation_stands_whole_and_never_calls
         level = mf.level_with(snapshot, mv.FULL_VIEW, [f"F2:{lane[n]['address']}" for n in short])
         facts = mf.view_facts(snapshot, level, window_tokens=200_000, mode=mode, allowances={})
         return mode_words(SimpleNamespace(preferred_mode=preferred, projection=lambda _mode: SimpleNamespace(memory_facts=facts)), mode)
-    after = "; beside this input, my untold talk here stands whole since 2026-09-08 00:0{}Z"
+    after = "; this input aside, the untold talk here is whole from its 2026-09-08 00:0{}Z row on"
     assert said().startswith("low for this window (my human's mode: max)") and "whole" not in said()
     assert said(0, 2) == said() + after.format(3)
     assert said(1, preferred="low") == "low" + after.format(2) and said(preferred="low") == "low"
-    assert said(5) == said() + "; beside this input, even the newest row of my untold talk here is short"
+    assert said(5) == said() + "; this input aside, even the newest row of the untold talk here is short"
     # The message a wake answers is left aside, since its own frame carries it: another message there is not, nor is a
     # reply of mine or a program's late result filed under the same id.
     newest, lane[5]["ref"] = said(5), "chat 7 / Ev1"

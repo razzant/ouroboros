@@ -422,8 +422,8 @@ def forms_text(forms, kinds=("sent", "retold", "host", "emergency")):
 
 
 def talk_since(room, gone):
-    """Since when every untold row of this conversation stands whole, by the rule that credits a reading
-    (``memory_reading.whole_positions``): the time of the first row after the newest one drawn otherwise, "" when that is
+    """From which row on every untold row of this conversation stands whole, by the rule that credits a reading
+    (``memory_reading.whole_positions``): the minute of the first row after the newest one drawn otherwise, "" when that is
     the last row of all, None when all of them stand. The message a wake answers is left aside: its frame carries it."""
     from ouroboros.memory_reading import whole_positions
 
