@@ -655,7 +655,7 @@ def enqueue_task(
         if admission_token:
             t["_admission_owner_token"] = admission_token
         from supervisor.followup_policy import scheduled_start
-        from ouroboros.project_admission import ASSIGNMENT_UNPROVEN, host_unscoped, own_room
+        from ouroboros.project_admission import ASSIGNMENT_UNPROVEN, frozen_admission, host_unscoped, own_room
         from ouroboros.projects_registry import (
             ProjectAdmissionError, project_admission_guard, project_admission_view,
             task_project_membership, validate_project_admission,
@@ -737,10 +737,7 @@ def enqueue_task(
                     if project_id:
                         if not accepted and t.get("admission_author") and "closed" in (project or {}):
                             raise ProjectAdmissionError("project_routing_fence", "The Project is closed to agent notes.")
-                        # Keep the admitted folder across recovery, without the transient folder census.
-                        t["_project_admission"] = {key: value for key, value in project_admission.items()
-                                                   if key != "workspace_claims"}
-                        t["_project_admission"]["frozen"] = True
+                        t["_project_admission"] = frozen_admission(project_admission)
                     elif not (accepted or has_project_admission):
                         t["_project_scope_none"] = True
                     if subagents_settings is not None:

@@ -12,16 +12,17 @@ In a row a name without a folder takes the last one shown before it (`ouroboros/
 
 The folders: `supervisor/` runs in a thread of the server (§5). In `ouroboros/`, `contracts/` holds the frozen contracts (§11.1), `gateway/` everything that comes in over HTTP and WebSocket (§1, §4), `gateways/` thin adapters for what I call outside, without rules of their own (§1), `tools/` my tools, where a file is found by itself (§6.1), and `marketplace/` the skill hub ClawHub (§13).
 
-**Supervisor: queue, workers, events and runtime control.** The way in is the loop `_run_supervisor` in `server.py`. `supervisor/queue.py` holds the queue, and a worker's reports come back through `supervisor/events.py`.
+**Supervisor.** `server.py::_run_supervisor` assigns queued work. Workers report through `supervisor/events.py`.
 
 ```
-supervisor/queue.py, queue_publication.py, queue_snapshot.py, queue_transitions.py, ouroboros/queue_observation.py — the task queue and its saved copy (§5.1)
-supervisor/dispatch_choice.py, worker_assignment.py, task_admission.py, task_ownership.py — which task is admitted and who gets it (§5)
-supervisor/workers.py, worker_pool_lifecycle.py, pool_admission.py, worker_process.py, worker_health.py, task_reaper.py — the worker processes: how many, what one runs, a dead one (§5, §5.1)
+supervisor/queue.py, queue_publication.py, queue_snapshot.py, queue_transitions.py, ouroboros/queue_observation.py — live and saved queue (§5.1)
+supervisor/queue_transfer.py, queue_transfer_codec.py, queue_transfer_check.py, queue_return.py — rollback queues (§5.1)
+supervisor/dispatch_choice.py, worker_assignment.py, task_admission.py, task_ownership.py — admission, restore, Project holds and dispatch (§5)
+supervisor/workers.py, worker_pool_lifecycle.py, pool_admission.py, worker_process.py, worker_health.py, task_reaper.py — worker count, tasks and exits (§5, §5.1)
 supervisor/queue_timeouts.py, cognitive_operations.py, silence_attention.py — time limits; silence alone ends nothing (§5.1)
-supervisor/__init__.py — only marks `supervisor/` as a Python package
+supervisor/__init__.py — Python package marker
 supervisor/state.py, state_initialization.py, first_meeting.py — `state/state.json`, budget left, new or reset installation (§2)
-supervisor/work_stop_migration.py, direct_roots.py — one-time takeover of what older versions saved about tasks
+supervisor/work_stop_migration.py, direct_roots.py — convert old stops, recover orphaned turns, waits and legacy roster (§5.1)
 supervisor/message_bus.py, message_ingress.py, log_addressing.py, ouroboros/owner_commands.py — messages taken once, addressed, commands (§4.1)
 supervisor/worker_chat_lane.py, program_turn.py, conversation_lane.py, inline_carrier.py, active_activity.py, update_quiz_turn.py — conversation workers and admission (§5)
 supervisor/worker_promotion.py, events_project_routing.py, events_coop_checkpoint.py, ouroboros/promotion_source.py — tasks and Projects begun from chat, a Project folder's commit (§6.7)

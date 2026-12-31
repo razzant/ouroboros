@@ -449,6 +449,14 @@ def display_registry_snapshot(drive_root: Any, *, require_readable: bool = False
     return {**data, "projects": rows, **({"sidebar_complete": complete} if sidebar else {})}
 
 
+def frozen_admission(view: dict) -> dict:
+    """Keep the admitted route. The folder census is only for the final check before enqueue."""
+    basis = dict(view)
+    basis.pop("workspace_claims", None)
+    basis["frozen"] = True
+    return basis
+
+
 def validate_project_admission(view: Any) -> dict:
     """Malformed carried evidence is unavailable, never legacy absence."""
     try:
