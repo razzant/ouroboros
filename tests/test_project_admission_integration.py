@@ -77,6 +77,89 @@ def test_bare_promotion_checks_scope_before_drive_effects(host, tmp_path, monkey
         assert queued["workspace_root"] == str(folder)
 
 
+def test_a_start_in_a_folder_whose_id_a_deleted_project_reserved_is_not_that_projects_work(host, tmp_path):  # noqa: F811
+    """#6787: a Project holding a folder's hash id with another folder (live, deleting or tombstoned) keeps
+    its own chat, shelf and deletion fence; bare starts in the unclaimed folder through POST /api/tasks and
+    promotion take the folder's first free derived generation without registering a Project, while genuine
+    folder owners still route into their room."""
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    from ouroboros import config
+    from ouroboros.gateway.tasks import api_tasks_create
+    from ouroboros.headless import HEADLESS_TASKS_DIR
+    from ouroboros.project_facts import resolve_project_id, unbound_project_id
+    from supervisor import queue, workers
+    from supervisor.events_project_routing import _handle_promote_chat_to_task
+
+    assert config.DATA_DIR == host.root
+    garden, shed = tmp_path / "garden", tmp_path / "shed"
+    garden.mkdir()
+    shed.mkdir()
+    stray = registry.project_scope_admission(host.root, workspace_root=str(garden))["project_id"]
+    chat = registry.create_project(host.root, stray, working_dir=str(shed))["chat_id"]
+    gen1 = registry.project_scope_admission(host.root, workspace_root=str(garden))["project_id"]
+    assert gen1 != stray
+    assert [unbound_project_id({"workspace_root": str(folder)}) for folder in (garden, shed)] == [gen1, stray]
+    app = Starlette(routes=[Route("/api/tasks", api_tasks_create, methods=["POST"])])
+    app.state.drive_root, app.state.repo_dir = host.root, workers.REPO_DIR
+
+    def post(tid, **scope):
+        with TestClient(app) as client:
+            return client.post("/api/tasks", json={"task_id": tid, "description": "Synthetic work",
+                                                   "memory_mode": "empty", **scope})
+
+    def queued():
+        [row] = host.pending  # exactly one start since the last look
+        host.pending.clear()
+        return row
+
+    def api_start(tid, folder):
+        response = post(tid, workspace_root=str(folder))
+        assert response.status_code == 200, response.text
+        row, record = queued(), load_task_result(host.root, tid)
+        assert (record["status"], record["project_id"], record["chat_id"]) == (
+            "scheduled", row["project_id"], row["chat_id"])
+        owner = row["_project_admission"]["project"]
+        return row["project_id"], row["chat_id"], owner and owner["id"]
+
+    def promote(tid, **scope):
+        return _handle_promote_chat_to_task({"task_id": tid, "routing_token": tid, "objective": "Synthetic work",
+                                             "chat_id": 1, **scope}, host.ctx)
+
+    assert api_start("garden-api", garden) == (gen1, 0, None)
+    assert api_start("shed-api", shed) == (stray, chat, stray)
+    assert [row["id"] for row in registry.list_projects(host.root)] == [stray]
+
+    registry.begin_project_deletion(host.root, stray)
+    assert resolve_project_id({"id": "legacy-deleting", "workspace_root": str(garden)}) == gen1
+    assert promote("garden-deleting", workspace_root=str(garden))["status"] == "scheduled"
+    assert queued()["project_id"] == gen1
+    registry.complete_project_deletion(host.root, stray)
+    assert resolve_project_id({"id": "legacy-deleted", "workspace_root": str(garden)}) == gen1
+
+    assert api_start("garden-after-api", garden) == (gen1, 0, None)
+    response = post("tombstoned-api", project_id=stray)
+    assert response.status_code == 409, response.text
+    admission = response.json()["admission"]
+    assert (admission["reason_code"], admission["project_lifecycle"]) == ("project_routing_fence", "tombstoned")
+    record = load_task_result(host.root, "tombstoned-api")
+    assert (record["admission_outcome"], record["reason_code"]) == ("never_admitted", "project_routing_fence")
+    assert "tombstoned-api" not in queue.ADMISSION_RESERVATIONS and not host.pending
+    assert not (host.root / HEADLESS_TASKS_DIR / "tombstoned-api").exists()
+
+    result = promote("garden-work", workspace_root=str(garden))
+    assert result["status"] == "scheduled", result
+    row = queued()
+    assert (row["project_id"], row["_project_admission"]["project"], row["workspace_root"]) == (
+        gen1, None, str(garden))
+    refused = promote("names-the-id", project_id=stray)
+    assert (refused["status"], refused.get("reason")) == ("needs_manual_target", "project_routing_fence"), refused
+    assert not host.pending and registry.list_projects(host.root) == []  # nothing registered for the new work
+    assert registry.project_scope_admission(host.root, project_id=stray)["project"]["lifecycle"] == "tombstoned"
+
+
 @pytest.mark.parametrize("opened_by", ["its own start", "a person", "the host"])
 def test_sleeping_work_outlives_a_restart_after_its_id_became_a_project(host, tmp_path, monkeypatch, opened_by):  # noqa: F811
     """Work admitted under an id that no Project had: taken from its folder, or named through the task API. One is
