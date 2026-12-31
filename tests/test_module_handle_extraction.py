@@ -102,7 +102,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     "supervisor/queue_snapshot.py": ("supervisor/queue.py", "_queue", frozenset({
         "BUDGET_ROOT_FENCES", "DRIVE_ROOT", "INITIALIZED", "PENDING", "PRIOR_DIRECT_ROOTS",
         "QUEUE_PUBLICATION", "QUEUE_SEQ_COUNTER_REF", "QUEUE_SNAPSHOT_PATH", "RUNNING", "_queue_lock",
-        "append_jsonl", "enqueue_task", "parse_iso_to_ts",
+        "append_jsonl", "enqueue_task", "inherit_worker_pool", "parse_iso_to_ts",
         "restore_invalid_depth_admission", "sort_pending",
     })),
     # L5 (server-saturation sprint): publication left the restore leaf for its own owner; the
@@ -110,7 +110,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     "supervisor/queue_publication.py": ("supervisor/queue.py", "_queue", frozenset({
         "ACCEPTANCE_FENCES", "BUDGET_ROOT_FENCES", "DRIVE_ROOT", "DURABLE_ADMISSIONS", "INITIALIZED",
         "PENDING", "PRIOR_DIRECT_ROOTS", "QUEUE_PUBLICATION", "QUEUE_SNAPSHOT_PATH", "RETURNS_NAMED",
-        "RUNNING", "_DURABLE_SETTLED", "_queue_lock", "atomic_write_text", "persist_queue_snapshot",
+        "RUNNING", "_DURABLE_SETTLED", "_queue_lock", "atomic_write_text", "persist_queue_snapshot", "prior_worker_exit",
     })),
     "supervisor/queue_timeouts.py": ("supervisor/queue.py", "_queue", frozenset({
         "BUDGET_ROOT_FENCES", "DRIVE_ROOT", "FINALIZATION_GRACE_SEC", "HEARTBEAT_STALE_SEC", "PENDING",
@@ -311,6 +311,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     })),
     "ouroboros/post_task_synthesis.py": ("ouroboros/agent_task_pipeline.py", "_atp", frozenset({
         "_is_root_post_task", "load_task_result", "_publish_root_post_task_checkpoint",
+        "_run_global_backlog_promotion_only",
     })),
     # The P6 wrap-up rail (upstream d4fd933c/8bbdac50) prices the forced prompt
     # here, so the budget leaf now reads the forced-finalization prompt tail,

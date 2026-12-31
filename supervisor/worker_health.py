@@ -361,6 +361,12 @@ def recover_confirmed_dead_worker(job: dict) -> None:
         if ended:
             pass  # its own ending settled it meanwhile
         elif ready:
+            if notice_frame := prepared.get("resume_notice"):
+                # The worker died before handing over either frame. The outbox already owns this send.
+                try:
+                    _pool().get_event_q().put({**notice_frame, "worker_id": job["worker_id"]})
+                except Exception as exc:
+                    raise TerminalFileRecoveryPending("Resume notice remains in the outbox") from exc
             _finish_self_finalized_task(
                 queue, _pool(), task, task_id, str(task.get("type") or ""),
                 str(current["status"]), current, terminal_task_metadata(task.get("metadata")),
@@ -936,17 +942,12 @@ def _recover_crashed_task_without_terminal(job: dict, queue: Any, *, current: Op
     # never generated again: the dead attempt is finalized from the outbox's bytes
     # and published like a saved terminal, with the answer still replayed by the
     # outbox. Only a confirmed absence of any registered answer reaches crash policy.
-    from ouroboros.working_checkpoint import adopt_registered_answer
+    from supervisor.task_reaper import _adopt_held_answer
 
     registry_root = pathlib.Path(task.get("budget_drive_root") or root)
     registry = outbox_read(job, registry_root)
-    try:
-        adopted = adopt_registered_answer(
-            root, task, task_id, attempt=attempt if physical_attempt is None else physical_attempt, cause="worker_crash",
-            registry_root=registry_root, registry=registry,
-        )
-    except Exception as exc:
-        raise TerminalFileRecoveryPending("registered-answer finalization could not be stored") from exc
+    adopted = _adopt_held_answer(
+        job, task, attempt if physical_attempt is None else physical_attempt, "worker_crash", registry=registry)
     if adopted:
         with _queue_lock:
             if not _dead_job_is_current(job):
@@ -1293,26 +1294,59 @@ def _recover_terminal_files(job: dict) -> None:
 
     ctx, task_id, meta, state = (job[key] for key in ("ctx", "task_id", "meta", "state"))
     worker_id = meta.get("worker_id")
+    task = state["task"]
+    event = {**state["event"], "_files_prepared_attempt": state["attempt"]}
+    proposal = event.pop("_resume_notice", None)
+
+    def owns_job():
+        return ctx.RUNNING.get(task_id) is meta and meta.get("_terminal_file_recovery") is state
+
     with q._queue_lock:
-        if (ctx.RUNNING.get(task_id) is not meta
-                or meta.get("_terminal_file_recovery") is not state):
+        if not owns_job() or state["event_sent"]:
             return
+        if proposal:
+            # Even the worker and attempt can be reused by a later Resume.
+            handoff, resume, notice = proposal
+            selected = task.get("_budget_pause_resume")
+            if (handoff != task.get("_phase_generation") or event.get("execution_owner") != task.get("_execution_owner")
+                    or selected and any(selected.get(k) != v for k, v in resume.items())):
+                del meta["_terminal_file_recovery"]  # a stale frame cannot release a new launch
+                return
         worker = ctx.WORKERS.get(worker_id)
     try:
-        prepared = prepare_terminal_task_files(ctx.DRIVE_ROOT, state["task"])
-        current = load_task_result(ctx.DRIVE_ROOT, task_id) or {}
-        terminal = terminal_task_files_ready(ctx.DRIVE_ROOT, state["task"], current)
+        prepared = prepare_terminal_task_files(ctx.DRIVE_ROOT, task)
+        current = load_task_result(ctx.DRIVE_ROOT, task_id, strict=True) or {}
+        terminal = terminal_task_files_ready(ctx.DRIVE_ROOT, task, current)
         source_present = prepared.get("terminal_source_present")
         if not terminal and source_present is not False:
             # Preserve the existing durable-publication requirement. A disk
             # outage is retryable file custody, never a second model attempt.
             log.warning("Cannot publish terminal files for %s: %s", task_id, prepared.get("error") or "publication incomplete")
             return
-        with q._queue_lock:
-            if (ctx.RUNNING.get(task_id) is not meta
-                    or meta.get("_terminal_file_recovery") is not state):
+        if proposal:
+            pause = current.get("budget_pause") or {}
+            grant = pause.get("grant") or {}
+            with q._queue_lock:
+                if not owns_job():
+                    return
+                repark = (not terminal and pause.get("state") == "paused" and grant.get("revoked_at")
+                          and grant.get("grant_id") == resume["grant_id"] and pause.get("pause_id") == resume["pause_id"])
+                if repark and meta["task"].get("_budget_pause_resume") is selected and selected:
+                    meta["task"].pop("_budget_pause_resume")
+            if repark:  # A lifecycle fault would end the saved pause.
+                from supervisor.events_budget import install_exact_budget_pause
+
+                install_exact_budget_pause(ctx, task_id, pause, source="terminal_file_recovery")
                 return
-            event = {**state["event"], "_files_prepared_attempt": state["attempt"]}
+            if terminal and (prepared.get("resume_notice") or {}).get("delivery_id") == notice["delivery_id"]:
+                from ouroboros.observability import stamp_finalization_enqueue
+
+                # The outbox owns retries. A retry of task_done carries only the same id.
+                _pool().get_event_q().put(stamp_finalization_enqueue(notice))
+                state["event"]["_child_answer_id"] = event["_child_answer_id"] = notice["delivery_id"]
+        with q._queue_lock:
+            if not owns_job():
+                return
             if event.get("worker_id") is None and worker_id is not None:
                 event["worker_id"] = worker_id
             if terminal:

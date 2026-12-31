@@ -69,14 +69,9 @@ TERMINAL_WRITERS = {
     # its recovered admission cannot originate a new terminal transition.
     ('supervisor/continuation_admission.py::_replay', 'stored.get("status") or "scheduled"'): 'dynamic',
     ('ouroboros/agent.py::_task_exception_terminal', 'STATUS_FAILED'): 'terminal',
-    # A conversation turn's before-start Stop (cancelled) or exhausted budget (failed) is the
-    # turn's own typed terminal, recorded in its carrier before the exception unwinds; its
-    # projector never replaces a row that is already truly terminal.
-    ('supervisor/worker_chat_lane.py::conversation_exception_terminal', 'STATUS_CANCELLED if stopped else STATUS_FAILED'): 'terminal',
-    # A deployment's hold that met a task inside its carrier (handle_task's before-start check raised: the pool
-    # worker's exception boundary and the conversation lane's) is that task's typed failed terminal, nothing spent;
-    # its projector never replaces a row that is already truly terminal.
-    ('ouroboros/deployment_extensions.py::record_held_task', 'STATUS_FAILED'): 'terminal',
+    # The common pre-start writer accepts a conversation Stop (cancelled), exhausted budget
+    # or deployment hold (failed). Both carriers check the attempt and handoff before writing.
+    ('ouroboros/deployment_extensions.py::record_prestart_result', 'status'): 'dynamic',
     # A call that failed before its voice started keeps that one attempt's typed failed
     # terminal, written under the same intent -> result order as Stop: a Stop that won
     # stays cancelled, and a row already truly terminal is never replaced.

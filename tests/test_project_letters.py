@@ -6,60 +6,16 @@ import pytest
 
 from ouroboros import agent_task_pipeline as pipeline, headless, obligations, projects_registry as projects
 from ouroboros import store, store_bindings, terminal_projection as publication
-from ouroboros.project_dialogue import build_owner_message_ref
 from ouroboros.task_results import load_task_result, write_task_result
 from ouroboros.terminal_time import task_attempt_witness
 from ouroboros.tools import project_journal as journal
 from supervisor import terminal_delivery
-from supervisor.event_observation import ObservedEventQueue
 from tests._chat_delivery import host as _delivery_host
 from tests._dialogue import chat_rows
+from tests._post_task_synthesis import _close, _end, _move, _rows, room as _room
 
 delivery_host = _delivery_host
-
-
-@pytest.fixture
-def room(tmp_path, monkeypatch):
-    root = tmp_path / "data"
-    root.mkdir()
-    monkeypatch.setattr("ouroboros.config.DATA_DIR", root)
-    projects.create_project(root, "plot")
-    garden = projects.create_project(root, "garden")
-    sent, bus = [], ObservedEventQueue()
-
-    def send(root, event, **kwargs):
-        sent.append(event)
-        terminal_delivery.register_delivery(root, event["delivery_id"], emitted=event)
-        return True
-
-    monkeypatch.setattr("supervisor.workers.get_event_q", lambda *, create=True: bus)
-    monkeypatch.setattr(terminal_delivery, "enqueue_terminal_delivery", send)
-    return SimpleNamespace(root=root, sent=sent, chat=garden["chat_id"], bus=bus)
-
-
-def _end(drive, tid, **fields):
-    task = {"id": tid, "type": "task", "chat_id": 1, "title": "Harvest", **fields}
-    return pipeline._store_task_result(SimpleNamespace(drive_root=drive, repo_dir=drive), task,
-        "Harvested.", {"rounds": 1}, {"tool_calls": [], "reasoning_notes": []})
-
-
-def _close(root, tid, **extra):
-    row = load_task_result(root, tid, strict=True)
-    return write_task_result(root, tid, row["status"], root_phase_checkpoint={
-        **row["root_phase_checkpoint"], "post_task_synthesis": "completed"}, **extra)
-
-
-def _move(root, tid, *, from_main=False, chat_id=None):
-    origin = {"absent": "system"}
-    if from_main:
-        origin = {"text": "Harvest", "ref": build_owner_message_ref(
-            chat_id=1, client_message_id="opening", ts="2026-01-01T00:00:00Z", text="Harvest")}
-    projects.bind_task_to_project(root, tid, "garden", chat_id, origin=origin)
-
-
-def _rows(pid="garden"):
-    path = journal.project_journal_path(pid)
-    return [json.loads(line) for line in path.read_bytes().splitlines()] if path.exists() else []
+room = _room
 
 
 def _busy(*_args, **_kwargs):
@@ -370,7 +326,7 @@ def test_only_a_binding_needs_a_room_read_and_the_origin_can_change_during_it(ro
 
 def test_a_name_given_during_the_turn_leaves_its_ending_owed(room, monkeypatch):
     """#6997: the namer's cost refresh found no phase to keep and was saved as one, so the ending's after-work, its
-    card and its Project letter were never paid. It writes nothing now, and a row an earlier version left is paid."""
+    card and its Project letter stayed owed. Only a still-live turn can start its phase from scratch."""
     from ouroboros.project_naming import _refresh_root_cost_after_naming
 
     root, ran = room.root, []
@@ -397,7 +353,14 @@ def test_a_name_given_during_the_turn_leaves_its_ending_owed(room, monkeypatch):
     write_task_result(root, "left-behind", "completed", root_phase_checkpoint={
         **row["root_phase_checkpoint"], "post_task_synthesis": "refresh"})
     recover()
-    assert ran == ["named", "running-over-an-update", "left-behind"]
+    # The same word could replace running after free effects, even with no usage entry.
+    assert ran == ["named", "running-over-an-update"]
+    done = load_task_result(root, "left-behind", strict=True)
+    phase = done["root_phase_checkpoint"]
+    assert phase["post_task_synthesis"] == "degraded"
+    assert phase["post_task_stop_reason"] == "legacy_refresh_indeterminate"
+    assert done["result"] == row["result"] and done["canonical_terminal_projection"]
+    assert "left-behind" not in obligations.members(root, "synthesis")
     # Only an executor's own ending owes after-work: a turn my human stopped, or one that skips it, closes without a call.
     for tid in ("cancelled", "skipped"):
         write_task_result(root, tid, "running", chat_id=1, root_phase_checkpoint={"post_task_synthesis": "refresh"})
@@ -405,7 +368,10 @@ def test_a_name_given_during_the_turn_leaves_its_ending_owed(room, monkeypatch):
     assert _end(root, "skipped", _skip_post_task_synthesis=True)["status"] == "completed"
     assert {"cancelled", "skipped"} <= set(obligations.members(root, "synthesis"))
     recover()
-    assert len(ran) == 3 and not obligations.members(root, "project_letters")
+    assert ran == ["named", "running-over-an-update"] and not obligations.members(root, "project_letters")
+    assert load_task_result(root, "left-behind", strict=True)["canonical_terminal_projection"] == done["canonical_terminal_projection"]
+    cards = [r for r in chat_rows(root) if r.get("task_id") == "left-behind" and r.get("summary_kind") == "terminal_root_projection"]
+    assert len(cards) == 1
 
 
 @pytest.mark.parametrize("direct,from_main", [(False, False), (True, True), (True, False)])
@@ -962,6 +928,63 @@ def test_foreign_replica_stop_and_historical_enrichment_create_no_project_duty(r
     write_task_result(root, "history", "completed", focus="enrichment")
     assert not obligations.members(root, "project_letters")
     assert not _rows("plot") and not _rows()
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_deployment_hold_keeps_the_project_journal_without_a_paid_phase(room, monkeypatch, split):
+    from ouroboros import deployment_extensions
+    from supervisor import worker_process
+    from tests._post_task_synthesis import _stubbed_stages
+
+    root, tid = room.root, "held"
+    drive = headless.prepare_task_drive(root, tid, "empty") if split else root
+    task = {"id": tid, "type": "task", "root_task_id": tid, "project_id": "garden", "chat_id": room.chat,
+            "_attempt": 1, "drive_root": str(drive), "budget_drive_root": str(root)}
+    env = SimpleNamespace(drive_root=drive, drive_path=drive.joinpath, repo_dir=root)
+    actor = SimpleNamespace(env=env, memory=None, llm=None)
+    calls, live = [], []
+    _stubbed_stages(monkeypatch, calls)
+    monkeypatch.setattr(deployment_extensions, "hold_reason", lambda: deployment_extensions.HOLD_REASON)
+    monkeypatch.setattr(deployment_extensions, "hold_text", lambda: "Required extension missing.")
+    monkeypatch.setattr(pipeline, "in_worker_process", lambda: True)
+    events = worker_process._run_task_body(actor, task, str(drive), SimpleNamespace(put=live.append))
+    assert [e["status"] for e in events if e["type"] == "task_done"] == ["failed"]
+    if split:
+        assert not obligations.members(drive, "project_letters")
+        assert not headless.prepare_terminal_task_files(root, task)["error"]
+    row = load_task_result(root, tid, strict=True)
+    assert (row["status"], row["reason_code"]) == ("failed", deployment_extensions.HOLD_REASON)
+    assert row["root_phase_checkpoint"] == {
+        "project_result": None, "post_task_synthesis": "degraded",
+        "post_task_stop_reason": "deployment_requirement_unmet:skipped=memory_fallback_draft,promotion"}
+    assert obligations.members(root, "project_letters")[tid]["attempt"] == task_attempt_witness(row)
+    final, = [e for e in live if e["type"] == "send_message"]
+    assert terminal_delivery.register_delivery(root, final["delivery_id"], strict=True, emitted=final)
+    assert pipeline.recover_pending_root_post_task_synthesis(root) == 0
+    publication.reconcile_terminal_projections(root)
+    assert calls == ["facts"]
+    assert [(r["task_id"], r["kind"]) for r in _rows()] == [(tid, "blocked")]
+    assert projects.get_project(root, "garden")["last_task_result_id"] == tid
+    assert not obligations.members(root, "project_letters")
+
+
+def test_deployment_hold_before_a_split_root_uses_resume_keeps_the_pause(room, monkeypatch):
+    from ouroboros import deployment_extensions
+    from supervisor import worker_process
+    from tests.test_retry_resume import _granted_start
+
+    root = room.root
+    env, task = _granted_start(root, monkeypatch, split=True, helper=False)
+    task.update(project_id="garden", chat_id=room.chat)
+    before = load_task_result(root, task["id"], strict=True)
+    letters = obligations.members(root, "project_letters")
+    monkeypatch.setattr(deployment_extensions, "hold_text", lambda: "Required extension missing.")
+    monkeypatch.setattr(pipeline, "_run_post_task_processing_async", lambda *a, **kw: pytest.fail("unused Resume"))
+    with pytest.raises(RuntimeError, match="unconsumed grant"):
+        worker_process._held_terminal(SimpleNamespace(env=env, memory=None, llm=None), task, room.bus)
+    assert load_task_result(root, task["id"], strict=True) == before
+    assert obligations.members(root, "project_letters") == letters and not _rows()
+    assert not terminal_delivery.pending_deliveries(root, strict=True)
 
 
 def test_letter_and_result_commit_together(room, monkeypatch):

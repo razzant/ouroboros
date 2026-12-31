@@ -18,18 +18,18 @@ from ouroboros.utils import utc_now_iso
 # Projection owner retains read custody; this historical import remains compatible.
 from ouroboros.review_projection import merge_review_projection as merge_review_projection
 from ouroboros.review_records import validate_author_disposition
-from ouroboros.terminal_time import SUPERVISOR_CANCEL, preserve_terminal_attempt, task_attempt_witness, terminal_time_patch
+from ouroboros.terminal_time import (
+    STATUS_CANCELLED, STATUS_COMPLETED, STATUS_FAILED, STATUS_REJECTED_DUPLICATE, _TRULY_TERMINAL_STATUSES,
+    SUPERVISOR_CANCEL, pre_answer_refresh, preserve_terminal_attempt, task_attempt_witness, task_result_ended,
+    terminal_time_patch,
+)
 
 log = logging.getLogger(__name__)
 
 STATUS_REQUESTED = "requested"
 STATUS_SCHEDULED = "scheduled"
 STATUS_RUNNING = "running"
-STATUS_COMPLETED = "completed"
-STATUS_REJECTED_DUPLICATE = "rejected_duplicate"
-STATUS_FAILED = "failed"
 STATUS_INTERRUPTED = "interrupted"
-STATUS_CANCELLED = "cancelled"
 
 # ABI 7.0 (Q8=B): re-export schema admission, stamping and quarantine for callers.
 from ouroboros.task_result_schema import (  # noqa: F401
@@ -53,20 +53,6 @@ STATUS_CANCEL_REQUESTED = "cancel_requested"
 TASK_COST_META_FIELDS = tuple(dict.fromkeys(
     [new for new, _old in COST_ALIAS_PAIRS] + list(COST_OPENNESS_FIELDS)
 ))
-
-# Monotonic lifecycle: stale scheduled/running mirrors cannot overwrite cancellation
-# or terminal outcomes (the ghost-subagent class). Unknown statuses never block.
-_TRULY_TERMINAL_STATUSES = frozenset({
-    STATUS_COMPLETED,
-    STATUS_FAILED,
-    STATUS_CANCELLED,
-    STATUS_REJECTED_DUPLICATE,
-})
-
-
-def task_result_ended(row: Any) -> bool:
-    """Only a well-formed row naming a final status settles."""
-    return isinstance(row, dict) and isinstance(row.get("status"), str) and row["status"] in _TRULY_TERMINAL_STATUSES
 
 
 def terminal_source_present(current: dict, source: Any, *, root, task_id, producer=None) -> bool:
@@ -111,11 +97,11 @@ _PLAN_REVIEW_REASON_MAX_CHARS = 2_000
 def cancellation_blocks_child_result(result: Any) -> bool:
     """Return whether canonical cancellation forbids child-drive promotion.
 
-    Only a supervisor-SETTLED ``cancelled`` blocks: cancel INTENT no longer rides
-    the canonical status (it lives in the durable ``cancel_intents`` projection),
-    and natural completion WINS a late cancel (owner decision 4=A, 2026-08-11) —
-    a child that finished before the teardown keeps its completed result and
-    artifacts, so copy-back paths must promote it rather than refuse it.
+    Only a settled ``cancelled`` blocks all promotion. A late Stop in
+    ``cancel_intents`` preserves the child's own ending and files (owner 4=A,
+    2026-08-11). ``replica_attempt_matches`` still checks ownership. Across a
+    legacy ``cancel_requested`` latch only an unnumbered pair can carry an
+    already saved ending.
     """
 
     if not isinstance(result, dict):
@@ -756,6 +742,8 @@ def write_task_result(
             "updated_at": now,
         }
         if projected_status in _TRULY_TERMINAL_STATUSES:
+            if transition.get("terminal") and pre_answer_refresh(existing_status, merged_doc.get("root_phase_checkpoint")):
+                merged_doc.pop("root_phase_checkpoint")
             merged_doc.pop("park_task", None)
             if transition.get("terminal") or "metadata" in projected_fields:
                 from ouroboros.post_task_checkpoint import project_terminal_owner_word_copies

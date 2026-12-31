@@ -535,16 +535,54 @@ def hold_text(drive_root: Any = None) -> str:
             "Stop, Panic, Settings and Extensions stay available.")
 
 
-def record_held_task(drive_root: Any, task: dict, text: str, **fields: Any) -> None:
-    """The terminal of a task this carrier held before its body: failed, typed, nothing spent. ``fields`` are
-    the caller's correlation (a conversation turn's ``origin_message_ref``), as its Stop terminal records them."""
+def record_prestart_result(env: Any, task: dict, status: str, text: str, *, opening: bool = False,
+                           **fields: Any) -> tuple[bool, dict]:
+    """Apply the carrier's attempt and handoff checks to either a control or a deployment refusal."""
+    from ouroboros.agent_task_pipeline import _result_claim
+    from ouroboros.post_task_checkpoint import split_result_authority
+    from ouroboros.task_carrier import admitted_opening
+    from ouroboros.task_results import write_task_result
+    from ouroboros.terminal_time import displaced_handoff
+
+    parent = split_result_authority(env, task)
+    if parent is not None and _result_claim(env, task, parent, text, {}, initial=True) is None:
+        return False, parent
+    accepted = False
+
+    def project(current: dict, incoming: dict) -> Optional[dict]:
+        nonlocal accepted
+        accepted = False
+        claim = _result_claim(env, task, current, text, {}, initial=True, fields=incoming)
+        if claim is None:
+            return None
+        out = {**incoming, **claim}
+        return admitted_opening(task, current, out) if opening else out
+
+    def decide(txn: Any, current: dict, document: dict) -> Optional[dict]:
+        nonlocal accepted
+        accepted = not displaced_handoff(task, current, txn.root, txn=txn)
+        return document if accepted else None
+
+    stored = write_task_result(env.drive_root, str(task.get("id") or ""), status, result=text,
+                               _field_projector=project, _last_word=decide, _terminal_observed=True, **fields)
+    return accepted, stored
+
+
+def record_held_task(drive_root: Any, task: dict, text: str, **fields: Any) -> tuple[bool, dict]:
+    """Return whether the carrier won this refusal and the row that won. Only the winner may send.
+
+    A retry can still find the previous start. Claim the ending before the store stamps its
+    clock, keeping the caller's reply correlation without adding a new opening for a wake.
+    """
+    from types import SimpleNamespace
+
     from ouroboros.outcomes import infra_failed_axes
     from ouroboros.subagents import effort_result_fields
-    from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, STATUS_FAILED, write_task_result
+    from ouroboros.task_finalization import TERMINAL_ORIGIN_HOST_NOTICE
+    from ouroboros.task_results import STATUS_FAILED
 
-    write_task_result(
-        drive_root, str(task.get("id") or ""), STATUS_FAILED,
-        _field_projector=lambda current, incoming: None if current.get("status") in _TRULY_TERMINAL_STATUSES else incoming,
-        _terminal_observed=True, result=text, reason_code=HOLD_REASON,
+    return record_prestart_result(
+        SimpleNamespace(drive_root=drive_root), task, STATUS_FAILED, text, reason_code=HOLD_REASON,
+        terminal_origin=TERMINAL_ORIGIN_HOST_NOTICE,
         outcome_axes=infra_failed_axes(HOLD_REASON, lifecycle="failed", review_trigger="before_task_start"),
         **fields, **effort_result_fields(task))

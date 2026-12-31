@@ -12,7 +12,7 @@ import itertools
 import logging
 import pathlib
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ouroboros.review_owner_custody import reconcile_confirmed_dead_review_owner as _reconcile_dead_review_owner
 from ouroboros.utils import utc_now_iso
@@ -479,7 +479,7 @@ def drive_cancel_intent_scope(task_id: str, *, deliver: bool = True, observation
 
 def cancel_task_custody(
     task_id: str, *, deliver: bool = True, cascade_claim: Optional[Dict[str, Any]] = None,
-    observation: Optional[CascadeObservation] = None,
+    observation: Optional[CascadeObservation] = None, only_if: Optional[Callable[[dict], bool]] = None,
 ) -> str:
     """Cancel one task and return a TYPED outcome, never a bare boolean.
 
@@ -506,7 +506,8 @@ def cancel_task_custody(
     """
     q = _queue_module()
     from supervisor import workers
-    from supervisor.ended_work_helpers import closes_only_parked_row, yield_to_dispatch
+    from supervisor.ended_work_helpers import PRIOR_OWNER_UNCONFIRMED, closes_only_parked_row, yield_to_dispatch
+    from supervisor.queue_timeouts import deadline_marker
 
     task_id = str(task_id or "").strip()
     if not task_id:
@@ -515,7 +516,7 @@ def cancel_task_custody(
     from supervisor.expired_park_close import conditional, drive
 
     # A parked Close never enters the retry, process, inline-turn or missing-row lanes.
-    if conditional(_active_intent(q, task_id, include_close=True)):
+    if only_if is None and conditional(_active_intent(q, task_id, include_close=True)):
         exact = _claim_intent(q, task_id)
         if exact.get("claim_refused") or not exact:
             return CANCEL_FAILED
@@ -527,12 +528,16 @@ def cancel_task_custody(
     from ouroboros.cancel_intents import SCOPE_SINGLE, _LATCH_SOURCE
     from supervisor.task_ownership import TaskOwnershipRead, observe_cancel_retry
     intent_before = _active_intent(q, task_id)
+    if only_if is not None and not only_if(intent_before):
+        return CANCEL_FAILED  # the providerless handoff owns only its original single Stop
     # A proven physical latch can have a successor; its debt stays on the physical id.
     exact_latch = intent_before.get("source") == _LATCH_SOURCE and intent_before.get("scope") == SCOPE_SINGLE
     retry = (TaskOwnershipRead(q.DRIVE_ROOT), task_id, "") if exact_latch else observe_cancel_retry(q, task_id)
     if retry is None:
         return CANCEL_FAILED
     reads, retry_target, settled_retry_status = retry
+    if only_if is not None and (retry_target != task_id or settled_retry_status):
+        return CANCEL_FAILED
     if settled_retry_status:
         return _settle_retry_lineage_completion(
             q, task_id, retry_target, settled_retry_status,
@@ -555,21 +560,11 @@ def cancel_task_custody(
     from supervisor.cancel_publication import runner_takes_stop  # a witnessed Presence author's Stop is its runner's
     runner_owned = not settled and runner_takes_stop(q, task_id, prepared)
 
-    # Read the durable intent BEFORE claiming it. The pre-claim row is what the
-    # reaping-takeover gate below judges: a slot already marked ``reaping`` is
-    # normally owned (reaper or a live custody) and must not be taken — but a
-    # custody attempt that DIED mid-teardown leaves that marker behind forever
-    # (assignment, the health check and the crash detector all skip a reaping
-    # slot), so the watchdog would re-feed the intent into a permanent
-    # CANCEL_FAILED loop. An ABANDONED claim is the proof the previous owner is
-    # gone, and the only condition under which its slot is taken over.
-    # ---- phase 0: claim the intent BEFORE any mutation (GR2-2) -------------
-    # Exclusivity comes from the claim, not from capture order: whichever
-    # custody claims first owns the settle; the loser exits with ``failed``
-    # having touched nothing, so it can never re-insert a captured row or
-    # double-settle through the miss lane.
-    intent = _claim_intent(q, task_id)
-    if intent.get("claim_refused"):
+    # Claim before capture so the loser cannot put a row back or settle a miss.
+    # Keep the previous claim for takeover below. A crash can strand a reaping
+    # slot that assignment, health checks and crash detection all skip.
+    intent = _claim_intent(q, task_id) if only_if is None else _claim_intent(q, task_id, only_if=only_if)
+    if intent.get("claim_refused") or (only_if is not None and not intent):
         return CANCEL_FAILED
     if conditional(intent):
         return drive(q, task_id, intent)
@@ -595,17 +590,23 @@ def cancel_task_custody(
     # ---- phase 1: capture under the lock -----------------------------------
     captured_was_reaping = False
     captured_pending = None
+    prior_unconfirmed = False
     captured_awaiting = None  # a conversation-lane turn no carrier holds yet: no process, held like PENDING
     captured_worker = None
     captured_meta = None
     captured_running = None
     with q._queue_lock:
-        # Drop a queued terminal as a ghost, but still check for a worker
-        # spending in post-task cognition. Only confirmed death settles its
-        # intent; the monotonic guard keeps the terminal result (GR6-1).
+        # A settled result can still have a worker spending on post-task cognition (GR6-1).
+        # Assignment retries own task_done and its event_published check even after copy-back.
+        # The deadline reaper yields to Stop.
         for index, item in enumerate(q.PENDING):
             if str(item.get("id")) == task_id:
-                item = q.PENDING.pop(index)
+                if settled and isinstance(item.get("_terminalization_retry"), dict) and deadline_marker(item) is None:
+                    break
+                # Keep the row visible to boot and its snapshot until the old pool is checked.
+                prior_unconfirmed = not settled and item.get("_prior_terminal_unchecked") == PRIOR_OWNER_UNCONFIRMED
+                if not prior_unconfirmed:
+                    q.PENDING.pop(index)
                 captured_pending = None if settled else item
                 break
         if not settled and captured_pending is None:
@@ -640,19 +641,18 @@ def cancel_task_custody(
                         # whose holder deliberately backed off.
                         break
                     captured_worker = worker
-                    # ONE ownership state, shared with the reaper: the slot is
-                    # marked `reaping` (assign_tasks, ensure_workers_healthy and
-                    # the crash detector all skip it), and the task REMAINS in
-                    # RUNNING — authoritatively visible, lineage intact — until
-                    # its death is confirmed and its terminal result persisted.
-                    # Popping the row here would blind task_subtree_is_live for
-                    # the whole off-lock kill window, letting a concurrent
-                    # cascade report a settled tree over a still-live process.
+                    # Assignment, health and crash detection skip a reaping slot. Keep its
+                    # lineage in RUNNING until death and the saved ending are confirmed:
+                    # during the off-lock kill, task_subtree_is_live must still see it or
+                    # a concurrent cascade could report settlement over a live process.
                     captured_running = q.RUNNING.get(task_id)
                     captured_meta = dict(captured_running or {})
                     captured_worker.reaping = True
                     break
 
+    if prior_unconfirmed:
+        _release_intent_claim(q, task_id, error="prior execution ownership unconfirmed", intent=intent)
+        return CANCEL_FAILED
     if captured_worker is not None and not cascade_claim and closes_only_parked_row(intent):
         # A dispatch that got there first keeps its process; a Stop or cascade that joined the closure is carried out.
         intent = yield_to_dispatch(q, task_id, intent, captured_worker, captured_was_reaping)
@@ -866,29 +866,17 @@ def _recover_stranded_reaping_slot(q: Any, task_id: str, intent: Dict[str, Any])
     return True
 
 
-def _claim_intent(q: Any, task_id: str) -> Dict[str, Any]:
-    """Claim the durable intent for this custody attempt.
+def _claim_intent(q: Any, task_id: str, *, only_if=None) -> Dict[str, Any]:
+    """Claim before capture so a miss cannot settle alongside a live owner.
 
-    Called BEFORE any custody mutation (GR2-2 claim-first): a refused claim
-    (another LIVE custody owns the teardown) comes back with
-    ``claim_refused: True`` and the caller exits ``failed`` having touched
-    nothing — the interleaving where a capture-miss loser settled in parallel
-    with the capture winner is structurally impossible once the claim is the
-    first move.
-
-    The two remaining shapes are deliberately DISTINCT (AR2-2):
-
-    - ``{}`` means NO ACTIVE INTENT exists, and custody stops there (A2,
-      invariant 14): nothing to claim, settle or replay, so the caller answers
-      typed from the stored result and mutates nothing (a cascade claim aside).
-    - A claim attempt that RAISED cannot tell whether a live owner exists, so
-      it is treated as refused: proceeding would settle without the exclusivity
-      the fence exists to prove.
+    A live claim or failed read refuses custody. An empty result means no
+    matching intent, so only a separate cascade can authorize a mutation.
+    The boot handoff checks its request again inside the claim write.
     """
     try:
         from ouroboros.cancel_intents import claim_intent
 
-        return claim_intent(q.DRIVE_ROOT, task_id, owner="cancel_task_custody") or {}
+        return claim_intent(q.DRIVE_ROOT, task_id, owner="cancel_task_custody", only_if=only_if) or {}
     except Exception:
         log.warning("cancel-intent claim failed for %s; refusing custody", task_id, exc_info=True)
         return {"claim_refused": True, "claim_error": "claim_read_failed"}

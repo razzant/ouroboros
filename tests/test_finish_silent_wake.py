@@ -80,6 +80,11 @@ def wake(tmp_path, monkeypatch):
     return state
 
 
+def _wake_task(metadata):
+    return {"id": TASK_ID, "type": "task", "chat_id": 1, "text": "wake", "_is_direct_chat": True,
+            "metadata": dict(metadata or WAKE)}
+
+
 def emit(wake, text, usage, trace, *, bus=None, metadata=None, pending=None, task=None):
     """The production terminal pipeline after the agent's empty-final resolution."""
     from ouroboros.agent import _resolve_intentional_empty
@@ -89,8 +94,7 @@ def emit(wake, text, usage, trace, *, bus=None, metadata=None, pending=None, tas
     if replaced:
         usage["terminal_origin"] = "host_notice"
     if task is None:
-        task = {"id": TASK_ID, "type": "task", "chat_id": 1, "text": "wake", "_is_direct_chat": True,
-                "metadata": dict(metadata or WAKE)}
+        task = _wake_task(metadata)
     pipeline.emit_task_results(SimpleNamespace(drive_root=wake.root, repo_dir=wake.root), None, None,
                                pending, task, text, usage, trace, 0.0, wake.root / "logs",
                                ctx=wake.ctx, event_queue=bus)
@@ -219,6 +223,33 @@ def test_send_family_prevents_a_quiet_finish(wake, live, tool):
     assert not quiet_finish(stored)
 
 
+def _finish_running_wake(wake, metadata, *, silent, answer=None, **options):
+    from ouroboros.agent import OuroborosAgent
+    from supervisor.worker_chat_lane import name_wake_on_admission
+
+    task = {**_wake_task(metadata), "_attempt": 0}
+    name_wake_on_admission(wake.root, task, lambda frame: None)
+    assert OuroborosAgent._persist_running_record(SimpleNamespace(env=SimpleNamespace(drive_root=wake.root)), task)
+    before = load_task_result(wake.root, TASK_ID)
+    assert before["status"] == "running" and before["result"] != (answer or "")
+    owner = task["_execution_owner"]
+    assert owner == before["execution_owner"] and owner["kind"] == "direct"
+    wake.ctx.task_attempt = task["_attempt"]
+    text, usage, trace, bus = wake.run([finish(answer, silent=silent, **options)],
+                                      metadata={**metadata, "_execution_owner": owner})
+    pending, stored = emit(wake, text, usage, trace, bus=bus, task=task)
+    done, = [event for event in pending if event["type"] == "task_done"]
+    assert done["task_id"] == TASK_ID and done["status"] == stored["status"] == "completed"
+    assert done["execution_owner"] == stored["execution_owner"] == owner
+    assert before["task_attempt"] == stored["task_attempt"] == owner["task_attempt"] == 0
+    assert stored["result"] == text == (answer or "") and quiet_finish(stored) is silent
+    for events in (pending, drained(bus)):
+        assert [(event["text"], event["reply_attempt"]) for event in sends(events)] == ([] if silent else [(answer, 0)])
+    if silent:
+        assert not owed_rows(wake.root)
+    return before, usage, stored
+
+
 @pytest.mark.parametrize(("action", "silent", "cause"), [
     ("finish", True, "own_clock"),
     ("finish", False, "focus"),
@@ -226,16 +257,18 @@ def test_send_family_prevents_a_quiet_finish(wake, live, tool):
 ])
 def test_wake_summary_titles_the_stored_wake_without_changing_its_words(wake, cause, action, silent):
     metadata = {**WAKE, "wake_cause": cause}
+    if cause == "focus":
+        metadata["focus"] = {"label": "Research room"}
     summary = "Проверил\n состояние\tсистемы; вмешательство не требуется."
-    text, usage, trace, bus = wake.run([finish(
-        "Whole note.\n\nSecond paragraph stays as written.", action=action,
-        silent=silent, rationale="The remaining probe can wait.", summary="  Проверил\n состояние\tсистемы; вмешательство не требуется.  ")], metadata=metadata)
+    before, usage, stored = _finish_running_wake(
+        wake, metadata, answer="Whole note.\n\nSecond paragraph stays as written.", action=action,
+        silent=silent, rationale="The remaining probe can wait.", summary=f"  {summary}  ")
+    assert before["suggested_name"] == ("Research room" if cause == "focus" else "Own time")
     assert usage["wake_summary"] == summary
-    seed_wake(wake.root, task_id=TASK_ID)
-    _, stored = emit(wake, text, usage, trace, bus=bus, metadata=metadata)
     assert stored["wake_summary"] == stored["suggested_name"] == summary
+    assert stored["wake_summary_own"] is True
+    assert not stored.get("title") and not stored.get("own_time_title")
     assert "summary" not in stored, "generic summary would override result in project dialogue"
-    assert stored["result"] == "Whole note.\n\nSecond paragraph stays as written."
 
 
 @pytest.mark.parametrize("silent,retry", [
@@ -276,11 +309,24 @@ def test_finish_with_summary_drops_until_restated(wake, silent, retry):
 
 @pytest.mark.parametrize("summary", [None, "", " \n\t"])
 def test_absent_summary_keeps_the_existing_title(wake, summary):
-    text, usage, trace, bus = wake.run([finish(silent=True, **({"summary": summary} if summary is not None else {}))])
-    before = seed_wake(wake.root, task_id=TASK_ID)
-    _, stored = emit(wake, text, usage, trace, bus=bus)
-    assert "wake_summary" not in usage and "wake_summary" not in stored
-    assert stored["suggested_name"] == before["suggested_name"]
+    options = {"summary": summary} if summary is not None else {}
+    before, usage, stored = _finish_running_wake(wake, WAKE, silent=True, **options)
+    # A terminal transition can explicitly clear an earlier sentence with None.
+    assert "wake_summary" not in usage and stored.get("wake_summary") is None and "summary" not in stored
+    assert stored["suggested_name"] == before["suggested_name"] == "Own time"
+    assert stored["own_time_title"] is True and not stored.get("title")
+
+
+def test_late_finish_cannot_retitle_or_repeat_a_completed_wake(wake):
+    text, usage, trace, bus = wake.run([finish("Late answer.", summary="Late title.")])
+    seed_wake(wake.root, task_id=TASK_ID)
+    before, stamp = load_task_result(wake.root, TASK_ID, signed=True)
+    assert before["status"] == "completed" and before["suggested_name"] == "Ouroboros Autonomous Exploration"
+    assert "wake_summary" not in before and usage["wake_summary"] == "Late title."
+    pending, stored = emit(wake, text, usage, trace, bus=bus, task={**_wake_task(WAKE), "_attempt": 0})
+    assert stored == before and load_task_result(wake.root, TASK_ID, signed=True) == (before, stamp)
+    assert [event["type"] for event in pending] == ["task_done"]
+    assert not sends(drained(bus)) and not owed_rows(wake.root)
 
 
 @pytest.mark.parametrize("arguments", [{}, {"summary": ""}, {"summary": None}])

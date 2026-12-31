@@ -1138,28 +1138,78 @@ def test_runner_failure_backs_off_by_doubling_until_a_wake_succeeds(clock, monke
 # --- events never move the wake (#1603) --------------------------------------------
 
 
-def test_a_root_finishing_and_a_project_digest_never_reach_the_clock(monkeypatch, tmp_path):
-    """The producers of the old early wake are gone: a root's task_done and a project
-    digest leave the alarm alone (the digest still touches its project), and the
-    healed-orphan sweep still heals but has no callback left to report a count through."""
+def test_a_root_finishing_and_a_project_digest_never_reach_the_clock(clock, monkeypatch):
+    """The producers of the old early wake are gone: a root's task_done and the live
+    project_letters publication path leave the armed alarm alone (while marking both
+    completions in the project and its journal), and the healed-orphan sweep still
+    heals with no callback left to report a count through."""
     import inspect
 
-    import supervisor.events_task_done as events_task_done
-    from ouroboros import server_maintenance
-    from supervisor.events_project_routing import _handle_project_digest
+    from ouroboros import agent_task_pipeline, obligations, projects_registry, server_maintenance, task_results
+    from ouroboros.task_status import execution_owner_record
+    from ouroboros.tools import project_journal
+    from supervisor import events, queue, terminal_delivery
+    from supervisor.event_observation import ObservedEventQueue
+    from tests._task_done_host import task_done_host
 
-    assert not hasattr(events_task_done, "_notify_consciousness_of_root_done")
-    touched: list = []
+    clock.clock.stop()
+    clock.clock.start()
+    due, saved = clock.clock.next_wake_at, dict(clock.store)
+    assert saved[NEXT_WAKE_STATE_KEY] == saved[clock_module.APPOINTMENT_STATE_KEY] == due
+    for target in ("ouroboros.config.DATA_DIR", "ouroboros.task_tree_ledger.DATA_DIR"):
+        monkeypatch.setattr(target, clock.root)
+    monkeypatch.setattr(queue, "DRIVE_ROOT", clock.root)
+    monkeypatch.setattr(queue, "QUEUE_SNAPSHOT_PATH", clock.root / "state" / "queue_snapshot.json")
+    monkeypatch.setattr(queue, "persist_queue_snapshot", lambda **_kw: None)
+    monkeypatch.setattr(queue, "BUDGET_ROOT_FENCES", {})
+    monkeypatch.setattr(queue, "ACCEPTANCE_FENCES", {})
+    monkeypatch.setattr("supervisor.message_bus.try_get_bridge", lambda: None)
+    monkeypatch.setattr(events, "_checkpoint_coop_roots_on_root_done", lambda *_a: None)
+    monkeypatch.setattr("supervisor.update_merge.abort_orphaned_assisted_tx", lambda *_a: None)
+    monkeypatch.setattr("supervisor.update_merge.release_assisted_writer_gate_after_task", lambda *_a: None)
+    bus, deliveries, sent, pushed = ObservedEventQueue(), [], [], []
 
-    class _Clock:
-        def __getattr__(self, name):
-            raise AssertionError(f"the alarm clock was touched: {name}")
+    def enqueue_delivery(root, event, **_kw):
+        deliveries.append(event)
+        terminal_delivery.register_delivery(root, event["delivery_id"], emitted=event)
+        return True
 
-    ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, consciousness=_Clock())
-    monkeypatch.setattr("ouroboros.projects_registry.touch_project", lambda root, pid: touched.append(pid))
-    _handle_project_digest({"project_id": "p9", "task_id": "t9"}, ctx)
-    _handle_project_digest({"project_id": "p9", "task_id": "t10", "initiator": "consciousness"}, ctx)
-    assert touched == ["p9", "p9"]
+    monkeypatch.setattr("supervisor.workers.get_event_q", lambda *, create=True: bus)
+    monkeypatch.setattr(terminal_delivery, "enqueue_terminal_delivery", enqueue_delivery)
+    monkeypatch.setattr(projects_registry, "utc_now_iso", lambda: _iso(T0))
+    room = projects_registry.create_project(clock.root, "p9")["chat_id"]
+    worker = SimpleNamespace(busy_task_id=None, reaping=False, proc=SimpleNamespace(is_alive=lambda: True))
+    ctx = task_done_host(clock.root, sent, pushed)
+    ctx.RUNNING, ctx.PENDING, ctx.WORKERS, ctx.consciousness = clock.running, queue.PENDING, {7: worker}, clock.clock
+    events.dispatch_event({"type": "project_digest", "project_id": "p9", "task_id": "t10", "initiator": "consciousness"}, ctx)
+    assert projects_registry.get_project(clock.root, "p9", dialogue_facts=False)["last_active_at"] == _iso(T0)
+    env = SimpleNamespace(drive_root=clock.root, repo_dir=clock.root / "repo")
+    for tid, meta, ts in (
+        ("t9", {}, _iso(T0 + 10)),
+        ("t10", {"initiator": "consciousness", "work_kind": "consciousness"}, _iso(T0 + 20)),
+    ):
+        monkeypatch.setattr(agent_task_pipeline, "utc_now_iso", lambda now=ts: now)
+        monkeypatch.setattr(task_results, "utc_now_iso", lambda now=ts: now)
+        owner = execution_owner_record(clock.root, {"id": tid, "_attempt": 1}, "pooled")
+        task = {"id": tid, "type": "task", "_attempt": 1, "project_id": "p9", "chat_id": room,
+                "delegation_role": "root", "metadata": meta, "_execution_owner": owner}
+        ctx.RUNNING[tid], worker.busy_task_id = {"task": task, "attempt": 1, "worker_id": 7}, tid
+        stored = agent_task_pipeline._store_task_result(
+            env, task, "Done.", {"rounds": 1},
+            {"tool_calls": [], "reasoning_notes": [], "root_phase_checkpoint": {"post_task_synthesis": "completed"}},
+        )
+        assert stored["status"] == "completed" and tid in obligations.members(clock.root, obligations.PROJECT_LETTERS)
+        events.dispatch_event({"type": "task_done", "task_id": tid, "worker_id": 7, "status": "completed",
+                               "_files_prepared_attempt": 1, "chat_id": room}, ctx)
+        assert tid not in ctx.RUNNING and worker.busy_task_id is None
+        assert tid not in obligations.members(clock.root, obligations.PROJECT_LETTERS)
+        project = projects_registry.get_project(clock.root, "p9", dialogue_facts=False)
+        assert project["last_active_at"] == ts and project["last_task_result_id"] == tid
+    journal_rows = [
+        json.loads(line)
+        for line in project_journal.project_journal_path("p9").read_text(encoding="utf-8").splitlines()
+    ]
+    assert [(row["kind"], row["task_id"]) for row in journal_rows] == [("done", "t9"), ("done", "t10")]
     monkeypatch.setattr("ouroboros.skill_review_runner.reconcile_stale_review_jobs", lambda root: None)
     healed: list = []
     monkeypatch.setattr("ouroboros.task_status.reconcile_orphaned_running_tasks",
@@ -1168,6 +1218,8 @@ def test_a_root_finishing_and_a_project_digest_never_reach_the_clock(monkeypatch
     monkeypatch.setattr(server_maintenance, "_resume_interrupted_project_deletions", lambda: None)
     server_maintenance._periodic_zombie_reconcile()
     assert healed == [server_maintenance.DATA_DIR]
+    assert clock.clock.next_wake_at == clock.clock._appointment_at == due
+    assert clock.store == saved and not clock.launches
     for name in ("_periodic_supervisor_maintenance", "_run_periodic_reconcile_sweep", "_periodic_zombie_reconcile"):
         assert "on_orphans_healed" not in inspect.signature(getattr(server_maintenance, name)).parameters, name
 

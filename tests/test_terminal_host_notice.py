@@ -582,17 +582,15 @@ def test_the_answer_delivery_id_ignores_every_host_disclosure(tmp_path):
 
 
 def _open_delegated_custody(tmp_path, task_id):
-    """Record one still-open delegated run through the real custody rail."""
-    from ouroboros import delegate_custody as custody, delegate_terminal
+    """Record one still-open delegated run of a work that has not ended yet, through the real custody rail."""
+    from ouroboros import delegate_custody as custody
 
-    write_task_result(tmp_path, task_id, "completed", result=ANSWER,
-                      delegated_runs_unreconciled=["stale-run"])
+    write_task_result(tmp_path, task_id, "running", delegated_runs_unreconciled=["stale-run"])
     assert custody.emit(tmp_path, custody.STARTED, {
         "run_id": "run-open", "task_id": task_id, "route": "fixture",
         "model": "fixture-model", "profile_id": "fixture-profile",
         "selected_subagent_id": "fixture-actor", "snapshot_id": "snapshot-one", "shape": {},
     })
-    assert delegate_terminal.refresh_terminal_reconciliation(tmp_path, task_id)
 
 
 @pytest.mark.parametrize("base", [NOTICE, ""], ids=["with_host_notice", "custody_only"])
@@ -603,6 +601,7 @@ def test_open_custody_is_its_own_card_row_live_and_on_history_replay(tmp_path, m
     companion is minted after the answer, never carries its phase, and
     replays under the same placement identity.
     """
+    from ouroboros import delegate_terminal
     from ouroboros.gateway.history import make_chat_history_endpoint
     from ouroboros.utils import append_jsonl
     from supervisor import events_chat_delivery as delivery, message_bus
@@ -616,6 +615,17 @@ def test_open_custody_is_its_own_card_row_live_and_on_history_replay(tmp_path, m
     assert custody not in event["text"] and "terminal_host_notice" not in event
     assert event["progress_meta"]["task_phase"] == "finalizing"
     stored = load_task_result(tmp_path, task["id"])
+    # The ending's own audit replaced the stale list the open row carried.
+    assert stored["status"] == "completed" and stored["delegated_runs_unreconciled"] == ["run-open"]
+    # A list gone stale after the ending is healed on the same finished row: same answer, no second ending.
+    answer, owed = stored["result"], pending_deliveries(tmp_path)
+    assert answer == ANSWER and [row["delivery_id"] for row in owed] == [event["delivery_id"]]
+    write_task_result(tmp_path, task["id"], "completed", delegated_runs_unreconciled=["stale-run"])
+    assert load_task_result(tmp_path, task["id"])["delegated_runs_unreconciled"] == ["stale-run"]
+    assert delegate_terminal.refresh_terminal_reconciliation(tmp_path, task["id"])
+    stored = load_task_result(tmp_path, task["id"])
+    assert stored["status"] == "completed" and stored["delegated_runs_unreconciled"] == ["run-open"]
+    assert stored["result"] == answer and pending_deliveries(tmp_path) == owed
     replay = build_completed_result_event(tmp_path, task, task["id"], stored)
     assert replay["text"] == ANSWER and replay["terminal_custody_notice"] == custody
     assert replay["delivery_id"] == event["delivery_id"]

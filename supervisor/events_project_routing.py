@@ -3,7 +3,7 @@
 Owns the routing acknowledgement the decision actor reads, the off-loop
 preparation of the promoted source, the durable rejection record, the
 rollback of a promoted task that never reached the queue, and the registry
-side of project scope and per-cycle project digests.
+side of project scope.
 """
 
 from __future__ import annotations
@@ -399,27 +399,6 @@ def _promotion_notice_transport(ctx: Any, evt: Dict[str, Any]) -> dict:
     from ouroboros.chat_references import TURN_ADDRESS, reply_transport_from_metadata
 
     return reply_transport_from_metadata(ctx.DRIVE_ROOT, evt, anchor=False) if TURN_ADDRESS in evt else {}
-
-
-def _handle_project_digest(evt: Dict[str, Any], ctx: Any) -> None:
-    """A project task finished: touch the project.
-
-    Full project awareness (v6.32.0): the one identity already sees the project's
-    chat thread in its unified memory and the finished task in ``task_results``,
-    so the digest is neither a message nor a wake: the next SCHEDULED wake-up
-    renders the facts itself (``consciousness_wake``) and the one agent decides
-    what to do with them — backlog, identity, or nothing (BIBLE P5). Events never
-    move the wake (owner 12 Oct, #1603).
-    """
-    pid = str(evt.get("project_id") or "").strip()
-    if not pid:
-        return
-    try:
-        from ouroboros.projects_registry import touch_project
-
-        touch_project(ctx.DRIVE_ROOT, pid)
-    except Exception:
-        log.debug("project_digest touch failed", exc_info=True)
 
 
 def _emit_start_receipt(ctx: Any, evt: Dict[str, Any], status: str, *, room: Any = "", **fields: Any) -> Dict[str, Any]:

@@ -922,11 +922,11 @@ def test_a_period_in_main_with_many_small_chats_uses_bounded_scalar_pages(tmp_pa
 
 
 def test_a_period_in_mixed_main_probes_only_the_projects_in_each_page(tmp_path, monkeypatch, decodes):
-    from ouroboros import projects_registry
+    from tests._room_archive_world import project_row, write_registry
 
     _dialogue.confirm_first_use(tmp_path)
-    projects = [{"id": f"fixture-{i}", "chat_id": 100_000 + i} for i in range(1100)]
-    monkeypatch.setattr(projects_registry, "list_reserved_projects", lambda *_args, **_kwargs: projects)
+    projects = [project_row(f"fixture-{i}", f"Fixture {i}", chat_id=100_000 + i) for i in range(1100)]
+    write_registry(tmp_path, projects)
     rows = []
     for i in range(5 * len(projects)):
         chat = 1 if i % 5 < 3 else projects[i // 5]["chat_id"]
@@ -996,12 +996,12 @@ def test_a_period_in_sparse_main_keeps_bridged_rows_without_walking_project_hist
 @pytest.mark.parametrize("dense_suffix", [False, True], ids=["sparse-throughout", "sparse-then-dense"])
 def test_a_period_resamples_main_after_each_full_indexed_page(tmp_path, monkeypatch, dense_suffix):
     from types import SimpleNamespace
-    from ouroboros import projects_registry
+    from tests._room_archive_world import project_row, write_registry
 
     size = 8
-    projects = [{"id": f"fixture-{i}", "chat_id": 100_000 + i} for i in range(32)]
+    projects = [project_row(f"fixture-{i}", f"Fixture {i}", chat_id=100_000 + i) for i in range(32)]
     _dialogue.confirm_first_use(tmp_path)
-    monkeypatch.setattr(projects_registry, "list_reserved_projects", lambda *_a, **_k: projects)
+    write_registry(tmp_path, projects)
     monkeypatch.setattr(cc, "_PROBES", size)
     monkeypatch.setattr(cc, "_STAMP_PAGE", 2 * size)  # one doubling: the order of the two walks alone
     rows = [{"chat_id": projects[0]["chat_id"], "ts": _stamp(0), "direction": "out", "text": f"prefix {i}"}

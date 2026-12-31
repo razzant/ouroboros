@@ -1,26 +1,18 @@
-"""The conversation lane's doors and the carrier's first step; resume after a restart.
+"""Conversation admission, carrier preparation and return after restart.
 
-An owner's Main or room turn, a consciousness wake-up and the auto-resume turn are
-admitted here and EXECUTE in a conversation-lane worker (``conversation_lane``):
-``handle_chat_direct`` and ``handle_wake_direct`` decide admission under Q and the
-repo-writer gate lock, write the RUNNING row (origin ``direct``, carrier
-``conversation``), publish the authoritative start receipt and return; nothing of
-the turn's body — the actor, the context build, the rounds, the tools — runs in
-this process. ``prepare_conversation_task`` is the carrier's first step: the owner's
-input layered onto the admitted seed (late answers and card presses, the inline
-image or staged attachments, the Project binding, consciousness authority, the
-task contract, the frozen tool profile, a wake's title), run by
-``worker_process.run_worker_task`` before ``handle_task``.
+``handle_chat_direct`` and ``handle_wake_direct`` admit room turns, wakes and auto-resume
+under Q and the repo-writer gate lock. They write RUNNING (origin ``direct``, lane
+``conversation``), publish the start receipt and return. The carrier runs the body.
+Before ``handle_task``, ``worker_process.run_worker_task`` calls ``prepare_conversation_task``
+to bind late answers, presses, images, attachments, Project and consciousness authority,
+the task contract, frozen tool profile and wake title.
 
-The two disclosed inline executors keep a thread of the server process: a live
-realtime call (``executor=inline_call``: its transport authority is process-local,
-owner decision 3A) and the degraded carrier chosen only on a physical fact
-(``executor=inline_degraded``: a spawn refused, or the repo-writer gate closed in an
-assisted-update marker window; owner decision 2A). Both run the worker task body on a
-thread of this process over in-memory queues (``inline_carrier``), own a RUNNING row
-and a registered actor; ``stop_direct_chat_turn`` and the agent-lock arming
-(``workers.arm_direct_chat_turn``) serve only such registered actors — every row,
-inline or carried, is stopped by the pooled custody (finalize intent, then the kill).
+``inline_carrier`` runs that same body over in-memory queues on a server thread for a live
+call (process-local transport, ``inline_call``, owner 3A) or when spawn fails or the writer
+gate blocks it during assisted update (``inline_degraded``, owner 2A). Only these registered
+actors use ``stop_direct_chat_turn`` and ``workers.arm_direct_chat_turn``. Pool custody stops
+every RUNNING row. An inline slot disappears with its thread, so only its frames can
+release the row after an exception.
 
 While the repo-writer gate is closed for a DESTRUCTIVE update window (apply/replace
 prologue, materialization, rollback) written words wait in the durable queue and a live
@@ -47,7 +39,7 @@ from supervisor.program_turn import interrupted, program_issue, run_step, verify
 from supervisor.state import append_jsonl
 from ouroboros.host_notice import budget_spent, carried, fixed_source, phrase, with_notice
 from ouroboros.consciousness_authority import wake_cause
-from ouroboros.task_carrier import EXECUTOR_INLINE_CALL, admitted_opening
+from ouroboros.task_carrier import EXECUTOR_INLINE_CALL
 from ouroboros.task_finalization import (TERMINAL_ORIGIN_HOST_NOTICE, exception_notice, host_operation_reply_kwargs,
                                          register_final_answer_owed, unregistered_exception_answer)
 from ouroboros.utils import error_fields, utc_now_iso
@@ -57,13 +49,7 @@ log = logging.getLogger(__name__)
 
 
 def _pool():
-    """The parent module, read at call time.
-
-    The parent owns the rebindable module state and the members tests
-    monkeypatch there; reading them through the module at each call keeps
-    one binding, where a from-import would freeze the value this leaf saw
-    at import time (the owner-approved D18/D33 mechanical exception).
-    """
+    """Read rebindable state and test seams on the parent at call time (owner exception D18/D33)."""
     from supervisor import workers
 
     return workers
@@ -967,34 +953,34 @@ def prepare_conversation_task(agent: Any, task: Dict[str, Any], drive_root: Any,
 
 
 def attempt_lost(task: Dict[str, Any], error: BaseException) -> bool:
-    """Whether ERROR loses this attempt as its worker's death would, so that no terminal is written here: its memory
-    view's job died mid-read while the queue still owes the task a retry (the retry from saved state stands; on the
-    last attempt the same error is the task's own end, with its named reason), or Emergency Stop ended that job
-    (never an end of the task's own, on any attempt)."""
+    """Leave a lost memory read to crash recovery until the last attempt, which records its own failure.
+    Neither Emergency Stop nor an answer awaiting reconciliation can produce a new exception answer."""
+    from ouroboros.working_checkpoint import RegisteredAnswerPending
     from supervisor import workers  # the retry bound recovery itself reads (``worker_health``)
 
-    if getattr(error, "stopped", False):
+    if isinstance(error, RegisteredAnswerPending) or getattr(error, "stopped", False):
         return True
     return bool(getattr(error, "attempt_lost", False)) and int(task.get("_worker_crashes") or 0) < workers.QUEUE_MAX_RETRIES
 
 
 def conversation_exception_terminal(agent: Any, task: Dict[str, Any], exc: BaseException, event_queue: Any,
                                     pool_drive_root: Any, *, quiet: bool = False) -> Optional[list]:
-    """A conversation turn's exception is that turn's own terminal, recorded in its carrier before the
-    exception unwinds (owner decision 1A): the stored result — typed for a before-start Stop or an
-    exhausted budget (the closed class's words, the control's reason), the exception terminal otherwise —
-    and the owner's keyed final as a ``send_message`` frame (``task_terminal_status``; a host operation's
-    ``origin_message_ref``), as the old lane's ``_report_direct_chat_error`` wrote them. A saved exact pause of this attempt owns
-    the id (``death_returns_to_pause``) and unreadable pause evidence is recovery's to judge: neither is
-    concluded over. ``quiet`` (a wake) records the terminal and sends no final. Never raises. Returns the spent
-    budget's refusal before the body as the turn's own end (its ``task_done``, from the row it stored): the carrier
-    returns it like a refusal and stays alive; None when the exception unwinds (recovery's to settle)."""
+    """Record the turn's own failure (owner decision 1A). Leave exact or unreadable pauses to recovery.
+    Only the winning deployment hold or exception sends a keyed final. A wake (``quiet``) sends none.
+    Return ``task_done`` for an already recorded ending of this attempt, a spent budget or an inline
+    failure with no worker to reap. None unwinds the original exception to recovery."""
+    from ouroboros.agent_task_pipeline import retained_end_events
     from ouroboros.budget_pause import budget_pause_row, death_returns_to_pause
-    from ouroboros.terminal_time import source_task_attempt
+    from ouroboros.task_carrier import INLINE_EXECUTORS, carrier_executor
+    from ouroboros.task_results import load_task_result, task_result_ended
+    from ouroboros.terminal_time import (displaced_handoff, ending_attempt, held_result, same_attempt_witness,
+                                         source_task_attempt, terminal_time_fact)
+    from supervisor.progress_delivery import claim_early_exception_delivery
 
     task_id = str(task.get("id") or "")
+    root = task.get("budget_drive_root") or pool_drive_root
     try:
-        pause = budget_pause_row(task.get("budget_drive_root") or pool_drive_root, task_id)
+        pause = budget_pause_row(root, task_id)
         if death_returns_to_pause(pause, int(task.get("_attempt") or 1)):
             return
     except Exception:
@@ -1006,7 +992,7 @@ def conversation_exception_terminal(agent: Any, task: Dict[str, Any], exc: BaseE
     control = str(getattr(exc, "control_reason", "") or "")
     stopped = before_start and control in {"cancelled", "finalize_requested"}
     exhausted = before_start and control == "budget_exhausted"
-    from ouroboros.deployment_extensions import HOLD_REASON, hold_text, record_held_task
+    from ouroboros.deployment_extensions import HOLD_REASON, hold_text, record_held_task, record_prestart_result
 
     held = before_start and control == HOLD_REASON  # a required extension this carrier does not run
     metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
@@ -1017,16 +1003,12 @@ def conversation_exception_terminal(agent: Any, task: Dict[str, Any], exc: BaseE
     attempt_field = {"task_attempt": attempt} if attempt is not None else {}
     delivery_fields = functools.partial(unregistered_exception_answer, task, will_enqueue=not quiet and event_queue is not None)
     try:
-        if held:
-            text = hold_text()
-            record_held_task(agent.env.drive_root, task, text, **origin, **attempt_field, **delivery_fields(text))
-        elif stopped or exhausted:
+        if stopped or exhausted:
             from ouroboros.consciousness_authority import is_own_clock_wake
             from ouroboros.outcomes import infra_failed_axes
-            from ouroboros.subagents import effort_result_fields
-            from ouroboros.task_results import STATUS_CANCELLED, STATUS_FAILED, _TRULY_TERMINAL_STATUSES, write_task_result
-
             from ouroboros.owner_continue import TECHNICAL_CANCEL_SOURCES
+            from ouroboros.subagents import effort_result_fields
+            from ouroboros.task_results import STATUS_CANCELLED, STATUS_FAILED
             from supervisor.queue_timeouts import REASON_ABSOLUTE_CEILING, REASON_DEADLINE
             from supervisor.task_reaper import _stop_detail
 
@@ -1054,29 +1036,45 @@ def conversation_exception_terminal(agent: Any, task: Dict[str, Any], exc: BaseE
                                      review_trigger="before_task_start")
             if own_stop:
                 axes = {**axes, "execution": {**axes["execution"], "status": "cancelled"}}
-            stored = write_task_result(
-                agent.env.drive_root, task_id, STATUS_CANCELLED if stopped else STATUS_FAILED,
-                _field_projector=lambda now, new: (
-                    None if now.get("status") in _TRULY_TERMINAL_STATUSES
-                    else admitted_opening(task, now, new) if exhausted or typed or technical else new),
-                _terminal_observed=True, result=notice.get("record") or text, reason_code=control, metadata=metadata,
+            accepted, stored = record_prestart_result(
+                agent.env, task, STATUS_CANCELLED if stopped else STATUS_FAILED, notice.get("record") or text,
+                opening=bool(exhausted or typed or technical), reason_code=control, metadata=metadata,
                 outcome_axes=axes, **({"terminal_origin": TERMINAL_ORIGIN_HOST_NOTICE} if own_stop else {}),
                 **({"cancel_origin": cancel} if cancel else {}),
                 **({"admission_author": task["admission_author"]} if task.get("admission_author") else {}),
                 **origin, **effort_result_fields(task), **attempt_field, **delivery_fields(text))
+        elif held:
+            text = hold_text()
+            accepted, stored = record_held_task(agent.env.drive_root, task, text, **origin, **delivery_fields(text))
         else:
             from ouroboros.agent import _task_exception_terminal
 
             notice = exception_notice(exc, "turn")
             text = notice["text"]
-            _task_exception_terminal(agent.env, task, exc, agent.env.drive_path("logs"), keep_terminal=True, answer_delivery=delivery_fields(text))
+            stored = {}
+            _, usage, _ = _task_exception_terminal(agent.env, task, exc, agent.env.drive_path("logs"),
+                keep_terminal=True, answer_delivery=delivery_fields(text), winner=stored)
+            accepted = usage.get("_exception_end")
+            if accepted is None:  # A busy writer can still leave a readable, committed answer.
+                stored = load_task_result(root, task_id, strict=True, body_only=True) or {}
+        # Synthesis can fail after the answer left. Return only the saved end to the slot.
+        if not accepted:
+            if not (task_result_ended(stored) and not held_result(stored)
+                    and attempt is not None and attempt == source_task_attempt(stored, recovered=True)
+                    and ending_attempt(task, stored, root) is not None and not displaced_handoff(task, stored, root)
+                    and same_attempt_witness(task.get("_execution_owner") or {}, stored.get("execution_owner") or {})
+                    and terminal_time_fact(stored)["source"] == "executor_terminal"):
+                return
+            ended = retained_end_events(agent.env, task, stored) or None
+            if before_start or not claim_early_exception_delivery(
+                    root, agent.env.drive_root, task, stored, event_queue, delivery_fields(text), quiet=quiet):
+                return ended
+        else:
+            ended = (retained_end_events(agent.env, task, stored)
+                     if exhausted or carrier_executor(task) in INLINE_EXECUTORS else None)
     except Exception:
         log.warning("Terminal of turn %s was not recorded", task_id, exc_info=True)
         return
-    ended = [{"type": "task_done", "task_id": task_id, "task_type": str(task.get("type") or ""),
-              "chat_id": int(task.get("chat_id") or 0), "_is_direct_chat": bool(task.get("_is_direct_chat")),
-              "status": str(stored.get("status") or ""), "reason_code": str(stored.get("reason_code") or ""),
-              "outcome_axes": stored.get("outcome_axes") or {}}] if exhausted else None
     if quiet:  # a wake's failure is the clock's and the supervisor's to report, never a chat final
         return ended
     try:  # the owner reads the failure once, keyed to the turn: the carrier's frame, the supervisor's send
