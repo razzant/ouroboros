@@ -26,6 +26,8 @@ export const TASK_CAUSE_PHRASES = {
     improvement_window_closed: "There was no room left for another pass, so the answer stands as it was.",
     capsule_spent: "The one allowed improvement pass was already used.",
     reviewer_fail_no_capsule: "A reviewer rejected the answer and suggested nothing to change.",
+    // #6073: the rejection itself, named when an `error` ending's record also names a technical cause.
+    review_rejected: "The reviewers rejected the result.",
     no_actionable_changes: "The re-review was not clean and suggested nothing to change.",
     identical_acceptance_refused: "Nothing had changed since the last review, so the recorded verdict stands.",
     review_skipped_deadline_reserve: "There was not enough time left to review the answer.",

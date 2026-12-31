@@ -470,6 +470,8 @@ function taskReasonView(evt, codes, { includeDetails = true, leftoverFiles = tru
         ? canonicalReview.acceptance_decision : record.review_status?.acceptance_decision;  // the legacy carrier is read only when the canonical axis is absent
     const outcome = taskOutcome(evt, record), severity = severityOf(outcome), stop = outcome === 'cancelled';
     const decisionCause = String(decision?.reason || '');
+    // The review axis's own verdict: the reviewers rejected the result (#6073). Twin: _completion_verdict's review_axis_failed.
+    const reviewAxisFailed = String(record.outcome_axes?.review?.status || record.review_status?.status || '').toLowerCase() === 'fail';
     const { objective, execution } = record.outcome_axes || {};
     const completion = record.task_completion ?? record.outcome_axes?.execution?.task_completion;
     const [storedReason, custody] = custodyDebtReason(record);
@@ -486,7 +488,10 @@ function taskReasonView(evt, codes, { includeDetails = true, leftoverFiles = tru
         && (decision.status !== 'accepted' || Object.hasOwn(TASK_CAUSE_PHRASES, decisionCause))
         && (['done', 'warn'].includes(severity) || explicitAuthorStop(decision)
             || ((FELL_SHORT.includes(outcome) || (stop && authorStop)) && decision.status !== 'accepted' && !custody
-                && ['', 'final_message'].includes(reason))) ? decisionCause : '';
+                // #6073: an `error` ending BY ITS REVIEW is a result checked and not accepted; its
+                // rejection speaks even when the record also names a technical cause beside it.
+                && ((outcome === 'error' && reviewAxisFailed) || ['', 'final_message'].includes(reason)))
+            ) ? decisionCause : '';
     const bypass = { budget_exhausted: 'acceptance_bypassed_budget_exhausted', round_limit: 'acceptance_bypassed_round_limit',
         finalization_grace: 'acceptance_bypassed_deadline', deadline_local: 'acceptance_bypassed_deadline',
         provider_unavailable: 'acceptance_bypassed_provider_unavailable', context_overflow: 'acceptance_bypassed_context_overflow',
@@ -564,7 +569,14 @@ function taskReasonView(evt, codes, { includeDetails = true, leftoverFiles = tru
         context.unshift(phrase('evolution_disabled_in_light_mode'));
     }
     const shownReviewCause = !includeDetails && reviewCause === 'previous_revision_accepted' ? '' : reviewCause;
-    const clauses = [clause, firstAttempt, ...context, ...warningClauses, phrase(finishCause(shownReviewCause, canonicalReview?.author_finish_over)),
+    const finishClause = phrase(finishCause(shownReviewCause, canonicalReview?.author_finish_over));
+    // #6073: since #6071 an `error` ending says only that this result was checked and not accepted. When the
+    // record also names a technical cause beside that rejection, the rejection is named FIRST and the technical
+    // cause after it: the review's own cause when its decision names one, the table's rejection phrase otherwise.
+    const rejectedByReview = outcome === 'error' && reviewAxisFailed && record.reason_code !== 'owner_requested_finalization';
+    const rejection = rejectedByReview && !['', 'final_message'].includes(reason)
+        ? (finishClause || taskReasonPhrase('review_rejected')) : '';
+    const clauses = [rejection, clause, firstAttempt, ...context, ...warningClauses, finishClause,
         ...FINISH_DELIVERY.filter((code) => warnings.includes(code)).map((code) => taskReasonPhrase(code)), rationale, remainderSlot, cleanupClause,
         ...acceptanceIncidentClauses(decision, reason, causePhraseLookup),
         ...terminalLimitations(record, reason, held, authorStop), custody ? taskReasonPhrase(custody) : '',

@@ -296,6 +296,55 @@ test('a hard failure keeps explaining itself by its execution reason', () => {
     assert.equal(taskReasonDetail(failed), 'Some delegated work was never reconciled.');
 });
 
+// #6073: a rejection beside a later technical cause names the rejection first. Since #6071 the `error`
+// ending (Failed) means only a result that was checked and not accepted; a rejection beside a technical
+// cause (the outage after the reviewers rejected the draft; the round limit nobody reviewed) must not
+// read as the old meaning. Mirrors tests/test_rejected_draft_reason.py.
+
+const REJECTED = (review, reason = 'provider_unavailable') => taskReasonDetail({
+    status: 'failed', reason_code: reason,
+    outcome_axes: { execution: { status: 'infra_failed', reason_code: reason },
+        objective: { status: 'fail', source: 'task_acceptance_review' }, review },
+});
+
+test('a rejected result beside a later outage names the rejection first', () => {
+    assert.equal(REJECTED({ status: 'fail' }), [TASK_CAUSE_PHRASES.review_rejected.replace(/\.$/, ''),
+        TASK_CAUSE_PHRASES.provider_unavailable].join(' · '));
+});
+
+test('the review\'s own cause speaks first when its decision names one', () => {
+    const line = REJECTED({ status: 'fail', acceptance_decision: {
+        status: 'finalized_unaccepted', reason: 'reviewer_fail_no_capsule' } }, 'round_limit');
+    assert.equal(line, [TASK_CAUSE_PHRASES.reviewer_fail_no_capsule.replace(/\.$/, ''),
+        TASK_CAUSE_PHRASES.round_limit].join(' · '));
+    assert.ok(!line.includes(TASK_CAUSE_PHRASES.review_rejected), 'the rejection phrase never doubles the cause');
+});
+
+test('a corrected answer at the round limit nobody reviewed names the rejection', () => {
+    assert.equal(REJECTED({ status: 'fail' }, 'round_limit'), [TASK_CAUSE_PHRASES.review_rejected.replace(/\.$/, ''),
+        TASK_CAUSE_PHRASES.round_limit].join(' · '));
+});
+
+test('a rejected result with no technical cause still says only the review', () => {
+    // The surviving positive path: with no technical cause beside it, the review's own cause is the whole line.
+    const line = taskReasonDetail({
+        status: 'failed', reason_code: 'final_message',
+        outcome_axes: { execution: { status: 'ok', reason_code: 'final_message' },
+            objective: { status: 'fail', source: 'task_acceptance_review' },
+            review: { status: 'fail', acceptance_decision: {
+                status: 'finalized_unaccepted', reason: 'reviewer_fail_no_capsule' } } },
+    });
+    assert.equal(line, TASK_CAUSE_PHRASES.reviewer_fail_no_capsule);
+});
+
+test('a degraded review beside a technical cause says no rejection', () => {
+    // Only the review axis's own verdict says rejection; a degraded review keeps the cause alone.
+    assert.equal(REJECTED({ status: 'degraded', acceptance_decision: {
+        status: 'finalized_unaccepted', reason: 'identical_acceptance_refused',
+        source: 'task_acceptance_review', enforcement: 'advisory' } }, 'empty_final_text'),
+    TASK_CAUSE_PHRASES.empty_final_text);
+});
+
 test('a stored rationale never reaches the row, however it is written', () => {
     // The rationale used to be flattened into the line; it is free reviewer
     // text up to 500 characters and belongs where the full copy lives.
