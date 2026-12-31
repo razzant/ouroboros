@@ -325,18 +325,32 @@ def _bind_inline_turn(meta, executor, reason, agent, out_q, realtime_turn, on_fa
     def body() -> None:
         from supervisor.worker_process import run_worker_task
 
+        ended_with_error = False
         try:
             _disclose(task, executor, reason)  # only a thread that actually started can record an execution
             run_worker_task(agent, dispatched, wid=wid, out_q=out_q, repo_dir=str(pool.REPO_DIR),
                             drive_root=str(pool.DRIVE_ROOT), on_failure=on_failure)
             slot.proc.exitcode = 0
         except Exception:
+            ended_with_error = True
             slot.proc.exitcode = 1
             log.warning("Inline executor %s for %s ended with an error", executor, task_id, exc_info=True)
         finally:
             registry.unregister(task_id)
             with _queue_lock:
-                if pool.WORKERS.get(wid) is slot:
+                if pool.WORKERS.get(wid) is not slot:
+                    pass  # somebody else already took the slot
+                elif ended_with_error and _error_exit_still_owns_its_row(pool, task_id, wid, slot):
+                    # #6846: an error exit before the completion frame leaves the admitted row in RUNNING.
+                    # A dead pseudo-slot with no row is never reaped, so the health pass sees nothing and the
+                    # turn waits forever. Retaining the MATCHED dead slot lets the health pass confirm this
+                    # worker's death and enqueue its recovery: the queue then settles this exact attempt ONCE
+                    # (saved bytes when the result store already holds a terminal, the crash policy otherwise)
+                    # -- never a second executor, never a retry of uncertain work, and never over a row another
+                    # path (the task_done drain, Stop, a park, a Presence settlement) already settled: each of
+                    # those released the row and this slot together, and the match below fails once any has.
+                    pass
+                else:
                     pool.WORKERS.pop(wid)
 
     slot.proc = InlineCarrier(body, name=f"{executor}-{task_id}", on_stop=lambda: arm_inline_stop(task_id))
@@ -364,6 +378,16 @@ def _bind_inline_turn(meta, executor, reason, agent, out_q, realtime_turn, on_fa
         raise InlineExecutorUnavailable(f"{executor} thread could not start: {exc}") from exc
     meta.pop("_inline_bind", None)  # bound and running: the reservation has done its work
     return slot
+
+
+def _error_exit_still_owns_its_row(pool: Any, task_id: str, wid: int, slot: Any) -> bool:
+    """Under Q: an error-exited inline carrier keeps its pseudo-slot only while its own admitted row still
+    matches it -- RUNNING still holds the row, the row names this carrier, and the slot is still busy with
+    this task. Every settlement path (the task_done drain, Stop's custody, a budget park, a Presence
+    settlement frame) releases the row and the slot together, so a carrier whose row is already settled --
+    or whose row now belongs to another carrier -- leaves its slot as before."""
+    meta = pool.RUNNING.get(task_id)
+    return isinstance(meta, dict) and meta.get("worker_id") == wid and slot.busy_task_id == task_id
 
 
 class InlineExecutorUnavailable(RuntimeError):
