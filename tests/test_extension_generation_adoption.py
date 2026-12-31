@@ -11,6 +11,13 @@ write-if-changed publication (the publish/adopt cycle terminates), one reload
 per DISTINCT published generation (a worker that structurally cannot converge
 degrades to the old behaviour instead of reloading before every task), and
 fail-closed on a registry it cannot read.
+
+The #6935 pins add the environment the probes read: the task-start probe runs
+before ``handle_task`` applies the task's settings, so a skill folder connected
+since the spawn is absent from the environment its reload saw. The generation
+must not stay remembered without converging — an observation point INSIDE the
+task gets exactly one bounded retry per such generation, and a genuinely broken
+extension keeps bounded reloads.
 """
 
 from __future__ import annotations
@@ -39,6 +46,7 @@ from tests._extension_dispatch_harness import batch as _batch
 from tests._extension_dispatch_harness import brief_place as _brief_place
 from tests._extension_dispatch_harness import settings_and_repo as _settings_and_repo
 from tests._extension_dispatch_harness import supervisor as _supervisor
+from tests._safety_fixtures import settings_install as settings_install  # noqa: F401  (fixture, requested by the #6935 pins)
 from tests._extension_loader_shared import _prepare_extension
 from tests._extension_loader_shared import (  # noqa: F401  (autouse fixture applies on import)
     _clear_loader_state,
@@ -124,6 +132,191 @@ def test_dispatching_an_unknown_extension_surface_adopts_before_answering(
     assert descriptor is not None, "the dispatch miss answered Unknown tool without probing"
     assert host_attested_unavailable is False
     assert descriptor.get("skill") == "genprobe"
+
+
+# ---------------------------------------------------------------------------
+# #6935: the environment the two points read — the task-start probe runs before
+# handle_task applies the task's settings, so a folder connected since the
+# spawn is absent from the environment its reload saw.
+# ---------------------------------------------------------------------------
+
+
+def test_the_first_task_after_connecting_a_folder_finds_its_tool_without_a_restart(
+        tmp_path, monkeypatch, settings_install):
+    """#6935 through the issue's own sequence: a worker with an empty registry and the previous
+    source list runs ``_adopt_published_extensions``, ``apply_task_start_settings``, then
+    ``_extension_dispatch_candidate`` — the probe's reload read the old environment (the folder is
+    not there), the generation stays remembered without converging, and the dispatch inside the
+    task reads the applied environment and spends its one bounded retry: the first task finds the
+    tool without a restart, and the next lookup serves it from the registry."""
+    import json
+
+    from supervisor import worker_process
+    from ouroboros import config, subagent_runtime
+    from ouroboros.tools.extension_dispatch import _extension_dispatch_candidate
+
+    _as_server()
+    _loaded, repo_root, drive_root = _prepare_extension(
+        tmp_path, "sampleprobe", _PROBE_PLUGIN, permissions=["tool"])
+    assert extension_loader.reload_all(drive_root, lambda: {}, repo_path=str(repo_root)) == {"sampleprobe": None}
+    published = publish_extension_generation(drive_root)
+    assert published
+    surface = extension_loader.extension_surface_name("sampleprobe", "echo")
+
+    # The owner connected the folder in the settings document; the worker still holds the previous source list.
+    settings_install.write_text(json.dumps({"OUROBOROS_SKILLS_REPO_PATH": str(repo_root)}), encoding="utf-8")
+    clean_extension_runtime_state()
+    _as_worker()
+    monkeypatch.setenv("OUROBOROS_SKILLS_REPO_PATH", str(tmp_path / "previous-list"))
+    reloads: list[str] = []
+    real_reload = extension_loader.reload_all
+    monkeypatch.setattr(extension_loader, "reload_all",
+                        lambda *a, **kw: (reloads.append("reload"), real_reload(*a, **kw))[1])
+
+    # The task-start probe reads the old environment: the folder is not there to load.
+    worker_process._adopt_published_extensions(str(drive_root))
+    assert extension_loader.get_tool(surface) is None, "premise: the probe could not see the new folder"
+    assert reloads == ["reload"], "premise: the probe spent its one reload"
+
+    # ``handle_task`` applies the task-start settings: the folder is present in the environment now.
+    subagent_runtime.apply_task_start_settings()
+    assert config.get_skills_repo_path() == str(repo_root), "the settings load did not bring the folder in"
+
+    ctx = types.SimpleNamespace(
+        task_metadata={}, budget_drive_root=str(drive_root), drive_root=str(drive_root))
+    descriptor, host_attested_unavailable = _extension_dispatch_candidate(ctx, surface)
+    assert descriptor is not None and host_attested_unavailable is False, (
+        "the first task after enabling the extension missed its tool")
+    assert descriptor.get("skill") == "sampleprobe"
+    assert reloads == ["reload", "reload"], "the dispatch retry did not converge the remembered generation"
+    # The next lookup on the same worker state serves the tool from the registry, without another reload.
+    again, unavailable = _extension_dispatch_candidate(ctx, surface)
+    assert again is not None and again.get("name") == surface and unavailable is False
+    assert reloads == ["reload", "reload"]
+
+
+def test_a_folder_known_before_the_first_adoption_serves_both_lookups(tmp_path, monkeypatch, settings_install):
+    """The control #6935 names: with the folder already in the environment, the task-start probe's
+    reload converges and both lookups serve the tool — the bounded retry is never needed."""
+    import json
+
+    from supervisor import worker_process
+    from ouroboros import subagent_runtime
+    from ouroboros.tools.extension_dispatch import _extension_dispatch_candidate
+
+    _as_server()
+    _loaded, repo_root, drive_root = _prepare_extension(
+        tmp_path, "sampleprobe", _PROBE_PLUGIN, permissions=["tool"])
+    assert extension_loader.reload_all(drive_root, lambda: {}, repo_path=str(repo_root)) == {"sampleprobe": None}
+    publish_extension_generation(drive_root)
+    surface = extension_loader.extension_surface_name("sampleprobe", "echo")
+
+    settings_install.write_text(
+        json.dumps({"OUROBOROS_SKILLS_REPO_PATH": str(repo_root)}), encoding="utf-8")
+    clean_extension_runtime_state()
+    _as_worker()
+    reloads: list[str] = []
+    real_reload = extension_loader.reload_all
+    monkeypatch.setattr(extension_loader, "reload_all",
+                        lambda *a, **kw: (reloads.append("reload"), real_reload(*a, **kw))[1])
+
+    # The settings load precedes the first adoption: the folder is known when the probe reloads.
+    subagent_runtime.apply_task_start_settings()
+    worker_process._adopt_published_extensions(str(drive_root))
+    assert extension_loader.get_tool(surface) is not None, "the folder was known before the adoption"
+    assert reloads == ["reload"]
+
+    ctx = types.SimpleNamespace(
+        task_metadata={}, budget_drive_root=str(drive_root), drive_root=str(drive_root))
+    for _ in range(2):
+        descriptor, unavailable = _extension_dispatch_candidate(ctx, surface)
+        assert descriptor is not None and unavailable is False
+    assert reloads == ["reload"], "an in-sync lookup reloaded"
+
+
+def test_a_broken_extension_keeps_bounded_reloads_across_the_probe_and_the_retry(tmp_path, monkeypatch):
+    """#6935's bound: the task-start probe spends its one reload on a generation the worker cannot
+    converge, the in-task retry spends its one reload too — and a genuinely broken extension costs
+    no further reload however often the dispatch misses or the worker probes."""
+    from ouroboros.tools.extension_dispatch import _extension_dispatch_candidate
+
+    _as_worker()
+    _loaded, repo_root, drive_root = _prepare_extension(
+        tmp_path, "brokenprobe", _BROKEN_PLUGIN, permissions=["tool"])
+    atomic_write_json(extension_generation_path(drive_root), {
+        "schema_version": 1, "generation": "b" * 32, "published_at": "2026-01-01T00:00:00Z",
+    })
+    calls: list[str] = []
+    real_reload = extension_loader.reload_all
+    monkeypatch.setattr(extension_loader, "reload_all",
+                        lambda *a, **kw: (calls.append("reload"), real_reload(*a, **kw))[1])
+    surface = extension_loader.extension_surface_name("brokenprobe", "echo")
+    ctx = types.SimpleNamespace(
+        task_metadata={}, budget_drive_root=str(drive_root), drive_root=str(drive_root))
+
+    first = adopt_published_extension_generation(drive_root, lambda: {}, repo_path=str(repo_root))
+    assert first["action"] == "reloaded" and first["converged"] is False, first
+    assert calls == ["reload"]
+
+    # The in-task retry: one more reload, which the broken extension cannot converge either.
+    descriptor, unavailable = _extension_dispatch_candidate(ctx, surface)
+    assert descriptor is None and unavailable is False
+    assert calls == ["reload", "reload"]
+
+    # Bounded: further misses and further probes cost no further reload for this generation.
+    for _ in range(2):
+        descriptor, unavailable = _extension_dispatch_candidate(ctx, surface)
+        assert descriptor is None and unavailable is False
+    again = adopt_published_extension_generation(drive_root, lambda: {}, repo_path=str(repo_root))
+    assert again["action"] == "already_adopted", again
+    assert calls == ["reload", "reload"]
+
+
+def test_a_raising_in_task_retry_is_spent_so_a_broken_reload_cannot_loop(tmp_path, monkeypatch):
+    """#6935 review bound: the in-task retry's reload RAISES. The retry is spent even so, so the
+    raising reload cannot loop: a second in-task observation for the same generation stays
+    ``already_adopted`` and silent instead of reloading again. The task-start probe's raising
+    reload spends nothing, so a later in-task retry still gets its one attempt (the probe pin
+    above covers the non-raising shape)."""
+    from ouroboros.tools.extension_dispatch import _extension_dispatch_candidate
+
+    _as_worker()
+    _loaded, repo_root, drive_root = _prepare_extension(
+        tmp_path, "brokenprobe", _BROKEN_PLUGIN, permissions=["tool"])
+    atomic_write_json(extension_generation_path(drive_root), {
+        "schema_version": 1, "generation": "c" * 32, "published_at": "2026-01-01T00:00:00Z",
+    })
+    calls: list[str] = []
+    real_reload = extension_loader.reload_all
+
+    def reload_that_raises_once_the_probe_was_spent(*args, **kwargs):
+        calls.append("reload")
+        if len(calls) == 1:  # the task-start probe's reload: it runs and cannot converge
+            return real_reload(*args, **kwargs)
+        raise OSError("registry unreadable mid-reload")
+
+    monkeypatch.setattr(extension_loader, "reload_all", reload_that_raises_once_the_probe_was_spent)
+    surface = extension_loader.extension_surface_name("brokenprobe", "echo")
+    ctx = types.SimpleNamespace(
+        task_metadata={}, budget_drive_root=str(drive_root), drive_root=str(drive_root))
+
+    first = adopt_published_extension_generation(drive_root, lambda: {}, repo_path=str(repo_root))
+    assert first["action"] == "reloaded" and first["converged"] is False, first
+    assert calls == ["reload"]
+
+    # The in-task retry spends its one attempt even though its reload raises.
+    descriptor, unavailable = _extension_dispatch_candidate(ctx, surface)
+    assert descriptor is None and unavailable is False
+    assert calls == ["reload", "reload"]
+
+    # Bounded for the raising shape too: further in-task observations do NOT reload again, and a
+    # later task-start probe stays already_adopted.
+    for _ in range(2):
+        descriptor, unavailable = _extension_dispatch_candidate(ctx, surface)
+        assert descriptor is None and unavailable is False
+    again = adopt_published_extension_generation(drive_root, lambda: {}, repo_path=str(repo_root))
+    assert again["action"] == "already_adopted", again
+    assert calls == ["reload", "reload"]
 
 
 def test_a_skill_name_loads_what_a_late_enable_published_and_nothing_once_disabled(tmp_path, monkeypatch):
