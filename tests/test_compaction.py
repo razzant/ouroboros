@@ -108,6 +108,35 @@ def test_a_request_without_a_note_is_refused_before_any_checkpoint(monkeypatch, 
     assert applied.status == "applied" and len(folded) == 1 and messages == before
 
 
+def test_a_blank_note_is_refused_whenever_the_fold_removes_something(monkeypatch, tmp_path):
+    """#6668: the note refusal covers a blank one too whenever the fold takes work: what keep_last_n and
+    keep_unit_ids select (``keep_unit_ids``) folding the unit is refused before any checkpoint, as is a
+    whitespace-only note, and the same fold with the mind's note is materialized; a selection that removes
+    nothing leaves a blank note a no-op."""
+    messages = _large_unit("blank-note")
+    before = copy.deepcopy(messages)
+    monkeypatch.setattr(cc, "_persist_reclaim_checkpoint",
+                        lambda *_a, **_k: pytest.fail("a refused request must not checkpoint"))
+
+    for blank in ("", "   ", "\t\n"):
+        rebuilt, receipt = _fold(messages, _authored(messages, note=blank), tmp_path)
+        assert rebuilt is messages and messages == before
+        assert receipt.status == "authored_note_required"
+        assert receipt.before_transcript_sha256 == receipt.after_transcript_sha256
+
+    two = [*_large_unit("kept"), *_large_unit("folded")]
+    kept_id = cc.context_units(two)[0].unit_id
+    rebuilt, receipt = _fold(two, _authored(two, note="", keep=(kept_id,)), tmp_path)
+    assert rebuilt is two and receipt.status == "authored_note_required"
+
+    monkeypatch.setattr(cc, "_persist_reclaim_checkpoint",
+                        lambda *_a, **_k: {"path": "calls/checkpoint.json", "sha256": "c" * 64})
+    folded, applied = _fold(messages, _authored(messages), tmp_path)
+    assert applied.status == "applied" and len(folded) == 1 and messages == before
+    kept, no_fold = _fold(messages, _authored(messages, note="", keep=None), tmp_path)
+    assert kept is messages and no_fold.status == "no_op"
+
+
 def test_an_authored_fold_checkpoints_the_exact_source_before_its_capsule(monkeypatch, tmp_path):
     """The note is the host's input row (``user``, one block, the mind's authorship and write time under its own label),
     never a turn of the mind's (ARCHITECTURE §10 invariant 33); the rows before it stand byte for byte."""
