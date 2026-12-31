@@ -745,11 +745,14 @@ def _attach_detached_head_locked(branch: str, head: str) -> Tuple[bool, str]:
     timeout = get_rescue_git_timeout_sec()
     proc, reader, stop_required = None, None, False
     try:
+        repo_dir = str(current_repo_dir())
         with tracked_start() as publish:
-            proc = publish(contained_popen(subprocess.Popen,
-                [selected_git(), "update-ref", "--no-deref", "--stdin"], cwd=str(current_repo_dir()),
+            proc = contained_popen(subprocess.Popen,
+                [selected_git(), "update-ref", "--no-deref", "--stdin"], cwd=repo_dir,
                 env=host_git_env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT, **subprocess_new_group_kwargs()))
+                stderr=subprocess.STDOUT, **subprocess_new_group_kwargs())
+            proc._ouroboros_git_cwd = repo_dir  # the folder this Git writer runs in, for a sibling's lock sweep (#5879)
+            publish(proc)
         # Bytes avoid CRLF translation in Git's line protocol on Windows.
         proc.stdin.write((f"start\ncreate refs/heads/{branch} {head}\n"
                           f"symref-update HEAD refs/heads/{branch} oid {head}\nprepare\n").encode("utf-8"))

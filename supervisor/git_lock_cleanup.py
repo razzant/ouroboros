@@ -19,7 +19,9 @@ locks whose staying is permanent harm:
   are not among the swept kinds at all.
 * A lock that appeared while the command ran belongs to the command the app just ended: it goes
   only after the whole process tree is measured gone, and never while another live tracked Git
-  command runs in the same store — the app cannot say which locks are that one's.
+  command could hold a lock in the same store: a sibling the app tagged with the folder it runs
+  in is matched on its resolved stores, and one no path tagged is read from its own argv, since
+  the store it runs in cannot then be proven different.
 
 What stays undistinguishable: a Git process outside the app's tracking taking a lock in the same
 store while the ended command runs. Removing such a lock fails that process's own next write step
@@ -78,6 +80,8 @@ def _named_store(cmd: List[str], cwd: pathlib.Path, env: Optional[Dict[str, str]
     for position, arg in enumerate(cmd):
         if not isinstance(arg, str):
             continue
+        if arg == "--":
+            break  # past the separator every word is a pathspec: a literal ``--git-dir=...`` there names no store
         if arg.startswith(_GIT_DIR_FLAG + "="):
             named = arg[len(_GIT_DIR_FLAG) + 1 :]
         elif arg == _GIT_DIR_FLAG and position + 1 < len(cmd) and isinstance(cmd[position + 1], str):
@@ -164,13 +168,13 @@ def remove_ended(
     """Take away the locks the ended command left: every one that did not already stand when the
     command started (``before``) and still stands now that its whole tree is measured gone. A lock
     in ``before`` is never touched — a live writer's finishes its own write — and nothing goes while
-    another live tracked Git command runs where this one ran: the app cannot say which of its locks
-    are the ended command's. Returns what was removed."""
+    another live tracked Git command could hold a lock in the same store: the app cannot say which
+    of its locks are the ended command's. Returns what was removed."""
     try:
         stores = _stores(cmd, pathlib.Path(cwd), env)
     except OSError:
         return []
-    if not stores or _another_live_git(stores, cwd, exclude=exclude):
+    if not stores or _another_live_git(stores, exclude=exclude):
         return []
     removed: List[pathlib.Path] = []
     for store in stores:
@@ -188,10 +192,16 @@ def remove_ended(
     return removed
 
 
-def _another_live_git(stores: List[pathlib.Path], cwd: Any, *, exclude: Any) -> bool:
-    """Whether another live tracked Git command runs where this one ran. The app's own Git children
-    name the folder they run in (``_ouroboros_git_cwd``, set by the tracked runner); one that still
-    runs may still hold a lock in the same store, and the app cannot say which."""
+def _another_live_git(stores: List[pathlib.Path], *, exclude: Any) -> bool:
+    """Whether another live tracked Git command could hold a lock in one of ``stores``.
+
+    A child the app tagged with the folder its Git command runs in (``_ouroboros_git_cwd``, set by
+    the tracked Git runner and the detached-HEAD writer) is matched on its resolved store set — a
+    linked worktree shares the store its ``commondir`` names even though its folder differs. A
+    child no path tagged is read from its own argv instead: a command that could be a Git
+    invocation blocks, because the store it runs in cannot be proven different from the ended
+    command's. Both readings err the same way — skipping leaves a lock behind, never removes one
+    a live holder keeps."""
     from ouroboros.tools import shell_process
 
     def key(path: Any) -> Optional[str]:
@@ -200,7 +210,7 @@ def _another_live_git(stores: List[pathlib.Path], cwd: Any, *, exclude: Any) -> 
         except (OSError, ValueError):
             return None
 
-    places = {place for place in map(key, [cwd, *stores, *(store.parent for store in stores)]) if place}
+    ours = {place for place in map(key, stores) if place}
     handles: List[Any] = []
     while True:  # the registry is published without a lock; a racing add or discard may interrupt the copy
         try:
@@ -211,12 +221,45 @@ def _another_live_git(stores: List[pathlib.Path], cwd: Any, *, exclude: Any) -> 
     for handle in handles:
         if handle is exclude:
             continue
-        named = getattr(handle, "_ouroboros_git_cwd", None)
-        if named is None:
-            continue
         try:
-            if handle.poll() is None and key(named) in places:
-                return True
+            if handle.poll() is not None:
+                continue
         except Exception:
             continue
+        named = getattr(handle, "_ouroboros_git_cwd", None)
+        if named is None:
+            if _could_be_git(handle):
+                return True
+            continue
+        try:
+            theirs = _stores(list(getattr(handle, "args", None) or []), pathlib.Path(named), None)
+        except Exception:
+            return True  # the sibling's store cannot be read: conservative
+        if not theirs:
+            return True  # a tagged sibling is the app's own Git command in that folder; a store that
+            # no longer resolves means the folder moved under it — conservative
+        if any(place in ours for place in map(key, theirs)):
+            return True
     return False
+
+
+def _could_be_git(handle: Any) -> bool:
+    """Whether a tracked handle's command could be a Git invocation: its own argv — a list, or the
+    one string a shell was started with — word by word, a shell payload splitting on its own
+    spacing. A handle whose shape says nothing about its command counts too. The false alarm's
+    direction is skipping the sweep, which leaves a lock behind, never removing one a live holder
+    keeps."""
+    args = getattr(handle, "args", None)
+    if args is None:
+        return True
+    words: List[str] = []
+    for token in args if isinstance(args, (list, tuple)) else [args]:
+        words.extend(str(token).split())
+    return any(_is_git_word(word) for word in words)
+
+
+def _is_git_word(word: str) -> bool:
+    """Whether one argv word is the Git executable itself, by its name however it is written: a
+    path to it, a bare ``git`` on the PATH, ``git.exe`` on Windows."""
+    name = pathlib.PurePath(word.strip("'\"").replace("\\", "/")).name.lower()
+    return name in ("git", "git.exe")

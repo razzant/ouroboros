@@ -108,6 +108,14 @@ class _LiveSibling:  # a tracked Git handle that still runs: hashable, as the re
         return None
 
 
+class _UntaggedHandle:  # a tracked child no Git path tagged: its argv is all the guard has to read
+    def __init__(self, args) -> None:
+        self.args = args
+
+    def poll(self):
+        return None
+
+
 def test_a_live_sibling_in_the_same_store_keeps_the_locks(repo):
     """A lock the ended command ran past belongs to it only while no other Git command the app
     tracks runs in the same store: the app cannot say which locks are that one's, so none go."""
@@ -181,3 +189,120 @@ def test_a_store_outside_any_repository_has_nothing_to_sweep(tmp_path):
 
     assert git_lock_cleanup.snapshot(["git", "status"], plain) is None
     assert git_lock_cleanup.remove_ended(["git", "status"], plain, None, frozenset()) == []
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["git", "fetch", "origin"],  # the bare git on the PATH, as a tracked runner spawns it
+        ["C:/Program Files/Git/cmd/git.exe", "status"],  # a full path to the Git executable
+        "git status",  # a command started as one shell string
+        ["bash", "-lc", "git pull --rebase"],  # a shell wrapper whose payload carries its own spacing
+    ],
+)
+def test_an_untagged_live_git_sibling_keeps_the_locks(repo, args):
+    """A tracked Git child no path tagged — a shell tool's git, an update smoke, a preflight
+    worktree add: the guard reads its argv instead, and a command that could be Git blocks the
+    sweep, because the store it runs in cannot be proven different from the ended command's."""
+    from ouroboros.tools import shell_process
+
+    held = repo / ".git" / "refs" / "heads" / "feature.lock"  # the sibling's, taken while the ended command ran
+    before = git_lock_cleanup.snapshot(["git", "fetch"], repo)
+    assert held not in before
+    held.write_text("the sibling's, mid-write\n")
+
+    sibling = _UntaggedHandle(args)
+    shell_process._active_subprocesses.add(sibling)
+    try:
+        assert git_lock_cleanup.remove_ended(["git", "fetch"], repo, None, before) == []
+        assert held.exists()
+    finally:
+        shell_process._active_subprocesses.discard(sibling)
+
+    # The sibling is gone: the same lock is the ended command's to take away.
+    assert git_lock_cleanup.remove_ended(["git", "fetch"], repo, None, before) == [held]
+    assert not held.exists()
+
+
+def test_a_live_non_git_command_does_not_block_the_sweep(repo):
+    """The guard is Git-specific, not "any live child": an unrelated tracked command (a dev
+    server, a smoke's python) must not keep the sweep from running in the common single-command
+    case."""
+    from ouroboros.tools import shell_process
+
+    held = repo / ".git" / "refs" / "heads" / "feature.lock"
+    before = git_lock_cleanup.snapshot(["git", "fetch"], repo)
+    held.write_text("the ended command's, mid-write\n")
+
+    sibling = _UntaggedHandle([sys.executable, "-m", "http.server"])
+    shell_process._active_subprocesses.add(sibling)
+    try:
+        assert git_lock_cleanup.remove_ended(["git", "fetch"], repo, None, before) == [held]
+    finally:
+        shell_process._active_subprocesses.discard(sibling)
+
+
+def test_a_pathspec_past_the_separator_names_no_store(repo, tmp_path):
+    """``git status -- --git-dir=<elsewhere>``: past ``--`` every word is a pathspec — a literal
+    ``--git-dir=...`` there is a file's name, not an option, and must not redirect the sweep to
+    another store."""
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "refs" / "heads").mkdir(parents=True)
+    stray = elsewhere / "refs" / "heads" / "stray.lock"
+    stray.write_text("not this command's\n")
+    standing = repo / ".git" / "refs" / "heads" / "standing.lock"
+    standing.write_text("stood before the command\n")
+    cmd = ["git", "status", "--", f"--git-dir={elsewhere}"]
+
+    assert git_lock_cleanup._named_store(cmd, repo, None) is None  # the separator stops the scan
+    assert git_lock_cleanup._named_store(["git", "--git-dir", str(elsewhere), "status"], repo, None) == elsewhere
+    before = git_lock_cleanup.snapshot(cmd, repo)
+    assert standing in before  # the repo's own store was resolved, not the pathspec's
+    fresh = repo / ".git" / "refs" / "heads" / "fresh.lock"
+    fresh.write_text("the ended command's\n")
+
+    assert git_lock_cleanup.remove_ended(cmd, repo, None, before) == [fresh]
+    assert stray.exists()
+
+
+def test_a_linked_worktree_sibling_shares_the_store_and_blocks(repo, tmp_path):
+    """A sibling running in another linked worktree: its folder differs from the ended command's,
+    but the refs live in one store — the resolved store sets meet, and the sweep waits."""
+    from ouroboros.tools import shell_process
+
+    work = tmp_path / "work"
+    _git(repo, "worktree", "add", "-q", "--detach", str(work))
+    held = repo / ".git" / "refs" / "heads" / "shared.lock"
+    before = git_lock_cleanup.snapshot(["git", "fetch"], repo)
+    assert held not in before
+    held.write_text("the worktree sibling's, mid-write\n")
+
+    sibling = _LiveSibling(str(work))
+    shell_process._active_subprocesses.add(sibling)
+    try:
+        assert git_lock_cleanup.remove_ended(["git", "fetch"], repo, None, before) == []
+        assert held.exists()
+    finally:
+        shell_process._active_subprocesses.discard(sibling)
+
+    assert git_lock_cleanup.remove_ended(["git", "fetch"], repo, None, before) == [held]
+
+
+def test_a_sibling_in_another_repository_does_not_block_the_sweep(repo, tmp_path):
+    """The store-set matching is precise, not "any sibling anywhere": a live Git command the app
+    tracks in a different store leaves this ended command's sweep free to run."""
+    from ouroboros.tools import shell_process
+
+    other = tmp_path / "other"
+    other.mkdir()
+    _git(other, "init", "-q", "-b", "main")
+    held = repo / ".git" / "refs" / "heads" / "feature.lock"
+    before = git_lock_cleanup.snapshot(["git", "fetch"], repo)
+    held.write_text("the ended command's, mid-write\n")
+
+    sibling = _LiveSibling(str(other))
+    shell_process._active_subprocesses.add(sibling)
+    try:
+        assert git_lock_cleanup.remove_ended(["git", "fetch"], repo, None, before) == [held]
+    finally:
+        shell_process._active_subprocesses.discard(sibling)
