@@ -959,15 +959,25 @@ def test_a_start_looks_for_the_ending_an_updates_stop_did_not_see(tmp_path, monk
 
             gap.setattr(headless, "load_task_result", locked)
         elif case == "drive identity":
-            gap.setattr("ouroboros.terminal_time.same_drive", lambda *_a: None)
+            from ouroboros.terminal_time import same_drive
+
+            def missing_identity(recorded, root):
+                if (recorded, root) != (str(drive), drive):
+                    return same_drive(recorded, root)
+                failures.append(queue._queue_lock._is_owned())
+                return None
+
+            gap.setattr("ouroboros.terminal_time.same_drive", missing_identity)
         report = server_maintenance._run_startup_task_recovery(
             tmp_path, tmp_path, skip_live_data=False, prior_worker_pids={})
         if case == "read at the start":
             assert report["recovered"] == [tid] * ended and not report["errors"], report
         else:
             assert tid in report["unresolved"], report
+            if case == "drive identity":
+                assert failures == [False]
             _retry_splits(queue)
-            if case in ("a busy publisher", "locked read"):
+            if case in ("a busy publisher", "locked read", "drive identity"):
                 assert failures == [False, False]
             with monkeypatch.context() as tick:
                 tick.setattr("supervisor.ended_work_helpers.recover_split_ending",
