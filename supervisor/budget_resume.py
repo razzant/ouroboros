@@ -392,9 +392,18 @@ def panic_resume_refusal(q, task, expected, selected_by):
     """A group press can select this occurrence, not the fence or pause underneath it."""
     from ouroboros.control_actor import accepted_unknown, owner_door_bound, panic_release_bound
     from ouroboros.installation_stop import installation_panic
-    from ouroboros.work_stop import hold_fact, panic_hold_id, record_policy
+    from ouroboros.work_stop import panic_hold_id, provisional_warm_hold, record_policy
+    from supervisor.exact_resume_publication import recover_unpublished_hold
     from supervisor.restart_retention import panic_recorded
 
+    if provisional_warm_hold(task):
+        if panic_recorded(q.DRIVE_ROOT):
+            return {"ok": False, "error": "installation_panic_pending"}
+        changed = recover_unpublished_hold(task, None, pathlib.Path(payer_root(task, q.DRIVE_ROOT)))
+        if changed is None:
+            return {"ok": False, "error": "selection_authority_unavailable"}
+        if changed and not expected and owner_door_bound():
+            return {"ok": False, "error": "selection_authority_changed"}
     if not expected and record_policy(hold_fact(task))["cause"] != "panic":
         return None
     if selected_by or not (owner_door_bound() or panic_release_bound()):
@@ -1145,7 +1154,7 @@ def _grant_exact_resume(task: Dict[str, Any], pause: Dict[str, Any], *, selected
         **checkpoint, "grant_id": grant["grant_id"], "granted_at": grant["granted_at"],
         "grant_generation": generation, "pause_id": pause_id, "pause_generation": pause_generation,
         "paused_duration_sec": grant["paused_duration_sec"],
-        "pause": {key: value for key, value in prior_pause.items() if key != "refusal"},
+        "pause": {key: value for key, value in prior_pause.items() if key not in {"refusal", "provisional_hold_id"}},
         "external_runs": external,
         # A sleep, and an explicitly bounded task's every exact Resume, stays excluded until
         # the worker consumes the grant: a capacity-delayed start is still that Pause (#939,

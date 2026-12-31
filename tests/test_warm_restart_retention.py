@@ -227,9 +227,16 @@ def test_failed_warm_revocation_keeps_the_stop_beside_the_refusal_after_boot(tmp
     assert saved["_budget_pause_resume"]["by"]["actor"] == ("owner" if press else "ouroboros")
 
 
-@pytest.mark.parametrize("failed_read", ["none", "before_revocation", "after_revocation"])
+@pytest.mark.parametrize(("first_stop", "failed_read"), [
+    ("saved_sleep_recovery", "none"), ("saved_sleep_recovery", "before_revocation"),
+    ("saved_sleep_recovery", "after_revocation"), ("owner_restart_hold", "before_revocation"),
+    ("owner_restart_hold", "after_revocation"), ("owner_restart_hold", "another_boot"),
+    ("owner_restart_hold", "new_panic"), ("panic_hold", "before_revocation"),
+    ("panic_hold", "after_revocation"), ("panic_hold", "another_boot"), ("panic_hold", "new_panic"),
+    ("panic_hold", "owner_first"), ("owner_restart_hold", "unnamed_press"),
+])
 def test_a_later_warm_grant_owns_its_stop_if_the_saved_queue_still_names_the_first(
-        tmp_path, monkeypatch, failed_read):
+        tmp_path, monkeypatch, first_stop, failed_read):
     """An unreadable stop input holds the sleep as Panic. Its later absence lets the owner press Resume.
     If the queue still cannot save, the next boot sees the first handoff beside that second grant."""
     from ouroboros import installation_stop
@@ -240,9 +247,12 @@ def test_a_later_warm_grant_owns_its_stop_if_the_saved_queue_still_names_the_fir
     monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 5.0)
     _, _, _, task = _park(tmp_path, workers, "sleep")
     tid = task["id"]
-    assert restart_retention.park_saved_running_rows(workers.RUNNING, workers.PENDING, (), tmp_path) == [tid]
-    first = queue.resume_budget_paused_task(tid)
-    assert first["ok"] and first["released_hold"] == "saved_sleep_recovery"
+    assert restart_retention.park_saved_running_rows(
+        workers.RUNNING, workers.PENDING, (), tmp_path, sleep_hold_reason=first_stop) == [tid]
+    first_press = panic_hold_id(workers.PENDING[0])
+    with owner_door("api_task_resume"):
+        first = queue.resume_budget_paused_task(tid)
+    assert first["ok"] and first["released_hold"] == first_stop
     pause_id = workers.PENDING[0]["_budget_pause_resume"]["pause_id"]
 
     def unreadable(*_args):
@@ -262,7 +272,7 @@ def test_a_later_warm_grant_owns_its_stop_if_the_saved_queue_still_names_the_fir
         assert queue.restore_pending_from_snapshot(waiting=lambda code, _: code == "read") == 1
     [held] = workers.PENDING
     press = panic_hold_id(held)
-    assert press and not installation_stop.installation_panic(tmp_path)
+    assert press not in {"", first_press} and not installation_stop.installation_panic(tmp_path)
     with monkeypatch.context() as failure, owner_door("api_task_resume"):
         failure.setattr(queue, "publish_queue_snapshot", interrupt)
         with pytest.raises(Interrupted):
@@ -284,11 +294,36 @@ def test_a_later_warm_grant_owns_its_stop_if_the_saved_queue_still_names_the_fir
     [restored] = workers.PENDING
     if failed_read == "none":
         assert panic_hold_id(restored) == press
-    with mind_control("other", "resume"):
-        assert queue.resume_budget_paused_task(tid)["error"] == "panic_requires_owner_resume"
-    assert panic_hold_id(restored) == press and "_budget_pause_resume" not in restored
+    stale = {first_press} - {""}
+    if failed_read in {"another_boot", "new_panic"}:
+        if failed_read == "new_panic":
+            from tests._work_stop_helpers import live_panic
+
+            with monkeypatch.context() as live:
+                live_panic(tmp_path, live)
+                door = restart_retention.saved_sleep_hold_reason(tmp_path)
+                assert restart_retention.retained_pending(restored, sleep_hold_reason=door)
+            stale.add(press)
+            press = panic_hold_id(restored)
+            assert press and press not in stale
+        assert queue.persist_queue_snapshot(reason="saved_withdrawal")
+        workers.PENDING.clear()
+        assert queue.restore_pending_from_snapshot() == 1
+        [restored] = workers.PENDING
+    if failed_read == "unnamed_press":
+        with owner_door("api_task_resume"):
+            assert queue.resume_budget_paused_task(tid)["error"] == "selection_authority_changed"
+    elif failed_read != "owner_first":
+        with mind_control("other", "resume"):
+            answer = queue.resume_budget_paused_task(tid)
+            assert answer.get("error") == "panic_requires_owner_resume", answer
     with owner_door("api_task_resume"):
+        for old in sorted(stale):
+            refused = queue.resume_budget_paused_task(tid, expected_panic_hold_id=old)
+            assert refused.get("error") == "panic_selection_changed", refused
+        assert panic_hold_id(restored) == press and restored.get("_budget_pause_resume") is None
         assert queue.resume_budget_paused_task(tid, expected_panic_hold_id=press)["ok"]
+    assert "provisional_hold_id" not in restored["_budget_pause_resume"]["pause"]
 
 
 def test_panic_at_update_abort_holds_an_already_retained_sleep(tmp_path, monkeypatch):

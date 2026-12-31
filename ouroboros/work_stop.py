@@ -796,12 +796,22 @@ def release_refusal(stop: dict | None, actor: dict | None) -> dict | None:
     return release_refusal(stop["member_stop"], actor) if stop.get("member_stop") else None
 
 
+def provisional_warm_hold(task: dict | None) -> bool:
+    """Only the stop recovered from a handoff while the grant of this warm sleep was unreadable."""
+    pause = (task or {}).get("_budget_pause")
+    return bool(isinstance(pause, dict) and (identity := pause.get("provisional_hold_id"))
+                and saved_warm_sleep(pause) and (hold := hold_fact(task))
+                and identity == _stop_identity(task, hold, None))
+
+
 def door_can_replace(task: dict, reason: str) -> bool:
     """Panic and owner Restart hold automatically returning technical pauses and sleeps.
     Existing holds follow their door policy. Exact money and owner pauses keep their own rule.
     """
     prior = hold_fact(task)
     if prior:
+        if reason_policy(reason)["cause"] == "panic" and provisional_warm_hold(task):
+            return True  # a new Panic or the one proved by the saved grant outranks a provisional rollback
         return bool(record_policy(prior).get("door_replaceable")
                     and reason_policy(reason).get("replaces_door", True))
     if reason in {"owner_restart_hold", "panic_hold"} and (pause_marker(task) or {}).get("reason") == "authority":
@@ -878,7 +888,7 @@ def refuse_continuation(task: dict, record: dict) -> dict:
     return refusal
 
 
-def declare_stop(task: dict, record: dict) -> dict:
+def declare_stop(task: dict, record: dict, *, provisional: bool = False) -> dict:
     """Write a decision or a point refusal; only the door matrix replaces a stop.
 
     Explicit Pause releases its authorized prior decision under the queue lock.
@@ -902,6 +912,10 @@ def declare_stop(task: dict, record: dict) -> dict:
     elif isinstance(recovery, dict) and INTERRUPTED_SELECTION in recovery:
         task["_working_recovery"] = {key: value for key, value in recovery.items() if key != INTERRUPTED_SELECTION}
     task["_budget_pause_hold"] = record
+    if provisional:
+        task["_budget_pause"]["provisional_hold_id"] = _stop_identity(task, record, None)
+    elif isinstance(pause := task.get("_budget_pause"), dict) and "provisional_hold_id" in pause:
+        task["_budget_pause"] = {k: v for k, v in pause.items() if k != "provisional_hold_id"}
     return record
 
 
