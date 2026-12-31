@@ -359,8 +359,59 @@ def conflicting_writers(q: Any, predecessor: str, *, drive_root: Any = None, own
         blockers.extend({"kind": "process_custody_unreadable", "detail": gap} for gap in process_gaps)
     except Exception as exc:
         blockers.append({"kind": "process_custody_unreadable", "detail": str(exc)[:200]})
+    # A process the system did not let us stop may still write here (#6479).
+    try:
+        blockers.extend(_denied_signal_blockers(custody_root, members))
+    except Exception:
+        pass
     blockers.extend(model_handoffs(custody_root, predecessor, member_results=facts.rows,
                                    for_continue=for_continue, attempts=attempts))
+    return blockers
+
+
+def _denied_signal_blockers(custody_root: Any, members: set) -> List[Dict[str, Any]]:
+    """Blockers for processes whose signal the system denied and may still be alive (#6479).
+
+    A task's saved ``process_scope`` outcome names each process whose signal was denied
+    (``signal_denied``). The scope record is retired once the outcome is recorded, so the
+    census must read the outcome itself: a denied process can still write to the same folder.
+    Reuses the same identity check ``drive_use.denied_hold`` makes before releasing a drive.
+    """
+    from ouroboros.drive_use import denied_members
+    from ouroboros.process_census import (IDENTITY_ABSENT, IDENTITY_ALIVE, IDENTITY_ZOMBIE,
+                                           canonical_birth, read_identities)
+    from ouroboros.task_results import load_task_result
+
+    denied_by_task: Dict[str, set] = {}
+    for task_id in sorted(members):
+        try:
+            row = load_task_result(custody_root, task_id, strict=False)
+        except Exception:
+            continue
+        if not isinstance(row, dict):
+            continue
+        denied = denied_members(row.get("process_scope"))
+        if denied:
+            denied_by_task[task_id] = denied
+    if not denied_by_task:
+        return []
+    all_pids = {pid for pairs in denied_by_task.values() for pid, _birth in pairs}
+    try:
+        identities = read_identities(all_pids)
+    except Exception:
+        return []
+    blockers: List[Dict[str, Any]] = []
+    for task_id, denied in sorted(denied_by_task.items()):
+        for pid, birth in sorted(denied):
+            fact = identities.get(pid)
+            if fact is not None and fact.state in (IDENTITY_ABSENT, IDENTITY_ZOMBIE):
+                continue  # the process is gone
+            if (fact is not None and fact.state == IDENTITY_ALIVE and fact.birth and birth
+                    and canonical_birth(fact.birth) != canonical_birth(birth)):
+                continue  # the pid now belongs to another process
+            blockers.append({"kind": "owned_process" if fact is not None and fact.state == IDENTITY_ALIVE
+                             else "process_exit_unconfirmed",
+                             "task_id": task_id, "pid": pid})
     return blockers
 
 
