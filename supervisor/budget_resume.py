@@ -1152,7 +1152,8 @@ def _grant_exact_resume(task: Dict[str, Any], pause: Dict[str, Any], *, selected
         **checkpoint, "grant_id": grant["grant_id"], "granted_at": grant["granted_at"],
         "grant_generation": generation, "pause_id": pause_id, "pause_generation": pause_generation,
         "paused_duration_sec": grant["paused_duration_sec"],
-        "pause": {key: value for key, value in prior_pause.items() if key not in {"refusal", "provisional_hold_id"}},
+        "pause": {key: value for key, value in prior_pause.items()
+                  if key not in {"refusal", "provisional_hold_id", "provisional_grant"}},
         "external_runs": external,
         # A sleep, and an explicitly bounded task's every exact Resume, stays excluded until
         # the worker consumes the grant: a capacity-delayed start is still that Pause (#939,

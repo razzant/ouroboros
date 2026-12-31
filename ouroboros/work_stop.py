@@ -801,12 +801,17 @@ def provisional_warm_hold(task: dict | None) -> bool:
     pause = (task or {}).get("_budget_pause")
     return bool(isinstance(pause, dict) and (identity := pause.get("provisional_hold_id"))
                 and saved_warm_sleep(pause) and (hold := hold_fact(task))
-                and identity == _stop_identity(task, hold, None))
+                and retains_direct_wait(hold.get("reason")) and identity == _stop_identity(task, hold, None))
 
 
-def mark_provisional_warm_hold(task: dict) -> None:
+def mark_provisional_warm_hold(task: dict, handoff: dict) -> None:
     """Bind an unread withdrawal to the stop the queue could restore, including a legacy fallback."""
-    task["_budget_pause"]["provisional_hold_id"] = _stop_identity(task, hold_fact(task), None)
+    pause, hold = task["_budget_pause"], hold_fact(task)
+    pause["provisional_hold_id"] = _stop_identity(task, hold, None)
+    pause["provisional_grant"] = {k: handoff.get(k) for k in (
+        "pause_id", "pause_generation", "grant_id", "grant_generation")}
+    if not handoff.get("released_hold") and record_policy(hold).get("door") == "owner_restart":
+        pause["provisional_grant"]["restart"] = hold  # legacy fallback from this boot
 
 
 def door_can_replace(task: dict, reason: str) -> bool:
@@ -893,8 +898,8 @@ def refuse_continuation(task: dict, record: dict) -> dict:
     return refusal
 
 
-def declare_stop(task: dict, record: dict, *, provisional: bool | None = None) -> dict:
-    """Write a decision or a point refusal; only the door matrix replaces a stop.
+def declare_stop(task: dict, record: dict, *, verified_rollback: bool = False) -> dict:
+    """Write a decision or a point refusal. The door matrix protects confirmed stops.
 
     Explicit Pause releases its authorized prior decision under the queue lock.
     Other producers cannot silently erase it while publishing custody facts.
@@ -906,8 +911,20 @@ def declare_stop(task: dict, record: dict, *, provisional: bool | None = None) -
         return refuse_continuation(task, record)
     prior = hold_fact(task)
     door = policy["cause"] in {"app_stop", "panic"}
-    if door and not door_can_replace(task, record["reason"]) or prior and not door:
-        return prior or current_stop(task)
+    pending = door and provisional_warm_hold(task)
+    if pending and verified_rollback:
+        # The verified grant owns the rollback. A Restart since withdrawal still applies, even
+        # if the provisional stop was too strong for that Restart to replace at the time.
+        restart = (task["_budget_pause"].get("provisional_grant") or {}).get("restart")
+        if restart and policy["cause"] == "app_stop":
+            record = restart
+        if record == prior:
+            record = prior
+    else:
+        if pending and policy.get("door") == "owner_restart":
+            task["_budget_pause"].setdefault("provisional_grant", {}).setdefault("restart", record)
+        if door and not door_can_replace(task, record["reason"]) or prior and not door:
+            return prior or current_stop(task)
     task.pop("_budget_pause_resume", None)
     selection, recovery = task.pop(SELECTION_KEY, None), task.get("_working_recovery")
     if isinstance(recovery, dict) and (policy["cause"] == "app_stop" or record.get("reason") == "saved_work_hold"):
@@ -916,15 +933,11 @@ def declare_stop(task: dict, record: dict, *, provisional: bool | None = None) -
                 **selection, "source_task_id": recovery["source_task_id"], "from_attempt": recovery.get("from_attempt")}}
     elif isinstance(recovery, dict) and INTERRUPTED_SELECTION in recovery:
         task["_working_recovery"] = {key: value for key, value in recovery.items() if key != INTERRUPTED_SELECTION}
-    # Only a rollback knows whether it read the grant. Another app stop changes the hold but proves nothing
-    # about the same pause. A fresh Panic always takes precedence under its own identity.
-    if provisional is None:
-        provisional = policy["cause"] == "app_stop" and provisional_warm_hold(task)
     task["_budget_pause_hold"] = record
-    if provisional:
-        mark_provisional_warm_hold(task)
+    if pending and not verified_rollback and policy["cause"] == "app_stop":
+        task["_budget_pause"]["provisional_hold_id"] = _stop_identity(task, record, None)
     elif isinstance(pause := task.get("_budget_pause"), dict) and "provisional_hold_id" in pause:
-        task["_budget_pause"] = {k: v for k, v in pause.items() if k != "provisional_hold_id"}
+        task["_budget_pause"] = {k: v for k, v in pause.items() if k not in {"provisional_hold_id", "provisional_grant"}}
     return record
 
 

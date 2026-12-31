@@ -779,9 +779,9 @@ def hold_after_stop(task: Dict[str, Any], drive_root: Any, reason: str, *,
     """Hold recovered sleep or an owner's stop, preserving stronger prior holds. ``existing_result_only`` projects the
     hold onto an existing card only: a row without one keeps its queue row as its only record."""
     from supervisor.events_budget import hold_budget_row
-    from ouroboros.work_stop import door_can_replace
+    from ouroboros.work_stop import door_can_replace, provisional_warm_hold
 
-    if door_can_replace(task, reason):
+    if door_can_replace(task, reason) or provisional_warm_hold(task):
         hold_budget_row(task, reason=reason, detail="saved work held until an explicit Resume",
                         extra={"root_task_id": str(task.get("root_task_id") or task.get("id") or "")},
                         result_root=pathlib.Path(task.get("budget_drive_root") or drive_root),

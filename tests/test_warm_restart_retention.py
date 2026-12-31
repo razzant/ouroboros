@@ -259,12 +259,16 @@ def _sleep_again_before_snapshot(root, workers, ctx, limit, monkeypatch):
     ("panic_hold", "after_revocation"), ("panic_hold", "another_boot"), ("panic_hold", "new_panic"),
     ("panic_hold", "owner_first"), ("owner_restart_hold", "unnamed_press"),
     ("owner_restart_hold", "next_sleep"), ("panic_hold", "next_sleep"), ("panic_hold", "next_sleep_panic"),
+    ("saved_sleep_recovery", "next_sleep_ordinary"), ("owner_restart_hold", "next_sleep_ordinary"),
+    ("panic_hold", "next_sleep_ordinary"),
+    ("panic_hold", "next_sleep_restart"), ("panic_hold", "next_sleep_ordinary_panic"),
+    ("panic_hold", "next_sleep_ordinary_restart"), ("saved_sleep_recovery", "next_sleep_ordinary_restart"),
     ("saved_sleep_recovery", "legacy_restart"), ("saved_sleep_recovery", "legacy_panic"),
 ])
 def test_a_later_warm_grant_owns_its_stop_if_the_saved_queue_still_names_the_first(
         tmp_path, monkeypatch, first_stop, failed_read):
-    """An unreadable stop input holds the sleep as Panic. Its later absence lets the owner press Resume.
-    If the queue still cannot save, the next boot sees the first handoff beside that second grant."""
+    """Boot can see the first handoff beside a later grant, even for a different sleep.
+    Only the current stop can be selected, including a new stop after the failed withdrawal."""
     from ouroboros import installation_stop
     from ouroboros.control_actor import mind_control, owner_door
     from ouroboros.queue_observation import load_queue_document
@@ -308,13 +312,23 @@ def test_a_later_warm_grant_owns_its_stop_if_the_saved_queue_still_names_the_fir
         raise Interrupted
 
     workers.PENDING.clear()
+    second_stop = "panic_hold"
+    if failed_read.startswith("next_sleep_ordinary"):
+        second_stop = "saved_sleep_recovery"
+    elif failed_read == "next_sleep_restart":
+        second_stop = "owner_restart_hold"
     with monkeypatch.context() as failure:
-        failure.setattr(installation_stop, "panic_input", unreadable)
+        if second_stop == "panic_hold":
+            failure.setattr(installation_stop, "panic_input", unreadable)
         failure.setattr(queue, "publish_queue_snapshot", lambda **_kw: False)
         assert queue.restore_pending_from_snapshot(waiting=lambda code, _: code == "read") == 1
     [held] = workers.PENDING
+    if second_stop == "owner_restart_hold":
+        assert restart_retention.retained_pending(held, sleep_hold_reason=second_stop)
+    assert budget_hold_fact(held)["reason"] == second_stop
     press = panic_hold_id(held)
-    assert press not in {"", first_press} and not installation_stop.installation_panic(tmp_path)
+    if second_stop == "panic_hold":
+        assert press not in {"", first_press} and not installation_stop.installation_panic(tmp_path)
     with monkeypatch.context() as failure, owner_door("api_task_resume"):
         failure.setattr(queue, "publish_queue_snapshot", interrupt)
         with pytest.raises(Interrupted):
@@ -340,10 +354,11 @@ def test_a_later_warm_grant_owns_its_stop_if_the_saved_queue_still_names_the_fir
     if failed_read == "none":
         assert panic_hold_id(restored) == press
     stale = {first_press} - {""}
-    if failed_read in {"another_boot", "new_panic", "legacy_restart", "legacy_panic", "next_sleep_panic"}:
-        if first_stop == "saved_sleep_recovery":
+    restart = failed_read == "next_sleep_ordinary_restart"
+    if restart or failed_read.endswith("_panic") or failed_read in {"another_boot", "legacy_restart"}:
+        if first_stop == "saved_sleep_recovery" or restart:
             assert restart_retention.retained_pending(restored, sleep_hold_reason="owner_restart_hold")
-            assert budget_hold_fact(restored)["reason"] == "owner_restart_hold"
+            assert budget_hold_fact(restored)["reason"] == ("panic_hold" if first_press else "owner_restart_hold")
         if failed_read.endswith("_panic"):
             from tests._work_stop_helpers import live_panic
 
@@ -351,27 +366,32 @@ def test_a_later_warm_grant_owns_its_stop_if_the_saved_queue_still_names_the_fir
                 live_panic(tmp_path, live)
                 door = restart_retention.saved_sleep_hold_reason(tmp_path)
                 assert restart_retention.retained_pending(restored, sleep_hold_reason=door)
-            stale.add(press)
+            if press:
+                stale.add(press)
             press = panic_hold_id(restored)
             assert press and press not in stale
         assert queue.persist_queue_snapshot(reason="saved_withdrawal")
         workers.PENDING.clear()
         assert queue.restore_pending_from_snapshot() == 1
         [restored] = workers.PENDING
-    if failed_read == "unnamed_press":
+    if failed_read == "unnamed_press" or (failed_read == "next_sleep_ordinary" and not first_press):
         with owner_door("api_task_resume"):
             assert queue.resume_budget_paused_task(tid)["error"] == "selection_authority_changed"
-    elif failed_read != "owner_first":
+    elif press and failed_read != "owner_first":
         with mind_control("other", "resume"):
             answer = queue.resume_budget_paused_task(tid)
             assert answer.get("error") == "panic_requires_owner_resume", answer
     with owner_door("api_task_resume"):
+        prior = budget_pause.budget_pause_row(tmp_path, tid)["grant"]
         for old in sorted(stale):
             refused = queue.resume_budget_paused_task(tid, expected_panic_hold_id=old)
             assert refused.get("error") == "panic_selection_changed", refused
+            assert budget_pause.budget_pause_row(tmp_path, tid)["grant"] == prior
         assert panic_hold_id(restored) == press and restored.get("_budget_pause_resume") is None
-        assert queue.resume_budget_paused_task(tid, expected_panic_hold_id=press)["ok"]
-    assert "provisional_hold_id" not in restored["_budget_pause_resume"]["pause"]
+        answer = queue.resume_budget_paused_task(tid, expected_panic_hold_id=press)
+        assert answer["ok"] and answer["released_hold"] == (
+            "panic_hold" if press else "owner_restart_hold" if restart else second_stop)
+    assert not {"provisional_hold_id", "provisional_grant"} & restored["_budget_pause_resume"]["pause"].keys()
     assert restored["_budget_pause_resume"]["pause_id"] == pause_id
 
 
