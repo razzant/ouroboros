@@ -839,9 +839,8 @@ def private_contact_text(row: Mapping[str, Any], *, dumps: Callable[..., str] = 
     contact = private_contact(row)
     if not contact:
         return ""
-    quoted = {key: dumps(str(contact[key])) for key in (
-        "label", "conversation_id", "provider", "source_event_id", "thread_id", "url")
-        if (whole or key in ("label", "url")) and _text(contact.get(key))}
+    fields = ("label", "conversation_id", "provider", "source_event_id", "thread_id", "url") if whole else ("label", "url")
+    quoted = {key: dumps(str(contact[key])) for key in fields if _text(contact.get(key))}
     facts = "; ".join(f"{key} {value}" for key, value in quoted.items() if key != "label")
     label = quoted.get("label", "its source conversation")
     return (f"\n[Private to the owner, from work {_text(contact.get('task_id'))} about {label}"
