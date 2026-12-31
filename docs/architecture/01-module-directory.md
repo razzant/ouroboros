@@ -67,7 +67,7 @@ gateway/router.py, __init__.py, endpoint_index.py, schema.py, _helpers.py — ro
 gateway/ws.py, chat_receipts.py, task_events.py — live frames to pages and a task's event stream (§3.1, §4.1)
 gateway/state.py, state_publication.py, state_addresses.py, work_projection.py, work_status.py, member_usage.py — work status, placement and helper spend (§3.1, §4)
 gateway/main_decisions.py, ouroboros/obligations.py — what is still owed and what waits for my human in Main (§3.1)
-server_owner_routing.py, server_routing_context.py, work_reply.py, room_reader.py — where my human's message goes (§5)
+server_owner_routing.py, server_routing_context.py, routing_dialogue.py, work_reply.py, room_reader.py — where my human's message goes (§5, §6.7)
 client_surface.py, chat_references.py, peer_letter_reply.py — a message's screen and quoted words (§11.1)
 gateway/control.py, agent_note.py — commands, reset, Git, update and Evolution endpoints (§3, §8)
 gateway/tasks.py, task_list_projection.py, task_archive.py, task_reviews.py — `/api/tasks`, task files and reviews (§1, §4)

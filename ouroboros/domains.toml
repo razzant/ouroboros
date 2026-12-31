@@ -94,6 +94,7 @@ D17 = ["docs/architecture/06-7-results-and-routing.md", "docs/architecture/06-15
 D18 = ["docs/architecture/01-high-level-architecture.md", "docs/architecture/02-startup-onboarding-flow.md", "docs/DEPLOYMENT.md"]
 D19 = ["docs/architecture/11-frozen-contracts-v1.md", "docs/architecture/11-1-what-is-frozen.md", "docs/CLIENT_CONTRACT.md"]
 D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md", "docs/architecture/12-places-links-and-meetings.md"]
+"ouroboros/routing_dialogue.py" = ["docs/architecture/06-7-results-and-routing.md", "docs/architecture/06-15-notes.md", "docs/architecture/05-supervisor-loop.md", "docs/CLIENT_CONTRACT.md"]
 # A folder's row speaks for a file that has no domain yet: a plan can name one before it is written.
 "supervisor/" = ["docs/architecture/05-supervisor-loop.md"]
 "ouroboros/contracts/" = ["docs/architecture/11-frozen-contracts-v1.md", "docs/architecture/11-1-what-is-frozen.md", "docs/CLIENT_CONTRACT.md"]
@@ -1484,6 +1485,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md", "docs/arc
 "ouroboros/server_process.py" = "D11"
 "ouroboros/server_restart.py" = "D11"
 "ouroboros/server_routing_context.py" = "D11"
+"ouroboros/routing_dialogue.py" = "D11"
 "ouroboros/startup_historical_audit.py" = "D11"
 "ouroboros/upgrade_notices.py" = "D11"
 "supervisor/__init__.py" = "D08"

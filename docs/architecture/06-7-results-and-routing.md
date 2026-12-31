@@ -48,7 +48,9 @@ My human's turn and a wake get hints for choosing a target. A Project sees its o
 
 Main uses one window for both the decision to show these hints and the hints themselves. The later of registry and room activity sets the order. Even a tie at the cutoff can move a room into view, so dense ranges still cost a scan, besides decoding the JSON file. A busy chat store at intake leaves registry order with a warning. An unreadable registry leaves the count unknown.
 
-Code: `live_works.py`, `peer_roster.py`, `project_routing_reads.py`.
+For the last 20 nonempty messages, Main reads their links, Reply targets and room claims. The reader follows a move; the address stays put. A missing fact leaves a gap without hiding other proven rooms or messages.
+
+Code: `live_works.py`, `peer_roster.py`, `project_routing_reads.py`, `routing_dialogue.py`.
 
 ### Reasoning effort, and what a room's choice reaches
 

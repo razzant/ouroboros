@@ -444,8 +444,8 @@ def set_aside(drive_root: Any) -> Dict[str, str]:
 def _admit_stored(data: Dict[str, Any], task_id: str, *, strict: bool, noun: str) -> None:
     """A stored row was admitted when it entered the store; the strict reader still refuses an
     identity or status it cannot bind (the file-era message, so callers keep their wording)."""
-    if strict and (str(data.get("task_id") or "") != task_id or not isinstance(data.get("status"), str)
-                   or not str(data.get("status") or "").strip()):
+    if strict and (not isinstance(data, dict) or str(data.get("task_id") or "") != task_id
+                   or not isinstance(data.get("status"), str) or not data["status"].strip()):
         raise ValueError(f"{noun} is unreadable or invalid: task:{task_id}")
 
 
