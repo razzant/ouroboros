@@ -38,6 +38,80 @@ def prepare(runtime):
     _ask(runtime, "q")
 
 
+@pytest.mark.parametrize("proof", ["received", "restarted", "provisional", "changed", "paused", "control", "earlier_answer"])
+def test_held_answer_uses_the_frozen_worker_receipt_before_resume(runtime, monkeypatch, proof):
+    from ouroboros import owner_mailbox, owner_quiz, owner_wait, owner_wait_store, working_checkpoint
+    from supervisor.restart_retention import recover_saved_running
+    from tests._budget_pause_exact_helpers import _loop_ctx
+
+    root, task_id = runtime.root, runtime.task["id"]
+    monkeypatch.setattr(owner_wait_store, "_pending", {})
+    monkeypatch.setattr(owner_quiz, "_DELIVERED", {})
+    ctx, limit = _loop_ctx(root, task_id)
+    owner_quiz.record_asked(root, task_id, quiz_id="q", question="Proceed?", options=["Yes", "No"],
+                            assumption="Keep the draft", wait_for_answer=True, chat_id=1)
+    assert runtime.bridge.send_quiz(1, "q", "Proceed?", [{"label": "Yes"}, {"label": "No"}],
+                                    wait_for_answer=True, task_id=task_id)[0]
+    owner_quiz.request_quiz_wait(ctx, "q")
+    working_checkpoint.save_round(limit, "post_batch")
+    wait = owner_wait.checkpoint_owner_wait(ctx, limit.messages, {}, {}, 4, [], set())
+    owner_wait.set_owner_wait(root, task_id, {**wait, "state": "waiting"})
+    grant = owner_wait.set_owner_wait(root, task_id, lambda row: {
+        **row, "state": "resumed", "resume_grant_id": "token", "resume_reason": "timeout"})
+    if proof != "provisional":
+        owner_wait_store.confirm_question_return(ctx, wait, "control:owner_pause" if proof == "paused" else "timeout",
+                                                 "token", (queue_module.Queue(), {}))
+        assert working_checkpoint.save_round(limit, "ready")
+    if proof == "changed":
+        owner_wait.set_owner_wait(root, task_id, {**grant, "source_ref": {"sha256": "changed"}})
+    if proof == "control":
+        owner_wait.set_owner_wait(root, task_id, {**grant, "resume_reason": "control:finalize_now"})
+    if proof == "earlier_answer":
+        assert _answer(runtime, "q", request_id="winner")[0] == 200
+
+    def recover_asker():
+        return recover_saved_running([{"task": runtime.task, "attempt": 1}], root, transaction={}, cause="app_stop")
+
+    if proof == "received":
+        from contextlib import closing
+
+        from ouroboros.store import acquisition_budget
+        from tests._store_journal_shared import write_hold
+
+        # Neither the hold nor the deferred card write can reach the readable store.
+        with closing(write_hold(root / "state/current.sqlite")), acquisition_budget(0):
+            [held] = recover_asker()
+            owner_wait_store.retry_wait_writes()
+        assert block(runtime)["wait_for_answer"] and owner_wait_store._pending
+    else:
+        [held] = recover_asker()
+    queue.RUNNING.clear()
+    queue.PENDING.append(held)
+    assert held["_budget_pause_hold"] and held["_attempt"] == 2
+    if proof in ("restarted", "provisional"):
+        # A second crash before the first retry leaves just the held successor.
+        assert block(runtime).get("wait_ended_at") == (grant["wait_ended_at"] if proof == "restarted" else None)
+        assert queue.publish_queue_snapshot(reason="main_loop")
+        queue.PENDING.clear()
+        owner_wait_store._pending.clear()
+        owner_quiz._DELIVERED.clear()
+        assert queue.restore_pending_from_snapshot() == 1
+        [restored] = queue.PENDING
+        assert restored["_working_recovery"] == held["_working_recovery"]
+        assert restored["_budget_pause_hold"] == held["_budget_pause_hold"]
+        held = restored
+    # The click fixes the answer's snapshot while the work still awaits Resume.
+    assert _answer(runtime, "q", request_id="winner")[0] == 200
+    [entry] = owner_mailbox.drain_owner_entries(root, task_id, set())
+    winner = entry["quiz_delivery"]["answer_snapshot"]
+    received = proof in ("received", "restarted")
+    assert ("Keep the draft" in entry["text"]) == received
+    assert winner.get("wait_ended_at") == (grant["wait_ended_at"] if received else None)
+    owner_wait_store.retry_wait_writes()
+    assert block(runtime).get("wait_ended_at") == winner.get("wait_ended_at")
+    assert queue.PENDING == [held] and held["_budget_pause_hold"]
+
+
 def test_history_failure_recovers_without_client_retry_or_history_scan(runtime, monkeypatch):
     from ouroboros.memory import Memory
     from ouroboros.owner_mailbox import drain_owner_entries, acknowledge_transcript_entry
@@ -827,7 +901,7 @@ def test_explicit_close_releases_existing_parked_worker_only_after_native_grant(
 
     ctx = context(tmp_path)
     record_asked(tmp_path, "root-1", quiz_id="q1", question="Proceed?", options=[], wait_for_answer=True)
-    checkpoint = {"wait_id": "wait-close", "quiz_id": "q1"}
+    checkpoint = {"wait_id": "wait-close", "quiz_id": "q1", "task_attempt": ctx.task_attempt}
     set_owner_wait(tmp_path, "root-1", {**checkpoint, "state": "waiting"})
     commands, events, outcome = queue_module.Queue(), queue_module.Queue(), []
     thread = threading.Thread(target=lambda: outcome.append(worker_owner_wait(2, commands, events, ctx, checkpoint)))
@@ -841,8 +915,10 @@ def test_explicit_close_releases_existing_parked_worker_only_after_native_grant(
         assert resume["phase"] == "resume" and resume["resume_reason"] == "question_closed"
         assert not outcome and load_task_result(tmp_path, "root-1")["owner_wait"]["state"] == "waiting"
         # Simulate the existing supervisor's capacity grant, not a self-grant.
-        set_owner_wait(tmp_path, "root-1", {**checkpoint, "state": "resumed"}, checkpoint["wait_id"])
-        commands.put({**identity, "phase": "resume_granted"})
+        reason = resume["resume_reason"]
+        set_owner_wait(tmp_path, "root-1", {**checkpoint, "state": "resumed", "resume_reason": reason},
+                       checkpoint["wait_id"], expected_state="waiting", expected_attempt=ctx.task_attempt)
+        commands.put({**identity, "phase": "resume_granted", "resume_reason": reason})
         thread.join(timeout=2)
         assert outcome == ["question_closed"]
         assert load_task_result(tmp_path, "root-1")["owner_wait"]["resume_reason"] == "question_closed"

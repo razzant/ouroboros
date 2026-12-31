@@ -23,8 +23,7 @@ from ouroboros.owner_wait import (
     wait_after_tools, worker_owner_wait,
 )
 from ouroboros.task_results import load_task_result
-from tests.test_native_owner_wait import native_context
-from tests.test_owner_wait import context
+from tests._owner_wait_helpers import context, native_context, take_grant
 
 
 def _bridge(monkeypatch):
@@ -262,10 +261,13 @@ def test_the_notice_yields_to_rendered_owner_authority_and_to_a_landed_answer(tm
     messages = []
     append_wake_notice(ctx, checkpoint, "model", messages)  # another model is no answer, and nothing else would say so
     assert "ended after a decision about this work's model, not a confirmed owner answer" in messages.pop()["content"]
+    assert write_task_message(tmp_path, "edited", ctx.task_id, source_task_id="quiet-place", provenance="place_event",
+                              place_arrival={"wake": False}, msg_id="quiet")
     write_task_message(tmp_path, "peer context", task_id=ctx.task_id, source_task_id="peer-1",
                        provenance="independent_task")
     append_wake_notice(ctx, checkpoint, "mail:peer-1", messages)
     assert len(messages) == 1 and "peer-1" in messages[0]["content"]
+    assert "quiet-place" not in messages[0]["content"]
     assert write_owner_message(tmp_path, "Owner words", ctx.task_id, msg_id="t1")
     append_wake_notice(ctx, checkpoint, "mail:peer-1", messages)
     assert len(messages) == 1  # the owner's own words explain the wake; no host frame beside them
@@ -335,6 +337,7 @@ def test_a_cold_handoff_is_refused_once_the_task_deadline_passed(tmp_path):
 
 @pytest.mark.parametrize("reason,announced", [
     ("hurry", True), ("mail:peer-1", True), ("owner_text", True), ("control:cancelled", False),
+    ("control:finalize_now", False),
 ])
 def test_the_pool_grant_announces_every_non_control_wake(tmp_path, monkeypatch, reason, announced):
     from ouroboros.owner_wait import set_owner_wait
@@ -368,6 +371,8 @@ def test_the_pool_grant_announces_every_non_control_wake(tmp_path, monkeypatch, 
     assert supervisor_wait._grant_resume("root-1", meta, worker) is True
     row = load_task_result(tmp_path, "root-1")["owner_wait"]
     assert row["state"] == "resumed" and row["resume_reason"] == reason
+    assert quiz_states(tmp_path, "root-1")["q1"]["wait_for_answer"] and not _quiz_frames(frames)
+    assert ("resume_grant_id" in take_grant(pool, worker)) is announced
     block = quiz_states(tmp_path, "root-1")["q1"]
     assert block["state"] == "open"
     assert ("wait_for_answer" not in block) is announced and bool(_quiz_frames(frames)) is announced
@@ -571,3 +576,160 @@ def test_a_wait_notice_names_a_recorded_mailbox_receipt_apart_from_its_wake(tmp_
     assert "recorded in this task's mailbox as peer-reply-3" in confirmed and "unconfirmed" not in confirmed
     assert "ended after a message from my human, not on an answer to it" in confirmed
     assert peer_wait_notice(tmp_path, task_id, checkpoint, "answer", "") is None
+
+
+def test_passive_place_mail_and_failed_polls_do_not_wake_a_worker(tmp_path, monkeypatch):
+    from ouroboros import owner_wait, store
+
+    ctx, events = context(tmp_path), []
+    assert write_task_message(tmp_path, "edited", ctx.task_id, source_task_id="place", provenance="place_event",
+                              place_arrival={"wake": False}, msg_id="quiet")
+    assert classify_wake(owner_wait._wait_entries(ctx), "q1") == "unknown"
+    peek, polls = owner_wait.OwnerMailboxPeek.pending, []
+
+    def pending(self, *args):
+        if len(polls) == 1:
+            raise store.StoreBusy("busy", reason="contention")
+        return peek(self, *args)
+
+    def receive(**_kwargs):
+        polls.append(len(events))
+        assert len(polls) <= 4
+        if len(polls) == 1:
+            return {**events[0], "phase": "parked"}
+        if len(polls) == 3:
+            _answer(tmp_path, ctx.task_id)
+        if len(polls) == 4:
+            return {**events[-1], "phase": "resume_granted"}
+        raise queue.Empty
+
+    monkeypatch.setattr(owner_wait.OwnerMailboxPeek, "pending", pending)
+    assert worker_owner_wait(0, SimpleNamespace(get=receive), SimpleNamespace(put=events.append),
+                             ctx, {"wait_id": "one", "quiz_id": "q1"}) == "answer"
+    assert polls == [1, 1, 1, 2] and events[1]["resume_reason"] == "answer"
+    assert len(drain_owner_entries(tmp_path, ctx.task_id, set())) == 2
+
+    def unavailable(*_):
+        raise store.StoreBusy("busy", reason="contention")
+
+    monkeypatch.setattr(owner_wait, "_wait_entries", unavailable)
+    assert _fresh_wake(ctx, "q1", "unknown") == "unknown"
+
+
+@pytest.mark.parametrize("error", ["contention", "uninspectable", "damaged"])
+def test_closed_question_is_rechecked_on_the_same_stamp_after_contention(tmp_path, monkeypatch, caplog, error):
+    from ouroboros import owner_wait, owner_quiz, store
+
+    ctx = context(tmp_path)
+    reads = []
+
+    def closed(*args, strict):
+        assert strict and store.bounded_wait(1) == 0
+        reads.append(True)
+        if len(reads) <= 2:
+            if error == "damaged":
+                raise store.StoreError("unreadable")
+            raise store.StoreBusy("held", reason=error)
+        return {"later": {"state": "closed"}}
+
+    monkeypatch.setattr(owner_wait, "_CLOSURE_READS", {})
+    monkeypatch.setattr(owner_quiz, "quiz_states", closed)
+    assert owner_wait._sleep_wake(ctx, {"quiz_id": "later"}) is None
+    assert _fresh_wake(ctx, "later", "timeout") == "timeout"
+    assert not owner_wait._CLOSURE_READS
+    assert _fresh_wake(ctx, "later", "timeout") == "question_closed"
+    assert _fresh_wake(ctx, "later", "timeout") == "question_closed"
+    assert len(reads) == 3
+    warnings = [r for r in caplog.records if r.name == owner_wait.__name__ and r.levelname == "WARNING"]
+    assert len(warnings) == int(error != "contention")
+    if warnings:
+        assert warnings[0].args == (ctx.task_id, "later")
+
+
+@pytest.mark.parametrize("action", ["answer", "expire", "close", "park"])
+def test_question_decision_can_overtake_the_first_wait_end_write(tmp_path, monkeypatch, action):
+    from ouroboros import owner_quiz, owner_wait_store
+    from ouroboros.owner_wait import direct_owner_wait, set_owner_wait
+
+    ctx, frames = native_context(tmp_path), _bridge(monkeypatch)
+    asked = dict(quiz_id="q1", question="Which?", options=["a", "b"], wait_for_answer=True,
+                 assumption="a meanwhile", request_fingerprint="same")
+    record_asked(tmp_path, ctx.task_id, **asked)
+    marks = []
+
+    def mark(*args, **kwargs):
+        marks.append(kwargs["ended_at"])
+        if len(marks) == 1:
+            raise owner_wait_store.StoreBusy("held", reason="contention")
+        return mark_wait_ended(*args, **kwargs)
+
+    monkeypatch.setattr(owner_quiz, "mark_wait_ended", mark)
+    checkpoint = {"quiz_id": "q1", "wait_id": "w", "wait_deadline_at": "2000-01-01T00:00:00+00:00"}
+    assert direct_owner_wait(ctx, checkpoint) == "timeout"
+    assert len(marks) == 1 and marks[0] and not _quiz_frames(frames)
+    assert record_asked(tmp_path, ctx.task_id, **asked) == {"refused": "wait_ended"}
+    if action == "expire":
+        assert owner_quiz.reconcile_terminal(tmp_path, ctx.task_id) == ["q1"]
+    if action == "park":
+        set_owner_wait(tmp_path, ctx.task_id, {"state": "waiting", "wait_id": "next", "task_attempt": 1},
+                       expected_attempt=1)
+    if action == "close":
+        assert owner_quiz.record_closed(tmp_path, ctx.task_id, quiz_id="q1", reason="withdrawn",
+                                        actor_task_id=ctx.task_id)["ok"]
+    else:
+        answer = record_answered(tmp_path, ctx.task_id, quiz_id="q1", option_index=1, request_id="r1",
+                                 allow_expired=action == "expire")
+        assert answer["ok"] and "a meanwhile" in owner_quiz.recorded_answer_frame(answer["block"])
+    block = quiz_states(tmp_path, ctx.task_id)["q1"]
+    assert block["state"] == ("closed" if action == "close" else "answered")
+    assert block["wait_ended_at"] == marks[0] and not block.get("wait_for_answer")
+    owner_wait_store.retry_wait_writes()
+    assert quiz_states(tmp_path, ctx.task_id)["q1"] == block and not _quiz_frames(frames)
+
+
+@pytest.mark.parametrize("race", ["busy_write", "uncertain", "busy_read", "answered", "closed"])
+def test_only_an_open_card_reports_the_delivered_end_after_contention(tmp_path, monkeypatch, race):
+    from ouroboros import owner_quiz, owner_wait_store, store
+
+    frames = _bridge(monkeypatch)
+    ctx = context(tmp_path)
+    record_asked(tmp_path, ctx.task_id, quiz_id="q1", question="Which?", options=["a", "b"],
+                 wait_for_answer=True, chat_id=1)
+    mark, read, steps = mark_wait_ended, quiz_states, []
+
+    def write(*a, **kw):
+        steps.append("mark")
+        if race == "busy_write" and len(steps) == 1:
+            raise store.StoreBusy("held", reason="contention")
+        if race == "uncertain" and len(steps) == 1:
+            assert mark(*a, **kw)
+            error = store.StoreBusy("lost commit reply", reason="contention")
+            error.rollback_confirmed = False
+            raise error
+        return mark(*a, **kw)
+
+    def lookup(*a, **kw):
+        steps.append("read")
+        if race != "busy_write" and len(steps) == 2:
+            raise store.StoreBusy("held", reason="contention")
+        return read(*a, **kw)
+
+    monkeypatch.setattr(owner_quiz, "mark_wait_ended", write)
+    monkeypatch.setattr(owner_quiz, "quiz_states", lookup)
+    announce_wait_ended(tmp_path, ctx.task_id, "q1", 1)
+    assert not _quiz_frames(frames)
+    if race == "answered":
+        assert record_answered(tmp_path, ctx.task_id, quiz_id="q1", option_index=1, request_id="r1")["ok"]
+    elif race == "closed":
+        assert owner_quiz.record_closed(tmp_path, ctx.task_id, quiz_id="q1", reason="withdrawn",
+                                        actor_task_id=ctx.task_id)["ok"]
+    owner_wait_store.retry_wait_writes()
+    owner_wait_store.retry_wait_writes()
+    final = read(tmp_path, ctx.task_id)["q1"]
+    assert not final.get("wait_for_answer") and final.get("wait_ended_at")
+    assert steps.count("mark") == (2 if race in {"busy_write", "uncertain"} else 1)
+    if race in ("answered", "closed"):
+        assert final["state"] == race and not _quiz_frames(frames)
+    else:
+        [frame] = _quiz_frames(frames)
+        assert frame["state"] == "open" and frame["wait_for_answer"] is False

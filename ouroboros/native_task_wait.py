@@ -97,16 +97,20 @@ def sleep_choice(sleep_mode: Any, timeout_sec: Any, wake_after_sec: Any, wake_at
     return mode, ""
 
 
-def armed_conflict(ctx: Any, *, native: bool = False) -> str:
-    """Why another voluntary wait cannot arm in this tool batch (``""``: it can). An owed native
-    wait is never overwritten; a native arm also refuses over a sleep or owner-question wait this
-    batch armed. Closing an existing question is no wait and stays allowed."""
+def armed_conflict(ctx: Any, *, native: bool = False, question: bool = False, peer: bool = False) -> str:
+    """Required owner questions share a wait. A sender's question has a different recipient.
+    A background handoff yields to a question at the batch boundary (preserve_owner_question)."""
+    from ouroboros.model_detach import is_detach
+
     if getattr(ctx, "_pending_task_wait", None):
         return "a task wait armed in this batch is owed its result; one wait per turn: it answers when you wake"
     requested, sleep = str(getattr(ctx, "_owner_wait_requested", "") or ""), getattr(ctx, "_model_sleep", None)
-    if native and isinstance(sleep, dict) and requested == "sleep:" + str(sleep.get("sleep_id") or ""):
+    if requested.startswith("peer-question:"):
+        return "" if peer else "a wait for the sender's answer is already armed in this tool batch"
+    if (isinstance(sleep, dict) and requested == "sleep:" + str(sleep.get("sleep_id") or "")
+            and (native or (question or peer) and not is_detach(sleep))):
         return "another sleep is already armed in this tool batch; choose one wait per turn"
-    if native and requested and not requested.startswith("sleep:"):
+    if not question and requested and not requested.startswith("sleep:"):
         return "an owner question wait is already armed in this tool batch; wait for that answer first"
     return ""
 

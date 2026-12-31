@@ -1079,6 +1079,10 @@ def _handle_send_quiz_state(evt: Dict[str, Any], ctx: Any) -> None:
     from supervisor.message_bus import log_chat
 
     tid, qid = str(evt.get("task_id") or ""), str(evt.get("quiz_id") or "")
+    if evt.get("state") == "open" and evt.get("wait_ends"):
+        from ouroboros.owner_wait_store import broadcast_wait_ends
+
+        return broadcast_wait_ends(ctx.DRIVE_ROOT, tid, evt.get("chat_id"), evt["wait_ends"])
     block = quiz_states(ctx.DRIVE_ROOT, tid).get(qid) or {}
     if not block or block.get("state") != "closed":
         return

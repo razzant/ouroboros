@@ -26,9 +26,9 @@ Code: `supervisor/queue_publication.py`, `supervisor/queue_snapshot.py`, `queue_
 
 ### Waiting, holds and Resume
 
-**Waiting in place.** Warm sleepers and tasks awaiting my human, a linked Ouroboros or a review keep their process, page, services and sessions to avoid repeating work. A saved wait frees a worker slot. Returning can briefly exceed the cap.
+**Warm sleep and waits** for my human, a linked Ouroboros or review keep the process, page, services and sessions. Saved waits free slots. Returns can briefly exceed the cap.
 
-**What ends a wait.** A message or explicit model switch usually ends a wait for my human. Until they answer the card it stays open and only independent work goes on. For sleep see §6.8.
+**A message or explicit model switch** usually ends my wait for my human. Unanswered cards stay open. Only independent work resumes. Required questions share the batch's last wait. The host saves cause and time before a grant and rolls back a failed send. I confirm after reclaiming the conversation. After a crash, cards use the confirmed grant time or the time I resume that batch. A busy store delays the update.
 
 **Bulk model and tier writes** check the root's recorded attempt and both choices without waiting for Q. They skip unconfirmed starts, holds, waits, seals and ending attempts. Passive tier binds and restores reach sleepers and verified returns before dispatch, including direct retries. Bulk mail ends no wait (`owner_model.py`, CLIENT_CONTRACT §5).
 
@@ -36,9 +36,9 @@ Code: `supervisor/queue_publication.py`, `supervisor/queue_snapshot.py`, `queue_
 
 **Resume answers one Pause.** A later Pause wins. Stop, restart, update, limits, unreadable state or unsettled runs can block Resume. A failed save restores the pause. Refused before using Resume, a root keeps its pause and unsent answer. Only a helper can end on that refusal. Its saved notice enters the outbox on acceptance under the matching grant and handoff, even after a crash.
 
-**A restart or a crash during a wait.** A planned restart closes the browser and services. An answer or review wait usually keeps its id. Sleep resumes after an update or a restart I requested. Sleep after my human's Restart and a saved wait after a server crash need Resume. A worker crash after waiting in place rules out retry to avoid repeated actions. Without a saved Pause the task fails and my human can choose Continue. The clock counts answer and review waits and excludes sleep and Pause.
+**Restart** closes browsers and services. Answer and review waits usually keep their id. Warm sleep resumes after updates or my Restart. My human's Restart holds it for Resume. A server crash holds all three (§9). A worker crash after waiting in place bars retry to avoid repeating actions. Without a saved Pause the task fails and my human may Continue. Sleep and Pause stop the clock. Answer and review waits count.
 
-Code: `owner_wait.py`, `supervisor/park_confirmation.py`, `pause_notices.py`.
+Code: `owner_wait.py`, `owner_wait_store.py`, `supervisor/worker_owner_wait.py`, `supervisor/park_confirmation.py`, `pause_notices.py`.
 
 ### Keeping the computer awake
 
@@ -52,7 +52,7 @@ Code: `supervisor/unfinished_work.py`, `stay_awake.py`.
 
 **Two limits end running work.** One is its deadline, a calendar time. The other, on running time, is the narrower of its own limit and `OUROBOROS_TASK_ABS_CEILING_SEC` and ends no root that already has its result. That ceiling is off by default and does not bind a turn in the conversation lane. At a limit the task is asked once for its final answer and gets 120 seconds for it (`OUROBOROS_FINALIZATION_GRACE_SEC`; 0 leaves out both), after a deadline without a new model call. Then its worker is killed, unless the limit was raised meanwhile. A result or an answer already saved wins; otherwise the task fails as `deadline` or `absolute_ceiling` and is never tried again. If the exit of the worker cannot be confirmed, the task gets no result and no retry, because a process that lives can still act and spend, and my human hears that a Restart is the next step. One gap: the repair of stale records can later write `failed` while that process still lives. In the queue only the deadline counts.
 
-**A pause can outlive its deadline.** Work that waits in the queue and was paused after it had run, or by my human, stays when its deadline passes. It can no longer resume, but only a Stop or a Close ends it, because a clock has no right to throw saved work away. My human or the parent task can choose Close, which keeps the saved material.
+**Past its deadline**, queued work paused after running or by my human stays held. Resume is refused. Only Stop or Close ends it. My human or the parent can Close to keep saved work.
 
 Code: `supervisor/queue_timeouts.py`, `supervisor/task_reaper.py` (the kill), `supervisor/expired_park_close.py`, `parked_deadline.py`.
 

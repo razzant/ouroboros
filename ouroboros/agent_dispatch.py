@@ -392,10 +392,20 @@ def _unstarted_terminal(text: str, reason: str, trace: Dict[str, Any]) -> Tuple[
 
 
 def _start_refusal_terminal(refusal: Any) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
-    """The named outcome of a known refusal that ends a start: a window that cannot hold it (``MinimumViewUnfit``),
-    or a server that cannot keep its history whole (``OllamaUpgradeRequired``), whose own sentence names the upgrade."""
+    """A start ended by a control, an insufficient window or an incompatible server."""
     from ouroboros.llm_ollama import OllamaUpgradeRequired
+    from ouroboros.model_wait import ModelWaitInterrupted, current_model_wait
 
+    if isinstance(refusal, ModelWaitInterrupted):
+        from ouroboros.project_dialogue import TASK_CAUSE_PHRASES
+
+        reason = refusal.control_reason
+        text = TASK_CAUSE_PHRASES.get(reason, "The task stopped before it could resume.")
+        text, usage, trace = _unstarted_terminal(text, reason, {})
+        usage["execution_status"] = "cancelled" if reason == "cancelled" else "failed"
+        if reason == "cancelled" and (origin := getattr(current_model_wait(), "control_origin", None)):
+            usage["cancel_origin"] = origin
+        return text, usage, trace
     if isinstance(refusal, OllamaUpgradeRequired):
         return _unstarted_terminal(str(refusal), refusal.code, {})
     return _context_capacity_terminal(refusal)

@@ -136,7 +136,7 @@ def fold_tree(root_task_id, actors, *, edges=(), waits=(), usage=(), coverage=No
             if mind_comparison is not None else {"state": "not_recorded", "author": "mind"}}
 
 
-def publish(root, root_task_id, *, task=None, _skip_revision=None):
+def publish(root, root_task_id, *, task=None, _skip_revision=None, retry_busy=False):
     """Serialize revisions after producers release their source transactions."""
     from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
     from ouroboros.swarm_receipt_sources import tree_inputs
@@ -147,9 +147,11 @@ def publish(root, root_task_id, *, task=None, _skip_revision=None):
     lock_path = root / "state" / ("swarm_receipt." + hashlib.sha256(root_task_id.encode()).hexdigest() + ".lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     outcome = {}
-    lock = acquire_exclusive_file_lock(lock_path, timeout_sec=float("inf"), stale_sec=30.0,
+    lock = acquire_exclusive_file_lock(lock_path, timeout_sec=0 if retry_busy else float("inf"), stale_sec=30.0,
                                        owner_aware_stale=True, outcome=outcome)
     if lock is None:
+        if retry_busy and outcome.get("reason") == "contention":
+            raise StoreBusy("swarm receipt publisher busy", reason="contention")
         log.warning("swarm receipt lock unavailable for %s: %s", root_task_id, outcome)
         return None
     try:
@@ -170,7 +172,9 @@ def publish(root, root_task_id, *, task=None, _skip_revision=None):
                                                 "published_at": utc_now_iso()}}
         row = patch_document(root, root_task_id, update)
         return row.get("swarm_receipt")
-    except StoreBusy:  # contention is no fault: the tree's next publication folds the same rows
+    except StoreBusy:
+        if retry_busy:
+            raise
         log.warning("swarm receipt publication unavailable: store busy (root_task_id=%s)", root_task_id)
         return None
     except Exception:
@@ -180,7 +184,7 @@ def publish(root, root_task_id, *, task=None, _skip_revision=None):
         release_exclusive_file_lock(lock_path, lock)
 
 
-def refresh_for_task(root, task, *, _refreshed=None):
+def refresh_for_task(root, task, *, _refreshed=None, retry_busy=False):
     """Late publications revise an existing receipt; ordinary rounds do no tree scan."""
     from ouroboros.task_results import validate_task_id
     from ouroboros.task_store import receipt_anchor
@@ -202,7 +206,9 @@ def refresh_for_task(root, task, *, _refreshed=None):
         if not anchor or not anchor[1]:
             return
         root_id, _, revision = anchor
-        if _refreshed is not None and revision is not None and _refreshed.get(root_id) == revision:
+        if retry_busy:  # the display pass can defer this one revision
+            published = publish(root, root_id, retry_busy=True)
+        elif _refreshed is not None and revision is not None and _refreshed.get(root_id) == revision:
             published = publish(root, root_id, _skip_revision=revision)
         else:
             published = publish(root, root_id)
@@ -210,6 +216,8 @@ def refresh_for_task(root, task, *, _refreshed=None):
                 and published["coverage"]["usage"] == published["coverage"]["tree"] == "complete"):
             _refreshed[root_id] = published["revision"]  # an unchanged complete read counts
     except Exception as exc:
+        if retry_busy and isinstance(exc, StoreBusy):
+            raise
         # This hook also runs during provider exception handling; its chain may
         # contain credentials, so retain only the local failure type.
         log.warning("swarm receipt revision unavailable (%s)", type(exc).__name__)

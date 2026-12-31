@@ -874,6 +874,7 @@ def _revoke_uncarried_grant(root, task_id, row, hold):
 
 def _retire_orphaned_grant(q, task_id, result_root, row, hold, *, defer_revoke=False):
     from ouroboros.budget_pause import STATE_RESUME_GRANTED
+    from supervisor.sleep_wake import grant_has_carrier
 
     grant = row.get("grant") if isinstance(row.get("grant"), dict) else {}
     grant_id = str(grant.get("grant_id") or "")
@@ -881,9 +882,7 @@ def _retire_orphaned_grant(q, task_id, result_root, row, hold, *, defer_revoke=F
         return row, {"ok": False, "error": "malformed_grant_identity"}
     if row.get("state") != STATE_RESUME_GRANTED or grant.get("revoked_at"):
         return row, None
-    tasks = list(q.PENDING) + [meta.get("task") for meta in q.RUNNING.copy().values() if isinstance(meta, dict)]
-    if any(isinstance(task, dict) and isinstance(carrier := task.get("_budget_pause_resume"), dict)
-           and carrier.get("grant_id") == grant_id for task in tasks):
+    if grant_has_carrier(q, grant_id):
         return row, {"ok": False, "error": "resume_already_granted", "grant_id": grant_id}
     if defer_revoke:
         # A named start decision is in flight: the caller re-checks this orphan

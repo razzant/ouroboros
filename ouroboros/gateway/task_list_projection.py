@@ -218,6 +218,8 @@ def _compact_queue_task(task: Dict[str, Any]) -> Dict[str, Any]:
 
 def compact_queue_snapshot(snapshot: Dict[str, Any]) -> Dict[str, Any]:
     """Project operational queue rows for ``GET /api/tasks`` without raw megabyte task carriers."""
+    from ouroboros.owner_quiz import wait_for_display
+
     out = dict(snapshot)
     for lane in ("running", "pending"):
         rows = out.get(lane)
@@ -228,6 +230,8 @@ def compact_queue_snapshot(snapshot: Dict[str, Any]) -> Dict[str, Any]:
             if not isinstance(row, dict):
                 continue
             item = dict(row)
+            if isinstance(wait := item.get("owner_wait"), dict):
+                item["owner_wait"] = wait_for_display(wait, None)  # the queue alone has no card
             if isinstance(item.get("task"), dict):
                 item["task"] = _compact_queue_task(item["task"])
             compact_rows.append(item)

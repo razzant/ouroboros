@@ -25,6 +25,7 @@ from ouroboros.delegate_custody_usage import disclosed_input_split
 # Re-export the shared queue/money predicate and the historical hold key.
 from ouroboros.budget_pause import BUDGET_HOLD_KEY, budget_fence_selected  # noqa: F401
 from ouroboros.delegate_recovery import owner_restart_in_progress
+from ouroboros.owner_quiz import project_wait_end
 from ouroboros.utils import append_jsonl, utc_now_iso
 from ouroboros.task_results import STATUS_SCHEDULED, write_task_result
 from ouroboros.work_stop import (
@@ -875,13 +876,10 @@ def hold_budget_row(task: Dict[str, Any], *, reason: str, detail: str = "",
     hold = stop_record(str(reason), held_at=utc_now_iso(), detail=detail, by=control_actor(), binding=extra)
     # declare_stop removes a grant handoff. Its removal cannot prove a first attempt.
     prepared = task if task.get("_continuation_prepared") and not task.get("_budget_pause_resume") else None
-    declared = declare_stop(task, hold)
-    if declared is not hold:
-        return declared
-    if result_root is not None:
+    if (declared := declare_stop(task, hold)) is hold and result_root is not None:
         project_hold_result(result_root, str(task.get("id") or ""), hold, existing_result_only=existing_result_only,
                             prepared=prepared)
-    return hold
+    return declared
 
 
 def hold_result_fields(record: dict, code: str) -> dict:
@@ -896,9 +894,8 @@ def project_hold_result(result_root: Any, task_id: str, record: Dict[str, Any], 
                         prepared: Optional[dict] = None,
                         still: Optional[Callable[[Dict[str, Any]], bool]] = None,
                         publication: Optional[Callable[..., Any]] = None) -> Optional[BaseException]:
-    """Project a hold and its proof in one scheduled write. Only new cards take queue fields.
-    existing_result_only keeps a missing card absent. Check still without taking Q.
-    Stop and terminal results win in the reducer. Return the failure for retry or None once answered."""
+    """Write hold and proof together. Check still off Q. Only new cards take queue fields.
+    existing_result_only skips absent cards. Stop and terminal results win. Return the failure for retry, else None."""
     def project(current: Dict[str, Any], incoming: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if (existing_result_only and not current) or (still is not None and not still(current)):
             return None
@@ -919,11 +916,16 @@ def project_hold_result(result_root: Any, task_id: str, record: Dict[str, Any], 
                 if "prepared_stop" in link:
                     proof = {**link["prepared_stop"], **{k: record[k] for k in PREPARED_STOP_FIELDS}}
                     incoming["metadata"] = {**metadata, "continuation": {**link, "prepared_stop": proof}}
+        # A second boot can keep this hold without reopening the verified source that supplied the receipt.
+        if (saved_work and isinstance(wait := current.get("owner_wait"), dict) and wait.get("resume_grant_id")
+                and isinstance(quizzes := current.get("owner_quiz"), dict)):
+            project_wait_end(quizzes, wait)
         return incoming
 
     try:
         policy = record_policy(record)
-        projector = project if existing_result_only or still is not None or prepared else None
+        saved_work = record.get("reason") == HOLD_SAVED_WORK
+        projector = project if existing_result_only or still is not None or prepared or saved_work else None
         write_task_result(result_root, task_id, STATUS_SCHEDULED, **hold_result_fields(record, policy["ui_code"]),
                           _field_projector=projector, strict_existing_dict=existing_result_only, _publication=publication)
     except Exception as exc:

@@ -1056,7 +1056,7 @@ test('an unchanged row writes nothing and a narrower re-delivery never blanks th
     } finally { fx.restore(); }
 });
 
-test('a fresh single-wait census ends older waits in place without settling or removing them', () => withTimers(() => {
+test('an earlier question can share the current wait until its own end arrives', () => withTimers(() => {
     const fx = mainFixture();
     try {
         fx.add(WAITING);
@@ -1066,6 +1066,8 @@ test('a fresh single-wait census ends older waits in place without settling or r
         const [older, newer, foreign] = fx.cards();
         assert.equal(text(older, 'chat-quiz-status-text'), 'Waiting for your answer', 'a pre-arrival read cannot end a newer wait');
         fx.decision.appendActivityQuestion({ ...WAITING, quiz_id: 'q2', ts: ASKED[1] });
+        assert.equal(text(older, 'chat-quiz-status-text'), 'Waiting for your answer');
+        fx.decision.applyQuizStateFrame({}, { task_id: 't-1', quiz_id: 'qz-1', state: 'open', wait_for_answer: false });
         assert.deepEqual([older, newer, foreign].map((card) => text(card, 'chat-quiz-status-text')), [
             'Unanswered · task continued', 'Waiting for your answer', 'Waiting for your answer']);
         assert.match(text(older, 'chat-quiz-assumption'), /^The wait ended without an answer/);

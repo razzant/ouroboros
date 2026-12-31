@@ -2,8 +2,7 @@
 
 A Presence author waiting for a review it left for an addressed message (a commit,
 change or result review, ``review_pause``), or its own private Main question, keeps
-its live stack, task, controls and paid review, but not its conversation: at the park
-(``owner_wait.wait_after_tools``) this narrow
+its live stack, task, controls and paid review. At the park (``owner_wait.wait_after_tools``)
 ``review_wait_callback`` qualifies the boundary, persists one source-bound initial
 envelope on the canonical task row and reads it back, adds the turn to the
 conversation projection, publishes that envelope to its Host execution (which returns
@@ -11,9 +10,8 @@ the transport's in-flight reservation once) and only then lends the conversation
 active slot (``PresenceTurnLease.lend``). It waits with the existing direct wait and
 controls, and before any further model or tool step reacquires both in admission order
 and appends the conversation facts that arrived meanwhile. A hard stop while parked or
-reacquiring ends the turn on the loop's zero-call control rail. Nothing here is a
-queue, scheduler or second author; a lost process leaves visible unfinished work and
-is never restarted automatically.
+reacquiring ends the turn without a call. No second author takes over here.
+A lost process leaves visible unfinished work and is never restarted automatically.
 
 A boundary with still-live tool invocations, processes or services is not passive:
 the author waits holding the conversation, as before. Persistence failure lends
@@ -239,8 +237,7 @@ def presence_review_wait(binding: ReviewWaitBinding, ctx: Any, checkpoint: dict,
 
     parked_by = "review"
     if checkpoint.get("reason") == REASON_OWNER_PAUSE_WARM:
-        # A moved author's warm park under the owner's Pause while critics it started still run (#2566): its own
-        # tools, processes and services settle first (Stop ends this wait), then it lends the conversation.
+        # Under Pause a moved author waits for its own tools, processes and services before lending (#2566).
         from ouroboros.mcp_task_session import close_context_sessions
         from ouroboros.presence_carrier import _HOLD_POLL_SEC  # the cold park's cadence, and its scope memory
 
@@ -252,19 +249,22 @@ def presence_review_wait(binding: ReviewWaitBinding, ctx: Any, checkpoint: dict,
     elif not checkpoint.get("review_binding"):
         from ouroboros.owner_quiz import quiz_states
         from ouroboros.presence_owner_contact import private_main_contact
-        parked_by, block = "question", quiz_states(binding.drive_root, binding.task_id).get(checkpoint.get("quiz_id")) or {}
+        from ouroboros.owner_wait_store import wait_for_store
+        questions = wait_for_store(ctx, lambda: quiz_states(binding.drive_root, binding.task_id, strict=True))
+        parked_by, block = "question", questions.get(checkpoint.get("quiz_id")) or {}
         if not private_main_contact(block, binding.task_id) or checkpoint.get("reason") != "owner":
             raise ValueError("Presence can park only for its review or private owner question")
     lent = _yield_conversation(binding, ctx, checkpoint)
-    # A carried author parks through the pooled owner wait its carrier bound to the lease (the slot is lent);
-    # an author run by a Host thread keeps the in-process wait. Neither is the agent's generic capability.
     wait = getattr(binding.lease, "review_wait", None)
+    pending = ctx._on_reacquire = [] if lent and parked_by == "question" else None
     try:
         outcome = wait(ctx, checkpoint) if callable(wait) else direct_owner_wait(ctx, checkpoint)
     except BaseException:
         if lent:
             ctx._presence_conversation_lost = "task_ended"
         raise
+    finally:
+        ctx._on_reacquire = None
     if not lent:
         return outcome
     reason = outcome.split(":", 1)[1] if outcome.startswith("control:") else ""
@@ -272,6 +272,8 @@ def presence_review_wait(binding: ReviewWaitBinding, ctx: Any, checkpoint: dict,
     if reason in HARD_STOPS or not binding.lease.reacquire(stop):
         ctx._presence_conversation_lost = reason if reason in HARD_STOPS else (stop.reason or "cancelled")
         return outcome
+    for confirm in pending or ():
+        confirm()
     observation = {}
     messages.append({"role": "user", "content": reentry_note(binding, ctx, parked_by=parked_by, observation=observation)})
     record_reentry_contribution(ctx, messages[-1], observation)
@@ -353,10 +355,7 @@ def _handoff_ref(ctx: Any) -> str:
 def _yield_conversation(binding: ReviewWaitBinding, ctx: Any, checkpoint: dict) -> bool:
     """Lend the conversation at a qualified review/question park; True when lent.
 
-    Order is the guarantee: the conversation projection is written and read back (a
-    successor must see this open author), then the canonical row commits the envelope and
-    reads it back, and only then is the envelope published and the conversation lent. Any
-    failure before the commit lends and publishes nothing.
+    Read back the open author first, then the committed envelope, before publishing or lending.
     """
     lease = binding.lease
     if not lease.lendable():

@@ -12,7 +12,12 @@ from ouroboros.utils import utc_now_iso
 log = logging.getLogger(__name__)
 
 
-def _write(root, task_id, wait_id, fields):
+def _refresh(root, task_id):
+    from ouroboros.swarm_receipt import refresh_for_task
+    refresh_for_task(root, task_id)
+
+
+def _write(root, task_id, wait_id, fields, *, retry_busy=False, refresh=True):
     if not root or not task_id or not wait_id:
         return
     try:
@@ -22,9 +27,12 @@ def _write(root, task_id, wait_id, fields):
             if prior.get("woke_at"):
                 return  # Replay cannot move an occurrence to collection time.
             txn.put_row(name, wait_id, {**prior, **fields})
-        from ouroboros.swarm_receipt import refresh_for_task
-        refresh_for_task(root, task_id)
-    except Exception:
+        if refresh:
+            _refresh(root, task_id)
+        return True
+    except Exception as exc:
+        if retry_busy and isinstance(exc, store.StoreBusy) and exc.reason == "contention":
+            raise
         log.debug("wait measurement unavailable", exc_info=True)
 
 
@@ -33,7 +41,23 @@ def sleep_started(ctx, started):
     ctx._swarm_sleep_selection = copy.deepcopy(chosen)
     _write(getattr(ctx, "budget_drive_root", None) or getattr(ctx, "drive_root", None),
            str(getattr(ctx, "task_id", "") or ""), chosen.get("sleep_id"),
-           {"selection": copy.deepcopy(chosen), "started_at": started, "kind": "sleep"})
+           {"selection": copy.deepcopy(chosen), "started_at": started, "kind": "sleep"}, refresh=False)
+
+
+def defer_sleep_wake(root, task_id, sleep_id, woke_at, woke_by, *, recorded=False):
+    """Retry a busy tree publication on the display pass without rewriting the wake."""
+    from ouroboros.owner_wait_store import defer_wait_write
+    from ouroboros.swarm_receipt import refresh_for_task
+
+    def publish():
+        nonlocal recorded
+        if not recorded:
+            _write(root, task_id, sleep_id, {"woke_at": woke_at, "woke_by": woke_by}, retry_busy=True, refresh=False)
+            recorded = True
+        refresh_for_task(root, task_id, retry_busy=True)
+
+    key = ("sleep", root, task_id)
+    defer_wait_write(key if recorded else (*key, sleep_id), publish)
 
 
 def sleep_woke(ctx, outcome):
@@ -43,8 +67,25 @@ def sleep_woke(ctx, outcome):
               or (getattr(ctx, "owner_wait_resume", None) or {}).get("sleep") or {})
     root = getattr(ctx, "budget_drive_root", None) or getattr(ctx, "drive_root", None)
     task_id = str(getattr(ctx, "task_id", "") or "")
-    _write(root, task_id, chosen.get("sleep_id"), {"woke_at": utc_now_iso(), "woke_by": str(outcome)})
+    report = getattr(ctx, "_sleep_return", None)
+    ctx._sleep_return = None
     ctx._swarm_sleep_selection = None
+    if root and task_id and (sleep_id := chosen.get("sleep_id")):
+        fields = {"woke_at": utc_now_iso(), "woke_by": str(outcome)}
+        try:
+            with store.acquisition_budget(0):
+                recorded = _write(root, task_id, sleep_id, fields, retry_busy=True, refresh=False)
+        except store.StoreBusy:
+            recorded = False
+        if recorded is not None:
+            if report:
+                out_q, identity = report
+                try:
+                    out_q.put({**identity, "phase": "refresh", "sleep_id": sleep_id, "recorded": recorded, **fields})
+                except Exception:
+                    log.debug("sleep measurement delivery unconfirmed", exc_info=True)
+            else:
+                defer_sleep_wake(root, task_id, sleep_id, recorded=recorded, **fields)
     if root:
         from ouroboros.peer_channel_queue import wake_for_task_control
         wake_for_task_control(root, task_id=task_id)

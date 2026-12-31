@@ -875,6 +875,54 @@ def test_question_wakes_an_active_transferred_run(tmp_path, monkeypatch):
     assert wake_reason(restored, chosen) == "run_question:run-one", "ids are scoped by run"
 
 
+@pytest.mark.parametrize("route", ["budget", "custody", "stale"])
+def test_received_grant_precedes_an_answer_during_the_next_exact_pause(tmp_path, monkeypatch, route):
+    from contextlib import closing
+    from queue import Queue
+    from ouroboros import budget_pause, owner_quiz, owner_wait, owner_wait_store
+    from tests._budget_pause_exact_helpers import _quiet_external
+    from tests._store_journal_shared import write_hold
+
+    monkeypatch.setattr(owner_wait_store, "_pending", {})
+    monkeypatch.setattr(owner_quiz, "_DELIVERED", {})
+
+    env = _setup(tmp_path, monkeypatch)
+    ctx = env.ctx
+    ctx.event_queue = Queue()
+    owner_quiz.record_asked(tmp_path, ctx.task_id, quiz_id="q", question="Proceed?", options=[],
+                            wait_for_answer=True, assumption="Keep draft")
+    owner_quiz.request_quiz_wait(ctx, "q")
+    wait = owner_wait.checkpoint_owner_wait(ctx, [], {}, {}, 4, [], set())
+    owner_wait.set_owner_wait(tmp_path, ctx.task_id, {**wait, "state": "waiting"})
+    granted = owner_wait.set_owner_wait(tmp_path, ctx.task_id, {**wait, "state": "resumed",
+                                       "resume_reason": "timeout", "resume_grant_id": "grant"})
+    with closing(write_hold(tmp_path / "state/current.sqlite")):
+        owner_wait_store.confirm_question_return(ctx, wait, "timeout", "grant", (Queue(), {}))
+        owner_wait_store.announce_wait_ended(tmp_path, ctx.task_id, "q", 1, ended_at=granted["wait_ended_at"],
+                                            receipt=ctx._received_owner_grant)
+        owner_wait_store.retry_wait_writes()
+        assert owner_wait_store._pending and owner_quiz.quiz_states(tmp_path, ctx.task_id)["q"]["wait_for_answer"]
+    owner_quiz._DELIVERED.clear()  # the worker has its own receipt, independent of the server's memory
+    if route == "stale":
+        owner_wait.set_owner_wait(tmp_path, ctx.task_id, {**granted, "resume_grant_id": "different"})
+    if route == "custody":
+        _park(env, tmp_path, monkeypatch)
+    else:
+        _quiet_external(monkeypatch, budget_pause)
+        try:
+            with pytest.raises(budget_pause.BudgetPauseRequested):
+                budget_pause.request_pause(env.limit, rail=budget_pause.RAIL_GLOBAL_EXHAUSTED,
+                                           scope="global", reason_text="budget")
+        finally:
+            budget_pause.end_dispatch_fence(ctx.task_id)
+    owner_wait_store._pending.clear()
+    assert budget_pause.budget_pause_row(tmp_path, ctx.task_id)["source_ref"]
+    answer = owner_quiz.record_answered(tmp_path, ctx.task_id, quiz_id="q", request_id="r", option_index=None, comment="Yes")
+    assert answer["ok"]
+    assert ("Keep draft" in owner_quiz.recorded_answer_frame(answer["block"])) == (route != "stale")
+    assert answer["block"].get("wait_ended_at") == (None if route == "stale" else granted["wait_ended_at"])
+
+
 def test_confirmation_expiry_withdraws_exact_unaccepted_seed(tmp_path, monkeypatch):
     from ouroboros import budget_pause as bp, model_sleep, routing_wait, sleep_custody as sc
     env = _setup(tmp_path, monkeypatch)

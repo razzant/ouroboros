@@ -1677,3 +1677,108 @@ def test_child_resume_outcome_across_cold_retry(tmp_path, monkeypatch, case):
     assert [event["request_id"] for event in submitted] == ([] if case == "unsent_once" else [request_id])
     assert attempted == [request_id] * (2 if case == "unsent_once" else 1)
     assert eb.budget_hold_fact(rows["other-child"])
+
+
+@pytest.mark.parametrize("boundary", ["ready", "observe", "veto", "grant"])
+def test_sleep_contention_is_local_to_one_sleeper_and_preserves_the_batch(tmp_path, monkeypatch, boundary):
+    from ouroboros import budget_pause, store
+    from supervisor import sleep_wake
+
+    queue, state, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 5.0)
+    for name in ("first", "busy", "last"):
+        _cold_park(tmp_path, monkeypatch, workers, task_id=name, wake_at="2099-01-01T00:00:00+00:00")
+        _mail(tmp_path, name, "wake", kind="owner_text")
+    probes = []
+    write, observe, veto = budget_pause.set_budget_pause, budget_pause.observe_task_runs, sleep_wake._vetoed
+
+    def probe(name, point):
+        if name == "busy" and boundary == point:
+            probes.append(store.bounded_wait(10))
+            raise store.StoreBusy("busy", reason="contention")
+
+    def writing(root, tid, row, **kw):
+        assert not queue._queue_lock._is_owned()
+        probe(tid, "grant" if row["state"] == "resume_granted" else "ready")
+        return write(root, tid, row, **kw)
+
+    def observing(root, tid, **kw):
+        probe(tid, "observe")
+        return observe(root, tid, **kw)
+
+    def vetoing(q, task):
+        probe(task["id"], "veto")
+        return veto(q, task)
+
+    with monkeypatch.context() as busy:
+        busy.setattr(budget_pause, "set_budget_pause", writing)
+        busy.setattr(budget_pause, "observe_task_runs", observing)
+        busy.setattr(sleep_wake, "_vetoed", vetoing)
+        outcomes = sleep_wake.wake_ready_sleepers(queue)
+    assert probes == [0]
+    assert {item["task_id"] for item in outcomes if item.get("ok")} == {"first", "last"}
+    blocked = next(t for t in queue.PENDING if t["id"] == "busy")
+    assert "_budget_pause" in blocked and "_budget_pause_resume" not in blocked
+    [resumed] = sleep_wake.wake_ready_sleepers(queue)
+    assert resumed["task_id"] == "busy" and resumed["ok"]
+    assert not sleep_wake.wake_ready_sleepers(queue)
+
+
+@pytest.mark.parametrize("later", ["uncarried", "manual", "staged", "running", "new_pause", "rollback_busy", "moved"])
+def test_only_an_orphaned_automatic_grant_of_this_pause_is_recovered(tmp_path, monkeypatch, later):
+    from ouroboros import budget_pause as bp, store
+    from supervisor.sleep_wake import wake_ready_sleepers
+
+    q, state, workers = _install_queue(tmp_path, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 5.0)
+    _cold_park(tmp_path, monkeypatch, workers, wake_at="2099-01-01T00:00:00+00:00")
+    _mail(tmp_path, "sleeper", "wake", kind="owner_text")
+    task, = q.PENDING
+    write = bp.set_budget_pause
+    proposal = {}
+
+    def disputed(root, tid, row, **kw):
+        if row["state"] == "resume_granted":
+            write(root, tid, row, **kw)
+            proposal.update(task["_budget_pause_resume"])
+            if later == "moved":
+                q.PENDING[:] = [task.copy()]
+                return row  # the new carrier holds the exact proposed grant
+            if later == "rollback_busy":
+                q.PENDING[:] = [task.copy()]
+                q.PENDING[0].pop("_budget_pause_resume")
+                return row  # original carrier vanished between the CAS and its confirmation
+            error = store.StoreBusy("commit outcome unknown", reason="contention")
+            error.rollback_confirmed = False
+            raise error
+        if proposal:
+            if later != "rollback_busy":
+                pytest.fail("tried to withdraw a carried grant")
+            raise store.StoreBusy("rollback busy", reason="contention")
+        return write(root, tid, row, **kw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(bp, "set_budget_pause", disputed)
+        assert not wake_ready_sleepers(q, only="sleeper")[0]["ok"]
+    task, = q.PENDING
+    before = bp.budget_pause_row(tmp_path, "sleeper")
+    assert before["state"] == "resume_granted" and before["grant"]["grant_id"] == proposal["grant_id"]
+    assert "_budget_pause" in task and task.get("_budget_pause_resume") == (proposal if later == "moved" else None)
+    if later == "manual":
+        before["grant"].update(selected_by="owner", authority="explicit_resume")
+        write(tmp_path, "sleeper", before)
+    elif later == "staged":
+        task["_budget_pause_resume"] = proposal
+    elif later == "running":
+        q.RUNNING["sleeper"] = {"task": {"id": "sleeper", "_budget_pause_resume": proposal}}
+    elif later == "new_pause":
+        task["_budget_pause"]["checkpoint"]["pause_id"] = "other"
+    outcomes = wake_ready_sleepers(q, only="sleeper")
+    after = bp.budget_pause_row(tmp_path, "sleeper")
+    if later in {"uncarried", "rollback_busy"}:
+        assert outcomes[0]["ok"] and outcomes[0]["grant_generation"] == 2
+        assert after["grant"]["grant_id"] == task["_budget_pause_resume"]["grant_id"] != proposal["grant_id"]
+        assert before["sleep_ready"] == after["sleep_ready"]
+        assert not wake_ready_sleepers(q, only="sleeper")
+    else:
+        assert outcomes == [] and after == before and "_budget_pause" in task

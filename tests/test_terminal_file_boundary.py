@@ -54,10 +54,12 @@ def worker(tmp_path, monkeypatch):
               {"type": "task_metrics_event", "task_id": task["id"], "tool_calls": 2},
               {"type": "task_done", "task_id": task["id"], "status": ""}]
 
+    incoming = [task, {"type": "shutdown"}]
+
     class Input:
         def get(self):
             reads.append(True)
-            return task if len(reads) == 1 else {"type": "shutdown"}
+            return incoming.pop(0)
 
     class Agent:
         def handle_task(self, current):
@@ -68,8 +70,17 @@ def worker(tmp_path, monkeypatch):
     monkeypatch.setattr(worker_process, "_log_worker_crash", lambda *a: crashes.append(a))
     output = queue.Queue()
     return SimpleNamespace(root=root, task=task, events=events, output=output,
-                           calls=calls, reads=reads, crashes=crashes,
+                           calls=calls, reads=reads, crashes=crashes, incoming=incoming,
                            run=lambda: worker_process.worker_main(0, Input(), output, str(repo), str(root)))
+
+
+def test_idle_worker_discards_late_wait_commands_after_a_hard_stop(worker):
+    worker.task["type"] = "owner_wait"  # A named task can have the same type as a command.
+    worker.incoming[:0] = [{"type": "owner_wait", "phase": phase, "task_id": "gone", "task_attempt": 1, "wait_id": "w"}
+                           for phase in ("parked", "refused", "resume_granted")]
+    worker.events.clear()
+    worker.run()
+    assert not worker.crashes and worker.calls == ["file-root"] and len(worker.reads) == 5
 
 
 def test_worker_saves_once_after_prior_frames_and_before_done(worker, monkeypatch):

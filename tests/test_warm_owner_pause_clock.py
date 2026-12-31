@@ -321,3 +321,56 @@ def test_owner_mail_arriving_during_a_warm_selected_answer_park_holds_the_answer
     response, _, _, calls = _run_loop(tmp_path, monkeypatch, ["original", "revised"], setup_context=configure)
     assert parks == ["candidate"]
     assert response == "revised" and len(calls) == 2, "the parked answer holds; a round reads the owner's words"
+
+
+@pytest.mark.parametrize("reason", ["deadline", "absolute_ceiling"])
+@pytest.mark.parametrize("resume_pending", [False, True])
+def test_acknowledged_pause_keeps_the_answer_at_a_hard_bound(tmp_path, monkeypatch, reason, resume_pending):
+    from types import SimpleNamespace
+
+    from ouroboros import delegate_resume, loop, owner_mailbox
+    from tests._delivery_candidate_shared import _run_loop
+
+    tid, events, polls = "parent1", [], []
+    write_task_result(tmp_path, tid, "running", root_task_id=tid)
+    waiter = TaskModelWait(task={"id": tid}, drive_root=tmp_path, event_queue=None, worker_slot_held=True)
+    read_selected = delegate_resume.selected_answer_context
+
+    def pause(limit):
+        owner_pause.install_fence(tmp_path, tid, request_id="after-answer")
+        return read_selected(limit)
+
+    def receive(**_):
+        polls.append(len(events))
+        assert len(polls) <= 3, "park ignored the hard bound"
+        if len(polls) == 1:
+            assert events[0]["checkpoint"]["owner_pause"]["resume_point"]["phase"] == "candidate"
+            assert owner_mailbox.write_task_message(tmp_path, "ordinary mail", task_id=tid,
+                                                     source_task_id="peer", provenance="independent_task")
+            return {**events[0], "phase": "parked"}
+        if len(polls) == 2:
+            assert len(events) == 1, "ordinary mail lifted the Pause"
+            if resume_pending:
+                owner_pause.release_fence(tmp_path, tid, reason="owner_resume")
+        elif reason == "deadline":
+            waiter.task["deadline_at"] = "2000-01-01T00:00:00Z"
+        else:
+            monkeypatch.setattr(config, "get_task_abs_ceiling_sec", lambda: 0)
+        raise stdqueue.Empty
+
+    def configure(ctx):
+        ctx.task_attempt, ctx.task_id, ctx.budget_drive_root = 1, tid, tmp_path
+        ctx.model_wait_context, waiter.tool_context = waiter, ctx
+        ctx.owner_wait_callback = lambda c, w: owner_wait.worker_owner_wait(
+            0, SimpleNamespace(get=receive), SimpleNamespace(put=events.append), c, w)
+
+    monkeypatch.setattr(delegate_resume, "selected_answer_context", pause)
+    monkeypatch.setattr("ouroboros.review_pause.live_detached_operations", lambda _: [{"operation_id": "critic"}])
+    monkeypatch.setattr(loop, "_call_forced_model_once", lambda *_a, **_k: pytest.fail("paid finalizer"))
+    text, usage, trace, calls = _run_loop(tmp_path, monkeypatch, ["retained"], setup_context=configure)
+    assert polls == [1, 1, 1 + resume_pending] and len(calls) == 1
+    if resume_pending:
+        assert events[-1]["resume_reason"] == "control:owner_resume"
+    assert text == "retained" and trace["forced_finalization"]["source"].startswith("model_wait_retained_candidate")
+    assert trace["forced_finalization"]["control_reason"] == reason
+    assert usage["reason_code"] == ("deadline_local" if reason == "deadline" else "finalization_grace")

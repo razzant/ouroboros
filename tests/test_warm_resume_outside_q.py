@@ -86,7 +86,7 @@ def test_contended_grant_retries_at_the_lane_and_lands_once(pool, generation, mo
     held, attempts, failures = [], [], []
 
     def resumed_write(root, task_id, wait, **kwargs):
-        if wait.get("state") != "resumed":
+        if kwargs.get("expected_state") != "waiting":
             return original(root, task_id, wait, **kwargs)
         attempts.append(threading.current_thread().name)
         if not held:
@@ -104,6 +104,9 @@ def test_contended_grant_retries_at_the_lane_and_lands_once(pool, generation, mo
         assert set(attempts) == {prep.ADMISSION_LANE} and set(failures) == {"contention"}
         assert pool.meta.get("_resume_claim") and not pool.original.active_capacity
         assert pool.original.in_q.empty()
+        another = threading.Event()
+        assert generation.submit(another.set, prep.ADMISSION_LANE)
+        assert another.wait(3), "a busy grant monopolized the only admission lane"
         maintain_capacity()  # a second tick finds the claim in flight: no second grant
         assert len(set(attempts)) == 1
         held[0]()
@@ -134,7 +137,7 @@ def test_worker_gone_between_the_durable_grant_and_the_put_rolls_the_wait_back(p
 
     def resumed_write(root, task_id, wait, **kwargs):
         result = original(root, task_id, wait, **kwargs)
-        if wait.get("state") == "resumed":
+        if result.get("state") == "resumed":
             written.set()  # the grant is durable; the put has not happened
             assert proceed.wait(_WAIT_SEC)
         return result
@@ -161,7 +164,7 @@ def test_refused_authority_writes_nothing(pool, generation, monkeypatch):
     writes = []
     original = worker_owner_wait.set_owner_wait
     monkeypatch.setattr(worker_owner_wait, "set_owner_wait",
-                        lambda root, task_id, wait, **kw: (writes.append(wait.get("state")), original(root, task_id, wait, **kw))[1])
+                        lambda root, task_id, wait, **kw: (writes.append(wait), original(root, task_id, wait, **kw))[1])
     maintain_capacity()
     assert generation.wait_idle(_WAIT_SEC)
     assert writes == [] and pool.original.in_q.empty() and not pool.original.active_capacity
@@ -227,7 +230,7 @@ def test_the_cap_lowered_between_the_grant_and_the_put_never_undoes_the_return(p
 
     def resumed_write(root, task_id, wait, **kwargs):
         result = original(root, task_id, wait, **kwargs)
-        if wait.get("state") == "resumed":  # durable grant written, put not yet entered
+        if result.get("state") == "resumed":  # durable grant written, put not yet entered
             monkeypatch.setenv("OUROBOROS_MAX_WORKERS", "1")  # the owner set a cap meanwhile
         return result
 
@@ -251,13 +254,13 @@ def test_a_generation_closed_before_the_grant_writes_nothing(pool, generation, m
     writes = []
     original = worker_owner_wait.set_owner_wait
     monkeypatch.setattr(worker_owner_wait, "set_owner_wait",
-                        lambda root, task_id, wait, **kwargs: writes.append(wait.get("state"))
+                        lambda root, task_id, wait, **kwargs: writes.append(wait)
                         or original(root, task_id, wait, **kwargs))
     maintain_capacity()  # reserves the grant; its job waits behind the occupying one
     prep.close_generation(generation)
     release.set()
     assert generation.wait_idle(_WAIT_SEC)
-    assert "resumed" not in writes and pool.original.in_q.empty()
+    assert not writes and pool.original.in_q.empty()
     assert load_task_result(pool.root, "owner")["owner_wait"]["state"] == "waiting"
     assert pool.meta.get("owner_wait_resume_requested")
 
@@ -270,7 +273,7 @@ def test_a_grant_written_while_open_finishes_its_put_after_closure(pool, generat
 
     def resumed_write(root, task_id, wait, **kwargs):
         result = original(root, task_id, wait, **kwargs)
-        if wait.get("state") == "resumed":
+        if result.get("state") == "resumed":
             prep.close_generation(generation)
         return result
 

@@ -695,8 +695,8 @@ def worker_main(wid: int, in_q: Any, out_q: Any, repo_dir: str, drive_root: str,
                 # Only an outstanding probe or an owed custody write is rechecked, at the hold
                 # cadence: never an idle timer.
                 task = in_q.get(timeout=_HOLD_POLL_SEC) if probe or custody_owed.pending() else in_q.get()
-                if task is not None and task.get("type") == "custody_owed_wake":
-                    raise _queue.Empty  # the owed write is this wake's only duty
+                if task is not None and "id" not in task and task.get("type") in ("custody_owed_wake", "owner_wait"):
+                    raise _queue.Empty  # a wake or late reply to an interrupted park carries no new task
             except _queue.Empty:
                 custody_owed.drain()
                 if probe is None:

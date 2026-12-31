@@ -171,9 +171,8 @@ EVENT_DISPOSITIONS: Dict[str, EventDisposition] = {
         "supervisor.events_chat_delivery", "ouroboros/tools/core_artifacts.py", progress_barrier=TREE_BARRIER),
     "send_quiz_state": _handled(
         "supervisor.events_chat_delivery", "ouroboros/tools/core_artifacts.py",
-        "ouroboros/gateway/task_decision.py", progress_barrier=TREE_BARRIER,
-        note="persists an explicit closure reason and discharges its delivery; "
-             "the live quiz_state frame is a separate transport discriminator"),
+        "ouroboros/gateway/task_decision.py", "ouroboros/owner_wait_store.py", progress_barrier=TREE_BARRIER,
+        note="delivers an explicit closure or refreshes open cards after a saved return"),
     "send_video": _handled(
         "supervisor.events_chat_delivery", "ouroboros/tools/core_artifacts.py", progress_barrier=TREE_BARRIER),
     "mcp_configuration_changed": _handled(

@@ -909,10 +909,8 @@ def public_task_result(result: Dict[str, Any], *, include_outcome_axes: bool = T
     if isinstance(stop := public.get("current_stop"), dict) and stop:
         from ouroboros.work_stop import stop_for_reader
         public["current_stop"] = stop_for_reader(stop, task={}, reader_id="")
-    # ABI-3 publishes no retired cost alias. The same normalizer as write_task_result resolves legacy pairs
-    # (deprecated wins) under the current names only, leaving internal evidence blobs in their own schemas.
+    # Resolve legacy costs as write_task_result does, leaving nested evidence in its own schema.
     from ouroboros.cost_projection import normalize_task_result_cost_planes
-
     public = normalize_task_result_cost_planes(public)
     if "review_projection" in public:
         from ouroboros.review_projection import saved_review_projection
@@ -934,8 +932,11 @@ def public_task_result(result: Dict[str, Any], *, include_outcome_axes: bool = T
     if isinstance(plan_state, dict) and plan_state.get("schema_version") == 1:
         plan_state["legacy_v1_projection"] = legacy_plan_review_projection(plan_state)
     from ouroboros.chat_uploads import public_quiz_copies
+    from ouroboros.owner_quiz import wait_for_display
 
     public_quiz_copies(public)
+    if isinstance(wait := public.get("owner_wait"), dict):
+        public["owner_wait"] = wait_for_display(wait, public.get("owner_quiz"))
     if include_outcome_axes:
         public["outcome_axes"] = normalize_outcome_axes(result)
         if isinstance(public.get("artifact_bundle"), dict) and public["artifact_bundle"].get("status"):

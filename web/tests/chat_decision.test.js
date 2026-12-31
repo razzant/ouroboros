@@ -1693,9 +1693,9 @@ test('the Project card reads the wait facts history attaches: a wait resumed by 
         assert.match(replayed.querySelector('.chat-quiz-assumption').textContent, /wait ended without an answer/);
         assert.equal(replayed.querySelector('.chat-quiz-status-text').textContent, 'Unanswered · task continued');
         assert.ok(replayed.querySelectorAll('.chat-quiz-option').every((btn) => !btn.disabled));
-        // A detail read whose wait record moved on to another quiz proves this wait ended too.
+        // One batch can share a wait named after its last question.
         const detail = fx.decision.buildQuizCard(await fx.decision.readQuestion('t-1', 'qz-d', 'p1'));
-        assert.equal(detail.querySelector('.chat-quiz-status-text').textContent, 'Unanswered · task continued');
+        assert.equal(detail.querySelector('.chat-quiz-status-text').textContent, 'Waiting for your answer');
         // A bounded wait that ended under an assumption names the path the task took.
         const assumed = fx.decision.buildQuizCard({ ...WS_MSG, quiz_id: 'qz-a', wait_for_answer: true, wait_ended_at: 'x' });
         assert.match(assumed.querySelector('.chat-quiz-assumption').textContent, /under its assumption \(continuing with the merge\)/);
