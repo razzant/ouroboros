@@ -60,13 +60,25 @@ def _split(value: Any) -> Tuple[str, Optional[str], Optional[str]]:
 
 
 class InvalidBinding(ValueError):
-    """The store answered for this key, but its binding or admitted address cannot prove a placement."""
+    """The store answered for this key, but its binding or admitted address cannot prove a placement.
+    A checked Project id narrows the gap to the room another task would have to prove."""
+
+    def __init__(self, message: str, *, project_id: str | None = None) -> None:
+        super().__init__(message)
+        self.project_id = project_id
+
+
+def keyed_address(row: Any, task_id: str | None) -> tuple[str, int]:
+    """For current placement a legacy row may omit its copy of the normalized table key.
+    A contradiction invalidates both Project and chat. Indexed history passes None."""
+    if task_id is not None and isinstance(row, dict) and row.get("task_id", task_id) != task_id:
+        return "", 0
+    return binding_address(row)
 
 
 def checked_binding(row: Any, task_id: str | None = None) -> dict:
-    """A held value, even a legacy null, must name an exact Project id. For current placement the normalized table
-    key owns the binding. A legacy row may omit its copy of the key but cannot contradict it."""
-    if not binding_address(row)[0] or (task_id is not None and row.get("task_id", task_id) != task_id):
+    """A held value, even a legacy null, must name an exact Project id for the given key."""
+    if not keyed_address(row, task_id)[0]:
         raise InvalidBinding("Project binding is unavailable")
     return row
 
@@ -82,10 +94,10 @@ def binding_in(rows: dict, key: str, *, strict: bool, indexed: bool = False) -> 
 
 
 def binding_chat(row: Any, strict: bool = False) -> int:
-    """A strict reader also needs a valid address before it can use the Project's reservation."""
+    """Strict readers pass a key-checked binding. Its Project may be known even when its address fails."""
     chat = room_address(row.get("project_chat_id")) if isinstance(row, dict) else 0
     if strict and row is not None and not chat:
-        raise InvalidBinding("Project binding is unavailable")
+        raise InvalidBinding("Project binding is unavailable", project_id=binding_address(row)[0] or None)
     return chat
 
 
@@ -276,9 +288,11 @@ def lineage_facts(record: tuple) -> tuple[str, dict, bool]:
     return str(tid), facts, bool(status) and status != "requested"
 
 
-def lineage_in(txn: Any, task_ids: Iterable[str]) -> dict[str, dict]:
-    """All named tasks, parents and roots in this transaction, including {} for each missing task.
+def lineage_in(txn: Any, task_ids: Iterable[str], follow_roots: bool = True) -> dict[str, dict]:
+    """Named tasks and their parents, including {} for each missing task.
 
+    By default visit roots too. A room walk without hints needs only the starting
+    task's root binding after the parent chain, so it can leave root facts unread.
     A binding can precede its task. Follow exact stored links once, even through a cycle.
     Only binding keys lose leading and trailing whitespace. These small columns need decoding
     while the transaction is open to choose the next generation.
@@ -291,6 +305,8 @@ def lineage_in(txn: Any, task_ids: Iterable[str]) -> dict[str, dict]:
         for record in capture_lineage(txn, wanted).tuples():
             tid, row, _ = lineage_facts(record)
             facts[tid] = row
-            links.update((row["parent_task_id"], row["root_task_id"]))
+            links.add(row["parent_task_id"])
+            if follow_roots:
+                links.add(row["root_task_id"])
         wanted = {tid for tid in links if tid and tid not in facts}
     return facts

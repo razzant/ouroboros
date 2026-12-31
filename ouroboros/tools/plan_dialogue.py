@@ -64,17 +64,22 @@ def _related_snapshot(root, task_id, tree_id, relatives, gaps):
     pinned = store_bindings.scoped_projection(root)
     direct = selected = None
     candidates = ()
-    facts = None
+    facts = {}
     try:
         with open_store(root, write=False) as txn:
-            try:
-                facts = lineage_in(txn, relatives)
-            except _RELATED_READ_ERRORS:
-                if gaps is None or not txn.conn.in_transaction:
-                    raise
-                gaps.add("task_record")
+            # A broken parent path must not hide a readable root, or vice versa.
+            for tid in relatives:
+                if tid not in facts:
+                    try:
+                        facts.update(lineage_in(txn, (tid,), False))  # Follow parents. Roots need only binding keys.
+                    except _RELATED_READ_ERRORS:
+                        if gaps is None or not txn.conn.in_transaction:
+                            raise
+                        gaps.add("task_record")
             if pinned is None and relatives:
-                direct = store_bindings.slim_rows_in(txn, {tid.strip() for tid in facts or relatives} - {""})
+                roots = {row["root_task_id"] for tid in relatives if (row := facts.get(tid))}
+                keys = {tid.strip() for tid in facts.keys() | roots} - {""}
+                direct = store_bindings.slim_rows_in(txn, relatives | keys)
             rows = task_store.plan_candidates(txn, tree_id)
             if pinned is None and (candidates := siblings(rows)):
                 selected = store_bindings.slim_rows_in(txn, candidates)
@@ -96,7 +101,7 @@ def _related_snapshot(root, task_id, tree_id, relatives, gaps):
 def related_rooms(ctx: Any, root: pathlib.Path, own_chat: int | None, *, project_maps=None,
                   gaps: set | None = None) -> list[dict]:
     """Only Main and task-lineage rooms, using existing registry activity facts."""
-    from ouroboros.store_binding_rows import binding_address
+    from ouroboros.store_binding_rows import InvalidBinding, keyed_address
     from ouroboros.task_results import resolve_task_lineage
 
     task_id = str(getattr(ctx, "task_id", "") or "")
@@ -111,12 +116,13 @@ def related_rooms(ctx: Any, root: pathlib.Path, own_chat: int | None, *, project
         if gaps is None:
             raise
         gaps.add("address")
-        facts, candidates, bindings = None, (), {}
+        facts, candidates, bindings = {}, (), {}
     # A Project is created before its binding. Capture reservations last when they aren't already lent.
     projects, reserved = project_maps if project_maps is not None else _project_maps(root)
-    if facts is None:
-        relatives = {tid for tid in relatives if tid in bindings}
-        facts = {tid: {} for tid in relatives}
+    relatives = {tid for tid in relatives if tid in facts or tid in bindings}
+    for tid in relatives:
+        if root_id := facts.setdefault(tid, {}).get("root_task_id"):
+            facts.setdefault(root_id, {})  # Add keys after filtering so an unread root cannot pass as a known miss.
     rooms = RoomResolver.from_selection(root, lineage=facts, bindings=bindings, reserved=reserved,
                                         history_chats=projects.keys())
     # A second task may independently prove the same registered room.
@@ -126,27 +132,25 @@ def related_rooms(ctx: Any, root: pathlib.Path, own_chat: int | None, *, project
             chat = rooms(tid, history=False) or task_room_record(root, tid, gaps=gaps).get("chat_id")
             if chat is not None and (address := int(chat)) in projects:
                 chats.add(address)
-        except _RELATED_READ_ERRORS:
+        except _RELATED_READ_ERRORS as exc:
             if gaps is None:
                 raise
-            row = bindings.get(tid)
-            project, _ = binding_address(row)
-            known = reserved.get(project) if project and row.get("task_id", tid) == tid else None
+            known = reserved.get(exc.project_id) if isinstance(exc, InvalidBinding) else None
             deferred.add((known["chat_id"] if known else None, "address"))
     for tid in candidates:
         if tid not in bindings:
             continue
-        project, held = binding_address(bindings[tid])
+        project, held = keyed_address(bindings[tid], tid)
         chat = reserved[project]["chat_id"] if project in reserved else None
-        if chat is not None and (chat == own_chat or chat in chats):
-            continue
-        if not held or chat is None or bindings[tid].get("task_id", tid) != tid:
+        if not held or chat is None:
             if gaps is None:
                 raise ValueError("Project binding is unavailable")
             deferred.add((chat, "address"))
             continue
+        if chat == own_chat or chat in chats:
+            continue
         related = task_room_record(root, tid, gaps=None if gaps is None else set())
-        if not related or str(related.get("task_id") or "") != tid:
+        if not related:
             if gaps is None:
                 raise ValueError("Task identity unavailable")
             deferred.add((chat, "task_record"))

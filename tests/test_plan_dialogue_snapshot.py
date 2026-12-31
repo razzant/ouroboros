@@ -727,11 +727,12 @@ def test_same_root_sibling_rooms_are_pointers_and_unrelated_rooms_stay_private(h
 @pytest.mark.parametrize("failed,problem", [
     ("parent", "binding"), ("sibling", "binding"), ("sibling", "store"), ("unrelated", "store"),
     ("sibling", "wrong_binding"), ("sibling", "wrong_body"), ("sibling", "missing_body"), ("sibling", "idless_body"),
+    ("parent", "foreign_body"),
 ])
 def test_a_partial_related_room_read_keeps_verified_pointers_and_replays_them(harness, monkeypatch, failed, problem):
     from unittest.mock import patch
 
-    from ouroboros import task_store
+    from ouroboros import store, task_store
     from ouroboros.contracts.chat_id_policy import project_chat_id
     from ouroboros.project_registry_recovery import registry_path
     from ouroboros.tools.plan_dialogue import attach_own_dialogue, render_dialogue
@@ -761,8 +762,15 @@ def test_a_partial_related_room_read_keeps_verified_pointers_and_replays_them(ha
             damage = {"project_chat_id": str(chats[failed])} if problem == "binding" else {"task_id": "unrelated"}
             damaged = {**bindings[failed], **damage}
             save_bindings(root, {"bindings": {**bindings, failed: damaged}})
+        elif problem == "foreign_body":
+            # An unbound parent admitted in Main falls back to its document.
+            seed_result(root, failed, {"status": "running", "root_task_id": "root", "chat_id": 1})
+            save_bindings(root, {"bindings": {tid: row for tid, row in bindings.items() if tid != failed}})
+            with store.open_store(root, write=True) as txn:
+                txn.conn.execute("UPDATE task_bodies SET body=json_set(body,'$.task_id','unrelated','$.chat_id',?) "
+                                 "WHERE task_id=?", (chats["unrelated"], failed))
+                assert txn.row(failed, "chat_id") == "1"
         elif problem.endswith("_body"):
-            from ouroboros import store
             with store.open_store(root, write=True) as txn:
                 if problem == "missing_body":
                     txn.conn.execute("DELETE FROM task_bodies WHERE task_id=?", (failed,))
@@ -784,6 +792,7 @@ def test_a_partial_related_room_read_keeps_verified_pointers_and_replays_them(ha
     assert own["label"] == f"Room {ctx.task_id}" and "Own discussion" in own["text"]
     expected = {"Main", "Earlier  room", "Room parent", "Room sibling"} - {f"Room {failed}"}
     assert {p["label"] for p in captured["related_rooms"]} == expected
+    assert f"chat:{chats['unrelated']}" not in {p["locator"] for p in captured["related_rooms"]}
     conversation, pointers = render_dialogue(captured)
     assert "Own discussion" in conversation and all(label in pointers for label in expected)
     assert "Room unrelated" not in pointers and "simulated unreadable" not in pointers
@@ -966,8 +975,11 @@ def test_related_rooms_keeps_one_binding_revision_even_when_a_writer_moves_a_sib
     assert labels() == {"Main", "parent", "after"}
 
 
-def test_candidate_selection_failure_keeps_proven_relatives_and_main(harness, monkeypatch):
-    from ouroboros import store, task_store
+@pytest.mark.parametrize("failure", ["selection", "ancestor", "root"])
+def test_candidate_selection_failure_keeps_proven_relatives_and_main(harness, monkeypatch, failure):
+    from contextlib import nullcontext
+
+    from ouroboros import store, store_binding_rows, store_bindings, task_store
     from ouroboros.contracts.chat_id_policy import project_chat_id
     from ouroboros.project_registry_recovery import registry_path
     from ouroboros.tools.plan_dialogue import attach_own_dialogue, related_rooms, render_dialogue
@@ -983,22 +995,43 @@ def test_candidate_selection_failure_keeps_proven_relatives_and_main(harness, mo
         {"id": "old-parent", "chat_id": 3, "name": "Old parent", "working_dir": False},
         {"id": "old", "name": "Earlier  room", "working_dir": False, "lifecycle": "tombstoned"},
     ]}), encoding="utf-8")
-    save_bindings(root, {"bindings": {
+    bindings = {
         ctx.task_id: {"task_id": ctx.task_id, "project_id": "own", "project_chat_id": 2, "origin_absent": "system"},
-        "old-parent": {"project_id": "old-parent", "project_chat_id": 3, "origin_absent": "system"},
         "sibling": {"task_id": "sibling", "project_id": "sibling", "project_chat_id": 4, "origin_absent": "system"},
-    }})
+    }
+    if failure != "root":
+        bindings["old-parent"] = {"project_id": "old-parent", "project_chat_id": 3, "origin_absent": "system"}
+    save_bindings(root, {"bindings": bindings})
     dialogue_store.append(root, "chat", {"chat_id": 2, "direction": "in", "text": "Own discussion"})
 
     def fail_candidates(txn, tree_id):
         assert tree_id == "root" and hasattr(txn, "conn")
         raise store.StoreError("private candidate outage")
 
-    monkeypatch.setattr(task_store, "plan_candidates", fail_candidates, raising=False)
-    with pytest.raises(store.StoreError):
-        related_rooms(ctx, root, 2)
-    gaps, proven = set(), {"Main", "Earlier  room", "Old parent"}
-    assert {p["label"] for p in related_rooms(ctx, root, 2, gaps=gaps)} == proven and gaps
+    proven = {"Main", "Earlier  room", "Old parent"}
+    if failure == "selection":
+        monkeypatch.setattr(task_store, "plan_candidates", fail_candidates)
+    else:
+        broken = "broken" if failure == "ancestor" else "root"
+        parent_doc = {"parent_task_id": "broken"} if failure == "ancestor" else {"chat_id": 3, "root_task_id": "root"}
+        seed_result(root, "old-parent", {"status": "running", **parent_doc})
+        capture = store_binding_rows.capture_lineage
+
+        def fail_one_branch(txn, ids):
+            if broken in ids:
+                raise store.StoreError("private candidate outage")
+            return capture(txn, ids)
+
+        monkeypatch.setattr(store_binding_rows, "capture_lineage", fail_one_branch)
+        proven.add("Room sibling")
+        if failure == "root":
+            proven.remove("Earlier  room")
+    for scope in (nullcontext(), store_bindings.one_read()):
+        with scope:
+            with pytest.raises(store.StoreError):
+                related_rooms(ctx, root, 2)
+            gaps = set()
+            assert {p["label"] for p in related_rooms(ctx, root, 2, gaps=gaps)} == proven and gaps
     captured = attach_own_dialogue(ctx, root, {}, _ASK, persist=True)
     assert captured["related_rooms_gap"] and {p["label"] for p in captured["related_rooms"]} == proven
     _, pointers = render_dialogue(captured)
@@ -1007,7 +1040,9 @@ def test_candidate_selection_failure_keeps_proven_relatives_and_main(harness, mo
 
 @pytest.mark.parametrize("problem,order", [
     ("binding", "bad_first"), ("binding", "good_first"), ("store", "bad_first"), ("store", "good_first"),
-    ("parent", "bad_first"),
+    ("parent", "bad_first"), ("ancestor", "bad_first"),
+    ("wrong_binding", "bad_first"), ("wrong_binding", "good_first"),
+    ("wrong_parent", "bad_first"), ("wrong_ancestor", "bad_first"),
 ])
 def test_confirmed_room_gap_does_not_depend_on_candidate_order(harness, monkeypatch, order, problem):
     from ouroboros.project_registry_recovery import registry_path
@@ -1018,9 +1053,13 @@ def test_confirmed_room_gap_does_not_depend_on_candidate_order(harness, monkeypa
     ctx, root = harness.make_ctx(), harness.drive
     ctx.task_metadata = {"root_task_id": "root"}
     bad, good = ("a-bad", "z-good") if order == "bad_first" else ("z-bad", "a-good")
+    if problem.endswith("ancestor"):
+        bad = "root"
+        ctx.task_metadata["parent_task_id"] = "middle"
+        seed_result(root, "middle", {"status": "running", "parent_task_id": bad, "root_task_id": bad})
     pair = (bad, good) if order == "bad_first" else (good, bad)
     for tid in pair:
-        if tid == bad and problem == "parent":
+        if tid == bad and problem.endswith("parent"):
             ctx.task_metadata["parent_task_id"] = tid  # bound before admission, no task row yet
         else:
             seed_result(root, tid, {"status": "running", "root_task_id": "root"})
@@ -1029,22 +1068,26 @@ def test_confirmed_room_gap_does_not_depend_on_candidate_order(harness, monkeypa
     ]}), encoding="utf-8")
     bindings = {ctx.task_id: {"task_id": ctx.task_id, "project_id": "own", "project_chat_id": 2, "origin_absent": "system"}}
     for tid in pair:
-        chat = "4" if tid == bad and problem in ("binding", "parent") else 4
-        bindings[tid] = {"task_id": tid, "project_id": "sib", "project_chat_id": chat, "origin_absent": "system"}
+        chat = "4" if tid == bad and problem in ("binding", "parent", "ancestor") else 4
+        owner = "other" if tid == bad and problem.startswith("wrong_") else tid
+        bindings[tid] = {"task_id": owner, "project_id": "sib", "project_chat_id": chat, "origin_absent": "system"}
     save_bindings(root, {"bindings": bindings})
     if problem == "store":
         unreadable_result(monkeypatch, bad, root=root)
-    elif problem == "parent":
+    else:
         with pytest.raises(ValueError):
             related_rooms(ctx, root, 2)
 
+    expect_gap = problem.startswith("wrong_")
     gaps = set()
     pointers = related_rooms(ctx, root, 2, gaps=gaps)
-    assert [(p["label"], p["locator"]) for p in pointers] == [("Main", "chat:1"), ("Room sib", "chat:4")] and not gaps
+    assert [(p["label"], p["locator"]) for p in pointers] == [("Main", "chat:1"), ("Room sib", "chat:4")]
+    assert gaps == ({"address"} if expect_gap else set())
     captured = attach_own_dialogue(ctx, root, {}, _ASK)
-    assert captured["related_rooms"] == pointers and not captured.get("related_rooms_gap")
+    assert captured["related_rooms"] == pointers and bool(captured.get("related_rooms_gap")) is expect_gap
 
     seed_result(root, good, {"status": "running", "root_task_id": "different"})
+    gaps = set()
     assert [p["locator"] for p in related_rooms(ctx, root, 2, gaps=gaps)] == ["chat:1"] and gaps
     unconfirmed = attach_own_dialogue(ctx, root, {}, "unconfirmed")
     assert unconfirmed["related_rooms_gap"] and {p["label"] for p in unconfirmed["related_rooms"]} == {"Main"}
