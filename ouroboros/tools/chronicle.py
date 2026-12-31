@@ -631,6 +631,10 @@ def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit:
     """One room's chat rows by address in stored order: from/to and ``next: from=`` bound stored positions
     (``chat_chain.iter_room_rows``). A room holding imported earlier messages reads by send time in its
     view and ``chat_history``; here they stand where they were stored, and every page names the order.
+    A continuation whose row stands twice in the store carries which copy it means: the row's position after
+    ``pos=``, and the next page starts at the copy that names when it still answers the address
+    (``chat_chain.position_answers``), never at the first identical row's earlier place (#6900); a read by
+    address alone still answers with any copy.
     One row asked by itself (from = to, no task or period) that this room's selection does not hold is named as
     not returned by this reading, never lost or held elsewhere: its ``row:`` address names the chat it was written
     in, not always a room showing it (``memory_view_work.row_reader``); a range keeps its positions, a known gap its own fact."""
@@ -641,9 +645,15 @@ def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit:
     lineage = row_lineage(root)
     task_id = str(bounds.get("task_id") or "")
     gaps: set = set()  # what a Project's rows read so may lack (``chat_chain.room_rows``): never "complete" unsaid
-    source = chat_chain.iter_room_rows(root, room, from_addr=bounds.get("from") or None,
-                                       to_addr=bounds.get("to") or None, task_ids=[task_id] if task_id else None,
-                                       period=bounds.get("period") or None, gaps=gaps)
+    from_addr = bounds.get("from") or None
+    lower, carried = 0, False
+    if from_addr and type(bounds.get("pos")) is int:  # #6900: which copy the previous page's continuation meant
+        coordinate = chat_chain.position_answers(root, bounds["pos"], from_addr)
+        if coordinate is not None:  # the row at that position still answers the address: the page starts at that copy
+            from_addr, lower, carried = None, coordinate, True
+    source = chat_chain.iter_room_rows(root, room, from_addr=from_addr, lower=lower, to_addr=bounds.get("to") or None,
+                                       task_ids=[task_id] if task_id else None, period=bounds.get("period") or None,
+                                       gaps=gaps)
     if bounds.get("untold"):  # ``memory_inventory.open_room_rows``' rule, before the page is filled: what is told takes no room of it
         store = ChronicleStore(root)
         told, since = store.sealed_row_refs(room), legacy_frontier(store).get("pos")
@@ -686,7 +696,11 @@ def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit:
     def continuation(k: int, done: bool) -> str:
         if done:
             return f"complete: no further rows ({_ROW_ORDER})"
-        return f"next: from={chat_chain.format_address(kept[k][0])} (same room and filters; {_ROW_ORDER})"
+        text = chat_chain.format_address(kept[k][0])
+        line = f"next: from={text}"
+        if type(kept[k][2]) is int and any(chat_chain.format_address(entry[0]) == text for entry in kept[:k]):
+            line += f" pos={kept[k][2]}"  # #6900: an identical row already stands on this page: name the copy this means
+        return line + f" (same room and filters; {_ROW_ORDER})"
 
     text, shown = _fit(head, texts, exhausted, continuation, limit)
     total = len(first_words)
@@ -699,6 +713,8 @@ def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit:
     after = continuation(1, exhausted and len(kept) == 1)
     resume = f"next: from={chat_chain.format_address(address)} start="
     suffix = f" fingerprint={first_fingerprint} (same room and filters; {_ROW_ORDER})"
+    if carried and type(kept[0][2]) is int:  # the windowed row is the copy the position named: name it again (#6900)
+        suffix = f" fingerprint={first_fingerprint} pos={kept[0][2]} (same room and filters; {_ROW_ORDER})"
     marker = f"(chars {total}–{total} of {total}) "
     room_left = max(limit - len(head) - max(len(resume + str(total) + suffix), len(after)) - len(first_header) - len(marker) - 3, 0)
     begin = min(offset, total)
@@ -961,8 +977,8 @@ def _memory_read(ctx: Any, node_id: str = "", room_id: Any = None, after_seq: in
                  task_id: str = "", period: Any = None, source_ref: Any = None, start: int = 0, revision: str = "",
                  story: bool = False, fingerprint: str = "", owner_words: bool = False,
                  source: Any = None, version: Any = None, members: bool = False, words: Any = None, untold: bool = False,
-                 **bounds: Any) -> str:
-    unknown = sorted(set(bounds) - {"from", "to"})
+    **bounds: Any) -> str:
+    unknown = sorted(set(bounds) - {"from", "to", "pos"})
     if unknown:
         return _arg_error(ctx, f"unknown argument(s): {', '.join(unknown)}")
     from ouroboros.memory_texts import version_door  # a memory text's versions, read without the chronicle
@@ -1106,6 +1122,7 @@ def chronicle_tools() -> List[ToolEntry]:
         "rows": {"type": "boolean", "description": "true: verbatim room chat in stored order (send order: chat_history); from/to, task_id, period and untold filter it."},
         "from": {"type": "string", "description": "rows: the first row's address as printed; a time goes into period."},
         "to": {"type": "string", "description": "rows: the last row's address."},
+        "pos": {"type": "integer", "minimum": 0, "description": "rows=true, with from: the position after pos= on the previous page's continuation, when its row stands twice — the read starts at the copy that position names, checked against the address."},
         "task_id": {"type": "string", "description": "rows: of this task (its own, parent or root lineage)."},
         "period": {"type": "object", "additionalProperties": False, "description": "rows: inclusive ISO-8601 bounds.",
                    "properties": {"from": string, "to": string}},
