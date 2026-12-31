@@ -645,17 +645,17 @@ class OwnedClaudexorDaemon:
                 status_code=503,
             ) from exc
 
-    def _join_startup(self, state: str) -> bool:
-        """Keep the same measured stop targets at either join, including a peer that won during preparation."""
+    def _join_startup(self, state: str) -> set[int]:
+        """Every startup census, including the last one at timeout, can discover the winner."""
         from ouroboros.platform_layer import IS_WINDOWS
 
-        if not self._startup_pids():
-            return False
+        pids = self._startup_pids()
         own = self._proc
-        if IS_WINDOWS and (own is None or own.poll() is not None) and (state in (_TRANSPORT_UNREACHABLE, _TRANSPORT_TIMED_OUT)
+        if IS_WINDOWS and pids and (own is None or own.pid not in pids) and (
+                state in (_TRANSPORT_UNREACHABLE, _TRANSPORT_TIMED_OUT)
                 or (state == "not_provisioned" and not os.path.lexists(owned_descriptor_path()))):
             self._remember_stop_targets(None)
-        return True
+        return pids
 
     def _accept_endpoint(self, endpoint: Any, generation: int) -> Any:
         self._check_start_generation(generation)
@@ -881,6 +881,7 @@ class OwnedClaudexorDaemon:
         if caller is not None and caller < deadline:
             deadline = caller
         census_at, absent = started, 0
+        self._attach.probe_state = ''  # zero allowance: no evidence from an earlier wait
         while True:
             self._check_start_generation(generation)
             remaining = deadline - time.monotonic()
@@ -892,7 +893,7 @@ class OwnedClaudexorDaemon:
             now, own = time.monotonic(), self._proc
             if now >= census_at and (own is None or own.poll() is not None):  # our own child does not run
                 try:
-                    alive = self._join_startup(getattr(self._attach, 'probe_state', ''))
+                    alive = self._join_startup(self._attach.probe_state)
                 except ClaudexorUnavailable:  # a ledger that cannot be read names no dead start
                     alive = True
                 if alive:  # a peer's start: the ledger is read once a window
@@ -903,7 +904,7 @@ class OwnedClaudexorDaemon:
                 time.sleep(min(_SPAWN_POLL_SEC, deadline - now))
         self._check_start_generation(generation)
         wait = time.monotonic() - started
-        pids = self._startup_pids()
+        pids = self._join_startup(self._attach.probe_state)
         detail = self._startup_diagnostic(pids)
         if pids:  # a live listener that accepted and stayed silent is not answering, not starting
             code, said = (("daemon_not_answering", f"process is alive but did not answer in this {wait:.1f}s wait "

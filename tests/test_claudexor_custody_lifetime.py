@@ -637,3 +637,23 @@ def test_exit_of_election_loser_does_not_hide_unready_peer_from_panic(windows_ma
         else:
             loser._wait_for_start(loser._generation, 10)
     assert stopped.value.code == 'daemon_start_cancelled'
+
+
+def test_winner_discovered_only_at_expiry_still_has_a_stop_handle(windows_manager, monkeypatch):
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    windows_manager.ensure_running(startup_wait_sec=10)
+    peer = windows_manager._proc
+    _lose_ledger()
+    claudexor_daemon.owned_descriptor_path().unlink()
+    loser = claudexor_daemon.OwnedClaudexorDaemon()
+    clock = SimpleNamespace(now=0.0)
+    loser._proc = SimpleNamespace(pid=0, poll=lambda: 1 if clock.now else None)
+    monkeypatch.setattr(claudexor_daemon, 'time', SimpleNamespace(
+        monotonic=lambda: clock.now, sleep=lambda _: setattr(clock, 'now', 2.0)))
+    with pytest.raises(ClaudexorUnavailable) as waiting:
+        loser._wait_for_start(loser._generation, 1)
+    assert waiting.value.code == 'daemon_starting'
+    requests = loser.panic_stop(request_only=True)
+    assert any(row['pid'] == peer.pid and row['requested'] for row in requests)
+    assert peer.wait(timeout=5) == 1
