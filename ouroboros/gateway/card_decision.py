@@ -424,6 +424,13 @@ async def answer_card_decision(drive_root: pathlib.Path, body: Dict[str, Any], *
     record = state or record  # the accepted revision still belongs in the response, not in a stale broadcast
     payload = {"ok": True, "decision_id": decision_id, "request_id": request_id, "duplicate": bool(outcome["duplicate"]),
                "delivery": delivery, "card_id": card_id, "revision": int(record.get("revision") or 1)}
+    if outcome["duplicate"]:
+        # A retry or recovery rejoins the recorded press, it does not carry a new body (#7020): name the values that
+        # press was recorded with, so the surface shows the submission that was actually sent, not a later draft.
+        if submission.get("values") is not None:
+            payload["values"] = submission["values"]
+        if isinstance(submission.get("entered"), list):
+            payload["entered"] = submission["entered"]
     if delivery == "owed":
         return 202, {**payload, "reason_code": reason}
     return 200, {**payload, "reason_code": reason} if reason else payload
