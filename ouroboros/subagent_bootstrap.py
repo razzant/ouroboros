@@ -933,9 +933,9 @@ def append_startup_receipt(
             "This saved episode is continuing; the host did not start another leaf. "
             + (f"{ends} delegate_wait collects such an outcome; if collection is still pending, the call may wait. "
                "Otherwise liveness" if ends else "Liveness")
-            + " is unobserved. Use delegate_wait for a known run, or retry_of with "
-            "the exact pending_invocation_id to resolve a pending start. What the restored conversation shows as done "
-            "has happened; an unresolved invocation may already be running, and resending it under a new identity "
+            + " is unobserved. Use delegate_wait for a known run, delegate_answer for a shown question, or retry_of "
+            "with the exact pending_invocation_id to resolve a pending start. What the restored conversation shows as "
+            "done has happened; an unresolved invocation may already be running, and resending it under a new identity "
             "starts a second one. A further delegate_start remains your decision under the existing custody checks."
         )
     elif receipt_status == "configured_session_startup_fault" and isinstance(receipt.get("startup"), dict) \

@@ -13,8 +13,11 @@ import json
 import os
 import time
 
+import pytest
+
 from ouroboros.delegate_state_sweep import sweep_settled_delegate_state
 from ouroboros.task_result_schema import stamp_task_result_schema
+from ouroboros.task_results import load_task_result
 from tests._store_shared import seed_result
 
 _OLD = time.time() - 400 * 86400
@@ -55,6 +58,22 @@ def test_terminal_old_rows_swept_live_rows_kept(tmp_path):
         "delegate_recovery/t-adopted.json", "delegate_recovery/t-vetoed.json",
     ]
     assert not report["errors"] and not report["skipped"]
+
+
+def test_an_open_tasks_adoption_is_kept_until_the_task_settles(tmp_path):
+    """The attempt that adopted a run may sleep past retention, and its next return proves that run by this row. A
+    result the strict reader refuses is no settlement either."""
+    for name, status in (("asleep", "running"), ("damaged", "")):
+        _write_row(tmp_path, "delegate_recovery", name, {
+            "status": "adopted", "holders": [{"run_id": "run-one", "status": "adopted"}]})
+        seed_result(tmp_path, name, {"task_id": name, "status": status})
+    with pytest.raises(ValueError, match="unreadable or invalid"):
+        load_task_result(tmp_path, "damaged", strict=True)
+
+    assert not sweep_settled_delegate_state(tmp_path)["removed"]
+
+    _settle_task(tmp_path, "asleep")
+    assert sweep_settled_delegate_state(tmp_path)["removed"] == ["delegate_recovery/asleep.json"]
 
 
 def test_transactions_referenced_or_active_survive(tmp_path):

@@ -308,6 +308,12 @@ class RunCustody:
         return self.started_ts if self.window_started_at is None else self.window_started_at
 
     @property
+    def standing_incident(self) -> bool:
+        """Only a yielding sweep miss is transient. An older, unmarked miss may have overwritten a Stop."""
+        fault = self.containment_fault
+        return bool(fault) and not (fault.get("reason") == "reconcile_unreadable" and fault.get("yields") is True)
+
+    @property
     def review_owned(self) -> bool:
         """A run a REVIEW surface registered is owned by its panel, not by this
         task's delegation lifecycle: the panel bounds it, and the task's own
@@ -804,8 +810,10 @@ def _apply(state: Dict[str, RunCustody], row: Dict[str, Any]) -> None:
         custody.containment_fault = {}
     elif kind == REMOTE_COPY_RETIRED:
         custody.remote_copy_retired = True
-    elif kind == CONTAINMENT_FAULT and not (row.get("yields") is True and custody.containment_fault):
-        # a yielding row never replaces a standing incident; an owed remote stop outlasts other incidents
+    elif kind == CONTAINMENT_FAULT:
+        if row.get("yields") is True and custody.containment_fault:
+            if row.get("reason") not in OBSERVATION_FAULTS or custody.standing_incident:
+                return
         custody.containment_fault = incident_after(custody.containment_fault, row)
         if row.get("_pending_stop_binding") is True and not custody.started_ts:
             custody._pending_stop_binding = True  # survives cancellation, never merges into a STARTED row
@@ -1375,22 +1383,10 @@ def undisposed_patches(drive_root: Any, state: Optional[Dict[str, RunCustody]] =
 
 def record_containment_fault(drive_root: Any, custody: RunCustody, reason: str,
                              detail: str = "", **facts: Any) -> bool:
-    """A run we tried to stop and could not verify stopped is a LOUD, durable incident; returns whether it landed.
+    """Record an incident and return whether it landed. Health reads the run's current incident until resolution.
 
-    It surfaces as a CRITICAL health invariant until a verified terminal receipt (or a
-    settlement) resolves it — never as a reassuring string in a tool result.
-
-    ``facts`` carries the typed evidence for the specific guarantee that was not
-    delivered (which access profile was enforced, which harness HOME was applied). ONE
-    author for this row: an unverified cancel and a breached containment produce the
-    same incident shape, so a reader never has to know which path wrote it.
-
-    The reducer keeps the incident on the run's row (the surface the health invariant reads) until a resolution
-    clears it, and a row its writer marks ``yields`` never replaces one standing; the chain row is the forensic record.
-    ``detail`` is the incident's EVIDENCE, and a durable incident whose evidence was
-    silently cut is half an incident: the bound goes through the shared
-    disclosed-truncation contract (marker + original length), never a bare slice
-    (P34R.5, DEVELOPMENT.md "No silent truncation").
+    An unverified cancel and a containment breach share this record, with typed ``facts`` and disclosed truncation
+    of ``detail``. The chain keeps every report. A yielding observation can replace only a transient sweep miss.
     """
     from ouroboros.utils import truncate_review_artifact
 

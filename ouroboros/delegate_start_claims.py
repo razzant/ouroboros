@@ -323,6 +323,9 @@ def claimed_start_request(
     request_row.setdefault("handshake_store_id", str(serving_store_id or ""))
     request_row.setdefault("daemon_store_id", "")
     request_row.setdefault("store_identity_unproven", True)
+    # A retry keeps the task's id, so the row also names the attempt this start is made by (None: a turn's first).
+    if (attempt := getattr(actor_ctx, "task_attempt", None)) is not None:
+        request_row["task_attempt"] = int(attempt or 1)
     if not first_start and (denied := _replay_denied(drive, gateway, request_row, serving_store_id)):
         return False, denied
     try:

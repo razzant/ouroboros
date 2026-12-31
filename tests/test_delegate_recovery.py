@@ -185,6 +185,36 @@ def test_saved_run_handoff_accepts_settlement_since_reservation(tmp_path, monkey
     assert result["settled"] is (transition == "settled")
 
 
+def test_the_attempt_that_adopted_a_run_returns_to_it_in_another_server(tmp_path, monkeypatch):
+    """A retry adopted its run, went on and slept; then the server that prepared its handoff ended. The Resume of that
+    same attempt needs no second proof of that server: the run is neither refused nor stopped, and its wait stands
+    where the attempt left it. A stop of the work still refuses it."""
+    from ouroboros import delegate_supervision as ds
+    from ouroboros.cancel_intents import request_cancel
+
+    custody, recovery, task, _, invocation, _, _ = _pending_handoff(tmp_path, "nanny")
+    _bound(tmp_path, task, invocation)
+    recovery._write(tmp_path, {**recovery._read(tmp_path, "nanny"), "pending_invocation_id": "", "run_id": "bound-run",
+                               "journal_cursor": 17})
+    task["_working_recovery"] = {}
+    ctx = SimpleNamespace(task_id="nanny", task_attempt=2, drive_root=tmp_path, budget_drive_root=tmp_path)
+    assert recovery.adopt_handoff(ctx, task)["run_id"] == "bound-run"
+    assert ds._load_state(ctx, "bound-run")["journal_cursor"] == 17
+    ds._save_state(ctx, {**ds._load_state(ctx, "bound-run"), "journal_cursor": 40})
+
+    monkeypatch.setattr(recovery, "_PROCESS_GENERATION", "next-generation")
+    stopped = []
+    monkeypatch.setattr(custody, "reconcile_task_runs", lambda *_a, **_k: stopped.append(True))
+    del task["_working_recovery"]
+    task["_budget_pause_resume"] = {"pause_id": "sleep-one", "grant_id": "grant-one"}
+    returned = recovery.adopt_handoff(ctx, task)
+    assert (returned["status"], returned.get("run_id")) == ("adopted", "bound-run") and not stopped, returned
+    assert recovery._read(tmp_path, "nanny")["status"] == "adopted"
+    assert ds._load_state(ctx, "bound-run")["journal_cursor"] == 40
+    assert request_cancel(tmp_path, "nanny", reason="stop it", source="test")
+    assert recovery.adopt_handoff(ctx, task)["reason"] == "work_stopped" and stopped
+
+
 @pytest.mark.parametrize("fault", ["attempt", "generation", "cause"])
 def test_saved_carrier_does_not_relax_local_handoff_authority(tmp_path, monkeypatch, fault):
     custody, recovery, task, _, _, _, _ = _pending_handoff(tmp_path, "nanny")

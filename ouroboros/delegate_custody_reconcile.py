@@ -1211,7 +1211,14 @@ def _reconcile_one(drive_root: Any, gateway: Any, custody: RunCustody, *,
             result = {"run_id": custody.run_id, "task_id": custody.task_id, "action": "cancelled",
                       "outcome": cancelled["outcome"], **_run_stop_facts(cancelled), **c.output_disposition(custody)}
         else:
-            c.record_containment_fault(drive_root, custody, "reconcile_unreadable", f"{exc.code}: {exc}")
+            from ouroboros.delegate_collection import _peer_observation_lost, record_observation_loss
+
+            if _peer_observation_lost(custody, exc):
+                record_observation_loss(drive_root, custody, peer_error=exc)
+            elif c.daemon_says_absent(exc):  # a 404, but not proved by this run's store above
+                record_observation_loss(drive_root, custody)
+            else:
+                c.record_containment_fault(drive_root, custody, "reconcile_unreadable", f"{exc.code}: {exc}", yields=True)
             result = {"run_id": custody.run_id, "task_id": custody.task_id, "action": "unreadable"}
         # NO capture of a run's own copy here (C1-R2): across the D30 boundary an absent run may
         # still be WRITING its snapshot; an eager capture would freeze an

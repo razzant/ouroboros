@@ -447,7 +447,7 @@ def _retain_snapshot_pending(snapshot_pending: list, running_rows: list, *, stal
     for task in snapshot_pending:
         if isinstance(task.get("_budget_pause_resume"), dict):
             before = pause_ids(task)
-            revoke_exact_budget_resume(task, "restart_before_dispatch")
+            revoke_exact_budget_resume(task, "restart_before_dispatch", door=sleep_hold_reason)
             if unseen_pause(task, before):
                 unseen.add(str(task.get("id") or ""))
     direct_rows, direct_saved, direct_wait_handoffs, warm_waits = caught_restore_rows(
@@ -543,9 +543,8 @@ def _retain_snapshot_pending(snapshot_pending: list, running_rows: list, *, stal
                                          unread=refusal if refusal == RESTORE_REFUSAL_RECORD_UNREADABLE else "")
             retained.append(task if not refusal else hold_restored_budget_pause(
                 task, _queue().DRIVE_ROOT, reason=HOLD_RESTORE_REFUSED_PREFIX + refusal))
-            if (owner_restart or panicked) and (task.get("_budget_pause") or {}).get("reason") in {"sleep", "authority"}:
-                # The stop door survives even when the original wake condition is ready.
-                hold_after_stop(retained[-1], _queue().DRIVE_ROOT, HOLD_OWNER_RESTART if owner_restart else HOLD_PANIC)
+            if task["_budget_pause"].get("reason") in {"sleep", "authority"}:
+                retained_pending(task, sleep_hold_reason=sleep_hold_reason)  # an older snapshot can lack its hold
         elif task.get("_owner_wait_resume"):
             # An existing Project hold is custody; its revalidation reads the owner-wait authority.
             if not manual_sleep and (budget_hold_fact(task) or continuation_refusal(task) or wait_allowed):
