@@ -761,7 +761,7 @@ def mark_reply_protection(lane1, task, replied=-1, told=()):
     are ``immune``; my last reply and every reply of mine those words answer is a ``protected_reply`` (its own stage),
     so a later row of mine never takes that mark off a row of mine my human answered by a Reply. The message a wake
     answers is ``answered``: it stands in the wake's own frame, whatever the view does to its row. A reply of mine can
-    share its id."""
+    share its id, and my human's own message stands whole here."""
     from ouroboros.chat_chain import format_address
     from ouroboros.owner_words import REPLY_TARGET, task_governing_words
     from ouroboros.task_carrier import ADMITTED_OPENING_REF
@@ -785,7 +785,8 @@ def mark_reply_protection(lane1, task, replied=-1, told=()):
         keys = {k for k in (r.get("ref"), r.get("address"), r.get("text_sha256")) if k}
         r["immune"] = r.get("owner_side", False) and (r["pos"] > max(last, replied) or bool(keys & owner_ids))
         r["carried"] = False  # open rows have no page coverage; a reply alone is not proof of carried commitments
-        if answered and r.get("ref") == answered and r["kind"] != "ouroboros" and r.get("program_source") != "late_result":
+        if answered and r.get("ref") == answered and not (
+                r["immune"] or r["kind"] == "ouroboros" or r.get("program_source") == "late_result"):
             r["answered"] = True
     for r in told:  # a Project's words I told: those that govern this work never stand by count (``last_forms``)
         r.update({"immune": True} if {r.get("ref"), r.get("address")} & owner_ids else {})

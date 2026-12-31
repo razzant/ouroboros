@@ -289,15 +289,18 @@ def test_the_work_reads_what_else_of_mine_stands_whole_and_which_heads_are_the_h
         address = knowledge.resolve_knowledge_address(body.root, topic, "global")
         assert knowledge.write_knowledge_note(address, f"---\ntype: note\n{metadata}---\n{head}\n\n## Before\n\n{below}", writer="turn").ok
 
-    for size, topic in enumerate(("small", "work/second", "work/third", "work/first"), 1):
+    for size, topic in enumerate(("small", "work/second", "work/third"), 1):
         note(topic, "Word. " * 100 * size, below="Old. " * 9_000 * (size == 1))
+    note("linked", "Word. " * 400, claims=())  # a held head's link holds it
+    note("carrier", "See [it](linked.md).")
     note("nowhere", "Word. " * 9_000, claims=())
     assert occasion.open_look(body.root, HIS, {**LOOK, "beside": {"knowledge": 79_180, "scratchpad": 18_447}}) == ""
     text = body.rows()["memory-his-work"]["task"]["text"]
     assert "the index of notes included, 79,180 tokens; my scratchpad 18,447 tokens; heads of notes" in text
     assert "my human's standing words first" in text
     named = text[text.index("the heaviest ") + 13:text.index(". What still guides me")]
-    assert [part.rsplit(" ", 1)[0] for part in named.split(", ")] == ["work/first", "work/third", "work/second"]
+    sizes = [_price("Word. " * 100 * words + "\n\n") for words in (4, 3, 2)]  # the text above ``## ``, as the start prices it
+    assert named == f"'linked' {sizes[0]:,}, 'work/third' {sizes[1]:,}, 'work/second' {sizes[2]:,}"
     for look in (LOOK, {**LOOK, "beside": {}, "heads": []}):  # a trace an earlier body wrote; nothing beside the talk
         assert "No telling shrinks" not in occasion.opening(look, "t1")
 

@@ -225,10 +225,10 @@ def opening(look: Mapping[str, Any], task_id: str) -> str:
     whole = [f"{name} {beside[key]:,} tokens" for key, name in (
         ("knowledge", "my knowledge, the index of notes included,"), ("scratchpad", "my scratchpad")) if beside.get(key)]
     if heads:
-        whole.append("heads of notes, each where its claims hold, the heaviest " + ", ".join(
-            f"{topic} {size:,}" for topic, size in heads))
+        whole.append("heads of notes that a claim or a link holds, the heaviest " + ", ".join(
+            f"{topic!r} {size:,}" for topic, size in heads))
     others = "" if not whole else (
-        f" No telling shrinks what else of mine stands whole at a start: {'; '.join(whole)}. What still guides me there stays "
+        f" No telling shrinks what else of mine stands whole where it is held: {'; '.join(whole)}. What still guides me there stays "
         "in its place and whole, my human's standing words first. A finished entry can leave the scratchpad, and closed history "
         "can move word for word below a note's head.")
     return (
