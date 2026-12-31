@@ -59,18 +59,22 @@ BOOK_WITNESSES = ("tests/test_nano_reference_capacity.py", "tests/test_reference
 DOMAIN_WITNESSES = ("tests/test_domain_manifest.py", "tests/test_domain_report.py")
 _DOMAINS = "ouroboros/domains.toml"
 # The tests that ask a chapter for its own words read the handbooks as data — most through
-# tests/_governance_docs_shared.py, the review pool and the telegram settings through a chapter's own
-# file — which no import of theirs names: a chapter edited alone selected none of them, and the modules
-# that pin their words turned red only after the merge (#6754). By name, not every reader of Markdown.
-# A tree without one (a synthetic one) skips them.
-CHAPTER_WORDS_WITNESSES = ("tests/test_available_subagents_runtime_review_fixes.py",
+# tests/_governance_docs_shared.py, a few through the book loader or a chapter's own file — which no
+# import of theirs names: a chapter edited alone selected none of them, and the modules that pin their
+# words turned red only after the merge (#6754). By name, not every reader of Markdown. A tree without
+# one (a synthetic one) skips them.
+CHAPTER_WORDS_WITNESSES = ("tests/test_architecture_facts.py",
+                           "tests/test_architecture_r1_contracts.py",
+                           "tests/test_available_subagents_runtime_review_fixes.py",
                            "tests/test_claudexor_owned_daemon.py",
                            "tests/test_delegated_skill_payload.py",
                            "tests/test_development_residency.py",
+                           "tests/test_docs_sync.py",
                            "tests/test_health_invariants_ownership.py",
                            "tests/test_packaging_sync.py",
                            "tests/test_repo_read_limits.py",
                            "tests/test_review_pool.py",
+                           "tests/test_session_environment_facts.py",
                            "tests/test_settings_read_seam.py",
                            "tests/test_skill_widget_surface.py",
                            "tests/test_telegram_settings.py",
