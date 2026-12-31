@@ -951,3 +951,101 @@ def test_startup_adopts_the_first_answer_even_without_a_canonical_body(tmp_path,
     assert settled["artifact_status"] == "ready_with_changes" and settled["task_attempt"] == 1
     assert settled["result"] == "Answer only on its own drive"
     assert any(item["kind"] == "memory_export" for item in settled["artifacts"])
+
+
+def _busy_store_private_copy(tmp_path, monkeypatch):
+    """A completed self_worktree helper whose private copy holds one intact tracked edit."""
+    from ouroboros.task_results import write_task_result
+    from tests._workspace_git import commit, git, repository
+
+    drive = tmp_path / "data"
+    drive.mkdir()
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(drive))
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
+    target = repository(tmp_path / "target")
+    (target / "example.py").write_text("def helper():\n    return 1\n", encoding="utf-8")
+    commit(target)
+    child = tmp_path / "child"  # the helper's private copy
+    git(tmp_path, "clone", "-q", str(target), str(child))
+    (child / "example.py").write_text("def helper():\n    return 2\n", encoding="utf-8")
+    task = {"id": "helper", "parent_task_id": "parent", "workspace_root": str(child),
+            "workspace_mode": "self_worktree",
+            "task_constraint": {"mode": "acting_subagent", "surface": "self_worktree",
+                                "write_root": str(child),
+                                "base_sha": git(child, "rev-parse", "HEAD").decode().strip()}}
+    write_task_result(drive, "helper", "completed", result="Done",
+                      **{key: value for key, value in task.items() if key != "id"},
+                      artifact_status="pending")
+    return drive, target, child, task
+
+
+def _parent_sees_the_patch(drive, target, task_id="helper"):
+    """What the parent's patch-comparison path can return for the helper."""
+    from ouroboros.tools.registry import ToolContext
+    from ouroboros.tools.subagent_integration import _compare_subagent_patches
+
+    ctx = ToolContext(repo_dir=target, drive_root=drive, task_id="parent")
+    return _compare_subagent_patches(ctx, [task_id])
+
+
+@pytest.mark.parametrize("busy_write", ["finalizing_stamp", "artifact_merge"])
+def test_transient_store_busy_during_terminal_capture_stays_recoverable(tmp_path, monkeypatch, busy_write):
+    """#6782: a transient result-store lock during terminal capture leaves a recoverable
+    capture on the same retained copy. The row is never stamped failed, the next preparation
+    completes the same capture (no borrowed older patch, no re-run of the author), and the
+    parent's comparison path can return the intact edit."""
+    from ouroboros import store
+    from ouroboros.task_results import load_task_result
+
+    drive, target, child, task = _busy_store_private_copy(tmp_path, monkeypatch)
+    real_write = headless.write_task_result
+    busy = {"armed": True}
+
+    def write_with_busy_window(*args, **kwargs):
+        # The failing store call is the row write inside the capture: ``write_task_result``
+        # through ``task_store.patch_document``/``store.update_task`` into ``store.open_store``.
+        # The failure record (``strict_existing_dict``) lands after the window: the store is
+        # available again when the row is stamped, which is where the permanent failure leaks in.
+        carries_artifacts = "artifacts" in kwargs
+        armed_slot = (not carries_artifacts) if busy_write == "finalizing_stamp" else carries_artifacts
+        if busy["armed"] and armed_slot and not kwargs.get("strict_existing_dict"):
+            raise store.StoreBusy("simulated: the result store is busy during capture", reason="contention")
+        return real_write(*args, **kwargs)
+
+    monkeypatch.setattr(headless, "write_task_result", write_with_busy_window)
+    report = headless.prepare_terminal_task_files(drive, task)
+    busy["armed"] = False  # the store is available again before the parent asks
+
+    assert "StoreBusy" in report["error"]
+    row = load_task_result(drive, "helper")
+    assert row["artifact_status"] != "failed", "a transient lock must not stamp the capture failed"
+    assert "StoreBusy" not in str(row.get("artifact_error") or "")
+    assert not headless.terminal_task_files_ready(drive, task, row)  # owed: a later pass retries
+
+    report = headless.prepare_terminal_task_files(drive, task)  # the watchdog's next attempt
+    assert report["error"] == ""
+    row = load_task_result(drive, "helper")
+    assert row["artifact_status"] == "ready_with_changes"
+    assert headless.terminal_task_files_ready(drive, task, row)
+    kinds = {item.get("kind") for item in row.get("artifacts") or []}
+    assert {"workspace_patch", "workspace_patch_manifest"} <= kinds
+    assert (child / "example.py").read_text(encoding="utf-8") == "def helper():\n    return 2\n"
+
+    compared = _parent_sees_the_patch(drive, target)
+    assert "patch status: ready_with_changes" in compared
+    assert "return 2" in compared
+
+
+def test_terminal_capture_without_a_busy_store_publishes_the_patch(tmp_path, monkeypatch):
+    """The surviving positive path: the same helper with an available store captures once."""
+    from ouroboros.task_results import load_task_result
+
+    drive, target, child, task = _busy_store_private_copy(tmp_path, monkeypatch)
+    report = headless.prepare_terminal_task_files(drive, task)
+    assert report["error"] == ""
+    row = load_task_result(drive, "helper")
+    assert row["artifact_status"] == "ready_with_changes"
+    assert headless.terminal_task_files_ready(drive, task, row)
+    compared = _parent_sees_the_patch(drive, target)
+    assert "patch status: ready_with_changes" in compared
+    assert "return 2" in compared
