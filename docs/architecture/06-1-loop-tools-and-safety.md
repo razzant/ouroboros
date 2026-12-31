@@ -23,7 +23,7 @@ Code: `loop.py`, `agent.py`, `agent_task_pipeline.py`, `post_task_synthesis.py` 
 
 ### Finishing: which answer goes out
 
-**A plain reply** ends the work if it is complete and nothing holds it. Two notices can hand it back, each once per run. One says that nothing examined a result since it changed, or that helpers, delegated runs or commands are open; the other, that the last recorded check failed. New words of my human, news of a helper and a review outcome hand it back too.
+**A plain reply** ends work if complete and unblocked. Two notices can each return it once per run. One flags a failed last check, the other an unexamined change or open helpers, delegated runs or commands. Helper news and review results return it too. `note_delivery_facts` lists `finish_task` fields plain text drops (`summary`, `told`, `about_work`, `fold_read`, `swarm_comparison`). My human's new words return it with no list (issue #6965).
 
 **When I must choose.** Most other holds end only when I call `finish_task` with `finish` or `stop` and the whole `answer` or its `answer_sha256`. The host asks for this when, among other things, the evidence has changed, a skill of mine is not ready, or another model took over my work. Other calls in the same reply all run; the finish stands only if none of their results has to be read first.
 

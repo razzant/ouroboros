@@ -16,6 +16,7 @@ import pytest
 import ouroboros.agent_task_pipeline as pipeline
 import ouroboros.loop as loop
 from ouroboros.consciousness_authority import CONSCIOUSNESS_CATEGORY, CONSCIOUSNESS_TASK_CATEGORY
+from ouroboros.delivery_facts import FACTS_NOTED_LINE, FACTS_NOTED_QUIET
 from ouroboros.owner_mailbox import write_owner_message
 from ouroboros.task_results import load_task_result
 from ouroboros.task_finalization import quiet_finish
@@ -235,6 +236,42 @@ def test_wake_summary_titles_the_stored_wake_without_changing_its_words(wake, ca
     assert stored["wake_summary"] == stored["suggested_name"] == summary
     assert "summary" not in stored, "generic summary would override result in project dialogue"
     assert stored["result"] == "Whole note.\n\nSecond paragraph stays as written."
+
+
+@pytest.mark.parametrize("silent,retry", [
+    (False, "prose"), (False, "finish"), (True, "prose"), (True, "silent"), (True, "finish"),
+], ids=["prose", "new-finish", "quiet-prose", "quiet-finish", "speak-after-silence"])
+def test_finish_with_summary_drops_until_restated(wake, silent, retry):
+    """Only the accepted answer can say what was done and which request it settled."""
+    check, draft = "#111111111111", "#222222222222"
+    wake.ctx._held_owner_messages = {
+        f"row:1@2026-11-17T10:01:00+00:00{check}": {"text": "Check the report."},
+        f"row:1@2026-11-17T10:02:00+00:00{draft}": {"text": "Write a draft."},
+    }
+    answer = "I wrote the report but have not checked it."
+    revised = ({"role": "assistant", "content": answer} if retry == "prose" else
+               finish(answer, summary="Draft saved.", told=[draft], fold_read=True, silent=retry == "silent"))
+    text, usage, trace, bus = wake.run([
+        call("write_file", {"path": "report.md", "content": "Report"}),
+        finish("Report checked.", summary="Check complete.", told=[check], fold_read=True, silent=silent),
+        revised,
+    ])
+    assert len(wake.calls) == 3
+    fields = ("summary", "told", "fold_read")
+    [notice] = [row["content"] for row in wake.calls[-1] if row["role"] == "user"
+                and all(name in row["content"] for name in fields)]
+    assert "finish_task" in notice
+    assert ("silent=true" in notice) == silent
+    pending, stored = emit(wake, text, usage, trace, bus=bus)
+    assert stored["result"] == answer
+    quiet = silent if retry == "prose" else retry == "silent"
+    assert quiet_finish(stored) == quiet
+    assert (answer in _spoken(wake, pending, bus)) == (not quiet)
+    if retry == "prose":
+        assert "wake_summary" not in stored and "fold_read" not in stored and "told" not in stored["read_spans"]
+    else:
+        assert stored["wake_summary"] == "Draft saved." and stored["fold_read"] is True
+        assert stored["read_spans"]["told"] == [draft]
 
 
 @pytest.mark.parametrize("summary", [None, "", " \n\t"])
@@ -1107,9 +1144,10 @@ def test_a_silent_finish_stays_silent_through_the_facts(wake, monkeypatch):
     assert usage.get("wake_silent") is True
     pending, _stored = emit(wake, text, usage, trace, bus=bus)
     assert not sends(pending) and shown == []
-    # the model is told before it writes that its next words stay unspoken (review 8, Fable)
-    assert ("You chose silence, so it stays unspoken, except that prose may be sent if your human awaits a reply; "
-            "finish_task without silent speaks.") in str(wake.calls[-1])
+    [notice] = [row["content"] for row in wake.calls[-1] if row["role"] == "user"
+                and FACTS_NOTED_LINE in row["content"]]
+    assert FACTS_NOTED_QUIET in notice
+    assert "finish_task" in notice and "silent" in notice and "silent=true" not in notice
 
 
 def test_an_explicit_spoken_finish_ends_the_silence(wake, monkeypatch):
