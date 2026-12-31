@@ -154,7 +154,7 @@ A chat id is a value and not a boolean. `0` (`HIDDEN_CHAT_ID`) is a real address
 
 `supervisor/message_bus.py` has a function for each question: `notification_chat_route` (where does this notice go?), `row_chat_identity` (which address does this record keep?) and `coerce_chat_identity` (what does this value say? Main, if it is unreadable). Headless work gets its address once, at admission (`supervisor/log_addressing.py`; ARCHITECTURE §12 "Chat-id delivery").
 
-`tests/test_chat_id_truthiness_guard.py` enforces the rule in `supervisor/` and `ouroboros/gateway/` with the exceptions in its list `ALLOWED`, but misses a default such as `or 1`, which `resolve_reply` in `chat_references.py` still has.
+`tests/test_chat_id_truthiness_guard.py` enforces the rule in `supervisor/` and `ouroboros/gateway/` with the exceptions in its list `ALLOWED`, but misses `or 1`. Keep hidden and absent addresses distinct even in a Reply preview.
 
 ### External facts: unknown is not no
 

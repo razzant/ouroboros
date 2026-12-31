@@ -167,6 +167,14 @@ def _content(root: Any, where: str = "", params: Tuple[Any, ...] = (), *, task_i
         return _read(txn, where, params, texts=True, task_ids=task_ids)
 
 
+def reply_snapshot(*, effect=False) -> bool:
+    """A pure Reply read joins one_read. Delivery needs a fresh selection; neither may start I/O under Q."""
+    scope = _ONE_READ.get()
+    if scope is not None and (effect or None in scope):
+        raise store.StoreError("Reply placement needs an independent read outside the queue lock")
+    return scope is not None
+
+
 def require_independent_read() -> None:
     """Check before gathering keys. An outer map read owns its revision and may already hold Q."""
     if _ONE_READ.get() is not None:

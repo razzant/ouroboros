@@ -73,13 +73,13 @@ def _published_owner(q, schedule_id="a1b2c3d4", *, once=False, marks=None, **tem
     return row
 
 
-def _followup_v744(q, *, origin="origin1"):
+def _followup_v744(q, *, origin="origin1", chat_id=1):
     """A follow-up in the form the task tool stored through v7.4.4, as that release's Activity toggle wrote it
     back: its top-level ``source`` lost, its template's own source and origin kept."""
     text = "Check the ledger again"
     row = {"id": f"followup-{origin}-0a1b2c", "name": f"Follow-up of task {origin}", "description": text,
            "enabled": True, "timezone": "", "trigger": {"type": "once", "run_at": "2000-01-01T00:00:00+00:00"},
-           "task": {"type": "task", "text": text, "description": text, "chat_id": 1, "metadata": {
+           "task": {"type": "task", "text": text, "description": text, "chat_id": chat_id, "metadata": {
                "source": "task_followup", "origin_task_id": origin, "origin_root_task_id": origin}},
            "created_at": _PUBLISHED_AT, "updated_at": _PUBLISHED_AT, "next_run_at": "2000-01-01T00:00:00+00:00"}
     _store_rows(q, row)
@@ -267,6 +267,115 @@ def test_resource_intent_is_resolved_at_admission(q, tmp_path, case):
     assert task["metadata"]["resource_intent"]["kind"] == {
         "room_current": "room_default", "room_folderless": "room_default", "explicit_gone": "explicit_resource",
         "explicit_kept": "explicit_resource", "explicit_none": "explicit_none"}[case]
+
+
+def _phone_room(q, folder=None):
+    chat = _project(q, folder=folder)["chat_id"]
+    write_task_result(q.root, "phone", "running", chat_id=chat, metadata={
+        "source": "skill:telegram", "client_message_id": f"tg:123:{chat}:8"})
+    return chat
+
+
+def _admitted_followup(q):
+    [live] = q.pending
+    saved = load_task_result(q.root, live["id"], strict=True, body_only=True)
+    return live["id"], (live, saved, saved["schedule_admission"]["task"])
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_followup_freezes_the_room_decision_at_preparation_not_claim(q, monkeypatch, moved):
+    from ouroboros.projects_registry import bind_task_to_project
+    from ouroboros.room_membership import reply_project, reply_rooms
+    from supervisor import schedule_occurrence as occurrences
+
+    chat = _phone_room(q)
+    write_task_result(q.root, "caller", "running", chat_id=chat, project_id="proj", metadata={
+        "objective_author": {"kind": "task", "task_id": "phone"}})
+    _row(q, intent={"kind": "explicit_none", "project_id": "proj"}, chat_id=chat, project_id="proj",
+         metadata={"origin_task_id": "caller", "origin_root_task_id": "caller"})
+    real = occurrences.prepare
+
+    def move():
+        bind_task_to_project(q.root, "caller", "proj", chat, origin={"absent": "system"})
+
+    def prepare(claim):
+        if moved:
+            move()
+        return real(claim)
+
+    monkeypatch.setattr(occurrences, "prepare", prepare)
+    q.queue.check_scheduled_tasks()
+    if not moved:
+        move()
+    tid, records = _admitted_followup(q)
+    for record in records:
+        assert record["metadata"]["schedule_occurrence"]["room_proven"] is moved
+        assert reply_project(reply_rooms(q.root, [tid]), tid, record=record) == (chat if moved else 0)
+    assert reply_project(reply_rooms(q.root, [tid]), tid) == (chat if moved else 0)
+
+
+@pytest.mark.parametrize("rewrite", [False, True])
+def test_retimed_legacy_followup_recovers_the_folder_without_a_reply_room(q, tmp_path, rewrite):
+    from ouroboros.room_membership import OpeningUnavailable, reply_project, reply_rooms
+    from ouroboros.work_reply import received_place
+
+    folder = tmp_path / "ledger"
+    folder.mkdir()
+    chat = _phone_room(q, folder)
+    write_task_result(q.root, "caller", "completed", chat_id=chat, workspace_root=str(folder.resolve()),
+                      workspace_mode="external", metadata={"objective_author": {"kind": "task", "task_id": "phone"}})
+    row = _followup_v744(q, origin="caller", chat_id=chat)
+    trigger = {"type": "once", "run_at": "2000-01-02T00:00:00+00:00"}
+    fields = {"trigger": trigger}
+    if rewrite:
+        write_task_result(q.root, "editor", "running", chat_id=chat, project_id="proj")
+        fields["objective"] = "Check the monthly statement"
+    edit = q.queue.patch_scheduled_task(row["id"], fields, reason="retime", actor="agent:schedule_update",
+                                        task_id="editor" if rewrite else "")
+    assert edit["status"] == "updated" and not edit.get("source")
+    if rewrite:
+        assert edit["task"]["metadata"]["objective_author"]["task_id"] == "editor"
+    q.queue.check_scheduled_tasks()
+    tid, records = _admitted_followup(q)
+    for record in records:
+        assert (record["chat_id"], record["project_id"]) == (chat, "proj")
+        assert record["metadata"]["resource_intent"]["recovered_from"] == "caller"
+        assert record["metadata"]["schedule_occurrence"]["room_proven"] is False
+    rooms = reply_rooms(q.root, [tid])
+    for record in (*records, None):
+        with pytest.raises(OpeningUnavailable):
+            reply_project(rooms, tid, record=record)
+    assert received_place(q.root, tid) is None
+
+
+def test_followup_records_the_room_selected_by_enqueue_after_a_phone_move(q, monkeypatch):
+    from ouroboros.project_placement import move_task_to_project, placement_basis
+    from ouroboros.room_membership import reply_project, reply_rooms
+    from ouroboros.work_reply import received_place
+    from supervisor import schedule_occurrence as occurrences
+
+    chat = _phone_room(q)
+    _row(q, intent={"kind": "system_repo"}, chat_id=chat, metadata={"origin_task_id": "phone"})
+    real = occurrences.prepare
+
+    def prepare_then_move(claim):
+        prepared = real(claim)
+        assert not prepared["task"].get("project_id")
+        assert prepared["task"]["metadata"]["resource_intent"]["kind"] == "system_repo"
+        move_task_to_project(q.root, "phone", "proj", origin={"absent": "mid_task_no_origin"},
+                             basis=placement_basis(q.root, "phone", "proj"), running=q.queue.RUNNING, pending=q.pending)
+        return prepared
+
+    monkeypatch.setattr(occurrences, "prepare", prepare_then_move)
+    q.queue.check_scheduled_tasks()
+    tid, records = _admitted_followup(q)
+    rooms = reply_rooms(q.root, [tid])
+    for record in records:
+        assert (record["chat_id"], record["project_id"]) == (chat, "proj")
+        assert record["metadata"]["schedule_occurrence"]["room_proven"] is True
+        assert reply_project(rooms, tid, record=record) == chat
+    assert reply_project(rooms, tid) == chat
+    assert received_place(q.root, tid) == [str(chat), "proj"]
 
 
 @pytest.mark.parametrize(("named", "project_id"), [("source", "ledger"), ("workspace_root", "ledger"), ("workspace_root", "")],

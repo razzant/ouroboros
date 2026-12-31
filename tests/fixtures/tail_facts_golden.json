@@ -1,5 +1,5 @@
 {
- "version": 17,
+ "version": 18,
  "rows": [
   {
    "name": "my human's words in Main",
@@ -1176,6 +1176,60 @@
       "2026-12-26T10:00:24+00:00",
       "a887700f2bb36c61472306c0a4013242caa5f7cbe781318f009dbe9d2e8f0aab",
       "f7063b434e8061e366e705aee712311f61a8da6de58d6926eef9c098de0337ca"
+     ]
+    ]
+   },
+   "terminal": null
+  },
+  {
+   "name": "an app Reply to verified words in a Project",
+   "row": {
+    "ts": "2026-12-26T10:01:00+00:00",
+    "direction": "in",
+    "source": "web",
+    "chat_id": 1,
+    "text": "Tomorrow",
+    "reply_to": {
+     "address": "row:42@2026-12-26T09:59:00+00:00#0123456789ab",
+     "role": "user",
+     "chat_id": 42,
+     "target_home": "room",
+     "room_verified": true
+    }
+   },
+   "meta": {
+    "chat_id": 1,
+    "ts": "2026-12-26T10:01:00+00:00",
+    "direction": "in",
+    "source": "web",
+    "text_chars": 8,
+    "reply_to": {
+     "address": "row:42@2026-12-26T09:59:00+00:00#0123456789ab",
+     "chat_id": 42,
+     "role": "user",
+     "target_home": "room",
+     "room_verified": true
+    },
+    "text_sha256": "456a73bbcefb1defc5933f29b894f75f3f9c3692c720f4334a24900680ab385e",
+    "source_keys": [
+     [
+      1,
+      "",
+      "",
+      "456a73bbcefb1defc5933f29b894f75f3f9c3692c720f4334a24900680ab385e"
+     ],
+     [
+      1,
+      "",
+      "2026-12-26T10:01:00+00:00",
+      "456a73bbcefb1defc5933f29b894f75f3f9c3692c720f4334a24900680ab385e"
+     ],
+     [
+      1,
+      "",
+      "2026-12-26T10:01:00+00:00",
+      "456a73bbcefb1defc5933f29b894f75f3f9c3692c720f4334a24900680ab385e",
+      "c7892d5fc0220e6bb8b656d51931467666ac298d2af6b8da309e26a39b8be28b"
      ]
     ]
    },

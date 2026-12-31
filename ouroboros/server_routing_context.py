@@ -60,14 +60,13 @@ class RootSnapshot:
         return out
 
 
-def _task_chats(ctx: Any, task_id: str, task: Dict[str, Any]) -> frozenset:
-    """A root's own ``chat_id`` and its bound Project room (0 when unbound), read now: bindings the store cannot
-    answer raise to ``addressable_roots``, whose snapshot then names its gap, never a root missing from its room."""
-    from ouroboros.projects_registry import project_chat_for_task
+def _task_chats(chat_id: Any, binding: Optional[dict]) -> frozenset:
+    """Keep the original chat and the direct binding's room (0 if absent). A damaged binding raises."""
+    from ouroboros.store_binding_rows import binding_chat
 
-    chats = {project_chat_for_task(ctx.DRIVE_ROOT, task_id, strict=True)}
+    chats = {binding_chat(binding, strict=True)}
     try:
-        chats.add(int(task.get("chat_id") or 0))
+        chats.add(int(chat_id or 0))
     except (TypeError, ValueError):
         pass
     return frozenset(chats)
@@ -135,53 +134,66 @@ def admitted_project_roots(ctx: Any, project_ids: set[str]) -> list:
     return rows
 
 
-def _moved_presence_readers(ctx: Any) -> list:
-    """Live inline Presence authors a move bound to a Project, while their loop takes mail: addressable there like a
-    direct turn. One in this process answers under its admission lock (``author_intake_open``); one its conversation
-    lane carries in another process by its durable intake fact (``author_intake_accepting``), which the delivery
-    re-checks under the mail lock. An unmoved author reads no room, and a closed intake or another author's
-    unreadable facts never hide a reader; a reader's own unreadable facts are the snapshot's gap."""
+def _root_rooms(root: Any, candidates: list[tuple[dict, Any]]) -> RootSnapshot:
+    """Place queue rows, direct turns and accepting Presence authors from one strict read.
+
+    Candidates keep each original chat beside the manifest row. Local Presence authors answer under
+    their admission lock, other processes by their durable intake fact. An unreadable Presence status
+    matters only once the binding proves a move.
+    """
     from ouroboros.conversation_lease import author_intake_accepting, author_intake_open, resolved_presence_turns
     from ouroboros.lead_fact import lead_fields
-    from ouroboros.projects_registry import project_id_for_task
     from ouroboros.room_reader import is_reading
+    from ouroboros.store_binding_rows import binding_in
+    from ouroboros.store_bindings import slim_rows
 
-    roots = []
-    for fact in resolved_presence_turns(ctx.DRIVE_ROOT)["roots"]:
+    def key(row: dict) -> str:
+        return str(row["task_id"] or "").strip()
+
+    keys = {key(row) for row, _ in candidates}
+    presence = []
+    for fact in resolved_presence_turns(root)["roots"]:
+        accepts = author_intake_open if fact["local"] else author_intake_accepting
+        if accepts(root, fact["task_id"]):
+            presence.append(fact)
+            keys.add(key(fact))
+
+    keys.discard("")
+    bindings = slim_rows(root, keys, strict=True) if keys else {}
+    pairs = [(row, _task_chats(chat_id, binding_in(bindings, key(row), strict=True)))
+             for row, chat_id in candidates]
+    for fact in presence:
         task_id, row = fact["task_id"], fact["row"]
-        reading = (author_intake_open(ctx.DRIVE_ROOT, task_id) if fact["local"]
-                   else author_intake_accepting(ctx.DRIVE_ROOT, task_id))
-        project_id = project_id_for_task(ctx.DRIVE_ROOT, task_id, strict=True) if reading else ""
-        if not project_id:
+        binding = binding_in(bindings, key(fact), strict=True)
+        if binding is None:
             continue
         if fact["state"] == "unreadable":
             raise OSError(f"live author {task_id}: {fact['error']}")
         if fact["state"] == "running":
-            roots.append({"task_id": task_id, "status": "running", "project_id": project_id,
-                          "title": _clip_marked(row.get("suggested_name") or row.get("title"), 120),
-                          "objective": "", "chat_id": row.get("chat_id"), "started_at": row.get("started_at"),
-                          "steerable": True, "inline_presence": True,
-                          **lead_fields(row.get("lead"), row),
-                          "room_reader": is_reading(ctx.DRIVE_ROOT, task_id, row, running=True)})
-    return roots
+            moved = {"task_id": task_id, "status": "running", "project_id": binding["project_id"],
+                     "title": _clip_marked(row.get("suggested_name") or row.get("title"), 120),
+                     "objective": "", "chat_id": row.get("chat_id"), "started_at": row.get("started_at"),
+                     "steerable": True, "inline_presence": True, **lead_fields(row.get("lead"), row),
+                     "room_reader": is_reading(root, task_id, row, running=True)}
+            pairs.append((moved, _task_chats(moved["chat_id"], binding)))
+    return RootSnapshot(tuple(pairs))
 
 
 def addressable_roots(ctx: Any) -> RootSnapshot:
     """The roots one owner message may address, without choosing a target (``RootSnapshot``).
 
-    One typed read gives every root's status and own drive; no result body is decoded. A root
+    One typed read gives every queued root's status and own drive without decoding its result. A root
     its actor's drive reports settled is left out (a split root's child drive: copyback can
     lag): RUNNING can mean only paid post-work remains, and a terminal result cannot drain a
     new owner or peer message, so it is never suggested as steerable. The running roots'
     owner-Pause fences are read in one statement per store and handed to each reader check.
     A carried Presence turn's lane row is its place's conversation, never a steerable root (#2604):
-    a moved author, in this process or the lane carrier's, is addressed as ``_moved_presence_readers``
-    says (``steer_task`` still offers another process's author nothing: ``presence_author_elsewhere``).
+    a moved author, in this process or the lane carrier's, is addressed through ``_root_rooms``
+    (``steer_task`` still offers another process's author nothing: ``presence_author_elsewhere``).
     """
     try:
         from ouroboros.lead_fact import lead_fields
         from ouroboros.room_reader import is_reading
-        from ouroboros.store_bindings import one_read  # every root's room from one read of the bindings
         from ouroboros.store_hot_facts import snapshot as hot_facts
         from ouroboros.task_carrier import execution_kind
         from ouroboros.task_status import SETTLED_STATUSES
@@ -206,14 +218,15 @@ def addressable_roots(ctx: Any) -> RootSnapshot:
             statuses.update(((drive, tid), fact[0]) for tid, fact in task_drive_status(drive, ids).items())
         live = [(root, drive) for root, drive in zip(roots, drives)
                 if statuses.get((drive, root[0]), "") not in SETTLED_STATUSES]
-        pairs = []
-        with hot_facts([(drive, str(task.get("root_task_id") or tid))  # a store that cannot answer raises below
-                        for (tid, task, status, _at), drive in live if status == "running"]), one_read():
+        candidates = []
+        # The owner closes the canonical fence before publishing the queue latch, even for a split actor.
+        with hot_facts([(task.get("budget_drive_root") or canonical, str(task.get("root_task_id") or tid))
+                        for (tid, task, status, _at), _drive in live if status == "running"]):
             for (tid, task, status, started_at), drive in live:
                 objective = str(task.get("objective") or task.get("description") or task.get("text") or "").strip()
-                reader = is_reading(drive, tid, task, running=status == "running",
+                reader = is_reading(drive, tid, task, running=status == "running", canonical=task.get("budget_drive_root") or canonical,
                                     fences=getattr(ctx, "BUDGET_ROOT_FENCES", None), drain_ended=False)
-                pairs.append(({
+                candidates.append(({
                     "task_id": tid,
                     "status": status,
                     "title": _clip_marked(task.get("title"), 120),
@@ -222,10 +235,9 @@ def addressable_roots(ctx: Any) -> RootSnapshot:
                     "started_at": started_at,
                     "steerable": True, "room_reader": reader, **_late_input_author(task),
                     **lead_fields(task.get("lead"), task, queued=status == "pending"),
-                }, _task_chats(ctx, tid, task)))
-            pairs += [(row, _task_chats(ctx, row["task_id"], row))
-                      for row in [*_active_direct_roots(ctx), *_moved_presence_readers(ctx)]]
-        return RootSnapshot(tuple(pairs))
+                }, task.get("chat_id")))
+            candidates.extend((row, row.get("chat_id")) for row in _active_direct_roots(ctx))
+            return _root_rooms(ctx.DRIVE_ROOT, candidates)
     except Exception as exc:
         log.warning("Addressable roots are unavailable to this routing read", exc_info=True)
         return RootSnapshot(gap=type(exc).__name__)

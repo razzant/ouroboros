@@ -427,7 +427,8 @@ class RoomResolver:
     requires a readable registry even for unbound Main. ``for_tasks`` prepares a strict subset."""
 
     __slots__ = ("root", "_bindings", "_answers", "_local", "_projects", "strict", "current", "reserved", "index",
-                 "prove_absence", "_reply_homes", "_pending_answers", "_stamps", "_borrow", "complete", "_selected")
+                 "prove_absence", "_reply_homes", "_pending_answers", "_stamps", "_borrow", "complete", "_selected",
+                 "reply_projects", "reply_gaps")
 
     def __init__(self, drive_root: Any, *, strict: bool = False, reserved: dict | HistoryReservations | None = None,
                  current: bool = False, indexed: bool = False, prove_absence: bool = False) -> None:
@@ -439,7 +440,7 @@ class RoomResolver:
         self.complete = True
         self._bindings = self._answers = None  # even a prepared history lens reads bindings only at the first question
         self._reply_homes = self.index.by_chat if indexed else None
-        self._selected = None
+        self._selected, self.reply_projects, self.reply_gaps = None, {}, set()
         self._stamps: Dict[str, tuple] = {}
         self._pending_answers: Optional[Dict[str, int | tuple]] = None
         self._local: dict = {}
@@ -506,12 +507,8 @@ class RoomResolver:
 
     @classmethod
     def read_source_reply(cls, root, visibility, read):
-        """Lend only validated reservations, never another source's resolver or failed reads.
-
-        A create followed by a bind can otherwise pair today's binding with yesterday's registry. Deletion
-        can also change a selected home without changing its binding. Check the loan after the pure read
-        (which may never need bindings). Live quotes and retries place openings by Project id on a fresh index.
-        """
+        """Lend only validated reservations. Check the loan after the pure read: creation and
+        deletion can change homes even without a binding change. Never lend a resolver or failure."""
         if visibility is not None:
             key = ("source_reply_reservations", str(root))
             held = visibility.get(key)
@@ -532,10 +529,10 @@ class RoomResolver:
     def home_reservations(self, chat_id: int) -> Optional[list]:
         """Candidates for a strict home lookup, or None when none are held: a live reader may read the
         registry now, a prepared walk may not (``routed_reservation`` refuses)."""
-        if self._reply_homes is not None:
-            row = self._reply_homes.get(chat_id)
-            return [row] if row is not None else []
-        return None if self.reserved is None else list(self.reserved.values())
+        if self._reply_homes is None:
+            return None if self.reserved is None else list(self.reserved.values())
+        row = self.index.room(chat_id) if self.index is not None else self._reply_homes.get(chat_id)
+        return [row] if row is not None else []
 
     @property
     def bindings(self) -> Dict[str, Any]:
@@ -593,22 +590,26 @@ class RoomResolver:
         if self._selected is not None:
             return self._local[task_id]
         facts = self._remembered(task_id)
-        if facts is None:
-            read = _read_lineage(self.root, [task_id], strict=self.current, local=self._local)
-            if read is None:
-                if self.strict:
-                    raise ValueError("project_source_unknown")
-                if self.current:
-                    raise StoreError("task lineage cannot be read now")
-                self.complete = False
-                return None
-            facts = read.get(task_id)
-        return facts or {}
+        if facts is not None:
+            return facts
+        read = _read_lineage(self.root, [task_id], strict=self.current, local=self._local)
+        if read is not None:
+            return read.get(task_id) or {}
+        if self.strict:
+            raise ValueError("project_source_unknown")
+        if self.current:
+            raise StoreError("task lineage cannot be read now")
+        self.complete = False
+        return None
 
     def lineage(self, task_id: Any) -> Dict[str, Any]:
-        """The task's facts (``{}`` when unknown or unavailable now): what a reader anchors by."""
+        """The task's facts, {} when unknown or unavailable now."""
         tid = self._key(task_id)
         return (self._facts(tid) if tid else None) or {}
+
+    def explicitly_bound(self, task_id):
+        """Even a broken row blocks an inference of absence from a display stamp."""
+        return self._key(task_id, binding=True) in (self.bindings if self._selected is None else self._selected)
 
     def recorded_binding(self, task_id: str) -> Optional[dict]:
         """The explicit binding at this id, before the registry supplies its current chat."""
@@ -644,7 +645,7 @@ class RoomResolver:
         return chat
 
     def __call__(self, task_id: Any, parent_task_id: Any = "", root_task_id: Any = "", *,
-                 history: bool = True) -> int:
+                 history: bool = True, admitted: bool = True) -> int:
         tid, parent, root = map(self._key, (task_id, parent_task_id, root_task_id))
         if not tid:
             return 0
@@ -688,18 +689,18 @@ class RoomResolver:
                     raise StoreError("task chat cannot be read now")
                 self.complete = False
                 return 0
-            admitted = own.get("chat_id")
-            if not chat and admitted is not None and admitted > 0:
+            address = own.get("chat_id") if admitted else None
+            if not chat and address is not None and address > 0:
                 if self._projects is None:
                     try:
                         self._projects = (reserved_project_chat_ids(self.root, strict=True) if self.strict
                                           else project_thread_chat_ids(self.root))
                     except (OSError, ValueError, StoreError):
                         # Honour a legacy reservation of 1 when readable. Unbound Main can repair a lost registry.
-                        if admitted == WEB_UI_CHAT_ID and not self.prove_absence:
+                        if address == WEB_UI_CHAT_ID and not self.prove_absence:
                             return 0
                         raise
-                return admitted if admitted in self._projects else 0
+                return address if address in self._projects else 0
         if chat and stable:
             if pending is None:
                 self._accept(tid, hint or chat)
