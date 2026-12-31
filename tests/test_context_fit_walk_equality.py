@@ -378,14 +378,14 @@ def test_a_list_of_tool_names_prices_as_its_tuple(tmp_path):
 # Nano view of the list test's snapshot whose tool names come as a one-shot iterator or generator: the first level's
 # note reads the names and every later note sees none, so the final note says memory_read was absent. Taken by loading
 # that file as ouroboros.memory_floor and running this same render (level, note, facts and room by SHA-256).
-# UTC minutes carry Z (#4036); the facts use the upstream forms version (7: my human's messages elsewhere in one count; of this
-# render that number alone moved with it); the snapshot's account steps to its first
+# UTC minutes carry Z (#4036); the facts use the upstream forms version (8: a conversation of many rooms by one line of each
+# kind; of this render that number alone moved with it and with 7); the snapshot's account steps to its first
 # sentence as the pages beside it do (owner, 22.12.2026) and its heading no longer says "across rooms"; the note names no
 # ledger of its own; a mark names its target before who placed it, under a heading of whose words it is about, which costs two
 # more lines. Re-derived together, from the render without the memo.
 ONE_SHOT_RENDER = {"steps": {"F1": 162, "F5l": 35, "F6g": 228}, "by_budget": 425,
                    "note": "8d55ee5f2bb4fe66dde368ba532b759311c07b6d2429c52fe48a64f5c38f770b",
-                   "facts": "aef330f63b9b74f5572c2dc830a568b6a80957ed54e7f1419c343a3276bcb50c",
+                   "facts": "05fb6178b1fbe5d51efcbd43cbd705e31d6b95958e002c391289be4362c19108",
                    "room": "5b726ca53362741ff9acb7d8c487ca1d9ca8d6f37ab6f3a346e3a072ca7cb025"}
 
 

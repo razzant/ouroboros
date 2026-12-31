@@ -36,6 +36,8 @@ lost the short head kept for that address (``mark``), and that same morning they
 Every tight fit names version 7 of the forms. In Alpha's elements each of the three messages of Main has its place in the
 count. Where no words of theirs fit (``alpha.at.owner`` and the same three fits) one line counts the three and names the
 list that reads them, the note and the facts count it, and the block no longer says how an address alone reads. No other text moved.
+Later that day every tight fit names version 8 (a conversation of many rooms by one line of each kind): of these sections
+nothing but that number moved, section by section.
 """
 from __future__ import annotations
 
@@ -77,19 +79,19 @@ DAY0 = {
     "main.at.story_openings": "c99b76c675af0006211a", "main.at.protected_replies": "07788add47dcdc656ffc",
     "main.at.story_count": "381bc077a12d7cb698ed", "main.at.room_ranges": "755cbda6be3c65ac1710",
     "main.at.physical_rows": "ab8d5dbde5a091dbcec8",
-    "main.at.owner": "80f8159d3bc8c685cbb3", "main.fit.max.max": "5f631d77cf44319377f2",
-    "main.fit.low.max": "9b7a82c9a93880ee7f50", "main.fit.low.low": "2a22309acc71e19d939c",
-    "main.fit.nano.nano": "3d80aa9cfa5fd15fef5f", "alpha.elements": "d7b998d762bec1d79427",
+    "main.at.owner": "80f8159d3bc8c685cbb3", "main.fit.max.max": "71fd388df672e83cce42",
+    "main.fit.low.max": "0d97aae90c1afb5f52c4", "main.fit.low.low": "18ad46bc455c538857a7",
+    "main.fit.nano.nano": "19f3cd69ef4baf6e0fe0", "alpha.elements": "d7b998d762bec1d79427",
     "alpha.at.remote_told": "547c692b1a6c22d114ed", "alpha.at.remote_gists": "47fe8b7532c0288e4d3d",
     "alpha.at.remote_all": "c8f73d4cc500e72174d1", "alpha.at.remote_last": "83f3e580cab7a8df6249",
     "alpha.at.story_openings": "49babf98f3e52425adb6", "alpha.at.remote_count": "39a6cb3f3adb382728f1",
     "alpha.at.story_count": "f638cf4dc96cd93f9f41", "alpha.at.owner": "b1bfc4969ad3364fce14",
-    "alpha.fit.max.max": "4aba91f94414ecfcf81e", "alpha.fit.low.max": "18a545d404a619e76001",
-    "alpha.fit.low.low": "ce4bfef4f84663bc1e84", "alpha.fit.nano.nano": "84ab98570054395fd94b",
+    "alpha.fit.max.max": "a9ecd157fadd1a49d48b", "alpha.fit.low.max": "de783454ebf6cc950290",
+    "alpha.fit.low.low": "2d8920321be998178f15", "alpha.fit.nano.nano": "338f0b9d764154814799",
     "child.elements": "3182d3a42494b3a86de4", "child.at.story_ordinary": "8191259cf7419b0d5d00",
     "child.at.story_openings": "84cbce369598c9310a35", "child.at.story_count": "b6ed5b542f738e2ec8b4",
-    "child.fit.max.max": "f0ba448f2f270fd627e8", "child.fit.low.max": "473db933f2ef4315e0e9",
-    "child.fit.low.low": "b44aff5bf27e4fb48697", "child.fit.nano.nano": "6aa4f261d2903da99da0",
+    "child.fit.max.max": "2eff60033af38a7e80a1", "child.fit.low.max": "f8c0fa9ad6eb452729bf",
+    "child.fit.low.low": "26e55932de2db691ecf1", "child.fit.nano.nano": "1925fce4bb78baafa42d",
     "inventory": "7a84d0cb4b9d665ae60e", "read.story": "036c04527c07635d2421", "read.rooms": "356c4d3613d447c91031",
     "read.members": "6301e440c1c012a5a6b8", "read.nodes": "2bad9ee16a9a12588f77", "reader": "7b5ed1a0edd8bb796739",
     "fallback": "acc607121f29c5c89ddc",

@@ -98,13 +98,38 @@ def _latest_unread(words, *, first_line=True):
     latest = max(words, key=lambda word: word["pos"])
     text = str(latest.get("text") or "").strip()
     opening = (' '.join(text.splitlines()[:1]) if first_line else text)[:160]
-    # A view captured before words kept their author (11 Nov): its recorded speaker, else the label its head prints
-    # before the full address and after the time it then led with, a ";" inside the label included, never nobody.
-    author = latest.get("author") or (latest.get("speaker") or [""])[-1]
-    if not author:
-        author = latest["head"].removeprefix("[").removesuffix(f"; {latest.get('address')}]").removeprefix(
-            f"{latest.get('ts') or 'time not recorded'}; ")
-    return latest, author, f"«{opening}»" if opening else "no text of their own"
+    return latest, _author(latest), f"«{opening}»" if opening else "no text of their own"
+
+
+def _author(word):
+    """Who a captured word is by, never nobody. A view captured before words kept their author (11 Nov): its recorded speaker,
+    else the label its head prints before the full address and after the time it then led with, a ";" inside it included."""
+    return word.get("author") or (word.get("speaker") or [""])[-1] or word["head"].removeprefix("[").removesuffix(
+        f"; {word.get('address')}]").removeprefix(f"{word.get('ts') or 'time not recorded'}; ")
+
+
+def _person(word):
+    """Captured connection and speaker; old snapshots retain their recorded label."""
+    return tuple(word["speaker"]) if "speaker" in word else _author(word)
+
+
+def _days(words):
+    """The first and last day of these words, of those whose time was recorded."""
+    days = sorted(str(word["ts"])[:10] for word in words if word.get("ts"))
+    return f"{days[0]} → {days[-1]}" if days else "time not recorded"
+
+
+def _of_rooms(rooms, held):
+    """What ``held`` names in each of these rooms, each with the room that holds it."""
+    return [{**item, "room_id": room["room_id"]} for room in rooms for item in held(room)]
+
+
+def _reader(group, held):
+    """What reads the rooms that hold these: the rows of one room, else this conversation's place in the room catalogue,
+    which names every room's reader (a view saved before every such group kept that place reads it from its start)."""
+    rooms, start = {item["room_id"] for item in held}, group.get("catalogue_start")
+    return (f"memory_read(room_id='{rooms.pop()}', rows=true)" if len(rooms) == 1 else
+            "memory_read(room_id='*'" + (f", start={start})" if start is not None else ")"))
 
 
 def _unread_line(words, *, chat=False):
@@ -114,23 +139,24 @@ def _unread_line(words, *, chat=False):
             f"latest by {author}] {opening}")
 
 
-def _person(word):
-    """Captured connection and speaker; old snapshots retain their recorded label."""
-    return tuple(word["speaker"]) if "speaker" in word else word.get("author") or word["head"]
-
-
-def _overheard_line(group, data):
-    rooms, words = data["overheard"]
+def _unread_lines(group, rooms, data, emit, *, overheard=False, chat=False, prefix=""):
+    """One line for words no work of mine considered in these rooms: those where my human or I spoke, or the ``overheard``
+    others. The run of one room's rows, or a number over several rooms with what reads them."""
+    words = _of_rooms([room for room in rooms if bool(room.get("overheard")) == overheard],
+                      lambda room: data["rooms"][room["room_id"]]["unread"])
     if not words:
-        return ""
+        return []
+    count = len({word["room_id"] for word in words})
+    if count == 1 and not overheard:
+        return emit([prefix + _unread_line(words, chat=chat)], "conversation_unread", words, "host_fact")
     latest, author, opening = _latest_unread(words)
-    people = len({_person(w) for w in words})
-    days = [str(w["ts"])[:10] for w in words]
-    return (f"No recorded consideration: {len(words)} words from {people} {'person' if people == 1 else 'people'}, "
-            f"{min(days)} → {max(days)}, in {rooms} room{'' if rooms == 1 else 's'} "
-            "with no recorded word of my human or reply of mine; "
-            f"[{row_mark(latest, chat=len(group['rooms']) > 1)}; latest by {author}] {opening}; "
-            f"memory_read(room_id='*', start={group['catalogue_start']})")
+    people = len({_person(word) for word in words})
+    which = " with no recorded word of my human or reply of mine" if overheard else ""
+    line = (f"No recorded consideration: {len(words)} words from {people} {'person' if people == 1 else 'people'}, "
+            f"{_days(words)}, in {count} room{'' if count == 1 else 's'}{which}; "
+            f"[{row_mark(latest, chat=len(group['rooms']) > 1)}; latest by {author}] {opening}; {_reader(group, words)}")
+    return emit([prefix + line], "conversation_unread",
+                [{key: word[key] for key in ("room_id", "address", "id")} for word in words], "host_fact")
 
 
 def folds(room):
@@ -172,17 +198,17 @@ def _fold_line(room):
     return "\n".join(_fold_lines(room))
 
 
-def _overheard_lines(group, data, part, *, prefix=""):
-    line = _overheard_line(group, data)
-    if not line:
-        return []
-    lines = [prefix + line]
-    if not part:
-        return lines
-    words = [{"room_id": room["room_id"], "address": word["address"], "id": word["id"]}
-             for room in group["rooms"] if room.get("overheard")
-             for word in data["rooms"][room["room_id"]]["unread"]]
-    return part(lines, "conversation_unread", words, "host_fact")
+def _folds_of(group, rooms):
+    """``(lines, folds)`` of these rooms, the fold drawn by its sentence last: one room's own lines (``_fold_lines``), else
+    the newest of them all and one number for the rest."""
+    held = _of_rooms(rooms, folds)
+    if len({fold["room_id"] for fold in held}) < 2:
+        return [line for room in rooms for line in _fold_lines(room)], held
+    held.sort(key=lambda fold: str(fold.get("ts") or ""))
+    earlier, newest = held[:-1], held[-1]
+    return [*_fold_lines({"room_id": newest["room_id"], "folds": [newest]}),
+            f"{len(earlier)} more folds of {sum(int(fold['count']) for fold in earlier)} words read and folded; "
+            f"{_reader(group, earlier)}"], held
 
 
 def _visible_gists(group, data, gone):
@@ -235,7 +261,6 @@ def _sources(group):
     words, kinds, rooms, owners, ids = [], {}, {}, [], set()
     replies = {}  # a work's reply bounds per chat they were written in
     untold = 0
-    overheard_rooms, overheard_words = 0, []
     for room in group["rooms"]:
         parts = rooms[room["room_id"]] = {k: [] for k in ("owner", "unread", "told", "untold", "fixed", "host")}
         for word in room["words"]:
@@ -257,15 +282,12 @@ def _sources(group):
             elif kind == "untold":
                 ids.add("bare:" + ident)
                 untold += 1
-        if room.get("overheard") and parts["unread"]:
-            overheard_rooms += 1
-            overheard_words.extend(parts["unread"])
     ranges = {}
     for (key, _chat), (first, last) in sorted(replies.items(), key=lambda item: item[1][0]["pos"]):
         ranges.setdefault(key, []).append(row_mark(first, last, chat=len(group["rooms"]) > 1))
     return {"words": words, "kinds": kinds, "rooms": rooms,
             "replies": {key: ", ".join(spans) for key, spans in ranges.items()},
-            "overheard": (overheard_rooms, overheard_words),
+            "drawn": {},  # ``_once``
             "owners": owners, "ids": ids, "gists": _gist_records(group), "untold": untold,
             "ordinary": not untold and all(
                 "lead_rule" in n and n.get("text", "").strip() for r in group["rooms"] for n in r["notes"])}
@@ -291,8 +313,8 @@ def floor_steps(groups: Iterable[Mapping[str, Any]], *, index=None) -> Dict[str,
         if ordinary:
             lines.append((group["key"], whole, render_group(group, theirs, set(), 1, data=data)))
         hidden = data["untold"] or any(r["notes"] or data["rooms"][r["room_id"]]["host"] for r in group["rooms"])
-        for prefix, form in (("all:", 2), ("last:", 3)):
-            if hidden or form == 3 and len(data["gists"]) > 1:
+        for prefix, form in (("all:", 2), ("last:", 3)):  # the last one joins the lines of several gists or of several rooms
+            if hidden or form == 3 and max(len(data["gists"]), len(group["rooms"])) > 1:
                 lines.append((prefix + group["key"], whole, render_group(group, theirs, set(), form, data=data)))
         # The shared count header is priced at its first group. Later groups keep
         # only these rows; the walk measures the actual combined header at bounds.
@@ -310,21 +332,16 @@ def floor_steps(groups: Iterable[Mapping[str, Any]], *, index=None) -> Dict[str,
 
 
 def identity_line(group: Mapping[str, Any]) -> str:
-    """A group as its one line: where, when, what is open there and how to read it. One room reads by its rows;
-    several read through this conversation's place in the room catalogue, which names every room's reader (a view
-    saved before every such group kept that place reads the catalogue from its start)."""
+    """A group as its one line: where, when, what is open there and how to read it (``_reader``)."""
     from ouroboros.memory_view import _minute
 
     rooms = group["rooms"]
     engaged = sum(1 for room in rooms if room["engaged"])
     tasks = sum(len(room["tasks"]) for room in rooms)
     running = "".join(f"; running {work}" for work in group["running"])
-    start = group.get("catalogue_start")
-    reader = (f"memory_read(room_id='{rooms[0]['room_id']}', rows=true)" if len(rooms) == 1 else
-              "memory_read(room_id='*'" + (f", start={start})" if start is not None else ")"))
     return (f"- {group['label']}; last activity {_minute(group['latest']) if group['latest'] else 'unknown'}; "
             f"{engaged} room{'' if engaged == 1 else 's'} where a person or I spoke, {len(rooms) - engaged} other; "
-            f"{tasks} task{'' if tasks == 1 else 's'}{running}; {reader}")
+            f"{tasks} task{'' if tasks == 1 else 's'}{running}; {_reader(group, rooms)}")
 
 
 def _event_source(room, *, room_line=False):
@@ -337,10 +354,60 @@ def _event_source(room, *, room_line=False):
     return source
 
 
+def _once(data, key, part, draw):
+    """Lines that nothing which yields beside them can change, drawn once for all the measures of a fit; a sink (``part``) sees
+    them drawn anew."""
+    if part:
+        return draw()
+    if key not in data["drawn"]:
+        data["drawn"][key] = tuple(draw())
+    return data["drawn"][key]
+
+
+def _by_a_line(group, as_line, data, emit, part):
+    """A conversation's forms 1 to 3 before my human's words there: every gist, every gist with untold counts, or the last
+    gist with counts."""
+    from ouroboros.memory_view import _note_pointer
+    lines = emit([identity_line(group)], "conversation_identity", [group], "facts")
+    shown = data["gists"][-1:] if as_line == 3 else data["gists"]
+    lines += _gist_lines(group, gists=shown, replies=data["replies"], part=part)
+    if event_line := events.count_line(group):
+        lines += emit([event_line], "conversation_events", (_event_source(r) for r in group["rooms"] if r.get("events")), "count")
+    if as_line >= 2:
+        untold = data["untold"]
+        notes = sum(len(room["notes"]) for room in group["rooms"])
+        if untold or notes or as_line == 3 and len(data["gists"]) > 1:  # each named omission is real; a zero names none
+            parts = [f"{n} {what}" for n, what in ((untold, "untold rows"), (notes, "notes by count")) if n]
+            parts += [f"{len(data['gists'])} works, " + ("only the last gist shown" if as_line == 3 else "every gist shown")] if data["gists"] else []
+            lines += emit(["Emergency: " + "; ".join(parts) + "."], "conversation_omissions", [group], "count")
+    # What stands beside the gists: a line of a kind for each room, each with its reader, or in the last form one for all
+    # of them, so that a conversation of hundreds of rooms is a line among the others there too.
+    several = len(group["rooms"]) > 1
+    apart = [group["rooms"]] if as_line == 3 else [[room] for room in group["rooms"]]
+    for rooms in apart:
+        if as_line == 1:
+            for note in rooms[0]["notes"]:
+                lines += emit([_note_pointer(note)], "conversation_note", [note],
+                              "lead" if "lead_rule" in note else "opening", rooms[0]["room_id"])
+        elif notices := _of_rooms(rooms, lambda room: data["rooms"][room["room_id"]]["host"]):
+            host_n = sum(int(w.get("occurrences", 1)) for w in notices)
+            lines += emit([f"{host_n} host notice{'' if host_n == 1 else 's'}; {_reader(group, notices)}"],
+                          "conversation_host", notices, "count")
+        lines += _unread_lines(group, rooms, data, emit, chat=several)
+        drawn, held = _folds_of(group, rooms)
+        if held:
+            lines += emit(drawn, "conversation_fold", held, "gist")
+    lines += _unread_lines(group, group["rooms"], data, emit, overheard=True)
+    for rooms in apart:
+        if no_gist := _of_rooms(rooms, lambda room: (task for task in room["tasks"] if not task.get("gist"))):
+            lines += emit([f"{len(no_gist)} tasks without a gist; {_reader(group, no_gist)}"], "conversation_tasks", no_gist, "count")
+    return lines
+
+
 def render_group(group: Mapping[str, Any], gone: Set[str], owners_gone: Set[str], as_line: int, *, data=None,
                  event_count=False, part=None) -> str:
     """Whole, every gist, every gist with untold counts, or last gist with counts; owner words survive each."""
-    from ouroboros.memory_view import _facts_text, _note_lines, _note_pointer, _row_opening, _row_pointer
+    from ouroboros.memory_view import _facts_text, _note_lines, _row_opening, _row_pointer
     from ouroboros.memory_view_work import conversation_task_lines
     def emit(lines, kind="framing", sources=(), form="whole", room_id=None):
         return part(lines, kind, sources, form, room_id) if part else lines
@@ -348,39 +415,10 @@ def render_group(group: Mapping[str, Any], gone: Set[str], owners_gone: Set[str]
     bare = {ident[5:] for ident in gone if ident.startswith("bare:")}
     gone, several = gone | bare, len(group["rooms"]) > 1
     if as_line:
-        lines = emit([identity_line(group)], "conversation_identity", [group], "facts")
-        shown = data["gists"][-1:] if as_line == 3 else data["gists"]
-        lines += _gist_lines(group, gists=shown, replies=data["replies"], part=part)
-        if event_line := events.count_line(group):
-            lines += emit([event_line], "conversation_events", (_event_source(r) for r in group["rooms"] if r.get("events")), "count")
-        if as_line >= 2:
-            untold = data["untold"]
-            notes = sum(len(room["notes"]) for room in group["rooms"])
-            if untold or notes or as_line == 3 and len(data["gists"]) > 1:  # each named omission is real; a zero names none
-                parts = [f"{n} {what}" for n, what in ((untold, "untold rows"), (notes, "notes by count")) if n]
-                parts += [f"{len(data['gists'])} works, " + ("only the last gist shown" if as_line == 3 else "every gist shown")] if data["gists"] else []
-                lines += emit(["Emergency: " + "; ".join(parts) + "."], "conversation_omissions", [group], "count")
-        for room in group["rooms"]:
-            if as_line == 1:
-                for note in room["notes"]:
-                    lines += emit([_note_pointer(note)], "conversation_note", [note],
-                                  "lead" if "lead_rule" in note else "opening", room["room_id"])
-            elif host_words := data["rooms"][room["room_id"]]["host"]:
-                host_n = sum(int(w.get("occurrences", 1)) for w in host_words)
-                lines += emit([f"{host_n} host notice{'' if host_n == 1 else 's'}; memory_read(room_id='{room['room_id']}', rows=true)"],
-                              "conversation_host", host_words, "count", room["room_id"])
-            if (unread := data["rooms"][room["room_id"]]["unread"]) and not room.get("overheard"):
-                lines += emit([_unread_line(unread, chat=several)], "conversation_unread", unread, "host_fact", room["room_id"])
-            if fold := _fold_lines(room):
-                lines += emit(fold, "conversation_fold", folds(room), "gist", room["room_id"])
-        lines += _overheard_lines(group, data, part)
-        for room in group["rooms"]:  # each count reads in the room that holds those tasks
-            if no_gist := sum(not task.get("gist") for task in room["tasks"]):
-                lines += emit([f"{no_gist} tasks without a gist; memory_read(room_id='{room['room_id']}', rows=true)"],
-                              "conversation_tasks", (t for t in room["tasks"] if not t.get("gist")), "count", room["room_id"])
-        kept = {"owner", "host"} if as_line == 1 else {"owner"}
-        return "\n".join([*lines, *_by_room([(room, [word for word in room["words"] if data["kinds"].get(word["id"]) in kept])
-                                             for room in group["rooms"]], owners_gone, emit, several)])
+        rows = [(room, [word for word in room["words"] if data["kinds"].get(word["id"]) in ("owner", "host")] if as_line == 1
+                 else data["rooms"][room["room_id"]]["owner"]) for room in group["rooms"]]
+        return "\n".join([*_once(data, as_line, part, lambda: _by_a_line(group, as_line, data, emit, part)),
+                          *_by_room(rows, owners_gone, emit, several)])
     running = "".join(f"; running {work}" for work in group["running"])
     lines = emit([f"### {group['label']}{running}"], "conversation_identity", [group], "facts")
     if event_count and (event_line := events.count_line(group)):
@@ -428,21 +466,17 @@ def render_group(group: Mapping[str, Any], gone: Set[str], owners_gone: Set[str]
 
 
 def counted_unread_lines(group, data, part=None):
-    """The local unread rows a conversation regains when it leaves the global window count."""
-    lines = []
-    for room in group["rooms"]:
-        if not room.get("overheard") and (words := data["rooms"][room["room_id"]]["unread"]):
-            line = _unread_line(words, chat=True)
-            lines += part([line], "conversation_unread", words, "host_fact", room["room_id"]) if part else [line]
-    lines += _overheard_lines(group, data, part, prefix=group["label"] + ": ")
-    return lines
+    """The local unread rows a conversation regains when it leaves the global window count: one line of each kind."""
+    emit = part or (lambda drawn, *_: drawn)
+    return _once(data, "unread", part, lambda: [
+        *_unread_lines(group, group["rooms"], data, emit, chat=True),
+        *_unread_lines(group, group["rooms"], data, emit, overheard=True, prefix=group["label"] + ": ")])
 
 
 def _by_count(kind, words, said, tail, listed, part=None):
     """One line for every such word of these rooms, and the list (``listed``) of all such rooms, each with its reader."""
-    days = sorted(str(word["ts"])[:10] for _room, word in words)
     line = (f"Emergency window form: {len(words)} {said}, {len({room['room_id'] for room, _word in words})} rooms, "
-            f"{days[0]} → {days[-1]}{tail}; memory_read(room_id='{listed}')")
+            f"{_days(word for _room, word in words)}{tail}; memory_read(room_id='{listed}')")
     return part([line], kind, [{"room_id": room["room_id"], "address": word["address"], "id": word["id"]}
                                for room, word in words], "count") if part else [line]
 
@@ -465,7 +499,7 @@ def _counted_text(groups, owners, aggregate_unread, *, index=None, part=None):
         latest, author, opening = _latest_unread([word for _room, word in unread], first_line=False)
         people = len({_person(word) for _room, word in unread})
         lines += _by_count("conversation_unread", unread, "words without recorded consideration, "
-                           f"{people} {'person' if people == 1 else 'people'}", f"; latest by {author} at {latest['ts']}: {opening}", "*", part)
+                           f"{people} {'person' if people == 1 else 'people'}", f"; latest by {author} at {latest.get('ts') or 'a time not recorded'}: {opening}", "*", part)
     elif unread:
         for group in groups:
             lines += counted_unread_lines(group, index[group["key"]], part=part)

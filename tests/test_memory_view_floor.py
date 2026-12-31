@@ -1043,6 +1043,37 @@ def test_a_chosen_low_that_the_window_itself_cuts_shares_the_room_by_turns_too()
         assert {f"account-{n}" in beside_talk(snapshot, shown.level) for n in range(2)} == {owner_mode != "low"}
 
 
+def test_a_chosen_low_spares_this_room_at_every_window_that_holds_it():
+    """My human's Low never shortens this room for its target. On the way down the window still asked for more than the
+    target's own cuts had given by then, so my replies here went first; my story yielded after them, the window could hold
+    them again, and they stayed short: at 372,000 to 400,000 tokens almost all of twenty finished works stood by one line,
+    at 1,000,000 all of them whole. What the window itself cannot hold stays short: the oldest, or one that is too large."""
+    def start(sizes, window, **more):
+        lane = [syn.said(n, "ouroboros", syn.prose(chars, "mine"), task_id=f"t{n}", work_id=f"t{n}",
+                         gist={"summary": "The count is done.", "room_id": "1", "ts": "", "address": "", "pos": n}) for n, chars in enumerate(sizes)]
+        lane.append(syn.said(len(sizes), "ouroboros", "Last reply.", protected_reply=True))
+        story = [dict(page, text=page["text"].replace(".", ";")) if n < 80 else page for n, page in enumerate(syn.placed_pages(110, 6_000))]
+        fit = mf.render_view_for_mode(syn.snapshot(room_facts=syn.room(lane1=lane), story=story), mode="low", owner_mode="low", window_tokens=window,
+                                      known_window=True, output_reserve=65_536, ratio=1, non_memory_tokens=114_375, **more)
+        bounds = mf.floor_allowances(window_tokens=window, output_reserve_tokens=65_536, non_memory_tokens=114_375, calibration_ratio=1,
+                                     target_tokens=cb.OWNER_LOW_TARGET_TOKENS, target_input_only=True)
+        return [row["line"] in fit.room for row in lane], mf.view_tokens(fit.story) + mf.view_tokens(fit.room), fit, bounds
+    levels = set()
+    for window in (372_000, 400_000, 1_000_000):
+        whole, view, fit, bounds = start([4_000] * 20, window)
+        assert all(whole) and bounds["margin"] < view <= bounds["window"] and fit.facts["floor"]["target_missed"], (window, whole, view)
+        levels.add(fit.level.addressed)
+    assert len(levels) == 1  # what the target took of my story is the same at each of them
+    for sizes, passed in (([16_000] * 40, ()), ([8_000] * 20 + [100_000], (20,))):
+        whole, view, fit, bounds = start(sizes, 372_000)
+        fitting = [stands for n, stands in enumerate(whole) if n not in passed]
+        assert fitting == sorted(fitting) and 4 < sum(fitting) < len(fitting) and not any(whole[n] for n in passed), whole
+        assert view <= bounds["window"] < view + sizes[0] // 4 + 200, (view, bounds["window"])  # not one more of them fits
+        assert fit.level.by_budget == len(dict(fit.level.addressed)["F5l"]), fit.level.steps  # the window's cuts are not the target's
+    # Asked how small my memory can be, the walk still answers with this room at its shortest.
+    assert sum(start([4_000] * 20, 372_000, shortest=True)[0]) == 1
+
+
 def test_floor_fact_records_index_runs_against_its_element_order():
     """One representation of the selected forms: index runs in each step's element order, of the forms the fact names,
     exact for a give-back hole and for the mind's selection (F5l to F5, F8 labels to F8a); a fact written before the
@@ -1056,7 +1087,7 @@ def test_floor_fact_records_index_runs_against_its_element_order():
     snapshot = syn.snapshot(room_facts=syn.room("1", lane1=replies))
     hole = mf.level_with(snapshot, mv.FULL_VIEW, ["F2:" + replies[1]["address"]])  # authored selection may have a hole
     facts = mf.view_facts(snapshot, hole, window_tokens=200_000, mode="max", allowances={})
-    assert facts["floor"]["runs"] == {"F2": [[1, 1]]} and facts["floor"]["forms_version"] == mf.FORMS_VERSION == 7
+    assert facts["floor"]["runs"] == {"F2": [[1, 1]]} and facts["floor"]["forms_version"] == mf.FORMS_VERSION == 8
     assert "addressed" not in facts["floor"] and mf.kept_level(snapshot, facts) == hole
     unversioned = {key: value for key, value in facts["floor"].items() if key != "forms_version"}
     assert mf.kept_level(snapshot, {"floor": unversioned}) == mv.FULL_VIEW
