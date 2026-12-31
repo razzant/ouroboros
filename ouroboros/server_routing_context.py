@@ -660,20 +660,31 @@ def _recent_routing_dialogue(root: pathlib.Path, dialogue_rows: list, gaps: set)
             })
 
 
-def _main_routing_manifest(ctx: Any, roots: Optional[RootSnapshot] = None, *, foreground: bool = False) -> Dict[str, Any]:
+def _routing_projects(root, *, foreground: bool) -> tuple[list[dict], int | None, bool]:
+    """The gate and manifest share even a failed read. Unknown size still calls for a decision."""
+    from ouroboros.project_routing_reads import routing_window
+    from ouroboros.store import StoreError
+
+    try:
+        return routing_window(root, foreground=foreground)
+    except Exception as exc:
+        if isinstance(exc, StoreError) and not foreground:
+            raise
+        log.warning("Unable to inspect Projects for owner routing", exc_info=True)
+        return [], None, False
+
+
+def _main_routing_manifest(ctx: Any, roots: Optional[RootSnapshot] = None, *, foreground: bool = False,
+                           project_window: tuple | None = None) -> Dict[str, Any]:
     """Routing identities and exact readers; the memory view owns spoken rows."""
-    from ouroboros.projects_registry import list_projects
     from ouroboros.store import StoreBusy, StoreMigrating
 
     root = pathlib.Path(ctx.DRIVE_ROOT)
     dialogue_rows, gaps = [], set()
-    try:
-        with acquisition_budget(0) if foreground else nullcontext():
-            active_projects = list_projects(root)
-    except (StoreBusy, StoreMigrating):
-        if not foreground:
-            raise
-        active_projects = list_projects(root, dialogue_facts=False)
+    if project_window is None:
+        project_window = _routing_projects(root, foreground=foreground)
+    active_projects, total_active, activity_unavailable = project_window
+    if activity_unavailable:
         gaps.add("Project dialogue activity unavailable at foreground intake; using registry order")
     projects = [{
         "project_id": str(row.get("id") or ""),
@@ -691,18 +702,22 @@ def _main_routing_manifest(ctx: Any, roots: Optional[RootSnapshot] = None, *, fo
     try:
         # Either the writer's slot or a retained retry can be committing; even an empty slot cannot make this wait safe.
         with acquisition_budget(0) if foreground else nullcontext():
-            _recent_routing_dialogue(root, dialogue_rows, gaps)
+            if total_active is None:
+                gaps.add("Project reservations unavailable; recent dialogue rooms unknown")
+            else:
+                _recent_routing_dialogue(root, dialogue_rows, gaps)
     except (StoreBusy, StoreMigrating):
         if not foreground:
             raise
         gaps.add("recent dialogue unavailable at foreground intake")
     return {
-        "projects": projects[:40],
+        **({"error": "routing_manifest_unavailable"} if total_active is None else {}),
+        "projects": projects,
         "root_tasks": roots[:40],
         "final_results": [_result_reference(row) for row in finals],
         "recent_canonical_dialogue": dialogue_rows,
         "omissions": {
-            "projects": max(0, len(projects) - 40),
+            "projects": None if total_active is None else total_active - len(projects),
             "root_tasks": None if snapshot.gap else max(0, len(roots) - 40),
             **result_omissions,
             # A bounded read cannot count bytes/rows it deliberately did not
@@ -722,7 +737,7 @@ NEW_WORK_RULE = ("My human sent these words as new work. This turn answers them.
 
 def _decision_turn_metadata(ctx: Any, chat_id: int, client_message_id: str, task_metadata: Any,
                             roots: Optional[RootSnapshot] = None, *, decided_project_id: Optional[str] = None,
-                            foreground: bool = False) -> Any:
+                            foreground: bool = False, project_window: tuple | None = None) -> Any:
     """Enrich a chat turn's metadata with the structural facts the decision turn
     needs: the RUNNING tasks in THIS chat (so it can tell_task the right one
     instead of spawning a duplicate) and the originating message id (for idempotent
@@ -746,9 +761,10 @@ def _decision_turn_metadata(ctx: Any, chat_id: int, client_message_id: str, task
         # commonly use a real provider chat id rather than Web's numeric ``1``;
         # keying this decision to ``chat_id == 1`` made their canonical router see
         # neither Projects nor globally addressable roots.
-        main_manifest = _main_routing_manifest(ctx, roots, foreground=foreground) if is_main_lane else {}
+        main_manifest = _main_routing_manifest(
+            ctx, roots, foreground=foreground, project_window=project_window) if is_main_lane else {}
         if main_manifest and not (
-            main_manifest.get("projects") or main_manifest.get("root_tasks")
+            main_manifest.get("error") or main_manifest.get("projects") or main_manifest.get("root_tasks")
             or main_manifest.get("final_results")
             or (main_manifest.get("omissions") or {}).get("final_results_error")
         ):
@@ -880,15 +896,9 @@ def _project_id_for_registered_chat(ctx: Any, chat_id: int) -> str:
     reserved chat cannot be resurrected through ordinary routing.
     """
     try:
-        from ouroboros.projects_registry import list_projects
+        from ouroboros.project_routing_reads import active_project_id_for_chat
 
-        cid = int(chat_id or 0)
-        for project in list_projects(ctx.DRIVE_ROOT, dialogue_facts=False):
-            try:
-                if int(project.get("chat_id") or 0) == cid:
-                    return str(project.get("id") or "").strip()
-            except (TypeError, ValueError):
-                continue
+        return active_project_id_for_chat(ctx.DRIVE_ROOT, int(chat_id or 0))
     except Exception:
         log.debug("Project chat_id lookup failed", exc_info=True)
     return ""

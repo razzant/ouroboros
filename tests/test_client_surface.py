@@ -377,7 +377,7 @@ def test_route_owner_message_stamps_channel_for_non_web_ingress(monkeypatch):
     monkeypatch.setattr(routing, "_reserved_project_for_chat", lambda _ctx, _chat: {})
     monkeypatch.setattr(routing, "addressable_roots", lambda _ctx: routing.RootSnapshot())
     monkeypatch.setattr(routing, "_root_results_exist", lambda _ctx: False)
-    monkeypatch.setattr("ouroboros.projects_registry.list_projects", lambda _root, *, dialogue_facts=True: [])
+    monkeypatch.setattr("ouroboros.project_routing_reads.routing_window", lambda _root, *, foreground: ([], 0, False))
     monkeypatch.setattr(routing, "_decision_turn_metadata", unexpected_decision)
 
     def make_ctx():
