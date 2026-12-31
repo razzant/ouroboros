@@ -1079,7 +1079,7 @@ def test_a_helpers_telling_waits_where_its_page_waits_and_an_offer_enters_no_lis
     snapshot, text, _room = story_of(tmp_path)
     entry = entry_of(snapshot, draft)
     assert entry["status"] == "draft" and snapshot.waiting["drafts"] == {
-        "count": 1, "oldest": store.get(draft)["ts"][:10], "rooms": [["1", 1]], "in_rooms": 1}
+        "count": 1, "oldest": store.get(draft)["ts"][:10], "rooms": [["1", 1]], "in_rooms": 1, "without_room": 0}
     assert f"(draft by a helper ({entry['signer']}), not yet accepted or rejected by me)" in block(text, draft)
     # My decision meets it: accepted, it stands as an accepted draft and waits no more.
     assert store.decide(draft, True, shared.MIND, "matches the rows").ok

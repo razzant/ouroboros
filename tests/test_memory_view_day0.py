@@ -57,8 +57,8 @@ LIGHT = {"kind": "helper", "writer": "fallback_page", "route": {"model": "config
 # Forms version 6 moved Main's elements and every fit's facts; of the texts, only those a window cut short. The
 # fits' facts also say since when their conversation stands whole.
 DAY0 = {
-    "main.snapshot": "fd2134299927f1709690", "main.story": "897a1345a114a8bd1900",
-    "main.room": "85d4beba16e604a4b722", "alpha.snapshot": "a11ef7859c47f80c34a3",
+    "main.snapshot": "77bf64171785ff6aa147", "main.story": "897a1345a114a8bd1900",
+    "main.room": "85d4beba16e604a4b722", "alpha.snapshot": "788bef4026b3ef29ce89",
     "alpha.story": "897a1345a114a8bd1900", "alpha.room": "cd211b385c84f3a67850",
     "child.snapshot": "b0ea71abb9c788b38669", "child.story": "897a1345a114a8bd1900",
     "child.room": "8e2e1eac55f7a1a89cc8", "nanny.snapshot": "578ea37660a6a805603e",
