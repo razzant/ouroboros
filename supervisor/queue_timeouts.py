@@ -605,11 +605,35 @@ def _settle_pending_deadline(task: Dict[str, Any], *, event_already_published: b
         return False
 
 
-def _ancestors(task: Any) -> set:
+def persisted_parent_edges(drive_root: Any = None) -> Dict[str, str]:
+    """``{task_id: parent_task_id}`` for every stored task row: the durable ancestry the live maps
+    (PENDING/RUNNING) lose the moment a task ends. These are the same parent edges the custody
+    cascade follows (``delegate_custody_current._cascade_members``: "including bridges whose tasks
+    have finished"); they let an ancestry walk bridge an ended intermediate lead instead of ending
+    at it (#6726). Read ONCE per walk, OUTSIDE the queue lock — never under it. An unreadable or
+    absent store answers an empty map: the walks then see the live rows alone, exactly as before.
+    """
+    try:
+        from ouroboros import store as _store
+
+        root = drive_root if drive_root is not None else _queue().DRIVE_ROOT
+        with _store.open_store(root, write=False) as txn:
+            return {str(row[0]): str(row[1]) for row in txn.conn.execute(
+                "SELECT task_id, parent_task_id FROM tasks "
+                "WHERE parent_task_id IS NOT NULL AND parent_task_id<>''")}
+    except Exception:
+        log.debug("persisted parent edges unreadable; ancestry walks see the live rows alone", exc_info=True)
+        return {}
+
+
+def _ancestors(task: Any, edges: Optional[Dict[str, str]] = None) -> set:
     """Every id ``task`` is a descendant of. Cheap in-memory (no I/O): its root (covers the common
     root-orchestrator case even when an INTERMEDIATE parent has already left RUNNING — a grandchild
     whose parent finished is still a descendant of the root) and its parent_task_id chain through
-    RUNNING metas (covers a mid-tree ancestor while the chain is intact).
+    RUNNING metas (covers a mid-tree ancestor while the chain is intact). ``edges`` — a
+    ``persisted_parent_edges`` map read before the lock — bridges the gap an ended intermediate
+    lead leaves: the walk continues over the stored edge instead of ending at the finished parent
+    (#6726).
     """
     found: set = set()
     if not isinstance(task, dict):
@@ -625,14 +649,19 @@ def _ancestors(task: Any) -> set:
             break
         found.add(pid)
         nxt = _queue().RUNNING.get(pid)
-        cur = nxt.get("task") if isinstance(nxt, dict) and isinstance(nxt.get("task"), dict) else None
+        if isinstance(nxt, dict) and isinstance(nxt.get("task"), dict):
+            cur = nxt.get("task")
+        elif edges is not None and edges.get(pid):
+            cur = {"parent_task_id": edges[pid]}
+        else:
+            cur = None
         hops += 1
     return found
 
 
-def _is_descendant_of(task: Dict[str, Any], ancestor_id: str) -> bool:
+def _is_descendant_of(task: Dict[str, Any], ancestor_id: str, edges: Optional[Dict[str, str]] = None) -> bool:
     """True if `task` is in the subtree rooted at ancestor_id (``_ancestors``)."""
-    return bool(ancestor_id) and ancestor_id in _ancestors(task)
+    return bool(ancestor_id) and ancestor_id in _ancestors(task, edges)
 
 
 class TreeActivity(NamedTuple):
