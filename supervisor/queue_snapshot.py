@@ -263,6 +263,7 @@ _PENDING_FIELDS = (
     APP_STOP_RESUME_NOTICE,
     '_is_direct_chat', '_presence_turn', 'source', 'detached_at', 'detached_by', '_placement_folder',
     '_conversation_prepare',  # a turn saved across Restart still owes its first step in the worker that runs it
+    '_wake_prepare',  # a paused wake's admission facts ride its saved row, so Restart replays its one first step (#6951)
 )
 
 def _saved_pending_task(row: dict) -> dict:

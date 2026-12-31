@@ -1154,6 +1154,36 @@ def observe_wake(drive_root: Any, *, boundary: Any, since: float, now: float, re
                            knowledge_gaps=frozenset(knowledge_gaps))
 
 
+def _keeps_its_bound_observation(root: pathlib.Path, task: Dict[str, Any]) -> bool:
+    """True when this wake already bound its opening: a resumed attempt keeps that binding (#6951).
+
+    The clock admits a wake once; a pause, a restart or a retry replays the carrier's first step on the
+    saved seed, which never carried the bound observation -- it lived on the attempt's own copy and
+    reached the durable row from there. Collecting a second overview there would bind evidence the saved
+    conversation's opening does not match, so the check stops before it can ask the Safety model, and its
+    accepted boundary would advance the read position past whatever the pause hid. The row's binding --
+    the same opening, observation and read position -- is restored instead. A wake that never retained an
+    observation prepares anew; an unreadable row never blocks a first step."""
+    task_id = str(task.get("id") or "")
+    if not task_id:
+        return False
+    try:
+        from ouroboros.task_results import load_task_result
+
+        row = load_task_result(root, task_id)
+    except Exception:
+        return False
+    metadata = (row or {}).get("metadata")
+    bound = metadata.get(WAKE_OBSERVATION_KEY) if isinstance(metadata, dict) else None
+    if not isinstance(bound, dict) or not isinstance(bound.get("source"), dict):
+        return False  # no observation was retained: this wake has not bound its opening yet
+    carried = task.setdefault("metadata", {})
+    carried[WAKE_OBSERVATION_KEY] = bound
+    if WAKE_CONTINUITY_KEY in metadata:
+        carried[WAKE_CONTINUITY_KEY] = metadata[WAKE_CONTINUITY_KEY]
+    return True
+
+
 def prepare_wake(task: Dict[str, Any], drive_root: Any) -> None:
     """The wake's first step in its carrier: observe the window, render the message, bind the source.
 
@@ -1168,12 +1198,14 @@ def prepare_wake(task: Dict[str, Any], drive_root: Any) -> None:
     facts = task.pop("_wake_prepare", None)
     if not isinstance(facts, dict):
         return
+    root = pathlib.Path(drive_root)
+    if _keeps_its_bound_observation(root, task):
+        return  # a resumed attempt keeps the wake's first observation; it never collects a second (#6951)
     from ouroboros.safety_wake import masks
     from ouroboros.consciousness_view import (cache_writes_text, cause_views, format_wake_places, place_views,
                                               root_views, wake_place_lines)
     from ouroboros.safety import _redact_secrets_in_text, configured_secret_values
 
-    root = pathlib.Path(drive_root)
     now = float(facts.get("now") or 0.0)
     # Capture the predecessor before unrelated observation work can fail. This carry is kept even
     # when the wake runs on its admitted text alone; it does not certify a delivered observation.
