@@ -117,7 +117,7 @@ def test_busy_held_wait_keeps_completed_tools_on_both_reads(tmp_path, monkeypatc
     ("owner", 1, "absolute_ceiling"),
     ("held_wait", 1, "deadline"), ("held_wait", 2, "deadline"), ("held_wait", 1, "cancelled"),
     ("newer_dispatch", 1, "deadline"),
-    ("split_owner", 1, "deadline"), ("split_replaced", 1, "deadline"),
+    ("split_owner", 1, "deadline"), ("split_owner_legacy", 1, "deadline"), ("split_replaced", 1, "deadline"),
     ("split", 1, "deadline"), ("split_newer_dispatch", 1, "deadline"), ("split_newer_local", 1, "deadline"),
     ("budget", 1, "deadline"), ("budget", 2, "deadline"),
 ])
@@ -132,11 +132,12 @@ def test_hard_control_during_restore_ends_before_any_round(tmp_path, monkeypatch
 
     queue, state, workers = _install_queue(tmp_path, monkeypatch)
     drive = tmp_path
+    split_owner = carrier in ("split_owner", "split_owner_legacy")
     if carrier != "budget":
         handoff = cold_registry(tmp_path, monkeypatch)._ctx.owner_wait_resume
         task = {"id": "t-wait", "type": "task", "chat_id": 1, "_attempt": 1, "_owner_wait_resume": handoff}
         reader = owner_wait
-        if carrier not in ("owner", "split_owner"):
+        if carrier != "owner" and not split_owner:
             from supervisor.restart_retention import _recovery_source
             write_task_result(tmp_path, task["id"], "running", task_attempt=1,
                               execution_owner=execution_owner_record(tmp_path, task, "pooled"),
@@ -148,7 +149,13 @@ def test_hard_control_during_restore_ends_before_any_round(tmp_path, monkeypatch
         if carrier.startswith("split"):
             drive = tmp_path / "project"
             task.update(drive_root=str(drive), budget_drive_root=str(tmp_path), project_id="project")
-            write_task_result(drive, task["id"], "running", task_attempt=3 if carrier == "split_newer_local" else 1)
+            local_start = {"task_attempt": 3 if carrier == "split_newer_local" else 1}
+            if carrier == "split_owner_legacy":
+                # The same attempt ran before the pool recorded its lane and executor.
+                prior = execution_owner_record(tmp_path, task, "pooled")
+                del prior["lane"], prior["executor"]
+                local_start["execution_owner"] = prior
+            write_task_result(drive, task["id"], "running", **local_start)
         # The launch has its real handoff and physical owner, but neither RUNNING mirror has landed.
         assert record_project_dispatch_possible(task)
         task["_phase_generation"] = "return"
@@ -202,15 +209,19 @@ def test_hard_control_during_restore_ends_before_any_round(tmp_path, monkeypatch
             _record_task_exception(runner, task, stop.value, tmp_path)
         else:
             events = runner._handle_task_scoped(task)
-    if carrier in ("split", "split_owner"):
+    if carrier == "split" or split_owner:
         from ouroboros.headless import prepare_terminal_task_files
 
         local = load_task_result(drive, task["id"])
         assert local["status"] == "failed" and local["task_attempt"] == task["_attempt"]
+        assert local["execution_owner"] == task["_execution_owner"]
+        assert local["reason_code"] == reason
         assert local["execution_handoff"] == task["_phase_generation"]
         assert "admitted_dispatch_attempt" not in local
         report = prepare_terminal_task_files(tmp_path, task)
         assert report["terminal_source_present"] and not report["error"], report
+        assert report["result"]["status"] == "failed"
+        assert report["result"]["execution_handoff"] == local["execution_handoff"]
     stored = load_task_result(tmp_path, task["id"])
     assert len(reads) == interrupt_at
     if carrier == "budget":

@@ -399,11 +399,14 @@ def ending_attempt(task: dict, current: dict, root, *, legacy_finish=False) -> d
     if attempt is None:
         return {} if "admitted_dispatch_attempt" not in current else None
     fields = {"task_attempt": attempt}
-    if task.get("_execution_owner") and (recorded != attempt or not current.get("execution_owner")):
-        fields["execution_owner"] = task["_execution_owner"]
-    if (task.get("drive_root") and dispatched_attempt(task, root) == attempt
-            and task["_execution_owner"]["kind"] == "pooled" and same_drive(task["drive_root"], root) is False):
-        fields["execution_handoff"] = task["_phase_generation"]  # a Resume can reuse the attempt and drive
+    owner = task.get("_execution_owner")
+    split = (task.get("drive_root") and dispatched_attempt(task, root) == attempt
+             and owner["kind"] == "pooled" and same_drive(task["drive_root"], root) is False)
+    # A return can reuse the attempt and drive. Copy-back checks the exact owner of this handoff.
+    if owner and (recorded != attempt or not current.get("execution_owner") or (split and not task_result_ended(current))):
+        fields["execution_owner"] = owner
+    if split:
+        fields["execution_handoff"] = task["_phase_generation"]
     return executor_fields(current, fields)
 
 
