@@ -436,16 +436,48 @@ def claim_failure_details(usage: dict) -> dict:
     return {key: usage[key] for key in ("engine_claim", "claim_resolution") if usage.get(key)}
 
 
+def _session_may_have_started(usage: dict) -> bool:
+    return any(usage.get(k) for k in ("delegated_run_id", "delegated_run_started", "pending_invocation_id",
+                                      "physical_dispatch_observed", "physical_attempt_state", "start_sent"))
+
+
+def price_unrequested_start(usage: dict, operation_state: str) -> None:
+    """A panel's preparation failure costs zero only before any start, claim or earlier bill."""
+    if (operation_state == "not_dispatched" and usage.get("delegated_start_unrequested") is True
+            and not _session_may_have_started(usage) and not claim_failure_details(usage)
+            and not any(k in usage for k in (*_SESSION_CASH, "total_cost", "ledger_attempt_ids"))
+            and not incomplete_review_cash(usage)):
+        usage.update(cost=0.0, cost_final=True)
+
+
+def system_session_failure(exc: BaseException, usage: dict) -> dict:
+    """A direct /review has no panel coordinator. Keep its own proof of non-send or its claim's diagnostic bill."""
+    from ouroboros.review_execution_projection import unsent_review_usage
+    from ouroboros.review_records import reported_review_cost
+
+    if _session_may_have_started(usage):
+        return usage
+    if usage.get("cost_final") is False or incomplete_review_cash(usage) or reported_review_cost(usage):
+        return usage  # Never replace an existing bill or debt with a local zero.
+    usage.update(claim_exception_usage(exc))
+    claim = usage.get("engine_claim")
+    local = usage.get("delegated_start_unrequested") is True or getattr(exc, "delegated_start_unsent", None) is True
+    if not usage.get("claim_resolution") and (claim == "unsent" or (not claim and local)):
+        usage = unsent_review_usage(usage)
+        usage.update(operation_state="not_dispatched", cost=0.0, cost_final=True)
+    if claim or local:
+        usage["failure_code"] = str(getattr(exc, "code", "") or "")
+    return usage
+
+
 def recorded_source_delivery(invocation: dict) -> Dict[str, Any]:
-    """A cold receipt's ``review_source_delivery``: only what THIS paid start recorded, its TTL intent and, where its
-    work-order source request kept them, its ``strict_model`` decision, ``service_gap`` code and Plan page addresses;
-    never a live catalog's."""
+    """A cold receipt keeps only this start's own options, service gap and Plan page addresses."""
     from ouroboros.workspace_preflight import preparation_failure
 
     recorded = invocation.get("work_order_source_request")
     recorded = recorded if isinstance(recorded, dict) else {}
     strict_model, gap = recorded.get("strict_model"), preparation_failure(recorded.get("service_gap"))
-    delivery = {"prompt_cache_ttl": invocation.get("prompt_cache_ttl"), "service_gap": gap,
+    delivery = {**processing_delivery(invocation), "prompt_cache_ttl": invocation.get("prompt_cache_ttl"), "service_gap": gap,
                 "strict_model": strict_model if isinstance(strict_model, dict) else None}
     if invocation.get("surface") == "plan_review" and isinstance(recorded.get("turn_sources"), dict):
         delivery["turn_sources"] = recorded["turn_sources"]
@@ -603,13 +635,42 @@ def _judged_receipt(root: Any, producer: dict, invocation: dict, detail: dict, t
     return producer if kept_terminal_identity(root, run_id, stamp) in ("", terminal_answer_identity(detail, run_id)) else None
 
 
+def processing_for_start(facts: dict, origin: Any) -> dict:
+    """START.processing.choice supplies RunCustody.processing_source even after a cold bind."""
+    from ouroboros.model_slots import ACCELERATED_TIERS
+    from ouroboros.supervisor_route import processing_source
+
+    receipt = facts.get("processing") or {}
+    source = processing_source(origin) if receipt.get("requested") in ACCELERATED_TIERS else {}
+    return {**receipt, "choice": source} if source else receipt
+
+
+def processing_delivery(recorded: Any) -> dict:
+    """A prepared preference is host request evidence, never an observed mode."""
+    info = recorded.get("processing") if isinstance(recorded, dict) else None
+    fields = ("requested", "submitted", "observed", "source", "reason")
+    receipt = {k: info[k] for k in fields if k in info} if isinstance(info, dict) else {}
+    return {"processing": receipt} if receipt else {}
+
+
+def restore_start_delivery(delivery: dict, state: dict, record: dict) -> None:
+    """Only the verified START can supply processing facts, even if today's slot knows more."""
+    delivery.pop("processing", None)
+    state.pop("processing", None)
+    saved = record.get("work_order_source_request") or {}
+    receipt = processing_delivery(record)
+    delivery.update(saved, **receipt)
+    state.update(service_gap_fact(saved), **receipt)
+
+
 def pending_custody_facts(state: Any) -> Dict[str, Any]:
     """What a seat's row repeats of its shared custody cell (``retry_state``) when no run reported for it (the waiter's
     timeout, a Pause or wait-only detach, a start whose answer was lost): the exact pending invocation and run ids and,
-    beside a pending start, its recorded service gap. Nothing is read."""
+    beside a pending start, its processing and service gap. Nothing is read."""
     state = state.copy() if isinstance(state, dict) else {}  # the producer may clear its ids while the waiter reads
     ids = {key: str(state[key]) for key in ("pending_invocation_id", "delegated_run_id") if state.get(key)}
-    return {**ids, **(service_gap_delivery(state) if ids.get("pending_invocation_id") else {})}
+    delivery = {**service_gap_fact(state), **processing_delivery(state)}
+    return {**ids, **({"review_source_delivery": delivery} if ids.get("pending_invocation_id") and delivery else {})}
 
 
 def service_gap_delivery(recorded: Any) -> Dict[str, Any]:
@@ -623,7 +684,13 @@ def join_service_gap(actor: Any, recorded: Any) -> Any:
 
 def join_pending_source_delivery(actor: Any, recorded: Any) -> Any:
     """An attach-only read already proved this start; old Plan checkpoints use its prompt page as a fallback."""
-    return _join_source_delivery(actor, {**service_gap_fact(recorded), **prompt_page_delivery(recorded)})
+    from ouroboros.review_execution_projection import unsent_review_usage
+
+    _join_source_delivery(actor, {**service_gap_fact(recorded), **prompt_page_delivery(recorded),
+                                  **processing_delivery(recorded)})
+    if actor.operation_state == "not_dispatched":
+        actor.usage = unsent_review_usage(actor.usage)
+    return actor
 
 
 def _join_source_delivery(actor: Any, delivery: dict) -> Any:

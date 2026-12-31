@@ -601,14 +601,15 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
         body = self._request("GET", "/v2/daemon/status", timeout_sec=timeout_sec)
         return body if isinstance(body, dict) else {}
 
-    def ask_input_limits(self) -> Dict[str, Dict[str, Any]]:
+    def ask_input_limits(self, *, capabilities: Optional[dict] = None) -> Dict[str, Dict[str, Any]]:
         """Declared native text limits with the engine's ordinary ASK framing.
 
         This catalog projection covers initial attempts, including thread turns.
         Missing/unknown units or framing remain unknown, never a model window.
         """
         limits: Dict[str, Dict[str, Any]] = {}
-        for row in self.agent_capabilities().get("harnesses") or []:
+        catalog = self.agent_capabilities() if capabilities is None else capabilities
+        for row in catalog.get("harnesses") or []:
             if not isinstance(row, dict) or not row.get("id"):
                 continue
             for value in row.get("inputLimits") or []:

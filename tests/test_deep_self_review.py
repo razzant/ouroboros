@@ -290,12 +290,13 @@ class TestRunSystemReview:
         assert record["dispatch_refusal"] == {"kind": "reviewer_unavailable", "message": refusal}
         assert (system_ctx.drive_root / "memory" / "deep_review.md").read_text(encoding="utf-8") == "PREVIOUS REPORT"
 
-    def _session_row(self, monkeypatch):
+    def _session_row(self, monkeypatch, **options):
         """An unmarked enabled session row with its own effort and credential pin."""
         from tests.review_pool_rosters import mixed_pool_rows, pool_roster, pool_seat, set_review_pool
 
         set_review_pool(monkeypatch, pool_roster(*mixed_pool_rows(), pool_seat(
-            "deep-session", "codex=gpt-5.6-sol", kind="agent_session", effort="xhigh", profile_id="prof-1", marked=False)))
+            "deep-session", "codex=gpt-5.6-sol", kind="agent_session", effort="xhigh", profile_id="prof-1",
+            marked=False, **options)))
         return "deep-session"
 
     def test_session_governance_uses_its_own_window_not_the_local_main(self, system_ctx, monkeypatch):
@@ -353,17 +354,19 @@ class TestRunSystemReview:
         """D1-04 / V11 / D2-03: the system seat is written in the wave's shared ``rows``
         contract, so the record carries the row's route, effort, profile, session
         target and catalog id — not a seat rebuilt from the answer's model name."""
-        from ouroboros.review_ledger import load_record
+        from ouroboros.review_ledger import load_record, seat_engine_handle
         from ouroboros.tools.review_change import run_review_change
 
-        row = self._session_row(monkeypatch)
-        self._stub(monkeypatch, ("REPORT", {"resolved_model": "codex=gpt-5.6-sol", "cost": 0.5}))
+        row = self._session_row(monkeypatch, processing_preference="fast")
+        seen = self._stub(monkeypatch, ("REPORT", {"resolved_model": "codex=gpt-5.6-sol", "cost": 0.5}))
         result = run_review_change(system_ctx, subject="system", surface="system", reviewers=[row])
+        assert seen["slot"].processing_preference == ""  # historical Fast without payer proof
         [seat] = load_record(system_ctx.drive_root, result["record_id"])["rows"]
         assert seat["seat_id"] == row and seat["subagent_id"] == row
         assert seat["requested"] == {"route": "agent_session", "model": "codex=gpt-5.6-sol", "effort": "xhigh",
                                      "profile": "prof-1", "delivery": "retrieving", "session_target": "codex=gpt-5.6-sol",
-                                     "processing_preference": "", "subagent_id": row}
+                                     "processing_preference": "fast", "subagent_id": row}
+        assert seat_engine_handle(seat).endswith("/fast")
         assert seat["effective"]["route"] == "agent_session" and seat["parts_answered"] == ["report"]
 
     @pytest.mark.parametrize("failed", [False, True], ids=["answered", "failed"])
@@ -393,12 +396,20 @@ class TestRunSystemReview:
         from ouroboros.tools.review_change import run_review_change
 
         row = self._session_row(monkeypatch)
-        self._stub(monkeypatch, ("❌ Deep self-review unavailable: no harness.",
-                                 {"execution_status": "infra_failed", "reason_code": "deep_self_review_unavailable"}))
+        gateway = mock.Mock()
+        gateway.agent_capabilities.return_value = {"harnesses": []}
+        monkeypatch.setattr("ouroboros.execution_domain.native_gateway", lambda **_: gateway)
         result = run_review_change(system_ctx, subject="system", surface="system", reviewers=[row])
         record = load_record(system_ctx.drive_root, result["record_id"])
         assert record["dispatch_refusal"]["kind"] == "reviewer_unavailable"
+        gateway.agent_capabilities.assert_called_once_with()
+        gateway.start_run.assert_not_called()
+        assert result["usage"]["cost_final"] is True and result["usage"]["cost"] == 0.0
+        assert result["cost"] == result["wave_cost"] == record["cost"] == {"usd": 0.0, "unknown": False}
         [seat] = record["rows"]
+        for saved in (seat, result["rows"][0]):
+            assert (saved["cost_kind"], saved["cost_usd"]) == ("measured", 0.0)
+            assert saved["operation_state"] == "not_dispatched" and not saved["effective"]["route"]
         assert (seat["seat_id"], seat["status"], seat["parts_answered"]) == (row, "not_dispatched", [])
         assert (seat["requested"]["route"], seat["requested"]["effort"], seat["requested"]["profile"]) == (
             "agent_session", "xhigh", "prof-1")

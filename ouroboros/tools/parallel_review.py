@@ -2,7 +2,7 @@
 
 There is no scope role (PR-3 B). The gate assembles ONE wave (``review
 ._prepare_unified_review``): every seat is asked by its ``parts`` — a packet
-seat the change (contract A), a retrieving seat the change AND the eight
+seat the change (contract A), a retrieving seat the change AND the
 coupling questions in one brief (contract B), a coupling-only seat Part 2 of the
 same brief. Quorum is ``adaptive_quorum(len(assigned))`` once; the coupling
 question's answer lands in ``per_question.coupling`` and its history rides the
@@ -28,6 +28,7 @@ import hashlib
 import json
 import logging
 
+from ouroboros.review_execution_projection import plan_session_processing
 from ouroboros.utils import run_cmd, utc_now_iso
 from ouroboros.tools.review_helpers import cyber_review_authority, format_review_history_entry
 
@@ -87,6 +88,8 @@ def _reserve_parallel_review_roster(ctx, prepared, *, subject=None) -> None:
         reserved = _reserved_actor_row(slot, operation_id)
         reserved["review_plan"] = {key: row_plan[key][index] for key in
             ("parts", "additional", "retrieves", "brief_shas") if index < len(row_plan.get(key) or [])}
+        # A commit may rejoin from this reservation before its ledger exists. Keep the tier alone.
+        reserved["review_plan"].update(plan_session_processing(row_plan, index, slot.route))
         if checkout := getattr(subject, "checkout", ""):
             reserved["review_plan"]["reading_checkout"] = checkout  # actual root selected, before any worker starts
         if "brief_shas" in reserved["review_plan"]:
@@ -243,11 +246,13 @@ def _describe_review_wave(prepared, *, started_ts, retry_key, wave_refusal, exit
 
     rows = []
     for i in range(len(plan.get("slot_ids") or [])):
+        route = _at("routes", i)
         retrieves = row_plan_retrieves(plan, i)
         parts = [p for p in ALL_PARTS if p in tuple(_at("parts", i, ()) or ())] or ["change"]
         rows.append({
-            "slot_id": _at("slot_ids", i), "model": _at("models", i), "route": _at("routes", i),
+            "slot_id": _at("slot_ids", i), "model": _at("models", i), "route": route,
             "effort": _at("efforts", i), "session_target": _at("session_targets", i),
+            **plan_session_processing(plan, i, route),
             "session_profile": _at("session_profiles", i), "subagent_id": _at("subagent_ids", i),
             "retrieves": retrieves, "parts": parts, "additional": bool(_at("additional", i, False)),
             "brief_sha": shas.get(_at("slot_ids", i), ""),

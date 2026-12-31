@@ -31,8 +31,10 @@ def test_public_collection_keeps_paid_request_and_operation(
     repo = Path(staged_body["repo"])
     ctx = ToolContext(repo_dir=repo, drive_root=tmp_path / "collection", task_id="original-review")
     ctx.task_attempt = 1
+    tier = "fast" if catalog_change == "ledger_gap" else ""
     set_review_pool(monkeypatch, pool_roster(pool_seat(
-        "original-seat", "fake-review=fake-small", kind="agent_session", access="readonly")))
+        "original-seat", "fake-review=fake-small", kind="agent_session", access="readonly",
+        processing_preference=tier)))
     if surface != "change":
         # The context holds the frames a commit call froze (``git._reset_commit_review_state``): the commit's own look
         # is sent with them (``commit_look``), a public preflight, which names none, never is (``preflight``).
@@ -77,6 +79,8 @@ def test_public_collection_keeps_paid_request_and_operation(
         review_custody._NO_RESEND.clear()
         if catalog_change == "ledger_gap":
             assert attempt().triad_raw_results[0]["review_plan"]["parts"] == ["change", "coupling"]
+            assert attempt().triad_raw_results[0]["review_plan"]["processing_preference"] == tier
+            assert "processingPreference" not in body  # unconfirmed Fast remains a request only
             record_path(ctx.drive_root, original["record_id"]).unlink()
         if catalog_change == "malformed":
             monkeypatch.setenv("OUROBOROS_SUBAGENTS", "{broken")
@@ -111,6 +115,7 @@ def test_public_collection_keeps_paid_request_and_operation(
         assert row["seat_id"] == "original-seat"
         assert attempt().triad_raw_results[0]["operation_id"] == operation
         assert row["requested"]["model"] == seat["requested"]["model"]
+        assert row["requested"]["processing_preference"] == seat["requested"]["processing_preference"] == tier
         assert row["parts"] == seat["parts"] == ["change", "coupling"]
         assert [body] == [body for gateway in FakeGateway.instances for body in gateway.start_requests]
         assert read_call_payload(ctx.drive_root, task_id=ctx.task_id, call_id=operation + "_prompt") == before

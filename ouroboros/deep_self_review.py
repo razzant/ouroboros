@@ -188,8 +188,7 @@ def _api_route_model(row: ConfiguredReviewerSlot) -> Tuple[str, Optional[str]]:
 
 
 def _session_route_reason(row: ConfiguredReviewerSlot) -> str:
-    """Why a delegated session row cannot run now, or '' — the substrate's own
-    route health (the executor refuses on the same reader before it starts)."""
+    """Use the executor's route health to explain why a session cannot start, or return ''."""
     from ouroboros.subagents import delegated_run_shape, parse_subagent_harness, route_health
 
     route = parse_subagent_harness(row.session_target or row.target_id)
@@ -244,6 +243,7 @@ def deep_review_unavailable(reason: str) -> Tuple[str, Dict[str, Any]]:
     from ouroboros.host_notice import fixed_source
 
     return _failed(deep_review_unavailable_text(reason), reason_code="deep_self_review_unavailable",
+                   usage={"operation_state": "not_dispatched", "cost": 0.0, "cost_final": True},
                    phrase=fixed_source("deep_self_review_unavailable"), step="choose_reviewer", details=reason)
 
 
@@ -257,19 +257,26 @@ def deep_review_error(exc: BaseException, usage: Optional[Dict[str, Any]] = None
                    phrase=fixed_source("deep_self_review_error"), details=raw)
 
 
-# ---------------------------------------------------------------------------
-# The two retrieving deliveries.
-# ---------------------------------------------------------------------------
+def report_failure_fields(usage: dict) -> dict:
+    """One failed report's state and typed cause for Settings and the system record."""
+    from ouroboros.review_session_usage import claim_failure_details
+
+    state = usage.get("operation_state", "settled")
+    details = claim_failure_details(usage)
+    if state == "not_dispatched" and usage.get("delegated_start_unrequested") is True:
+        details["delegated_start_unrequested"] = True
+    return {"status": "not_dispatched" if state == "not_dispatched" else "error", "operation_state": state,
+            "failure_code": usage.get("failure_code") or "deep_self_review_error", "failure_details": details}
 
 
 def _record_execution(slot: Any, usage: Dict[str, Any], *, status: str, error: str = "", keep_on: Any = None) -> None:
-    """«Выполняется как» (D22) for the deep-review row — disclosure, best-effort; ``keep_on`` holds it for a record."""
+    """Publish Settings' last execution and keep the same receipt for the system record."""
     try:
         from ouroboros.review_substrate import ReviewActorRecord
         from ouroboros.reviewer_slot_config import record_reviewer_slot_executions
 
-        actor = ReviewActorRecord(slot_id=slot.slot_id, model=slot.model, status=status,
-                                  usage=dict(usage or {}), error=error)
+        fields = report_failure_fields(usage) if status == "error" else {"status": status}
+        actor = ReviewActorRecord(slot_id=slot.slot_id, model=slot.model, usage=dict(usage), error=error, **fields)
         record_reviewer_slot_executions("deep_self_review", [actor], {slot.slot_id: slot}, keep_on=keep_on)
     except Exception:
         log.debug("deep self-review last-execution write failed", exc_info=True)
@@ -496,7 +503,7 @@ def _start_gap(usage: Dict[str, Any]) -> Tuple[Dict[str, str], str]:
 
 
 def _memory_line(memory: Dict[str, Any]) -> str:
-    """The human half of the memory fact: `memory 3/7 inlined (omitted: …)`."""
+    """Summarize the inlined memory files and name every omission."""
     omitted = [f"{rel.rsplit('/', 1)[-1]} {d}" for rel, d in memory["dispositions"].items() if d != "inlined"]
     return f"memory {memory['inlined']}/{memory['total']} inlined" + (f" (omitted: {', '.join(omitted)})" if omitted else "")
 
@@ -806,31 +813,26 @@ def _run_retrieving_review(
             attempt = executor.execute()
         settled = "finished"
     except Exception as exc:
-        # The memory fact precedes EVERY «Выполняется как» record — this
-        # failure-custody row included — and rides the typed failure the caller
-        # receives (with the executor's proven custody facts, so a failed
-        # execution stays visible). BudgetExceeded is recorded, then propagates
-        # to the agent's budget rail like every other budget refusal.
-        custody = {**executor.failure_custody(), "deep_review_memory": memory}
-        if row.is_session and custody.get("delegated_run_id"):
-            keep_response(system_report_failure(exc), custody, failed=True)
-        _record_execution(slot, custody, status="error", error=f"{type(exc).__name__}: {exc}", keep_on=usage_ctx)
+        from ouroboros.llm_claudexor import propagate_model_error
+        from ouroboros.review_session_usage import system_session_failure
         from ouroboros.triad_review import emit_review_execution_error
 
-        emit_review_execution_error(usage_ctx, assignment, exc, usage=custody, prompt_ref=prompt_ref)  # #1578
-        from ouroboros.llm_claudexor import propagate_model_error
+        custody = {**executor.failure_custody(), "deep_review_memory": memory}
+        if row.is_session:
+            custody = system_session_failure(exc, custody)
+            if custody.get("delegated_run_id"):
+                keep_response(system_report_failure(exc), custody, failed=True)
+        _record_execution(slot, custody, status="error", error=f"{type(exc).__name__}: {exc}", keep_on=usage_ctx)
         propagate_model_error(exc)
         if isinstance(exc, BudgetExceeded):
             raise
+        emit_review_execution_error(usage_ctx, assignment, exc, usage=custody, prompt_ref=prompt_ref)
         log.error("Deep self-review failed: %s", exc, exc_info=True)
         return deep_review_error(exc, usage=custody)
     finally:
         emit_cognitive_operation_event(events, phase=settled, **lease)
     usage = dict(attempt.usage or {})
-    # Attached FIRST: the usage handed to every «Выполняется как» record below
-    # and the returned usage carry the memory fact. The durable D22 projection
-    # itself persists route/model/status/capability_delta and the typed failure
-    # facts only — memory is disclosed durably by the header and this usage.
+    # Keep the memory fact in the returned usage and header, outside the Settings projection.
     usage["deep_review_memory"] = memory
     usage["deep_review_governance_manifest"] = task_facts["governance_manifest"]
     # The executor's own list is never mutated (shallow copy): the coverage

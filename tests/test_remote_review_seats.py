@@ -702,7 +702,7 @@ def test_result_wave_opens_paged_inputs_at_the_posted_paths_and_rejoins(host, tm
     monkeypatch.setenv("OUROBOROS_REVIEW_MAX_CYCLES", "1")
     monkeypatch.setattr(subagents, "route_health", lambda *_a, **_k: ("", ""))  # fixture has no harness inventory
     budget, case = 100_000, "map_overflow"
-    monkeypatch.setattr(remote_engines.RemoteEngineGateway, "ask_input_limits", lambda self: {
+    monkeypatch.setattr(remote_engines.RemoteEngineGateway, "ask_input_limits", lambda self, *, capabilities=None: {
         "codex": {"prompt_budget": budget}})
     result = b"Frozen result payload\x00"
     store_task_artifact_bytes(ctx.drive_root, ctx.task_id, "report.bin", result)
@@ -1244,26 +1244,15 @@ def test_a_declared_text_limit_prices_the_brief_with_its_host_path_map(host, tmp
     assert _posted(host, "inv-fit-3") is None and not (host.remote_root / "inv-fit-3").exists()
 
 
-def test_result_host_inputs_reach_the_mapped_post_at_its_text_limit(tmp_path, monkeypatch):
-    """Exercise the portable sender with mocked SSH and HTTP, including the full paged prompt and its path map."""
+@pytest.fixture
+def mapped_sender(monkeypatch):
+    """Real mapping and encoding, with an in-memory SSH transfer and HTTP transport."""
     import io
     import tarfile
 
     import httpx
 
     from ouroboros import remote_deadline
-    from ouroboros.review_execution import SessionInvocation
-    from ouroboros.review_session_preparation import prepare_review_session_request, prepare_review_transfer, staged_start_options
-    from ouroboros.subagents import parse_subagent_harness
-    from ouroboros.tools import review_result as rr
-
-    ctx, subject, _ = _result(tmp_path, monkeypatch)
-    plan = rr.prepare_result_review(ctx, subject)[0]["row_plan"]
-    sources = plan["session_host_sources"]
-    route = dataclasses.replace(parse_subagent_harness("codex=gpt-6"), engine="vps")
-    invocation = SessionInvocation(task_id=ctx.task_id, surface="multi_model_review", slot_id="remote-reviewer",
-                                   timeout_sec=60, session_route=route, host_sources=sources)
-    prompt = plan["session_tasks"][0] + "\n" + "雪" * 30_000
     markers, archives, posts = [], [], []
 
     def send(_facts, _script, feed, _what):
@@ -1277,6 +1266,7 @@ def test_result_host_inputs_reach_the_mapped_post_at_its_text_limit(tmp_path, mo
 
     def post(request):
         assert (request.method, request.url.path) == ("POST", "/v2/runs")
+        assert json.loads(request.content)["deadline"] == {"at": stamp}
         posts.append((request.headers["Idempotency-Key"], request.content))
         return httpx.Response(200, json={"runId": "fixture-run", "deadline": {}})
 
@@ -1288,11 +1278,32 @@ def test_result_host_inputs_reach_the_mapped_post_at_its_text_limit(tmp_path, mo
         monkeypatch.setattr(gateway, name, lambda *a, **kw: False)
     for name in ("check_start", "start_deadline", "note_started"):
         monkeypatch.setattr(remote_deadline, name, lambda *a, **kw: False)
-    monkeypatch.setattr(remote_deadline, "note_posting", lambda *a, **kw: {})
+    stamp = remote_deadline.ServerClock(0, 0).to_server(1_900_000_000)
+    monkeypatch.setattr(remote_deadline, "note_posting", lambda *a, **kw: {"at": stamp})
     monkeypatch.setattr(remote_deadline, "note_unsent", lambda *a, **kw: True)
     monkeypatch.setattr(remote_workspace, "run_folder", lambda root, key: f"{root}/fixture/{key}")
     monkeypatch.setattr(remote_workspace, "_read_marker", lambda *a: markers.append(a[1]) or b"")
     monkeypatch.setattr(remote_workspace, "_send", send)
+
+    with httpx.Client(base_url="http://fixture.invalid", transport=httpx.MockTransport(post)) as client:
+        gateway._client = client
+        yield gateway, markers, archives, posts
+
+
+def test_result_host_inputs_reach_the_mapped_post_at_its_text_limit(tmp_path, monkeypatch, mapped_sender):
+    from ouroboros.review_execution import SessionInvocation
+    from ouroboros.review_session_preparation import prepare_review_session_request, prepare_review_transfer, staged_start_options
+    from ouroboros.subagents import parse_subagent_harness
+    from ouroboros.tools import review_result as rr
+
+    gateway, markers, archives, posts = mapped_sender
+    ctx, subject, _ = _result(tmp_path, monkeypatch)
+    plan = rr.prepare_result_review(ctx, subject)[0]["row_plan"]
+    sources = plan["session_host_sources"]
+    route = dataclasses.replace(parse_subagent_harness("codex=gpt-6"), engine="vps")
+    invocation = SessionInvocation(task_id=ctx.task_id, surface="multi_model_review", slot_id="remote-reviewer",
+                                   timeout_sec=60, session_route=route, host_sources=sources)
+    prompt = plan["session_tasks"][0] + "\n" + "雪" * 30_000
 
     def start(key, budget):
         facts = {}
@@ -1330,14 +1341,201 @@ def test_result_host_inputs_reach_the_mapped_post_at_its_text_limit(tmp_path, mo
         assert facts["first_send_bytes"] == len(wire) > len(wire.decode("utf-8"))
         return size
 
-    with httpx.Client(base_url="http://fixture.invalid", transport=httpx.MockTransport(post)) as client:
-        gateway._client = client
-        limit = start("bound-1", 16_384)
-        assert start("bound-2", limit) == limit
-        with pytest.raises(ClaudexorUnavailable) as refused:
-            start("bound-3", limit - 1)
-        assert refused.value.code == "input_too_large"
-        assert len(markers) == len(archives) == len(posts) == 2
+    limit = start("bound-1", 16_384)
+    assert start("bound-2", limit) == limit
+    with pytest.raises(ClaudexorUnavailable) as refused:
+        start("bound-3", limit - 1)
+    assert refused.value.code == "input_too_large"
+    assert len(markers) == len(archives) == len(posts) == 2
+
+
+@pytest.mark.parametrize("grouped", [False, True], ids=["no-text-limit", "writable-with-text-limit"])
+def test_remote_result_pages_only_past_the_encoded_post_limit(tmp_path, monkeypatch, mapped_sender, grouped):
+    from ouroboros import remote_stops, review_session_preparation as prep
+    from ouroboros.review_execution import SessionInvocation
+    from ouroboros.subagents import DelegationRoute
+    from ouroboros.tools import review_result as rr
+
+    gateway, markers, archives, posts = mapped_sender
+    checks = []
+    monkeypatch.setattr(gateway, "serves", lambda *route: checks.append(route) or grouped)
+    gateway.tunnel["remote_root"] = '/srv/проверка "雪"'
+    gateway.engine_ref = {"kind": "remote", "connection": "vps", "store": STORE}
+    execution = limit = window = None
+    if grouped:
+        checking = tmp_path / "checking"
+        checking.mkdir()
+        execution = {"isolation": "live", "delegated": True, "workspaceRoot": str(checking),
+                     "auxiliaryWritableRoots": [str(tmp_path / "scratch")]}
+        limit = {"prompt_budget": 100_000}
+        window = 1000
+    ctx, subject, _ = _result(tmp_path, monkeypatch, workspace=str(tmp_path) if grouped else "")
+    plan = rr.prepare_result_review(ctx, subject, goal='Check "雪"\n' * 1_000)[0]["row_plan"]
+    prompt = plan["session_tasks"][0]
+    route = DelegationRoute("codex", "gpt-6", engine="vps")
+    invocation = SessionInvocation(ctx.task_id, "multi_model_review", "remote-reviewer", window,
+        session_route=route, access="workspace_write" if grouped else "readonly",
+        host_sources=plan["session_host_sources"], row_processing={"processing_preference": "standard"})
+
+    def send(key, *, supported=True):
+        facts, elapsed = {}, [0]
+        catalog = {"harnesses": [{"id": "codex", "processingPreferences": ["standard"] if supported else []}]}
+        with prep.review_first_start_window(window, 0, lambda: elapsed[0]):
+            request = prep.prepare_review_session_request(invocation, route, prompt=prompt, root=subject.spec.root,
+                thread_id="", schema_asked=False, execution=execution, input_limit=limit, capabilities=catalog,
+                gateway=gateway, delivery_facts=facts)
+            elapsed[0] = 901  # A live cap drops from four digits to two during preparation.
+            with prep.prepare_review_transfer(gateway, request, key, facts) as transfer:
+                assert "first_send_bytes" not in facts and "taskGroupId" not in request and "deadline" not in request
+                gateway.start_run(request, idempotency_key=key,
+                    **prep.staged_start_options(gateway, facts, recovering=False, prepared_transfer=transfer))
+        token, wire = posts[-1]
+        body = json.loads(wire)
+        folder = remote_workspace.run_folder(gateway.tunnel["remote_root"], key)
+        assert token == key and facts["first_send_bytes"] == len(wire) > len(wire.decode())
+        assert body["scope"] == {"kind": "project", "root": f"{folder}/work", "ephemeral": True}
+        assert prep.review_rejoin_prompt(prompt, request, facts) == body["prompt"]
+        assert body.get("processingPreference") == ("standard" if supported else None)
+        if grouped:
+            assert body["maxSeconds"] == request["maxSeconds"] == 99
+            assert body["taskGroupId"] == remote_stops.task_group_id(key)
+            assert body["execution"] == {**execution, "workspaceRoot": f"{folder}/work",
+                                         "auxiliaryWritableRoots": [f"{folder}/aux/0"]}
+            assert facts["input_limit"]["fits"]
+        else:
+            assert not {"maxSeconds", "taskGroupId"} & body.keys() and "input_limit" not in facts
+        return body, facts, len(wire)
+
+    inline, _, cap = send("bytes-1")
+    assert inline["prompt"] == prompt
+    monkeypatch.setattr(prep, "ENGINE_POST_BODY_BYTES", cap)
+    exact, facts, size = send("bytes-2")
+    assert size == cap and exact["prompt"] == prompt and not facts.get("turn_sources")
+    monkeypatch.setattr(prep, "ENGINE_POST_BODY_BYTES", cap - 1)
+    plain, _, size = send("bytes-3", supported=False)
+    assert plain["prompt"] == prompt and size < cap
+    paged, facts, size = send("bytes-4")
+    page = facts["turn_sources"]["prompt"]
+    assert size < cap and page["sha256"] in paged["prompt"]
+    member, = [name for name in archives[-1] if name.endswith("/" + pathlib.Path(page["path"]).name)]
+    assert archives[-1][member] == prompt.encode() and member in paged["instructions"]
+
+    monkeypatch.setattr(prep, "ENGINE_POST_BODY_BYTES", 1)
+    with pytest.raises(ClaudexorUnavailable) as refused:
+        send("bytes-5")
+    assert refused.value.code == "input_too_large"
+    assert len(markers) == len(archives) == len(posts) == 4
+    assert checks == [remote_stops.TASK_GROUPS_ROUTE] * 5
+
+
+@pytest.mark.parametrize("subject", ["change", "skill"])
+def test_staged_review_fits_the_final_post_and_text_without_losing_project_views(
+        tmp_path, monkeypatch, mapped_sender, subject):
+    """An ordinary seat has no result manifest. Its final map still costs text and its options cost JSON bytes."""
+    from ouroboros import remote_stops, review_session_preparation as prep
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.review_execution import SessionInvocation, _submit_review_wire
+    from ouroboros.subagents import DelegationRoute
+
+    gateway, markers, archives, posts = mapped_sender
+    groups = []
+    monkeypatch.setattr(gateway, "serves", lambda *route: groups.append(route) or True)
+    gateway.engine_ref = {"kind": "remote", "connection": "vps", "store": STORE}
+    gateway.tunnel["remote_root"] = '/srv/проверка "雪"'
+    root, drive = tmp_path / "project", tmp_path / "data"
+    root.mkdir()
+    execution = None
+    tree = root
+    if subject == "change":
+        tree = tmp_path / "checking"
+        tree.mkdir()
+        execution = {"isolation": "live", "delegated": True, "workspaceRoot": str(tree),
+                     "auxiliaryWritableRoots": [str(tmp_path / "scratch")]}
+    (tree / "file.txt").write_bytes(b"reviewed file")
+    view = tree / ".review-drive" / "task" / (hashlib.sha256(_DIFF).hexdigest() + ".txt")
+    view.parent.mkdir(parents=True)
+    view.write_bytes(_DIFF)
+    prompt = f"Read {view.relative_to(tree).as_posix()}\n" + 'Check "雪"\n' * 1_000
+    route = DelegationRoute("codex", "gpt-6", engine="vps")
+    call = SessionInvocation("task", "multi_model_review", "reader", 60, session_route=route,
+                             access="workspace_write" if execution else "readonly",
+                             row_processing={"processing_preference": "standard"})
+
+    def send(key, *, budget=None, supported=True):
+        facts = {}
+        catalog = {"harnesses": [{"id": "codex", "processingPreferences": ["standard"] if supported else []}]}
+        request = prep.prepare_review_session_request(
+            call, route, prompt=prompt, instructions="Read the sources.", root=str(root), thread_id="", ephemeral=True,
+            schema_asked=False, execution=execution, source_root=drive, delivery_facts=facts, gateway=gateway,
+            capabilities=catalog, input_limit={"prompt_budget": budget} if budget is not None else None)
+        with prep.prepare_review_transfer(gateway, request, key, facts) as transfer:
+            assert "first_send_bytes" not in facts and not any(field.startswith("_") for field in request)
+            _submit_review_wire(gateway, None, request, key, False, transfer, facts)
+        token, wire = posts[-1]
+        body = json.loads(wire)
+        assert token == key and body["taskGroupId"] == remote_stops.task_group_id(key)
+        assert body.get("processingPreference") == ("standard" if supported else None)
+        assert "HOST PATH MAP" in body["instructions"] and not any(field.startswith("_") for field in body)
+        assert facts["first_send_basis"] == "remote_http_body" and facts["first_send_bytes"] == len(wire)
+        size = len(body["prompt"]) + len(body["instructions"])
+        if budget is not None:
+            assert size <= budget and facts["input_limit"]["prompt_chars"] == size and facts["input_limit"]["fits"]
+        assert prep.review_rejoin_prompt(prompt, request, facts) == body["prompt"]
+        assert archives[-1]["work/file.txt"] == b"reviewed file"
+        assert archives[-1]["work/" + view.relative_to(tree).as_posix()] == _DIFF
+        if body["prompt"] != prompt:
+            page = facts["turn_sources"]["prompt"]
+            assert page["session_relative_path"] in body["prompt"] and page["sha256"] in body["prompt"]
+            assert archives[-1]["work/" + page["session_relative_path"]] == prompt.encode()
+            assert read_actor_source_bytes(drive, "task", page) == prompt.encode()
+            # If the sender was lost after upload, staging that recorded request must recognize its own copy.
+            with monkeypatch.context() as retry:
+                marker = b"a" * 40 + b"\n" + archives[-1]["meta/identity"] + b"\n"
+                retry.setattr(remote_workspace, "_read_marker", lambda *a: marker)
+                retry.setattr(remote_workspace, "_send", lambda *a, **kw: pytest.fail("repeated upload"))
+                replay = remote_workspace.staged_request(gateway, request, idempotency_key=key)
+            assert replay["prompt"] == body["prompt"] and not replay["_staged_folder"]["created"]
+        return body["prompt"], size, len(wire)
+
+    inline, chars, cap = send("map-1")
+    assert inline == prompt
+    monkeypatch.setattr(prep, "ENGINE_POST_BODY_BYTES", cap)
+    assert send("map-2", budget=chars) == (prompt, chars, cap)
+    assert send("map-3", budget=chars - 1)[0] != prompt
+    monkeypatch.setattr(prep, "ENGINE_POST_BODY_BYTES", cap - 1)
+    assert send("map-4", supported=False)[0] == prompt
+    paged, _, size = send("map-5")
+    assert paged != prompt and size < cap
+    with pytest.raises(ClaudexorUnavailable) as refused:
+        send("map-6", budget=1)
+    assert refused.value.code == "input_too_large"
+    assert len(markers) == len(archives) == len(posts) == 5
+    assert groups == [remote_stops.TASK_GROUPS_ROUTE] * 6
+
+
+def test_an_ordinary_staged_review_that_cannot_fit_spends_no_start(tmp_path, monkeypatch, mapped_sender):
+    from ouroboros import execution_domain, review_session_preparation, subagents
+    from ouroboros.review_execution import SessionInvocation, run_delegated_review_session
+
+    gateway, markers, archives, posts = mapped_sender
+    gateway.engine_ref = {"kind": "remote", "connection": "vps", "store": STORE}
+    monkeypatch.setattr(execution_domain, "seat_gateway", lambda *a, **kw: ({"engine_ref": gateway.engine_ref}, gateway))
+    monkeypatch.setattr(subagents, "route_health", lambda *a, **kw: ("", ""))
+    monkeypatch.setattr(gateway, "agent_capabilities", lambda: {
+        "harnesses": [{"id": "codex", "processingPreferences": ["standard"]}]})
+    monkeypatch.setattr(review_session_preparation, "ENGINE_POST_BODY_BYTES", 1)
+    monkeypatch.setattr(custody, "record_start_requested", lambda *a, **kw: pytest.fail("unexpected START"))
+    root = tmp_path / "review"
+    root.mkdir()
+    call = SessionInvocation("task", "multi_model_review", "reader", 60,
+                             session_route=subagents.DelegationRoute("codex", "gpt-6", engine="vps"),
+                             row_processing={"processing_preference": "standard"},
+                             dispatch_stamp=lambda: pytest.fail("unexpected paid stamp"))
+    with pytest.raises(ClaudexorUnavailable) as refused:
+        run_delegated_review_session(prompt="Check the change.", root=str(root),
+                                     custody_drive=tmp_path / "data", invocation=call)
+    assert refused.value.code == "input_too_large" and refused.value.delegated_start_unrequested
+    assert not markers and not archives and not posts
 
 
 def test_a_writable_seat_of_a_folderless_result_is_refused_typed_before_anything_is_staged(host, tmp_path,

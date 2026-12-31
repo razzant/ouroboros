@@ -105,7 +105,7 @@ def test_a_hot_plan_refusal_keeps_the_prompt_page_after_clearing_its_pending_tok
     dialogue_store.append(h.drive, "chat", {"chat_id": 1, "direction": "in", "text": marker})
     # The engine first advertises a tighter text limit at dispatch, after layout.
     monkeypatch.setattr(plan_dialogue, "session_input_limits", lambda slots: {})
-    monkeypatch.setattr(FakeGateway, "ask_input_limits", lambda _self: {"fake-review": {"prompt_budget": 8_000}}, raising=False)
+    monkeypatch.setattr(FakeGateway, "ask_input_limits", lambda _self, *, capabilities=None: {"fake-review": {"prompt_budget": 8_000}}, raising=False)
     sends = []
     checkpoint = plan_ask.checkpoint_participant
 
@@ -205,7 +205,7 @@ def test_plan_collects_its_addressed_seat_after_worker_loss_before_barrier(plan_
         ctx.current_chat_id = 1
         dialogue_store.append(h.drive, "chat", {"chat_id": 1, "direction": "in", "text": "ROOM_DECISION " * 1_200})
         monkeypatch.setattr(plan_dialogue, "session_input_limits", lambda slots: {})
-        monkeypatch.setattr(FakeGateway, "ask_input_limits", lambda _self: {"fake-review": {"prompt_budget": 8_000}}, raising=False)
+        monkeypatch.setattr(FakeGateway, "ask_input_limits", lambda _self, *, capabilities=None: {"fake-review": {"prompt_budget": 8_000}}, raising=False)
         h.state["slots"].append(replace(h.state["slots"][0], slot_id="s3", subagent_id="s3"))
 
     class WorkerLost(BaseException):
@@ -1026,6 +1026,81 @@ def test_collect_plan_seat_requires_positive_windows_process_absence(tmp_path, m
         assert reloads == [(tmp_path, "task-1")]
         facts = reply_facts_from_row(row)
         assert (facts["status"], facts["dispatched"], facts["cost"]) == ("not_dispatched", False, 0.0)
+
+
+def test_next_council_ask_uses_its_own_row_on_the_existing_thread(plan_session, monkeypatch):
+    from ouroboros.plan_intention_ledger import recorded_answer
+    from ouroboros.reviewer_slot_config import review_pool_slots, reviewer_slot_last_executions
+    from tests.review_pool_rosters import pool_roster, pool_seat
+
+    h = plan_session
+    monkeypatch.setattr("ouroboros.reviewer_slot_config._last_execution_path", lambda: h.drive / "last.json")
+    ctx = h.make_ctx()
+    h.engine.fates.clear()
+    FakeGateway.catalog_entry["processingPreferences"] = ["standard", "economy"]
+    for tier in ("standard", "economy", ""):
+        row = pool_seat("s2", "fake-review=fake-small", kind="agent_session", effort="high", access="readonly",
+                        **({"processing_preference": tier} if tier else {}))
+        h.state["slots"] = review_pool_slots({"OUROBOROS_SUBAGENTS": pool_roster(row),
+                                              "OUROBOROS_PROCESSING_PREFERENCE": "economy"})
+        assert h.state["slots"][0].processing_preference == (tier or "economy")
+        if tier == "standard":
+            _write(ctx, ask=["s2"])
+        else:
+            _call(ctx, ask=["s2"], message="Check the revision.")
+        _settled(h, "answered")
+        ask, participant = _participant(h)
+        [seat] = load_record(h.drive, ask["record_id"])["rows"]
+        assert participant["slot"]["processing_preference"] == seat["requested"]["processing_preference"] == tier
+        last = reviewer_slot_last_executions()["s2"]
+        assert (last["review_record_id"], last["requested"]["processing_preference"]) == (ask["record_id"], tier)
+        assert recorded_answer(h.drive, ctx.task_id, participant, seat)
+        if not tier:
+            other = {**participant, "slot": {**participant["slot"], "processing_preference": "economy"}}
+            with pytest.raises(ValueError, match="different assignment"):
+                recorded_answer(h.drive, ctx.task_id, other, seat)
+            # The two old writers stored the same identity. Their matching pair remains readable.
+            legacy = {**seat, "requested": {**seat["requested"], "processing_preference": "economy"}}
+            assert recorded_answer(h.drive, ctx.task_id, other, legacy)
+    assert len(h.engine.threads) == 1
+    assert [(thread, body.get("processingPreference")) for thread, body, _ in h.engine.turns] == [
+        ("thread-1", "standard"), ("thread-1", "economy"), ("thread-1", None)]
+
+
+@pytest.mark.parametrize("supported_first", [False, True], ids=["newly-supported", "withdrawn"])
+def test_plan_continuation_negotiates_the_same_choice_again_on_its_own_turn(plan_session, supported_first, monkeypatch):
+    from ouroboros import delegate_custody
+    from ouroboros.review_session_preparation import _post_body
+    from ouroboros.reviewer_slot_config import reviewer_slot_last_executions
+
+    h = plan_session
+    monkeypatch.setattr("ouroboros.reviewer_slot_config._last_execution_path", lambda: h.drive / "last.json")
+    ctx = h.make_ctx()
+    original = replace(h.state["slots"][0], row_processing={"processing_preference": "standard"})
+    h.state["slots"] = [original]
+    FakeGateway.catalog_entry["processingPreferences"] = ["standard"] if supported_first else []
+    _write(ctx, ask=["s2"])
+    stopped, _ = _offered(h, ctx)
+    h.state["slots"] = [replace(original, row_processing={"processing_preference": "economy"})]
+    FakeGateway.catalog_entry["processingPreferences"] = ["economy"] if supported_first else ["standard", "economy"]
+    selection = [{"seat_id": "s2", "operation_id": stopped["operation_id"]}]
+    _call(ctx, continue_seats=selection)
+    _settled(h, "answered")
+    ask, participant = _participant(h)
+    [seat] = load_record(h.drive, ask["record_id"])["rows"]
+    assert participant["slot"]["processing_preference"] == seat["requested"]["processing_preference"] == "standard"
+    assert reviewer_slot_last_executions()["s2"]["requested"]["processing_preference"] == "standard"
+    assert len(h.engine.threads) == 1 and "processingPreference" not in h.engine.threads[0]
+    assert len(h.engine.turns) == 2
+    for (thread, body, token), supported in zip(h.engine.turns, (supported_first, not supported_first)):
+        assert thread == "thread-1"
+        assert body.get("processingPreference") == ("standard" if supported else None)
+        invocation = delegate_custody.invocation_record(h.drive, token)
+        assert invocation["row_processing"] == invocation["processing"]["requested"] == "standard"
+        assert invocation["processing"]["reason"] == ("submitted" if supported else "processing_not_submitted")
+        assert invocation["work_order_source_request"]["first_send_bytes"] == len(_post_body(body))
+    _call(ctx, continue_seats=selection)
+    assert len(h.engine.turns) == 2
 
 
 def test_a_first_interrupted_ask_continues_as_a_new_turn_of_its_own_thread_in_the_same_ask(plan_session):
@@ -2189,7 +2264,8 @@ def test_a_plan_choice_at_a_reached_budget_fence_sends_no_turn_and_with_room_it_
 
 
 @pytest.mark.parametrize("after_issue", [
-    "deny-before-create", "expire-during-trust", "budget-during-trust", "accept-with-lost-replies", "create-not-received", "accept-live",
+    "deny-before-create", "deny-empty-before-create", "expire-during-trust", "budget-during-trust",
+    "accept-with-lost-replies", "create-not-received", "accept-live",
 ])
 def test_a_full_plan_choice_checks_scope_at_claim_create_and_rejoins_without_reading_trust(plan_session, monkeypatch, after_issue):
     import httpx
@@ -2198,10 +2274,17 @@ def test_a_full_plan_choice_checks_scope_at_claim_create_and_rejoins_without_rea
     from ouroboros import review_session_custody, usage_accounting, usage_store
     from ouroboros.delegate_custody_usage import session_attempt_id
     from ouroboros.review_thread_continuity import thread_turn_request
+    from ouroboros.reviewer_slot_config import reviewer_slot_last_executions
     from tests._delegated_transport_shared import _rows
 
     h = plan_session
-    h.state["slots"] = [replace(h.state["slots"][0], session_access="full")]
+    denied_tier = {"deny-before-create": "standard", "deny-empty-before-create": ""}.get(after_issue)
+    slot = replace(h.state["slots"][0], session_access="full")
+    if denied_tier is not None:
+        monkeypatch.setattr("ouroboros.reviewer_slot_config._last_execution_path", lambda: h.drive / "last.json")
+        slot = replace(slot, processing_preference="economy",
+                       row_processing={"processing_preference": denied_tier} if denied_tier else {})
+    h.state["slots"] = [slot]
 
     class ScopedPlanEngine(ClaimEngine):
         denied = False
@@ -2214,6 +2297,7 @@ def test_a_full_plan_choice_checks_scope_at_claim_create_and_rejoins_without_rea
                 return httpx.Response(200, json={**answer, "engine": {"version": "6.8.0"}})
             if path == "/v2/agent-capabilities":
                 return httpx.Response(200, json={"harnesses": [{"id": "fake-review", "enabled": True, "status": "ok",
+                    "processingPreferences": ["standard"],
                     "accessProfilesSupported": ["readonly", "workspace_write", "full"]}]})
             if path == "/v2/harnesses":
                 return httpx.Response(200, json={"harnesses": [{"id": "fake-review", "manifest": {
@@ -2290,7 +2374,7 @@ def test_a_full_plan_choice_checks_scope_at_claim_create_and_rejoins_without_rea
         nonlocal token
         token = key
         assert delegate_custody.invocation_record(h.drive, key)["handoff"] == inv.HANDOFF_ENTERED
-        engine.denied = after_issue == "deny-before-create"
+        engine.denied = denied_tier is not None
 
     def lose_reply(key, body):
         if after_issue != "create-not-received":
@@ -2301,7 +2385,7 @@ def test_a_full_plan_choice_checks_scope_at_claim_create_and_rejoins_without_rea
         raise httpx.ReadTimeout("the claimed create reply was lost")
 
     engine.after_issue, engine.before_create_reply = issue, lose_reply
-    if after_issue != "deny-before-create":
+    if denied_tier is None:
         engine.settle_result = (503, {})
     scope = usage_accounting.UsageScope(drive_root=h.drive, task_id="task-1", root_task_id="task-1", root_limit_usd=1.0)
     with usage_accounting.usage_scope(scope) if after_issue == "budget-during-trust" else nullcontext():
@@ -2333,9 +2417,15 @@ def test_a_full_plan_choice_checks_scope_at_claim_create_and_rejoins_without_rea
         return
 
     assert engine.settle_requests == [(token, None)]
-    if after_issue == "deny-before-create":
+    if denied_tier is not None:
         assert start["state"] == "failed_definite" and start[inv.RECEIPT]["status"] == "refused"
         assert start[inv.CLAIM_FAILURE] == {"code": "trust_full_access_required"}
+        assert start["request"].get("processingPreference") == (denied_tier or None)
+        last = reviewer_slot_last_executions()["s2"]
+        assert last["failure_code"] == "trust_full_access_required"  # the successor, not the stopped run
+        assert last["requested"]["processing_preference"] == start["processing"]["requested"] == denied_tier
+        assert last["effective"] == {"route": "", "model": ""}
+        assert (last["cost_kind"], last["cost_usd"]) == ("unknown", None)
         assert len(engine.creates) == len(engine.commands) == 1
         assert trust == [(root, False)] * 3 + [(root, True)]
     else:

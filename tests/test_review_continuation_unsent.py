@@ -911,7 +911,7 @@ def test_claimed_review_continuation_prices_only_this_calls_create(stopped_wave,
         # settlement go through the real gateway to ClaimEngine's HTTP mock, not FakeGateway.start_run.
         client, facts = engine.gateway(), FakeGateway()
         client.agent_capabilities, client.harnesses = facts.agent_capabilities, facts.harnesses
-        client.ask_input_limits = lambda: {"fake-review": {"prompt_budget": budget}}
+        client.ask_input_limits = lambda *, capabilities=None: {"fake-review": {"prompt_budget": budget}}
         client.find_project_id = lambda _root: "prj-existing"
 
         def detail(run_id, **_kw):
