@@ -155,8 +155,8 @@ def test_tracked_pin_names_a_cli_capable_release():
     of this proposal converged on while the pin was still pre-CLI 3.6.0)."""
     pin = runtime.load_runtime_pin()
     assert pin is not None
-    assert pin.version == "6.12.0"
-    assert pin.build_sha == "33a5f4bcc0e500f9d6a38ca81d21bc85cd82aac6"
+    assert pin.version == "6.12.1"
+    assert pin.build_sha == "1a15d9e135298c45a2cafdff560338de4d6eb23a"
     assert pin.cli_entrypoint == "claudexor.bundle.cjs"
     # The pinned engine must also be a proven pre-admission continuation producer:
     # advancing the pin without re-verifying that property would silently drop the
