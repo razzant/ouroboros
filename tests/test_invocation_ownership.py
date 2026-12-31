@@ -978,3 +978,46 @@ def test_a_gateway_call_has_the_custody_of_its_native_mcp_call(tmp_path, monkeyp
     assert (bool(rows) or control == "stop") and {row.get("tool") for row in rows} <= {name}
     assert {row.get("via") for row in rows} <= {"call_mcp_tool" if form == "gateway" else None}
     assert not claims(tmp_path)
+
+
+def test_a_model_wait_interrupted_before_the_handler_begins_keeps_the_call_unstarted(tmp_path, monkeypatch):
+    """#6814: An invocation's first act can be its own model call — the Safety check of a message to an outside
+    chat. When that wait ends on the task's control before the handler begins, the exception keeps the
+    invocation's phase: the batch reports the call as one that never left, not as one whose effect may have
+    happened and must be checked before repeating."""
+    from ouroboros import safety
+    from ouroboros.model_wait import ModelWaitInterrupted
+    registry, _, _ = _registry(tmp_path, monkeypatch)
+    effects = []
+    registry.override_handler("knowledge_read", lambda *_a, **_k: effects.append("acted") or "done")
+
+    def interrupted_safety_wait(*_a, **_kw):
+        raise ModelWaitInterrupted("owner_pause", role="safety")
+
+    monkeypatch.setattr(safety, "check_safety", interrupted_safety_wait)
+    with owner(registry):
+        with pytest.raises(ModelWaitInterrupted) as refused:
+            run(registry)
+    assert effects == []
+    assert refused.value.invocation_not_started is True
+    assert not claims(tmp_path)
+
+
+def test_a_model_wait_interrupted_after_the_handler_acted_keeps_the_warning(tmp_path, monkeypatch):
+    """#6814: The same snapshot reads the invocation's begun phase when the handler had already acted before
+    its own model call ended: the warning stands, so the author checks the effect before repeating the call."""
+    from ouroboros.model_wait import ModelWaitInterrupted
+    registry, _, _ = _registry(tmp_path, monkeypatch)
+    effects = []
+
+    def body(*_a, **_kw):
+        effects.append("acted")
+        raise ModelWaitInterrupted("owner_pause", role="main")  # its own model wait ended after the effect
+
+    registry.override_handler("knowledge_read", body)
+    with owner(registry):
+        with pytest.raises(ModelWaitInterrupted) as refused:
+            run(registry)
+    assert effects == ["acted"]
+    assert refused.value.invocation_not_started is False
+    assert not claims(tmp_path)

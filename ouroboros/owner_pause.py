@@ -1223,6 +1223,7 @@ def tool_handoff(source: Any, name: str):
     """
     from ouroboros.tool_custody import invocation_outcome, retain_invocation, settle_invocation
     from ouroboros._usage_wait import retry_presend
+    from ouroboros.model_wait import ModelWaitInterrupted
 
     inherited = _TOOL_OPERATION.get()
     outcome = (inherited[2] if inherited and inherited[0] is source and inherited[1] == name
@@ -1231,6 +1232,7 @@ def tool_handoff(source: Any, name: str):
     token = _TOOL_OPERATION.set((source, name, outcome))
     root_drive, root_id, task_id = _member_coordinates(source)
     refusal = None
+    interruption = None
     try:
         handed = _HANDED_TOOL.get()
         with _CACHE_LOCK:
@@ -1251,12 +1253,16 @@ def tool_handoff(source: Any, name: str):
     except (OwnerPauseRefused, StoreError) as exc:
         refusal = exc
         raise
+    except ModelWaitInterrupted as exc:  # the invocation's own model wait (its Safety check, say) ended it here
+        interruption = exc
+        raise
     finally:
         with outcome["phase_lock"]:
             outcome["closed"], outcome["admission_context"] = True, None
-            if refusal is not None:
+            ended = refusal if refusal is not None else interruption
+            if ended is not None:
                 # Snapshot with closure, not before a competing admitted start.
-                refusal.invocation_not_started = outcome.get("not_started") is True
+                ended.invocation_not_started = outcome.get("not_started") is True
         _TOOL_OPERATION.reset(token)
         if outcome.get("future_row") is None:
             settle_invocation(outcome)
