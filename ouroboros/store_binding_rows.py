@@ -60,13 +60,25 @@ def _split(value: Any) -> Tuple[str, Optional[str], Optional[str]]:
 
 
 class InvalidBinding(ValueError):
-    """The store answered for this key, but its binding or admitted address cannot prove a placement."""
+    """The store answered for this key, but its binding or admitted address cannot prove a placement.
+    A checked Project id narrows the gap to the room another task would have to prove."""
+
+    def __init__(self, message: str, *, project_id: str | None = None) -> None:
+        super().__init__(message)
+        self.project_id = project_id
+
+
+def keyed_address(row: Any, task_id: str | None) -> tuple[str, int]:
+    """For current placement a legacy row may omit its copy of the normalized table key.
+    A contradiction invalidates both Project and chat. Indexed history passes None."""
+    if task_id is not None and isinstance(row, dict) and row.get("task_id", task_id) != task_id:
+        return "", 0
+    return binding_address(row)
 
 
 def checked_binding(row: Any, task_id: str | None = None) -> dict:
-    """A held value, even a legacy null, must name an exact Project id. For current placement the normalized table
-    key owns the binding. A legacy row may omit its copy of the key but cannot contradict it."""
-    if not binding_address(row)[0] or (task_id is not None and row.get("task_id", task_id) != task_id):
+    """A held value, even a legacy null, must name an exact Project id for the given key."""
+    if not keyed_address(row, task_id)[0]:
         raise InvalidBinding("Project binding is unavailable")
     return row
 
@@ -82,10 +94,10 @@ def binding_in(rows: dict, key: str, *, strict: bool, indexed: bool = False) -> 
 
 
 def binding_chat(row: Any, strict: bool = False) -> int:
-    """A strict reader also needs a valid address before it can use the Project's reservation."""
+    """Strict readers pass a key-checked binding. Its Project may be known even when its address fails."""
     chat = room_address(row.get("project_chat_id")) if isinstance(row, dict) else 0
     if strict and row is not None and not chat:
-        raise InvalidBinding("Project binding is unavailable")
+        raise InvalidBinding("Project binding is unavailable", project_id=binding_address(row)[0] or None)
     return chat
 
 
@@ -173,6 +185,10 @@ class _TaskCapture:
         for page in self.pages[1:]:
             rows.extend(page.tuples())
         return rows
+
+    def has_rows(self) -> bool:
+        """Only the empty aggregate proves a miss. Leave the captured facts encoded."""
+        return any(page.text != "[]" for page in self.pages)
 
 
 class _Rows:
@@ -276,12 +292,76 @@ def lineage_facts(record: tuple) -> tuple[str, dict, bool]:
     return str(tid), facts, bool(status) and status != "requested"
 
 
-def lineage_in(txn: Any, task_ids: Iterable[str]) -> dict[str, dict]:
-    """All named tasks, parents and roots in this transaction, including {} for each missing task.
+class ParentPaths:
+    """Prepare each room walk up to its nearest binding in one read.
 
-    A binding can precede its task. Follow exact stored links once, even through a cycle.
-    Only binding keys lose leading and trailing whitespace. These small columns need decoding
-    while the transaction is open to choose the next generation.
+    Walks share exact links, but only a completed walk can use its own admitted
+    chat. A link on another path alone says nothing about this start's root hint.
+    """
+
+    def __init__(self, pinned, starts):
+        self.pinned = pinned
+        self.direct: dict[str, _Rows | None] = {}
+        # These placements survive even if the task store cannot open.
+        self.ready = {tid for tid in starts if tid in pinned} if pinned is not None else set()
+        self.links = dict.fromkeys(self.ready)
+
+    def _bound(self, tid, select) -> bool | None:
+        """A held key stops the walk even on a damaged value. None means the read failed."""
+        if not (key := tid.strip()):
+            return False
+        if self.pinned is not None:
+            return key in self.pinned
+        if key not in self.direct:
+            self.direct[key] = select((key,))
+        rows = self.direct[key]
+        if rows is None:
+            return None
+        return rows.captured is not None and rows.captured.has_rows()
+
+    def walk(self, txn, start, select):
+        """Follow exact parent links. Only an unbound chain needs the start's root hint."""
+        tid, seen = start, set()
+        while tid and tid not in seen:
+            seen.add(tid)
+            held = self._bound(tid, select)
+            if held is None:
+                return
+            if held:
+                self.links[tid] = None  # Prepared for binding lookup only.
+                break
+            if tid not in self.links:
+                self.links[tid] = None
+                self.links.update(lineage_in(txn, (tid,), False))
+            if (row := self.links[tid]) is None:
+                return  # An earlier walk could not read this link.
+            tid = row.get("parent_task_id")
+        else:
+            root = self.links[start].get("root_task_id")
+            if root and root not in seen and self._bound(root, select) is None:
+                return
+        self.ready.add(start)
+
+    def finish(self):
+        """Add binding-only keys after all walks so a hint cannot hide another walk's links."""
+        for tid in self.ready:
+            if root := (self.links[tid] or {}).get("root_task_id"):
+                self.links.setdefault(root, None)
+        if self.pinned is not None:
+            return self.pinned
+        bindings = {}
+        for rows in self.direct.values():
+            if rows is not None:
+                bindings.update(rows.slim(isolate_errors=True))
+        return bindings
+
+
+def lineage_in(txn: Any, task_ids: Iterable[str], follow_links: bool = True) -> dict[str, dict]:
+    """Named tasks, including {} for each missing task. By default visit parents and roots too.
+
+    Follow exact stored links once, even through a cycle. Only binding keys lose leading
+    and trailing whitespace. Decode these small columns in the transaction to choose
+    the next generation. ParentPaths chooses each generation itself.
     """
     facts = {}
     wanted = set(task_ids)
@@ -291,6 +371,7 @@ def lineage_in(txn: Any, task_ids: Iterable[str]) -> dict[str, dict]:
         for record in capture_lineage(txn, wanted).tuples():
             tid, row, _ = lineage_facts(record)
             facts[tid] = row
-            links.update((row["parent_task_id"], row["root_task_id"]))
+            if follow_links:
+                links.update((row["parent_task_id"], row["root_task_id"]))
         wanted = {tid for tid in links if tid and tid not in facts}
     return facts

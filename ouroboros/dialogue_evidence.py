@@ -492,9 +492,13 @@ def task_room_record(drive_root: Any, task_id: str, *, gaps: set | None = None) 
 
     try:
         row = read_document(drive_root, task_id)
-        if row is not None and not isinstance(row, dict):
+        if row is None:
+            return {}
+        if not isinstance(row, dict):
             raise ValueError("Invalid task room record")
-        return row or {}
+        if str(row.get("task_id") or "") != task_id:
+            raise ValueError("Task identity unavailable")
+        return row
     except (StoreError, OSError, sqlite3.Error, ValueError, TypeError, RecursionError):
         if gaps is None:
             raise

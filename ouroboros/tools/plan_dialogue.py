@@ -11,10 +11,12 @@ import re
 import sqlite3
 import subprocess
 from bisect import bisect_right
+from contextlib import suppress
 from functools import cached_property
 from itertools import accumulate
 from typing import Any, Iterator, Mapping
 
+from ouroboros import store
 from ouroboros.dialogue_evidence import EvidenceRooms, WorkRoom, read_room_source, task_room_record, work_room
 from ouroboros.owner_words import owner_words_text
 from ouroboros.projects_registry import reserved_rooms, RoomResolver
@@ -47,53 +49,116 @@ def _project_maps(root: pathlib.Path) -> tuple[dict, dict]:
     return index.by_chat, index.by_id
 
 
+_RELATED_READ_ERRORS = (store.StoreError, OSError, TypeError, ValueError, OverflowError, RecursionError, sqlite3.Error)
+
+
+def _related_snapshot(root, task_id, tree_id, relatives, gaps):
+    """Use the enclosing binding revision or select each path's keys in one transaction.
+    Only a proved miss needs a task link. Independent paths and candidates survive
+    a failed read while the transaction holds."""
+    from ouroboros import store_bindings, task_store
+    from ouroboros.store_binding_rows import ParentPaths
+
+    def capture(kind, read, *args):
+        try:
+            return read(txn, *args)
+        except _RELATED_READ_ERRORS:
+            if gaps is None or not txn.conn.in_transaction:
+                raise
+            gaps.add(kind)
+
+    def siblings(rows):
+        return tuple(tid for tid, in rows.tuples() if tid != task_id and tid not in relatives)
+
+    def select(keys):
+        return capture("address", store_bindings.slim_rows_in, keys)
+
+    pinned = store_bindings.scoped_projection(root)
+    paths = ParentPaths(pinned, relatives)
+    selected = None
+    try:
+        with store.open_store(root, write=False) as txn:
+            # A broken parent path must not hide a readable root, or vice versa.
+            for tid in relatives - paths.ready:
+                capture("task_record", paths.walk, tid, select)
+            rows = task_store.plan_candidates(txn, tree_id)
+            if pinned is None:
+                candidates = siblings(rows)
+                if unseen := set(candidates) - paths.direct.keys():
+                    selected = store_bindings.slim_rows_in(txn, unseen)
+        if pinned is not None:
+            candidates = siblings(rows)
+    except _RELATED_READ_ERRORS:
+        if gaps is None or (pinned is None and not paths.direct):
+            raise
+        gaps.add("task_record")
+        candidates = ()
+    bindings = paths.finish()
+    if selected is not None:
+        bindings.update(selected.slim(isolate_errors=True))
+    return paths.links, paths.ready, candidates, bindings
+
+
 def related_rooms(ctx: Any, root: pathlib.Path, own_chat: int | None, *, project_maps=None,
                   gaps: set | None = None) -> list[dict]:
     """Only Main and task-lineage rooms, using existing registry activity facts."""
-    from ouroboros.store import StoreError
-    from ouroboros.store_binding_rows import binding_address
+    from ouroboros.store_binding_rows import InvalidBinding, keyed_address
     from ouroboros.task_results import resolve_task_lineage
 
     task_id = str(getattr(ctx, "task_id", "") or "")
     task = {**task_room_record(root, task_id, gaps=gaps), **(getattr(ctx, "task_metadata", {}) or {})}
     lineage = resolve_task_lineage(task_id, metadata=task)
+    tree_id = lineage["root_task_id"]
     relatives = {lineage["parent_task_id"], lineage["root_task_id"]} - {"", task_id}
-    projects, reserved = project_maps if project_maps is not None else _project_maps(root)
-    # Even an unbound relative can inherit a binding whose held chat now names someone else's Project.
-    rooms = RoomResolver(root, strict=True, reserved=reserved)
     chats = {1}
-    for tid in relatives:
+    try:
+        facts, ready, candidates, bindings = _related_snapshot(root, task_id, tree_id, relatives, gaps)
+    except _RELATED_READ_ERRORS:
+        if gaps is None:
+            raise
+        gaps.add("address")
+        facts, ready, candidates, bindings = {}, (), (), {}
+    # A Project is created before its binding. Capture reservations last when they aren't already lent.
+    projects, reserved = project_maps if project_maps is not None else _project_maps(root)
+    rooms = RoomResolver.from_selection(root, lineage=facts, bindings=bindings, reserved=reserved,
+                                        history_chats=projects.keys())
+    # A second task may independently prove the same registered room.
+    deferred = set()
+    for tid in ready:
         try:
             chat = rooms(tid, history=False) or task_room_record(root, tid, gaps=gaps).get("chat_id")
             if chat is not None and (address := int(chat)) in projects:
                 chats.add(address)
-        except (StoreError, OSError, TypeError, ValueError, OverflowError, sqlite3.Error):
+        except _RELATED_READ_ERRORS as exc:
             if gaps is None:
                 raise
-            gaps.add("address")
-    for tid, binding in rooms.bindings.items():
-        if tid == task_id or tid in relatives:
+            known = reserved.get(exc.project_id) if isinstance(exc, InvalidBinding) else None
+            deferred.add((known["chat_id"] if known else None, "address"))
+    for tid in candidates:
+        if tid not in bindings:
             continue
-        project, held = binding_address(binding)
+        project, held = keyed_address(bindings[tid], tid)
         chat = reserved[project]["chat_id"] if project in reserved else None
-        if chat is not None and (chat == own_chat or chat in chats):
-            continue  # Another task cannot add a pointer to a room we already have.
         if not held or chat is None:
-            # No usable address. Leave the search incomplete without opening the task or assuming kinship.
             if gaps is None:
                 raise ValueError("Project binding is unavailable")
-            gaps.add("address")
+            deferred.add((chat, "address"))
             continue
-        related = task_room_record(root, tid, gaps=gaps)
-        if related and resolve_task_lineage(tid, metadata=related)["root_task_id"] == lineage["root_task_id"]:
+        if chat == own_chat or chat in chats:
+            continue
+        related = task_room_record(root, tid, gaps=None if gaps is None else set())
+        if not related:
+            if gaps is None:
+                raise ValueError("Task identity unavailable")
+            deferred.add((chat, "task_record"))
+        elif resolve_task_lineage(tid, metadata=related)["root_task_id"] == tree_id:
             chats.add(chat)
-    pointers = []
-    for chat in sorted(chats - {own_chat}):
-        row = projects.get(chat, {})
-        pointers.append({"locator": f"chat:{chat}", "label": row.get("name") or "Main",
-                         "last_active_at": row.get("last_active_at"), "message_count": None,
-                         "count_status": "not_loaded", "delivery": "pointer_only"})
-    return pointers
+    if gaps is not None:
+        gaps.update(kind for chat, kind in deferred if chat not in chats and (chat is None or chat != own_chat))
+    return [{"locator": f"chat:{chat}", "label": (row := projects.get(chat, {})).get("name") or "Main",
+             "last_active_at": row.get("last_active_at"), "message_count": None,
+             "count_status": "not_loaded", "delivery": "pointer_only"}
+            for chat in sorted(chats - {own_chat})]
 
 
 def _source_view(root: pathlib.Path, task_id: str, source: dict, ref: dict | None) -> dict:
@@ -144,33 +209,30 @@ def attach_own_dialogue(ctx: Any, root: pathlib.Path, manifest: dict,
     else:
         from ouroboros.tools.plan_evidence import SOURCE_READ_ERRORS
 
-        room = WorkRoom(None, None)
         gaps = set()
-        # History shares reservations by path spelling. Use the same root as owner_words_text
-        # for every live room read. The plan and its saved sources stay under root.
+        # Use the same path as owner_words_text so live readers share history reservations.
         data_root = canonical_data_root(ctx)
+        source = pointers = None  # Each missing result becomes its own explicit gap below.
         with one_read():
             try:
                 room = work_room(ctx, data_root, strict=True)
+            except SOURCE_READ_ERRORS:
+                room = WorkRoom(None, None)
+                gaps.add("address")  # Independent pointers may still be provable.
+            try:
                 project_maps = _project_maps(data_root)
                 if room.project:
                     room = room._replace(history=EvidenceRooms(data_root))
             except SOURCE_READ_ERRORS:
-                # Project words would reuse the rejected history map. A proven non-Project still gets Main's marks.
-                if room.project:
+                if room.project:  # Withhold Project words, but a proven non-Project keeps Main's marks.
                     room = WorkRoom(room.chat, None)
-                source = pointers = None
             else:
-                try:
-                    source = (read_room_source(data_root, room.chat, task_id=task_id, mailbox_root=ctx.drive_root,
-                                               with_rows=False, projects=project_maps[0], resolver=room.history)
-                              if room.chat is not None else None)
-                except SOURCE_READ_ERRORS:
-                    source = None
-                try:
+                if room.chat is not None:
+                    with suppress(*SOURCE_READ_ERRORS):
+                        source = read_room_source(data_root, room.chat, task_id=task_id, mailbox_root=ctx.drive_root,
+                                                  with_rows=False, projects=project_maps[0], resolver=room.history)
+                with suppress(*SOURCE_READ_ERRORS):
                     pointers = related_rooms(ctx, data_root, room.chat, project_maps=project_maps, gaps=gaps)
-                except SOURCE_READ_ERRORS:
-                    pointers = None
             words = owner_words_text(ctx, audience="plan", room=room)
         related_gap = pointers is None or bool(gaps)
         if source is None:

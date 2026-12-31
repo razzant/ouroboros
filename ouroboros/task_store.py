@@ -1055,6 +1055,41 @@ def task_ids(root: Any) -> List[str]:
     return sorted(row[0] for row in captured.tuples())
 
 
+# Python's strip alphabet ends at U+3000. Only these code points travel through json_each.
+_PLAN_SPACES = json.dumps([code for code in range(0x3001) if chr(code).isspace()])
+# Walk existing whitespace prefixes on either side of the literal tree id (the step with no upper bound).
+# Under BINARY, [prefix + c, prefix + successor(c)) tests one branch with one seek, even across NUL.
+# Drive both equality lookups from these spellings after ANALYZE too, skipping entire non-space suffixes.
+_PLAN_CANDIDATES = """
+WITH RECURSIVE step(lo, hi) AS (
+    SELECT ?1, NULL UNION ALL SELECT char(value), char(value + 1) FROM json_each(?2)
+), spelling(prefix, matched) AS (
+    VALUES ('', ?1 = '')
+    UNION ALL
+    SELECT prefix || lo, matched OR hi IS NULL FROM spelling CROSS JOIN step
+    WHERE CASE WHEN hi IS NULL THEN NOT matched ELSE
+        EXISTS (SELECT 1 FROM tasks INDEXED BY tasks_root
+                WHERE root_task_id >= prefix || lo AND root_task_id < prefix || hi)
+        OR EXISTS (SELECT 1 FROM tasks WHERE task_id >= prefix || lo AND task_id < prefix || hi)
+    END
+)
+SELECT task_id FROM spelling CROSS JOIN tasks INDEXED BY tasks_root WHERE matched AND root_task_id = prefix
+UNION
+SELECT task_id FROM spelling CROSS JOIN tasks WHERE matched AND task_id = prefix
+"""
+
+
+def plan_candidates(txn: Txn, tree_id: str) -> Captured:
+    """Capture raw keys for the binding lookup. Only a document can confirm the plan root.
+
+    A plan uses the stripped top-level root or the stripped task id. A legacy NULL root leaves only
+    the latter. Today's lineage_root can index a nested metadata root instead, so probe both columns.
+    """
+    if not tree_id.strip():
+        return Captured("[]", ("task_id",))
+    return capture(txn.conn, _PLAN_CANDIDATES, (tree_id.strip(), _PLAN_SPACES), ("task_id",))
+
+
 class TreeCensus(NamedTuple):
     """One tree's membership read (``tree_facts``): ``members`` by task id, and ``unresolved``, each
     row whose own record could not be read, as ``{"reason", "linked"}``. A member reached by ancestry
