@@ -327,7 +327,7 @@ def task_row(root: Any, task_id: str) -> Tuple[bool, Any]:
     """``(held, value)``: whether the store holds a binding for the task and its value as written (its copy joined;
     a held value can be a malformed legacy ``None``). Typed store errors propagate; a copy that is missing or
     damaged leaves the row without it, marked (``_marked``; the export names it too)."""
-    for tid, row, intact in _content(root, "WHERE b.task_id=?", (str(task_id),)).full():
+    for tid, row, intact in _content(root, "WHERE unlikely(b.task_id=?)", (str(task_id),)).full():
         if not intact:
             log.warning("The retained opening of task %s's binding is missing or damaged", tid)
         return True, _marked(row, intact)
@@ -454,6 +454,20 @@ def one_read():
         yield
         return
     token = _ONE_READ.set({})
+    try:
+        yield
+    finally:
+        _ONE_READ.reset(token)
+
+
+@contextlib.contextmanager
+def independent_read():
+    """Set the operation's pinned map aside while it reads what its own commit changed, then restore it.
+    Under the queue lock (``read_before``) refuse before any I/O."""
+    scope = _ONE_READ.get()
+    if scope is not None and None in scope:
+        raise store.StoreError("Task bindings cannot be read again under the queue lock")
+    token = _ONE_READ.set(None)
     try:
         yield
     finally:
@@ -784,7 +798,7 @@ def bind(root: Any, row: Dict[str, Any], origin: Dict[str, Any]) -> Tuple[Dict[s
     with store.open_store(root, write=True) as txn:
         state = _state(txn)
         _require_writable(txn, state)
-        found = _Rows(txn, "WHERE b.task_id=?", (tid,), texts=True).full()  # a write: decided inside it
+        found = _Rows(txn, "WHERE unlikely(b.task_id=?)", (tid,), texts=True).full()  # decide inside the write
         existing = found[0][1] if found else None
         start = _index.point(state["epoch"], state["seq"])
         outcome = "inserted"
