@@ -13,6 +13,7 @@ import contextvars
 import json
 import logging
 import os
+import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros._usage_response import _bounded_response_metadata_label, preserve_round_finish, sdk_choice_has_finish_reason
@@ -138,9 +139,17 @@ def _bind_library_requests(client: Any) -> Any:
     logged as a gap: caller deadlines then narrow none of its socket timeouts.
     The trace comes last: a request refused before its bytes leaves the facts of the one before it.
     """
+    from ouroboros.net_tls import freeze_http11_alpn
+
     bound = 0
     for name in ("_client", "_auth_client"):
         http = getattr(client, name, None)
+        transports = [getattr(http, "_transport", None), *(getattr(http, "_mounts", None) or {}).values()]
+        for transport in transports:
+            pool = getattr(transport, "_pool", None)
+            if pool is not None and not getattr(pool, "_http2", False):
+                freeze_http11_alpn(getattr(pool, "_ssl_context", None))
+                freeze_http11_alpn(getattr(pool, "_proxy_ssl_context", None))
         hooks = getattr(http, "event_hooks", None)
         if isinstance(hooks, dict):
             updated = dict(hooks)
@@ -160,7 +169,40 @@ def _bind_library_requests(client: Any) -> Any:
     return observe_model_posts(client)
 
 
-_GIGACHAT_ENV_TLS_KEYS = frozenset({"GIGACHAT_CERT_FILE", "GIGACHAT_KEY_FILE", "GIGACHAT_CA_BUNDLE_FILE"})
+_GIGACHAT_SDK_TLS_OPTIONS = {
+    "GIGACHAT_CA_BUNDLE_FILE": "ca_bundle_file",
+    "GIGACHAT_CERT_FILE": "cert_file",
+    "GIGACHAT_KEY_FILE": "key_file",
+}
+_publication_lock = threading.Lock()
+
+
+def _reset_publication_lock() -> None:
+    global _publication_lock
+    _publication_lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_publication_lock)
+
+
+def _gigachat_env_tls_paths() -> Dict[str, str]:
+    # Fold case variants in os.environ order first so a later empty key overrides an earlier non-empty one (as Settings does).
+    folded = {key.upper(): val for key, val in os.environ.items() if key.upper() in _GIGACHAT_SDK_TLS_OPTIONS}
+    return {key: val for key, val in folded.items() if val}
+
+
+def _gigachat_sdk_tls(
+    paths: Optional[Dict[str, str]] = None, *, ignore_ca_bundle: bool = False
+) -> Dict[str, Tuple[str, Any]]:
+    from ouroboros.net_tls import _file_identity
+
+    selected = paths if paths is not None else _gigachat_env_tls_paths()
+    return {
+        key: (val, _file_identity(val))
+        for key, val in selected.items()
+        if not (ignore_ca_bundle and key == "GIGACHAT_CA_BUNDLE_FILE")
+    }
 
 
 def _gigachat_trust(verify: bool) -> tuple:
@@ -169,7 +211,7 @@ def _gigachat_trust(verify: bool) -> tuple:
     from ouroboros.net_transport import extra_ca_bundle
 
     bundle = extra_ca_bundle()
-    sdk = {key.upper(): val for key, val in os.environ.items() if key.upper() in _GIGACHAT_ENV_TLS_KEYS and val}
+    sdk = _gigachat_sdk_tls(ignore_ca_bundle=bool(bundle))
     roots = default_ssl_roots() if verify and not bundle and "GIGACHAT_CA_BUNDLE_FILE" not in sdk else None
     return bundle, sdk, roots
 
@@ -185,11 +227,19 @@ def gigachat_client_options(target: Dict[str, Any], *, trust: Optional[tuple] = 
         "verify_ssl_certs": verify,
     }
     bundle, sdk, roots = trust if trust is not None else _gigachat_trust(verify)
+    has_ignored_sdk_ca = bool(bundle and not sdk and "GIGACHAT_CA_BUNDLE_FILE" in _gigachat_env_tls_paths())
     # With a client certificate httpx calls load_cert_chain() on the supplied context. Keep that context private.
-    if verify and not sdk:
+    # When an overridden GIGACHAT_CA_BUNDLE_FILE exists in env, keep the explicit ca_bundle_file path so the
+    # library's Settings precedence matches without handing out a shared context alongside ca_bundle_file.
+    if verify and not sdk and not has_ignored_sdk_ca:
         kwargs["ssl_context"] = ssl_context_for_bundle(bundle) if bundle else default_ssl_context(roots)
-    elif bundle:
-        kwargs["ca_bundle_file"] = bundle
+    else:
+        for env_key, option in _GIGACHAT_SDK_TLS_OPTIONS.items():
+            if entry := sdk.get(env_key):
+                if entry[0]:
+                    kwargs[option] = entry[0]
+        if bundle:
+            kwargs["ca_bundle_file"] = bundle
     # The target's auth is the connection's own and the only one. The library fills an auth field the caller omits
     # from ``GIGACHAT_*`` in the process environment (the built-in account's, beside a named connection) and tries
     # an authorization key and an access token before a user and password. An init argument outranks that
@@ -270,9 +320,12 @@ class _GigaChatLaneMixin:
         (empty included), so no other account's ``GIGACHAT_*`` auth from the
         environment answers for it. The library
         exchanges a key for a short-lived access token and refreshes it
-        automatically, so caching the client across calls is safe. Any other
-        ``GIGACHAT_*`` setting present in the environment (e.g.
-        ``GIGACHAT_PROFANITY_CHECK``) is picked up by the library itself —
+        automatically, so caching the client across calls is safe. The SDK's TLS
+        path variables (``GIGACHAT_CA_BUNDLE_FILE``, ``GIGACHAT_CERT_FILE``,
+        ``GIGACHAT_KEY_FILE``) are resolved and passed explicitly on cached
+        construction, with ``OUROBOROS_EXTRA_CA_BUNDLE`` taking ``ca_bundle_file``
+        precedence; any other ``GIGACHAT_*`` setting present in the environment
+        (e.g. ``GIGACHAT_PROFANITY_CHECK``) is picked up by the library itself —
         except transport retries: ``max_retries=0`` is passed explicitly (an
         init argument outranks ``GIGACHAT_MAX_RETRIES``), because one
         ``client.chat`` is one accounted physical attempt and a retry belongs
@@ -302,20 +355,85 @@ class _GigaChatLaneMixin:
         connection = str(target.get("connection") or "")
         token = gigachat_effective_access_token(target)
         cache_key = (credentials, user, password, scope, base_url, verify, connection, token, way_out(target))
+        clients = self._gigachat_clients
+        observed = clients.get(cache_key)
         trust = _gigachat_trust(verify)
-        cached = self._gigachat_clients.get(cache_key)
-        if cached is not None and cached[0] == trust:
-            return cached[1]
-        # Replace this route's previous generation without closing an in-flight send.
+        if observed is not None and observed[0] == trust:
+            return observed[1]
+        from ouroboros.net_tls import (
+            _file_identity,
+            _paths_walk_identities,
+            _take_uncacheable,
+            _walk_identities_changed,
+            default_ssl_roots,
+        )
+
+        bundle, sdk, roots = trust
+        sdk_paths = {k: v[0] for k, v in sdk.items() if v[0]}
+        resolved_paths = {
+            k: (os.path.realpath(path) if sdk[k][1] is not None else path)
+            for k, path in sdk_paths.items()
+        }
+        resolved_sdk = {
+            k: (resolved_paths[k], _file_identity(resolved_paths[k]))
+            for k in sdk_paths
+        }
+        resolvable = [path for k, path in resolved_paths.items() if sdk[k][1] is not None]
+        resolved_sdk_walk = _paths_walk_identities(resolvable) if resolvable else ()
+
+        has_roots_file = bool(
+            verify and sdk and not bundle and "GIGACHAT_CA_BUNDLE_FILE" not in sdk
+            and roots and roots[0] != "ssl_cert_dir"
+        )
+        use_file_roots = bool(has_roots_file and roots[2] is not None)
+        if use_file_roots:
+            root_walk_before = _paths_walk_identities((roots[1],))
+            resolved_root = os.path.realpath(roots[1])
+            resolved_root_ident = _file_identity(resolved_root)
+            root_resolved_walk = _paths_walk_identities((resolved_root,))
+        else:
+            root_walk_before = ()
+            resolved_root = ""
+            resolved_root_ident = None
+            root_resolved_walk = ()
+
+        _take_uncacheable()
+        build_trust = (bundle, resolved_sdk, roots)
         client = _bind_library_requests(self._new_gigachat_client(
-            target, timeout=llm_transport_timeout_sec(), max_retries=0, trust=trust))
-        if cached is None:
-            # Concurrent first calls with the same trust should use the same token, too.
-            active_trust, active_client = self._gigachat_clients.setdefault(cache_key, (trust, client))
-            if active_trust == trust:
-                return active_client
-        self._gigachat_clients[cache_key] = (trust, client)
-        return client
+            target, timeout=llm_transport_timeout_sec(), max_retries=0, trust=build_trust))
+        shared_ctx_uncacheable = _take_uncacheable()
+        if (
+            shared_ctx_uncacheable
+            or any(sdk[k][1] is None or resolved_sdk[k][1] != sdk[k][1] for k in sdk_paths)
+            or (has_roots_file and not use_file_roots)
+            or _gigachat_sdk_tls(ignore_ca_bundle=bool(bundle)) != sdk
+            or any(_file_identity(path) != resolved_sdk[k][1] for k, path in resolved_paths.items())
+            or (resolvable and _walk_identities_changed(resolved_sdk_walk, _paths_walk_identities(resolvable)))
+            or (
+                use_file_roots and (
+                    resolved_root_ident != roots[2]
+                    or _file_identity(resolved_root) != resolved_root_ident
+                    or _walk_identities_changed(root_walk_before, _paths_walk_identities((roots[1],)))
+                    or _walk_identities_changed(root_resolved_walk, _paths_walk_identities((resolved_root,)))
+                    or default_ssl_roots() != roots
+                )
+            )
+        ):
+            return client
+        # Only publication is serialized. A concurrent builder may already have installed
+        # this client generation, or another one which this call must not displace unless
+        # re-reading trust outside the lock confirms this build is still current.
+        while True:
+            with _publication_lock:
+                winner = clients.get(cache_key)
+                if winner is not None and winner[0] == trust:
+                    return winner[1]
+                if winner is observed:
+                    clients[cache_key] = (trust, client)
+                    return client
+                observed = winner
+            if _gigachat_trust(verify) != trust:
+                return client
 
     @staticmethod
     def _gigachat_text(content: Any) -> str:
