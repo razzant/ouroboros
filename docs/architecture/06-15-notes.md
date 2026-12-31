@@ -28,7 +28,7 @@ Strict batches and addressed summaries need valid, unique ids and chats througho
 
 One opening can lead to several Projects. `select_bindings` returns matches in insertion order without text; `select_in` shares a snapshot, closed before decoding. Neither returns a whole map. Only dialogue resolves partial addresses. History accepts string room numbers; placement needs integers. Older writes mark changed keys for repair (PERSISTENCE). `project_activity` keeps proven ids beside malformed ones. Summaries omit unproved activity.
 
-Code: `projects_registry.py`, `project_pages.py`, `project_folder.py`, `project_lease.py` (the turns), `store_bindings.py`, `store_binding_rows.py`, `binding_keys.py`, `store_binding_index.py`.
+Code: `projects_registry.py`, `project_pages.py`, `project_routing_reads.py` (§6.7), `project_folder.py`, `project_lease.py` (the turns), `store_bindings.py`, `store_binding_rows.py`, `binding_keys.py`, `store_binding_index.py`.
 
 ### Work of a Project after a restart
 

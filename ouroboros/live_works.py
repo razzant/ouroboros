@@ -44,7 +44,8 @@ def work_bindings(root, ids):
 def name_work_rooms(root, rows, bound, gaps):
     """The move wins over the queue. Only then read the names, once, without dialogue activity."""
     from ouroboros.project_facts import sanitize_project_id
-    from ouroboros.projects_registry import PROJECT_ACTIVE, list_reserved_projects
+    from ouroboros.project_routing_reads import display_reservations
+    from ouroboros.projects_registry import PROJECT_ACTIVE
 
     by_project = {}
     for row in rows:
@@ -62,20 +63,18 @@ def name_work_rooms(root, rows, bound, gaps):
     if not by_project:
         return
     try:
-        projects = list_reserved_projects(root, require_readable=True)
+        projects = display_reservations(root, by_project, require_readable=True)
     except Exception as exc:
         for group in by_project.values():
             for row in group:
                 row.setdefault("unavailable", {}).setdefault("project", type(exc).__name__)
         return
-    # get_project selects the first reservation by id, including when that row is no longer active.
-    for project in projects:
-        for row in by_project.pop(project["id"], ()):
-            row["project_name"] = str(project.get("name") or "") if project["lifecycle"] == PROJECT_ACTIVE else ""
-    for group in by_project.values():
+    for pid, group in by_project.items():
+        project = projects.get(pid)
+        name = str(project.get("name") or "") if project and project["lifecycle"] == PROJECT_ACTIVE else ""
         for row in group:
-            row["project_name"] = ""
-            if row["task_id"] in bound:
+            row["project_name"] = name
+            if project is None and row["task_id"] in bound:
                 # A move proves that a reservation should exist. A workspace id alone does not.
                 row.setdefault("unavailable", {}).setdefault("project", "LookupError")
 
