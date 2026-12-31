@@ -24,13 +24,14 @@ from ouroboros import owner_mailbox
 from ouroboros import usage_accounting as ua
 from ouroboros.loop import run_llm_loop
 from ouroboros.loop_model_call import _route_candidates
+from ouroboros.loop_routes import walk_route_hold
 from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
-from ouroboros.primary_route_observation import route_facts_text
+from ouroboros.primary_route_observation import route_facts_text, untold_reason
 from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
 from ouroboros.tools.control_runtime import _switch_model
 from ouroboros.tools.registry import ToolRegistry
 from supervisor.owner_stop import REASON_OWNER_STOPPED_DIRECT_TURN
-from tests._native_model_testing import CLAUDE, ROUTE, _ends_unoffered, result
+from tests._native_model_testing import CLAUDE, ROUTE, _bounded_creates, _ends, _ends_unoffered, _lost, result
 from tests._native_model_testing import claude as claude  # noqa: F401 - fixture
 from tests._native_model_testing import setup as gateway_fixture
 from tests.test_transport_death_retry import _events, _ledger
@@ -1590,6 +1591,11 @@ class _ClaudeReserve(_RouteLLM):
         return self.client.chat(**kwargs)
 
 
+def _priced(said):
+    """Another route's answer with its price: beside the simulator no catalog may be asked for one."""
+    return {"role": "assistant", "content": said}, {"prompt_tokens": 1, "completion_tokens": 1, "cost": 0.01}
+
+
 @pytest.mark.parametrize("later", [[], ["fb/two"]], ids=["last_reserve", "then_another"])
 def test_a_claude_code_reserve_the_engine_took_is_never_called_unsent(data_root, tmp_path, monkeypatch, claude, later):
     """The engine confirmed the operation and ended it before any start: the walk's rows and the final answer say so
@@ -1617,6 +1623,98 @@ def test_an_accepted_claude_code_request_of_the_acting_route_opens_the_walk_with
     row = {"model": CLAUDE, "failure_code": "bad_request", "engine_accepted": True, "presend_guidance": "Step."}
     said = loop_transport.fallback_reason_text({"_last_llm_failure": row}, CLAUDE, entry=True)
     assert said == f" after the request on {CLAUDE} did not start generation. Step."
+
+
+LOST_ROWS = {  # by whether generation had begun: the end of the next route's row, and of the walk's last row
+    False: (f" after a connection reset on {CLAUDE}; the earlier attempt’s outcome and any unreported cost stay unknown.",
+            ", has no known outcome after a connection reset; its outcome and any unreported cost stay unknown."),
+    True: (f" after a connection reset on {CLAUDE}; generation had already begun there, and any unreported cost stays unknown.",
+           ", ended without a usable reply after a connection reset; generation had already begun there, and any unreported "
+           "cost stays unknown."),
+}
+
+
+@pytest.mark.parametrize("begun,held", [(False, []), (True, []), (False, ["fb/held1", "fb/held2"])],
+                         ids=["no_known_outcome", "generation_begun", "past_a_route_on_hold"])
+def test_the_next_routes_row_names_the_reason_claude_code_gave_once_and_only_to_the_owner(data_root, tmp_path, monkeypatch,
+                                                                                         claude, begun, held):
+    """The row says why the request got no answer and what stays unknown. A route passed over on
+    hold says only that; the next attempt's own failure follows in its own row. The engine's codes stay in Logs, and the
+    models that go on are told what they were."""
+    _root, gateway, client = claude
+    _ends(gateway, _lost(begun))
+    _bounded_creates(monkeypatch, gateway, 1)
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", ",".join([*held, "fb/one", "fb/two"]))
+    monkeypatch.setattr("ouroboros.loop_model_call.walk_route_hold", lambda binding, recovery: (
+        ("retry_after", "it asked to wait") if binding[0] in held else walk_route_hold(binding, recovery)))
+    llm = _ClaudeReserve(data_root, client, **{"fb/one": [lambda: _model_refusal("model_capability_refused")],
+                                               "fb/two": [_priced("Answered.")]})
+    llm.default_model, notes = lambda: CLAUDE, []
+    text, usage, _trace, _registry = _run(tmp_path, llm, direct=True, notes=notes)
+    assert text == "Answered." and [model for model, _messages in llm.sent] == [CLAUDE, "fb/one", "fb/two"]
+    skips = [f"⚡ Fallback: the request to {route} was not sent: it asked to wait." for route in held]
+    assert [note for note in notes if "fb/held" in note or "connection reset" in note] == [
+        *skips, "⚡ Fallback: trying fb/one" + LOST_ROWS[begun][0]]
+    assert "⚡ Fallback: trying fb/two after a rejected request on fb/one." in notes
+    assert _api_errors(tmp_path)[0] == (CLAUDE, "provider_error" if begun else "provider_outcome_unknown")
+    assert usage["llm_call_refs"][0]["unanswered_display_kind"] == "connection_reset"
+    codes = ("ECONNRESET", "connection_failed", "connection_reset")
+    assert not [said for said in codes if said in str(notes)] and not [said for said in (*codes, "connection reset") if said in str(llm.sent)]
+
+
+@pytest.mark.parametrize("begun", [False, True], ids=["no_known_outcome", "generation_begun"])
+def test_only_the_last_visible_hold_reports_the_lost_claude_request(data_root, tmp_path, monkeypatch, begun):
+    """A later walk in the same round can pass over a route whose hold was already shown."""
+    tools = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
+    tools._ctx.task_id = "t-1a"
+    llm = _RouteLLM(data_root)
+    kind = "provider_error" if begun else "provider_outcome_unknown"
+    usage = {"_last_llm_error_kind": kind, "_last_llm_failure": {
+        "model": CLAUDE, "failure_code": kind, "unanswered_display_kind": "connection_reset"}}
+    monkeypatch.setattr("ouroboros.failure_classification.RecoveryRoutes.holds", lambda self, binding: (30, {}))
+
+    def walk(routes):
+        notes = []
+        monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", routes)
+        loop_mod._run_cross_model_fallback_chain(
+            llm=llm, ctx=tools._ctx, tools=tools, messages=[], active_model=CLAUDE, active_use_local=False,
+            tool_schemas=[], active_effort="high", max_retries=1, drive_logs=tmp_path, task_id="t-1a",
+            round_idx=1, event_queue=None, accumulated_usage=usage, task_type="task", emit_progress=notes.append,
+            context_fit_plan=None, active_context_mode="max")
+        return notes
+
+    row = "⚡ Fallback: the request to fb/{} was not sent: the provider asked to wait another 30s."
+    cause = " That came" + LOST_ROWS[begun][0]
+    assert walk("fb/three") == [row.format("three") + cause]
+    assert walk("fb/one,fb/two,fb/three") == [row.format("one"), row.format("two") + cause]
+    assert walk("fb/one,fb/two,fb/three") == []
+    assert not llm.sent
+
+
+@pytest.mark.parametrize("begun", [False, True], ids=["no_known_outcome", "generation_begun"])
+def test_a_walk_that_ends_on_a_lost_claude_code_request_names_its_reason(data_root, tmp_path, monkeypatch, claude, begun):
+    _root, gateway, client = claude
+    _ends(gateway, _lost(begun))
+    _bounded_creates(monkeypatch, gateway, 1)
+    _observe(monkeypatch, REACHED)  # after an unknown outcome the primary answers its next attempt
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", CLAUDE)
+    llm, notes = _ClaudeReserve(data_root, client, **{PRIMARY: [lambda: _model_refusal("model_capability_refused"),
+                                                                _priced("Answered.")]}), []
+    _run(tmp_path, llm, direct=True, notes=notes)
+    assert [note for note in notes if "connection reset" in note] == [f"⚡ Fallback: the last attempt, on {CLAUDE}" + LOST_ROWS[begun][1]]
+
+
+def test_a_reason_is_told_only_of_the_attempt_that_left_it():
+    """A call that sent nothing leaves the row it found, also under the same model's name (``fresh``)."""
+    usage = {"_last_llm_failure": {"model": CLAUDE, "failure_code": "provider_outcome_unknown",
+                                   "unanswered_display_kind": "connection_reset"}}
+
+    def told(model, fresh):
+        return [words for words in (loop_transport.fallback_reason_text(usage, model, fresh=fresh),
+                                    loop_transport.fallback_last_attempt_words(usage, model, fresh=fresh),
+                                    untold_reason(usage, model, False, fresh)) if "a connection reset" in words]
+
+    assert len(told(CLAUDE, True)) == 3 and told(CLAUDE, False) == told("fb/one", True) == []
 
 
 @pytest.mark.parametrize("fallbacks", ["", "fb/one"], ids=["alone", "after_a_failed_fallback"])

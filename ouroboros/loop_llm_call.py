@@ -731,7 +731,7 @@ def _record_llm_call_error(
     provider_message = private_batch or policy_words or _exception_provider_message(error, safe_error)
     # Display metadata must not enter the classifier's text heuristics.
     private_frame = isinstance(error, ProviderStreamError) and error.numeric_stream_403
-    display_fields = {}
+    display_fields = {"unanswered_display_kind": unanswered} if (unanswered := getattr(error, "unanswered_display_kind", "")) else {}
     if vendor_type := diagnostic_vendor_type(error):
         display_fields["diagnostic_vendor_type"] = vendor_type
     if isinstance(error, ProviderStreamError) and error.stream_403_display_kind:
