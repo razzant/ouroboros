@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import pathlib
 import sys
 from types import SimpleNamespace
@@ -857,6 +858,21 @@ def test_syntax_check_names_the_format_it_checked():
 # partial-write disclosure (validation is atomic; the write phase is not)
 # ---------------------------------------------------------------------------
 
+def test_non_windows_create_keeps_the_ordinary_write_path(tmp_path, monkeypatch):
+    # The sync path requests 0644 rather than ordinary creation permissions before umask.
+    monkeypatch.setattr(git_repo_edit, "IS_WINDOWS", False)
+    sync = os.fsync
+
+    def check_flush(fd):
+        assert not any(os.path.samestat(os.fstat(fd), p.stat()) for p in tmp_path.glob(".new.txt.tmp.*"))
+        sync(fd)
+
+    monkeypatch.setattr(os, "fsync", check_flush)
+    target = tmp_path / "new.txt"
+    git_repo_edit.land_bytes(_FakeCtx(tmp_path), target, "new\n")
+    assert target.read_bytes() == b"new\n"
+
+
 def test_partial_write_marks_advisory_stale_and_says_so(tmp_path, monkeypatch):
     """Files written before an I/O failure are real mutations.
 
@@ -877,19 +893,25 @@ def test_partial_write_marks_advisory_stale_and_says_so(tmp_path, monkeypatch):
     (repo / "three.py").write_text("C = 1\n", encoding="utf-8")
     ctx = _FakeCtx(repo)
     monkeypatch.setattr(edit_ops, "_resolve_edit_target", _fake_resolver(ctx))
-    real_write = git_repo_edit.write_text_atomic
+    monkeypatch.setattr(git_repo_edit, "IS_WINDOWS", True)
+    sync, staged = os.fsync, []
 
-    def flaky(target, content):
-        if target.name == "two.py":
-            raise OSError("disk full")
-        return real_write(target, content)
+    def fail_second_flush(fd):
+        for tmp in repo.glob(".*.py.tmp.*"):
+            if os.path.samestat(os.fstat(fd), tmp.stat()):
+                staged.append(tmp.read_bytes())
+                if tmp.name.startswith(".two.py."):
+                    raise OSError("editor flush failed")
+        sync(fd)
 
-    monkeypatch.setattr(git_repo_edit, "write_text_atomic", flaky)
+    monkeypatch.setattr(os, "fsync", fail_second_flush)
     result = edit_ops._apply_patch(
         ctx,
         "*** Update File: one.py\n-A = 1\n+A = 2\n*** Update File: two.py\n-B = 1\n+B = 2\n"
         "*** Update File: three.py\n-C = 1\n+C = 2\n",
     )
+    assert staged == [b"A = 2\n", b"B = 2\n"] and "editor flush failed" in result
+    assert not list(repo.glob(".*.py.tmp.*"))
     assert "EDIT_OPS_PARTIAL_WRITE_FAILED" in result and "PARTIALLY APPLIED" in result and "one.py" in result
     assert "write failed for two.py" in result and "Not attempted: three.py." in result
     assert "Do not repeat this call" in result and "Re-read them before retrying" not in result

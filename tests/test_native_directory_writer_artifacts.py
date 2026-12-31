@@ -135,10 +135,10 @@ def test_partial_batch_keeps_successful_file_artifact(tmp_path, monkeypatch, too
         (folder / name).write_text("before\n", encoding="utf-8")
     from ouroboros.tools import git_repo_edit
     original = git_repo_edit.write_text_atomic
-    def write_once(path, content):
+    def write_once(path, content, *, fsync):
         if Path(path).name == "second.txt":
             raise OSError("second target unavailable")
-        return original(path, content)
+        return original(path, content, fsync=fsync)
     monkeypatch.setattr(git_repo_edit, "write_text_atomic", write_once)
     args = {
         "write_file": {"files": [{"path": name, "content": "after\n"} for name in ("first.txt", "second.txt")]},

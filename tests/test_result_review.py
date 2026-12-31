@@ -1742,10 +1742,10 @@ def test_partial_native_write_remains_production_when_its_capture_failed(tmp_pat
     else:
         write = git_repo_edit.write_text_atomic
 
-        def interrupted_write(path, content):
+        def interrupted_write(path, content, *, fsync):
             if path.name == "second.txt":
                 raise OSError("fixture: disk write failed")
-            write(path, content)
+            write(path, content, fsync=fsync)
             if tool == "edit_text":
                 raise OSError("fixture: write landed before I/O failure")
 
