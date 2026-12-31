@@ -396,7 +396,8 @@ def panic_resume_refusal(q, task, expected, selected_by):
     from supervisor.exact_resume_publication import recover_unpublished_hold
     from supervisor.restart_retention import panic_recorded
 
-    if provisional_warm_hold(task):
+    if provisional_warm_hold(task) or (expected and expected == panic_hold_id(task) and continuation_refusal(task)
+                                       and saved_warm_sleep(task.get("_budget_pause") or {})):
         if panic_recorded(q.DRIVE_ROOT):
             return {"ok": False, "error": "installation_panic_pending"}
         changed = recover_unpublished_hold(task, None, pathlib.Path(payer_root(task, q.DRIVE_ROOT)))
@@ -893,12 +894,9 @@ def _retire_orphaned_grant(q, task_id, result_root, row, hold, *, defer_revoke=F
 
 def _refresh_exact_pause_marker(q, task, pause, row, task_id, stale_pause_id):
     """Rebind the queued locator to its newer durable pause while retaining the queue's fence."""
-    from ouroboros.budget_pause import exact_pause_marker
+    from supervisor.exact_resume_publication import refreshed_marker
 
-    refreshed = exact_pause_marker(row, default_root=str(pause.get("root_task_id") or task.get("root_task_id") or task_id))
-    if pause.get("fence_id"):
-        refreshed["fence_id"] = pause["fence_id"]
-    task["_budget_pause"] = refreshed
+    task["_budget_pause"] = refreshed = refreshed_marker(task, pause, row)
     q.append_jsonl(q.DRIVE_ROOT / "logs" / "events.jsonl",
                    {"ts": utc_now_iso(), "type": "budget_pause_marker_refreshed", "task_id": task_id,
                     "stale_pause_id": stale_pause_id, "pause_id": str(row.get("pause_id") or ""),

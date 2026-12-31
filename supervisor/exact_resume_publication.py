@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import logging
 
-from ouroboros.budget_pause import STATE_RESUME_GRANTED
+from ouroboros.budget_pause import LIVE_PAUSE_STATES, STATE_RESUME_GRANTED, exact_pause_marker
 from ouroboros.owner_pause import recovered_start_over_latch
-from ouroboros.work_stop import SELECTION_KEY, declare_stop, hold_fact, reason_policy, saved_warm_sleep
+from ouroboros.work_stop import (
+    SELECTION_KEY, declare_stop, hold_fact, mark_provisional_warm_hold, reason_policy, saved_warm_sleep,
+)
 
 log = logging.getLogger(__name__)
 
@@ -112,13 +114,29 @@ def restore_released_hold(task, handoff, grant, result_root, door=""):
         if stop is None and handoff.get("pause_id") == pause_id and grant.get("grant_id") == handoff.get("grant_id"):
             stop = handoff.get("released_hold")  # an older grant saved it only in its own queue snapshot
     with acquisition_budget(0):  # the queue owns the stop even when the card cannot be updated now
-        if reason_policy(door)["cause"] == "panic" or not isinstance(stop, dict):
+        if reason_policy(door)["cause"] == "panic":
+            hold_after_stop(task, result_root, door, existing_result_only=True)
+        elif not isinstance(stop, dict):
+            prior = hold_fact(task)
             hold_after_stop(task, result_root, door or HOLD_SAVED_SLEEP_RECOVERY, existing_result_only=True)
+            if provisional and hold_fact(task) is not prior:
+                mark_provisional_warm_hold(task)
         elif stop == hold_fact(task):
             if not provisional:
                 task["_budget_pause"].pop("provisional_hold_id", None)
         elif declare_stop(task, stop, provisional=provisional) is stop:
             project_hold_result(result_root, str(task["id"]), stop, existing_result_only=True)
+
+
+def refreshed_marker(task, pause, row):
+    """A newer pause changes the checkpoint. It cannot settle a failed read of the queue's rollback."""
+    root = str(pause.get("root_task_id") or task.get("root_task_id") or task["id"])
+    marker = exact_pause_marker(row, default_root=root)
+    if pause.get("fence_id"):
+        marker["fence_id"] = pause["fence_id"]
+    if pause.get("provisional_hold_id") and saved_warm_sleep(pause) and saved_warm_sleep(row):
+        marker["provisional_hold_id"] = pause["provisional_hold_id"]
+    return marker
 
 
 def recover_unpublished_hold(task, row, result_root):
@@ -142,9 +160,17 @@ def recover_unpublished_hold(task, row, result_root):
     before = hold_fact(task)
     pause = task.get("_budget_pause") or {}
     provisional = pause.get("provisional_hold_id")
+    # This attempt may have used the snapshot's grant and slept again before the queue could publish.
+    # Compare the press against the stop of the current pause before deciding who can lift it.
+    if (saved_warm_sleep(pause) and row.get("pause_id") != (pause.get("checkpoint") or {}).get("pause_id")
+            and row.get("pause_id") and row["pause_id"] == grant.get("pause_id")
+            and grant.get("authority") == "explicit_resume" and grant.get("grant_id")
+            and row.get("task_attempt") == (task.get("_attempt") or 1) and row.get("source_ref")
+            and row.get("state") in LIVE_PAUSE_STATES and not grant.get("consumed_at")):
+        task["_budget_pause"] = refreshed_marker(task, pause, row)
     restore_released_hold(task, {}, grant, result_root)
     changed = hold_fact(task) is not before
-    if changed or provisional != pause.get("provisional_hold_id"):
+    if changed or task.get("_budget_pause") is not pause or provisional != pause.get("provisional_hold_id"):
         mark_dirty_locked("warm_resume_stop_restored")
     return changed
 
