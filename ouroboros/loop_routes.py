@@ -166,6 +166,13 @@ def _overruled(usage: dict, chosen, row: dict) -> bool:
     return str((usage.get(OWNER_CHOICES_KEY) or {}).get(_choice_key(chosen)) or "") > str(row.get("ts") or "")
 
 
+def held_acting_key(usage, index, model, local, llm):
+    """An explicit choice overrides the limit for this solve only, never an automatic recap."""
+    from ouroboros.route_health import refused_key_in_round
+    held = refused_key_in_round(usage, index, model, local, llm)
+    return {} if held and _overruled(usage, model_identity(model, local), held) else held
+
+
 def live_declines(usage: dict, round_idx) -> dict:
     """``{model: its latest denial row}`` of the typed Codex denials of this round's request that still hold: no send of
     the round asks these models again, on any account."""
@@ -247,6 +254,9 @@ def walk_route_hold(binding: tuple, recovery: Any) -> tuple[str, str] | None:
     from ouroboros.failure_classification import format_wait_duration
     from ouroboros.route_health import refused_key_in_round
 
+    from ouroboros.loop_trial import return_hold
+    if reason := return_hold(binding, recovery):
+        return "overload_return", reason
     if binding[2] is None:  # the send's own check refuses that pin
         return "account", "its pinned account does not fit this route"
     left, refused = recovery.holds(binding)

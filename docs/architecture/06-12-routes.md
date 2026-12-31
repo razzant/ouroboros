@@ -81,6 +81,12 @@ Tool results that have arrived are kept, and only an accepted reply starts more 
 
 Code: `usage_accounting.py`, `transport_custody.py`, `loop_transport.py`, `delegate_hold.py`.
 
+**Returning after overload (§6.2).** `loop_trial.py` gives the primary one physical send of the real next question, using the walk's separate copy of the fallback's view and no live token from that fallback. There is no separate generation to check availability or make captions. This is not a redial, a forced ending, or a request to recover a cut reply. A refusal or a partial reply restores the spare's view. The rejected answer remains evidence only. In the ordinary loop a non-limit incomplete Claudexor result, including one on the spare, now carries its terminal status so even a complete-looking call in it cannot run. Direct client callers still get the adapter's own finish label.
+
+After interruption, answer recovery skips rejected trials. The response manifest marks `cut_calls_not_started` for ordinary replies cut at an output limit, including a later limit on the same streamed choice. Only visible progress can be salvaged from those replies, not the arguments of a tool that never ran. Older manifests lack that mark. Forced closing retains its separate completion rule.
+
+On a lost trial the same rules above decide whether the spare can continue. If so, its new request includes the lost attempt's identity and warns of possible charges. Neither a duplicate entry in the configured list nor a walk after the spare fails can repeat the trial that round. If all alternatives have refused for good, the work ends with the unknown outcome rather than waiting to ask that primary again. A temporary outage or delay on the spare keeps its own recovery. The trial leaves optional late letters for an ordinary send. On that send a letter that would pin Auto to the held primary stays staged too; the first offered letter can thus delay another. A spare pinned to its own account can still take its own letter.
+
 ### Who may send a request again
 
 Several places may start another attempt, each with its own bound. Nobody may add a repeat on top of a running one.

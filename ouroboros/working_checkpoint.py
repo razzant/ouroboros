@@ -129,7 +129,7 @@ def save_resumed(tools: Any, state: Dict[str, Any], messages: list, trace: dict,
         "candidate" if resume_point.get("phase") == "candidate" else RESUMED, resumed_from=state)
 
 
-def _write(ctx: Any, limit_ctx: Any, boundary: str, *, model_call: Any = None,
+def _write(ctx: Any, limit_ctx: Any, boundary: str, *, model_call: Any = None, acting_view: Any = None,
            resumed_from: Optional[Dict[str, Any]] = None) -> None:
     from ouroboros.budget_pause import pending_tool_call_ids
     from ouroboros.owner_wait import continuation_state
@@ -140,9 +140,12 @@ def _write(ctx: Any, limit_ctx: Any, boundary: str, *, model_call: Any = None,
     usage = limit_ctx.accumulated_usage
     seq = int(getattr(ctx, "_working_checkpoint_seq", 0) or 0) + 1
     state = continuation_state(
-        ctx, limit_ctx.messages, limit_ctx.llm_trace if isinstance(limit_ctx.llm_trace, dict) else {},
+        acting_view or ctx, limit_ctx.messages, limit_ctx.llm_trace if isinstance(limit_ctx.llm_trace, dict) else {},
         {key: value for key, value in usage.items() if key not in _TRANSIENT_USAGE},
         int(limit_ctx.round_idx), list(limit_ctx.tool_schemas or []), set(limit_ctx.owner_msg_seen or ()))
+    from ouroboros.loop_trial import TICKET
+    if boundary == "ready" and (ticket := usage.get(TICKET)):  # a crash cannot prove the spare never sent this round
+        state["usage"][TICKET] = {**ticket, "opened": limit_ctx.round_idx}
     if model_call is not None:  # a provisional alternative can checkpoint before route adoption
         from ouroboros.lead_fact import fallback_cause, fallback_trial_choice, primary_snapshot
 
@@ -240,17 +243,17 @@ def model_call_scope(limit_ctx: Any):
         _MODEL_CALL.reset(token)
 
 
-def save_model_call(*, model_call: Any = None, trial_only: bool = False, require_scope: bool = False) -> None:
+def save_model_call(*, model_call: Any = None, trial_only: bool = False, require_scope: bool = False, acting_view: Any = None) -> None:
     """Persist usage regardless of ready's cognition signature; hold on write failure. Until an accepted-response checkpoint
     replaces it the dispatch is unconfirmed. ``trial_only`` writes only for a checkpoint trial; ``require_scope`` needs a loop writer."""
     from ouroboros.budget_pause import _hold_until
 
     limit = _MODEL_CALL.get()
     if require_scope and limit is None:
-        raise RuntimeError("legacy Resume has no working checkpoint scope")
+        raise RuntimeError("dispatch claim has no working checkpoint scope")
     if limit is not None and (not trial_only or getattr(limit.tools._ctx, "_working_checkpoint_trial", False)):
         _hold_until(limit.tools._ctx, limit.accumulated_usage, HOLD_UNWRITABLE,
-                    lambda: _write(limit.tools._ctx, limit, "ready", model_call=model_call), rail="working_checkpoint")
+                    lambda: _write(limit.tools._ctx, limit, "ready", model_call=model_call, acting_view=acting_view), rail="working_checkpoint")
 
 
 def defer_content_ack(ctx: Any, ack: Any) -> None:
@@ -277,7 +280,12 @@ def flush_content_acks(ctx: Any) -> None:
 def save_ready(limit_ctx: Any) -> None:
     """The ready boundary, then the content ACKs it makes safe."""
     ctx = limit_ctx.tools._ctx
-    saved = save_or_log(limit_ctx, "ready")
+    from ouroboros.loop_trial import TICKET
+    if TICKET in limit_ctx.accumulated_usage:
+        save_before_effects(limit_ctx, "ready")  # an in-flight spare must not restore as a fresh trial
+        saved = True
+    else:
+        saved = save_or_log(limit_ctx, "ready")
     if saved or getattr(ctx, "_working_checkpoint_signature", None) == _signature(limit_ctx):
         flush_content_acks(ctx)
 
@@ -985,7 +993,10 @@ def resume_from_working(tools: Any, state: Dict[str, Any], messages: list, trace
         usage.setdefault("_vision_caption_memo", {key: words for key, words in (
             saved.get("_vision_caption_memo") or {}).items() if not key.startswith("cut_failure|")})
     from ouroboros.loop_output_exhaustion import RECORD_KEYS as OUTPUT_RECOVERY_KEYS
-    for key in OUTPUT_RECOVERY_KEYS:
+    from ouroboros.loop_trial import CLAIM, POLICY, TICKET
+    if POLICY in saved:  # an idle retry keeps the original setting too
+        usage[POLICY] = saved[POLICY]
+    for key in (*OUTPUT_RECOVERY_KEYS, CLAIM, TICKET):
         if record := saved.get(key):
             usage[key] = dict(record)
     # Saved prose is evidence, never permission to skip today's finalization:

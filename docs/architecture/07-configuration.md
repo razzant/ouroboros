@@ -147,6 +147,7 @@ Defaults ship in `settings_defaults.py`; times are in seconds, money in US dolla
 | OUROBOROS_MODEL_MAX_CONCURRENCY | "" | Requests at once to one model or local server; blank: 1 on a local one, else no limit (§6.16) |
 | OUROBOROS_TRANSIENT_RETRY_MAX | 6 | Attempts on one model in a round; can only raise the caller's number (§6.12) |
 | OUROBOROS_FALLBACK_ATTEMPTS_PER_MODEL | 1 | Attempts on each fallback, 1–2 |
+| OUROBOROS_RETURN_AFTER_OVERLOAD | false | Try the primary once on a fresh round after a dated overload (§6.2) |
 | OUROBOROS_SERVED_MODEL_REDOS | 2 | Repeats when another model answered, 0–5 |
 | OUROBOROS_LLM_TRANSPORT_READ_TIMEOUT_SEC | 2700 | Longest silence of a model call, 60–7,200; Anthropic's own API has 120 (§6.12) |
 | OUROBOROS_PROMPT_CACHE_TTL | 1h | Life of the prompt cache: `5m`, `1h`, `default` |

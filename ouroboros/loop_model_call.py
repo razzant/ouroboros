@@ -14,6 +14,8 @@ from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from ouroboros import task_pacing, routing_wait, density_identity, window_learning
 from ouroboros import loop_output_exhaustion as output_recovery
+from ouroboros import loop_trial
+from ouroboros.loop_trial import _adopt_fallback_route, _adopt_view_facts, _fallback_rows
 from ouroboros.capability_breakage import carried_once_dispatched, hold_round_change
 from ouroboros.context_anchor import (CONTEXT_REFUSAL_ROUND_KEY, _failed_capture_is_comparable, _refusal_target, _refusal_window, reply_ran_out,
                                       _refused_candidate, _restore_context_fit_usage, _snapshot_context_fit_usage,
@@ -57,44 +59,11 @@ def _loop():
     return loop
 
 
-def _adopt_fallback_route(ctx: Any, candidate: _RoundModelCallContext, messages: list, tool_schemas: list, mode: str) -> tuple:
-    """An answered fallback adopts its sanitized transcript and its rows' notes, measured plan and priced schema list.
-
-    The loop and discovery still hold the resident list by reference. The accepted call already recorded the
-    measured facts; never replace them with a raw estimate or replay its reasoning to another family unsanitized."""
-    from ouroboros.compatible_profiles import end_fallback_trial; from ouroboros.context_renewal import retain_adopted_native_sources
-
-    slot = candidate.tools._ctx
-    retain_adopted_native_sources(messages, candidate.messages,
-                              source_target=(getattr(slot, "drive_root", None), getattr(slot, "task_id", "")))
-    ctx.active_model, ctx.active_use_local = candidate.active_model, candidate.active_use_local
-    messages[:] = candidate.messages  # the selection's sent facts are history, distinct from the adopted route
-    if tool_schemas is not None:
-        tool_schemas[:] = candidate.tool_schemas
-    plan = candidate.context_fit_plan
-    settle_copied_contributions(slot, messages)
-    slot.active_model, slot.active_use_local = candidate.active_model, candidate.active_use_local; end_fallback_trial(slot, adopted=True)
-    if plan is not None:
-        slot.context_fit_plan, slot.messages, slot.active_context_mode = plan, messages, mode
-        _adopt_view_facts(slot, plan, mode)
-    return ctx.active_model, ctx.active_use_local, plan, mode
-
-
-def _fallback_rows(source, model, slot=None):
-    """Copy the acting frame; no route may inherit another trial's narrowing or its names, even in the same family (its notes: ``carry_contributions``)."""
-    plan, messages, schemas, mode, acting, *stamps = source
-    rows = working_messages_on_model_switch(messages, acting, model, trial=True)
-    rows = copy.deepcopy(messages) if rows is messages else rows
-    carry_contributions(slot, messages, rows)
-    restore_view_stamps(slot, *stamps)
-    return plan, rows, None if schemas is None else list(schemas), mode
-
-
 def _run_cross_model_fallback_chain(
     *, llm, ctx, tools, messages, active_model, active_use_local, tool_schemas,
     active_effort, max_retries, drive_logs, task_id, round_idx, event_queue,
     accumulated_usage, task_type, emit_progress, context_fit_plan,
-    active_context_mode, passive_move: bool = False,
+    active_context_mode, passive_move: bool = False, returning=None,
 ) -> tuple:
     """Try configured alternatives before waiting. Recover an eligible unknown with facts only (a new, possibly
     charged generation). A readable accepted operation or spent deadline stops the walk. After a Codex denial
@@ -204,12 +173,14 @@ def _run_cross_model_fallback_chain(
             accumulated_usage, slot, model=model, use_local=local, role=role,
             entry_model=entry_model, entry_use_local=active_use_local, entry_role=entry_role,
             entry_failure=entry_failure, round_idx=round_idx, answered=answered, waiter=waiter)
+        choice = fallback_trial_choice(slot, call, waiter)
+        loop_trial.on_adoption(slot, accumulated_usage, entry_failure, role, choice, own_call, round_idx, is_primary, answered)
         slot._route_facts_pending = "" if is_primary else route_facts_text(slot, model=model, use_local=local, role=role,
             failed_model=entry_model, failure=entry_failure, waiter=waiter, usage=accumulated_usage,
             round_idx=round_idx, answered=answered, own_call=own_call)
         if not is_primary:
             slot.route_wait_on_primary = False
-        adopt_fallback(slot, is_primary, entry_failure, role, fallback_trial_choice(slot, call, waiter))
+        adopt_fallback(slot, is_primary, entry_failure, role, choice)
         if not answered:
             count_processed_send(call, adopted=True)  # before the save: the checkpoint carries the base it departs from
         output_recovery.trial_left(adopted=True, answered=answered)  # a no-reply end is saved with the adopted route
@@ -220,6 +191,8 @@ def _run_cross_model_fallback_chain(
     rows = _route_candidates(tools._ctx, active_model, active_use_local, str(getattr(context_fit_plan, "model_role", "") or ""), waiter)
     recovery = RecoveryRoutes(accumulated_usage, round_idx, passive_move=passive_move, llm=llm)
     tried, skipped, recovering_output = [], [], output_recovery.ready_for_fallback(accumulated_usage)  # skips: this walk's
+    if returning is not None:  # no failure on the acting route; it still owns the ordinary call if this trial fails
+        return returning.run(prepare, adopt, restore_acting_view, recovery)
     previous_model, previous_use_local, kept = active_model, active_use_local, turn_reason(accumulated_usage)
     msg, adopted, fresh, restore_cause, skip, mixed = None, False, True, False, None, False
     for index, (fallback_model, fallback_role, fallback_use_local, is_primary) in enumerate(rows):
@@ -459,6 +432,11 @@ def _recover_failed_round(limit_ctx: Any, tools: ToolRegistry, msg: Any, episode
         if withheld and episode is not None:
             reconcile(episode)  # the veto closes it; give the round's own unknown attempt first claim on custody
         return msg, model, use_local, context_fit_plan, active_context_mode, None  # a denial never opens a new wait
+    if msg is None and loop_trial.exhausted_loss(limit_ctx, model, rows, waiter):
+        if episode is not None:
+            _loop()._end_episode_budget(episode, limit_ctx.drive_logs, limit_ctx.task_id, model, detail="alternatives_refused")
+        usage["_last_llm_error_kind"] = "provider_outcome_unknown"
+        return msg, model, use_local, context_fit_plan, active_context_mode, None
     return msg, model, use_local, context_fit_plan, active_context_mode, reconcile(episode, after_walk=True)
 
 
@@ -663,20 +641,6 @@ def publish_rebound_view(tools, rebound, mode, messages, tool_schemas, start_mod
         log.debug("Failed to emit route-switch context-fit checkpoint", exc_info=True)
 
 
-def _adopt_view_facts(tool_ctx: Any, plan: Any, mode: str) -> None:
-    """The view fact of the projection now sent: on the task context and in the task trace."""
-    receipt = dict(getattr(plan.projection(mode), "memory_facts", None) or {})
-    if not receipt:
-        return
-    from ouroboros.memory_floor import trace_facts
-    from ouroboros.memory_inventory import VIEW_TRACE_KEY
-
-    tool_ctx.memory_view_facts = trace_facts(receipt)
-    trace = getattr(tool_ctx, "_execution_trace", None)
-    if isinstance(trace, dict):
-        trace[VIEW_TRACE_KEY] = dict(tool_ctx.memory_view_facts)
-
-
 @dataclass
 class _RoundModelCallContext:
     llm: LLMClient
@@ -713,6 +677,7 @@ class _RoundModelCallContext:
     walk_rest: Optional[list] = None  # a walk's rows after this candidate (``loop_routes.catalogue_optional``)
     walk_recovery: Any = None  # ephemeral round-tail projection shared with the driver of that walk
     checked_account: Optional[str] = None  # the pin read for this call's send, by value ("" is Auto); a wait reads it again
+    overload_trial: Any = None  # a single physical claim, only on the provisional primary
     observed_send: Optional[tuple] = None  # (episode, role) of the granted send: its API connection is compared again as it leaves
     refused_density: Optional[float] = None  # the size refusal in recovery: its own density, until the recovery sends
     refusal_policy: Optional[Dict[str, int]] = None  # current pass's memory bound and source-view permissions
@@ -865,7 +830,11 @@ def _dispatch_round_model(
     role, account = bound
     if account is not None: ctx.checked_account = account  # a wait re-resolves it against the actual replacement
     restricted = bool(getattr(ctx.tools._ctx, "_late_report_ref", ""))
-    letter = unheld_letter(ctx, role, take_letter_send(ctx, role=role, account=account)) if restricted or carry_letter else None
+    # A live letter can pin an Auto route to its earlier account. Leave it for an ordinary send.
+    letter = (unheld_letter(ctx, role, take_letter_send(ctx, role=role, account=account))
+              if restricted or (carry_letter and not ctx.overload_trial) else None)
+    if loop_trial.holds_letter(ctx, letter):
+        letter = None
     defer_wait = getattr(ctx, "defer_resource_wait", None)
     round_entry = defer_wait is None
     if round_entry:
@@ -925,6 +894,7 @@ def _dispatch_round_model(
                     getattr(ctx.tools._ctx, "task_metadata", {}), task_type=ctx.task_type),
                 configured_api_child=is_configured_api_child(ctx.tools._ctx), helper_ctx=ctx.tools._ctx,
                 physical_send_claim=ctx.physical_send_claim, response_meta_out=output_recovery.response_facts(ctx.tools._ctx),
+                ordinary_round=True, **({"overload_trial": ctx.overload_trial} if ctx.overload_trial else {}),
                 max_tokens=int(max_tokens or getattr(getattr(disposition, "measurement", None), "raised_reply_tokens", 0) or MAIN_REPLY_RESERVE_TOKENS),
                 **({"local_consideration": True} if restricted else {}),
                 tools_optional=lambda: catalogue_optional(ctx),  # read at each physical attempt
@@ -1298,7 +1268,9 @@ def _project_wake_input(ctx: _RoundModelCallContext, *, overflowed: bool = False
 
 def _call_round_model(ctx: _RoundModelCallContext) -> Tuple[Any, float, str]:
     from ouroboros.presence_continuation import covered_send  # only an answered send covers (``reply_anchor``)
-    return covered_send(ctx.tools._ctx, lambda: output_recovery.call(ctx, _call_round_model_once))
+    result = covered_send(ctx.tools._ctx, lambda: output_recovery.call(ctx, _call_round_model_once))
+    ctx.accumulated_usage.pop(loop_trial.CLAIM, None)  # only this receiver heard the outcome
+    return result
 
 
 def _call_round_model_once(ctx: _RoundModelCallContext) -> Tuple[Any, float, str]:
@@ -1325,14 +1297,19 @@ def _call_round_model_once(ctx: _RoundModelCallContext) -> Tuple[Any, float, str
         _loop()._append_or_merge_user_message(ctx.messages, facts)
     leave_nano(ctx)
     _fit_route_tool_ceiling(ctx)
-    routing_wait.append_routing_receipts(ctx)
-    from ouroboros.project_placement import append_placement_notice
-    append_placement_notice(ctx.tools._ctx, ctx.messages)
+    trial = getattr(ctx, "overload_trial", None)
+    if not trial:  # a return trial already carries these from the acting transcript
+        routing_wait.append_routing_receipts(ctx)
+        from ouroboros.project_placement import append_placement_notice
+        append_placement_notice(ctx.tools._ctx, ctx.messages)
     _project_wake_input(ctx)
     disposition = within_preparation_limit(ctx, take_max(ctx, _loop()._measure_round_main_fit(ctx, automatic_pass_used=False)))  # my ask, decided here
     ctx.refusal_view = ctx.active_context_mode, ctx.messages[0] if ctx.messages else None  # the view this round sends
+    loop_trial.follow_claim(ctx)
     captions = {}
     msg, cost = _loop()._dispatch_round_model(ctx, disposition, attempt_cap=ctx.attempt_cap, start_captions=captions)
+    if trial and msg is None:  # no second send on a refused trial (including size or image repair)
+        return lapse_round_refusal(ctx, cost)
     if msg is None and (TIMEOUT_REPEAT_KEY in ctx.accumulated_usage
                         or ctx.accumulated_usage.get("_last_llm_error_kind") == HOST_DISPATCH_WITHHELD):
         return lapse_round_refusal(ctx, cost)  # neither an expended timeout repeat nor a host veto admits image/size retries

@@ -41,6 +41,14 @@ def test_a_retired_key_is_absorbed_silently_and_claimed_by_no_bucket(monkeypatch
     assert "OUROBOROS_SOFT_TIMEOUT_SEC" not in json.dumps(data)
 
 
+def test_return_after_overload_saves_for_new_work_only(monkeypatch, isolated_settings):
+    key = "OUROBOROS_RETURN_AFTER_OVERLOAD"
+    for value in (True, False):
+        receipt = _save(monkeypatch, isolated_settings, {key: value})
+        assert receipt["next_task_changed"] and not receipt.get("restart_required")
+        assert json.loads(isolated_settings.read_text(encoding="utf-8"))[key] is value
+
+
 def test_hot_reconfigured_mcp_keys_are_classified_immediate(monkeypatch, isolated_settings):
     """MCP keys are hot-reconfigured by the save handler in the server process,
     and worker processes re-check the settings mtime on their next tool-schema

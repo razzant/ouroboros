@@ -1539,6 +1539,28 @@ def _hold_list_reads(page, server, answered):
     return held, answering
 
 
+@pytest.mark.parametrize("width,height,theme", [(1536, 794, "light"), (390, 844, "dark")])
+def test_return_after_overload_switch_saves_only_its_own_key(subscription_ui, width, height, theme):
+    from playwright.sync_api import expect
+
+    key = "OUROBOROS_RETURN_AFTER_OVERLOAD"
+    page, server = _page(subscription_ui, width, height, theme, **{key: False})
+    models = open_settings(page, "models")
+    row = models.locator(f'[data-setting-row="models:fallbacks"] [data-setting-row="{key}"]')
+    toggle = row.get_by_role("switch")
+    expect(models.locator(f'[data-setting-row="{key}"]')).to_have_count(1)
+    expect(toggle).not_to_be_checked()
+    row.locator(".ui-switch").click()
+    expect(row.locator("[data-setting-result]")).to_contain_text("Saved")
+    expect(toggle).to_be_checked()
+    assert server.writes() == [{key: True}]
+    assert row.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+    row.get_by_text("Undo", exact=True).click()
+    expect(toggle).not_to_be_checked()
+    assert _until(page, lambda: server.writes() == [{key: True}, {key: False}])
+    page.close()
+
+
 def test_add_fallback_waits_for_the_cold_list_and_then_opens_the_place_after_it(subscription_ui):
     """Opening Add before the first read used to open the editor for fallback 1."""
     from playwright.sync_api import expect

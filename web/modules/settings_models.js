@@ -39,7 +39,7 @@ import { showToast } from './toast.js';
    read for a coupled choice. The checker's keys use its owner door. Navigation reads own only presentation. */
 
 const ROLE_ORDER = ['light', 'vision', 'consciousness', 'safety'];
-const IMAGES = rowById('OUROBOROS_IMAGE_INPUT_MODE');
+const IMAGES = rowById('OUROBOROS_IMAGE_INPUT_MODE'), RETURN = rowById('OUROBOROS_RETURN_AFTER_OVERLOAD');
 const slotsOf = (settings) => (Array.isArray(settings?._meta?.setup_contract?.modelSlots) ? settings._meta.setup_contract.modelSlots : []);
 const wordsOf = (id) => HAND_WRITTEN.find((row) => row.id === id) || { id, keys: [], name: id, meta: '' };
 
@@ -95,9 +95,9 @@ function mountModels(container, { path, ctx }) {
     const custom = (row) => `<button type="button" class="btn btn-default btn-sm" id="btn-refresh-model-catalog" data-models-action>${escapeHtml(row.control.label)}</button>`;
     const doors = [...ROLE_ORDER, 'websearch'].map((slot) => ({ ...wordsOf(`models:${slot}`), control: { kind: 'door', to: `models/role/${slot}` } }));
     const door = (row) => settingsRow(row).replace('data-setting-door', `data-setting-door data-entry-id="${row.id.split(':')[1]}"`);
-    // How images reach a model stands right under the model that describes them: two rows, one writer each.
+    // Images and automatic return stand under the roles they affect.
     const roles = doors.map((row) => door(row) + (row.id === 'models:vision' ? settingsRow(IMAGES) : '')).join('');
-    const plain = rowsOf('models', { fold: false }).filter((row) => row !== IMAGES).map((row) => settingsRow(row, { custom })).join('');
+    const plain = rowsOf('models', { fold: false }).filter(row => row !== IMAGES && row !== RETURN).map(row => settingsRow(row, { custom })).join('');
     // The catalogue a model sheet already holds: its descriptors brand the routes they name, and no read of its
     // own starts for a mark (the home's Models door reads the same held list, settings_home.js).
     const heldSources = () => {
@@ -125,7 +125,7 @@ function mountModels(container, { path, ctx }) {
                     <span class="ui-status" data-add-status role="status"></span></div></div>
             <p class="settings-card-lead">${escapeHtml(wordsOf('models:fallbacks').meta)}</p>
             <div class="settings-rows" data-models-fallbacks></div>
-        </section>
+            <div class="settings-rows">${settingsRow(RETURN)}</div></section>
         <section class="ui-card settings-card"><h3 class="settings-card-title">Other roles</h3>
             <p class="settings-card-lead">Each uses Main until you give it a model of its own.</p>
             <div class="settings-rows">${roles}</div></section>

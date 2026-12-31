@@ -1354,8 +1354,8 @@ def latest_llm_response_text(drive_root: pathlib.Path, task_id: str) -> str:
             return ""
         try:
             manifest = json.loads(raw)
-            if not isinstance(manifest, dict) or (manifest.get("task_id"), f"{manifest.get('call_id')}.json") != (task_id, name):
-                continue  # The physical folder is not a task identity.
+            if not isinstance(manifest, dict) or manifest.get("rejected_trial") or (manifest.get("task_id"), f"{manifest.get('call_id')}.json") != (task_id, name):
+                continue  # Neither a rejected trial nor a shared physical folder supplies a task's answer.
             from ouroboros.evidence_packs import EvidenceUnavailable, blob_bytes
             try:
                 payload = json.loads(blob_bytes(drive_root, manifest.get("full_payload_ref"), task_id=str(task_id)
@@ -1364,14 +1364,14 @@ def latest_llm_response_text(drive_root: pathlib.Path, task_id: str) -> str:
                 return ""
             except (OSError, ValueError):
                 continue
-            message = payload.get("message") if isinstance(payload, dict) else None
-            usage = payload.get("usage") if isinstance(payload, dict) else None
-            from ouroboros._usage_response import CONTENT_REFUSAL_FINISH_REASONS, response_finish_reason
+            message, usage = payload.get("message"), payload.get("usage")
+            from ouroboros._usage_response import CONTENT_REFUSAL_FINISH_REASONS, response_finish_reason, usage_reply_usability
             if (str(response_finish_reason(usage, message)[1] or "").strip().lower() in CONTENT_REFUSAL_FINISH_REASONS
+                    or usage_reply_usability(usage, message) == "unusable"
                     or payload.get("status") == "failed" or isinstance((usage or {}).get("provider_error"), dict)):
-                continue  # never resurrect rejected refusal/error bytes as host_salvage
+                continue  # rejected replies are evidence only, even when they contain a finish_task answer
             from ouroboros.loop_completion_schema import answer_in_finish_call
-            if (answer := answer_in_finish_call(message)) != "":
+            if not manifest.get("cut_calls_not_started") and (answer := answer_in_finish_call(message)) != "":
                 return answer or ""  # it chose to say nothing, and no older text speaks for it
             content = message.get("content") if isinstance(message, dict) else None
             text = str(content or "").strip()

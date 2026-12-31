@@ -33,7 +33,7 @@ from ouroboros._usage_wait import receiver_abandonable
 from ouroboros.held_note_relay import revalidate_restored
 from ouroboros.reply_source import append_opening_reply
 from ouroboros.chat_chain import written_out
-from ouroboros import loop_output_exhaustion as output_recovery, working_checkpoint
+from ouroboros import loop_output_exhaustion as output_recovery, loop_trial, working_checkpoint
 from ouroboros.context import build_user_content  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
 from ouroboros.context_compaction import compact_tool_history_llm, context_reclaim_transcript_sha256  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
 from ouroboros.deadline_utils import parse_deadline_ts, utc_now  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
@@ -1044,11 +1044,8 @@ def _skip_acting_round_call(transport_wait: Any, limit_ctx: _RoundLimitContext, 
     ctx, usage = tools._ctx, limit_ctx.accumulated_usage
     held = held_acting_refusal(transport_wait, ctx, usage, active_model, limit_ctx.round_idx, passive_move=passive_move)
     if not held and (passive_move or transport_wait is not None):
-        from ouroboros.loop_routes import _overruled, model_identity
-        from ouroboros.route_health import refused_key_in_round
-        held = refused_key_in_round(usage, limit_ctx.round_idx, active_model, active_use_local, limit_ctx.llm)
-        if held and _overruled(usage, model_identity(active_model, active_use_local), held):
-            held = {}  # an explicit choice applies to this solve only, never an automatic recap
+        from ouroboros.loop_routes import held_acting_key
+        held = held_acting_key(usage, limit_ctx.round_idx, active_model, active_use_local, limit_ctx.llm)
     if not held and not (transport_wait is not None and transport_wait.wait_cause == "provider_outcome_unknown"
                          and not _continue_unknown_transport(transport_wait, llm=limit_ctx.llm, tools=tools, messages=limit_ctx.messages,
                              accumulated_usage=usage, drive_logs=limit_ctx.drive_logs, task_id=limit_ctx.task_id,
@@ -1070,6 +1067,19 @@ def _skip_acting_round_call(transport_wait: Any, limit_ctx: _RoundLimitContext, 
     if held:
         usage.update(_last_llm_failure=held, _last_llm_error_kind=held.get("failure_code") or "quota_exhausted")
     return True
+
+
+def _opening_state(ctx, messages, usage, model, local, plan, mode, task_id, event_queue, drive_logs):
+    saved = load_owner_wait(ctx)
+    paused = load_budget_pause(ctx) if not saved else {}
+    working = _load_working_recovery(ctx, messages) if not (saved or paused) else {}
+    if not (saved or paused or working):
+        usage["initial_model_request"] = {"model": model, "use_local": local}
+        usage[loop_trial.POLICY] = loop_trial.enabled()  # a cold wake restores this choice with its usage
+        _emit_physical_mode(event_queue, task_id, drive_logs, plan, mode)
+        if mode != "nano":  # Nano has its own line after its first answer (window_learning.note_nano)
+            _note_low_start(ctx, plan, mode, task_id or str(getattr(ctx, "task_id", "") or ""), event_queue)
+    return saved, paused, working
 
 
 def _passive_move_after_yield(error: Any, passive_move: bool) -> bool:
@@ -1102,15 +1112,9 @@ def run_llm_loop(
     ctx._reasoning_retirement_progress = emit_progress
     invalidate_task_cache_splits(task_id or getattr(ctx, "task_id", ""))  # rebuilt attempt = new prefix
     max_retries = 3
-    saved = load_owner_wait(ctx)
-    saved_pause = load_budget_pause(ctx) if not saved else {}
-    saved_working = _load_working_recovery(ctx, messages) if not (saved or saved_pause) else {}
+    saved, saved_pause, saved_working = _opening_state(ctx, messages, accumulated_usage, active_model, active_use_local,
+        context_fit_plan, active_context_mode, task_id, event_queue, drive_logs)
     continuation = saved or saved_pause or saved_working
-    if not continuation:
-        accumulated_usage["initial_model_request"] = {"model": active_model, "use_local": active_use_local}
-        _emit_physical_mode(event_queue, task_id, drive_logs, context_fit_plan, active_context_mode)
-        if active_context_mode != "nano":  # that one has its own line, after its first answer (``window_learning.note_nano``)
-            _note_low_start(ctx, context_fit_plan, active_context_mode, task_id or str(getattr(ctx, "task_id", "") or ""), event_queue)
     cost_ceiling = _resolve_task_cost_ceiling(ctx, budget_remaining_usd)
     if cost_ceiling.root_cap_usd is not None:
         # Resumed/late-started members see tree spend before their first pacing surface.
@@ -1166,6 +1170,8 @@ def run_llm_loop(
             limit_ctx.budget_tail = ((candidate_tail if pending_candidate else None)
                                      or ("tool" if pending_tool_budget else "no_tool"))
             restored = settle_repair(tools, limit_ctx, restored)
+            if loop_trial.interrupted(accumulated_usage):
+                return _timeout_repeat_handover(limit_ctx, transport_wait, llm_trace)
             if lost := _presence_conversation_lost(ctx):
                 # A Presence author stopped while it had yielded its conversation (#1536).
                 return _forced_end(limit_ctx, _presence_lost_terminal(limit_ctx, lost))
@@ -1262,7 +1268,8 @@ def run_llm_loop(
                         drive_root=drive_root, emit_progress=emit_progress)
                     model_call.transport_continuation = stamp_transport_wait_redial_flags(accumulated_usage, transport_wait, PRIMARY_REFUSAL_KINDS)
                     with round_window(ctx), receiver_abandonable(), working_checkpoint.model_call_scope(limit_ctx):
-                        msg, cost, active_context_mode = _call_round_model(model_call)
+                        trial = loop_trial.try_return(model_call, transport_wait, _run_cross_model_fallback_chain)
+                        msg, cost, active_context_mode = trial if trial is not None else _call_round_model(model_call)
                     active_model, active_use_local = model_call.active_model, model_call.active_use_local
                     context_fit_plan = model_call.context_fit_plan
                 if msg is None and accumulated_usage.get("_transport_wait_closed"):
@@ -1284,6 +1291,9 @@ def run_llm_loop(
                         limit_ctx, tools, msg, transport_wait, context_fit_plan=context_fit_plan,
                         active_context_mode=active_context_mode, emit_progress=emit_progress, **({"passive_move": True} if passive_move else {}))
             except ModelWaitInterrupted as error:
+                if error.control_reason == "owner_model" and loop_trial.TICKET in accumulated_usage:
+                    from ouroboros.owner_model import apply_current
+                    apply_current(ctx)  # the durable choice can precede its mailbox wake
                 transport_wait = _wait_to_park(limit_ctx, error, transport_wait)
                 controlled = _handle_model_wait_control(limit_ctx, error, transport_episode=transport_wait)
                 if controlled is not None:

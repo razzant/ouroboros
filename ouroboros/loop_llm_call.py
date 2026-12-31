@@ -852,6 +852,8 @@ def _record_llm_call_error(
                                  _last_llm_error_kind=classification.kind, _last_llm_retry_same_request=will_retry, _last_llm_attempt_custody=custody_fields.get("attempt_custody_state", ""))
     from ouroboros.failure_classification import stamp_failure_classification_fields
     stamp_failure_classification_fields(error, classification, failure, ctx.accumulated_usage)
+    if getattr(error, "overload_without_work", False) and (error.problem.get("context") or {}).get("generationStarted", False) is False:
+        failure["overload_without_work"] = True
     from ouroboros.size_refusal import stamp_failure
     # A private frame's classification can itself carry the provider's quoted sentence.
     stamp_failure(ctx.accumulated_usage, {} if policy_words or private_batch else error,
@@ -1037,6 +1039,7 @@ def _prepare_main_messages(
     local_consideration: bool = False,
     round_idx: int | None = None,
     fresh_attempt: bool = False,
+    cached_only: bool = False,
 ) -> List[Dict[str, Any]]:
     from ouroboros import vision_routing
 
@@ -1049,7 +1052,7 @@ def _prepare_main_messages(
     if fresh_attempt:
         vision_routing.clear_start_captions()
     old = legacy_transport_round(accumulated_usage)
-    cached_only = old is not None and round_idx is not None and old.get("round_id") == f"{accumulated_usage.get('execution_id')}:round:{round_idx}"
+    cached_only = cached_only or old is not None and round_idx is not None and old.get("round_id") == f"{accumulated_usage.get('execution_id')}:round:{round_idx}"
     try:
         with (caller_calendar_scope(deadline_ts, dispatch_only=False),
               caller_calendar_scope(dispatch_deadline_ts, dispatch_only=True)):
@@ -1129,9 +1132,11 @@ def _send_main_candidate(
         return llm.chat(**kwargs)
 
 
-def _take_response_facts(usage: Dict[str, Any], msg: Dict[str, Any], accumulated_usage: Dict[str, Any]) -> str:
+def _take_response_facts(usage: dict, msg: dict, accumulated_usage: dict, *, ordinary_round: bool = False) -> str:
     """Move one response's facts from its usage to the round; returns the Chat adapter's later output limit."""
     model_facts = usage.get("claudexor") or {}
+    if ordinary_round and usage.get("provider") == "claudexor" and usage.get("response_finish_reason") == "incomplete":
+        usage["response_status"] = "incomplete"  # no ordinary route may execute a non-limit fragment
     accumulated_usage["_model_route"] = dict(model_facts.get("route") or {})
     accumulated_usage["_model_limits"] = model_facts.get("model_limits")  # this answer's own, or none
     accumulated_usage["_model_substitutions"] = model_facts.get("substituted") or []
@@ -1283,6 +1288,21 @@ def _init_call_round_usage(accumulated_usage: Dict[str, Any], round_idx: int) ->
     return execution_id, round_id
 
 
+def _admit_round_send(accumulated_usage, round_idx, task_id):
+    execution_id, round_id = _init_call_round_usage(accumulated_usage, round_idx)
+    resume_send = legacy_resume_send(accumulated_usage, round_idx)
+    if resume_send is not None and not legacy_resume_send_available(resume_send, task_id, round_id):
+        return None
+    restored = legacy_transport_round(accumulated_usage)
+    if restored is None or restored.get("round_id") != round_id:
+        accumulated_usage.pop(RESTORED_UNKNOWN_ROUND_KEY, None)
+    record = accumulated_usage.get(TIMEOUT_REPEAT_KEY) or {}
+    if timeout_repeat_blocked(accumulated_usage): return None
+    if record and not record.get("state") and record.get("round_id") != round_id:
+        accumulated_usage.pop(TIMEOUT_REPEAT_KEY, None)  # legacy, unrelated round
+    return execution_id, round_id, resume_send
+
+
 def call_llm_with_retry(
     llm: LLMClient, messages: List[Dict[str, Any]], model: str,
     tools: Optional[List[Dict[str, Any]]], effort: str, max_retries: int,
@@ -1304,7 +1324,7 @@ def call_llm_with_retry(
     local_consideration: bool = False, letter_send: Any = None,
     processing_connection: tuple[str, str] | None = None, work_role: str = "", first_attempt: int = 0,
     tools_optional: Callable = bool, continuation_retry=None, round_entry: bool = False, acting_account: Optional[Callable] = None,
-    helper_ctx: Any = None,
+    helper_ctx: Any = None, overload_trial=None, ordinary_round: bool = False,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[float]]:
     """Call one model. A replacement keeps the refused attempt's position, limits and pauses (``first_attempt``).
     ``max_tokens`` bounds the ask (a strict shrink takes the failed send's allowance). The candidate holds the sent
@@ -1315,17 +1335,9 @@ def call_llm_with_retry(
         model_role, override=processing_preference, model=model, use_local=use_local, options=send_options)
     _replace_response_meta(response_meta_out)
     drive_root = pathlib.Path(drive_logs).parent
-    execution_id, round_id = _init_call_round_usage(accumulated_usage, round_idx)
-    resume_send = legacy_resume_send(accumulated_usage, round_idx)
-    if resume_send is not None and not legacy_resume_send_available(resume_send, task_id, round_id):
+    if not (entry := _admit_round_send(accumulated_usage, round_idx, task_id)):
         return None, None
-    restored = legacy_transport_round(accumulated_usage)
-    if restored is None or restored.get("round_id") != round_id:
-        accumulated_usage.pop(RESTORED_UNKNOWN_ROUND_KEY, None)
-    record = accumulated_usage.get(TIMEOUT_REPEAT_KEY) or {}
-    if timeout_repeat_blocked(accumulated_usage): return None, None
-    if record and not record.get("state") and record.get("round_id") != round_id:
-        accumulated_usage.pop(TIMEOUT_REPEAT_KEY, None)  # legacy, unrelated round
+    execution_id, round_id, resume_send = entry
     context_fit_event_fields = _context_fit_event_fields(accumulated_usage) if physical_context is not None else {}
     transient_budget = 1 if local_consideration or resume_send is not None else _attempt_loop_budget(max_retries, attempt_cap)
     if task_attempt is not None:
@@ -1372,6 +1384,7 @@ def call_llm_with_retry(
                     llm=llm, accumulated_usage=accumulated_usage, drive_root=drive_root, task_id=task_id,
                     event_queue=event_queue, use_local=use_local, task_attempt=task_attempt, deadline_ts=deadline_ts,
                     dispatch_deadline_ts=deadlines.get("caller_dispatch_deadline_ts"), round_idx=round_idx,
+                    **({"cached_only": True} if overload_trial else {}),
                     fresh_attempt=attempt > first_attempt, **({"local_consideration": True} if local_consideration else {}),
                 )
                 preparing = False
@@ -1417,11 +1430,12 @@ def call_llm_with_retry(
             if refuse_dispatch(llm_call_id):
                 return None, None
             _emit_main_llm_call_state(event_queue, call_identity, "started")
-            if (repeat := TIMEOUT_REPEAT_KEY in accumulated_usage) or letter or resume_send is not None: kwargs["wait_for_resources"] = False
+            if (repeat := TIMEOUT_REPEAT_KEY in accumulated_usage) or letter or overload_trial or resume_send is not None: kwargs["wait_for_resources"] = False
             ordinary_resume = not (repeat or letter)
             strict = (single_physical_send(LegacyResumeSend(resume_send, task_id, round_id, auth_reissue=ordinary_resume,
                                                            prefer_alternating=ordinary_resume and not local_consideration))
                       if resume_send is not None else single_physical_send(lambda r: claim_timeout_repeat(accumulated_usage, call_ids, r)) if repeat
+                      else single_physical_send(overload_trial) if overload_trial
                       else single_physical_send(lambda _reservation: None) if letter else contextlib.nullcontext())
             physical_context = refresh_attempt_prefix(physical_context, accumulated_usage, model, use_local)  # a retry after its own answer
             attempts.prepared_messages(send_messages)
@@ -1450,14 +1464,16 @@ def call_llm_with_retry(
             note_prefix_answer(accumulated_usage, usage, model, use_local)  # a reply that read its input moves its route's base
             physical_context, send_options, max_tokens = _take_main_reprepare(accumulated_usage, physical_context, send_options, max_tokens)
             context_fit_event_fields = _context_fit_event_fields(accumulated_usage, usage) if physical_context is not None else {}
-            later_output_limit = _take_response_facts(usage, msg, accumulated_usage)
+            later_output_limit = _take_response_facts(usage, msg, accumulated_usage, ordinary_round=ordinary_round)
             cost, display_model, provider, cost_estimated = _normalize_usage_cost(
                 usage, model=model, use_local=use_local, provider=getattr(physical, "provider", "") or "unknown")
             accumulated_usage["_observed_route"] = observed_route_stamp(usage)
             add_usage(accumulated_usage, usage)
             fold_retrieval_usage(accumulated_usage, usage)
+            rejected = overload_trial and overload_trial.rejects(usage, msg, response_finish_reason(usage, msg)[1], later_output_limit)
             response_ref = record_main_response(
                 drive_root, task_id=task_id, llm_call_id=llm_call_id,
+                rejected_trial=bool(rejected), later_output_limit=later_output_limit, ordinary_round=ordinary_round,
                 msg=msg, usage=usage, accumulated_usage=accumulated_usage, call_ids=call_ids,
                 model=model, display_model=display_model, provider=provider, use_local=use_local,
                 request_ref=request_ref, physical=physical, host_route=host_route,
@@ -1474,7 +1490,7 @@ def call_llm_with_retry(
             )
             tool_calls = msg.get("tool_calls") or []
             content = msg.get("content")
-            if local_consideration and not included:
+            if (rejected and overload_trial.record_partial()) or (local_consideration and not included):
                 attempts.close(None, accumulated_usage)
                 _emit_main_llm_call_state(event_queue, call_identity, "failed", capture=physical,
                                           processing_last=answered_receipt(usage), response_received_at=response_received_at)
