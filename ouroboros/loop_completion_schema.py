@@ -327,8 +327,10 @@ def tell_held(tools: Any, messages: list, cause: str, then: str = "") -> None:
 def owe_revision(tools: Any, ctx: Any, trace: dict, *, sealed: bool = False, last_call: bool = False) -> None:
     """New words for this work reached its kept answer: one round reads them before any answer leaves. Inside a control
     episode, or at a root whose admission was sealed, that round selects; otherwise its plain prose is the next answer
-    (``last_call``: a Wrap up's own prompt says how that call answers)."""
-    from ouroboros.delivery_facts import FACTS_NOTED_LINE
+    (``last_call``: a Wrap up's own prompt says how that call answers). A plain answer the notice offers still goes,
+    but when the answer it revises was selected with fields only ``finish_task`` carries, the notice names what the
+    prose leaves behind and how to supply updated values (#6965)."""
+    from ouroboros.delivery_facts import FACTS_NOTED_LINE, plain_answer_field_notice
     from ouroboros.loop_delivery import DeliveryCandidate, _arm_delivery_control
 
     candidate = getattr(tools._ctx, "_delivery_candidate", None)
@@ -336,8 +338,11 @@ def owe_revision(tools: Any, ctx: Any, trace: dict, *, sealed: bool = False, las
         return
     candidate.finalization_control = "owner_revision_required"
     tools._ctx._delivery_control_required = selects = bool(candidate.control_episode_seen or sealed)
-    tell_held(tools, ctx.messages, "new words for this work arrived", "" if selects else
-              f" It is kept as answer_sha256={candidate.content_sha256}." + ("" if last_call else " " + FACTS_NOTED_LINE))
+    then = "" if selects else f" It is kept as answer_sha256={candidate.content_sha256}."
+    if not selects and not last_call:
+        notice = plain_answer_field_notice(tools._ctx, getattr(tools._ctx, "_completion_selected", None))
+        then += " " + FACTS_NOTED_LINE + ("" if not notice else " " + notice)
+    tell_held(tools, ctx.messages, "new words for this work arrived", then)
     if selects:
         _arm_delivery_control(tools, ctx, trace, control="owner_revision_required")
 
