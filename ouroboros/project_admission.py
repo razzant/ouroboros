@@ -11,7 +11,7 @@ import copy
 import os
 import stat
 from contextlib import ExitStack, contextmanager, nullcontext
-from typing import Any, Iterable, Optional
+from typing import Any, Collection, Iterable, Optional
 
 from ouroboros.contracts.chat_id_policy import project_chat_id
 from ouroboros.project_facts import (
@@ -659,16 +659,73 @@ def direct_turn_basis(drive_root: Any, project_id: str) -> dict:
     return basis
 
 
-def _folder_owners(rows: Any, canonical: str) -> list:
+def _folder_claim(row: dict) -> list:
+    return [row["id"], row["routing_generation"], row.get("routing_incarnation"), row.get("created_at")]
+
+
+def _folder_owners(rows: Any, canonical: str, *, skip_unresolved: bool = False) -> list:
     """Ordered claims of the active rooms whose folder resolves to ``canonical`` now.
 
     Every folder is resolved at each call: an earlier normcase(realpath) cannot
     certify a path that an external rename or symlink swap has since redirected.
+    Only display snapshots pass ``skip_unresolved=True``: they stop at the first
+    owner and skip rows before it whose folder fails to resolve.
     """
     from ouroboros.project_facts import _normalized_workspace
-    return [[row["id"], row["routing_generation"], row.get("routing_incarnation"), row.get("created_at")]
-            for row in rows if row["lifecycle"] == PROJECT_ACTIVE and row["working_dir"]
-            and _normalized_workspace(row["working_dir"]) == canonical]
+
+    owners = []
+    for row in rows:
+        if row["lifecycle"] != PROJECT_ACTIVE or not (wd := row.get("working_dir")):
+            continue
+        try:
+            if _normalized_workspace(wd) != canonical:
+                continue
+        except (OSError, ValueError, RuntimeError, OverflowError):
+            if not skip_unresolved:
+                raise
+            continue
+        owners.append(_folder_claim(row))
+        if skip_unresolved:
+            break
+    return owners
+
+
+def select_folder_scope(rows: Collection[dict], canonical: str, *, skip_unresolved: bool = False,
+                        recheck: bool = False) -> tuple[str, list]:
+    """First exact owner in registry order, else the folder's own shelf and any claim on it (#6787).
+
+    A recheck streams full routing validation over the identity-only snapshot. Display alone
+    may skip a broken path and stop at the first match. All rows still reserve their ids.
+    Only a collision needs an index and a test for two spellings of the same directory.
+    Folder generations use a different hash input from a room named after the old id.
+    A bare shelf opens no chat, so a matching chat number alone never moves it.
+    """
+    import hashlib
+    import pathlib
+    from itertools import count
+
+    owners = _folder_owners(map(_routing_row, rows) if recheck else rows, canonical,
+                            skip_unresolved=skip_unresolved)
+    if owners:
+        return owners[0][0], owners
+
+    base = candidate = "proj_" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
+    if all(row["id"] != base for row in rows):
+        return base, []
+
+    from ouroboros.workspace_admission import directory_file_id
+
+    rooms = {row["id"]: row for row in rows}
+    for generation in count(1):
+        if (room := rooms.get(candidate)) is None:
+            return candidate, []
+        if recheck:
+            room = _routing_row(room)
+        if room["lifecycle"] == PROJECT_ACTIVE and (wd := room.get("working_dir")):
+            folder = directory_file_id(pathlib.Path(canonical))
+            if folder and directory_file_id(pathlib.Path(wd)) == folder:
+                return candidate, [_folder_claim(room)]
+        candidate = f"proj_{hashlib.sha256(f'folder:{base}:{generation}'.encode()).hexdigest()[:12]}"
 
 
 def project_scope_admission(drive_root: Any, *, project_id: str = "", workspace_root: str = "") -> dict:
@@ -677,25 +734,26 @@ def project_scope_admission(drive_root: Any, *, project_id: str = "", workspace_
     Path matching uses normcase(realpath). For a derived scope, the ordered
     ownership claims are fenced at the final read, which resolves the folders
     again; activity and presentation fields never participate in that comparison.
+    An unclaimed folder whose hash a registered Project already holds by id takes
+    the folder's first free derived generation, never that Project's room, shelf
+    or deletion fence, unless that room is active on this very directory (#6787).
     """
     if not project_id and not workspace_root:
         return project_admission_basis("", None, frozen=True)
     from ouroboros.project_facts import _normalized_workspace
-    import hashlib
 
     derived = not project_id  # its folder census reads every row's routing strictly
     data, present = _strict_admission_snapshot(drive_root, allow_missing=True, identity_only=not derived)
     rows = data["projects"]
     if derived:
         canonical = _normalized_workspace(workspace_root)
-        owners = _folder_owners(rows, canonical)
-        project_id = owners[0][0] if owners else ""
-        if not project_id:
-            project_id = "proj_" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
+        project_id, owners = select_folder_scope(rows, canonical)
         census = {"workspace": canonical, "owners": owners}
     else:
         census = None
-    project = next((_routing_row(row) for row in rows if row["id"] == project_id), None)
+    project = None
+    if census is None or census["owners"]:  # an unclaimed folder's chosen id is already known to be free
+        project = next((_routing_row(row) for row in rows if row["id"] == project_id), None)
     view = {**project_admission_basis(project_id, project, frozen=True), "registry_present": present}
     if census is not None:
         view["workspace_claims"] = census
@@ -762,7 +820,8 @@ def _writer_document(drive_root: Any, view: Optional[dict]) -> dict:
             # Reset has a separate lock. A displaced predecessor could still publish during the check.
             if present and _still_current(_confirmed_registry_path(drive_root), opened):
                 return data
-        # Reload on uncertainty and prove first use again on absence.
+        # Drop the whole first revision before decoding another on volumes without stable identities.
+        del raw, data, rows
     return _strict_admission_snapshot(drive_root, allow_missing=True, identity_only=True, preserve_raw=True)[0]
 
 
@@ -775,7 +834,7 @@ def _still_current(path, opened) -> bool:
         return False
 
 
-def _checked_admission(view: dict, current: Optional[dict], rows: Iterable[dict], *,
+def _checked_admission(view: dict, current: Optional[dict], rows: Collection[dict], *,
                        admitted: bool = False, bound: bool = False) -> Optional[dict]:
     """Compare a validated basis with its reservation and, for a folder, all reservations in file order."""
     prior = view["project"]
@@ -806,6 +865,6 @@ def _checked_admission(view: dict, current: Optional[dict], rows: Iterable[dict]
         # symlink swap before this read cannot admit a second identity for one
         # folder; a swap after admission stays unfenced. The census is whole-registry strict.
         if (_normalized_workspace(claims["workspace"]) != claims["workspace"]
-                or _folder_owners(map(_routing_row, rows), claims["workspace"]) != claims["owners"]):
+                or select_folder_scope(rows, claims["workspace"], recheck=True) != (view["project_id"], claims["owners"])):
             raise ProjectAdmissionError("project_routing_fence_changed", "Project folder ownership changed during preparation.")
     return current

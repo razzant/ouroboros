@@ -180,27 +180,6 @@ def can_be_workspace_shelf(project_id: str) -> bool:
     return project_id.startswith("proj_") and explicit_project_id_ok(project_id)
 
 
-def _registered_project_for_workspace(canon_workspace: str) -> str:
-    """v6.58.0 (slice 0) — registry-first: return the id of a REGISTERED project whose
-    normalized working_dir equals ``canon_workspace``, else "". So a `/api/tasks`
-    workspace task and its owner project resolve to ONE id — one lease lane, one
-    knowledge store — instead of the folder acquiring a second `proj_<hash>` identity.
-    Anchored at the canonical DATA_DIR (where projects.json lives). Fail-open."""
-    if not canon_workspace:
-        return ""
-    try:
-        from ouroboros.config import DATA_DIR
-        from ouroboros.projects_registry import list_projects
-
-        for project in list_projects(DATA_DIR):
-            wd = str(project.get("working_dir") or "").strip()
-            if wd and _normalized_workspace(wd) == canon_workspace:
-                return str(project.get("id") or "")
-    except Exception:
-        return ""
-    return ""
-
-
 def open_project_for_folder(drive_root: Any, folder: str) -> Dict[str, Any]:
     """Address a note to the nearest open Project. An unreadable registry raises.
 
@@ -247,9 +226,9 @@ def resolve_project_id(task: Dict[str, Any]) -> str:
     B4=A - a "turn into project" conversion never reaches a running worker, so the
     task dict can still say nothing while the task belongs to a project); else an
     explicit ``project_id``; else none where host admission attested none
-    (``host_unscoped``); else, for a workspace task, a REGISTERED project bound
-    to that folder (v6.58.0 registry-first) or a stable hash of the workspace path;
-    else ``""`` (not project-scoped — canonical memory, unchanged behavior)."""
+    (``host_unscoped``); else, for a workspace task, the id its frozen admission
+    carries, else the first active registered Project claiming that folder in
+    registry order or the folder's derived ``proj_*`` shelf; else ``""``."""
     if not isinstance(task, dict):
         return ""
     bound = _bound_project_id(str(task.get("id") or task.get("task_id") or "").strip())
@@ -257,11 +236,17 @@ def resolve_project_id(task: Dict[str, Any]) -> str:
 
 
 def unbound_project_id(task: dict) -> str:
-    """The scope of the execution before any move. Only a workspace without an admission needs a folder lookup."""
+    """The scope of the execution before any move. Only a workspace without an admitted scope needs a folder lookup."""
     pid = sanitize_project_id(task.get("project_id"))
     if pid:
         return pid
-    from ouroboros.project_admission import host_unscoped
+    from ouroboros.project_admission import (
+        ProjectAdmissionError,
+        display_registry_snapshot,
+        host_unscoped,
+        select_folder_scope,
+        validate_project_admission,
+    )
 
     if host_unscoped(task):  # the host's admission attested no Project: its folder never implies one
         return ""
@@ -278,13 +263,21 @@ def unbound_project_id(task: dict) -> str:
         return ""
     workspace = str(task.get("workspace_root") or "").strip()
     if workspace:
+        basis = task.get("_project_admission")
+        if isinstance(basis, dict) and basis.get("frozen") is True:
+            try:  # an admitted scope outlives later registration or deletion of its id or folder
+                if admitted := validate_project_admission(basis)["project_id"]:
+                    return admitted
+            except ProjectAdmissionError:
+                pass  # an unusable carrier records no scope, so the folder is read
         canon = _normalized_workspace(workspace)
-        # Registry-first: one folder = one project identity (and thus one lease lane).
-        registered = _registered_project_for_workspace(canon)
-        if registered:
-            return registered
-        digest = hashlib.sha256(canon.encode("utf-8")).hexdigest()[:12]
-        return f"proj_{digest}"
+        from ouroboros.config import DATA_DIR
+
+        try:
+            rows = display_registry_snapshot(DATA_DIR)["projects"]
+        except (OSError, ValueError, RuntimeError, OverflowError):
+            rows = []
+        return select_folder_scope(rows, canon, skip_unresolved=True)[0]
     return ""
 
 

@@ -147,7 +147,7 @@ def _exercise(root, size, cold):
 
         before = published()
         basis = tagged("basis:" + tag, lambda: registry.project_admission_view(
-            root, pid, allow_unregistered=True, frozen=True))
+            root, pid, allow_unregistered=True, frozen=tag not in ("pin", "pin_again", "empty")))
         answer = tagged(tag, lambda: call(basis))
         after = published()
         assert before[0].isascii() and after[0].isascii()

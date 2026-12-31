@@ -422,6 +422,248 @@ def test_derived_scope_retains_realpath_matching_and_refuses_new_folder_claim(ro
     assert refused["_admission_blocked"] == "project_routing_fence_changed"
 
 
+def test_a_deleted_project_under_a_folders_id_never_closes_the_folder_to_new_work(room, tmp_path):
+    """#6787: ids are reserved for good and a bare folder's hash never changes. Any Project already
+    registered under that id — active on another folder or none, being deleted, or tombstoned — keeps
+    its own room, notes and deletion fence, while bare work in the unclaimed folder takes the folder's
+    first free folder-domain generation (disjoint from named_project_view)."""
+    import hashlib
+
+    from ouroboros.project_admission import named_project_view
+    from ouroboros.project_folders import _normalized_workspace
+
+    def derived(folder, generation=0):
+        base = "proj_" + hashlib.sha256(_normalized_workspace(str(folder)).encode("utf-8")).hexdigest()[:12]
+        return base if not generation else (
+            f"proj_{hashlib.sha256(f'folder:{base}:{generation}'.encode()).hexdigest()[:12]}")
+
+    garden, shed = tmp_path / "garden", tmp_path / "shed"
+    garden.mkdir()
+    shed.mkdir()
+    stray, gen1, gen2 = derived(garden), derived(garden, 1), derived(garden, 2)
+    assert registry.project_scope_admission(room.root, workspace_root=str(garden))["project_id"] == stray
+
+    registry.create_project(room.root, stray, working_dir=str(shed))  # live foreign room: garden's id, shed's folder
+    assert registry.project_scope_admission(room.root, workspace_root=str(shed))["project"]["id"] == stray
+    assert registry.project_scope_admission(room.root, project_id=stray)["project"]["lifecycle"] == "active"
+    live = registry.project_scope_admission(room.root, workspace_root=str(garden))
+    assert (live["project_id"], live["project"], live["workspace_claims"]["owners"]) == (gen1, None, [])
+    assert not room.queue.enqueue_task(
+        task("garden-live", project_id=gen1, workspace_root=str(garden)), project_admission=live
+    ).get("_admission_blocked")
+
+    for step, lifecycle in ((registry.begin_project_deletion, "deleting"),
+                            (registry.complete_project_deletion, "tombstoned")):
+        step(room.root, stray)
+        basis = registry.project_scope_admission(room.root, workspace_root=str(garden))
+        assert (basis["project_id"], basis["project"], basis["workspace_claims"]["owners"]) == (gen1, None, [])
+        accepted = room.queue.enqueue_task(
+            task(f"garden-{lifecycle}", project_id=gen1, workspace_root=str(garden)), project_admission=basis)
+        assert not accepted.get("_admission_blocked")
+        named = registry.project_scope_admission(room.root, project_id=stray)
+        refusal = room.queue.enqueue_task(task(f"names-{lifecycle}", project_id=stray), project_admission=named)
+        assert (refusal["_admission_blocked"], refusal["_project_lifecycle"], refusal["_admission_never_admitted"]) == (
+            "project_routing_fence", lifecycle, True)
+
+    named_id = named_project_view(room.root, stray)["project_id"]
+    assert named_id not in (stray, gen1, gen2)
+    registry.create_project(room.root, named_id, name=stray)
+    assert registry.project_scope_admission(room.root, workspace_root=str(garden))["project_id"] == gen1
+
+    registry.create_project(room.root, gen1)  # active room with empty working_dir="" under gen1
+    skipped = registry.project_scope_admission(room.root, workspace_root=str(garden))
+    assert (skipped["project_id"], skipped["project"], skipped["workspace_claims"]["owners"]) == (gen2, None, [])
+
+
+def test_chat_id_collision_alone_does_not_move_a_bare_folder_shelf(room, tmp_path):
+    from ouroboros.contracts.chat_id_policy import project_chat_id
+
+    def claim_chat(chat_id):
+        data = registry._load(room.root, strict=True)
+        next(row for row in data["projects"] if row["id"] == "other")["chat_id"] = chat_id
+        registry._save(room.root, data)
+
+    meadow = tmp_path / "meadow"
+    meadow.mkdir()
+    meadow_id = registry.project_scope_admission(room.root, workspace_root=str(meadow))["project_id"]
+    claim_chat(project_chat_id(meadow_id))
+    basis = registry.project_scope_admission(room.root, workspace_root=str(meadow))
+    assert (basis["project_id"], basis["project"]) == (meadow_id, None)
+
+    claim_chat(project_chat_id("other"))
+    registry.create_project(room.root, meadow_id)
+    gen1 = registry.project_scope_admission(room.root, workspace_root=str(meadow))["project_id"]
+    assert gen1 != meadow_id
+    claim_chat(project_chat_id(gen1))
+    assert registry.project_scope_admission(room.root, workspace_root=str(meadow))["project_id"] == gen1
+
+
+def test_another_spelling_of_a_folder_keeps_the_room_holding_its_derived_id(room, tmp_path, monkeypatch):
+    """#6787: a case-insensitive volume spells one directory several ways. The room already holding a
+    spelling's derived id stays the folder's room; only the directory's file id proves that."""
+    from ouroboros import config, workspace_admission
+    from ouroboros.project_facts import unbound_project_id
+
+    monkeypatch.setattr(config, "DATA_DIR", room.root)
+    garden, spelled, shed = tmp_path / "Garden", tmp_path / "garden", tmp_path / "shed"
+    garden.mkdir()
+    shed.mkdir()
+    if not spelled.is_dir():  # a case-sensitive volume: give both spellings the one file id the other kind would
+        real = workspace_admission.directory_file_id
+        monkeypatch.setattr(workspace_admission, "directory_file_id",
+                            lambda path: real(garden if path.name == spelled.name else path))
+    work = {"workspace_root": str(garden)}
+
+    def admit():
+        return registry.project_scope_admission(room.root, **work)
+
+    held = admit()["project_id"]
+    registry.create_project(room.root, held, working_dir=str(spelled))
+    basis = admit()
+    assert (basis["project_id"], basis["project"]["id"]) == (held, held)
+    assert unbound_project_id(work) == held
+    admitted = room.queue.enqueue_task(task("spelled", project_id=held, **work), project_admission=basis)
+    assert not admitted.get("_admission_blocked")
+    registry.update_project(room.root, held, working_dir=str(shed))  # rebound to a different directory
+    refused = room.queue.enqueue_task(task("rebound", project_id=held), project_admission=basis)
+    assert refused["_admission_blocked"] == "project_routing_fence_changed"
+    later = admit()["project_id"]  # now a generation, where the same rule holds
+    assert later != held
+    registry.create_project(room.root, later, working_dir=str(spelled))
+    assert admit()["project"]["id"] == later
+
+
+def test_a_frozen_admission_keeps_its_scope_through_later_registration_and_deletion(room, tmp_path, monkeypatch):
+    from ouroboros import config
+    from ouroboros.project_facts import unbound_project_id
+
+    monkeypatch.setattr(config, "DATA_DIR", room.root)
+    folder = tmp_path / "frozen"
+    folder.mkdir()
+    basis = registry.project_scope_admission(room.root, workspace_root=str(folder))
+    work = {"workspace_root": str(folder), "_project_admission": basis}  # admitted, with no project_id of its own
+    held = basis["project_id"]
+    registry.create_project(room.root, "claimer", working_dir=str(folder))
+    assert unbound_project_id(work) == held
+    registry.create_project(room.root, held)
+    registry.begin_project_deletion(room.root, held)
+    registry.complete_project_deletion(room.root, held)
+    assert unbound_project_id(work) == held
+    for stale in ({**basis, "frozen": False}, {"project_id": held, "frozen": True}):  # nothing admitted: read
+        assert unbound_project_id({**work, "_project_admission": stale}) == "claimer"
+    assert unbound_project_id({**work, "project_id": "other"}) == "other"
+    assert unbound_project_id({**work, "delegation_role": "subagent"}) == ""
+
+
+def test_unbound_project_id_shares_registry_order_and_folder_generations(room, tmp_path, monkeypatch):
+    from ouroboros import config, project_facts
+    from ouroboros.project_facts import resolve_project_id, unbound_project_id
+
+    monkeypatch.setattr(config, "DATA_DIR", room.root)
+    shared, free = tmp_path / "shared", tmp_path / "free"
+    shared.mkdir()
+    free.mkdir()
+    free_base = registry.project_scope_admission(room.root, workspace_root=str(free))["project_id"]
+
+    registry.update_project(room.root, "target", working_dir=str(shared),
+                            closed={"at": "2026-12-11T00:00:00Z", "by": "owner", "note": "done"})
+    registry.update_project(room.root, "other", working_dir=str(shared), last_active_at="2099-01-01T00:00:00Z")
+    path = registry._registry_path(room.root)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw["projects"].insert(0, {"id": "no-wd", "name": "No working_dir key"})
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    assert unbound_project_id({"workspace_root": str(shared)}) == "target"
+    assert resolve_project_id({"id": "legacy-shared", "workspace_root": str(shared)}) == "target"
+    assert unbound_project_id({"project_id": "other", "workspace_root": str(shared)}) == "other"
+    assert unbound_project_id({"workspace_root": str(shared), "_project_scope_none": True}) == ""
+
+    normalize, resolved = project_facts._normalized_workspace, []
+    monkeypatch.setattr(project_facts, "_normalized_workspace", lambda value: resolved.append(value) or normalize(value))
+    assert unbound_project_id({"workspace_root": str(shared)}) == "target"
+    assert len(resolved) == 2  # the task's folder, then the first owner's: a display lookup stops there
+    resolved.clear()
+    assert registry.project_scope_admission(room.root, workspace_root=str(shared))["project_id"] == "target"
+    assert len(resolved) == 3  # admission still resolves every active folder
+
+    raw["projects"][0]["working_dir"] = "bad\x00path"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    assert unbound_project_id({"workspace_root": str(shared)}) == "target"
+    assert unbound_project_id({"workspace_root": str(free)}) == free_base
+
+    path.write_text("{", encoding="utf-8")
+    with pytest.raises(json.JSONDecodeError):
+        registry.project_scope_admission(room.root, workspace_root=str(free))
+    assert unbound_project_id({"workspace_root": str(free)}) == free_base
+
+
+def test_unbound_project_id_skips_unresolved_paths_without_dropping_owners_or_reservations(
+        room, tmp_path, monkeypatch):
+    """Display scope selection skips only an unresolvable row's folder match while preserving
+    healthy owners and every row's reserved id; strict admission and guard still fail."""
+    from ouroboros import config, project_facts
+    from ouroboros.project_facts import resolve_project_id, unbound_project_id
+
+    real_normalize = project_facts._normalized_workspace
+
+    def normalize(value):
+        if value == "bad-folder":
+            raise OSError("unresolvable")
+        return real_normalize(value)
+
+    monkeypatch.setattr(project_facts, "_normalized_workspace", normalize)
+    monkeypatch.setattr(config, "DATA_DIR", room.root)
+    garden = tmp_path / "garden"
+    garden.mkdir()
+    work, path = {"workspace_root": str(garden)}, registry._registry_path(room.root)
+
+    def admit():
+        return registry.project_scope_admission(room.root, **work)
+
+    def save(*rows):
+        path.write_text(json.dumps({**document, "projects": rows}), encoding="utf-8")
+
+    def refused_strictly(basis):
+        with pytest.raises(OSError):
+            admit()
+        with pytest.raises(OSError), registry.project_admission_guard(room.root, basis):
+            pass
+
+    stray = admit()["project_id"]
+    registry.create_project(room.root, stray)
+    registry.begin_project_deletion(room.root, stray)
+    registry.complete_project_deletion(room.root, stray)
+    unclaimed_basis = admit()
+    gen1 = unclaimed_basis["project_id"]
+    assert gen1 != stray and unclaimed_basis["project"] is None
+    unclaimed = json.loads(path.read_text(encoding="utf-8"))["projects"]
+    registry.update_project(room.root, "target", working_dir=str(garden))
+    owned_basis = admit()
+    assert owned_basis["project_id"] == "target"
+    document = json.loads(path.read_text(encoding="utf-8"))
+    owned, bad = document["projects"], {"id": "bad", "working_dir": "bad-folder"}
+
+    for rows in ([*owned, bad], [bad, *owned]):  # the bad path after the owner, then before it
+        save(*rows)
+        assert unbound_project_id(work) == "target"
+        assert resolve_project_id({"id": "legacy-garden", **work}) == "target"
+        refused_strictly(owned_basis)
+    refused = room.queue.enqueue_task(task("bad-guard", **work), project_admission=owned_basis)
+    assert refused["_admission_blocked"] == "project_routing_fence_lookup_failed" and not room.pending
+
+    save(*unclaimed, bad)  # no owner: the foreign tombstone still holds the folder's own id
+    assert unbound_project_id(work) == gen1
+    refused_strictly(unclaimed_basis)
+
+    holder = {"id": gen1, "working_dir": ""}
+    save(*unclaimed, holder)
+    gen2 = admit()["project_id"]
+    assert gen2 not in (stray, gen1)
+    save(*unclaimed, {**holder, "working_dir": "bad-folder"})  # its folder match is skipped, its id stays reserved
+    assert unbound_project_id(work) == gen2
+    with pytest.raises(OSError):
+        admit()
+
+
 def test_exact_folder_claims_include_closed_rooms_and_guard_their_registry_order(room, tmp_path):
     (tmp_path / "shared").mkdir()
     folder = str(tmp_path / "shared")
