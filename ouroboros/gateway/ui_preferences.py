@@ -395,13 +395,13 @@ def _room_revision(drive_root: Any, chat_id: int) -> int:
 
 def _shared_revisions(drive_root: Any, addresses: list[str]) -> dict[int, set[int]]:
     """Only a resolved row's own stamp says where it counted. Group before looking up any room."""
-    from ouroboros.chat_chain import resolve_row
+    from ouroboros.chat_chain import RowChatOutOfRange, resolve_row
 
     stamped: dict[int, set[int]] = {}
     for address in dict.fromkeys(addresses):
         try:
             row, _resolution = resolve_row(drive_root, address)
-        except OverflowError as exc:
+        except RowChatOutOfRange as exc:
             raise ValueError("shared_read chat id is out of range") from exc
         stamp = (row or {}).get("room_revisions")
         if not isinstance(stamp, dict):

@@ -10,6 +10,7 @@ import contextlib
 import json
 import pathlib
 import sqlite3
+from dataclasses import replace
 from typing import Any, Dict, List, NamedTuple, Optional
 
 import pytest
@@ -559,7 +560,9 @@ def test_dialogue_revision_qualifies_the_snapshot_by_file(tmp_path, monkeypatch)
         changed.setattr(ds, "transaction", replace_after_read)
         assert _dialogue_revision(tmp_path) is None
     replacement = _dialogue_revision(tmp_path)
-    assert replacement and replacement != key and replacement[1:] == key[1:]
+    assert replacement and key and replacement != key
+    # The two snapshots agree on every clock. Only the file behind the same path changed.
+    assert replacement == replace(key, dates=(store.file_identity(ds.path(tmp_path)), *key.dates[1:]))
 
 
 def test_dialogue_revision_tracks_committed_imports_even_without_a_room(tmp_path, monkeypatch):
