@@ -165,7 +165,7 @@ def test_a_refused_line_leaves_the_occasion_to_the_next_ending_and_light_its_dra
 
 def _facts(room, *, asked=0, mode="max", role="integrator", room_id="1"):
     return {"role": role, "room_id": room_id, "floor": {"mode": mode, "allowance_tokens": 7},
-            "max_room": {"allowance": room, "parts": [["core", 9], ["assignment", asked]]}}
+            "max_room": {"allowance": room, "parts": [["core", 9], ["knowledge", 5], ["scratchpad", 3], ["assignment", asked]]}}
 
 
 def _start(root, snapshot, facts, *, role="main", metadata=None, fork=False):
@@ -190,7 +190,8 @@ def test_only_what_outgrew_the_room_of_an_integrating_start_is_an_occasion(tmp_p
     _install(tmp_path)
     snapshot, _text = _view(tmp_path, MAIN_TASK)
     tokens, newest = occasion.new_talk(snapshot, -1)
-    fact = {"since": -1, "at": "", "newest": newest, "tokens": tokens, "before": 0, "room": tokens - 1, "marks": [0, 0]}
+    fact = {"since": -1, "at": "", "newest": newest, "tokens": tokens, "before": 0, "room": tokens - 1, "marks": [0, 0],
+            "beside": {"knowledge": 5, "scratchpad": 3}}
 
     def left(facts, snapshot=snapshot, role="main", **lead):
         metadata = {"lead": {"source": "room", "model": "m", "use_local": False, **lead}} if lead else {}
@@ -276,6 +277,29 @@ def test_the_work_reads_what_my_marks_took_of_the_room_and_nothing_when_i_kept_n
         assert "mark" not in occasion.opening(look, "t1")
 
 
+def test_the_work_reads_what_else_of_mine_stands_whole_and_which_heads_are_the_heaviest(body):
+    """In ten days one note's head grew to 22 thousand tokens and stood whole in 82 works of its room a day; no work about
+    my memory saw it, since none of them tells it. The line names the index, the scratchpad and the heaviest heads: only
+    notes that stand somewhere, by the size above their first ``## ``."""
+    from ouroboros import knowledge
+
+    def note(topic, head, claims=("room:1",), below=""):
+        metadata = f"claims: [{', '.join(repr(name) for name in claims)}]\n" if claims else ""
+        address = knowledge.resolve_knowledge_address(body.root, topic, "global")
+        assert knowledge.write_knowledge_note(address, f"---\ntype: note\n{metadata}---\n{head}\n\n## Before\n\n{below}", writer="turn").ok
+
+    for size, topic in enumerate(("small", "work/second", "work/third", "work/first"), 1):
+        note(topic, "Word. " * 100 * size, below="Old. " * 9_000 * (size == 1))
+    note("nowhere", "Word. " * 9_000, claims=())
+    assert occasion.open_look(body.root, HIS, {**LOOK, "beside": {"knowledge": 79_180, "scratchpad": 18_447}}) == ""
+    text = body.rows()["memory-his-work"]["task"]["text"]
+    assert "the index of my notes 79,180 tokens; my scratchpad 18,447 tokens; heads of notes" in text
+    named = text[text.index("the heaviest ") + 13:text.index(". What is over leaves")]
+    assert [part.rsplit(" ", 1)[0] for part in named.split(", ")] == ["work/first", "work/third", "work/second"]
+    for look in (LOOK, {**LOOK, "beside": {}, "heads": []}):  # a trace an earlier body wrote; nothing beside the talk
+        assert "every start" not in occasion.opening(look, "t1")
+
+
 @pytest.mark.parametrize("outgrew", [True, False])
 def test_a_start_keeps_its_own_occasion_for_the_end_of_its_work(tmp_path, monkeypatch, outgrew):
     """The fact is counted on the view a real start captured, when its loop begins, and rides in the work's trace, where a
@@ -304,8 +328,10 @@ def test_a_start_keeps_its_own_occasion_for_the_end_of_its_work(tmp_path, monkey
                               drive_logs=memory.drive_root / "logs", emit_progress=lambda *_a, **_kw: None,
                               incoming_messages=queue.Queue(), task_id=MAIN_TASK["id"], drive_root=memory.drive_root)[2]
     assert tokens > 1 and trace["memory_view"] == ctx.memory_view_facts
+    parts = dict((ctx.memory_view_facts.get("max_room") or {}).get("parts") or ())
     assert trace.get(occasion.LOOK) == ({"since": -1, "at": "", "newest": newest, "tokens": tokens, "before": 0, "room": 1,
-                                         "marks": [0, 0]} if outgrew else None)
+                                         "marks": [0, 0], "beside": {name: parts[name] for name in ("knowledge", "scratchpad")
+                                                                     if name in parts}} if outgrew else None)
 
 
 @pytest.mark.parametrize("trace,drafted,outcome", [({occasion.LOOK: {**LOOK, "marks": [2, 90]}}, 0, "line_written"),

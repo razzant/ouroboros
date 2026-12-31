@@ -72,12 +72,13 @@ def _on_mains_model(metadata: Mapping[str, Any], plan: Any, facts: Mapping[str, 
 
 
 def outgrown(ctx: Any) -> Optional[dict]:
-    """``{"since", "at", "newest", "tokens", "before", "room", "marks"}`` when what is new to my memory exceeds the room the
-    start of ``ctx``'s work had for all of it (``at``: when the last line was written; ``before``: what stands untold from
-    earlier; ``marks``: how many of mine stood in it and their tokens, as its facts row prices them). Else None: it fits; the start is a helper's or runs on another room's own model; or it is a work's, which
-    keeps one more part of its window for itself, so little of it is left in Low or a small window that its room says
-    nothing of my memory. None too when my view or the table could not be read. Never raises: a start does not fail for
-    this."""
+    """``{"since", "at", "newest", "tokens", "before", "room", "marks", "beside"}`` when what is new to my memory exceeds
+    the room the start of ``ctx``'s work had for all of it (``at``: when the last line was written; ``before``: what stands
+    untold from earlier; ``marks``: how many of mine stood in it and their tokens, as its facts row prices them; ``beside``:
+    my other texts every start carries whole outside that room, by name with their tokens). Else None: it fits; the start
+    is a helper's or runs on another room's own model; or it is a work's, which keeps one more part of its window for
+    itself, so little of it is left in Low or a small window that its room says nothing of my memory. None too when my view
+    or the table could not be read. Never raises: a start does not fail for this."""
     from ouroboros import memory_view as mv
     from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES
     from ouroboros.section_floor import tokens_of
@@ -96,7 +97,9 @@ def outgrown(ctx: Any) -> Optional[dict]:
         marks = [mark for mark in snapshot.marks if not mark.get("late_review")]
         return {"since": since, "at": str((table.get(LOOK) or {}).get("at") or ""), "newest": newest, "tokens": tokens,
                 "before": new_talk(snapshot, -1)[0] - tokens, "room": room,
-                "marks": [len(marks), tokens_of(snapshot.piece(("marks",), lambda: mv._marks_text(marks))) if marks else 0]}
+                "marks": [len(marks), tokens_of(snapshot.piece(("marks",), lambda: mv._marks_text(marks))) if marks else 0],
+                "beside": {name: tokens for name, tokens in (facts.get("max_room") or {}).get("parts") or ()
+                           if name in ("knowledge", "scratchpad")}}
     except Exception:
         log.warning("Whether my memory outgrew this start's room is unknown", exc_info=True)
         return None
@@ -150,11 +153,22 @@ def _standing(root: Any, row: dict) -> bool:
     return not (due and due[0]) or not own_time_waits(row, root)
 
 
+def _refusal(root: Any, look: Mapping[str, Any]) -> str:
+    """Why no line may be written now: a later one was since this start, or one of this name keeps the next away."""
+    from supervisor.queue_schedules import load_schedule_store
+
+    table = load_schedule_store(root)
+    if reached(table) != look["since"]:
+        return "looked_since"
+    return "line_stands" if any(row.get("name") == NAME and _standing(root, row) for row in table["tasks"]) else ""
+
+
 def open_look(root: Any, task: Mapping[str, Any], look: Mapping[str, Any]) -> str:
     """After ``task`` has ended: write the line, due now in Main, and move the position to what its start held. ``""`` when
     written, else why not. It is my own work while my own time is on; while that is known to be off, only a task my human
     began opens one, charged like that task. A letter's work starts no separate work (``peer_letters``)."""
     from ouroboros.consciousness_authority import WORK_KIND_CONSCIOUSNESS, WORK_KIND_OWNER, work_kind
+    from ouroboros.held_notes import heaviest_heads
     from ouroboros.memory_view import MAIN_ROOM
     from ouroboros.peer_letters import separate_work_refusal
     from ouroboros.utils import utc_now_iso
@@ -168,18 +182,18 @@ def open_look(root: Any, task: Mapping[str, Any], look: Mapping[str, Any]) -> st
         return f"own_time_{clock}"
     if separate_work_refusal(metadata, "a look at my memory"):
         return "letter_work"
+    if why := _refusal(root, look):  # most endings stop here, before any note is read
+        return why
+    text = opening({**look, "heads": heaviest_heads(root)}, task_id)
     with schedule_table_transaction(root):  # orders two endings: the second reads what the first moved
-        table = load_schedule_store(root)
-        if reached(table) != look["since"]:
-            return "looked_since"
-        if any(row.get("name") == NAME and _standing(root, row) for row in table["tasks"]):
-            return "line_stands"
+        if why := _refusal(root, look):
+            return why
         # Nothing of the task rides along but its name as the text's author: neither its room, whose model the work would
         # take, nor its lineage.
         upsert_scheduled_task(
             {"id": f"memory-{task_id}", "name": NAME, "source": "task_followup", "enabled": True, "timezone": "UTC",
              "trigger": {"type": "once", "run_at": now},
-             "task": {"type": "task", "text": opening(look, task_id), "chat_id": int(MAIN_ROOM), "metadata": {
+             "task": {"type": "task", "text": text, "chat_id": int(MAIN_ROOM), "metadata": {
                  "source": "task_followup", "objective_author": {"kind": "task", "task_id": task_id},
                  "resource_intent": {"kind": "explicit_none"}}}},
             drive_root=root, actor="host:memory_occasion", task_id=task_id, reason="my memory outgrew a start's room",
@@ -203,10 +217,19 @@ def opening(look: Mapping[str, Any], task_id: str) -> str:
         "that shows them. Ended ones, and my own excess words in the others, I tidy (memory_mark). My human's standing rules, "
         "permissions and limits stay, each on its own row and whole in their words: such a mark also brings them to my helpers "
         "and reviewers.")
+    beside, heads = look.get("beside") or {}, look.get("heads") or ()
+    whole = [f"{name} {beside[key]:,} tokens" for key, name in (
+        ("knowledge", "the index of my notes"), ("scratchpad", "my scratchpad")) if beside.get(key)]
+    if heads:
+        whole.append("heads of notes, each where its claims hold, the heaviest " + ", ".join(
+            f"{topic} {size:,}" for topic, size in heads))
+    others = "" if not whole else (
+        f" No telling shrinks what else of mine stands whole at every start: {'; '.join(whole)}. What is over leaves the "
+        "scratchpad; history moves word for word below a note's head; a summary says when to open its note, not what happened.")
     return (
         f"Nobody asked for this work and nobody waits for it: my memory is its whole matter. My body opened it after {task_id}: "
         f"{came}. A conversation like that one has room for {look['room']:,}. What does not fit stands for the next start as an "
-        f"opening, an address or a count.{marks}\n\n"
+        f"opening, an address or a count.{marks}{others}\n\n"
         "Where the weight lies, by room and kind, and here by day, with a reader for each: compact_context(inspect=true). "
         "memory_read calls can go together in one step. A telling weighs about the same whatever it stands over, so one over "
         "a whole closed stretch, or over several rooms that belong together, leaves more room than many small ones. In a "

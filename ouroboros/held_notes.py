@@ -313,6 +313,31 @@ def linked_heads(note: knowledge.KnowledgeNote, *,
     return carried, list(unheld)
 
 
+def _head_tokens(shelf: knowledge.KnowledgeAddress, topic: str, written: knowledge.KnowledgeNote | None = None) -> int | None:
+    """Host tokens of one active note's head now; None where it is not active or cannot be read."""
+    from ouroboros.memory_floor import view_tokens
+
+    try:
+        note = (written if written is not None and written.address.topic == topic
+                else knowledge.read_knowledge_note(replace(shelf, topic=topic)))
+    except (ValueError, OSError):
+        return None  # the source changed or disappeared since the shelf was read
+    return view_tokens(note_head(note.source)) if note.source is not None and note.state == "active" else None
+
+
+def heaviest_heads(root: Path, most: int = 3) -> list[tuple[str, int]]:
+    """The heaviest heads that stand whole somewhere (``standing``), by topic with their tokens as ``standing_heads``
+    counts them; none from a shelf that cannot be read. No start reads it: only the occasion my body opens for my memory
+    (``memory_occasion``), about as rarely as that opens."""
+    shelf = knowledge.resolve_knowledge_address(root, knowledge.OVERVIEW_TOPIC, "global")
+    try:
+        topics = [topic for topic in standing(root) if topic != knowledge.OVERVIEW_TOPIC]
+    except (OSError, ValueError):
+        return []
+    sizes = ((topic, _head_tokens(shelf, topic)) for topic in topics)
+    return sorted(((topic, tokens) for topic, tokens in sizes if tokens), key=lambda row: (-row[1], row[0]))[:most]
+
+
 def standing_heads(root: Path, names, *, written: knowledge.KnowledgeNote | None = None,
                    holding: dict[str, dict[str, list[str]]] | None = None) -> dict[str, tuple[int, int]]:
     """``(heads, host tokens)`` standing whole wherever each name is present: the head of every active global note
@@ -321,20 +346,12 @@ def standing_heads(root: Path, names, *, written: knowledge.KnowledgeNote | None
     place, aside. ``written``, a note just written, counts from its own bytes; ``holding`` is ``standing(root)``
     when the caller already read it. A write receipt's measure (``memory_floor.view_tokens``, as the held heads fact
     counts); no start reads it."""
-    from ouroboros.memory_floor import view_tokens
-
     shelf, sizes = knowledge.resolve_knowledge_address(root, knowledge.OVERVIEW_TOPIC, "global"), {}
     holding = standing(root) if holding is None else holding
 
     def size(topic: str) -> int | None:
         if topic not in sizes:
-            try:
-                note = (written if written is not None and written.address.topic == topic
-                        else knowledge.read_knowledge_note(replace(shelf, topic=topic)))
-            except (ValueError, OSError):
-                note = None  # the source changed or disappeared since the shelf was read
-            sizes[topic] = (view_tokens(note_head(note.source))
-                            if note is not None and note.source is not None and note.state == "active" else None)
+            sizes[topic] = _head_tokens(shelf, topic, written)
         return sizes[topic]
 
     found = {}
