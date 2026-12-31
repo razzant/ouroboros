@@ -570,6 +570,7 @@ class OwnedClaudexorDaemon:
     def _alive_endpoint(self, *, timeout_sec: Optional[float] = None) -> Optional[Any]:
         """Endpoint of a LIVE daemon on our home, or None. Never spawns."""
         endpoint, state, detail = self._classify_liveness(timeout_sec=timeout_sec)
+        self._attach.probe_state = state  # only this caller's probe can authorize a pre-listener join
         if detail:
             self._last_error = detail
         return endpoint
@@ -650,7 +651,8 @@ class OwnedClaudexorDaemon:
 
         if not self._startup_pids():
             return False
-        if IS_WINDOWS and self._proc is None and (state in (_TRANSPORT_UNREACHABLE, _TRANSPORT_TIMED_OUT)
+        own = self._proc
+        if IS_WINDOWS and (own is None or own.poll() is not None) and (state in (_TRANSPORT_UNREACHABLE, _TRANSPORT_TIMED_OUT)
                 or (state == "not_provisioned" and not os.path.lexists(owned_descriptor_path()))):
             self._remember_stop_targets(None)
         return True
@@ -890,7 +892,7 @@ class OwnedClaudexorDaemon:
             now, own = time.monotonic(), self._proc
             if now >= census_at and (own is None or own.poll() is not None):  # our own child does not run
                 try:
-                    alive = bool(self._startup_pids())
+                    alive = self._join_startup(getattr(self._attach, 'probe_state', ''))
                 except ClaudexorUnavailable:  # a ledger that cannot be read names no dead start
                     alive = True
                 if alive:  # a peer's start: the ledger is read once a window

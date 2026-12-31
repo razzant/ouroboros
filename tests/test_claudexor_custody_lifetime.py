@@ -611,3 +611,29 @@ def test_panic_during_join_of_peer_that_started_during_preparation(windows_manag
     with pytest.raises(ClaudexorUnavailable) as interrupted:
         joiner.ensure_running(startup_wait_sec=10)
     assert interrupted.value.code == 'daemon_start_cancelled'
+
+
+@pytest.mark.parametrize('retry', [False, True])
+def test_exit_of_election_loser_does_not_hide_unready_peer_from_panic(windows_manager, monkeypatch, retry):
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+    windows_manager.ensure_running(startup_wait_sec=10)
+    peer = windows_manager._proc
+    _lose_ledger()
+    claudexor_daemon.owned_descriptor_path().unlink()
+    loser = claudexor_daemon.OwnedClaudexorDaemon()
+    loser._proc = SimpleNamespace(pid=0, poll=lambda: 1)  # exited, no handle or signal authority
+    assert loser._startup_pids() == {peer.pid}
+
+    def interrupt(_delay):
+        requests = loser.panic_stop(request_only=True)
+        assert any(row['pid'] == peer.pid and row['requested'] for row in requests)
+        assert peer.wait(timeout=5) == 1
+
+    monkeypatch.setattr(claudexor_daemon, 'time', SimpleNamespace(monotonic=time.monotonic, sleep=interrupt))
+    with pytest.raises(ClaudexorUnavailable) as stopped:
+        if retry:
+            loser.ensure_running(startup_wait_sec=10)
+        else:
+            loser._wait_for_start(loser._generation, 10)
+    assert stopped.value.code == 'daemon_start_cancelled'
