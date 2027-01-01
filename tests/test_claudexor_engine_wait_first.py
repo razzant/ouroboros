@@ -37,7 +37,9 @@ from ouroboros.loop_transport import (
 )
 from ouroboros.tools.registry import ToolRegistry
 from tests._budget_pause_exact_helpers import _install_queue
+from tests._native_model_testing import live_wait as live_wait, main_call as main_call, setup as setup
 from tests._shared import saved_settings
+from tests.test_llm_claudexor import busy_release as busy_release
 from tests.test_loop_transport_wait import _typed_transport_exc
 from tests.test_not_delivered_same_route import _prepare_failure, _receipt
 
@@ -100,7 +102,7 @@ def env(tmp_path, monkeypatch):
     return SimpleNamespace(root=root, sleeps=sleeps)
 
 
-def _run(tmp_path, llm, notes, task_type=""):
+def _run(tmp_path, llm, notes, task_type="", *, with_trace=False):
     from ouroboros.task_results import write_task_result
 
     write_task_result(tmp_path, "t-ew", "running")
@@ -117,7 +119,7 @@ def _run(tmp_path, llm, notes, task_type=""):
             messages=[{"role": "user", "content": "go"}], tools=registry, llm=llm, drive_logs=tmp_path,
             emit_progress=lambda text, *, incident=None, **_kw: notes.append(text), incoming_messages=queue.Queue(),
             task_id="t-ew", task_type=task_type, drive_root=tmp_path)
-    return text, usage, registry
+    return text, usage, _trace if with_trace else registry
 
 
 def _wait_phases(tmp_path):
@@ -131,6 +133,53 @@ def _recovery_note(notes):
     assert len(recovered) == 1 and re.fullmatch(r"🌐 Model response received after \d+\.\d min — resuming\.",
                                                  recovered[0]), notes
     return recovered[0]
+
+
+@pytest.mark.parametrize("state", ["reserved", "dispatched", "unresolved"])
+@pytest.mark.parametrize("engine", ["", "@server"])
+def test_an_open_unsent_upload_allows_redial_but_no_paid_fallback(env, tmp_path, monkeypatch, state, engine):
+    from dataclasses import replace
+
+    def held():
+        error = _prepare_failure("daemon_not_answering")
+        error.physical_attempt_capture = replace(error.physical_attempt_capture, state=state, model=primary)
+        return error
+
+    primary = f"claudexor{engine}::codex=gpt-6-astra"
+    saved_settings(monkeypatch, tmp_path, OUROBOROS_MODEL=primary, OUROBOROS_MODEL_FALLBACKS=F1, OPENAI_API_KEY="key")
+    llm = _Routes(env.root, {primary: [held] * 4 + [None]})
+    text, usage, _ = _run(tmp_path, llm, [])
+    assert text == f"answer from {primary}" and llm.sent == [primary] * 5
+    assert _wait_phases(tmp_path) == ["entered", "waiting", "waiting", "recovered"]
+    assert all(row["attempt_custody_state"] == state for row in usage["llm_call_refs"][:4])
+
+
+def test_remote_busy_without_a_reservation_keeps_its_refusal_and_walk(env, tmp_path, monkeypatch):
+    from ouroboros.llm_claudexor import ClaudexorModelNotDispatched
+
+    remote = "claudexor@server::codex=gpt-6-astra"
+    saved_settings(monkeypatch, tmp_path, OUROBOROS_MODEL=remote, OUROBOROS_MODEL_FALLBACKS=F1, OPENAI_API_KEY="key")
+    refusal = ClaudexorModelNotDispatched({"code": "daemon_busy", "message": "Engine is busy"})
+    llm = _Routes(env.root, {remote: [lambda: refusal]})
+    text, usage, _ = _run(tmp_path, llm, [])
+    assert text == f"answer from {F1}" and llm.sent[-1] == F1
+    assert usage["llm_call_refs"][0]["provider_code"] == "daemon_busy"
+    assert not usage["llm_call_refs"][0].get("attempt_not_released")
+
+
+def test_a_newer_unsent_hold_survives_the_earlier_refusal_before_loading_a_retry():
+    from ouroboros.loop_routes import send_refused, walk_fenced
+
+    usage = {"execution_id": "x", "_last_llm_error_kind": "bad_request",
+             "_acting_route_failure": {"model": PRIMARY, "failure_code": "bad_request"},
+             "_last_llm_failure": _daemon_row(model=F1, round_id="x:round:2", physical_attempt_id="b",
+                                             attempt_custody_state="reserved")}
+    usage["llm_call_refs"] = [usage.pop("_last_llm_failure")]
+    assert walk_fenced(None, usage, 2) and not fallback_chain_allowed(None, "bad_request", None, usage, round_idx=2)
+    assert send_refused(usage, PRIMARY, False, "main", None, 2, lambda: pytest.fail("loader reached"))
+    assert not walk_fenced(None, usage, 3)
+    usage["llm_call_refs"][0]["attempt_custody_state"] = "released"
+    assert not walk_fenced(None, usage, 2) and fallback_chain_allowed(None, "bad_request", None, usage, round_idx=2)
 
 
 def test_spent_daemon_burst_waits_on_its_model_instead_of_walking(env, tmp_path, monkeypatch):
@@ -156,14 +205,14 @@ def test_spent_daemon_burst_waits_on_its_model_instead_of_walking(env, tmp_path,
     assert _recovery_note(notes)
 
 
-@pytest.mark.parametrize("trigger", ["settings", "owner_card"])
+@pytest.mark.parametrize("trigger", ["settings", "owner_card", "wake_owner", "wake_settings"])
 def test_an_answer_after_the_owner_moved_the_route_claims_no_recovered_engine(env, tmp_path, monkeypatch, trigger):
     """While the work waits on the silent daemon the owner moves its route: a new Main saved in Settings (the work
     follows Main), or another model chosen on this work's card. The next redial binds it through the round's own
     route handover, and its answer ends the wait. The recovery note says only that a response came: never that the
     local Claudexor engine answered again or that the work resumed on the same model (the earlier sentence said both)."""
     saved_settings(monkeypatch, tmp_path, OUROBOROS_MODEL=PRIMARY, OUROBOROS_MODEL_FALLBACKS=F1, OPENAI_API_KEY="key")
-    if trigger == "owner_card":  # the running work the card's durable act names (supervisor queue, task document)
+    if trigger in ("owner_card", "wake_owner"):  # the running work the card's durable act names (supervisor queue, task document)
         _queue, _state, workers = _install_queue(tmp_path, monkeypatch)
         workers.RUNNING["t-ew"] = {"attempt": 1, "lead": {"model": PRIMARY, "use_local": False, "basis": "main"},
                                    "task": {"id": "t-ew", "type": "task", "chat_id": 7, "root_task_id": "t-ew",
@@ -173,20 +222,35 @@ def test_an_answer_after_the_owner_moved_the_route_claims_no_recovered_engine(en
     def owner_moves_the_route(sec, _wake):  # the burst's two pauses come first, then the episode's paced wait
         env.sleeps["episode"].append(sec)
         if not moved and (tmp_path / "events.jsonl").exists() and "entered" in _wait_phases(tmp_path):
-            moved.append(saved_settings(monkeypatch, tmp_path, OUROBOROS_MODEL=F2) if trigger == "settings" else
+            moved.append(saved_settings(monkeypatch, tmp_path, OUROBOROS_MODEL=F2) if trigger.endswith("settings") else
                          owner_model.request("t-ew", {"request_id": "press", "action": "set", "model": F2,
                                                       "use_local": False}))
+            return trigger.startswith("wake")
         return False
 
     monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", owner_moves_the_route)
-    llm, notes = _Routes(env.root, {PRIMARY: [_prepare_failure]}), []
+    first = _prepare_failure()
+    if trigger.startswith("wake"):
+        from dataclasses import replace
+        first.physical_attempt_capture = replace(first.physical_attempt_capture, state="reserved", attempt_id="held")
+    steps = []
+
+    def observe(episode, **kwargs):
+        steps.append((kwargs["model"], episode.redial_at is not None))
+        return transport_wait_step(episode, **kwargs)
+
+    monkeypatch.setattr(loop_mod, "_transport_wait_step", observe)
+    llm, notes = _Routes(env.root, {PRIMARY: [lambda: first, _prepare_failure]}), []
     text, _usage, registry = _run(tmp_path, llm, notes)
 
+    if trigger.startswith("wake"):
+        assert steps == [(PRIMARY, False), (F2, True)]
+        assert _usage["llm_call_refs"][0]["attempt_custody_state"] == "reserved"
     assert moved and text == f"answer from {F2}"
     assert llm.sent == [PRIMARY] * 3 + [F2]  # F1, the configured route, was never sent: no walk answered
     # The claimed trigger moved the primary, and the mind was told who moved it.
     assert registry._ctx.primary_route["model"] == F2
-    if trigger == "settings":
+    if trigger.endswith("settings"):
         assert registry._ctx.route_choice == route_choice.following("main")
         assert f"[ROUTE FACTS] Main changed in Settings: {PRIMARY} → {F2}." in llm.inputs[-1]
     else:
@@ -446,3 +510,300 @@ def test_stop_during_the_wait_names_the_silent_engine(control):
     action = "Stop" if control == "stop" else "Wrap up"
     assert text == (f"⚠️ The owner requested {action} while the local Claudexor engine was not answering. "
                     "The wait ended after 2.0 min; No new summary request was sent. Any files written so far are preserved.")
+
+
+@pytest.mark.parametrize("earlier", [False, True])
+@pytest.mark.parametrize("state", ["reserved", "dispatched", "settled"])
+def test_unsent_notice_counts_only_earlier_sends(env, tmp_path, monkeypatch, state, earlier):
+    from dataclasses import replace
+
+    primary = "claudexor::codex=gpt-6-astra"
+    saved_settings(monkeypatch, tmp_path, OUROBOROS_MODEL=primary, OUROBOROS_MODEL_FALLBACKS=F1, OPENAI_API_KEY="key")
+    error = _prepare_failure("model_request_invalid")
+    error.physical_attempt_capture = replace(error.physical_attempt_capture, state=state, model=primary)
+
+    def refuse():
+        error.ledger_attempt_ids = [error.physical_attempt_capture.attempt_id]
+        if earlier:
+            first = ua.record_received_attempt(ua.AttemptRequest(model=primary, provider="claudexor", drive_root=tmp_path),
+                                               {"prompt_tokens": 20}, cost_usd=.12)
+            error.ledger_attempt_ids.insert(0, first.attempt_id)
+        return error
+
+    llm = _Routes(env.root, {primary: [refuse, None]})
+    _, usage, _ = _run(tmp_path, llm, [])
+    assert llm.sent == [primary] and usage["_last_llm_failure"]["ledger_attempt_ids"] == error.ledger_attempt_ids
+    failure = usage["_last_llm_failure"]
+    assert failure["provider_not_dispatched"] and failure["attempt_custody_state"] == state
+    assert bool(failure.get("recovery_call_has_unreleased_attempt")) is earlier
+    notice = usage["terminal_provider_notice"]
+    assert ("already closed" if state == "settled" else "reservation is still open") in notice
+    assert ("earlier request" in notice) is earlier
+
+
+@pytest.mark.parametrize("state", ["dispatched", "unresolved"])
+def test_engine_non_delivery_is_not_a_send_but_keeps_earlier_sends(state):
+    from ouroboros.transport_custody import sent_in_round
+
+    last = {"round_id": "task:round:2", "attempt_custody_state": state, "provider_not_dispatched": True}
+    usage = {"execution_id": "task", "llm_call_refs": [last]}
+    assert not sent_in_round(usage, 2)
+    usage["llm_call_refs"].insert(0, {"round_id": last["round_id"], "attempt_custody_state": "settled"})
+    assert sent_in_round(usage, 2)
+    usage["llm_call_refs"].pop(0)
+    last["recovery_call_has_unreleased_attempt"] = True
+    assert sent_in_round(usage, 2)
+
+
+def test_accepted_fallback_with_a_hold_does_not_claim_it_ended_before_dispatch():
+    failure = {"attempt_not_released": True, "engine_accepted": True, "presend_guidance": "Reservation still open."}
+    words = loop_transport.fallback_last_attempt_words({"_last_llm_failure": failure}, F1)
+    assert "before dispatch" not in words and failure["presend_guidance"] in words
+
+
+@pytest.mark.parametrize("state", ["reserved", "dispatched", "unresolved"])
+@pytest.mark.parametrize("replacement", ["size", "cleared", "other"])
+def test_open_attempt_fences_the_round_after_failure_replacement(env, tmp_path, monkeypatch, state, replacement):
+    from ouroboros.loop_round_limits import _record_presend_fit_refusal
+
+    saved_settings(monkeypatch, tmp_path, OUROBOROS_MODEL=PRIMARY, OUROBOROS_MODEL_FALLBACKS=F1, OPENAI_API_KEY="key")
+    llm = _Routes(env.root, {})
+    call = loop_mod._call_round_model
+
+    def refuse(ctx):
+        if ctx.active_model != PRIMARY:
+            return call(ctx)
+        usage = ctx.accumulated_usage
+        _, rid = loop_llm_call._init_call_round_usage(usage, ctx.round_idx)
+        row = _daemon_row(model="claudexor::codex=first", round_id=rid, round=ctx.round_idx,
+                          failure_code="transport_unavailable", provider_not_dispatched=True,
+                          physical_attempt_id="old", attempt_custody_state=state)
+        usage.setdefault("llm_call_refs", []).append(row)
+        usage.update(_last_llm_error_kind="provider_error", _last_llm_failure=row)
+        if replacement == "size":
+            _record_presend_fit_refusal(ctx, {})
+        elif replacement == "cleared":
+            usage.pop("_last_llm_failure")
+        else:
+            usage["_last_llm_failure"] = {"model": PRIMARY, "failure_code": "provider_error"}
+        return None, 0., "nano"
+
+    if replacement != "size":
+        monkeypatch.setattr(loop_mod, "_fallback_chain_allowed", lambda *a, **kw: False)  # isolate forced recap
+    monkeypatch.setattr(loop_mod, "_call_round_model", refuse)
+    _run(tmp_path, llm, [])
+    assert not llm.sent
+
+
+@pytest.mark.parametrize("ending", ["round_limit", "wrap_up"])
+@pytest.mark.parametrize("same_time", [False, True])
+def test_forced_reply_binds_the_owners_switch_during_engine_wait(main_call, monkeypatch, busy_release, ending, same_time):
+    from ouroboros import llm_claudexor as transport, loop_routes
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
+    from ouroboros.transport_custody import engine_hold
+    from tests._native_model_testing import A, B, MODEL, SIBLING, _says, _scripted_round
+
+    ctx, gateway, waiter, *_ = main_call
+    root, task = ctx.drive_root, ctx.task_id
+    _, _, workers = _install_queue(root, monkeypatch)
+    workers.RUNNING[task] = {"attempt": 1, "lead": {"model": MODEL, "use_local": False, "basis": "main"},
+                             "task": {"id": task, "type": "task", "chat_id": 7, "root_task_id": task,
+                                      "drive_root": str(root), "metadata": {}}}
+    if ending == "round_limit":
+        monkeypatch.setattr(loop_mod, "_resolve_loop_max_rounds", lambda _: 0)
+    else:
+        early = loop_mod._maybe_early_finalize
+        monkeypatch.setattr(loop_mod, "_maybe_early_finalize", lambda limit, tools, controls, **kw:
+                            early(limit, tools, {"finalize_now": REASON_OWNER_REQUESTED_FINALIZATION}, **kw))
+
+    probes = []
+
+    def ensure(**kwargs):
+        probes.append(True)
+        tool = waiter.tool_context
+        if len(probes) == 1:
+            owner_model.request(task, {"request_id": "press", "action": "set", "model": SIBLING, "use_local": False})
+            if same_time:
+                stamp = owner_model.read_current(tool)["owner_model"]["receipts"]["press"]["decided_at"]
+                loop_routes.note_owner_choice(tool._accumulated_usage, SIBLING, False, ts=stamp)
+                tool._owner_model_applied_id = "earlier"
+            raise ClaudexorUnavailable("daemon_busy", "busy", status_code=503)
+        return gateway
+
+    monkeypatch.setattr(transport, "ensure_owned_gateway", ensure)
+    run = _scripted_round(main_call, monkeypatch, [], {A: [_says(A)], B: [_says(B)]})
+    assert run.models == [B] and run.text == B
+    assert waiter.tool_context._owner_model_applied_id == "press"
+    assert busy_release == [engine_hold(run.usage, 1)["physical_attempt_id"]]
+    assert len(gateway.creates) == 1
+
+
+@pytest.mark.parametrize("wake", ["owner_model", "route_moved"])
+def test_old_choice_cannot_move_a_held_forced_reply(env, tmp_path, monkeypatch, wake):
+    from dataclasses import replace
+    from ouroboros import loop_routes
+
+    primary = "claudexor::codex=gpt-6-astra"
+    saved_settings(monkeypatch, tmp_path, OUROBOROS_MODEL=primary, OPENAI_API_KEY="key")
+    monkeypatch.setattr(loop_mod, "_resolve_loop_max_rounds", lambda _: 0)
+
+    def interrupted():
+        tool = model_wait.current_model_wait().tool_context
+        loop_routes.note_owner_choice(tool._accumulated_usage, F1, False)
+        tool._owner_model_applied_id = "earlier"
+        if wake == "route_moved":
+            # An earlier interruption left the hold. A passive move itself must settle before rebind.
+            usage = tool._accumulated_usage
+            usage.setdefault("llm_call_refs", []).append(_daemon_row(
+                model=primary, round=1, round_id=f"{usage['execution_id']}:round:1",
+                physical_attempt_id="held", attempt_custody_state="reserved"))
+            monkeypatch.setattr(route_choice, "round_route", lambda *a, **kw: (F1, False))
+            return model_wait.ModelWaitInterrupted(wake)
+        monkeypatch.setattr(owner_model, "read_current", lambda _: {
+            "owner_model": {"request_id": "earlier", "action": "set"}, "metadata": {"model": F1}})
+        tool.active_model_override = F1
+        first = _prepare_failure()
+        first.physical_attempt_capture = replace(first.physical_attempt_capture, state="reserved")
+        return model_wait.ModelWaitInterrupted(wake, cause=first)
+
+    llm = _Routes(env.root, {primary: [interrupted]})
+    _, usage, registry = _run(tmp_path, llm, [])
+    assert registry._ctx.active_model == F1 and llm.sent == [primary]
+    assert "chosen_model" not in usage["llm_call_refs"][0]
+
+
+def _check_held_exit(text, usage, trace, reason, *, control=None):
+    from ouroboros.outcomes import derive_loop_outcome
+    from ouroboros.transport_custody import engine_hold
+
+    assert text == "Saved answer." and engine_hold(usage, 1)
+    assert "lost answer" not in (usage.get("terminal_host_notice") or "")
+    assert not usage.get("_pending_transport_outcome")
+    assert (usage["execution_status"], usage["reason_code"]) == ("failed", reason)
+    forced = trace["forced_finalization"]
+    assert forced["reason_code"] == reason
+    if control:
+        assert forced["control_reason"] == control
+    outcome = derive_loop_outcome(text, usage, trace)
+    assert outcome["reason_code"] == reason and outcome["final_text"] == text
+    execution = outcome["outcome_axes"]["execution"]
+    assert (execution["status"], execution["reason_code"]) == ("best_effort", reason)
+
+
+@pytest.mark.parametrize("state", ["dispatched", "unresolved"])
+def test_deadline_does_not_prepare_a_recap_over_an_unreleased_attempt(tmp_path, monkeypatch, state):
+    from dataclasses import replace
+    from ouroboros import loop_round_limits as limits
+    from tests.test_delivery_forced_finalization import _forced_test_context
+
+    error = _prepare_failure()
+    error.physical_attempt_capture = replace(error.physical_attempt_capture, state=state)
+    usage = {"execution_id": "e"}
+    loop_llm_call._record_llm_call_error(error, loop_llm_call._LlmErrorContext(
+        task_id="t", task_type="task", execution_id="e", round_id="e:round:1", llm_call_id="c",
+        round_idx=1, attempt=0, model=error.physical_attempt_capture.model, request_ref=None,
+        drive_logs=tmp_path, event_queue=None, accumulated_usage=usage))
+    loop, registry, ctx, trace = _forced_test_context(tmp_path, usage=usage)
+    ctx.round_idx = 1
+    loop._replace_delivery_candidate(registry, ctx, trace, "Saved answer.", control="replace")
+    monkeypatch.setattr(limits, "local_deadline_remaining", lambda *_: 1)
+    monkeypatch.setattr(limits.task_pacing, "effective_finalization_reserve_sec", lambda _: 10)
+    monkeypatch.setattr(loop, "_forced_final_answer", lambda *a, **kw: pytest.fail(kw["reason_code"]))
+    result = limits._maybe_deadline_local_finalize(ctx, registry)
+    assert result is not None
+    _check_held_exit(*result, "deadline_local")
+
+
+@pytest.mark.parametrize("settings", [False, True])
+def test_choice_is_for_the_current_hold_only(settings):
+    from ouroboros import loop_routes as routes
+
+    usage = {"execution_id": "e", "llm_call_refs": []}
+    row = _daemon_row(round=1, round_id="e:round:1", physical_attempt_id="a", attempt_custody_state="reserved")
+    source = routes.FOLLOWED_MOVES_KEY if settings else routes.OWNER_CHOICES_KEY
+
+    def refused(number):
+        return routes.send_refused(usage, F1, False, "main", None, number, lambda: False)
+
+    usage["llm_call_refs"].append(dict(row))
+    routes.note_owner_choice(usage, F1, False, kept=source)
+    assert not refused(1)
+    usage["llm_call_refs"].append(dict(row, round=2, round_id="e:round:2", physical_attempt_id="b"))
+    assert refused(2)
+    routes.note_owner_choice(usage, F1, False, kept=source)
+    assert not refused(2)
+
+
+def test_unsent_redial_matches_model_identity_across_account_bindings():
+    from ouroboros.loop_routes import send_refused
+
+    row = _daemon_row(model="claudexor@default::codex=exact-model", requested_profile="old",
+                      round=1, round_id="e:round:1", physical_attempt_id="a", attempt_custody_state="reserved")
+    usage = {"execution_id": "e", "llm_call_refs": [row]}
+    owner = SimpleNamespace(overrides={"main": {"model_account_override": "new"}})
+    assert not send_refused(usage, "claudexor::codex=exact-model", False, "main", owner, 1, lambda: False)
+
+
+@pytest.mark.parametrize(("stop", "reason"), [
+    ("execution", "deadline_local"), ("deadline", "finalization_grace"), ("absolute_ceiling", "finalization_grace"),
+    ("budget", "budget_exhausted"), ("soft_limit", "budget_exhausted"),
+])
+def test_automatic_finalizers_buy_no_summary_and_report_no_loss(env, tmp_path, monkeypatch, stop, reason):
+    from ouroboros import loop_budget, task_pacing
+
+    primary = "claudexor::codex=gpt-6-astra"
+    saved_settings(monkeypatch, tmp_path, OUROBOROS_MODEL=primary)
+    early = loop_mod._maybe_early_finalize
+    control = stop if reason == "finalization_grace" else None
+
+    def held(limit, tools, controls, **kwargs):
+        usage = limit.accumulated_usage
+        _, rid = loop_llm_call._init_call_round_usage(usage, limit.round_idx)
+        row = _daemon_row(model=primary, round=limit.round_idx, round_id=rid, physical_attempt_id="held",
+                          attempt_custody_state="unresolved", failure_code="transport_unavailable")
+        usage.setdefault("llm_call_refs", []).append(row)
+        loop_mod._replace_delivery_candidate(tools, limit, limit.llm_trace, "Saved answer.", control="replace")
+        if stop == "execution":
+            tools._ctx.task_metadata = {"execution_timeout_sec": 30}
+            tools._ctx.model_wait_context.task.update(tools._ctx.task_metadata)
+            left = model_wait.explicit_execution_window_remaining(tools._ctx)
+            assert 0 < left < task_pacing.effective_finalization_reserve_sec(tools._ctx)
+            assert limit.deadline_ts is None
+        elif control:
+            controls["finalize_now"] = control
+        elif stop == "budget":
+            return loop_mod._check_budget_limits(limit, 0.0)
+        else:
+            kwargs["cost_ceiling"] = task_pacing.CostCeiling(state=task_pacing.COST_CEILING_EXHAUSTED_SOFT_LAND)
+        return early(limit, tools, controls, **kwargs)
+
+    monkeypatch.setattr(loop_mod, "_maybe_early_finalize", held)
+    monkeypatch.setattr(loop_budget, "_next_round_pays", lambda _: True)
+    monkeypatch.setattr(loop_mod, "_prepare_forced_prompt", lambda *a: pytest.fail("prepared summary"))
+
+    def unexpected(**kwargs):
+        pytest.fail(f"unexpected request to {kwargs['model']} with {len(kwargs.get('tools') or [])} tools")
+
+    llm = _Routes(env.root, {})
+    llm.chat = unexpected
+    _check_held_exit(*_run(tmp_path, llm, [], with_trace=True), reason, control=control)
+
+
+@pytest.mark.parametrize("saved", ["", "Last visible progress."])
+def test_held_grace_without_a_selected_answer_keeps_the_supervisor_reason(tmp_path, monkeypatch, saved):
+    from ouroboros.outcomes import derive_loop_outcome
+    from tests.test_delivery_forced_finalization import _forced_test_context
+
+    row = _daemon_row(round=2, round_id="e:round:2", physical_attempt_id="held", attempt_custody_state="reserved")
+    loop, registry, limit, _ = _forced_test_context(tmp_path, usage={
+        "execution_id": "e", "llm_call_refs": [row], "execution_status": "infra_failed", "reason_code": "llm_api_error"})
+    if saved:
+        limit.messages.append({"role": "assistant", "content": saved})
+    monkeypatch.setattr(loop, "_forced_final_answer", lambda *a, **kw: pytest.fail("paid summary"))
+    result = loop._maybe_early_finalize(limit, registry, {"finalize_now": "absolute_ceiling"})
+    text, usage, trace = result
+    assert text == (saved or "⚠️ The task reached its maximum running time; finalization grace produced no answer.")
+    assert usage["execution_status"] == "failed" and usage["reason_code"] == "finalization_grace"
+    assert trace["forced_finalization"]["control_reason"] == "absolute_ceiling"
+    assert derive_loop_outcome(*result)["outcome_axes"]["execution"]["status"] == "failed"

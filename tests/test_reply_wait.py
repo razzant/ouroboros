@@ -476,7 +476,7 @@ def engine_lost(clock, monkeypatch):
         for step in ("retain", "admit_role", "bind_engine_identity"):
             monkeypatch.setattr(call, step, lambda *_args: None)
         monkeypatch.setattr(llm_claudexor, "ensure_owned_gateway", reach or started)
-        monkeypatch.setattr(llm_claudexor, "read_owned_gateway", Gateway)
+        monkeypatch.setattr(llm_claudexor, "read_owned_gateway", lambda *, timeout_sec=None: Gateway())
         task = {"id": "work", "origin_message_ref": QUESTION, "metadata": {"origin_message_ref": QUESTION}}
         scope = UsageScope(drive_root=clock.root, task_id="work", root_task_id="work", review_slot_id=seat)
         with usage_scope(scope), model_wait.task_model_wait_scope(
@@ -494,7 +494,15 @@ def engine_lost(clock, monkeypatch):
             if sent or silent is spans:
                 call.operation_id, call.invocation_id, call.task_id, call.root = "op", "attempt", "work", clock.root
                 call.create_attempted, call.gateway = True, Gateway()
-                assert call.receive()["message"]["content"] == "the same answer"
+                from tests._native_model_testing import round_attempts
+
+                if seat:  # This critic has its own timeout and never owns the chat's wait.
+                    with pytest.raises(llm_claudexor.ClaudexorModelError) as stopped:
+                        call.receive()
+                    assert stopped.value.same_operation_recoverable and clock.passed == call.timeout
+                else:
+                    with round_attempts(clock.root):
+                        assert call.receive()["message"]["content"] == "the same answer"
             else:
                 with pytest.raises(llm_claudexor.ClaudexorModelNotDispatched):
                     call.open(SimpleNamespace(attempt_id="attempt", drive_root=clock.root))

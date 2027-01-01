@@ -777,31 +777,29 @@ def capability_notice(problem: dict) -> tuple[str, str] | None:
 
 
 class CapabilityRetry:
-    """One engine-granted differential operation, inside the existing send loop.
-
-    The engine's grant counts whatever the refusal's code; the host adds only its own
-    custody facts. The already-stamped clock goes again too, unlike in a redo, and no
-    rotation, processing or native repair stacks on this operation.
-    """
+    """One retry on the engine's grant and host custody facts, whatever the refusal code.
+    Keep the original clock. No rotation, processing or native repair can follow."""
 
     def __init__(self) -> None:
         self.original = None
         self.attempts: list[str] = []
 
     def refused(self, invocation: Any, error: Any) -> dict | None:
-        """The correlated payload when the engine granted the retry, else None.
-
-        A refusal that ends the call is offered to the owner notice, which speaks
-        only when the typed facts say no account can serve the model. An invalid
-        correlation re-raises the original refusal, unannounced.
-        """
+        """Return the granted payload or None. An invalid correlation keeps the first refusal
+        unless the second operation still holds a reservation. Neither gets a new notice."""
         capture = getattr(error, "physical_attempt_capture", None)
         attempt_id = getattr(capture, "attempt_id", "")
         if attempt_id:
             self.attempts.append(attempt_id)
         if self.original is not None and error.code == "model_retry_invalid":
-            self.original.ledger_attempt_ids = list(dict.fromkeys(self.attempts))
-            raise self.original from None
+            from ouroboros.transport_custody import unreleased_engine_attempt
+
+            refused = self.original
+            if unreleased_engine_attempt(error):
+                error.original_refusal = self.original
+                refused = error
+            refused.ledger_attempt_ids = list(dict.fromkeys(self.attempts))
+            raise refused from None
         context = (getattr(error, "problem", None) or {}).get("context") or {}
         payload = invocation.payload
         if (self.original is None and context.get("retryOnOtherAccount") is True

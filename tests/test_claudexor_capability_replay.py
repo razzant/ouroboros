@@ -144,6 +144,47 @@ def test_real_wire_transport(replay, monkeypatch, name):
         assert context["nextStep"] in rows[0]["text"] and context["retryOnOtherAccount"] is False
 
 
+@pytest.mark.parametrize("release", [False, True])
+def test_invalid_retry_fallback_follows_the_second_reservation(replay, monkeypatch, release):
+    from ouroboros.transport_custody import engine_hold
+    from tests._shared import saved_settings
+    from tests.test_claudexor_capability_engine import MODEL
+    from tests.test_claudexor_engine_wait_first import F1, _Routes, _run
+
+    f = replay("retry_invalid")
+    saved_settings(monkeypatch, f.root, OUROBOROS_MODEL=MODEL, OUROBOROS_MODEL_FALLBACKS=F1,
+                   OPENAI_API_KEY="key", OUROBOROS_TASK_REVIEW_MODE="off")
+    monkeypatch.setattr("ouroboros.loop._rebind_context_fit_plan", lambda plan, *a, **kw: (plan, "max"))
+    ordinary_release = ua.release_pre_dispatch_attempt
+
+    def try_release(reservation, exc, **kwargs):
+        if not release and exc.code == "model_retry_invalid":
+            return ""
+        return ordinary_release(reservation, exc, **kwargs)
+
+    monkeypatch.setattr(ua, "release_pre_dispatch_attempt", try_release)
+    # The recording checks the exact "hello" bytes. Give that transport error to the real
+    # fallback loop, whose own prompt includes a clock and the current tool list.
+    with pytest.raises(transport.ClaudexorModelError) as refusal:
+        call(f)
+    client = _Routes(f.root, {MODEL: [lambda: refusal.value]})
+    text, usage, _ = _run(f.root, client, [])
+    first, second = f.ids
+    assert client.sent == ([MODEL, F1] if release else [MODEL])
+    row = usage["llm_call_refs"][0]
+    assert row["ledger_attempt_ids"] == [first, second]
+    original = f.uploads[1]["retryOfOperationId"]
+    if release:
+        assert not engine_hold(usage, 1) and text == f"answer from {F1}"
+        assert row["operation_id"] == original and row["provider_code"] == "model_capability_refused"
+    else:
+        assert row == engine_hold(usage, 1) and row["physical_attempt_id"] == second
+        assert row["operation_id"] == next(json.loads(r["body_utf8"])["id"] for r in f.records
+                                           if '"model_retry_invalid"' in r["body_utf8"])
+        assert row["provider_code"] == "model_retry_invalid"
+        assert row["original_refusal"] == {"operation_id": original, "code": "model_capability_refused"}
+
+
 @pytest.mark.parametrize("fits", [True, False], ids=["fits", "refused_at_dispatch"])
 def test_an_ordinary_round_send_keeps_the_grant(replay, fits):
     """The round's own send seam: its bound check stays bound for the whole chat and

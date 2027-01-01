@@ -17,12 +17,14 @@ from ouroboros.gateways.claudexor_metadata import ACCOUNT_CREDITS_DETAIL
 from ouroboros.llm_claudexor import ClaudexorModelError, ClaudexorModelNotDispatched
 from ouroboros.loop_transport import new_generation_after_unknown
 from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+from ouroboros.model_wait import ModelWaitInterrupted
 from ouroboros.observability import call_manifest_path, read_call_payload
 from ouroboros.review_substrate import ReviewRequest, ReviewSlot, continuation_payer_scope, run_review_request
 from ouroboros.review_thread_continuity import thread_turn_request
 from ouroboros.task_results import write_task_result
 from tests._native_model_testing import MODEL, REF, ROUTE, ROUTE_B, _loop_tools, _reply, _run_denial_loop
 from tests._native_model_testing import live_wait as live_wait
+from tests._native_model_testing import tracked_round as tracked_round
 from tests._native_model_testing import main_call as main_call
 from tests._native_model_testing import setup as setup
 from tests._usage_store_testing import attempt_rows_in_start_order
@@ -177,7 +179,8 @@ def wire(monkeypatch, request):
     """Exercise HTTP status parsing and serialization without a socket or provider."""
     def attach(root, gateway, *, paid=True):
         state = SimpleNamespace(status=200, code="", lose=True, paths=[], identity=None,
-                                timeout_count=0, stop_after_lookup=False, stopped=False, lookup_timeouts=[])
+                                timeout_count=0, stop_after_lookup=False, stopped=False, lookup_timeouts=[],
+                                create_fault=None, lookup_faults=[], catalog=None)
         gateway.operation_catalog = [*OPERATIONS, {"method": "POST", "path": CREATE, "parameters": [
             {"name": flag, "location": "query", "enum": ["true"]} for flag in FLAGS]},
             {"id": "post:model-operations.lookup", "method": "POST", "path": LOOKUP}]
@@ -187,29 +190,45 @@ def wire(monkeypatch, request):
 
         def reply(req):
             path = req.url.path
+            if path == "/v2/operations":
+                return state.catalog(req)
             state.paths.append(path)
             assert req.headers["X-Claudexor-Account-Credits"] == "1"
             if path in (CREATE, LOOKUP):
                 body, key = json.loads(req.content), req.headers["Idempotency-Key"]
                 assert req.method == "POST" and dict(req.url.params) == dict.fromkeys(FLAGS, "true")
                 if path == CREATE:
+                    if state.identity is not None and state.create_fault:
+                        assert (req.content, key) == state.identity
+                        return httpx.Response(202, json=append_create(REF, idempotency_key=key))
                     assert state.identity is None, "Creating again is never a lookup"
                     state.identity = (req.content, key)
                     kept = _manifest(root, key)  # exact metadata must exist before the HTTP handoff
                     assert kept["invocation_id"] == key and body["request"] == kept["request_ref"] == REF
                     assert body.get("creditApproval") == kept.get("creditApproval")
                     assert kept["capture_failure_evidence"] is kept["capture_effort_evidence"] is True
+                    if state.create_fault == "connect":
+                        raise httpx.ConnectTimeout("No socket", request=req)
+                    if state.create_fault == "not_received":
+                        raise httpx.ReadError("Connection lost before acceptance", request=req)
                     detail = append_create(REF, idempotency_key=key)
+                    if state.create_fault == "busy":
+                        return httpx.Response(503, json={"code": "daemon_busy", "message": "RPC timed out"})
                     if state.lose:
                         raise httpx.ReadTimeout("Create reply lost after acceptance", request=req)
                 else:
                     assert (req.content, key) == state.identity
                     state.lookup_timeouts.append(req.extensions["timeout"]["read"])
+                    if state.lookup_faults:
+                        status, code = state.lookup_faults.pop(0)
+                        return httpx.Response(status, json={"code": code, "message": "Receipt pending"})
                     if state.timeout_count:
                         state.timeout_count -= 1
                         raise httpx.ReadTimeout("No answer from lookup", request=req)
                     if state.status != 200:
                         return httpx.Response(state.status, json={"code": state.code, "message": "Lookup did not bind"})
+                    if key not in gateway.accepted_operations:
+                        pytest.fail("Kept looking up a request the engine never received")
                     state.stopped = state.stop_after_lookup
                     detail = gateway.detail(gateway.accepted_operations[key])
             else:
@@ -222,6 +241,8 @@ def wire(monkeypatch, request):
 
         engine = object.__new__(ClaudexorGateway)
         engine._client = httpx.Client(base_url="http://engine.invalid", transport=httpx.MockTransport(reply), trust_env=False)
+        engine._endpoint = None
+        state.operations = engine.operations
         request.addfinalizer(engine.close)
         send = httpx.Client.send
 
@@ -894,9 +915,11 @@ def test_raw_fallback_waits_for_actual_reference_route_refusal(main_call, grants
 
 
 @pytest.mark.parametrize("replacement_granted", [False, True], ids=["no-grant", "separate-grant"])
-def test_kept_quota_retry_cannot_move_a_credit_grant_to_the_replacement_account(main_call, grants, monkeypatch, replacement_granted):
-    """Settings move while a spare waits for its quota: the waiting call is not asked again, the round starts again on the
-    new route, and what goes to the new login carries that login's own approval or none, never the old payer's."""
+@pytest.mark.parametrize("replace_model", [False, True], ids=["same-model", "changed-model"])
+def test_kept_quota_retry_cannot_move_a_credit_grant_to_the_replacement_account(
+        main_call, grants, monkeypatch, replacement_granted, replace_model):
+    """Editing Settings on the quota card restarts the round without retrying the waiting call.
+    The replacement login needs its own approval even when the model stays the same."""
     from ouroboros import route_choice
     from tests._native_model_testing import A, B, C, SIBLING, THIRD, _BAD, _QUOTA, _edit_settings, _says, _scripted_round
 
@@ -915,24 +938,33 @@ def test_kept_quota_retry_cannot_move_a_credit_grant_to_the_replacement_account(
             assert _manifest(ctx.drive_root, original)["creditApproval"]["revisions"] == ["old-revision"]
             edited.append(original)
             _edit_settings(monkeypatch)
+            if not replace_model:
+                monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", f"{SIBLING},{THIRD}")
             if replacement_granted:
                 grants[0]["accounts"].append(new)
         return passive
 
     monkeypatch.setattr(route_choice, "wait_watch_change", change_during_card)
     run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD],
-                          {A: [_BAD], B: [_QUOTA, _says("Spare answered")], C: [_BAD]})
-    assert run.cards == 1 and edited
+                          {A: [_BAD], B: [_QUOTA, _says("Spare answered")], C: [_BAD, _says("Spare answered")]})
+    assert run.cards == 1 and edited and run.text == "Spare answered"
     by_key = {key: payload for payload, key in gateway.uploads}
-    sent = [(key, by_key[key]["model"], by_key[key]["account"]["profileId"], options.get("credit_approval"))
-            for key, options in zip(gateway.creates, gateway.capture_requests)]
-    assert all(approval == _manifest(ctx.drive_root, key).get("creditApproval") for key, _model, _account, approval in sent)
-    assert [key for key, model, _account, _approval in sent if model == B] == edited
-    approvals = {account: approval for _key, _model, account, approval in sent}
-    assert approvals.pop("account-b") == {"client": CLIENT, "revisions": ["old-revision"]}
+    sent = []
+    for key, options in zip(gateway.creates, gateway.capture_requests, strict=True):
+        payload = by_key[key]
+        approval = options.get("credit_approval")
+        assert approval == _manifest(ctx.drive_root, key).get("creditApproval")
+        sent.append((payload["model"], payload["account"], approval))
     expected = {"client": CLIENT, "revisions": ["new-revision"]} if replacement_granted else None
-    assert "account-e" in approvals and approvals.pop("account-e") == expected
-    assert not any(approvals.values())
+    assert sent == [
+        (A, {"mode": "pin", "profileId": "account-a"}, None),
+        (B, {"mode": "pin", "profileId": "account-b"}, {"client": CLIENT, "revisions": ["old-revision"]}),
+        (C, {"mode": "pin", "profileId": "account-c"}, None),
+        (A, {"mode": "pin", "profileId": "account-a"}, None),
+        (C if replace_model else B, {"mode": "pin", "profileId": "account-e"}, expected),
+    ]
+    _, old_key, _, _, new_key = gateway.creates
+    assert [old_key] == edited and old_key != new_key
 
 
 @pytest.mark.parametrize("pending", [True, False], ids=["cancel-a-live-operation", "keep-a-terminal-receipt"])
@@ -943,7 +975,7 @@ def test_stop_during_lookup_preserves_the_operation_and_its_evidence(setup, gran
     with pytest.raises(ClaudexorModelError) as caught:
         client.chat(ASK, MODEL, model_poll_control=lambda: "cancelled" if control.stopped else None)
     assert caught.value.control_reason == "cancelled" and caught.value.operation_id == "op-0"
-    assert gateway.cancels == [("op-0", "host_cancelled")] and not gateway.acks
+    assert gateway.cancels == ([("op-0", "host_cancelled")] if pending else []) and not gateway.acks
     assert control.paths == [CREATE, LOOKUP]
     [row] = attempt_rows_in_start_order(root)
     assert row["state"] == ("unresolved" if pending else "settled") and row["credit_admissions"] == [ADMISSION]
@@ -951,6 +983,245 @@ def test_stop_during_lookup_preserves_the_operation_and_its_evidence(setup, gran
         assert caught.value.model_result["message"]["content"] == "Retained answer"
         kept, _, _ = read_call_payload(root, task_id="task-one", call_id=f"{row['attempt_id']}_model_response")
         assert kept["operation_id"] == "op-0" and kept["dispatch_state"] == "response_received"
+
+
+@pytest.mark.parametrize("store", ["original", ""])
+def test_lost_create_on_an_engine_without_lookup_rejoins_by_the_same_post(setup, wire, store):
+    root, gateway, client = setup
+    control = wire(root, gateway, paid=False)
+    control.create_fault = "read_timeout"  # lose the reply after acceptance
+    gateway.operation_catalog = gateway.operation_catalog[len(OPERATIONS):-1]  # pre-6.8 create, no lookup
+    gateway.store_identity = store  # pre-4.4 can only reuse the original gateway
+    answer, _ = client.chat(ASK, MODEL)
+    body, key = control.identity  # wire checks the exact bytes, query and key of both POSTs
+    assert answer["content"] == "Retained answer" and "creditApproval" not in json.loads(body)
+    assert control.paths == [CREATE, CREATE] and gateway.creates == [key, key]
+    assert gateway.accepted_operations == {key: 0} and len(gateway.uploads) == 1
+    [row] = attempt_rows_in_start_order(root)
+    assert (row["attempt_id"], row["state"]) == (key, "settled")
+
+
+@pytest.mark.parametrize("approved", [True, False])
+def test_lookup_that_cannot_match_the_frozen_limits_never_drops_them(setup, grants, monkeypatch, approved):
+    root, gateway, client = setup
+    parameter = {"name": "includeModelLimits", "location": "query", "enum": ["true"]}
+    gateway.operation_catalog = [*(OPERATIONS if approved else []),
+                                 {"method": "POST", "path": CREATE, "parameters": [parameter]},
+                                 {"method": "POST", "path": LOOKUP, "parameters": [parameter]}]
+    gateway.lose_create = True
+    monkeypatch.setattr(dispatch, "paid_dispatch_allowed", lambda _ctx=None: True)
+    read = gateway.operations
+
+    def catalog(**kw):
+        rows = read(**kw)
+        if gateway.creates:
+            rows[-1].pop("parameters")
+        return rows
+
+    monkeypatch.setattr(gateway, "operations", catalog)
+    if approved:
+        with pytest.raises(ClaudexorModelError) as caught:
+            client.chat(ASK, MODEL)
+        assert caught.value.new_generation_forbidden
+        assert gateway.capture_requests == [{"credit_approval": APPROVAL, "include_model_limits": True}]
+    else:
+        client.chat(ASK, MODEL)
+        assert gateway.capture_requests == [{"include_model_limits": True}] * 2
+    assert len(gateway.accepted_operations) == len(attempt_rows_in_start_order(root)) == 1
+    assert not gateway.lookups
+
+
+@pytest.mark.parametrize("fault", ["disconnect", "timeout", "busy", "empty", "missing", "bad_row"])
+def test_unread_catalog_after_create_is_read_again_before_lookup(setup, wire, monkeypatch, fault):
+    root, gateway, client = setup
+    control = wire(root, gateway, paid=False)
+    catalog = gateway.operation_catalog[len(OPERATIONS):]
+    reads = []
+
+    def serve(req):
+        assert req.url.path == "/v2/operations"
+        reads.append(list(control.paths))
+        if len(reads) == 2:  # no catalog cached on the replacement gateway
+            if fault == "disconnect":
+                raise httpx.ReadError("disconnected", request=req)
+            if fault == "timeout":
+                raise httpx.ReadTimeout("timeout", request=req)
+            if fault == "busy":
+                return httpx.Response(503, json={"code": "daemon_busy"})
+            if fault == "missing":
+                return httpx.Response(200, json={})
+            return httpx.Response(200, json={"operations": [None] if fault == "bad_row" else []})
+        return httpx.Response(200, json={"operations": catalog})
+
+    control.catalog = serve
+    monkeypatch.setattr(gateway, "operations", control.operations)
+    answer, _ = client.chat(ASK, MODEL, timeout=1)
+    assert answer["content"] == "Retained answer"
+    assert reads == [[], [CREATE], [CREATE]] and control.paths == [CREATE, LOOKUP]
+    assert len(gateway.creates) == 1
+
+
+@pytest.mark.parametrize("source", ["lookup", "catalog"])
+def test_unrelated_lookup_404_ends_a_live_call_unknown(main_call, wire, monkeypatch, source):
+    ctx, gateway, *_ = main_call
+    control = wire(ctx.drive_root, gateway, paid=False)
+    gateway.operation_catalog = gateway.operation_catalog[len(OPERATIONS):]
+    monkeypatch.setattr(transport.config, "NETWORK_WAIT_BACKOFF_START_SEC", 0.001)
+    if source == "lookup":
+        control.lookup_faults = [(404, "http_404")]  # another read would spuriously succeed
+    else:
+        read = gateway.operations
+
+        def once(**kw):
+            if gateway.catalog_reads == 1:
+                gateway.catalog_reads += 1
+                raise ClaudexorUnavailable("model_operation_not_found", "wrong endpoint", status_code=404)
+            return read(**kw)
+
+        monkeypatch.setattr(gateway, "operations", once)
+    with pytest.raises(ClaudexorModelError) as caught:
+        ctx.llm.chat(ASK, MODEL)
+    assert caught.value.code == "model_outcome_unknown" and caught.value.new_generation_forbidden
+    assert control.paths == ([CREATE, LOOKUP] if source == "lookup" else [CREATE])
+    assert attempt_rows_in_start_order(ctx.drive_root)[0]["state"] == "unresolved"
+
+
+@pytest.mark.parametrize("reason", ["owner_stop", "owner_pause", "deadline", None])
+def test_live_misses_outlast_the_socket_timeout_and_keep_the_wait_clock(tracked_round, monkeypatch, reason):
+    ctx, gateway, *_ = tracked_round
+    clock, silence, creates, probes = [0.0], [], [], []
+    monkeypatch.setattr(transport.config, "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC", 0.25)
+    monkeypatch.setattr(transport.config, "NETWORK_WAIT_BACKOFF_START_SEC", 1)
+    monkeypatch.setattr(transport, "time", SimpleNamespace(monotonic=lambda: clock[0],
+                        sleep=lambda delay: clock.__setitem__(0, clock[0] + delay)))
+    monkeypatch.setattr("ouroboros.reply_wait.engine_wait", lambda seconds, **kw: silence.append(seconds))
+    send = gateway.create_model_operation
+
+    def lose(ref, **kw):
+        creates.append((ref, kw))
+        if not reason and len(creates) == 4:
+            return send(ref, **kw)
+        assert len(creates) <= 10
+        raise ClaudexorUnavailable("daemon_unreachable", "lost reply")
+
+    def lookup(*args, **kw):
+        probes.append(len(creates))
+        if len(probes) == 3:
+            clock[0] += 0.5
+            raise ClaudexorUnavailable("daemon_unreachable", "silent")
+        raise ClaudexorUnavailable("model_operation_not_found", "not accepted", status_code=404)
+
+    monkeypatch.setattr(gateway, "create_model_operation", lose)
+    monkeypatch.setattr(gateway, "lookup_model_operation", lookup)
+    if reason:
+        with pytest.raises(ModelWaitInterrupted) as caught:
+            ctx.llm.chat(ASK, MODEL, timeout=0.2, model_poll_control=lambda: reason if clock[0] >= 4 else None)
+        assert caught.value.control_reason == reason
+        assert clock[0] == 4 and len(creates) == 3
+        assert [value for value in silence if value is not None] == [0, 1, 3.5]  # neither miss ended the chat's wait
+    else:
+        answer, _ = ctx.llm.chat(ASK, MODEL, timeout=0.2)
+        assert answer["content"] == "Ответ 🐍"
+        assert len(creates) == 4
+    assert all(call == creates[0] for call in creates)
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_key_recovery_keeps_the_callers_gateway_signature(setup, remote):
+    from ouroboros.observability import persist_call
+
+    root, gateway, _ = setup
+    ref = {"kind": "remote", "connection": "other"} if remote else {}
+    persist_call(root, task_id="task-one", call_id="one_model_request", call_type="llm_claudexor_request",
+                 payload={}, keep_raw=True, manifest={"invocation_id": "one", "request_ref": REF,
+                 "capture_failure_evidence": False, "capture_effort_evidence": False, "engine_ref": ref})
+    gateway.accepted_operations["one"] = 0
+    gateway.pending = True
+
+    def bound(request):
+        assert request["engine_ref"] == ref
+        return gateway
+
+    row = {"task_id": "task-one", "attempt_id": "one"}
+    assert transport.recover_model_attempt(root, row, gateway_factory=bound if remote else lambda: gateway) is None
+    assert gateway.lookups == ["one"] and gateway.closed == int(remote)
+    assert not gateway.creates
+
+
+@pytest.mark.parametrize("create_fault", ["not_received", "read_timeout", "busy"])
+def test_uncertain_create_reposts_only_after_an_exact_lookup_miss(main_call, wire, monkeypatch, create_fault):
+    ctx, gateway, owner, events, _, _ = main_call
+    control = wire(ctx.drive_root, gateway, paid=False)
+    gateway.operation_catalog = gateway.operation_catalog[len(OPERATIONS):]  # no account credits
+    control.create_fault = create_fault
+    control.lookup_faults = [(503, "daemon_busy"), (503, "daemon_unavailable"), (404, "model_operation_not_found")]
+    monkeypatch.setattr(transport.config, "NETWORK_WAIT_BACKOFF_START_SEC", 0.001)
+    monkeypatch.setattr(ctx.llm, "_get_remote_client", lambda *_: pytest.fail("Paid API fallback"))
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture")
+    for key, value in {"OUROBOROS_MODEL": MODEL, "OUROBOROS_MODEL_FALLBACKS": "openai/gpt-4o",
+                       "OUROBOROS_CONTEXT_MODE": "max", "OUROBOROS_TASK_REVIEW_MODE": "off",
+                       "OUROBOROS_SAFETY_MODE": "off", "MCP_ENABLED": "false", "OUROBOROS_MAX_ROUNDS": "4"}.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.delenv("USE_LOCAL_MAIN", raising=False)
+    monkeypatch.delenv("USE_LOCAL_FALLBACK", raising=False)
+    tools = _loop_tools(ctx, owner)
+    tools._ctx.is_direct_chat = True
+    tools._ctx.model_wait_context = owner
+    owner.worker_slot_held = False
+    answer, _, _ = _run_denial_loop(ctx, tools, events)
+    assert answer == "Retained answer"
+    body, key = control.identity
+    assert "creditApproval" not in json.loads(body)
+    assert control.paths == [CREATE, LOOKUP, LOOKUP, LOOKUP, CREATE]
+    assert gateway.creates == [key] * (1 if create_fault == "not_received" else 2)
+    assert list(gateway.accepted_operations) == [key] and len(gateway.uploads) == 1
+    [row] = attempt_rows_in_start_order(ctx.drive_root)
+    assert (row["attempt_id"], row["state"]) == (key, "settled")
+
+
+def test_approved_create_ends_unknown_on_the_first_lookup_miss(setup, grants, wire):
+    root, gateway, client = setup
+    control = wire(root, gateway)
+    control.lookup_faults = [(404, "model_operation_not_found")]
+    with pytest.raises(ClaudexorModelError) as missed:
+        client.chat(ASK, MODEL)
+    assert missed.value.new_generation_forbidden and missed.value.problem["code"] == "model_operation_not_found"
+    assert control.paths == [CREATE, LOOKUP] and attempt_rows_in_start_order(root)[0]["state"] == "unresolved"
+
+
+def test_approved_first_connection_failure_releases_without_lookup(setup, grants, wire):
+    root, gateway, client = setup
+    control = wire(root, gateway)
+    control.create_fault = "connect"
+    control.lookup_faults = [(404, "model_operation_not_found")]
+    with pytest.raises(ClaudexorModelNotDispatched):
+        client.chat(ASK, MODEL)
+    assert control.paths == [CREATE] and json.loads(control.identity[0])["creditApproval"] == APPROVAL
+    assert not gateway.accepted_operations and attempt_rows_in_start_order(root)[0]["state"] == "released"
+
+
+@pytest.mark.parametrize("state", ["released", "unresolved", "dispatched"])
+def test_model_create_connect_timeout_proves_non_delivery(setup, wire, monkeypatch, state):
+    from ouroboros.loop_llm_call import classify_llm_exception
+
+    transition = ua._transition
+
+    def write(reservation, next_state, **kwargs):
+        if next_state == "released" and state != "released" or next_state == "unresolved" and state == "dispatched":
+            raise OSError("ledger write failed")
+        return transition(reservation, next_state, **kwargs)
+
+    monkeypatch.setattr(ua, "_transition", write)
+    root, gateway, client = setup
+    control = wire(root, gateway, paid=False)
+    gateway.operation_catalog = gateway.operation_catalog[len(OPERATIONS):]
+    control.create_fault = "connect"
+    with pytest.raises(ClaudexorModelNotDispatched) as refused:
+        client.chat(ASK, MODEL, timeout=0.2)
+    assert refused.value.code == "daemon_unreachable" and control.paths == [CREATE]
+    assert not gateway.accepted_operations and attempt_rows_in_start_order(root)[0]["state"] == state
+    classified = classify_llm_exception(refused.value, repr(refused.value))
+    assert (classified.kind, classified.retry_same_request) == ("transport_unavailable", True)
 
 
 def test_lookup_control_timeout_rejoins_without_fallback_or_web(main_call, grants, wire, monkeypatch):
@@ -985,7 +1256,7 @@ def test_lookup_control_timeout_rejoins_without_fallback_or_web(main_call, grant
     assert "same_model_operation_pending" in journal and "same_model_operation_rejoined" in journal
 
 
-@pytest.mark.parametrize("paid", [True, False], ids=["credit", "included"])
+@pytest.mark.parametrize("paid", [True, False, None], ids=["credit", "included", "no-grant"])
 def test_terminal_recovery_reads_the_saved_identity_then_rejoins_by_id(setup, grants, wire, monkeypatch, paid):
     from ouroboros import usage_store
     from ouroboros.terminal_cost_reconciliation import reconcile_abandoned_usage
@@ -993,9 +1264,14 @@ def test_terminal_recovery_reads_the_saved_identity_then_rejoins_by_id(setup, gr
 
     root, gateway, client = setup
     control = wire(root, gateway, paid=paid)
+    if paid is None:
+        gateway.operation_catalog = gateway.operation_catalog[len(OPERATIONS):]
+        control.create_fault = "read_timeout"
+        control.lookup_faults = [(401, "auth_required")]  # leave a key without an id for the next process
     control.status, control.code = 404, "model_operation_not_found"
-    with pytest.raises(ClaudexorModelError, match="model_outcome_unknown"):
+    with pytest.raises(ClaudexorModelError, match="model_outcome_unknown") as raised:
         client.chat(ASK, MODEL)
+    assert raised.value.new_generation_forbidden
     [first] = attempt_rows_in_start_order(root)
     key = first["attempt_id"]
     assert not _manifest(root, key).get("operation_id")

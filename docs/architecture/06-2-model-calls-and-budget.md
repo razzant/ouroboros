@@ -42,15 +42,15 @@ Code: `usage_ledger.py` (rules of a row), `usage_accounting.py` (reserve and set
 
 ### Caller-owned subscription model calls
 
-**My request, my subscription, the engine only carries it.** A model named `claudexor::<source>=<model>` is one model call, carried by the engine as an operation, not an agent run. I write the whole request, and the engine adds no prompt and no tools. `claudexor@<engine>::<source>=<model>` names a server engine, and such a choice is never moved to another. Codex can answer so and, once my human has switched it on (on this computer `OUROBOROS_CLAUDE_MODEL_SOURCE`, after Restart Claudexor), Claude Code. The host copies no sign-in; it names only the account profile.
+**My subscription.** `claudexor::<source>=<model>` sends one model operation. Agent runs are separate. I write the whole request. The engine adds no prompt or tools and uses the named profile without copying its sign-in. `claudexor@<engine>::<source>=<model>` stays on that server. Codex can answer, and Claude Code once my human enables it (here `OUROBOROS_CLAUDE_MODEL_SOURCE` and Restart Claudexor).
 
-**An operation is created once and generates once.** After a lost reply the host rejoins the operation or says that the outcome is unknown. Of all refusals to create one only `model_request_invalid` proves that no operation exists. Only my loop may later start a new attempt, and not while an accepted operation can still be read or the outcome of a create with credits is unknown. After a restart the host reads the kept answer or the operation, and creates nothing.
+**One operation per key.** A connection never made or `model_request_invalid` proves no acceptance only on first create. An id proves acceptance. After silence or `daemon_busy`, look up the key. With `creditApproval` only lookup is allowed. Otherwise the live call can repeat the same create on the same store after `404 model_operation_not_found` or a catalog listing routes without lookup. The queue joins races by key. Only my loop can authorize a new generation after resolving the previous attempt (§6.12).
 
 **A refusal of content** is final for this round: no send of the round asks the same model again, on any account, and no last answer is bought on that route. A new round or my human's later choice may ask it again.
 
 **What it costs.** The price stays unknown unless the engine states a charge or its own estimate, and only an exact charge is final.
 
-**Paying with account credits.** Credits pay for a task's text call to Codex on this computer only if my human has switched on a grant for the account (on Auto, any account with a grant can pay) and the money check allows it. The approval is saved beside the request and serves one send on one route. By contract the engine checks the consent again, uses the included quota first and never turns to an API key; nothing is bought or reset. The request is withheld if the approval cannot be saved, the check no longer allows credits or I now wait on my primary and the call is for its role; a Stop counts before all this. The call may then go once more without credits, or the round ends (`host_dispatch_withheld`). If the reply to such a create is lost, the operation is only looked up and never created again, because a second one could be paid twice.
+**Paying with account credits.** Only task text calls to Codex here can spend credits, on an account my human allowed (Auto may use any such account), after the money check. The host saves approval for one send on one route. The engine rechecks consent and uses included quota first. It never buys credits, resets quota or switches to a key. Stop wins. If saving fails, payment is no longer allowed or the role now waits for its primary, withhold the request. Try once without credits or end the round (`host_dispatch_withheld`).
 
 Code: `llm_claudexor.py`, `gateways/claudexor.py`, `claudexor_credit_dispatch.py`, `claudexor_model_recovery.py`, `claudexor_model_source.py` (Claude Code), `effort_evidence.py`, `llm_substitution.py` (the notice of a refused route), `tools/arg_feedback.py`.
 
@@ -114,9 +114,11 @@ Code: `route_rules.py` (the rules and the decision), `routing_policy.py` (what i
 
 ### Budget tracking
 
-**Attempts** go from `reserved` to `dispatched` just before sending, then `settled` or `unresolved`. Unsent ones become `released` at no charge; after dispatch this requires proof of no send, which a provider refusal cannot give. An unresolved attempt accepts one late receipt. Accounting never resends it. If the loop starts another, both may be billed. Pre-send waits keep the attempt and deadline. The card names each cause, e.g. `launch.lock`.
+**Attempts** go from `reserved` to `dispatched` just before sending, then `settled` or `unresolved`. Only proof of no send permits release at no charge. A provider refusal cannot supply it. An unresolved attempt accepts one late receipt. Accounting never resends. A new loop attempt may cost extra. Pre-send waits keep the attempt and deadline. The card names each cause, e.g. `launch.lock`.
 
 **What a card says about cost.** An amount without a priced row is unknown and never shown as $0. If some calls have no price, the known sum, with open reservations, is shown as tracked and the total as unknown. The cost of a tree stays open while a delegated run is live or its receipt may still come, and while the work after a root's answer goes on. A run closed without a receipt leaves the total unknown for good. A run on another Ouroboros is left out: that one pays for it.
+
+**Late replies.** On recorded expiry or unconfirmed Stop, check even system calls and reviews. Transport timeout or confirmed cancel can leave them unresolved. Read local receipts, then the original store by id or key. Only an id permits reconnect or cancellation there. Skip busy engines. Try up to eight keys per pass. A lost release can leave cost unknown. Chat stays closed.
 
 Code: `usage_accounting.py` (attempts), `_usage_wait.py`, `live_usage.py` (live calls), `cost_projection.py` (fields of a card), `terminal_cost_reconciliation.py`, `supervisor/state.py`, `scripts/reconcile_openrouter_cost.py`.
 

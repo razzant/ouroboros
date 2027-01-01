@@ -21,8 +21,15 @@ from ouroboros.settings_defaults import (
 from ouroboros.settings_integrity import runtime_setting
 from ouroboros.settings_scales import optional_bound_value
 
-# Local model-operation status polling; not a provider deadline or quota timer.
+# Local controls keep their cadence even as operation status reads thin out.
 CLAUDEXOR_MODEL_POLL_INTERVAL_SEC = 0.25
+
+
+def claudexor_model_poll_ticks(elapsed: float) -> int:
+    """Control ticks per status read, by seconds since create. Poll at 0.25, 1, then 2 seconds."""
+    return 1 if elapsed < 10 else 4 if elapsed < 60 else 8
+
+
 # Existing CLI RPC (10s), termination confirmation (20s), and process startup slack.
 CLAUDEXOR_OPERATOR_STOP_TIMEOUT_SEC = 35.0
 # Physical exit observation after a clean operator-stop receipt, not a task deadline.

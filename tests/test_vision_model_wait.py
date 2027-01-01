@@ -74,6 +74,8 @@ def _install_child_fixture(mode, events_path):
         profile = ""
 
         def operations(self, **_kwargs):
+            if mode == "lose_create":
+                return [{"method": "POST", "path": "/v2/model-operations/lookup"}]
             return OPS if mode.startswith("audio_") else []  # Legacy lacks inline inputs.
 
         def list_model_sources(self, **_kwargs):
@@ -103,7 +105,7 @@ def _install_child_fixture(mode, events_path):
                 raise ClaudexorUnavailable("daemon_unreachable", "controlled upload failure")
             return REF
 
-        def create_model_operation(self, ref, *, idempotency_key):
+        def create_model_operation(self, ref, *, timeout_sec=None, idempotency_key):
             event("create", key=idempotency_key)
             if not self.operation:
                 self.operation = "operation-exact"
@@ -111,6 +113,11 @@ def _install_child_fixture(mode, events_path):
             if mode == "lose_create" and not self.lost:
                 self.lost = True
                 raise ClaudexorUnavailable("daemon_unreachable", "controlled lost create reply")
+            return self.detail()
+
+        def lookup_model_operation(self, ref, *, idempotency_key, **kwargs):
+            assert self.operation
+            event("lookup", key=idempotency_key)
             return self.detail()
 
         def detail(self):
@@ -144,7 +151,7 @@ def _install_child_fixture(mode, events_path):
                      "cost": {"knowledge": "unknown", "cashUsd": None}, "problem": detail["problem"]}
             return json.dumps(value).encode("utf-8")
 
-        def acknowledge_model_result(self, operation_id, sha256):
+        def acknowledge_model_result(self, operation_id, sha256, *, timeout_sec=None):
             event("ack", operation_id=operation_id)
             return {"id": operation_id, "response": {"state": "acknowledged", "ref": REF}}
 

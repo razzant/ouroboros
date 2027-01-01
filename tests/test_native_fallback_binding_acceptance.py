@@ -247,13 +247,15 @@ def test_accepted_get_404_recovers_same_native_operation_for_both_turns(live_wai
         return original_get(operation_id, **kwargs)
 
     monkeypatch.setattr(gateway, "get_model_operation", read)
-    monkeypatch.setattr(llm_claudexor, "read_owned_gateway", lambda: gateway)
+    monkeypatch.setattr(llm_claudexor, "read_owned_gateway", lambda *, timeout_sec=None: gateway)
     now = [0.0]
     monkeypatch.setattr(llm_claudexor, "time", SimpleNamespace(
         monotonic=lambda: now[0], sleep=lambda seconds: now.__setitem__(0, now[0] + seconds)))
+    from tests._native_model_testing import round_attempts
     _bounded_creates(monkeypatch, gateway, 1)
-    message, usage = client.chat([{"role": "user", "content": "recover this response"}], MODEL,
-                                 model_role="main", timeout=1)
+    with round_attempts(root):
+        message, usage = client.chat([{"role": "user", "content": "recover this response"}], MODEL,
+                                     model_role="main", timeout=1)
     assert message == result()["message"]
     assert observed_reads == ["op-0"] * 3
     assert len(gateway.uploads) == len(gateway.creates) == len(gateway.accepted_operations) == 1
@@ -266,7 +268,7 @@ def test_accepted_get_404_recovers_same_native_operation_for_both_turns(live_wai
 def test_lost_create_reply_without_operation_id_cannot_authorize_new_generation(main_call, monkeypatch):
     """A generic create 4xx is not model_request_invalid: accepted custody may exist.
 
-    Same-key rereads are allowed. After the second lost reply the scripted owner
+    After the first lookup fails to find the operation the scripted owner
     stops observation; neither another physical id nor a fallback send is allowed.
     An immediate honest recoverable-unknown terminal is also no-new-generation.
     """
@@ -294,7 +296,12 @@ def test_lost_create_reply_without_operation_id_cannot_authorize_new_generation(
 
     monkeypatch.setattr(gateway, "create_model_operation", lost_reply)
     monkeypatch.setattr(llm_claudexor, "read_owned_gateway", lambda: gateway)
-    owner.owner_control = lambda: "cancelled" if len(gateway.creates) >= 2 else None
+    def missing(ref, *, idempotency_key, **kwargs):
+        gateway.lookups.append(idempotency_key)
+        raise ClaudexorUnavailable("model_operation_not_found", "No receipt yet", status_code=404)
+
+    monkeypatch.setattr(gateway, "lookup_model_operation", missing)
+    owner.owner_control = lambda: "cancelled" if gateway.lookups else None
     now = [0.0]
     monkeypatch.setattr(llm_claudexor, "time", SimpleNamespace(
         monotonic=lambda: now[0], sleep=lambda seconds: now.__setitem__(0, now[0] + seconds)))
@@ -304,7 +311,7 @@ def test_lost_create_reply_without_operation_id_cannot_authorize_new_generation(
             queue.Queue(), task_id="task-one", drive_root=ctx.drive_root, event_queue=events, initial_effort="high",
         )
     assert len(gateway.accepted_operations) == len(gateway.uploads) == 1
-    assert set(gateway.creates) == {original_key[0]}
+    assert gateway.creates == gateway.lookups == original_key
     assert gateway.uploads[0][0]["account"] == {"mode": "pin", "profileId": "account-a"}
     rows = ledger(ctx.drive_root)
     assert [(row["state"], row["revision"]) for row in rows] == [("unresolved", 4)]

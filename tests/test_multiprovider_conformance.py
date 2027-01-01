@@ -360,7 +360,7 @@ def test_model_operation_control_reply_loss_rejoins_one_physical_generation():
     assert len(observed["sends"]) == 1 and observed["returned"]["ledger_attempt_count"] == 1
     assert (observed["physical_attempts"][0]["state"], observed["physical_attempts"][0]["transitions"]) == ("settled", 3)
     assert observed["unused_script_steps"] == 0
-    assert observed["model_control"] == {"create_posts": 2, "operations": 1, "unique_create_keys": 1, "cancels": []}
+    assert observed["model_control"] == {"create_posts": 1, "operations": 1, "unique_create_keys": 1, "cancels": []}
 
 
 def test_model_operation_host_control_cancels_without_fabricating_result_or_release():

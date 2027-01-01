@@ -327,7 +327,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         "_finalize_forced_services", "_finalize_task_services",
         "_plan_gate_disclosure", "_forced_fallback_result",
         "_forced_final_answer",
-        "_live_delivery_candidate",
+        "_last_assistant_text", "_live_delivery_candidate",
         "_loop_tree_accounting", "_merge_finalization_trace",
         "_prepare_forced_prompt", "_prepare_post_tool_budget_context",
         "_publish_delivery_candidate",

@@ -931,20 +931,22 @@ def test_an_accepted_caption_outlives_its_own_window_on_the_same_operation(call_
     gateway = accepted_operation(call_env, monkeypatch, done_at=250, lose=lose)
     assert managed_caption(call_env, monkeypatch) == ("Ответ 🐍", "")
     collected_once(call_env, gateway)
-    assert call_env.now[0] >= 250 and len(gateway.creates) == (2 if lose == "create" else 1)
+    assert call_env.now[0] >= 250 and len(gateway.creates) == 1
+    assert gateway.lookups == (gateway.creates if lose == "create" else [])
 
 
 @pytest.mark.parametrize("done_at,stop_at,reason,cancelled_at", [
-    (400, None, "deadline", 310),  # the first read at or past the task's own deadline
+    (400, None, "deadline", None),  # no time remains for cancellation
     (400, 220, "cancelled", 220),  # the owner's Stop, after the caption's window ended
 ], ids=["task_deadline", "stop"])
-def test_the_tasks_own_deadline_and_stop_still_cancel_an_accepted_caption(call_env, monkeypatch, done_at, stop_at,
+def test_the_tasks_own_deadline_and_stop_end_the_wait_for_an_accepted_caption(call_env, monkeypatch, done_at, stop_at,
                                                                           reason, cancelled_at):
     gateway = accepted_operation(call_env, monkeypatch, done_at=done_at, stop_at=stop_at)
     with pytest.raises(model_wait.ModelWaitInterrupted) as interrupted:
         managed_caption(call_env, monkeypatch)
     assert interrupted.value.control_reason == reason
-    assert gateway.cancels == [("op-0", "host_cancelled")] and gateway.cancelled_at == [cancelled_at]
+    assert gateway.cancelled_at == ([] if cancelled_at is None else [cancelled_at])
+    assert gateway.cancels == ([] if cancelled_at is None else [("op-0", "host_cancelled")])
     assert len(gateway.creates) == 1 and gateway.acks == []
 
 
@@ -973,25 +975,50 @@ def test_an_accepted_verdict_extraction_outlives_its_own_window(call_env, monkey
     collected_once(call_env, gateway)
 
 
-@pytest.mark.parametrize(("bound", "cancelled_at"), [
-    pytest.param("caller_deadline_ts", [190], id='callers_own_deadline'),
-    pytest.param("caller_dispatch_deadline_ts", [], id='helper_send_window'),
-])
-def test_only_a_callers_own_deadline_ends_the_wait_for_an_accepted_operation(call_env, monkeypatch, bound,
-                                                                             cancelled_at):
-    """The same managed chat, wait owner and running operation, both bounds at 180. Main's own deadline less its
-    finalization reserve still ends its wait there and requests the cancellation; a helper's send window does not."""
+@pytest.mark.parametrize("bound", ["caller_deadline_ts", "caller_dispatch_deadline_ts"])
+def test_only_a_callers_own_deadline_ends_the_wait_for_an_accepted_operation(call_env, monkeypatch, bound):
+    """A hard deadline ends the wait without another POST. A send window lets the operation finish."""
     from tests.test_llm_claudexor import MODEL
 
     gateway = accepted_operation(call_env, monkeypatch, done_at=250)
     with task_wait_owner(call_env, "main"), contextlib.ExitStack() as stack:
-        if cancelled_at:
+        if bound == "caller_deadline_ts":
             interrupted = stack.enter_context(pytest.raises(model_wait.ModelWaitInterrupted))
         arguments = {"messages": [{"role": "user", "content": "hi"}], "model": MODEL, bound: 180.0}
         message, _usage = call_env.client.chat(**arguments)
-    assert gateway.cancelled_at == cancelled_at and len(gateway.creates) == 1
-    if cancelled_at:
+    assert not gateway.cancelled_at and len(gateway.creates) == 1
+    if bound == "caller_deadline_ts":
         assert interrupted.value.control_reason == "deadline" and gateway.acks == []
     else:
         assert message["content"] == "Ответ 🐍"
         collected_once(call_env, gateway)
+
+
+def test_verdict_extraction_window_spent_between_admission_and_post(call_env, monkeypatch):
+    from ouroboros import claudexor_credit_dispatch as credit
+    from ouroboros.llm_attempt import _PhysicalSendNotStarted
+    from tests.test_llm_claudexor import MODEL
+
+    gateway = accepted_operation(call_env, monkeypatch, done_at=250)
+    admit = credit.admit_raw_create
+
+    failures, settle = [], ua._terminalize_failed_attempt
+
+    def record(reservation, error, *args, **kwargs):
+        failures.append(error)
+        return settle(reservation, error, *args, **kwargs)
+
+    def slow_admission(invocation):
+        admit(invocation)
+        call_env.now[0] = 181  # past the extraction cutoff, inside the task's finalization reserve
+
+    monkeypatch.setattr(ua, "_terminalize_failed_attempt", record)
+    monkeypatch.setattr(credit, "admit_raw_create", slow_admission)
+    monkeypatch.setattr("ouroboros.route_choice.following_route", lambda _role: (MODEL, False))
+    with task_wait_owner(call_env, "review"):
+        _, method, usage = review_verdict_extraction.canonicalize_session_verdict(
+            "The change looks fine.", conformance_passed=False, llm=call_env.client, deadline_at=at(300))
+    assert not gateway.creates and [row["state"] for row in ledger_rows(call_env.root)] == ["released"]
+    assert (method, usage) == ("unparsed", {"model": MODEL, "reason_code": "deadline_exhausted",
+                                             "dispatch": "not_dispatched"})
+    assert len(failures) == 1 and isinstance(failures[0], _PhysicalSendNotStarted)

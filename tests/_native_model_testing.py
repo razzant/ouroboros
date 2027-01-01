@@ -1,4 +1,5 @@
 """Synthetic Claudexor operations and a full Main loop with controlled route and book facts."""
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
 import hashlib
@@ -170,7 +171,8 @@ class Gateway:
         self.pending = False
         self.read_error = False
         self.raw_result = None
-        self.operation_catalog = []
+        self.lookups = []
+        self.operation_catalog = [{"method": "POST", "path": "/v2/model-operations/lookup"}]
         self.catalog_reads = 0
         self.capture_requests = []
 
@@ -178,7 +180,7 @@ class Gateway:
         self.catalog_reads += 1
         return deepcopy(self.operation_catalog)
 
-    def upload_model_request(self, payload, *, idempotency_key, sha256, size_bytes):
+    def upload_model_request(self, payload, *, idempotency_key, sha256, size_bytes, remaining=None):
         assert isinstance(payload, bytes)
         assert hashlib.sha256(payload).hexdigest() == sha256 and len(payload) == size_bytes
         self.uploaded_bytes.append(payload)
@@ -186,7 +188,7 @@ class Gateway:
         self.uploads.append((deepcopy(payload), idempotency_key))
         return REF
 
-    def create_model_operation(self, ref, *, idempotency_key, **options):
+    def create_model_operation(self, ref, *, timeout_sec=None, idempotency_key, **options):
         assert ref == REF
         self.capture_requests.append(deepcopy(options))
         self.creates.append(idempotency_key)
@@ -197,6 +199,13 @@ class Gateway:
             self.lose_create = False
             raise ClaudexorUnavailable("daemon_unreachable", "lost create reply")
         return self.detail(index)
+
+    def lookup_model_operation(self, ref, *, idempotency_key, **options):
+        assert ref == REF
+        self.lookups.append(idempotency_key)
+        if idempotency_key not in self.accepted_operations:  # the engine answers so for a key it never took
+            raise ClaudexorUnavailable("model_operation_not_found", "no operation has this key", status_code=404)
+        return self.detail(self.accepted_operations[idempotency_key])
 
     def get_model_operation(self, operation_id, *, timeout_sec=None):
         self.reads.append(operation_id)
@@ -221,13 +230,13 @@ class Gateway:
             return self.raw_result or json.dumps(value, ensure_ascii=False).encode("utf-8")
         return value
 
-    def acknowledge_model_result(self, operation_id, sha256):
+    def acknowledge_model_result(self, operation_id, sha256, *, timeout_sec=None):
         self.acks.append((operation_id, sha256))
         if self.ack_error:
             raise self.ack_error
         return {"id": operation_id, "response": {"state": "acknowledged", "ref": REF}}
 
-    def cancel_model_operation(self, operation_id, *, reason_code):
+    def cancel_model_operation(self, operation_id, *, reason_code, timeout_sec=None):
         self.cancels.append((operation_id, reason_code))
         return {"id": operation_id, "state": "running"}
 
@@ -252,6 +261,7 @@ def setup(tmp_path, monkeypatch):
     monkeypatch.setattr(pricing, "_fetch_live_rows", lambda *_: pytest.fail("Claudexor must not fetch API pricing"))
     gateway = Gateway()
     monkeypatch.setattr(transport, "ensure_owned_gateway", lambda **_kw: gateway)
+    monkeypatch.setattr(transport, "read_owned_gateway", lambda **_kw: gateway)
     with ua.usage_scope(ua.UsageScope(drive_root=root, task_id="task-one", root_task_id="task-one")):
         yield root, gateway, LLMClient()
 
@@ -283,6 +293,31 @@ def live_wait(setup, monkeypatch):
     with model_wait.task_model_wait_scope(task=task, drive_root=root, event_queue=events,
                                           worker_slot_held=True) as controller:
         yield root, transport, client, controller, events, lambda body: gateway._decide(root, body)
+
+
+@contextmanager
+def round_attempts(root):
+    """The loop's physical send tracker distinguishes its call from a nested tool's."""
+    from ouroboros.llm_observability import SendRefusals
+    from ouroboros.transport_custody import track_physical_attempts
+
+    with track_physical_attempts(SendRefusals(None, root / "logs", None, {})):
+        yield
+
+
+@contextmanager
+def round_receiver(ctx, root):
+    with model_wait.task_model_wait_scope(task={"id": ctx.task_id}, drive_root=root, event_queue=None,
+                                          worker_slot_held=False) as owner, round_attempts(root):
+        owner.tool_context = ctx
+        owner.control_reason = lambda **_: None
+        yield
+
+
+@pytest.fixture
+def tracked_round(main_call):
+    with round_attempts(main_call[0].drive_root):
+        yield main_call
 
 
 @pytest.fixture

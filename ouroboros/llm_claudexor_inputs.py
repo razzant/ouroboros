@@ -738,6 +738,7 @@ def rebind_forced_on_wake(ctx: Any, tools_ctx: Any, error: Any, *, rebind_route_
     prev_role = acting_model_role(tools_ctx, model_role=getattr(ctx, "model_role", ""))
     followed = route_choice.follows(getattr(tools_ctx, "route_choice", None)) if tools_ctx is not None else ""
     target, new_role, saved_ignored = None, None, ()
+    owner_choice = False
     with (_reconcile_lock(tools_ctx) if tools_ctx is not None else contextlib.nullcontext()), route_choice.live_route_scope():
         if tools_ctx is not None and error.control_reason != "owner_model":
             saved_ignored = merge_exclusions(carried_ignored_slot(tools_ctx, prev_role), carried_ignored_slot(tools_ctx, followed, reconcile=False))
@@ -745,7 +746,7 @@ def rebind_forced_on_wake(ctx: Any, tools_ctx: Any, error: Any, *, rebind_route_
             cand = (str(helper[0] or ""), bool(helper[1]))
             if tools_ctx is None or carry_followed_move_exclusion(tools_ctx, prev_role or followed, cand, extra_ignored=saved_ignored, reconcile=False): target = cand
         elif error.control_reason == "owner_model" and tools_ctx is not None:
-            owner_model.restore_current(tools_ctx)
+            owner_choice = owner_model.restore_current(tools_ctx)
             if getattr(tools_ctx, "active_model_override", None):
                 target = (str(tools_ctx.active_model_override), bool(getattr(tools_ctx, "active_use_local_override", False)))
                 tools_ctx.active_model_override = tools_ctx.active_use_local_override = None
@@ -766,7 +767,11 @@ def rebind_forced_on_wake(ctx: Any, tools_ctx: Any, error: Any, *, rebind_route_
             if tools_ctx is not None and getattr(tools_ctx, "_restored_context_model_role", ""): tools_ctx._restored_context_model_role = new_role
         if target[0] != prev_model:
             ctx.messages[:] = working_messages_on_model_switch(ctx.messages, prev_model, target[0], source_target=(getattr(ctx, "drive_root", None), getattr(ctx, "task_id", "")))
-        return _try_rebind_forced(rebind_route_fn, ctx, route_choice.ROUTE_MOVED_WAKE)
+        if not _try_rebind_forced(rebind_route_fn, ctx, route_choice.ROUTE_MOVED_WAKE):
+            return False
+        if owner_choice:
+            owner_model.primary_bound(tools_ctx, *target, ctx.accumulated_usage)
+        return True
     if tools_ctx is not None and plan_before is not None:
         tools_ctx._forced_physical_context = None
         if not _try_rebind_forced(rebind_route_fn, ctx, route_choice.ROUTE_MOVED_WAKE): return False

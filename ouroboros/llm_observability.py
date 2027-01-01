@@ -425,11 +425,11 @@ class SendRefusals:
         except Exception:
             logging.getLogger(__name__).warning("Could not read a refused send's counts", exc_info=True)
 
-    def has_unreleased_attempt(self, error: Any, observed: set) -> bool:
-        """A released final repair says nothing about the call's other physical sends."""
+    def has_earlier_send(self, failure: dict, observed: set) -> bool:
+        """Called on a proven unsent end. Its own id was booked even if release failed."""
         with self._lock:
-            return not self._released.issuperset(observed) or not self._released.issuperset(
-                getattr(error, "ledger_attempt_ids", ()) or ())
+            ids = observed.union(failure.get("ledger_attempt_ids") or ())
+            return bool(ids - self._released - {failure.get("physical_attempt_id")})
 
     def all_not_delivered(self, error: Any, observed: set, prior: Any) -> bool:
         """Require an operation-matched release for every ledger ID in this call, not just its last capture."""

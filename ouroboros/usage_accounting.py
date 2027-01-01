@@ -28,7 +28,7 @@ from ouroboros._usage_response import (
 )
 from ouroboros.review_dispatch import invoke_bound_api_review_paid_stamp
 from ouroboros.transport_custody import (
-    ProcessingNotStarted, YieldedToOwnerTurn, release_pre_dispatch_attempt, report_attempt_end, single_send_claim)
+    ProcessingNotStarted, YieldedToOwnerTurn, _no_create, release_pre_dispatch_attempt, report_attempt_end, single_send_claim)
 from ouroboros.usage_ledger import (  # noqa: F401 — re-exported substrate
     HTTP_REFUSED, QUARANTINE_REL, BillingAuthorityUnavailable, ControlAuthorityUnavailable, UsageAccountingError,
     UsageLedgerCorrupt, UsageLockUnavailable, _drive_root, _number,
@@ -958,7 +958,8 @@ def _transition(reservation: AttemptReservation, state: str, **fields: Any) -> D
     from ouroboros._usage_wait import once_more, retry_presend
     # The claim/consumer stay fixed; each retry reloads the same row with fresh field flags.
     transition = lambda: _transition_once(reservation, state, **fields)
-    return retry_presend(transition) if state == "dispatched" else once_more(transition) if state == "settled" else transition()
+    retry = state == "settled" or "_interruption" in fields
+    return retry_presend(transition) if state == "dispatched" else once_more(transition) if retry else transition()
 
 
 def _transition_once(reservation: AttemptReservation, state: str, **fields: Any) -> Dict[str, Any]:
@@ -981,6 +982,11 @@ def _transition_once(reservation: AttemptReservation, state: str, **fields: Any)
             if abandon_reason:
                 return {"state": "unknown"}
             raise UsageAccountingError(f"unknown usage attempt {reservation.attempt_id}")
+        if evidence := fields.pop("_interruption", None):  # one transaction with unresolved, including its cancellation index
+            if current["state"] != "dispatched":
+                return current
+            view.record_evidence(reservation.attempt_id, evidence, expected_revision=current["revision"])
+            current = view.attempt(reservation.attempt_id)
         abandoned = is_abandoned_settlement(current)
         if ((expected_seq is not None and current.get("seq") != expected_seq)
                 or (expected_revision is not None and current.get("revision") != expected_revision)
@@ -1101,11 +1107,11 @@ def mark_dispatched(
 
 def release_attempt(
     reservation: AttemptReservation, reason: str = "not_dispatched", *, candidate_manifest_ref=None,
-    proven_unsent: bool = False,
-) -> None:
-    _transition(reservation, "released", reason=str(reason or "not_dispatched"),
-                _allow_dispatched_release=proven_unsent, **(
-        {"candidate_manifest_ref": candidate_manifest_ref} if candidate_manifest_ref else {}))
+    proven_unsent: bool = False, from_reserved: bool = False,
+) -> str:
+    return _transition(reservation, "released", reason=str(reason or "not_dispatched"), _allow_dispatched_release=proven_unsent,
+                       _from_states={"reserved"} if from_reserved else None,
+                       **({"candidate_manifest_ref": candidate_manifest_ref} if candidate_manifest_ref else {}))["state"]
 
 
 def mark_unresolved(reservation: AttemptReservation, reason: str, *, token_source: Any = None,
@@ -1121,10 +1127,8 @@ def terminalize_abandoned_attempt(
     expected_seq: Optional[int] = None,
     expected_revision: Optional[int] = None,
 ) -> str:
-    """Close proven abandonment in one transaction without pricing its bound.
-
-    An expected sequence or revision leaves a concurrent settlement authoritative. A real late receipt may
-    replace this nonfinal administrative row. The reserved evidence (a pinned tariff) survives."""
+    """Close abandonment without pricing its bound. Preserve the tariff and any concurrent settlement.
+    A late receipt can replace the nonfinal closure."""
     row = _transition(reservation, "settled", _abandon_reason=str(reason or "owner_task_terminal"),
                       _expected_seq=expected_seq, _expected_revision=expected_revision,
                       cost_usd=None, cost_final=False, settle_reason="abandoned")
@@ -1207,18 +1211,14 @@ def bind_provider_generation(generation_id: str, *, reservation: Optional[Attemp
 
 def _task_waiter(scope: Optional[UsageScope]):
     from ouroboros.model_wait import current_model_wait
-
     waiter = current_model_wait()
-    if scope is not None and scope.task_id and scope.task_id == getattr(waiter, "task_id", None):
-        return waiter
+    return waiter if scope and scope.task_id and scope.task_id == getattr(waiter, "task_id", None) else None
 
 
 def wait_cancellation_cause(scope: Optional[UsageScope]) -> str:
     """The Stop already observed by this task's waiter, also used before crossing Vision's IPC."""
     origin = getattr(_task_waiter(scope), "control_origin", None)
-    if isinstance(origin, dict) and origin.get("source") == "owner_restart":
-        return "app_restart"
-    return "cancelled"
+    return "app_restart" if isinstance(origin, dict) and origin.get("source") == "owner_restart" else "cancelled"
 
 
 _WAIT_TIMEOUTS = ("deadline", "execution_deadline", "absolute_ceiling")
@@ -1227,7 +1227,6 @@ _WAIT_TIMEOUTS = ("deadline", "execution_deadline", "absolute_ceiling")
 def wait_finalization_cause(scope: Optional[UsageScope]) -> str:
     """Only the typed cause selected by this task's waiter can accompany a finalize control."""
     from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
-
     cause = getattr(_task_waiter(scope), "control_cause", "")
     return cause if cause in _WAIT_TIMEOUTS or cause == REASON_OWNER_REQUESTED_FINALIZATION else ""
 
@@ -1237,25 +1236,20 @@ def _interrupted_wait(reservation, exc):
     if getattr(exc, "code", "") != "model_operation_interrupted":
         return None
     reason = getattr(exc, "control_reason", None)
-    if reason == "finalize_requested":
-        from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
-
-        cause = getattr(exc, "control_cause", getattr(reason, "control_cause", None))
-        if cause is None:
-            cause = wait_finalization_cause(reservation.scope)
-        if cause == REASON_OWNER_REQUESTED_FINALIZATION:
-            return "cancelled"
-        return "host_timeout" if cause in _WAIT_TIMEOUTS else None
-    if reason in _WAIT_TIMEOUTS:
-        return "host_timeout"
     if reason == "owner_restart":  # reviews and Vision children can report the source directly
         return "app_restart"
     if reason == "cancelled":
         return wait_cancellation_cause(reservation.scope)
-    return None
+    if reason == "finalize_requested":
+        from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
+        cause = getattr(exc, "control_cause", getattr(reason, "control_cause", None))
+        reason = wait_finalization_cause(reservation.scope) if cause is None else cause
+        if reason == REASON_OWNER_REQUESTED_FINALIZATION:
+            return "cancelled"
+    return "host_timeout" if reason in _WAIT_TIMEOUTS else None
 
 
-def _retain_physical_failure(reservation, *, exc=None, response=None, request=None):
+def _retain_physical_failure(reservation, *, exc=None, response=None, request=None, handoff=None):
     """Failure source is durable before a caller can retry or replace its capture.
     With ``exc`` only once the answer path ended: ``ended_unbound_model_request`` reads that."""
     from ouroboros.credit_admission_evidence import failure_fields
@@ -1276,9 +1270,14 @@ def _retain_physical_failure(reservation, *, exc=None, response=None, request=No
         facts = physical_failure_evidence(reservation.drive_root, aid, payload=payload, exc=exc, response=response)
         evidence = failure_fields(exc, aid)
         if facts is not None:
+            evidence["physical_failure"] = facts
+            if hasattr(exc, "cancel_pending"):
+                facts["cancel_pending"] = exc.cancel_pending
             if cause := _interrupted_wait(reservation, exc):
                 evidence["interruption_cause"] = cause
-            evidence["physical_failure"] = facts
+                if "cancel_pending" in facts and handoff is not None and reservation.provider == "claudexor":
+                    handoff["_interruption"] = evidence
+                    return payload
             if openrouter_http_400(request, exc, payload):
                 evidence["transport_outcome"] = HTTP_REFUSED
         if evidence:
@@ -1366,13 +1365,17 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
 
         return settle_raised_create(reservation, exc, _transition, _settlement_fields, _return_physical_claim)
     unsent = release_pre_dispatch_attempt(reservation, exc, expected_seq=dispatch_seq)
-    if unsent and unsent != "released":  # another writer closed it meanwhile: its state, money and evidence stand
-        return unsent
-    payload = _retain_physical_failure(reservation, exc=exc, request=request)
-    tier_conflict = getattr(exc, "processing_refusal_conflict", False)
     if unsent:
-        _return_physical_claim(reservation.attempt_id)
+        if unsent == "released":
+            _return_physical_claim(reservation.attempt_id)
+            if reservation.provider != "claudexor" or not getattr(exc, "control_reason", ""):  # no second lock on Stop
+                _retain_physical_failure(reservation, exc=exc, request=request)
         return unsent
+    if reservation.provider == "claudexor" and _no_create(exc):
+        _return_physical_claim(reservation.attempt_id)  # the ledger can remain open even though no request left
+    handoff = {}
+    payload = _retain_physical_failure(reservation, exc=exc, request=request, handoff=handoff)
+    tier_conflict = getattr(exc, "processing_refusal_conflict", False)
     from ouroboros.route_health import observe_attempt_outcome
     observe_attempt_outcome(reservation, accepted=False, exc=exc, payload=payload, connection_profile=getattr(request, "connection_profile", ""))
     receipt = getattr(exc, "stream_receipt", None)
@@ -1413,17 +1416,13 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
             return "settled"
     mark_unresolved(reservation, _usage_settlement.failure_description(exc), token_source=exc, **named,
                     cost_invalid=bool(usage.get("cost_invalid")) and (provider == "aimlapi" or interrupted or provider == "zai" and isinstance(receipt, dict)),
-                    _response_end={"local_response_ended": True} if unpriced else None)
+                    _response_end={"local_response_ended": True} if unpriced else handoff)
     return "unresolved"
 
 
 def _record_attempt_capture(
-    reservation: AttemptReservation,
-    request: AttemptRequest,
-    state: str,
-    *,
-    candidate_manifest_ref: Optional[Dict[str, Any]] = None,
-    exc: Optional[BaseException] = None, response_payload: Any = None,
+    reservation: AttemptReservation, request: AttemptRequest, state: str, *,
+    candidate_manifest_ref: Optional[Dict[str, Any]] = None, exc: Optional[BaseException] = None, response_payload: Any = None,
     settled_price: Optional[Dict[str, Any]] = None,
     density_scope: Optional[str] = None,
 ) -> PhysicalAttemptCapture:
@@ -1479,10 +1478,7 @@ def _record_attempt_capture(
 
 
 def _pre_dispatch_failure(
-    reservation: AttemptReservation,
-    request: AttemptRequest,
-    exc: BaseException,
-    *,
+    reservation: AttemptReservation, request: AttemptRequest, exc: BaseException, *,
     candidate_manifest_ref: Optional[Dict[str, Any]] = None,
 ) -> BaseException:
     from ouroboros._usage_wait import bounded_cleanup
@@ -1494,9 +1490,8 @@ def _pre_dispatch_failure(
     _return_physical_claim(reservation.attempt_id)
     try:
         with bounded_cleanup():
-            release_attempt(reservation, f"before_dispatch_failed:{type(exc).__name__}",
-                            candidate_manifest_ref=manifest_ref, proven_unsent=True)
-        capture_state = "released"
+            capture_state = release_attempt(reservation, f"before_dispatch_failed:{type(exc).__name__}",
+                candidate_manifest_ref=manifest_ref, proven_unsent=True, from_reserved=reservation.provider == "claudexor")
     except Exception:
         log.exception("Failed to release pre-dispatch attempt: %s", reservation.attempt_id)
     failure = exc if isinstance(exc, (PhysicalAttemptPreparationFailed, PhysicalAttemptLimitExceeded, BudgetExceeded,
@@ -1549,9 +1544,7 @@ def execute_physical_attempt(
             terminal_state = _terminalize_failed_attempt(reservation, exc, request, dispatch_seq=dispatch_stamp[0])
         except Exception:
             log.exception("Failed to mark provider attempt unresolved: %s", reservation.attempt_id)
-        _record_attempt_capture(
-            reservation, request, terminal_state, candidate_manifest_ref=manifest_ref, exc=exc,
-        )
+        _record_attempt_capture(reservation, request, terminal_state, candidate_manifest_ref=manifest_ref, exc=exc)
         raise
     return _account_response(reservation, request, response, extractor, manifest_ref)
 

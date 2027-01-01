@@ -117,7 +117,7 @@ My shared engine has its home in `data/claudexor`. A Claudexor that my human ins
 
 **Which build starts:** `OUROBOROS_CLAUDEXOR_BIN` when it is set, then a kept newer copy that has served this data and speaks the same protocol, then the build my code names. The engine's data moves only forward, and an older release refuses it. So a newer engine that runs is used as it is, and while the verdict on an update or a change of my body is open the server does not start its engine early; the first task that needs it still does. An isolated review may only join an engine that already runs.
 
-**A start that takes long** answers `daemon_starting` or `daemon_not_answering`; the next attempt joins it. An engine that imports old data answers `daemon_recovery_only`: leave it alone, because ending it breaks the import off.
+**Join the same process** during startup (`daemon_starting`) or a live engine’s timeout (`daemon_busy`). Let `daemon_recovery_only` finish, because stopping it breaks off the import.
 
 **A start that fails** is named `heap_exhausted`, `writer_lease_contended`, `engine_floor` (the data belongs to a newer engine) or `unclassified`. If the engine ended with an error before it could be reached, further starts are refused with `daemon_spawn_failed`. The buttons Check accounts and Restart Claudexor (§3.2) or the periodic sweep (§5), among others, lift this in the server; a worker needs a running engine or a new process.
 

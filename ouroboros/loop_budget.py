@@ -1,7 +1,4 @@
-"""Budget rails of the main loop: the per-round budget check, cost ceilings and
-tree accounting, the soft landing, the loop-exit context, the budget-exceeded
-handler, resource cleanup, service finalization and the post-tool budget
-context. Extracted from loop.py (v7 L-B split); loop.py re-exports every name."""
+"""Round and tree budgets, spending stops, forced exits and service cleanup for loop.py."""
 
 from __future__ import annotations
 
@@ -23,7 +20,7 @@ from ouroboros.task_finalization import TERMINAL_ORIGIN_HOST_NOTICE, set_termina
 from ouroboros.tools.registry import ToolRegistry
 from ouroboros.tools.service_stop import service_identity_projection as _service_identity_projection
 from ouroboros.context_fit import messages_carry_native_images
-from ouroboros.transport_custody import RESTORED_UNKNOWN_ROUND_KEY, restored_loss_words, round_lost_answers
+from ouroboros.transport_custody import RESTORED_UNKNOWN_ROUND_KEY, engine_hold, restored_loss_words, round_lost_answers
 from ouroboros.usage_accounting import BillingAuthorityUnavailable, BudgetExceeded, ControlAuthorityUnavailable
 from ouroboros.utils import json_dumps_utf8
 
@@ -36,13 +33,7 @@ log = logging.getLogger("ouroboros.loop")
 
 
 def _loop():
-    """The parent loop module, read at call time.
-
-    The loop's members stay monkeypatch-addressable at their historical
-    ``ouroboros.loop`` bindings (tests rebind them there), so this leaf
-    resolves every cross-reference through the module at each call instead
-    of freezing whatever object a from-import saw at import time.
-    """
+    """Read loop bindings at call time so tests can replace them on the parent module."""
     from ouroboros import loop
 
     return loop
@@ -110,7 +101,7 @@ def _check_budget_limits(
     accepted answer returns before this check, so it buys no extra paid final.
     """
     accumulated_usage = ctx.accumulated_usage
-    lost = lost_in_round(ctx)  # a cold Resume re-enters the very round whose answer was lost: no exit buys a recap over it
+    blocked = lost_in_round(ctx) or held_in_round(ctx)
     raw_task_cost = accumulated_usage.get("cost")
     task_cost = float(raw_task_cost) if raw_task_cost is not None else None
 
@@ -126,7 +117,7 @@ def _check_budget_limits(
         accumulated_usage["reason_code"] = "budget_exhausted"
         if own_stop:
             accumulated_usage["terminal_origin"] = TERMINAL_ORIGIN_HOST_NOTICE
-        if ctx.round_idx <= 1 and not accumulated_usage.get("rounds") and not lost:
+        if ctx.round_idx <= 1 and not accumulated_usage.get("rounds") and not blocked:
             accumulated_usage["host_notice_row"] = spent
             trace = ctx.llm_trace if isinstance(ctx.llm_trace, dict) else {}
             suffix = _loop()._plan_gate_disclosure(tool_ctx, trace, forced_reason="budget_exhausted") if tool_ctx is not None else ""
@@ -135,7 +126,7 @@ def _check_budget_limits(
             return _loop()._compose_delivery_suffix(finish_reason, suffix), accumulated_usage, trace
         if not own_stop:  # After real work the exhaustion is an exact PAUSE (#1196), not a wrap-up call.
             budget_pause.request_pause(ctx, rail=budget_pause.RAIL_GLOBAL_EXHAUSTED, scope="global", reason_text=finish_reason)
-        if own_stop or lost:
+        if own_stop or blocked:
             trace = ctx.llm_trace if isinstance(ctx.llm_trace, dict) else {}
             _loop()._finalize_forced_services(ctx, trace)
             return no_call_answer(ctx, trace, finish_reason, "budget_exhausted", source="budget_host_fallback",
@@ -264,7 +255,7 @@ def _check_budget_limits(
                 accumulated_usage["cost_stop_rail"] = "wrapup_reservation_last_fit"
                 budget_pause.request_pause(ctx, rail=budget_pause.RAIL_WRAPUP_LAST_FIT,
                                            scope=pause_scope, reason_text=finish_reason, context_view=continuation_view)
-                if lost:
+                if blocked:
                     accumulated_usage.update(execution_status="failed", reason_code="budget_exhausted")
                     return no_call_answer(ctx, trace, finish_reason, "budget_exhausted", source="budget_host_fallback")
                 return _loop()._forced_final_answer(
@@ -307,7 +298,7 @@ def _check_budget_limits(
         if not own_stop:
             budget_pause.request_pause(ctx, rail=budget_pause.RAIL_GRACEFUL_CEILING,
                                        scope=pause_scope, reason_text=finish_reason, context_view=continuation_view)
-        if own_stop or not explicit or lost:
+        if own_stop or not explicit or blocked:
             accumulated_usage.update(execution_status="cancelled" if own_stop else "failed", reason_code="budget_exhausted")
             trace = ctx.llm_trace if isinstance(ctx.llm_trace, dict) else {}
             _loop()._finalize_forced_services(ctx, trace)
@@ -440,25 +431,21 @@ def _soft_land_exhausted_ceiling(
     limit_ctx: "_RoundLimitContext",
     cost_ceiling: "task_pacing.CostCeiling",
 ) -> Optional[Tuple[str, Dict[str, Any], Dict[str, Any]]]:
-    """Pause a root cap at/below the planning margin, even before its first
-    call: owner Resume may use already-authorized headroom. Only an actor
-    without exact continuation retains the priced legacy soft landing."""
+    """Pause even before the first call so Resume can use the remaining allowance.
+    Only actors without exact continuation can buy a final answer here."""
     if cost_ceiling.state != task_pacing.COST_CEILING_EXHAUSTED_SOFT_LAND:
         return None
-    cap_text = (
-        f"${cost_ceiling.root_cap_usd:.2f}"
-        if cost_ceiling.root_cap_usd is not None else "the per-task tree cap"
-    )
-    margin_text = (
-        f"${cost_ceiling.planning_margin_usd:.2f}"
-        if cost_ceiling.planning_margin_usd is not None else "the wrap-up planning margin"
-    )
+    cap_text = f"${cost_ceiling.root_cap_usd:.2f}" if cost_ceiling.root_cap_usd is not None else "the per-task tree cap"
+    margin_text = (f"${cost_ceiling.planning_margin_usd:.2f}" if cost_ceiling.planning_margin_usd is not None
+                   else "the wrap-up planning margin")
     soft_land_reason = (
         f"Per-task tree cap {cap_text} leaves no working room above the "
         f"wrap-up planning margin ({margin_text}). Budget exhausted."
     )
     budget_pause.request_pause(limit_ctx, rail=budget_pause.RAIL_SOFT_LAND, scope="root",
                                reason_text=soft_land_reason)
+    if held_in_round(limit_ctx):
+        return finish_held_round(limit_ctx, soft_land_reason, "budget_exhausted", source="budget_host_fallback")
     trace = limit_ctx.llm_trace if isinstance(limit_ctx.llm_trace, dict) else {}
     priced_prompt = _loop()._prepare_forced_prompt(
         limit_ctx, f"[BUDGET LIMIT] {soft_land_reason} {_loop()._FORCED_BEST_EFFORT_TAIL}", trace,
@@ -508,17 +495,33 @@ class _LoopExitContext:
     previous_execution_trace: Any = None
 
     def attach_exception_evidence(self, exc: Exception) -> None:
-        """The caller owns terminal projection; this loop owns its evidence.
-
-        Keep the same in-memory objects on the original exception so a lifecycle
-        failure cannot erase a completed multi-round trace. A failed attachment
-        leaves the caller's explicit unknown projection, never a new exception.
-        """
+        """Keep the original usage and trace on a lifecycle error. If attachment fails,
+        the caller reports an unknown outcome and still sees the original exception."""
         try:
             setattr(exc, "_ouroboros_loop_usage", self.accumulated_usage)
             setattr(exc, "_ouroboros_loop_trace", self.llm_trace)
         except Exception:
             log.debug("Loop exception evidence could not be attached", exc_info=True)
+
+
+def held_in_round(ctx: Any) -> bool:
+    """An unreleased unsent request also bars an automatic recap, without claiming a lost answer."""
+    return bool(engine_hold(getattr(ctx, "accumulated_usage", None) or {}, getattr(ctx, "round_idx", None)))
+
+
+def finish_held_round(ctx: _RoundLimitContext, fallback: str, reason: str, *,
+                      source: str = "deadline_host_fallback", control: str = "") -> tuple:
+    """The limit ends the round. The open reservation only prevents buying a summary."""
+    trace = ctx.llm_trace if isinstance(ctx.llm_trace, dict) else {}
+    _loop()._finalize_forced_services(ctx, trace)
+    ctx.accumulated_usage.update(execution_status="failed", reason_code=reason)
+    candidate = _loop()._live_delivery_candidate(ctx)
+    saved = candidate.full_text if candidate is not None else _loop()._last_assistant_text(ctx.messages)
+    result = no_call_answer(ctx, trace, saved or fallback, reason,
+                            source="held_saved_answer" if saved else source, host_words=not saved)
+    if control and ctx.accumulated_usage.get("reason_code") == reason:  # an immediate Stop still wins
+        result[2]["forced_finalization"]["control_reason"] = control
+    return result
 
 
 def lost_in_round(limit_ctx: Any) -> bool:

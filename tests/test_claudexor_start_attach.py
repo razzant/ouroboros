@@ -138,6 +138,29 @@ def _recorded_probes(monkeypatch) -> list:
     return probes
 
 
+@pytest.mark.parametrize("peer", [False, True])
+def test_ordinary_start_waits_past_the_first_busy_probe(monkeypatch, tmp_path, peer):
+    from ouroboros.gateways import claudexor as control
+    from tests.test_claudexor_startup_failure import _Stand
+
+    stand = _Stand(monkeypatch, tmp_path, returncode=None, banner=b"", write_descriptor=True)
+    probes = []
+
+    def handshake(gateway, **kw):
+        probes.append(1)
+        if len(probes) == 1:
+            raise ClaudexorUnavailable("daemon_busy", "busy", status_code=503)
+        gateway.engine_version = "3.11.0"
+        return {"engine": {"version": gateway.engine_version}}
+
+    monkeypatch.setattr(control.ClaudexorGateway, "handshake", handshake)
+    if peer:
+        monkeypatch.setattr(owned, "owned_daemon_provisioned", lambda: True)
+        monkeypatch.setattr(stand.manager, "_startup_pids", lambda: {4242})
+    assert stand.manager.ensure_running() == stand.endpoint
+    assert len(probes) == 2 and len(stand.spawned) == int(not peer)
+
+
 def test_start_reuses_the_proving_handshake_without_a_second_one(monkeypatch, tmp_path):
     server, state = _daemon("tok", silent_for=0)
     try:
@@ -244,7 +267,8 @@ def _timed_re_probe(monkeypatch, tmp_path, *, preparation_sec, model_turn=False)
                        silent_wait=0.5, startup_pids=_peer_appears_during_preparation())
     with execution_deadline_scope(deadline), pytest.raises(ClaudexorUnavailable) as caught:
         owned.ensure_owned_gateway(**({"admission_wait_sec": 0.2, "startup_wait_sec": 0.2} if model_turn else {}))
-    assert caught.value.code == "daemon_not_answering"
+    # The original descriptor still stands even when preparation leaves no time to probe it again.
+    assert caught.value.code == "daemon_busy"
     assert caught.value.observation_reason == "observation_read_timeout"
     assert manager._proc is None
     return granted, deadline, events, now
@@ -279,7 +303,7 @@ def test_an_allowance_that_ends_unanswered_keeps_the_typed_custody_and_starts_no
             with pytest.raises(ClaudexorUnavailable) as caught:
                 owned.ensure_owned_gateway()
         ended = time.monotonic()
-        assert caught.value.code == "daemon_not_answering", "alive and silent, never daemon_unreachable"
+        assert caught.value.code == "daemon_busy", "alive and silent, never daemon_unreachable"
         assert caught.value.observation_reason == "observation_read_timeout"
         assert probes and all(at < deadline for at, _bound in probes), "no probe starts after the allowance ends"
         assert ended - deadline < 0.5, "the last probe read only the allowance's residue, not the 60 s default"
@@ -320,9 +344,61 @@ def test_a_passive_sweep_keeps_its_short_bound_and_does_not_retry(monkeypatch, t
         with execution_deadline_scope(monotonic_now() + 60.0):
             with pytest.raises(ClaudexorUnavailable) as caught:
                 owned.ensure_owned_gateway(admission_wait_sec=0, startup_wait_sec=0.3)
-        assert caught.value.code == "daemon_not_answering"
+        assert caught.value.code == "daemon_busy"
         assert time.monotonic() - started < 5.0, "a sweep skips and comes back next tick"
         assert probes and all(bound is not None and bound <= 0.3 for _at, bound in probes), "the sweep's short bound"
     finally:
         state["hold"].set()
         server.shutdown()
+
+
+def test_elapsed_allowance_keeps_previous_busy_probe():
+    manager = owned.OwnedClaudexorDaemon()
+    last = manager._attach.busy = object()
+    manager._attach.deadline = time.monotonic()
+    assert manager._classify_liveness()[1] == "allowance_spent"
+    assert manager._attach.busy is last
+
+
+@pytest.mark.parametrize("outer", [None, .005, 3.0, 30.0])
+def test_cold_model_probe_takes_the_shorter_call_window(tmp_path, monkeypatch, outer):
+    from ouroboros import llm_claudexor
+
+    _manager(monkeypatch, tmp_path, SimpleNamespace(server_address=("127.0.0.1", 1)), "tok", silent_wait=.3)
+    bounds = []
+
+    def handshake(gateway, *, timeout_sec=None):
+        bounds.append(timeout_sec)
+        raise RuntimeError("probe observed")
+
+    monkeypatch.setattr("ouroboros.gateways.claudexor.ClaudexorGateway.handshake", handshake)
+    monkeypatch.setattr(owned, "time", SimpleNamespace(monotonic=lambda: 0))
+    monkeypatch.setattr(owned, "caller_allowance", lambda: outer)
+    monkeypatch.setattr(llm_claudexor, "model_gateway", lambda factory: factory())
+    call = llm_claudexor._ModelInvocation({}, {}, {"timeout": 10})
+    with pytest.raises(RuntimeError, match="probe observed"):
+        call.reach(lambda *_: pytest.fail("unreachable"))
+    bound, = bounds
+    assert 0 < bound <= min(outer or 10, 10)
+
+
+def test_recovery_only_yields_to_the_model_caller_after_one_handshake(tmp_path, monkeypatch):
+    _manager(monkeypatch, tmp_path, SimpleNamespace(server_address=("127.0.0.1", 1)), "tok", silent_wait=.3)
+    bounds = []
+    now = [0.]
+
+    def handshake(gateway, *, timeout_sec):
+        bounds.append(timeout_sec)
+        if len(bounds) > 1:
+            raise RuntimeError("recovery poll observed")
+        return {"servingMode": "recovery_only"}
+
+    def sleep(seconds):
+        now[0] += seconds
+
+    monkeypatch.setattr("ouroboros.gateways.claudexor.ClaudexorGateway.handshake", handshake)
+    monkeypatch.setattr(owned, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=sleep))
+    with pytest.raises(ClaudexorUnavailable) as caught:
+        owned.ensure_owned_gateway(model_wait=.055)
+    assert caught.value.code == "daemon_recovery_only"
+    assert bounds == pytest.approx([.055]) and now == [0.]
