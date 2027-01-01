@@ -546,10 +546,12 @@ def test_an_added_critic_is_any_enabled_catalog_row_and_a_switched_off_row_is_re
     unmarked api row or an unmarked agent-session row with its own effort, named in
     ``reviewers`` or in ``coupling_only``, on the body below Cyber Pro (the pool judges, the
     rows only add) and in Cyber Pro (the named pool seat counts). The marked rows stay the
-    only counted seats; a switched-off row is refused before any wave, like an unknown name."""
+    only counted seats; a switched-off row is refused before any wave, like an unknown name.
+    A row named in ``coupling_only`` must retrieve (#6659 defect 6): a packet row has no
+    tools to answer the coupling question, so it is refused and pointed to ``reviewers``."""
     pool = _pool()
     set_review_pool(monkeypatch, pool_roster(
-        *mixed_pool_rows(), pool_seat("scout", "openai/scout-model", marked=False),
+        *mixed_pool_rows(), pool_seat("scout", "openai/scout-model", marked=False, delivery="native"),
         pool_seat("session-critic", "codex=gpt-5.6-sol", kind="agent_session", effort="xhigh", marked=False),
         pool_seat("retired", "openai/retired-model", marked=False, enabled=False)))
     assert _pool() == pool, "unmarked rows do not change the pool"
@@ -580,6 +582,21 @@ def test_an_added_critic_is_any_enabled_catalog_row_and_a_switched_off_row_is_re
         with pytest.raises(rc.ReviewChangeArgumentError, match="switched off"):
             h.run(root="system_repo", subject="index", reason="a retired row", **args)
     assert len(h.wave.calls) == paid, "no wave was paid for a refused composition"
+
+    # #6659 defect 6: a packet row named in ``coupling_only`` would be paid for the coupling
+    # question it never saw — the wave sends a packet seat the change packet alone. The row is
+    # refused before any wave and pointed to ``reviewers``, where it is a change seat.
+    with pytest.raises(rc.ReviewChangeArgumentError, match=r"REVIEWER_COUPLING_PACKET.*reviewers"):
+        h.run(root="system_repo", subject="index", reviewers=[pool[0]], coupling_only=[pool[2]],
+              reason="a packet critic on coupling")
+    assert len(h.wave.calls) == paid, "no wave was paid for a refused composition"
+
+    _stage(h.system, "packet.py", "p = 1\n")
+    packet = h.run(root="system_repo", subject="index", reviewers=[pool[0], pool[2]],
+                   reason="the packet row reviews the change")
+    call = h.wave.calls[-1]
+    assert pool[2] in call.triad and call.parts[pool[2]] == (rl.PART_CHANGE,)
+    assert packet["panel"]["additional"] == []
 
 
 def test_reviewer_effort_is_this_waves_order(h: Harness) -> None:
