@@ -163,3 +163,46 @@ def test_an_uncredentialed_api_row_is_refused_typed_before_any_send(repo, drive,
     assert usage["terminal_origin"] == "host_notice" and usage["host_notice_row"]["notice"]["step"] == "choose_reviewer"
     assert "no OpenRouter or direct OpenAI credentials" in usage["host_notice_row"]["notice"]["details"]
     assert llm.calls == []
+
+
+def test_the_ignored_deep_review_role_settings_are_named_before_the_send(repo, drive, monkeypatch):
+    """Defect 8 of #6668: ``model_slots`` accepts an account, a tier and a window for
+    the ``deep_review`` role, but the review takes all three from its reviewer row.
+    The message before the send names every ignored field, instead of the owner
+    paying with the reviewer row's choice unnoticed."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.setenv("OUROBOROS_MODEL_ACCOUNTS", json.dumps({"deep_review": "work-account"}))
+    monkeypatch.setenv("OUROBOROS_MODEL_PROCESSING_PREFERENCES", json.dumps({"deep_review": "fast"}))
+    monkeypatch.setenv("OUROBOROS_MODEL_CONTEXT_WINDOWS", json.dumps({"deep_review": 200_000}))
+    llm = _ScriptedLLM([
+        {"tool_calls": [_tool_call("read_file", {"path": "BIBLE.md"}, "c1")]},
+        {"content": _REPORT},
+    ])
+    progress: list[str] = []
+    text, usage = run_deep_self_review(repo, drive, llm, progress.append,
+                                       task_id="ignored-fields-1", slot=_bare_row())
+
+    assert text.endswith(_REPORT) and usage["native_rounds"] == 2
+    notice = next(line for line in progress if "deep_review role" in line and "Ignored:" in line)
+    assert "account 'work-account'" in notice
+    assert "tier 'fast'" in notice
+    assert "window 200,000" in notice
+    # The notice precedes the send it warns about.
+    assert progress.index(notice) < next(index for index, line in enumerate(progress)
+                                         if line.startswith("Deep self-review via"))
+
+
+def test_no_ignored_fields_notice_when_the_deep_review_role_sets_nothing(repo, drive, monkeypatch):
+    """The naming is only for fields the owner actually set: a clean ``deep_review``
+    role sends no notice."""
+    for key in ("OUROBOROS_MODEL_ACCOUNTS", "OUROBOROS_MODEL_PROCESSING_PREFERENCES",
+                "OUROBOROS_MODEL_CONTEXT_WINDOWS"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+    llm = _ScriptedLLM([{"content": _REPORT}])
+    progress: list[str] = []
+    text, usage = run_deep_self_review(repo, drive, llm, progress.append,
+                                       task_id="ignored-fields-2", slot=_bare_row())
+
+    assert text.endswith(_REPORT)
+    assert not [line for line in progress if "deep_review role" in line and "Ignored:" in line]

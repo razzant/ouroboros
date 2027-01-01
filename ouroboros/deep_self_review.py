@@ -655,6 +655,36 @@ def _review_usage_scope(current: Any, request: Any) -> Any:
                    review_wave_id=wave)
 
 
+def _ignored_deep_review_role_fields() -> list[str]:
+    """The deep_review role's authored settings this review never reads (#6668 defect 8).
+
+    ``model_slots`` accepts an account, a tier and a window for the ``deep_review``
+    role, but the deep self-review takes all three from its reviewer row — the row's
+    account pin, its effort/processing and its route window. An owner who set one of
+    them is named the ignored field before the send, instead of paying with the
+    reviewer row's choice unnoticed. A malformed map is the settings writer's
+    complaint, never this notice's: the read stays best-effort.
+    """
+    from ouroboros.model_slots import (
+        MODEL_ACCOUNTS_KEY,
+        MODEL_CONTEXT_WINDOWS_KEY,
+        MODEL_PROCESSING_PREFERENCES_KEY,
+        model_role_option,
+    )
+
+    ignored: list[str] = []
+    try:
+        if account := str(model_role_option(MODEL_ACCOUNTS_KEY, "deep_review") or ""):
+            ignored.append(f"account {account!r}")
+        if tier := str(model_role_option(MODEL_PROCESSING_PREFERENCES_KEY, "deep_review") or ""):
+            ignored.append(f"tier {tier!r}")
+        if window := model_role_option(MODEL_CONTEXT_WINDOWS_KEY, "deep_review"):
+            ignored.append(f"window {int(window):,}")
+    except ValueError:
+        return []
+    return ignored
+
+
 def _run_retrieving_review(
     repo_dir: pathlib.Path,
     drive_root: pathlib.Path,
@@ -758,6 +788,11 @@ def _run_retrieving_review(
     executor._logical_deadline_monotonic = None if window is None else opened_at + window
     executor.progress_observer = emit_progress
     delivery = "agent_session" if row.is_session else "native_tool_rounds"
+    if ignored := _ignored_deep_review_role_fields():
+        emit_progress(
+            "The deep_review role's settings are ignored by this review, which takes its "
+            "account, tier and window from its reviewer row. Ignored: " + "; ".join(ignored) + "."
+        )
     emit_progress(
         f"Deep self-review via {delivery} on {sendable}: {_memory_line(task_facts['memory'])}, "
         f"BIBLE.md ({task_facts['bible_chars']:,} chars) delivered inline; "
