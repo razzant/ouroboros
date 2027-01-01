@@ -496,6 +496,13 @@ def _respawn_workers_after_failed_update(expected_reason: str = "") -> bool:
         return False
 
 
+def _restart_extra_if_workers_lost(returned: bool | None) -> dict:
+    """The extra a refused Replace answer owes beside its respawn result (#6668): when the workers did not come
+    back this server cannot take work again, so the answer must carry ``restart_required`` for the Updates
+    panel to offer Restart."""
+    return {"restart_required": True} if returned is False else {}
+
+
 async def api_update_preflight(_request: Request) -> JSONResponse:
     """Plan the managed update as a REAL 3-way merge (P2). Does NOT touch the live
     worktree/branch/index (it fetches + merges in an isolated temp worktree), so the UI
@@ -930,7 +937,7 @@ def _replace_refusal_response(tx: dict, failure: tuple[bool, str, bool] | Except
             raise
         # Even failed custody cleanup cannot justify a destructive rollback of untouched local files.
         return JSONResponse({**payload, "error": str(exc), "rolled_back": False, "restart_required": True}, status_code=500)
-    _respawn_workers_after_failed_update("managed_update:replace_recovery")
+    returned = _respawn_workers_after_failed_update("managed_update:replace_recovery")
     reason = "replace_not_applied" if git_failure else "replace_checkout_refused"
     if isinstance(failure, UnreadableSwitch):
         refusal = _unreadable_target(reason, detail, payload.get("status"))
@@ -938,7 +945,8 @@ def _replace_refusal_response(tx: dict, failure: tuple[bool, str, bool] | Except
         if git_failure:
             detail = f"Git refused its first checkout step: {detail}"
         refusal = {"error": f"the update was not applied: {detail}", "reason": reason, "outcome": "not_applied"}
-    return JSONResponse({**payload, **refusal, "abandoned": True, "rolled_back": False}, status_code=409)
+    return JSONResponse({**payload, **refusal, "abandoned": True, "rolled_back": False,
+                         **_restart_extra_if_workers_lost(returned)}, status_code=409)
 
 
 def _restart_response(request: Request, *, strategy: str, plan: dict, keep_branch: str = "", handoff=None) -> JSONResponse:
@@ -1444,8 +1452,8 @@ def _apply_replace_recovery_fenced(
         update_progress.advance("preparing")
         plan2 = plan_managed_update_merge(fetch=False, build=False)
         if invalid := _update_plan_refusal(plan2, expected_base_sha, expected_target_sha, strategy="replace", previous=plan):
-            _respawn_workers_after_failed_update()
-            return UTF8JSONResponse(invalid, status_code=409)
+            returned = _respawn_workers_after_failed_update()
+            return UTF8JSONResponse({**invalid, **_restart_extra_if_workers_lost(returned)}, status_code=409)
         ok, payload = prepare_managed_update(
             "replace",
             expected_base_sha=expected_base_sha,
@@ -1453,10 +1461,10 @@ def _apply_replace_recovery_fenced(
             arm_intent=False,
         )
         if not ok:
-            _respawn_workers_after_failed_update()
+            returned = _respawn_workers_after_failed_update()
             if payload.get("reason") == "update_rescue_incomplete":
                 payload = {**payload, **_partial_rescue_details(payload.get("rescue_path"))}
-            return JSONResponse(payload, status_code=409)
+            return JSONResponse({**payload, **_restart_extra_if_workers_lost(returned)}, status_code=409)
         tx = {
             "pre_update_sha": expected_base_sha,
             "pre_update_branch": BRANCH_DEV,
@@ -1517,8 +1525,8 @@ def _apply_replace_recovery_fenced(
             return _rollback_fenced_update(
                 "replace_update_exception", f"managed recovery failed: {type(exc).__name__}: {exc}", handoff=handoff,
             )
-        _respawn_workers_after_failed_update()
-        return json_exception(exc, 500)  # recorded once above, with its stack
+        returned = _respawn_workers_after_failed_update()
+        return json_exception(exc, 500, **_restart_extra_if_workers_lost(returned))  # recorded once above, with its stack
     finally:
         _release_repo_mutation_lock(lock_fh)
 

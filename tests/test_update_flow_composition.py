@@ -354,6 +354,85 @@ def test_replace_reports_file_preservation_refusal_before_tree_changes(tmp_path,
     assert draft.read_bytes() == b"local draft\r\n"
 
 
+@pytest.mark.parametrize("respawned", [False, True], ids=["workers-did-not-return", "workers-returned"])
+def test_refused_replace_owes_restart_required_only_when_the_workers_did_not_return(tmp_path, monkeypatch, respawned):
+    """#6668 defect 11: a refused Replace revives the workers it stopped; when they do not come back the
+    answer owes ``restart_required`` — in its body and in the retained attempt the Updates panel reads —
+    or nobody offers Restart. When the workers return, the answer owes none."""
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    from ouroboros.gateway import control
+    from supervisor import git_ops_rescue
+
+    repo, _ = tds._diverged_clean_repo(tmp_path, monkeypatch)
+    base = tds._git(repo, "rev-parse", "HEAD").stdout.strip()
+    target = tds._git(repo, "rev-parse", "remote-sim").stdout.strip()
+    draft = repo / "draft.txt"
+    draft.write_bytes(b"local draft\r\n")
+    _stub_apply_collaborators(monkeypatch, control)
+    respawned_calls = []
+
+    def fake_respawn(expected_reason: str = "") -> bool:
+        respawned_calls.append(expected_reason)
+        return respawned
+
+    monkeypatch.setattr(control, "_respawn_workers_after_failed_update", fake_respawn)
+    monkeypatch.setattr(control, "_quiesce_repo_writers", lambda _reason: [])
+    # Read the same retained attempt the Updates panel consumes, with a disposable store.
+    progress = control.update_progress
+    attempts = []
+
+    def save_attempt(mutate):
+        if (record := mutate(dict(attempts[-1]) if attempts else {})) is None:
+            return False
+        attempts.append(record)
+        return True
+
+    monkeypatch.setattr(progress, "_current", {})
+    monkeypatch.setattr(progress, "_boot_deferred", [])
+    monkeypatch.setattr(progress, "_notify", lambda: None)
+    monkeypatch.setattr(progress, "_store", save_attempt)
+    monkeypatch.setattr(progress, "_read_saved", lambda: ("valid", attempts[-1]) if attempts else ("absent", {}))
+    monkeypatch.setattr("ouroboros.update_generation_facts.sample", lambda: None)
+    monkeypatch.setattr(control, "_body_refusal", lambda: {})
+    monkeypatch.setattr(git_ops, "_read_managed_repo_meta", lambda: {"managed_remote_name": "managed"})
+    # Pin the plan; the rescue archive is unavailable, so the Replace is refused after the writer fence.
+    plan = {"kind": "clean", "available": True, "base_sha": base, "target_sha": target}
+    monkeypatch.setattr(update_merge, "plan_managed_update_merge", lambda **_kwargs: plan)
+    monkeypatch.setattr(git_ops_rescue, "ignored_transition_refusal", lambda *_args, **_kwargs: "")
+    archive = tmp_path / "partial-rescue"
+
+    def capture(*_args, **_kwargs):
+        archive.mkdir()
+        (archive / "status.txt").write_bytes(b"?? draft.txt\n")
+        raise OSError("archive unavailable")
+
+    monkeypatch.setattr(git_ops, "_create_rescue_snapshot", capture)
+    monkeypatch.setattr(git_ops, "checkout_and_reset", lambda *_a, **_k: pytest.fail("must not touch tree"))
+    app = Starlette(routes=[Route("/api/update/apply", control.api_update_apply, methods=["POST"])])
+    with TestClient(app) as client:
+        response = client.post("/api/update/apply", json={"strategy": "replace", "confirm_recovery": True,
+                                                         "expected_base_sha": base, "expected_target_sha": target})
+
+    assert response.status_code == 409
+    payload = response.json()
+    assert (payload.get("outcome"), payload.get("reason")) == ("not_applied", "update_rescue_incomplete")
+    assert respawned_calls, "the refused Replace must try to revive the workers it stopped"
+    monkeypatch.setattr(progress, "_current", {})  # retained view, not the live executor's dict
+    last = progress.snapshot({})
+    assert last["result"] == "failed"
+    if not respawned:
+        assert payload["restart_required"] is True
+        assert last["restart_required"] is True  # the retained attempt owes it too
+    else:
+        assert "restart_required" not in payload
+        assert last["restart_required"] is False
+    assert tds._git(repo, "rev-parse", "HEAD").stdout.strip() == base
+    assert draft.read_bytes() == b"local draft\r\n"
+
+
 def _prolog_and_clean_apply(tmp_path, monkeypatch, *, hidden_untracked=False):
     """Dirty tree -> REAL ``_stash_local_work_fenced`` -> REAL replan from the
     clean tree -> REAL ``_apply_clean_merge_fenced``. Returns facts for the
