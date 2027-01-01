@@ -416,13 +416,22 @@ class Feed:
     def _publish(self, tail: _Tail) -> bool:
         """Hand over what the tail received as one read in order; False when some of it was not taken: it stays in memory
         and is offered again. A journal the engine refused for good is offered once; the window view replays what its
-        unhanded frame left (``delegate_activity.window_observations``)."""
+        unhanded frame left (``delegate_activity.window_observations``). Words another publisher of this run's live
+        words showed (a terminal replay at the run's end, #6098) are not offered again: the feed keeps its record,
+        but its words are no longer its to hand over."""
         from ouroboros import delegate_activity, delegate_progress
 
         entry, ended, problem = tail.entry, tail.read.ended, tail.read.problem  # before the events: none is then missing
         events = list(tail.read.events)
         if not events and (problem is None or problem["retryable"]):
             return True
+        shown = int(delegate_activity._memo(entry.task_id, entry.run_id).shown_through or 0)
+        if shown > int(tail.shown or 0):  # a replay already showed words past this tail's cursor (#6098)
+            tail.shown = shown
+            del tail.read.events[:sum(event.seq <= shown for event in tail.read.events)]
+            events = list(tail.read.events)
+            if not events and (problem is None or problem["retryable"]):
+                return True
         read = RunEventsRead(events, events[-1].seq if events else tail.shown, ended, problem=problem)
         if whole := delegate_progress.emit_stream(_context(self.root, entry, tail.target, []), entry.run_id, read,
                                                   after_seq=tail.shown):

@@ -605,8 +605,9 @@ def emit(ctx: Any, run_id: str, advance: _Advance, *,
     def observed() -> Dict[str, Any]:
         observation = executor_observation(ctx, run_id, advance, detail, entry)
         return {"executor_observation": observation} if observation else {}
-    _hand_over(ctx, delegate_activity.window_observations(ctx, run_id, advance, after_seq=after_seq), "window",
-               observed)
+    with delegate_activity.handing_over(ctx, run_id):  # the speech thread may be handing over this run's words
+        _hand_over(ctx, delegate_activity.window_observations(ctx, run_id, advance, after_seq=after_seq), "window",
+                   observed)
 
 
 def emit_stream(ctx: Any, run_id: str, read: Any, *, after_seq: int) -> bool:
@@ -614,7 +615,8 @@ def emit_stream(ctx: Any, run_id: str, read: Any, *, after_seq: int) -> bool:
     when the whole read was handed over (``_hand_over``)."""
     from ouroboros import delegate_activity
 
-    return _hand_over(ctx, delegate_activity.stream_observations(ctx, run_id, read, after=after_seq), "stream")
+    with delegate_activity.handing_over(ctx, run_id):  # the window view may be handing over this run's words
+        return _hand_over(ctx, delegate_activity.stream_observations(ctx, run_id, read, after=after_seq), "stream")
 
 
 def emit_retained(ctx: Any, run_id: str) -> None:
@@ -657,7 +659,9 @@ def emit_retained(ctx: Any, run_id: str) -> None:
         return True
 
     while True:
-        _hand_over(ctx, delegate_activity.retained_observations(ctx, run_id, uncovered), "retained", emit_fn=deliver)
+        with delegate_activity.handing_over(ctx, run_id):  # a feed beat may be handing over this run's words
+            _hand_over(ctx, delegate_activity.retained_observations(ctx, run_id, uncovered), "retained",
+                       emit_fn=deliver)
         if not raced:
             return
         raced = False
