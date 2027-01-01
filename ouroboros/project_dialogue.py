@@ -735,6 +735,8 @@ TASK_CAUSE_PHRASES = {
     "improvement_window_closed": "There was no room left for another pass, so the answer stands as it was.",
     "capsule_spent": "The one allowed improvement pass was already used.",
     "reviewer_fail_no_capsule": "A reviewer rejected the answer and suggested nothing to change.",
+    # #6073: the rejection itself, named when an ``error`` ending's record also names a technical cause.
+    "review_rejected": "The reviewers rejected the result.",
     "no_actionable_changes": "The re-review was not clean and suggested nothing to change.",
     "identical_acceptance_refused": "Nothing had changed since the last review, so the recorded verdict stands.",
     "review_skipped_deadline_reserve": "There was not enough time left to review the answer.",
@@ -1200,6 +1202,7 @@ def _completion_verdict(result: Dict[str, Any], event: Dict[str, Any], *, includ
 
     first_attempt = ""  # the first coding attempt's proven fact, stated beside a different primary reason
     review: Dict[str, Any] = {}  # the decision and what its author's finish went over (``finish_cause``)
+    review_axis_failed = False  # the review axis's own verdict: the reviewers rejected the result (#6073)
     veto: Dict[str, Any] = {}
     objective: Dict[str, Any] = {}
     completion: Dict[str, Any] = {}
@@ -1221,8 +1224,10 @@ def _completion_verdict(result: Dict[str, Any], event: Dict[str, Any], *, includ
             veto = objective["receipt_veto"]
         if isinstance(canonical := axes.get("review"), dict):
             review = canonical
+            review_axis_failed = review_axis_failed or str(canonical.get("status") or "").lower() == "fail"
         elif isinstance(old := source.get("review_status"), dict) and isinstance(old.get("acceptance_decision"), dict):
             review = {"acceptance_decision": old["acceptance_decision"]}
+            review_axis_failed = review_axis_failed or str(old.get("status") or "").lower() == "fail"
     decision = raw_decision if isinstance(raw_decision := review.get("acceptance_decision"), dict) else {}
     status = str(decision.get("status") or "").strip()
     cause = str(decision.get("reason") or "")
@@ -1247,7 +1252,10 @@ def _completion_verdict(result: Dict[str, Any], event: Dict[str, Any], *, includ
                     and (ending in {"done", "warn"} or recorded_author_stop(decision)
                          or ((ending in FELL_SHORT or (ending == "stop" and author_stop))
                              and status != ACCEPTANCE_ACCEPTED and not custody
-                             and reason in {REASON_FINAL_MESSAGE, ""})) else "")
+                             # #6073: an ``error`` ending BY ITS REVIEW is a result checked and not
+                             # accepted; its rejection speaks even when the record also names a technical cause.
+                             and ((ending == "error" and review_axis_failed)
+                                  or reason in {REASON_FINAL_MESSAGE, ""}))) else "")
     # Author-accepted completion is not reviewer approval: its sentence explains its warning in every view (owner,
     # 8 Nov 2026); only an earlier version's approval stays a details-view fact.
     if not include_review_details and review_cause == "previous_revision_accepted":
@@ -1291,9 +1299,16 @@ def _completion_verdict(result: Dict[str, Any], event: Dict[str, Any], *, includ
     # The bypass sentence already names its rail; do not repeat the same cause.
     if review_cause and (reason == review_cause or ACCEPTANCE_BYPASS_REASON_BY_RAIL.get(reason) == review_cause):
         clause = ""
+    from ouroboros.project_completion_facts import FINISH_DELIVERY, finish_cause
+    finish_clause = _cause_phrase(finish_cause(review_cause, review.get("author_finish_over")), undescribed)
+    # #6073: since #6071 an ``error`` ending says only that this result was checked and not accepted. When the
+    # record also names a technical cause beside that rejection, the rejection is named FIRST and the technical
+    # cause after it: the review's own cause when its decision names one, the table's rejection phrase otherwise.
+    rejected_by_review = ending == "error" and review_axis_failed and not asked
+    rejection = ((finish_clause or TASK_CAUSE_PHRASES["review_rejected"])
+                 if rejected_by_review and reason not in {REASON_FINAL_MESSAGE, ""} else "")
     warnings = list(objective.get("warnings") or []) if isinstance(objective.get("warnings"), list) else []
     warnings.append(objective.get("warning") or "")
-    from ouroboros.project_completion_facts import FINISH_DELIVERY, finish_cause
     excluded = {"", "delegated_custody_unreconciled", "terminal_delivery_unknown", "terminal_delivery_exhausted",
                 *FINISH_DELIVERY, *(DETAIL_ONLY_WARNINGS if not include_review_details else ())}
     context = [f"Earlier recorded stop: {_cause_phrase(earlier, undescribed)}"] if isinstance(earlier, str) and earlier else []
@@ -1316,8 +1331,8 @@ def _completion_verdict(result: Dict[str, Any], event: Dict[str, Any], *, includ
     remainder_clause = ("Uncommitted files in the saved candidate could not be checked" if remainder.get("state") == "unknown"
                         else f"{count} uncommitted file{'s' if count != 1 else ''} remain{'s' if count == 1 else ''} in the saved candidate"
                         if leftover_files and remainder.get("state") == "known" and type(count) is int and count > 0 else "")
-    line = _join_cause_clauses([clause, first_attempt, *context, *warning_clauses,
-                                _cause_phrase(finish_cause(review_cause, review.get("author_finish_over")), undescribed),
+    line = _join_cause_clauses([rejection, clause, first_attempt, *context, *warning_clauses,
+                                finish_clause,
                                 *(TASK_CAUSE_PHRASES[code] for code in FINISH_DELIVERY if code in warnings),
                                 _author_stop_rationale(decision, completion), remainder_clause,
                                 str((execution.get("evolution_cleanup") or {}).get("line") or ""),
