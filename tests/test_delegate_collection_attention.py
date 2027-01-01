@@ -143,16 +143,36 @@ def runtime(tmp_path, monkeypatch):
         instance.close(wait=True)
 
 
-def test_a_quiet_run_is_watched_without_a_detail_read(tmp_path, runtime):
+def test_a_quiet_run_is_watched_and_held_to_its_grant(tmp_path, runtime):
+    """#6097: the shared wait names no access, so a quiet row of a run with a recorded grant still owes its rights
+    floor the one detail read -- a run the engine ran wider is held within seconds, not only at a question, a problem
+    or its end. The row is remembered; the grant is held by that one read, and only by it."""
     instance, step = runtime
     entry = started(tmp_path)
+    Engine.details[entry.run_id] = {"summary": {"runId": entry.run_id, **RUNNING}, "lastSeq": 1, "pendingInteractions": []}
     Engine.wakes.append(_wake("timeout", [_summary()]))
     step()
     assert Engine.requests[0]["targets"] == [{"runId": entry.run_id}]
     assert Engine.requests[0]["wait_ms"] == _TICK_SEC * 1000, "the hold is the observer's own tick window"
-    assert Engine.detail_reads == []
+    assert Engine.detail_reads == [entry.run_id], "the quiet row's grant is held with its one detail read"
     fact = instance.observation(entry.run_id)
     assert fact["answered"] is True and fact["run_state"] == "running" and fact["waiting_on_user"] is False
+
+
+def test_a_later_run_is_held_to_its_grant_on_its_quiet_row(tmp_path, runtime, monkeypatch):
+    """#6097: the body already serves the shared wait when this run starts, so the wait reports it. A quiet row of it
+    -- no question, no problem, not ended -- used to be only remembered, so its grant went unchecked until one of those
+    events; a run the engine ran wider was then stopped at its end or first question instead of within seconds. The
+    quiet row now owes its grant the one detail read that holds it, and a conforming run is held and left standing."""
+    instance, step = runtime
+    checked = []
+    monkeypatch.setattr(body, "hold_to_grant", lambda _root, _gateway, entry, _detail: checked.append(entry.run_id))
+    started(tmp_path, rid="run-late", tid="task-late")
+    Engine.details["run-late"] = {"summary": {"runId": "run-late", **RUNNING}, "lastSeq": 1, "pendingInteractions": []}
+    Engine.wakes.append(_wake("timeout", [_summary()]))
+    step()
+    assert checked == ["run-late"], "the later run's quiet row holds its grant, before any question or end"
+    assert instance.observation("run-late")["run_state"] == "running"
 
 
 def test_first_compact_status_holds_the_next_dispatch(tmp_path, runtime, monkeypatch):
@@ -325,7 +345,8 @@ def test_a_slow_detail_holds_no_other_run_and_still_arrives(tmp_path, runtime, m
         release.set()
     reads["run-b"].result(timeout=30)
     assert current.run(tmp_path, "run-b").terminal_source and instance.seen["run-b"] == TOKEN_B
-    assert bounds == [60.0] * 3, "an ordinary read's bound, always named: without one a remote engine brings its files first"
+    # run-d is a quiet row too: #6097 holds its grant with one detail read of its own, beside the three ends.
+    assert bounds == [60.0] * 4, "an ordinary read's bound, always named: without one a remote engine brings its files first"
 
 
 @pytest.mark.parametrize("ended", [True, False])
