@@ -562,35 +562,69 @@ test('the task control carries Resume only where the server allows it and no Res
     assert.ok(!menuOf('blocked').includes('resume') && menuOf('blocked').includes('stop_now'));
 });
 
-test('a complete census removes a message whose task no longer waits; an incomplete one keeps it with its controls withdrawn', t => {
+test('a complete census retires a message whose task no longer waits: it stops asking and leaves at a rest; an incomplete one keeps it with its controls withdrawn', t => {
     const main = mainPage(t);
     const row = action('paused');
     main.waiting.snapshot(census({ actions: [row] }));
     const message = main.actionNode('paused');
-    const resume = find(message, node => node.dataset.resumeRun === '1');
-    const control = find(message, node => node.textContent === 'Stop…');
-    assert.deepEqual([resume.disabled, control.disabled], [false, false]);
+    const reason = find(message, node => node.classList.contains('owner-action-reason'));
+    const chip = find(message, node => node.classList.contains('chat-live-phase'));
+    const resume = () => find(message, node => node.dataset.resumeRun === '1');
+    const control = () => find(message, node => node.textContent === 'Stop…');
+    assert.deepEqual([reason.hidden, reason.textContent, chip.hidden, resume().disabled, control().disabled],
+        [false, 'Paused at the spending limit. Change the limit if needed, then Resume.', false, false, false]);
+    // An incomplete census is no withdrawal: the row keeps its ask, its authority just is not current.
     main.waiting.snapshot(census({ complete: false }));
     assert.equal(main.actionNode('paused'), message, 'a partial read is no withdrawal');
-    assert.deepEqual([resume.disabled, control.disabled], [true, true], 'but its authority is not current');
+    assert.deepEqual([reason.hidden, resume().disabled, control().disabled], [false, true, true],
+        'but its authority is not current and it still asks');
     main.waiting.snapshot(census({ actions: [row] }));
-    assert.deepEqual([main.actionNode('paused'), resume.disabled, control.disabled], [message, false, false]);
+    assert.deepEqual([main.actionNode('paused'), resume().disabled, control().disabled], [message, false, false]);
     assert.equal(main.calls.inserted.length, 1);
+    // A complete census without the task: nothing waits any more. The row stops asking at once — its need, its
+    // Resume, its Stop and its phase all withdraw — and the message leaves only at a rest where nothing of it
+    // shows, never from under the reader. The list's silence does not say how the work ended, so the row claims
+    // no outcome of its own.
     main.waiting.snapshot(census());
-    // A complete census without the task: nothing waits any more, its controls are inert at once, and the message
-    // leaves only at a rest where nothing of it shows, never from under the reader.
-    assert.deepEqual([main.actionNode('paused'), resume.disabled, control.disabled, main.shown()], [message, true, true, null]);
+    assert.deepEqual([main.actionNode('paused'), reason.hidden, reason.textContent, chip.hidden, resume(), control(), main.shown()],
+        [message, true, '', true, null, null, null], 'the row asks for nothing more');
     main.rest();
     assert.equal(main.actionNode('paused'), message, 'on screen it stays');
+    // Named again, it stays and acts again: a fresh request for this work remains usable.
     main.waiting.snapshot(census({ actions: [row] }));
     main.feed.scrollTop = 300;  // read past it
     main.rest();
-    assert.deepEqual([main.actionNode('paused'), resume.disabled], [message, false], 'named again, it stays and acts again');
+    assert.deepEqual([main.actionNode('paused'), resume()?.disabled], [message, false], 'named again, it stays and acts again');
     main.waiting.snapshot(census());
     main.rest();
     assert.equal(main.actionNode('paused'), null, 'a complete census without the task takes its message away');
     assert.equal(message.isConnected, false);
     assert.equal(main.shown(), null);
+});
+
+test('a complete census retires a model-access row with its wait ask; an incomplete one keeps its editor inert', t => {
+    nestWaitRows(t);
+    const main = mainPage(t);
+    const row = wait('edited');
+    const named = () => census({ actions: [access('direct', { edited: row })] });
+    main.waiting.snapshot(named());
+    const message = main.actionNode('direct');
+    const host = message.querySelector('.model-waits');
+    const reason = find(message, node => node.classList.contains('owner-action-reason'));
+    assert.ok(host, 'the System door holds the wait');
+    assert.deepEqual([host.hidden, host.inert, reason.textContent], [false, false, 'Needs you to restore model access.']);
+    // An incomplete census withholds the row: its editor stays (inert), still asking.
+    main.waiting.snapshot(census({ complete: false }));
+    assert.equal(main.actionNode('direct'), message, 'a partial read is no withdrawal');
+    assert.equal(host.hidden, false, 'a withheld row keeps its wait editor');
+    // A complete census without the task retires the row: the wait's ask leaves with the rest of its ask, and the
+    // message stays in the feed until a rest.
+    main.waiting.snapshot(census());
+    assert.equal(message.isConnected, true, 'the message stays until a rest where nothing of it shows');
+    assert.deepEqual([host.hidden, reason.hidden], [true, true], 'the retired row withdraws the wait ask and the need');
+    // Named again, the editor is back and asks.
+    main.waiting.snapshot(named());
+    assert.deepEqual([host.hidden, reason.hidden], [false, false]);
 });
 
 // The real mixed body after Panic: the same census names every Panic-held work in both projections
