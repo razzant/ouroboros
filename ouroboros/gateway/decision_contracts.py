@@ -104,6 +104,9 @@ class DecisionResponse(TypedDict, total=False):
     mailbox (``reason_code`` ``awaiting_recipient_read`` while a paused, held or
     queued author has not read it), ``forwarded`` as the owner's message after
     that task ended, or ``owed`` (202 with ``reason_code``; resend the same ``request_id``).
+    A card press that rejoins a recorded one (``duplicate``, a retry or a recovery)
+    names the values that press was recorded with (``values``, its ``entered``): the
+    replay redelivers the earlier submission, never a body the caller sent now.
     """
 
     ok: bool
@@ -137,6 +140,8 @@ class DecisionResponse(TypedDict, total=False):
     delivery: Literal["delivered", "forwarded", "owed"]
     card_id: str
     revision: int
+    values: NotRequired[Dict[str, Any]]  # card rejoin (duplicate): the values the redelivered press was recorded with
+    entered: NotRequired[List[str]]  # card rejoin: its independently entered fields ([]: none recorded)
     winner: Dict[str, Any]  # {request_id, at, delivery, reason_code?}
     recipients: RecipientsPreview  # model-wait 409: what would go to a server engine
 

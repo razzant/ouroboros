@@ -103,7 +103,9 @@ function pressOutcome(status, body, repeatableForm) {
  * `press(actionId, {values, entered, once, revision})` resolves to the control's feedback (with `stale`, the card's
  * current revision, when it changed since it was drawn), or null while that control's earlier press is still in flight.
  * `entered` names independently entered fields of `values` (`[]`: no such fields; absent: not recorded). The same press
- * sent again keeps its original values, entry and revision while this mount's press ledger holds them.
+ * sent again keeps its original values, entry and revision while this mount's press ledger holds them. A retry or
+ * recovery of an earlier submission reports the values that press carries to the `onSettled` listeners, so a surface
+ * shows the submission actually sent rather than a later draft the host never received (#7020).
  * Once acceptance is known, recover the saved id only; the host reuses its original body or says the press is unavailable.
  */
 export function createCardPresses({ cardId, post = postCardDecision, newId = newRequestId }) {
@@ -211,7 +213,11 @@ export function createCardPresses({ cardId, post = postCardDecision, newId = new
             else unsettled.delete(actionId);
             if (outcome.lock || (once && (outcome.sent || outcome.release))) locked.set(actionId, feedback);
             const followId = outcome.retryWith || (outcome.retry || feedback === WAITING ? flight.requestId : null);
-            for (const listener of settledListeners) listener(actionId, feedback, followId);
+            // A retry or recovery redelivers the earlier submission, not the draft the form now holds (#7020): name the
+            // values that press carries — the ones it kept, or (after a reload) the ones the host rejoined with — so the
+            // surface can show the submission that was actually sent.
+            const carried = reuse ? (prior.request?.values ?? answer?.body?.values ?? null) : null;
+            for (const listener of settledListeners) listener(actionId, feedback, followId, carried);
             return feedback;
         },
     };
@@ -373,13 +379,34 @@ export function mountCardComponents(mount, card, { presses = createCardPresses({
         syncWidgetCharts(mount, charts, chartShapes);
         scrollFades.sync();
     };
-    const unsubscribePresses = presses.onSettled((actionId, feedback, followId) => {
+    // A retry or recovery redelivers the earlier submission, not the draft the form now holds (#7020): put the values
+    // that press carried back into the fields, so the value shown and the value sent agree and "Sent" never labels a
+    // draft the host never received. A password is never written back.
+    const restoreCarriedValues = (key, carried) => {
+        const spec = index.byKey.get(key)?.component;
+        if (spec?.type !== 'form' || carried == null || typeof carried !== 'object') return;
+        const { controls } = mountedForms().get(key) || {};
+        if (!controls) return;
+        const saved = { ...(formValues[key] || {}) };
+        for (const [name, value] of Object.entries(carried)) {
+            const type = fieldType(fieldByName(spec, name));
+            if (type === 'password') continue;
+            saved[name] = value;
+            const node = controls.get(name);
+            if (!node) continue;
+            if (type === 'checkbox') node.checked = Boolean(value);
+            else node.value = value == null ? '' : String(value);
+        }
+        formValues[key] = saved;
+    };
+    const unsubscribePresses = presses.onSettled((actionId, feedback, followId, carried) => {
         if (disposed) return;
         const currentEntries = index.entries.filter(({ component }) => submitId(component) === actionId);
         if (!currentEntries.length) return;
         for (const { key } of currentEntries) {
             componentState[`feedback:${key}`] = followId ? { ...feedback, requestId: followId }
                 : feedback.stale && !onStale ? KEPT_STALE : feedback;
+            if (carried != null) restoreCarriedValues(key, carried);
         }
         write(render);
         if (feedback.stale && onStale) onStale(feedback.stale);

@@ -418,6 +418,95 @@ test('a once control has one press: after an unanswered press, an edited form re
     await ordinary.press('note', { values: { text: 'b' } });
     assert.deepEqual(other.sent.map((body) => body.request_id), ['req-1', 'req-2'], 'an ordinary form with new values is a new press');
 });
+
+// #7020: a retried or recovered one-shot press redelivers the earlier submission. The field must show the values that
+// press actually carries, so "Sent" never labels a draft the host never received.
+const ONE_SHOT_DAY = { card_id: 'card_7020', revision: 1, components: [
+    { type: 'form', id: 'day', title: 'Day', submit_label: 'Submit', fields: [{ name: 'Day', label: 'Day' }], submit: { id: 'day', once: true } },
+] };
+
+test('a retried one-shot form shows Sent under the value it sent, not the edited draft (#7020)', async () => {
+    const dom = installCardDom();
+    try {
+        const r = recorder({ status: 0, body: { error: 'Failed to fetch' } }, { status: 200, body: { ok: true, delivery: 'delivered' } });
+        const mount = document.createElement('div');
+        const mounted = mountCardComponents(mount, ONE_SHOT_DAY, { presses: createCardPresses({ cardId: 'card_7020', post: r.post, newId: r.newId }) });
+        const form = mount.querySelector('[data-widget-form]');
+        const input = form.querySelector('[name="Day"]');
+        const edit = (value) => { input.value = value; input.dispatch('input'); form.elements = { namedItem: (name) => (name === 'Day' ? input : null) }; };
+        edit('Tuesday');
+        form.dispatch('submit');
+        await tick();
+        assert.equal(r.sent.length, 1);
+        assert.equal(r.sent[0].values.Day, 'Tuesday');
+        // The connection lost the first press; the form offers a retry. The owner edits the field and presses again.
+        edit('Wednesday');
+        form.dispatch('submit');
+        await tick();
+        // The retry reuses the earlier submission: the host receives Tuesday under the original request id.
+        assert.equal(r.sent.length, 2);
+        assert.equal(r.sent[1].request_id, r.sent[0].request_id, 'the retry keeps the original request id');
+        assert.equal(r.sent[1].values.Day, 'Tuesday', 'the retry carries the earlier submission, not the edited draft');
+        // The field and the feedback agree with what was sent: Tuesday, not Wednesday.
+        assert.equal(input.value, 'Tuesday', 'the field shows the value that was sent');
+        assert.match(mount.querySelector('[data-widget-feedback]').textContent, /Sent ✓/);
+        mounted.dispose();
+    } finally {
+        dom.restore();
+    }
+});
+
+test('a reloaded one-shot form shows the recovered value it sent, not an edited draft (#7020)', async () => {
+    const dom = installCardDom();
+    try {
+        // The host rejoins the saved press and names the values it was recorded with.
+        const r = recorder({ status: 200, body: { ok: true, delivery: 'delivered', duplicate: true, values: { Day: 'Tuesday' } } });
+        const mount = document.createElement('div');
+        const card = { ...ONE_SHOT_DAY, submissions_summary: [{ action_id: 'day', label: 'Submit', at: 't', delivery: 'owed',
+            request_id: 'saved-7', reason_code: 'mailbox_write_unconfirmed' }] };
+        const mounted = mountCardComponents(mount, card, { presses: createCardPresses({ cardId: 'card_7020', post: r.post, newId: r.newId }) });
+        const form = mount.querySelector('[data-widget-form]');
+        const input = form.querySelector('[name="Day"]');
+        input.value = 'Wednesday';
+        input.dispatch('input');
+        form.elements = { namedItem: (name) => (name === 'Day' ? input : null) };
+        form.dispatch('submit');
+        await tick();
+        // The recovery rejoins the saved press under its own id; no new values are sent.
+        assert.deepEqual(r.sent, [{ request_id: 'saved-7', decision_id: 'card:card_7020:day', recover: true }]);
+        // The field shows the value that was actually sent (the saved Tuesday), not the edited Wednesday.
+        assert.equal(input.value, 'Tuesday');
+        assert.match(mount.querySelector('[data-widget-feedback]').textContent, /Sent ✓/);
+        mounted.dispose();
+    } finally {
+        dom.restore();
+    }
+});
+
+test('a one-shot retry that changes nothing still shows Sent under its unchanged value (#7020)', async () => {
+    const dom = installCardDom();
+    try {
+        const r = recorder({ status: 0, body: { error: 'Failed to fetch' } }, { status: 200, body: { ok: true, delivery: 'delivered' } });
+        const mount = document.createElement('div');
+        const mounted = mountCardComponents(mount, ONE_SHOT_DAY, { presses: createCardPresses({ cardId: 'card_7020', post: r.post, newId: r.newId }) });
+        const form = mount.querySelector('[data-widget-form]');
+        const input = form.querySelector('[name="Day"]');
+        input.value = 'Tuesday';
+        input.dispatch('input');
+        form.elements = { namedItem: (name) => (name === 'Day' ? input : null) };
+        form.dispatch('submit');
+        await tick();
+        form.dispatch('submit');  // a retry of the draft the field still holds
+        await tick();
+        assert.deepEqual(r.sent.map((body) => body.request_id), ['req-1', 'req-1'], 'the retry is the same press');
+        assert.equal(r.sent[1].values.Day, 'Tuesday');
+        assert.equal(input.value, 'Tuesday', 'the unchanged draft is what is sent');
+        assert.match(mount.querySelector('[data-widget-feedback]').textContent, /Sent ✓/);
+        mounted.dispose();
+    } finally {
+        dom.restore();
+    }
+});
 test('only a text field the owner edits is named as entered; a checkbox or select choice is not', async () => {
     const dom = installCardDom();
     try {

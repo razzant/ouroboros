@@ -1197,3 +1197,23 @@ def test_tea_receipt_recovery_rejoins_only_a_saved_press(tmp_path, decide, monke
     missing = decide(recovery)
     assert missing.status_code == 404 and missing.json()["reason_code"] == "card_press_not_found", missing.text
     assert load_card(tmp_path, card["card_id"])["submissions"] == before and len(_mail(tmp_path)) == 2
+
+
+def test_a_retried_or_recovered_press_is_told_the_values_it_actually_sent(tmp_path, decide):
+    """#7020: a retry or recovery rejoins the recorded press instead of carrying a new body, so its answer names the
+    values that were recorded — never a later draft — letting a surface show the submission that was actually sent."""
+    card = _component_card(tmp_path)
+    decision_id = f"card:{card['card_id']}:dates"
+    values = {"from": "Mon", "to": "Fri"}
+    fresh = decide({"request_id": "r1", "revision": 1, "decision_id": decision_id, "values": values})
+    assert fresh.status_code == 200 and fresh.json()["duplicate"] is False
+    assert "values" not in fresh.json(), "a fresh press needs no echo: the surface already holds the draft it sent"
+    # A retry under the same id is told the recorded values, whatever the form now holds.
+    retry = decide({"request_id": "r1", "revision": 1, "decision_id": decision_id, "values": {"from": "Sat"}})
+    assert retry.status_code == 200 and retry.json()["duplicate"] is True
+    assert retry.json()["values"] == values, "the retry is told the recorded submission, not its new draft"
+    # An explicit recovery is told the same recorded values.
+    recovered = decide({"request_id": "r1", "decision_id": decision_id, "recover": True})
+    assert recovered.status_code == 200 and recovered.json()["duplicate"] is True
+    assert recovered.json()["values"] == values
+    assert len(_mail(tmp_path)) == 1, "the rejoin delivers the one recorded press, not a second submission"
