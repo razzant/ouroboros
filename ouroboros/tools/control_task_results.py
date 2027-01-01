@@ -359,9 +359,9 @@ def _get_task_result(
             status="unavailable", code="LEGACY_UNAVAILABLE",
             text=f"Task {task_id}: unknown or not yet registered",
         ))
-    from ouroboros.promotion_intent import promotion_intent_notice
+    from ouroboros.promotion_intent import promotion_intent_notice, start_notice
 
-    notice = promotion_intent_notice(task_id, data)
+    notice = promotion_intent_notice(task_id, data, compact=selected_view not in {"", "full"}, scope=presence_scope)
     if notice and authority_fields is None:  # exact fields asked for by name are read as they stand (a letter names them)
         return _publish_tool_result(ctx, ToolResult(status="unavailable", code="LEGACY_UNAVAILABLE", text=notice))
     selection = None
@@ -560,6 +560,8 @@ def _get_task_result(
         f"{heading}\nchild_result_sha256={child_result_sha256}\n\n"
         f"[SUBTASK_OUTCOME]\n{outcome_summary}\n[/SUBTASK_OUTCOME]\n\n{body}"
     )
+    if refused := start_notice(task_id, data, scope=presence_scope):
+        output += f"\n\n{refused}"  # a refused start keeps its whole assignment
     if isinstance(data.get("cancel_origin"), dict):
         origin = data["cancel_origin"]
         command = {"immediate": "stop_now", "finalize_then_cancel": "wrap_up"}.get(origin.get("stop_policy"), "unknown")
@@ -1194,6 +1196,10 @@ def _compact_child_projection(tid: str, data: Dict[str, Any], known_hash: Any, *
     notice = terminal_host_notice_text(data)
     if notice:
         projected["terminal_host_notice"] = notice
+    from ouroboros.promotion_intent import start_notice
+
+    if said := start_notice(str(tid), data, compact=True):
+        projected["start_notice"] = said
     from ouroboros.history_retention import raw_evidence_notice
 
     if gap := raw_evidence_notice(data):

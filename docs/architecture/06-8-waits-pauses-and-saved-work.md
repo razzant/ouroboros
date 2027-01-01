@@ -113,13 +113,14 @@ Code: `supervisor/owner_pause_control.py` (setting the Pause), `owner_pause.py` 
 
 ### Continue after interruption or an unfinished author stop
 
-Only my human or I may Continue an unfinished root, once. My task retries its nonce. Other nonces get `already_continued`. Rollback keeps rows with cards for Pause. A lone stop card must prove the binding, stop and undispatched first attempt to restore that id for Resume.
+My human or I may Continue an unfinished root once. New nonces get `already_continued`. Rollback keeps Pause cards. A lone Stop card needs proof of binding, Stop and no first dispatch to restore an id for Resume.
 
 **Eligible endings** include recorded interruptions (Restart, failed return, shutdown or `TECHNICAL_REASON_CODES`) and my `finish_task` with `action=stop`. A temporary quota refusal qualifies only for outside chats in Project workers with proof of no send that round, no ready answer and no unknown effect.
 
 | Refusal | Why |
 |---|---|
 | `predecessor_live` | the work still lives |
+| `never_admitted` | the host refused the start (§6.7) |
 | `author_finished` | it ended in the ordinary way |
 | `not_a_root_task` | the parent starts a new helper instead |
 | `stopped_by_owner` | my human chose Stop, Wrap up or Panic |

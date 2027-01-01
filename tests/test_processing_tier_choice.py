@@ -2411,7 +2411,7 @@ def test_a_promoted_root_reads_its_rooms_tier_anew(room, carried):
     assert "processing" not in (event.get("metadata") or {}), "the start's promote event carries no tier"
     if carried is not None:
         event["metadata"] = {**(event.get("metadata") or {}), "processing": dict(carried)}
-    host = types.SimpleNamespace(enqueue_task=queue.enqueue_task, persist_queue_snapshot=lambda **kw: True,
+    host = types.SimpleNamespace(enqueue_task=queue.enqueue_task, persist_queue_snapshot=queue.persist_queue_snapshot,
                                  load_state=lambda: {"owner_chat_id": 1})
     assert queue.reserve_task_admission(event["task_id"], event["routing_token"], drive_root=root)["status"] == "reserved"
     assert workers.promote_chat_to_task(event, host)["status"] == "scheduled"

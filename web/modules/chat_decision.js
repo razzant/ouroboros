@@ -1290,10 +1290,9 @@ export function createChatDecision({
             && bubble.dataset.rowAddress === address && bubble.dataset.clientMessageId === cmid);
         if (card.dataset.pending || !current()) return;
         card.dataset.pending = '1';
-        // Same idempotency discipline as the quiz card: ONE stable id per
-        // card, replayed on retry, so the server latch never reads a retry
-        // as a competing second click.
-        if (!card.dataset.requestId) {
+        // Retry a lost response with the same key. A different option or a fresh press after refusal is a new request.
+        if (!card.dataset.requestId || card.dataset.requestOption !== String(index)) {
+            card.dataset.requestOption = String(index);
             card.dataset.requestId = (crypto.randomUUID && crypto.randomUUID()) || `r-${Date.now()}`;
         }
         try {
@@ -1332,9 +1331,8 @@ export function createChatDecision({
             if (status === 409 && body && body.state) {
                 // Honest settlement: the body carries the TRUE state (another
                 // click won, or a newer routing attempt superseded this card).
-                setRoutingCardState(card,
-                    body.state === 'open' ? 'open' : body.state,
-                    Number.isInteger(body.answered_index) ? body.answered_index : null);
+                if (body.state === 'open') delete card.dataset.requestId;
+                setRoutingCardState(card, body.state, Number.isInteger(body.answered_index) ? body.answered_index : null);
                 const cause = tx(body.cause || body.reason || tr('routing.refused_generic', 'the destination refused this message'));
                 showToast(body.state === 'open' ? fmt('Not routed: {cause} — pick again.', { cause })
                     : body.state === 'pending' ? tr('routing.another_choice_in_flight', 'Another choice is already being routed.')
@@ -1432,7 +1430,8 @@ export function createChatDecision({
             const annotationChanged = bubble.querySelector('.msg-routing-annotation')
                 ? renderRoutingAnnotation(bubble, null) : false;
             let card = picker;
-            if (card && card.dataset.routingToken === token && !(reopened && card.dataset.pending === 'posted')) return annotationChanged || outcome;
+            if (card && card.dataset.routingToken === token && !(reopened && (card.dataset.pending === 'posted'
+                || card.dataset.state === 'pending'))) return annotationChanged || outcome;
             card?.remove();
             card = buildRoutingCard(bubble, cmid, token, options);
             const time = bubble.querySelector('.msg-time');

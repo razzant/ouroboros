@@ -432,6 +432,10 @@ def claim_still_owns_effect(root: Any, claim: dict) -> bool:
         if receipt.get("type") == "promote_chat_to_task":
             observed = wait_for_promotion_admission(Path(root), receipt.get("task_id", ""), token,
                 client_message_id=receipt.get("client_message_id", ""), timeout_sec=0)
+            # A start whose exact token's row is in the saved queue (``queue_snapshot_persisted``) is placed
+            # whatever its receipt line did (§6.7); the sent-acts read (``routing_wait``) settles it the same way.
+            if observed.get("status") == "unconfirmed" and observed.get("queue_snapshot_persisted") is True:
+                continue
         else:
             room = receipt.get("source_chat_id")  # a descriptor written before it names none: read by id, as before
             observed = wait_for_routing_annotation(Path(root), receipt.get("client_message_id", ""), token,

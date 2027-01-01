@@ -13,7 +13,7 @@ import logging
 from typing import Any, Optional
 from supervisor.state import append_jsonl
 from ouroboros.utils import utc_now_iso
-from supervisor.queue import _queue_lock
+from supervisor.queue import _queue_lock, capture_admitted_closure
 
 
 log = logging.getLogger(__name__)
@@ -160,10 +160,8 @@ def _promote_duplicate_reason(task_id: str, ctx: Any, *, admission_token: str) -
     pending = getattr(ctx, "PENDING", _pool().PENDING)
     running = getattr(ctx, "RUNNING", _pool().RUNNING)
     with _queue_lock:
-        live_duplicate = any(
-            isinstance(row, dict) and str(row.get("id") or "") == task_id
-            for row in list(pending or [])
-        ) or task_id in (running or {})
+        if task_id in (running or {}) or any(isinstance(row, dict) and row.get("id") == task_id for row in pending or ()):
+            return "duplicate_task_id"
     try:
         from ouroboros.routing_wait import is_own_admission_stub
         from ouroboros.task_results import load_task_result
@@ -171,13 +169,10 @@ def _promote_duplicate_reason(task_id: str, ctx: Any, *, admission_token: str) -
         stored = load_task_result(
             getattr(ctx, "DRIVE_ROOT", _pool().DRIVE_ROOT), task_id, strict=True,
         )
-        stored_duplicate = bool(stored) and not is_own_admission_stub(
-            stored, admission_token,
-        )
+        return "duplicate_task_id" if stored and not is_own_admission_stub(stored, admission_token) else ""
     except Exception:
         log.warning("promote: duplicate-id lookup failed for %s", task_id, exc_info=True)
         return "task_id_lookup_failed"
-    return "duplicate_task_id" if live_duplicate or stored_duplicate else ""
 
 
 def _presence_promotion(evt: dict) -> bool:
@@ -204,8 +199,8 @@ def _admit_project_scope(
 ) -> Optional[dict]:
     """Admit the promoted task into project ``pid``: lifecycle fence, scope on the
     task record, project row, durable bind and project-thread routing; the project
-    to announce is stored on the task record and ``promote_chat_to_task`` announces
-    it only after ``enqueue_task`` succeeds. Returns the caller's rejection dict, or
+    to announce is stored on the task record; its notice is owed only once the saved
+    queue holds the row. Returns the caller's rejection dict, or
     ``None`` when the task is admitted (and when there is no project to admit it into).
     Shared origin is provenance only; this new work never adopts another root."""
     if not pid:
@@ -213,6 +208,11 @@ def _admit_project_scope(
     from ouroboros.promotion_source import folder_is_explicit
 
     frozen = folder_is_explicit(evt)  # through the create/bind window too, before workspace validation below
+
+    def refuse(reason: str, **facts: Any) -> dict:
+        return _pool()._reject_promoted_after_attachment_stage(
+            {"status": "needs_manual_target", "reason": reason, **facts, "task_id": tid}, attachment_manifest)
+
     # Deletion closes admission before cancellation/quiescence begins. Check
     # the durable lifecycle before creating projects or child drives;
     # enqueue_task repeats this check atomically under the queue lock.
@@ -224,20 +224,11 @@ def _admit_project_scope(
         existing_project = basis["project"]
         existing_lifecycle = str((existing_project or {}).get("lifecycle") or "active")
         if existing_project is not None and existing_lifecycle != "active":
-            return _pool()._reject_promoted_after_attachment_stage({
-                "status": "needs_manual_target",
-                "reason": "project_routing_fence",
-                "project_lifecycle": existing_lifecycle,
-                "detail": f"project lifecycle: {existing_lifecycle}",
-                "task_id": tid,
-            }, attachment_manifest)
-    except Exception:
+            return refuse("project_routing_fence", project_lifecycle=existing_lifecycle,
+                          detail=f"project lifecycle: {existing_lifecycle}")
+    except Exception as exc:
         log.warning("promote: project admission lookup failed for %s", pid, exc_info=True)
-        return _pool()._reject_promoted_after_attachment_stage({
-            "status": "needs_manual_target",
-            "reason": "project_routing_fence_lookup_failed",
-            "task_id": tid,
-        }, attachment_manifest)
+        return refuse("project_routing_fence_lookup_failed", detail=f"{type(exc).__name__}: {exc}")
     task["project_id"] = pid
     # When the model is CREATING a named project (project_name set), pass the
     # human display name so the project isn't named after its bare id (v6.33.0).
@@ -284,11 +275,9 @@ def _admit_project_scope(
             raise  # the locked check refused, before writing a binding
         except Exception as exc:
             _report_binding_failure(tid, pid, exc, path="promote_chat_to_task")
-            return _pool()._reject_promoted_after_attachment_stage({
-                "status": "needs_manual_target",
-                "reason": "project_binding_failed",
-                "task_id": tid, **_bound_promoted_room(tid),  # the bind may have failed after committing
-            }, attachment_manifest)
+            return refuse("project_binding_failed",
+                          detail=f"{type(exc).__name__}: {exc}",  # #6795: the first cause rides the refusal, not the log alone
+                          **_bound_promoted_room(tid))  # the bind may have failed after committing
         # The promoted task runs in the PROJECT thread: route its live card +
         # owner mailbox to the project's chat_id (not the main chat it was
         # promoted from) so follow-ups steer to it via
@@ -317,23 +306,14 @@ def _admit_project_scope(
             # agent-initiated creation, so the announce gate honors it.
             project = {**(project or {}), "created": True}
         # The "Project · Started" row is owed only once the task is REALLY in the
-        # queue: promote_chat_to_task announces it after enqueue_task succeeded,
-        # so a workspace refusal after project creation announces nothing.
+        # queue: announced when the saved queue proves it, at once or by the late
+        # receipt, so a workspace refusal after project creation announces nothing.
         task["_announce_project"] = project
     except ProjectAdmissionError as exc:  # the room changed, or no longer has the name it was chosen by
-        return _pool()._reject_promoted_after_attachment_stage({
-            "status": "needs_manual_target",
-            "reason": exc.reason,
-            "detail": str(exc),
-            "task_id": tid,
-        }, attachment_manifest)
-    except Exception:
+        return refuse(exc.reason, detail=str(exc))
+    except Exception as exc:
         log.warning("promote: project registration failed for %s", pid, exc_info=True)
-        return _pool()._reject_promoted_after_attachment_stage({
-            "status": "needs_manual_target",
-            "reason": "project_registration_failed",
-            "task_id": tid,
-        }, attachment_manifest)
+        return refuse("project_registration_failed", detail=f"{type(exc).__name__}: {exc}")
     return None
 
 
@@ -397,27 +377,16 @@ def promote_chat_to_task(evt: dict, ctx: Any) -> dict:
         return {"status": "rejected", "reason": "letter_work_starts_no_separate_root", "detail": refusal, "task_id": tid}
     if detail := _promotion_origin_error(evt):
         return {"status": "needs_manual_target", "reason": "project_binding_failed", "detail": detail, "task_id": tid}
-    # Reject before project/source/workspace side effects. enqueue_task repeats
-    # the check atomically for the tiny race before queue insertion.
+    # Refuse before preparation. enqueue_task repeats this check atomically at insertion.
     duplicate_reason = _promote_duplicate_reason(tid, ctx, admission_token=admission_token)
     if duplicate_reason:
-        return {
-            "status": "needs_manual_target",
-            "reason": duplicate_reason,
-            "task_id": tid,
-        }
+        return {"status": "needs_manual_target", "reason": duplicate_reason, "task_id": tid}
 
     evt = dict(evt)
     source_note = str(evt.get("_source_note") or "")
-    repair_constraint, constraint_error = _canonical_promoted_repair_constraint(
-        evt.get("task_constraint")
-    )
+    repair_constraint, constraint_error = _canonical_promoted_repair_constraint(evt.get("task_constraint"))
     if constraint_error:
-        return {
-            "status": "needs_manual_target",
-            "reason": constraint_error,
-            "task_id": tid,
-        }
+        return {"status": "needs_manual_target", "reason": constraint_error, "task_id": tid}
     try:
         chat_id = int(evt.get("chat_id") or 0)
     except (TypeError, ValueError):
@@ -586,7 +555,7 @@ def promote_chat_to_task(evt: dict, ctx: Any) -> dict:
         task["attachment_images"] = [row for row in attachment_manifest if row.get("is_image") and not row.get("path_only")]
         if isinstance(task.get("task_contract"), dict):
             task["task_contract"].update(authority)
-    # Popped BEFORE the row is built/queued so the announce fact never rides it.
+    # Popped BEFORE the row is built/queued: the full project record never rides it.
     announce_project = task.pop("_announce_project", None)
     if owner_order and (announce_project or {}).get("created") is True:  # my human had it opened (``held_notes.room_opening``)
         task["_room_made"] = {key: announce_project.get(key) for key in ("chat_id", "routing_incarnation")}
@@ -599,18 +568,28 @@ def promote_chat_to_task(evt: dict, ctx: Any) -> dict:
     if isinstance(evt.get("context_requires_development"), bool):
         task.setdefault("task_contract", {})["context_requires_development"] = evt["context_requires_development"]
     attach_task_contract(task)
-    admitted = ctx.enqueue_task(task)
+    task["_promotion_receipt"] = {key: evt[key] for key in ("client_message_id", "chat_id", "routed_from_main")
+                                  if key in evt}
+    task["_promotion_receipt"]["bound_room"] = pid  # a folder's scope on the task is not a room binding
+    if (announce_project or {}).get("created") is True:  # a late receipt still owes the notice
+        task["_promotion_receipt"]["opened_project"] = announce_project.get("id")
+    if source_note:
+        task["_promotion_receipt"]["source_note"] = source_note
+    with capture_admitted_closure(task) as closures:
+        admitted = ctx.enqueue_task(task)
+    observed = next((stamp for room_id, stamp in closures if room_id == pid), None)
     if isinstance(admitted, dict) and admitted.get("_admission_blocked"):
         return _pool()._reject_promoted_after_attachment_stage({
             "status": "needs_manual_target",
             "reason": str(admitted.get("_admission_blocked") or "admission_fence"),
             "detail": str(admitted.get("_admission_detail") or ""),
+            "worker_pool_disabled_reason": str(admitted.get("_worker_pool_disabled_reason") or ""),
             "project_lifecycle": str(admitted.get("_project_lifecycle") or ""),
             "never_admitted": bool(admitted.get("_admission_never_admitted")),
             "task_id": tid, **room,
+            # A restart withdrew this row, but a copy the queue had saved may still start: nobody can tell.
+            **({"admission_started": True} if admitted["_admission_blocked"] == "restart_admission_unconfirmed" else {}),
         }, attachment_manifest)
-    if announce_project is not None:
-        _pool()._announce_created_project(announce_project, tid, task=task)
     # A positive promote confirmation is allowed only after the durable queue
     # projection exists: the BARRIER, never the mark (a mark answers None while the tick
     # publishes). The event handler writes the scheduled task result after the routing
@@ -619,32 +598,28 @@ def promote_chat_to_task(evt: dict, ctx: Any) -> dict:
     from supervisor.queue_publication import barrier_of
 
     persist_snapshot = barrier_of(ctx)
-    if not callable(persist_snapshot):
-        return _pool()._reject_promoted_after_attachment_stage({
-            "status": "needs_manual_target",
-            "reason": "queue_snapshot_persist_unavailable",
-            "task_id": tid, **room,
-            "admission_started": True,
-        }, attachment_manifest)
     try:
-        persisted = persist_snapshot(reason="promote_chat_to_task") is True
+        persisted = callable(persist_snapshot) and persist_snapshot(reason="promote_chat_to_task") is True
     except Exception:
         log.warning("promote: queue snapshot persist failed for %s", tid, exc_info=True)
         persisted = False
+    # Stop may have taken this row before capture, or its newer capture may have won the write.
+    # Once this exact put landed, even a Stop that has since published its removal leaves the proof.
+    with _queue_lock:
+        if isinstance(admitted, dict) and "_promotion_witness" in admitted:
+            persisted = admitted["_promotion_witness"].after_barrier(ctx.DRIVE_ROOT, admitted, observed)
+            if persisted:
+                del admitted["_promotion_witness"]
     if not persisted:
-        return _pool()._reject_promoted_after_attachment_stage({
-            "status": "needs_manual_target",
-            "reason": "queue_snapshot_persist_failed",
-            "task_id": tid, **room,
-            "admission_started": True,
-        }, attachment_manifest)
-    # v6.82 (P5) disclosed residual: a PROMOTED root carries the host-attested
-    # `cancelable` marker from its first RUNNING relay, not from enqueue — the
-    # promote path emits no owner-facing progress frame of its own, and minting a
-    # marker-only bubble would either add chat noise or bypass the canonical
-    # message seam (tests/test_heartbeat_presentation.py). While it is still
-    # PENDING the Dashboard Activity row cancels it; the card action appears once
-    # it starts.
+        return {"status": "needs_manual_target", "task_id": tid, **room, "admission_started": True,
+                "reason": "queue_snapshot_persist_failed" if callable(persist_snapshot) else "queue_snapshot_persist_unavailable"}
+    if observed:
+        from supervisor.events_project_routing import reopen_start
+        reopen_start(ctx.DRIVE_ROOT, tid, pid, observed)
+    if announce_project is not None:
+        _pool()._announce_created_project(announce_project, tid, task=task)
+    # The Dashboard can cancel a pending promotion. Its card gains `cancelable` from the first RUNNING relay;
+    # the put emits no progress frame of its own (tests/test_heartbeat_presentation.py).
     from ouroboros.route_choice import OWNER_LEAD_SOURCES, lead_snapshot
 
     chosen = lead_snapshot(model_metadata.get("lead"))
@@ -659,6 +634,7 @@ def promote_chat_to_task(evt: dict, ctx: Any) -> dict:
     # A project root may execute from a forked child drive. Its budget-root
     # result therefore receives this admitted contract before worker startup.
     outcome = _pool()._promoted_scheduled_outcome(task, admitted, tid)
+    outcome["_admitted_row"] = admitted if isinstance(admitted, dict) else task  # the queue may let it go first
     outcome["_admitted_suggested_name"] = task["suggested_name"]
     # The receipt keeps the admitted metadata, so a root interrupted before its first
     # running write still names its author, owner corpus and origin facts.
@@ -674,20 +650,148 @@ def promote_chat_to_task(evt: dict, ctx: Any) -> dict:
     return outcome
 
 
+def receipt_open(record: dict, token: str) -> bool:
+    """A published start can fill only a missing receipt of its own, whatever its sender was told before that proof. Never
+    overwrite another act or repeat an ACK."""
+    admission = record.get("promotion_admission") or {}
+    intent = record.get("promotion_intent") or {}
+    return bool(token and not record.keys() & {"_refused", "api_admission", "continuation_admission", "host_admission"}
+                and record.get("admission_outcome") != "never_admitted"
+                and record.get("_admission_owner_token", token) == intent.get("routing_token", token) == token
+                and (not admission or admission.get("routing_token") == token and admission.get("status") == "emitted"))
+
+
+def receipt_row(row: dict) -> dict:
+    """What this start's record needs of its queue row, for when the queue has let that row go."""
+    keys = ("id", "_admission_owner_token", "_promotion_receipt", "placement_applied_at", "objective", "expected_output",
+            "reasoning_effort", "suggested_name", "metadata", "task_contract", "origin_message_ref", "origin_message_text",
+            "_project_admission", "attachment_manifest", "source")
+    return {**_pool()._promoted_scheduled_outcome(row, row, row["id"])["_admitted_record"],
+            **{key: row[key] for key in keys if key in row}}
+
+
+def _admitted_start(root: Any, tid: str, token: str, record: dict, row: dict) -> tuple[dict, dict]:
+    """Restore the opening and its receipt address from this start's saved row. Host buttons may have no intent
+    or origin. The chat a button was in can differ from the room the work landed in."""
+    from ouroboros.projects_registry import project_binding_for_task
+
+    metadata, source, address = row.get("metadata") or {}, row.get("origin_message_ref") or {}, row.get("_promotion_receipt") or {}
+    room = address.get("bound_room")
+    if not room or row.get("placement_applied_at"):  # a Main start too may have been placed before the queue took it
+        room = (project_binding_for_task(root, tid, strict=True) or {}).get("project_id")
+    event = {**(record.get("promotion_intent") or {
+        **metadata, **{key: row.get(key) for key in ("objective", "expected_output", "reasoning_effort", "task_contract")},
+        "source_ref": source, "source_text": row.get("origin_message_text"), "host_initiated": True,
+        "chat_id": source.get("chat_id", row.get("chat_id")), "client_message_id": source.get("client_message_id"),
+        **address}), "task_id": tid, "routing_token": token}
+    return event, {**_pool()._promoted_scheduled_outcome(row, row, tid),
+                   "_admitted_suggested_name": row.get("suggested_name"), "_admitted_metadata": metadata,
+                   "attachment_manifest": row.get("attachment_manifest"), "source_note": address.get("source_note"),
+                   "project_id": room}
+
+
+def _confirm_start(ctx: Any, tid: str, token: str, record: dict, row: dict) -> None:
+    """Write the receipt that this start's own queue row proves. What a busy store refuses raises, to be tried again whole."""
+    from ouroboros.chat_annotations import ROUTING_RECEIPT_FIELDS
+    from ouroboros.project_dialogue import chat_annotation_receipt
+    from supervisor.events_project_routing import _save_start, _start_landed, reopen_start
+
+    root = ctx.DRIVE_ROOT
+    event, facts = _admitted_start(root, tid, token, record, row)
+    message = str(event.get("client_message_id") or "")
+    line = chat_annotation_receipt(root, message, token) if message else {}
+    action = "route_to_project" if event.get("routed_from_main") else "promote_chat_to_task"
+    landed = (line.get("target") == tid and line.get("status") == "scheduled" and line.get("action") == action
+              and line.get("routing_token") == token)
+    state = "not_applicable" if not message else "persisted" if landed else "failed"
+    event["chat_id"] = line.get("source_chat_id", event.get("chat_id"))
+    note = facts.get("source_note") or (line.get("detail") if landed else "")  # an unlanded line's warning is obsolete
+    stored = _save_start(ctx, event, {**facts, "source_note": note}, state)
+    address = row.get("_promotion_receipt") or {}
+    if stored and (observed := address.get("observed_close")) and facts.get("project_id") == address.get("bound_room"):
+        reopen_start(root, tid, facts["project_id"], observed)
+    if stored and (opened := address.get("opened_project")):
+        _pool()._announce_created_project({"id": opened, "created": True}, tid, task=row)  # delivery id keeps one
+    if state != "failed":  # a later act on that message keeps its own line there
+        _start_landed(ctx, event, stored, {key: line[key] for key in ROUTING_RECEIPT_FIELDS if key in line}, late=True)
+
+
+def _is_start_row(row: Any) -> bool:
+    """Whether a start's receipt can be written from this queue row: a start's own, with its token."""
+    return bool(row.get("id") and row.get("_admission_owner_token")
+                and row.get("source") in {"promote_chat_to_task", "presence_promote"})
+
+
+def keep_dropped_starts(q: Any, prior: dict) -> None:
+    """The boot publication drops rows that finished or were fenced: keep their starts, for receipt repair only."""
+    with q._queue_lock:
+        retained = {task.get("id") for task in q.PENDING if isinstance(task, dict)}
+    q.PRIOR_DIRECT_ROOTS["promotion_rows"] = [row for tid, row in prior.items()
+                                              if tid not in retained and _is_start_row(row)]
+
+
+def restore_start_receipts(root: Any, saved: Any = None, *, owed: Any = None) -> set[str]:
+    """Write the records of accepted starts that a busy store has not taken. A boot takes up every start of its ``saved``
+    queue, of the rows that queue has let go and of the receipts kept beside the store, and returns their ids: nothing else
+    judges them. A later attempt takes only the ``owed`` ones ({token: id}) until none is left, from the ``saved`` rows that
+    no file took. An attempt is one addressed read, and one write of what it leaves owed or settles, if there is any."""
+    from types import SimpleNamespace
+    from supervisor.steering import defer_receipts
+    from ouroboros.promotion_intent import keep_receipts, owed_receipts
+    from ouroboros.store import acquisition_budget
+    from ouroboros.task_results import load_task_results
+    from supervisor import message_bus, queue
+
+    kept = {token: entry for token, entry in owed_receipts(root).items() if "refused" not in entry}
+    prior = queue.PRIOR_DIRECT_ROOTS.get("promotion_rows") if queue.owns_live_queue(root) else None
+    if saved is None and (owed is None or owed.keys() - kept.keys()):  # a late write with its evidence walks no queue
+        with _queue_lock:
+            saved = [*queue.PENDING, *(meta.get("task") or {} for meta in queue.RUNNING.values())]
+    rows = {**kept, **{row["_admission_owner_token"]: row for row in (*(prior or ()), *(saved or ()))
+                       if _is_start_row(row)}}
+    starts = dict(owed) if owed is not None else {token: row["id"] for token, row in rows.items()}
+    if not starts:
+        return set()
+    records = load_task_results(root, list(starts.values()))
+    failed, settled = set(starts) if "_unavailable" in records else set(), set()
+    ctx = SimpleNamespace(DRIVE_ROOT=root, append_jsonl=append_jsonl, bridge=message_bus.try_get_bridge())
+    for token, tid in () if failed else starts.items():
+        record, row = records.get(tid) or {}, rows.get(token)
+        if "_refused" in record:  # damaged: nothing can be written there, and a receipt kept for it stays
+            log.warning("The record of queued start %s is unreadable: %s", tid, record["_refused"])
+            continue
+        try:
+            if receipt_open(record, token):
+                if row is None or row.get("id") != tid:
+                    log.warning("Start %s was queued, but neither the queue nor a kept receipt has it now", tid)
+                else:
+                    with acquisition_budget(0):
+                        _confirm_start(ctx, tid, token, record, row)
+            settled.add(token)
+        except Exception:
+            log.warning("The record of queued start %s is still owed", tid, exc_info=True)
+            failed.add(token)
+    entries = {token: receipt_row(rows[token]) for token in failed & rows.keys()}
+    unkept = (entries or settled & kept.keys()) and not keep_receipts(root, entries, settled=settled)
+    if owed is None:
+        if prior and not unkept:  # otherwise memory alone still has the rows the queue let go
+            queue.PRIOR_DIRECT_ROOTS.pop("promotion_rows", None)
+        if failed:  # and this debt has what that file did not take: the queue may let go of those rows too
+            defer_receipts(root, {token: starts[token] for token in failed}, unkept=entries if unkept else None)
+        return set(starts.values())
+    for token in owed.keys() - failed:
+        del owed[token]
+    if failed:
+        raise RuntimeError("Start receipts still owed")  # keep the remaining ones without another wake
+    return set()
+
+
 def _admit_promoted_workspace(evt: dict, ctx: Any, task: dict, *, pid: str, tid: str) -> Optional[dict]:
     """Bind the promoted task's active workspace, or return a failure outcome.
 
-    Extracted verbatim from ``promote_chat_to_task`` (v6.90.x submarine unwind) to
-    keep that function under the hard method gate; the admission SEQUENCE is
-    unchanged. Returns ``None`` when the task was bound (or legitimately has no
-    workspace) and mutates ``task`` in place; returns a ``needs_manual_target``
-    outcome dict when admission must fail LOUDLY.
+    Update ``task`` in place for a validated folder or a legitimate absence. A refusal returns ``needs_manual_target``.
     """
-    # v6.58.0 (slice 1) — the promote path admits a workspace through the SAME SSOT
-    # as /api/tasks. A task born in a project ROOM defaults to the room's registered
-    # working_dir (workspace="none" on the event opts out); a SET-but-broken
-    # working_dir fails LOUDLY here — never a silent workspace-less task that would
-    # resolve to the self_modification profile over the system repo.
+    # A broken room folder must fail here. Falling back to no folder could grant self-modification on the system repo.
     from ouroboros.workspace_admission import (
         WORKSPACE_NONE,
         bounded_workspace_preflight,
@@ -713,21 +817,8 @@ def _admit_promoted_workspace(evt: dict, ctx: Any, task: dict, *, pid: str, tid:
             task.update(workspace_root=resolved_ws, workspace_mode="external", memory_mode="shared")
         return None
 
-    # Q10=A (owner, 2026-08-08): a project promoted with NO working folder gets one
-    # AUTO-PROVISIONED via the existing ensure_project_workspace seam (an idempotent
-    # standalone git repo under the durable subagent_projects root — passes the same
-    # validate_workspace_root SSOT below). This binds the task's real tree as its
-    # active workspace, fixing path/cwd confinement, the external tool profile and
-    # the one-writer lease for the file-less project class (the submarine shape).
-    # STRICTLY empty-only: a NON-EMPTY working_dir — valid or broken — is never
-    # blind-ensured over (a broken one must LOUD-FAIL through resolve_room_workspace,
-    # the v6.58.0 invariant, not be papered over with a fresh empty repo). The
-    # workspace="none" sentinel still opts out entirely, and so does the room's own
-    # recorded No folder (``no_folder``): that room keeps none until a
-    # folder is chosen for it, and this task works in its own scratch. Docs are NOT part of this
-    # decision: since D-ARCH (2026-08-08) the doc matrix keys on project membership
-    # and the owner mode, so binding a workspace here never drags ARCHITECTURE.md
-    # out of a max context.
+    # Only an undecided room gets a permanent folder by default. The owner's recorded No folder and the
+    # start's own opt-out both give this work scratch, and an existing folder always follows ordinary validation.
     if (
         pid
         and not str(evt.get("workspace_root") or "").strip()

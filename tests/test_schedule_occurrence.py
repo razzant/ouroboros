@@ -400,7 +400,8 @@ def test_a_start_that_names_a_folder_and_opts_its_task_out_records_no_folder_for
     monkeypatch.setattr(workers, "get_event_q", lambda **_kw: prepared)
     host = SimpleNamespace(DRIVE_ROOT=q.root, REPO_DIR=workers.REPO_DIR, WORKERS=workers.WORKERS, PENDING=q.pending,
                            bridge=None, append_jsonl=lambda *_a, **_kw: None, enqueue_task=q.queue.enqueue_task,
-                           persist_queue_snapshot=lambda **_kw: True, load_state=lambda: {"owner_chat_id": 1})
+                           persist_queue_snapshot=q.queue.persist_queue_snapshot,
+                           load_state=lambda: {"owner_chat_id": 1})
     caller = ToolContext(repo_dir=workers.REPO_DIR, drive_root=q.root, task_id="caller", current_chat_id=1,
                          pending_events=events)
     _start_task(caller, "Write the ledger report", title="Ledger report", project_id=project_id, workspace="none",
