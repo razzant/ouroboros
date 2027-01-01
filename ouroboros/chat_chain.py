@@ -506,9 +506,10 @@ def stream_position_of(root: Any, address: Any) -> Optional[int]:
 def position_answers(root: Any, position: int, address: Any) -> Optional[int]:
     """The coordinate of the chat row at stream position ``position`` when its content answers ``address``
     (``_same_row`` and the digest a prefix of the row's identity): which copy a row read's continuation
-    means (``tools.chronicle._read_rows`` carries the position when an identical row already stands on the
-    page, #6900), checked against content. ``None`` where no row stands there or another row does: the read
-    falls back to the address, which answers with any copy (``resolve_row``)."""
+    means (``tools.chronicle._read_rows`` carries the position when an identical row stands earlier in the
+    store, on the page or between the pages, #6900), checked against content. ``None`` where no row stands
+    there or another row does: the read falls back to the address, which answers with any copy
+    (``resolve_row``)."""
     row = dp.row_at_position(root, position)
     if row is None:
         return None

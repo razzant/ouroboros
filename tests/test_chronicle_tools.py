@@ -1047,6 +1047,42 @@ def test_two_identical_rows_larger_than_a_page_are_read_as_two_rows(tmp_path):
     assert carried and gathered == twin * 2  # both copies read whole, in stored order
 
 
+def test_a_read_of_rows_passes_an_identical_row_with_another_between_at_page_breaks(tmp_path):
+    """#6900: ``A, B, A, tail`` — A stands twice, byte-for-byte identical including its timestamp, with a
+    different B between. One large row per page: the page holding B names the next row (the second A) and
+    carries its position even though the first A is not on that page; without the carried position the
+    address alone answers with the first copy and the read loops between the two pages of A and B for ever,
+    never reaching the tail."""
+    body, other = "w" * 40_000, "x" * 40_000  # one large row per page: two of them do not fit a page
+    rows = chat(tmp_path, [
+        {"chat_id": 1, "direction": "in", "ts": ts(1), "text": body},
+        {"chat_id": 1, "direction": "in", "ts": ts(2), "text": other},
+        {"chat_id": 1, "direction": "in", "ts": ts(1), "text": body},  # the first A again, byte for byte
+        {"chat_id": 1, "direction": "in", "ts": ts(3), "text": "the tail"},
+    ])
+    assert addr(rows[0]) == addr(rows[2])  # one content identity, two rows with B between them
+    ctx = ctx_for(tmp_path)
+    seen, query, carried, pages = [], {}, False, 0
+    while pages < 20:  # the bug loops between the two pages of A and B
+        text = _memory_read(ctx, rows=True, **query)
+        pages += 1
+        assert len(text) <= LIMIT
+        seen += [line for line in text.split("\n")[2:] if line.startswith("[")]
+        cont = second_line(text)
+        if cont.startswith("complete"):
+            break
+        found = re.match(r"next: from=(\S+)(?: pos=(\d+))? ", cont)
+        assert found, cont
+        query = {"from": found[1]}
+        carried = carried or bool(found[2])
+        if found[2]:
+            query["pos"] = int(found[2])
+    else:
+        pytest.fail("the read of rows never passed the repeated identical row to its tail")
+    assert carried and len(seen) == 4  # every row shown once: the tail is reached, A is read once per page
+    assert seen[0] == seen[2]  # the two copies of A print the same header
+
+
 def test_reading_on_a_fresh_install_activates_once_then_reads_write_nothing(tmp_path):
     chat(tmp_path, [{"chat_id": 1, "direction": "in", "ts": ts(1), "text": "hello"}])
     ctx = ctx_for(tmp_path)

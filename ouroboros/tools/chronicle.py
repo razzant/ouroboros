@@ -633,8 +633,9 @@ def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit:
     view and ``chat_history``; here they stand where they were stored, and every page names the order.
     A continuation whose row stands twice in the store carries which copy it means: the row's position after
     ``pos=``, and the next page starts at the copy that names when it still answers the address
-    (``chat_chain.position_answers``), never at the first identical row's earlier place (#6900); a read by
-    address alone still answers with any copy.
+    (``chat_chain.position_answers``), never at the first identical row's earlier place (#6900) — the position
+    rides the continuation across the pages between the copies, so a row that stands twice cannot send the read
+    back to its first copy; a read by address alone still answers with any copy.
     One row asked by itself (from = to, no task or period) that this room's selection does not hold is named as
     not returned by this reading, never lost or held elsewhere: its ``row:`` address names the chat it was written
     in, not always a room showing it (``memory_view_work.row_reader``); a range keeps its positions, a known gap its own fact."""
@@ -699,8 +700,11 @@ def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit:
             return f"complete: no further rows ({_ROW_ORDER})"
         text = chat_chain.format_address(kept[k][0])
         line = f"next: from={text}"
-        if type(kept[k][2]) is int and any(chat_chain.format_address(entry[0]) == text for entry in kept[:k]):
-            line += f" pos={kept[k][2]}"  # #6900: an identical row already stands on this page: name the copy this means
+        pos = kept[k][2]
+        if type(pos) is int:
+            standing = chat_chain.stream_position_of(root, text)  # where the address alone answers: its first copy (#6900)
+            if any(chat_chain.format_address(entry[0]) == text for entry in kept[:k]) or (standing is not None and standing < pos):
+                line += f" pos={pos}"  # an identical row stands earlier — on this page or in the store before it: carry the copy this means across pages
         return line + f" (same room and filters; {_ROW_ORDER})"
 
     text, shown = _fit(head, texts, exhausted, continuation, limit)
