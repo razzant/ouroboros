@@ -476,7 +476,7 @@ def test_imported_numeric_task_keeps_its_document_and_stands_by_its_string_key(t
 
 
 @pytest.mark.parametrize("damage", [
-    "missing", "wrong_task", "wrong_status", "torn", "handoff", "qualification", "render"])
+    "missing", "wrong_task", "wrong_status", "torn", "handoff", "blob", "utf8", "qualification", "render"])
 def test_a_broken_winner_keeps_healthy_reminders_in_both_views(tmp_path, damage):
     from ouroboros import store
 
@@ -491,6 +491,9 @@ def test_a_broken_winner_keeps_healthy_reminders_in_both_views(tmp_path, damage)
     with store.open_store(tmp_path, write=True) as txn:
         if damage == "missing":
             txn.conn.execute("DELETE FROM task_bodies WHERE task_id='winner'")
+        elif damage in ("blob", "utf8"):
+            value = "x'ff'" if damage == "blob" else "CAST(x'ff' AS TEXT)"
+            txn.conn.execute(f"UPDATE task_bodies SET body={value} WHERE task_id='winner'")
         elif damage == "handoff":
             txn.conn.execute("INSERT INTO task_handoffs (task_id, op_id, kind, facts) "
                              "VALUES ('winner', 'op-1', 'launch_handoffs', '{')")
@@ -563,13 +566,13 @@ def test_bodies_are_read_only_for_candidates_and_the_line_stays_compact(tmp_path
     _root(tmp_path, "stop2", ts=T0 - 1700, status="cancelled", project="p2", cancel_origin={"source": "http_single"})
     _root(tmp_path, "run3", ts=T0 - 1600, status="running", project="p3")
     _root(tmp_path, "fell5", ts=T0 - 1500, project="p5", ended=T0 - 300)
-    fetched, real = [], task_store._fetch
+    fetched, real = [], task_store.capture_selected_documents
 
-    def spy(txn, where="", params=()):
-        fetched.append(json.loads(params[0]))
-        return real(txn, where, params)
+    def spy(txn, ids):
+        fetched.append(sorted(ids))
+        return real(txn, fetched[-1])
 
-    monkeypatch.setattr(task_store, "_fetch", spy)
+    monkeypatch.setattr(task_store, "capture_selected_documents", spy)
     works = standing.fallen_works(tmp_path, now=T0, projects=projects)
     assert fetched == [["fell1", "fell5", "stop2"]]
     assert [work.task_id for work in works] == ["fell5", "fell1"]  # newest-started first
@@ -614,7 +617,7 @@ def test_an_unreadable_source_is_a_named_gap_never_a_missing_wake(tmp_path, monk
     def busy(*_args, **_kwargs):
         raise StoreBusy("busy")
 
-    monkeypatch.setattr(task_store, "_fetch", busy)
+    monkeypatch.setattr(task_store, "capture_selected_documents", busy)
     observation = _observe(tmp_path)
     assert "fallen_work unreadable: StoreBusy" in observation.gaps and observation.standing == ()
 
