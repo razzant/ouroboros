@@ -871,6 +871,44 @@ def _update_tx_holds_local_work() -> bool:
     return bool(str(tx.get("stash_sha") or "")) or str(tx.get("local_work_carrier") or "") == "stash"
 
 
+def _update_merge_combines_local_commits() -> bool:
+    """Whether the applied update merges the owner's local COMMITS with upstream changes.
+
+    A clean working tree has nothing to stash, yet the local branch can still carry commits:
+    a local commit changes a helper's signature while an upstream commit adds a call using
+    the old signature, and Git merges them cleanly (#6015 with nothing to stash). The merged
+    tree then combines BOTH sides, and compile+import cannot witness the interaction, so the
+    real start is owed exactly as it is over stashed edits. A fast-forward (the local tip an
+    ancestor of the target) carries only upstream work, and a replace lands exactly the
+    official tree: neither combines local work with upstream work, and neither owes this
+    start. An unverifiable comparison (no pins, a failed Git probe) owes nothing: the start
+    stays exactly as wide as the evidence proves."""
+    try:
+        status, tx = read_update_tx_strict()
+    except Exception:
+        return False
+    if status != "valid" or str(tx.get("strategy") or "") == "replace":
+        return False
+    base = str(tx.get("base_sha") or tx.get("pre_update_sha") or "")
+    target = str(tx.get("target_sha") or "")
+    if not base or not target:
+        return False
+    try:
+        rc, _out, _err = _g.git_capture(["git", "merge-base", "--is-ancestor", base, target])
+    except Exception:
+        return False
+    if rc not in (0, 1):
+        return False
+    return rc == 1  # the local tip is NOT an ancestor of the target: local commits ride the merge
+
+
+def _update_tx_owes_real_start() -> bool:
+    """Whether the live update tx owes the pre-restart smoke a real start of the merged
+    server (#6015): the stash-first prologue carried the owner's dirty work, OR the merge
+    combines the owner's local commits with upstream changes over a clean tree."""
+    return _update_tx_holds_local_work() or _update_merge_combines_local_commits()
+
+
 def _free_loopback_port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -885,18 +923,44 @@ def _merged_start_healthy(port: int) -> bool:
         return False
 
 
+def _isolated_merged_checkout(root: pathlib.Path) -> Tuple[Optional[pathlib.Path], str]:
+    """A throwaway local clone of this checkout's HEAD for the probe to run from.
+
+    The probe must not run from the live server's checkout: two servers on ONE checkout
+    share more than files. The live update tx marker lives under the repo's .git, so a
+    probe booted there reads the LIVE transaction and takes the update-recovery path over
+    it — re-phasing the marker, spawning probes of its own, or resetting the live tree
+    mid-apply. A local clone gives the probe the merged code with an ordinary .git of its
+    own: every marker read under its .git finds nothing, and the probe writes no Git state
+    back to the live repo. ``(None, reason)`` when HEAD or the clone cannot be made: a
+    clone that cannot be made is no evidence against the merged code."""
+    rc_h, head_sha, head_err = _g.git_capture(["git", "rev-parse", "HEAD"])
+    if rc_h != 0 or not head_sha.strip():
+        return None, f"no HEAD commit to start ({head_err or f'exit {rc_h}'})"
+    clone_dir = root / "checkout"
+    rc_c, clone_out, clone_err = _g.git_capture(["git", "clone", "-q", str(_g.REPO_DIR), str(clone_dir)])
+    if rc_c != 0:
+        return None, f"the isolated checkout failed ({clone_err or clone_out or f'exit {rc_c}'})"
+    rc_k, _co, checkout_err = _g.git_capture(
+        ["git", "-C", str(clone_dir), "checkout", "-q", "--detach", head_sha.strip()])
+    if rc_k != 0:
+        return None, f"the isolated checkout could not reach HEAD ({checkout_err or f'exit {rc_k}'})"
+    return clone_dir, ""
+
+
 def _merged_server_start_check(server_command: Optional[List[str]] = None) -> Dict[str, Any]:
     """Start the merged server for real, once, before the restart (#6015): an isolated
-    data root, a free loopback port, and a wait for ``/api/health``.
+    data root, an isolated checkout of the merged tree, a free loopback port, and a wait
+    for ``/api/health``.
 
     This is the only check that actually runs the merged tree's ``main()`` and early
-    lifespan: an update that merged cleanly over local edits has no other boot witness,
-    and nothing after the restart rolls back a server that dies there. Only a start that
-    began and exited before serving (an exception in ``main()`` or early lifespan)
-    refuses the update. A start that could not be checked — no free port, a spawn this
-    machine refused, a busy computer that cannot serve within the budget — keeps ``ok``
+    lifespan: an update that merged cleanly over local work has no other boot witness, and
+    nothing after the restart rolls back a server that dies there. Only a start that began
+    and exited before serving (an exception in ``main()`` or early lifespan) refuses the
+    update. A start that could not be checked — no isolated checkout, no free port, a spawn
+    this machine refused, a busy computer that cannot serve within the budget — keeps ``ok``
     True and records the fact under ``skipped``. ``server_command`` replaces the started
-    target (tests stand in with their own script); the default is this checkout's
+    target (tests stand in with their own script); the default is the isolated checkout's
     ``server.py``."""
     from ouroboros.platform_layer import subprocess_new_group_kwargs
     from ouroboros.process_containment import seconds_left
@@ -912,13 +976,18 @@ def _merged_server_start_check(server_command: Optional[List[str]] = None) -> Di
     (data_dir / "state").mkdir(parents=True)
     (root / "home").mkdir()
     log_path = root / "merged-start.log"
+    checkout_dir, isolation_error = _isolated_merged_checkout(root)
+    if checkout_dir is None:
+        shutil.rmtree(root, ignore_errors=True)
+        return {"ok": True, "skipped": f"merged start could not be checked: {isolation_error}"}
     # The check server is an isolated probe. It must not inherit the live installation's
     # OUROBOROS_PORT_FILE (the launcher sets it for the hosted root, and the probe would then
     # write its ephemeral port into the real state/server_port and leave a dead port there), nor
     # the launcher's stop-stdin watch (stdin is DEVNULL here, so an inherited
     # OUROBOROS_LAUNCHER_STOP_STDIN=1 reads an immediate EOF as "launcher gone" and stops the
     # probe for an environmental reason). OUROBOROS_REPO_DIR is pinned because server.py reads it
-    # by subscript; the probe runs from this checkout's repo.
+    # by subscript; the probe runs from the isolated clone of this checkout's HEAD, never from
+    # the live server's own checkout (#6015 review).
     env = {key: value for key, value in os.environ.items() if key != "OUROBOROS_LAUNCHER_STOP_STDIN"}
     env.update({
         "HOME": str(root / "home"),
@@ -927,7 +996,7 @@ def _merged_server_start_check(server_command: Optional[List[str]] = None) -> Di
         "OUROBOROS_SETTINGS_PATH": str(data_dir / "settings.json"),
         "OUROBOROS_PID_FILE": str(root / "merged-start.pid"),
         "OUROBOROS_PORT_FILE": str(root / "merged-start.port"),
-        "OUROBOROS_REPO_DIR": str(_g.REPO_DIR),
+        "OUROBOROS_REPO_DIR": str(checkout_dir),
         "OUROBOROS_SERVER_HOST": "127.0.0.1",
         "OUROBOROS_SERVER_PORT": str(port),
         "OUROBOROS_HOST_SERVICE_PORT": str(service_port),
@@ -950,7 +1019,7 @@ def _merged_server_start_check(server_command: Optional[List[str]] = None) -> Di
                 with tracked_start() as publish:
                     proc = publish(contained_popen(
                         subprocess.Popen, command,
-                        cwd=str(_g.REPO_DIR),
+                        cwd=str(checkout_dir),
                         env=env,
                         stdin=subprocess.DEVNULL,
                         stdout=log_file,
@@ -1008,7 +1077,8 @@ def update_restart_smoke() -> Dict[str, Any]:
     unmerged index, ``py_compile server.py``, and an import of the core boot surface.
     pytest is intentionally NOT in this blocking gate (bloat/risk in a live self-updater).
 
-    When the merge holds local edits (#6015), the smoke also makes one real start of the
+    When the merge holds local work (#6015) — stashed edits, or local commits merged cleanly
+    with upstream changes over a clean tree — the smoke also makes one real start of the
     merged server before the restart: compile and import alone never run ``main()`` or the
     early lifespan, and nothing after the restart rolls back a server that dies there. A
     start that could not be checked never refuses the update."""
@@ -1036,7 +1106,7 @@ def update_restart_smoke() -> Dict[str, Any]:
          "import server, ouroboros.gateway.router, supervisor.queue, "
          "supervisor.events, ouroboros.tools.registry; print('smoke_ok')"]
     )
-    if not result.get("ok") or not _update_tx_holds_local_work():
+    if not result.get("ok") or not _update_tx_owes_real_start():
         return result
     started = _merged_server_start_check()
     if not started.get("ok"):

@@ -1328,7 +1328,97 @@ def _start_stand_in(tmp_path, name, body):
     return [sys.executable, str(script)]
 
 
+def _merge_scene(tmp_path, monkeypatch):
+    """The pre-restart smoke over a REAL temp repo: git stays real so the merge evidence
+    (the merged tree, the merge-base comparison) is the fixture's own."""
+    repo, head = _init_repo(tmp_path)
+    _point_at(monkeypatch, tmp_path, repo, head)
+    monkeypatch.setattr(update_merge, "managed_update_constitution_present", lambda _ref: True)
+    monkeypatch.setattr(git_ops, "sync_runtime_dependencies", lambda reason: (True, "ok"))
+    monkeypatch.setattr(
+        update_merge, "_run_update_smoke",
+        lambda cmd, timeout_sec=120.0: {"ok": True, "stdout": "", "stderr": "", "returncode": 0},
+    )
+    return repo, head
+
+
+def test_restart_smoke_real_start_when_a_clean_tree_merge_combines_local_and_upstream(tmp_path, monkeypatch):
+    """#6015 with a CLEAN working tree: a local commit gives the helper one more required
+    argument; an upstream commit adds a call of the helper with the OLD signature in main().
+    Git merges them cleanly and there is nothing to stash, so the smoke's local-edits
+    evidence is empty — yet the merged main() raises, and only a real start witnesses it.
+    The check must not be skipped just because the tree is clean."""
+    repo, head = _merge_scene(tmp_path, monkeypatch)
+    (repo / "helper.py").write_text("def helper(value):\n    return value\n")
+    (repo / "main.py").write_text("def main():\n    print('started')\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "base: helper and main")
+    base = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    # The local commit: the helper gains one more required argument.
+    (repo / "helper.py").write_text("def helper(value, extra):\n    return value + extra\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "local: the helper gains an argument")
+    local_tip = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    # The upstream commit, from the base: a call of the helper with the OLD signature in main().
+    _git(repo, "checkout", "-q", "-b", "upstream-sim", base)
+    (repo / "main.py").write_text("import helper\n\n\ndef main():\n    helper(1)\n    print('started')\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "upstream: call the helper in main")
+    target = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    _git(repo, "checkout", "-q", head)
+    merged = _git(repo, "merge", "--no-edit", "upstream-sim")
+    assert merged.returncode == 0, f"the two sides must merge cleanly: {merged.stderr}"
+    assert _git(repo, "status", "--porcelain").stdout.strip() == ""  # clean: nothing to stash
+    update_merge.write_update_tx({
+        "phase": "pending_boot_smoke", "pre_restart_smoke": "pending",
+        "pre_update_sha": local_tip, "target_sha": target,
+        "stash_sha": "", "local_work_carrier": "none",
+    })
+    assert update_merge._update_tx_holds_local_work() is False  # the old evidence: nothing to stash
+    seen = []
+
+    def _witness_merged_main():
+        """The real start's witness: run the merged tree's main() the way the server does."""
+        seen.append("check")
+        proc = subprocess.run([sys.executable, "-c", "import main; main.main()"],
+                              cwd=str(repo), capture_output=True, text=True)
+        if proc.returncode != 0:
+            return {"ok": False, "returncode": proc.returncode,
+                    "stderr": f"the merged server exited before serving (exit {proc.returncode}): {proc.stderr}"}
+        return {"ok": True}
+
+    monkeypatch.setattr(update_merge, "_merged_server_start_check", _witness_merged_main)
+
+    result = update_merge.update_restart_smoke()
+
+    assert seen == ["check"], (
+        "a clean merge of local commits with upstream changes must really start the merged "
+        "server once (#6015): nothing to stash must not skip the check")
+    assert result["ok"] is False
+    assert "exited before serving" in result["stderr"]
+
+
+def test_restart_smoke_owes_no_real_start_for_a_fast_forward(tmp_path, monkeypatch):
+    """No local commits ride the update: the tree is exactly the upstream one, so no local
+    work can interact with it and the smoke owes no real start beyond its usual gates."""
+    repo, _head = _merge_scene(tmp_path, monkeypatch)
+    first = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    (repo / "a.txt").write_text("upstream only\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "upstream commit")
+    second = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    update_merge.write_update_tx({
+        "phase": "pending_boot_smoke", "pre_update_sha": first, "target_sha": second,
+        "stash_sha": "", "local_work_carrier": "none",
+    })
+    monkeypatch.setattr(update_merge, "_merged_server_start_check",
+                        lambda: pytest.fail("a fast-forward carries only upstream work: no real start owed"))
+
+    assert update_merge.update_restart_smoke()["ok"] is True
+
+
 def test_merged_start_check_refuses_a_server_that_dies_before_serving(tmp_path, monkeypatch):
+    _start_scene(tmp_path, monkeypatch)
     command = _start_stand_in(tmp_path, "crash.py", [
         "import sys, time",
         "time.sleep(0.2)",
@@ -1344,6 +1434,7 @@ def test_merged_start_check_refuses_a_server_that_dies_before_serving(tmp_path, 
 
 
 def test_merged_start_check_passes_a_server_that_serves_health(tmp_path, monkeypatch):
+    _start_scene(tmp_path, monkeypatch)
     command = _start_stand_in(tmp_path, "healthy.py", [
         "import http.server, os",
         "class Handler(http.server.BaseHTTPRequestHandler):",
@@ -1363,7 +1454,57 @@ def test_merged_start_check_passes_a_server_that_serves_health(tmp_path, monkeyp
     assert result["ok"] is True
 
 
+def test_merged_start_check_runs_off_the_live_checkout_and_outside_its_marker(tmp_path, monkeypatch):
+    """#6015 review: the second server must not share the first one's checkout or its update
+    marker. A probe booted on the live checkout reads the live tx under repo/.git and takes
+    the update-recovery path over the transaction the apply is mid-flight through; the
+    isolated checkout it must run from sees neither the marker nor the live tree's own files."""
+    repo, _head = _init_repo(tmp_path)
+    _point_at(monkeypatch, tmp_path, repo, _head)
+    update_merge.write_update_tx({"phase": "pending_boot_smoke", "stash_sha": "a" * 40,
+                                  "local_work_carrier": "stash"})
+    (repo / "sentinel-untracked.txt").write_text("the live checkout's own file\n")
+    monkeypatch.setenv("OUROBOROS_TEST_LIVE_REPO", str(repo))
+    probe = _start_stand_in(tmp_path, "isolation-probe.py", [
+        "import http.server, os, sys",
+        "live = os.path.realpath(os.environ['OUROBOROS_TEST_LIVE_REPO'])",
+        "here = os.path.realpath(os.getcwd())",
+        "shared = (here == live",
+        "          or os.path.exists(os.path.join(here, '.git', 'ouroboros-update-tx.json'))",
+        "          or os.path.exists(os.path.join(here, 'sentinel-untracked.txt')))",
+        "if shared:",
+        "    sys.stderr.write('the probe ran on the live checkout or saw its update marker\\n')",
+        "    sys.exit(1)",
+        "class Handler(http.server.BaseHTTPRequestHandler):",
+        "    def do_GET(self):",
+        "        self.send_response(200)",
+        "        self.send_header('Content-Length', '2')",
+        "        self.end_headers()",
+        "        self.wfile.write(b'ok')",
+        "    def log_message(self, *_args):",
+        "        pass",
+        "port = int(os.environ['OUROBOROS_SERVER_PORT'])",
+        "http.server.ThreadingHTTPServer(('127.0.0.1', port), Handler).serve_forever()",
+    ])
+
+    result = update_merge._merged_server_start_check(server_command=probe)
+
+    assert result["ok"] is True, f"the probe must run isolated from the live checkout: {result}"
+    # The live transaction and the live tree are untouched by the probe.
+    assert update_merge.read_update_tx()["phase"] == "pending_boot_smoke"
+    assert (repo / "sentinel-untracked.txt").exists()
+
+
+def _start_scene(tmp_path, monkeypatch):
+    """A real repo for the start check: its isolated-checkout step clones HEAD, so git stays
+    real here — the smoke scene's git_capture stub would fake the clone away."""
+    repo, head = _init_repo(tmp_path)
+    _point_at(monkeypatch, tmp_path, repo, head)
+    return repo
+
+
 def test_merged_start_check_does_not_refuse_a_start_that_could_not_finish(tmp_path, monkeypatch):
+    _start_scene(tmp_path, monkeypatch)
     monkeypatch.setattr(update_merge, "_MERGED_START_WAIT_SEC", 1.0)
     hanging = _start_stand_in(tmp_path, "hang.py", ["import time", "time.sleep(300)"])
 
