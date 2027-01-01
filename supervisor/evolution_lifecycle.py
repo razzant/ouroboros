@@ -1252,6 +1252,12 @@ def update_evolution_campaign_after_task(
                 tx["restart_required"] = True
                 if not tx.get("restart_decision"):
                     tx["restart_decision"] = "supervisor_auto_requested"
+                if not _auto_restart_enabled():
+                    # #6659 defect 5: auto-restart off leaves the cycle waiting on the owner, but the
+                    # owner's own Restart will not adopt a commit made in a copy. The campaign's guidance
+                    # (its status detail) must say so, or the owner is sent to a restart that cannot take
+                    # the commit in. The owner's veto is unchanged.
+                    tx["restart_guidance"] = _auto_restart_off_guidance(str(tx.get("commit_sha") or ""))
                 campaign["active_transaction"] = tx
             if tx.get("cycle_outcome") in {"absorbed", "abandoned"}:
                 campaign["pending_owner_report"] = dict(tx)
@@ -1493,11 +1499,34 @@ def take_package_restart(drive_root: pathlib.Path) -> Optional[bool]:
     return True
 
 
+def _auto_restart_enabled() -> bool:
+    """``OUROBOROS_EVOLUTION_AUTO_RESTART`` is on unless it explicitly says off (the default is on)."""
+    return str(os.environ.get("OUROBOROS_EVOLUTION_AUTO_RESTART", "true") or "true").lower() not in {"0", "false", "no", "off"}
+
+
+def _auto_restart_off_guidance(commit_sha: str) -> str:
+    """The honest advice when auto-restart is off and the cycle's commit sits in its copy (#6659 defect 5).
+
+    The restart-verify marker alone does not adopt that commit: the owner's own Restart does not bind the
+    adoption (``server_restart._perform_owner_restart`` restarts without ``bind_restart``, and
+    ``body_adoption`` refuses to arm on an owner restart), so it starts the old body and the campaign stays
+    blocked. Only ``request_restart(adopt_commit=<sha>)`` takes it in. This is said in the log and in the
+    campaign's guidance so the owner is not sent to a restart that cannot adopt the commit. The owner's veto
+    is unchanged: this only words the state, it changes no decision.
+    """
+    sha = str(commit_sha or "").strip()
+    short = sha[:12] if sha else "the cycle's commit"
+    named = f"adopt_commit='{sha}'" if sha else "adopt_commit=<the cycle's exact commit sha>"
+    return (f"Automatic evolution restart is off; the restart-verify marker for {short} "
+            f"is written, but the owner's own Restart does not adopt a commit made in a copy: it starts the old "
+            f"body and the campaign stays blocked. Only request_restart({named}) takes it in.")
+
+
 def request_evolution_restart(drive_root: pathlib.Path, tx: Dict[str, Any], log: Any = None,
                               *, request: Optional[Dict[str, Any]] = None) -> str:
-    """Prepare the exact boot claim, including for manual restart when auto-restart is off.
+    """Prepare the exact boot claim, including when auto-restart is off.
     Return a known decision or unconfirmed; an agent intent retries the latter on its drain tick."""
-    auto = str(os.environ.get("OUROBOROS_EVOLUTION_AUTO_RESTART", "true") or "true").lower() not in {"0", "false", "no", "off"}
+    auto = _auto_restart_enabled()
     commit_sha = str(tx.get("commit_sha") or "").strip()
     if not commit_sha:
         return "evolution_commit_missing"
@@ -1532,8 +1561,7 @@ def request_evolution_restart(drive_root: pathlib.Path, tx: Dict[str, Any], log:
         authorized = body_adoption.authorize_for_task(drive_root, claim["task_id"], commit_sha, restart_reason)
         if not auto:
             if log is not None:
-                log.info("Automatic evolution restart is off; the restart-verify marker for %s awaits "
-                         "a manual restart", commit_sha[:12])
+                log.info("%s", _auto_restart_off_guidance(commit_sha))
             return "evolution_auto_restart_off"
         if not authorized:
             return "unconfirmed"  # this bool also covers unreadable/partially prepared adoption

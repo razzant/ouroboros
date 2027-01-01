@@ -10,6 +10,7 @@ exception and rejection paths that leave no lifecycle side effects.
 from __future__ import annotations
 
 import json
+import logging
 import pathlib
 import threading
 from types import SimpleNamespace
@@ -221,8 +222,9 @@ def test_terminal_restart_preserves_exact_model_reason(tmp_path, monkeypatch):
 
 def test_auto_restart_off_still_writes_the_exact_restart_marker(tmp_path, monkeypatch):
     """W4-F3 (owner 5 = A, 2026-09-04): ``OUROBOROS_EVOLUTION_AUTO_RESTART`` off skips
-    ONLY the restart. The exact claim marker is still written, so the owner's manual
-    restart verifies the cycle by exact claim instead of the markerless reconcile."""
+    ONLY the restart. The exact claim marker is still written. (#6659 defect 5: the marker alone
+    does NOT adopt a commit made in a copy — the owner's own Restart starts the old body; only
+    ``request_restart(adopt_commit=<sha>)`` takes it in. The guidance that says so is tested next.)"""
     from supervisor import evolution_lifecycle, workers
 
     campaign, tx = _active_transaction(tmp_path)
@@ -247,6 +249,38 @@ def test_auto_restart_off_still_writes_the_exact_restart_marker(tmp_path, monkey
         "commit_sha": sha,
     }
     assert events.items == []  # only the restart itself is skipped
+
+
+def test_auto_restart_off_guidance_says_the_owner_restart_will_not_adopt_a_copy_commit(tmp_path, monkeypatch, caplog):
+    """#6659 defect 5: with auto-restart off, the log AND the guidance the campaign shows must say the
+    owner's own Restart does not adopt a commit made in a copy (it starts the old body and the campaign
+    stays blocked); only ``request_restart(adopt_commit=<sha>)`` takes it in. The owner's veto is unchanged."""
+    from supervisor import evolution_lifecycle
+
+    campaign, tx = _active_transaction(tmp_path)
+    sha = "f" * 40
+    assert evolution_lifecycle.record_evolution_commit(
+        campaign["id"], tx["transaction_id"], tx["task_id"], sha,
+    )["ok"] is True
+    monkeypatch.setenv("OUROBOROS_EVOLUTION_AUTO_RESTART", "false")
+    with caplog.at_level(logging.INFO, logger=evolution_lifecycle.log.name):
+        result = evolution_lifecycle.update_evolution_campaign_after_task(
+            tx["task_id"],
+            cost_usd=1.0,
+            outcome_axes={"execution": {"status": "ok"}},
+            rounds=1,
+            transaction=tx,
+        )
+
+    assert result["persisted"] is True
+    assert result["transaction"]["cycle_outcome"] == "waiting_for_restart"
+    # The guidance the campaign shows names the fact, with the exact commit to adopt.
+    guidance = evolution_lifecycle._read_evolution_campaign()["active_transaction"]["restart_guidance"]
+    assert "does not adopt a commit made in a copy" in guidance
+    assert f"request_restart(adopt_commit='{sha}')" in guidance
+    # The log says the same fact.
+    assert "does not adopt a commit made in a copy" in caplog.text
+    assert f"request_restart(adopt_commit='{sha}')" in caplog.text
 
 
 def test_both_restart_marker_writers_share_one_schema(tmp_path):
