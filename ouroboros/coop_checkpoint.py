@@ -6,7 +6,10 @@ git history instead of an uncommitted pile a later crash/cleanup could lose.
 
 Boundaries (BIBLE "Leaking secrets: nowhere" + owner-folder ownership):
 - ONLY trees under the subagent-projects root (host-minted); an owner-attached folder
-  is NEVER auto-committed.
+  is NEVER auto-committed. A folder a Project holds as attached (its ``working_dir``,
+  the registry read strictly) is never auto-committed even when it lies under that
+  root (#6668 defect 1), and an unreadable registry — an owner that cannot be read —
+  commits nothing (fail-closed).
 - Credential policy is shared with workspace capture; PEM observations remain
   advisory in effective Cyber mode and otherwise cause disclosed unstaging.
 - Skipped while the tree still has live tasks; fail-soft per root; never raises.
@@ -60,12 +63,33 @@ def _interrupted_git_operation(root: pathlib.Path) -> str:
     return ""
 
 
+def _folder_held_attached(rows: Sequence[Dict[str, Any]], candidate: pathlib.Path) -> bool:
+    """True when a Project holds ``candidate`` as its attached folder — its own
+    ``working_dir``, or a folder above it (#6668 defect 1): the owner's territory,
+    whose history the checkpoint never commits, even when the folder lies under
+    the subagent-projects root and a child was granted write to it. ``rows`` is
+    the caller's strict registry read; ``folder_owner`` matches the folder against
+    every attached ``working_dir``. An address that cannot be matched is held:
+    the checkpoint fails closed over a folder whose owner it cannot read."""
+    from ouroboros import project_facts
+
+    try:
+        owner = project_facts.folder_owner(rows, str(candidate))
+    except Exception:  # noqa: BLE001 — an unreadable address owns the doubt, never the commit
+        return True
+    return owner["status"] != "no_match"
+
+
 def _task_tree_coop_roots(drive_root: pathlib.Path, root_task_id: str) -> List[pathlib.Path]:
     """Unique host-minted genesis/coop tree roots this task tree's children were
     GRANTED WRITE to - read from the children's durable results (the constraint's
     ``write_root`` under the subagent-projects root). NEVER an owner-attached
     folder: only paths inside ``get_subagent_projects_root()`` qualify (the
-    checkpoint-commit boundary).
+    checkpoint-commit boundary), AND no Project holds the folder (or one above
+    it) as attached (#6668 defect 1): a repository the owner attached that
+    happens to live under the root got the owner's half-done edits and staging
+    committed by ``git add -A``. The registry is read strictly once per call;
+    when the owner of the folder cannot be read, nothing qualifies.
 
     A child qualifies a tree only through mutative authority: a readonly child
     carries a ``workspace_root`` too, and qualifying on it made a read-only
@@ -76,6 +100,7 @@ def _task_tree_coop_roots(drive_root: pathlib.Path, root_task_id: str) -> List[p
     from ouroboros.config import get_subagent_projects_root
     from ouroboros.headless import task_is_readonly_subagent
     from ouroboros.launch_roots import WorkRootUnavailable
+    from ouroboros.project_folders import FolderQuery, folder_candidates
     from ouroboros.task_status import find_child_tasks
     from ouroboros.tool_access import path_is_relative_to
 
@@ -90,6 +115,7 @@ def _task_tree_coop_roots(drive_root: pathlib.Path, root_task_id: str) -> List[p
         )
     except Exception:
         return out
+    registry_rows: List[Dict[str, Any]] | None = None  # the strict read, once, on the first candidate
     for child in children:
         if task_is_readonly_subagent(child):
             continue
@@ -102,6 +128,16 @@ def _task_tree_coop_roots(drive_root: pathlib.Path, root_task_id: str) -> List[p
         except (OSError, ValueError):
             continue
         if not path_is_relative_to(candidate, projects_root):
+            continue
+        if registry_rows is None:
+            try:
+                registry_rows, _present = folder_candidates(
+                    drive_root, FolderQuery(str(projects_root), include_closed=True))
+            except Exception:  # noqa: BLE001 — #6668 defect 1: the owner of the folder
+                # cannot be read, so no tree is proven host-minted: fail closed,
+                # commit nothing rather than gamble the owner's unfinished edits.
+                return out
+        if _folder_held_attached(registry_rows, candidate):
             continue
         if candidate not in out and (candidate / ".git").exists():
             out.append(candidate)
@@ -120,7 +156,9 @@ def checkpoint_commit_coop_roots(
     later crash/cleanup could lose. Boundaries:
 
     - ONLY host-minted genesis/coop trees (under the subagent-projects root); an
-      owner-attached folder is NEVER auto-committed (the owner owns its history).
+      owner-attached folder is NEVER auto-committed (the owner owns its history):
+      a folder a Project holds as attached is skipped even under that root, and
+      an unreadable registry commits nothing (#6668 defect 1).
     - Skipped entirely while the tree still has live tasks (a racing child could be
       mid-write); children are terminal by root finalization in the normal flow.
     - Existing credential policy applies; the same PEM observer used by capture

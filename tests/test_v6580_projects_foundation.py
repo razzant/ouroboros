@@ -289,3 +289,81 @@ def test_checkpoint_ignores_readonly_children_and_bare_workspace_roots(tmp_path,
     status = subprocess.run(["git", "status", "--porcelain"], cwd=str(tree),
                             capture_output=True, text=True).stdout
     assert "owner_wip.txt" not in status, "the granted tree got its checkpoint commit"
+
+
+def test_checkpoint_never_commits_a_folder_a_project_holds_attached(tmp_path, monkeypatch):
+    """#6668 defect 1: the under-projects-root check ALONE qualified an
+    OWNER-ATTACHED repository for the checkpoint commit — a Project holding the
+    folder as its ``working_dir`` had the owner's half-done edits and staging
+    baked into a local commit by ``git add -A``. The registry is read strictly:
+    an attached folder (or a repository inside one) is never committed, and an
+    unreadable registry — an owner that cannot be read — qualifies nothing
+    (fail-closed)."""
+    from ouroboros.coop_checkpoint import checkpoint_commit_coop_roots
+    from ouroboros.projects_registry import create_project, update_project
+    from ouroboros.task_results import write_task_result
+
+    projects_root = tmp_path / "projects"
+    projects_root.mkdir()
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_PROJECTS_ROOT", str(projects_root))
+    data = tmp_path / "data"
+    data.mkdir()
+
+    attached = projects_root / "owner_repo"
+    _init_git_repo(attached)
+    (attached / "half-done.txt").write_text("the owner's unfinished edits\n", encoding="utf-8")
+    create_project(data, "owner_repo", name="Owner Repo", origin="test")
+    update_project(data, "owner_repo", working_dir=str(attached))
+    write_task_result(
+        data, "child-attached", "completed",
+        delegation_role="subagent", parent_task_id="root-att", root_task_id="root-att",
+        workspace_root=str(attached),
+        task_constraint={"mode": "acting_subagent", "surface": "external_workspace",
+                         "write_root": str(attached)},
+    )
+
+    def _porcelain(folder):
+        return subprocess.run(["git", "status", "--porcelain"], cwd=str(folder),
+                              capture_output=True, text=True).stdout
+
+    # 1) The attached folder itself: a granted write_root under the projects root
+    #    does NOT make it host-minted. No commit; the owner's pile stays untouched.
+    assert checkpoint_commit_coop_roots(data, "root-att") == []
+    assert "half-done.txt" in _porcelain(attached), "the attached folder stays exactly as the owner left it"
+
+    # 2) A repository INSIDE the attached folder is the owner's territory too.
+    inside = attached / "nested"
+    _init_git_repo(inside)
+    (inside / "wip.txt").write_text("half-done inside\n", encoding="utf-8")
+    write_task_result(
+        data, "child-inside", "completed",
+        delegation_role="subagent", parent_task_id="root-att", root_task_id="root-att",
+        workspace_root=str(inside),
+        task_constraint={"mode": "acting_subagent", "surface": "external_workspace",
+                         "write_root": str(inside)},
+    )
+    assert checkpoint_commit_coop_roots(data, "root-att") == []
+    assert "wip.txt" in _porcelain(inside), "the owner's repo inside the attached folder stays untouched"
+
+    # 3) An UNREADABLE registry: the owner of the folder cannot be read, so no
+    #    tree is proven host-minted — the checkpoint fails closed over everything.
+    registry = data / "state" / "projects.json"
+    saved = registry.read_bytes()
+    registry.write_text("{ not json", encoding="utf-8")
+    assert checkpoint_commit_coop_roots(data, "root-att") == []
+    assert "half-done.txt" in _porcelain(attached), "an unreadable registry commits nothing"
+
+    # 4) The fix narrows attribution, not capability: once the registry reads
+    #    clean again, a tree it does NOT hold as attached keeps its checkpoint.
+    registry.write_bytes(saved)
+    plain = projects_root / "coop_plain"
+    _init_git_repo(plain)
+    (plain / "work.txt").write_text("host-minted work\n", encoding="utf-8")
+    write_task_result(
+        data, "child-plain", "completed",
+        delegation_role="subagent", parent_task_id="root-plain", root_task_id="root-plain",
+        task_constraint={"mode": "acting_subagent", "surface": "external_workspace",
+                         "write_root": str(plain)},
+    )
+    committed = checkpoint_commit_coop_roots(data, "root-plain")
+    assert [row["root"] for row in committed] == [str(plain)] and committed[0]["committed"] is True
