@@ -1426,6 +1426,35 @@ test('review updates never change owner disclosure state', () => {
     assert.equal(domWrites, 2, 'each actual review reconcile enters the pre-write boundary');
 });
 
+test('disclosure writes keep the activated control, passive review writes leave the reading anchor alone', async () => {
+    let click, openSection;
+    const host = { innerHTML: '', addEventListener(type, fn) { if (type === 'click') click = fn; } };
+    const summary = doorStub();
+    summary.addEventListener = (type, fn) => { if (type === 'click') openSection = fn; };
+    const group = { dataset: { reviewGroupToggle: 'task:root:alpha' } };
+    const box = { open: false }, facts = { parentElement: box };
+    const writes = [];
+    const controller = createReviewPresentationController({ host, summary,
+        onDomWrite(write, { keep } = {}) {
+            const before = box.open;
+            write();
+            writes.push([keep, before, box.open]);
+        },
+    });
+    controller.update(reviewGroupFromHistoryRow(groupedSkillRow()));
+    openSection();
+    await click({ target: { closest: key => key === '[data-review-group-toggle]' ? group : null } });
+    const press = { target: { closest: key => key === '[data-review-facts] > summary' ? facts : null },
+        cancelable: true, preventDefault() { this.defaultPrevented = true; } };
+    await click(press);
+    assert.equal(press.defaultPrevented, true, 'the browser must not toggle twice');
+    await click(press); // A cancelled click leaves the native disclosure alone.
+    controller.render();
+    await click({ ...press, defaultPrevented: false });
+    assert.deepEqual(writes, [[null, false, false], [summary, false, false], [group, false, false],
+        [facts, false, true], [null, true, true], [facts, true, false]]);
+});
+
 test('an opened saved Skill reader keeps its exact job when review content updates', async () => {
     let click;
     const host = { innerHTML: '', addEventListener(_type, callback) { click = callback; } };

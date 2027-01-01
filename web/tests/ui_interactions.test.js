@@ -243,9 +243,13 @@ test('restored/offscreen tab scrolls only its strip, and hidden-page resize obse
     assert.equal(strip.scrollTop, 11);
     assert.equal(doc.activeElement, tabs[0]);
     assert.deepEqual(changed, []);
+    strip.clientWidth = 160;
+    strip.scrollLeft = 0;
+    resize();
+    assert.equal(strip.scrollLeft, 190, 'a horizontal strip still reveals its choice after narrowing');
     binding.destroy();
     resize();
-    assert.equal(strip.scrollLeft, 150);
+    assert.equal(strip.scrollLeft, 190);
     assert.equal(disconnected, true);
 });
 
@@ -293,6 +297,56 @@ test('a vertical list brings the chosen row into view inside its own scroller, n
     strip.emit('keydown', { target: tabs[1], key: 'ArrowUp' });
     assert.deepEqual([rail.scrollTop, page.scrollTop], [38, 0]);
     controller.destroy();
+});
+
+test('a vertical list reveals a choice once, then leaves the reader in place through resizes', () => {
+    const { doc, node, strip, tabs, controller } = tabFixture();
+    controller.destroy();
+    strip.setAttribute('aria-orientation', 'vertical');
+    const rail = node('nav');
+    Object.assign(rail, { overflowY: 'auto', scrollHeight: 405, clientHeight: 236, scrollTop: 120, rect: { top: 0 } });
+    rail.append(strip);
+    const tops = [32, 140, 300];
+    tabs.forEach((tab, i) => {
+        tab.getBoundingClientRect = () => ({ top: tops[i] - rail.scrollTop, bottom: tops[i] + 46 - rail.scrollTop });
+    });
+    const watching = new Set();
+    doc.defaultView.ResizeObserver = class {
+        constructor(fn) { this.fn = fn; }
+        observe(target) { if (target === strip) watching.add(this.fn); }
+        disconnect() { watching.delete(this.fn); }
+    };
+    const resize = width => { strip.clientWidth = width; for (const fn of [...watching]) fn(); };
+    strip.clientWidth = 0;
+    const binding = bindTabStrip(strip, { dataAttr: 'data-view' });
+    resize(348);
+    assert.equal(rail.scrollTop, 0, 'initially hidden selection comes clear of the top fade');
+    rail.scrollTop = 120;
+    for (const width of [240, 348, 0, 348]) {
+        resize(width);
+        assert.equal(rail.scrollTop, 120, 'neither wrapping nor hiding and showing the list is a choice');
+    }
+    strip.emit('click', { target: tabs[1] });
+    assert.equal(rail.scrollTop, 108, 'a pointer choice clears the fade without taking focus');
+    resize(0);  // On a phone that press opens the page in place of the list.
+    tops[1] = 108;
+    resize(348);
+    assert.equal(rail.scrollTop, 76, 'the chosen row names the page when the list first appears beside it');
+    resize(0);
+    binding.select('three');
+    assert.equal(rail.scrollTop, 76);
+    resize(348);
+    assert.equal(rail.scrollTop, 142, 'a new choice made while hidden clears the bottom fade');
+    assert.equal(doc.activeElement, doc.body);
+    rail.scrollTop = 0;
+    resize(240);
+    assert.equal(rail.scrollTop, 0, 'the reader can scroll away from the new choice too');
+    const disposeFade = bindScrollFade(rail);
+    tabs[2].focus();
+    tabs[2].emit('focusin');
+    assert.equal(rail.scrollTop, 142, 'Tab into the list still brings the focused row clear');
+    disposeFade();
+    binding.destroy();
 });
 
 function dialogFixture() {

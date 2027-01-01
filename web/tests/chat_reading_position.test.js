@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createReviewHydrator } from '../modules/review_presentation.js';
+import { createReviewHydrator, createReviewPresentationController } from '../modules/review_presentation.js';
 import { createChatReadingPosition } from '../modules/chat_reading_position.js';
 import { createLiveCardTimelineRenderer, createTimelineAnchors, timelineScroll } from '../modules/chat_render_batch.js';
 import { ElementStub } from './chat_dom_fixture.js';
@@ -637,6 +637,40 @@ for (const axis of ['width', 'height']) for (const live of [false, true]) test(`
         return true;
     }, { remoteContent: true });
     assert.deepEqual([m(), reading.stick], [visibleOffset, false], 'the reply leaves the visible passage in place');
+});
+
+test('a reply after a desktop resize keeps the newly shown place of the work reached from the list', t => {
+    const { feed, reading, addRow, feedHeard, box, lay, read } = sizeRoom(t, { scrollTop: 2700, rows: [-300, 400] });
+    const view = feed.ownerDocument.defaultView;
+    Object.assign(view, { innerWidth: 1000, innerHeight: 500 });
+    const card = addRow({ classes: ['chat-live-card'], y: 3300, height: 160 });
+    const details = { parentElement: card, inFeed: true };
+    card.contains = node => node === card || node === details;
+    const at = () => card.getBoundingClientRect().top;
+    // room_work.js lands first, then focuses Details without another scroll.
+    reading.claim();
+    feed.scrollTop += at();
+    reading.stick = false;
+    reading.scroll(card);
+    feed.ownerDocument.activeElement = details;
+    feedHeard.get('focusin')({ target: details });
+    read();
+    const resize = by => { view.innerHeight += by; box(by); lay(); read(); };
+    assert.equal(at(), 300);
+    resize(100);
+    reading.mutate(() => true, { remoteContent: true });
+    resize(-100);
+    assert.equal(at(), 300, 'a poll leaves the original landing for the return');
+    resize(100);
+    assert.equal(at(), 400, 'the feed ends before the original offset');
+    reading.mutate(() => {
+        reading.replyArrived(addRow({ y: 3500, height: 600 }));
+        feed.scrollHeight += 600;
+        return true;
+    }, { remoteContent: true });
+    assert.deepEqual([at(), reading.stick], [400, false], 'the new reply stays below the card');
+    resize(-100);
+    assert.equal(at(), 340, 'the focused card still fits above the lower edge');
 });
 
 test('a held place comes back as far as each smaller room allows, follows a reply in, and yields to the reader\'s own move', () => {
@@ -5671,6 +5705,70 @@ function timelineRoom(t, { noteInset = 0 } = {}) {
         // The reader scrolls the box: its scroll is heard, and read on the frame after.
         scrollBox: by => { timeline.scrollTop += by; feed.listeners.get('scroll')[0]?.({ target: timeline, timeStamp: 1000 }); frames.splice(0).forEach(fn => fn()); } };
 }
+
+for (const pending of [false, true]) for (const step of [0, 24]) {
+    test(`a disclosure pressed ${pending ? 'before' : 'after'} a wheel scroll is reported keeps its place until another step (${step}px)`, t => {
+        const { feed, reading, frame, wheel, line, below, writes } = tallRoom(t);
+        const scroll = by => { feed.scrollTop += by; reading.observe(); frame(); };
+        wheel(-30);
+        feed.scrollTop -= 30;
+        if (!pending) { reading.observe(); frame(); frame(); }
+        const top = () => below.getBoundingClientRect().top, at = top();
+        reading.mutate(() => true, { keep: below, fromPress: true });
+        if (pending || step) scroll(step);
+        reading.mutate(() => { line.height += 21; below.dy += 21; });
+        const expected = at - step + (step ? 21 : 0);
+        assert.deepEqual([top(), feed.style.drawn, writes], [expected, step ? 0 : -21, []], 'no write during a possible glide');
+        for (let i = 0; i < GLIDE_FRAMES; i++) frame();
+        assert.deepEqual([top(), feed.style.drawn, writes], [expected, 0, step ? [] : [21]], 'pay once at rest');
+    });
+}
+
+test('Record facts takes the reading place from Notes through late detail, until the reader scrolls Notes again', async t => {
+    const { feed, timeline, reading, scrollBox } = timelineRoom(t);
+    const card = timeline.parentElement, facts = new ElementStub('details'), summary = new ElementStub('summary');
+    timeline.before(facts); facts.appendChild(summary);
+    facts.modelHeight = summary.modelHeight = 24;
+    Object.defineProperty(facts, 'open', {
+        get() { return facts.modelHeight > 24; }, set(open) { facts.modelHeight = open ? 153 : 24; },
+    });
+    createReviewPresentationController({ host: card, onDomWrite: reading.mutate });
+    feed.scrollTop = 186; timeline.scrollTop = 136;
+    const wheel = deltaY => {
+        feed.listeners.get('wheel')[0]({ type: 'wheel', target: timeline, deltaY, timeStamp: 1000 });
+        scrollBox(deltaY);
+    };
+    wheel(64);
+    const top = node => node.getBoundingClientRect().top;
+    const press = () => card.listeners.get('click')[0]({ cancelable: true, preventDefault() {},
+        target: { closest: selector => selector === '[data-review-facts] > summary' ? summary : null } });
+    await press();
+    assert.deepEqual([top(summary), facts.modelHeight, timeline.scrollTop], [114, 153, 200]);
+    reading.mutate(() => true); // A state poll before the delayed answer.
+    reading.mutate(() => { card.firstElementChild.modelHeight += 21; facts.modelHeight += 16; });
+    assert.equal(top(summary), 114, 'the reason wraps above the button and in the detail below it');
+    reading.reflow(); // The composer is measured again before the next detail arrives.
+    reading.mutate(() => { card.firstElementChild.modelHeight += 21; facts.modelHeight += 16; });
+    assert.equal(top(summary), 114, 'remeasuring the feed keeps the pressed control');
+    wheel(-64);
+    const at = top(timeline);
+    reading.mutate(() => true, { keep: summary }); // A one-write layout constraint is not a press.
+    reading.mutate(() => { facts.modelHeight += 16; });
+    assert.deepEqual([top(timeline), timeline.scrollTop], [at, 136], 'the newer gesture owns the passage');
+
+    feed.scrollTop = 150; reading.scroll();
+    await press();
+    const header = card.firstElementChild, before = top(header);
+    feed.listeners.get('focusin')[0]({ target: header });
+    reading.mutate(() => { header.modelHeight += 20; });
+    assert.equal(top(header), before, 'Tab to another control releases the earlier press even without a scroll');
+
+    await press();
+    reading.mutate(() => true, { forceFollow: true });
+    reading.reflow();
+    reading.mutate(() => { feed.children.at(-1).modelHeight += 100; });
+    assert.deepEqual([reading.stick, reading.nearBottom(0)], [true, true], '↓ resumes following through later growth');
+});
 
 test('older Notes prepended to an open timeline keep the reader\'s line and the outer feed still', t => {
     const room = timelineRoom(t), line = () => room.line('l1');

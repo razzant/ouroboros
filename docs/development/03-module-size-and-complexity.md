@@ -116,7 +116,7 @@ Some views stay alive after the owner leaves them. A visited room stays in the p
 
 A reply that arrives late checks that its view still lives before it changes state. A module widget gets a moment to save before its frame is removed, but not when the page closes, so it must save while it runs (ARCHITECTURE §3 "Extensions and Widgets").
 
-Browser tests count what a Project room leaves behind (`tests/test_ui_smoke_project_continuity.py`, `tests/test_room_suspension_browser.py`). Both are red while a known leak of socket listeners is open (issue #5885).
+Browser tests count what a Project room leaves behind (`tests/test_ui_smoke_project_continuity.py`, `tests/test_room_suspension_browser.py`), including per-room send listeners and shared log intake.
 
 ### Invariant: Embedded surfaces declare geometry and refresh semantics
 

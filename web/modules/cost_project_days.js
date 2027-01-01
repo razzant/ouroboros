@@ -200,7 +200,7 @@ export function mountCostProjectDays(host, { load = readProjectDays, rooms: list
     let choicesHtml = roomOptions(listed);
     host.innerHTML = `<section class="ui-card costs-rooms" aria-labelledby="costs-rooms-title">
         <div class="costs-card-head"><h3 class="dashboard-card-title" id="costs-rooms-title">By project and day</h3>
-            <p class="ui-status costs-rooms-status" role="status" aria-live="polite"></p></div>
+            <p class="ui-status costs-rooms-status" role="status" aria-live="polite"><span aria-hidden="true">Counting…</span></p></div>
         <p class="costs-table-note">What one room’s records cost on each day: Main, a project, or the records outside both.</p>
         <div class="costs-rooms-controls">
             <label class="costs-rooms-pick"><span class="costs-rooms-pick-label">Room</span>
@@ -214,7 +214,7 @@ export function mountCostProjectDays(host, { load = readProjectDays, rooms: list
         <p class="costs-copy" data-cost-room-catalog-note role="status" hidden></p>
     </section>`;
     const select = host.querySelector('[data-cost-room]');
-    const status = host.querySelector('.costs-rooms-status');
+    const counting = host.querySelector('.costs-rooms-status').firstElementChild;
     const totalEl = host.querySelector('.costs-rooms-total');
     const daysEl = host.querySelector('.costs-rooms-days');
     const noteEl = host.querySelector('.costs-rooms-note');
@@ -270,7 +270,7 @@ export function mountCostProjectDays(host, { load = readProjectDays, rooms: list
             button.classList.toggle('active', active);
             button.setAttribute('aria-pressed', String(active));
         });
-        status.textContent = 'Counting…';
+        counting.removeAttribute('aria-hidden');
         pendingDays?.abort();
         const control = new AbortController();
         pendingDays = control;
@@ -280,7 +280,7 @@ export function mountCostProjectDays(host, { load = readProjectDays, rooms: list
         pendingDays = null;
         shown = view;
         paint();
-        status.textContent = '';
+        counting.setAttribute('aria-hidden', 'true');
     }
 
     function reload({ ifIdle = false } = {}) {
@@ -312,7 +312,7 @@ export function mountCostProjectDays(host, { load = readProjectDays, rooms: list
         pendingDays?.abort();
         pendingRooms?.abort();
         pendingDays = pendingRooms = null;
-        status.textContent = '';
+        counting.setAttribute('aria-hidden', 'true');
         return cut;
     }
     function repaint() {

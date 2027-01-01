@@ -324,7 +324,7 @@ export function createChatDecision({
                 ((focus === 'question' ? null : card.querySelector('.chat-quiz-comment'))
                     || card.querySelector('.chat-quiz-question'))?.focus?.({ preventScroll: true });
         });
-        didReveal();
+        didReveal(head);
         return true;
     }
 

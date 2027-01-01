@@ -147,6 +147,106 @@ def test_a_repaint_keeps_every_scrolled_box_where_the_owner_left_it(gate_ui, tmp
     assert not failures, f'{ui["engine"]} {width}x{height}, evidence {path}:\n{json.dumps(failures, indent=2)}'
 
 
+def test_costs_keeps_the_line_being_read_while_the_same_figures_arrive(gate_ui):
+    """Full breakdown reads again on return and on Refresh. A heading wrapping above the reader can
+    move a line even if the box keeps its scrollTop. Let the three answers arrive separately."""
+    from playwright.sync_api import expect
+
+    month = dict(key='2026-11', zone='UTC', starts_at='2026-11-01T00:00:00Z', resets_at='2026-12-01T00:00:00Z',
+                 limit_usd=100, spent_usd=25, left_usd=75)
+    gate_ui['settings'].update(OUROBOROS_MONTHLY_BUDGET_USD=100, OUROBOROS_CONSCIOUSNESS_DAILY_USD=20)
+    total = dict(settled_usd=2, confirmed_usd=2, estimated_usd=0, physical_calls=1, price_basis='confirmed')
+    days = dict(available=True, selector='main', days=7, timezone='UTC', since='2026-11-17T00:00:00Z',
+                until='2026-11-23T09:30:00Z', rows=[dict(day='2026-11-23', **total)], total=total)
+    model = dict(model='Example', cost=2, calls=1, tokens={'output': 5}, by_class={'output': 2})
+    period = dict(available=True, period='24h', models=[model], cache_writes=[])
+    for phone in (False, True):
+        page = seed_page(gate_ui, 320, 640) if phone else seed_page(gate_ui, 981, 643)
+        held = {}
+        holding = False
+
+        def answer(name, body):
+            def serve(route):
+                if holding:
+                    held[name] = (route, body)
+                else:
+                    route.fulfill(json=body)
+            return serve
+
+        allowance = dict(enabled=True, daily_usd=20, spent_24h_usd=None if phone else 5,
+                         allowance_status='allowance_unknown' if phone else 'available')
+        page.route('**/api/state*', lambda r: r.fulfill(json=dict(sha='', supervisor_ready=True, projects=[],
+                   active_chat_activities=[], accounting=dict(month=month), bg_consciousness_state=allowance)))
+        page.route('**/api/cost-breakdown?view=month*', lambda r: r.fulfill(json={
+            'cost_month': dict(available=True, month=month['key'], now=month, today='2026-11-23', days=[])}))
+        page.route('**/api/consciousness', answer('allowance', allowance))
+        page.route('**/api/cost-breakdown?view=project_days*', answer('rooms', {'project_days': days}))
+        page.route('**/api/cost-breakdown?period=*', answer('period', {'period': period}))
+        box = page.locator('#page-costs')
+        amount = box.locator('[aria-labelledby="costs-meter-consciousness"] .costs-meter-figure b')
+        statuses = {name: box.locator(f'.costs-{name}-status') for name in ('rooms', 'period')}
+
+        def position():
+            rest(page)
+            return box.evaluate("""box => [box.scrollTop, ...['.costs-budget', '.costs-room-day',
+                '.costs-period-model', '#cost-by-model tbody tr'].map(selector =>
+                    box.querySelector(selector).getBoundingClientRect().top - box.getBoundingClientRect().top)]""")
+
+        try:
+            page.goto(gate_ui['url'] + '/')
+            open_nav(page, 'dashboard')
+            page.click('[data-dashboard-tab="costs"]')
+            page.click('[data-costs-full]')
+            box.locator('.costs-room-day').first.wait_for()
+            box.locator('.costs-period-model').first.wait_for()
+            box.locator('[data-costs-account]').first.wait_for()
+            row = box.locator('#cost-by-model tbody tr').first
+            expect(row).to_contain_text('long_model_identifier_')
+            value, reading, counting = '$5', '$5', 'Counting…'
+            if phone:
+                value, reading, counting = 'Неизвестно', 'Загружаем данные о расходах…', 'Подсчитываем…'
+                page.evaluate("""async entries => {
+                    const i18n = await import('/static/modules/i18n.js');
+                    i18n.setMissTransport(() => Promise.resolve(null));
+                    i18n.applyPayload({language:'ru', entries});
+                }""", {'Counting…': {'text': counting}, 'Reading…': {'text': reading}, 'Unknown': {'text': value},
+                       'By project and day': {'text': 'Расходы по проектам и дням'},
+                       'By period': {'text': 'Расходы за выбранный период'}})
+            expect(amount).to_have_text(value, use_inner_text=True)
+            rest(page)
+            row.evaluate("row => row.scrollIntoView({block:'center'})")
+            before = position()
+            assert 0 < before[-1] < box.evaluate('box => box.clientHeight')
+            if not phone:
+                open_nav(page, 'settings')
+            holding = True
+            if phone:
+                page.click('#btn-refresh-costs')
+            else:
+                open_nav(page, 'dashboard')
+            expect(amount).to_have_text(reading, use_inner_text=True)
+            for status in statuses.values():
+                expect(status).to_be_visible()
+                expect(status).to_have_text(counting, use_inner_text=True)
+                expect(status).to_have_attribute('aria-live', 'polite')
+            positions = [position()]
+            overflow = box.locator('.costs-card-head').evaluate_all("heads => heads.map(h => h.scrollWidth - h.clientWidth)")
+            for name in ('rooms', 'period', 'allowance'):
+                route, body = held[name]
+                with page.expect_event('requestfinished', lambda request: request == route.request):
+                    route.fulfill(json=body)
+                if name in statuses:
+                    expect(statuses[name]).to_have_text('', use_inner_text=True)
+                else:
+                    expect(amount).to_have_text(value, use_inner_text=True)
+                positions.append(position())
+            for current in positions:
+                assert current == pytest.approx(before, abs=1)
+            assert max(overflow) <= 1
+        finally:
+            page.close()
+
+
 def test_an_account_provider_page_keeps_its_place_through_the_status_poll(gate_ui):
     """The shared status store redraws a provider's accounts on its poll (claudexor_status_store.js, every 5 s while
     the page shows; harness_accounts.js renderRows): with as many accounts as an owner keeps, the place survives the

@@ -88,6 +88,7 @@ export function initSettings(ctx = {}) {
     let opening = false;
     let landedBy = null;  // the return of the jump landing now: the levels it shows stay under it
     let besideBefore = false;
+    let pendingChoice = false;  // a choice in one column waits for the list to stand beside its page
     const shown = () => state.activePage === 'settings';
     const beside = () => levels.length > 0 && visible(homeEl);
     const pageCtx = { openSettings: (path, options) => go(path, options), openDashboardTab, showPage, layers, ws, state, readSettings,
@@ -230,6 +231,19 @@ export function initSettings(ctx = {}) {
         open(target, { under: 0, remember: false, quiet: page.contains(document.activeElement) });
     };
     let panesBefore = null;
+    // CSS can show the list beside a page before the resize frame restores it. Keep a new scroll,
+    // but ignore WebKit's zero and a saved position clamped to the list's temporary end.
+    function rememberHome() {
+        const at = homeEl.scrollTop;
+        if (levels.length && !besideBefore) {
+            if (at <= 0 || !visible(homeEl)) return;
+            const saved = places.get(homeEl);
+            if (at < saved && at >= homeEl.scrollHeight - homeEl.clientHeight - 1) return;
+            if (saved !== undefined && at !== saved) pendingChoice = false;  // the reader already moved on
+        } else if (!at && !visible(homeEl)) return;
+        places.set(homeEl, at);
+    }
+
     function placeOverview(level) {
         const on = panes();
         panesBefore = on;
@@ -305,6 +319,8 @@ export function initSettings(ctx = {}) {
             const last = each === path;
             sectionLevels.open(each, { row: last ? row : '', under: under++, opener, view: last ? view : '', jump: landedBy });
         });
+        // Automatic landing on widening must not reveal a different row over the reader's choice.
+        pendingChoice = remember || !places.has(homeEl);
         paint({ row, opened: top(), quiet });
     }
 
@@ -350,11 +366,12 @@ export function initSettings(ctx = {}) {
         before.forEach(([box, at]) => { if (!visible(box)) places.set(box, at); });
         const column = level ? boxOf(level) : overview ? overviewEl : homeEl;
         column.scrollTop = places.get(column) || 0;
-        if (beside() || overview || !level) homeEl.scrollTop = places.get(homeEl) || 0;
         besideBefore = beside();
+        if (besideBefore || !level) homeEl.scrollTop = places.get(homeEl) || 0;
         home.mark(levels.map((each) => each.path).reverse());  // the open page's own row, else the nearest under it
-        // A chosen row is revealed; a quiet layout change (including a section shown again) keeps the rail's passage.
-        if ((opened && beside()) || (overview && !quiet)) revealInRail();
+        // Reveal once, after the card and Search have moved. Back to the list alone ends the choice.
+        if ((pendingChoice && besideBefore) || (overview && !quiet)) revealInRail();
+        if (besideBefore || !level) pendingChoice = false;
         syncLayers();
         // A page both lists show is put back where Settings left it before a row of it is revealed: the reveal has the
         // last word on the page's place, as under the Dashboard (dashboard.js showTab), and waits for a page still on its
@@ -438,15 +455,23 @@ export function initSettings(ctx = {}) {
     // A column that is not shown says no place: an engine says a box's scroll with a later frame, for a box hidden by then as 0.
     const onScroll = (event) => {
         const box = event.target;
-        if ((box === homeEl || (overviewEl && box === overviewEl) || levels.some((level) => boxOf(level) === box)) && visible(box)) places.set(box, box.scrollTop);
+        if (box === homeEl) return rememberHome();
+        if ((box === overviewEl || levels.some((level) => boxOf(level) === box)) && visible(box)) places.set(box, box.scrollTop);
     };
     const onPageShown = (event) => {
         // Settings opened from outside syncs its layers once its landing is known (openFromOutside's `enter`).
         if (event.detail?.page === 'settings' && (opening || event.detail.reveal)) return;
+        // Widened while away: finish the choice now, before the reader can scroll the restored list.
+        if (shown() && pendingChoice && beside()) {
+            paint({ quiet: true });
+            announce();
+            return;
+        }
         syncLayers();
         if (event.detail?.page !== 'settings') { sectionLevels.cancelReveal(); look(); }
         else {
             if (places.has(homeEl) && visible(homeEl)) homeEl.scrollTop = places.get(homeEl);
+            besideBefore = beside();  // The width may have changed while away. This list is already restored.
             announce();
             ensurePage();
         }
@@ -464,16 +489,8 @@ export function initSettings(ctx = {}) {
     // was left, and reads when it comes on screen.
     const resized = () => {
         if (!shown()) return;  // Hiding Settings gives it zero width. Keep its layout until it is shown.
-        if (panes() !== panesBefore) paint({ quiet: true });
-        else {
-            placeSearch();
-            if (beside() !== besideBefore) {
-                besideBefore = beside();
-                if (besideBefore) homeEl.scrollTop = places.get(homeEl) || 0;
-                paintLead();
-                syncLayers();
-            }
-        }
+        if (panes() !== panesBefore || beside() !== besideBefore) paint({ quiet: true });
+        else placeSearch();
         look();
     };
     // A new shell width or root font can move the two panes' 40rem. Repaint at the next frame: moving Search
@@ -493,7 +510,7 @@ export function initSettings(ctx = {}) {
     setBeforePageLeave?.(({ from }) => {
         if (from === 'settings') {
             // The rail's last scroll event can arrive after the shell has hidden it.
-            if (visible(homeEl)) places.set(homeEl, homeEl.scrollTop);
+            rememberHome();
             resetSecretReveals(page);
         }
         return true;

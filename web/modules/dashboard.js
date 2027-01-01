@@ -332,7 +332,8 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
         level = false;
         places?.take();  // the page's scrolls, still waiting for their frame, before one column hides it (page_places.js)
         paint();
-        rows.find((row) => row.dataset.dashboardTab === state.dashboardActiveSubtab)?.focus?.({ preventScroll: true });
+        // Back returns to the chosen row even when the reader scrolled away before narrowing.
+        tabStrip.select(state.dashboardActiveSubtab, { focus: true });
     }
 
     // Pressing even the already selected row chooses its page, so it stays open if the list later gives way.

@@ -276,7 +276,7 @@ async function fetchPeriod(period, signal) {
 export function mountCostPeriod(host, { load = fetchPeriod, period = '24h' } = {}) {
     host.innerHTML = `<section class="ui-card costs-period" aria-labelledby="costs-period-title">
         <div class="costs-card-head"><h3 class="dashboard-card-title" id="costs-period-title">By period</h3>
-            <p class="ui-status costs-period-status" role="status" aria-live="polite"></p></div>
+            <p class="ui-status costs-period-status" role="status" aria-live="polite"><span aria-hidden="true">Counting…</span></p></div>
         <p class="costs-table-note">Where the money of a period’s model calls went: cache writes, cache reads, output and uncached input, per model.</p>
         <div class="costs-period-choice" role="group" aria-label="Period">${COST_PERIODS.map(([key, label]) =>
         `<button type="button" class="ui-segment" data-cost-period="${key}" aria-pressed="false">${label}</button>`).join('')}</div>
@@ -284,7 +284,7 @@ export function mountCostPeriod(host, { load = fetchPeriod, period = '24h' } = {
         <div class="costs-period-writes-host"></div>
         <p class="costs-copy costs-period-note"></p>
     </section>`;
-    const status = host.querySelector('.costs-period-status');
+    const counting = host.querySelector('.costs-period-status').firstElementChild;
     const modelsEl = host.querySelector('.costs-period-models');
     const writesEl = host.querySelector('.costs-period-writes-host');
     const noteEl = host.querySelector('.costs-period-note');
@@ -317,7 +317,7 @@ export function mountCostPeriod(host, { load = fetchPeriod, period = '24h' } = {
             button.classList.toggle('active', active);
             button.setAttribute('aria-pressed', String(active));
         });
-        status.textContent = 'Counting…';
+        counting.removeAttribute('aria-hidden');
         pending?.abort();
         const control = typeof AbortController === 'function' ? new AbortController() : null;
         pending = control;
@@ -327,7 +327,7 @@ export function mountCostPeriod(host, { load = fetchPeriod, period = '24h' } = {
         pending = null;
         captureOpenUpstreams();
         const shown = costPeriodPresentation(view);
-        status.textContent = '';
+        counting.setAttribute('aria-hidden', 'true');
         lastModels = shown.models;
         paintModels();
         paintWrites(writesEl, shown.writes, shown.uncached, shown.credits);
@@ -357,7 +357,7 @@ export function mountCostPeriod(host, { load = fetchPeriod, period = '24h' } = {
         read += 1;
         pending?.abort();
         pending = null;
-        if (cut) status.textContent = '';
+        if (cut) counting.setAttribute('aria-hidden', 'true');
         return cut;
     }
     return { reload, leave };

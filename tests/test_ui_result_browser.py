@@ -22,6 +22,45 @@ from tests.system_e2e.harness import (
 wait_clone = clone_fixture
 pytestmark = [pytest.mark.browser]
 
+# For the next document alone, asked for by `sessionStorage['hold-history']`: every history read is answered by the server
+# and reaches the page only at `window.__releaseHistory()`. 'blank' also drops the text this browser saved of its rooms
+# (web/modules/chat_preview.js), so the room opens empty; any other word leaves it on screen meanwhile.
+_HOLD_HISTORY = """() => {
+    const hold = sessionStorage.getItem('hold-history'), fetch = window.fetch.bind(window);
+    sessionStorage.removeItem('hold-history');
+    if (!hold) return;
+    if (hold === 'blank') for (const key of Object.keys(localStorage)) {
+        if (key.startsWith('ouroboros.chat-preview.')) localStorage.removeItem(key);
+    }
+    const gate = new Promise(resolve => { window.__releaseHistory = resolve; });
+    window.__historyHeld = 0;
+    window.fetch = async (input, init) => {
+        const response = await fetch(input, init);
+        if (new URL(typeof input === 'string' ? input : input.url, location.href).pathname === '/api/chat/history') {
+            window.__historyHeld += 1;
+            await gate;
+        }
+        return response;
+    };
+}"""
+_TEXT_SAVED = """text => Object.keys(localStorage).some(key =>
+    key.startsWith('ouroboros.chat-preview.') && localStorage.getItem(key).includes(text))"""
+# The message being read under Main's header, saved text or history alike, and where it stands once the feed is at rest:
+# a wheel's glide can pause for some frames on its way (chat_reading_position.js HELD_FRAMES).
+_READING = """async () => {
+    const feed = document.querySelector('#chat-messages');
+    for (let last = null, still = 0; still < 15; last = feed.scrollTop) {
+        await new Promise(requestAnimationFrame);
+        still = feed.scrollTop === last ? still + 1 : 0;
+    }
+    const bar = document.querySelector('#page-chat .chat-page-header');
+    const edge = bar.getBoundingClientRect().bottom + (parseFloat(getComputedStyle(bar).getPropertyValue('--edge-reach')) || 0);
+    const line = [...feed.querySelectorAll('[data-preview-history-id] .message')]
+        .find(node => node.getBoundingClientRect().bottom > edge);
+    return {id: line.closest('[data-preview-history-id]').dataset.previewHistoryId,
+            text: line.textContent, top: line.getBoundingClientRect().top};
+}"""
+
 
 def _journey_history_painted(page, project, task_id, since):
     """Synchronize with the newly opened room's source, never with its desired title."""
@@ -196,7 +235,9 @@ def test_main_current_optional_question_survives_history_horizon_and_reload(wait
 
     The census names it and mounts nothing; Main's waiting pill counts it, mounts its copy at its
     own date, lands the card under the chat header with the question focused; the copy takes a
-    late answer and leaves, and the pill with it. The same holds after a reload."""
+    late answer and leaves, and the pill with it. The same holds after a reload, and for a press that
+    comes before history, over saved text or an empty room: keep the visible card in place as far as the
+    start of the feed allows, unless the reader turns away first (#5892)."""
     from playwright.sync_api import expect, sync_playwright
     from ouroboros.gateway.history import _DEFAULT_N_HUMAN
     from ouroboros.owner_quiz import record_asked, record_publication, reconcile_terminal, quiz_states, mark_published
@@ -245,11 +286,13 @@ def test_main_current_optional_question_survives_history_horizon_and_reload(wait
                 browser = getattr(pw, engine).launch()
                 page = browser.new_page(viewport={"width": 1100, "height": 900}, reduced_motion="reduce")
                 try:
+                    page.add_init_script(f"({_HOLD_HISTORY})()")
                     page.goto(server.base_url, wait_until="domcontentloaded")
                     card = page.locator(f'#chat-messages .project-question-card[data-quiz-id="{quiz_id}"]')
                     pill = page.locator('#page-chat .chat-toolbar-row > button.chat-question-nav')
+                    hydrated = page.locator('#chat-messages[data-history-hydrated="true"]')
                     landings = []
-                    # Keep both ordinary openings. On a third, let the shared read cursor arrive
+                    # Keep both ordinary openings. On the last, let the shared read cursor arrive
                     # after the reader reached the question. It would open Main on the newest reply.
                     held = []
                     holding = True
@@ -260,7 +303,15 @@ def test_main_current_optional_question_survives_history_horizon_and_reload(wait
                         else:
                             route.continue_()
 
-                    for visit in ("first", "reloaded", "late cursor"):
+                    # The openings pressed before their history comes, and what each shows meanwhile (_HOLD_HISTORY).
+                    early = {"over saved text": "saved", "over an empty room": "blank", "then turning away": "saved"}
+                    # The short card stands whole, its answers clear of the composer's row.
+                    whole = """card => card.getBoundingClientRect().bottom
+                        <= document.querySelector('#page-chat .chat-toolbar-row').getBoundingClientRect().top"""
+                    for visit in ("first", "reloaded", *early, "late cursor"):
+                        if visit in early:
+                            page.wait_for_function(_TEXT_SAVED, arg="The newest standalone reply")
+                            page.evaluate("hold => sessionStorage.setItem('hold-history', hold)", early[visit])
                         if visit == "late cursor":
                             page.route("**/api/ui/preferences", hold_cursor)
                         if visit != "first":
@@ -270,16 +321,34 @@ def test_main_current_optional_question_survives_history_horizon_and_reload(wait
                         expect(pill).to_have_text("1 question")
                         expect(pill).to_have_attribute("aria-label", "1 unanswered: show the next question")
                         assert card.count() == 0, "the census never mounts a copy"
+                        if visit in early:
+                            page.wait_for_function("window.__historyHeld > 0")
+                            assert page.locator('#chat-messages [data-saved-preview]').count() == (early[visit] == "saved")
+                        else:
+                            hydrated.wait_for()
                         if visit == "late cursor":
-                            page.locator('#chat-messages[data-history-hydrated="true"]').wait_for()
                             assert held and canonical["main_visible_revision"] > 0 and page.evaluate("document.hasFocus()")
                             pill.press("Enter")
                         else:
                             pill.click()
                         card.get_by_text("Unanswered · task finished", exact=True).wait_for()
-                        if visit == "late cursor":
+                        if visit in early or visit == "late cursor":
                             before = pill_landing(page, quiz_id)
-                            assert before["focused"] and before["below_header"] >= 0, before
+                            assert before["focused"] and before["below_header"] >= 0 and card.evaluate(whole), before
+                        if visit == "then turning away":
+                            feed = page.locator('#chat-messages').bounding_box()
+                            page.mouse.move(feed["x"] + feed["width"] / 2, feed["y"] + 200)
+                            for _ in range(3):  # an engine may drop a wheel
+                                page.mouse.wheel(0, -150)
+                            page.wait_for_function("top => document.querySelector('#chat-messages').scrollTop < top - 100",
+                                                   arg=before["scroll_top"])
+                            reading = page.evaluate(_READING)
+                        if visit in early:
+                            assert hydrated.count() == 0, "the press came before the history"
+                            page.evaluate("window.__releaseHistory()")
+                            hydrated.wait_for()
+                            page.evaluate(_FRAMES)
+                        if visit == "late cursor":
                             prefs = _api(server.base_url, "GET", "/api/ui/preferences")
                             holding = False
                             for route in held:
@@ -289,11 +358,25 @@ def test_main_current_optional_question_survives_history_horizon_and_reload(wait
                             page.evaluate(_FRAMES)
                         landing = {"visit": visit, **pill_landing(page, quiz_id)}
                         landings.append(landing)
-                        assert landing["focused"], landing
+                        if visit == "then turning away":
+                            # History lands around what the reader turned to; the question is again beyond the screen.
+                            line = page.locator(f'#chat-messages [data-history-id="{reading["id"]}"] .message')
+                            expect(line).to_have_text(reading["text"])
+                            kept = line.bounding_box()
+                            assert landing["below_header"] < 0 and abs(kept["y"] - reading["top"]) <= 6, (landing, reading, kept)
+                            expect(pill).to_be_visible()
+                            continue
+                        assert landing["focused"] and card.evaluate(whole), landing
                         assert landing["below_header"] >= 0 and landing["above_composer"] >= 0, landing
-                        assert abs(landing["below_header"] - 12) <= 3 or landing["scroll_top"] == 0, landing
+                        # The oldest card can move only as far down as the start of the feed allows.
+                        if visit in early:
+                            assert abs(landing["below_header"] - before["below_header"]) <= 2 or (
+                                landing["scroll_top"] == 0 and landing["below_header"] < before["below_header"]), (before, landing)
+                        else:
+                            assert abs(landing["below_header"] - 12) <= 3 or landing["scroll_top"] == 0, landing
                         expect(pill).to_be_hidden()  # its only target is on screen
                         assert card.locator('.chat-quiz-comment').count() == 1
+                        expect(card.locator('.chat-quiz-option:enabled')).to_have_count(2)
                     card.get_by_text("Accessible web edition", exact=True).wait_for()
                     page.screenshot(path=str(evidence / f"{engine}-main-old-optional.png"), animations="disabled")
                     # One quiet x closes the question; it waits while an answer is typed.

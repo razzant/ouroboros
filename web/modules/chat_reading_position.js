@@ -6,6 +6,7 @@ import { DRAG } from './drawer_drag.js';  // a touch's axis is decided by the dr
 import { batch, trackScrollRebase } from './layout_batch.js';  // deferred reads run before the place is restored
 import { isCoarsePointer, isStackLayout } from './layout.js';
 import { rowsStand } from './motion.js';  // a hand on the feed, or a landing, ends what its rows ride on
+import { takesTyping } from './selection_lifecycle.js';
 
 // A width that moves again within MOVE_FRAMES frames keeps moving (a drag, a live window resize). What then holds
 // HELD_FRAMES frames (about 200ms at 60Hz) has stopped: a width, laid out once even by a drag paused that long, and a feed
@@ -32,7 +33,20 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
     // A position, never `scrollBy`: under a page zoom (the app's Interface size, Safari's own) WebKit scrolls the screen by
     // the unzoomed way and the page by the zoomed one, and paints for the page's place while the screen shows another.
     const shift = (by) => scrollWrite(() => feed.scrollTo({ top: feed.scrollTop + by }));
-    const restore = (anchor, options) => scrollWrite(() => anchors.restore(anchor, options));
+    const restore = (anchor, options) => {
+        // Fit the landing whole, else the answer with its Send, else just the field or the landing's head.
+        // Move only as far as needed, never a held answer.
+        if (anchor?.pin !== 'press' && pinned(anchor) && !holding()) {
+            const { top, bottom } = readArea(), first = topIn(feed, top);
+            const lowest = (node) => topIn(feed, bottom - node.getBoundingClientRect().height);
+            const form = anchor.node.contains(feed.ownerDocument.activeElement) && feed.ownerDocument.activeElement?.closest?.('.chat-quiz-comment-box');
+            const node = [chosen?.node, form].find(box => box && lowest(box) >= first) || anchor.node;
+            const last = lowest(node);
+            const at = anchor.offset + flowTop(node) - flowTop(anchor.node);
+            if (bottom > top) anchor.offset += Math.max(first, Math.min(at, last < first ? first + 12 : last)) - at;
+        }
+        return scrollWrite(() => anchors.restore(anchor, options));
+    };
     // Where the feed is laid out in the page (its offsetTop up the offsetParent chain; a transform does not count): a
     // Project room's bar lies outside the feed's own offsetParent, so its offsetTop alone misses the bar entering the flow.
     const feedOrigin = () => {
@@ -105,9 +119,16 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
     const holding = () => touching || presses.size > 0 || dragging === 'held' || dragging === 'released'
         || (dragging === 'owed' && !spent()) || Boolean(pulled()) || Boolean(menuPlace());
     const following = () => sticking && !holding();
-    // A follower whose place a reflow let go (no row read there: reflow) has it read as a hold begins, so what grows above
-    // the passage under the hold is taken back (settle).
-    const grasp = () => { if (sticking && !lastPlace && !intent) state.remember(true); };
+    // A press or jump chooses the place until the reader moves. A field focused since comes first while typing.
+    let chosen = null, typing = null;
+    // A hold reads the place of a follower whom a reflow left none (reflow), so what grows above it is taken back (settle),
+    // and keeps what was chosen where it is drawn, so its click lands; elsewhere in the feed it ends that choice.
+    const grasp = (at) => {
+        const inFeed = feed.contains(at);
+        if (inFeed) typing = takesTyping(at) ? { node: at, pin: 'field' } : null;
+        if (inFeed && !chosen?.node.contains(at)) chosen = null;
+        if (sticking ? !lastPlace && !intent : inFeed && (typing || viewportAnchor?.pin)) state.remember(true);
+    };
     const runRest = () => {
         if (restRunning || !restTasks.size || !alive() || !visible() || intent || !resting()) return;
         restRunning = true;
@@ -470,7 +491,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
         // clamp) or a write reads no new place.
         if (lastPlace?.size === settledBox && feedBox() !== settledBox) { onFrame(); return; }
         const anchor = viewportAnchor, was = lastPlace;
-        const line = menuPlace() || (drawn(anchor?.node) ? placeOf(anchor.node) : null);
+        const line = menuPlace() || (drawn(anchor?.node) ? (anchor.pin ? anchor.node : placeOf(anchor.node)) : null);
         const flow = line ? flowTop(line) : NaN, at = flow + reached() + owedShift, next = line ? nextIn(line) : null;
         const held = heldByLimit(anchor) ? flowTop(anchor.node) - anchor.offset : 0;
         // The words read stay those while they lie where they were read (a reflow or a take-back put them back): a line
@@ -507,7 +528,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
     let focusFrom = null;
     function takeReveal() {
         if (focusFrom === null || intent || !visible() || reached() >= focusFrom - 1 || state.nearBottom(1)) return false;
-        focusFrom = null;
+        focusFrom = chosen = null;
         generation++;
         if (dragging !== 'held') dragging = '';
         state.stick = false;
@@ -724,25 +745,38 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
         }
         rowsWidth = now;
     };
-    // A live text row can precede history reconciliation; its mounted node suffices only for in-place reading.
-    const mountedOrdinaryRow = (anchor) => {
+    // A jump identifies its row even without a history id, as a live text row does before reconciliation.
+    const mountedRow = (anchor) => {
         const node = anchor?.node;
         return node?.isConnected && node.parentElement === feed && !anchor.cardChain?.length
-            && (anchor.historyId || node.matches?.('.chat-bubble:is(.user,.assistant):not(.progress):not([data-system-type])'));
+            && (anchor.pin === 'jump' || anchor.historyId || node.matches?.('.chat-bubble:is(.user,.assistant):not(.progress):not([data-system-type])'));
     };
     // A nested/card bookmark, a missing row, or a clamp that moves it yields to the normal anchor owner.
     const rowStillPlaced = (anchor) => {
-        if (!mountedOrdinaryRow(anchor)) return false;
+        if (anchor?.pin || !mountedRow(anchor)) return false;
         const node = anchor.node;
         const rect = node.getBoundingClientRect(), box = feed.getBoundingClientRect();
         return rect.width > 0 && rect.height > 0 && rect.bottom > box.top && rect.top < box.bottom
             && Math.abs(flowTop(node) - anchor.offset) <= 0.5;
     };
-    // A clamp doesn't choose a new reading place: a later reflow may reach the saved offset again.
+    // A clamp doesn't choose a new reading place: a later reflow may reach the saved offset again. What the reader went
+    // to waits so at the feed's start too: the first page can stand its row there before more comes above it.
     const heldByLimit = (anchor) => {
-        const node = anchor?.node;
-        return Boolean(node?.isConnected) && !anchor.nested && feed.contains(node)
-            && reached() >= end() - 1 && flowTop(node) - anchor.offset > 0.5;
+        const node = anchor?.node, off = () => flowTop(node) - anchor.offset;
+        return (anchor?.pin ? pinned(anchor) : node?.isConnected && feed.contains(node)) && !anchor.nested
+            && ((reached() >= end() - 1 && off() > 0.5) || (Boolean(anchor.pin) && reached() < 1 && off() < -0.5));
+    };
+    // A jump keeps its row through preview replacement, then while focused. A field loses its claim even
+    // when focus leaves the feed entirely, so the feed sees no focusin. Check at use as well as capture.
+    const pinned = anchor => anchor?.pin && drawn(anchor.node) && (anchor.pin === 'press'
+        || anchor.node.contains(feed.ownerDocument.activeElement) || (anchor.pin === 'jump' && !ready()));
+    const pin = jump => {
+        if (jump) chosen = { node: jump, pin: 'jump' };  // focus may follow the landing
+        else if (!pinned(chosen)) chosen = null;
+        if (!pinned(typing)) typing = null;
+        const rect = typing?.node.getBoundingClientRect(), { top, bottom } = rect ? readArea() : {};
+        const held = rect && rect.bottom > top && rect.top < bottom && rect.height <= bottom - top ? typing : chosen;
+        return held && { ...held, offset: flowTop(held.node) };
     };
     // A bounded box grown with the viewport (an expanded card timeline, style.css) can clamp its own scroll though its top
     // stays put: the passage read in it drops by the clamp. The outer feed lifts the box by that much instead (`shift`),
@@ -812,8 +846,10 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                 } else if (up < -1 && holding()) stand();
             }
             const top = reached();
-            // A resize clamp may notify before its reflow; it doesn't replace the box the reader chose.
-            const nestedGeometry = !dragging && viewportAnchor?.nested && (top === state.top || settledBox !== feedBox());
+            // A delayed wheel scroll can already be under a press. Compare with the press, before the gesture frame
+            // updated state.top. A resize clamp or the jump's own scroll likewise chooses no new place.
+            const nestedGeometry = dragging ? viewportAnchor?.pin === 'press' && top === lastPlace?.top
+                : (viewportAnchor?.nested || pinned(viewportAnchor)) && (top === state.top || settledBox !== feedBox());
             // Nor does the scroll of a place a reflow wrote (`viewportTop`; a gesture forgets it), read only once the box
             // changed again (a resize before its frame): in its own event it moved nothing, and the next reflow keeps
             // the place without searching the rows for it.
@@ -834,7 +870,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             state.top = top;
             if (across) { viewportTop = null; shiftPlace(travel); if (lastPlace) lastPlace.top = top; }
             else if (!unlaid && !nestedGeometry && !echo && !turned && (dragging || viewportTop !== top || settledBox !== feedBox())
-                && !heldByLimit(viewportAnchor)) state.remember(relayout);
+                && !heldByLimit(viewportAnchor)) { chosen = null; state.remember(relayout); }
             else viewportTop = null;
         }
         if (lastPlace?.size !== null || own || reveal) see();
@@ -910,7 +946,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             if (rect.bottom <= view.top) return reached() + owedShift >= extent ? 'above' : false;
             return end() - reached() >= extent ? 'below' : false;
         },
-        remember(force = false, box = null) {
+        remember(force = false, box = null, jump = null) {
             viewportTop = null;
             if (intent || !visible() || (!force && width !== feed.clientWidth)) return;
             const boxTop = box ? flowTop(box) : 0;
@@ -920,7 +956,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             anchorWindow = desktopWindow();
             // `offset`: the box's place while it is scrolled to `inner`, where the reader last moved it; `shift`: the lift
             // standing in for its clamp (keepPassage).
-            viewportAnchor = box ? { node: box, offset: boxTop, nested: true, inner: box.scrollTop, shift: 0 } : anchors.capture();
+            viewportAnchor = box ? { node: box, offset: boxTop, nested: true, inner: box.scrollTop, shift: 0 } : pin(jump) || anchors.capture();
             see();
         },
         reflow(writeGeometry) {
@@ -958,7 +994,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             let keptNested = false;
             if (follow) {
                 if (!heightOnly || !state.nearBottom(0)) put(feed.scrollHeight);
-            } else if (!kept) {
+            } else if (!kept && (viewportAnchor?.pin !== 'field' || pinned(viewportAnchor))) {
                 // A width that moved wraps every row anew: the passage read stays where it was read (less what the feed's
                 // end held it below that), whatever wrapped above it in its row (DESIGN "Resizing"), and the words read in
                 // it where they were, however it wraps them (wordAt); the bookmark puts back its own row, and its row once
@@ -981,7 +1017,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             settledBox = feedBox(); state.top = reached();
             carry(state.top - from);
             // A drag that decided the place keeps it, not a row its clamp held from where it lay.
-            const keptHeld = !(grip?.box && dragged()) && !follow && !kept && heldByLimit(viewportAnchor);
+            const keptHeld = !(grip?.box && dragged()) && !follow && !kept && (pinned(viewportAnchor) || heldByLimit(viewportAnchor));
             // A later reflow still belongs to the box edge, not a line the reader can move inside it.
             // A box that is gone or hidden fails restore and is reselected by the ordinary anchor owner. A row put back
             // still stays the row read through a passing layout (a rotation): a fresh search there would pick another
@@ -1005,21 +1041,24 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             scrollQueued = true;
             requestAnimationFrame(() => { if (scrollQueued) readFrame(); });
         },
-        /** A move the app itself has just made (a jump to a row, Back): its place is read at once. */
-        scroll() {
+        /** An app move (jump, Back). Keep its destination where it actually landed, even when the short preview
+         * left it below the header. A second alignment on arrival would move the answers under the reader. */
+        scroll(node = null) {
             scrolls++; scrollNoted = true;
             restAgain();
             readScroll(true);
+            if (drawn(node)) state.remember(true, null, node);
         },
         nearBottom: (threshold = NEAR_END) => end() - reached() <= threshold,
         /** The chat calls this after drawing a new ordinary reply, never on a row update. */
         replyArrived(node) { if (mutationDepth) reply = node; },
         /** Where `node` lies in the feed's flow, in feed px from its top edge: the bookmark's measure too (chat.js). */
         flowTop,
-        /** `keep` replaces the passing line with a node's flow position. A gesture retiring its own transform may give
-         * `keepViewportTop` instead: the node's drawn top at the press, in viewport CSS pixels, to restore in flow.
+        /** `keep` holds a node for one write. With `fromPress`, its control becomes the passage read while detail arrives.
+         * A gesture retiring its transform may give `keepViewportTop` instead: the node's drawn top at the press,
+         * in viewport CSS pixels, to restore in flow.
          * `remoteContent: true` uses the write result; a grouped write can report arrival separately with a predicate. */
-        mutate(write, { forceFollow = false, remoteContent = false, excludeAnchorNode = null, keep = null, keepViewportTop } = {}) {
+        mutate(write, { forceFollow = false, remoteContent = false, excludeAnchorNode = null, keep = null, keepViewportTop, fromPress = false } = {}) {
             if (typeof write !== 'function') return undefined;
             if (!alive()) return false;
             if (mutationDepth) return write();
@@ -1047,17 +1086,18 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             const staying = forceFollow || (sticking && !leftEnd()), follow = forceFollow || (staying && !holding());
             const opener = !keep && !dragging ? menuPlace() : null;
             if (opener && !excludeAnchorNode?.contains?.(opener)) keep = opener;
-            const limited = !follow && !keep?.isConnected && !dragging && !excludeAnchorNode && heldByLimit(viewportAnchor);
-            const keepDrawn = !follow && keep?.isConnected && !drags() && !flight() && !pulled() && Number.isFinite(keepViewportTop);
+            const fixed = !follow && !keep?.isConnected && !dragging && !excludeAnchorNode
+                && (heldByLimit(viewportAnchor) || (viewportAnchor?.pin === 'field' && pinned(viewportAnchor) && reached() === lastPlace?.top));
+            const keepPlace = !follow && keep?.isConnected && !drags() && !flight() && !pulled();
             const anchor = follow ? null : keep?.isConnected ? { node: keep, offset: flowTop(keep) }
-                : limited ? viewportAnchor : anchors.capture(excludeAnchorNode, { duringWrite: true });
+                : fixed ? viewportAnchor : anchors.capture(excludeAnchorNode, { duringWrite: true });
             // Capture before the write. Only a newly drawn reply chooses this alternative;
             // the window, unlike the feed, does not grow when its content or scrollbar does.
-            const currentWindow = remoteContent && (limited || travels()) && anchorWindow && mountedOrdinaryRow(viewportAnchor)
+            const currentWindow = remoteContent && (fixed || travels()) && anchorWindow && mountedRow(viewportAnchor)
                 && desktopWindow();
             const outgrown = currentWindow && (currentWindow.width !== anchorWindow.width
                 || currentWindow.height > anchorWindow.height);
-            const shown = limited && outgrown ? anchors.capture() : null;
+            const shown = fixed && outgrown ? anchors.capture() : null;
             // The line read (the words below a diagram that refits, a block a live part grows above, the row after one only
             // its padding brings into the band) is kept itself, else what followed it in its row (survivor); the
             // bookmark's row, its keys and the rows after it only once both are gone. The bookmark's node, and a box around
@@ -1066,13 +1106,13 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                 for (let box = anchor.node; box && box !== feed; box = box.parentElement) if (box === node) return false;
                 return drawn(node) && !excludeAnchorNode?.contains?.(node);
             };
-            const line = limited || keep?.isConnected || !anchor?.node ? null
+            const line = fixed || keep?.isConnected || !anchor?.node ? null
                 : passable(lastPlace?.node) ? lastPlace.node : placeOf(anchor.node);
             const passage = line && passable(line) ? { node: line, flow: flowTop(line), next: nextIn(line), gap: 0 } : null;
             if (passage?.next) passage.gap = flowTop(passage.next) - passage.flow;
             const height = feed.scrollHeight, top = reached();
             const box = !follow && viewportAnchor?.nested ? viewportAnchor.node : null, stood = box ? flowTop(box) : 0;
-            const finishRebase = !limited && anchor?.scrollBox ? trackScrollRebase(anchor.scrollBox) : null;
+            const finishRebase = !fixed && anchor?.scrollBox ? trackScrollRebase(anchor.scrollBox) : null;
             mutationDepth++;
             let result;
             // The write's deferred reads (layout_batch.js) run once its rows have settled, before the place is restored.
@@ -1093,7 +1133,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                     }
                     // Restore only the drawn delta left by the write. A surviving transform still draws its own
                     // share; the flow bookmark, clamps and scroll compensation otherwise keep their usual meaning.
-                    if (keepDrawn && !pulled() && drawn(keep)) {
+                    if (keepPlace && Number.isFinite(keepViewportTop) && !pulled() && drawn(keep)) {
                         anchor.offset = flowTop(keep) + topIn(keep, keepViewportTop) - topIn(keep);
                     }
                     const kept = survivor(passage);
@@ -1126,10 +1166,14 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                     const waits = travels() && settledBox !== feedBox() && lastPlace?.anchor === viewportAnchor
                         && !keep?.isConnected && !(outgrown && replied);
                     const boxKept = !dragging && box?.isConnected && feed.contains(box);
-                    if (boxKept) viewportAnchor.offset += flowTop(box) - stood - unbanded;
-                    if (keepShown) state.remember(true);
-                    else if (boxKept || (!follow && (waits || (!dragging && heldByLimit(viewportAnchor))))) viewportTop = null;
-                    else state.remember();
+                    // A disclosure outside that box is what the reader went to: geometry can pick the timeline below it.
+                    const pressed = fromPress && !staying && keepPlace && drawn(keep) && !box?.contains(keep);
+                    if (staying) chosen = null; else if (pressed) chosen = { node: keep, pin: 'press' };
+                    if (keepShown || pressed) state.remember(true);
+                    else if (boxKept || (!follow && (waits || (!dragging && heldByLimit(viewportAnchor))))) {
+                        if (boxKept) viewportAnchor.offset += flowTop(box) - stood - unbanded;
+                        viewportTop = null;
+                    } else state.remember();
                     see();
                     updateButton();
                     restAgain();
@@ -1145,7 +1189,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             if (!keepOwed && scrollQueued) readFrame();
             catchUp();
             const busy = state.returning;
-            generation++; scheduled = false; intent = null; dragging = ''; grip = null; owedLimit = null;
+            generation++; scheduled = false; intent = chosen = typing = null; dragging = ''; grip = null; owedLimit = null;
             // A navigation writes from the place shown: what is drawn is written first. A gesture going on keeps it drawn.
             if (!keepOwed) pay();
             const notify = approximate;
@@ -1226,7 +1270,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                     if (pressed) rowsStand(feed);
                     // A primary mouse or pen button held on what the feed shows (text being selected, a box's own
                     // scrollbar) holds the rest as a still finger does, until that same pointer lets go.
-                    if (held && event.button === 0 && event.pointerType !== 'touch') { presses.add(event.pointerId); grasp(); }
+                    if (held && event.button === 0 && event.pointerType !== 'touch') { presses.add(event.pointerId); grasp(event.target); }
                     // A finger between rows is already held by touchstart, not a scrollbar drag.
                     if (event.target === feed && event.pointerType !== 'touch') {
                         const follow = sticking;
@@ -1401,9 +1445,10 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             feed.addEventListener('scroll', noteBoxScroll, { passive: true, capture: true });
             // A focus brought into the feed is revealed by the engine: its scroll, read on the next frame (scrolls are read
             // before frames run), is the reader's move (readScroll); a focus that moved nothing is forgotten then.
-            const focused = () => {
+            const focused = ({ target }) => {
                 // Chromium may already have moved the feed at focusin; WebKit can move it afterwards.
                 focusFrom = Math.max(reached(), sticking ? edge : state.top);
+                if (!mutationDepth && (takesTyping(target) || chosen?.pin !== 'jump')) grasp(target);  // a mere focus ends no jump
                 requestAnimationFrame(() => {
                     if (scrollNoted) return;
                     if (alive()) takeReveal();
@@ -1440,7 +1485,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             // motion's, through its lift and spring (pulled).
             const presence = event => {
                 forwardTouch = null;
-                touching = true; stir(); grasp();
+                touching = true; stir(); grasp(event.target);
                 const target = event.target;
                 if (target === doc || !target?.addEventListener || touchTargets.has(target)) return;
                 touchTargets.add(target);
@@ -1464,7 +1509,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
         // anew once the place is read again (`listen`), at their sizes then.
         request() {
             if (scrollQueued) readFrame();
-            dragging = ''; grip = null; pay();
+            dragging = ''; grip = chosen = typing = null; pay();
             if (!intent) intent = { scrollTop: state.top, stick: state.stick, historyAnchor: anchors.serialize() };
             unlisten(); state.position();
         },

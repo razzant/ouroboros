@@ -1938,7 +1938,7 @@ def test_a_selection_in_the_period_card_outlives_refresh_in_its_cache_writes_and
         with page.expect_response(read_back) as read:
             press()
         _applied(page, read)
-        expect(page.locator(".costs-period-status")).to_be_empty()
+        expect(page.locator(".costs-period-status")).to_have_text("", use_inner_text=True)
 
     again = lambda: refresh(lambda: page.locator("#btn-refresh-costs").evaluate("button => button.click()"))
     _nav(page, "dashboard", width)

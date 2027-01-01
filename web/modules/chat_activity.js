@@ -864,10 +864,17 @@ export function isTerminalTaskPhase(phase = '', terminal = false) {
 // The page's single-flight state read lives in state_snapshots.js; its sequencer keeps this public name.
 export { createStateSnapshotSequencer } from './state_snapshots.js';
 
-// A saved row's primary chat and the other rooms the host explicitly shows it in.
-function addressedToRoom(msg, chatId) {
-    return Number(msg?.chat_id ?? 1) === chatId
-        || (Array.isArray(msg?.also_rooms) && msg.also_rooms.map(Number).includes(chatId));
+// The same explicit destinations for a live Project and the socket's index of Projects away.
+// A log's inner chat_id takes precedence, with the envelope's copies unless the row overrides them.
+// Read only addresses here. A heartbeat of another room need never touch its pending row or content.
+export function addressedRoomIds(msg, log = false) {
+    const data = log && msg?.data;
+    const inner = data && typeof data === 'object' && Object.hasOwn(data, 'chat_id');
+    const id = inner ? data.chat_id : msg?.chat_id;
+    if (log && !inner && Number(id) === 0) return [];  // legacy unowned log: Main alone
+    const primary = Number(id ?? 1);
+    const also = inner && Object.hasOwn(data, 'also_rooms') ? data.also_rooms : msg?.also_rooms;
+    return Array.isArray(also) && also.length ? [...new Set([primary, ...also.map(Number)])] : [primary];
 }
 
 /** Main excludes known Project rooms. The bus's registry stamp covers rooms the page has yet
@@ -883,7 +890,7 @@ export function mainThreadAccepts(msg, projectChatIds) {
     // human-facing browser stream.
     if (cid <= 0) return false;
     if (msg?.kind === 'room_echo' && msg.type === 'chat' && msg.role === 'user' && msg.source === 'web'
-        && msg.ingress_accepted === true && !addressedToRoom(msg, 1)) return false;
+        && msg.ingress_accepted === true && !addressedRoomIds(msg).includes(1)) return false;
     return !(projectChatIds instanceof Set && projectChatIds.has(cid));
 }
 
@@ -902,7 +909,7 @@ export function mainLogFrameAccepts(msg, projectChatIds) {
 /** Route one ordinary Chat frame to the current Main or Project instance. */
 export function chatThreadAccepts(msg, isMain, chatId, projectChatIds) {
     if (isMain) return mainThreadAccepts(msg, projectChatIds);
-    return addressedToRoom(msg, chatId);
+    return addressedRoomIds(msg).includes(chatId);
 }
 
 /**
@@ -911,14 +918,7 @@ export function chatThreadAccepts(msg, isMain, chatId, projectChatIds) {
  */
 export function chatLogThreadAccepts(msg, isMain, chatId, projectChatIds) {
     if (isMain) return mainLogFrameAccepts(msg, projectChatIds);
-    const data = msg?.data;
-    if (data && typeof data === 'object' && Object.prototype.hasOwnProperty.call(data, 'chat_id')) {
-        return chatThreadAccepts({ ...msg, ...data, chat_id: data.chat_id }, false, chatId, projectChatIds);
-    }
-    // An absent inner identity historically arrives as outer zero. Project
-    // instances do not adopt that unowned compatibility frame.
-    if (Number(msg?.chat_id) === 0) return false;
-    return chatThreadAccepts(msg, false, chatId, projectChatIds);
+    return addressedRoomIds(msg, true).includes(chatId);
 }
 
 export const TERMINAL_TASK_STATUSES = new Set([

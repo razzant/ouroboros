@@ -8250,7 +8250,9 @@ html[data-layout="docked"] .place-window :is(.dashboard-body, .settings-page, .s
 .costs-meter-action[data-costs-consciousness] > svg { transform: rotate(-90deg); }  /* the set's chevron points down */
 .costs-meter-line { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0 var(--space-4); }
 .costs-meter-figure { margin: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--space-2); min-width: 0; font-variant-numeric: tabular-nums; }
-.costs-meter-figure > b { color: var(--text-primary); font-size: var(--type-page); line-height: var(--line-title); font-weight: 600; }
+.costs-meter-figure > b { display: grid; overflow-wrap: anywhere; color: var(--text-primary); font-size: var(--type-page); line-height: var(--line-title); font-weight: 600; }
+.costs-meter-figure > b > span { grid-area: 1 / 1; }
+.costs-meter-figure > b > [data-retrying], .costs-meter-figure > b > :not([data-retrying]) + span { visibility: hidden; }
 .costs-meter-figure > span { color: var(--text-meta); font-size: var(--type-body); line-height: var(--line-body); }
 .costs-meter-left { margin: 0; color: var(--text-primary); font-size: var(--type-body); line-height: var(--line-body); font-weight: 600; font-variant-numeric: tabular-nums; }
 .costs-meter-note { margin: 0; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); text-wrap: pretty; }
@@ -8273,10 +8275,11 @@ html[data-layout="docked"] .place-window :is(.dashboard-body, .settings-page, .s
 .costs-spend-bar > i { display: block; width: var(--spend-share, 0%); min-width: min(8px, calc(var(--spend-share, 0%) * 1000)); height: 100%; border-radius: inherit; background: var(--meter-fill); transition: width var(--motion-fade, 180ms) var(--ease-sheet, ease); }
 .costs-spend-bar[data-reached="1"] > i { background: var(--amber); }
 .costs-budget, .costs-table-card { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
+/* The live region stays open. Its translated word keeps its place even when it needs a line of its own. */
+.costs-card-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; column-gap: var(--space-2); overflow-wrap: anywhere; }
+.costs-card-head > .ui-status { margin: 0; }
+.costs-card-head [aria-hidden="true"] { visibility: hidden; }
 /* A table's one-line scope note under its title: what it groups by (costs.js TABLES). */
-/* A card's word of reading stands in its head beside the title, where its coming and going moves nothing under it. */
-.costs-card-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
-.costs-card-head > .ui-status { flex: none; margin: 0; line-height: 1; }
 .costs-table-note { margin: calc(-1 * var(--space-2)) 0 0; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 .costs-copy { margin: 0; max-width: 72ch; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 /* The consciousness allowance under its field (costs.js allowancePresentation): the clock's own spend in its words, what

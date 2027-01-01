@@ -687,7 +687,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         const position = reading();
         if (position) { position.claim(); position.stick = false; }
         messagesDiv.scrollTop += node.getBoundingClientRect().top - view().top - 12;
-        position?.scroll();  // the app's own move: its place is where it put the feed, read at once
+        position?.scroll(node);  // keep this destination through the first history read
         // An unconfirmed wait stays inert. Keep its place and focus its named section beside the controls.
         const section = node.inert && node.closest('.model-waits');
         if (section) section.tabIndex = -1;

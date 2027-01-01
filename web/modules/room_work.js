@@ -1187,7 +1187,7 @@ export function createRoomWork({
         const reserve = asPanel ? clear : Math.max(clear, parseFloat(page.style?.getPropertyValue?.('--chat-header-reserve')) || 0);
         messagesDiv.scrollTop += node.getBoundingClientRect().top - messagesDiv.getBoundingClientRect().top - reserve;
         reading.stick = false;
-        reading.scroll();
+        reading.scroll(node);
     }
 
     // Where a work's card stands: a Project keeps its one merged card at the current episode (task_episodes.js);

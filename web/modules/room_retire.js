@@ -36,6 +36,7 @@
  * work runs. app.js owns when; this owns what leaving and being away are. */
 
 import { notifyRetainedSelectionReleased, rangeFromEndpoints } from './selection_lifecycle.js';
+import { addressedRoomIds } from './chat_activity.js';
 import { heldOwnerReceipt, isRoutingAck, pendingRowKey, routingAckBubble } from './chat_history_replay.js';
 import { isRowReceipt } from './chat_row_receipts.js';
 import { isChatProgressCompanion } from './log_events.js';
@@ -706,7 +707,8 @@ export function createHeldAdmission({ feed, chatId = 1, thread, log, showsQuesti
     };
     return {
         admits: admission(false),
-        pending: { admits: admission(true) },
+        // Only this narrower admission can be indexed by address. Main and hidden windows keep their full routing.
+        pending: { admits: Object.assign(admission(true), { projectChatId: chatId }) },
         receipt: (msg) => !foreign() && thread(msg) && outcome(msg, msg.role === 'user'),
         owe() { owed = true; },
         owed: takeOwed,
@@ -764,6 +766,38 @@ export function createLookAway({ look, back }) {
         },
     };
     return looks;
+}
+
+// One listener per type on the page socket for all Projects away. Look up only the addressed views before
+// custody, flood checks and admission. Only a reconnect and its profile proof belong to every waiting room.
+const projectRoutes = new WeakMap();
+function projectRoute(ws, event) {
+    const rooms = new Map();
+    const off = ws.on(event, msg => {
+        const ids = LIFECYCLE.has(event) ? rooms.keys() : addressedRoomIds(msg, event === 'log');
+        const targets = [];  // snapshot before dispatch, as in ws.js
+        for (const id of ids) {
+            const views = rooms.get(id);
+            if (views) targets.push(...views);
+        }
+        for (const receive of targets) receive(msg);
+    });
+    return { rooms, off };
+}
+
+function listenForProject(ws, event, chatId, receive) {
+    let events = projectRoutes.get(ws);
+    if (!events) projectRoutes.set(ws, events = new Map());
+    let route = events.get(event);
+    if (!route) events.set(event, route = projectRoute(ws, event));
+    let views = route.rooms.get(chatId);
+    if (!views) route.rooms.set(chatId, views = new Set());
+    views.add(receive);
+    return () => {
+        views.delete(receive);
+        if (!views.size) route.rooms.delete(chatId);
+        if (!route.rooms.size) { route.off(); events.delete(event); }
+    };
 }
 
 /** A room's view of the page's one socket (app.js). Away, send custody acts and `pause(admits)` can keep frames
@@ -834,10 +868,19 @@ export function roomSocket(ws) {
         let keeper = keepers.get(event);
         if (!keeper) {
             const subscribers = new Set();
-            const off = ws.on(event, msg => {
-                if (custody && custody(msg)) for (const listener of [...subscribers]) listener.fn(msg);
-                keep(event, msg);
-            });
+            const project = paused && held.admits.projectChatId;
+            const receive = msg => {
+                try {
+                    if (custody && custody(msg)) for (const listener of [...subscribers]) listener.fn(msg);
+                    keep(event, msg);
+                } catch (error) {
+                    if (!project) throw error;
+                    // Let the other destinations hear the frame. Only this room owes recovery on return.
+                    if (held) held.gap = true;
+                    console.warn('Room frame delivery failed', { event });
+                }
+            };
+            const off = project ? listenForProject(ws, event, project, receive) : ws.on(event, receive);
             keepers.set(event, keeper = { subscribers, off });
         }
         keeper.subscribers.add(sub);

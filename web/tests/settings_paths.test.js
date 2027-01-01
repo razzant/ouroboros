@@ -548,7 +548,7 @@ test('returning to the overview keeps the rail passage; explicitly choosing its 
     assert.ok(home.scrollTop < 307 && row.getBoundingClientRect().top >= 0, 'an explicit choice still brings the row into view');
 });
 
-test('one column: a row pressed before the list\'s last scroll was said leaves the list where it stood, and what the hidden list says afterwards is no place', async (t) => {
+async function narrowSettings(t) {
     const { content, state, showPage, layers } = world(t);
     globalThis.requestAnimationFrame = fn => setImmediate(fn);
     const observers = [];
@@ -565,6 +565,108 @@ test('one column: a row pressed before the list\'s last scroll was said leaves t
     const shell = content.querySelector('.settings-shell');
     // One column: the list has a box only while it is the view (settings.css), and a box without one reads 0.
     home.getClientRects = () => (wide.on || shell.dataset.settingsView === 'home' ? [{ width: 1, height: 1 }] : []);
+    const resize = observers.find((observer) => observer.seen.includes(shell));
+    return { controls, home, shell, wide, resize, showPage };
+}
+
+for (const last of [180, 0]) {
+    test(`Settings list visible throughout widening keeps the last scroll to ${last} before the resize frame`, async t => {
+        const { home, shell, wide, resize } = await narrowSettings(t);
+        // The page that opens automatically on widening has its row near the top of the list.
+        const models = home.querySelector('[data-settings-open="models"]');
+        models.getBoundingClientRect = () => ({ top: 60 - home.scrollTop, bottom: 106 - home.scrollTop });
+        Object.assign(home, { scrollHeight: 1200, clientHeight: 600, scrollTop: 120 });
+        await shell.fire('scroll', { target: home });
+        wide.on = true;
+        resize.fn([]);
+        home.scrollTop = last;
+        await shell.fire('scroll', { target: home });
+        await settle();
+        assert.equal(models.getAttribute('aria-current'), 'page');
+        assert.equal(home.scrollTop, last);
+    });
+}
+
+for (const [at, end, expected] of [[180, 600, 180], [80, 600, 80], [80, 80, 120], [480, 600, 480]]) {
+    test(`Settings list reappears at ${at} of ${end} before the resize frame and keeps ${expected}`, async t => {
+        const { home, shell, wide, resize } = await narrowSettings(t);
+        const row = home.querySelector('[data-settings-open="rules"]');
+        Object.assign(home, { scrollHeight: 1200, clientHeight: 600, scrollTop: 120 });
+        // At 480 the reader has already scrolled the chosen row out of view before the frame.
+        row.getBoundingClientRect = () => ({ top: 300 - home.scrollTop, bottom: 346 - home.scrollTop });
+        await home.fire('click', { target: row });
+        await settle();
+        assert.equal(home.getClientRects().length, 0);
+        wide.on = true;
+        resize.fn([]);
+        Object.assign(home, { scrollHeight: home.clientHeight + end, scrollTop: at });
+        await shell.fire('scroll', { target: home });
+        home.scrollHeight = 1200;
+        await settle();
+        assert.equal(row.getAttribute('aria-current'), 'page');
+        assert.equal(home.scrollTop, expected);
+    });
+}
+
+for (const { path, at, height, expected, away, last } of [
+    { path: 'models', at: 107, height: 486, expected: 75, away: true, last: 180 },
+    { path: 'rules', at: 418, height: 270, expected: 226, away: false, last: 0 },
+]) {
+    test(`one column: ${path} comes just clear of the fade once when its list first stands beside it`, async t => {
+        const { home, shell, wide, resize, showPage } = await narrowSettings(t);
+        const row = home.querySelector(`[data-settings-open="${path}"]`);
+        const overview = home.querySelector('[data-settings-overview]');
+        home.ownerDocument.defaultView.getComputedStyle = () => ({ getPropertyValue: key => key === '--scroll-fade-edge' ? '32px' : '' });
+        Object.assign(home, { scrollHeight: 1200, clientHeight: 600, scrollTop: 120 });
+        row.getBoundingClientRect = () => {
+            // Only after the card moves out of the list does the row stand at its two-pane position.
+            const top = (overview.hidden ? 200 : at) - home.scrollTop;
+            return { top, bottom: top + 46 };
+        };
+        await home.fire('click', { target: row });
+        await settle();
+        assert.equal(home.getClientRects().length, 0);
+        if (away) await showPage('dashboard');
+        home.scrollTop = 0;
+        home.clientHeight = height;
+        wide.on = true;
+        if (away) await showPage('settings');
+        else { resize.fn([]); await settle(); }
+        assert.equal(row.getAttribute('aria-current'), 'page');
+        assert.equal(home.scrollTop, expected);
+
+        // A new scroll wins even before the resize frame on return, and survives the next change of width.
+        home.scrollTop = last;
+        await shell.fire('scroll', { target: home });
+        for (const on of [true, false, true]) {
+            wide.on = on;
+            if (!on) home.scrollTop = 0;
+            resize.fn([]);
+            await settle();
+            if (on) assert.equal(home.scrollTop, last);
+        }
+    });
+}
+
+test('Settings widened while away accepts a scroll as soon as the list is restored on return', async t => {
+    const { controls, home, shell, wide, resize, showPage } = await narrowSettings(t);
+    home.scrollTop = 120;
+    await controls.open('test-place');
+    assert.equal(home.getClientRects().length, 0);
+    await showPage('dashboard');
+    home.scrollTop = 0;
+    wide.on = true;
+    await showPage('settings');
+    assert.equal(home.scrollTop, 120);
+    home.scrollTop = 180;
+    await shell.fire('scroll', { target: home });
+    resize.fn([]);
+    await settle();
+    assert.equal(home.scrollTop, 180);
+});
+
+test('one column: a row pressed before the list\'s last scroll was said leaves the list where it stood, and what the hidden list says afterwards is no place', async (t) => {
+    const { controls, home, shell, wide, resize } = await narrowSettings(t);
     const row = new Stub('button');
     row.setAttribute('data-settings-open', 'test-place');
     home.querySelector('[data-settings-list]').appendChild(row);
@@ -582,12 +684,20 @@ test('one column: a row pressed before the list\'s last scroll was said leaves t
     home.scrollTop = 120;
     await shell.fire('scroll', { target: home });
     await press();
-    // Only a column the paint hides is asked: a wider window gives the list its box back before Settings repaints, and
-    // what that box reads then (0 in WebKit) is not its place.
+    // WebKit reports 0 after the container query has shown the list but before the resize frame restores it.
     wide.on = true;
-    observers.find((observer) => observer.seen.includes(shell)).fn([]);
+    await shell.fire('scroll', { target: home });
+    resize.fn([]);
     await settle();
     assert.deepEqual([shell.dataset.settingsView, home.scrollTop], ['page', 120], 'beside its page again, the list stands where it was left');
+    home.scrollTop = 0;
+    await shell.fire('scroll', { target: home });
+    for (const on of [false, true]) {
+        wide.on = on;
+        resize.fn([]);
+        await settle();
+    }
+    assert.equal(home.scrollTop, 0, 'scrolling back to the top after the resize sets a new place');
 });
 
 test('app.js: a press on an icon shows its place as it was left, a map choice, and resets nothing in it', () => {

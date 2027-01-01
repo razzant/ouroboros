@@ -999,6 +999,7 @@ test('a hidden window\'s admission remembers what it kept for that hold alone', 
 function pageWs() {
     const listeners = new Map();
     return {
+        listeners,
         on(event, fn) { if (!listeners.has(event)) listeners.set(event, new Set()); listeners.get(event).add(fn); return () => listeners.get(event).delete(fn); },
         emit(event, data) { [...(listeners.get(event) || [])].forEach((fn) => fn(data)); },
         isConnected: () => true, ws: { id: 1 }, servingProfileScope: () => 'scope-a',
@@ -1273,6 +1274,143 @@ test('byte pressure makes room for dialogue using only server-backed media, in a
     assert.deepEqual(heard, [['video', 1, 1_000_000, video.download_url], ['photo', 2, 0, url, 'photo'],
         ['chat', 3, 900_000], ['chat', 4, 6]]);
     assert.equal(photo.image_base64.length, 2_500_000, 'the shared frame still has its bytes');
+});
+
+// Like chat.js, the Project and its receipt reader both listen for a close. Only a replaced Project narrows admission.
+function projectView(ws, chatId) {
+    const held = createHeldAdmission({ chatId, thread: msg => chatThreadAccepts(msg, false, chatId),
+        log: msg => chatLogThreadAccepts(msg, false, chatId) });
+    const socket = roomSocket(ws), heard = [];
+    const off = ['message', 'chat', 'chat_row_saved', 'log', 'photo', 'card', 'quiz', 'typing', 'card_state', 'quiz_state',
+        'outbound_sent', 'outbound_dropped', 'close', 'close', 'open', 'connection_profile']
+        .map(event => socket.on(event, msg => heard.push(word(msg) || event)));
+    return { ...room(), ws: socket, keeps: held, held, heard,
+        back() { socket.release(false, undefined, () => heard.push('gap')); },
+        destroy() { for (const stop of off) stop(); } };
+}
+
+test('away Project listeners stay flat for a Main heartbeat from one to twenty Projects and on repeat visits', t => {
+    const ws = pageWs(), { instances, rooms } = world();
+    const total = () => [...ws.listeners.values()].reduce((n, listeners) => n + listeners.size, 0);
+    function sample() {
+        let address = 0, pending = 0;
+        ws.emit('log', { chat_id: 1, data: { type: 'task_heartbeat', task_id: 'main',
+            get chat_id() { ++address; return 1; }, get pending_row() { ++pending; return undefined; } } });
+        return { log: ws.listeners.get('log').size, sent: ws.listeners.get('outbound_sent').size, address, pending };
+    }
+    const counts = [];
+    let first;
+    for (let id = 2; id <= 21; ++id) {
+        instances.set(id, projectView(ws, id));
+        rooms.putAway(id);
+        counts.push(total());
+        first ||= sample();
+    }
+    const last = sample();
+    t.diagnostic(JSON.stringify({ first, last, counts }));
+    assert.deepEqual(last, { ...first, sent: first.sent + 19 });
+    assert.equal(first.pending, 0, 'an unrelated heartbeat reaches no Project hold');
+    const growth = counts.slice(1).map((n, i) => n - counts[i]);
+    assert.ok(new Set(growth).size === 1 && growth[0] > 0 && growth[0] <= 4, String(counts));
+    for (const [id, view] of instances) {
+        view.page.hidden = false;
+        rooms.show(id);
+        rooms.putAway(id);
+    }
+    assert.equal(total(), counts.at(-1));
+    rooms.forget(...instances.keys());
+    assert.equal(total(), 0, 'the last room releases the shared listeners too');
+});
+
+test('a Project under a phone sheet keeps unaddressed updates, then joins the shared listeners only when left', () => {
+    const ws = pageWs(), { instances, rooms } = world(), view = projectView(ws, 7);
+    instances.set(8, projectView(ws, 8));
+    rooms.putAway(8);
+    instances.set(7, view);
+    rooms.cover(view, true);
+    ws.emit('chat', { chat_id: 7, n: 'under a desktop window' });
+    assert.deepEqual(view.heard.splice(0), ['under a desktop window']);
+    rooms.cover(view, false);
+
+    rooms.suspend(view, 'place');
+    const quiz = { task_id: 't', quiz_id: 'q' }, card = { card_id: 'c' };
+    ws.emit('quiz', { chat_id: 7, ...quiz });
+    ws.emit('card', { chat_id: 7, card });
+    ws.emit('quiz_state', { ...quiz, state: 'answered' });
+    ws.emit('card_state', { card: { ...card, revision: 2 } });
+    assert.equal(ws.listeners.get('log').size, 2, 'a covered Project keeps its own stream');
+    rooms.putAway(7);
+    assert.equal(ws.listeners.get('log').size, 1, 'both Projects are now away');
+    ws.emit('chat', { chat_id: 7, n: 'already saved' });
+    const pending_row = 'pending:chat:7@now#abc';
+    ws.emit('chat', { chat_id: 7, pending_row, n: 'pending' });
+    ws.emit('chat_row_saved', { chat_id: 7, pending_row, row_address: 'row:7@now#abc' });
+    assert.deepEqual(view.heard, [], 'nothing drawn under the sheet or away');
+    view.page.hidden = false;
+    rooms.show(7);
+    assert.deepEqual(view.heard, ['quiz', 'card', 'quiz_state', 'card_state', 'pending', 'chat_row_saved']);
+});
+
+test('away Projects keep pending rows, receipts and tool gaps only at the effective addresses', () => {
+    const ws = pageWs(), { instances, rooms } = world();
+    for (const id of [7, 8, 9]) {
+        instances.set(id, projectView(ws, id));
+        rooms.putAway(id);
+    }
+    const also_rooms = [8, '7', '8'], pending_row = 'pending:chat:7@now#abc';
+    const saves = [];
+    instances.get(8).ws.on('chat_row_saved', msg => saves.push(msg.row_address));
+    ws.emit('chat', { chat_id: 7, also_rooms, role: 'user', n: 'echo' });
+    ws.emit('chat', { chat_id: 7, system_type: 'initialization_notice', n: 'notice' });
+    ws.emit('chat', { chat_id: 1, also_rooms: [8], is_progress: true, task_incident: 'deadline', n: 'incident' });
+    ws.emit('chat', { chat_id: 7, also_rooms, role: 'assistant', pending_row, n: 'row' });
+    ws.emit('chat_row_saved', { chat_id: 7, also_rooms, pending_row, row_address: 'row:7@now#abc', n: 'saved' });
+    ws.emit('log', { chat_id: 9, also_rooms, data: { chat_id: '8', also_rooms: [8], pending_row }, n: 'nested' });
+    ws.emit('log', { chat_id: 0, also_rooms: [9], data: { pending_row }, n: 'legacy' });
+    ws.emit('log', { chat_id: 9, data: { chat_id: 1, also_rooms: ['7'], type: 'tool_call_started', task_id: 't' } });
+    const heard = () => [...instances.values()].map(view => view.heard);
+    assert.deepEqual(heard(), [['echo', 'notice'], ['echo', 'incident'], []], 'only immediate custody');
+    for (const id of instances.keys()) rooms.show(id);
+    assert.deepEqual(heard(), [['echo', 'notice', 'gap', 'row', 'saved', 'resumed'], ['echo', 'incident', 'row', 'saved', 'nested'], []]);
+    assert.deepEqual(saves, ['row:7@now#abc'], 'one receipt reaches both subscribers once');
+});
+
+test('a failed Project echo leaves a gap only there and reaches the other room and later socket listeners', t => {
+    const ws = pageWs(), copy = projectView(ws, 8), source = projectView(ws, 7);
+    const warning = t.mock.method(console, 'warn', () => {});
+    source.ws.on('chat', msg => { throw new Error(msg.content); });
+    for (const view of [copy, source]) view.ws.pause(view.keeps.pending.admits);
+    const live = [];
+    ws.on('chat', msg => live.push(msg.n));
+    ws.emit('chat', { chat_id: 7, also_rooms: [8], role: 'user', n: 'echo', content: 'private words' });
+    for (const view of [copy, source]) { view.ws.resume(); view.back(); }
+    assert.deepEqual([copy.heard, live], [['echo'], ['echo']]);
+    assert.deepEqual(source.heard, ['echo', 'gap', 'resumed']);
+    assert.deepEqual(warning.mock.calls.map(call => call.arguments), [['Room frame delivery failed', { event: 'chat' }]]);
+});
+
+test('away Project reconnect and window handover preserve socket ownership and the order of a single replay', () => {
+    const ws = pageWs(), other = pageWs();
+    const a = projectView(ws, 7), b = projectView(ws, 7), c = projectView(other, 7);
+    for (const view of [a, b, c]) view.ws.pause(view.keeps.pending.admits);
+    const row = { chat_id: 7, pending_row: 'pending:chat:7@now#abc' };
+    ws.emit('chat', { ...row, n: 'old' });
+    ws.emit('close');
+    ws.ws = {};
+    ws.emit('open');
+    ws.emit('connection_profile');
+    ws.emit('chat', { ...row, n: 'new' });
+    assert.deepEqual(a.heard, ['close', 'close']);
+    a.ws.hold(a.held.admits);
+    a.ws.resume();
+    ws.emit('chat', { chat_id: 7, n: 'hidden window' });
+    a.back();
+    assert.deepEqual(a.heard, ['close', 'close', 'open', 'connection_profile', 'new', 'hidden window']);
+    ws.servingProfileScope = () => 'another';
+    b.ws.resume(); b.back();
+    assert.deepEqual(b.heard, ['close', 'close', 'gap', 'open'], 'only the socket open survives a profile change');
+    c.ws.resume(); c.back();
+    assert.deepEqual(c.heard, [], 'a different page socket receives nothing');
 });
 
 test('a Project away keeps the typed pending photo once and retains nested checkpoints and log-only narration', () => {

@@ -139,8 +139,11 @@ KEY_DONE = """() => {
 # The app's own writes of the feed's scroll while a wheel turns: by what, and how many frames before it the wheel or the
 # feed last moved. A write between a trackpad's steps leaves WebKit's page and screen at different places (bug 262287).
 WHEEL_WRITES = """sel => {
-    const feed = document.querySelector(sel), run = window.__wheelWrites = {feed, still: 0, writes: []};
-    run.moved = () => { run.still = 0; };
+    const feed = document.querySelector(sel), run = window.__wheelWrites = {feed, still: 0, writes: [], deltas: []};
+    run.moved = event => {
+        run.still = 0;
+        if (event.type === 'wheel' && event.isTrusted) run.deltas.push([event.deltaMode, event.deltaY]);
+    };
     for (const type of ['wheel', 'scroll']) feed.addEventListener(type, run.moved, {passive: true, capture: true});
     const frame = () => { run.still++; if (!run.done) requestAnimationFrame(frame); };
     requestAnimationFrame(frame);
@@ -154,7 +157,7 @@ WHEEL_WRITES_DONE = """() => {
     run.done = true;
     for (const type of ['wheel', 'scroll']) run.feed.removeEventListener(type, run.moved, {capture: true});
     for (const name of ['scrollBy', 'scrollTo', 'scroll', 'scrollTop']) delete run.feed[name];
-    return run.writes;
+    return {writes: run.writes, deltas: run.deltas};
 }"""
 # The reader's own scroll back to where a key started (a wheel's, so the app reads it as the reader's).
 BACK = """([sel, top]) => {
@@ -246,6 +249,14 @@ class Player:
             receipts = self._take_receipts()
             if receipts:
                 extra = {**(extra or {}), 'receipts': receipts}
+            if kind == 'wheel' and 'image' in event:
+                # The engine can combine steps. Check the pixels delivered to the feed separately from the
+                # distance Reader checks against the full gesture, even when a step never arrived.
+                deltas = extra['deltas']  # DOM_DELTA_PIXEL is 0. Never add lines or pages to pixels.
+                delivered = sum(dy for mode, dy in deltas if mode == 0)
+                complete = all(mode == 0 for mode, _ in deltas) and abs(delivered - event['wheel']) <= 0.5
+                self.reader.note('wheel: the feed receives the full gesture', complete, after,
+                                 f"received {delivered}px of {event['wheel']}px; [mode, deltaY]: {deltas}")
             self.reader.check(event, before, after, extra)
             entry.update(step='done', extra=extra, after=_brief(after), problems=self.reader.problems[problems:])
 
@@ -349,7 +360,8 @@ class Player:
         if photo:
             self.page.wait_for_function(LOADED, arg=src)
         self.rest(self.reader.room)
-        return {'loaded_at_step': loaded, 'steps': steps, 'writes': self.page.evaluate(WHEEL_WRITES_DONE)} if photo else None
+        if photo:
+            return {'loaded_at_step': loaded, 'steps': steps, **self.page.evaluate(WHEEL_WRITES_DONE)}
 
     def _swipe(self, event):
         dy = event['swipe']

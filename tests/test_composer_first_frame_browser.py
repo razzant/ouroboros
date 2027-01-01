@@ -1075,6 +1075,10 @@ def _main_with_question(data, engine, tmp_path, *, remote, stack=False, touch=Tr
                 expect(nav).to_have_attribute("aria-expanded", "false")
                 facts["drawer_round_trip"] = True
             activate(pill)
+            if count > 1:
+                waiting = page.locator('.waiting-sheet .waiting-row')
+                expect(waiting).to_have_count(count)
+                activate(waiting.first)
             expect(main.locator('[data-quiz-id="scale"] .chat-quiz-question')).to_be_focused()
             if stack:
                 expect(main.locator(".chat-attachment-preview.visible .attach-name")).to_have_text("notes.txt")

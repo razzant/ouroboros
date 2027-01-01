@@ -1464,21 +1464,20 @@ export function createReviewPresentationController({
         restoreFocusWithoutReveal(focused.summary ? target?.querySelector?.('summary') || target : target);
     };
 
-    const render = () => !destroyed && onDomWrite(() => {
+    // A failed read keeps the empty shell visible until its retry settles.
+    const failedRead = () => state.hydrateStatus === 'error'
+        || (state.hydrateStatus === 'loading' && state.hadHydrateError === true);
+    const render = (keep = null) => !destroyed && onDomWrite(() => {
         if (!host || !summary) return;
         const focused = focusedControl();
         const { activeCount } = reviewGroupCounts(groups);
         const groupCount = reviewViews(orderedReviewGroups(groups)).length;
-        const failedEmpty = groupCount === 0 && (
-            state.hydrateStatus === 'error'
-            || (state.hydrateStatus === 'loading' && state.hadHydrateError === true)
-        );
-        summary.hidden = groupCount === 0 && !failedEmpty;
+        summary.hidden = groupCount === 0 && !failedRead();
         // The door's words are its one text node, before the chevron its card draws (chat.js), as a status chip's are.
         let words = summary.firstChild;
         if (words?.nodeType !== 3) words = summary.insertBefore(summary.ownerDocument.createTextNode(''), words || null);
         const said = groupCount ? [fmt('Reviews {n}', { n: groupCount }), activeCount && fmt('{n} active', { n: activeCount })].filter(Boolean).join(' · ')
-            : failedEmpty ? tx('Reviews') : '';
+            : summary.hidden ? '' : tx('Reviews');
         if (words.data !== said) words.data = said;
         summary.setAttribute?.('aria-expanded', state.sectionExpanded ? 'true' : 'false');
         const history = [...groups.values()].find(group => group.historyTask);
@@ -1490,11 +1489,11 @@ export function createReviewPresentationController({
         reconcileReviewMarkup(host, renderReviewsSection(groups, state));
         restoreFocus(focused);
         for (const body of factsFades) if (!host.contains(body)) releaseFacts(body);
-    });
+    }, { keep, fromPress: Boolean(keep) });
 
     const onSummary = () => {
         state.sectionExpanded = !state.sectionExpanded;
-        render();
+        render(summary);
         if (state.sectionExpanded) onHydrate();
     };
     const onClick = async (event) => {
@@ -1516,32 +1515,34 @@ export function createReviewPresentationController({
             try {
                 const page = await getTaskReviewHistory(state.historyTask, state.historyOffset || 0);
                 if (destroyed) return;
-                const incoming = reviewGroupsFromTaskDetail(page, state.historyTask);
-                for (const group of incoming) mergeReviewGroup(groups, group);
+                for (const group of reviewGroupsFromTaskDetail(page, state.historyTask)) mergeReviewGroup(groups, group);
                 state.historyOffset = page.next_offset;
-                state.historyMore = page.next_offset !== null && page.next_offset !== undefined;
+                state.historyMore = page.next_offset != null;
             } catch { if (destroyed) return; state.historyError = true; }
             state.historyLoading = false; render(); return;
         }
-        const hydrateRetry = event.target?.closest?.('[data-review-hydrate-retry]');
-        if (hydrateRetry) {
+        if (event.target?.closest?.('[data-review-hydrate-retry]')) {
             // A failed pass never records an applied revision, so a plain
             // revision-less re-hydrate always re-issues the physical GET.
             onHydrate();
             const status = host.querySelector?.('[data-review-hydrate-status]');
-            if (status) {
-                status.setAttribute?.('tabindex', '-1');
-                status.focus?.();
-            }
+            status?.setAttribute?.('tabindex', '-1');
+            status?.focus?.();
             return;
         }
+        // The native toggle event comes after layout. Keep the pressed summary through the height change.
+        const facts = event.target?.closest?.('[data-review-facts] > summary');
+        if (facts && event.cancelable && !event.defaultPrevented) {
+            event.preventDefault();
+            const box = facts.parentElement;
+            return onDomWrite(() => { box.open = !box.open; }, { keep: facts, fromPress: true });
+        }
         const groupToggle = event.target?.closest?.('[data-review-group-toggle]');
-        if (!groupToggle) return;
-        const groupId = groupToggle.dataset.reviewGroupToggle || '';
+        const groupId = groupToggle?.dataset.reviewGroupToggle;
         if (!groupId) return;
         if (state.expandedGroups.has(groupId)) state.expandedGroups.delete(groupId);
         else state.expandedGroups.add(groupId);
-        render();
+        render(groupToggle);
         if (state.expandedGroups.has(groupId)) onHydrate();
     };
     summary?.addEventListener?.('click', onSummary);
@@ -1574,19 +1575,15 @@ export function createReviewPresentationController({
             return changed;
         },
         setHydrateStatus(statusValue) {
-            const statusVisible = (value) => groups.size > 0 || value === 'error'
-                || (value === 'loading' && state.hadHydrateError === true);
             const status = text(statusValue);
             if (state.hydrateStatus === status) return false;
-            const wasVisible = statusVisible(state.hydrateStatus);
-            // Remember a failure across the retry's loading pass so the
-            // zero-group shell stays mounted until the retry settles.
+            const wasVisible = groups.size > 0 || failedRead();
             if (status === 'error') state.hadHydrateError = true;
             else if (status === 'idle') state.hadHydrateError = false;
             state.hydrateStatus = status;
-            const isVisible = statusVisible(status);
-            if (wasVisible || isVisible) render();
-            return wasVisible || isVisible;
+            if (!wasVisible && !failedRead()) return false;
+            render();
+            return true;
         },
         destroy() {
             destroyed = true;

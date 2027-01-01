@@ -2434,7 +2434,8 @@ test('Back to reading and bookmark serialization keep a straddling top card when
             revisit: async () => ({ status: 'applied' }),
             around: async () => ({ status: 'applied' }),
         };
-        const reading = { stick: false, nearBottom: () => false, cancel() {}, scroll() {}, claim: () => () => true };
+        let landing;
+        const reading = { stick: false, nearBottom: () => false, cancel() {}, scroll(node) { landing = node; }, claim: () => () => true };
         shade = createRoomWork({
             page, statusBadge: badge, messagesDiv: messages, ws: { isConnected: () => true }, reading, historyPager,
             captureVisibleTimelineAnchor: anchors.captureVisibleTimelineAnchor,
@@ -2456,6 +2457,7 @@ test('Back to reading and bookmark serialization keep a straddling top card when
         trigger.click();
         list.children[0].querySelector('.rw-main').click();
         assert.equal(scrollTop, 3780);
+        assert.equal(landing, targetCard, 'the card takes over from any saved preview');
         assert.equal(back.hidden, false);
         assert.deepEqual(pageLookups, ['card:top']);
 

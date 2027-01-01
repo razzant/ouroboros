@@ -1256,6 +1256,54 @@ def _feature_history(root):
     return project, destination, comment
 
 
+def _open_review_control(control, *, wheel=False):
+    page = control.page
+    if wheel:
+        # Reveal the control first. A later scroll into view would move the reading anchor out of the timeline.
+        control.evaluate("""node => {
+            const feed = node.closest('.chat-messages');
+            feed.scrollTop += node.getBoundingClientRect().top - feed.getBoundingClientRect().top - 114;
+        }""")
+        page.evaluate(_SETTLE_RESTORE_FRAMES)
+        position = """node => {
+            const timeline = node.closest('.chat-live-card').querySelector(':scope > [data-live-timeline]');
+            const rect = timeline.getBoundingClientRect();
+            return {x: rect.left + 10, y: rect.top + 50, feed: node.closest('.chat-messages').scrollTop,
+                remaining: timeline.scrollHeight - timeline.clientHeight - timeline.scrollTop};
+        }"""
+        start = control.evaluate(position)
+        page.mouse.move(start["x"], start["y"])
+        for delta in (-64, 64):
+            page.mouse.wheel(0, delta)
+            page.evaluate(_SETTLE_RESTORE_FRAMES)
+            at = control.evaluate(position)
+            assert at["feed"] == start["feed"], at
+            assert at["remaining"] > 2 if delta < 0 else abs(at["remaining"]) <= 1, at
+
+    # Capture after Playwright's actionability scroll and before the disclosure (including native summary).
+    control.evaluate("""node => {
+        const feed = node.closest('.chat-messages');
+        const top = () => node.getBoundingClientRect().top - feed.getBoundingClientRect().top;
+        window.__reviewPress = null;
+        node.addEventListener('click', event => {
+            const press = {trusted: event.isTrusted, before: top(), feed: feed.scrollTop,
+                remaining: feed.scrollHeight - feed.clientHeight - feed.scrollTop};
+            requestAnimationFrame(() => requestAnimationFrame(() => { press.frame2 = top(); }));
+            window.__reviewPress = () => ({...press, settled: top(), connected: node.isConnected,
+                open: node.getAttribute('aria-expanded') === 'true' || node.parentElement.open});
+        }, {capture: true, once: true});
+    }""")
+    control.click()
+    page.evaluate(_SETTLE_RESTORE_FRAMES)
+    press = page.evaluate("() => window.__reviewPress()")
+    assert press["trusted"] and press["connected"] and press["open"], (control, press)
+    assert min(press["feed"], press["remaining"]) > 100, press
+    if wheel:
+        assert press["feed"] == start["feed"], "the click scrolled the feed after the timeline gesture"
+    for when in ("frame2", "settled"):
+        assert abs(press[when] - press["before"]) <= 2, (control, when, press)
+
+
 @pytest.mark.parametrize("browser_engine", ["chromium", "webkit"])
 def test_history_details_selection_replay_and_project_reopen(direct_server_with_data, browser_engine, tmp_path, request):
     from playwright.sync_api import sync_playwright
@@ -1318,9 +1366,17 @@ def test_history_details_selection_replay_and_project_reopen(direct_server_with_
                     popup.value.close()
                     assert line.get_attribute("data-expanded") == "1", "nested link must not toggle its title owner"
 
-                    card.locator('[data-live-review-summary]').click()
-                    card.locator('[data-review-group-toggle]').click()
-                    card.locator('[data-review-facts] > summary').first.click()
+                    controls = (card.locator('[data-live-review-summary]'), card.locator('[data-review-group-toggle]'),
+                                card.locator('[data-review-facts] > summary').first)
+                    for control in controls:
+                        _open_review_control(control)
+                    if not mobile:
+                        for control in reversed(controls):
+                            control.press("Space")
+                            assert control.evaluate("""node => node.getAttribute('aria-expanded') === 'false'
+                                || node.parentElement.open === false""")
+                        for control in controls:
+                            _open_review_control(control, wheel=True)
                     detail = card.locator('[data-review-attempt-detail]').first
                     assert "REVIEW_DETAIL_SENTINEL" in detail.inner_text()
                     page.evaluate("""({feed, lineKey}) => {

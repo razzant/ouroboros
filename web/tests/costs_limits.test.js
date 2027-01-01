@@ -63,6 +63,7 @@ function costsPage(t, values = {}, meta = {}, app = {}) {
 test('both sums say Reading… while they are read, a retry included; a known amount stays until its new answer', async (t) => {
     // Owner 27.11.2026 (#4373 item 3): the two meters wait in one word, and a figure already known never collapses into it.
     const page = costsPage(t);
+    const shown = node => node.hasAttribute('data-retrying') ? node.nextElementSibling.textContent : node.textContent;
     const lead = page.mount.querySelector('#cost-spent');
     const allowance = page.mount.querySelector('#costs-allowance-spent');
     const why = page.mount.querySelector('#costs-allowance-spend');  // the sentence that says why the 24 hours are unknown
@@ -83,7 +84,7 @@ test('both sums say Reading… while they are read, a retry included; a known am
     hold('/api/consciousness');
     await page.refresh();
     assert.equal(lead.textContent, known, 'a return never collapses its known budget into the waiting word');
-    assert.deepEqual([allowance.textContent, why.hidden, why.textContent], ['Reading…', false, sentence],
+    assert.deepEqual([shown(allowance), why.hidden, why.textContent], ['Reading…', false, sentence],
         'the retry of an unknown figure waits in the same word, over a sentence that keeps its line until the answer');
     held['/api/cost-breakdown'](response({}, 503));
     held['/api/consciousness'](response({ enabled: true, spent_24h_usd: 1, daily_usd: 20 }));
@@ -94,7 +95,7 @@ test('both sums say Reading… while they are read, a retry included; a known am
     hold('/api/cost-breakdown');
     hold('/api/consciousness');
     await page.refresh();
-    assert.deepEqual([lead.textContent, allowance.textContent], ['Reading…', spent], 'the other way round: each card by what it knows');
+    assert.deepEqual([shown(lead), shown(allowance)], ['Reading…', spent], 'the other way round: each card by what it knows');
 });
 
 test('the limits card is the data module\'s Costs rows, each with its name, its meta and the notes that describe it', async (t) => {

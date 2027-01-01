@@ -198,6 +198,12 @@ def test_main_covered_by_a_project_on_a_phone_is_away_until_the_project_closes(d
             browser.close()
 
 
+def _leave_project(page):
+    """Close the Project and wait for Main. Settings would keep the room live under its window."""
+    page.locator("#project-panel-close").evaluate("el => el.click()")
+    page.wait_for_function("() => document.getElementById('project-panel').hidden")
+
+
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_twenty_visited_rooms_keep_state_and_stay_quiet_away(direct_server_with_data, engine):
     from playwright.sync_api import sync_playwright
@@ -225,6 +231,7 @@ def test_twenty_visited_rooms_keep_state_and_stay_quiet_away(direct_server_with_
                 else:
                     result["heap"] = {"unavailable": "WebKit Playwright has no comparable heap measurement"}
                 samples.append(result)
+                assert all(panel["hidden"] for panel in result["panels"]), label
 
             sample("baseline")
             for index, pid in enumerate(ids):
@@ -232,7 +239,7 @@ def test_twenty_visited_rooms_keep_state_and_stay_quiet_away(direct_server_with_
                 places[pid] = _read_older(page, pid)
                 choices[pid] = page.evaluate(_SELECT, [pid, "Same content row"])
                 page.locator(f'[id="panel-pchat-{pid}"]').evaluate("(p,id)=>p.dataset.retainedIdentity=id", pid)
-                _nav(page, "settings")
+                _leave_project(page)
                 if index in (0, 4, 9, 19):
                     sample(f"retained-{index + 1}")
             assert len(samples[-1]["panels"]) == 20
@@ -246,7 +253,7 @@ def test_twenty_visited_rooms_keep_state_and_stay_quiet_away(direct_server_with_
                 back = page.evaluate(_ROW_AT_TOP, pid)
                 assert back["id"] == places[pid]["id"] and abs(back["offset"] - places[pid]["offset"]) <= 2
             page.screenshot(path=str(evidence / f"twenty-stateful-{engine}.png"))
-            _nav(page, "settings")
+            _leave_project(page)
             sample("retained-after-all-returns")
             # Every visited room stays (parent decision 2026-11-04), also once the owner left it following its newest
             # message with nothing selected: memory grows with the rooms visited, and away they stay quiet.
@@ -255,7 +262,7 @@ def test_twenty_visited_rooms_keep_state_and_stay_quiet_away(direct_server_with_
                 page.evaluate("() => getSelection().removeAllRanges()")
                 page.locator(f'[id="panel-pchat-{pid}"] .chat-scroll-bottom-btn').click()
                 page.wait_for_function("pid => { const f=document.querySelector(`[id=\"panel-pchat-${pid}\"] .chat-messages`); return f.scrollHeight-f.scrollTop-f.clientHeight<8;}", arg=pid)
-                _nav(page, "settings")
+                _leave_project(page)
             sample("all-following-newest")
             assert len(samples[-1]["panels"]) == 20, "no visited room is let go"
             assert samples[-1]["intervals"] == samples[1]["intervals"] and samples[-1]["rafs"] == 0, "away, no timer or frame"
@@ -297,8 +304,7 @@ def custody_scenario(page, pid):
     bubble = room.locator(".chat-bubble.user", has_text="never-reaches-the-host")
     bubble.wait_for()
     before = bubble.locator("[data-unconfirmed-action]").count()
-    page.locator("#project-panel-close").evaluate("el => el.click()")  # left for Main, the room is away
-    page.wait_for_function("() => document.getElementById('project-panel').hidden")
+    _leave_project(page)
     page.evaluate(_WATCH_AWAY, pid)
     sockets = page.evaluate("() => window.__testSockets.length")
     page.evaluate("() => window.__testSockets.find(s => s.readyState === 1).close()")
@@ -325,8 +331,7 @@ def late_review_scenario(page, pid, chat_id):
     host.wait_for(state="attached")
     _wait_for(page, lambda: held, attempts=100)
     requested = len(held)
-    page.locator("#project-panel-close").evaluate("el => el.click()")  # left for Main, the room is away
-    page.wait_for_function("() => document.getElementById('project-panel').hidden")
+    _leave_project(page)
     page.evaluate(_WATCH_AWAY, pid)
     for route in held[:]:
         route.fulfill(json=_LATE_REVIEW)

@@ -156,7 +156,7 @@ Code: `circles.js`, `place_connect.js`, `connector_places.js`, `place_history.js
 
 ### Dashboard
 
-Consciousness, Evolution, Costs, Updates and Storage also open from Settings.
+Consciousness, Evolution, Costs, Updates and Storage also open from Settings. Both lists reveal a choice once, then keep the reader's scroll on resize.
 
 **Consciousness** shows its state and up to 50 wakes (§6.13) of the last 48 hours that called a model. A held wake offers Stop now and Resume or, after its deadline, Close instead; while a wake of my own clock is held, the clock starts no other.
 
@@ -164,7 +164,7 @@ Consciousness, Evolution, Costs, Updates and Storage also open from Settings.
 
 **Activity** shows the queue, what tasks left running, and schedules. It follows the queue by itself while something of mine works. A partial answer does not mean idle.
 
-**Costs** shows confirmed and estimated spend, what is reserved and calls without a price. It names the groups, such as Agents or Web search, whose spending the limits cannot fully count. While my human has a limit for each month, the page opens on that month: its money and when it starts over. Everything else stands a level further, in Full breakdown, where a door or a search row that names one of its settings lands. A new total budget or monthly limit applies at once; a new limit per task, which covers its helpers, applies only to tasks started afterwards; a Continue keeps the limit of its work, and a lower new one holds for it too. It counts the work that waits for that month's money and goes on by itself. Raising any other limit resumes no held wake.
+**Costs** shows confirmed and estimated spend, reserves, unpriced calls and groups the limits count only in part, such as Agents or Web search. With a monthly limit it opens on the month, its spend, reset and count of tasks waiting to resume automatically. Raising any limit but the monthly one resumes no held wake. Full breakdown holds the rest, including settings reached by link or search. Progress labels keep their space on refresh so the rows below stay put. Total and monthly limits change at once. A task limit covers its helpers and applies to new tasks; Continue keeps the original limit unless the new one is lower.
 
 **Storage** lists what can go, and *Remove* deletes the items chosen in this ordinary list, after checking each again; what it could not delete is named, and only what already lay in the trash is tried again. Stop asks the removal to end and brings nothing back. Two other choices accept a loss, so only my human can make them, not my tool `free_storage`: discarding something by hand, and the saved groups, kinds of saved work that are never removed automatically.
 

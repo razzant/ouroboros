@@ -4,7 +4,7 @@ import { apiFetch, withinRequestLifetime } from './api_client.js';
 import { sendingTimeZone } from './client_surface.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { escapeHtmlAttr } from './ui_primitives.js';
-import { fmt, translateString } from './i18n.js';
+import { fmt, translateNow, translateString } from './i18n.js';
 import { CODECS, HIDDEN_WHEN, bindSettingRows, inTurn, paintWithRow, readSettings, settingsRow, settingsSnapshot } from './settings_controls.js';
 import { rowById, rowsOf } from './settings_rows.js';
 import { readStateSnapshot } from './state_snapshots.js';
@@ -334,13 +334,19 @@ export const routePreferenceRowHtml = (item) => `<li class="costs-pref-row" data
         <button type="button" class="btn btn-default btn-sm costs-pref-clear" data-clear-route="${escapeHtmlAttr(item.route)}">${item.clear || 'Clear'}</button>
     </li>`;
 
+// A failed reading and its retry share a cell. Each word appears just once, translated in place.
+// A known amount stays until the next answer and needs no retry message.
+function showFigure(node, state, text = 'Reading…') {
+    const retry = node.nextElementSibling;
+    if (state !== 'loading') write(retry, state === 'available' ? '' : 'Reading…');
+    const trying = state === 'loading' && Boolean(retry.textContent);
+    node.toggleAttribute('data-retrying', trying);
+    if (!trying && write(node, text) && state !== 'available') translateNow(node.parentElement);
+}
+
 export function initCosts({ state, mount, openDashboardTab = null, openSettings = null, ws = null, setControls = null, onTabAnswer = null, stateSnapshots = null, openBreakdown = null }) {
-    // The tab's one root and scroller (style.css "The Dashboard tab body"): the known spend of the limit leads, the
-    // budget it is set against follows as the tab's action row, then where the money went. Refresh reads the whole page
-    // again, so the page's band holds it (setControls), as it holds Logs' Clear, and it goes with the page to the band of
-    // the list that shows it (live_pages.js); a card keeps only its own door. While a monthly limit rules all of it is the
-    // second level, Full breakdown, and the month's calendar (cost_month.js) stands first. The month's section is the later of
-    // the two in the page: a search that lands on a limit's row finds the row of the limits card, not the number above.
+    // One scroller under either list. The calendar comes first on screen under a monthly limit, but follows
+    // Full breakdown in the DOM so a search lands on the limits card's rows.
     const page = document.createElement('div');
     page.id = 'page-costs';
     page.className = 'dashboard-body scroll-fade-y';  // the page binds every .scroll-fade-y scroller once (app.js)
@@ -353,7 +359,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
                 <h3 class="costs-meter-title" id="costs-meter-total">Total budget</h3>
             </div>
             <div class="costs-meter-line">
-                <p class="costs-meter-figure" id="cost-known-limit"><b id="cost-spent">Reading…</b><span id="cost-of"></span></p>
+                <p class="costs-meter-figure" id="cost-known-limit"><b><span id="cost-spent">Reading…</span><span></span></b><span id="cost-of"></span></p>
                 <p class="costs-meter-left ui-status" id="cost-left"></p>
             </div>
             <div class="costs-spend-bar" id="cost-spend-bar" hidden><i></i></div>
@@ -373,7 +379,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
                 <button type="button" class="costs-meter-action" data-costs-consciousness aria-label="Open Consciousness" title="Open Consciousness">${controlIcon('chevron', 18)}</button>
             </div>
             <div class="costs-meter-line">
-                <p class="costs-meter-figure"><b id="costs-allowance-spent">Reading…</b><span id="costs-allowance-of"></span></p>
+                <p class="costs-meter-figure"><b><span id="costs-allowance-spent">Reading…</span><span></span></b><span id="costs-allowance-of"></span></p>
                 <p class="costs-meter-left ui-status" id="costs-allowance-left"></p>
             </div>
             <div class="costs-spend-bar" id="costs-allowance-bar" hidden><i></i></div>
@@ -540,7 +546,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         write(page.querySelector('#costs-meter-total'), month === undefined ? 'Spent' : lead ? 'This month' : 'Total budget');
         write(when, lead?.when || '');
         when.hidden = !lead?.when;
-        write(page.querySelector('#cost-spent'), headline);
+        showFigure(page.querySelector('#cost-spent'), view.state, headline);
         write(page.querySelector('#cost-of'), available ? view.of : '');
         write(left, available ? view.left : '');
         write(open, available ? view.open : '');
@@ -586,7 +592,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         const meter = view.meter;
         // The meter card of the 24 hours: the figure, its bar, what is left, what it leaves out.
         allowanceKnown = Boolean(meter.spent);
-        write(page.querySelector('#costs-allowance-spent'), meter.spent || 'Unknown');
+        showFigure(page.querySelector('#costs-allowance-spent'), allowanceKnown ? 'available' : 'unavailable', meter.spent || 'Unknown');
         write(page.querySelector('#costs-allowance-of'), meter.of);
         const bar = page.querySelector('#costs-allowance-bar');
         bar.hidden = meter.share === null;
@@ -618,9 +624,8 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
     async function loadAllowance() {
         const read = startRead('allowance');
         if (!read) return;
-        // Both sums say the one waiting word while they are read, a retry included; an amount already known stays (as the
-        // total's does, `loadCosts`), and so does the line of why it was unknown: gone and back, it would move the page.
-        if (!allowanceKnown) write(page.querySelector('#costs-allowance-spent'), 'Reading…');
+        // The explanation of an unknown amount keeps its line until a new answer comes.
+        if (!allowanceKnown) showFigure(page.querySelector('#costs-allowance-spent'), 'loading');
         let snapshot = null;
         try { snapshot = await readConsciousness({ signal: read.signal }); } catch {
             try { snapshot = await readConsciousnessFromState({ signal: read.signal }); } catch { snapshot = null; }
@@ -867,6 +872,7 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
         roomsCard.leave();
         placed.leave();
     }
+    // Refresh reads the whole page, so it belongs in the page band; each card keeps only its own controls.
     const refresh = page.querySelector('#btn-refresh-costs');
     refresh.addEventListener('click', () => {
         loadCosts(); if (limitsOwed) loadLimits(); loadAllowance(); loadSubscriptions(); loadPeriod();
@@ -917,12 +923,6 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
             if (errEl) { errEl.textContent = String(error?.message || error || 'Could not clear preference.'); errEl.hidden = false; }
         } finally { clearBtn.disabled = false; }
     });
-
-    function refreshCostsPanel() {
-        loadCosts();
-        loadLimits();
-        loadAllowance();
-    }
 
     // A result the owner saw ends when the page leaves the screen: its tab or its list is left, the other list takes it,
     // or it is hidden under a list (one column's Back). What the page has out ends, quietly, and what it painted stays.
@@ -984,7 +984,10 @@ export function initCosts({ state, mount, openDashboardTab = null, openSettings 
     });
     listen('ouro:settings-updated', (event) => {
         const { source, page: home, row } = event.detail || {};
-        if (source !== 'settings-row' || home !== LIMITS_PAGE) { refreshCostsPanel(); return; }
+        if (source !== 'settings-row' || home !== LIMITS_PAGE) {
+            loadCosts(); loadLimits(); loadAllowance();
+            return;
+        }
         // One of this card's own rows was saved: read again only what that limit moves. The total budget moves the held
         // wake's line too (a raise resumes nothing, so the line stays while the wake waits, read afresh).
         if (row === TOTAL_KEY) { loadCosts(); loadAllowance(); }

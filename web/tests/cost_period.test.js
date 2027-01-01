@@ -181,15 +181,16 @@ test('the page leaving ends the period read out and drops its answer, and a read
     const said = (part) => host.querySelector(`.costs-period-${part}`).textContent;
     const card = mountCostPeriod(host, { load: (period, signal) => new Promise((resolve) => reads.push({ period, signal, resolve })) });
     assert.equal(card.leave(), false, 'nothing is out before the first read');
-    assert.equal(host.querySelector('.costs-period-status').parentElement.className, 'costs-card-head',
-        'the word of reading stands beside the title: a line of its own would move the figures drawn under it');
+    const counting = host.querySelector('.costs-period-status').firstElementChild;
+    assert.equal(counting.getAttribute('aria-hidden'), 'true');
     const first = card.reload();
     card.reload({ ifIdle: true });
     assert.equal(reads.length, 1, 'a read out is kept when the caller asks for one only if none is');
     assert.equal(said('status'), 'Counting…');
+    assert.equal(counting.hasAttribute('aria-hidden'), false);
     assert.equal(card.leave(), true, 'the page leaves with a read out');
     assert.equal(reads[0].signal.aborted, true, 'its transport is released at once');
-    assert.equal(said('status'), '', 'and the card does not say it is counting');
+    assert.equal(counting.getAttribute('aria-hidden'), 'true', 'and the card does not say it is counting');
     reads[0].resolve({ available: true, models: [{ model: 'late/model', calls: 1, cost: 1 }], cache_writes: [] });
     await first;
     assert.equal(said('models').trim(), '', 'an answer that comes after leaving paints nothing');
@@ -205,8 +206,7 @@ test('the page leaving ends the period read out and drops its answer, and a read
 
 test('a later period choice abandons the read it replaces', async () => {
     const signals = [];
-    const host = { innerHTML: '', querySelector: () => ({ textContent: '', innerHTML: '' }), querySelectorAll: () => [],
-        addEventListener: () => {} };
+    const host = new NodeStub();
     const card = mountCostPeriod(host, { load: (period, signal) => { signals.push(signal); return new Promise(() => {}); } });
     card.reload();
     card.reload();

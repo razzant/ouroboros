@@ -71,3 +71,16 @@ test('a Project instance also adopts the one frame of its work written to Main, 
     assert.equal(chatThreadAccepts({ chat_id: 1, system_type: 'main_notice' }, false, 60193030, known), false);
     assert.equal(chatLogThreadAccepts({ chat_id: 1, data: { chat_id: 1, also_rooms: [60193030] } }, false, 60193030, known), true);
 });
+
+test('only a log with its own inner chat_id can replace the envelope addresses', () => {
+    const envelope = { chat_id: '7', also_rooms: ['8', 8], data: { chat_id: '9', also_rooms: [10] } };
+    const projects = [7, 8, 9, 10];
+    const logs = frame => projects.filter(id => chatLogThreadAccepts(frame, false, id, known));
+    assert.deepEqual(projects.filter(id => chatThreadAccepts(envelope, false, id, known)), [7, 8]);
+    assert.deepEqual(logs(envelope), [9, 10]);
+    assert.deepEqual(logs({ ...envelope, data: { chat_id: '9' } }), [8, 9]);
+    assert.deepEqual(logs({ ...envelope, data: { chat_id: 9, also_rooms: null } }), [9]);
+    assert.deepEqual(logs({ ...envelope, data: { also_rooms: [10] } }), [7, 8]);
+    assert.deepEqual(logs({ ...envelope, chat_id: 0 }), [9, 10]);
+    assert.deepEqual(logs({ ...envelope, chat_id: '0', data: {} }), [], 'legacy outer zero belongs to Main alone');
+});

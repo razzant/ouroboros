@@ -436,6 +436,7 @@ export function revealStripChoice(strip, tab) {
 export function bindTabStrip(strip, { dataAttr, activeClass = 'active', onChange } = {}) {
     if (!dataAttr) throw new Error('bindTabStrip requires dataAttr');
     let disposed = false;
+    const vertical = strip.getAttribute('aria-orientation') === 'vertical';
     const disposeFade = bindScrollFade(strip, { axis: 'x' });
     const tabs = () => Array.from(strip.querySelectorAll(`[role="tab"][${dataAttr}]`))
         .filter((tab) => tab.closest('[role="tablist"]') === strip);
@@ -460,13 +461,21 @@ export function bindTabStrip(strip, { dataAttr, activeClass = 'active', onChange
         if (!box || box === doc.body || box === doc.documentElement) return;
         revealPastFade(box, tab);
     }
-    function revealSelected() {
-        if (disposed || !strip.clientWidth) return;
-        const tab = tabs().find((item) => item.getAttribute(dataAttr) === selected);
-        if (!tab) return;
-        if (strip.getAttribute('aria-orientation') === 'vertical') { revealInScroller(tab); return; }
-        revealStripChoice(strip, tab);  // only the strip moves, never its page or scroll panel
+    function reveal(tab) {
+        if (vertical) revealInScroller(tab);
+        else revealStripChoice(strip, tab);
     }
+    // A choice can be made while hidden, or the press itself can hide the list behind its page.
+    // Reveal it on the first visible layout, then leave the reader's scroll alone on later resizes.
+    // A horizontal strip keeps its choice in view as it narrows.
+    const Observer = strip.ownerDocument?.defaultView?.ResizeObserver;
+    const observer = Observer ? new Observer(() => {
+        if (disposed || !strip.clientWidth) return;
+        if (vertical) observer.disconnect();
+        const tab = tabs().find((item) => item.getAttribute(dataAttr) === selected);
+        if (tab) reveal(tab);
+    }) : null;
+    if (!vertical) observer?.observe(strip);
     function select(value, { focus = false } = {}) {
         if (disposed) return false;
         const all = tabs();
@@ -480,7 +489,8 @@ export function bindTabStrip(strip, { dataAttr, activeClass = 'active', onChange
             tab.setAttribute('aria-selected', String(active));
             tab.tabIndex = active ? 0 : -1;
         });
-        revealSelected();
+        if (strip.clientWidth) reveal(next);
+        if (vertical) observer?.observe(strip);
         if (focus) next.focus({ preventScroll: true });
         return true;
     }
@@ -499,7 +509,6 @@ export function bindTabStrip(strip, { dataAttr, activeClass = 'active', onChange
         const tab = event.target.closest?.('[role="tab"]');
         const index = all.indexOf(tab);
         if (index < 0) return;
-        const vertical = strip.getAttribute('aria-orientation') === 'vertical';
         const previous = vertical ? 'ArrowUp' : 'ArrowLeft';
         const next = vertical ? 'ArrowDown' : 'ArrowRight';
         let target;
@@ -513,11 +522,6 @@ export function bindTabStrip(strip, { dataAttr, activeClass = 'active', onChange
     };
     strip.addEventListener('click', onClick);
     strip.addEventListener('keydown', onKey);
-    // Initialization may happen on a hidden page; reveal when it gets a real
-    // width, and keep the selected tab reachable after a narrower resize.
-    const Observer = strip.ownerDocument?.defaultView?.ResizeObserver;
-    const observer = Observer ? new Observer(revealSelected) : null;
-    observer?.observe(strip);
     const initial = tabs().find((tab) => selectable(tab) && tab.getAttribute('aria-selected') === 'true')
         || tabs().find(selectable);
     if (initial) select(initial.getAttribute(dataAttr));
