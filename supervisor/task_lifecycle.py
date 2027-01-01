@@ -1452,6 +1452,12 @@ def _cancel_subtree_sweep(
     """One snapshot pass over the live subtree of ``task_id``: fence what it sees,
     then cancel it under the root's ``cascade_claim``. Returns
     ``(cancelled_anything, {task_id: typed_outcome})``."""
+    from supervisor.queue_timeouts import persisted_parent_edges
+
+    # The stored parent edges, read ONCE before the queue lock: the live maps lose a row the
+    # moment its task ends, so a walk through them alone stops at an ended intermediate lead and
+    # never reaches the live descendant below it (#6726). The stored edges bridge that gap.
+    edges = persisted_parent_edges(q.DRIVE_ROOT)
     with q._queue_lock:
         live: Dict[str, Dict[str, Any]] = {
             str(task["id"]): task
@@ -1469,6 +1475,7 @@ def _cancel_subtree_sweep(
                 continue
             root_id = str(task.get("root_task_id") or "")
             current = task
+            current_id = live_id
             distance = 0
             seen: set[str] = set()
             reaches_target = root_id == task_id
@@ -1481,7 +1488,12 @@ def _cancel_subtree_sweep(
                     reaches_target = True
                     break
                 seen.add(parent_id)
+                current_id = parent_id
                 current = live.get(parent_id)
+                if current is None and edges.get(current_id):
+                    # The parent ended and left the live maps: bridge on its stored edge so the
+                    # walk reaches past it (#6726).
+                    current = {"parent_task_id": edges[current_id]}
             if reaches_target:
                 try:
                     distance = max(distance, int(task.get("depth") or 0))

@@ -219,12 +219,15 @@ def clear_acceptance_fence_for_attempt(task_id: str, *, task_attempt: int, pid: 
 
 def _live_descendants_locked(
     q: Any, root_task_id: str, *, exclude_task_id: str = "",
+    edges: Optional[Dict[str, str]] = None,
 ) -> List[Dict[str, str]]:
-    """Return a compact descendant snapshot while the queue lock is held."""
+    """Return a compact descendant snapshot while the queue lock is held. ``edges`` — a
+    ``persisted_parent_edges`` map read BEFORE the lock — names the descendants below an ended
+    intermediate lead the live rows alone would miss (#6726)."""
     rows: List[Dict[str, str]] = []
     for task in q.PENDING:
         task_id = str(task.get("id") or "") if isinstance(task, dict) else ""
-        if task_id and task_id != exclude_task_id and q._is_descendant_of(task, root_task_id):
+        if task_id and task_id != exclude_task_id and q._is_descendant_of(task, root_task_id, edges):
             rows.append({"task_id": task_id, "status": "pending", "source": "supervisor_queue"})
     for task_id, meta in q.RUNNING.items():
         task = meta.get("task") if isinstance(meta, dict) else None
@@ -232,7 +235,7 @@ def _live_descendants_locked(
             task_id
             and str(task_id) != exclude_task_id
             and isinstance(task, dict)
-            and q._is_descendant_of(task, root_task_id)
+            and q._is_descendant_of(task, root_task_id, edges)
         ):
             rows.append({"task_id": str(task_id), "status": "running", "source": "supervisor_queue"})
     return rows
@@ -996,6 +999,9 @@ def task_subtree_live_reason(task_id: str, *, ignore_intents: bool = False, coun
     task_id = str(task_id or "").strip()
     if not task_id:
         return ""
+    from supervisor.queue_timeouts import persisted_parent_edges
+
+    edges = persisted_parent_edges(q.DRIVE_ROOT)  # once, outside the queue lock (#6726)
     with q._queue_lock:
         def witnessed(tid):
             return witnessed_carrier(tid, q.RUNNING.get(tid)) if witnessed_carrier is not None else ""
@@ -1003,7 +1009,7 @@ def task_subtree_live_reason(task_id: str, *, ignore_intents: bool = False, coun
         self_pending = _task_pending_locked(q, task_id)
         live = ([(task_id, "running", witnessed(task_id))] if task_id in q.RUNNING else []) + [
             (row["task_id"], "descendant", witnessed(row["task_id"]) if row["status"] == "running" else "")
-            for row in _live_descendants_locked(q, task_id, exclude_task_id=task_id)
+            for row in _live_descendants_locked(q, task_id, exclude_task_id=task_id, edges=edges)
         ]
     if self_pending:
         return "queued"

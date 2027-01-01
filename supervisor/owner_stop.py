@@ -413,8 +413,10 @@ def _settle_descendants_hard(
         _live_descendants_locked,
         _prune_cancellation_fences,
     )
+    from supervisor.queue_timeouts import persisted_parent_edges
 
     excluded = set(exclude_task_ids or {task_id})
+    edges = persisted_parent_edges(q.DRIVE_ROOT)  # once, outside the queue lock (#6726)
     with q._queue_lock:
         CANCELLED_ROOT_FENCES[task_id] = utc_now_iso()
         _prune_cancellation_fences(protected={task_id})
@@ -437,7 +439,7 @@ def _settle_descendants_hard(
         with q._queue_lock:
             remaining = {
                 str(row.get("task_id") or "")
-                for row in _live_descendants_locked(q, task_id)
+                for row in _live_descendants_locked(q, task_id, edges=edges)
                 if str(row.get("task_id") or "") not in excluded
             }
         if remaining:
