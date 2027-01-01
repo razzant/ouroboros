@@ -1396,8 +1396,10 @@ def test_the_selected_xdist_retry_distinguishes_persistent_and_flaky_ids(tmp_pat
 
         assert pmc.main(["attribute", *where, *window, "--work-dir", str(tmp_path)]) == 0
         attribution = json.loads((evidence / "attribution.json").read_text(encoding="utf-8"))
-        [probe] = attribution["probes"]
-        assert probe["sha"] == base and probe["ids"] == [persistent] and probe["answers"] == {persistent: "pass"}
+        # The id passes the base probe and the retry's red is a group result: the candidate merge is probed
+        # with the id on its own before it is named (#6859). The id fails there, so the name stands.
+        assert [probe["sha"] for probe in attribution["probes"]] == [base, head]
+        assert attribution["probes"][0]["ids"] == [persistent] and attribution["probes"][0]["answers"] == {persistent: "pass"}
         assert attribution["verdicts"] == [{"id": persistent, "verdict": "culprit", "culprit": head, "last_good": base}]
         # Use the Windows-shaped, test-only summary on both hosts: this fixture does not run Linux's extra gates.
         assert pmc.main(["summary", *where, "--os", "windows"]) == 1

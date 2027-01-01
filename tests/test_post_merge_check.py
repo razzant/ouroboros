@@ -2614,6 +2614,44 @@ def test_a_probe_that_could_not_run_attributes_nothing():
     assert pmc.bisect(["base"], ["a"], probe)[0]["verdict"] == "pre-existing"  # nothing landed since the base
 
 
+def test_a_test_that_passes_every_probe_is_not_named_the_last_merge_s_culprit():
+    """#6859: the retry's group red is not a per-test failure at the head. A test that passes every probe was
+    never seen failing anywhere: the range narrows to the last merge, which the narrowing never probes. The
+    check must probe that merge with the test before it names it, and leave it unattributed when it passes."""
+    asked = []
+
+    def probe(sha, ids):
+        asked.append((sha, sorted(ids)))
+        return dict.fromkeys(ids, "pass")
+
+    verdicts = pmc.bisect(["base", "a", "b", "head"], ["t"], probe)
+    assert verdicts[0]["verdict"] == "unattributed" and "culprit" not in verdicts[0]
+    assert "passed every probe" in verdicts[0]["why"] and "head" in verdicts[0]["why"]
+    assert asked[-1] == ("head", ["t"])  # the candidate merge is probed with the test before any name
+
+    def only_at_the_last_merge(sha, ids):
+        asked.append(sha)
+        return {nodeid: "fail" if sha == "head" else "pass" for nodeid in ids}
+
+    asked.clear()
+    verdicts = pmc.bisect(["base", "a", "b", "head"], ["t"], only_at_the_last_merge)
+    assert (verdicts[0]["verdict"], verdicts[0]["culprit"], verdicts[0]["last_good"]) == ("culprit", "head", "b")
+    assert asked == ["base", "a", "b", "head"]  # named only after the probe at the candidate confirmed it
+
+
+def test_the_confirmation_probe_counts_against_the_probe_budget():
+    """#6859: the probe at the candidate merge is one more probe, and `max_probes` stays a hard bound."""
+    asked = []
+
+    def probe(sha, ids):
+        asked.append(sha)
+        return dict.fromkeys(ids, "pass")
+
+    verdicts = pmc.bisect(["base", "a", "b", "head"], ["t"], probe, max_probes=3)
+    assert asked == ["base", "a", "b"]  # the budget ran out at the candidate merge: no confirmation probe ran
+    assert verdicts[0]["verdict"] == "unattributed" and "probe budget (3)" in verdicts[0]["why"]
+
+
 def _git(repo, *args):
     return subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
 
@@ -2888,7 +2926,9 @@ def test_a_git_read_gap_withholds_only_python_answers(tmp_path, monkeypatch, no_
     assert not any(args[0] == "show" or ":(glob)tests/**/*.py" in args for args, _ in calls)
     verdicts = {row["id"]: row for row in pmc.bisect(["r" * 40, HEAD], [neighbour, lint, pmc.NODE_LANE], prober)}
     assert verdicts[neighbour]["verdict"] == "unattributed" and PROTECTED in verdicts[neighbour]["why"] and not ran
-    assert verdicts[lint]["verdict"] == verdicts[pmc.NODE_LANE]["verdict"] == "culprit"
+    # They pass at the base and no probe reached the candidate merge: it is probed with them before any name (#6859).
+    assert verdicts[lint]["verdict"] == verdicts[pmc.NODE_LANE]["verdict"] == "unattributed"
+    assert all("passed every probe" in row["why"] and HEAD[:12] in row["why"] for row in (verdicts[lint], verdicts[pmc.NODE_LANE]))
 
 
 @pytest.mark.parametrize("launcher", ["scripts/run_tests.py", "scripts/safe_test.py"])

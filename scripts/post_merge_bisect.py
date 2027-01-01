@@ -45,14 +45,22 @@ def grep_names(tree: str, output: str) -> list[str] | None:
 def bisect(chain: list[str], ids, probe, *, max_probes: int = MAX_PROBES, checkpoint=lambda rows: None) -> list[dict]:
     """The first commit of `chain` at which each id fails; chain[0] is the base, chain[-1] the head.
 
-    Every id fails at the head. The base is probed first: an id failing there is pre-existing.
+    Every id fails at the head in the retry that handed it here, which ran all the failed tests
+    together; a probe runs only the ids still in question, so an id need not fail there on its own.
+    The base is probed first: an id failing there is pre-existing.
     The others share bisection intervals, and a probe at a midpoint runs every unresolved id whose
     interval contains it, so ids broken by one merge cost one bisection. `probe(sha, ids)` answers
     {id: "fail" | "pass" | "error"}, or {id: ("error", why)} where the probe knows why that id could
     not be answered there. Past `max_probes` probes the rest stays unattributed. `checkpoint(rows)` receives
     what is known before each further probe: a step cut there leaves it.
+
+    An id is named a culprit only where a probe saw it fail. An id that passed every probe was never
+    seen failing at its candidate merge — the narrowing ends there without probing it — so that merge
+    is probed with the id on its own before any name: a failure there names it, a pass there leaves
+    it unattributed (#6859).
     """
     ids, verdicts, pending, used = sorted(set(ids)), {}, {}, 0
+    failed = set()  # the ids a probe ever saw fail: an interval's bad end is where the id last failed there
 
     def rows(why=""):
         """Each id's verdict, or the commits its first failure is narrowed to and `why` no further."""
@@ -77,9 +85,36 @@ def bisect(chain: list[str], ids, probe, *, max_probes: int = MAX_PROBES, checkp
                                           + (f": {why}" if why else "")}
     while pending:
         for nodeid, (good, bad) in list(pending.items()):
-            if bad - good == 1:
+            if bad - good == 1 and nodeid in failed:
                 verdicts[nodeid] = {"verdict": "culprit", "culprit": chain[bad], "last_good": chain[good]}
                 del pending[nodeid]
+        suspects = {}
+        for nodeid, (good, bad) in pending.items():
+            if bad - good == 1:
+                suspects.setdefault(bad, []).append(nodeid)
+        if suspects:
+            if used >= max_probes:
+                break  # no probe left to confirm the candidate merge: those ids stay unattributed
+            checkpoint(rows("the attribution did not finish"))
+            for bad, nodeids in sorted(suspects.items()):
+                if used >= max_probes:
+                    break  # no probe left for the remaining suspect merges: rows() leaves them unattributed
+                used += 1
+                answers = probe(chain[bad], nodeids)
+                for nodeid in nodeids:
+                    answer, why = _answer(answers.get(nodeid, "error"))
+                    if answer == "fail":
+                        verdicts[nodeid] = {"verdict": "culprit", "culprit": chain[bad],
+                                            "last_good": chain[pending[nodeid][0]]}
+                    elif answer == "pass":
+                        verdicts[nodeid] = {"verdict": "unattributed",
+                                            "why": f"it passed every probe, including the one at {chain[bad][:12]}"}
+                    else:
+                        verdicts[nodeid] = {"verdict": "unattributed",
+                                            "why": f"the probe at {chain[bad][:12]} could not answer {nodeid}"
+                                                  + (f": {why}" if why else "")}
+                    del pending[nodeid]
+            continue
         if not pending or used >= max_probes:
             break
         checkpoint(rows("the attribution did not finish"))
@@ -92,6 +127,8 @@ def bisect(chain: list[str], ids, probe, *, max_probes: int = MAX_PROBES, checkp
             low, high = pending[nodeid]
             answer, why = _answer(answers.get(nodeid, "error"))
             if answer in ("fail", "pass"):
+                if answer == "fail":
+                    failed.add(nodeid)
                 pending[nodeid] = (low, middle) if answer == "fail" else (middle, high)
             else:
                 verdicts[nodeid] = {"verdict": "unattributed",
