@@ -70,7 +70,7 @@ def _opened(ctx: Any, address: str, accounts: Mapping[str, Any], cache=None, *,
     from ouroboros.dialogue_provenance import row_provenance
     from ouroboros.held_notes import tool_restriction
     from ouroboros.owner_relay import owner_text, quotable_owner_row
-    from ouroboros.place_arrivals import RevisionReadBound, message_now
+    from ouroboros.place_arrivals import AddressIndexesPending, RevisionReadBound, message_now
     from ouroboros.place_message_recent import since_it_was_sent
     from ouroboros.places import forwarded_row
     from ouroboros.presence_message_facts import posted_via_app, sent_by_program
@@ -100,6 +100,9 @@ def _opened(ctx: Any, address: str, accounts: Mapping[str, Any], cache=None, *,
         own, first, last = _by_them(root, [(row, names), (original or now, names), (now, names)], accounts, posts) if told else (True, True, True)
     except RevisionReadBound:
         return None, False, "the linked revisions exceed the addressed read bound; the standing words are unverified"
+    except AddressIndexesPending:
+        return None, False, ("this message's standing words are unverified: its chat could not tell them and this store "
+                             "has not built its index of messages yet; try again later")
     except (StoreError, OSError) as exc:
         return None, False, f"that room's history cannot be read now ({type(exc).__name__}); try again"
     if not (own and first):

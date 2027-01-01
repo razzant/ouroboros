@@ -524,3 +524,40 @@ def test_other_words_at_my_replacements_edit_time_leave_the_revision_unattribute
     assert "authorship unverified" in view["author"]
     later = w.say("Send it without prices.", ident=501, room=GROUP, **_at(22))
     assert w.shown(later) == ["Send it without prices."]
+
+
+def test_the_first_citation_of_a_large_store_holds_no_write_lock_across_the_build(tmp_path, monkeypatch):
+    """#6221: a large store's first citation answers from its chat read, and a message its chat cannot answer for is
+    refused "not ready": CREATE INDEX's whole-table read belongs to maintenance, so no chat row waits behind it while
+    the citation runs. The citation opens no write transaction at all; on a store that builds inside its citation the
+    first read would hold the lock across the build."""
+    w = _world("telegram", tmp_path)
+    address = w.say(WORDS)
+    # another conversation, so it stays out of the shown row's later words; the chat cannot place my receipts for it
+    silent = w.say("An older word without a clock.", ident="78", room="-621", sent_at=None)
+    place_arrivals._dialogue_indexes(tmp_path)  # the room readers' indexes: what every store already has
+    monkeypatch.setattr(place_arrivals, "SMALL_STORE_BYTES", 0, raising=False)  # every store counts as large
+    opened = []
+    real_transaction = dialogue_store.transaction
+
+    def transaction(root, *, write, **kwargs):
+        if write:
+            opened.append(root)
+        return real_transaction(root, write=write, **kwargs)
+
+    monkeypatch.setattr(dialogue_store, "transaction", transaction)
+    assert w.shown(address) == [WORDS]  # Safety's own reading of the row the work showed it
+    assert opened == [], "the citation opened a write transaction: an index build held the store's write lock"
+    basis, why = cited_owner_basis(w.work, silent)
+    assert basis is None and "index of messages" in why  # refused "not ready", never built under the lock
+    assert opened == []
+    with dialogue_store.transaction(tmp_path, write=False) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN "
+                            "('dialogue_place_message','dialogue_place_previous')").fetchone()[0] == 0
+    # The maintenance build answers the rest: from there the indexed read takes over, as before.
+    place_arrivals.build_address_indexes(tmp_path)
+    with dialogue_store.transaction(tmp_path, write=False) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN "
+                            "('dialogue_place_message','dialogue_place_previous')").fetchone()[0] == 2
+    opened.clear()
+    assert w.shown(address) == [WORDS]
