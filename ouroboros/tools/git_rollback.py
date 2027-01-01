@@ -35,34 +35,36 @@ def _git(repo_dir: pathlib.Path, *args: str) -> Tuple[int, str]:
 
 def _engine_impact(repo_dir: pathlib.Path, resolved: str) -> str:
     """What the target does to this computer's own engine (``update_impact.engine_impact``, the lines Restore's
-    dialog says); "" when nothing changes for it or it cannot be read."""
+    dialog says); "" when nothing changes for it, one line when the check itself failed (defect 10 of #6668:
+    a failed check is said, never the empty text that reads as "nothing changes")."""
     try:
         from ouroboros.update_impact import engine_impact
 
         return "".join(f"  {line}\n" for line in engine_impact(repo_dir, resolved)["lines"])
     except Exception:
-        return ""
+        return "  The effect on this computer's engine could not be checked.\n"
 
 
 def _records_impact(repo_dir: pathlib.Path, resolved: str) -> str:
-    """The saved calls the target cannot read (``update_impact.records_impact``); "" when it reads them all."""
+    """The saved calls the target cannot read (``update_impact.records_impact``); "" when it reads them all,
+    one line when the check itself failed (defect 10 of #6668)."""
     try:
         from ouroboros.update_impact import records_impact
 
         return "".join(f"  {line}\n" for line in records_impact(repo_dir, resolved)["lines"])
     except Exception:
-        return ""
+        return "  Whether the saved model calls can be read could not be checked.\n"
 
 
 def _remote_impact(repo_dir: pathlib.Path, resolved: str) -> str:
     """The same report every code-changing door says in Main (``remote_engines.downgrade_report``), when the target
-    does not know connected computers; "" otherwise or when it cannot be read."""
+    does not know connected computers; "" otherwise, one line when the check itself failed (defect 10 of #6668)."""
     try:
         from ouroboros.remote_engines import downgrade_report, target_kinds
 
         return "".join(f"  {line}\n" for line in downgrade_report(target_kinds(repo_dir, resolved))["lines"])
     except Exception:
-        return ""
+        return "  The effect on connected computers could not be checked.\n"
 
 
 def _rollback_to_target(ctx: ToolContext, target: str, confirm: bool = False) -> str:
