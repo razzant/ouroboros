@@ -29,6 +29,7 @@ import os
 import pathlib
 import re
 import subprocess
+import sys
 import threading
 import time
 from typing import Any, Dict, Iterable, List, Optional
@@ -375,15 +376,185 @@ def _provision(serving: pathlib.Path, owner: str, data_dir: Optional[Any]) -> Di
     return row
 
 
+# --------------------------------------------------------------------------- #
+# A leftover worktree index lock (#6771)
+# --------------------------------------------------------------------------- #
+def _index_lock_of(checkout: Any) -> Optional[pathlib.Path]:
+    """The checkout's own ``index.lock`` if one is there, else ``None``.
+
+    A linked worktree's index lives in its OWN Git dir — the ``gitdir:`` its ``.git``
+    gitfile names — never in the common dir; that is where an interrupted checkout's
+    leftover lock sits. An unreadable gitfile names no lock: the populate proceeds as
+    before and Git answers for itself."""
+    try:
+        gitdir = worktree_removal.worktree_gitdir(pathlib.Path(str(checkout)))
+    except (OSError, ValueError):
+        return None
+    lock = gitdir / "index.lock"
+    return lock if lock.is_file() else None
+
+
+def _proc_fd_verdict(lock: pathlib.Path) -> str:
+    """Linux: the kernel's own answer — every process's open descriptors, read from
+    ``/proc``, matched against the lock's path. A process whose descriptor table cannot
+    be read leaves the verdict ``unknown``: an unreadable neighbour may hold it."""
+    target = str(lock)
+    try:
+        canonical = os.path.realpath(target)
+    except OSError:
+        return "unknown"
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return "unknown"
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        fd_dir = f"/proc/{entry}/fd"
+        try:
+            descriptors = os.listdir(fd_dir)
+        except OSError:
+            return "unknown"
+        for descriptor in descriptors:
+            try:
+                linked = os.readlink(f"{fd_dir}/{descriptor}")
+            except FileNotFoundError:
+                continue  # closed mid-scan
+            except OSError:
+                return "unknown"
+            if linked == target or linked == canonical:
+                return "held"
+    return "stale"
+
+
+def _lsof_verdict(lock: pathlib.Path) -> str:
+    """Elsewhere (macOS, the BSDs): ``lsof``'s open-file table is the holder list.
+    Without ``lsof`` the lock stays: unproven, so kept."""
+    try:
+        probe = subprocess.run(["lsof", "-t", "--", str(lock)], capture_output=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    if probe.returncode == 0:
+        return "held"
+    if probe.returncode == 1:
+        return "stale"  # lsof found nothing
+    return "unknown"
+
+
+def _windows_writer_verdict(lock: pathlib.Path, checkout: Any) -> str:
+    """Windows: Git for Windows leaves no open handle that blocks a write or a delete, so
+    the file itself cannot show a live writer; liveness is read from the process table
+    instead. A ``git`` whose cwd is inside the checkout, or whose command line names the
+    checkout or its Git dir, may still be using the index. Another account's unreadable
+    process cannot write this user's lock and is skipped; psutil missing or a failed
+    enumeration reads as ``unknown`` — never as stale."""
+    try:
+        import psutil
+    except ImportError:
+        return "unknown"
+    checkout_s = os.path.normcase(str(checkout))
+    try:
+        gitdir = worktree_removal.worktree_gitdir(pathlib.Path(str(checkout)))
+    except (OSError, ValueError):
+        gitdir = None
+    gitdir_s = os.path.normcase(str(gitdir)) if gitdir is not None else ""
+    try:
+        processes = psutil.process_iter(["pid", "name"])
+    except Exception:
+        return "unknown"
+    for proc in processes:
+        try:
+            name = (proc.info.get("name") or "").lower()
+        except Exception:
+            continue
+        if not name.startswith("git"):
+            continue
+        try:
+            cwd = os.path.normcase(proc.cwd() or "")
+        except psutil.NoSuchProcess:
+            continue
+        except (psutil.AccessDenied, OSError):
+            cwd = ""  # another account's process: it cannot write this lock; the cmdline still reads
+        try:
+            argv = [os.path.normcase(part) for part in (proc.cmdline() or [])]
+        except psutil.NoSuchProcess:
+            continue
+        except (psutil.AccessDenied, OSError):
+            argv = []
+        near = bool(cwd) and (cwd == checkout_s or cwd.startswith(checkout_s + os.sep))
+        if not near and any(checkout_s in part or (gitdir_s and gitdir_s in part) for part in argv):
+            near = True
+        if near:
+            return "held"
+    return "stale"
+
+
+def _index_lock_verdict(lock: pathlib.Path, checkout: Any) -> str:
+    """Whether a process may still be using ``lock``: ``absent``, ``stale``, ``held`` or
+    ``unknown``. Only ``stale`` — a positive proof that nothing can hold it — reclaims
+    the lock; its age and its emptiness prove nothing either way (#6771)."""
+    try:
+        lock.stat()
+    except FileNotFoundError:
+        return "absent"
+    except OSError:
+        return "unknown"
+    if sys.platform == "win32":
+        return _windows_writer_verdict(lock, checkout)
+    if sys.platform.startswith("linux"):
+        return _proc_fd_verdict(lock)
+    return _lsof_verdict(lock)
+
+
+def _reclaim_leftover_index_lock(row: Dict[str, Any], data_dir: Optional[Any]) -> None:
+    """Reclaim an interrupted checkout's leftover ``index.lock`` — and only that one (#6771).
+
+    The lock belongs to whichever process holds it, never to its age: an old empty file
+    proves as little as a fresh one. Only a positive proof that no process can still be
+    using it (``_index_lock_verdict``) reclaims it, and the re-populate that follows then
+    loses nothing: the row is not ``ready``, so no author ever saw this checkout, its
+    branch and record keep whatever they hold, and ``reset --hard`` rebuilds the index.
+    A lock that may still be in use — or one this platform cannot prove unheld — is KEPT
+    and the prepare refused, never removed from under a live writer."""
+    lock = _index_lock_of(row.get("path"))
+    if lock is None:
+        return
+    verdict = _index_lock_verdict(lock, row.get("path"))
+    if verdict != "stale":
+        reason = ("a live process may still be using it" if verdict == "held"
+                  else "this platform cannot prove that no process holds it")
+        raise CandidateRefused(
+            "CANDIDATE_INDEX_LOCKED",
+            f"candidate {row.get('candidate_id')}'s worktree still holds an index lock at {lock}: {reason}. "
+            "It was kept and nothing was changed; retry prepare_self_change once that writer has finished.")
+    try:
+        lock.unlink()
+    except FileNotFoundError:
+        return  # its writer finished between the proof and the reclaim
+    except OSError as exc:
+        raise CandidateRefused(
+            "CANDIDATE_INDEX_LOCKED",
+            f"candidate {row.get('candidate_id')}'s index lock at {lock} could not be reclaimed "
+            f"({type(exc).__name__}); it was kept and nothing was changed.")
+    log.info("reclaimed candidate %s's stale worktree index lock at %s", row.get("candidate_id"), lock)
+    _event(data_dir, "body_candidate_index_lock_reclaimed",
+           candidate_id=row.get("candidate_id"), path=str(row.get("path")), lock=str(lock))
+
+
 def _populate(row: Dict[str, Any], data_dir: Optional[Any] = None) -> Dict[str, Any]:
     """Check the files out (outside the lock: tree-proportional; no post-checkout hook), then mark ``ready``.
 
     A row that is not ``ready`` was never handed to an author — a crash between
     the admin dir and the checkout leaves an EMPTY index, where a commit would
     delete the whole body — so populating it again loses nothing.
+
+    An interrupted checkout can leave its ``index.lock`` behind (#6771): a stale one is
+    reclaimed before the checkout runs, while a lock a process may still hold refuses
+    this populate and is kept.
     """
     if row.get("ready"):
         return row
+    _reclaim_leftover_index_lock(row, data_dir)
     ready_copy.start_from_ready(row["path"])
     _git(row["path"], "reset", "--hard", "--quiet", "--no-recurse-submodules")
     return _update_row(row, lambda entry: entry.__setitem__("ready", True), data_dir)

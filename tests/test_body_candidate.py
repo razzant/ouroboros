@@ -13,6 +13,7 @@ import pathlib
 import shutil
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -45,6 +46,15 @@ def _terminal(data, task_id, status="completed"):
     from ouroboros.task_results import write_task_result
 
     write_task_result(data, task_id, status, result="done")
+
+
+def _worktree_gitdir(candidate: pathlib.Path) -> pathlib.Path:
+    """The candidate checkout's OWN Git dir, as its ``.git`` gitfile names it: the
+    worktree index — and any leftover ``index.lock`` — lives there, not in the common dir."""
+    pointer = (candidate / ".git").read_text(encoding="utf-8").strip()
+    assert pointer.startswith("gitdir:"), pointer
+    gitdir = pathlib.Path(pointer.removeprefix("gitdir:").strip())
+    return gitdir if gitdir.is_absolute() else (candidate / gitdir).resolve()
 
 
 # --------------------------------------------------------------------------- #
@@ -530,6 +540,84 @@ def test_candidate_interrupted_before_its_checkout_is_populated_before_anyone_au
 
     assert (pathlib.Path(bound["path"]) / "server.py").exists()
     assert git(bound["path"], "status", "--porcelain") == "" and body_candidate.find("root-crash")["ready"] is True
+
+
+def test_interrupted_checkout_with_a_stale_worktree_index_lock_is_reclaimed_on_retry(body, monkeypatch):
+    """#6771: an interrupted first checkout can leave an EMPTY ``index.lock`` in the
+    worktree's own Git dir; the next prepare reused the candidate and met the same lock
+    forever. No process is near the worktree, so the lock is provably unheld: reclaim
+    it, re-populate, and the row, the branch and the serving tree keep what they had."""
+    serving, data = body
+    real_populate = body_candidate._populate
+    monkeypatch.setattr(body_candidate, "_populate", lambda row, data_dir=None: (_ for _ in ()).throw(KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):
+        body_candidate.prepare(make_ctx(serving, data, "root-stale-lock"))  # died mid-checkout
+    monkeypatch.setattr(body_candidate, "_populate", real_populate)
+    row = body_candidate.find("root-stale-lock")
+    assert row and not row.get("ready")
+    candidate = pathlib.Path(row["path"])
+    lock = _worktree_gitdir(candidate) / "index.lock"
+    lock.write_bytes(b"")  # left by the interrupted checkout; its writer is gone
+    old = time.time() - 7200
+    os.utime(lock, (old, old))  # old, yet age alone proves nothing either way
+
+    bound = body_candidate.prepare(make_ctx(serving, data, "root-stale-lock"))
+
+    assert bound["state"] == "resumed" and bound["candidate_id"] == row["candidate_id"]
+    assert bound["branch"] == row["branch"] and git(serving, "rev-parse", "--verify", row["branch"])
+    assert not lock.exists(), "the provably unheld lock should have been reclaimed"
+    assert (candidate / "server.py").exists() and git(candidate, "status", "--porcelain") == ""
+    assert body_candidate.find("root-stale-lock")["ready"] is True
+    assert git(serving, "status", "--porcelain") == ""
+    assert "body_candidate_index_lock_reclaimed" in (data / "logs" / "events.jsonl").read_text(encoding="utf-8")
+
+
+def test_a_worktree_index_lock_a_live_writer_still_holds_is_kept(body, monkeypatch):
+    """#6771's second case: Git is STILL using the worktree's index. A real
+    ``git update-index`` holds the lock while it waits, so prepare must keep that lock
+    and refuse — never remove it from under the writer. Once the writer has finished,
+    the same prepare succeeds."""
+    serving, data = body
+    real_populate = body_candidate._populate
+    monkeypatch.setattr(body_candidate, "_populate", lambda row, data_dir=None: (_ for _ in ()).throw(KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):
+        body_candidate.prepare(make_ctx(serving, data, "root-live-lock"))
+    monkeypatch.setattr(body_candidate, "_populate", real_populate)
+    row = body_candidate.find("root-live-lock")
+    candidate = pathlib.Path(row["path"])
+    lock = _worktree_gitdir(candidate) / "index.lock"
+
+    blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=str(serving),
+                          input=b"live writer payload\n", capture_output=True,
+                          check=True).stdout.decode().strip()
+    writer = subprocess.Popen(["git", "update-index", "--index-info"], cwd=str(candidate),
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        writer.stdin.write(f"100644 {blob}\tlive.txt\n".encode())
+        writer.stdin.flush()
+        deadline = time.monotonic() + 10
+        while not lock.exists() and writer.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert lock.exists() and writer.poll() is None, "the fixture writer never took the index lock"
+
+        with pytest.raises(body_candidate.CandidateRefused) as refused:
+            body_candidate.prepare(make_ctx(serving, data, "root-live-lock"))
+        assert refused.value.code == "CANDIDATE_INDEX_LOCKED"
+        assert lock.exists(), "the live lock was removed"
+        assert not body_candidate.find("root-live-lock").get("ready")
+        assert not (candidate / "server.py").exists()
+    finally:
+        if writer.poll() is None:
+            writer.stdin.close()
+        writer.communicate(timeout=30)
+    deadline = time.monotonic() + 10
+    while lock.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)  # the writer renames its lock into the index as it commits
+
+    bound = body_candidate.prepare(make_ctx(serving, data, "root-live-lock"))
+    assert bound["state"] == "resumed" and (candidate / "server.py").exists()
+    assert body_candidate.find("root-live-lock")["ready"] is True
+    assert git(candidate, "status", "--porcelain") == ""
 
 
 def test_parallel_first_writes_prepare_exactly_one_candidate(body):
