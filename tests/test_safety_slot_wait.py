@@ -461,3 +461,72 @@ def test_stop_or_unknown_after_a_slot_move_cannot_become_a_new_check(waiting_saf
         assert unknown.physical_attempt_capture.state == "unresolved"
     assert [row["model"] for row in h.calls] == [OLD, FALLBACK, OLD] + ([] if stop else [LOCAL])
     assert h.rows[-1]["resolution"] == ("finalize_requested" if stop else "route_moved")
+
+
+BACKUP_SUB, MOVED_SUB = "claudexor::codex=backup", "claudexor::codex=moved"
+
+
+def test_safety_fallback_repair_quota_on_a_moved_slot_stays_scoped_to_the_walk(waiting_safety, monkeypatch):
+    """#6948: a Safety fallback JSON-repair retry that hits quota while OUROBOROS_MODEL_FALLBACKS moved must not
+    let a bare ROUTE_MOVED_WAKE escape the check. The wait-entry interrupt carries helper_rebind, the waitable
+    wrapper rebinds the repair onto the moved slot, and the parent tool call is never aborted."""
+    h = waiting_safety
+    saved_settings(monkeypatch, None, OUROBOROS_MODEL_FALLBACKS=BACKUP_SUB)
+
+    def send(model, wire):
+        number = len(h.calls)
+        if model == OLD:
+            return QUOTA  # the primary's quota walks the chain down to the fallback
+        if model == BACKUP_SUB:
+            if number == 2:
+                saved_settings(monkeypatch, None, OUROBOROS_MODEL_FALLBACKS=MOVED_SUB)  # the slot moves between
+                return "not a verdict"  # the walk's selection and the repair retry's wait entry
+            return QUOTA  # the repair retry hits quota at the moved slot's wait entry
+        assert model == MOVED_SUB
+        return SAFE  # the rebinding repair answers on the moved slot
+
+    h.send = send
+    assert h.check()[0]  # the check answers: no ModelWaitInterrupted escapes into the parent call
+    assert [row["model"] for row in h.calls] == [OLD, BACKUP_SUB, BACKUP_SUB, MOVED_SUB]
+    assert safety.REPAIR_INSTRUCTION in h.calls[-1]["wire"]["messages"][1]["content"]
+    assert h.rows == []  # the interrupt stayed at wait entry: no card was published, nothing woke the round
+
+
+def test_safety_fallback_repair_quota_wait_survives_an_account_edit_and_a_later_slot_move(waiting_safety, monkeypatch):
+    """The positive path beside #6948: an account-only edit on the same fallback model passes wait entry while
+    ignored_slot is empty, and the published card stays scoped — the helper's watch state carries no fallback
+    entry, so a later OUROBOROS_MODEL_FALLBACKS move cannot wake it — until the owner's Retry keeps the call on
+    its own route and the repair answers."""
+    h = waiting_safety
+    saved_settings(monkeypatch, None, OUROBOROS_MODEL_FALLBACKS=BACKUP_SUB)
+
+    def send(model, wire):
+        number = len(h.calls)
+        if model == OLD:
+            return QUOTA
+        if model == BACKUP_SUB:
+            if number == 2:
+                saved_settings(monkeypatch, None,
+                               OUROBOROS_MODEL_ACCOUNTS={"light": "old-profile", "fallback": ["fallback-profile"]})
+                from ouroboros.model_slots import kept_route_binding
+                assert kept_route_binding(BACKUP_SUB, False, "fallback:0")[2] == "fallback-profile"
+                return "not a verdict"
+            if number == 3:
+                return QUOTA  # the repair retry waits: its wait entry passes the account-only edit
+            return SAFE
+        pytest.fail(f"unexpected route {model}")
+
+    def on_wait(row):
+        # After publication the helper's watch state holds no fallback entry: a move cannot wake this wait.
+        state = route_choice.wait_watch_entry(h.waiter, "fallback:0", BACKUP_SUB, False)
+        assert state["fallback_entry"] is None
+        saved_settings(monkeypatch, None, OUROBOROS_MODEL_FALLBACKS=MOVED_SUB)
+        assert route_choice.wait_watch_change(h.waiter, state) == ("", None)
+        saved_settings(monkeypatch, None, OUROBOROS_MODEL_FALLBACKS=BACKUP_SUB)  # the owner retries the same route
+        h.choose(row, "retry", "retry-after-account-edit")
+
+    h.on_wait, h.send = on_wait, send
+    assert h.check()[0]
+    assert [row["model"] for row in h.calls] == [OLD, BACKUP_SUB, BACKUP_SUB, BACKUP_SUB]
+    assert [(row["state"], row.get("resolution")) for row in h.rows] == [("waiting", None), ("resolved", "retry_requested")]
+    assert safety.REPAIR_INSTRUCTION in h.calls[-1]["wire"]["messages"][1]["content"]
