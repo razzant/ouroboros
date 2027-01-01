@@ -825,6 +825,22 @@ def test_a_works_life_writes_its_start_only_at_its_entries(name, main_call, monk
                                        f"({second['common']} of {second['elements']} elements) from the first work's start")
 
 
+def test_a_page_read_into_an_almost_full_window_is_not_emptied_before_the_narrowing_frees_the_room(
+        main_call, monkeypatch, tmp_path):
+    """#6596: a long work reads a file while its window is almost full. Whatever this batch shows, the caller's next
+    send has no room and is refused, and the pre-send narrowing runs and frees the room. So the read is not cut to
+    the window that stands now — cutting it would only lose its text — it keeps its text and the receipt names the
+    recovery that follows."""
+    life = dataclasses.replace(WORK_LIVES["a_total_refused_as_a_size_with_no_number"][0],
+                               reads=(60_000, 62_000, 110_000, 97_500, 60_000))
+    record = run_life(life, main_call, monkeypatch, tmp_path, chaptered_map=_chaptered_map)
+    tool_msgs = [m for m in record["world"].ctx.messages if m.get("role") == "tool"]
+    assert tool_msgs, "the work read nothing"
+    last = str(tool_msgs[-1].get("content") or "")
+    assert "RESULT_VIEW_JSON=" not in last, "the read into the almost-full window was cut away"
+    assert len(last) > 10_000, "the read into the almost-full window was emptied"
+
+
 @pytest.mark.parametrize("rule", [MARKED_LOOKBACK, WHOLE_REQUESTS])
 def test_consecutive_full_folds_and_a_restore_read_what_their_cache_rule_holds(rule, main_call, monkeypatch, tmp_path):
     """Test 2 of the C07 consilium, under each named cache rule, the clock row production sends read like any row: a
