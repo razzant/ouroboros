@@ -864,6 +864,10 @@ def _authored_view(
         exposed = {(ref.get("unit_id"), ref.get("raw_sha256")): ref.get("replay_field") for ref in exposed_units}
         removed = [u for u in removed if (u.unit_id, u.raw_sha256) in exposed]
         replay_fields = {u.unit_id: field for u in removed if (field := exposed[u.unit_id, u.raw_sha256])} or None
+    if removed and not request.working_note.strip():
+        # #6668: a fold that takes work replaces it with the mind's own account, so a blank note is refused as
+        # ``authored_note_required`` like a missing one: finished work never becomes a label that says nothing.
+        return messages, _receipt("authored_note_required", before_sha=before_sha, **facts)
     if (named | set(request.required_exposed_unit_ids)) - {u.unit_id for u in removed}:
         return messages, _receipt("selection_not_exposed", before_sha=before_sha,
                                   retained_unit_ids=tuple(u.unit_id for u in units), **facts)
@@ -978,7 +982,8 @@ def compact_tool_history_llm(
     atomic publication.
 
     ``request.working_note`` is the mind's own account of what it folds. No helper writes it:
-    a request without one is refused as ``authored_note_required`` and nothing changes. The
+    a request without one, or with a blank one while the fold removes work, is refused as
+    ``authored_note_required`` and nothing changes. The
     observed snapshot/selection binds the view, the non-generating ``fit_candidate(messages,
     tools)`` must accept the complete candidate, and missing fit evidence leaves current
     messages intact. Supply observed schemas to prove a whole-view no-op when selecting
