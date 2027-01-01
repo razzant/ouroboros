@@ -380,6 +380,43 @@ def test_a_started_or_handed_over_project_main_shows_as_its_portal_is_never_main
     assert main_window(room)["latest_message"] == {"history_id": room.row_id(final), "out_of_order": False}
 
 
+def refusal_in_main(room, about: str, minute: int) -> None:
+    """A model refusal the host queues for Main, as ``llm_substitution._enqueue_owner_route_notice`` writes it:
+    a Main System row naming the work that waits on it (``about``), or none."""
+    deliver_main(room, f"the model refused its request ({minute})", minute, task_id="", role="system",
+                 system_type="model_capability_notice", delivery_id=f"api-connection:test-{minute}",
+                 progress_meta={"about_work_task_id": about} if about else {})
+
+
+def test_a_refusal_a_main_work_waits_on_is_said_in_its_card_and_never_makes_main_unread(room):
+    """DESIGN "Unread": where a row is shown decides. A refusal a Main work waits on is said whole by that work's
+    card — the page folds the line into it (web/modules/chat_row_placement.js) — so it never makes Main unread.
+    The same line for a Project work, whose card stands in its room and not in Main, stays Main's System line and
+    counts, as does a refusal that names no work. Every row is stored and shown either way: only the count yields."""
+    from ouroboros.gateway.ui_preferences import main_room_revision
+    from ouroboros.projects_registry import bind_task_to_project
+    from ouroboros.task_results import STATUS_RUNNING, write_task_result
+
+    write_task_result(room.root, "main-work", STATUS_RUNNING, chat_id=1)  # a work Main holds: its card is here
+    bind_task_to_project(room.root, "racer-work", "racer", origin={"absent": "system"})  # its card is in its room
+    deliver_main(room, "main reply", 10)
+    counted = main_room_revision(room.root)
+
+    refusal_in_main(room, "main-work", 11)
+    assert main_room_revision(room.root) == counted, "shown in the card: Main is not made unread by it"
+
+    refusal_in_main(room, "racer-work", 12)
+    assert main_room_revision(room.root) == counted + 1, "its card is in another room: the System line counts"
+
+    refusal_in_main(room, "", 13)
+    assert main_room_revision(room.root) == counted + 2, "a refusal that names no work is Main's System line"
+
+    main = json.loads(asyncio.run(history.make_chat_history_endpoint(room.root)(SimpleNamespace(query_params={}))).body)
+    notices = [row for row in main["messages"] if row.get("system_type") == "model_capability_notice"]
+    assert [row.get("about_work_task_id") for row in notices] == ["main-work", "racer-work", None], \
+        "the row is stored and shown whatever the count"
+
+
 def test_the_bounded_search_passes_a_portal_row_on_to_mains_own_reply(room, narrow_recent):
     deliver_main(room, "main reply", 5)
     project_row(room, "project_started", 6)

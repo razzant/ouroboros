@@ -20,7 +20,7 @@ from uuid import uuid4
 from ouroboros.artifacts import store_chat_media_bytes
 from ouroboros.card_store import is_card_press
 from ouroboros.config import SUPERVISOR_BRIDGE_STOP_CHECK_SEC
-from ouroboros.contracts.chat_id_policy import is_a2a_chat_id
+from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID, is_a2a_chat_id
 from ouroboros.event_bus import CHAT_DOCUMENT, CHAT_LINKS, CHAT_OUTBOUND, CHAT_PHOTO, CHAT_QUIZ, CHAT_QUIZ_STATE, CHAT_TYPING, CHAT_VIDEO, publish_event
 from ouroboros import dialogue_retry, dialogue_store as dialogue_store
 from ouroboros.dialogue_provenance import declared_author
@@ -1367,6 +1367,20 @@ def terminal_project_room(root, row, facts=None) -> tuple[int, dict]:
         raise StoreError(f"the Project room of task {task} is unavailable") from exc
 
 
+def _wait_card_in_room(room: int, about: str) -> bool:
+    """Whether the work a model refusal names (``about_work_task_id``) has its card in ``room``: there the page says
+    the refusal inside that work's card (web/modules/chat_row_placement.js ``placedCardRow``), so the notice is a
+    line of the card and never a message that makes the room unread (DESIGN "Unread"). The room is the sender's own
+    rule — the nearest binding, then parents, then the root — and an unbound task's card is Main's. An unreadable
+    read proves nothing: the line counts, as every reader shows it wherever it stands."""
+    try:
+        with acquisition_budget(ACQUISITION_SLICE_SEC):
+            bound = RoomResolver(DATA_DIR, current=True)(about)
+    except Exception:
+        return False
+    return (bound or WEB_UI_CHAT_ID) == room
+
+
 def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
                      fmt: str = "",
                      is_progress: bool = False, task_id: str = "",
@@ -1517,7 +1531,13 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
             # card and no message: it never makes Main unread (DESIGN "Unread": where a row is shown decides).
             portal = chat_id == 1 and system_type in ("project_started", "project_handoff") and bool(
                 task_id and meta.get("project_id"))
-            feed = (_text.strip() not in ("", "\u200b") and not portal
+            # A refusal a work waits on names that work (``about_work_task_id``); where this room holds its card the
+            # page says the refusal inside the card, so the line is card content and never makes the room unread.
+            # Elsewhere — a Project work's portal in Main shows no lines — it stays the System line it is.
+            about = str(meta.get("about_work_task_id") or "").strip()
+            refusal = (system_type == "model_capability_notice" and bool(about)
+                       and _wait_card_in_room(chat_id, about))
+            feed = (_text.strip() not in ("", "\u200b") and not portal and not refusal
                     and not is_conversation_card_content(meta, system_type))  # a Stop's receipt counts
 
             from ouroboros.room_appearances import frame_project, frame_rooms
