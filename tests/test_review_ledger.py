@@ -942,6 +942,28 @@ def test_free_refusal_before_dispatch_is_a_not_dispatched_record(candidate, monk
     assert _attempt_rows(ctx)[-1].status == "reviewed"  # the replay returned to the author, nothing refused
 
 
+def test_a_failed_ledger_write_says_the_record_update_is_not_confirmed(candidate, monkeypatch):  # noqa: F811
+    """#6668 defect 9: the ledger cannot be written while the answers can — the finished review's answer
+    must say the update of the record is not confirmed, so no stale record stands beside it as this call's."""
+    ctx = candidate
+    _advisory_push_setup(ctx, monkeypatch)
+
+    def reviewer(_ctx, message, **kw):
+        ctx._last_triad_raw_results = _panel()
+        ctx._last_review_structured = _structured(_panel())
+        return None, _responded(), "", []
+
+    _wire(ctx, monkeypatch, reviewer)
+
+    def broken_write(*_args, **_kwargs):
+        raise OSError("the ledger folder is read-only")
+
+    monkeypatch.setattr(rl, "write_record", broken_write)
+    result = _commit_reviewed(ctx, "Fix amount", skip_advisory_review=True)
+    assert "TOOL_ARG_ERROR" not in result, result  # the ledger failure never changes the gate's decision
+    assert "the update of the record is not confirmed" in result, result  # the answer says so, never only the log
+
+
 def test_w2_the_real_cycle_on_an_unmarked_catalog_reviews_on_the_main_seat_alone(candidate, monkeypatch):  # noqa: F811
     """V17, owner decision B: one real ``_run_reviewed_stage_cycle``
     over a catalog with no row marked Reviewer — only the paid fan-out is answered here and the
