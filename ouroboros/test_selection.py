@@ -36,7 +36,8 @@ FLOOR_TESTS = {
 SELECTION_RULE = ("floor + changed tests + direct importers of changed code, tests and test helpers "
                   "+ the interface's static witnesses when web/ changes + the book witnesses when a runtime book "
                   "changes + the voice census when a runtime Python source changes + the reason-code guard when one "
-                  "under ouroboros/ changes + authored widening; "
+                  "under ouroboros/ changes + the tool witnesses when a tool source under ouroboros/tools/ changes "
+                  "+ authored widening; "
                   "Node: its floor, or every web test when the lane's inputs change")
 NOT_CHOSEN = "the selection can miss tests that import a changed file indirectly or read it as text"
 OFFICIAL_RULE = "changed = what this installation has apart from the official version, no file asking for the whole suite; "
@@ -82,6 +83,20 @@ def reason_code_input(path: str) -> bool:
     """A changed Python source the reason-code guard reads."""
     posix = PurePosixPath(path)
     return posix.suffix == ".py" and posix.parts[:1] == ("ouroboros",)
+
+
+# The connections map and the live opening read the tools' description text and schemas through the registry and
+# the schemas a call declares from its start: data no import of theirs names (#6036). A changed description chose
+# neither: the map's record stood stale through four merges, and a schema cut moved the grok opening's bounds with
+# no check before the merge naming the module. Any changed Python source under ouroboros/tools/ selects both; a
+# tree without them (a synthetic one) skips them.
+TOOL_WITNESSES = ("tests/test_tool_connections.py", "tests/test_live_call_edge.py")
+
+
+def tool_witness_input(path: str) -> bool:
+    """A changed Python source the tool witnesses read through the registry."""
+    posix = PurePosixPath(path)
+    return posix.suffix == ".py" and posix.parts[:2] == ("ouroboros", "tools")
 
 
 # The Node lane (web/tests/*.test.js) is no import graph either. A selected run takes this floor, the web tests that
@@ -459,6 +474,11 @@ def select_from_paths(repo: Path, paths: Iterable[str], *, base: str, extra_test
     if not full and REASON_CODE_GUARD in files and any(reason_code_input(p) for p in changed):
         selected.add(REASON_CODE_GUARD)
         reasons.append((REASON_CODE_GUARD, "reason-code guard: a Python source it reads changed"))
+    if not full and any(tool_witness_input(p) for p in changed):
+        why = "tool witness: a tool description source changed"
+        present = {path: why for path in TOOL_WITNESSES if path in files}  # a synthetic tree lacks them
+        selected.update(present)
+        reasons.extend(present.items())
     reasons.extend((p, "author widening: " + test_reason.strip()) for p in extra)
     selected.update(extra)
     from ouroboros.preflight_node import candidate_node_tests

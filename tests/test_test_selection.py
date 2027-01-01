@@ -385,7 +385,7 @@ def test_the_named_witnesses_exist_in_this_checkout():
     own check is tests/test_node_floor_static.py."""
     root = Path(__file__).resolve().parents[1]
     assert all((root / path).is_file() for path in (*selection.BOOK_WITNESSES, *selection.DOMAIN_WITNESSES,
-                                                      selection.BOOT_WITNESS))
+                                                      *selection.TOOL_WITNESSES, selection.BOOT_WITNESS))
 
 
 NODE_FLOOR = tuple(sorted(selection.NODE_FLOOR_TESTS))
@@ -560,6 +560,43 @@ def test_a_changed_source_of_the_core_selects_the_reason_code_guard(repo):
     assert full.tier == "full" and not any("reason-code guard" in reason for _, reason in full.reasons)
     (repo / guard).unlink()
     assert guard not in selection.select_from_paths(repo, ["ouroboros/leaf.py"], base="base").files
+
+
+def test_a_changed_tool_source_selects_the_tool_witnesses_and_a_full_run_names_none(repo):
+    """#6036: the connections map and the live opening read the tools' description text through the registry, which
+    no import of theirs names: a changed description chose nothing and left the map's record stale. Any changed
+    Python source under ouroboros/tools/ selects both witnesses beside the ordinary scope; one outside does not, a
+    full run names no witness, and a tree without them (a synthetic one) skips them."""
+    for witness in selection.TOOL_WITNESSES:
+        write(repo, witness)
+    for change in ("ouroboros/tools/control.py", "ouroboros/tools/core.py", "ouroboros/tools/new_tool.py"):
+        result = selection.select_from_paths(repo, [change], base="base")
+        assert result.tier == "selected", change
+        assert set(selection.TOOL_WITNESSES) <= set(result.files), change
+        assert all((witness, "tool witness: a tool description source changed") in result.reasons
+                   for witness in selection.TOOL_WITNESSES), change
+    for change in ("ouroboros/leaf.py", "ouroboros/tool_connections.py", "supervisor/controls.py",
+                   "scripts/context_gate.py", "ouroboros/tools/notes.txt"):
+        assert not set(selection.TOOL_WITNESSES) & set(
+            selection.select_from_paths(repo, [change], base="base").files), change
+    full = selection.select_from_paths(repo, ["ouroboros/tools/control.py", "pyproject.toml"], base="base")
+    assert full.tier == "full" and not any("tool witness" in reason for _, reason in full.reasons)
+    for witness in selection.TOOL_WITNESSES:
+        (repo / witness).unlink()
+    assert not set(selection.TOOL_WITNESSES) & set(
+        selection.select_from_paths(repo, ["ouroboros/tools/control.py"], base="base").files)
+
+
+def test_a_real_tool_edit_selects_the_tool_witnesses_in_this_checkout():
+    """The proof on the living tree (#6036): the modules the issue named, and a tool source not yet existing, each
+    select both witnesses beside the ordinary scope; a script and a web module the witnesses do not read do not."""
+    root = Path(__file__).resolve().parents[1]
+    for change in ("ouroboros/tools/control.py", "ouroboros/tools/core.py", "ouroboros/tools/new_tool.py"):
+        chosen = selection.select_from_paths(root, [change], base="base").files
+        assert set(selection.TOOL_WITNESSES) <= set(chosen), change
+    for change in ("scripts/context_gate.py", "web/modules/pages.js"):
+        assert not set(selection.TOOL_WITNESSES) & set(
+            selection.select_from_paths(root, [change], base="base").files), change
 
 
 def test_reviewed_tool_binds_widening_and_force_uses_full(repo, monkeypatch):
