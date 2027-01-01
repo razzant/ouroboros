@@ -62,24 +62,11 @@ def note_delivery_facts(tools: Any, limit_ctx: Any, llm_trace: Dict[str, Any], *
     selected = getattr(tools._ctx, "_completion_selected", None) or {}
     # An older schedule's report stays quiet even on a prose turn with no selection.
     ordinary = selected.get("source", "finish_task") == "finish_task" and not schedule_report_ctx(tools._ctx)
-    carried = []
-    if ordinary and selected.get("action") in ("finish", "stop"):
-        if selected.get("wake_summary"):
-            carried.append("summary")
-        if _accepts_told(tools._ctx, selected):
-            carried.append("told")
-        if selected.get("about_work_task_id"):
-            carried.append("about_work")
-        if selected.get("fold_read") is True:
-            carried.append("fold_read")
-        comparison = selected.get("swarm_comparison")
-        if isinstance(comparison, str) and comparison.strip():
-            carried.append("swarm_comparison")
+    carried = carried_finish_fields(tools._ctx, selected)
     if carried:
         line = ("[SYSTEM NOTICE]\n"
                 "On an ordinary turn, give the whole answer in plain text or in a new finish_task. "
-                f"Plain text drops {', '.join(carried)}. "
-                "To keep these fields, use finish_task and update the values you control to match your new answer.")
+                + plain_answer_field_notice(tools._ctx, selected))
         if selected["action"] == "stop":
             line += (" Plain text keeps your previous stop and its reason. In finish_task, use action=finish "
                      "if the work is complete. Otherwise use action=stop with a rationale explaining what "
@@ -266,6 +253,41 @@ def _accepts_told(tool_ctx: Any, selected: dict) -> bool:
 
     return bool(selected.get("told")) and not fixed_arguments(
         tool_ctx, str(selected.get("source") or "finish_task"), {"action", "summary", "told"})
+
+
+def carried_finish_fields(tool_ctx: Any, selected: Any) -> List[str]:
+    """The fields an ordinary finish's selection stages that a plain answer drops (#6965): only
+    ``finish_task`` carries them, and never when the ceiling fixes their names (``_accepts_told``). An
+    older schedule's report carries none: its prose stays quiet with no selection."""
+    if not isinstance(selected, dict):
+        return []
+    from ouroboros.task_finalization import schedule_report_ctx
+
+    ordinary = selected.get("source", "finish_task") == "finish_task" and not schedule_report_ctx(tool_ctx)
+    carried = []
+    if ordinary and selected.get("action") in ("finish", "stop"):
+        if selected.get("wake_summary"):
+            carried.append("summary")
+        if _accepts_told(tool_ctx, selected):
+            carried.append("told")
+        if selected.get("about_work_task_id"):
+            carried.append("about_work")
+        if selected.get("fold_read") is True:
+            carried.append("fold_read")
+        comparison = selected.get("swarm_comparison")
+        if isinstance(comparison, str) and comparison.strip():
+            carried.append("swarm_comparison")
+    return carried
+
+
+def plain_answer_field_notice(tool_ctx: Any, selected: Any) -> str:
+    """What a plain answer leaves behind and how to supply updated values, in the host's own short
+    words (``note_delivery_facts``'s list; "" when the selection stages nothing to drop)."""
+    carried = carried_finish_fields(tool_ctx, selected)
+    if not carried:
+        return ""
+    return (f"Plain text drops {', '.join(carried)}. To keep these fields, use finish_task and update "
+            "the values you control to match your new answer.")
 
 
 def accepted_completion(tool_ctx: Any, usage: Dict[str, Any]) -> None:
