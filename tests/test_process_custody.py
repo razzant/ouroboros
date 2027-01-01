@@ -1656,3 +1656,19 @@ def test_reaper_keeps_dead_leader_session_service_with_a_live_group(tmp_path, mo
 
     assert reap_orphaned_processes(tmp_path) == []
     assert rewritten == [entry], "the dead-leader row must survive on its group evidence"
+
+
+def test_the_sweep_lets_a_gone_row_record_leave_the_set(tmp_path):
+    """#6017: beside the ledger pass, the sweep reads the ownership set once too. A record whose ledger row is already
+    gone, whose process its recorded birth proves gone and which owes no stop, leaves the set even when the ledger is
+    empty and the normal pass has nothing to reap."""
+    from ouroboros import owned_shutdown
+
+    pid = 4_000_095  # above any pid this host hands out: nothing here reads or signals a process
+    row = {"pid": pid, "pgid": 0, "fingerprint": {"start_time": "a birth", "cmd_sha256": "c"},
+           "purpose": "worker:0", "scope": "session", "owner_task": "", "session_id": "s"}
+    assert owned_shutdown.record_ledgered_process(tmp_path, row)  # the set names it; the ledger holds no row
+    record_id = f"pid-{pid}"
+    assert record_id in {entry["record_id"] for entry in owned_shutdown.owned_records(tmp_path)}
+    assert reap_orphaned_processes(tmp_path) == []  # an empty ledger reaps nothing, yet the record leaves the set
+    assert record_id not in {entry["record_id"] for entry in owned_shutdown.owned_records(tmp_path)}

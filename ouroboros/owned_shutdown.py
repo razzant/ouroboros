@@ -4,7 +4,8 @@
 installation started and has not forgotten. Executor and tracked-command records enter
 through ``workspace_executor._register_process`` and leave through ``_forget_process``;
 ledgered spawns enter through ``process_custody.record_process`` and leave when the ledger
-compaction drops their row or a stop confirms their exit. The per-drive records and the PID
+compaction drops their row, a stop confirms their exit, or the sweep finds their row already gone and their
+process proven gone owing no stop (``forget_records_of_gone_rows``, #6017). The per-drive records and the PID
 ledger stay the custody they were (the reaper reads the ledger); the set is the address the
 exit reads instead of walking ``data/state``. One document, atomic replace, written under
 the canonical ledger's append lock. A registration (or a stop's owed identities, ``note_owed``)
@@ -553,6 +554,61 @@ def forget_ledgered_rows(drive_root: Any, rows: Iterable[Dict[str, Any]], *, tim
             continue
     return _forget(installation_root(drive), observed, drive_root=str(drive),
                    timeout_sec=timeout_sec) if observed else True
+
+
+def forget_records_of_gone_rows(drive_root: Any) -> List[str]:
+    """The way out of #6017, where the ledger is swept: a record of the set whose ledger row is already gone
+    leaves the set too, when its recorded birth proves its process gone and it owes no stop.
+
+    Only a compaction that drops a row forgets the record that held it (``forget_ledgered_rows``); when that
+    removal was lost the row is gone for good and nothing else asks about the record again, because no sweep
+    started from the set. This one does. A ledgered record of this drive whose custody key no ledger row names,
+    whose process its recorded birth proves gone (``recorded_alive`` answers false), and which owes no stop
+    (nothing stamped for a retry) is dropped through the same removal path. A record that cannot be judged
+    stays: an unreadable ledger or set, another drive's record, a key the ledger still names, a stop it still
+    owes, or a process that may still run. Returns the record ids dropped."""
+    from ouroboros.process_custody import _read_ledger_records, custody_key, recorded_alive
+
+    drive = pathlib.Path(drive_root).resolve(strict=False)
+    root = installation_root(drive)
+    readable, ledger_rows, _previous = _read_ledger_records(drive, strict=False)
+    if not readable:
+        return []  # the ledger says nothing of which rows survive: every record stays
+    held: set = set()
+    for row in ledger_rows:
+        try:
+            held.add(custody_key(row))
+        except (TypeError, ValueError):
+            continue
+    try:
+        records = owned_records(drive, strict=True)
+    except Exception:
+        return []  # the set cannot be read: nothing is judged, nothing is dropped
+    drive_str = str(drive)
+    doomed: Dict[str, List[Dict[str, Any]]] = {}
+    for record in records:
+        row = record.get("ledger_entry")
+        if not isinstance(row, dict) or record.get("kind") in _EXECUTOR_KINDS:
+            continue  # an executor record's own file is its custody, not the ledger's
+        if str(record.get("drive_root") or "") != drive_str:
+            continue  # another drive's ledger, which this sweep does not read
+        try:
+            if custody_key(row) in held:
+                continue  # the ledger still names this key: the sweep's own path judges that row
+        except (TypeError, ValueError):
+            continue
+        if record.get("stop_requested_at") or record.get("unconfirmed_since"):
+            continue  # a stop it owes: the next start retries it, this sweep does not drop it
+        if recorded_alive(row):
+            continue  # its process, or what that started, may still run: not proven gone
+        doomed.setdefault(str(record.get("record_id")), []).append(
+            {key: value for key, value in row.items() if key != "ts"})
+    if not doomed:
+        return []
+    _forget(root, doomed, drive_root=drive_str)
+    dropped = sorted(doomed)
+    log.info("Owned-process set of %s: %d record(s) left the set, their ledger rows already gone", root, len(dropped))
+    return dropped
 
 
 def _stamp(root: Any, field: str, select: Callable[[Dict[str, Any]], bool], *,

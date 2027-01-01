@@ -1484,6 +1484,10 @@ def reap_orphaned_processes(
         daemon scope) are the exception to daemon-keep: one of another generation
         ends, since its supervisor is gone and this one's starts its own. The
         current generation's are its supervisor's alone (``CompanionSupervisor``).
+
+    Beside the ledger, the sweep reads the ownership set once too (#6017): a record whose ledger row is
+    already gone, whose process its recorded birth proves gone and which owes no stop, leaves the set
+    (``owned_shutdown.forget_records_of_gone_rows``). A record that cannot be judged stays.
     """
     drive_root = pathlib.Path(drive_root)
     from ouroboros.held_launches import end_recorded, measured_row, met_leader, note_met_leader, noted_row
@@ -1491,7 +1495,13 @@ def reap_orphaned_processes(
 
     custody = read_custody(drive_root, strict=False)
     entries, previous = custody.rows, custody.previous
-    if not custody.readable or not entries:
+    if not custody.readable:
+        return []
+    # #6017: the set outlives a ledger row whose removal was lost, and no sweep used to start from the set.
+    # Where the ledger is swept it is read too, and a proven-gone, no-stop record of a gone row leaves it.
+    from ouroboros.owned_shutdown import forget_records_of_gone_rows
+    forget_records_of_gone_rows(drive_root)
+    if not entries:
         return []
     # CANDIDATES FIRST, LIVENESS SECOND. A candidate exists ⇒ its owner was registered
     # earlier (admission takes ``_queue_lock`` before any spawn), so an owner absent
