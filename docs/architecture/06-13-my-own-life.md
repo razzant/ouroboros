@@ -8,7 +8,7 @@ I wake (`set_next_wakeup`), improve my code (`toggle_evolution`) and ask for res
 
 **My clock** counts from the end of each wake. I set the interval with `set_next_wakeup` (default 3,300 seconds, at least `OUROBOROS_BG_WAKEUP_MIN`, at most `OUROBOROS_BG_WAKEUP_MAX` if set). Failure doubles it, usually up to four hours. A pause or wait delays the next wake. Messages, task endings and updates never hasten it. `toggle_consciousness(action='status')` shows the next time and last skip.
 
-**What I read** includes my last closing note, notes marked for every wake, new events with authors, open cards and failures nobody took up. Endings follow task bindings. What I saw counts even if I fail later, except at a spending limit.
+**What I read** includes my last closing note, notes marked for every wake, new events with authors, open cards and failures nobody took up. Endings follow task bindings. If I cannot read one task result, I report the gap, take in the other events and try that result again at the next wake. What I saw counts even if I fail later, except at a spending limit.
 
 **Safety** (§6.1) gets a separate masked record only on my clock, bound to the observation and opening, even a Nano pointer. Its loss leaves my view and the next wake's starting point intact. Project rooms: verified number or unknown.
 

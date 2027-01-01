@@ -58,13 +58,23 @@ def _question_line(prefix, question, *, for_safety=False):
 
 
 def _card_line(task_id: str, quiz_id: str, block: Dict[str, Any], *, now: float, owner_wait: Any = None,
-               closed: Optional[str] = None, for_safety=False) -> str:
+               closed: Optional[str] = None, for_safety=False, faults=None) -> str:
     """One card's status line; ``closed`` (a transition's own stamp, or none) replaces its asked age and wait."""
-    from ouroboros.project_dialogue import owner_wait_projection, question_status
+    from ouroboros.project_dialogue import QUESTION_STATUS, owner_wait_projection, question_status
 
-    facts = owner_wait_projection(quiz_id, owner_wait, block)
-    waits = closed is None and bool(block.get("wait_for_answer"))
-    label = question_status(str(block.get("state") or "open"), facts, waits)
+    try:
+        if closed is None and owner_wait is not None:
+            ids = owner_wait.get("quiz_ids", []) if isinstance(owner_wait, dict) else None
+            if not isinstance(ids, list) or not all(map(_named, ids)):
+                raise ValueError("invalid wait")
+        facts = owner_wait_projection(quiz_id, owner_wait, block) if closed is None else {}
+        waits = closed is None and bool(block.get("wait_for_answer"))
+        label = question_status(block.get("state", "open"), facts, waits)
+    except WORK_DOCUMENT_ERRORS:
+        # The card still proves when and what was asked.
+        if faults is not None:
+            faults.setdefault(task_id, "card status unavailable")
+        label = QUESTION_STATUS["unknown"]
     age = closed
     if age is None:  # still open: its asked age
         asked_ts = _parse_iso(str(block.get("asked_at") or ""))
@@ -79,6 +89,7 @@ def _answered_card_line(task_id: str, quiz_id: str, block: Dict[str, Any], *, no
     question preview and no verdict on what the answer meant. A secret request's answer is the
     host's typed outcome: its event, plugin and field ids, never a value."""
     from ouroboros.answer_facts import answered_card_reply, option_answer, pressed_index, quoted_part
+    from ouroboros.chat_uploads import answer_files, retained_attachments_note
     from ouroboros.owner_quiz import secret_outcome_block, secret_outcome_summary
 
     parts = []
@@ -101,9 +112,14 @@ def _answered_card_line(task_id: str, quiz_id: str, block: Dict[str, Any], *, no
         answer = option_answer(block, index, block.get("comment"), asker=task_id, model_input=True)
     elif (comment := str(block.get("comment") or "")).strip():
         answer = f"answered in own words: {comment}"
+    elif block.get("attachments"):
+        answer = "answered with a file and no words"
     else:
         answer = "answer text unavailable"
-    answer += f" {part}" if (part := quoted_part(block)) else ""
+    if not block.get("secret_request"):
+        answer += f" {part}" if (part := quoted_part(block)) else ""
+        if not for_safety and block.get("attachments"):
+            answer += " " + retained_attachments_note(answer_files(block["attachments"]))
     return _question_line(f"{prefix}{answer}; question: ", block.get("question"), for_safety=for_safety)
 
 
@@ -120,18 +136,158 @@ def _closed_card_line(task_id, quiz_id, block, *, now, for_safety=False):
                           for_safety=for_safety)
 
 
-def outstanding_cards(results: Mapping[str, Dict[str, Any]], *, now: float, for_safety=False) -> Tuple[str, ...]:
+def _named(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _saved_form(block, *, published):
+    """Only the public facts of secret_requests.finalize_save. Cancellation closes a card.
+    An older history row can omit the request's field mapping."""
+    request, outcome = block.get("secret_request"), block.get("secret_outcome")
+    if not isinstance(request, dict) or not isinstance(outcome, dict):
+        return None
+    event, plugin, fields = (outcome.get(k) for k in ("event", "pluginName", "fields"))
+    if (event not in ("secret_filled", "secret_replaced") or not _named(plugin) or plugin != request.get("plugin_name")
+            or not isinstance(fields, list) or not fields or not all(map(_named, fields))
+            or len(set(fields)) != len(fields)):
+        return None
+    if not published or "fields" in request:
+        asked = request.get("fields")
+        if (not isinstance(asked, list) or not all(isinstance(item, dict) for item in asked)
+                or [item.get("id") for item in asked] != fields
+                or "settings_keys" in outcome and [item.get("setting_key") for item in asked] != outcome["settings_keys"]):
+            return None
+    if "secret_save" in block or "replaced_fields" in outcome:
+        replaced = outcome.get("replaced_fields", [])
+        if (not isinstance(replaced, list) or bool(replaced) != (event == "secret_replaced")
+                or replaced != [field for field in fields if field in replaced]):
+            return None
+    return {"secret_outcome": [event, plugin, fields]}
+
+
+def _references(refs):
+    """An empty list is a valid absence. Never silently filter a malformed member."""
+    return isinstance(refs, list) and all(
+        isinstance(item, dict) and _named(item.get("name"))
+        and all(_named(item[k]) for k in ("task_id", "kind", "mime", "sha256", "unavailable") if k in item)
+        and all(type(item[k]) is int and item[k] >= 0 for k in ("size", "limit_bytes") if k in item)
+        for item in refs)
+
+
+def published_answer(row):
+    """Older rows can carry the answering files beside the card."""
+    block = row.get("quiz")
+    if isinstance(block, dict) and not block.get("attachments") and row.get("attachments"):
+        return {**block, "attachments": row["attachments"]}
+    return block
+
+
+def decision_evidence(block, state, *, published=False):
+    """The offered terms and the recorded act. Delivery and grant progress can change.
+    Older publications can name only the card. A task's answer must prove an act, words or files."""
+    from ouroboros.answer_facts import CARD_FIELDS, pressed_index
+    from ouroboros.chat_uploads import answer_evidence as stored_evidence, answer_files
+    from ouroboros.owner_quiz import CLOSURE_FIELDS, SECRET_FIELDS
+
+    if not isinstance(block, dict) or block.get("state", state) != state:
+        return None
+    if state == "answered" and any(key in block for key in SECRET_FIELDS):
+        outcome = _saved_form(block, published=published)
+        if outcome is None:
+            return None
+        terms = ("question", "asked_at", "answered_at", "request_id")
+        return {**outcome, **{k: block[k] for k in terms if block.get(k)}}
+    options, details = block.get("options", []), block.get("option_details", [])
+    files, words = block.get("attachments", []), block.get("comment", "")
+    if (not all(isinstance(block.get(k, ""), str) for k in ("comment", "question", "stake", "assumption", "host_facts"))
+            or not isinstance(options, list) or not all(map(_named, options))
+            or not isinstance(details, list) or not all(isinstance(item, str) for item in details)
+            or "option_details" in block and len(details) != len(options)
+            or not _references(files) or not _references(block.get("materials", []))
+            or (not published and len(stored_evidence(files)) != len(files))):
+        return None
+    evidence = {k: block[k] for k in (*CARD_FIELDS, "request_id") if k != "quiz_id" and block.get(k)}
+    if "recommended_index" in block:
+        evidence["recommended_index"] = block["recommended_index"]
+    if not any(details):
+        evidence.pop("option_details", None)
+    if block.get("computer_offer"):
+        evidence["computer_offer"] = True  # program authorship, never the fingerprint
+    if state == "closed":
+        if any(not isinstance(block[k], str) for k in CLOSURE_FIELDS if block.get(k) is not None):
+            return None
+        return {**evidence, **{k: block[k] for k in CLOSURE_FIELDS if block.get(k)}}
+    index = pressed_index(block)
+    if "answered_index" in block:
+        if index is None or index < 0 or (not published or "options" in block) and index >= len(options):
+            return None
+    elif not published and not (words.strip() or files):
+        return None
+    if not words.strip():
+        evidence.pop("comment", None)
+    if "reply_excerpt" in block:
+        from ouroboros.chat_references import sender_excerpt
+
+        try:
+            evidence["reply_excerpt"] = sender_excerpt(block["reply_excerpt"])
+        except ValueError:
+            return None
+    if index is not None:  # zero is the first option
+        evidence["answered_index"] = index
+    if files:
+        evidence["attachments"] = answer_files(files)
+    return evidence
+
+
+def wake_cards(task_id, row, faults=None):
+    """Read the same card states for transitions and both standing views. Older blocks
+    can name the card only by the map key. A conflicting id or damaged state proves nothing."""
+    if "owner_quiz" not in row:
+        return
+    from ouroboros.owner_quiz import CLOSURE_FIELDS
+    from ouroboros.project_dialogue import question_for_display
+    from ouroboros.recorded_text import has_surrogate
+
+    quizzes = row["owner_quiz"]
+    if not isinstance(quizzes, dict):
+        if faults is not None:
+            faults[task_id] = "invalid question map"
+        return
+    for quiz_id, raw in quizzes.items():
+        block = question_for_display(raw)
+        if (block is not None and quiz_id.strip() and not has_surrogate(quiz_id)
+                and block.get("quiz_id", quiz_id) == quiz_id
+                and (block["state"] == "answered" or not block.get("answered_at"))
+                and (block["state"] == "closed" or not any(block.get(k) for k in CLOSURE_FIELDS))):
+            yield quiz_id, block
+        elif faults is not None:
+            faults[task_id] = "invalid card"
+
+
+def card_transitions(task_id, row, faults):
+    """Every closed state, including expiry. Only answers and explicit closures have a decision to compare."""
+    for quiz_id, block in wake_cards(task_id, row, faults):
+        state = block["state"]
+        if state == "open":
+            continue
+        stamp = _parse_iso(block.get("closed_at") or block.get("answered_at") or block.get("reconciled_at"))
+        fact = {"kind": "card_answer" if state == "answered" else "card_state", "task_id": task_id,
+                "quiz_id": quiz_id, "block": block, "stamp": stamp, "proven": stamp is not None}
+        yield f"card:{task_id}:{quiz_id}:{state}", fact
+
+
+def outstanding_cards(results: Mapping[str, Dict[str, Any]], *, now: float, for_safety=False,
+                      faults=None, withheld=()) -> Tuple[str, ...]:
     """Every answerable card (``open``/``expired_terminal`` — В17a) of the rows read, newest asked first."""
     from ouroboros.owner_quiz import STATE_EXPIRED_TERMINAL, STATE_OPEN
 
     cards = []
     for task_id, row in results.items():
-        quizzes = row.get("owner_quiz") if isinstance(row.get("owner_quiz"), dict) else {}
-        for quiz_id, block in quizzes.items():
-            if isinstance(block, dict) and not block.get("answered_at") and block.get("state") in (
-                    STATE_OPEN, STATE_EXPIRED_TERMINAL):
-                cards.append((str(block.get("asked_at") or ""), _card_line(
-                    task_id, str(quiz_id), block, now=now, owner_wait=row.get("owner_wait"), for_safety=for_safety)))
+        for quiz_id, block in wake_cards(task_id, row):
+            if block["state"] in (STATE_OPEN, STATE_EXPIRED_TERMINAL) and (task_id, quiz_id) not in withheld:
+                line = _card_line(task_id, quiz_id, block, now=now, owner_wait=row.get("owner_wait"),
+                                  for_safety=for_safety, faults=faults)
+                cards.append((str(block.get("asked_at") or ""), line))
     return tuple(line for _stamp, line in sorted(cards, reverse=True))
 
 
@@ -432,30 +588,16 @@ def _select_fallen(root, projects, gaps) -> FallenRead:
                           if status in FALLEN_STATUSES]
             if not candidates:
                 return FallenRead(bindings)
-            fetched = task_store._fetch(txn, "t.task_id IN (SELECT value FROM json_each(?))",
-                                        (json.dumps(sorted(task_id for _known, _ts, task_id, _p in candidates)),))
+            documents = task_store.capture_selected_documents(txn, (tid for _, _, tid, _ in candidates))
             break
     else:
         raise store.StoreBusy("Project bindings changed during the standing read")
 
-    # Materialize each winner from its own captured parts. A torn handoff must not
-    # cost another Project its reminder or promote an older root in this one.
-    bodies = {}
-    for page, handoffs in fetched:
-        by_task = {}
-        for record in task_store._handoff_records(handoffs):
-            by_task.setdefault(record["task_id"], []).append(record)
-        for record in page.rows():
-            tid = record["task_id"]
-            try:
-                bodies[tid] = store.materialize(tid, record["body"], by_task.get(tid, []), record)
-            except WORK_DOCUMENT_ERRORS:
-                continue
+    bodies = {tid: body for tid, body, fault in documents if not fault or tid in bindings}
     rows = []
     for _, _, tid, pid in sorted(candidates, reverse=True):
         body = bodies.get(tid)
-        # Imports keep numeric task ids in the document. The store key is their exact string.
-        if not isinstance(body, dict) or str(body.get("task_id") or "") != tid or body.get("status") != best[pid][3]:
+        if body is None:
             _unreadable_work(tid, gaps)
             continue
         try:

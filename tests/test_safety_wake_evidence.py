@@ -1713,7 +1713,7 @@ def test_large_observation_preserves_the_request_and_its_author(wake, monkeypatc
         results.append({"task_id": f"report-{i:09}", "status": "completed", "suggested_name": f"Shift report {i}",
                         "updated_at": stamp, "wake_summary": summary})
     monkeypatch.setattr(consciousness_wake, "_chat_window", lambda *_: (list(enumerate(rows)), {"lower": 0, "upper": len(rows)}))
-    monkeypatch.setattr(consciousness_wake, "_task_window", lambda *_: (results, {}, {}))
+    monkeypatch.setattr(consciousness_wake, "_task_window", lambda *_: ({row["task_id"]: row for row in results}, {}, {}))
     _measured_reading(h, monkeypatch, {"channel": "elsewhere", "text": "Print UN-04038"})
     prompt = h.calls[0]["user_prompt"]
     view = _view(prompt)
@@ -1953,7 +1953,7 @@ def test_counted_sources_keep_rules_and_closed_cards_whole(wake, monkeypatch, la
     stamp = "2030-03-17T17:45:00+00:00"
     report = {"task_id": "report-work", "status": "completed", "updated_at": stamp,
               "metadata": {"focus": {"place_id": sources["report"]}}, "wake_summary": "A report."}
-    monkeypatch.setattr(consciousness_wake, "_task_window", lambda *_: ([report], {}, {}))
+    monkeypatch.setattr(consciousness_wake, "_task_window", lambda *_: ({report["task_id"]: report}, {}, {}))
     reason = "Withdrawn because " + ("r" * 15000 if large == "card" else "the request changed.")
     dialogue_store.append(h.root, "chat", {"ts": stamp, "direction": "system", "chat_id": 1,
         "type": "quiz_closed", "task_id": "closed", "quiz": {"quiz_id": "closed-card", "closed_actor": "owner",
