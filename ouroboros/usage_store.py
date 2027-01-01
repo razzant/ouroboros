@@ -160,8 +160,7 @@ _DAY_COST_PATHS = ", ".join(f"'$.{key}'" for key in _DAY_COST_EXTRA)
 
 
 def _encode(row: Dict[str, Any]) -> Dict[str, Any]:
-    """Column values of a materialized row; whatever does not fit a typed
-    column (and every other field) stays verbatim in ``extra``."""
+    """Keep every value that does not fit a typed column verbatim in ``extra``."""
     columns: Dict[str, Any] = {column: None for column in _FIELDS.values()}
     extra: Dict[str, Any] = {}
     nones: List[str] = []
@@ -173,9 +172,7 @@ def _encode(row: Dict[str, Any]) -> Dict[str, Any]:
             extra[key] = value
         elif value is None:
             nones.append(key)
-        elif key in _TEXT and isinstance(value, str):
-            columns[column] = value
-        elif key in _INT and type(value) is int:
+        elif (key in _TEXT and isinstance(value, str)) or (key in _INT and type(value) is int):
             columns[column] = value
         elif key in _BOOL and isinstance(value, bool):
             columns[column] = int(value)
@@ -185,8 +182,7 @@ def _encode(row: Dict[str, Any]) -> Dict[str, Any]:
             extra[key] = value  # an unusual type keeps its exact shape
     if nones:
         extra[_NONE_KEY] = nones
-    columns["extra"] = json.dumps(durable_literals(extra), ensure_ascii=False, sort_keys=True,
-                                  separators=(",", ":"))
+    columns["extra"] = json.dumps(durable_literals(extra), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return columns
 
 
@@ -196,7 +192,16 @@ def decode_attempts(captured: Captured) -> List[Dict[str, Any]]:
 
 
 def _decode(record: Any) -> Dict[str, Any]:
-    row = _apply_columns(json.loads(record["extra"], parse_float=LiteralFloat), record, _FIELDS)
+    raw = record["extra"]
+    try:
+        row = json.loads(raw, parse_float=LiteralFloat)
+    except json.JSONDecodeError:
+        raise
+    except (ValueError, RecursionError) as exc:
+        raise json.JSONDecodeError("Unreadable usage attempt JSON", raw, 0) from exc
+    if not isinstance(row, dict):
+        raise json.JSONDecodeError("Expected a usage attempt object", raw, 0)
+    _apply_columns(row, record, _FIELDS)
     row["revision"] = record["revision"]
     return row
 
@@ -205,10 +210,8 @@ def _apply_columns(row: dict, record: Any, fields: dict) -> dict:
     for key in row.pop(_NONE_KEY, ()) or ():
         row[key] = None
     for key, column in fields.items():
-        value = record[column]
-        if value is None:
-            continue
-        row[key] = bool(value) if key in _BOOL else LiteralFloat(value) if key in _MONEY else value
+        if (value := record[column]) is not None:
+            row[key] = bool(value) if key in _BOOL else LiteralFloat(value) if key in _MONEY else value
     return row
 
 
@@ -282,10 +285,7 @@ def _json(value: Any) -> str:
 
 
 def _decimal_text(value: Any) -> str:
-    """Canonical decimal text: the same amount is the same text whatever
-    sequence of additions produced it (exact; positional, never exponent).
-    ``normalize`` rounds to the context precision, so it runs in the money
-    context, never the ambient 28 digits."""
+    """Canonical positional text. Normalize in the exact money context to avoid rounding to 28 digits."""
     amount = decimal_of(value)
     if amount == 0:
         return "0"
@@ -403,6 +403,10 @@ class Txn(PeriodReads, DayReads):
     def recoverable_attempt_rows(self) -> Captured:
         sql = _open_sets.working_select(self.conn, ", ".join(_ATTEMPT_CAPTURE))
         return capture(self.conn, sql, columns=_ATTEMPT_CAPTURE)
+
+    def expired_model_ids(self) -> set[str]:
+        """Interrupted operations and unsent releases outside the task index."""
+        return {key.partition(":")[2] for key, in self.conn.execute("SELECT key FROM meta WHERE key GLOB 'expired_model:*'")}
 
     def handoff_attempt_rows(self, root_task_ids: Iterable[str]) -> Captured:
         return capture(self.conn, _open_sets.handoff_select(self.conn, ", ".join(_ATTEMPT_CAPTURE)),
@@ -637,8 +641,11 @@ class Txn(PeriodReads, DayReads):
             return True
         extra.update(fields)
         stamp = _open_sets.closed_assignment(self.conn, extra.get("recovery"))
-        return self.conn.execute(f"UPDATE attempts SET extra=?, revision=revision+1{stamp} WHERE attempt_id=? AND revision=?",
-                                 (_json(extra), str(attempt_id), expected_revision)).rowcount == 1
+        updated = self.conn.execute(f"UPDATE attempts SET extra=?, revision=revision+1{stamp} WHERE attempt_id=? AND revision=?",
+                                    (_json(extra), str(attempt_id), expected_revision)).rowcount == 1
+        if updated and _open_sets.indexed_model_evidence(extra):
+            _open_sets.index_interruption(self, self.attempt(attempt_id))
+        return updated
 
     def keep_model_response(self, current: Dict[str, Any], fields: Dict[str, Any]) -> Dict[str, Any]:
         """The row after a Claudexor receipt that settled no bill. While the attempt is open or can still take its
@@ -729,6 +736,7 @@ class Txn(PeriodReads, DayReads):
             if updated != 1:
                 raise UsageAccountingError(f"usage attempt changed under its writer: {attempt_id}")
         stored = self.attempt(attempt_id)
+        _open_sets.index_interruption(self, stored)
         days = self.days_meta()
         touched = self._apply(previous, -1, days, stamps["_ts_reserved"], stamps["_ts_dispatched"]) if stamps else set()
         touched |= self._apply(stored, 1, days, columns["ts_reserved"], columns["ts_dispatched"])
@@ -1044,15 +1052,12 @@ def migrate_from_journal(root: pathlib.Path | str, *, initialize_journal: bool =
     re-imported; a later change in the journal's size is reported, never merged.
     An unfinished import (a sibling build file never published) is discarded and
     redone; a published store that cannot be read is corruption and is refused,
-    never replaced. The live journal is read once with the
-    validated reader; for every attempt id its LAST row is imported (open rows
-    included), imported aggregates keep their weight, bindings are the
-    ``BindingIndex`` fold of every live row, the marker continues the journal's
-    ``[compaction_epoch, seq]``. An install whose pre-ledger telemetry import
-    never completed imports that snapshot in the same job. The store is built
-    in a sibling file and published by an atomic rename; the journal stays in
-    place (evidence an older release reads after a rollback; never read again
-    here). Timing and counts go to ``logs/supervisor.jsonl``."""
+    never replaced. One validated pass imports each attempt's last row, including
+    open rows. Aggregates keep their weight. ``BindingIndex`` folds every live row.
+    The marker continues the journal's ``[compaction_epoch, seq]``. This job also
+    completes any pending pre-ledger telemetry import. Atomic rename publishes
+    the sibling build. Only rollback reads the retained journal again. Timing
+    and counts go to ``logs/supervisor.jsonl``."""
     from ouroboros.platform_layer import kernel_file_locks_enforced
 
     root = pathlib.Path(root)
@@ -1086,6 +1091,8 @@ def migrate_from_journal(root: pathlib.Path | str, *, initialize_journal: bool =
                         report["dirty_owner_index"] = ensure("dirty_owners_revision", DIRTY_REVISION_INDEX)
                         report["open_set_indexes"] = {name: ensure(name, ddl) for name, ddl in (
                             *_open_sets.INDEXES.items(), (_open_sets.WORKING_INDEX, _open_sets.upgrade_working_index))}
+                        report["expired_models"] = ensure("expired_models", lambda conn, stop:
+                            _open_sets.seed_interruptions(Txn(conn, root, write=True), stop))
                     report.update(_reconcile_exported_work_caps(root, status))
                     report.update(_backfill_root_caps(root, status))
             else:
@@ -1284,7 +1291,7 @@ def _build(tmp: pathlib.Path, tier: str, records: Sequence[Dict[str, Any]], prov
             (*_open_sets.INDEXES.values(), _open_sets.WORKING_DDL)) + ";")
         conn.execute(f"PRAGMA application_id = {_APPLICATION_ID[tier]}")
         buckets: Dict[Tuple[str, str], Bucket] = {}
-        days = born_days()
+        days, txn = born_days(), Txn(conn, tmp.parent.parent, write=True)
         for attempt_id, row in sorted(last.items(), key=lambda item: int(item[1]["seq"])):
             materialized = durable_literals(row)
             columns = _encode(materialized)
@@ -1292,7 +1299,8 @@ def _build(tmp: pathlib.Path, tier: str, records: Sequence[Dict[str, Any]], prov
             if _open_sets.has_closed_fact(materialized.get("recovery")):
                 columns[_open_sets.CLOSED_REVISION] = columns["revision"]
             _insert_attempt(conn, columns)
-            stored = _decode(conn.execute("SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)).fetchone())
+            stored = txn.attempt(attempt_id)
+            _open_sets.index_interruption(txn, stored)
             delta = summary_delta(stored)
             for scope, key, cap in summary_keys(stored):
                 buckets.setdefault((scope, key), Bucket()).add(delta, cap=cap if scope in {"root", "group"} else None)
@@ -1321,7 +1329,8 @@ def _build(tmp: pathlib.Path, tier: str, records: Sequence[Dict[str, Any]], prov
                          [(owner, last_seq) for owner in owners])
         counts = {"attempts": len(last), "summaries": sum(1 for bucket in buckets.values() if bucket.rows),
                   "bindings": len(bound), "dirty_owners": len(owners), "epoch": epoch, "last_seq": last_seq}
-        meta = {"schema_version": SCHEMA_VERSION, "lock_tier": tier, "publication_marker": [epoch, last_seq], DAYS_META: days,
+        meta = {"schema_version": SCHEMA_VERSION, "lock_tier": tier, "expired_models_indexed": True,
+                "publication_marker": [epoch, last_seq], DAYS_META: days,
                 "import": {**provenance, "header": durable_literals(header) if header else None, "counts": counts}}
         conn.executemany("INSERT INTO meta (key, value) VALUES (?, ?)",
                          [(key, _json(value)) for key, value in meta.items()])

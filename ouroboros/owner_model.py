@@ -1,9 +1,5 @@
-"""The owner's work-local primary and processing tier: durable decisions and a text-free wake.
-
-The task document governs even between acknowledgement and checkpoint. The queue mirrors it under Q.
-Mail only asks the loop to reread it, so a late delivery cannot undo a newer act. The independent tier
-(``owner_processing``, ``metadata.processing``) never resets a fallback, wait or route. A model act leaves it alone.
-"""
+"""The task document owns primary and tier even between acknowledgement and checkpoint; the queue mirrors it under Q. Mail only triggers a reread,
+so a late one cannot undo a newer act. A tier act (``owner_processing``, ``metadata.processing``) keeps route, fallback and wait; a model act, the tier."""
 from __future__ import annotations
 
 import copy
@@ -60,8 +56,7 @@ def _conditional(body: Mapping) -> dict:
 
 
 def work_choice(lead: Mapping | None) -> bool:
-    """A lead my human chose for this very work: their model, one their words or press chose, or their own Follow of
-    Main. Only their next act changes it. A room's or Main's model the work merely inherited is none."""
+    """Only my human can replace their work-specific pick or Follow. An inherited model is no such choice."""
     return bool(lead) and (lead.get("source") in _WORK_SOURCES or lead.get("chosen") is True)
 
 
@@ -878,7 +873,6 @@ def apply_current(ctx: Any) -> bool:
     request_id = control.get("request_id")
     applied = getattr(ctx, "_owner_model_applied_id", None)
     if tier_words and (not request_id or request_id == applied):
-        # No new primary to hand over; a new tier still reaches the next call, and the mind hears of it.
         ctx._route_facts_pending = " ".join(filter(None, [getattr(ctx, "_route_facts_pending", ""), tier_words]))
     if not request_id:
         return False
@@ -960,8 +954,14 @@ def apply_current(ctx: Any) -> bool:
     return True
 
 
-def primary_bound(ctx: Any, request_id: str) -> None:
-    """A successful rebind retires a replaced lead. A retry keeps it until an accepted answer."""
+def primary_bound(ctx: Any, model: str, use_local: bool, usage: dict | None) -> None:
+    """Record a durable choice once, after its ordinary or final request has rebound."""
+    from ouroboros.loop_routes import note_owner_choice
+    request_id = getattr(ctx, "_owner_model_request_id", None)
+    if not request_id or request_id == getattr(ctx, "_owner_model_applied_id", None):
+        return
+    if usage is not None:
+        note_owner_choice(usage, model, use_local, ts=getattr(ctx, "_owner_model_decided_at", None), new_request=True)
     if getattr(ctx, "_owner_model_primary_changed", False):
         ctx._lead_return_from = ctx._lead_episode = ctx._lead_role = None
     ctx._owner_model_applied_id = request_id

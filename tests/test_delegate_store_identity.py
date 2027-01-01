@@ -250,8 +250,9 @@ def test_bound_body_observation_reopens_a_stale_descriptor(tmp_path, monkeypatch
         ref = {"kind": "remote", "connection": "synthetic", "ssh_host": "synthetic-host", "engine_home": "/engine",
                "principal": "synthetic-principal", "store": "store-a"}
 
-        def attached(_name, *, new_work, timeout_sec, attach):
+        def attached(_name, *, new_work, timeout_sec, attach, renew_until=None):
             assert not new_work  # simulate the published SSH route; never start a tunnel or daemon here
+            assert renew_until is None
             gateway = cx.ClaudexorGateway(cx._endpoint_from_descriptor(descriptor))
             try:
                 gateway.handshake(timeout_sec=timeout_sec)

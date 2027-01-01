@@ -17,6 +17,8 @@ from ouroboros.llm import LLMClient
 from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
 from ouroboros.transport_custody import is_pre_dispatch_transport_failure
 from tests._native_model_testing import MODEL, REF, ROUTE, Gateway as Gateway, result, setup as setup
+from tests._native_model_testing import tracked_round as tracked_round
+from tests._native_model_testing import main_call as main_call, live_wait as live_wait
 from tests._usage_store_testing import ledger_rows
 
 
@@ -289,9 +291,922 @@ def test_lost_create_reply_rejoins_without_second_physical_attempt(setup):
     gateway.lose_create = True
     answer, usage = client.chat([{"role": "user", "content": "hi"}], MODEL)
     assert answer["content"] == "Ответ 🐍"
-    assert len(gateway.creates) == 2 and gateway.creates[0] == gateway.creates[1]
+    assert len(gateway.creates) == 1 and gateway.creates == gateway.lookups
     assert len(gateway.accepted_operations) == 1 and len(usage["ledger_attempt_ids"]) == 1
     assert [row["state"] for row in ledger(root)] == ["settled"]
+
+
+@pytest.mark.parametrize("origin", ["lookup", "create"])
+@pytest.mark.parametrize("partial", [{}, {"dispatch": {"state": "not_started"}}, {"state": "new_state"}])
+def test_lookup_without_a_known_state_joins_by_id(setup, monkeypatch, partial, origin):
+    root, gateway, client = setup
+    gateway.lose_create = origin == "lookup"
+    method = f"{origin}_model_operation"
+    send = getattr(gateway, method)
+
+    def incomplete(*args, **kwargs):
+        return {"id": send(*args, **kwargs)["id"], **partial}
+
+    monkeypatch.setattr(gateway, method, incomplete)
+    assert client.chat([], MODEL)[0] == result()["message"]
+    assert gateway.reads == ["op-0"] and len(gateway.creates) == 1
+    assert [row["state"] for row in ledger(root)] == ["settled"]
+
+
+@pytest.mark.parametrize("partial", [{}, {"state": ""}, {"state": "new_state"}, {"state": []}])
+def test_unknown_status_by_id_leaves_only_the_original_operation_recoverable(
+        tracked_round, engine_clock, monkeypatch, partial):
+    ctx, gateway, *_ = tracked_round
+    gateway.pending = True
+    admission = {"client": "example", "harnessId": "codex", "profileId": "profile", "payerId": "payer"}
+
+    def incomplete(operation_id, **kwargs):
+        gateway.reads.append(operation_id)
+        assert len(gateway.reads) == 1, "a malformed GET must not keep the sender polling"
+        return {"id": operation_id, "dispatch": {"state": "not_started", "creditAdmission": admission}, **partial}
+
+    with monkeypatch.context() as broken:
+        broken.setattr(gateway, "get_model_operation", incomplete)
+        with pytest.raises(transport.ClaudexorModelError) as caught:
+            ctx.llm.chat([], MODEL)
+    assert caught.value.code == "model_outcome_unknown" and caught.value.same_operation_recoverable
+    assert caught.value.operation_id == "op-0" and not caught.value.dispatch_not_started
+    assert caught.value.new_generation_forbidden
+    assert gateway.reads == ["op-0"] and len(gateway.creates) == 1 and not gateway.acks
+    row, = ledger(ctx.drive_root)
+    assert row["state"] == "unresolved" and row["credit_admissions"] == [admission]
+    gateway.pending = False
+    assert transport.recover_model_attempt(ctx.drive_root, row, gateway_factory=lambda: gateway)[0] == "settled"
+    assert gateway.reads == ["op-0", "op-0"] and not gateway.lookups and len(gateway.creates) == 1
+
+
+@pytest.fixture
+def engine_clock(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from ouroboros import deadline_utils, model_wait
+
+    clock = SimpleNamespace(now=0.0)
+    clock.monotonic = lambda: clock.now
+    clock.sleep = lambda delay: setattr(clock, "now", clock.now + delay)
+    start = datetime.now(timezone.utc)
+    clock.end = start.timestamp() + 10
+    monkeypatch.setattr(deadline_utils, "utc_now", lambda: start + timedelta(seconds=clock.now))
+    monkeypatch.setattr(model_wait, "monotonic_now", lambda *_: clock.now)
+    monkeypatch.setattr(transport, "time", clock)
+    monkeypatch.setattr(transport.config, "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC", 0.25)
+    return clock
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+@pytest.mark.parametrize("when", ["backoff", "admission"])
+def test_expired_descriptor_after_lookup_miss_rechecks_the_key(tracked_round, engine_clock, monkeypatch, accepted, when):
+    from ouroboros.gateways.claudexor import DaemonEndpoint
+    from ouroboros.gateways.claudexor_metadata import descriptor_stamp
+
+    ctx, gateway, *_ = tracked_round
+    descriptor = ctx.drive_root / "control-api.json"
+    monkeypatch.setattr(Gateway, "store_identity", ClaudexorGateway.store_identity, raising=False)
+    other = Gateway()
+
+    def publish(client, generation):
+        descriptor.write_text(generation, encoding="utf-8")
+        client._endpoint = DaemonEndpoint("127.0.0.1", 1, "fixture", str(descriptor), descriptor_stamp(descriptor))
+        client._store_identity = "store-a"
+
+    def restart(seconds):
+        if not hasattr(other, "_endpoint"):
+            publish(other, "replacement")
+            if accepted:  # The original POST committed between the miss and restart.
+                other.accepted_operations[gateway.creates[0]] = 0
+        engine_clock.now += seconds
+
+    def busy(ref, *, idempotency_key, **kw):
+        gateway.creates.append(idempotency_key)
+        raise ClaudexorUnavailable("daemon_busy", "busy", status_code=503)
+
+    publish(gateway, "old")
+    monkeypatch.setattr(gateway, "create_model_operation", busy)
+    if when == "backoff":
+        monkeypatch.setattr(engine_clock, "sleep", restart)
+    else:
+        admit = transport.claudexor_credit_dispatch.admit_raw_create
+
+        def replace_after_check(call):
+            admit(call)
+            if call.posted:
+                restart(0)
+
+        monkeypatch.setattr(transport.claudexor_credit_dispatch, "admit_raw_create", replace_after_check)
+    monkeypatch.setattr(transport, "read_owned_gateway", lambda **_: other)
+    answer, _ = ctx.llm.chat([], MODEL, caller_deadline_ts=engine_clock.end + 10)
+    assert answer == result()["message"] and not gateway.store_identity
+    assert other.lookups == gateway.lookups == gateway.creates
+    assert other.creates == ([] if accepted else gateway.creates)
+    assert len(other.accepted_operations) == 1 and ledger(ctx.drive_root)[0]["state"] == "settled"
+
+
+@pytest.mark.parametrize("when", ["opening", "admission", "legacy_replay"])
+def test_stale_descriptor_is_not_a_legacy_store(setup, engine_clock, monkeypatch, when):
+    from ouroboros.gateways.claudexor import DaemonEndpoint
+    from ouroboros.gateways.claudexor_metadata import descriptor_stamp
+
+    root, gateway, client = setup
+    path = root / "descriptor"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text("first")
+    gateway._endpoint = DaemonEndpoint("127.0.0.1", 1, "token", str(path), descriptor_stamp(path))
+    gateway._store_identity = "" if when == "legacy_replay" else "original"
+    monkeypatch.setattr(Gateway, "store_identity", ClaudexorGateway.store_identity, raising=False)
+    admit = transport.claudexor_credit_dispatch.admit_raw_create
+
+    def rotate(call):
+        admit(call)
+        if when == "admission" or call.posted:
+            path.write_text("replacement")
+
+    def busy(*args, **kwargs):
+        gateway.creates.append(kwargs["idempotency_key"])
+        raise ClaudexorUnavailable("daemon_busy", "busy", status_code=503)
+
+    monkeypatch.setattr(gateway, "create_model_operation", busy)
+    monkeypatch.setattr(transport.claudexor_credit_dispatch, "admit_raw_create", rotate)
+    if when == "opening":
+        path.unlink()
+    with pytest.raises(transport.ClaudexorModelError) as caught:
+        client.chat([], MODEL, caller_deadline_ts=engine_clock.end, timeout=1)
+    assert caught.value.code in {"model_operation_interrupted", "model_outcome_unknown", "daemon_descriptor_changed"}
+    assert len(gateway.creates) == int(when == "legacy_replay")
+    if when == "opening":
+        assert not gateway.uploads
+
+
+def test_descriptor_replaced_during_discovery_never_receives_the_lookup(setup, engine_clock, monkeypatch):
+    _, gateway, client = setup
+    gateway.store_identity = "original"
+    gateway.lose_create = True
+    other = Gateway()
+    other.store_identity = "original"
+    other.accepted_operations = gateway.accepted_operations
+    read = gateway.operations
+
+    def catalog(**kwargs):
+        rows = read(**kwargs)
+        if gateway.creates:
+            gateway.store_identity = ""
+        return rows
+
+    monkeypatch.setattr(gateway, "operations", catalog)
+    monkeypatch.setattr(transport, "read_owned_gateway", lambda **_: other)
+    answer, _ = client.chat([], MODEL, caller_deadline_ts=engine_clock.end)
+    assert answer == result()["message"]
+    assert other.lookups == gateway.creates and len(gateway.creates) == 1
+    assert not gateway.lookups and not other.creates
+
+
+@pytest.mark.parametrize("status", [409, 413, 429])
+def test_create_refusal_survives_a_key_miss_as_unknown(setup, monkeypatch, status):
+    root, gateway, client = setup
+    code, message = f"refused_{status}", "The engine refused this upload"
+
+    def refuse(*args, **kwargs):
+        raise ClaudexorUnavailable(code, message, status_code=status)
+
+    monkeypatch.setattr(gateway, "create_model_operation", refuse)
+    with pytest.raises(transport.ClaudexorModelError) as caught:
+        client.chat([], MODEL)
+    error = caught.value
+    assert error.code == "model_outcome_unknown" and error.new_generation_forbidden and not error.status_code
+    assert error.problem["code"] == code and code in error.display_message and message in str(error)
+    assert len(gateway.lookups) == 1 and ledger(root)[0]["state"] == "unresolved"
+
+
+@pytest.mark.parametrize("code", ["daemon_busy", "daemon_unreachable"])
+def test_lookup_misses_tell_the_waiting_chat_once(tracked_round, engine_clock, monkeypatch, code):
+    from ouroboros import reply_wait
+    from tests.test_reply_wait import PRIVATE, QUESTION
+
+    ctx, gateway, owner, *_ = tracked_round
+    owner.task.update(origin_message_ref=QUESTION, metadata={"origin_message_ref": QUESTION})
+    owner.reply_wait.chat = PRIVATE
+    engine_clock.time = engine_clock.monotonic
+    monkeypatch.setattr(reply_wait, "time", engine_clock)
+    heard, create = [], gateway.create_model_operation
+    owner.reply_wait.emit_progress = lambda text, **kw: heard.append((engine_clock.now, text))
+
+    def delayed(*args, **kwargs):
+        if engine_clock.now < 600:
+            raise ClaudexorUnavailable(code, "waiting", status_code=503 if code == "daemon_busy" else 0)
+        return create(*args, **kwargs)
+
+    monkeypatch.setattr(gateway, "create_model_operation", delayed)
+    answer, _ = ctx.llm.chat([], MODEL)
+    assert answer == result()["message"] and len(gateway.creates) == 1
+    assert [when for when, _ in heard] == [60.0]
+    assert "may already have" in heard[0][1]
+
+
+def test_accepted_operation_never_moves_to_another_store(setup, engine_clock, monkeypatch):
+    root, gateway, client = setup
+    gateway.store_identity = "original"
+    gateway.pending = gateway.read_error = True
+    other = Gateway()
+    other.store_identity = "another"
+    other.pending = True
+    monkeypatch.setattr(transport, "read_owned_gateway", lambda **_: other)
+    with pytest.raises(transport.ClaudexorModelError) as caught:
+        client.chat([], MODEL, model_poll_control=lambda: "cancelled" if engine_clock.now >= 2 else None)
+    assert not (other.reads or other.cancels or other.lookups or other.creates)
+    assert caught.value.code == "model_outcome_unknown" and caught.value.same_operation_recoverable
+    assert caught.value.operation_id == "op-0" and other.closed == 1
+    assert ledger(root)[0]["state"] == "unresolved"
+
+
+@pytest.mark.parametrize("rotation", ["before_get", "before_download", "before_ack"])
+def test_terminal_reader_keeps_the_store_of_an_interrupted_operation(setup, rotation):
+    root, gateway, client = setup
+    gateway.store_identity = "original"
+    gateway.pending = True
+    with pytest.raises(transport.ClaudexorModelError):
+        client.chat([], MODEL, model_poll_control=lambda: "cancelled" if gateway.creates else None)
+    row = ledger(root)[0]
+    other = Gateway()
+    other.store_identity = "another" if rotation == "before_get" else "original"
+
+    def rotate_after(read):
+        def rotated(*args, **kwargs):
+            data = read(*args, **kwargs)
+            other.store_identity = ""
+            return data
+        return rotated
+
+    if rotation == "before_download":
+        other.get_model_operation = rotate_after(other.get_model_operation)
+        other.get_model_result = lambda *a, **k: pytest.fail("expired descriptor received the download")
+    if rotation == "before_ack":
+        other.get_model_result = rotate_after(other.get_model_result)
+        assert transport.recover_model_attempt(root, row, gateway_factory=lambda: other)[0] == "settled"
+    else:
+        with pytest.raises(ClaudexorUnavailable) as exc:
+            transport.recover_model_attempt(root, row, gateway_factory=lambda: other)
+        assert exc.value.code == "model_engine_replaced"
+    assert not other.acks and other.reads == ([] if rotation == "before_get" else ["op-0"])
+    gateway.pending = False
+    assert transport.recover_model_attempt(root, row, gateway_factory=lambda: gateway)[0] == "settled"
+
+
+def test_managed_remote_replacement_is_a_recoverable_unknown(tracked_round, engine_clock, monkeypatch):
+    ctx, gateway, *_ = tracked_round
+    gateway.pending = gateway.read_error = True
+    gateway.engine_ref = {"kind": "remote", "connection": "remote-a", "store": "original"}
+    gateway.store_identity = "original"
+
+    def replaced(*args, **kwargs):
+        raise ClaudexorUnavailable("remote_engine_changed", "A different store answered")
+
+    monkeypatch.setattr("ouroboros.remote_engines.bound_gateway", replaced)
+    with pytest.raises(transport.ClaudexorModelError) as caught:
+        ctx.llm.chat([], MODEL, model_poll_control=lambda: "cancelled" if engine_clock.now >= 10 else None)
+    assert caught.value.code == "model_outcome_unknown" and caught.value.same_operation_recoverable
+    assert not gateway.cancels and gateway.reads == ["op-0"]
+
+
+@pytest.mark.parametrize("status,code", [(404, "model_operation_not_found"), (410, "gone")])
+def test_managed_missing_operation_ends_without_a_new_generation(tracked_round, engine_clock, monkeypatch, status, code):
+    ctx, gateway, *_ = tracked_round
+    gateway.pending = True
+
+    def missing(operation_id, **kwargs):
+        gateway.reads.append(operation_id)
+        raise ClaudexorUnavailable(code, "operation absent", status_code=status)
+
+    monkeypatch.setattr(gateway, "get_model_operation", missing)
+    with pytest.raises(transport.ClaudexorModelError) as caught:
+        ctx.llm.chat([], MODEL, caller_deadline_ts=engine_clock.end)
+    assert gateway.reads == ["op-0"] and len(gateway.creates) == 1
+    assert caught.value.code == "model_outcome_unknown" and caught.value.new_generation_forbidden
+    assert not caught.value.same_operation_recoverable
+    assert ledger(ctx.drive_root)[0]["state"] == "unresolved"
+
+
+def test_replay_validation_cannot_release_a_lost_first_create(setup, engine_clock, monkeypatch):
+    root, gateway, client = setup
+    gateway.operation_catalog = [{"method": "POST", "path": "/v2/model-operations"}]
+
+    def send(*args, idempotency_key, **kwargs):
+        gateway.creates.append(idempotency_key)
+        if len(gateway.creates) == 1:
+            raise ClaudexorUnavailable("daemon_unreachable", "reply lost")
+        raise ClaudexorUnavailable("model_request_invalid", "new validation", status_code=400)
+
+    monkeypatch.setattr(gateway, "create_model_operation", send)
+    with pytest.raises(transport.ClaudexorModelError) as caught:
+        client.chat([], MODEL, caller_deadline_ts=engine_clock.end)
+    assert len(gateway.creates) == 2 and len(set(gateway.creates)) == 1
+    assert caught.value.code == "model_outcome_unknown" and caught.value.new_generation_forbidden
+    assert ledger(root)[0]["state"] == "unresolved"
+
+
+@pytest.mark.parametrize("clock", ["calendar", "execution", "dispatch_only"])
+def test_rejoin_obeys_hard_clocks_without_task_wait(setup, engine_clock, monkeypatch, clock):
+    root, gateway, client = setup
+    attempts, create = [], gateway.create_model_operation
+
+    def slow(*args, **kwargs):
+        attempts.append(engine_clock.now)
+        if len(attempts) == 1:
+            engine_clock.now = 9.9
+            raise ClaudexorUnavailable("daemon_busy", "busy", status_code=503)
+        return create(*args, **kwargs)
+
+    monkeypatch.setattr(gateway, "create_model_operation", slow)
+    if clock == "dispatch_only":
+        answer, _ = client.chat([], MODEL, caller_dispatch_deadline_ts=engine_clock.end)
+        assert answer == result()["message"] and len(attempts) == 2
+        return
+    bounds = {"caller_deadline_ts": engine_clock.end} if clock == "calendar" else {"caller_execution_deadline": 10}
+    with pytest.raises(transport.ClaudexorModelError) as caught:
+        client.chat([], MODEL, **bounds)
+    assert caught.value.control_reason in {"deadline", "execution_deadline"}
+    assert attempts == [0] and ledger(root)[0]["state"] == "unresolved"
+
+
+@pytest.mark.parametrize("reason", ["deadline", "execution_deadline", "absolute_ceiling"])
+def test_timeout_hands_cancel_and_late_answer_to_reconciliation(setup, engine_clock, monkeypatch, reason):
+    from ouroboros.terminal_cost_reconciliation import reconcile_abandoned_usage
+
+    root, gateway, client = setup
+    gateway.store_identity, gateway.pending = "original", True
+    gateway.results = [result(knowledge="exact", cash=0.4)]
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda: gateway)
+    with pytest.raises(transport.ClaudexorModelError) as caught:
+        client.chat([], MODEL, model_poll_control=lambda: reason if gateway.creates else None)
+    assert caught.value.control_reason == reason and not gateway.cancels
+    assert caught.value.problem["context"]["cancellation"] == "unconfirmed"
+    assert ledger(root)[0]["interruption_cause"] == "host_timeout"
+    gateway.store_identity = "different"
+    reconcile_abandoned_usage(root)
+    assert not gateway.cancels and not gateway.reads
+    gateway.store_identity = "original"
+    reconcile_abandoned_usage(root)
+    reconcile_abandoned_usage(root)
+    assert gateway.cancels == [("op-0", "host_cancelled")]
+    gateway.pending = False
+    reconcile_abandoned_usage(root)
+    assert len(gateway.creates) == len(gateway.cancels) == len(gateway.acks) == 1
+    assert ledger(root)[0]["cost_usd"] == 0.4
+
+
+@pytest.mark.parametrize("owner_deadline", ["task", "execution", "ceiling"])
+def test_owner_time_left_reaches_reopen_status_and_download(main_call, engine_clock, monkeypatch, owner_deadline):
+    from datetime import datetime, timezone
+
+    ctx, gateway, owner, *_ = main_call
+    if owner_deadline == "task":
+        owner.task["deadline_at"] = datetime.fromtimestamp(engine_clock.end, timezone.utc).isoformat()
+    elif owner_deadline == "ceiling":
+        monkeypatch.setattr(owner, "execution_window_remaining", lambda: 10 - engine_clock.now)
+    gateway.store_identity, gateway.pending = "original", True
+    other = Gateway()
+    other.store_identity = "original"
+    bounds = []
+
+    def bounded(fn, elapsed):
+        def invoke(*args, timeout_sec=None, **kwargs):
+            bounds.append(timeout_sec)
+            engine_clock.now += elapsed
+            return fn(*args, **kwargs)
+        return invoke
+
+    def replace_after_create(*args, **kwargs):
+        gateway.store_identity = ""
+        engine_clock.now = 8.75
+        return gateway.detail(0)
+
+    monkeypatch.setattr(gateway, "create_model_operation", replace_after_create)
+    monkeypatch.setattr(transport, "read_owned_gateway", bounded(lambda: other, 0.25))
+    monkeypatch.setattr(other, "get_model_operation", bounded(other.get_model_operation, 0.25))
+    monkeypatch.setattr(other, "get_model_result", bounded(other.get_model_result, 0.25))
+    monkeypatch.setattr(other, "acknowledge_model_result", bounded(other.acknowledge_model_result, 0))
+    options = {"caller_execution_deadline": 10} if owner_deadline == "execution" else {}
+    answer, _ = ctx.llm.chat([], MODEL, caller_dispatch_deadline_ts=engine_clock.end - 5, **options)
+    assert answer == result()["message"] and bounds == pytest.approx([1, .75, .5, .25])
+
+
+@pytest.mark.parametrize("phase", ["upload", "catalog", "reopen"])
+def test_slow_descriptor_check_spends_the_callers_window(setup, engine_clock, monkeypatch, phase):
+    _, gateway, client = setup
+    gateway.store_identity = "original"
+    gateway.lose_create = phase != "upload"
+    same, bounds = transport.same_operation_store, []
+
+    def check(current, store):
+        if not bounds and (bool(gateway.creates) or phase == "upload"):
+            engine_clock.now += 2.5
+            if phase == "reopen":
+                gateway.store_identity = ""
+        return same(current, store)
+
+    def upload(*args, remaining, **kwargs):
+        bounds.append(remaining())
+        return Gateway.upload_model_request(gateway, *args, **kwargs)
+
+    def catalog(*, timeout_sec):
+        if gateway.creates:
+            bounds.append(timeout_sec)
+        return gateway.operation_catalog
+
+    def reopen(*, timeout_sec):
+        bounds.append(timeout_sec)
+        other = Gateway()
+        other.store_identity, other.accepted_operations = "original", gateway.accepted_operations
+        return other
+
+    monkeypatch.setattr(transport, "same_operation_store", check)
+    monkeypatch.setattr(transport, "read_owned_gateway", reopen)
+    monkeypatch.setattr(gateway, "operations", catalog)
+    if phase == "upload":
+        monkeypatch.setattr(gateway, "upload_model_request", upload)
+    assert client.chat([], MODEL, caller_deadline_ts=engine_clock.end)[0] == result()["message"]
+    assert bounds == pytest.approx([7.5])
+
+
+@pytest.mark.parametrize("phase", ["replay", "cancel", "stop", "pause", "expired"])
+def test_control_posts_share_the_hard_window(setup, engine_clock, monkeypatch, phase):
+    from ouroboros._usage_open_sets import expired_model_call
+
+    monkeypatch.setattr("ouroboros.claudexor_model_recovery.time", engine_clock)
+    root, gateway, client = setup
+    bounds = []
+
+    def post(*args, timeout_sec=60, **kwargs):
+        bounds.append(timeout_sec)
+        engine_clock.now += 9.5 if phase == "replay" and len(bounds) == 1 else timeout_sec
+        raise ClaudexorUnavailable("daemon_busy", "busy", status_code=503)
+
+    def read(*args, timeout_sec):
+        engine_clock.now += timeout_sec if phase == "expired" else 9.25
+        return gateway.detail(0)
+
+    if phase == "replay":
+        monkeypatch.setattr(gateway, "create_model_operation", post)
+    else:
+        gateway.pending = True
+        monkeypatch.setattr(gateway, "get_model_operation", read)
+        monkeypatch.setattr(gateway, "cancel_model_operation", post)
+    with pytest.raises(transport.ClaudexorModelError) as caught:
+        client.chat([], MODEL, caller_deadline_ts=engine_clock.end,
+                    model_poll_control=lambda: ("owner_pause" if phase == "pause" else "cancelled")
+                    if phase in ("stop", "pause") and gateway.creates or phase == "cancel" and engine_clock.now >= 9 else None)
+    if phase in ("stop", "pause"):
+        assert bounds == [2] and caught.value.cancel_pending
+        assert expired_model_call(ledger(root)[0]) is (phase == "stop")
+        assert gateway.closed == 1
+        return
+    assert engine_clock.now == 10
+    assert bounds == {"replay": [10, 0.25], "cancel": [0.5], "expired": []}[phase]
+    if phase != "replay":
+        assert caught.value.problem["context"]["cancellation"] == "unconfirmed"
+    assert ledger(root)[0]["state"] == "unresolved"
+
+
+@pytest.mark.parametrize("phase", ["status", "result", "cancel"])
+@pytest.mark.parametrize("same_store", [True, False])
+def test_bound_operation_checks_the_descriptor_before_io(setup, engine_clock, monkeypatch, phase, same_store):
+    root, gateway, client = setup
+    other = Gateway()
+    gateway.store_identity = "original"
+    other.store_identity = "original" if same_store else "another"
+    gateway.pending = phase in {"status", "cancel"}
+    handshakes = []
+    monkeypatch.setattr(transport, "read_owned_gateway", lambda **kw: handshakes.append(kw) or other)
+    create = gateway.create_model_operation
+
+    def accept(*args, **kwargs):
+        detail = create(*args, **kwargs)
+        gateway.store_identity = ""
+        return detail
+
+    monkeypatch.setattr(gateway, "create_model_operation", accept)
+    monkeypatch.setattr(gateway, "get_model_result", lambda *a, **kw: pytest.fail("expired descriptor"))
+    def call():
+        return client.chat([], MODEL, caller_deadline_ts=engine_clock.end,
+                           model_poll_control=lambda: "cancelled" if phase == "cancel" and gateway.creates else None)
+
+    if phase == "cancel" or not same_store:
+        with pytest.raises(transport.ClaudexorModelError) as caught:
+            call()
+        if phase == "cancel":
+            assert caught.value.problem["context"]["cancellation"] == "unconfirmed"
+            assert not handshakes and caught.value.cancel_pending and not other.cancels
+            from ouroboros.terminal_cost_reconciliation import reconcile_abandoned_usage
+            other.pending = True
+            monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda: other)
+            reconcile_abandoned_usage(root)
+            assert other.cancels == ([("op-0", "host_cancelled")] if same_store else [])
+        else:
+            assert caught.value.same_operation_recoverable
+        assert ledger(root)[0]["state"] == "unresolved"
+    else:
+        assert call()[0] == result()["message"]
+        assert bool(other.acks) == same_store
+    assert not (gateway.reads or gateway.cancels or gateway.acks or other.creates)
+    assert len(gateway.creates) == 1 and len(handshakes) == int(phase != "cancel")
+    if not same_store:
+        assert not (other.reads or other.cancels or other.acks)
+
+
+@pytest.mark.parametrize("remote", [False, True])
+@pytest.mark.parametrize("remaining", [None, 600, 1])
+def test_ack_never_reopens_a_stale_gateway(setup, engine_clock, monkeypatch, remote, remaining):
+    root, gateway, client = setup
+    gateway.store_identity = "original"
+    if remote:
+        gateway.engine_ref = {"kind": "remote", "connection": "one", "store": "original"}
+    download = gateway.get_model_result
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("ACK must not open or refresh a gateway")
+
+    def rotate(*args, **kwargs):
+        reply = download(*args, **kwargs)
+        gateway.store_identity = ""
+        monkeypatch.setattr(transport, "ensure_owned_gateway", forbidden)
+        monkeypatch.setattr(transport, "read_owned_gateway", forbidden)
+        monkeypatch.setattr("ouroboros.remote_engines.bound_gateway", forbidden)
+        return reply
+
+    monkeypatch.setattr(gateway, "get_model_result", rotate)
+    answer, usage = client.chat([], MODEL, caller_execution_deadline=remaining)
+    assert answer["content"] == result()["message"]["content"] and retained(root) == result()
+    if remote:
+        assert answer["nativeContinuation"]["route"][transport.CONTINUATION_ENGINE_KEY][3] == "original"
+    custody = usage["claudexor"]["result_custody"]
+    assert custody["state"] == "pending" and custody["reason"] == "daemon_descriptor_changed"
+    assert custody["retained_manifest_ref"] and custody["operation_id"] == "op-0" and custody["response_ref"] == REF
+    assert len(gateway.creates) == 1 and not gateway.acks and ledger(root)[0]["state"] == "settled"
+
+
+@pytest.mark.parametrize("remote", [False, True])
+@pytest.mark.parametrize("stale", [False, True])
+def test_ack_uses_only_the_time_left_after_the_store_check(setup, engine_clock, monkeypatch, remote, stale):
+    root, gateway, client = setup
+    gateway.store_identity = "original"
+    if remote:
+        gateway.engine_ref = {"kind": "remote", "connection": "one", "store": "original"}
+    download, check = gateway.get_model_result, transport.same_operation_store
+    acknowledge = gateway.acknowledge_model_result
+    bounds = []
+
+    def slow_check(client, store):
+        engine_clock.now += 1.7
+        if stale:
+            client.store_identity = ""
+        return check(client, store)
+
+    def read(*args, **kwargs):
+        reply = download(*args, **kwargs)
+        engine_clock.now = 7  # three seconds left before the descriptor check
+        monkeypatch.setattr(transport, "same_operation_store", slow_check)
+        return reply
+
+    def slow_reopen(*args, timeout_sec, **kwargs):
+        engine_clock.now += timeout_sec
+
+    def post(*args, timeout_sec):
+        bounds.append(timeout_sec)
+        return acknowledge(*args, timeout_sec=timeout_sec)
+
+    monkeypatch.setattr(gateway, "get_model_result", read)
+    monkeypatch.setattr(gateway, "acknowledge_model_result", post)
+    monkeypatch.setattr(transport, "read_owned_gateway", slow_reopen)
+    monkeypatch.setattr("ouroboros.remote_engines.bound_gateway", slow_reopen)
+    monkeypatch.setattr("ouroboros.claudexor_model_recovery.time", engine_clock)
+    answer, usage = client.chat([], MODEL, caller_execution_deadline=10)
+    assert answer["content"] == result()["message"]["content"] and retained(root) == result()
+    assert engine_clock.now == pytest.approx(8.7) and len(gateway.creates) == 1
+    custody = usage["claudexor"]["result_custody"]
+    if stale:
+        assert custody["state"] == "pending" and custody["reason"] == "daemon_descriptor_changed"
+        assert not bounds and not gateway.acks
+    else:
+        assert custody["state"] == "acknowledged" and gateway.acks == [("op-0", REF["sha256"])]
+        assert bounds == pytest.approx([1.3])
+
+
+@pytest.mark.parametrize("same_store", [True, False])
+@pytest.mark.parametrize("discarded", [True, False])
+def test_expired_download_ack_is_bounded_on_the_original_store(setup, engine_clock, monkeypatch, same_store, discarded):
+    from tests._native_model_testing import substituted
+    from tests.test_model_substitution_rail import events
+
+    root, gateway, client = setup
+    if discarded:
+        gateway.results = [substituted()]
+    gateway.store_identity = "original"
+    download = gateway.get_model_result
+    acks = []
+
+    def expire(*args, **kwargs):
+        reply = download(*args, **kwargs)
+        engine_clock.now = 11
+        if not same_store:
+            gateway.store_identity = "replacement"
+        return reply
+
+    def acknowledge(op, digest, *, timeout_sec):
+        acks.append((op, digest, timeout_sec))
+        return {"response": {"state": "acknowledged"}}
+
+    monkeypatch.setattr(gateway, "get_model_result", expire)
+    monkeypatch.setattr(gateway, "acknowledge_model_result", acknowledge)
+    with pytest.raises(transport.ClaudexorModelError) as caught:
+        client.chat([], MODEL, caller_execution_deadline=10)
+    if discarded:
+        assert caught.value.problem["context"]["reason"] == "deadline_spent"
+        custody = events(root, "model_served_mismatch")[0]["result_custody"]
+    else:
+        assert caught.value.control_reason == "deadline" and caught.value.model_result == gateway.results[0]
+        custody = caught.value.usage["claudexor"]["result_custody"]
+    if not same_store:
+        assert custody["state"] == "pending" and custody["reason"] == "daemon_descriptor_changed"
+    assert len(gateway.creates) == 1
+    assert acks == ([("op-0", REF["sha256"], 2)] if same_store else [])
+
+
+def test_ack_that_spends_the_deadline_is_not_repeated(setup, engine_clock, monkeypatch):
+    _, gateway, client = setup
+    acknowledge = gateway.acknowledge_model_result
+
+    def expire(*args, **kwargs):
+        engine_clock.now = 11
+        return acknowledge(*args, **kwargs)
+
+    monkeypatch.setattr(gateway, "acknowledge_model_result", expire)
+    with pytest.raises(transport.ClaudexorModelError) as caught:
+        client.chat([], MODEL, caller_execution_deadline=10)
+    assert caught.value.control_reason == "deadline" and len(gateway.acks) == 1
+    assert caught.value.usage["claudexor"]["result_custody"]["state"] == "acknowledged"
+
+
+@pytest.mark.parametrize("bounded,offline", [(True, True), (True, False), (False, False)])
+def test_remote_rejoin_opens_no_tunnel_on_a_caller_deadline(setup, engine_clock, monkeypatch, bounded, offline):
+    root, gateway, client = setup
+    gateway.store_identity = "original"
+    gateway.engine_ref = {"kind": "remote", "connection": "one", "store": "original"}
+    gateway.pending = True
+    other = Gateway()
+    other.engine_ref, other.store_identity = gateway.engine_ref, gateway.store_identity
+    attaches = []
+
+    def reopen(ref, *, attach=True, **options):
+        attaches.append(attach)
+        if offline and not attach:
+            engine_clock.now += options["timeout_sec"]  # spend the caller's deadline before the refusal
+            raise ClaudexorUnavailable("remote_engine_offline", "no tunnel")
+        return other
+
+    send = gateway.create_model_operation
+
+    def rotate(*args, **kwargs):
+        reply = send(*args, **kwargs)
+        gateway.store_identity = ""
+        return reply
+
+    monkeypatch.setattr(gateway, "create_model_operation", rotate)
+    monkeypatch.setattr("ouroboros.remote_engines.bound_gateway", reopen)
+    if offline:
+        with pytest.raises(transport.ClaudexorModelError) as caught:
+            client.chat([], MODEL, caller_deadline_ts=engine_clock.end)
+        assert caught.value.cancel_pending and ledger(root)[0]["state"] == "unresolved"
+    else:
+        answer, usage = client.chat([], MODEL, caller_deadline_ts=engine_clock.end if bounded else None)
+        assert answer["content"] == result()["message"]["content"]
+        assert answer["nativeContinuation"]["route"][transport.CONTINUATION_ENGINE_KEY][3] == "original"
+        assert usage["claudexor"]["result_custody"]["state"] == "acknowledged"
+    assert attaches == [not bounded]
+    assert len(gateway.creates) == 1 and not other.creates and len(other.acks) == int(not offline)
+    assert not gateway.acks and not gateway.reads
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_busy_admission_post_waits_only_here(setup, engine_clock, monkeypatch, remote):
+    _, gateway, _ = setup
+    attempts = []
+
+    def admit(*args, **kwargs):
+        attempts.append(engine_clock.now)
+        if len(attempts) == 1:
+            raise ClaudexorUnavailable("daemon_busy", "busy", status_code=503)
+        return gateway
+
+    monkeypatch.setattr(transport, "ensure_owned_gateway", admit)
+    monkeypatch.setattr(transport, "metadata_gateway", admit)
+    call = transport._ModelInvocation({"connection": "other" if remote else ""}, {}, {"timeout": 2})
+    if remote:
+        with pytest.raises(ClaudexorUnavailable, match="busy"):
+            call.reach(lambda *_: True)
+        assert attempts == [0]
+    else:
+        assert call.reach(lambda *_: True)
+        assert attempts == [0, 0.25]
+
+
+def test_catalog_retries_thin_out_before_create_and_hear_stop(setup, engine_clock, monkeypatch):
+    _, gateway, client = setup
+    reads = []
+
+    def silent(**kwargs):
+        reads.append(engine_clock.now)
+        raise ClaudexorUnavailable("daemon_busy", "busy", status_code=503, observation_timeout=True)
+
+    monkeypatch.setattr(gateway, "operations", silent)
+    with pytest.raises(transport.ClaudexorModelNotDispatched) as caught:
+        client.chat([], MODEL, timeout=120, model_poll_control=lambda: "cancelled" if engine_clock.now >= 65 else None)
+    assert caught.value.control_reason == "cancelled" and engine_clock.now == 65
+    assert reads == [n / 4 for n in range(40)] + list(range(10, 60)) + [60, 62, 64]
+    assert not gateway.creates
+
+
+def test_standalone_busy_replays_back_off_and_hear_pause(setup, engine_clock, monkeypatch):
+    _, gateway, client = setup
+    times = []
+
+    def busy(*a, **kw):
+        times.append(engine_clock.now)
+        raise ClaudexorUnavailable("daemon_busy", "busy", status_code=503)
+
+    monkeypatch.setattr(gateway, "create_model_operation", busy)
+    with pytest.raises(transport.ClaudexorModelError) as caught:
+        client.chat([], MODEL, timeout=120, model_poll_control=lambda: "pause" if engine_clock.now >= 62.01 else None)
+    assert caught.value.control_reason == "pause" and engine_clock.now == 62.25
+    assert len(times) == len(gateway.lookups) <= 10
+    assert times[2] - times[1] > times[1] - times[0]
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_managed_rediscovery_checks_stop_and_remaining_window(tracked_round, engine_clock, monkeypatch, stop):
+    from ouroboros.model_wait import ModelWaitInterrupted
+
+    ctx, gateway, *_ = tracked_round
+    gateway.lose_create = True
+    handshakes = []
+
+    def silent(*args, **kwargs):
+        engine_clock.now = 9
+        raise ClaudexorUnavailable("daemon_unreachable", "no answer")
+
+    def handshake(**kwargs):
+        handshakes.append(kwargs.get("timeout_sec"))
+        return gateway
+
+    monkeypatch.setattr(gateway, "lookup_model_operation", silent)
+    monkeypatch.setattr(transport, "read_owned_gateway", handshake)
+    with pytest.raises(ModelWaitInterrupted):
+        ctx.llm.chat([], MODEL, caller_deadline_ts=engine_clock.end,
+                     model_poll_control=lambda: "cancelled" if stop and engine_clock.now >= 9 else None)
+    if stop:
+        assert not handshakes
+    else:
+        assert all(t is not None and 0 < t <= 1 for t in handshakes)
+
+
+@pytest.mark.parametrize("deadline,ready_at", [(10, 5), (61, 60.35), (61, 60.60), (62.1, 61.5)])
+def test_ready_inside_last_poll_interval(tracked_round, engine_clock, monkeypatch, deadline, ready_at):
+    ctx, gateway, *_ = tracked_round
+    gateway.pending = deadline > 60
+    download = gateway.get_model_result
+
+    def read(*args, **kwargs):
+        gateway.pending = engine_clock.now < ready_at and deadline > 60
+        if not gateway.pending and deadline > 60:
+            engine_clock.now += .12
+        return gateway.detail(0)
+
+    def result_when_ready(*args, **kwargs):
+        if engine_clock.now < ready_at:
+            raise ClaudexorUnavailable("daemon_busy", "busy", status_code=503)
+        if deadline > 60:
+            engine_clock.now += .12
+        return download(*args, **kwargs)
+
+    monkeypatch.setattr(gateway, "get_model_operation", read)
+    monkeypatch.setattr(gateway, "get_model_result", result_when_ready)
+    answer, _ = ctx.llm.chat([], MODEL, caller_deadline_ts=engine_clock.end + deadline - 10)
+    assert answer == result()["message"] and ready_at <= engine_clock.now < deadline
+    assert len(gateway.creates) == len(gateway.acks) == 1 and not gateway.cancels
+
+
+def test_busy_result_keeps_the_same_wait_until_download(tracked_round, engine_clock, monkeypatch):
+    from ouroboros import loop_transport
+
+    ctx, gateway, *_ = tracked_round
+    reads, phases = [], []
+    monkeypatch.setattr(transport, "read_owned_gateway", lambda **_: pytest.fail("busy engine was already reached"))
+    download = gateway.get_model_result
+
+    def blocked(*args, **kwargs):
+        reads.append(engine_clock.now)
+        if len(reads) < 4:
+            raise ClaudexorUnavailable("daemon_busy", "busy", status_code=503)
+        return download(*args, **kwargs)
+
+    monkeypatch.setattr(gateway, "get_model_result", blocked)
+    monkeypatch.setattr(loop_transport, "emit_network_wait_event", lambda *a, phase, **kw: phases.append(phase))
+    answer, _ = ctx.llm.chat([], MODEL)
+    assert answer == result()["message"] and len(gateway.creates) == 1
+    assert reads == [0, 4, 8, 12]
+    assert phases == ["waiting"] * 3 + ["recovered"]
+
+
+def test_ready_after_slow_status_uses_the_remaining_download_window(setup, engine_clock, monkeypatch):
+    _, gateway, client = setup
+    gateway.pending = True
+    download = gateway.get_model_result
+    bounds = []
+
+    def ready(*args, **kwargs):
+        engine_clock.now = 9.9
+        gateway.pending = False
+        return gateway.detail(0)
+
+    def read(*args, **kwargs):
+        bounds.append(kwargs["timeout_sec"])
+        return download(*args, **kwargs)
+
+    monkeypatch.setattr(gateway, "get_model_operation", ready)
+    monkeypatch.setattr(gateway, "get_model_result", read)
+    client.chat([], MODEL, caller_deadline_ts=engine_clock.end)
+    assert bounds == [pytest.approx(0.1)]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("changed_store", [False, True])
+def test_only_the_original_store_can_receive_a_create_after_reconnect(setup, monkeypatch, changed_store, legacy):
+    root, gateway, client = setup
+    gateway.store_identity = "store-a"
+    other = Gateway()
+    if legacy:
+        other.operation_catalog = [{"method": "POST", "path": "/v2/model-operations"}]
+    other.store_identity = "store-b" if changed_store else "store-a"
+    gateway.lose_create = True
+    other.accepted_operations = gateway.accepted_operations
+    original_lookup = other.lookup_model_operation
+
+    def disconnect(*args, **kwargs):
+        raise ClaudexorUnavailable("daemon_unreachable", "old port") from httpx.ConnectError("disconnected")
+
+    def miss(ref, **options):
+        monkeypatch.setattr(other, "lookup_model_operation", original_lookup)
+        raise ClaudexorUnavailable("model_operation_not_found", "still validating", status_code=404)
+
+    def failed_replay(ref, *, idempotency_key, **kwargs):
+        if legacy:
+            return Gateway.create_model_operation(other, ref, idempotency_key=idempotency_key, **kwargs)
+        other.creates.append(idempotency_key)
+        disconnect()  # says nothing about the original POST
+
+    monkeypatch.setattr(gateway, "lookup_model_operation", disconnect)
+    monkeypatch.setattr(transport, "read_owned_gateway", lambda **_: other)
+    monkeypatch.setattr(other, "lookup_model_operation", miss)
+    monkeypatch.setattr(other, "create_model_operation", failed_replay)
+    if changed_store:
+        with pytest.raises(transport.ClaudexorModelError) as caught:
+            client.chat([], MODEL)
+        assert caught.value.new_generation_forbidden and not other.creates
+        assert ledger(root)[0]["state"] == "unresolved"
+    else:
+        answer, _ = client.chat([], MODEL)
+        assert answer == result()["message"]
+        assert other.creates == gateway.creates and len(ledger(root)) == 1
+        assert other.lookups == ([] if legacy else gateway.creates)
+
+
+@pytest.mark.parametrize("timeout", [1, 120])
+def test_repeated_lookup_misses_use_the_first_create_clock_and_hear_stop(setup, monkeypatch, timeout):
+    _, gateway, client = setup
+    now, creates, probes = [0.0], [], []
+    monkeypatch.setattr(transport.config, "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC", 0.25)
+    monkeypatch.setattr(transport, "time", SimpleNamespace(
+        monotonic=lambda: now[0], sleep=lambda seconds: now.__setitem__(0, now[0] + seconds)))
+
+    def create(ref, *, timeout_sec, **kwargs):
+        creates.append((now[0], ref, kwargs))
+        raise ClaudexorUnavailable("daemon_busy", "timeout", status_code=503)
+
+    def lookup(ref, *, timeout_sec, **kwargs):
+        probes.append((now[0], ref, kwargs))
+        raise ClaudexorUnavailable("model_operation_not_found", "no receipt", status_code=404)
+
+    monkeypatch.setattr(gateway, "create_model_operation", create)
+    monkeypatch.setattr(gateway, "lookup_model_operation", lookup)
+    with pytest.raises(transport.ClaudexorModelError) as stopped:
+        client.chat([], MODEL, timeout=timeout, model_poll_control=lambda: "cancelled" if now[0] >= 62.01 else None)
+    assert creates == probes and all(entry[1:] == creates[0][1:] for entry in creates)
+    if timeout == 1:
+        assert now[0] == 1 and stopped.value.new_generation_forbidden
+        return
+    assert stopped.value.control_reason == "cancelled" and now[0] == 62.25
+    assert [stamp for stamp, *_ in creates] == [0, 0.25, 0.75, 1.75, 3.75, 7.75, 15.75, 31.75]
 
 
 @pytest.mark.parametrize("fault", ["stall_then_ready", "install_then_ready", "start_then_ready", "recovery_then_ready",
@@ -328,10 +1243,10 @@ def test_precreate_handshake_waits_only_for_unanswered_transport(setup, monkeypa
     if fault.endswith("then_ready"):
         with model_concurrency.slot_wait_notes(loop_transport.slot_wait_note(said.append)):
             answer, _usage = client.chat([], MODEL, timeout=60)
-        assert calls[0] == {"admission_wait_sec": 5.0, "startup_wait_sec": 20.0}  # one turn, not the whole call
+        assert calls[0] == {"admission_wait_sec": 5.0, "startup_wait_sec": 20.0, "model_wait": 60.0}  # one turn, not the whole call
         # The chat reads at once that a live process is at work; a silence of a moment is not worth a line.
         work = {"install_then_ready": "being installed", "start_then_ready": "still starting",
-                "recovery_then_ready": "still starting"}.get(fault)
+                "recovery_then_ready": "recovering"}.get(fault)
         assert said == ([f"🌐 The local Claudexor engine is {work}; this request waits for it (nothing sent, $0) and "
                          "keeps its model."] if work else [])
         assert answer["content"] == "Ответ 🐍"
@@ -409,6 +1324,7 @@ def test_only_exact_pre_admission_create_refusal_releases_the_attempt(setup, mon
         gateway.pending = True
         monkeypatch.setattr(gateway, "get_model_operation", refuse)
     else:
+        gateway.operation_catalog = [{"method": "POST", "path": "/v2/model-operations"}]
         monkeypatch.setattr(gateway, "create_model_operation", refuse)
     with pytest.raises(transport.ClaudexorModelError) as caught:
         client.chat([], MODEL)
@@ -438,6 +1354,24 @@ def test_helper_fallback_never_swallows_resource_control_or_unknown(code):
     with pytest.raises(transport.ClaudexorModelError) as caught:
         transport.propagate_model_error(error)
     assert caught.value is error
+
+
+def test_standalone_read_reopens_the_engine_without_creating_again(setup, monkeypatch):
+    root, gateway, client = setup
+    gateway.pending = gateway.read_error = True
+    replacement = Gateway()
+    gateway.store_identity = replacement.store_identity = "original"
+    replacement.accepted_operations = gateway.accepted_operations
+
+    def reopen(*, timeout_sec):
+        assert 0 < timeout_sec <= 1
+        return replacement
+
+    monkeypatch.setattr(transport, "read_owned_gateway", reopen)
+    answer, _ = client.chat([], MODEL, timeout=1)
+    assert answer == result()["message"] and ledger(root)[0]["state"] == "settled"
+    assert gateway.reads == replacement.reads == ["op-0"]
+    assert len(gateway.creates) == 1 and not replacement.creates
 
 
 def test_control_connect_failure_after_acceptance_stays_unknown(setup):
@@ -555,7 +1489,7 @@ def test_a_create_refused_on_a_limit_asks_the_subscription_census_for_a_read(set
     _root, gateway, client = setup
     monkeypatch.setattr(claudexor_daemon, "owned_daemon_provisioned", lambda: True)
     if answer is None:
-        gateway.lose_create = True  # the create's reply is lost once; the same create then succeeds
+        gateway.lose_create = True  # the create's reply is lost once; lookup then succeeds
         client.chat([{"role": "user", "content": "hi"}], MODEL)
     else:
         status, body = answer
@@ -566,6 +1500,7 @@ def test_a_create_refused_on_a_limit_asks_the_subscription_census_for_a_read(set
         def refuse(*_args, **_kwargs):
             raise refusal
 
+        gateway.operation_catalog = [{"method": "POST", "path": "/v2/model-operations"}]
         monkeypatch.setattr(gateway, "create_model_operation", refuse)
         with pytest.raises(transport.ClaudexorModelError):
             client.chat([{"role": "user", "content": "hi"}], MODEL)
@@ -1191,6 +2126,54 @@ def test_a_local_switch_projects_its_new_capture_to_the_caller(setup, monkeypatc
     assert ua.last_physical_attempt_capture().attempt_id in usage["ledger_attempt_ids"]
 
 
+@pytest.mark.parametrize("code", ["model_result_missing", "http_404"])
+@pytest.mark.parametrize("tracked", [False, True])
+def test_result_404_ends_the_read_without_another_status_poll(setup, engine_clock, request, monkeypatch, code, tracked):
+    root, gateway, client = setup
+    if tracked:
+        request.getfixturevalue("tracked_round")
+
+    def missing(operation_id, **kwargs):
+        assert operation_id == "op-0" and not gateway.reads
+        raise ClaudexorUnavailable(code, "result missing", status_code=404)
+
+    monkeypatch.setattr(gateway, "get_model_result", missing)
+    with pytest.raises(transport.ClaudexorModelError) as caught:
+        client.chat([], MODEL, timeout=3, caller_deadline_ts=engine_clock.end)
+    assert caught.value.problem["code"] == code and caught.value.provider_response_received
+    assert caught.value.operation_id == "op-0" and caught.value.same_operation_recoverable
+    assert engine_clock.now == 0 and not (gateway.reads or gateway.acks)
+    row, = ledger(root)
+    assert row["state"] == "unresolved" and gateway.creates == [row["attempt_id"]]
+
+
+def test_standard_retry_marks_one_answer_across_repeated_downloads(setup, engine_clock, monkeypatch):
+    from ouroboros.transport_custody import standard_retry_sink
+    from tests._native_model_testing import SOURCES, receipt, refusal
+
+    _, gateway, client = setup
+    monkeypatch.setattr(transport, "model_sources", lambda **kw: SOURCES)
+    gateway.results, gateway.dispatch = [refusal(), {**result(), "processing": receipt()}], ["response_received"] * 2
+    download, marks = gateway.get_model_result, []
+    problems = iter([(503, "daemon_busy"), (500, "http_500"), (409, "model_result_not_ready")])
+
+    def mark():
+        marks.append(len(gateway.reads))
+
+    def read(operation_id, **kwargs):
+        if operation_id == "op-1" and (problem := next(problems, None)):
+            status, code = problem
+            raise ClaudexorUnavailable(code, "retry download", status_code=status)
+        return download(operation_id, **kwargs)
+
+    mark.task_attempt = 0
+    monkeypatch.setattr(gateway, "get_model_result", read)
+    with standard_retry_sink(mark):
+        assert client.chat([], MODEL, timeout=3, processing_preference="economy")[0] == result()["message"]
+    assert gateway.reads == ["op-1"] * 3 and len(gateway.creates) == 2
+    assert marks == [0]
+
+
 def test_lost_result_read_recovers_same_operation(setup):
     root, gateway, client = setup
     original = gateway.get_model_result
@@ -1304,6 +2287,27 @@ def test_model_switch_strips_native_envelope_but_not_tool_results():
     assert messages == original
 
 
+def test_long_model_polls_thin_out_without_delaying_stop(setup, monkeypatch):
+    _, gateway, client = setup
+    gateway.pending = True
+    now, reads = [0.0], []
+    monkeypatch.setattr(transport.config, "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC", 0.25)
+    monkeypatch.setattr(transport, "time", SimpleNamespace(
+        monotonic=lambda: now[0], sleep=lambda seconds: now.__setitem__(0, now[0] + seconds)))
+    read = gateway.get_model_operation
+
+    def poll(*args, **kwargs):
+        reads.append(now[0])
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(gateway, "get_model_operation", poll)
+    with pytest.raises(transport.ClaudexorModelError) as raised:
+        client.chat([], MODEL, model_poll_control=lambda: "owner_cancelled" if now[0] >= 66.01 else None)
+    assert raised.value.control_reason == "owner_cancelled" and gateway.cancels == [("op-0", "host_cancelled")]
+    assert now[0] == 66.25
+    assert reads == [n / 4 for n in range(1, 41)] + list(range(11, 61)) + [62, 64, 66]
+
+
 def test_caller_control_interrupts_pending_operation_without_false_success(setup, monkeypatch):
     from ouroboros.route_inspection import inspect_route
 
@@ -1406,46 +2410,48 @@ def test_missing_old_account_drops_the_continuation_without_claiming_a_reset(set
     assert event["routes"] == [{"old_route": {"source": "codex", "model": "exact-model"}, "new_route": {}}]
 
 
-@pytest.mark.parametrize("phase", ["upload", "create"])
-def test_daemon_read_timeout_repeats_only_before_create(setup, monkeypatch, phase):
+@pytest.mark.parametrize("phase", ["upload", "create", "unreleased_upload"])
+def test_daemon_read_timeout_starts_new_attempts_only_before_create(setup, monkeypatch, phase):
     from ouroboros.loop_llm_call import call_llm_with_retry
 
     root, _gateway, client = setup
     sends, slept = [], []
+    if phase == "unreleased_upload":
+        def unavailable(*_a, **_kw):
+            raise OSError("The hold could not be released")
+        monkeypatch.setattr(ua, "release_attempt", unavailable)
 
     def fail(request):
-        assert request.url.path == ("/v2/uploads" if phase == "upload" else "/v2/model-operations")
+        assert request.url.path == ("/v2/model-operations" if phase == "create" else "/v2/uploads")
         sends.append(request.headers["Idempotency-Key"])
         raise httpx.ReadTimeout("Lost daemon reply", request=request)
 
     def connect():
         gateway = object.__new__(ClaudexorGateway)
         gateway._client = httpx.Client(base_url="http://daemon.test", transport=httpx.MockTransport(fail))
-        gateway.operations = lambda **_kwargs: []
+        gateway.operations = lambda **_kwargs: [{"method": "POST", "path": "/v2/model-operations"}]
         if phase == "create":
             gateway.upload_model_request = lambda *_args, **_kwargs: REF
         return gateway
 
-    # Built before the call, and a send window of 50 ms below: the window is checked right after the gateway is
-    # obtained, and on Windows before Python 3.13 the monotonic clock moves in ticks of 15.6 ms, so a 10 ms window
-    # could end, unsent, on one tick. Such an attempt is not the lost upload reply under test.
-    ready = [connect() for _ in range(4)]
-    monkeypatch.setattr(transport, "ensure_owned_gateway", lambda **_kwargs: ready.pop() if ready else connect())
+    monkeypatch.setattr(transport, "ensure_owned_gateway", lambda **_kwargs: connect())
     monkeypatch.setattr(transport, "llm_transport_timeout_sec", lambda _timeout: 0.05)
     monkeypatch.setattr(transport.time, "sleep", slept.append)
+    monkeypatch.setattr(transport, "time", SimpleNamespace(monotonic=lambda: sum(slept), sleep=slept.append))
     usage = {}
     answer, _ = call_llm_with_retry(client, [{"role": "user", "content": "hello"}], MODEL, None, "high", 3,
                                   root / "logs", "task-one", 1, None, usage)
     assert answer is None
     rows = ledger(root)
-    if phase == "upload":
+    if phase != "create":
         assert len(sends) == len(set(sends)) == len(rows) == 3
         assert len(slept) == 2 and all(0.75 * b <= s <= 1.25 * b for s, b in zip(slept, (4.0, 8.0)))
-        assert {row["state"] for row in rows} == {"released"}
+        assert {row["state"] for row in rows} == {"reserved" if phase == "unreleased_upload" else "released"}
+        assert usage["_last_llm_failure"]["not_dispatched_provider"] == "claudexor"
         assert usage["_last_llm_failure"]["operation_id"] == ""
         assert usage["_last_llm_error_kind"] == "transport_unavailable"
     else:
-        assert len(rows) == len(set(sends)) == 1  # control re-POSTs retain the invocation key
+        assert len(rows) == len(set(sends)) == 1 and len(sends) > 1  # legacy replay within this one attempt
         assert rows[0]["state"] == "unresolved"
         assert usage["_last_llm_error_kind"] == "provider_outcome_unknown"
         assert 4.0 not in slept and 8.0 not in slept
@@ -1726,3 +2732,861 @@ def test_typed_server_retry_requires_a_received_claudexor_reply(code, received, 
     assert classified.kind == expected
     if expected == "provider_transient":
         assert classified.retry_same_request and classified.provider_code == code
+
+
+def _fail_release(*args, **kwargs):
+    raise OSError("cannot write the release")
+
+
+@pytest.mark.parametrize("failure,alternate", [
+    ("poll_wall_timeout", False), ("daemon_recovery_only", False),
+    ("route_moved", False), ("route_moved", True), ("daemon_unreachable", True),
+])
+@pytest.mark.parametrize("held", [True, False])
+def test_unsent_reservation_precedes_burst_walk_and_account_move(main_call, monkeypatch, failure, alternate, held):
+    from ouroboros.model_wait import ModelWaitInterrupted
+    from tests._native_model_testing import A, B, C, SIBLING, THIRD, _BAD, _says, _scripted_round
+
+    ctx, engine, *_ = main_call
+    prepared, check = [], transport.revalidate_input_account
+    if held:
+        monkeypatch.setattr(ua, "release_attempt", _fail_release)
+
+    def interrupt(target, payload, role, override):
+        check(target, payload, role, override)
+        prepared.append(payload["model"])
+        if len(prepared) == 1 + alternate:
+            if failure == "route_moved":
+                raise ModelWaitInterrupted(failure, role=role)
+            raise ClaudexorUnavailable(failure, "controlled prepare failure")
+
+    monkeypatch.setattr(transport, "revalidate_input_account", interrupt)
+    run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD],
+                          {A: ([_BAD] if alternate else []) + [_says("A")], B: [_says("B")], C: [_says("C")]})
+    if not held:
+        assert len(prepared) > 1 + alternate and run.text in ("A", "B", "C")
+        return
+    assert prepared == ([A, B] if alternate else [A])
+    assert len(engine.uploads) == len(engine.creates) == int(alternate)
+    assert not run.cards and not run.waits
+    last = run.usage["_last_llm_failure"]
+    assert last["provider_code"] == failure and last["attempt_custody_state"] == "reserved"
+    rows = ledger(ctx.drive_root)
+    assert len(rows) == 1 + alternate
+    assert [r["attempt_id"] for r in rows if r["state"] == "reserved"] == [last["physical_attempt_id"]]
+    assert "reservation" in run.usage["terminal_provider_notice"]
+    if alternate:
+        assert run.usage["_acting_route_failure"]["failure_code"] == "bad_request"
+        assert run.usage["_acting_route_failure"]["model"] == MODEL
+        assert last["model"] == SIBLING
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_light_account_move_checks_release_before_reprepare(live_wait, monkeypatch, held):
+    from ouroboros.model_wait import ModelWaitInterrupted
+
+    root, gateway, client, owner, *_ = live_wait
+    monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", MODEL)
+    if held:
+        monkeypatch.setattr(ua, "release_attempt", _fail_release)
+    calls, check = [], transport.revalidate_input_account
+
+    def edit(target, payload, role, override):
+        check(target, payload, role, override)
+        calls.append(role)
+        if len(calls) == 1:
+            move = ModelWaitInterrupted("route_moved", role=role)
+            move.helper_rebind = (MODEL, False, "")
+            raise move
+
+    monkeypatch.setattr(transport, "revalidate_input_account", edit)
+    prepared = []
+    with owner.register_reprepare("light", lambda values: prepared.append("load") or values):
+        if held:
+            with pytest.raises(ModelWaitInterrupted) as move:
+                client.chat([], MODEL, model_role="light")
+            assert move.value.physical_attempt_capture.state == "reserved"
+            assert not prepared and calls == ["light"] and not gateway.uploads and not gateway.creates
+        else:
+            client.chat([], MODEL, model_role="light")
+            assert prepared == ["load"] and calls == ["light", "light"] and len(gateway.creates) == 1
+
+
+@pytest.mark.parametrize("ready,by_key", [(False, False), (True, False), (False, True)])
+def test_stop_at_hard_deadline_can_only_cancel_the_same_pending_operation(setup, engine_clock, monkeypatch, ready, by_key):
+    from ouroboros.terminal_cost_reconciliation import reconcile_abandoned_usage
+
+    root, gateway, client = setup
+    gateway.store_identity, gateway.pending, gateway.lose_create = "first", True, by_key
+    gateway.results = [result(knowledge="exact", cash=0.4)]
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda: gateway)
+
+    def control():
+        if gateway.creates:
+            engine_clock.now = 10
+            return "cancelled"
+
+    with pytest.raises(transport.ClaudexorModelError) as exc:
+        client.chat([], MODEL, model_poll_control=control, caller_deadline_ts=engine_clock.end)
+    assert exc.value.control_reason == "cancelled" and not gateway.cancels
+    assert ledger(root)[0]["interruption_cause"] == "cancelled"
+    gateway.store_identity = "other"
+    reconcile_abandoned_usage(root)
+    assert not (gateway.cancels or gateway.reads or gateway.lookups)
+    gateway.store_identity, gateway.pending = "first", not ready
+    reconcile_abandoned_usage(root)
+    reconcile_abandoned_usage(root)
+    assert gateway.cancels == ([] if ready else [("op-0", "host_cancelled")])
+    assert gateway.lookups == (gateway.creates if by_key else [])
+    gateway.pending = False
+    reconcile_abandoned_usage(root)
+    assert len(gateway.acks) == len(gateway.creates) == 1 and ledger(root)[0]["cost_usd"] == .4
+
+
+@pytest.mark.parametrize("standalone", [False, True])
+def test_upload_store_changes_between_state_and_put(main_call, monkeypatch, standalone):
+    ctx, gateway, *_ = main_call
+    gateway.store_identity = "first"
+    requests = []
+
+    def send(stage, method, path, **kwargs):
+        requests.append(method)
+        if method == "GET":
+            gateway.store_identity += "-replaced"
+        if method == "PUT":
+            raise ClaudexorUnavailable("unexpected", "the bytes went to a replaced engine")
+        return {"uploadId": "u", "state": "open"}
+
+    monkeypatch.setattr(gateway, "_upload_request", send, raising=False)
+    monkeypatch.setattr(gateway, "put_upload_bytes", ClaudexorGateway.put_upload_bytes.__get__(gateway), raising=False)
+    monkeypatch.setattr(gateway, "upload_model_request", ClaudexorGateway.upload_model_request.__get__(gateway))
+    with pytest.raises(transport.ClaudexorModelNotDispatched) as exc:
+        ctx.llm.chat([], MODEL, model_turn_state=None if standalone else transport.ModelTurnState())
+    # A standalone client may rebuild once after release. Neither upload can PUT on a changed store.
+    assert requests == ["POST", "GET"] * (2 if standalone else 1) and not gateway.creates
+    assert exc.value.code == "daemon_descriptor_changed" and exc.value.physical_attempt_capture.state == "released"
+
+
+def _no_engine_connection():
+    raise transport.ClaudexorModelNotDispatched({"code": "daemon_unreachable", "message": "No connection"})
+
+
+@pytest.fixture
+def busy_release(monkeypatch):
+    """Keep a second SQLite writer through one release's acquisition budget."""
+    transition, lock, writes = ua._transition, ua._locked, []
+
+    def contend(reservation, state, **fields):
+        if state != "released" or fields.get("_expected_revision") is not None:  # later maintenance uses revision
+            return transition(reservation, state, **fields)
+        writes.append(reservation.attempt_id)
+        if writes.count(reservation.attempt_id) > 1:
+            pytest.fail("release was retried")
+        with lock(reservation.drive_root), monkeypatch.context() as patch:
+            patch.setattr(ua, "_locked", lambda root, **kw: lock(root, **{**kw, "timeout_sec": .01}))
+            return transition(reservation, state, **fields)
+
+    monkeypatch.setattr(ua, "_transition", contend)
+    return writes
+
+
+def test_busy_ledger_retries_only_the_unsent_model(main_call, monkeypatch, busy_release):
+    from tests._native_model_testing import A, B, SIBLING, _says, _scripted_round
+
+    ctx, gateway, *_ = main_call
+    with ua.physical_attempt_limit(1):
+        run = _scripted_round(main_call, monkeypatch, [SIBLING],
+                              {A: [_no_engine_connection, _says(A)], B: [_says(B)]})
+    assert run.text == A and run.models == [A]
+    assert [body["model"] for body, _ in gateway.uploads] == [A, A]
+    first, second = ledger(ctx.drive_root)
+    assert busy_release == [first["attempt_id"]]
+    assert first["state"] == "unresolved" and first.get("cost_usd") is None and first["physical_failure"]
+    assert second["state"] == "settled" and second["attempt_id"] != first["attempt_id"]
+
+
+@pytest.mark.parametrize("code", ["credit_dispatch_not_admitted", "model_routing_withheld"])
+def test_busy_ledger_does_not_retry_an_unrelated_veto(main_call, monkeypatch, busy_release, code):
+    from tests._native_model_testing import A, B, SIBLING, _says, _scripted_round
+
+    def veto():
+        error = transport.ClaudexorModelNotDispatched({"code": code, "message": "Withheld by host"})
+        error.credit_withheld_before_create = code == "credit_dispatch_not_admitted"
+        raise error
+
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], {A: [veto, _says(A)], B: [_says(B)]})
+    assert len(busy_release) == 1 and not run.waits and not run.sent
+    assert run.usage["_last_llm_error_kind"] == "host_dispatch_withheld"
+
+
+@pytest.mark.parametrize("catalog", ["miss", "unread"])
+def test_nested_timeout_bounds_the_same_key_recovery(main_call, engine_clock, monkeypatch, catalog):
+    ctx, gateway, *_ = main_call
+    posts = []
+
+    def lose(_ref, *, idempotency_key, **kwargs):
+        posts.append(idempotency_key)
+        if catalog == "unread":
+            gateway.operation_catalog = None
+        raise ClaudexorUnavailable("daemon_busy", "busy", status_code=503)
+
+    def guard():
+        if engine_clock.now > 1:
+            pytest.fail("The nested call inherited the round's unlimited rejoin")
+
+    monkeypatch.setattr(gateway, "create_model_operation", lose)
+    with pytest.raises(transport.ClaudexorModelError) as caught:
+        ctx.llm.chat([], MODEL, timeout=1, model_role="light", model_poll_control=guard)
+    assert engine_clock.now == 1 and caught.value.new_generation_forbidden
+    assert len(set(posts)) == 1 and len(ledger(ctx.drive_root)) == 1
+    assert bool(gateway.lookups) == (catalog == "miss")
+
+
+def test_open_hold_on_a_spare_stops_the_walk(main_call, monkeypatch, busy_release):
+    from tests._native_model_testing import A, B, C, SIBLING, THIRD, _DENIED, _says, _scripted_round
+
+    run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD],
+                          {A: [_DENIED], B: [_no_engine_connection], C: [_says(C)]})
+    assert run.models == [A] and len(busy_release) == 1
+    assert [payload["model"] for payload, _ in run.uploads] == [A, B]
+
+
+@pytest.mark.parametrize("phase", ["create", "status", "result"])
+def test_nested_read_timeout_can_still_rejoin(setup, engine_clock, monkeypatch, phase):
+    root, gateway, client = setup
+    gateway.pending = phase == "status"
+    method = {"create": "create_model_operation", "status": "get_model_operation", "result": "get_model_result"}[phase]
+    original, reads = getattr(gateway, method), []
+
+    def slow(*args, timeout_sec, **kwargs):
+        reads.append(timeout_sec)
+        reply = original(*args, timeout_sec=timeout_sec, **kwargs)
+        if len(reads) == 1:
+            engine_clock.now += timeout_sec
+            gateway.pending = False
+            raise ClaudexorUnavailable("daemon_unreachable", "read timed out", observation_timeout=True) from httpx.ReadTimeout("slow")
+        return reply
+
+    monkeypatch.setattr(gateway, method, slow)
+    answer, _ = client.chat([], MODEL, timeout=1, model_role="light", caller_deadline_ts=engine_clock.end)
+    assert answer == result()["message"] and reads[0] == 1
+    assert len(gateway.creates) == len(ledger(root)) == 1
+    assert gateway.lookups == (gateway.creates if phase == "create" else [])
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_nested_outage_bounds_reconnect_and_status_then_download_uses_its_own_window(setup, engine_clock, monkeypatch, replace):
+    _, gateway, client = setup
+    other = Gateway() if replace else gateway
+    gateway.store_identity = other.store_identity = "original"
+    gateway.pending = True
+    reads, download = [], other.get_model_result
+
+    def reopen(*, timeout_sec):
+        reads.append(("open", timeout_sec))
+        engine_clock.now += .25
+        return other
+
+    def status(operation_id, *, timeout_sec):
+        reads.append(("status", timeout_sec))
+        if len(reads) == 1:
+            if replace:
+                gateway.store_identity = ""
+            raise ClaudexorUnavailable("daemon_busy", "busy", status_code=503)
+        engine_clock.now += .25
+        other.pending = False
+        return other.detail(0)
+
+    def ready(*args, timeout_sec, **kwargs):
+        reads.append(("result", timeout_sec))
+        return download(*args, **kwargs)
+
+    monkeypatch.setattr(transport, "read_owned_gateway", reopen)
+    monkeypatch.setattr(gateway, "get_model_operation", status)
+    monkeypatch.setattr(other, "get_model_operation", status)
+    monkeypatch.setattr(other, "get_model_result", ready)
+    assert client.chat([], MODEL, timeout=1, model_role="light", caller_deadline_ts=engine_clock.end)[0] == result()["message"]
+    assert reads == ([("status", 1), ("open", .75), ("status", .5), ("result", 1)] if replace else
+                     [("status", 1), ("status", .75), ("result", 1)])
+
+
+def test_late_cancel_keeps_its_gateway_until_both_users_finish(setup, monkeypatch):
+    import threading
+
+    _, gateway, client = setup
+    gateway.pending = True
+    finish, workers, observed = threading.Event(), [], []
+
+    def cancel(operation_id, **kwargs):
+        workers.append(threading.current_thread())
+        observed.append((operation_id, finish.wait(6), gateway.closed))
+
+    monkeypatch.setattr(gateway, "cancel_model_operation", cancel)
+    try:
+        with pytest.raises(transport.ClaudexorModelError) as caught:
+            client.chat([], MODEL, model_poll_control=lambda: "cancelled" if gateway.creates else None)
+        assert caught.value.cancel_pending and workers and not gateway.closed
+    finally:
+        finish.set()
+        for worker in workers:
+            worker.join(2)
+    assert observed == [("op-0", True, 0)] and gateway.closed == 1
+
+
+@pytest.mark.parametrize("caller_left", [0, .25, 8])
+def test_nested_catalog_and_lookup_share_the_shorter_window(setup, engine_clock, monkeypatch, caller_left):
+    root, gateway, client = setup
+    monkeypatch.setattr("ouroboros.claudexor_model_recovery.time", engine_clock)
+    calls, create, catalog, lookup = [], gateway.create_model_operation, gateway.operations, gateway.lookup_model_operation
+
+    def lose(*args, timeout_sec, **kwargs):
+        create(*args, **kwargs)
+        engine_clock.now += timeout_sec
+        raise ClaudexorUnavailable("daemon_unreachable", "lost reply", observation_timeout=True)
+
+    def discover(*, timeout_sec):
+        if gateway.creates:
+            calls.append(("catalog", timeout_sec))
+            engine_clock.now += .125
+        return catalog()
+
+    def read(*args, timeout_sec, **kwargs):
+        calls.append(("lookup", timeout_sec))
+        return lookup(*args, **kwargs)
+
+    monkeypatch.setattr(gateway, "create_model_operation", lose)
+    monkeypatch.setattr(gateway, "operations", discover)
+    monkeypatch.setattr(gateway, "lookup_model_operation", read)
+    options = dict(timeout=1, model_role="light", caller_deadline_ts=engine_clock.end - 9 + caller_left)
+    if caller_left:
+        assert client.chat([], MODEL, **options)[0] == result()["message"]
+        bound = min(caller_left, 1)
+        assert calls == [("catalog", bound), ("lookup", bound - .125)]
+        assert gateway.creates == gateway.lookups
+    else:
+        with pytest.raises(transport.ClaudexorModelError) as caught:
+            client.chat([], MODEL, **options)
+        assert caught.value.control_reason == "deadline" and not calls
+    assert len(gateway.creates) == len(ledger(root)) == 1
+
+
+@pytest.mark.parametrize("same_reason", [True, False])
+def test_late_refusal_adds_credit_without_replacing_the_winners_evidence(setup, same_reason):
+    root, _, _ = setup
+    reservation = ua.reserve_attempt(ua.AttemptRequest(model=MODEL, provider="claudexor", force_unknown_reservation=True))
+    seq, _ = ua.mark_dispatched(reservation)
+    reason = "before_dispatch_failed:" + ("ClaudexorModelNotDispatched" if same_reason else "ProviderNotDispatched")
+    ua._transition(reservation, "released", _allow_dispatched_release=True, reason=reason,
+                   physical_failure={"stage": "raised_exception", "exception_type": "first"})
+    before, = ledger(root)
+    error = transport.ClaudexorModelNotDispatched({"code": "model_request_invalid"}, operation_id="op")
+    error.credit_invocation_id = reservation.attempt_id
+    error.credit_observation = {"credit_operation_id": "op", "credit_admissions": [
+        {"client": "codex", "harnessId": "h", "profileId": "p", "payerId": "u"}]}
+    assert ua._terminalize_failed_attempt(reservation, error, dispatch_seq=seq) == "released"
+    after, = ledger(root)
+    assert after == {**before, "revision": before["revision"] + 1, **error.credit_observation}
+
+
+@pytest.mark.parametrize("signal", ["cancelled", "owner_pause", "finalize_requested", "deadline"])
+def test_busy_release_preserves_pre_post_control(setup, monkeypatch, busy_release, signal):
+    from ouroboros.llm_attempt import physical_attempt_headroom
+
+    root, gateway, client = setup
+    admit = transport.claudexor_credit_dispatch.admit_raw_create
+    stopped = False
+
+    def interrupt(invocation):
+        nonlocal stopped
+        stopped = True
+        admit(invocation)
+
+    monkeypatch.setattr(transport.claudexor_credit_dispatch, "admit_raw_create", interrupt)
+    with ua.physical_attempt_limit(1):
+        with pytest.raises(transport.ClaudexorModelNotDispatched) as caught:
+            client.chat([], MODEL, model_poll_control=lambda: signal if stopped else None)
+        assert physical_attempt_headroom() == 1
+    row, = ledger(root)
+    assert caught.value.control_reason == signal and not gateway.creates
+    assert busy_release == [row["attempt_id"]] and row["state"] == "unresolved"
+    assert row["physical_failure"] and not row["physical_failure"].get("cancel_pending")
+
+
+@pytest.mark.parametrize("clock", ["caller_deadline_ts", "caller_dispatch_deadline_ts"])
+def test_expiry_between_admission_and_first_post_is_unsent(setup, engine_clock, monkeypatch, clock):
+    root, gateway, client = setup
+    admit = transport.claudexor_credit_dispatch.admit_raw_create
+
+    def slow(invocation):
+        admit(invocation)
+        engine_clock.now = 10
+
+    monkeypatch.setattr(transport.claudexor_credit_dispatch, "admit_raw_create", slow)
+    error = transport._PhysicalSendNotStarted if clock == "caller_dispatch_deadline_ts" else transport.ClaudexorModelNotDispatched
+    with pytest.raises(error) as caught:
+        client.chat([], MODEL, **{clock: engine_clock.end})
+    assert caught.value.control_reason == "deadline" and not gateway.creates
+    assert ledger(root)[0]["state"] == "released"
+
+
+def test_invalid_create_losing_the_release_stops_fallback(main_call, monkeypatch):
+    from tests._native_model_testing import A, B, SIBLING, _says, _scripted_round
+
+    ctx, gateway, *_ = main_call
+
+    def refuse():
+        reservation = ua.AttemptReservation(gateway.uploads[-1][1], ctx.drive_root, MODEL, "claudexor", None)
+        ua.settle_attempt(reservation, cost_usd=.12, cost_final=True)
+        raise ClaudexorUnavailable("model_request_invalid", "invalid", status_code=400)
+
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], {A: [refuse, _says(A)], B: [_says(B)]})
+    assert len(run.uploads) == 1 and not (run.models or run.cards or run.waits)
+    row, = ledger(ctx.drive_root)
+    assert row["state"] == "settled" and row["cost_usd"] == .12
+    assert run.usage["_last_llm_failure"]["attempt_not_released"]
+
+
+@pytest.mark.parametrize("by_key", [False, True])
+@pytest.mark.parametrize("caller_limit", [None, 45])
+def test_nested_backoff_leaves_a_last_read_and_download(setup, engine_clock, monkeypatch, by_key, caller_limit):
+    root, gateway, client = setup
+    gateway.pending, gateway.lose_create = True, by_key
+    monkeypatch.setattr("ouroboros.claudexor_model_recovery.time", engine_clock)
+    method = "lookup_model_operation" if by_key else "get_model_operation"
+    read, download, probes = getattr(gateway, method), gateway.get_model_result, []
+
+    def busy(*args, timeout_sec, **kwargs):
+        probes.append(engine_clock.now)
+        if engine_clock.now < 40:
+            raise ClaudexorUnavailable("daemon_busy", "busy", status_code=503)
+        assert timeout_sec >= .25
+        gateway.pending = False
+        engine_clock.now += .125
+        return read(*args, **kwargs)
+
+    def ready(*args, timeout_sec, **kwargs):
+        assert timeout_sec >= .125
+        engine_clock.now += .125
+        return download(*args, **kwargs)
+
+    monkeypatch.setattr(gateway, method, busy)
+    monkeypatch.setattr(gateway, "get_model_result", ready)
+    options = {"caller_deadline_ts": engine_clock.end - 10 + caller_limit} if caller_limit else {}
+    assert client.chat([], MODEL, timeout=60, model_role="light", **options)[0] == result()["message"]
+    assert 40 <= probes[-1] < engine_clock.now <= (caller_limit or probes[0] + 60)
+    assert len(gateway.creates) == len(ledger(root)) == len(gateway.acks) == 1
+    assert gateway.lookups == (gateway.creates if by_key else [])
+
+
+@pytest.mark.parametrize("managed", [True, False])
+def test_read_immediately_after_same_store_reconnect(main_call, engine_clock, monkeypatch, managed):
+    from contextlib import nullcontext
+    from tests._native_model_testing import round_attempts
+
+    ctx, gateway, *_ = main_call
+    gateway.pending = gateway.read_error = True
+    replacement = Gateway()
+    gateway.store_identity = replacement.store_identity = "same"
+    observed = []
+
+    def reopen(**kwargs):
+        observed.append(engine_clock.now)
+        return replacement
+
+    monkeypatch.setattr(transport, "read_owned_gateway", reopen)
+    with round_attempts(ctx.drive_root) if managed else nullcontext():
+        assert ctx.llm.chat([], MODEL, timeout=10)[0] == result()["message"]
+    assert observed == [engine_clock.now]
+    assert gateway.reads == replacement.reads == ["op-0"] and len(gateway.creates) == 1
+
+
+@pytest.mark.parametrize("refused", [False, True])
+def test_owner_switch_during_engine_wait_survives_busy_release(main_call, monkeypatch, busy_release, refused):
+    from ouroboros import owner_model
+    from tests._budget_pause_exact_helpers import _install_queue
+    from tests._native_model_testing import A, B, C, SIBLING, THIRD, _BAD, _says, _scripted_round
+
+    ctx, gateway, *_ = main_call
+    root, task = ctx.drive_root, ctx.task_id
+    _, _, workers = _install_queue(root, monkeypatch)
+    workers.RUNNING[task] = {"attempt": 1, "lead": {"model": MODEL, "use_local": False, "basis": "main"},
+                             "task": {"id": task, "type": "task", "chat_id": 7, "root_task_id": task,
+                                      "drive_root": str(root), "metadata": {}}}
+    calls = []
+
+    def ensure(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            owner_model.request(task, {"request_id": "press", "action": "set", "model": SIBLING, "use_local": False})
+            raise ClaudexorUnavailable("daemon_busy", "busy", status_code=503)
+        return gateway
+
+    monkeypatch.setattr(transport, "ensure_owned_gateway", ensure)
+    run = _scripted_round(main_call, monkeypatch, [THIRD], {A: [_says(A)], B: [_BAD if refused else _says(B)], C: [_says(C)]})
+    assert run.models == [B] and len(gateway.uploads) == 1
+    if refused:
+        assert run.source == "same_route_refusal_no_resend"
+    else:
+        assert run.text == B
+    first, second = ledger(root)
+    assert busy_release == [first["attempt_id"]] and first["state"] == "reserved" and second["state"] == "settled"
+
+
+@pytest.mark.parametrize("case", ["key", "slow", "still_busy"])
+def test_round_last_recovery_read_before_deadline(tracked_round, engine_clock, monkeypatch, case):
+    from ouroboros.model_wait import ModelWaitInterrupted
+
+    ctx, gateway, *_ = tracked_round
+    gateway.pending, gateway.lose_create = True, case == "key"
+    method = "lookup_model_operation" if gateway.lose_create else "get_model_operation"
+    probes, read = [], getattr(gateway, method)
+
+    def busy(*args, **kwargs):
+        probes.append(engine_clock.now)
+        if len(probes) > 3:
+            pytest.fail("recovery spun at the deadline")
+        if case != "key" and len(probes) == 1:
+            engine_clock.now = 9.8
+        if engine_clock.now < 5 or case == "still_busy" or len(probes) == 1:
+            raise ClaudexorUnavailable("daemon_busy", "busy", status_code=503)
+        gateway.pending = False
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(gateway, method, busy)
+
+    def chat():
+        return ctx.llm.chat([], MODEL, caller_deadline_ts=engine_clock.end, model_role="main")[0]
+
+    if case == "still_busy":
+        with pytest.raises(ModelWaitInterrupted) as caught:
+            chat()
+        assert caught.value.control_reason == "deadline" and engine_clock.now == pytest.approx(10)
+    else:
+        assert chat() == result()["message"] and engine_clock.now < 10
+    assert len(probes) == (3 if case == "key" else 2)
+    assert len(gateway.creates) == len(gateway.accepted_operations) == 1
+
+
+@pytest.mark.parametrize("wait", ["nested", "standalone"])
+@pytest.mark.parametrize("status,code", [(404, "http_404"), (409, "model_result_not_ready")])
+def test_nested_temporary_read_rejoins_by_id(setup, engine_clock, monkeypatch, request, wait, status, code):
+    from ouroboros.model_wait import current_model_wait
+    from ouroboros.transport_custody import physical_attempt_tracker
+
+    root, gateway, client = setup
+    if wait == "nested":
+        request.getfixturevalue("main_call")
+    assert (current_model_wait() is None) == (wait == "standalone")
+    assert physical_attempt_tracker() is None
+    gateway.pending, gateway.store_identity = status == 404, "original"
+    method = "get_model_operation" if gateway.pending else "get_model_result"
+    probes, read = [], getattr(gateway, method)
+
+    def delayed(operation, **kwargs):
+        probes.append(operation)
+        if len(probes) == 1:
+            gateway.pending = False
+            raise ClaudexorUnavailable(code, "not ready", status_code=status)
+        return read(operation, **kwargs)
+
+    monkeypatch.setattr(gateway, method, delayed)
+    assert client.chat([], MODEL, timeout=10, model_role="light")[0] == result()["message"]
+    assert probes == ["op-0", "op-0"] and len(gateway.creates) == 1 and not gateway.lookups
+    row, = ledger(root)
+    assert row["state"] == "settled" and row["attempt_id"] == gateway.creates[0]
+    assert engine_clock.now < 10
+
+@pytest.mark.parametrize("status,code", [(404, "http_404"), (409, "model_result_not_ready")])
+def test_persistent_operation_reply_names_last_status(main_call, engine_clock, monkeypatch, status, code):
+    ctx, gateway, *_ = main_call
+    gateway.pending = status == 404
+
+    def absent(*args, **kwargs):
+        raise ClaudexorUnavailable(code, "not ready", status_code=status)
+
+    monkeypatch.setattr(gateway, "get_model_operation" if gateway.pending else "get_model_result", absent)
+    with pytest.raises(transport.ClaudexorModelError) as caught:
+        ctx.llm.chat([], MODEL, timeout=2, model_role="light")
+    assert caught.value.same_operation_recoverable and caught.value.operation_id == "op-0"
+    assert f"HTTP {status}" in str(caught.value) and len(gateway.creates) == 1
+
+
+def test_read_cap_does_not_spend_last_read_before_outage_ends(setup, engine_clock, monkeypatch):
+    _, gateway, client = setup
+    gateway.pending = True
+    read = gateway.get_model_operation
+
+    def busy(*args, **kwargs):
+        if engine_clock.now < 149:
+            raise ClaudexorUnavailable("daemon_busy", "busy", status_code=503)
+        gateway.pending = False
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(gateway, "get_model_operation", busy)
+    assert client.chat([], MODEL, timeout=150)[0] == result()["message"]
+    assert 149 <= engine_clock.now < 150 and len(gateway.creates) == 1
+
+@pytest.mark.parametrize("switch", [False, True], ids=["wrap_only", "switch_and_wrap"])
+def test_wrap_up_can_finish_after_unsent_release_failed(main_call, monkeypatch, busy_release, switch):
+    from ouroboros import cancel_intents, owner_mailbox, owner_model
+    from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
+    from supervisor.owner_stop import owner_stop_control_id
+    from tests._budget_pause_exact_helpers import _install_queue
+    from tests._native_model_testing import A, B, SIBLING, _says, _scripted_round
+
+    ctx, gateway, waiter, *_ = main_call
+    if switch:
+        _, _, workers = _install_queue(ctx.drive_root, monkeypatch)
+        workers.RUNNING[ctx.task_id] = {"attempt": 1, "lead": {"model": MODEL, "use_local": False, "basis": "main"},
+            "task": {"id": ctx.task_id, "type": "task", "chat_id": 7, "root_task_id": ctx.task_id,
+                     "drive_root": str(ctx.drive_root), "metadata": {}}}
+    admit = transport.claudexor_credit_dispatch.admit_raw_create
+
+    def wrap_up(invocation):
+        if len(gateway.uploads) == 1:
+            if switch:
+                owner_model.request(ctx.task_id, {"request_id": "press", "action": "set", "model": SIBLING, "use_local": False})
+            intent = cancel_intents.request_cancel(ctx.drive_root, ctx.task_id,
+                requested_stop_policy=cancel_intents.STOP_POLICY_FINALIZE)
+            assert owner_mailbox.write_owner_message(ctx.drive_root, REASON_OWNER_REQUESTED_FINALIZATION,
+                ctx.task_id, kind=owner_mailbox.KIND_FINALIZE_NOW, msg_id=owner_stop_control_id(intent))
+        admit(invocation)
+
+    monkeypatch.setattr(transport.claudexor_credit_dispatch, "admit_raw_create", wrap_up)
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], {A: [_says("summary")], B: [_says(B)]})
+    assert busy_release == [gateway.uploads[0][1]]
+    if switch:
+        assert owner_model.recorded_primary(owner_model.read_current(waiter.tool_context))["model"] == SIBLING
+        assert run.models == [] and gateway.creates == [] and len(gateway.uploads) == 1
+        assert run.text == result()["message"]["content"]
+        assert run.usage["reason_code"] == REASON_OWNER_REQUESTED_FINALIZATION
+    else:
+        assert run.models == [A] and run.text == "summary" and len(gateway.uploads) == 2
+        assert gateway.creates == [gateway.uploads[1][1]]
+
+def test_same_model_refusal_does_not_erase_the_earlier_open_hold(main_call, monkeypatch, busy_release):
+    from tests._native_model_testing import A, B, SIBLING, _BAD, _says, _scripted_round
+
+    run = _scripted_round(main_call, monkeypatch, [SIBLING], {A: [_no_engine_connection, _BAD], B: [_says(B)]})
+    assert len(busy_release) == 1 and run.models == [A]
+    assert [payload["model"] for payload, _ in run.uploads] == [A, A]
+
+def test_a_new_outage_has_its_own_last_read(setup, engine_clock, monkeypatch):
+    _, gateway, client = setup
+    gateway.pending = True
+    read, ready = gateway.get_model_operation, []
+
+    def status(*args, **kwargs):
+        if engine_clock.now < (19 if ready else 9):
+            raise ClaudexorUnavailable("daemon_busy", "busy", status_code=503)
+        gateway.pending = not ready
+        ready.append(engine_clock.now)
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(gateway, "get_model_operation", status)
+    assert client.chat([], MODEL, timeout=10)[0] == result()["message"]
+    assert len(ready) == 2 and 9 <= ready[0] < 10 and 19 <= ready[1] < 20
+    assert len(gateway.creates) == 1
+
+def test_ready_status_ends_the_nested_outage_before_download(setup, engine_clock, monkeypatch):
+    _, gateway, client = setup
+    gateway.pending = True
+    download = gateway.get_model_result
+    bounds = []
+
+    def status(operation, *, timeout_sec):
+        if engine_clock.now < .5:
+            raise ClaudexorUnavailable("daemon_busy", "busy", status_code=503)
+        engine_clock.now += timeout_sec  # the last successful status uses the entire old read window
+        gateway.pending = False
+        return gateway.detail(0)
+
+    def ready(*args, timeout_sec, **kwargs):
+        bounds.append(timeout_sec)
+        return download(*args, **kwargs)
+
+    monkeypatch.setattr(gateway, "get_model_operation", status)
+    monkeypatch.setattr(gateway, "get_model_result", ready)
+    assert client.chat([], MODEL, timeout=1, caller_deadline_ts=engine_clock.end - 8.5)[0] == result()["message"]
+    assert bounds == [pytest.approx(.25)] and len(gateway.creates) == 1
+
+
+def test_second_short_outage_still_gets_its_last_read(setup, engine_clock, monkeypatch):
+    _, gateway, client = setup
+    gateway.pending = True
+    times = []
+
+    def status(operation, **kwargs):
+        times.append(engine_clock.now)
+        if len(times) in (1, 3):
+            raise ClaudexorUnavailable("daemon_busy", "busy", status_code=503)
+        gateway.pending = len(times) < 4
+        return gateway.detail(0)
+
+    monkeypatch.setattr(gateway, "get_model_operation", status)
+    assert client.chat([], MODEL, timeout=.2)[0] == result()["message"]
+    assert times == [.25, .25, .5, .5] and len(gateway.creates) == 1
+
+
+@pytest.mark.parametrize("cause,scope", [("deadline", "task"), ("invalid", "task"), ("connect", "task"),
+                                         ("deadline", "system"), ("connect", "review")])
+def test_unsent_prepared_key_is_released_locally(setup, monkeypatch, busy_release, cause, scope):
+    from dataclasses import replace
+    from ouroboros._usage_open_sets import expired_model_call
+    from ouroboros.task_results import write_task_result
+    from ouroboros.terminal_cost_reconciliation import reconcile_abandoned_usage
+
+    root, gateway, client = setup
+    admitted, opened = [], []
+    admit = transport.claudexor_credit_dispatch.admit_raw_create
+
+    def after_admit(call):
+        admit(call)
+        admitted.append(call.invocation_id)
+
+    def fail(*args, **kwargs):
+        if cause == "invalid":
+            raise ClaudexorUnavailable("model_request_invalid", "invalid", status_code=400)
+        raise ClaudexorUnavailable("daemon_unreachable", "refused") from httpx.ConnectError("no connection")
+
+    monkeypatch.setattr(transport.claudexor_credit_dispatch, "admit_raw_create", after_admit)
+    monkeypatch.setattr(gateway, "create_model_operation", fail)
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda: opened.append(True) or gateway)
+    owner = ua.current_usage_scope()
+    if scope == "review":
+        owner = replace(owner, review_slot_id="seat")
+    elif scope == "system":
+        owner = ua.UsageScope(drive_root=root, task_id="system:translation", non_task_operation=True)
+    with ua.usage_scope(owner), pytest.raises(transport.ClaudexorModelNotDispatched):
+        client.chat([], MODEL, model_poll_control=lambda: "deadline" if cause == "deadline" and admitted else None)
+    row, = ledger(root)
+    assert row["state"] == "unresolved" and busy_release == admitted == [row["attempt_id"]]
+    write_task_result(root, "task-one", "cancelled", root_task_id="task-one")
+    reconcile_abandoned_usage(root)
+    assert not opened and not gateway.lookups and not gateway.cancels
+    assert ledger(root)[0]["state"] == "released"
+    assert not expired_model_call(row)
+
+
+def test_last_lookup_after_miss_cannot_replay_create(tracked_round, engine_clock, monkeypatch):
+    ctx, gateway, *_ = tracked_round
+    create, lookup = gateway.create_model_operation, gateway.lookup_model_operation
+    gateway.lose_create = True
+    times = []
+
+    def delayed(ref, **options):
+        times.append(("lookup", engine_clock.now))
+        if engine_clock.now < 2:
+            raise ClaudexorUnavailable("model_operation_not_found", "not yet", status_code=404)
+        return lookup(ref, **options)
+
+    def posted(ref, **options):
+        times.append(("create", engine_clock.now))
+        return create(ref, **options)
+
+    monkeypatch.setattr(gateway, "create_model_operation", posted)
+    monkeypatch.setattr(gateway, "lookup_model_operation", delayed)
+    assert ctx.llm.chat([], MODEL, caller_deadline_ts=engine_clock.end - 7)[0] == result()["message"]
+    assert [kind for kind, _ in times] == ["create", "lookup", "lookup"]
+    assert 2 <= times[-1][1] < 3 and len(gateway.accepted_operations) == 1
+
+
+def test_an_open_spare_then_a_released_retry_cannot_redial_the_primary(main_call, monkeypatch):
+    from tests._native_model_testing import A, B, C, SIBLING, THIRD, _BAD, _says, _scripted_round
+
+    release = ua.release_pre_dispatch_attempt
+    withheld = []
+
+    def busy_once(reservation, error, **options):
+        if not withheld and reservation.model == SIBLING:
+            withheld.append(reservation.attempt_id)
+            return ""
+        return release(reservation, error, **options)
+
+    monkeypatch.setenv("OUROBOROS_FALLBACK_ATTEMPTS_PER_MODEL", "2")
+    monkeypatch.setattr(ua, "release_pre_dispatch_attempt", busy_once)
+    run = _scripted_round(main_call, monkeypatch, [SIBLING, THIRD],
+                          {A: [_BAD, _says("unexpected")], B: [_no_engine_connection], C: [_says(C)]})
+    assert withheld and [payload["model"] for payload, _ in run.uploads] == [A, B, B]
+    assert run.models == [A] and run.source == "same_route_refusal_no_resend"
+
+
+def test_short_outage_keeps_polling_after_the_first_shortened_pause(setup, engine_clock, monkeypatch):
+    _, gateway, client = setup
+    gateway.pending = True
+    probes = []
+
+    def read(operation, **kwargs):
+        probes.append(engine_clock.now)
+        if engine_clock.now < .9:
+            raise ClaudexorUnavailable("daemon_busy", "busy", status_code=503)
+        gateway.pending = False
+        return gateway.detail(0)
+
+    monkeypatch.setattr(gateway, "get_model_operation", read)
+    assert client.chat([], MODEL, timeout=1, model_role="light")[0] == result()["message"]
+    assert probes == [.25, .5, .75, 1] and len(gateway.creates) == 1
+
+
+def test_engine_returns_inside_last_long_pause_before_create(setup, engine_clock, monkeypatch):
+    _, gateway, client = setup
+    probes = []
+
+    def opening(**kwargs):
+        probes.append(engine_clock.now)
+        if engine_clock.now < 10.5:
+            raise ClaudexorUnavailable("daemon_not_answering", "busy")
+        return gateway
+
+    monkeypatch.setattr(transport, "ensure_owned_gateway", opening)
+    assert client.chat([], MODEL, timeout=11)[0] == result()["message"]
+    assert probes[-3:] == [10, 10.25, 10.5] and len(gateway.creates) == 1
+
+
+@pytest.mark.parametrize("pause", [False, True])
+def test_cutoff_before_sender_handoff_leaves_local_proof(setup, engine_clock, monkeypatch, busy_release, pause):
+    from ouroboros.credit_admission_evidence import host_refused_create
+    from ouroboros.task_results import write_task_result
+    from ouroboros.terminal_cost_reconciliation import reconcile_abandoned_usage
+
+    root, gateway, client = setup
+
+    def interrupt(_capture):
+        if pause:
+            monkeypatch.setattr("ouroboros.owner_pause.scope_fence", lambda: {"state": "requested"})
+        else:
+            engine_clock.now = 10
+
+    monkeypatch.setattr(ua, "_observe_dispatched", interrupt)
+    monkeypatch.setattr("ouroboros.owner_pause.submit_model", lambda *_: pytest.fail("submitted after cutoff"))
+    opened = []
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda **_: opened.append(True) or gateway)
+    with pytest.raises(transport._PhysicalSendNotStarted) as caught:
+        client.chat([], MODEL, caller_dispatch_deadline_ts=engine_clock.end)
+    assert caught.value.control_reason == ("owner_pause" if pause else "deadline")
+    row, = ledger(root)
+    assert row["state"] == "unresolved" and busy_release == [row["attempt_id"]]
+    write_task_result(root, "task-one", "cancelled", root_task_id="task-one")
+    reconcile_abandoned_usage(root)
+    assert not opened and not gateway.lookups and not gateway.cancels and not gateway.creates
+    assert host_refused_create(row, row["attempt_id"]) and row["physical_failure"]["cancel_pending"] is False
+    assert ledger(root)[0]["state"] == "released"
+
+
+@pytest.mark.parametrize("control", ["owner_pause", "cancelled"])
+def test_task_control_wins_at_dispatch_cutoff(live_wait, engine_clock, monkeypatch, control):
+    from ouroboros.model_wait import ModelWaitInterrupted
+
+    root, gateway, client, waiter, *_ = live_wait
+    admit = transport.claudexor_credit_dispatch.admit_raw_create
+
+    def cutoff(invocation):
+        admit(invocation)
+        engine_clock.now = 10
+        waiter.owner_control = lambda: control
+
+    monkeypatch.setattr(transport.claudexor_credit_dispatch, "admit_raw_create", cutoff)
+    with pytest.raises(ModelWaitInterrupted) as ended:
+        client.chat([], MODEL, caller_dispatch_deadline_ts=engine_clock.end)
+    assert ended.value.control_reason == control and not gateway.creates
+    assert ledger(root)[0]["state"] == "released"

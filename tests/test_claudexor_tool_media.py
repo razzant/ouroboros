@@ -328,7 +328,15 @@ def test_a_standard_repair_withholds_the_originals_from_another_recipient_under_
 
     def moves():
         if moved is None:
-            gateway.store_identity = "another-store"
+            # The original store must still serve the Economy refusal. Move before the Standard retry.
+            acknowledge = gateway.acknowledge_model_result
+
+            def move_after_ack(*args, **kwargs):
+                receipt = acknowledge(*args, **kwargs)
+                gateway.store_identity = "another-store"
+                return receipt
+
+            monkeypatch.setattr(gateway, "acknowledge_model_result", move_after_ack)
         else:
             gateway.catalog = {**gateway.catalog, **moved}
 

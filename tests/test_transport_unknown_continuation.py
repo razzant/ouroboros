@@ -338,8 +338,7 @@ def test_claudexor_control_loss_keeps_same_operation_past_read_window(tmp_path, 
     inv.create_attempted = True
     now, reads = [0.0], []
     ctx = SimpleNamespace(task_id="t", _configured_subagent_route_kind=route_kind)
-    waiter = SimpleNamespace(tool_context=ctx, control_reason=lambda: None)
-    monkeypatch.setattr(llm_claudexor, "current_model_wait", lambda: waiter)
+    from tests._native_model_testing import round_receiver
     monkeypatch.setattr(llm_claudexor, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=lambda t: now.__setitem__(0, now[0]+t)))
     class Gateway:
         def get_model_operation(self, operation, **kwargs):
@@ -353,9 +352,10 @@ def test_claudexor_control_loss_keeps_same_operation_past_read_window(tmp_path, 
         def create_model_operation(self, *a, **kw): pytest.fail("second model operation")
         def close(self): pass
     gateway = inv.gateway = Gateway()
-    monkeypatch.setattr(llm_claudexor, "read_owned_gateway", lambda: gateway)
+    monkeypatch.setattr(llm_claudexor, "read_owned_gateway", lambda *, timeout_sec=None: gateway)
     monkeypatch.setattr(inv, "retain", lambda raw: None)
-    answer = inv.receive()
+    with round_receiver(ctx, tmp_path):
+        answer = inv.receive()
     assert answer["message"]["content"] == "same paid answer"
     assert reads == ["same-op"] * 4 and now[0] > inv.timeout
     assert inv.operation_id == "same-op" and inv.invocation_id == "same-attempt"

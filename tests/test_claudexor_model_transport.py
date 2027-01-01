@@ -188,6 +188,18 @@ def test_prepared_upload_reuses_canonical_bytes_without_serializing_or_hashing(g
     assert wire.generation_count == 0
 
 
+def test_upload_rechecks_the_remaining_window_for_each_request(gateway_factory):
+    wire, times = ModelWire(), []
+
+    def respond(request):
+        times.append(request.extensions["timeout"])
+        return wire(request)
+
+    gateway_factory(respond).upload_model_request(_request(), idempotency_key="upload", remaining=lambda: 4 - len(times))
+    assert [t["read"] for t in times] == [4, 3, 2, 1]
+    assert all(max(t.values()) <= t["read"] for t in times)
+
+
 def test_each_upload_control_request_has_its_own_span_on_the_measuring_receipt(gateway_factory):
     """W2 H7: an upload's control requests (open, state, bytes, finalize) are each named on the receipt of the window
     measuring them, inside ``daemon.upload``, so a long upload names its slow request; outside a window: nothing."""
@@ -224,13 +236,15 @@ def test_model_roundtrip_preserves_content_and_ack_is_separate(gateway_factory, 
     assert ref["sha256"].removeprefix("sha256:") in metadata["name"]
     assert "messages" not in metadata
     assert wire.generation_count == 0
-    detail = gateway.create_model_operation(ref, idempotency_key="logical-invocation")
+    detail = gateway.create_model_operation(ref, idempotency_key="logical-invocation", timeout_sec=0.25)
+    assert wire.calls[-1].extensions["timeout"] == dict.fromkeys(("connect", "read", "write", "pool"), 0.25)
     assert wire.operation[0] == "logical-invocation"
     assert gateway.get_model_operation(detail["id"]) == detail
     result = gateway.get_model_result(detail["id"], expected_ref=detail["response"]["ref"])
     assert result == json.loads(wire.result)
     assert not any(call.url.path.endswith("/ack") for call in wire.calls)
-    acknowledged = gateway.acknowledge_model_result(detail["id"], detail["response"]["ref"]["sha256"])
+    acknowledged = gateway.acknowledge_model_result(detail["id"], detail["response"]["ref"]["sha256"], timeout_sec=0.125)
+    assert wire.calls[-1].extensions["timeout"] == dict.fromkeys(("connect", "read", "write", "pool"), 0.125)
     assert acknowledged["response"] == {"state": "acknowledged", "ref": _ref(wire.result), "releasedAt": "2026-09-06T00:01:00Z"}
     assert wire.generation_count == 1
     assert "test-control-token" not in caplog.text and "TESTONLY" not in caplog.text
@@ -467,7 +481,8 @@ def test_cancel_is_one_control_request_and_does_not_claim_settlement(gateway_fac
         return httpx.Response(200, json=detail)
 
     gateway = gateway_factory(handler)
-    assert gateway.cancel_model_operation("op-one", reason_code=reason) == detail
+    assert gateway.cancel_model_operation("op-one", reason_code=reason, timeout_sec=0.5) == detail
+    assert calls[0].extensions["timeout"] == dict.fromkeys(("connect", "read", "write", "pool"), 0.5)
     assert len(calls) == 1
     assert calls[0].url.path == "/v2/model-operations/op-one/control"
     assert json.loads(calls[0].content) == {"action": "cancel", **({"reasonCode": reason} if reason else {})}

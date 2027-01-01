@@ -21,7 +21,7 @@ ACCOUNT_CREDITS_DETAIL = {"X-Claudexor-Account-Credits": "1"}  # response fields
 RUN_DETAIL_HEADERS = {**ACCOUNT_CREDITS_DETAIL, "X-Claudexor-Failure-Codes": "4"}  # opt-in v4 failure vocabulary (incl. claude_stdout provider_refused)
 ATTACHMENT_INPUT_LIMITS = {"X-Claudexor-Attachment-Input-Limits": "1"}  # opt-in aggregate attachment bounds
 _lock = threading.Lock()
-_generations = {}  # descriptor path -> [generation key, handshake body, catalog future]
+_generations = {}  # descriptor path -> [generation key, handshake body, catalog future, last proven store]
 
 
 # The catalog spelling of the live-message route (Express-style template, the
@@ -71,7 +71,7 @@ def _select(key):
     """This descriptor's current generation, replacing an older one of the same path (lock held)."""
     entry = _generations.get(key[0])
     if entry is None or entry[0] != key:
-        entry = _generations[key[0]] = [key, None, None]
+        entry = _generations[key[0]] = [key, None, None, ""]
     return entry
 
 
@@ -103,9 +103,23 @@ def remember_handshake(gateway, body):
         kept = copy.deepcopy(body) if body.get("servingMode") != "recovery_only" else None
         with _lock:
             entry = _select(key)
-            if _engine_of(entry[1]) != _engine_of(kept):
+            if kept is None or _engine_of(entry[1]) != _engine_of(kept):
                 entry[2] = None  # read from the engine that answered before this one
             entry[1] = kept
+            if gateway._store_identity:
+                entry[3] = gateway._store_identity  # recovery_only still proves which store answered
+
+
+def current_store_identity(gateway) -> str:
+    """A newer handshake can contradict this gateway even while its SSH forward stays open."""
+    key = endpoint_generation(gateway._endpoint)
+    if key is None:
+        return ""
+    with _lock:
+        entry = _current(key)
+        if entry is not None and entry[3] and entry[3] != gateway._store_identity:
+            return ""
+        return gateway._store_identity
 
 
 def remembered_engine(gateway):

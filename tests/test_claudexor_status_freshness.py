@@ -696,7 +696,9 @@ def test_the_loop_fence_waits_for_held_facet_memory_only_after_a_crossed_write(
 
 
 @pytest.mark.parametrize("transport,code", [
-    (httpx.ReadTimeout, "daemon_not_answering"),  # accepted the connection, never answered
+    (503, "daemon_busy"),
+    (httpx.ReadTimeout, "daemon_busy"),
+    (httpx.ConnectTimeout, "daemon_busy"),  # live process with a published address
     (httpx.ConnectError, "daemon_starting"),  # nothing listening yet: a startup to join
 ])
 def test_a_live_daemon_that_accepts_and_stays_silent_is_not_answering(monkeypatch, tmp_path, transport, code):
@@ -708,20 +710,38 @@ def test_a_live_daemon_that_accepts_and_stays_silent_is_not_answering(monkeypatc
     descriptor.parent.mkdir(parents=True, exist_ok=True)
     descriptor.write_text('{"host": "127.0.0.1", "port": 45690, "tokenPath": "token"}', encoding="utf-8")
 
+    handshakes = []
+
     class Silent:
         def __init__(self, _endpoint): pass
         def __enter__(self): return self
         def __exit__(self, *_exc): pass
         def handshake(self, *, timeout_sec=None):  # the real transport keeps the httpx class as the cause
+            handshakes.append(timeout_sec)
+            if transport == 503:
+                raise gateway_mod.ClaudexorUnavailable("daemon_busy", "busy", status_code=503)
             raise gateway_mod.ClaudexorUnavailable("daemon_unreachable", "no answer") from transport("fixture")
 
     monkeypatch.setattr(gateway_mod, "ClaudexorGateway", Silent)
     monkeypatch.setattr(stand.manager, "_startup_pids", lambda: {4242})  # a daemon already in custody
-    error = stand.fail_once()
+    from ouroboros import claudexor_daemon as owned
+    monkeypatch.setattr(owned, "get_owned_daemon", lambda: stand.manager)
+    with pytest.raises(gateway_mod.ClaudexorUnavailable) as caught:
+        owned.ensure_owned_gateway(admission_wait_sec=1, startup_wait_sec=1, model_wait=1.0)
+    error = caught.value
     assert (error.code, error.status_code) == (code, 503)
     assert stand.manager._last_error.startswith(f"{code}: ")
-    assert ("retry joins the same daemon" if code == "daemon_not_answering"
+    assert ("retry joins the same daemon" if code == "daemon_busy"
             else "retry joins the same startup") in str(error)
+    if code == "daemon_busy":
+        from ouroboros import model_concurrency
+
+        assert len(handshakes) == 1  # return to the caller's Stop check and polling cadence
+        notes = []
+        with model_concurrency.slot_wait_notes(lambda elapsed, sent, said: notes.append(said)):
+            model_concurrency.engine_wait_turn(0, None, error.code)
+        assert "busy" in str(error) and "local Claudexor engine is busy" in notes[0]
+        assert "starting" not in notes[0]
     assert stand.spawned == [], "a live daemon is joined, never respawned"
 
 

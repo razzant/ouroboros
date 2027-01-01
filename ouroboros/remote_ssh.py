@@ -297,9 +297,11 @@ def handshaken(row: Mapping[str, Any], facts: Mapping[str, Any], timeout_sec: Op
     which changes something only when the descriptor or token read again through the same live session rotated; the
     handshake alone is then asked again. ``timeout_sec`` is one monotonic deadline for all of it: once spent, the call
     fails at once (``poll_wall_timeout``). No other request is ever repeated."""
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
     from ouroboros.remote_engines import RemoteEngineGateway, default_remote_root
 
     end = None if timeout_sec is None else time.monotonic() + float(timeout_sec)
+    renewed = False
     while True:
         client = RemoteEngineGateway({**facts, "remote_root": row["remote_root"] or default_remote_root(facts)})
         try:
@@ -307,11 +309,13 @@ def handshaken(row: Mapping[str, Any], facts: Mapping[str, Any], timeout_sec: Op
             return client
         except BaseException as exc:
             client.close()
-            if not _maybe_rotated(exc) or not attachment_allowed(renew):
+            if isinstance(exc, ClaudexorUnavailable):
+                exc.forward_renewed = renewed
+            if renewed or not _maybe_rotated(exc) or not attachment_allowed(renew):
                 raise
             if not (facts := renew_forward(row, facts, end, **({"admitted": renew} if callable(renew) else {}))):
                 raise
-            renew = False
+            renewed = True
 
 
 def renew_forward(row: Mapping[str, Any], failed: Mapping[str, Any], end: Optional[float] = None, *,

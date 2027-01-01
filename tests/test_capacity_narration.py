@@ -126,7 +126,7 @@ def test_a_call_for_its_engine_tells_of_a_start_and_of_a_silence_after_an_interv
         "🌐 The local Claudexor engine is still starting; this request waits for it (nothing sent, $0) and keeps its model.",
         "🌐 The local Claudexor engine is not answering; this request waits for it (7 min so far; nothing sent, $0) and "
         "keeps its model.",
-        "🌐 The Claudexor engine on atlas is still starting; this request waits for it (7 min so far; nothing sent, $0) and "
+        "🌐 The Claudexor engine on atlas is recovering; this request waits for it (7 min so far; nothing sent, $0) and "
         "keeps its model."]
 
 

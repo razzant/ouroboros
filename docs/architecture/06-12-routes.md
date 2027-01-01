@@ -73,9 +73,9 @@ What may follow depends on what is known about the failed call.
 
 - **Never sent.** It cost nothing and may be sent again if the caller allows it. A remote Claudexor may still have received the input.
 - **Refused.** The provider answered, so usually only a receipt tells the price. If it refused only a preferred tier before work began, the request may go once more as Standard. The answer says `Retried on Standard`.
-- **Outcome unknown** (`provider_outcome_unknown`). The request went out without a final answer. The provider may still finish and charge for it. Silence after Stop, Panic or a crash proves nothing. The host never repeats that request.
+- **Outcome unknown** (`provider_outcome_unknown`). No final answer came. The provider may still finish and charge for the request. Silence after Stop, Panic or a crash proves nothing. Never start the same generation twice. Only the same Claudexor create may repeat, by key (§6.2).
 
-After a lost answer the focus ends without a new request if part of an Ollama reply arrived, if my human approved paid credits for that Claudexor request, or if reports of a tier refusal conflict. It reports the unknown outcome.
+The focus reports the unknown outcome and ends without a new request if part of an Ollama reply arrived, a Claudexor create is unconfirmed or carried my human's credit approval, or reports of a tier refusal conflict.
 
 Otherwise, once the call ends and cannot be rejoined, a new request may follow. It names the old attempt and states that its outcome and any unreported cost stay unknown. It goes to a configured route or, after a probe that generates no text gets a reply, to the same provider. A program on my human's computer must prove it holds the model. One that cannot, such as a gateway, gets no new request this way.
 
@@ -98,16 +98,18 @@ Several places may start another attempt, each with its own bound. Nobody may ad
 | Burst on the same model | `loop_llm_call.py` | `OUROBOROS_TRANSIENT_RETRY_MAX` attempts as a rule, at least three in my loop, after a temporary error or an empty reply. |
 | Walk over configured routes | `loop_model_call.py` | Each other model and account once a walk, `OUROBOROS_FALLBACK_ATTEMPTS_PER_MODEL` attempts each, one or two. |
 | Waiting and asking again | `loop_transport.py` | Until the deadline, the budget, the task's lifetime or Stop. |
-| Another model answered | `llm_substitution.py` | If Claudexor reports it, at most `OUROBOROS_SERVED_MODEL_REDOS` times for each model in a round of my loop, else in a call with its waits; never for a pinned account. Its answer is not used. |
-| The account cannot do it | `llm_substitution.py` | Once on another account, if the engine allows it and nothing was generated; never for a pinned one. |
-| An account's quota is spent | `llm_substitution.py` | Once for each account that refuses before anything is generated, at most eight; never for a pinned one. |
+| Another model answered | `llm_substitution.py` | Discard the reply if Claudexor reports a mismatch. Retry up to `OUROBOROS_SERVED_MODEL_REDOS` times per model per round, elsewhere per call including waits. Never retry a pin. |
+| The account cannot do it | `llm_substitution.py` | Once on another account with an engine grant before generation. Never retry a pin. |
+| An account's quota is spent | `llm_substitution.py` | Once per account refusing before generation, at most eight. Never retry a pin. |
 | A reviewer | `review_substrate.py`, `review_native_episode.py` | Begins at most twice in a review of a change, else once; never again after an unknown outcome. |
 
-Other sections own the requests after a refusal for size (§6.6), for pictures and originals (`vision_routing.py`, §6.14; a retry drops unconfirmed originals first unless the engine named a picture), after a wait for access (`model_wait.py`, §6.8 "Quota and auth waits"), of the safety check (`safety.py`, §6.1), of web search (`tools/search.py`) and the final summary (`loop_forced_finalization.py`, §6.1).
+See also size (§6.6), images and originals (`vision_routing.py`, §6.14, drop unconfirmed originals first unless the engine named an image), access waits (`model_wait.py`, §6.8), Safety (`safety.py`, §6.1), web search (`tools/search.py`) and final answers (`loop_forced_finalization.py`, §6.1).
 
-**Waiting for a model.** After all routes fail, wait for an unsent remote request, a lost reply, a long `Retry-After` or a temporary refusal on a primary chosen for waiting. The latter two exclude pinned helpers and outside chats. Quota and sign-in have separate waits (§6.8). Otherwise expect `provider_unavailable`. Pauses rise from 4 to 60 seconds, up to 30 minutes after repeated losses because each retry may cost money. No attempt cap applies. See §6.8 for helpers without readers. Mail, questions or Hurry can end a pause. Only a change of model or account lifts `Retry-After` early. Ending a wait buys no summary.
+**Waiting for a model.** When all routes fail, wait for an unsent remote request or a lost reply. Also wait for a long `Retry-After` or a temporary refusal on a primary set to wait, except for pinned helpers and outside chats. Quota and sign-in wait separately (§6.8). Else expect `provider_unavailable`. Pauses rise from 4 to 60 seconds, up to 30 minutes after repeated losses because retries can cost money. Attempts are uncapped (§6.8 for helpers without readers). Mail, questions or Hurry can end a pause. Only a model or account change lifts `Retry-After` early. Ending a wait buys no summary.
 
-**No walk starts** for a helper bound to one route. If my human or I chose to wait for the primary (`primary="wait"`), none follows a temporary refusal, a content refusal, a lost answer or spent access. After a first lost answer the primary, if a check reaches it, is asked again before any walk. A full local queue or this computer's Claudexor still silent before dispatch keeps the route: no model request went out. The local engine waits within the call's deadline, interruptible by Stop or Pause (§9); a failed local start or an exhausted wait on a remote engine follows the usual failure rules. If saved preferences for OpenRouter's providers cannot be read, nothing is sent there, because they may limit who receives my messages; the other routes are still asked.
+**No walk starts** for a single-route helper. With `primary="wait"`, none follows a temporary or content refusal, loss or spent access. A reachable primary goes first after the first loss. A full local queue or a silent or busy local engine before create keeps its route. Other failed starts and remote expiry follow ordinary rules. Skip OpenRouter if its recipient preferences are unreadable. Safety chooses separately (§6.1).
+
+**Proven non-delivery** allows same-model retries. An open reservation bars automatic alternatives and recaps this round. This check treats the same source and model as one route across accounts and named engines. My human can switch models, including through Settings the work follows. If Wrap up interrupts an accepted but unstarted operation, I return what I have without a final call. Auto Max can use Low. Stop may wait for release.
 
 ### The connection
 

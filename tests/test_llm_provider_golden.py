@@ -475,7 +475,7 @@ def _install_model_operation_fake(stack: contextlib.ExitStack, recorder: _Record
     from tests.test_llm_claudexor import Gateway, result
 
     class ModelGateway(Gateway):
-        def create_model_operation(self, ref, *, idempotency_key):
+        def create_model_operation(self, ref, *, timeout_sec=None, idempotency_key):
             if idempotency_key not in self.accepted_operations:
                 payload = self.uploads[-1][0]
                 step = recorder.record("claudexor.model_operation", payload=payload)
@@ -491,7 +491,7 @@ def _install_model_operation_fake(stack: contextlib.ExitStack, recorder: _Record
                 else:
                     self.results.append(value)
                     self.dispatch.append("response_received")
-            return super().create_model_operation(ref, idempotency_key=idempotency_key)
+            return super().create_model_operation(ref, idempotency_key=idempotency_key, timeout_sec=timeout_sec)
 
         def get_model_result(self, operation_id, *, expected_ref, timeout_sec=None, raw_bytes=False):
             # Caller timeout binds this actual control read, NOT generation duration.

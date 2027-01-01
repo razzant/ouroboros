@@ -219,8 +219,7 @@ def test_control_loss_rejoins_the_accepted_operation_without_another_post(data_r
     invocation.operation_id, invocation.invocation_id = "accepted-operation", "physical-attempt"
     invocation.task_id, invocation.root, invocation.create_attempted = TASK, data_root, True
     ctx = SimpleNamespace(task_id=TASK, is_direct_chat=True, current_task_type="presence")
-    monkeypatch.setattr(llm_claudexor, "current_model_wait",
-        lambda: SimpleNamespace(tool_context=ctx, control_reason=lambda: None))
+    from tests._native_model_testing import round_receiver
     clock, reads = [0.0], []
     monkeypatch.setattr(llm_claudexor, "time", SimpleNamespace(
         monotonic=lambda: clock[0], sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds)))
@@ -245,9 +244,10 @@ def test_control_loss_rejoins_the_accepted_operation_without_another_post(data_r
             pass
 
     gateway = invocation.gateway = Gateway()
-    monkeypatch.setattr(llm_claudexor, "read_owned_gateway", lambda: gateway)
+    monkeypatch.setattr(llm_claudexor, "read_owned_gateway", lambda *, timeout_sec=None: gateway)
     monkeypatch.setattr(invocation, "retain", lambda _raw: None)
-    assert invocation.receive()["message"]["content"] == "same accepted answer"
+    with round_receiver(ctx, data_root):
+        assert invocation.receive()["message"]["content"] == "same accepted answer"
     assert reads == ["accepted-operation"] * 4 and clock[0] > invocation.timeout
     assert invocation.operation_id == "accepted-operation"
     assert _events(data_root / "logs", "network_wait")[-1]["detail"] == "same_model_operation_rejoined"

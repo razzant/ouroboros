@@ -309,7 +309,7 @@ def engine_wait_turn(started: float, noted: float | None, code: str, server_engi
             raise _PhysicalSendNotStarted("owner_launch_authority_unavailable") from error
     engine = f"Claudexor engine on {server_engine}" if server_engine else "local Claudexor engine"
     work = {"runtime_install_in_progress": "being installed", "daemon_starting": "still starting",
-            "daemon_recovery_only": "still starting"}.get(code)
+            "daemon_busy": "busy", "daemon_recovery_only": "recovering"}.get(code)
     return note_wait(started, noted, False, f"The {engine} is {work or 'not answering'}; this request waits for it",
                      patient=not work)
 

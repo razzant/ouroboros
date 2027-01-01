@@ -154,12 +154,11 @@ types match its encoding. No network work runs in the transaction.
   keeps its remedy even if another observed margin is smaller. An exhausted original cap with
   an unverified exported decision calls for verifying that record, not another raise.
 - `Txn.record_evidence` checks the revision and saves failure, transport, credit
-  selection and opaque provider bindings in `extra` without changing money. On a
-  `dispatched` row, `interruption_cause` records a witnessed cancellation, Restart
-  or host timeout. A late bill retains `unresolved_reason`. Closure proves no cause,
-  reply or bill. If the caller leaves or
-  retention, pricing or settlement fails,
-  `Txn.keep_model_response` preserves a known Claudexor outcome over unknown.
+  selection and opaque provider bindings in `extra` without changing money. Release
+  permits filling gaps in failure or credit evidence. On `dispatched`,
+  `interruption_cause` records cancellation, Restart or host timeout. Late bills retain
+  `unresolved_reason`. Closure proves no cause, reply or bill. On caller exit or failed
+  retention, pricing or settlement, `Txn.keep_model_response` preserves a known Claudexor outcome.
   Private CAS keeps failures (even HTTP 200) before retry. Late receipts keep
   `duration_ms`/`ttft_ms` from bound host timings alone (`physical_timing_fields`).
 - **Send facts** (`net_transport.send_facts_scope`) say how far the attempt's last HTTP
@@ -219,14 +218,18 @@ then sequence order for the same money reduction. The open-set indexes
   engine rows. Older writes invalidate it by advancing revision. Without it or the
   index, use the recovery record. The hint stays local and changes no amount,
   late-receipt right or task custody.
-- Raw credit review recovery seeks exact attempt IDs in `raw_credit_review_recovery`,
-  owed before approval freezes. `terminal_cost_reconciliation` observes them after
-  the task settles and releases live ownership, without a review-history scan or
-  verdict/ACK change. The request manifest keeps the first bound selection with its operation ID
-  before result I/O; a later operation miss can still project it by attempt revision, apart from money.
-  Lookup misses defer by `recovery.due_at` (honoring a
-  later `Retry-After`); a confirmed unsupported catalog can defer until the engine
-  descriptor changes. Neither ends unknown spend or licenses a resend.
+- `raw_credit_review_recovery` lists review attempt IDs before approval freezes.
+  After task settlement and release, `terminal_cost_reconciliation` reads
+  them without scanning history or changing verdicts or ACKs. The manifest
+  keeps the first selection and operation ID before download. Even after a
+  miss, project the selection separately from money by revision.
+  Key probes back off from 1 min to 1 h. Unsupported lookup waits for a new
+  descriptor. Only `Retry-After` delays a bound ID. Recovery never creates work.
+  A missing key can still appear after the task ends. Keep checking hourly.
+- In live tasks check interrupted Claudexor sends with `physical_failure.cancel_pending`
+  true or legacy timeouts lacking the flag. Vision marks its `dispatched` child.
+  Cancel only pending work by ID on the verified original store. System and review
+  calls use `meta` (`expired_model:*`) for these checks and proven local releases.
 - For an ended owner's video order, the same maintenance pass consults its
   fixed receipt records before closing open spend. `video_price_recovery`
   addresses an order before a new receipt or billing mode can make a bill
@@ -371,12 +374,11 @@ Live duration spans create to reply, including outages and rejoining that
 operation. Separate reconciliation adds no timing; if it settles first, the
 untimed receipt stands. Claudexor supplies no TTFT samples.
 
-A host refusal before the first credit-enabled create, including failure to save
-approval, records the attempt ID in `physical_failure`. A verified non-handoff
-does not count as a send. For that exact request, terminal recovery retries only
-the local ledger release by revision, whether the approval write landed or not.
-Only a confirmed release permits fresh included-only preparation. Without proof,
-or with a conflicting response, no new create is inferred.
+Proof of non-delivery on first create, including a failed approval save,
+records the attempt ID in `physical_failure`. Terminal recovery verifies the
+request and absence of contrary receipts, then retries only the local release
+by revision. Only confirmed release allows fresh included-only preparation.
+A missing lookup alone proves nothing.
 
 A bound public OpenRouter Chat HTTP 400 with a complete refusal records
 `transport_outcome="http_refused"` for the context report at once. This ends the
@@ -444,10 +446,11 @@ and its locks; thread exit closes that thread's connections earlier.
 - `enforced`: SQLite locks. Reservations and local claims probe `hold` immediately;
   `_usage_wait.retry_presend` paces rolled-back contention off locks until the work's own controls end it,
   whatever opened the work. Unsent Live replacements (§13) read published money under a window of
-  their own; open sockets do not. Delivery claims commit without waiting;
-  ordinary COMMIT can drain readers and maintenance retains its own wait. The write that settles a paid answer
-  is tried once more with the numbers already computed (`_usage_wait.once_more`): the answer cannot be asked for
-  again, and the unresolved row a caller falls back to holds no bill for the next admission to count.
+  their own. Open sockets do not. Delivery claims commit without waiting.
+  Release an unsent attempt once. The ordinary COMMIT can wait for readers,
+  delaying Stop. A failed release may leave cost unknown (ARCHITECTURE §6.12). Maintenance keeps its own wait.
+  A paid answer cannot be requested again. Retry settlement once with the same numbers
+  (`_usage_wait.once_more`) or the next admission sees no bill in the unresolved row.
 - `name` (the probe's name tier: Drive, FUSE, NFS without kernel locks):
   SQLite opens with `unix-none`/`win32-none` (no locking of its own) and EVERY
   access, reads included, runs inside the existing name-protocol money lock

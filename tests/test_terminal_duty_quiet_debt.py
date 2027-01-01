@@ -390,9 +390,8 @@ def test_a_failing_gateway_close_is_logged_once_per_change(env, monkeypatch, cap
         if error:
             raise error
 
-    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda: SimpleNamespace(close=close))
-    monkeypatch.setattr("ouroboros.llm_claudexor.recover_model_attempt",
-                        lambda root, row, gateway_factory: gateway_factory() and None)
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda: SimpleNamespace(
+        get_model_operation=lambda operation_id, **kw: {"id": operation_id, "state": "running"}, close=close))
     eio, eacces = OSError(errno.EIO, "Input/output error"), PermissionError(errno.EACCES, "denied")
     closes.extend([eio, eio, eio, eacces, eacces, None, eio])
     for _ in range(7):

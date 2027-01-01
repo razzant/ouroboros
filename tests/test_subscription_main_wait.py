@@ -18,7 +18,7 @@ from ouroboros.send_clock import CLOCK_NOTE_PREFIX
 from tests._native_model_testing import (
     MODEL, ROUTE, ROUTE_B, live_wait as live_wait, main_call as main_call, result, setup as setup,
 )
-from tests.test_llm_claudexor import ledger
+from tests.test_llm_claudexor import busy_release as busy_release, ledger
 from tests._usage_store_testing import dispatched_attempts
 from tests._shared import saved_settings
 
@@ -549,6 +549,15 @@ def test_processing_repair_does_not_authorize_native_source_reset(main_call, mon
     assert gateway.uploads[1][0]["options"]["processingPreference"] == "standard"
 
 
+def _switch_waiting_main(events, decide, destination, use_local=False, pin=""):
+    wait = next(event for event in reversed(list(events.queue)) if event.get("type") == "task_model_wait")
+    response = decide({"request_id": "switch-once", "decision_id": f"model_wait:task-one:{wait['wait_id']}",
+                       "revision": wait["revision"], "action": "switch", "model": destination,
+                       "credential_profile_id": pin, "use_local": use_local, "persist_role": False})
+    assert response.status_code == 202
+    return json.loads(response.body)
+
+
 @pytest.mark.parametrize("destination,use_local,pin", [
     ("openai::alternate", False, ""), ("local-model", True, ""), (MODEL, False, "account-b"),
 ])
@@ -572,12 +581,7 @@ def test_manual_switch_updates_only_waiting_role_and_continues_current_main_call
 
     def catalog(*_args, **_kwargs):
         assert not any("direct_turn" in event for event in events.queue), "the quota refusal or prepare frame proves no send"
-        wait = next(event for event in reversed(list(events.queue)) if event.get("type") == "task_model_wait")
-        response = decide({"request_id": "switch-once", "decision_id": f"model_wait:task-one:{wait['wait_id']}",
-                           "revision": wait["revision"], "action": "switch", "model": destination,
-                           "credential_profile_id": pin, "use_local": use_local, "persist_role": False})
-        assert response.status_code == 202
-        decisions.append(json.loads(response.body))
+        decisions.append(_switch_waiting_main(events, decide, destination, use_local, pin))
         return {}
 
     monkeypatch.setattr(ctx.llm, "claudexor_model_catalog", catalog)
@@ -621,6 +625,49 @@ def test_manual_switch_updates_only_waiting_role_and_continues_current_main_call
     # The same model used by Light remains pinned to its own account after Main switches.
     ctx.llm.chat([], MODEL, model_role="light")
     assert gateway.uploads[-1][0]["account"] == {"mode": "pin", "profileId": "light-account"}
+
+
+@pytest.mark.parametrize("switch", [False, True], ids=["stay", "switch"])
+def test_pause_before_create_holds_the_waiting_models_route_on_resume(main_call, monkeypatch, request, switch):
+    from ouroboros.loop_routes import send_refused
+    from ouroboros.transport_custody import engine_hold
+    from tests._native_model_testing import A, B, SIBLING
+
+    ctx, gateway, controller, events, decide, _ = main_call
+    saved_settings(monkeypatch, ctx.drive_root, OUROBOROS_MODEL_FALLBACKS="")
+    destination, model = (SIBLING, B) if switch else (MODEL, A)
+    gateway.results = [_failed("subscription_window_exhausted"), result(route={**ROUTE, "model": model})]
+    gateway.dispatch = ["not_started", "response_received"]
+    catalog = ctx.llm.claudexor_model_catalog
+
+    def waiting(*args, **kwargs):
+        # The quota refusal has already released A. Only the interrupted upload meets a busy ledger.
+        request.getfixturevalue("busy_release")
+        if not switch:
+            return catalog(*args, **kwargs)
+        _switch_waiting_main(events, decide, destination)
+        return {}
+
+    with monkeypatch.context() as paused:
+        paused.setattr(ctx.llm, "claudexor_model_catalog", waiting)
+        paused.setattr("ouroboros.owner_pause.scope_fence", lambda: {"state": "requested"} if len(gateway.uploads) >= 2 else {})
+        with pytest.raises(model_wait.ModelWaitInterrupted) as stopped:
+            _dispatch(ctx)
+        assert stopped.value.control_reason == "owner_pause"
+        assert stopped.value.model_role_route["model"] == ctx.active_model == destination
+        assert [body["model"] for body, _ in gateway.uploads] == [A, model]
+        assert gateway.creates == [gateway.uploads[0][1]]
+        hold = engine_hold(ctx.accumulated_usage, ctx.round_idx).copy()
+        assert hold["attempt_custody_state"] == "reserved"
+        assert request.getfixturevalue("busy_release") == [hold["physical_attempt_id"]] == [gateway.uploads[1][1]]
+
+    # Warm Resume keeps the round and the choice. An automatic paid fallback still cannot start.
+    assert send_refused(ctx.accumulated_usage, "openai::alternate", False, "fallback:0", controller, ctx.round_idx, lambda: False)
+    answer, _, _ = _dispatch(ctx)
+    assert (hold["model"], hold["use_local"], bool(answer)) == (destination, False, True)
+    assert [body["model"] for body, _ in gateway.uploads] == [A, model, model]
+    assert gateway.creates == [gateway.uploads[0][1], gateway.uploads[2][1]]
+    assert [row["state"] for row in ledger(ctx.drive_root)] == ["released", "reserved", "settled"]
 
 
 def test_main_control_interrupt_is_typed_no_retry_and_keeps_operation_custody(main_call, monkeypatch):

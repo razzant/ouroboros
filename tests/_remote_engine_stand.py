@@ -249,6 +249,8 @@ class _Engine(BaseHTTPRequestHandler):
                                "key": self.headers.get("Idempotency-Key")})
         if self.headers.get("Authorization") != f"Bearer {TOKEN}":
             return self._reply(401, {"code": "unauthorized", "message": "bad token"})
+        if "model_api" in state and (url.path == "/v2/operations" or url.path.startswith("/v2/model-operations")):
+            return state["model_api"](self, url.path)
         runs = state.setdefault("runs", [])
         if url.path == "/v2/handshake":
             # The deadline contract (``ouroboros.remote_deadline``): capability and server clock, unless a test

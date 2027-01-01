@@ -19,6 +19,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from ouroboros.llm import LLMClient, normalize_reasoning_effort
 from ouroboros.tools.registry import ToolRegistry
+from ouroboros.transport_custody import engine_hold
 
 log = logging.getLogger(__name__)
 
@@ -59,8 +60,7 @@ def fallback_candidates(tool_ctx: Any, active_model: str, active_use_local: bool
 
 
 def route_identity(model: str, use_local: bool = False) -> tuple | None:
-    """A subscription route without its account: its source and model. A local lane or a direct API copy has none, so
-    no record can exclude those."""
+    """Group subscription calls by source and model across accounts and engines. Local and API calls have no group."""
     from ouroboros.provider_models import parse_claudexor_model, parse_model_route
 
     try:
@@ -79,17 +79,20 @@ def _choice_key(chosen) -> str:
     return "|".join(chosen) if isinstance(chosen, tuple) else str(chosen)
 
 
-def note_owner_choice(usage: dict, model: str, use_local: bool, *, ts=None, kept: str = OWNER_CHOICES_KEY) -> None:
-    """The owner chose ``model`` (a wait card's Switch, a pick on the work's Model sheet). Its denials recorded before
-    that choice no longer hold its sends back; one recorded after it does. ``ts`` is the choice's own durable record
-    (the Model sheet's decision), else the moment of the choice; plain values, so a park or Pause writes them."""
+def note_owner_choice(usage: dict, model: str, use_local: bool, *, ts=None, kept: str = OWNER_CHOICES_KEY,
+                      new_request: bool = False) -> None:
+    """Only a new durable request can tie the last timestamp. Denials still compare strictly by time."""
     from ouroboros.utils import utc_now_iso
 
     ts = ts or utc_now_iso()
     choices = usage.setdefault(kept, {})
     key = _choice_key(model_identity(model, use_local))
-    if str(choices.get(key) or "") < ts:
+    previous = str(choices.get(key) or "")
+    if previous < ts or (new_request and previous == ts):
         choices[key] = ts
+        if rows := usage.get("llm_call_refs"):
+            if held := engine_hold(usage, _round_of(rows[-1].get("round"), rows[-1].get("round_id"))):
+                held["chosen_model"] = key
 
 
 def chosen_since(usage: dict, row: dict) -> bool:
@@ -207,14 +210,14 @@ def denial_terminal(tool_ctx: Any) -> bool:
     return presence_caller_binding(tool_ctx) is not None
 
 
-def walk_fenced(tool_ctx: Any, usage: dict) -> bool:
+def walk_fenced(tool_ctx: Any, usage: dict, round_idx=None) -> bool:
     """Stop the walk on a deadline, a host veto, an unresolved rejoin, or a content refusal with an unknown outcome
     elsewhere in the round (no recovery wait). Content refusals alone walk configured fallbacks everywhere."""
     from ouroboros.loop_llm_call import HOST_DISPATCH_WITHHELD
     from ouroboros.loop_transport import new_generation_after_unknown
 
     kind = str(usage.get("_last_llm_error_kind") or "")
-    if kind in ("deadline_exhausted", HOST_DISPATCH_WITHHELD) or unknown_after_denial(usage):
+    if kind in ("deadline_exhausted", HOST_DISPATCH_WITHHELD) or engine_hold(usage, round_idx) or unknown_after_denial(usage, round_idx):
         return True
     if kind == "provider_outcome_unknown":
         return not new_generation_after_unknown(tool_ctx, usage)
@@ -346,9 +349,15 @@ def send_refused(usage: dict, model: str, use_local: bool, role: str, owner: Any
     """Check host and model vetoes before clearing stale refusals for a fresh attempt."""
     from ouroboros.loop_llm_call import HOST_DISPATCH_WITHHELD
 
+    failure = usage.get("_last_llm_failure") or {}
     if (usage.get("_last_llm_error_kind") == HOST_DISPATCH_WITHHELD
-            and (usage.get("_last_llm_failure") or {}).get("round_id") == f"{usage.get('execution_id')}:round:{round_idx}"):
+            and failure.get("round_id") == f"{usage.get('execution_id')}:round:{round_idx}"):
         return True
+    held = engine_hold(usage, round_idx)
+    if held:
+        target = model_identity(model, use_local)
+        if target != model_identity(held.get("model"), bool(held.get("use_local"))) and held.get("chosen_model") != _choice_key(target):
+            return True
     if declined_send(usage, model, use_local, role, owner, round_idx):
         return True
     for stale in ("_last_llm_failure", "_acting_route_failure", UNSENT_DECLINE_KEY):  # the base release's two and the unsent marker
@@ -556,9 +565,9 @@ def _apply_round_route_overrides(ctx: Any, tools: ToolRegistry, messages: List[D
         context_fit_plan, active_context_mode = _loop()._rebind_context_fit_plan(
             context_fit_plan, tools, messages, model=model, use_local=use_local, preferred_mode=preferred_mode,
             start_mode=active_context_mode, tool_schemas=tool_schemas, reasoning_effort=effort, **(rebind_kw or {}))
-    if request_id := getattr(ctx, "_owner_model_request_id", None):
-        clear_carried_excluded_pin(ctx, moved_role); note_owner_choice(getattr(tools._ctx, "_accumulated_usage", None) or {}, model, use_local, ts=getattr(ctx, "_owner_model_decided_at", None))
-        owner_model.primary_bound(ctx, request_id)
+    if getattr(ctx, "_owner_model_request_id", None):
+        clear_carried_excluded_pin(ctx, moved_role)
+        owner_model.primary_bound(ctx, model, use_local, getattr(ctx, "_accumulated_usage", None))
     return model, use_local, effort, context_fit_plan, active_context_mode
 
 

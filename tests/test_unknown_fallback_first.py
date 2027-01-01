@@ -1433,8 +1433,7 @@ def test_a_refused_read_of_an_accepted_operation_keeps_its_custody(tmp_path, mon
     inv.create_attempted = True
     reads = []
     ctx = SimpleNamespace(task_id="t", is_direct_chat=not managed)
-    monkeypatch.setattr(llm_claudexor, "current_model_wait",
-                        lambda: SimpleNamespace(tool_context=ctx, control_reason=lambda: None))
+    from tests._native_model_testing import round_receiver
     now = [0.0]
     monkeypatch.setattr(llm_claudexor, "time", SimpleNamespace(
         monotonic=lambda: now[0], sleep=lambda seconds: now.__setitem__(0, now[0] + seconds)))
@@ -1457,9 +1456,10 @@ def test_a_refused_read_of_an_accepted_operation_keeps_its_custody(tmp_path, mon
             pass
 
     gateway = inv.gateway = Gateway()
-    monkeypatch.setattr(llm_claudexor, "read_owned_gateway", lambda: gateway)
+    monkeypatch.setattr(llm_claudexor, "read_owned_gateway", lambda *, timeout_sec=None: gateway)
     monkeypatch.setattr(inv, "retain", lambda _raw: None)
-    assert inv.receive()["message"]["content"] == "same operation answer"
+    with round_receiver(ctx, tmp_path):
+        assert inv.receive()["message"]["content"] == "same operation answer"
     assert reads == ["same-op"] * 3
 
 
@@ -1813,3 +1813,25 @@ def test_a_deferred_primary_refusal_stays_the_reason_past_a_keyless_fallback(dat
     first = text.split("\n")[0]
     assert "API key for OpenRouter" not in first and RESET in text
     assert f"tried without an answer: {TERRA}" not in text
+
+
+def test_unreleased_engine_receipt_keeps_the_id_and_stops_the_walk(data_root, tmp_path, monkeypatch, claude):
+    from ouroboros.transport_custody import engine_hold
+
+    _, gateway, client = claude
+    _ends_unoffered(monkeypatch, gateway)
+    release = ua.release_pre_dispatch_attempt
+
+    def busy(reservation, *args, **kwargs):
+        return False if reservation.provider == "claudexor" else release(reservation, *args, **kwargs)
+
+    monkeypatch.setattr(ua, "release_pre_dispatch_attempt", busy)
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", f"{CLAUDE},fb/two")
+    llm = _ClaudeReserve(data_root, client, **{PRIMARY: [lambda: _model_refusal("model_capability_refused")],
+                                               "fb/two": [lambda: _model_refusal("model_capability_refused")]})
+    text, usage, *_ = _run(tmp_path, llm, direct=True)
+    assert [model for model, _ in llm.sent] == [PRIMARY, CLAUDE]
+    row = engine_hold(usage, 1)
+    assert row["operation_id"] == "op-0" and row["engine_accepted"] and row["provider_not_dispatched"]
+    assert row["attempt_custody_state"] == "unresolved" and row["physical_attempt_id"] == gateway.creates[0]
+    assert "accepted the request" in row["presend_guidance"] and "not sent" not in text

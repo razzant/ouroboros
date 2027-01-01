@@ -692,6 +692,63 @@ def test_an_owed_stop_outlasts_a_failed_read_and_every_other_incident_until_its_
     assert not remote_stops.owed(current.run(data, "run-owed"))
 
 
+def test_model_rejoin_renews_a_rotated_forward_on_a_short_deadline(host, monkeypatch):
+    import threading
+    from http.server import ThreadingHTTPServer
+    from ouroboros.llm_claudexor import _ModelInvocation, OperationRecovery, reopen_operation
+    from tests import _remote_engine_stand as stand
+
+    call = _ModelInvocation({"connection": "vps"}, {}, {})
+    call.gateway, call.store = remote_engines.gateway("vps"), STORE
+    previous = call.gateway.tunnel
+    # The running session gets a token refusal. Its own descriptor now points to a new port on the same store.
+    with ThreadingHTTPServer(("127.0.0.1", 0), host.server.RequestHandlerClass) as restarted:
+        restarted.state = host.state
+        descriptor = json.loads(host.descriptor.read_text())
+        descriptor["port"] = restarted.server_port
+        monkeypatch.setattr(stand, "TOKEN", "new-token")
+        pathlib.Path(descriptor["tokenPath"]).write_text(stand.TOKEN)
+        host.descriptor.write_text(json.dumps(descriptor))
+        serving = threading.Thread(target=restarted.serve_forever, daemon=True)
+        serving.start()
+        try:
+            assert reopen_operation(call, None, remaining=10, recovery=OperationRecovery(call, None, time.monotonic))
+            assert call.gateway.tunnel["remote_port"] == restarted.server_port != previous["remote_port"]
+            assert call.gateway.tunnel["pid"] == previous["pid"] and call.gateway.store_identity == STORE
+            assert call.gateway.get_model_operation("original")["id"] == "original"
+            assert sum(step["master"] for step in host.ssh_calls()) == 1
+            assert not host.state.get("model_operations")
+        finally:
+            call.close()
+            restarted.shutdown()
+            serving.join()
+
+
+@pytest.mark.parametrize("remaining,opens", [(5, False), (374, False), (380, True), (None, True)])
+def test_model_rejoin_budgets_the_whole_missing_session_before_waiting_for_its_lock(
+        host, tmp_path, monkeypatch, remaining, opens):
+    from ouroboros import config
+    from ouroboros.llm_claudexor import _ModelInvocation, OperationRecovery, reopen_operation
+
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
+    call = _ModelInvocation({"connection": "vps"}, {}, {})
+    ref = remote_engines.remote_ref({**host.rows[0], "connection": "vps", "store": STORE, "principal": PRINCIPAL})
+    previous = SimpleNamespace(engine_ref=ref, close=lambda: None)
+    call.gateway, call.store = previous, STORE
+    try:
+        recovery = OperationRecovery(call, None, time.monotonic)
+        assert reopen_operation(call, None, remaining=remaining, recovery=recovery) is opens
+        if opens:
+            assert call.gateway.engine_ref == ref and sum(step["master"] for step in host.ssh_calls()) == 1
+            assert call.gateway.get_model_operation("original")["id"] == "original"
+        else:
+            # The lock's parent is made before any attempt to acquire it.
+            assert not remote_engines._tunnel_dir("vps").exists()
+            assert call.gateway is previous and not host.ssh_calls()
+    finally:
+        call.close()
+
+
 def test_a_remote_model_operation_recovers_only_through_its_recorded_engine(host, tmp_path, monkeypatch):
     from ouroboros import config
     from ouroboros.llm_claudexor import ModelTurnState, bind_turn_engine, recover_model_attempt
@@ -713,7 +770,7 @@ def test_a_remote_model_operation_recovers_only_through_its_recorded_engine(host
     def fake_bound(bound_ref, **_kwargs):
         opened.append(bound_ref["connection"])
         return SimpleNamespace(get_model_operation=lambda *_a, **_k: {"id": "op-1", "state": "running"},
-                               close=lambda: None)
+                               store_identity=bound_ref["store"], close=lambda: None)
 
     monkeypatch.setattr(remote_engines, "bound_gateway", fake_bound)
     assert recover_model_attempt(data, {"task_id": "t-op", "attempt_id": "att-1"}) is None

@@ -36,9 +36,10 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 from ouroboros.gateways.claudexor import ClaudexorGateway, ClaudexorUnavailable, _is_loopback
 from ouroboros.execution_domain import REMOTE_ENGINE, bound_store_refusal
 from ouroboros.remote_fact_mirror import FactMirror, fact_mirror_root, time_left
-from ouroboros.remote_ssh import (attachment_allowed, bound_endpoint, control_argv, control_path, handshaken,
+from ouroboros.remote_ssh import (attachment_allowed, bound_endpoint, control_argv, control_path, forward_spec, handshaken,
                                   logged, master_options, master_pid, observed_host_key, owned_files, principal, principal_refusal,
                                   rider_options, session_target, with_target)
+from ouroboros.runtime_limits import REMOTE_ENGINE_FORWARD_READY_SEC, REMOTE_ENGINE_SSH_COMMAND_SEC
 from ouroboros.settings_launch_inputs import ENGINE_CONNECTIONS_KEY
 
 log = logging.getLogger(__name__)
@@ -65,6 +66,9 @@ _SSH_OPTIONS = (
 )
 _OUTPUT_CAP = 1024 * 1024  # a descriptor, token or receipt: anything larger is not the answer asked for
 _STDERR_CAP = 64 * 1024
+ATTACH_LOCK_SEC = 4 * REMOTE_ENGINE_SSH_COMMAND_SEC
+# The last master check can start just before readiness expires. Then read descriptor, token and ask for the forward.
+SSH_ATTACH_SEC = ATTACH_LOCK_SEC + REMOTE_ENGINE_FORWARD_READY_SEC + 4 * REMOTE_ENGINE_SSH_COMMAND_SEC
 
 
 def _unavailable(code: str, message: str) -> ClaudexorUnavailable:
@@ -414,8 +418,6 @@ def _descriptor(host: dict, step: float = 0) -> Dict[str, Any]:
     """Through the tunnel's session: whom it logged in as (home, uid, login name, computer name), then the running
     engine's ``{host, port, tokenPath}`` at ``engine_home`` with the descriptor owner's uid (the engine's user), a
     read, never a start; with the principal that session proved (``remote_ssh.principal``)."""
-    from ouroboros.runtime_limits import REMOTE_ENGINE_SSH_COMMAND_SEC
-
     path = remote_shell_path(f"{host['engine_home'].rstrip('/')}/{DESCRIPTOR_REL}")
     script = (f"f={path}; printf '%s\\n' \"$HOME\" \"$(id -u)\" \"$(id -un 2>/dev/null || id -u)\" \"$(uname -n)\"; "
               "if [ ! -r \"$f\" ]; then echo 'no readable engine descriptor' >&2; exit 66; fi; "
@@ -449,8 +451,6 @@ def _descriptor(host: dict, step: float = 0) -> Dict[str, Any]:
 
 
 def _token(host: dict, token_path: str, step: float = 0) -> str:
-    from ouroboros.runtime_limits import REMOTE_ENGINE_SSH_COMMAND_SEC
-
     answer = run_ssh(host, f"cat {shlex.quote(token_path)}", timeout_sec=step or REMOTE_ENGINE_SSH_COMMAND_SEC,
                      what=f"Reading the engine token on {host['name']}")
     token = answer.stdout.decode("utf-8", "replace").strip()
@@ -547,7 +547,6 @@ def _open_tunnel(row: dict, require_attach: Callable[[], None]) -> dict:
     for the API's forward, publish the private loopback descriptor and prove the engine's store through it."""
     from ouroboros import config
     from ouroboros.process_custody import spawn_supervised
-    from ouroboros.runtime_limits import REMOTE_ENGINE_FORWARD_READY_SEC, REMOTE_ENGINE_SSH_COMMAND_SEC
     from ouroboros.utils import atomic_write_json, utc_now_iso
 
     name, folder = row["name"], _tunnel_dir(row["name"])
@@ -586,10 +585,9 @@ def _open_tunnel(row: dict, require_attach: Callable[[], None]) -> dict:
         host["host_key"] = observed_host_key(logged(session_log, size=1 << 16).decode("utf-8", "replace"), name)
         facts = _descriptor(host)
         token = _token(host, facts["remote_token_path"])
-        local, address = _free_port(), facts["remote_host"]
-        target = f"[{address}]" if ":" in address else address
+        local = _free_port()
         require_attach()
-        run_tracked(control_argv(host, "forward", "-L", f"127.0.0.1:{local}:{target}:{facts['remote_port']}"),
+        run_tracked(control_argv(host, "forward", "-L", forward_spec(local, facts)),
                     timeout_sec=REMOTE_ENGINE_SSH_COMMAND_SEC, what=f"Opening the forward to {name}")
         require_attach()
     except ClaudexorUnavailable as exc:  # a session that never served may still run: say so, never "failed and gone"
@@ -655,7 +653,6 @@ def tunnel(name: str, *, new_work: bool = True, settings: Optional[Mapping[str, 
     when none answers (never with ``attach=False``: a terminal path spawns nothing); a re-pointed row (another
     destination or engine home) replaces the old tunnel."""
     from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
-    from ouroboros.runtime_limits import REMOTE_ENGINE_SSH_COMMAND_SEC
 
     row = engine_connection(name, settings, new_work=new_work)
     current = published(name)
@@ -669,7 +666,7 @@ def tunnel(name: str, *, new_work: bool = True, settings: Optional[Mapping[str, 
     require_attach()
     folder = _tunnel_dir(name)
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-    held = acquire_exclusive_file_lock(folder / "attach.lock", timeout_sec=REMOTE_ENGINE_SSH_COMMAND_SEC * 4,
+    held = acquire_exclusive_file_lock(folder / "attach.lock", timeout_sec=ATTACH_LOCK_SEC,
                                        stale_sec=REMOTE_ENGINE_SSH_COMMAND_SEC * 8, recover_released=True)
     if held is None:
         raise _unavailable("remote_engine_busy", f"Another attach to {name} is still in progress; try again shortly.")
@@ -701,7 +698,6 @@ def retire(name: str, *, reason: str = "disconnected") -> Optional[bool]:
     """Stop only the local forward. True: stopped; False: none ran; None: unconfirmed or an attach is in progress.
     The stop result makes no claim about file cleanup."""
     from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
-    from ouroboros.runtime_limits import REMOTE_ENGINE_SSH_COMMAND_SEC
 
     lock = _tunnel_dir(name) / "attach.lock"
     held = acquire_exclusive_file_lock(lock, timeout_sec=0, stale_sec=REMOTE_ENGINE_SSH_COMMAND_SEC * 8, recover_released=True)
@@ -1214,11 +1210,15 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
 
 
 def gateway(name: str, *, new_work: bool = True, timeout_sec: Optional[float] = None,
-            settings: Optional[Mapping[str, Any]] = None, attach: bool | Callable[[], bool] = True) -> RemoteEngineGateway:
-    """An authenticated gateway to the remote engine ``name`` (attaching when needed), its handshake done; an
-    attaching caller first renews a forward its engine's restart rotated, within its time (``remote_ssh.handshaken``)."""
+            settings: Optional[Mapping[str, Any]] = None, attach: bool | Callable[[], bool] = True,
+            renew_until: Optional[float] = None) -> RemoteEngineGateway:
+    """Attach and authenticate. A model rejoin may renew a live forward until its deadline even without attach."""
     row = engine_connection(name, settings, new_work=new_work)
-    client = handshaken(row, tunnel(name, new_work=new_work, settings=settings, attach=attach), timeout_sec, attach)
+    facts = tunnel(name, new_work=new_work, settings=settings, attach=attach)
+    if renew_until is not None:
+        left = time_left(renew_until)
+        timeout_sec = left if timeout_sec is None else min(timeout_sec, left)
+    client = handshaken(row, facts, timeout_sec, attach or renew_until is not None)
     try:
         if client.engine_ref is None:
             raise _unavailable("remote_engine_identity_unproven", f"The engine on {name} did not prove its store.")
@@ -1231,7 +1231,7 @@ def gateway(name: str, *, new_work: bool = True, timeout_sec: Optional[float] = 
 
 
 def bound_gateway(ref: Mapping[str, Any], *, timeout_sec: Optional[float] = None,
-                  attach: bool | Callable[[], bool] = True) -> RemoteEngineGateway:
+                  attach: bool | Callable[[], bool] = True, renew_until: Optional[float] = None) -> RemoteEngineGateway:
     """The gateway of the remote engine a record is bound to: the same connection AND its recorded SSH address,
     engine home, store and SSH principal (``remote_ssh``), each named by the record (``remote_deadline.proven_ref``)
     and compared whole (``execution_domain.engine_key``): nothing of today's row or trust stands in for what it lacks,
@@ -1249,7 +1249,7 @@ def bound_gateway(ref: Mapping[str, Any], *, timeout_sec: Optional[float] = None
         if row[key] != ref[key]:
             raise _unavailable("remote_engine_changed", f"The engine connection {name!r} now names another {key} than "
                                "the one this work was recorded on; the work is kept, not moved.")
-    client = gateway(name, new_work=False, timeout_sec=timeout_sec, attach=attach)
+    client = gateway(name, new_work=False, timeout_sec=timeout_sec, attach=attach, renew_until=renew_until)
     if refusal := principal_refusal(client.engine_ref, ref, name):
         client.close()
         raise refusal

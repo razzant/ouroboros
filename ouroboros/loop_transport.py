@@ -1,15 +1,9 @@
 """Transport-outage wait episodes and provider-failure terminal text for the main loop.
 
-A REMOTE pre-dispatch transport failure (typed ``released`` custody: connect
-refused/timed out before request bytes left this host, $0 in the ledger) is not a
-model failure, and one provider's failure does not prove the egress dead: the
-round first tries every configured route (``loop_model_call._recover_failed_round``),
-and only when none answered does the round gate in ``loop.py`` latch a
-:class:`TransportWaitEpisode` and wait. Two unsent sends are no model failure and
-open no walk, which would write the work's whole start on another route; their
-round waits on its model (``fallback_chain_allowed``): no free slot in the install's
-own queue (``model_concurrency``), and its own Claudexor daemon unanswered before
-create, which every Claudexor route shares (``engine_unanswered``). A wait is durable
+A failed remote connection before dispatch costs $0. The round tries configured
+routes before waiting, except when its own queue is full or its own Claudexor
+engine is silent before create (``fallback_chain_allowed``). An open hold
+bars the configured walk, including after a same-model retry. A wait is durable
 ``network_wait`` events + owner progress notes, an interruptible backoff sleep,
 then a free redial of the SAME round (the round budget is not consumed). Where a
 work came from decides nothing here: an owner's chat turn, a correspondent's, a
@@ -64,7 +58,7 @@ from ouroboros.model_slots import local_lane_label, task_model_role
 from ouroboros.net_transport import through_proxy
 from ouroboros.owner_mailbox import OwnerMailboxPeek
 from ouroboros.provider_models import claudexor_engine
-from ouroboros.transport_custody import (_unsent_call, ended_provider_failure, last_call_id, legacy_transport_round,
+from ouroboros.transport_custody import (_unsent_call, ended_provider_failure, engine_hold as _engine_hold, last_call_id, legacy_transport_round,
                                          lost_answer_words, mixed_call, received_terminal_failure,
                                          round_lost_answers, round_provider_outcome_unknown, sent_in_round)
 from ouroboros.helper_recovery import NO_READER
@@ -334,11 +328,8 @@ def slot_wait_note(emit_progress: Optional[Callable[[str], Any]], usage: Any = N
 
 
 def engine_unanswered(usage: Any) -> bool:
-    """The acting route's latest attempt met the install's own Claudexor daemon unanswered before create
-    (``llm_claudexor.daemon_not_delivered``; a failed walk's candidate row never stands in for it). Like a full local
-    queue, it is no failure of the model: every Claudexor route shares that daemon, so the work waits on its model.
-    A server engine's silence has the same codes; the model of its row names that engine, and the walk stays open."""
-    if not isinstance(usage, dict) or usage.get("_last_llm_error_kind") != "transport_unavailable":
+    """Only the acting route's own local daemon outage keeps the model. A spending hold is independent."""
+    if not isinstance(usage, dict) or usage.get("_last_llm_error_kind") not in ("transport_unavailable", HOST_DISPATCH_WITHHELD):
         return False
     failure = usage.get("_acting_route_failure") or usage.get("_last_llm_failure")
     return daemon_not_delivered(failure) and not claudexor_engine(failure.get("model"), use_local=False)
@@ -364,7 +355,7 @@ def primary_refusal_wait(ctx: Any, error_kind: str) -> bool:
 
 def fallback_chain_allowed(
     ctx: Any, last_error_kind: str, episode: Optional[TransportWaitEpisode],
-    accumulated_usage: Optional[Dict[str, Any]] = None, *, primary_acting: bool = False,
+    accumulated_usage: Optional[Dict[str, Any]] = None, *, primary_acting: bool = False, round_idx: int | None = None,
 ) -> bool:
     """Whether this round may try configured alternatives for the current failure.
 
@@ -383,7 +374,7 @@ def fallback_chain_allowed(
     if isinstance(usage.get(RESTORED_UNKNOWN_ROUND_KEY), dict):
         # The restored round still holds unresolved work: no paid candidate may dial over it.
         return False
-    if primary_refusal_wait(ctx, last_error_kind) or capacity_refusal(usage) or engine_unanswered(usage):
+    if primary_refusal_wait(ctx, last_error_kind) or capacity_refusal(usage) or engine_unanswered(usage) or _engine_hold(usage, round_idx):
         return False  # a chosen wait on the primary; the install's own full queue or silent daemon is no model failure
     if last_error_kind == HOST_DISPATCH_WITHHELD or str(usage.get("_last_llm_provider_code") or "") == LinkedRowsWithheld.code:
         return False  # the host withheld the request locally: no model failed
@@ -1264,7 +1255,7 @@ def stream_403_display_kind(failure: dict) -> str:
     return kind if isinstance(kind, str) and kind in STREAM_403_WORDS else ""
 
 
-def fallback_trial_evidence(usage, before_size, first_ref, before_capture, capture, *, fresh, keep_request_refusal):
+def fallback_trial_evidence(usage, before_size, first_ref, before_capture, capture, *, fresh, keep_request_refusal, round_idx):
     """Return (restore earlier cause, unsent presentation, latest potentially sent failure).
 
     Preserve the sizing rail. A proved local request rejection cannot make an already rejected acting request
@@ -1276,7 +1267,7 @@ def fallback_trial_evidence(usage, before_size, first_ref, before_capture, captu
     size = usage.get(SIZE_REFUSAL_KEY)
     refs = usage.get("llm_call_refs", ())  # append-only here, not the retained trace's bounded projection
     failure = usage.get("_last_llm_failure") or {}
-    if len(refs) < first_ref:
+    if len(refs) < first_ref or _engine_hold(usage, round_idx):
         return False, None, {}
     trial = refs[first_ref:]
     locally_sized = (usage.get("_last_llm_error_kind") == "context_overflow" and size and size is not before_size
@@ -1370,7 +1361,7 @@ def fallback_reason_text(accumulated_usage: Dict[str, Any], model: str, use_loca
     failure = own_failure(accumulated_usage, model, fresh)
     kind = failure.get("failure_code") or (accumulated_usage.get("_last_llm_error_kind") if failure or entry else "")
     route = f" on {local_lane_label(model, use_local)}" if named else ""
-    if failure.get("engine_accepted"):  # the engine's own words name its settings, not where the owner acts
+    if failure.get("engine_accepted"):
         return f" after the request{route} did not start generation. {failure['presend_guidance']}"
     if reported_failure_cause(failure):
         return f"{route}." + provider_failure_hint(accumulated_usage, failure=failure)
@@ -1387,6 +1378,10 @@ def fallback_last_attempt_words(accumulated_usage: Dict[str, Any], model: str, *
     """The walk's end row after its last attempt's route: that attempt's own result alone. An outcome the host does not
     know stays that attempt's own, true whether its operation is still readable (fenced) or not: no ending and no
     earlier attempt (``fallback_reason_text`` keeps ``the earlier attempt`` for the next attempt's row)."""
+    failure = accumulated_usage.get("_last_llm_failure") or {}
+    if fresh and failure.get("attempt_not_released"):
+        ending = "did not start generation" if failure.get("engine_accepted") else "ended before dispatch"
+        return f", {ending}. {failure['presend_guidance']}"
     if (failure := own_failure(accumulated_usage, model, fresh)).get("failure_code") == "provider_outcome_unknown":
         return (f", has no known outcome{claudexor_model_source.unanswered_words(failure)}; its outcome and any unreported cost stay unknown."
                 + _provider_quote(provider_stamp(accumulated_usage, failure)))

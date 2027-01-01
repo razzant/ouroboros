@@ -333,7 +333,7 @@ def test_main_original_reads_share_one_dispatch_cutoff(setup, monkeypatch, tmp_p
 
         monkeypatch.setattr("ouroboros.owner_pause.scope_fence", fence)
 
-    def opening(engine="", *, timeout_sec=None, startup_wait_sec=None, admission_wait_sec=None):
+    def opening(engine="", *, timeout_sec=None, startup_wait_sec=None, admission_wait_sec=None, **kwargs):
         assert not bounds and engine == ("vps" if phase == "server" else "")
         bounds.append(timeout_sec if engine else startup_wait_sec)
         if not engine:
@@ -637,3 +637,34 @@ def test_a_giant_without_a_trusted_digest_is_text_alone_and_is_not_hashed_again(
     ref = vision_media.attachment_reference(container, "clip.avi")[vision_media.MEDIA_REF_KEY]
     assert (ref["unsent"], ref["mime"], ref["sha256"]) == ("unsupported_container", "video/x-msvideo",
                                                            hashlib.sha256(AVI).hexdigest())
+
+
+@pytest.mark.parametrize("phase", ["projection", "binding"])
+def test_acting_round_switch_interrupts_the_original_probe(live_wait, tmp_path, monkeypatch, phase):
+    from ouroboros.model_wait import ModelWaitInterrupted
+
+    root, gateway, client, waiter, *_ = live_wait
+    serve(gateway)
+    opens = []
+
+    def opening(**kwargs):
+        opens.append(True)
+        if len(opens) == 1:
+            raise transport.ClaudexorUnavailable("daemon_starting", "starting")
+        return gateway
+
+    monkeypatch.setattr(transport, "model_gateway", lambda factory: factory())
+    monkeypatch.setattr(transport, "ensure_owned_gateway", opening)
+    monkeypatch.setattr("ouroboros.owner_model.waiting_wake", lambda _: "route_moved")
+    path = tmp_path / "sample.wav"
+    path.write_bytes(_wav())
+    part = vision_media.attachment_reference(path, path.name, admitted={
+        "model": MODEL, "key": vision_media_recipient.media_route_key(MODEL, role="main")})
+    with waiter.register_reprepare("main", lambda kw: kw, owner_model_wake=True), pytest.raises(ModelWaitInterrupted) as ended:
+        if phase == "projection":
+            _prepared(root, client, [part])
+        else:
+            pinned = vision_media.pin_required_original(vision_media.media_part(_wav(), "audio/wav", "audio", path.name), MODEL)
+            client.chat([{"role": "user", "content": [pinned]}], MODEL, model_role="main")
+    assert ended.value.control_reason == "route_moved" and ended.value.model_role == "main"
+    assert opens == [True] and not gateway.uploads and not gateway.creates and ledger_rows(root) == []

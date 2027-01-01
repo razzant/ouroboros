@@ -37,6 +37,7 @@ from ouroboros.primary_route_observation import (
     observe_authoring_response, primary_departed_on_content_refusal, project_fallback_trial,
     tell_failed_attempt, tell_fallback_trial, unasked_refusal_row, update_primary_departure_cause, with_refusal_facts)
 from ouroboros.tools.registry import ToolRegistry
+from ouroboros.transport_custody import engine_hold
 from ouroboros.transcript_prefix import (count_processed_send, forget_attempt_prefix, remember_attempt_prefix,
                                          restore_view_stamps, rewrite_epoch, rewrite_view, view_stamps, with_attempt_prefix)
 from ouroboros.usage_accounting import PhysicalAttemptPreconditionFailed, invalidate_task_cache_splits
@@ -96,9 +97,8 @@ def _run_cross_model_fallback_chain(
     accumulated_usage, task_type, emit_progress, context_fit_plan,
     active_context_mode, passive_move: bool = False,
 ) -> tuple:
-    """Try configured alternatives before waiting. Recover an eligible unknown with facts only (a new, possibly
-    charged generation). A readable accepted operation or spent deadline stops the walk. After a Codex denial
-    only other routes may try and any unknown ends the round. Otherwise an unanswered outage or unknown keeps its wait."""
+    """Try alternatives before waiting. An accepted readable operation, host veto or deadline stops the walk.
+    After a Codex denial only other routes may try and any unknown ends the round. Other losses keep their wait."""
     from ouroboros.failure_classification import RecoveryRoutes, attempts_per_model, fallback_attempt_announcer
     from ouroboros.loop_transport import append_unknown_recovery_input, fallback_trial_evidence
     from ouroboros.lead_fact import adopt_fallback, fallback_trial_choice, named_route_binding, prepare_primary_trial, prepared_attempt, refused_call_binding, walk_choice
@@ -110,7 +110,6 @@ def _run_cross_model_fallback_chain(
         fallback_route_words, own_call_record, route_facts_text, settle_unsent_walk, turn_reason)
 
     def _disclose_unknown(target: List[Dict[str, Any]], lead: str) -> None:
-        # A NEW generation after an eligible unknown outcome names the unknown attempt it follows; each caller says what it sends.
         if accumulated_usage.get("_pending_transport_outcome") or str(accumulated_usage.get("_last_llm_error_kind") or "") == "provider_outcome_unknown":
             append_unknown_recovery_input(target, accumulated_usage, dict(accumulated_usage.get("_pending_transport_outcome") or {}),
                                           lead=lead, continuation="configured_route")
@@ -266,7 +265,7 @@ def _run_cross_model_fallback_chain(
             keep_refusal = bool(deciding and deciding["restored"]["_last_llm_error_kind"] in {"context_overflow", "bad_request"})
             restore_cause, skip, candidate_failure = fallback_trial_evidence(
                 accumulated_usage, before_size, first_ref, before_capture, _loop().last_physical_attempt_capture(),
-                fresh=fresh, keep_request_refusal=keep_refusal)
+                fresh=fresh, keep_request_refusal=keep_refusal, round_idx=round_idx)
             # an unsent end over a sent earlier variant: no "was not sent", and no verdict over the routes that answered
             mixed = bool(not skip and fresh and not candidate_failure and any(map(mixed_call, accumulated_usage.get("llm_call_refs", ())[first_ref:])))
             if skip:
@@ -298,14 +297,14 @@ def _run_cross_model_fallback_chain(
             break
         facts = failed_attempt_facts(accumulated_usage, previous_model, previous_use_local, fresh=fresh)  # before its fit facts leave
         restore_acting_view()
-        if _walk_fenced(tools._ctx, accumulated_usage) or (not recovering_output and str(
+        if _walk_fenced(tools._ctx, accumulated_usage, round_idx) or (not recovering_output and str(
                 accumulated_usage.get("_last_llm_error_kind") or "") == "llm_output_exhausted"):
             break  # an exhausted candidate replied unusably: its outcome is the round's, no further route is dialed
     if not adopted:  # before any wait or re-aim
         notices.finish(previous_model, previous_use_local, tried=tried, fresh=fresh, skip=skip, untold=untold)
     settle_unsent_walk(accumulated_usage, kept, (skip or ({"words": ""} if mixed else None)) if msg is None and not adopted else None)
-    fenced = msg is None and _walk_fenced(tools._ctx, accumulated_usage)
-    if msg is None and tried and not fenced and str(accumulated_usage.get("_last_llm_error_kind") or "") != "llm_output_exhausted":
+    fenced = msg is None and _walk_fenced(tools._ctx, accumulated_usage, round_idx)
+    if msg is None and tried and (not fenced or engine_hold(accumulated_usage, round_idx)) and accumulated_usage.get("_last_llm_error_kind") != "llm_output_exhausted":
         accumulated_usage["_acting_route_failure"] = entry_failure  # its own failure decides its salvage; the last row stays the walk's
     terminal_deferral, kept_entry = (None if adopted else deferred or first_refusal), not adopted
     if msg is None and kept_entry and _asks_owner() and not fenced:
@@ -358,7 +357,7 @@ def _run_cross_model_fallback_chain(
             fallbacks_tried=[model for model in tried if model not in {row["model"] for row in skipped}])  # not sent, not tried
         if unsent := [row for row in skipped if "words" in row]:
             accumulated_usage[FALLBACK_PRESEND_SIZE_KEY] = {"skipped": unsent, "trailing_skip": bool(skip)}
-    if (msg is None and kept_entry and terminal_deferral is None and not recovering_output and not _walk_fenced(slot, accumulated_usage)
+    if (msg is None and kept_entry and terminal_deferral is None and not recovering_output and not _walk_fenced(slot, accumulated_usage, round_idx)
             and not accumulated_usage.get("_pending_transport_outcome")):
         if restore_cause and deciding is not None:
             accumulated_usage.update(deciding["restored"])
@@ -375,14 +374,8 @@ def _run_cross_model_fallback_chain(
 def _recover_failed_round(limit_ctx: Any, tools: ToolRegistry, msg: Any, episode: Any, *,
                           context_fit_plan: Any, active_context_mode: str, emit_progress: Callable[..., None],
                           passive_move: bool = False) -> tuple:
-    """The recovery order of one round's outcome.
-
-    Each observed failure can use configured alternatives, including during an existing
-    outage. That episode keeps its elapsed clock, backoff and prior custody; a failed
-    alternative never resets those bounds. An acting primary's first lost answer opens its
-    wait instead, so its own continuation precedes the walk (``fallback_chain_allowed``).
-    Returns ``(msg, model, use_local, plan, mode, episode)``.
-    """
+    """Try configured routes before waiting, except on a primary's first lost answer.
+    An existing episode keeps its clock, backoff and custody through the walk."""
     from ouroboros.model_wait import current_model_wait, deferred_owner_wait_allowed
 
     usage, ctx = limit_ctx.accumulated_usage, tools._ctx
@@ -405,7 +398,7 @@ def _recover_failed_round(limit_ctx: Any, tools: ToolRegistry, msg: Any, episode
     limit_ctx.step_ahead = msg is None and not fenced and stopped_by_size(limit_ctx, context_fit_plan, active_context_mode)
     walk = (msg is None and not fenced and not limit_ctx.step_ahead  # the acting model's own last step comes before any other model
             and (rows or (deferred is not None and deferred_owner_wait_allowed(waiter, deferred.fact)))
-            and _loop()._fallback_chain_allowed(ctx, kind, episode, usage, primary_acting=not rows or not rows[0][3]))
+            and _loop()._fallback_chain_allowed(ctx, kind, episode, usage, round_idx=limit_ctx.round_idx, primary_acting=not rows or not rows[0][3]))
     prior = episode if walk else None
     if episode is not None and (msg is not None or not met_denial):  # a denial round with no answer restores no wait
         episode = reconcile(episode, before_walk=bool(walk))
@@ -420,9 +413,12 @@ def _recover_failed_round(limit_ctx: Any, tools: ToolRegistry, msg: Any, episode
             round_idx=limit_ctx.round_idx, event_queue=limit_ctx.event_queue, accumulated_usage=usage,
             task_type=limit_ctx.task_type, emit_progress=emit_progress, context_fit_plan=context_fit_plan,
             active_context_mode=active_context_mode, **({"passive_move": True} if passive_move else {}))
+        # A spent spare cannot open a redial on the route it displaced, even if its last retry released.
+        if msg is None and usage.get("_last_llm_error_kind") == "transport_unavailable" and engine_hold(usage, limit_ctx.round_idx):
+            usage["_last_llm_error_kind"] = HOST_DISPATCH_WITHHELD
         outstanding = usage.get("_pending_transport_outcome") or pending
         exhausted = usage.get("_last_llm_error_kind") == "llm_output_exhausted"
-        if (msg is None and not _walk_fenced(ctx, usage) and (outstanding or not exhausted)
+        if (msg is None and not _walk_fenced(ctx, usage, limit_ctx.round_idx) and (outstanding or not exhausted)
                 and (kind in _ROUND_WAIT_KINDS or usage.get("_pending_transport_outcome"))):
             # The round's own outage or unknown outcome owns its wait: a later candidate's
             # failure never re-aims it (nor the probe's expected route). A candidate that answered
@@ -442,8 +438,10 @@ def _recover_failed_round(limit_ctx: Any, tools: ToolRegistry, msg: Any, episode
         episode = prior  # a different route can keep a temporarily displaced loss wait and its original bound
     withheld = msg is None and usage.get("_last_llm_error_kind") == HOST_DISPATCH_WITHHELD
     if withheld:
-        for key in (CONTEXT_REFUSAL_ROUND_KEY, RESOURCE_REFUSAL_KEY, "_acting_route_failure"):
-            usage.pop(key, None)  # older attempts stay recorded; their recovery rails cannot replace the current veto
+        for key in (CONTEXT_REFUSAL_ROUND_KEY, RESOURCE_REFUSAL_KEY):
+            usage.pop(key, None)  # a veto closes recovery, but the acting route keeps its own history
+        if not engine_hold(usage, limit_ctx.round_idx):
+            usage.pop("_acting_route_failure", None)
     if msg is None and declined_in_round(usage, limit_ctx.round_idx):  # a walk may have met the denial itself
         fenced = bool(unknown_after_denial(usage, limit_ctx.round_idx))
         denial_round_end(usage, limit_ctx.round_idx, None if withheld else episode,

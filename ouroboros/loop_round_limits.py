@@ -20,7 +20,7 @@ from ouroboros.context import build_incoming_user_content
 from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, OWNER_WORDS_KIND, QUOTE_HANDLES_KIND, WHOLE_CATEGORY
 from ouroboros.deadline_utils import parse_deadline_ts
 from ouroboros.llm import LLMClient
-from ouroboros.loop_budget import lost_in_round, no_call_answer
+from ouroboros.loop_budget import finish_held_round, held_in_round, lost_in_round, no_call_answer
 from ouroboros.loop_llm_call import REFUSED_CANDIDATE_KEY, RESTORED_UNKNOWN_ROUND_KEY
 from ouroboros.recorded_text import display_content, display_text, recorded_json
 from ouroboros.reply_source import addressed_target, append_reply_source
@@ -894,6 +894,8 @@ def _handle_forced_finalization(ctx: _RoundLimitContext, reason: str) -> Tuple[s
     rail = (reason_lines[0].strip() if reason_lines else "") or "deadline"
     cause = TASK_CAUSE_PHRASES.get(rail, f"Task reached {rail}")
     fallback = f"⚠️ {cause}; finalization grace produced no answer."
+    if held_in_round(ctx):
+        return finish_held_round(ctx, fallback, "finalization_grace", control=rail)
     prompt = (f"[FINALIZE_NOW] The supervisor opened a finalization grace window (reason: {reason or 'deadline'}). "
               f"The task will be stopped shortly. {_best_effort_tail(urgent=True)}")
     return _loop()._forced_final_answer(ctx, prompt=prompt, fallback_text=fallback, reason_code="finalization_grace")
@@ -1033,7 +1035,7 @@ def _handle_model_wait_control(
     """
     from ouroboros.cancel_intents import STOP_POLICY_IMMEDIATE, active_intent, stop_policy
     from ouroboros.model_wait import OWNER_WORDS_WAITING, ModelWaitInterrupted, current_model_wait, pause_control_kind, propagate_model_control
-    from ouroboros.transport_custody import outcome_unknown_on_chain
+    from ouroboros.transport_custody import _no_create, outcome_unknown_on_chain, provider_unsent
 
     reason = error.control_reason
     # Routed ONCE: whatever this rail re-raises is final for the loop (the
@@ -1139,7 +1141,12 @@ def _handle_model_wait_control(
         owner_ctx=getattr(ctx.tools, "_ctx", None), defer_content_ack=True,
     )
     capture = getattr(error, "physical_attempt_capture", None)
-    unknown = outcome_unknown_on_chain(error)
+    previous = getattr(error, "previous_error", None)
+    same_attempt = (getattr(capture, "provider", None) == "claudexor" and capture.state != "settled"
+                    and getattr(previous, "physical_attempt_capture", None) is capture)
+    # A not-started operation has a known outcome, but only a refused create leaves Wrap up a send.
+    unsent = same_attempt and _no_create(previous) and not controls.get("owner_model")
+    unknown = not (same_attempt and provider_unsent(previous)) and outcome_unknown_on_chain(error)
     keep_ledger_attempts(*getattr(error, "ledger_attempt_ids", []), *([capture.attempt_id] if capture is not None else []))
     if unknown:
         ctx.accumulated_usage["_last_llm_error_kind"] = "provider_outcome_unknown"
@@ -1158,10 +1165,9 @@ def _handle_model_wait_control(
     from ouroboros.llm_attempt import PhysicalDispatchInterrupted
     from ouroboros.usage_accounting import POSITIVE_PHYSICAL_ATTEMPT_STATES
 
-    previous = getattr(error, "previous_error", None)
-    sent = getattr(capture, "state", None) in POSITIVE_PHYSICAL_ATTEMPT_STATES
+    sent = not unsent and getattr(capture, "state", None) in POSITIVE_PHYSICAL_ATTEMPT_STATES
     if (reason == "finalize_requested" and not sent
-            and (previous is None or isinstance(previous, PhysicalDispatchInterrupted))):
+            and (unsent or previous is None or isinstance(previous, PhysicalDispatchInterrupted))):
         # A request to finish after the drain, my human's Wrap up or a limit of the host, can still use its bounded
         # finalizer if admission never sent, as one that lands between rounds does. An open wait has its
         # own terminal. Otherwise a stale error-kind alone does not fence the summary, but a physical loss does,
@@ -1227,10 +1233,12 @@ def _maybe_deadline_local_finalize(
         from ouroboros.model_wait import ModelWaitInterrupted
         return _handle_model_wait_control(ctx, ModelWaitInterrupted("deadline"))
     if lost_in_round(ctx):
-        return None  # a round that lost an answer buys no summary; its next request meets the deadline's own admission
+        return None  # the next ordinary request meets the deadline's own admission
+    fallback = "⚠️ Task reached its deadline; local finalization produced no answer."
+    if held_in_round(ctx):
+        return finish_held_round(ctx, fallback, "deadline_local")
     prompt = (f"[DEADLINE] The task's remaining time is ~{max(0.0, remaining)/60:.1f} min "
               f"and the run will stop at it. {_best_effort_tail(urgent=True)}")
-    fallback = "⚠️ Task reached its deadline; local finalization produced no answer."
     return _loop()._forced_final_answer(ctx, prompt=prompt, fallback_text=fallback, reason_code="deadline_local")
 
 
