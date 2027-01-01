@@ -267,6 +267,7 @@ def _settled_running_task(task: Dict[str, Any], resume: Dict[str, Any], *, now=N
     """Before put, choose the clock carry and retire the pre-dispatch hold fallback on the launched copy."""
     running = dict(task)
     running.pop(APP_STOP_RESUME_NOTICE, None)
+    running.pop("_promotion_witness", None)  # process-local, retired by the pre-launch publication
     if isinstance(selection := running.get("_resume_selection"), dict) and "prior_app_stop" in selection:
         running["_resume_selection"] = {key: value for key, value in selection.items() if key != "prior_app_stop"}
     settle_execution_carry(running, origin_preserved=bool(resume.get("started_at")), now=now)

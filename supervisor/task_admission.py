@@ -28,7 +28,7 @@ from ouroboros.task_results import (
     initial_card,
     write_task_result,
 )
-from ouroboros.store import StoreError, acquisition_budget
+from ouroboros.store import StoreBusy, StoreError, acquisition_budget
 
 log = logging.getLogger(__name__)
 
@@ -1067,7 +1067,11 @@ def persist_never_admitted_refusal(
                 or not admission_token and current.get("status") == STATUS_REQUESTED
                 or bool(put_refused and current.get("status") == STATUS_SCHEDULED and unput == put_refused))
 
+    before_write = True
+
     def project(current: Dict[str, Any], incoming: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        nonlocal before_write
+        before_write = False
         if not own(current):
             return None
         admission = current.get("delegation_admission")
@@ -1078,10 +1082,11 @@ def persist_never_admitted_refusal(
 
     with acquisition_budget(0):
         current = load_task_result(pathlib.Path(drive_root), task_id, strict=True) or {}
-        recorded_claim = current.get(WORKSPACE_PREPARATION_FIELD)
+        recorded_claim, admission = current.get(WORKSPACE_PREPARATION_FIELD), current.get("promotion_admission")
         if (admission_token and current.get("status") == STATUS_FAILED
-                and current.get("_admission_refusal_token") == receipt
-                and isinstance(recorded_claim, dict) and recorded_claim.get("token") == admission_token):
+                and current.get("_admission_refusal_token") == receipt and admission_token in (
+                    isinstance(recorded_claim, dict) and recorded_claim.get("token"),
+                    isinstance(admission, dict) and admission.get("routing_token"))):
             queue.release_task_admission(task_id, admission_token)
             return current  # this same refusal committed before its contended readback
         if not own(current):
@@ -1092,7 +1097,9 @@ def persist_never_admitted_refusal(
                                  "_admission_refusal_token": receipt, "strict_existing_dict": True})
         except Exception as exc:
             from supervisor.workspace_preparation import store_contention
-            if store_contention(exc):
+            # A failed open has no rollback flag. Once inside the write an unknown commit still needs exact readback.
+            if store_contention(exc) or (isinstance(exc, StoreBusy) and exc.reason == "uninspectable"
+                                         and getattr(exc, "rollback_confirmed", before_write)):
                 raise
             log.warning("Refusal write raised for %s; checking its exact receipt", task_id, exc_info=True)
         stored = load_task_result(pathlib.Path(drive_root), task_id, strict=True) or {}
@@ -1468,7 +1475,6 @@ def enqueue_subagent_with_scheduled_result(
                     if (tid not in queue.RUNNING and not any(
                             isinstance(row, dict) and str(row.get("id") or "") == tid for row in pending_ref)
                             and queue.ADMISSION_RESERVATIONS.get(tid) in (None, token)):
-                        from ouroboros.store import StoreBusy
                         if preparation is not None:
                             queue.ADMISSION_RESERVATIONS[tid] = token
                         raise StoreBusy("prepared child admission is contended", reason="contention")
@@ -1499,8 +1505,6 @@ def enqueue_subagent_with_scheduled_result(
 
 def _store_busy(error: BaseException) -> bool:
     """A read's gap: any busy store, inspected again after a slice (reads commit nothing)."""
-    from ouroboros.store import StoreBusy
-
     return isinstance(error, StoreBusy)
 
 
@@ -1525,37 +1529,36 @@ def reserve_task_admission(
             if reserved == token:
                 return {"status": "already_reserved", "reason": ""}
             return {"status": "blocked", "reason": "duplicate_task_id"}
-        # A confirmed admission remains replayable while its task is still live.
-        # Only the durable token proves this is that same admission.
+        live = [row for row in queue.PENDING if isinstance(row, dict) and row.get("id") == tid]
+        if tid in queue.RUNNING:
+            live.append((queue.RUNNING[tid] or {}).get("task") or {})
+        same = live and all(row.get("_admission_owner_token") == token for row in live)
         try:
             from ouroboros.task_results import load_task_result
 
-            existing = load_task_result(
-                pathlib.Path(drive_root or queue.DRIVE_ROOT), tid, strict=True,
-            ) or {}
+            existing = load_task_result(pathlib.Path(drive_root or queue.DRIVE_ROOT), tid, strict=True) or {}
         except Exception:
+            if same:  # the live copy still owns the act even when its receipt cannot be read
+                return {"status": "existing_same_token", "reason": ""}
             return {"status": "blocked", "reason": "task_id_lookup_failed"}
         from ouroboros.routing_wait import is_own_admission_stub
 
-        if existing and not is_own_admission_stub(existing, token):
-            # The emitted stub of THIS admission is its own pre-receipt (#1160), not
-            # another task owning the id: the request it belongs to still reserves.
-            admission = existing.get("promotion_admission")
-            if (
-                isinstance(admission, dict)
-                and str(admission.get("routing_token") or "") == token
-            ):
-                return {
-                    "status": "existing_same_token",
-                    "reason": "",
-                    "task_status": str(existing.get("status") or ""),
-                    "promotion_admission": dict(admission),
-                }
-            return {"status": "blocked", "reason": "duplicate_task_id"}
-        if tid in queue.RUNNING or any(
-            isinstance(row, dict) and str(row.get("id") or "") == tid
-            for row in queue.PENDING
-        ):
+        # The emitted stub of THIS admission is its own pre-receipt (#1160), not
+        # another task owning the id: the request it belongs to still reserves.
+        # A claimed start continues only under its reservation. A second bus copy cannot claim it afresh.
+        taken = bool(existing) and (not is_own_admission_stub(existing, token)
+                                    or existing["promotion_admission"].get("phase") == "admitting")
+        admission = existing.get("promotion_admission") if taken else None
+        if isinstance(admission, dict) and str(admission.get("routing_token") or "") == token:
+            return {
+                "status": "existing_same_token",
+                "reason": "",
+                "task_status": str(existing.get("status") or ""),
+                "promotion_admission": dict(admission),
+            }
+        if same or existing.get("_admission_owner_token") == token:
+            return {"status": "existing_same_token", "reason": ""}  # this very start, its record still owed
+        if taken or live:
             return {"status": "blocked", "reason": "duplicate_task_id"}
         if require_worker_pool:
             try:

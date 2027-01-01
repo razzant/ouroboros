@@ -351,7 +351,6 @@ from supervisor.events_project_routing import (  # noqa: E402, F401 -- intention
     _persist_promote_rejection,
     _prepare_promote_source_off_loop,
     _publish_routing_ack,
-    _rollback_promoted_pending,
 )
 from supervisor.events_runtime_controls import (  # noqa: E402, F401 -- intentional public re-exports
     _handle_cancel_task,

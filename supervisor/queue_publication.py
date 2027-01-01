@@ -559,9 +559,8 @@ def saved_queue_blocks_absence() -> bool:
 
 def _capture(reason: str, *, census: Optional[str] = None, pool: Optional[Dict[str, Any]] = None,
              waits: Optional[Dict[str, Dict[str, Any]]] = None) -> Optional[Dict[str, Any]]:
-    """Under Q: the thin rows and queue facts of this revision; None when the saved queue is kept. ``pool``,
-    ``census`` and ``waits`` are the tick's (one measurement); a barrier's capture measures them here, once, and
-    records the waits it captured so the next tick does not mark them again."""
+    """Under Q: thin rows and facts, or None to keep the saved queue. Reuse the tick's measurements;
+    a barrier measures once here and records waits so the next tick won't mark them again."""
     if _TRANSFER is not None or _kept_by_memo():
         return None
     pool = _pool_counts() if pool is None else pool
@@ -601,6 +600,8 @@ def _capture(reason: str, *, census: Optional[str] = None, pool: Optional[Dict[s
         "forced": reason in _FORCED_REASONS,
         "pending": pending_rows, "running": running_rows, "park_confirmations": park_confirmations,
         "admission_holds": admission_holds, "park_activity": list(_STATE["park_activity"].values()),
+        "promotions": [(t["_promotion_witness"], t["id"], t.get("_admission_owner_token"))
+                       for t in pending_items if "_promotion_witness" in t],
         "restore_publication": _queue().PRIOR_DIRECT_ROOTS.get(RESTORE_PUBLICATION),
         "receiver_revoked": receiver_revoked(),
         "acceptance_fences": acceptance_fences, "budget_root_fences": budget_root_fences,
@@ -655,11 +656,8 @@ def _pulse() -> dict:
 
 
 def _pool_counts() -> Dict[str, Any]:
-    """The pool's published facts, measured by ``worker_pool_lifecycle.pool_slot_counts`` (its docstring names
-    each count) from the ACTUAL pool, plus the last reading of the machine's memory (``memory_admission``:
-    ``pool_admission.facts``, dated by its own ``read_at``). A slot mid-reap is not
-    assignable, so no reader is told of a free slot that is not. A failed measurement publishes
-    ``pool_observation_status: "unknown"`` with null counts: never zeros, which would read as an empty pool."""
+    """Live pool_slot_counts (excludes reaping slots from availability) and dated pool_admission.facts.
+    A failed reading publishes unknown with null counts: zero would mean an empty pool."""
     try:
         from supervisor import pool_admission, workers as _workers_mod
         from supervisor.worker_pool_lifecycle import pool_slot_counts
@@ -904,6 +902,9 @@ def _publish(capture: Dict[str, Any], *, writer: Optional[_TickWriter] = None) -
                 _queue().QUEUE_PUBLICATION = (_queue().QUEUE_SNAPSHOT_PATH, encoded, snapshot_generation)
             _STATE["park_confirmations"] = capture["revision"], capture["park_confirmations"]
             _STATE["admission_holds"] = capture["admission_holds"]  # the held rows the bundle on disk now carries
+            if capture["promotions"]:
+                from supervisor.steering import publish_witnesses
+                publish_witnesses(capture["promotions"])  # a later Stop cannot erase the earlier publication
             for _task, _marker, ticket in capture["park_confirmations"]:
                 if hasattr(ticket, "certified"):
                     ticket.certified = True  # its moved turn may be answered even after the ticket leaves

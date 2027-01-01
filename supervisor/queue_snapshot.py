@@ -254,10 +254,10 @@ _PENDING_FIELDS = (
     '_skip_post_task_synthesis',
     'image_source_ref', 'image_mime', 'image_caption',
     'attachment_manifest', 'attachment_images', 'attachments',
+    APP_STOP_RESUME_NOTICE, '_promotion_receipt',
     '_attempt', 'review_reason', 'review_source_task_id', 'reviewer', '_budget_pause', '_park_confirmation',
     'budget_resumed_at', '_terminalization_retry', '_cancel_intent_authority_hold', '_owner_wait_resume',
     '_budget_pause_resume', '_budget_pause_hold', '_resume_selection', '_continuation_prepared', '_admission_owner_token',
-    APP_STOP_RESUME_NOTICE,
     '_is_direct_chat', '_presence_turn', 'source', 'detached_at', 'detached_by', '_placement_folder',
     '_conversation_prepare',  # a turn saved across Restart still owes its first step in the worker that runs it
 )
@@ -1293,7 +1293,6 @@ def _restore_pending(key: str, max_age_sec: int, terminalized: Optional[list], *
         _RESTORE_FAILED.pop(key, None)
 
         activity_restored = restore_park_activity(snap.get("park_activity"))
-        # A caught direct root still restores over an absent or damaged snapshot.
         unread = bool(snap.get("_snapshot_invalid") or snap.get("_snapshot_missing"))
         ts = str(queue_stamp(snap, boot=True).get("ts") or "")
         ts_unix = _queue().parse_iso_to_ts(ts)
@@ -1309,8 +1308,7 @@ def _restore_pending(key: str, max_age_sec: int, terminalized: Optional[list], *
         raw_budget_fences = snap.get("budget_root_fences", [])
         snapshot_pending = [_saved_pending_task(row) for row in snap.get("pending", [])]
         running_rows = snap.get("running", [])  # the strict snapshot reader has checked both lanes
-        # Before dropping stale rows, settle the last record of prior RUNNING and direct roots (from
-        # queue.init's handover) together via cancel intents. Park exact pauses under their own ids (#1196).
+        # Settle even stale RUNNING and queue.init's direct roots together; park exact pauses by id (#1196).
         direct_roots = dict(_queue().PRIOR_DIRECT_ROOTS)
         held = seen[0] if seen else None  # the input this restore holds work by; a damaged one goes on under none
         try:
@@ -1322,7 +1320,7 @@ def _restore_pending(key: str, max_age_sec: int, terminalized: Optional[list], *
             envelopes = []
         running_rows = running_rows + envelopes
         direct_caught = _absent_direct_ids(direct_roots.get("task_ids") or [], snapshot_pending, running_rows)
-        if unread and not direct_caught and not envelopes:
+        if unread and not direct_caught and not envelopes:  # caught direct roots survive a missing snapshot
             # Decided: a confirmed absence, or a damaged file whose bytes are kept (it is this process's to replace).
             _RESTORED.add(key)
             _hand_over(direct_roots, code == "set_aside")
@@ -1361,6 +1359,8 @@ def _restore_pending(key: str, max_age_sec: int, terminalized: Optional[list], *
             unseen_pauses, prior_roots, restored, direct_roots.get("incomplete", False),
             selected_running=handoffs.keys() & set(receipt["returns"].get("return_ids") or ()),
             wait_looks=receipt.get("verified_wait_looks"))
+        from supervisor.worker_promotion import keep_dropped_starts
+        keep_dropped_starts(_queue(), prior_roots)
         if not any(fences[1:]) and (snapshot_pending or restored or not stale):
             if retry:  # its late pass sweeps these very latches, once their trees are dead in the live queue
                 retry["orphans"] = dict(_queue().BUDGET_ROOT_FENCES)

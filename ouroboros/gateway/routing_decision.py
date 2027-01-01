@@ -1,12 +1,18 @@
-"""The routing family of ``POST /api/decisions`` — the #198 picker dispatcher.
+"""The routing family of ``POST /api/decisions`` — clicks on saved legacy pickers.
 
 The card binds an owner's click before handing it to the ordinary supervisor
 handler. The deterministic dispatch token identifies a receipt, not another
 permission to send. Steer replays read that act only; a missing receipt can
-hide an in-flight or possibly written relay. Promotions keep their idempotent
-admission replay. Confirmed dispatches close the original token under the
-claim's request id so a later click reads or loses to its actual outcome; an
-outcome lands only in order after its own claim row (its one-time claim_id).
+hide an in-flight or possibly written relay. A promotion replay keeps its
+identity. A reopened card keeps every New task request that was refused, or that boot
+proved never started: a replay of one hears that answer again and starts nothing. If the
+card kept none (an older version's never did), the next press hears it and moves the card
+to a new token, out of every old copy's reach. A new press gets a new identity and leaves
+the refused record, saved or still owed by a busy store, as it is; only a failed id lookup
+settled nothing, so its saved start goes on for the same words. A New task press saves its
+intent before its claim shows, so a stop between them leaves boot a card to give back.
+Confirmed dispatches close the original token under the claim's request id so a later click
+reads or loses to its actual outcome; an outcome lands only in order after its own claim row.
 A write that does not land answers with the card the journal holds.
 A reopened card is also sent to the open windows; the supervisor reopens on a refusal
 its click's waiter no longer reads (``settle_picker_refusal``), and admits a queued New task
@@ -25,6 +31,7 @@ import threading
 from queue import Full
 from typing import Any, Dict, Tuple
 
+from ouroboros.promotion_intent import PICKER_DEBT
 from ouroboros.utils import utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -32,6 +39,9 @@ log = logging.getLogger(__name__)
 _DISPATCHABLE = {"steer_task", "new_task_in_project"}
 _STEER_CONFIRMED = {"delivered", "read"}
 _DISPATCH_REFUSED = {"rejected", "needs_manual_target"}
+# A claim of this version: "press-" keeps the option's original dispatch identity, "retry-" has one of its own. Older
+# versions left claims untagged: those keep the original too, and their cards kept no refused request.
+_PRESS_CLAIM_PREFIX, _RETRY_CLAIM_PREFIX = "press-", "retry-"
 
 # Keep a promotion replay from dispatching while the first caller can still
 # reopen its visible claim as unsent. Durable arbitration stays in the journal.
@@ -50,9 +60,10 @@ def parse_routing_decision_id(decision_id: str) -> Tuple[str, str]:
     return ":".join(parts[1:-1]), parts[-1]
 
 
-def _derived_identity(client_message_id: str, token: str, option_index: int) -> Tuple[str, str]:
-    """Deterministic (dispatch routing_token, task_id) for idempotent replays."""
-    seed = f"{client_message_id}:{token}:{int(option_index)}".encode("utf-8")
+def _derived_identity(client_message_id: str, token: str, option_index: int, claim_id: str = "") -> Tuple[str, str]:
+    """A retry's recorded claim alone distinguishes it from the original, even if the old result becomes unreadable."""
+    suffix = f":{claim_id}" if claim_id.startswith(_RETRY_CLAIM_PREFIX) else ""
+    seed = f"{client_message_id}:{token}:{int(option_index)}{suffix}".encode("utf-8")
     dispatch_token = hashlib.sha256(seed + b":token").hexdigest()
     task_id = hashlib.sha256(seed + b":task").hexdigest()[:16]
     return dispatch_token, task_id
@@ -137,13 +148,15 @@ def _picker_state(drive_root, message, token):
         if (index is None or not 0 <= index < len(options) or not isinstance(options[index], dict)
                 or options[index].get("action") != act):
             return room, {}, latest
+        claim_id = str(prior.get("claim_id") or "") if act == "new_task_in_project" else ""
     elif act == "steer_task" and prior.get("action") == "steer_task" and prior.get("status") in _STEER_CONFIRMED:
         index = _recorded_option(prior, "answered_option:")
         if index is None or prior.get("target") != latest.get("target"):
             return room, {}, latest
+        claim_id = ""
     else:
         return room, {}, latest
-    if latest.get("routing_token") != _derived_identity(message, token, index)[0]:
+    if latest.get("routing_token") != _derived_identity(message, token, index, claim_id)[0]:
         return room, {}, latest
     # A read may arrive even after closing. It still belongs to the same answer.
     return room, ({**prior, "status": "read"}
@@ -208,20 +221,33 @@ def _publish_card(broadcast, room, message, row):
         log.debug("reopened picker publish failed for %s", message, exc_info=True)
 
 
-def _reopen_claim(drive_root, message, source, token, proof, refusal, *, unsent=False, broadcast=None):
+def _open_card(drive_root, message, source, token, card, *, broadcast=None, **order):
+    """Save the card open under ``token`` and send it to the windows. ``order``: what its row must follow."""
+    card = {**card, "action": "route_decision", "status": "needs_manual_target"}
+    if not _record_picker(drive_root, message, source, token, **card, **order):
+        return False
+    _publish_card(broadcast, source["source_chat_id"], message, {**card, **source, "routing_token": token})
+    return True
+
+
+def _reopen_claim(drive_root, message, source, token, proof, refusal, *, refused=None, unsent=False, broadcast=None):
     """Reopen the card only in order after its exact claim (``picker_claim``), never over a later choice. A sent
-    steer's refusal must follow that claim; ``unsent``: its writer proves nothing was handed off. The reopened
-    card is sent to the windows (``_publish_card``)."""
-    reopened = _record_picker(drive_root, message, source, token, "route_decision", "needs_manual_target",
-                              picker_claim={**proof, "unsent": True} if unsent else proof, **refusal)
-    if reopened:
-        _publish_card(broadcast, source["source_chat_id"], message, {
-            **refusal, **source, "action": "route_decision", "status": "needs_manual_target", "routing_token": token})
-    return reopened
+    steer's refusal must follow that claim; ``unsent``: its writer proves nothing was handed off, so the same request
+    may try again. ``refused``: what answers this New task press (its refusal, or boot's proof that it never started),
+    which the card then keeps for its request. An older version's claim is not kept: the card lost the requests refused
+    before it, so its next press must still be told apart from their copies (``_press_identity``)."""
+    if refused is not None:
+        proof = {**proof, "settled": refused.get("status") in {"rejected", "not_started"}}
+        if proof["claim_id"].startswith((_PRESS_CLAIM_PREFIX, _RETRY_CLAIM_PREFIX)):
+            refusal = {**refusal, "refused_requests": [*(refusal.get("refused_requests") or []), {
+                "request": proof["detail"], "option": proof["reason"],
+                "reason": str(refused.get("reason") or refused.get("status") or "")}]}
+    return _open_card(drive_root, message, source, token, refusal, broadcast=broadcast,
+                      picker_claim={**proof, "unsent": True} if unsent else proof)
 
 
 def _claim_row(token, proof):
-    """The exact claim row an outcome of this click must follow: the derived token repeats for its option."""
+    """The exact claim row an outcome of this click must follow."""
     return {"routing_token": token, "status": "dispatch_pending", "detail": proof["detail"], "reason": proof["reason"],
             "claim_id": proof["claim_id"]}
 
@@ -376,9 +402,10 @@ def _settle_promotion(drive_root, message, token, decision_id, option_index, evt
         return _unconfirmed(decision_id, "routing_receipt_unavailable", steer=False)
     if not outcome:  # another act followed the claim
         return _recorded(drive_root, message, source, token, decision_id, proof, steer=False)
-    status = str(outcome.get("status") or "unconfirmed")
+    # A start the saved queue has is accepted, even if the line that should say so was not written.
+    status = "scheduled" if outcome.get("queue_snapshot_persisted") is True else str(outcome.get("status") or "unconfirmed")
     if status in _DISPATCH_REFUSED or status == "not_started":  # not_started: proved never admitted, final
-        if _reopen_claim(drive_root, message, source, token, proof, refusal):
+        if _reopen_claim(drive_root, message, source, token, proof, refusal, refused=outcome):
             return _rejected(decision_id, "route_to_project", outcome)
         return _recorded(drive_root, message, source, token, decision_id, proof, steer=False, outcome=outcome)
     if status != "scheduled":
@@ -408,17 +435,54 @@ def _settle_promotion(drive_root, message, token, decision_id, option_index, evt
     return code, {**payload, "task_id": task_id, **({"reasoning_effort": effort} if effort else {})}
 
 
-def _owe_claim(drive_root, task_id, dispatch_token, claim_id):
-    """Name ``claim_id`` as the claim a re-picked option's still-prepared intent owes back (``reconcile_picker_intents``
-    debt), before that claim is in the journal: a stop at any instant leaves a debt matching the newest claim, never
-    an older one that hides it. An absent or admitted result, or another token, stays as it is."""
+def _owe_claim(drive_root, evt, claim_id):
+    """On an open card only: ``{}`` when this press may use the option's original identity, else the admission in its way.
+    An unsettled intent (an unsent press, or a lookup failure before the queue put, which may have left an admitting stub)
+    is prepared again under this claim for boot give-back, unless this press says something else (its comment). A start
+    recorded as refused or never started, or held by a restart, admits nothing more. What is in the way stays intact."""
+    from ouroboros.promotion_intent import start_held
+    from ouroboros.routing_wait import is_own_admission_stub
     from ouroboros.task_results import write_task_result
 
-    write_task_result(drive_root, task_id, "requested", strict_existing_dict=True, _field_projector=lambda current, _: (
-        {"status": "requested", "promotion_admission": {**current["promotion_admission"], "claim_id": claim_id}}
-        if current.get("status") == "requested" and {key: (current.get("promotion_admission") or {}).get(key) for key
-                                                     in ("status", "phase", "routing_token")}
-        == {"status": "emitted", "phase": "prepared", "routing_token": dispatch_token} else None))
+    def prepare(current, _incoming):
+        admission = current.get("promotion_admission") or {}
+        if (not is_own_admission_stub(current, evt["routing_token"]) or admission.get("phase") not in {"prepared", "admitting"}
+                or {**(current.get("promotion_intent") or {}), "ts": ""} != {**evt, "ts": ""}):
+            return None
+        prepared = {**admission, "phase": "prepared", "claim_id": claim_id}
+        prepared.pop("admission_started_at", None)
+        return {"status": "requested", "promotion_admission": prepared}
+
+    stored = write_task_result(drive_root, evt["task_id"], "requested", strict_existing_dict=True,
+                               _field_projector=prepare) or {}
+    admission = stored.get("promotion_admission") or {}
+    if admission.get("routing_token") != evt["routing_token"] or admission.get("claim_id") == claim_id:
+        return {}
+    return admission if admission.get("status") in {"emitted", "rejected", "not_started"} or start_held(stored) else {}
+
+
+def _press_identity(drive_root, evt, token, option_index, proof, refused):
+    """Settle in ``evt`` and ``proof`` which identity a New task press starts under: the option's original one while only
+    failed lookups refused it (they settled nothing), else a fresh one. Returns the refusal that stops the press instead:
+    that start was refused or never began, and the card kept no request of it, so this POST may be a copy of that one."""
+    from ouroboros.project_dialogue import chat_annotation_receipt
+
+    message = evt["client_message_id"]
+    old = {} if refused else chat_annotation_receipt(drive_root, message, evt["routing_token"])
+    if old.get("status") in _DISPATCH_REFUSED:
+        return old
+    # A refusal the card keeps has spent the original identity, even while a busy store still owes its record.
+    # An unreadable record proves nothing about its id: after that refusal the record itself decides.
+    if all(row.get("reason") == "task_id_lookup_failed" for row in refused):
+        old = _owe_claim(drive_root, evt, proof["claim_id"])
+        if not old:
+            return {}
+        if not refused and old["status"] != "emitted":  # emitted: an unsent press with other words, which settled nothing
+            return old
+    claim_id = _RETRY_CLAIM_PREFIX + secrets.token_hex(8)
+    evt["routing_token"], evt["task_id"] = _derived_identity(message, token, option_index, claim_id)
+    proof.update(dispatch_token=evt["routing_token"], claim_id=claim_id)
+    return {}
 
 
 def _dispatch_picker(drive_root, evt, source, token, refusal, proof, decision_id, *, steer, replay):
@@ -431,9 +495,6 @@ def _dispatch_picker(drive_root, evt, source, token, refusal, proof, decision_id
     try:
         ForkingPickler.dumps(dict(evt))
         if not steer:
-            from ouroboros.promotion_intent import prepare_promotion_intent
-
-            prepare_promotion_intent(drive_root, evt, claim_id=proof["claim_id"])
             # Only the queued copy names its exact claim (``picker_claim_superseded``): the durable intent that a
             # re-pick of this option compares stays the same.
             evt["picker_claim"] = {**_claim_row(token, proof), **source}
@@ -503,6 +564,12 @@ def handle_routing_decision(
         if action not in _DISPATCHABLE:
             return 400, {"ok": False, "error": "option_not_dispatchable", "decision_id": decision_id, "action": action}
         steer = action == "steer_task"
+        refused = [] if steer or replay else [row for row in receipt.get("refused_requests") or [] if isinstance(row, dict)
+                                              and row.get("option") == f"claimed_option:{option_index}"]
+        if told := next((row for row in refused if row.get("request") == request), None):
+            # This very press was answered: it starts nothing, and a window that still holds it gets the card again.
+            _publish_card(None, room, message, receipt)
+            return _rejected(decision_id, "route_to_project", {**told, "status": "rejected"})
         try:
             origin = _origin_message(drive_root, message, room, address=receipt.get("source_row_address"))
         except ValueError:
@@ -521,37 +588,44 @@ def handle_routing_decision(
                                     if _ORIGIN_GAP in origin else "the original message could not be recovered")}
         physical = row_address(origin)
         source = {"source_chat_id": physical["chat_id"], "source_row_address": format_address(physical)}
-        dispatch_token, derived_task_id = _derived_identity(message, token, option_index)
-        # The claim row's one-time id: its outcomes tell it from an identical later claim of this request and option.
-        claim_id = str(receipt.get("claim_id") or "") if replay else secrets.token_hex(8)
+        claim_id = str(receipt.get("claim_id") or "") if replay else _PRESS_CLAIM_PREFIX + secrets.token_hex(8)
+        dispatch_token, derived_task_id = _derived_identity(message, token, option_index, claim_id)
         proof = {"dispatch_token": dispatch_token, "detail": request, "reason": f"claimed_option:{option_index}",
                  "claim_id": claim_id, **({"target": str(chosen.get("task_id") or "")} if steer else {})}
         # A steer starts no root, but the original card's effort survives if reopened.
         effort = str(receipt.get("reasoning_effort") or "")
         effort = effort if effort in EFFORT_SCALE else ""
         refusal = {"options": options, "attachment_manifest": receipt.get("attachment_manifest"),
-                   "reasoning_effort": effort}
+                   "reasoning_effort": effort, "refused_requests": receipt.get("refused_requests")}
         unsent = (drive_root, message, token, claim_id)
         if steer and replay and unsent in _UNSENT_STEER_CLAIMS:  # never handed off: reopen, then claim and send anew
             if not _reopen_claim(drive_root, message, source, token, proof, refusal, unsent=True):
                 return _unavailable(decision_id, TimeoutError("the unsent claim could not be reopened yet"), steer=False)
             _UNSENT_STEER_CLAIMS.discard(unsent)
-            replay, claim_id = False, secrets.token_hex(8)
-            proof["claim_id"] = claim_id
+            replay, proof["claim_id"] = False, _PRESS_CLAIM_PREFIX + secrets.token_hex(8)
         if not (steer and replay):
             evt = _picker_event(drive_root, origin, message, dispatch_token, derived_task_id, chosen,
                                 refusal["attachment_manifest"], effort, comment)
-            if not replay:
-                try:  # a still-prepared intent of this option owes THIS claim back before the journal exposes it
-                    if not steer:
-                        _owe_claim(drive_root, derived_task_id, dispatch_token, claim_id)
+            if not steer:
+                from ouroboros.promotion_intent import prepare_promotion_intent
+
+                try:
+                    if not replay and (old := _press_identity(drive_root, evt, token, option_index, proof, refused)):
+                        # No copy made on the old token can start anything once the card stands under a new one.
+                        _open_card(drive_root, message, source, secrets.token_hex(16), {**refusal, "refused_requests": None},
+                                   require_latest_status={"needs_manual_target"}, require_latest_token={token})
+                        return _rejected(decision_id, "route_to_project", old)
+                    # Saved before its claim shows: from then on boot can prove this press never started and give it back.
+                    prepare_promotion_intent(drive_root, evt, claim_id=proof["claim_id"])
                 except Exception as exc:  # nothing claimed: the card stays open
+                    log.warning("routing decision intent was not saved", exc_info=True)
                     return _unavailable(decision_id, exc, steer=False)
+            if not replay:
                 # Claim BEFORE the side effect; the original token is still the latest open card under the append lock.
                 try:
                     claimed = append_chat_annotation(drive_root, message, **source, action="route_decision",
                                                      status="dispatch_pending", routing_token=token, detail=request,
-                                                     reason=proof["reason"], claim_id=claim_id,
+                                                     reason=proof["reason"], claim_id=proof["claim_id"],
                                                      require_latest_status={"needs_manual_target"},
                                                      require_latest_token={token}, **refusal)
                 except (OSError, StoreError) as exc:
@@ -592,30 +666,32 @@ def _claim_settlement(room, receipt, dispatch_token):
              **({"target": str(options[index].get("task_id") or "")}
                 if options[index].get("action") == "steer_task" else {})}
     refusal = {"options": options, "attachment_manifest": receipt.get("attachment_manifest"),
-               "reasoning_effort": str(receipt.get("reasoning_effort") or "")}
+               "reasoning_effort": str(receipt.get("reasoning_effort") or ""),
+               "refused_requests": receipt.get("refused_requests")}
     return {"source_chat_id": room, "source_row_address": str(receipt.get("source_row_address") or "")}, proof, refusal
 
 
 def _free_not_started(drive_root, message, token, room, receipt):
-    """Reopen a pending New task claim whose prepared intent boot reconciliation proved never admitted
-    (``not_started`` under its own token: final, no admission can begin after it). Its queued copy may have been
-    dropped unread (``picker_claim_superseded``) with no refusal. An unreadable result frees nothing."""
+    """Reopen a pending New task claim proved never admitted (``rejected`` or ``not_started`` under its own token:
+    final, no admission can begin after it). Its queued copy may have been
+    dropped unread (``picker_claim_superseded``) with no refusal. That proof answers the claim's request, so a copy of
+    it starts nothing either. An unreadable result frees nothing."""
     from ouroboros.task_results import load_task_result
 
     index, options = _recorded_option(receipt, "claimed_option:"), _options(receipt)
     if index is None or not 0 <= index < len(options) or not isinstance(options[index], dict) or (
             options[index].get("action") != "new_task_in_project"):
         return False
-    dispatch_token, task_id = _derived_identity(message, token, index)
+    dispatch_token, task_id = _derived_identity(message, token, index, str(receipt.get("claim_id") or ""))
     try:
         admission = (load_task_result(drive_root, task_id) or {}).get("promotion_admission") or {}
     except Exception:
         log.debug("promotion admission unreadable for %s", task_id, exc_info=True)
         return False
-    if (admission.get("status"), admission.get("routing_token")) != ("not_started", dispatch_token):
+    if admission.get("status") not in {"not_started", "rejected"} or admission.get("routing_token") != dispatch_token:
         return False
     source, proof, refusal = _claim_settlement(room, receipt, dispatch_token)
-    return _reopen_claim(drive_root, message, source, token, proof, refusal)
+    return _reopen_claim(drive_root, message, source, token, proof, refusal, refused=admission)
 
 
 def _settle_refusal(drive_root, message, dispatch_token, broadcast):
@@ -629,7 +705,8 @@ def _settle_refusal(drive_root, message, dispatch_token, broadcast):
     room, receipt, latest = _picker_state(drive_root, message, token)
     if receipt.get("status") == "dispatch_pending" and latest.get("routing_token") == dispatch_token:
         source, proof, refusal = _claim_settlement(room, receipt, dispatch_token)
-        if _reopen_claim(drive_root, message, source, token, proof, refusal, broadcast=broadcast):
+        if _reopen_claim(drive_root, message, source, token, proof, refusal, broadcast=broadcast,
+                         refused=None if "target" in proof else latest):  # a steer's replay may send again
             return
         room, receipt, latest = _picker_state(drive_root, message, token)
     if receipt.get("status") == "needs_manual_target" and receipt.get("routing_token") == token and _options(receipt):
@@ -679,12 +756,9 @@ def picker_refusal_guard(evt: Dict[str, Any], status: str) -> Dict[str, Any]:
                                       for key, value in claim.items() if key != "source_chat_id"}}
 
 
-PICKER_DEBT = "picker_give_back"  # owner-held obligation rows: a not-started New task whose card is still owed back
-
-
 def reconcile_picker_intents(drive_root, *, protected: set) -> dict:
-    """Boot reconciliation of prepared promotion intents, then give back each card whose pending claim's intent it
-    proved ``not_started``. The debt (``PICKER_DEBT``: task id and the exact claim id prepared with the intent) is
+    """Boot reconciliation of prepared promotion intents, then give back pending cards with a recorded refusal or
+    ``not_started``. The debt (``PICKER_DEBT``: task id and the exact claim id prepared with the intent) is
     written in the same transaction as that verdict and retired only once settled (``_give_back``): an unreadable
     journal or a busy lock leaves it for the next boot, which reads only those ids, never failed results at large."""
     from ouroboros import obligations
@@ -710,11 +784,11 @@ def reconcile_picker_intents(drive_root, *, protected: set) -> dict:
 
 def _give_back(drive_root, task_id, claim_id) -> bool:
     """Settle one debt: True once the card reopened under the locked compare, or the readable journal's newest act on
-    the intent's own physical source (``source_ref``) is not the exact owed claim (its ``claim_id``, deriving this
-    dispatch token and task id): another act, a newer claim of the same option included, keeps the card. A legacy
-    intent (prepared with no claim id, ``claim_id=""``) frees only a claim with none, never a newer claim that has
-    one. An unreadable result or journal raises; an absent result or a busy lock returns False: the debt stays."""
-    from ouroboros.chat_annotations import addressed_chat_annotations, routing_source_address
+    the intent's own physical source (``source_ref``) is not the exact owed claim (its ``claim_id``, under the
+    identity its press derived from that very claim): another act, a newer claim of the same option included, keeps
+    the card. A legacy intent without a claim id frees only a claim without one.
+    An unreadable result or journal raises; an absent result or a busy lock returns False: the debt stays."""
+    from ouroboros.chat_annotations import addressed_chat_annotations, latest_picker_annotation, routing_source_address
     from ouroboros.task_results import load_task_result
 
     stored = load_task_result(drive_root, task_id, strict=True)
@@ -727,10 +801,16 @@ def _give_back(drive_root, task_id, claim_id) -> bool:
     if not (dispatch_token and address):
         return True
     claim = addressed_chat_annotations(drive_root, message_ids={message}).get((room, message, address)) or {}
+    if claim.get("routing_token") == dispatch_token and claim.get("status") in {*_DISPATCH_REFUSED, "unconfirmed"}:
+        # The process stopped between the refusal's own annotation and the card's conditional reopen, or a busy store
+        # left this start unconfirmed before its record became final.
+        _, _, claim = latest_picker_annotation(drive_root, message, dispatch_token)
+        if claim.get("source_row_address") != address:
+            return True
     token, index = str(claim.get("routing_token") or ""), _recorded_option(claim, "claimed_option:")
     if not (claim.get("status") == "dispatch_pending" and str(claim.get("claim_id") or "") == claim_id
-            and index is not None
-            and token != dispatch_token and _derived_identity(message, token, index) == (dispatch_token, task_id)):
+            and index is not None and token != dispatch_token
+            and _derived_identity(message, token, index, claim_id) == (dispatch_token, task_id)):
         return True
     return _free_not_started(drive_root, message, token, room, claim)
 

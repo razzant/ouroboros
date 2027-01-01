@@ -1347,6 +1347,39 @@ test('a same-token history render during the POST keeps the clicked card and its
     } finally { fx.restore(); }
 });
 
+test('a lost routing reply retains the key only for that option, until a definitive refusal', async () => {
+    const bubble = routingBubble('cm-first');
+    const fx = fixture({ fetchImpl: async () => {
+        if (fx.calls.length <= 2) throw new Error('connection lost');
+        return { ok: false, status: 409, json: async () => ({ error: 'dispatch_rejected', state: 'open' }) };
+    } });
+    try {
+        fx.decision.renderRoutingDecision(bubble, ROUTING_ANNOTATION);
+        for (const i of [0, 0, 1, 1]) {
+            bubble.querySelectorAll('.chat-quiz-option')[i].click();
+            await turn();
+        }
+        const [first, replay, changed, fresh] = fx.calls.map(({ init }) => JSON.parse(init.body).request_id);
+        assert.equal(fx.calls.length, 4);
+        assert.equal(first, replay);
+        assert.notEqual(first, changed);
+        assert.notEqual(changed, fresh);
+    } finally { fx.restore(); }
+});
+
+test('a live reopen revives an existing picker after a competing click, even without a preceding refusal frame', async () => {
+    const bubble = routingBubble('cm-second');
+    const fx = fixture({ fetchImpl: async () => ({ ok: false, status: 409, json: async () => ({ state: 'pending' }) }) });
+    try {
+        fx.decision.renderRoutingDecision(bubble, ROUTING_ANNOTATION);
+        bubble.querySelectorAll('.chat-quiz-option')[1].click();
+        await turn();
+        assert.ok(bubble.querySelectorAll('.chat-quiz-option')[1].disabled);
+        fx.decision.renderRoutingDecision(bubble, ROUTING_ANNOTATION, true);
+        assert.equal(bubble.querySelectorAll('.chat-quiz-option')[1].disabled, false);
+    } finally { fx.restore(); }
+});
+
 test('a routing click posts the routing decision id with a STABLE request id', async () => {
     const fx = fixture();
     try {

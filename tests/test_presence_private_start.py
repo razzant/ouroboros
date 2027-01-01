@@ -71,11 +71,12 @@ def _admitting(r, monkeypatch, ctx):
 
     emitted, turn_events = [], ctx.event_queue
     monkeypatch.setattr(workers, "WORKERS", {0: SimpleNamespace()})
-    atomic_write_json(r.root / "state" / "queue_snapshot.json", {"worker_total": 1, "pending": [], "running": []})
+    monkeypatch.setattr(task_queue, "QUEUE_SNAPSHOT_PATH", r.root / "state" / "queue_snapshot.json")
+    atomic_write_json(task_queue.QUEUE_SNAPSHOT_PATH, {"worker_total": 1, "pending": [], "running": []})
     # The server's event context names the system repository, which a source's attach checks keep out of reach.
     host = SimpleNamespace(DRIVE_ROOT=r.root, REPO_DIR=workers.REPO_DIR, WORKERS={0: SimpleNamespace()},
         PENDING=task_queue.PENDING, bridge=None, append_jsonl=lambda *_a, **_kw: None,
-        persist_queue_snapshot=lambda **_kw: True, enqueue_task=task_queue.enqueue_task,
+        persist_queue_snapshot=task_queue.persist_queue_snapshot, enqueue_task=task_queue.enqueue_task,
         load_state=lambda: {"owner_chat_id": 1})
 
     def put_nowait(event):
@@ -86,6 +87,12 @@ def _admitting(r, monkeypatch, ctx):
 
     ctx.event_queue = SimpleNamespace(put_nowait=put_nowait)
     return host, emitted
+
+
+def _retire_promoted(root):
+    """The simulated worker took the start. Leave no pending copy for the Continue host to restore."""
+    task_queue.PENDING.remove(root)
+    assert task_queue.persist_queue_snapshot(reason="test_private_start_taken")
 
 
 SOURCE = "https://example.test/owner/seed-ledger.git"
@@ -672,6 +679,7 @@ def test_continue_and_cold_resume_keep_the_private_roots_owner_origin_and_relati
     assert [row["type"] for row in held_owner_messages(worker).values()] == ["quiz_answer"]
 
     # Continue: the same work, admitted from its interrupted record.
+    _retire_promoted(root)
     _queue, _state, pool = _install_queue(r.root, monkeypatch)
     write_task_result(r.root, root["id"], "running", chat_id=root["chat_id"], root_task_id=root["id"], delegation_role="root",
                       origin_message_ref=root["origin_message_ref"], origin_message_text=words, metadata=root["metadata"],
@@ -1078,6 +1086,7 @@ def test_a_private_answer_with_file_opens_first_with_or_without_caption_even_aft
     assert "unavailable" not in str(validate_task_authority_sources(env, resumed)), resumed
     assert resumed["origin_message_text"] == caption
 
+    _retire_promoted(root)
     _queue, _state, pool = _install_queue(r.root, monkeypatch)
     write_task_result(r.root, root["id"], "running", chat_id=1, root_task_id=root["id"], delegation_role="root",
                       origin_message_ref=root["origin_message_ref"], origin_message_text=caption,

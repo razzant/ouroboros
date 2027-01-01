@@ -72,7 +72,6 @@ _MOVED_OWNERS = {
     "_persist_promote_rejection": events_project_routing,
     "_prepare_promote_source_off_loop": events_project_routing,
     "_publish_routing_ack": events_project_routing,
-    "_rollback_promoted_pending": events_project_routing,
     "_COOP_CHECKPOINT_DROPPED": events_coop_checkpoint,
     "_COOP_CHECKPOINT_INFLIGHT": events_coop_checkpoint,
     "_COOP_CHECKPOINT_LOCK": events_coop_checkpoint,

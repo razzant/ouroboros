@@ -524,6 +524,84 @@ def test_source_prepared_promote_announces_started_for_flow_created_project(
     assert queued[0]["delivery_id"] == "project-start:cloned-repo"
 
 
+@pytest.mark.parametrize("lost,cause", [
+    ("barrier", ""), ("barrier", "the folder could not be recorded"), ("record", ""),
+], ids=["late_publication", "late_publication_with_note", "lost_record"])
+def test_a_creating_start_offers_its_started_row_once_however_late_its_record(swarm_host, monkeypatch, lost, cause):
+    """A failed first barrier owes the "Started" row to the later proof; a landed one offers it at once, and the repair
+    of a lost record does not offer it again. The record keeps the start's own note, not an unlanded line's warning."""
+    from ouroboros import custody_owed
+    from ouroboros.task_results import load_task_result
+    from supervisor import events_project_routing as routing, queue
+    from supervisor.events import _handle_promote_chat_to_task
+    from supervisor.worker_promotion import restore_start_receipts
+
+    host, queued = swarm_host, []
+    monkeypatch.setattr(custody_owed, "_FACTS", {})
+    monkeypatch.setattr("supervisor.message_bus._BRIDGE", host.ctx.bridge)
+    monkeypatch.setattr("supervisor.workers.get_event_q", lambda *_a, **_k: types.SimpleNamespace(put=[].append))
+    monkeypatch.setattr("supervisor.terminal_delivery.enqueue_terminal_delivery",
+                        lambda _root, row, **_k: queued.append(dict(row)) or True)
+
+    def started():
+        return [(row["delivery_id"], row["task_id"]) for row in queued if row.get("system_type") == "project_started"]
+
+    def busy(*_args, **_kwargs):
+        raise OSError("example store fault")
+
+    event = {"type": "promote_chat_to_task", "task_id": "example-start", "routing_token": "example-token",
+             "host_initiated": True, "objective": "Draw the east case.", "title": "East case", "chat_id": 1,
+             "client_message_id": "example-message", "project_id": "new-hall", "project_name": "New Hall",
+             "workspace": "none", **({"_source_note": cause} if cause else {})}
+    offered = [("project-start:new-hall", "example-start")]
+    with monkeypatch.context() as patch:
+        if lost == "barrier":
+            patch.setattr(host.ctx, "persist_queue_snapshot", lambda **_: False)
+        else:
+            patch.setattr(routing, "write_task_result", busy)
+        assert _handle_promote_chat_to_task(event, host.ctx)["status"] == "unconfirmed"
+    [row] = host.pending
+    assert "_announce_project" not in row
+    assert row["_promotion_receipt"]["opened_project"] == "new-hall"
+    if lost == "record":
+        from ouroboros.queue_observation import load_queue_document
+        from supervisor.queue_publication import _rows
+        assert _rows(host.pending, [], {})[0][0]["task"] == load_queue_document(host.root)["pending"][0]["task"]
+    assert started() == ([] if lost == "barrier" else offered)
+
+    assert queue.publish_queue_snapshot(reason="assign_task")
+    assert custody_owed.drain() == 0
+    restore_start_receipts(host.root, [row])  # the saved row met again, as by a boot
+
+    assert started() == offered
+    admission = load_task_result(host.root, "example-start", strict=True)["promotion_admission"]
+    assert admission["status"] == ("unconfirmed" if lost == "barrier" else "scheduled")
+    assert admission["queue_snapshot_persisted"] and admission["source_note"] == cause
+
+
+@pytest.mark.parametrize("broken,reason", [
+    ("project_admission_view", "project_routing_fence_lookup_failed"),
+    ("create_project", "project_registration_failed"),
+])
+def test_a_project_admission_failure_keeps_its_first_cause(tmp_path, monkeypatch, broken, reason):
+    import supervisor.workers as workers
+
+    def fail(*_args, **_kwargs):
+        raise OSError("example store fault")
+
+    monkeypatch.setattr(workers, "DRIVE_ROOT", tmp_path)
+    monkeypatch.setattr(f"ouroboros.projects_registry.{broken}", fail)
+    ctx = types.SimpleNamespace(enqueue_task=lambda task: True, persist_queue_snapshot=lambda **_kwargs: True,
+                                load_state=lambda: {"owner_chat_id": 1})
+
+    outcome = workers.promote_chat_to_task(
+        {"type": "promote_chat_to_task", "task_id": "example-start", "objective": "Draw the east case.",
+         "project_id": "new-hall", "chat_id": 0, "workspace": "none"}, ctx)
+
+    assert (outcome["status"], outcome["reason"], outcome["detail"]) == (
+        "needs_manual_target", reason, "OSError: example store fault")
+
+
 def test_worker_admits_promoted_presence_with_same_verified_ceiling(tmp_path, monkeypatch):
     import supervisor.workers as workers
     from ouroboros.presence_authority import presence_ceiling_payload
@@ -1372,6 +1450,7 @@ def test_promote_route_persists_source_ref_and_fails_closed_on_binding_error(tmp
     assert failed == {
         "status": "needs_manual_target",
         "reason": "project_binding_failed",
+        "detail": "OSError: disk failure",  # #6795: the first cause rides the refusal itself
         "task_id": "route-fail",
         "never_admitted": True,
         "_admission_cleanup_manifest": [],
@@ -3045,10 +3124,12 @@ def test_a_certain_refusal_is_recorded_while_the_bindings_cannot_be_read(swarm_h
     assert receipt["target_label"] == ("Garden › " if room else "") + "Audit the GitHub tool"
 
 
-@pytest.mark.parametrize("bound", [False, True], ids=["never_bound", "bound"])
-def test_a_refusal_that_cannot_be_written_stays_unconfirmed(swarm_host, monkeypatch, bound):
-    """A busy writer is no optional read: the refusal is not on record, so nothing says it was and its file stays. A room
-    this start was bound to is still named."""
+@pytest.mark.parametrize("bound,reason", [(False, "project_routing_fence"), (True, "workspace_unusable")],
+                         ids=["never_bound", "bound"])
+def test_a_refusal_that_cannot_be_written_is_told_as_the_refusal_it_decided(swarm_host, monkeypatch, bound, reason):
+    """#6795: A busy writer loses the refusal's record, not its decision: the sender is told the work never
+    started and why — never the unsaved record's own error — while the file stays and a room this start was
+    bound to is still named."""
     from ouroboros import projects_registry as registry
     from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.store import StoreBusy
@@ -3069,13 +3150,14 @@ def test_a_refusal_that_cannot_be_written_stays_unconfirmed(swarm_host, monkeypa
         monkeypatch.setattr(f"{writer}.write_task_result", busy)
     evt, outcome = _host_promote(host, monkeypatch, project_id="garden", attachment_uploads=[
         {"path": str(host.root / "notes.txt"), "label": "notes.txt"}], **folder)
-    assert (outcome["status"], outcome["reason"]) == ("unconfirmed", "promotion_persistence_failed")
+    assert (outcome["status"], outcome["reason"]) == ("needs_manual_target", reason)
+    assert outcome.get("never_admitted") is True
     assert not load_task_result(host.root, evt["task_id"], strict=True) and not host.pending
     assert registry.project_id_for_task(host.root, evt["task_id"], strict=True) == ("garden" if bound else "")
     assert [f.name for f in (task_artifact_dir_path(host.root, evt["task_id"]) / "attachments").iterdir()] == ["notes.txt"]
     [receipt] = rows(host.root / "logs/chat_annotations.jsonl")
-    assert (receipt["status"], receipt["target_label"]) == (
-        "unconfirmed", ("Garden › " if bound else "") + "Audit the GitHub tool")
+    assert (receipt["status"], receipt["reason"], receipt["target_label"]) == (
+        "needs_manual_target", reason, ("Garden › " if bound else "") + "Audit the GitHub tool")
 
 
 @pytest.mark.parametrize("readable", [True, False], ids=["readable", "busy"])
@@ -3199,6 +3281,88 @@ def test_host_initiated_unconfirmed_admission_sends_the_unconfirmed_row(swarm_ho
     assert notice["text"] == "Audit the GitHub tool · Not confirmed: the receipt could not be saved"
     assert notice["role"] == "system" and notice["system_type"] == "task_start_unconfirmed"
     assert notice["task_id"] == evt["task_id"]
+
+
+@pytest.mark.parametrize("ending", ["stop", "finish"])
+def test_a_start_saved_only_after_its_barrier_is_recorded_though_its_row_leaves_first(swarm_host, monkeypatch, ending):
+    """The start's own barrier failed. The first later write that carries its row owes the record from a reduced copy
+    of that row, so a Stop or a finish before any restart cannot leave the start unknown. A Close after it stays."""
+    from ouroboros import cancel_intents, custody_owed
+    from ouroboros.projects_registry import create_project, get_reserved_project, update_project
+    from ouroboros.promotion_intent import owed_receipts
+    from ouroboros.task_results import load_task_result, write_task_result
+    from supervisor import queue, task_lifecycle
+    from supervisor.steering import start_receipt_owed
+
+    host = swarm_host
+    monkeypatch.setattr(queue, "_emit_cancel_task_done", lambda *_a, **_kw: None)
+    create_project(host.root, "moth-hall", name="Moth Hall")
+    with monkeypatch.context() as patch:
+        patch.setattr(host.ctx, "persist_queue_snapshot", lambda **_: False)
+        evt, outcome = _host_promote(host, monkeypatch, project_id="moth-hall")
+    tid = evt["task_id"]
+    assert outcome["status"] == "unconfirmed" and custody_owed.pending() == 0  # no write has carried the row yet
+    close = {"at": "2026-12-31T10:00:00Z", "by": "owner", "note": "Closed after the start."}
+    update_project(host.root, "moth-hall", closed=close)
+    from copy import deepcopy
+    proofs = host.pending[0]["_promotion_witness"]
+    assert deepcopy(proofs) is proofs
+    proofs.published(tid, "a-different-put")
+    assert not proofs.saved
+    assert not start_receipt_owed(host.root, tid, evt["routing_token"])
+
+    assert queue.publish_queue_snapshot(reason="assign_task")  # the first save of this row
+    assert custody_owed.pending() == 1 and start_receipt_owed(host.root, tid, evt["routing_token"])
+    assert queue.publish_queue_snapshot(reason="assign_task")  # a later write asks nothing of a proven row
+    assert proofs.saved and proofs._late is None and custody_owed.pending() == 1
+    if ending == "stop":
+        cancel_intents.request_cancel(host.root, tid, reason="stop")
+        assert task_lifecycle.cancel_task_custody(tid) == task_lifecycle.CANCEL_CANCELLED
+    else:
+        host.pending.clear()
+        write_task_result(host.root, tid, "completed", result="Done.")
+    assert queue.publish_queue_snapshot(reason="assign_task") and not host.pending
+
+    assert set(owed_receipts(host.root)) == {evt["routing_token"]}
+    assert custody_owed.drain() == 0 and not owed_receipts(host.root)
+    stored = load_task_result(host.root, tid, strict=True)
+    assert stored["status"] == ("cancelled" if ending == "stop" else "completed")
+    assert stored["promotion_admission"]["queue_snapshot_persisted"]
+    assert get_reserved_project(host.root, "moth-hall", strict=True)["closed"] == close
+    assert not host.pending and [ack["status"] for ack in host.bridge.acks] == ["unconfirmed"]
+
+
+def test_one_publication_keeps_its_late_starts_with_one_receipt_write(swarm_host, monkeypatch):
+    """Starts whose own barriers failed are proved together by one later write: the receipt file is written once for
+    that batch and once when it is settled, never once a start."""
+    from ouroboros import custody_owed, utils
+    from ouroboros.promotion_intent import owed_receipts
+    from ouroboros.task_results import load_task_result
+    from supervisor import queue
+
+    host = swarm_host
+    starts = {f"late000{n}": f"tok-late-{n}" for n in range(3)}
+    with monkeypatch.context() as patch:
+        patch.setattr(host.ctx, "persist_queue_snapshot", lambda **_: False)
+        for tid, token in starts.items():
+            _host_promote(host, monkeypatch, task_id=tid, routing_token=token, client_message_id=f"cm-{tid}",
+                          objective=f"Audit {tid}")
+    writes, write = [], utils.atomic_write_json
+
+    def counted(path, payload, **kwargs):
+        if pathlib.Path(path).name == "start_receipts.json":
+            writes.append(set(payload))
+        return write(path, payload, **kwargs)
+
+    monkeypatch.setattr(utils, "atomic_write_json", counted)
+    assert len(host.pending) == 3 and custody_owed.pending() == 0 and not writes
+    assert queue.publish_queue_snapshot(reason="assign_task")
+    tokens = set(starts.values())
+    assert writes == [tokens] and set(owed_receipts(host.root)) == tokens and custody_owed.pending() == 1
+    assert queue.publish_queue_snapshot(reason="assign_task") and len(writes) == 1  # a proven put asks nothing
+    assert custody_owed.drain() == 0 and writes == [tokens, set()]
+    for tid in starts:
+        assert load_task_result(host.root, tid, strict=True)["promotion_admission"]["queue_snapshot_persisted"]
 
 
 def test_promote_maps_the_exact_repo_root_onto_no_workspace(tmp_path):
