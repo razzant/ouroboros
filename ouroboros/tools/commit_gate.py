@@ -1506,7 +1506,8 @@ def settle_commit_review_ledger(ctx: ToolContext, commit_message: str, *, goal: 
     replay (exhausted cycles, pending custody) and a pre-send refusal are
     ``NOT_DISPATCHED`` records naming their cause. An explicit author
     continuation buys no record: it notes the author's decision on the record it answered.
-    Ledger failure never changes the gate's decision; it is logged and the id stays ""."""
+    Ledger failure never changes the gate's decision; it is logged, the id stays "", and the answer says
+    the update of the record is not confirmed (#6668 defect 9)."""
     from ouroboros import review_ledger as ledger
     from ouroboros.review_overrides import note_author_continuation
     from ouroboros.tools import git as git_mod
@@ -1574,6 +1575,15 @@ def settle_commit_review_ledger(ctx: ToolContext, commit_message: str, *, goal: 
         _bind_attempt_record_id(ctx, ctx._current_review_record_id)
     except Exception:
         log.warning("review ledger record could not be written for this commit attempt", exc_info=True)
+        # #6668 defect 9: the gate's answers can still return while the ledger failed (a write, a revision, or a
+        # step bound to the record); the record beside the answer may then be an older one. Say so in the answer.
+        try:
+            from ouroboros.tools.review_collection import note_commit_call
+            note_commit_call(ctx, "The review ledger record of this commit attempt could not be confirmed: its write, "
+                                  "revision or binding failed, so the update of the record is not confirmed and a "
+                                  "record shown beside this answer may be an older one.")
+        except Exception:  # the disclosure must never replace the ledger failure it discloses
+            log.warning("could not append the unconfirmed-record note to this commit call's notes", exc_info=True)
     return str(ctx._current_review_record_id or "")
 
 

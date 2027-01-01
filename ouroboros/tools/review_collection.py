@@ -1338,7 +1338,7 @@ def publish_commit_delivery(ctx, text):
     from ouroboros.review_waiting import publish_delivery
     from ouroboros.review_ledger import ledger_root, load_record
     from ouroboros.tools.tool_result import append_published_text
-    if notes := getattr(ctx, "_commit_call_notes", None):  # fields this call set aside or filled (06.11)
+    if notes := getattr(ctx, "_commit_call_notes", None):  # fields this call set aside or filled (06.11), and disclosures it must make (#6668)
         text, ctx._commit_call_notes = append_published_text(ctx, text, "\nNote: " + " ".join(notes)), []
     record_id = str(getattr(ctx, "_current_review_record_id", "") or "")
     record = load_record(ledger_root(ctx), record_id) if record_id else None
@@ -1346,9 +1346,12 @@ def publish_commit_delivery(ctx, text):
 
 
 def note_commit_call(ctx, text):
-    """One sentence the commit call's result ends with: a field this call set aside or filled (06.11)."""
+    """One sentence the commit call's result ends with: a field this call set aside or filled (06.11), or a
+    disclosure the call must make (e.g. an unconfirmed record update, #6668 defect 9)."""
     notes = getattr(ctx, "_commit_call_notes", None)
-    if isinstance(notes, list) and text not in notes:
+    if not isinstance(notes, list):
+        notes = ctx._commit_call_notes = []  # a missing list must not swallow the sentence (#6668 defect 9)
+    if text not in notes:
         notes.append(text)
 
 
