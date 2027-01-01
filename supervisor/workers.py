@@ -1489,11 +1489,25 @@ def _tear_down_slots(doomed: List[Worker]) -> None:
 
 
 def _confirm_dead_slots(doomed: List[Worker]) -> tuple:
-    """Under Q: confirmed dead pids and their exact task slots, plus unconfirmed pids."""
+    """Under Q: confirmed dead pids and their exact task slots, plus unconfirmed pids.
+
+    A pidless inline pseudo-slot (#6847) has no pid to name: its thread's end IS the
+    confirmation, so a joined carrier is confirmed dead (its slot joins ``dead_workers``,
+    never PID 0), while a carrier that survived the sweep stays unconfirmed under a slot
+    marker (``inline:<wid>``) instead of a PID that could become a stop target."""
     dead_pids, unconfirmed_pids, dead_workers = set(), [], set()
     for w in doomed:
         try:
-            if w.proc.pid and not w.proc.is_alive():
+            pid = getattr(w.proc, "pid", None)
+            if pid is None:
+                if not w.proc.is_alive():
+                    dead_workers.add((w.wid, w.busy_task_id))
+                    from supervisor.worker_health import retire_confirmed_worker_consumers
+                    retire_confirmed_worker_consumers(w, RUNNING.get(w.busy_task_id))
+                else:
+                    unconfirmed_pids.append(f"inline:{w.wid}")  # a live thread stays in the proof, by its slot
+                continue
+            if pid and not w.proc.is_alive():
                 dead_pids.add(int(w.proc.pid))
                 dead_workers.add((w.wid, w.busy_task_id))
                 from supervisor.worker_health import retire_confirmed_worker_consumers
@@ -1775,9 +1789,10 @@ def kill_workers(
     global _LAST_WORKER_EXIT_CENSUS
     _LAST_WORKER_EXIT_CENSUS = {
         "ts": utc_now_iso(),
-        "doomed": sorted(int(w.proc.pid or 0) for w in doomed),
+        "doomed": sorted(int(w.proc.pid) for w in doomed if w.proc.pid),  # a pseudo-slot has no pid (#6847)
         "dead": sorted(dead_pids),
-        "unconfirmed": sorted(unconfirmed_pids),
+        # PIDs sort before slot markers; both stay in one truthy/falsy list (``bool`` is the reader's question).
+        "unconfirmed": sorted(unconfirmed_pids, key=lambda p: (isinstance(p, str), p)),
         "cleanup_ok": bool(cleanup_ok),
         "snapshot_ok": bool(snapshot_ok),
     }
@@ -1801,7 +1816,9 @@ def last_worker_exit_census() -> Optional[dict]:
 
     ``doomed`` are the worker PIDs that round tore down, ``dead`` those whose
     exit the join confirmed, ``unconfirmed`` the rest (still alive after the
-    survivor sweep, or unknown). A body adoption arms only on a census whose
+    survivor sweep, or unknown; a pidless inline pseudo-slot that survived is
+    named by its slot, ``inline:<wid>``, never by PID 0, which is no stop target).
+    A body adoption arms only on a census whose
     ``unconfirmed`` list is empty: the ``bool`` return of ``kill_workers`` is
     about cleanup and the final snapshot, not about which readers of the
     checkout are gone, and a census is never inferred from that boolean.
