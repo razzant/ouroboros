@@ -41,7 +41,11 @@ CONTINUE_PENDING = "continuation_pending"
 PROCESS_LIVE = "owner_processes_live"
 PROCESS_PENDING = "task_process_exit_unconfirmed"
 PROCESS_UNKNOWN = "task_process_custody_unreadable"
-HOLDS = frozenset({RELATED_ACTIVE, RELATED_UNKNOWN, CONTINUE_PENDING, PROCESS_LIVE, PROCESS_PENDING, PROCESS_UNKNOWN})
+# A start request of the work is still open without an answer and could still have written here
+# (#6952): named as its own hold, not as generic related work — nothing of the work runs. Past its
+# bounded settle the start names no hold (#6952), and the finished work's folders leave.
+OPEN_START_UNANSWERED = "open_start_unanswered"
+HOLDS = frozenset({RELATED_ACTIVE, OPEN_START_UNANSWERED, RELATED_UNKNOWN, CONTINUE_PENDING, PROCESS_LIVE, PROCESS_PENDING, PROCESS_UNKNOWN})
 # Not a hold class: under a move's proof only installation-wide process carriers moved, and what they name now does
 # not clear the family (``DriveUse.sources_changed``), so it is proven again. Beside PROCESS_PENDING it is the
 # ``detail`` of a move that no bounded renewal carried past them.
@@ -474,7 +478,7 @@ class DriveUse:
         return False
 
     def _family(self, logical):
-        from ouroboros.delegate_custody_current import drive_work_open
+        from ouroboros.delegate_custody_current import START_OPEN, work_open
 
         use, pending = Use(), [logical]
         try:
@@ -508,8 +512,8 @@ class DriveUse:
                     alive = self.liveness(task, use.stamps)
                     if alive is not False:
                         raise _Hold(RELATED_ACTIVE if alive else RELATED_UNKNOWN)
-            if drive_work_open(self.root, use.trees, use.stamps):
-                raise _Hold(RELATED_ACTIVE)
+            if (hold := work_open(self.root, use.trees, use.stamps)) != "":
+                raise _Hold(OPEN_START_UNANSWERED if hold == START_OPEN else RELATED_ACTIVE)
             use.related = len(use.stamps) > 1
             use.reason = self._processes(use)
         except _Hold as hold:
@@ -751,14 +755,16 @@ class DriveUse:
 
     def observe_refusal(self, drive, task, stamp):
         """A signed, never-dispatched refusal excepts its preparation, not its own custody checks."""
-        from ouroboros.delegate_custody_current import drive_work_open
+        from ouroboros.delegate_custody_current import START_OPEN, work_open
 
         try:
             if (fact := self._row(task)) is None or fact.stamp != stamp:
                 return Use(reason="canonical_changed")
             proof = Use(stamps={task: stamp})
-            if self._queued(proof) or drive_work_open(self.root, (), proof.stamps):
+            if self._queued(proof):
                 return Use(reason=RELATED_ACTIVE)
+            if (hold := work_open(self.root, (), proof.stamps)) != "":  # named as the hold it is, wherever it is met
+                return Use(reason=OPEN_START_UNANSWERED if hold == START_OPEN else RELATED_ACTIVE)
             if why := self._processes(proof):
                 return Use(reason=why)
             return self._target_processes(drive, (task,), proof)
@@ -857,7 +863,7 @@ class DriveUse:
     def recheck(self, proof, txn):
         """Under Q, the occupants' locks and the store barrier: only addressed canonical facts. A Continue binds a work
         by one write of its row, so the barrier serializes the two: its write is met here, or lands after the move."""
-        from ouroboros.delegate_custody_current import drive_work_open
+        from ouroboros.delegate_custody_current import START_OPEN, work_open
 
         if self._queued(proof, fresh=True):
             return RELATED_ACTIVE
@@ -870,8 +876,9 @@ class DriveUse:
             latest = signatures(self.root, extra, txn=txn)
             if any(latest.get(task) != beyond[task] for task in extra):
                 return "canonical_changed"
-        if drive_work_open(self.root, proof.trees, proof.stamps, transaction=txn):
-            return RELATED_ACTIVE
+        if (hold := work_open(self.root, proof.trees, proof.stamps, transaction=txn)) != "":
+            # The same open start is named the same however this move meets it (#6952).
+            return OPEN_START_UNANSWERED if hold == START_OPEN else RELATED_ACTIVE
         if process_sources_changed({path: proof.scopes[path] for path in proof.shared}):
             raise Overtaken(SHARED_MOVED)  # since ``sources_changed``, while the rows were read
         return ""

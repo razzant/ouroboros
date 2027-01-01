@@ -131,6 +131,7 @@ export const CAUSES = {
     task_live: 'the task has a live owner', liveness_unknown: 'whether the task is still in use could not be established',
     owner_paused: 'the task is paused', owner_processes_live: 'a process of this task is still running',
     related_work_active: 'related work is still in progress', related_work_unreadable: 'related work’s status could not be confirmed',
+    open_start_unanswered: 'a start of this work is still open without an answer',
     continuation_pending: 'a continuation is still being prepared', task_process_exit_unconfirmed: 'a process’s exit could not be confirmed',
     task_process_custody_unreadable: 'the record of an owned process could not be read',
     child_result_unadopted: 'the child result is not adopted yet', adoption_deferred: 'child adoption is queued for the next pass', child_refs_pending: 'some result files are not copied yet',

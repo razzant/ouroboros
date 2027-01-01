@@ -22,9 +22,11 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 import threading
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
+from datetime import datetime, timezone
 from json import dumps as json_dumps, loads as json_loads
 from dataclasses import fields
 from itertools import chain
@@ -592,12 +594,73 @@ def tree_closure(root, root_task_id: str, task_id: str = "", *, wait_sec=store.S
 
 def drive_work_open(root, trees, members, *, transaction=None):
     """An addressed family's open run, start or still-owed capture; never read request sources."""
+    return work_open(root, trees, members, transaction=transaction) != ""
+
+
+# An answerless start holds a finished work's folders for at most this long (#6952): the start and its
+# unknown cost stay on record as they are, and only the folders' reason expires. The engine's own
+# recovery settles an answerable start within the window (start claims, #5147; the retained-history
+# check, #6796); a start still without an answer past it waits for no further answer.
+OPEN_START_SETTLE_SEC = 7 * 86400
+# The typed holds ``work_open`` names: an open run or still-owed capture (``RUN_OPEN``), or an open
+# start that could still have written to the work (``START_OPEN``). ``drive_use`` maps them to its
+# hold classes.
+RUN_OPEN, START_OPEN = "run", "start"
+# A start's own recorded facts that name a folder or a writable resource: one named, a start could
+# have written there whatever its grant said (the read-only question's proof, #6952).
+_START_PLACES = ("execution_root", "snapshot_id", "target_root", "registration_workspace",
+                 "thread_id", "resource_ref", "capture_id", "snapshot_task_id")
+
+
+def _read_only_question(request: dict) -> bool:
+    """Whether the row itself proves the start a read-only question that names no folder: granted
+    ask/readonly (on the row or its recorded shape) and no folder or writable resource bound on it."""
+    shape = request.get("request_shape")
+    shape = shape if isinstance(shape, dict) else {}
+    mode = str(request.get("execution_mode") or shape.get("mode") or "")
+    access = str(request.get("effective_access") or shape.get("access") or "")
+    return mode == "ask" and access == "readonly" and not any(request.get(key) for key in _START_PLACES)
+
+
+def _start_holds_work(request) -> bool:
+    """Whether one open start's own row still names a reason to keep its work's folders (#6952).
+
+    A read-only question naming no folder could not have written anywhere: never a reason. A start
+    past ``OPEN_START_SETTLE_SEC`` without an answer is no reason either — its settle is bounded,
+    and the row stays on record. An unreadable request, a missing clock or a start that could have
+    written holds, as every unknown holds, until its answer ends the row or the window ends it.
+    """
+    if not isinstance(request, dict):
+        return True  # the row's own request is unreadable: nothing proves it left or stayed
+    if _read_only_question(request):
+        return False  # it could not have written anywhere
+    text = request.get("ts")
+    asked = None
+    if isinstance(text, str) and text:
+        try:
+            asked = datetime.fromisoformat(text)
+        except ValueError:
+            asked = None  # a clock the row cannot say: its age cannot be proven
+    if asked is None:
+        return True
+    if asked.tzinfo is None:
+        asked = asked.replace(tzinfo=timezone.utc)
+    return time.time() - asked.timestamp() <= OPEN_START_SETTLE_SEC
+
+
+def work_open(root, trees, members, *, transaction=None):
+    """``drive_work_open`` as the typed hold it names (``RUN_OPEN`` or ``START_OPEN``, ``""`` for
+    none): an open run or still-owed capture, or an open start that could still have written to the
+    work. A pending start holds a finished work's folders only while it could still have written
+    there (#6952): a read-only question naming no folder never holds them, and no answerless start
+    holds them past ``OPEN_START_SETTLE_SEC``. The start and its unknown cost stay on record either
+    way. Never reads request sources: the start's own row decides, not its body's source."""
     from ouroboros.delegate_capture_attempt import capture_required
-    from ouroboros.store_hot_facts import tree_has_pending_request
+    from ouroboros.store_hot_facts import tree_requests
 
     addresses = sorted(set(trees) | set(members))
     if not addresses:
-        return False
+        return ""
     selected = " IN (SELECT value FROM json_each(?))"
     with (nullcontext(transaction) if transaction is not None else store.open_store(root, write=False)) as txn:
         where, params = _selected(txn, "root_task_id" + selected + " OR task_id" + selected,
@@ -612,11 +675,14 @@ def drive_work_open(root, trees, members, *, transaction=None):
             try:
                 facts = json_loads(raw)
                 if facts.get("settled") != 1 or capture_required(_decode(facts)):
-                    return True
+                    return RUN_OPEN
             except (ValueError, TypeError, AttributeError, KeyError):
-                return True
+                return RUN_OPEN
         # The root index falls back to the exact task id for older requests.
-        return tree_has_pending_request(txn, addresses)
+        for _set, _key, facts in tree_requests(txn, *addresses):
+            if _start_holds_work(facts.get("request")):
+                return START_OPEN
+        return ""
 
 
 def registration_snapshot(root, project_id, engine, *, include_runs=True):

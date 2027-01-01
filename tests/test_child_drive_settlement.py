@@ -317,8 +317,11 @@ def test_late_delegated_debt_holds_until_its_publisher_clears_it(tmp_path, monke
     with monkeypatch.context() as patch:
         if boundary == "published":
             patch.setattr(drive_use.DriveUse, "for_move", after(drive_use.DriveUse.for_move))
+        # An open start that could still have written names its own hold class (#6952); a still-owed capture is
+        # the work's open run, named as related work always was.
+        expected = "open_start_unanswered" if debt == "start" else "related_work_active"
         assert _settle(data, drive, guard=publish_before_lock if boundary == "move" else None)[
-            "reason"] == "related_work_active"
+            "reason"] == expected
     assert drive.is_dir()
     if debt == "start":
         assert custody.emit(data, custody.START_FAILED, {**start, "definite": True, "error": "fixture refused"})
