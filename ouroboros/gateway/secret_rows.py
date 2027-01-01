@@ -138,6 +138,7 @@ def rehydrate_mcp_servers(incoming: Any, current: Any, *, posted_out: list | Non
         if "url" in clone:
             clone["url"] = rehydrate_mcp_url(clone["url"], existing.get("url"))
         if looks_masked_mcp_secret(str(clone.get("auth_token") or "")):
+            _refuse_token_under_a_moved_auth_header(clone, existing, server_id)
             clone["auth_token"] = str(existing.get("auth_token") or "")
         if "headers" in clone:
             clone["headers"] = restore_headers(clone["headers"], existing, server_id=server_id)
@@ -152,6 +153,28 @@ def _masked_mcp(row: dict) -> bool:
 
     return holds_placeholder(row.get("headers")) or looks_masked_mcp_secret(row.get("auth_token")) or (
         "url" in row and rehydrate_mcp_url(row["url"], "") != str(row["url"] or ""))
+
+
+def _auth_header_name(row: dict) -> str:
+    """The header name the loader sends the legacy token under (``mcp_client._validate_auth_header``)."""
+    return str(row.get("auth_header") or "Authorization").strip() or "Authorization"
+
+
+def _refuse_token_under_a_moved_auth_header(clone: dict, existing: dict, server_id: Any) -> None:
+    """A kept (masked) token returns only to the header name it was saved for. ``restore_headers``
+    refuses the same move for ordinary headers; the legacy pair must not smuggle its credential to
+    a renamed or dropped ``auth_header``, so the token has to be entered again."""
+    if not str(existing.get("auth_token") or "").strip():
+        return  # nothing saved behind the mask: no secret can move
+    saved_header, incoming_header = _auth_header_name(existing), _auth_header_name(clone)
+    if saved_header.casefold() != incoming_header.casefold():
+        from ouroboros.mcp_headers import MCPHeaderPlaceholderUnmatched
+
+        raise MCPHeaderPlaceholderUnmatched(
+            f"MCP_HEADER_REENTER: the saved auth token of server {server_id!r} stays under "
+            f"{saved_header!r}, but this save sends it under {incoming_header!r} (the Auth header "
+            "was renamed or dropped). Enter the token again (or restore the original Auth header "
+            "name). Nothing was saved.")
 
 
 # --- OUROBOROS_CONNECTIONS -----------------------------------------------------------

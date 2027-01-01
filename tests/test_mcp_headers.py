@@ -266,6 +266,34 @@ def test_settings_save_refuses_a_masked_rename_and_writes_nothing(mcp_settings):
     assert "X-Renamed" in response.text and BEARER not in response.text and not case.saved
 
 
+@pytest.mark.parametrize("move", [{"auth_header": "X-Other"}, {"auth_header": ""}, {"auth_header": None}, None])
+def test_settings_save_refuses_a_masked_token_whose_auth_header_moved(mcp_settings, move):
+    """Defect 7 of #6668: a kept token returns only to the header name it was saved for. A renamed,
+    blanked or dropped ``auth_header`` moves it to another header, so the token must be re-entered,
+    exactly as ``restore_headers`` refuses the same move of an ordinary header value."""
+    case = mcp_settings
+    served = _served(case)[0]
+    assert served["auth_token"] == "legacy-0..."  # the saved token arrives as its Settings mask
+    if move is None:
+        del served["auth_header"]
+    else:
+        served.update(move)
+    case.saved.clear()
+    response = case.client.post("/api/settings", json={"MCP_SERVERS": [served]})
+    assert response.status_code == 409 and response.json()["code"] == "MCP_HEADER_REENTER"
+    assert "X-Legacy" in response.text and "legacy-0007" not in response.text and not case.saved
+
+
+def test_a_case_only_auth_header_rename_keeps_the_saved_token(mcp_settings):
+    """HTTP header names are case-insensitive, so a case-only rename is not a move: the token stays."""
+    case = mcp_settings
+    served = _served(case)[0]
+    served["auth_header"] = "x-legacy"
+    response = case.client.post("/api/settings", json={"MCP_SERVERS": [served]})
+    assert response.status_code == 200, response.text
+    assert case.saved["MCP_SERVERS"][0]["auth_token"] == "legacy-0007"
+
+
 def test_settings_writer_normalizes_its_own_copy_never_the_request_body(mcp_settings, monkeypatch):
     """One private copy carries the restored headers, the dropped request flag and a canonical alias."""
     import ouroboros.gateway.settings as gateway
@@ -473,6 +501,9 @@ def test_settings_save_detects_a_new_legacy_collision_with_unchanged_headers(mcp
     case = mcp_settings
     served = _served(case)
     served[0]["auth_header"] = "authorization"
+    # The token is entered, not kept: a kept mask under a renamed auth_header is refused earlier
+    # with 409 MCP_HEADER_REENTER (defect 7 of #6668), so the collision is what this save tests.
+    served[0]["auth_token"] = "Bearer synthetic-collision-0012"
     case.saved.clear()
     response = case.client.post("/api/settings", json={"MCP_SERVERS": served})
     assert response.status_code == 400 and not case.saved
