@@ -46,8 +46,9 @@ import json
 import weakref
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Tuple
 
-from .telegram_api import _LOCALIZED_TEXTS, _TELEGRAM_TEXT_LIMIT, TelegramBindingChanged, _u16len, row_link_words
-from .telegram_i18n import Index
+from .telegram_api import (_LOCALIZED_TEXTS, _TELEGRAM_TEXT_LIMIT, TelegramBindingChanged, _clip_u16, _u16len,
+                           row_link_words)
+from .telegram_i18n import Index, english
 from .telegram_inbound import handed_over
 from .telegram_poll_binding import InjectNotAccepted, taken
 from .telegram_state import _data_dir, _message_ref, _read_json_file, _state_file
@@ -57,8 +58,7 @@ _MAX_REMEMBERED = 50
 _CALLBACK_PREFIX = "qz:"
 _BUTTON_LABEL_MAX = 40
 _ANSWER_ECHO_MAX = 200
-# The answered edit appends "Answered: <echo>" to the remembered single message; a card is sent
-# as ONE message only when that edit still fits Telegram's limit (echo + label + prefix + newline).
+# Minimum room for a single message's answered edit, before accounting for the actual hint and status.
 _ANSWERED_EDIT_RESERVE = _ANSWER_ECHO_MAX + 32
 
 HostPost = Callable[[Any, str, Dict[str, Any]], Awaitable[Tuple[int, Dict[str, Any]]]]
@@ -113,7 +113,6 @@ _ANSWER_FACTS = ("answered_index", "comment", "attachments", "question_delivery"
 _FILE_FACTS = ("name", "size", "sha256", "unavailable", "limit_bytes")
 # Every host fact a settled card's edit shows: a card sent again for its question gets the same edit.
 _SETTLED_FACTS = (*_ANSWER_FACTS, "closed_reason")
-_TOAST_MAX = 200  # Telegram's callback answer limit
 
 # The host publishes ``chat.quiz`` and ``chat.quiz_state`` as independent
 # coroutines on the extension loop, so a fact could outrun the card's own send
@@ -127,7 +126,7 @@ _CARD_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[str, asy
 _RETAINED_FACTS: Dict[str, Dict[str, Any]] = {}
 
 
-def _texts(lang: str) -> Mapping[str, str]:
+def _texts(lang: Optional[str]) -> Mapping[str, str]:
     return _TEXTS[lang]
 
 
@@ -179,7 +178,7 @@ def quiz_keyboard(token: str, labels: List[str]) -> List[List[dict]]:
     ]
 
 
-def _project_line(project_name: str, lang: str) -> List[str]:
+def _project_line(project_name: str, lang: Optional[str]) -> List[str]:
     name = str(project_name or "").strip()
     return [f"{_texts(lang)['project']}: {name}"] if name else []
 
@@ -219,21 +218,31 @@ def render_quiz_text(question: str, labels: List[str], stake: str, assumption: s
 
 def render_compact_text(labels: List[str], *, project_name: str = "",
                         recommended_index: Optional[int] = None, lang: str = "en") -> str:
-    """The keyboard message of an overflowing card: project and numbered labels."""
-    lines = _project_line(project_name, lang)
-    lines.extend(_option_line(index, label, recommended=recommended_index == index - 1)
-                 for index, label in enumerate(labels, 1))
-    return "\n".join(lines)
+    """Repeat the pinned heading only if the keyboard still has room for the original hint and answered edit."""
+    options = [_option_line(index, label, recommended=recommended_index == index - 1)
+               for index, label in enumerate(labels, 1)]
+    compact = "\n".join(_project_line(project_name, lang) + options)
+    if project_name and _u16len(f"{compact}\n{_TEXTS_EN['hint']}") + _ANSWERED_EDIT_RESERVE > _TELEGRAM_TEXT_LIMIT:
+        return "\n".join(_project_line(project_name, None) + options)
+    return compact
 
 
-def answered_edit_reserve(lang: str) -> int:
-    """The room a one-message card keeps for its answered edit, in UTF-16 units: the English
-    reserve plus however much longer this language makes the edit's own lines (the answered
-    label and the longest delivery line), so a translation never pushes the edit past the limit."""
+def answered_edit_reserve(lang: str, hint_text: Optional[str] = None) -> int:
+    """Translations keep 1.6.31's empty-answer comparison so a retry reproduces the confirmed card.
+    For English pins, count every copy of the preview and the space freed by replacing the actual hint."""
+    preview = "." * (_ANSWER_ECHO_MAX + 1) if english(lang) else ""
+
     def chrome(texts: Mapping[str, str]) -> int:
+        line = texts.format("answered_line", answer=preview)
         statuses = (texts[key] for key in ("status_saved", "status_pending", "status_unknown"))
-        return _u16len("\n" + texts.format("answered_line", answer="")) + 1 + max(map(_u16len, statuses))
-    return _ANSWERED_EDIT_RESERVE + max(0, chrome(_texts(lang)) - chrome(_texts("")))
+        return _u16len(f"\n{line}\n") + max(map(_u16len, statuses))
+
+    written = chrome(_texts(None))
+    reserve = _ANSWERED_EDIT_RESERVE
+    if preview:
+        freed = _u16len("\n" + (hint(lang) if hint_text is None else hint_text))
+        reserve = max(reserve, written - freed)
+    return reserve + max(0, chrome(_texts(lang)) - written)
 
 
 async def send_quiz_card(client, chat_id: int, *, body: str, compact: str, hint_text: str,
@@ -243,7 +252,8 @@ async def send_quiz_card(client, chat_id: int, *, body: str, compact: str, hint_
     A card that fits Telegram's per-message limit (UTF-16 units) WITH room for
     its later answered edit (``answered_edit_reserve``) is one message with the
     keyboard. A longer one is sent as ordered plain parts through the client's
-    chunker, then the compact keyboard message; nothing authored is truncated.
+    chunker, then the compact keyboard message; nothing authored is truncated,
+    only a hint too long for that message is.
     """
     async def send(text: str) -> int:
         # An open question (no options) carries no keyboard: a plain message
@@ -257,7 +267,8 @@ async def send_quiz_card(client, chat_id: int, *, body: str, compact: str, hint_
     if _u16len(full) + reserve <= _TELEGRAM_TEXT_LIMIT:
         return await send(full), False
     await client.send_message(chat_id, body, parse_mode="")
-    return await send(f"{compact}\n{hint_text}"), True
+    room = getattr(client, "text_limit", _TELEGRAM_TEXT_LIMIT) - _u16len(f"{compact}\n")
+    return await send(f"{compact}\n{_clip_u16(hint_text, room)}"), True
 
 
 def _load(api) -> Dict[str, Any]:
@@ -562,26 +573,6 @@ def _echo(answer: str) -> str:
     return _clip_u16(answer, _ANSWER_ECHO_MAX, content=True)
 
 
-def _clip_u16(text: str, units: int, *, content: bool = False) -> str:
-    """``text`` within ``units`` UTF-16 units, an ellipsis marking a cut.
-
-    By default ``units`` is the whole result, so a cut pays for its marker out of them;
-    with ``content`` the units are the kept text and the marker stands outside, which is
-    how a plain preview has always cut: ``units`` of it, then the ellipsis.
-    """
-    if units <= 0:
-        return ""
-    if _u16len(text) <= units:
-        return text
-    budget, kept = units - (0 if content else 1), []
-    for char in text:
-        if budget < _u16len(char):
-            break
-        budget -= _u16len(char)
-        kept.append(char)
-    return "".join(kept) + "…"
-
-
 def _format_attachment(item: Mapping[str, Any], texts: Mapping[str, str], *, max_u16: Optional[int] = None) -> str:
     key = {"too_large": "answer_file_too_large", "download_failed": "answer_file_download_failed"}.get(
         str(item.get("unavailable") or ""), "answer_file")
@@ -597,7 +588,7 @@ def _format_attachment(item: Mapping[str, Any], texts: Mapping[str, str], *, max
     return rendered
 
 
-def _answer_echo(record: Mapping[str, Any], facts: Mapping[str, Any], lang: str, *, room: Optional[int] = None) -> str:
+def _answer_echo(record: Mapping[str, Any], facts: Mapping[str, Any], lang: Optional[str], *, room: Optional[int] = None) -> str:
     """The recorded answer: the option and/or owner's words, with each host file/limit fact on its
     own line (``📎 ...`` — never a link) so host facts stay visually distinct from any caption.
     When ``room`` (UTF-16 units) is tight, the caption gives way before the file/result fact."""
@@ -632,23 +623,35 @@ def _answer_echo(record: Mapping[str, Any], facts: Mapping[str, Any], lang: str,
     return _clip_u16(fixed or joined, max(1, room))
 
 
-def _answered_text(record: Mapping[str, Any], facts: Mapping[str, Any], lang: str) -> str:
-    """The settled card: its text, the recorded answer and the delivery line. The caption gives
-    way first, reserving visible room for any file/result fact so the edit fits one Telegram message."""
-    texts = _texts(lang)
-    base = str(record.get("text") or "")
-    status = _status_line(facts, lang)
-    tail = f"\n{status}" if status else ""
-    if not _answer_echo(record, facts, lang):
-        return f"{base}\n{texts['answered_plain']}{tail}"
-    room = _TELEGRAM_TEXT_LIMIT - _u16len(f"{base}\n{texts.format('answered_line', answer='')}{tail}")
-    answer = _answer_echo(record, facts, lang, room=max(1, room))
-    return f"{base}\n{texts.format('answered_line', answer=answer)}{tail}"
+def _answered_text(record: Mapping[str, Any], facts: Mapping[str, Any], lang: Optional[str]) -> str:
+    """The settled card: its text, the recorded answer and the delivery line. Short of room, the caption gives way
+    first and a file's fact last (``_answer_echo``). An English wording longer than the original gives way before
+    either, as the original says the same; another language keeps its own label and status."""
+    def card(lang: Optional[str], answer: str) -> str:
+        texts, status = _texts(lang), _status_line(facts, lang)
+        line = texts.format("answered_line", answer=answer) if answer else texts["answered_plain"]
+        return f"{record.get('text') or ''}\n{line}" + (f"\n{status}" if status else "")
+
+    text = card(lang, _answer_echo(record, facts, lang))
+    if _u16len(text) > _TELEGRAM_TEXT_LIMIT and english(lang):
+        original = card(None, _answer_echo(record, facts, None))
+        text, lang = (original, None) if _u16len(original) < _u16len(text) else (text, lang)
+    if _u16len(text) <= _TELEGRAM_TEXT_LIMIT:
+        return text
+    one, two = _u16len(card(lang, ".")), _u16len(card(lang, ".."))  # a wording may repeat the answer
+    return card(lang, _answer_echo(record, facts, lang, room=max(1, (_TELEGRAM_TEXT_LIMIT - one) // (two - one) + 1)))
 
 
 def lifecycle_edit(
     record: Dict[str, Any], event: Dict[str, Any], lang: str,
 ) -> Optional[Tuple[str, List[List[dict]]]]:
+    """``_edit`` in words that fit: when this language's (a wording pinned after the card went out) make it
+    longer than one message, Telegram would refuse it, so the English as written says it."""
+    edit = _edit(record, event, lang)
+    return _edit(record, event, None) if edit and _u16len(edit[0]) > _TELEGRAM_TEXT_LIMIT else edit
+
+
+def _edit(record: Dict[str, Any], event: Dict[str, Any], lang: Optional[str]) -> Optional[Tuple[str, List[List[dict]]]]:
     """The (text, keyboard) edit a host ``chat.quiz_state`` fact asks of a sent card.
 
     ``None`` when the fact changes nothing here: a state this card cannot show, an
@@ -960,7 +963,7 @@ async def answer_from_callback(
         texts = _texts(lang)
         toast = (texts["already"] if outcome == "conflict" else texts["closed"] if outcome == "closed"
                  else _refusal_text(status, lang))
-    await client.answer_callback_query(cb_id, text=_clip_u16(toast, _TOAST_MAX))
+    await client.answer_callback_query(cb_id, text=toast)
     # The card settles on the RECORDED answer: a first-wins loser learns the whole winner.
     await _tell_outcome(api, client, record, status, payload, outcome, int(record.get("chat_id") or 0), lang)
 

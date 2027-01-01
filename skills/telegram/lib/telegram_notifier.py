@@ -34,7 +34,6 @@ from ..scripts.telegram_settings import telegram_api_base, telegram_files_dir, t
 from ouroboros.attachment_access_rows import PHRASES as _ACCESS_PHRASES, lines as _access_lines
 from ouroboros.chat_uploads import DELIVERY_FAILURES
 from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID, is_project_chat_id
-from ouroboros import i18n_memory as _memory
 from ouroboros.project_dialogue import OUTCOME_PHASE_HEADLINE, routing_option_label
 
 from . import telegram_i18n
@@ -193,16 +192,14 @@ def _summary_ids_in_tail(api, limit: int = 200) -> list:
 # on purpose — a pre-finalization row is not a finish, and its absence is what makes the
 # legacy axes fallback below fire.
 _PHASE_WORDS = {phase: word.lower() for phase, word in OUTCOME_PHASE_HEADLINE.items() if phase != "working"}
+telegram_i18n.says("task.headline", OUTCOME_PHASE_HEADLINE)
 
 
 def _phase_word(phase: str, lang: str) -> str:
     """The lowercase status word in the install language: the host's own headline table
     read by code through the translation memory (the same entry the web card paints)."""
     source = OUTCOME_PHASE_HEADLINE.get(phase) or OUTCOME_PHASE_HEADLINE["done"]
-    if telegram_i18n.english(lang):
-        return source.lower()
-    found = _memory.tr(f"{_memory.CODE_PREFIX}task.headline.{phase}", lang, source, drive_root=telegram_i18n.drive_root())
-    return str(found or source).lower()
+    return (telegram_i18n.code_words(f"task.headline.{phase}", source, lang) or source).lower()
 
 
 # The two push lines this transport composes itself; everything else it relays is the

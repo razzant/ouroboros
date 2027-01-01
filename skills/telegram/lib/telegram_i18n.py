@@ -11,8 +11,9 @@ light model fills the memory when a language is chosen.
 Two seams:
 
 * ``Index`` / ``Texts`` — a table of English rows read by key in a language:
-  ``TEXTS[lang]["btn_back"]``. The existing call sites keep their shape; only the source
-  of truth moved from an ``en``/``ru`` pair to one English table plus the memory.
+  ``TEXTS[lang]["btn_back"]``. English is read through the memory too: it holds the owner's
+  own wordings alone (``code_words``), and nothing is asked of the generator for it. A queued
+  event says those it was accepted with (``own_english``, ``saying``).
 * ``language()`` — the install's tag (``""`` reads as English) and ``label(tag)``.
 
 A host row reaches Telegram as one line from ``ouroboros.host_notice.notice_line``: a
@@ -42,13 +43,13 @@ import string
 from typing import Any, AsyncIterator, Callable, Dict, Iterator, Mapping, Optional, Tuple
 
 from ouroboros import i18n_memory as memory
-from ouroboros.ui_language import is_english, normalize_language_tag
+from ouroboros.ui_language import is_english, normalize_language_tag, words_tag
 
 log = logging.getLogger(__name__)
 
 CATALOG_PREFIX = "tg"
 _DRIVE_ROOT: Optional[pathlib.Path] = None
-_REGISTERED: Dict[str, Dict[str, str]] = {}
+_ROWS: Dict[str, str] = {}  # the English of every row this bridge says, by its catalogue code (``says``)
 # Keys already reported as missing in this process, per language: a row the memory lacks is
 # reported once, not on every render (the pending file dedupes too; this spares the disk).
 _REPORTED: Dict[str, set] = {}
@@ -56,6 +57,8 @@ _REPORTED: Dict[str, set] = {}
 _DRAWN: contextvars.ContextVar = contextvars.ContextVar("telegram_panel_misses", default=None)
 # The misses of words the page may still leave out (``held``); ``None`` when none are kept back.
 _HELD: contextvars.ContextVar = contextvars.ContextVar("telegram_held_misses", default=None)
+# The owner's English a queued event was accepted with (``saying``); ``None`` outside its runs: the memory as it is now.
+_ACCEPTED: contextvars.ContextVar = contextvars.ContextVar("telegram_accepted_english", default=None)
 _SLOT = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _FORMATTER = string.Formatter()
 _STANDING = ("generated", "imported", "owner")  # who wrote an entry, least trusted first (the memory's precedence)
@@ -109,22 +112,69 @@ def known_languages() -> list:
     return memory.list_languages(drive_root())
 
 
+def _doc(tag: Optional[str]) -> Dict[str, Any]:
+    """The memory ``tag`` reads (``words_tag``): one for English chosen in any region or not at all, inside ``saying``
+    the one kept with the event. ``None`` reads none: the English as written, whatever the owner pinned over it."""
+    own = words_tag(tag)
+    if own == "en" and (kept := _ACCEPTED.get()) is not None:
+        return kept
+    return (memory.cached_memory(drive_root(), own) if own else None) or {}
+
+
+def _row_entry(doc: Mapping[str, Any], code: str, source: str, tag: Optional[str]) -> Optional[Dict[str, Any]]:
+    """The entry of the catalogue row ``code``, found as the window finds it (``codeEntry`` in ``i18n.js``): by the
+    code, else, under English alone, by its exact words ``source``."""
+    entries = doc.get("entries") or {}
+    return entries.get(memory.CODE_PREFIX + code) or (entries.get(memory.key_text(source)) if english(tag) else None)
+
+
+def code_words(code: str, source: str, tag: Optional[str], n: Any = None) -> Optional[str]:
+    """The memory's words for the catalogue row ``code`` (``_row_entry``); ``None`` when it has none."""
+    doc = _doc(tag)
+    return memory.entry_text(_row_entry(doc, code, source, tag), doc, n)
+
+
+def says(table: str, rows: Mapping[str, str]) -> None:
+    """Rows this bridge says by their catalogue codes ``<table>.<key>``: what ``own_english`` looks for."""
+    _ROWS.update({f"{table}.{key}": text for key, text in rows.items()})
+
+
+def own_english() -> Dict[str, Any]:
+    """The owner's wordings of this bridge's own rows as they are now, each once, under its row's code: a small memory
+    for ``saying``, ``{}`` when no row has one. An import for the whole window adds no more than these to an event."""
+    doc = _doc("")
+    found = ((code, source, _row_entry(doc, code, source, "")) for code, source in _ROWS.items())
+    entries = {memory.CODE_PREFIX + code: {form: entry[form] for form in ("text", "forms") if form in entry}
+               for code, source, entry in found if entry and entry.get("text") != source}
+    return {"entries": entries, "plural_select": doc.get("plural_select")} if entries else {}
+
+
+@contextlib.contextmanager
+def saying(words: Mapping[str, Any]) -> Iterator[None]:
+    """English inside says ``words`` (``own_english``, as an event keeps it) and nothing pinned since, so each attempt
+    at a message asks for the same one, after a restart too. Another language reads its memory as it is."""
+    token = _ACCEPTED.set(words)
+    try:
+        yield
+    finally:
+        _ACCEPTED.reset(token)
+
+
 class Texts(Mapping[str, str]):
     """One table's rows in one language: ``texts["key"]`` is the memory's translation of
     ``code:tg.<table>.<key>`` or the English row. Templates keep their ``{placeholders}``
     (the generator validates that), so ``texts["x"].format(...)`` works in every language."""
 
-    def __init__(self, table: str, rows: Dict[str, str], tag: str) -> None:
+    def __init__(self, table: str, rows: Dict[str, str], tag: Optional[str]) -> None:
         self._table = table
         self._rows = rows
-        self._tag = normalize_language_tag(tag) or ""
+        self._tag = normalize_language_tag(tag)
+
+    def _found(self, key: str, n: Any = None) -> Optional[str]:
+        return code_words(f"{CATALOG_PREFIX}.{self._table}.{key}", self._rows[key], self._tag, n)
 
     def __getitem__(self, key: str) -> str:
-        source = self._rows[key]
-        if english(self._tag):
-            return source
-        code = f"{memory.CODE_PREFIX}{CATALOG_PREFIX}.{self._table}.{key}"
-        found = memory.tr(code, self._tag, None, drive_root=drive_root())
+        source, found = self._rows[key], self._found(key)
         if found:
             return found
         if found is not None:  # emptied by a person or an import: a panel says nothing there; a button needs its words
@@ -132,19 +182,17 @@ class Texts(Mapping[str, str]):
         # English for now; the miss goes to the generator exactly as a browser miss would, so a
         # table registered after the language was chosen (a skill enabled later, a new line) is
         # translated without another language event.
-        _report_miss(code, self._tag, {"source": source, "table": f"{CATALOG_PREFIX}.{self._table}", "role": "telegram"})
+        table = f"{CATALOG_PREFIX}.{self._table}"
+        _report_miss(f"{memory.CODE_PREFIX}{table}.{key}", self._tag,
+                     {"source": source, "table": table, "role": "telegram"})
         return source
 
     def format(self, key: str, **params: Any) -> str:
         """Render the selected plural form when ``n`` is given. A translated template whose fields,
         as ``str.format`` reads them, differ from the English row's renders that row instead.
         Each value is put in as it is."""
-        template, source = None, self._rows[key]
-        n = params.get("n")
-        if not english(self._tag) and n is not None:
-            code = f"{memory.CODE_PREFIX}{CATALOG_PREFIX}.{self._table}.{key}"
-            doc = memory.cached_memory(drive_root(), self._tag) or {}
-            template = memory.entry_text(doc.get("entries", {}).get(code), doc, n)
+        source, n = self._rows[key], params.get("n")
+        template = None if n is None else self._found(key, n)
         if not isinstance(template, str) or not template:
             template = self[key]
         fields = _fields(template)
@@ -166,21 +214,22 @@ class Texts(Mapping[str, str]):
         return len(self._rows)
 
     @property
-    def tag(self) -> str:
+    def tag(self) -> Optional[str]:
         return self._tag
 
 
 class Index:
-    """``INDEX[lang]`` → ``Texts`` for that language. Registers the English table with the
-    translation generator once, so a chosen language gets these rows in its first batch. ``asked``
-    rows read the same way and stay out of that table: adding one starts no batch by itself, the
-    panel that first says it asks for it."""
+    """``INDEX[lang]`` → ``Texts`` for that language, ``INDEX[None]`` → the English as written.
+    Registers the English table with the translation generator once, so a chosen language gets
+    these rows in its first batch. ``asked`` rows read the same way and stay out of that table:
+    adding one starts no batch by itself, the panel that first says it asks for it."""
 
     def __init__(self, table: str, rows: Dict[str, str], note: str, asked: Optional[Dict[str, str]] = None) -> None:
         self.table = table
         self.rows = {**rows, **(asked or {})}
         self.note = note
-        _REGISTERED[table] = rows = dict(rows)
+        says(f"{CATALOG_PREFIX}.{table}", self.rows)
+        rows = dict(rows)
         try:
             from ouroboros.ui_translation import register_catalog
 
@@ -189,7 +238,7 @@ class Index:
             log.debug("telegram i18n: catalog registration skipped for %s", table, exc_info=True)
 
     def __getitem__(self, lang: Optional[str]) -> Texts:
-        return Texts(self.table, self.rows, lang or "")
+        return Texts(self.table, self.rows, lang)
 
     @property
     def en(self) -> Dict[str, str]:
@@ -309,12 +358,11 @@ def _rank(entry: Optional[Mapping[str, Any]]) -> int:
 def _words(part: Mapping[str, Any], tag: str, values: Mapping[str, Any]) -> Optional[str]:
     """One part's words (``_entry``). A code that other sentences share is never asked for: this sentence is, by its
     text."""
-    source = str(part["text"])
-    if english(tag):
-        return source
-    doc = memory.cached_memory(drive_root(), tag) or {}
+    source, doc = str(part["text"]), _doc(tag)
     entry, code, stale = _entry(part, doc)
     found = memory.entry_text(entry, doc, values.get("count"))
+    if found is None and english(tag):
+        return source  # its own words: nothing is missing
     if found is None:
         context = {"source": source, "role": "telegram", "params": sorted(values)}  # the slots' names, never a value
         key = _ask_key(part)
@@ -324,17 +372,15 @@ def _words(part: Mapping[str, Any], tag: str, values: Mapping[str, Any]) -> Opti
 
 def standing(part: Any, tag: str) -> int:
     """Who wrote the entry a part's own words come from (``_entry``): 3 a person, 2 an import, 1 the generator, 0 none."""
-    if english(tag) or not isinstance(part, Mapping) or not part:
+    if not isinstance(part, Mapping) or not part:
         return 0
-    return _rank(_entry(part, memory.cached_memory(drive_root(), tag) or {})[0])
+    return _rank(_entry(part, _doc(tag))[0])
 
 
 def pinned(source: str, tag: str) -> Tuple[int, Optional[str]]:
     """A person's or an import's own wording of this exact sentence, an empty one too, and who wrote it (``standing``'s
     scale); ``(0, None)`` for a generated one or none."""
-    if english(tag):
-        return 0, None
-    doc = memory.cached_memory(drive_root(), tag) or {}
+    doc = _doc(tag)
     entry = (doc.get("entries") or {}).get(memory.key_text(source))
     return (_rank(entry), memory.entry_text(entry, doc)) if _rank(entry) > 1 else (0, None)
 
@@ -382,7 +428,9 @@ def request_words(tag: str, misses: Mapping[str, Dict[str, Any]]) -> None:
         log.debug("telegram i18n: panel words not asked for", exc_info=True)
 
 
-def _report_miss(key: str, tag: str, context: Dict[str, Any]) -> None:
+def _report_miss(key: str, tag: Optional[str], context: Dict[str, Any]) -> None:
+    if english(tag):
+        return  # nothing to translate: the generator has no work and the memory no queue
     collected = _HELD.get()
     if collected is None:
         collected = _DRAWN.get()
@@ -428,6 +476,6 @@ LanguagePost = Callable[[Dict[str, Any]], Any]
 
 __all__ = [
     "CATALOG_PREFIX", "Index", "Texts", "configure", "drive_root", "language", "english", "label",
-    "known_languages", "migration_target", "say", "draft", "unseen", "standing", "pinned", "held", "report",
-    "panel_draw",
+    "known_languages", "code_words", "says", "own_english", "saying", "migration_target", "say", "draft", "unseen",
+    "standing", "pinned", "held", "report", "panel_draw",
 ]

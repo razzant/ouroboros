@@ -1,7 +1,7 @@
 ---
 name: telegram
 description: Owner-only Telegram text bridge and Mini App gateway for the existing Ouroboros interface.
-version: 1.6.31
+version: 1.6.32
 type: extension
 destination: vendor:Telegram
 entry: plugin.py
@@ -300,9 +300,9 @@ from here, and whether its delivery is saved for the task, pending or unknown; n
 says the task read it. A tap also gets a toast. A tap or a reply gets one message
 only for a conflict, which names the recorded answer (when known), a closed question, an error, an
 unconfirmed answer, or a card that could not be updated.
-A card goes out as one message only while its answered form still fits in the install's language;
-host file/limit facts appear on a separate line from any caption, and near Telegram's text limit
-the settled edit reserves room for the file/result fact even with a long caption. A request
+A card stays in one message if its answered form fits. If later pins crowd out the answer, the
+edit uses the original English. File and limit facts get their own lines and take priority over
+a long caption. A request
 Ouroboros refused is told in one message replying to it, even to the
 latest message: its target and the host's reason, then the choice of target when one is
 needed, then the files that were not attached. The System line the web shows for the same
@@ -350,13 +350,13 @@ The bridge also forwards the owner's notes, skill notices and the Safety Supervi
 (`reminder`, `skill_notice` and `safety_notice` System rows, written for the owner) to the pinned
 chat when the mirror mode is `telegram_only`; mode `all` already mirrored them.
 
-The bridge speaks the install's interface language (Settings → Appearance → Language):
-`/language` lists English and the languages the install already has,
-`/language <name or tag>` chooses one for the whole installation through the host's
-one writer, and the bridge's own menu, buttons, card hints and notifications are
-English source read through the install's translation memory (a line it lacks is
-generated like a browser miss), so the bot ships no dictionary and follows any
-chosen language. Status & Metrics and its Refresh count works by state in the window's own
+The bridge follows Settings → Appearance → Language. `/language` lists English and
+installed languages. `/language <name or tag>` sets one installation-wide through the host.
+Menus, buttons, card hints and notifications share the window's translation memory.
+English reads only the owner's pins, by code then exact text; a message in the outbox keeps
+those it was accepted with. Other languages request missing lines like the browser. Command
+descriptions refresh at the next bot validation (`setMyCommands`).
+Status & Metrics and its Refresh count works by state in the window's own
 words; Tasks says each work's state and first reason. A name, a time or a count is put back here
 and never sent for translation. Until every word of a reason is translated, the whole English
 sentence shows, unless Telegram's limit cuts the line before every word still missing: then

@@ -21,9 +21,10 @@ left without a first request, so no retry can add the command. Any other notice 
 A part whose request provably never left (``TelegramTransportError.unsent``: a refused connection or tunnel, a
 connect or pool timeout) or that Telegram's flood control refused (429, waiting its ``retry_after``) waits
 (``retry_wait``). The ``outbox`` task runs the operation again when it is due, paced by the bridge's shared backoff
-(``next_telegram_retry_delay``); a handler never sleeps. That run repeats the handler on the saved event: an
-answered part is not sent again, its recorded answer stands in for the request, and a part whose request differs
-from the saved one stops the operation instead. An answer that may follow delivery (a read or write timeout, a
+(``next_telegram_retry_delay``); a handler never sleeps. That run repeats the handler on the saved event, in the
+owner's English it was accepted with (``_in_own_english``): an answered part is not sent again, its recorded answer
+stands in for the request, and a part whose request differs from the saved one stops the operation instead. An event
+saved without such words says the English as written. An answer that may follow delivery (a read or write timeout, a
 connection closed after the request, a 5xx, an unreadable body) makes its part ``unknown``: never sent again, and
 the handler goes on as for a message whose id it does not know; an edit counts as made, so no plain-text edit or
 fresh message follows it. A part still ``sending`` when the process stopped is ``unknown`` at the next start.
@@ -77,10 +78,10 @@ from contextlib import contextmanager
 from typing import Any, Awaitable, Callable, Dict, Optional
 
 from ouroboros import host_notice
-from ouroboros.host_notice import notice_of, with_instruction
+from ouroboros.host_notice import notice_line, notice_of, with_instruction
 from ouroboros.process_custody import current_custody_session_id
 
-from . import telegram_copies as copies
+from . import telegram_copies as copies, telegram_i18n
 from .telegram_api import (
     OUTBOUND_JOURNAL,
     TELEGRAM_RETRY_INITIAL_SEC,
@@ -107,6 +108,7 @@ _ACTIVE = frozenset({"pending", "sending", "retry_wait"})
 # Delivery manners, not content: Silent mode's sound and the reply anchor may differ between attempts.
 _VOLATILE = frozenset({"disable_notification", "reply_to_message_id", "allow_sending_without_reply"})
 _SOURCE_KEYS = ("task_id", "subagent_task_id", "row_address", "quiz_id", "card_id", "system_type", "annotation_type")
+_ENGLISH = "_own_english"  # where a saved event keeps the owner's English it was accepted with (``_in_own_english``)
 
 
 class OutboxDeferred(BaseException):
@@ -546,6 +548,7 @@ class Outbox:
         try:  # sent nowhere by its handler's first filters: nothing is saved, counted or refused
             if not copies.carries(topic, event) or (routed is not None and not routed(event)):
                 return
+            _in_own_english(event)
         except Exception:
             pass  # a filter that fails leaves its handler to say why
         if _rollback_command(event) and not bot_id(accepted_token(self.api)):
@@ -592,8 +595,9 @@ class Outbox:
     async def _keep(self, topic: str, body, event: dict, kept) -> Optional[bool]:
         """Save ``event`` for the next process: None when it goes nowhere, False when it could not be saved. It is
         saved with the first request ``body`` asks for as its pending part, from the same reading of the settings that
-        chose its words and chat, so a reader of any release sends that text to that chat or stops. This process never
-        sends it (``_waiting``): a request the exit cut off would be ``unknown``, never sent again."""
+        chose its words and chat, so a reader of any release sends that text to that chat or stops; the bridge's own
+        rows in it stay as written, all an older release would say. This process never sends it (``_waiting``): a
+        request the exit cut off would be ``unknown``, never sent again."""
         if (chosen := kept(event)) is None:
             return None
         event, chat = chosen
@@ -614,7 +618,8 @@ class Outbox:
         probe = probe or _Probe({} if seen is None else seen)
         context = OUTBOUND_JOURNAL.set(probe)
         try:
-            await body(event)
+            with telegram_i18n.saying(event.get(_ENGLISH) or {}):
+                await body(event)
         except _WouldSend:
             return True
         finally:
@@ -674,7 +679,8 @@ class Outbox:
         try:
             if not op.deciding and not op.record["parts"]:
                 await self._keep_unrequested_notice(op)
-            await self._bodies[op.topic](op.event)
+            with telegram_i18n.saying(op.event.get(_ENGLISH) or {}):
+                await self._bodies[op.topic](op.event)
         except OutboxDeferred:
             op.paused = True
         except OutboxStopped:
@@ -1112,6 +1118,18 @@ class Outbox:
 def _instruction_chat(target, settings: Dict[str, Any]) -> int:
     """Only a full mirror routes an unbound row; only a positive chat id is private."""
     return max(0, target(settings, {}))
+
+
+def _in_own_english(event: dict) -> None:
+    """Keep in ``event`` the owner's English of this moment, so that every attempt at it asks for the same words: the
+    bridge's own rows, and the line of a row whose host left that to its reader (a Stop's receipt, a pause)."""
+    if not telegram_i18n.english(telegram_i18n.language()):
+        return
+    if words := telegram_i18n.own_english():
+        event[_ENGLISH] = words
+    notice = event["notice"] if isinstance(event.get("notice"), dict) else {}
+    if not notice.get("line") and (notice or event.get("system_type") == "task_pause_notice"):
+        event["notice"] = {**notice, "line": notice_line(event, "", drive_root=telegram_i18n.drive_root())}
 
 
 def _rollback_command(event: dict) -> bool:
