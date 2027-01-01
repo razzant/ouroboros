@@ -44,13 +44,21 @@ def _extension_capability_root(ctx: ToolContext) -> pathlib.Path:
 
 
 def _adopt_extension_generation(ctx: ToolContext) -> Dict[str, Any]:
-    """Adopt the published extension generation from the same task data root."""
+    """Adopt the published extension generation from the same task data root.
+
+    ``allow_nonconverged_retry`` (#6935): this observation point runs INSIDE a task, so it reads
+    the task's applied settings — the environment the task-start probe had not seen when it spent
+    the published generation on a skill folder connected since the spawn. One bounded retry per
+    nonconverged generation lets the dispatch converge there; the task-start probe itself keeps
+    the once-per-generation bound, so a genuinely broken extension reloads no further.
+    """
     from ouroboros.config import get_skills_repo_path, load_settings
     from ouroboros.extension_reconcile_queue import adopt_published_extension_generation
 
     root = _extension_capability_root(ctx)
     return adopt_published_extension_generation(
-        root, load_settings, repo_path=get_skills_repo_path() or None
+        root, load_settings, repo_path=get_skills_repo_path() or None,
+        allow_nonconverged_retry=True,
     )
 
 

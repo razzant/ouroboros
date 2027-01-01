@@ -43,6 +43,15 @@ _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 # Per data root, the published generation THIS process already spent a reload on.
 # Worker-local; the server never fills it (it publishes instead of adopting).
 _adopted_generations: Dict[str, str] = {}
+# Per data root, the published generation whose last reload THIS process did not converge on, and
+# the one whose in-task retry (#6935) is already spent. The task-start probe runs before the task's
+# settings are applied, so the reload it spends can read an environment without a skill folder
+# connected since the spawn: the generation is remembered, the registry never catches up. An
+# observation point INSIDE the task (``allow_nonconverged_retry``) reads the applied environment,
+# so it gets exactly one retry per such generation; a genuinely divergent registry spends that
+# retry once and stays silent after it.
+_nonconverged_generations: Dict[str, str] = {}
+_nonconverged_retry_spent: Dict[str, str] = {}
 # A worker may have skipped a name whose rollback publishes no new generation.
 _activation_deferred: dict[str, set[str]] = {}
 # The number of this process's next request (``_marker_order``).
@@ -177,6 +186,7 @@ def adopt_published_extension_generation(
     settings_reader: Callable[[], Dict[str, Any]],
     *,
     repo_path: str | None = None,
+    allow_nonconverged_retry: bool = False,
 ) -> Dict[str, Any]:
     """Worker-side staleness probe: adopt the server's published generation.
 
@@ -190,6 +200,17 @@ def adopt_published_extension_generation(
     behaviour instead of reloading before every task. An unstable observation
     before reload leaves the next probe its attempt. Reconcile individually
     deferred names even if rollback leaves the publication fingerprint unchanged.
+
+    ``allow_nonconverged_retry`` (#6935): the task-start probe runs before the
+    task's settings are applied, so the generation it spends can name a folder
+    connected since the spawn that the environment it read does not hold yet.
+    An observation point INSIDE the task (a dispatch miss, the catalog, named
+    discovery) reads the applied environment: for a remembered generation whose
+    reload did not converge it gets exactly ONE further reload, which the fresh
+    environment can converge where the probe could not. The retry is spent once
+    per generation — spent BEFORE its reload, so a raising reload cannot loop
+    and concurrent observations cannot double-reload — so a genuinely broken
+    extension keeps bounded reloads.
     """
     from ouroboros.extension_companion import is_server_process
     from ouroboros.extension_registry_state import _lock, live_extension_fingerprint
@@ -206,8 +227,14 @@ def adopt_published_extension_generation(
     key = str(root)
     with _lock:
         already_adopted = published == adopted or _adopted_generations.get(key) == published
+        retry = bool(allow_nonconverged_retry and already_adopted
+                     and _nonconverged_generations.get(key) == published
+                     and _nonconverged_retry_spent.get(key) != published)
         _adopted_generations[key] = published
-    if already_adopted:
+        if retry:  # spend the retry BEFORE the reload: a raising reload cannot loop, and two
+                   # concurrent in-task observations cannot both reload (#6935 review)
+            _nonconverged_retry_spent[key] = published
+    if already_adopted and not retry:
         if not results:
             return {"action": "in_sync" if published == adopted else "already_adopted", "generation": published}
         action = "reconciled_deferred"
@@ -233,9 +260,17 @@ def adopt_published_extension_generation(
                 "previous_generation": local,
                 "error": f"{type(exc).__name__}: {exc}"[:500],
             })
+            with _lock:  # a reload that raised did not converge either; the retry it spent stays spent
+                _nonconverged_generations[key] = published
             raise
         adopted = live_extension_fingerprint()
         action = "reloaded"
+        with _lock:
+            if adopted == published:
+                _nonconverged_generations.pop(key, None)
+                _nonconverged_retry_spent.pop(key, None)
+            else:
+                _nonconverged_generations[key] = published
     append_jsonl(root / "logs" / "events.jsonl", {
         "ts": utc_now_iso(),
         "type": "extension_generation_adopted",
