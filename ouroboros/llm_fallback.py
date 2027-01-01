@@ -694,6 +694,12 @@ class _RecoveryLadderMixin:
                                     failure=current_failure, rotate_affinity=self._rotate_openrouter_session_affinity):
                                 retry_kwargs, shed_info, shed_send = shed[0], shed[1], True
                         if retry_kwargs is None:
+                            # A 402 that names what the balance can afford re-sends once at that cap (#5994).
+                            from ouroboros.openrouter_credits import plan_affordable_reply_retry
+
+                            retry_kwargs = plan_affordable_reply_retry(target, sent[0] or current_candidate,
+                                                                       current_failure)
+                        if retry_kwargs is None:
                             raise current_failure
                     if shed_send and shed_info[0] in (400, 422):
                         from ouroboros._usage_response import provider_answer, typed_values
