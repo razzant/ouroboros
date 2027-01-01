@@ -6,6 +6,8 @@ cold once nothing live keeps its process, else warm with what kept it named; an 
 duration threshold. It names readable tasks (a named task's letter, its end or the host's
 notice about it wakes it; ``named_tasks``), own run terminals, own service exits (warm only)
 and/or a wake time, any number of each. Without selectors, any addressed mail wakes it.
+A named task's record gone after arming wakes the sleep as ``task_wait:unknown:<id>``: the
+task wait's own unknown wake, reported lost, never a missing id left out and a silent sleep.
 Owner words/controls and typed descendant escalations bypass the selection; mail from
 tasks it did not name waits.
 A sleeping ``wait_task``/``wait_tasks`` adds its descriptor (``task_wait``,
@@ -551,14 +553,17 @@ IN_SLOT_HOLD_NOTE = ("An earlier call of this batch returned a held dependency t
 
 
 def terminal_readiness(ctx: Any, chosen: Dict[str, Any], seen: Any = (), *, ordinary_only: bool = False,
-                       task_results: Any = None, review_entries: Any = ()) -> list:
+                       task_results: Any = None, review_entries: Any = (), lost: Any = None) -> list:
     """Peek selected terminal facts only: no mailbox materialization or acknowledgement.
 
     A named task has ended once its effective result settled, as ``wait_task`` reads it: its files captured, a
     retry followed. The one indexed status read answers for live ids; an id that column calls final or
     ``interrupted`` (and not yet delivered) is confirmed through ``task_status.load_effective_task_result``, so a
     capture still running or a retry still owed keeps it unready, and one id's failed read hides no other. A
-    native task wait passes the effective rows its own answer reads (``task_results``)."""
+    native task wait passes the effective rows its own answer reads (``task_results``). ``lost`` (a dict the
+    caller passes to receive ids) takes, on a saved sleep's indexed read alone (``sleep_id``), the named ids the
+    store does not hold: their record is gone, so the sleep reports them lost (``wake_reason``), never waits for
+    them by leaving the missing ids out. A bare readiness probe parks nothing and keeps its old answer."""
     from ouroboros.delegate_custody import TERMINAL_STATES
     from ouroboros.task_results import STATUS_INTERRUPTED
     from ouroboros.task_status import SETTLED_STATUSES, load_effective_task_result
@@ -568,6 +573,13 @@ def terminal_readiness(ctx: Any, chosen: Dict[str, Any], seen: Any = (), *, ordi
     try:
         versions = ({tid: (None, (task_results.get(tid) or {}).get("status"), None) for tid in chosen.get("tasks", ())}
                     if task_results is not None else task_versions(_canonical_root(ctx), named) if named else {})
+        if lost is not None and task_results is None and chosen.get("sleep_id"):
+            # A saved sleep's named tasks are read by this index alone: an id it does not hold has no record to
+            # wake the sleep, so the id is reported lost. A bare probe (arming's own check, a review or delegate
+            # read) parks nothing: it keeps its old answer, ids the store does not hold left out of the peek.
+            for task_id in named:
+                if task_id not in versions:
+                    lost[task_id] = "source_missing"
         for task_id, (_, status, _) in versions.items():
             status, identity = str(status or "").strip().lower(), f"task:{task_id}"
             if identity in delivered:
@@ -680,7 +692,10 @@ def wake_reason(ctx: Any, chosen: Dict[str, Any], *, seen: Any = (), review_entr
         rows, lost, contended = read_source(observe, ctx, tasks) or ({}, dict.fromkeys(tasks, "source_unreadable"), None)
         first_error = first_error or contended
         effective = {"task_results": rows}
-    ready = read_source(terminal_readiness, ctx, chosen, seen, review_entries=review_entries, **effective)
+    # ``lost`` gathers the ids nothing proves now: a native wait's unreadable sources (``observe``) or, on an
+    # ordinary sleep's indexed read, the named ids whose record is gone (``terminal_readiness``). Both wake as
+    # unknown below, once nothing else is ready — a lost source never hides a ready fact, and never a silent sleep.
+    ready = read_source(terminal_readiness, ctx, chosen, seen, review_entries=review_entries, lost=lost, **effective)
     if ready:
         if wake_fact is not None:
             wake_fact.update(actor_id=ready[0].get("actor_id", ready[0]["id"]))
@@ -1269,8 +1284,8 @@ def wake_notice(chosen: Dict[str, Any], outcome: str, slept: float | None, by: A
         elif outcome.startswith("beacon:"):
             what = f"an attention beacon from task {outcome[7:]}"
         elif outcome.startswith("task_wait:unknown:"):
-            what = (f"task {outcome[18:]} of the task wait you chose having no readable record or queue row; "
-                    "its state is unknown, not success")
+            what = (f"task {outcome[18:]}{' of the task wait you chose' if native else ' you named'} having no "
+                    f"readable record{' or queue row' if native else ''}; its state is unknown, not success")
         elif outcome.startswith("run:"):
             what = f"delegated run {outcome[4:]} reaching an engine terminal state; its outcome may still wait to be collected"
         elif outcome.startswith("run_question:"):
