@@ -800,6 +800,7 @@ def round_display_failure(usage: dict, round_idx) -> dict:
     If every recorded attempt stayed local, keep the acting route's pre-send fact instead."""
     from ouroboros.loop_llm_call import HOST_DISPATCH_WITHHELD
     from ouroboros.loop_transport import _unsent_call, deciding_failure
+    from ouroboros.unsent_fallback_wait import ANSWERED_CARD_KEY, waited_failure
 
     this_round = f"{usage.get('execution_id')}:round:{round_idx}"
     if usage.get("_last_llm_error_kind") == HOST_DISPATCH_WITHHELD:
@@ -809,12 +810,19 @@ def round_display_failure(usage: dict, round_idx) -> dict:
         if (veto.get("failure_code") == HOST_DISPATCH_WITHHELD
                 and (round_idx is None or veto.get("round_id") == this_round)):
             return round_unknown_attempt(usage, veto.get("round") if round_idx is None else round_idx) or veto
+    if waited := waited_failure(usage, round_idx):  # a wait for unsent fallbacks ends on the model's own error
+        return waited
     deciding = deciding_failure(usage)
     if round_idx is None or not usage.get("llm_call_refs"):
         return deciding if round_idx is None or deciding.get("round_id") == this_round else {}
     rows = [row for row in _round_rows(usage, round_idx) if row.get("round_id") == this_round]
-    if sent := next((row for row in reversed(rows) if row.get("failure_code") and not _unsent_call(row)), None):
-        return sent
+    mark = usage.get(ANSWERED_CARD_KEY)
+    for row in reversed(rows):
+        if mark and row.get("llm_call_id") == mark:
+            # No refusal since the card. Show the latest unsent attempt, including any earlier paid variant.
+            return rows[-1] if row is not rows[-1] and rows[-1].get("failure_code") else {}
+        if row.get("failure_code") and not _unsent_call(row):
+            return row
     if not rows or not all(row.get("failure_code") and _unsent_call(row) for row in rows):
         return {}
     for bound in (usage.get("_acting_route_failure") or {}, deciding):

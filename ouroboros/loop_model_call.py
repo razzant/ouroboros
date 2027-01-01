@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple
-from ouroboros import task_pacing, routing_wait, density_identity, window_learning
+from ouroboros import task_pacing, routing_wait, density_identity, window_learning, unsent_fallback_wait
 from ouroboros import loop_output_exhaustion as output_recovery
 from ouroboros.capability_breakage import carried_once_dispatched, hold_round_change
 from ouroboros.context_anchor import (CONTEXT_REFUSAL_ROUND_KEY, _failed_capture_is_comparable, _refusal_target, _refusal_window, reply_ran_out,
@@ -242,6 +242,7 @@ def _run_cross_model_fallback_chain(
         defer = (recovering_output or task_type == "presence" or _own_wait() or _asks_owner()
                  or (_route_follows(nxt, tool_ctx=slot) if _route_follows is _real_rf else _route_follows(nxt)))
         candidate_call = prepare(binding[0], binding[1], fallback_role, is_primary, facts, checked=binding[2], defer=defer, rest=rest)
+        unsent_fallback_wait.claim_fallback_retry(candidate_call, binding)
         if recovering_output and not output_recovery.fallback_untried(accumulated_usage, output_recovery.binding(candidate_call)):
             restore_acting_view(); continue
         announce = fallback_attempt_announcer(
@@ -257,8 +258,8 @@ def _run_cross_model_fallback_chain(
         before_capture = _loop().last_physical_attempt_capture()
         tools._ctx._pending_handover_reason = reason or "fallback"
         msg, _cost, candidate_mode = output_recovery.trial_call(candidate_call, restore_acting_view)
-        if candidate_call.after_resource_wait:  # a new outcome need not carry another resource refusal
-            quota_held.clear()
+        if candidate_call.after_resource_wait:  # the card supersedes the earlier refusals and skips
+            quota_held, tried, skipped = [], [candidate_call.active_model], []
             first_refusal = deferred = deferred_candidate = deciding = None
         fresh = accumulated_usage.get("_last_llm_failure") is not failure_before  # a gate can keep the earlier attempt's row
         if msg is None:
@@ -349,7 +350,7 @@ def _run_cross_model_fallback_chain(
             context_fit_plan, active_context_mode = retry_call.context_fit_plan, retry_mode
         terminal_deferral = None if answered or exhausted else slot._deferred_resource_refusal
         kept_entry = failed is not None and not (answered or exhausted)
-        restore_cause, skip, reached = False, None, failure_facts(accumulated_usage)  # the card superseded that walk's end
+        restore_cause, skip, skipped, tried = False, None, [], [model] if failed is not None else []  # the card superseded that walk
     if (msg is None and terminal_deferral is not None and not _own_wait()
             and accumulated_usage.get("_last_llm_error_kind") not in (CODEX_CONTENT_POLICY_DENIED, "content_filter", HOST_DISPATCH_WITHHELD)):
         accumulated_usage[RESOURCE_REFUSAL_KEY] = terminal_deferral.terminal(
@@ -695,6 +696,7 @@ class _RoundModelCallContext:
     after_resource_wait: bool = False  # survives in-call refits, independent of the next send's failure class
     output_recovery_fallback: bool = False
     physical_send_claim: Optional[Callable[[Any], None]] = None
+    redial: Optional[unsent_fallback_wait.Redial] = None
     fallback_is_primary: Optional[bool] = None  # None: this is not a provisional configured-route frame
     fallback_source: Optional[tuple] = None  # acting plan, rows, schemas, mode, model and view stamps, before the route walk
     fallback_trial: Optional[dict] = None  # this preparation's mutable row, only until its first admission
@@ -858,6 +860,7 @@ def _dispatch_round_model(
     restricted = bool(getattr(ctx.tools._ctx, "_late_report_ref", ""))
     letter = unheld_letter(ctx, role, take_letter_send(ctx, role=role, account=account)) if restricted or carry_letter else None
     defer_wait = getattr(ctx, "defer_resource_wait", None)
+    redial = getattr(ctx, "redial", None)
     round_entry = defer_wait is None
     if round_entry:
         ctx.accumulated_usage.pop(RESOURCE_REFUSAL_KEY, None)
@@ -885,7 +888,7 @@ def _dispatch_round_model(
                     and not getattr(ctx.tools._ctx, "exact_model_route", False) and RESTORED_UNKNOWN_ROUND_KEY not in ctx.accumulated_usage)
             binding.enter_context(waiter.register_reprepare(
                 role, lambda kwargs: _reprepare_waiting_main(ctx, kwargs, max_tokens, hint=hint, held_override=held_override,
-                                                           round_deferral=deferral if round_entry else None), owner_model_wake=True,
+                                                           round_deferral=deferral), owner_model_wake=True,
                 api_key_wait=access_wait and not getattr(ctx.tools._ctx, "exact_model_route", False),
                 held_reason=(lambda error: declared_wait_reason(error) if primary_wait_holds(ctx.tools._ctx, role) else "") if access_wait else None))
         letter_skipped = False
@@ -916,6 +919,7 @@ def _dispatch_round_model(
                     getattr(ctx.tools._ctx, "task_metadata", {}), task_type=ctx.task_type),
                 configured_api_child=is_configured_api_child(ctx.tools._ctx), helper_ctx=ctx.tools._ctx,
                 physical_send_claim=ctx.physical_send_claim, response_meta_out=output_recovery.response_facts(ctx.tools._ctx),
+                **({"redial": redial} if redial else {}),
                 max_tokens=int(max_tokens or getattr(getattr(disposition, "measurement", None), "raised_reply_tokens", 0) or MAIN_REPLY_RESERVE_TOKENS),
                 **({"local_consideration": True} if restricted else {}),
                 tools_optional=lambda: catalogue_optional(ctx),  # read at each physical attempt
@@ -945,7 +949,7 @@ def _dispatch_round_model(
     if hint.rebound and repeat:
         # Restore the refused view, but this allowance can repeat only its original input.
         adopt_ordinary_first_contact(ctx, disposition)
-    if (hint.api_moved or hint.rebound or letter_skipped) and not repeat:
+    if (hint.api_moved or hint.rebound or letter_skipped) and not repeat and not (redial and redial.spent):
         replacement = None
         if hint.api_moved:
             if refitted_api:
@@ -1020,6 +1024,7 @@ def _reprepare_waiting_main(ctx: _RoundModelCallContext, kwargs: dict, max_token
 
     model, use_local, role = kwargs["model"], kwargs.get("use_local", False), kwargs["model_role"]
     slot, waiter = ctx.tools._ctx, current_model_wait()
+    if round_deferral and round_deferral.after_wait: unsent_fallback_wait.live_card_answered(ctx)
     owner_switch(slot, ctx.accumulated_usage, role, waiter, held_override)
     choice = standing_switch_choice(ctx, role, waiter, held_override, (model, use_local))
     # One account for the fit, its uploads and the send; a route whose own Retry-After still runs ends this call here.
@@ -1074,7 +1079,7 @@ def _reprepare_waiting_main(ctx: _RoundModelCallContext, kwargs: dict, max_token
             getattr(ctx.tools._ctx, "task_metadata", None), kwargs["processing_preference"], model, use_local, role,
             previous=previous, connection=kwargs.pop("processing_connection", None),
             overrides=waiter.overrides if waiter else None, account=kwargs.get("model_account_override")))
-    if round_deferral is not None:
+    if round_deferral is not None and getattr(ctx, "defer_resource_wait", None) is None:
         round_deferral.defer_allowed = _fallback_route_follows(ctx)  # a Switch changes the next send's leave, not a spent walk
     _fit_route_tool_ceiling(ctx)  # an owner's switch may land on a route with a schema ceiling
     if model != previous[0]:
@@ -1324,9 +1329,9 @@ def _call_round_model_once(ctx: _RoundModelCallContext) -> Tuple[Any, float, str
     ctx.refusal_view = ctx.active_context_mode, ctx.messages[0] if ctx.messages else None  # the view this round sends
     captions = {}
     msg, cost = _loop()._dispatch_round_model(ctx, disposition, attempt_cap=ctx.attempt_cap, start_captions=captions)
-    if msg is None and (TIMEOUT_REPEAT_KEY in ctx.accumulated_usage
+    if msg is None and ((redial := getattr(ctx, "redial", None)) and redial.spent or TIMEOUT_REPEAT_KEY in ctx.accumulated_usage
                         or ctx.accumulated_usage.get("_last_llm_error_kind") == HOST_DISPATCH_WITHHELD):
-        return lapse_round_refusal(ctx, cost)  # neither an expended timeout repeat nor a host veto admits image/size retries
+        return lapse_round_refusal(ctx, cost)  # a spent send or a host veto admits no image/size retries
     from ouroboros.vision_routing import settle_round_images  # the capture is read right after the send
     retried = settle_round_images(ctx, msg, _loop().last_physical_attempt_capture())
     if retried is not None:

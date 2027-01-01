@@ -1320,7 +1320,7 @@ def call_llm_with_retry(
     local_consideration: bool = False, letter_send: Any = None,
     processing_connection: tuple[str, str] | None = None, work_role: str = "", first_attempt: int = 0,
     tools_optional: Callable = bool, continuation_retry=None, round_entry: bool = False, acting_account: Optional[Callable] = None,
-    helper_ctx: Any = None,
+    helper_ctx: Any = None, redial: Optional[Callable[[Any], None]] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[float]]:
     """Call one model. A replacement keeps the refused attempt's position, limits and pauses (``first_attempt``).
     ``max_tokens`` bounds the ask (a strict shrink takes the failed send's allowance). The candidate holds the sent
@@ -1438,7 +1438,7 @@ def call_llm_with_retry(
             strict = (single_physical_send(LegacyResumeSend(resume_send, task_id, round_id, auth_reissue=ordinary_resume,
                                                            prefer_alternating=ordinary_resume and not local_consideration))
                       if resume_send is not None else single_physical_send(lambda r: claim_timeout_repeat(accumulated_usage, call_ids, r)) if repeat
-                      else single_physical_send(lambda _reservation: None) if letter else contextlib.nullcontext())
+                      else single_physical_send(redial or (lambda _reservation: None)) if redial or letter else contextlib.nullcontext())
             physical_context = refresh_attempt_prefix(physical_context, accumulated_usage, model, use_local)  # a retry after its own answer
             attempts.prepared_messages(send_messages)
             wire = (lambda request, candidate, reservation: _admit_letter(letter, request, candidate, reservation)) if letter else None

@@ -10,7 +10,7 @@ In a row a name without a folder takes the last one shown before it (`ouroboros/
 agent.py, agent_task_pipeline.py, agent_startup_checks.py, task_carrier.py — a task from a worker to its end (§6.1)
 loop.py, loop_messages.py, transcript_prefix.py — the rounds of a work and the transcript they build (§6.1)
 loop_round_limits.py, loop_budget.py, task_pacing.py, loop_nudges.py, deadline_utils.py — round, time and money limits, and notices (§6.2)
-loop_model_call.py, loop_llm_call.py, loop_transport.py, helper_recovery.py, loop_output_exhaustion.py — a round's model call: retries, outages, cut replies (§6.12)
+loop_model_call.py, loop_llm_call.py, loop_transport.py, unsent_fallback_wait.py, helper_recovery.py, loop_output_exhaustion.py — a round's model call: retries, outages, cut replies (§6.12)
 loop_routes.py, route_rules.py, primary_route_observation.py, owner_model.py, lead_fact.py, agent_dispatch.py — which model and effort a work runs on (§6.2)
 loop_tool_execution.py, tool_result_delivery.py, tool_call_log.py, late_tool_results.py, tool_custody.py, tool_result_record.py, ouroboros/tools/process_facts.py — running tool calls and keeping their results (§6.1)
 loop_delivery.py, delivery_facts.py, delivery_seal.py, loop_forced_finalization.py, loop_completion_schema.py, task_finalization.py — which text is the final answer (§6.1)
