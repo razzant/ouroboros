@@ -366,11 +366,12 @@ def test_a_change_an_inventory_reads_as_data_runs_its_pin_and_stays_selected():
     chapter (#3187), a new folder named like a data-layout entry (#3235) and a control's text (#3207) each
     left the target red while the selection of its merge never named the pin. The pin runs for every change
     now (source checks for architecture, byte equality for UI), and these changes still select nothing else
-    and never escalate to full: beside it a book chapter runs the book witnesses (#5178) and a file of the
-    interface its static witnesses and every web test."""
+    and never escalate to full: beside it a book chapter runs the book witnesses (#5178) and the chapter
+    witnesses (#6754), and a file of the interface its static witnesses and every web test."""
     root = Path(__file__).resolve().parents[1]
     witnesses = {path.relative_to(root).as_posix() for path in (root / "tests").glob("test_*_static.py")}
-    for change, beside, node in (("docs/architecture/01-high-level-architecture.md", set(selection.BOOK_WITNESSES),
+    for change, beside, node in (("docs/architecture/01-high-level-architecture.md",
+                                  set(selection.BOOK_WITNESSES) | set(selection.CHAPTER_WORDS_WITNESSES),
                                   tuple(sorted(selection.NODE_FLOOR_TESTS))),
                                  ("docs/llm-rating/data/latest.json", set(), tuple(sorted(selection.NODE_FLOOR_TESTS))),
                                  ("web/modules/onboarding_wizard.js", witnesses, None)):
@@ -385,7 +386,7 @@ def test_the_named_witnesses_exist_in_this_checkout():
     own check is tests/test_node_floor_static.py."""
     root = Path(__file__).resolve().parents[1]
     assert all((root / path).is_file() for path in (*selection.BOOK_WITNESSES, *selection.DOMAIN_WITNESSES,
-                                                      selection.BOOT_WITNESS))
+                                                      *selection.CHAPTER_WORDS_WITNESSES, selection.BOOT_WITNESS))
 
 
 NODE_FLOOR = tuple(sorted(selection.NODE_FLOOR_TESTS))
@@ -469,6 +470,50 @@ def test_a_runtime_book_runs_the_book_witnesses_and_the_domain_manifest_its_own(
     for path in present:
         (repo / path).unlink()
     assert set(selection.select_from_paths(repo, [change], base="b").files) == {"tests/test_floor.py"}
+
+
+def test_an_edited_handbook_chapter_selects_the_chapter_words_witnesses_and_a_full_run_names_none(repo):
+    """#6754: the tests that ask a chapter for its own words read the handbooks as data — most through
+    tests/_governance_docs_shared.py — which no import of theirs names: a chapter edited alone selected
+    none of them and left the modules that pin their words red only after the merge. A changed handbook
+    chapter or entrypoint selects the witnesses beside the ordinary scope; a book or a prompt the
+    witnesses do not read does not, a full run names no witness, and a tree without them (a synthetic
+    one) skips them."""
+    for witness in selection.CHAPTER_WORDS_WITNESSES:
+        write(repo, witness)
+    for change in ("docs/architecture/01-high-level-architecture.md", "docs/development/01-role-and-authority.md",
+                   "docs/ARCHITECTURE.md", "docs/DEVELOPMENT.md"):
+        result = selection.select_from_paths(repo, [change], base="base")
+        assert result.tier == "selected", change
+        assert set(result.files) == {"tests/test_floor.py"} | set(selection.CHAPTER_WORDS_WITNESSES), change
+        assert all((witness, "chapter witness: a handbook chapter changed") in result.reasons
+                   for witness in selection.CHAPTER_WORDS_WITNESSES), change
+    for change in ("BIBLE.md", "prompts/SYSTEM.md", "docs/DESIGN.md", "ouroboros/domains.toml"):
+        assert not set(selection.CHAPTER_WORDS_WITNESSES) & set(
+            selection.select_from_paths(repo, [change], base="base").files), change
+    full = selection.select_from_paths(repo, ["docs/architecture/01-high-level-architecture.md", "pyproject.toml"],
+                                       base="base")
+    assert full.tier == "full" and not any("chapter witness" in reason for _, reason in full.reasons)
+    for witness in selection.CHAPTER_WORDS_WITNESSES:
+        (repo / witness).unlink()
+    assert set(selection.select_from_paths(repo, ["docs/architecture/01-high-level-architecture.md"], base="base").files) == {
+        "tests/test_floor.py"}
+
+
+def test_a_real_chapter_edit_selects_the_chapter_words_witnesses_in_this_checkout():
+    """The proof on the living tree (#6754): a chapter of either handbook and its entrypoint each select
+    the witnesses beside the ordinary scope; a book the witnesses do not read names none of them as a
+    chapter witness (one of them is a floor member, so the reasons tell the two apart)."""
+    root = Path(__file__).resolve().parents[1]
+    for change in ("docs/architecture/13-live-calls-and-built-in-skills.md", "docs/development/01-role-and-authority.md",
+                   "docs/ARCHITECTURE.md", "docs/DEVELOPMENT.md"):
+        result = selection.select_from_paths(root, [change], base="base")
+        assert set(selection.CHAPTER_WORDS_WITNESSES) <= set(result.files), change
+        assert all((witness, "chapter witness: a handbook chapter changed") in result.reasons
+                   for witness in selection.CHAPTER_WORDS_WITNESSES), change
+    for change in ("BIBLE.md", "prompts/SYSTEM.md", "docs/DESIGN.md"):
+        result = selection.select_from_paths(root, [change], base="base")
+        assert not any(reason.startswith("chapter witness") for _, reason in result.reasons), change
 
 
 def test_a_change_to_the_interface_runs_its_static_witnesses_and_nothing_else_does(repo):

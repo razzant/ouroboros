@@ -35,8 +35,8 @@ FLOOR_TESTS = {
 
 SELECTION_RULE = ("floor + changed tests + direct importers of changed code, tests and test helpers "
                   "+ the interface's static witnesses when web/ changes + the book witnesses when a runtime book "
-                  "changes + the voice census when a runtime Python source changes + the reason-code guard when one "
-                  "under ouroboros/ changes + authored widening; "
+                  "changes + the chapter witnesses when a handbook chapter changes + the voice census when a runtime "
+                  "Python source changes + the reason-code guard when one under ouroboros/ changes + authored widening; "
                   "Node: its floor, or every web test when the lane's inputs change")
 NOT_CHOSEN = "the selection can miss tests that import a changed file indirectly or read it as text"
 OFFICIAL_RULE = "changed = what this installation has apart from the official version, no file asking for the whole suite; "
@@ -58,6 +58,36 @@ BOOK_WITNESSES = ("tests/test_nano_reference_capacity.py", "tests/test_reference
                   "tests/test_two_part_brief.py")
 DOMAIN_WITNESSES = ("tests/test_domain_manifest.py", "tests/test_domain_report.py")
 _DOMAINS = "ouroboros/domains.toml"
+# The tests that ask a chapter for its own words read the handbooks as data — most through
+# tests/_governance_docs_shared.py, a few through the book loader or a chapter's own file — which no
+# import of theirs names: a chapter edited alone selected none of them, and the modules that pin their
+# words turned red only after the merge (#6754). By name, not every reader of Markdown. A tree without
+# one (a synthetic one) skips them.
+CHAPTER_WORDS_WITNESSES = ("tests/test_architecture_facts.py",
+                           "tests/test_architecture_r1_contracts.py",
+                           "tests/test_available_subagents_runtime_review_fixes.py",
+                           "tests/test_claudexor_owned_daemon.py",
+                           "tests/test_delegated_skill_payload.py",
+                           "tests/test_development_residency.py",
+                           "tests/test_docs_sync.py",
+                           "tests/test_health_invariants_ownership.py",
+                           "tests/test_packaging_sync.py",
+                           "tests/test_repo_read_limits.py",
+                           "tests/test_review_pool.py",
+                           "tests/test_session_environment_facts.py",
+                           "tests/test_settings_read_seam.py",
+                           "tests/test_skill_widget_surface.py",
+                           "tests/test_telegram_settings.py",
+                           "tests/test_trust_metadata.py")
+
+
+def chapter_words_input(path: str) -> bool:
+    """A changed handbook source (an entrypoint or a chapter) the chapter witnesses quote."""
+    from ouroboros.reference_books import book_path_role
+
+    return book_path_role(path) in ("entrypoint", "chapter")
+
+
 # The voice census (tests/test_host_message_voice.py) reads the runtime Python roots the same way — source
 # text, never imports (#5639): a chat/send site or host row can appear wherever a producer is added, edited
 # or removed, so any changed Python source under those roots selects it beside the ordinary scope.
@@ -451,6 +481,11 @@ def select_from_paths(repo: Path, paths: Iterable[str], *, base: str, extra_test
         named = {**dict.fromkeys(BOOK_WITNESSES, "book witness: a runtime book changed"),
                  **dict.fromkeys(DOMAIN_WITNESSES if _DOMAINS in books else (), f"domain witness: {_DOMAINS} changed")}
         present = {path: why for path, why in named.items() if path in files}  # a synthetic tree lacks them
+        selected.update(present)
+        reasons.extend(present.items())
+    if not full and any(chapter_words_input(p) for p in changed):
+        why = "chapter witness: a handbook chapter changed"
+        present = {path: why for path in CHAPTER_WORDS_WITNESSES if path in files}  # a synthetic tree lacks them
         selected.update(present)
         reasons.extend(present.items())
     if not full and VOICE_CENSUS in files and any(voice_census_input(p) for p in changed):
