@@ -117,6 +117,16 @@ def test_history_and_display_view_omit_local_api_connection_name(tmp_path):
     assert views["child-api"]["configured_subagent"] == {"route": clean_route}
     assert views["child-meta"]["metadata"]["configured_subagent"] == {"route": clean_route}
 
+    other = {**snapshot, "route": {"kind": "api_model", "target_id": "openai@other::model-b"}}
+    seed_result(tmp_path, "both", {"task_id": "both", "status": "running", "configured_subagent": snapshot,
+                                   "metadata": {"configured_subagent": other}})
+    task_store.patch_handoff(tmp_path, "both", "launch_handoffs", "op", lambda _: {"state": "claimed"})
+    both = json.loads(task_store.display_documents(tmp_path, ["both"])["both"])
+    assert both["configured_subagent"] == {"route": clean_route}
+    assert both["metadata"]["configured_subagent"] == {"route": {**clean_route, "target_id": "openai::model-b"}}
+    assert both["launch_handoffs"]["op"]["state"] == "claimed"
+    assert read_result(tmp_path, "both")["metadata"]["configured_subagent"]["route"] == other["route"]
+
     logs = tmp_path / "logs"
     logs.mkdir(exist_ok=True)
     chat_rows = [

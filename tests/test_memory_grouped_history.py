@@ -341,7 +341,7 @@ def test_a_moved_row_stays_in_one_room_when_only_an_address_read_succeeded(root,
         facts = inventory.membership_facts(root)
         print("Moved row during contention, then after recovery:", shown, end=" ")
         for room in (1, chat):
-            _, _, candidates, membership, _ = _project_history_context(root, room)
+            _, _, candidates, membership, _plan, _ = _project_history_context(root, room)
             assert membership.bindings is before and not membership.complete
             assert membership("reader01") == candidates.get("reader01", 0) == 0, shown
             page = json.loads(_assemble_history_response(root, room, 20, 20))

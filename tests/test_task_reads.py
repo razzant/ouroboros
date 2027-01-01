@@ -407,3 +407,50 @@ def test_the_prefetch_decodes_each_view_once_and_loads_stay_private(tmp_path, mo
     assert len(decoded) == len(tasks), "one decode per view per read, however often the read looks"
     first, second = reads.load(tmp_path, "task-1"), reads.load(tmp_path, "task-1")
     assert first == second and first is not second and first["metadata"] is not second["metadata"]
+
+
+def test_display_and_handoff_reads_walk_only_their_keys_as_the_store_grows(tmp_path):
+    """The planner still thinks every table holds one row. A scan per requested key gets expensive."""
+    from ouroboros import store
+    from tests._cost_meter import CostMeter, tagged, vm_allowance
+
+    keys = ["a", "b", "c", "d", "e", "nul\x00key", "mix\x00ed"]
+    with store.open_store(tmp_path, write=True) as txn:
+        for key in keys:
+            txn.store_task({"task_id": key, "root_task_id": key, "status": "running", "tool_calls": 3, "_schema_version": 1})
+            txn.put_handoff(key, "launch_handoffs", "op", {"state": "claimed", "task_id": key})
+            if key == keys[0]:
+                txn.conn.execute("ANALYZE")
+
+    def measured():
+        store.close_connections_under(tmp_path)
+        with CostMeter(tmp_path) as meter:
+            views = tagged("read", lambda: task_store.display_documents(tmp_path, keys))
+            versions = tagged("read", lambda: task_store.task_versions(tmp_path, keys))
+            trees = tagged("read", lambda: task_store.task_facts(tmp_path, roots=keys))
+            from ouroboros.store_binding_rows import capture_lineage
+
+            def lineage():
+                with store.open_store(tmp_path, write=False) as txn:
+                    return capture_lineage(txn, [*keys, *keys])
+
+            links = tagged("read", lineage).tuples()
+        assert len(links) == len(keys) and {r[0] for r in links} == versions.keys() == trees.keys() == set(keys)
+        assert views.keys() == set(keys)
+        for key, text in views.items():
+            doc = json.loads(text)
+            assert doc["task_id"] == key and doc["tool_calls"] == 3
+            assert doc["launch_handoffs"] == {"op": {"state": "claimed", "task_id": key}}
+        return views, meter.snapshot("read")["counts"]["vm_steps"]
+
+    before, small = measured()
+    with store.open_store(tmp_path, write=True) as txn:
+        ids = [(f"lone-{i}",) for i in range(4096)]
+        txn.conn.executemany("INSERT INTO tasks (task_id, status) VALUES (?, 'completed')", ids)
+        txn.conn.executemany("INSERT INTO task_bodies VALUES (?, '{}')", ids)
+        txn.conn.executemany("INSERT INTO task_cards (task_id, tool_calls) VALUES (?, 1)", ids)
+        txn.conn.executemany("INSERT INTO task_handoffs (task_id, op_id, kind, facts) "
+                             "VALUES (?, 'op', 'launch_handoffs', '{}')", ids)
+    after, large = measured()
+    assert before == after
+    assert 0 < small and 0 < large <= small + vm_allowance(4096 + len(keys), len(keys)), (small, large)

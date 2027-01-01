@@ -7,7 +7,7 @@ import sqlite3
 
 import pytest
 
-from ouroboros.store_capture import CaptureTypeError, capture
+from ouroboros.store_capture import CaptureTypeError, capture, in_clauses, variable_limit
 
 TEXTS = ["", "plain", "é😀 中文", "nul\x00inside", 'quote " and \\ back', '{"json": [1, 2.5, true, null]}', "\n\t\r"]
 INTEGERS = [0, 1, -1, 2 ** 63 - 1, -(2 ** 63), 2 ** 53 + 1]
@@ -117,3 +117,31 @@ def test_captures_inside_one_transaction_are_one_snapshot(tmp_path):
     reader.execute("COMMIT")
     assert first.rows() == second.rows() == [{"id": 1, "txt": TEXTS[1]}]
     assert json.loads(capture(reader, "SELECT txt FROM t WHERE id=1", (), ("txt",)).text) == [["changed"]]
+
+
+def test_in_clauses_keeps_clean_values_in_one_json_each_and_chunks_nul_strings(monkeypatch):
+    from types import SimpleNamespace
+    from ouroboros import store_capture
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE items(val TEXT PRIMARY KEY)")
+    conn.executemany("INSERT INTO items VALUES (?)", [("pfx",), ("pfx\x00a",), ("pfx\x00b",), ("pfx\x00c",)])
+    assert variable_limit(SimpleNamespace()) == 999
+    assert in_clauses([], conn) == []
+    for affinity in (False, True):
+        [(clause, (values,))] = in_clauses(["pfx", "missing", None], conn, affinity=affinity)
+        assert json.loads(values) == ["pfx", "missing"]
+        assert conn.execute(f"SELECT val FROM items WHERE val {clause}", (values,)).fetchall() == [("pfx",)]
+    packed, bound = store_capture.value_queries(["pfx", "pfx\x00a", "pfx\x00b"])
+    assert "json_each" in packed[0] and bound[1] == ("pfx\x00a", "pfx\x00b")
+    assert [r[0] for sql, args in (packed, bound) for r in conn.execute(sql, args)] == ["pfx", "pfx\x00a", "pfx\x00b"]
+
+    monkeypatch.setattr(store_capture, "variable_limit", lambda _: 7)
+    clauses = in_clauses(["pfx", "pfx\x00a", "pfx\x00b", "pfx\x00c"], conn, reserved=5)
+    assert json.loads(clauses[0][1][0]) == ["pfx"]
+    assert [params for _, params in clauses[1:]] == [("pfx\x00a", "pfx\x00b"), ("pfx\x00c",)]
+    assert [len(conn.execute(f"SELECT val FROM items WHERE val {sql}", params).fetchall())
+            for sql, params in clauses] == [1, 2, 1]
+    found = {row[0] for clause, params in in_clauses(["pfx\x00a", "pfx\x00c"], conn, reserved=5)
+             for row in conn.execute(f"SELECT val FROM items WHERE val {clause}", params)}
+    assert found == {"pfx\x00a", "pfx\x00c"}

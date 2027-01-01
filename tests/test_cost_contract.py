@@ -1459,12 +1459,13 @@ def _registration_sample(root, size, axis):
     def history():
         # Project page candidate selection. test_history_addressed measures Main's page
         # and quiet after reads. The registration stand also measures main_history.
-        from ouroboros.gateway.history_paging import room_lens
+        from ouroboros.gateway.history_paging import history_source, room_lens
 
-        reserved, refs, bindings, rooms, complete = _project_history_context(root, target, strict=True)
+        reserved, refs, bindings, rooms, opening, complete = _project_history_context(root, target, strict=True)
+        plan = room_lens(root, target, reserved, refs, bindings, opening=opening)
         assert complete and reserved == chats and 1 not in reserved
         shown = _make_thread_filter(target, reserved, refs, rooms)
-        lens = room_lens(root, target, reserved, refs, bindings, strict=True)["chat"]
+        lens = history_source(root, "chat", plan["chat"]).lens
         rows = [entry.row for entry in dialogue_store.probe_rows(root, "chat", lens.keys, seqs=lens.seqs, limit=20)]
         assert [r["text"] for r in rows if shown(r["chat_id"], r)] == [p.MARKERS[target]]
 

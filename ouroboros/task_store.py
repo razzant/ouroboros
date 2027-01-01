@@ -17,7 +17,7 @@ from typing import Any, Callable, Collection, Dict, Iterable, Iterator, List, Na
 
 from ouroboros import store, store_hot_facts, store_task_cards
 from ouroboros.store import Txn, open_store
-from ouroboros.store_capture import Captured, capture, in_halves
+from ouroboros.store_capture import Captured, capture, in_halves, value_queries
 
 FACT_KEYS = ("task_id", "status", "ts", "updated_at", "delegation_role", "parent_task_id", "project_id", "root_task_id",
              "child_drive_root", "headless_child_drive_root", "superseded_by", "retry_task_id",
@@ -270,7 +270,7 @@ def _fetch(txn: Txn, where: str = "", params: Iterable[Any] = ()) -> List[Tuple[
     ids = sorted(row[0] for row in selected.tuples())
     columns = ("task_id", "body", *(store_task_cards.FIELDS if join else ()))
     select = f"SELECT t.task_id, b.body{cards} {tables} WHERE t.task_id IN (SELECT value FROM json_each(?))"
-    return [(rows, _handoff_capture(txn, page)) for page, rows in _pages(txn, ids, select, columns)]
+    return [(rows, _handoff_capture(txn, (page,))) for page, rows in _pages(txn, ids, select, columns)]
 
 
 def _pages(txn: Txn, ids: List[str], select: str, columns: Tuple[str, ...]) -> Iterator[Tuple[str, Captured]]:
@@ -292,10 +292,12 @@ def _pages(txn: Txn, ids: List[str], select: str, columns: Tuple[str, ...]) -> I
         start += size
 
 
-def _handoff_capture(txn: Txn, ids_json: str) -> Captured:
-    """The handoff rows of the tasks ``ids_json`` names, as stored, in ONE step (decoded after release)."""
-    return capture(txn.conn, "SELECT rowid AS seq, task_id, kind, op_id, facts FROM task_handoffs WHERE task_id IN "
-                   "(SELECT value FROM json_each(?))", (ids_json,), ("seq", "task_id", "kind", "op_id", "facts"))
+def _handoff_capture(txn: Txn, params: tuple, keys: str = "SELECT value FROM json_each(?)") -> Captured:
+    """Drive the read from the keys. Even a fixed join order can scan per key if ANALYZE saw one row;
+    hint that a given key matches few rows here and in the display and card joins."""
+    return capture(txn.conn, f"SELECT h.rowid AS seq, h.task_id, h.kind, h.op_id, h.facts FROM ({keys}) AS k "
+                             "CROSS JOIN task_handoffs AS h ON unlikely(h.task_id = k.value)",
+                   params, ("seq", "task_id", "kind", "op_id", "facts"))
 
 
 def _handoff_records(captured: Captured) -> List[Dict[str, Any]]:
@@ -642,14 +644,24 @@ def select_lineage(root: Any, parent: str, root_id: str, *, direct_only: bool = 
     return _decode(fetched)
 
 
-def task_facts(root: Any, *, where: str = "", params: Iterable[Any] = ()) -> Dict[str, Dict[str, Any]]:
-    """Typed facts of every task (keyed by task id) without reading a body: the keys
+def task_facts(root: Any, *, where: str = "", params: Iterable[Any] = (),
+               roots: Optional[Iterable[str]] = None) -> Dict[str, Dict[str, Any]]:
+    """Typed facts, optionally for the given trees only, without reading a body: the keys
     ``FACT_KEYS`` as strings (``""`` for no fact), ``presence_authority_recorded`` as a bool."""
-    clause = f"WHERE {where}" if where else ""
+    if roots is None:
+        queries = [("tasks" + (f" WHERE {where}" if where else ""), params)]
+    else:
+        if where or params:
+            raise ValueError("select by roots or by predicate, not both")
+        queries = [(f"({sql}) k CROSS JOIN tasks INDEXED BY tasks_root ON root_task_id=k.value", args)
+                   for sql, args in value_queries(set(roots))]
+        if not queries:
+            return {}
     with open_store(root, write=False) as txn:
-        captured = capture(txn.conn, f"SELECT {','.join(FACT_KEYS)} FROM tasks {clause}", params, FACT_KEYS)
+        pages = [capture(txn.conn, f"SELECT {','.join(FACT_KEYS)} FROM {source}", args, FACT_KEYS)
+                 for source, args in queries]
     facts = {}
-    for record in captured.rows(key=lambda record: record["task_id"]):
+    for record in sorted((r for page in pages for r in page.rows()), key=lambda r: r["task_id"]):
         row = {key: str(record[key] or "") for key in FACT_KEYS if key != "presence_authority_recorded"}
         row["presence_authority_recorded"] = bool(record["presence_authority_recorded"])
         facts[row["task_id"]] = row
@@ -1005,51 +1017,33 @@ def _card_sql(view: str) -> str:
     return f"CASE WHEN c.task_id IS NULL THEN {view} ELSE json_patch({view}, {patch}) END"
 
 
-def _project_display_configured_route(document: Dict[str, Any]) -> bool:
-    """Re-project kept ``configured_subagent.route`` through ``requested_executor_route`` in display views."""
-    from ouroboros.subagent_messages import requested_executor_route
-
-    changed = False
-    for container in (document, document.get("metadata")):
-        if not isinstance(container, dict):
-            continue
-        snapshot = container.get("configured_subagent")
-        route = snapshot.get("route") if isinstance(snapshot, dict) else None
-        if not isinstance(route, dict) or route.get("kind") != "api_model" or not isinstance(route.get("target_id"), str):
-            continue
-        projected = requested_executor_route(container)
-        if projected:
-            if projected != route:
-                snapshot["route"] = projected
-                changed = True
-        else:
-            route.pop("target_id", None)
-            changed = True
-    return changed
-
-
 def display_documents(root: Any, task_ids: Iterable[str],
                       versions: Optional[Dict[str, int]] = None) -> Dict[str, str]:
     """The display views (``DISPLAY_DROPPED``) of several documents as JSON text, row-backed
-    fields projected: ONE aggregated row in ONE short read, everything else after it closes.
+    fields projected: one short read, one aggregate per key batch (NUL ids bind separately).
     A page of tasks costs a few interpreter hand-offs and kilobytes, not a row step per task and
     the megabytes of evidence; each caller decodes its own private copy of a text. ``versions``
     receives each view's ``write_seq`` from the same read."""
+    from ouroboros.subagent_messages import show_configured_routes
+
     ids = sorted({str(task_id) for task_id in task_ids if str(task_id or "").strip()})
     if not ids:
         return {}
+    batches = value_queries(ids)
     with open_store(root, write=False) as txn:
         _columns, join = store_task_cards.select(txn)
         view = _card_sql(_display_sql()) if join else _display_sql()
-        views = capture(txn.conn,  # '' || ...: the view travels as a string, decoded per use
-                        f"SELECT t.task_id, '' || {view} AS view, t.write_seq FROM tasks AS t JOIN task_bodies AS b "
-                        f"ON b.task_id = t.task_id{join} WHERE t.task_id IN (SELECT value FROM json_each(?))",
-                        (json.dumps(ids),), ("task_id", "view", "write_seq"))
-        handoff_capture = _handoff_capture(txn, json.dumps(ids))
-    handoff_rows = _handoff_records(handoff_capture)
+        views = [capture(txn.conn,
+                         f"SELECT t.task_id, '' || {view} AS view, t.write_seq FROM ({sql}) AS k "
+                         "CROSS JOIN tasks AS t ON unlikely(t.task_id = k.value) "
+                         f"CROSS JOIN task_bodies AS b ON unlikely(b.task_id = t.task_id){join}",
+                         params, ("task_id", "view", "write_seq"))
+                 for sql, params in batches]
+        captures = [_handoff_capture(txn, params, sql) for sql, params in batches]
+    handoff_rows = [row for batch in captures for row in _handoff_records(batch)]
     handoffs = store.decode_handoffs(ids, handoff_rows)
     held = {record["task_id"] for record in handoff_rows}
-    found = views.tuples()
+    found = [row for page in views for row in page.tuples()]
     if versions is not None:
         versions.update((task_id, int(seq or 0)) for task_id, _text, seq in found)
     projected: Dict[str, str] = {}
@@ -1063,24 +1057,26 @@ def display_documents(root: Any, task_ids: Iterable[str],
         if task_id in held:
             doc = store.project_handoffs(doc, handoffs[task_id])
             changed = True
-        if needs_route and _project_display_configured_route(doc):
+        if needs_route and show_configured_routes(doc):
             changed = True
         projected[task_id] = store.document_text(doc) if changed else text
     return projected
 
 
 def task_versions(root: Any, task_ids: Iterable[str]) -> Dict[str, Tuple[int, str, bool]]:
-    """Each stored task's ``(write_seq, status, owes_synthesis)``, typed columns only, in ONE
-    aggregated row: whether documents a window shows changed since it read them, and which of them
+    """Each stored task's ``(write_seq, status, owes_synthesis)``, typed columns only, in one
+    snapshot: whether documents a window shows changed since it read them, and which of them
     are settled now. An id the store does not hold is absent from the answer."""
     ids = sorted({str(task_id) for task_id in task_ids if str(task_id or "").strip()})
     if not ids:
         return {}
+    batches = value_queries(ids)
     with open_store(root, write=False) as txn:
-        captured = capture(txn.conn, "SELECT task_id, write_seq, status, owes_synthesis FROM tasks WHERE task_id IN "
-                           "(SELECT value FROM json_each(?))", (json.dumps(ids),),
-                           ("task_id", "write_seq", "status", "owes_synthesis"))
-    return {task_id: (int(seq or 0), str(status or ""), bool(owes)) for task_id, seq, status, owes in captured.tuples()}
+        pages = [capture(txn.conn, f"SELECT task_id, write_seq, status, owes_synthesis FROM ({sql}) k "
+                         "CROSS JOIN tasks t ON unlikely(t.task_id=k.value)", params,
+                         ("task_id", "write_seq", "status", "owes_synthesis")) for sql, params in batches]
+    return {task_id: (int(seq or 0), str(status or ""), bool(owes))
+            for page in pages for task_id, seq, status, owes in page.tuples()}
 
 
 def task_drive_status(root: Any, task_ids: Iterable[str]) -> Dict[str, Tuple[str, str]]:

@@ -7,8 +7,8 @@ split a logical batch into bounded reads (owner decisions 2026-10-05, DESIGN "Hi
 edges"). The chat and progress streams keep separate quotas (``human``,
 ``progress``), each counted by its own predicate. A room's rows are addressed
 (``RoomLens``): indexed probes over the facts of the room -- its chat, the lineage
-columns of its bound tasks, the owner ids its bindings name; one statement per column -- so a page costs
-the room's own rows, never another room's history (``dialogue_store.probe_rows``).
+columns of its bound tasks, the owner ids its bindings name. Ordinary keys share one statement per
+column; older JSON1 needs direct binds for keys with NUL (``dialogue_store.probe_rows``).
 Coordinates are the chain coordinates the store keeps: every cursor an older
 body or a client holds names the same rows. Backward paging stops at the first
 pending bytes below its cut (``window.truncated_by`` names ``<stream>_importing``).
@@ -29,7 +29,7 @@ import zlib
 from typing import AbstractSet, Any, Dict, NamedTuple, Tuple
 
 from ouroboros import dialogue_store as ds
-from ouroboros.chat_chain import main_room_probes, pending_floor, pending_imports
+from ouroboros.chat_chain import main_room_probes, pending_floor, pending_imports, reached_tasks
 from ouroboros.checkpoint_waits import wait_episode
 from ouroboros.contracts.chat_id_policy import is_a2a_chat_id
 from ouroboros.dialogue_read_budget import ReadBudget
@@ -384,11 +384,86 @@ def notes_stamp(data_dir):
     return f"{stat.st_ino}:{stat.st_size}"
 
 
+CHILD_IDENTITY = ("subagent_task_id", "root_task_id", "parent_task_id", "delegation_role", "subagent_role")
+
+
+def legacy_speaker(typed, document):
+    """As in search and room_messages, the stripped key supplies typed lineage. Only
+    metadata can name a speaker on the original padded key. Never borrow its execution."""
+    source = document if isinstance(document, dict) else {}
+    metadata = source.get("metadata")
+    metadata = metadata if isinstance(metadata, dict) else {}
+    role = typed.get("delegation_role") or metadata.get("delegation_role")
+    # Keep the descriptive role spellings for subagent_message_meta, even on
+    # an old task that split its links between the body and its metadata.
+    links = {key: typed.get(key) or source.get(key) or metadata.get(key)
+             for key in ("parent_task_id", "root_task_id", "subagent_role", "role")}
+    return {"delegation_role": role, **links}
+
+
+def prefetch_history_tasks(reads, rooms, cache, task_ids, *, speakers_only=False):
+    """Only an exact live key may supply an effective result. Keep historical
+    speakers apart from results, including failed reads, for the whole page."""
+    from ouroboros.task_results import validate_task_id
+
+    live, legacy = set(), {}
+    for task_id in set(task_ids) - cache.keys():
+        if not task_id:
+            continue
+        try:
+            if validate_task_id(task_id) == task_id:
+                live.add(task_id)
+                continue
+        except ValueError:
+            pass
+        cache[task_id] = {}  # no effective attempt, even if the normalized key names a live task
+        legacy[task_id] = rooms.lineage(task_id)
+    # Below the page, stop at the first actual message. Don't open every candidate's
+    # replicas or follow its successors before the room predicate has even run.
+    if live and not speakers_only:
+        reads.prefetch(live)
+    if not legacy:
+        return
+    # On the same key the display view also holds the child's descriptive role.
+    wanted = {tid for tid, facts in legacy.items() if not facts.get("delegation_role") or (
+        tid == tid.strip() and facts["delegation_role"].lower() == "subagent")}
+    try:
+        views = reads.views(wanted) if wanted else {}
+    except StoreMigrating:
+        raise
+    except (StoreError, ValueError, RecursionError):  # a handoff may fail to decode after capture
+        reads.failed = True
+        views = None
+    for tid, facts in legacy.items():
+        document = (views or {}).get(tid)
+        if tid in wanted and not isinstance(document, dict):
+            if views is not None and reads.absent(tid) and (not facts or tid != tid.strip()):
+                cache[tid] = {"_history_result_absent": True}
+            else:  # unreadable, or the same key supplied lineage but no display document
+                reads.failed = True
+            continue
+        cache["legacy_speaker", tid] = legacy_speaker(facts, document)
+
+
+def lend_child_meta(row, meta, *, execution=False):
+    """Return only fields the recency floor may take back. Identity alone
+    places the child across attempts. A matching result also lends execution."""
+    fields = meta if execution else CHILD_IDENTITY
+    missing = {key: meta[key] for key in fields if key not in row or (key in CHILD_IDENTITY and not row[key])}
+    defer = execution and not row.get("delegation_role")
+    row.update(missing)
+    return missing.keys() if defer else ()
+
+
 class RoomLens(NamedTuple):
     """How one stream of a room is addressed in the store: its ``keys`` (``dialogue_store.probe_rows``
-    columns and values, one statement per column) and, for the chat stream, the coordinates
+    columns and values) and, for the chat stream, the coordinates
     (``seqs``) of the owner rows a binding names without a client id, resolved by identity once per
-    request. ``main_projects`` defers Main's address discovery until all requested streams are frozen.
+    request. ``main_projects``, ``project_lineage`` and ``project_openings`` defer Main's addresses, a Project's
+    descendants and its opening rows until all requested streams are frozen. When an idle Project ``after`` delta has
+    both global stream ends unchanged, ``_history_sources`` clears ``project_lineage`` without
+    expanding task/descendant probes (keeping ``appearance`` ``room:<chat>`` for gap checks); that
+    idle lens is valid only for its empty ``[upper, upper)`` span and must not be reused for probes.
     Resolved keys keep their pending spans even for a later latest-arrival read in this request.
     ``room_membership.row_rooms`` decides each candidate.
     ``chrono``: the chat stream of a room holding imported earlier messages reads in time order
@@ -398,59 +473,68 @@ class RoomLens(NamedTuple):
     seqs: Tuple[int, ...] = ()
     chrono: bool = False
     main_projects: AbstractSet[int] | None = None
-    main_imports: tuple | None = None
+    imports: tuple | None = None
+    project_lineage: Tuple[str, ...] | None = None
+    project_openings: tuple | None = None  # a Project's opening refs: addressed after the freeze (``_history_sources``)
 
 
-def _descendants(data_dir: pathlib.Path, tasks: list, strict: bool = False) -> list:
-    """The task ids the store's lineage places under ``tasks``: the whole tree of a bound root by
-    ``root_task_id``, and the children of a bound mid-tree task generation by generation by
-    ``parent_task_id`` (one indexed read per generation, 500 ids per statement). An unavailable store
-    names none (their rows then stay where they were written, as the room rule itself would leave them);
-    ``strict`` (a search's "no match", ``chat_search``) raises it."""
-    from ouroboros.task_store import task_facts
+class OpeningRead:
+    """Partial Project addresses need a unique original *before* computing the view. Hold its
+    coordinate and the earlier import frontier: a backfill or a rival can arrive during this read."""
 
-    known, found, frontier = set(tasks), set(), sorted(tasks)
-    while frontier:
-        generation: set = set()
-        for start in range(0, len(frontier), 500):
-            chunk = frontier[start:start + 500]
-            marks = ",".join("?" * len(chunk))
-            try:
-                facts = task_facts(data_dir, where=f"root_task_id IN ({marks}) OR parent_task_id IN ({marks})",
-                                   params=(*chunk, *chunk))
-            except StoreError:
-                if strict:
-                    raise
-                log.debug("task lineage unavailable for the room lens", exc_info=True)
-                return sorted(found)
-            generation.update(task for task in facts if task not in known)
-        known |= generation
-        found |= generation
-        frontier = sorted(generation)
-    return sorted(found)
+    def __init__(self, root, selected):
+        from ouroboros.binding_keys import projectable_ref
+
+        self.partial = {}
+        older = any((ref := projectable_ref(row)) is not None and "row_sha256" not in ref
+                    for row in selected.openings.values())
+        self.imports = pending_imports(root, "chat") if older else None
+
+    def resolve(self, root, ref):
+        """Use the same partial address for the page and a copy outside its row quota."""
+        from ouroboros.project_dialogue import _source_ref_identity, resolve_owner_message_source
+        if "row_sha256" in ref:
+            return resolve_owner_message_source(root, ref)
+        key = _source_ref_identity(ref)
+        if key not in self.partial:
+            raise StoreError("Project opening unavailable")
+        if entry := self.partial[key]:
+            return entry.row
+        if self.imports and self.imports[1] != ():
+            raise StoreMigrating("Project opening still importing")
+        ds.require_imported(root, "chat")
+        return None
+
+    def unresolved(self, row):
+        from ouroboros.chat_chain import _row_chat_id
+        from ouroboros.project_dialogue import _entry_source_identities
+        from ouroboros.room_membership import binding_origin_allowed
+
+        return (self.imports and self.imports[1] != () and binding_origin_allowed(_row_chat_id(row), row)
+                and any(self.partial[k] is None for k in self.partial.keys() & _entry_source_identities(row)))
 
 
 def room_lens(data_dir: pathlib.Path, thread_id: int, project_chat_ids: AbstractSet[int], source_refs: list,
-               bindings_by_task: Dict[str, int], *, strict: bool = False) -> Dict[str, RoomLens]:
-    """Prepare the room's address plan per stream. For Main, use ``history_source(...).lens`` or the
-    page's resolved lens for the full probes. Only after freezing the requested streams can the reader
-    discover their addresses without losing a first arrival. A Project reads its own chat, the lineage columns for
+               bindings_by_task: Dict[str, int], *, opening=None) -> Dict[str, RoomLens]:
+    """Prepare the room's address plan per stream. For Main or a Project, use
+    ``history_source(...).lens`` or a non-idle page's resolved lens for the full probes (an idle
+    Project ``after`` delta leaves task/descendant probes out because its span is empty). Only after
+    freezing the requested streams can the reader discover their addresses or descendants without
+    losing a first arrival. A Project reads its own chat, the lineage columns for
     bound tasks and their descendants (even a missing child can name one as its parent) and
     the owner rows its bindings name (by client id, else by chat and time). Other rooms
     probe their stored chat only. Main adds question pointers to ``chat_chain.main_room_probes``,
     including rows with no chat but excluding hidden and agent-to-agent chats.
     It skips place chats so a bulk import cannot bury Main's rows, but keeps their narration."""
     if thread_id in project_chat_ids:
-        bound = sorted(task for task, chat in bindings_by_task.items() if chat == thread_id)
-        tasks = bound + _descendants(data_dir, bound, strict)
-        keys: list = [("chat_id", thread_id)]
-        for task in tasks:
-            keys.extend((("task_id", task), ("parent_task_id", task), ("root_task_id", task)))
-        # Rows written elsewhere that this room also shows (``room_membership.appearance_keys``).
-        shown = (("appearance", f"room:{thread_id}"), *(("appearance", f"task:{task}") for task in tasks))
-        seqs = {entry.seq for entry in owner_message_entries(data_dir, source_refs).values() if entry is not None}
-        return {"chat": RoomLens((*keys, *shown), tuple(sorted(seqs))),
-                "progress": RoomLens(tuple(keys))}
+        lineage = tuple(sorted(task for task, chat in bindings_by_task.items() if chat == thread_id)) or None
+        own = (("chat_id", thread_id),)
+        # A partial address has already been resolved for the cursor view. Exact refs still need a seek.
+        seqs = tuple(sorted({e.seq for e in opening.partial.values() if e is not None})) if opening else ()
+        refs = tuple(ref for ref in source_refs if not opening or "row_sha256" in ref)
+        return {"chat": RoomLens((*own, ("appearance", f"room:{thread_id}")), seqs, project_lineage=lineage,
+                                 project_openings=refs or None, imports=opening.imports if opening else None),
+                "progress": RoomLens(own, project_lineage=lineage)}
     if thread_id != 1:
         from ouroboros.place_arrivals import holds_history_import
 
@@ -478,9 +562,11 @@ class HistorySource:
         if not 0 <= self.upper <= end:
             raise HistoryCursorError("history_cursor_invalid", 400)  # a boundary this store never gave
         self.warm = None  # the room rule's lineage batch read (``RoomResolver.warm``), before rows are counted
-        self.floor, self.pending = lens.main_imports or pending_imports(self.root, source, before=self.upper)
+        self.warm_speakers = None  # the bounded search below a recent page also needs original speaker keys
+        _, self.pending = lens.imports or pending_imports(self.root, source)
         if self.pending is None:
             raise StoreMigrating("Dialogue history is still importing")
+        self.floor = pending_floor(self.pending, self.upper)
         self.counted = 0
 
     @property
@@ -494,8 +580,10 @@ class HistorySource:
     def _warmed(self, rows):
         """``rows``, after their tasks' lineage (and their ancestors') was read in batches."""
         if self.warm is not None and rows:
-            self.warm({str(row.get(key) or "") for row in rows for key in ("task_id", "parent_task_id", "root_task_id")
+            self.warm({str(row.get(key) or "").strip() for row in rows for key in ("task_id", "parent_task_id", "root_task_id")
                        if isinstance(row, dict)} - {""})
+        if self.warm_speakers is not None:
+            self.warm_speakers((str(row.get("task_id") or "") for row in rows), speakers_only=True)
         return rows
 
     def _stored_entry(self, row):
@@ -634,8 +722,11 @@ def history_source(root, source, lens, upper=None, *, physical=False):
     return _history_sources(root, {source: lens}, {source: upper}, physical=physical)[source]
 
 
-def _history_sources(root, lenses, upper=None, *, physical=False):
-    """Freeze each stream before finding Main's addresses, so an after cursor cannot skip a first arrival."""
+def _history_sources(root, lenses, upper=None, *, physical=False, after_upper=None):
+    """Freeze each stream before finding Main's addresses or a Project's descendants, so an after cursor
+    cannot skip a first arrival. A Project ``after`` delta skips descendants only when both global stream
+    ends (``chat`` and ``progress``) are unchanged; the resulting idle lens omits task/descendant probes
+    (keeping room keys such as ``appearance`` ``room:<chat>``) and is valid only for its empty span."""
     readers = {}
     for source, lens in lenses.items():
         bound = upper[source] if upper is not None else None
@@ -645,13 +736,30 @@ def _history_sources(root, lenses, upper=None, *, physical=False):
             readers[source] = ChronologicalSource(root, lens, bound)
         else:
             readers[source] = HistorySource(root, source, lens, bound)
+    quiet_after = (after_upper is not None and set(readers) == set(_SOURCES)
+                   and all(after_upper.get(source) == reader.upper for source, reader in readers.items()))
+    chat = readers.get("chat")
+    if chat is not None and (refs := getattr(chat.lens, "project_openings", None)):
+        # A backfill after this lookup must still be visible in the captured import frontier.
+        found = {} if quiet_after else owner_message_entries(root, refs)
+        seqs = set(chat.lens.seqs).union(e.seq for e in found.values() if e is not None)
+        chat.lens = chat.lens._replace(seqs=tuple(sorted(seqs)),
+                                       project_openings=None, imports=(chat.floor, chat.pending))
+    first = next(iter(lenses.values()))
     # All streams of one room carry the same reservations, including an empty set for Main.
-    projects = getattr(next(iter(lenses.values())), "main_projects", None)
+    projects = getattr(first, "main_projects", None)
     if projects is not None:
         probes, _ = main_room_probes(root, projects, readers.keys(), browser=True)
         for source, reader in readers.items():
             reader.lens = reader.lens._replace(keys=(*probes[source], *reader.lens.keys),
-                                               main_projects=None, main_imports=(reader.floor, reader.pending))
+                                               main_projects=None, imports=(reader.floor, reader.pending))
+    lineage = getattr(first, "project_lineage", None)
+    if lineage is not None:
+        tasks = () if quiet_after else sorted(reached_tasks(root, lineage))
+        probes = tuple((field, task) for task in tasks for field in ("task_id", "parent_task_id", "root_task_id"))
+        for source, reader in readers.items():
+            shown = (("appearance", f"task:{task}") for task in tasks) if source == "chat" else ()
+            reader.lens = reader.lens._replace(keys=(*reader.lens.keys, *probes, *shown), project_lineage=None)
     return readers
 
 
@@ -701,7 +809,7 @@ def select_history_page(data_dir, thread_id, view, cursor, quotas, predicates, c
     horizon, chains, chrono = {}, {}, {}
     # An after read freezes fresh ends. Every other continuation keeps the cuts its cursor froze.
     readers = _history_sources(data_dir, lens, continuation["upper"] if continuation and not after else None,
-                               physical=after)
+                               physical=after, after_upper=continuation["upper"] if after else None)
     for source, quota in (("chat", "human"), ("progress", "progress")):
         reader = readers[source]
         lens[source] = reader.lens
@@ -1248,7 +1356,7 @@ def _arrived_unread(data_dir, chat_id):
 
 
 def latest_arrival(rows, page, data_dir, row_matches_thread, stored_chat_id, projected_gaps=frozenset(),
-                   task_result=lambda _task_id: {"_history_result_absent": True}):
+                   task_result=lambda _task_id: {"_history_result_absent": True}, warm=None, warm_speakers=None):
     """``window.latest_message`` of a recent Main or Project read (DESIGN "Unread").
 
     The window is ordered and tailed by event time, but a room's message counts
@@ -1357,7 +1465,9 @@ def latest_arrival(rows, page, data_dir, row_matches_thread, stored_chat_id, pro
         stored = _stored_message(row_matches_thread, stored_chat_id, child)
         message = lambda entry: (stored(entry) and arrived(entry)  # noqa: E731
                                  and not message_elsewhere(entry, row_matches_thread))
-        entries, before, gaps = HistorySource(data_dir, "chat", page["lens"]["chat"], end).older(
+        reader = HistorySource(data_dir, "chat", page["lens"]["chat"], end)
+        reader.warm, reader.warm_speakers = warm, warm_speakers
+        entries, before, gaps = reader.older(
             start, 1, message, min(_ARRIVAL_SEARCH_ROWS, _READ_CEILING_ROWS))
         found = next(filter(message, entries), None)  # ``older`` stops at the newest one
         if page.get("speaker_unavailable") or gaps and _skipped_row_after(data_dir, offset(found) if found else before, start):

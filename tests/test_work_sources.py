@@ -1685,3 +1685,54 @@ def test_tool_can_discover_two_staged_files_with_same_display_name(tmp_path):
     assert first["name"] == second["name"] == "same.csv"
     assert first["ref"] != second["ref"]
     assert [view.read_source(ref)["text"] for ref in source["refs"]] == ["first source", "second source"]
+
+
+def test_project_pages_keep_a_gap_when_their_exact_opening_arrives_after_discovery(tmp_path, monkeypatch):
+    from ouroboros import dialogue_import
+    from tests._bindings import save_bindings
+    from tests._dialogue import seed
+
+    chat = create_project(tmp_path, 'garden', settings={})['chat_id']
+    original = {'ts': _stamp(0), 'direction': 'in', 'chat_id': 1, 'text': 'Orchard', 'client_message_id': 'origin'}
+    seed(tmp_path, archives={'chat_20260901T000000.jsonl': [original]})
+    dialogue_import.cutover(tmp_path)
+    ref, text = owner_row_source(original)
+    save_bindings(tmp_path, {'bindings': {TID: {'project_id': 'garden', 'project_chat_id': chat, 'source_ref': ref,
+                                                'source_text': text, 'source_projectable': True}}})
+    _row(tmp_path, 1, 'Before', chat=chat)
+    _row(tmp_path, 2, 'Now', chat=chat)
+    work = _send(tmp_path, _row(tmp_path, 3, 'Go on', chat=chat))
+    monkeypatch.setattr(work_sources, '_PAGE_ROWS', 1)
+
+    def open_view():
+        return work_sources.open_work_sources(work, ctx=_ctx(tmp_path, work, project='garden'), reads=['conversation'])
+
+    # Isolate an opening from the independent appearance backfill, which also reports a gap.
+    monkeypatch.setattr('ouroboros.room_appearances.pending_below', lambda *_: False)
+    view = open_view()
+    first = view.request['conversation']
+    assert not view.request['gaps'], view.request['gaps']
+    assert [m['text'] for m in first['rows']] == ['Now'] and first['next']
+    assert dialogue_import.run_dialogue_import(tmp_path)['state'] == 'done'
+    earlier = view.read_source(first['next'])
+    assert [m['text'] for m in json.loads(earlier['text'])] == ['Before']
+    assert {'kind': 'conversation', 'code': 'history_incomplete'} in earlier['gaps']
+    monkeypatch.setattr(work_sources, '_PAGE_ROWS', 10)
+    assert [m['text'] for m in open_view().request['conversation']['rows']] == ['Orchard', 'Before', 'Now']
+
+
+def test_missing_decision_is_reported_on_each_conversation_page(tmp_path, monkeypatch):
+    for n in range(3):
+        _row(tmp_path, n, 'host display', direction='out', type='quiz_answer', source='owner_quiz_answer',
+             task_id=ASKER, client_message_id=f'quiz_answer:{ASKER}:{QUIZ}{n}',
+             quiz={'quiz_id': QUIZ + str(n), 'state': 'answered', 'answered_index': 1})
+    task = _send(tmp_path, _row(tmp_path, 4, 'Continue'))
+    monkeypatch.setattr(work_sources, '_PAGE_ROWS', 1)
+    view = work_sources.open_work_sources(task, ctx=_ctx(tmp_path, task), reads=['conversation', 'decisions'])
+    gap = {'kind': 'decisions', 'code': 'not_found'}
+    assert gap in view.request['gaps']
+    previous = view.request['conversation']['next']
+    for _ in range(2):
+        page = view.read_source(previous)
+        assert gap in page['gaps'] and not json.loads(page['text'])
+        previous = page['previous']

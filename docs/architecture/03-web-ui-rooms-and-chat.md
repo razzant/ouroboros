@@ -169,7 +169,7 @@ Code: `room_work.js`, `project_folder.js`, `project_read_state.js`, `gateway/ui_
 
 ### History reads and the SSE v2 transport
 
-`GET /api/chat/history` reads pages of a room from `state/dialog.sqlite` and says when a page is not complete. During an import an unreadable page gets 503 `migrating`. If the registry of Projects cannot be read, Main's history is refused; `/api/chat/archive` then shows, for reading only, the messages whose room is proved.
+`GET /api/chat/history` pages a room in `state/dialog.sqlite`, reporting gaps (503 `migrating` if import blocks the read). It checks imports before openings and reads stored roles for legacy task ids. If the Project registry is unreadable, Main refuses; `/api/chat/archive` shows only messages with a proven room, read-only.
 
 Building a page takes processor time, so the server has one child process for it. If the child fails, the server builds pages itself and logs it. While the stores pass to another version of my code, new reads get 503 `migrating`, and the handover is refused if running reads do not end in 2 seconds.
 

@@ -753,10 +753,10 @@ def test_a_row_whose_room_the_rule_cannot_read_is_unavailable_never_left_out(tmp
 
 
 def test_a_bound_works_descendant_the_lens_cannot_name_is_unavailable_never_left_out(tmp_path, monkeypatch):
-    """A Project reads its bound work's descendants by the task store's lineage (``history_paging.room_lens``): a
+    """A Project reads its bound work's descendants by the task store's lineage (``history_paging.history_source``): a
     descendant's row written under Main with its task id alone is found only through them. While that store cannot
     answer, the search says it is unavailable, never a room read without them."""
-    from ouroboros import task_store
+    from ouroboros import chat_chain
     from ouroboros.store import StoreError
     from ouroboros.task_results import write_task_result
 
@@ -769,7 +769,7 @@ def test_a_bound_works_descendant_the_lens_cannot_name_is_unavailable_never_left
     def unreadable(*args, **kwargs):
         raise StoreError("unreadable")
     with monkeypatch.context() as patch:
-        patch.setattr(task_store, "task_facts", unreadable)
+        patch.setattr(chat_chain, "_reached", unreadable)
         code, body = _search(tmp_path, chat_id=room, q="plover")
     assert (code, body.get("reason_code"), body["candidates"], body["searched"]["beginning"]) == (
         503, "history_source_unavailable", [], False), body
