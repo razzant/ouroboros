@@ -23,6 +23,7 @@ from ouroboros.git_selection import BootCheckoutUnverified, selected_git
 from ouroboros.launch_roots import package_git_answer
 from ouroboros.utils import utc_now_iso  # noqa: F401
 from ouroboros.workspace_admission import package_git_env
+from supervisor import git_lock_cleanup
 from supervisor import git_ops_updates as _update_checkout
 
 log = logging.getLogger(__name__)
@@ -358,25 +359,30 @@ def _run_git_process_bounded(
     limit, cleanup_timeout, stop_by = None if timeout is None else float(timeout), 10, None
     source = owned = proc = interrupted = None
     empty = "" if text else b""
-    if said := package_git_answer(cmd, cwd or current_repo_dir()):
+    repo = cwd or current_repo_dir()
+    locks_before = None  # the store's locks as they stand before the command: an ended command may only take what appeared since (#5879)
+    if said := package_git_answer(cmd, repo):
         return 128, empty, said if text else said.encode()
     try:
         try:
-            piped, env = input_data, package_git_env(cwd or current_repo_dir(), env)  # may itself ask Git: before the start
+            piped, env = input_data, package_git_env(repo, env)  # may itself ask Git: before the start
             if input_data is not None and not text:
                 source, owned = stdin_source(input_data)
                 piped = None
+            if timeout is not None or stop is not None:  # the app can end this command (its limit, Stop): remember the store as it stands
+                locks_before = git_lock_cleanup.snapshot(cmd, repo, env)
             with tracked_start() as publish:
                 if stop is not None and stop():
                     raise CommandAdmissionClosed("Stop closed Git before it started")
                 proc = contained_popen(
                     subprocess.Popen, [selected_git(), *cmd[1:]] if cmd and cmd[0] == "git" else cmd,
-                    cwd=str(cwd or current_repo_dir()),
+                    cwd=str(repo),
                     stdin=source if piped is None else subprocess.PIPE,
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                     text=text, env=env,
                     **merge_hidden_kwargs(subprocess_new_group_kwargs()),
                 )
+                proc._ouroboros_git_cwd = str(repo)  # the folder this Git child runs in, for a sibling's lock sweep (#5879)
                 if stop_code is not None and getattr(proc, "_ouroboros_job", None) is not None:
                     proc._ouroboros_stop_exit = (stop_code,)
                 publish(proc)
@@ -422,6 +428,18 @@ def _run_git_process_bounded(
                             pipe.close()
                         except Exception:
                             log.warning("Could not close an exited Git child's pipe", exc_info=True)
+            if interrupted is not None and settled and locks_before is not None:
+                # The app ended this command and measured its whole tree gone: only the app knows the
+                # command is gone, so only the app takes the locks it may have left away, right now
+                # (#5879). A lock a live process holds stays: the sweep never touches one that stood
+                # before the command, nor any while a sibling Git command still runs in the store.
+                try:
+                    left = git_lock_cleanup.remove_ended(cmd, repo, env, locks_before, exclude=proc)
+                    if left:
+                        log.info("The ended Git command left %d lock file(s) behind; removed: %s",
+                                 len(left), ", ".join(str(path) for path in left))
+                except Exception:
+                    log.warning("Could not sweep the locks an ended Git command left behind", exc_info=True)
         if require_settled and (not settled or code < 0 or code in (FETCH_TIMEOUT_RC, *getattr(proc, "_ouroboros_stop_exit", ()))):
             unsettled = subprocess.SubprocessError(
                 f"{' '.join(cmd)}: normal process tree exit not proven (rc {code}): {stderr or ''}")
@@ -727,11 +745,14 @@ def _attach_detached_head_locked(branch: str, head: str) -> Tuple[bool, str]:
     timeout = get_rescue_git_timeout_sec()
     proc, reader, stop_required = None, None, False
     try:
+        repo_dir = str(current_repo_dir())
         with tracked_start() as publish:
-            proc = publish(contained_popen(subprocess.Popen,
-                [selected_git(), "update-ref", "--no-deref", "--stdin"], cwd=str(current_repo_dir()),
+            proc = contained_popen(subprocess.Popen,
+                [selected_git(), "update-ref", "--no-deref", "--stdin"], cwd=repo_dir,
                 env=host_git_env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT, **subprocess_new_group_kwargs()))
+                stderr=subprocess.STDOUT, **subprocess_new_group_kwargs())
+            proc._ouroboros_git_cwd = repo_dir  # the folder this Git writer runs in, for a sibling's lock sweep (#5879)
+            publish(proc)
         # Bytes avoid CRLF translation in Git's line protocol on Windows.
         proc.stdin.write((f"start\ncreate refs/heads/{branch} {head}\n"
                           f"symref-update HEAD refs/heads/{branch} oid {head}\nprepare\n").encode("utf-8"))

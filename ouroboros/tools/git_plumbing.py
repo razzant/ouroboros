@@ -954,7 +954,10 @@ def network_git_bounded(args: List[str], *, cwd: Any) -> Tuple[int, str, str]:
 
     limit = float(get_managed_update_fetch_timeout_sec())
     try:
-        done = work_domain.run(["git", "-c", "http.lowSpeedLimit=1024", "-c", "http.lowSpeedTime=30", *args],
+        # ``maintenance.auto=false``: an upkeep started inside the bounded command is killed with it
+        # and leaves ``objects/maintenance.lock`` for good (issue #5879).
+        done = work_domain.run(["git", "-c", "http.lowSpeedLimit=1024", "-c", "http.lowSpeedTime=30",
+                                "-c", "maintenance.auto=false", *args],
                                cwd=str(cwd), capture_output=True, text=True, errors="replace", timeout=limit,
                                env={**os.environ, "LC_ALL": "C", "LANG": "C", "GIT_TERMINAL_PROMPT": "0"})
     except subprocess.TimeoutExpired:
