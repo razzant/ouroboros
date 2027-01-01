@@ -5,7 +5,7 @@
 // them (by tokens the input in no class, by money the cost not split): none of them is a verdict, and the card raises no signal. The page's totals and tables above stay all-time; the period governs this card alone.
 import { formatUsd, number } from './storage_format.js';
 import { apiFetch } from './api_client.js';
-import { fmt } from './i18n.js';
+import { fmt, translateNow } from './i18n.js';
 import { patchRows, rowFrom, writeHtml, writeText } from './kept_rows.js';
 
 export const COST_PERIODS = [['24h', '24 hours'], ['7d', '7 days'], ['30d', '30 days']];
@@ -270,13 +270,26 @@ async function fetchPeriod(period, signal) {
     return (await response.json()).period;
 }
 
+// Both breakdown cards keep one translated label in flow. Moving it into and out of the
+// live region preserves its English source and the enclosing paragraph's translation scope.
+export function mountCostCounting(slot) {
+    slot.innerHTML = '<span aria-hidden="true"><span>Counting…</span></span><span role="status" aria-live="polite"></span>';
+    const [reserve, status] = slot.children;
+    const label = reserve.firstElementChild;
+    translateNow(label);
+    return (counting) => {
+        const target = counting ? status : reserve;
+        if (label.parentElement !== target) target.append(label);
+    };
+}
+
 /** Mount the card into `host`; returns `{ reload, leave }`. Nothing is read until the page calls `reload` (the tab shown,
  *  Refresh) or the owner picks a period; `reload({ ifIdle: true })` leaves a read already out alone. A later choice
  *  supersedes an earlier read. `leave()` is the page's: a read still out ends and its answer is dropped; true if one was. */
 export function mountCostPeriod(host, { load = fetchPeriod, period = '24h' } = {}) {
     host.innerHTML = `<section class="ui-card costs-period" aria-labelledby="costs-period-title">
         <div class="costs-card-head"><h3 class="dashboard-card-title" id="costs-period-title">By period</h3>
-            <p class="ui-status costs-period-status" role="status" aria-live="polite"><span aria-hidden="true">Counting…</span></p></div>
+            <p class="ui-status costs-period-status"></p></div>
         <p class="costs-table-note">Where the money of a period’s model calls went: cache writes, cache reads, output and uncached input, per model.</p>
         <div class="costs-period-choice" role="group" aria-label="Period">${COST_PERIODS.map(([key, label]) =>
         `<button type="button" class="ui-segment" data-cost-period="${key}" aria-pressed="false">${label}</button>`).join('')}</div>
@@ -284,7 +297,7 @@ export function mountCostPeriod(host, { load = fetchPeriod, period = '24h' } = {
         <div class="costs-period-writes-host"></div>
         <p class="costs-copy costs-period-note"></p>
     </section>`;
-    const counting = host.querySelector('.costs-period-status').firstElementChild;
+    const setCounting = mountCostCounting(host.querySelector('.costs-period-status'));
     const modelsEl = host.querySelector('.costs-period-models');
     const writesEl = host.querySelector('.costs-period-writes-host');
     const noteEl = host.querySelector('.costs-period-note');
@@ -317,7 +330,7 @@ export function mountCostPeriod(host, { load = fetchPeriod, period = '24h' } = {
             button.classList.toggle('active', active);
             button.setAttribute('aria-pressed', String(active));
         });
-        counting.removeAttribute('aria-hidden');
+        setCounting(true);
         pending?.abort();
         const control = typeof AbortController === 'function' ? new AbortController() : null;
         pending = control;
@@ -327,7 +340,7 @@ export function mountCostPeriod(host, { load = fetchPeriod, period = '24h' } = {
         pending = null;
         captureOpenUpstreams();
         const shown = costPeriodPresentation(view);
-        counting.setAttribute('aria-hidden', 'true');
+        setCounting(false);
         lastModels = shown.models;
         paintModels();
         paintWrites(writesEl, shown.writes, shown.uncached, shown.credits);
@@ -357,7 +370,7 @@ export function mountCostPeriod(host, { load = fetchPeriod, period = '24h' } = {
         read += 1;
         pending?.abort();
         pending = null;
-        if (cut) counting.setAttribute('aria-hidden', 'true');
+        setCounting(false);
         return cut;
     }
     return { reload, leave };

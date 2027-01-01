@@ -237,9 +237,9 @@ export function initSettings(ctx = {}) {
         const at = homeEl.scrollTop;
         if (levels.length && !besideBefore) {
             if (at <= 0 || !visible(homeEl)) return;
-            const saved = places.get(homeEl);
+            const saved = places.get(homeEl) ?? 0;
             if (at < saved && at >= homeEl.scrollHeight - homeEl.clientHeight - 1) return;
-            if (saved !== undefined && at !== saved) pendingChoice = false;  // the reader already moved on
+            if (at !== saved) pendingChoice = false;  // even the first scroll takes precedence over the pending choice
         } else if (!at && !visible(homeEl)) return;
         places.set(homeEl, at);
     }

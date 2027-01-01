@@ -3839,17 +3839,18 @@ test('a read of the present after the re-anchored page takes the authority back:
         'Beginning of saved history');
 });
 
+// The work's review, folded into its card, stamps no node: its attempts' rows (an earlier one folded into the latest
+// by the server's `review_group`) are held by the card alone (chat.js `record.historyIds`).
+const review = row('chat:868', 'alpha: clean', { role: 'system', system_type: 'skill_review', task_id: 'reviewer-child',
+    skill: 'alpha', group_id: 'task:scratch-work:alpha', presentation_owner_task_id: 'scratch-work', job_id: 'job-2',
+    row_address: addressOf('chat:868'), review_group: { surface: 'skill', id: 'task:scratch-work:alpha', skill: 'alpha',
+        presentation_owner_task_id: 'scratch-work', status: 'clean', attempts: [
+            { history_id: 'chat:866', job_id: 'job-1', skill: 'alpha', status: 'clean' },
+            { history_id: 'chat:868', job_id: 'job-2', skill: 'alpha', status: 'clean' }] } });
+
 // But a page of the older view still counts while a row of its own stays mounted, a row only a work card holds too
 // (chat.js `mountedIds`): the views mix, so the gap stays named.
 test('a row only its work card still holds keeps the older view\'s page counted: the gap stays named', async (t) => {
-    // The work's review, folded into its card, stamps no node: its attempts' rows (an earlier one folded into the latest
-    // by the server's `review_group`) are held by the card alone (chat.js `record.historyIds`).
-    const review = row('chat:868', 'alpha: clean', { role: 'system', system_type: 'skill_review', task_id: 'reviewer-child',
-        skill: 'alpha', group_id: 'task:scratch-work:alpha', presentation_owner_task_id: 'scratch-work', job_id: 'job-2',
-        row_address: addressOf('chat:868'), review_group: { surface: 'skill', id: 'task:scratch-work:alpha', skill: 'alpha',
-            presentation_owner_task_id: 'scratch-work', status: 'clean', attempts: [
-                { history_id: 'chat:866', job_id: 'job-1', skill: 'alpha', status: 'clean' },
-                { history_id: 'chat:868', job_id: 'job-2', skill: 'alpha', status: 'clean' }] } });
     const cardAlone = f => !stampedIds(f).some(id => id === 'chat:866' || id === 'chat:868');
     const f = await changedViewTakesOver(t, [workLine, review, presentRow],
         before => assert.ok(cardAlone(before), `precondition: only its card holds the review's rows (${stampedIds(before)})`));
@@ -4228,12 +4229,13 @@ describe('Question landing before the first history page', () => {
         const { instance, messages: feed } = f, doc = document;
 
         // The flow: rows one under another at their heights (the saved copy's inside their wrapper), a row's parts sharing its own.
-        let top = 0, view = VIEW, composer = COMPOSER, scrolled = false;
+        let top = 0, view = VIEW, composer = COMPOSER, scrolled = false, growth = 0;
         const shown = (node) => { for (let n = node; n && n !== feed; n = n.parentElement) if (n.hidden || n.style.display === 'none') return false; return true; };
         const parts = (node) => node.children.filter((child) => child.nodeType !== 3 && child.nodeType !== 8 && shown(child));
         const stacks = (node) => node === feed || node.dataset.savedPreview === 'true';
         const tall = (list) => list.reduce((sum, node) => sum + height(node) + GAP, 0);
         const height = (node) => stacks(node) ? tall(parts(node)) - GAP : node.children.some(child => child.classList.contains('chat-quiz-card')) ? size
+            : (node.dataset.historyId || node.dataset.previewHistoryId) === 'chat:21' ? 130 + growth
             : node.dataset.historyId || node.dataset.previewHistoryId ? 130 : NOTE;
         const place = (node) => {
             const parent = node.parentElement, kids = parts(parent), index = kids.indexOf(node);
@@ -4283,7 +4285,7 @@ describe('Question landing before the first history page', () => {
             doc, feed, instance, preview: () => Boolean(previewNode(f)), settle, frame, writes, end, find, question, below, message, hydrated,
             opened: () => settle(() => f.calls.length > 0).then(() => settle()),  // its saved text drawn, its first read out
             emit: row => f.emit({ type: 'chat', ...row }),
-            answers: (row) => details.set(`/api/tasks/${row.task_id}`, detailOf(row, chatId)),
+            answers: (row, answer = detailOf(row, chatId)) => details.set(`/api/tasks/${row.task_id}`, answer),
             // The pill's one question, or the row it lists for `row` where several wait, as the reader presses it.
             async goTo(row, ...others) {
                 instance.hydrateStateSnapshot({ current_questions: [row, ...others], current_questions_complete: true, main_attention: [], main_attention_complete: true });
@@ -4317,7 +4319,7 @@ describe('Question landing before the first history page', () => {
             },
             scrolls: (by) => { move(top + by); },  // the engine moves the feed for the reader
             resize: (by) => { view += by; composer += by; instance.reflowViewport(); },
-            rewrap: () => { feed.clientWidth = feed.offsetWidth = 340; size += 60; instance.reflowViewport(); },
+            rewrap: () => { feed.clientWidth = feed.offsetWidth = 340; growth = 40; size += 60; instance.reflowViewport(); },
             bound: (node) => { boxed = node; Object.assign(node, { clientHeight: 40, scrollHeight: 400, scrollTop: 60 }); },
         };
     }
@@ -4530,54 +4532,128 @@ describe('Question landing before the first history page', () => {
     }
 
     // ---- a field the reader went to: the smaller window leaves room for it
+    const focus = (room, control) => {
+        assert.ok(control && !control.disabled, 'only an enabled control can take focus');
+        const from = room.doc.activeElement;
+        if (from) room.happens('focusout', from, { relatedTarget: control });
+        control.focus();
+        room.happens('focusin', control, { relatedTarget: from });
+    };
     const goesTo = (room, control) => {
         for (const type of ['pointerdown', 'pointerup']) room.happens(type, control, { pointerId: 1, pointerType: 'mouse', button: 0 });
-        control.focus();
-        room.happens('focusin', control);
+        focus(room, control);
     };
-    for (const [to, size] of [['composer', 1200], ['question Send', 480]]) for (const axis of ['height', 'width']) {
-        test(`Tab from the answer to the ${to} releases the typing position before a ${axis} change`, async t => {
+    const tabTo = (room, control) => {
+        room.happens('keydown', room.doc.activeElement, { key: 'Tab' });
+        focus(room, control);
+    };
+    const typeAnswer = (room, node) => {
+        const field = node.querySelector('.chat-quiz-comment'), send = node.querySelector('.chat-quiz-send');
+        goesTo(room, field);
+        assert.equal(send.disabled, true);
+        field.value = 'Typeset';
+        for (const fn of field.listeners.get('input')) fn({ target: field });
+        assert.equal(send.disabled, false);
+        return { field, send };
+    };
+
+    test('Reviews pressed while an unloaded question is read keeps the place and focus', async t => {
+        const room = openRoom(t), row = own(0), detail = held();
+        await room.opened();
+        await room.history([...HISTORY, { ...workLine, ts: minute(41) }, { ...review, ts: minute(42) }]);
+        room.answers(row, detail.promise);
+        const landing = room.instance.revealQuestion(row.task_id, row.quiz_id, { focus: 'question', atHead: true });
+        await room.settle();
+        const door = room.feed.querySelector('[data-live-review-summary]');
+        assert.ok(!room.question(row) && !door.hidden && drawn(door).top >= HEADER && drawn(door).bottom <= COMPOSER);
+        goesTo(room, door);
+        door.click();
+        await room.settle();
+        assert.equal(door.getAttribute('aria-expanded'), 'true');
+        const at = drawn(door).top;
+        detail.release(detailOf(row, 1));
+        const landed = await landing;
+        await room.settle();
+        assert.deepEqual([landed, room.doc.activeElement === door, drawn(door).top], [false, true, at]);
+    });
+
+    for (const [to, size, axis, by, part] of [
+        ['composer', 1200, 'height', 386], ['composer', 1200, 'width', 540, '.chat-quiz-question'],
+        ['composer', 480, 'width', -96], // an ordinary message crosses the edge
+        ['question Send', 480, 'width', 0], // the jump still holds the question's head
+    ]) {
+        test(`Tab from the answer to the ${to} keeps the passage in a ${axis} change (${size}px card)`, async t => {
             const room = openRoom(t, { size });
-            const node = await landEarly(room, mirror(25.5)), field = node.querySelector('.chat-quiz-comment');
-            if (size === 1200) room.scrolls(386); // away from the landing, versus still in the chosen question
+            const node = await landEarly(room, mirror(25.5));
+            room.scrolls(by);
             await room.settle();
-            goesTo(room, field);
-            field.value = 'Typeset';
-            for (const fn of field.listeners.get('input')) fn({ target: field });
-            const next = to === 'composer' ? room.doc.byId.get('chat-input') : node.querySelector('.chat-quiz-send');
-            assert.ok(next && !next.disabled);
-            next.focus();
-            room.happens('focusin', next);
+            const { field, send } = typeAnswer(room, node);
+            const next = to === 'composer' ? room.doc.byId.get('chat-input') : send;
+            tabTo(room, next);
             await room.settle();
-            const read = drawn(node).top, before = drawn(field).top;
+            // Parts of a tall row wrap independently: measure the words in view, not the top well above them.
+            const passage = part ? node.querySelector(part) : node;
+            const read = drawn(passage).top, before = drawn(field).top, message = by < 0 && room.line();
+            if (passage !== node) assert.ok(read <= HEADER && drawn(passage).bottom > HEADER);
             if (axis === 'width') room.rewrap();
             else room.resize(-260);
             await room.settle();
-            assert.deepEqual([drawn(node).top, room.doc.activeElement === next], [read, true]);
+            assert.deepEqual([drawn(passage).top, room.doc.activeElement === next], [read, true]);
+            if (message) assert.deepEqual(room.line(), message);
             if (axis === 'width') assert.ok(drawn(field).top > before, 'the inactive field moves down with the wrapping question');
         });
     }
 
-    test('Tab to Send after the keyboard opens keeps the answer in reach across later resizes', async t => {
+    for (const [order, size] of [['before', 480], ['after', 480], ['before', 1200]]) {
+        test(`Tab to Send ${order} the keyboard opens keeps the answer in reach across resizes and history (${size}px card)`, async t => {
+            const room = openRoom(t, { size });
+            const node = await landEarly(room, mirror(25.5));
+            if (size === 1200) {
+                room.happens('wheel', node, { deltaY: 386 });
+                room.scrolls(386);
+                await room.settle();
+            }
+            const { field, send } = typeAnswer(room, node);
+            assert.ok(drawn(field).top >= HEADER && drawn(send).bottom <= COMPOSER);
+            if (order === 'before') tabTo(room, send);
+            room.resize(-260);
+            await room.settle();
+            const bottom = [drawn(send).bottom];
+            if (order === 'after') tabTo(room, send);
+            room.resize(-40);
+            await room.settle();
+            bottom.push(drawn(send).bottom);
+            await room.history();
+            bottom.push(drawn(send).bottom);
+            assert.deepEqual(bottom, [300, 260, 260]);
+            assert.ok(room.doc.activeElement === send && drawn(field).top >= HEADER && field.value === 'Typeset');
+            room.resize(-140);
+            await room.settle();
+            assert.equal(drawn(send).bottom, 120, 'only the focused control fits');
+        });
+    }
+
+    test('a scroll away from the focused Send takes over even after the keyboard opens', async t => {
         const room = openRoom(t, { size: 480 });
         await room.opened();
         await room.history(HISTORY.slice(0, 25));
-        const node = await room.goTo(mirror(25.5));
-        const field = node.querySelector('.chat-quiz-comment'), send = node.querySelector('.chat-quiz-send');
-        goesTo(room, field);
-        field.value = 'Typeset';
-        for (const fn of field.listeners.get('input')) fn({ target: field });
+        const node = await room.goTo(mirror(25.5)), { send } = typeAnswer(room, node);
         room.resize(-260);
         await room.settle();
         assert.equal(drawn(send).bottom, COMPOSER - 260);
-        send.focus();
-        room.happens('focusin', send);
+        tabTo(room, send);
         for (const extra of [10, 20]) {
             room.resize(10);
             await room.settle();
-            assert.equal(room.doc.activeElement, send);
-            assert.ok(drawn(send).bottom <= COMPOSER - 260 + extra, `Send bottom: ${drawn(send).bottom}`);
+            assert.ok(room.doc.activeElement === send && drawn(send).bottom <= COMPOSER - 260 + extra);
         }
+        room.happens('wheel', node, { deltaY: -60 });
+        room.scrolls(-60);
+        await room.settle();
+        const read = drawn(node).top;
+        room.resize(-40);
+        await room.settle();
+        assert.deepEqual([room.doc.activeElement === send, drawn(node).top], [true, read]);
     });
 
     test('a growing answer keeps Send above the composer while the form fits', async t => {
@@ -4615,16 +4691,14 @@ describe('Question landing before the first history page', () => {
     ]) {
         test(`${what} leaves the comment scrolled to and typed in above the composer, question at ${at}, before and after history`, async (t) => {
             const room = openRoom(t, { size: 1200 });
-            const node = await landEarly(room, mirror(at)), field = node.querySelector('.chat-quiz-comment');
+            const node = await landEarly(room, mirror(at));
             room.scrolls(386);  // no landing holds the head any more
             await room.settle();
-            goesTo(room, field);
-            field.value = 'Typeset';
+            const { field, send } = typeAnswer(room, node);
             await room.settle();
             assert.deepEqual([drawn(field).top, drawn(field).bottom, room.writes], [406, 446, []], 'nothing moves while it shows');
             act(room, field);
             await room.settle();
-            const send = node.querySelector('.chat-quiz-send');
             assert.deepEqual([drawn(field).top, drawn(field).bottom, drawn(send).bottom], [220, 260, 300]);
             await room.history();
             assert.deepEqual([drawn(field).top, room.doc.activeElement === field, field.value], [220, true, 'Typeset']);
@@ -4666,12 +4740,11 @@ describe('Question landing before the first history page', () => {
     ]) {
         test(`the ${size}px question gone to stays for history though its comment, then its Send, was chosen over a keyboard`, async (t) => {
             const room = openRoom(t, { size });
-            const node = await landEarly(room, mirror(25.5)), comment = node.querySelector('.chat-quiz-comment');
-            goesTo(room, comment);
+            const node = await landEarly(room, mirror(25.5)), { field, send } = typeAnswer(room, node);
             room.resize(by);
             await room.settle();
-            assert.deepEqual([drawn(node).top, drawn(comment).bottom <= COMPOSER + by], [typed, true]);
-            goesTo(room, node.querySelector('.chat-quiz-send'));
+            assert.deepEqual([drawn(node).top, drawn(field).bottom <= COMPOSER + by, drawn(send).bottom <= COMPOSER + by], [typed, true, true]);
+            goesTo(room, send);
             room.resize(-by);
             await room.settle();
             await room.history();
@@ -4681,7 +4754,12 @@ describe('Question landing before the first history page', () => {
 
     test('a reply between the engine’s reveal of a lower control and its scroll leaves that control where it is', async (t) => {
         const room = openRoom(t, { size: 1200 });
-        const node = await landEarly(room, mirror(25.5)), send = node.querySelector('.chat-quiz-send');
+        const node = await landEarly(room, mirror(25.5));
+        room.scrolls(386);
+        await room.settle();
+        const { send } = typeAnswer(room, node);
+        room.scrolls(-386);
+        await room.settle();
         goesTo(room, send);
         room.scrolls(drawn(send).bottom - COMPOSER);
         room.emit({ role: 'assistant', content: 'One more thing', ts: minute(60) });

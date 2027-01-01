@@ -548,7 +548,7 @@ test('returning to the overview keeps the rail passage; explicitly choosing its 
     assert.ok(home.scrollTop < 307 && row.getBoundingClientRect().top >= 0, 'an explicit choice still brings the row into view');
 });
 
-async function narrowSettings(t) {
+async function narrowSettings(t, path = '') {
     const { content, state, showPage, layers } = world(t);
     globalThis.requestAnimationFrame = fn => setImmediate(fn);
     const observers = [];
@@ -559,7 +559,7 @@ async function narrowSettings(t) {
     const controls = initSettings({ state, layers, ws: { on() {} }, showPage, openDashboardTab() {}, setBeforePageLeave() {} });
     const wide = { on: false };
     layout(t, controls, content, wide);
-    await controls.open('');
+    await controls.open(path);
     await settle();
     const home = content.querySelector('[data-settings-home]');
     const shell = content.querySelector('.settings-shell');
@@ -568,6 +568,20 @@ async function narrowSettings(t) {
     const resize = observers.find((observer) => observer.seen.includes(shell));
     return { controls, home, shell, wide, resize, showPage };
 }
+
+test('a direct Settings page with no prior list position yields to the first scroll before the resize frame', async t => {
+    const { home, shell, wide, resize } = await narrowSettings(t, 'rules');
+    const row = home.querySelector('[data-settings-open="rules"]');
+    row.getBoundingClientRect = () => ({ top: 300 - home.scrollTop, bottom: 346 - home.scrollTop });
+    assert.equal(home.getClientRects().length, 0);
+    wide.on = true;
+    resize.fn([]);
+    Object.assign(home, { scrollHeight: 1200, clientHeight: 600, scrollTop: 480 });
+    await shell.fire('scroll', { target: home });
+    await settle();
+    assert.equal(row.getAttribute('aria-current'), 'page');
+    assert.equal(home.scrollTop, 480);
+});
 
 for (const last of [180, 0]) {
     test(`Settings list visible throughout widening keeps the last scroll to ${last} before the resize frame`, async t => {

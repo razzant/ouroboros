@@ -480,6 +480,7 @@ const CLOSE_GLYPH = fluentIcon('dismiss', 14, 'regular');
 export function appendQuestionReplyControls(card, quiz, { submit, close, onDomWrite }) {
     const box = document.createElement('div');
     box.className = 'chat-quiz-comment-box';
+    box.dataset.readTogether = '';  // Keep the field and its action in view while either has focus.
     const field = document.createElement('textarea');
     field.className = 'chat-quiz-comment'; field.rows = 2;
     const send = document.createElement('button');

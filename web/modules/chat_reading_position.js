@@ -33,14 +33,14 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
     // A position, never `scrollBy`: under a page zoom (the app's Interface size, Safari's own) WebKit scrolls the screen by
     // the unzoomed way and the page by the zoomed one, and paints for the page's place while the screen shows another.
     const shift = (by) => scrollWrite(() => feed.scrollTo({ top: feed.scrollTop + by }));
+    const groupOf = node => node?.closest?.('[data-read-together]');
     const restore = (anchor, options) => {
-        // Fit the landing whole, else the answer with its Send, else just the field or the landing's head.
-        // Move only as far as needed, never a held answer.
+        // Fit the landing, else the controls kept together, else the focused control or the landing's head.
         if (anchor?.pin !== 'press' && pinned(anchor) && !holding()) {
             const { top, bottom } = readArea(), first = topIn(feed, top);
             const lowest = (node) => topIn(feed, bottom - node.getBoundingClientRect().height);
-            const form = anchor.node.contains(feed.ownerDocument.activeElement) && feed.ownerDocument.activeElement?.closest?.('.chat-quiz-comment-box');
-            const node = [chosen?.node, form].find(box => box && lowest(box) >= first) || anchor.node;
+            const active = feed.ownerDocument.activeElement, group = anchor.node.contains(active) && groupOf(active);
+            const node = [chosen?.node, group, group && active].find(box => box && lowest(box) >= first) || anchor.node;
             const last = lowest(node);
             const at = anchor.offset + flowTop(node) - flowTop(anchor.node);
             if (bottom > top) anchor.offset += Math.max(first, Math.min(at, last < first ? first + 12 : last)) - at;
@@ -125,8 +125,8 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
     // and keeps what was chosen where it is drawn, so its click lands; elsewhere in the feed it ends that choice.
     const grasp = (at) => {
         const inFeed = feed.contains(at);
-        if (inFeed) typing = takesTyping(at) ? { node: at, pin: 'field' } : null;
         if (inFeed && !chosen?.node.contains(at)) chosen = null;
+        if (inFeed) typing = takesTyping(at) || (!chosen && groupOf(at)) ? { node: at, pin: 'field' } : null;
         if (sticking ? !lastPlace && !intent : inFeed && (typing || viewportAnchor?.pin)) state.remember(true);
     };
     const runRest = () => {
@@ -218,7 +218,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
     // edge and a press's start move with it, so neither reads it as the reader's.
     const carry = (px) => { if (!px) return; edge += px; if (grip) grip.at += px; };
     const scroller = (box) => box.scrollHeight > box.clientHeight + 1
-        && /auto|scroll|overlay/.test(view?.getComputedStyle?.(box)?.overflowY || '');
+        && /auto|scroll|overlay/.test((feed.ownerDocument?.defaultView || view)?.getComputedStyle?.(box)?.overflowY || '');
     // A node still drawn in the feed: one taken out, or hidden (its all-zero box at the page's origin), has no place.
     const drawn = (node) => Boolean(node?.isConnected) && feed.contains(node) && node.getClientRects?.().length !== 0;
     // The line read, found by geometry alone, as an engine finds its anchor, whatever the part (no list of parts): from
@@ -766,8 +766,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
         return (anchor?.pin ? pinned(anchor) : node?.isConnected && feed.contains(node)) && !anchor.nested
             && ((reached() >= end() - 1 && off() > 0.5) || (Boolean(anchor.pin) && reached() < 1 && off() < -0.5));
     };
-    // A jump keeps its row through preview replacement, then while focused. A field loses its claim even
-    // when focus leaves the feed entirely, so the feed sees no focusin. Check at use as well as capture.
+    // A jump survives preview replacement, then depends on focus. Recheck at use in case no blur arrived.
     const pinned = anchor => anchor?.pin && drawn(anchor.node) && (anchor.pin === 'press'
         || anchor.node.contains(feed.ownerDocument.activeElement) || (anchor.pin === 'jump' && !ready()));
     const pin = jump => {
@@ -954,6 +953,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             width = feed.clientWidth;
             anchorOrigin = feedOrigin();
             anchorWindow = desktopWindow();
+            if (box) chosen = typing = null; // a box takes over even when the feed itself never scrolls
             // `offset`: the box's place while it is scrolled to `inner`, where the reader last moved it; `shift`: the lift
             // standing in for its clamp (keepPassage).
             viewportAnchor = box ? { node: box, offset: boxTop, nested: true, inner: box.scrollTop, shift: 0 } : pin(jump) || anchors.capture();
@@ -1025,10 +1025,10 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             if (keptNested || keptHeld || (heightOnly && follow) || (!follow && rowStillPlaced(viewportAnchor))) {
                 width = feed.clientWidth;
                 if (follow) viewportAnchor = null; // an edge follower has no reading row to reselect
-                viewportTop = state.top;
-            } else { state.remember(true); viewportTop = state.top; }
+                see();
+            } else state.remember(true);
+            viewportTop = state.top;
             if (sticking && !follow) edgeOwed = true;
-            see();
             updateButton();
             restAgain();
         },
@@ -1168,6 +1168,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                     const boxKept = !dragging && box?.isConnected && feed.contains(box);
                     // A disclosure outside that box is what the reader went to: geometry can pick the timeline below it.
                     const pressed = fromPress && !staying && keepPlace && drawn(keep) && !box?.contains(keep);
+                    if (pressed && claimed === generation) generation++; // a jump still waiting for its row yields too
                     if (staying) chosen = null; else if (pressed) chosen = { node: keep, pin: 'press' };
                     if (keepShown || pressed) state.remember(true);
                     else if (boxKept || (!follow && (waits || (!dragging && heldByLimit(viewportAnchor))))) {
@@ -1234,8 +1235,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             // still move absorbs the gesture; only at its edge does the feed move.
             const nestedScroller = (node, direction) => {
                 for (let box = node; box && box !== feed; box = box.parentElement) {
-                    if (!(box.scrollHeight > box.clientHeight + 1)
-                        || !/auto|scroll|overlay/.test(doc.defaultView?.getComputedStyle?.(box)?.overflowY || '')) continue;
+                    if (!scroller(box)) continue;
                     if (!direction || (direction < 0 ? box.scrollTop > 0 : box.scrollTop + box.clientHeight < box.scrollHeight - 1)) return box;
                 }
                 return false;
@@ -1418,8 +1418,6 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                     if (state.stick) listen();
                 });
             };
-            const types = ['wheel', 'touchstart', 'touchmove'];
-            for (const type of types) feed.addEventListener(type, gesture, { passive: true });
             // A box's scroll is read on its frame, as the feed's own (observe): a box laid out while its scroll event is
             // delivered can lose its own anchoring in WebKit. `boxScrolled` reads no layout.
             let boxes = null;
@@ -1442,23 +1440,23 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                 boxes = new Map([[box, box === held]]);
                 requestAnimationFrame(() => { if (alive()) flushBoxes(); });
             };
-            feed.addEventListener('scroll', noteBoxScroll, { passive: true, capture: true });
             // A focus brought into the feed is revealed by the engine: its scroll, read on the next frame (scrolls are read
             // before frames run), is the reader's move (readScroll); a focus that moved nothing is forgotten then.
-            const focused = ({ target }) => {
+            const focused = ({ type, target, relatedTarget }) => {
+                // Leaving the feed gives no focusin here. Read the ordinary passage before a resize wraps it.
+                if (type === 'focusout') {
+                    if (!mutationDepth && typing?.node === target && !feed.contains(relatedTarget)) { typing = null; state.remember(true); }
+                    return;
+                }
                 // Chromium may already have moved the feed at focusin; WebKit can move it afterwards.
                 focusFrom = Math.max(reached(), sticking ? edge : state.top);
-                if (!mutationDepth && (takesTyping(target) || chosen?.pin !== 'jump')) grasp(target);  // a mere focus ends no jump
+                if (!mutationDepth && (takesTyping(target) || viewportAnchor?.pin !== 'jump')) grasp(target);  // a mere focus ends no jump
                 requestAnimationFrame(() => {
                     if (scrollNoted) return;
                     if (alive()) takeReveal();
                     focusFrom = null;
                 });
             };
-            feed.addEventListener('focusin', focused, { passive: true });
-            const pointer = ['pointerdown', 'pointerup', 'pointercancel', ...takeover];
-            doc.addEventListener('keydown', gesture, { passive: true });
-            for (const type of pointer) doc.addEventListener(type, gesture, { passive: true, capture: true });
             // A finger anywhere on the page, even a still one, holds the rest until the last finger lifts; a fling may
             // carry the feed on after it.
             // A replaced touch target can still receive touchend without reaching document (chat_row_swipe.js).
@@ -1491,17 +1489,19 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                 touchTargets.add(target);
                 for (const type of endTypes) target.addEventListener(type, endTouch, { passive: true });
             };
-            doc.addEventListener('touchstart', presence, { passive: true, capture: true });
-            for (const type of endTypes) doc.addEventListener(type, endTouch, { passive: true, capture: true });
+            const bindings = [
+                [feed, ['wheel', 'touchstart', 'touchmove'], gesture],
+                [feed, ['scroll'], noteBoxScroll, true],
+                [feed, ['focusin', 'focusout'], focused],
+                [doc, ['keydown'], gesture],
+                [doc, ['pointerdown', 'pointerup', 'pointercancel', ...takeover], gesture, true],
+                [doc, ['touchstart'], presence, true],
+                [doc, endTypes, endTouch, true],
+            ];
+            for (const [el, types, fn, capture] of bindings) for (const type of types) el.addEventListener(type, fn, { passive: true, capture });
             return () => {
                 unlisten(); flushBoxes = () => {};
-                for (const type of types) feed.removeEventListener(type, gesture);
-                feed.removeEventListener('scroll', noteBoxScroll, true);
-                feed.removeEventListener('focusin', focused);
-                doc.removeEventListener('keydown', gesture);
-                for (const type of pointer) doc.removeEventListener(type, gesture, true);
-                doc.removeEventListener('touchstart', presence, true);
-                for (const type of endTypes) doc.removeEventListener(type, endTouch, true);
+                for (const [el, types, fn, capture] of bindings) for (const type of types) el.removeEventListener(type, fn, capture);
                 forgetTargets();
             };
         },

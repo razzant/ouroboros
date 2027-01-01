@@ -30,6 +30,7 @@ export const OWN_PLACE = '.chat-messages, #chat-messages, #page-logs';
 // that stands alone names nothing.
 const NAMING_ROW = '.section-shell > .section-rail :is([aria-current="page"], [aria-orientation="vertical"] [aria-selected="true"])';
 const drawn = (node) => node?.getClientRects?.().length > 0;
+const hasPageColumn = (node) => drawn(node.closest?.('.section-shell')?.querySelector?.(':scope > .section-pane'));
 
 // Whether this engine drops a box's scroll when what it holds is drawn again: the plain case, off screen.
 export function dropsOnRedraw(doc = document) {
@@ -177,7 +178,8 @@ export function initPagePlaces({ doc = document, win = window, drops = () => dro
     // two lists show that is still on its way into the destination (live_pages.js) starts anew when it arrives.
     const anew = (box) => {
         if (!box.scrollTop && !box.scrollLeft) return;
-        box.scrollTop = box.scrollLeft = 0;
+        // The section has already placed the list beside its page to show the chosen row.
+        if (!box.matches('.section-rail') || !hasPageColumn(box)) box.scrollTop = box.scrollLeft = 0;
         remember(box);
     };
     restore.land = (root) => {
@@ -225,7 +227,7 @@ export function initPagePlaces({ doc = document, win = window, drops = () => dro
             // both cannot share it, the list stays where it was left.
             const scrolls = (box) => box.scrollHeight > box.clientHeight && /auto|scroll/.test(win.getComputedStyle?.(box)?.overflowY);
             for (const row of root?.querySelectorAll?.(NAMING_ROW) || []) {
-                if (!drawn(row) || !drawn(row.closest?.('.section-shell')?.querySelector?.(':scope > .section-pane'))) continue;
+                if (!drawn(row) || !hasPageColumn(row)) continue;
                 let box = row.parentElement;
                 while (box && !scrolls(box)) box = box === root ? null : box.parentElement;
                 if (!box) continue;

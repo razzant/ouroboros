@@ -3,6 +3,7 @@ import test from 'node:test';
 
 import { COST_PERIODS, compactTokens, costPeriodPresentation, mountCostPeriod } from '../modules/cost_period.js';
 import { routePreferencesPresentation } from '../modules/costs.js';
+import { SCOPE_SEPARATOR } from '../modules/i18n.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
 import { overlayPage } from './helpers/overlay_page.js';
 
@@ -174,45 +175,69 @@ test('token counts keep a glance\'s precision, and the periods are the three the
     assert.deepEqual(COST_PERIODS.map(([key]) => key), ['24h', '7d', '30d']);
 });
 
-test('the page leaving ends the period read out and drops its answer, and a read already out is kept when asked', async (t) => {
-    setup(t);
+test('the live period status holds one translated label and clears on leaving or receiving an answer', async (t) => {
+    const words = 'Подсчитываем расходы за выбранный период…';
+    const page = overlayPage(t, { entries: {
+        'Counting…': { text: 'Считаем…' },
+        ['Counting…' + SCOPE_SEPARATOR + '.costs-period-status']: { text: words },
+        [words]: { text: 'Translated twice' },
+    } });
     const reads = [];
-    const host = new NodeStub();
+    const host = page.doc.createElement('div');
     const said = (part) => host.querySelector(`.costs-period-${part}`).textContent;
     const card = mountCostPeriod(host, { load: (period, signal) => new Promise((resolve) => reads.push({ period, signal, resolve })) });
     assert.equal(card.leave(), false, 'nothing is out before the first read');
-    const counting = host.querySelector('.costs-period-status').firstElementChild;
-    assert.equal(counting.getAttribute('aria-hidden'), 'true');
+    const slot = host.querySelector('.costs-period-status');
+    const status = slot.querySelector('[role="status"]');
+    const reserve = slot.querySelector('[aria-hidden="true"]');
+    assert.equal(slot.closest('[role="status"], [aria-live]'), null);
+    assert.equal(status.getAttribute('aria-live'), 'polite');
+    assert.equal(status.closest('[aria-hidden="true"]'), null);
+    page.read(slot);
+    assert.deepEqual([status.textContent, reserve.textContent], ['', words]);
     const first = card.reload();
     card.reload({ ifIdle: true });
     assert.equal(reads.length, 1, 'a read out is kept when the caller asks for one only if none is');
-    assert.equal(said('status'), 'Counting…');
-    assert.equal(counting.hasAttribute('aria-hidden'), false);
+    assert.equal(status.textContent, words, 'already translated before the next overlay pass');
+    page.read(slot);
+    assert.deepEqual([status.textContent, slot.textContent], [words, words]);
     assert.equal(card.leave(), true, 'the page leaves with a read out');
     assert.equal(reads[0].signal.aborted, true, 'its transport is released at once');
-    assert.equal(counting.getAttribute('aria-hidden'), 'true', 'and the card does not say it is counting');
+    page.read(slot);
+    assert.deepEqual([status.textContent, reserve.textContent], ['', words]);
     reads[0].resolve({ available: true, models: [{ model: 'late/model', calls: 1, cost: 1 }], cache_writes: [] });
     await first;
     assert.equal(said('models').trim(), '', 'an answer that comes after leaving paints nothing');
     assert.equal(card.leave(), false, 'nothing is out now');
     const second = card.reload({ ifIdle: true });
     assert.equal(reads.length, 2, 'an idle card reads when asked');
+    assert.equal(status.textContent, words);
     reads[1].resolve({ available: true, models: [{ model: 'now/model', calls: 1, cost: 1 }], cache_writes: [] });
     await second;
+    page.read(slot);
+    assert.deepEqual([status.textContent, reserve.textContent], ['', words]);
     assert.match(said('models'), /now\/model/);
     assert.equal(card.leave(), false, 'an answered read is not cut short by leaving');
     assert.match(said('models'), /now\/model/, 'and its answer stays');
 });
 
-test('a later period choice abandons the read it replaces', async () => {
-    const signals = [];
+test('a later period choice abandons the read it replaces and owns the status until it settles', async (t) => {
+    setup(t);
+    const reads = [];
     const host = new NodeStub();
-    const card = mountCostPeriod(host, { load: (period, signal) => { signals.push(signal); return new Promise(() => {}); } });
-    card.reload();
-    card.reload();
-    assert.equal(signals.length, 2);
-    assert.equal(signals[0].aborted, true);
-    assert.equal(signals[1].aborted, false);
+    const card = mountCostPeriod(host, { load: (_, signal) => new Promise((resolve) => reads.push({ signal, resolve })) });
+    const status = host.querySelector('.costs-period-status').querySelector('[role="status"]');
+    const first = card.reload();
+    const second = card.reload();
+    assert.equal(reads.length, 2);
+    assert.equal(reads[0].signal.aborted, true);
+    assert.equal(reads[1].signal.aborted, false);
+    reads[0].resolve(null);
+    await first;
+    assert.equal(status.textContent, 'Counting…', 'the old answer cannot clear the new read');
+    reads[1].resolve(null);
+    await second;
+    assert.equal(status.textContent, '', 'a failed read ends the count too');
 });
 
 test('a recorded cost of nothing is said, never called unsplit', () => {

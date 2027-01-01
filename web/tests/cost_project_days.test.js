@@ -11,8 +11,9 @@ import test from 'node:test';
 
 import { apiClient } from '../modules/api_client.js';
 import { dayWords, mountCostProjectDays, projectDayRooms, projectDaysPresentation, spanDays } from '../modules/cost_project_days.js';
-import { applyPayload, currentPayload, flushMisses, setMissTransport } from '../modules/i18n.js';
+import { applyPayload, currentPayload, flushMisses, setMissTransport, SCOPE_SEPARATOR } from '../modules/i18n.js';
 import { installCardDom } from './helpers/card_dom.js';
+import { overlayPage } from './helpers/overlay_page.js';
 
 const flush = async () => { for (let i = 0; i < 8; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
 const row = (day, extra = {}) => ({ day, settled_usd: 0, confirmed_usd: 0, estimated_usd: 0, unknown_unmetered: 0, non_final_rows: 0,
@@ -335,12 +336,26 @@ test('changing the span before the first catalog returns cancels only the figure
         days: (_selector, span, signal) => new Promise((resolve) => days.set(span, { resolve, signal })),
         rooms: (signal) => new Promise((resolve) => { finishRooms = resolve; catalogSignal = signal; }),
     });
+    const words = 'Подсчитываем расходы по дням для выбранного проекта…';
+    const page = overlayPage(t, { doc: host.ownerDocument, entries: {
+        'Counting…': { text: 'Считаем…' },
+        ['Counting…' + SCOPE_SEPARATOR + '.costs-rooms-status']: { text: words },
+    } });
+    const slot = host.querySelector('.costs-rooms-status');
+    const status = slot.querySelector('[role="status"]');
+    const reserve = slot.querySelector('[aria-hidden="true"]');
+    page.read(slot);
+    assert.deepEqual([status.textContent, reserve.textContent], ['', words]);
     const first = card.reload();
     host.querySelector('[data-cost-room-span="30"]').click();
+    page.read(slot);
+    assert.deepEqual([status.textContent, slot.textContent], [words, words]);
     assert.ok(days.get(7).signal.aborted);
     assert.equal(catalogSignal.aborted, false);
     days.get(30).resolve(view([row('2026-11-21', { settled_usd: 15, confirmed_usd: 15 })], { selector: 'main', days: 30 }));
     await flush();
+    page.read(slot);
+    assert.deepEqual([status.textContent, reserve.textContent], ['', words], 'the catalog is still pending');
     assert.match(host.querySelector('.costs-rooms-total').textContent, /\$15\.00/, 'slow catalog does not delay the figures');
     assert.equal(select.querySelectorAll('option').length, 2);
     finishRooms(CATALOG);
@@ -398,17 +413,17 @@ test('a project absent from a refreshed list stays the choice under a neutral la
     assert.equal(select.textContent.includes('Sample project'), false);
     language(prior);
     const late = stand(t, { days: () => new Promise((resolve) => { release = resolve; }) });
-    const counting = late.host.querySelector('.costs-rooms-status').firstElementChild;
-    assert.equal(counting.getAttribute('aria-hidden'), 'true');
+    const status = late.host.querySelector('.costs-rooms-status').querySelector('[role="status"]');
+    assert.deepEqual([status.getAttribute('aria-live'), status.textContent], ['polite', '']);
     const pending = late.card.reload();
     await flush();
-    assert.equal(counting.textContent, 'Counting…');
-    assert.equal(counting.hasAttribute('aria-hidden'), false);
+    assert.equal(status.textContent, 'Counting…');
     assert.equal(late.card.leave(), true);
+    assert.equal(status.textContent, '', 'leaving clears the live region before the late answer');
     release(view([]));
     await pending;
     assert.equal(late.host.querySelector('.costs-rooms-note').textContent, '', 'a left read paints nothing');
-    assert.equal(counting.getAttribute('aria-hidden'), 'true');
+    assert.equal(status.textContent, '');
     assert.ok(host);
 });
 

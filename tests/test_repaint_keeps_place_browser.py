@@ -184,7 +184,7 @@ def test_costs_keeps_the_line_being_read_while_the_same_figures_arrive(gate_ui):
         page.route('**/api/cost-breakdown?period=*', answer('period', {'period': period}))
         box = page.locator('#page-costs')
         amount = box.locator('[aria-labelledby="costs-meter-consciousness"] .costs-meter-figure b')
-        statuses = {name: box.locator(f'.costs-{name}-status') for name in ('rooms', 'period')}
+        statuses = {name: box.locator(f'.costs-{name}-status [role="status"]') for name in ('rooms', 'period')}
 
         def position():
             rest(page)

@@ -5756,6 +5756,13 @@ test('Record facts takes the reading place from Notes through late detail, until
     reading.mutate(() => { facts.modelHeight += 16; });
     assert.deepEqual([top(timeline), timeline.scrollTop], [at, 136], 'the newer gesture owns the passage');
 
+    timeline.remove(); // Notes goes away. Reselect the ordinary passage, even though the disclosure survives.
+    reading.reflow();
+    const first = top(card);
+    reading.mutate(() => { card.firstElementChild.modelHeight += 20; });
+    assert.equal(top(card), first, 'reflow after leaving Notes cannot revive the old press');
+    facts.after(timeline);
+
     feed.scrollTop = 150; reading.scroll();
     await press();
     const header = card.firstElementChild, before = top(header);

@@ -151,21 +151,29 @@ test('a kept room\'s inner box returns with the room; its feed and the Logs list
     assert.doesNotThrow(() => w.restore(null));
 });
 
-test('a forward landing resets visible ordinary scrollers, and a captured return still restores its own position', () => {
-    const w = world(), root = w.page('page-files');
-    const list = w.box(root), hidden = w.box(root), feed = w.box(root, { owned: true });
-    Object.assign(root, { matches: () => false, querySelectorAll: () => [list, hidden, feed], getClientRects: () => [1] });
-    for (const box of [list, hidden, feed]) Object.assign(box, { getClientRects: () => [1],
+test('a forward landing resets the page, keeps the list beside it and leaves a captured return intact', () => {
+    const w = world(), root = w.page('page-settings');
+    const rail = w.box(root), pane = w.box(root), hidden = w.box(root), feed = w.box(root, { owned: true });
+    Object.assign(root, { matches: () => false, getClientRects: () => [1],
+        querySelectorAll: selector => selector === '*' ? [...root.boxes] : [],
+        querySelector: selector => selector === ':scope > .section-pane' ? pane : null });
+    rail.matches = selector => selector === '.section-rail';
+    rail.closest = selector => selector === '.section-shell' ? root : null;
+    for (const box of root.boxes) Object.assign(box, { getClientRects: () => [1],
         scrollHeight: 1000, clientHeight: 100, scrollWidth: 700, clientWidth: 100 });
     hidden.getClientRects = () => [];
-    w.scrolled(list, 320, 80); w.scrolled(hidden, 220); w.scrolled(feed, 600);
+    w.scrolled(rail, 120); w.scrolled(pane, 320, 80); w.scrolled(hidden, 220); w.scrolled(feed, 600);
     const back = w.restore.capture(root);
+    rail.scrollTop = 535;  // Settings just revealed Extensions for a jump to Browse. Its scroll event is still due.
     w.restore.land(root);
-    assert.deepEqual([list.scrollTop, list.scrollLeft, hidden.scrollTop, feed.scrollTop], [0, 0, 220, 600]);
+    assert.deepEqual([rail.scrollTop, pane.scrollTop, pane.scrollLeft, hidden.scrollTop, feed.scrollTop], [535, 0, 0, 220, 600]);
     w.restore(root);
-    assert.equal(list.scrollTop, 0, 'a repaint cannot resurrect the stale arrival');
+    assert.deepEqual([rail.scrollTop, pane.scrollTop], [535, 0], 'a repaint cannot resurrect the stale arrival');
     back();
-    assert.deepEqual([list.scrollTop, list.scrollLeft, hidden.scrollTop, feed.scrollTop], [320, 80, 220, 600]);
+    assert.deepEqual([rail.scrollTop, pane.scrollTop, pane.scrollLeft, hidden.scrollTop, feed.scrollTop], [120, 320, 80, 220, 600]);
+    pane.getClientRects = () => [];
+    w.restore.land(root);
+    assert.equal(rail.scrollTop, 0, 'in one column the visible list itself is the destination');
 });
 
 test('a return within its fade\'s depth goes to the top, and a list beside its open page shows the row naming it', () => {
