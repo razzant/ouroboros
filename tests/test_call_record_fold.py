@@ -400,6 +400,72 @@ def test_what_owes_its_history_is_passed_and_what_somebody_holds_waits_by_name(i
     assert _due(install) and _walk(install)[0]["items"] == 1 and _dense(install, "owing") == [True]
 
 
+def _real_probe(monkeypatch):
+    """The walk's liveness probe as the server runs it: the queue snapshot's own answer. The fixture's
+    always-not-live answer cannot read a certificate, so it cannot meet #6988's moments."""
+    from ouroboros.task_status import task_has_live_queue_ownership
+
+    monkeypatch.setattr(record_compression, "_queue_live",
+                        lambda _root: lambda task_id: task_has_live_queue_ownership(_root, task_id))
+
+
+def _queue_documents(root, *, certified=True, running=(), generation="g"):
+    """The publisher's two documents: the snapshot, and the certificate naming its generation -- unless
+    ``certified`` is False, the publisher's revoked moment (``queue_publication._revoke_alive``)."""
+    from ouroboros.utils import atomic_write_json
+
+    (root / "state").mkdir(exist_ok=True)
+    atomic_write_json(root / "state/queue_snapshot.json",
+                      {"generation": generation, "pending": [],
+                       "running": [{"id": task, "task": {"id": task}} for task in running]})
+    if certified:
+        atomic_write_json(root / "state/queue.alive",
+                          {"generation": generation, "ts": datetime.now(timezone.utc).isoformat()})
+
+
+def test_a_certificate_landing_mid_walk_folds_the_task_the_walk_would_have_passed(install, monkeypatch):
+    """#6988: while the publisher is between revoking and certifying, every task reads as live. The walk
+    waits for the next certificate instead of keeping the task, and folds it in the same run."""
+    _real_probe(monkeypatch)
+    _finished(install, "backlog", days=3)
+    _queue_documents(install, certified=False)  # the publisher's revoked moment: no certificate yet
+
+    def certify():
+        time.sleep(0.15)
+        _queue_documents(install)
+
+    threading.Thread(target=certify, daemon=True).start()
+    report, row = _walk(install)
+    assert report == {"state": "done", "items": 1} and _dense(install, "backlog") == [True]
+    assert not row["waiting"], "the certificate-absent stretch passed no task"
+
+
+def test_a_task_the_fresh_certificate_names_live_is_kept_and_the_walk_goes_on(install, monkeypatch):
+    """The err-on-live side stays for the single task's own ownership question: a settled task whose queue
+    row still runs is kept by name, and the walk folds what is over beside it."""
+    _real_probe(monkeypatch)
+    _finished(install, "at-work", days=3)
+    _finished(install, "over", days=3)
+    _queue_documents(install, running=["at-work"])
+    report, row = _walk(install)
+    assert report["items"] == 1 and _dense(install, "at-work", "over") == [False, True]
+    assert row["waiting"] == ["at-work"]
+
+
+def test_a_certificate_that_never_comes_keeps_the_task_rather_than_wait_for_every_one(install, monkeypatch):
+    """Once a wait ends without a certificate, the rest of the walk keeps by name without waiting again:
+    the tasks are not lost, and no publisher's absence stalls the walk."""
+    _real_probe(monkeypatch)
+    monkeypatch.setattr(call_record_fold, "_CERTIFICATE_WAIT_SEC", 0.3)
+    monkeypatch.setattr(call_record_fold, "_CERTIFICATE_POLL_SEC", 0.05)
+    _finished(install, "first", days=3)
+    _finished(install, "second", days=3)
+    _queue_documents(install, certified=False)
+    report, row = _walk(install)
+    assert report["items"] == 0 and sorted(row["waiting"]) == ["first", "second"]
+    assert _dense(install, "first", "second") == [False, False]
+
+
 def test_what_waited_is_judged_by_its_row_as_it_is_now(install):
     """A hold kept three tasks; meanwhile one came to owe the promotion of its history and one went back to work."""
     for task in ("ready", "owing", "at-work"):

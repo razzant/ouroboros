@@ -405,6 +405,25 @@ def task_has_live_queue_ownership(drive_root: pathlib.Path, task_id: str) -> boo
         return True
 
 
+def queue_certificate_is_fresh(drive_root: pathlib.Path) -> bool:
+    """Whether the queue's certificate (``state/queue.alive``) stands and dates the snapshot within the
+    freshness bound, so the snapshot can answer a live-ownership question about any task.
+
+    ``task_has_live_queue_ownership`` fails open toward liveness (GR7-1a) when the certificate is
+    absent or old -- right for one task's own ownership question, but no fact about that task: at such
+    a moment every task reads as live. A caller that walks many tasks at once -- a proof over all of
+    them -- asks this first: while the publisher is between revoking and certifying
+    (``queue_publication._revoke_alive`` and ``_certify``), or after a start, there is no answer to ask
+    of any task. False for a missing or unreadable snapshot too: the same fail-open moment."""
+    try:
+        snapshot = _load_queue_snapshot(pathlib.Path(drive_root))
+        if snapshot.get("_snapshot_missing") or snapshot.get("_snapshot_invalid"):
+            return False
+        return not _snapshot_is_stale(snapshot)
+    except Exception:
+        return False
+
+
 def task_subtree_has_live_queue_rows(drive_root: pathlib.Path, task_id: str) -> bool:
     """Worker-side twin of the owner Stop's live-subtree check for a settled root.
 
