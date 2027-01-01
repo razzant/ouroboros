@@ -26,7 +26,7 @@ from functools import cache
 from itertools import islice, pairwise
 from typing import Any, Callable, Dict, Iterable, Iterator, Optional, Tuple
 
-from ouroboros import dialogue_store as ds, dialogue_positions as dp, store
+from ouroboros import dialogue_store as ds, dialogue_positions as dp, store, store_binding_rows, store_capture
 from ouroboros.contracts.chat_id_policy import is_a2a_chat_id
 from ouroboros.deadline_utils import parse_deadline_ts
 from ouroboros.recorded_text import has_surrogate, recorded_json
@@ -322,16 +322,20 @@ def resolve_row(root: Any, address: Any, *, stream: str = "chat") -> Tuple[Optio
         raise RowChatOutOfRange("Row address chat id is out of range")
     if has_surrogate(wanted["ts"]):
         raise MalformedRowAddress("A row address needs a UTF-8 timestamp")
-    candidates = sorted((entry for room in _slot_rooms(wanted) for key in indexed_stamps(wanted["ts"])
-                         for entry in ds.rows_by_identity(root, room, key, stream=stream)
-                         if _same_row(entry.row, wanted)), key=lambda entry: entry.seq)
-    matches = [entry for entry in candidates if source_row_id(entry.row).startswith(wanted["row_sha256"])]
-    distinct = {source_row_id(entry.row): stored_address(root, entry) for entry in matches}
-    if len(distinct) > 1:
-        return None, {"status": "row_ambiguous", "candidates": list(distinct.values())}
-    if matches:
-        return matches[0].row, _resolved(root, matches[0])
-    ds.require_imported(root, stream)
+    # A pending segment may have committed between a miss and the coverage check. Only a
+    # lookup *after* confirmed coverage can prove absence. Matches still take one lookup.
+    for attempt in range(2):
+        candidates = sorted((entry for room in _slot_rooms(wanted) for key in indexed_stamps(wanted["ts"])
+                             for entry in ds.rows_by_identity(root, room, key, stream=stream)
+                             if _same_row(entry.row, wanted)), key=lambda entry: entry.seq)
+        matches = [entry for entry in candidates if source_row_id(entry.row).startswith(wanted["row_sha256"])]
+        distinct = {source_row_id(entry.row): stored_address(root, entry) for entry in matches}
+        if len(distinct) > 1:
+            return None, {"status": "row_ambiguous", "candidates": list(distinct.values())}
+        if matches:
+            return matches[0].row, _resolved(root, matches[0])
+        if not attempt:
+            ds.require_imported(root, stream)
     if candidates:
         return None, {"status": "row_mismatch", "candidates": [stored_address(root, entry) for entry in candidates]}
     gaps = dp.skipped_between(root, stream)
@@ -635,14 +639,18 @@ def lineage_positions(root: Any, rows: Iterable[dict], coordinates: Dict[int, in
     return positions
 
 
-_REACH = ("WITH RECURSIVE reach(id) AS (SELECT value FROM json_each(?) UNION "
-          "SELECT task_id FROM tasks JOIN reach ON parent_task_id=reach.id UNION "
-          "SELECT task_id FROM tasks JOIN reach ON root_task_id=reach.id) SELECT json_group_array(id) FROM reach")
+def _reached(conn: Any, queries: Iterable[tuple[str, tuple[Any, ...]]]) -> list:
+    """Capture the tree in one SQLite step per statement (each step releases the GIL), decoded after release."""
+    return [store_capture.capture(conn, sql, params, ("id",)) for sql, params in queries]
 
 
-def _reached(conn: Any, tasks: Iterable[str]) -> set:
-    """The tasks and every task under them (by parent or root), read in ONE step: each step releases the GIL."""
-    return {str(task) for task in json.loads(conn.execute(_REACH, (json.dumps(sorted(tasks)),)).fetchone()[0] or "[]")}
+def reached_tasks(root: Any, tasks: Iterable[str]) -> set:
+    """``tasks`` and their stored descendants by parent or root, captured in one snapshot and decoded after release."""
+    if not (queries := store_binding_rows.descendant_queries(tasks)):
+        return set()
+    with store.open_store(root, write=False) as txn:
+        captured = _reached(txn.conn, queries)
+    return {str(task) for page in captured for (task,) in page.tuples()}
 
 
 ROOM_RULE_GAPS = {
@@ -673,7 +681,9 @@ def _binding_gap(resolver, gaps):
         gaps.add("rooms_unreadable_bindings")
 
 
-def _checked_room_origins(root, bindings, gaps):
+def _room_origins(root, bindings, gaps):
+    """Use one lookup for both the membership rule and the rows it can reach.
+    An unchecked read also admits an exact address by value on independent probes."""
     from ouroboros.project_dialogue import _source_ref_identity, owner_message_entries, projectable_ref
 
     refs = [ref for row in bindings if (ref := projectable_ref(row)) is not None]
@@ -681,9 +691,9 @@ def _checked_room_origins(root, bindings, gaps):
     confirmed = []
     for ref in refs:
         key = _source_ref_identity(ref)
-        if found.get(key) is not None:
+        if found.get(key) is not None or (gaps is None and key is not None and "row_sha256" in ref):
             confirmed.append(ref)
-        elif key is None or "row_sha256" not in ref:
+        elif gaps is not None and (key is None or "row_sha256" not in ref):
             gaps.add("rooms_unreadable_opening")  # a partial address can also be ambiguous
     return confirmed, found.values()
 
@@ -821,10 +831,10 @@ def room_keys(root: Any, room_id: Any, *, stream: str = "chat", lower: int = 0, 
     openings before reading them. A reference saved without a time is still resolved. Recall and room evidence
     pass a current resolver and ``gaps`` so unreadable membership leaves the other indexed candidates available.
     Gaps include Project appearances. Strict reservation readers also check pending appearances in Main."""
-    from ouroboros.project_dialogue import owner_message_entries, physical_origin_refs, room_membership
+    from ouroboros.project_dialogue import physical_origin_refs, room_membership
     from ouroboros.projects_registry import RoomResolver
     from ouroboros.room_membership import history_reservations
-    from ouroboros.store import open_store, store_path
+    from ouroboros.store import store_path
 
     chat = int(room_id)
     current = resolver is not None and (strict or resolver.current)
@@ -851,8 +861,9 @@ def room_keys(root: Any, room_id: Any, *, stream: str = "chat", lower: int = 0, 
             return [], ()
         candidates = [row for row in selection.openings.values() if stamp_matches is None
                       or not (ts := row["source_ref"].get("ts")) or stamp_matches(str(ts))]
-        return (_checked_room_origins(root, candidates, gaps) if checked
-                else ([ref for ref in physical_origin_refs(root, candidates) if ref], ()))
+        if checked or (stream == "chat" and include_origin_rows):
+            return _room_origins(root, candidates, gaps if checked else None)
+        return [ref for ref in physical_origin_refs(root, candidates) if ref], ()
 
     def unreadable(_exc):
         # Progress reports a task it cannot place as a binding gap. A failed descendant probe
@@ -860,11 +871,11 @@ def room_keys(root: Any, room_id: Any, *, stream: str = "chat", lower: int = 0, 
         gaps.add("rooms_unreadable_bindings" if stream == "progress" or not resolver.complete
                  else "rooms_unreadable_lineage")
 
+    upper = ds.stream_end(root, stream) if upper is None else upper
     refs = openings()[0] if include_origin_rows else lambda: openings()[0]
     member = room_membership(chat, projects, refs, resolver, on_unreadable=unreadable if checked else None)
     keys = [] if binding is not None else [("chat_id", chat)]
     identities = {}
-    upper = ds.stream_end(root, stream) if upper is None else upper
     if chat == 1 and chat not in projects:
         probes, last_collision = main_room_probes(root, projects, (stream,))
         keys = probes[stream]
@@ -878,13 +889,9 @@ def room_keys(root: Any, room_id: Any, *, stream: str = "chat", lower: int = 0, 
                     gaps.add(APPEARANCES_DERIVING)
     if selection is not None:
         tasks = set(selection.tasks)
-
-        def reached():
-            with open_store(root, write=False) as txn:
-                return _reached(txn.conn, tasks)
-
         if tasks and (current or store_path(root).exists()):
-            tasks.update(_room_read(reached, gaps if checked else None, "rooms_unreadable_lineage", ()))
+            tasks.update(_room_read(lambda: reached_tasks(root, tasks),
+                                    gaps if checked else None, "rooms_unreadable_lineage", ()))
         keys.extend((field, tid) for tid in sorted(tasks) for field in _LINEAGE_FIELDS)
         if stream == "chat":  # rows written elsewhere this room also shows (``room_membership.appearance_keys``)
             shown = ([] if binding is not None else [f"room:{chat}"]) + [f"task:{tid}" for tid in sorted(tasks)]
@@ -894,7 +901,7 @@ def room_keys(root: Any, room_id: Any, *, stream: str = "chat", lower: int = 0, 
 
                 gaps.update(read_gaps(root, chat, shown, lower, upper))
             if include_origin_rows:
-                for entry in openings()[1] if checked else owner_message_entries(root, refs).values():
+                for entry in openings()[1]:
                     if entry is not None and lower <= entry.seq < upper:
                         identities[entry.seq] = entry
     _binding_gap(resolver, gaps)
@@ -920,7 +927,7 @@ def _opening_refs(resolver: Any, chat: int, gaps=None, *, index=None) -> dict:
             if (ref := projectable_ref(row)) is not None and (key := _source_ref_identity(ref)) is not None}
 
 
-def room_holds(root: Any, room_id: Any, *, stream: str = "chat", keys: Optional[list] = None,
+def room_holds(root: Any, room_id: Any, *, stream: str = "chat", keys: Optional[list] = None, undated=None,
                stamp_matches: Optional[Callable[[str], bool]] = None, resolver: Any = None, gaps: Optional[set] = None):
     """Filter rows from another index by the room's physical probes and membership.
     Only chat also admits the first stored occurrence of a qualifying bound opening outside those probes.
@@ -935,7 +942,7 @@ def room_holds(root: Any, room_id: Any, *, stream: str = "chat", keys: Optional[
     projects = index.by_chat.keys()
     by_rule = room_membership(chat, projects, [], resolver, on_unreadable=(
         (lambda _exc: gaps.add("rooms_unreadable_lineage")) if gaps is not None else None))
-    first = {}
+    first = {key: hit.seq if hit is not None else None for key, hit in (undated or {}).items()}
 
     @cache
     def bindings():
@@ -1290,7 +1297,9 @@ def last_room_position(root: Any, room_id: Any) -> int:
     named = _opening_refs(resolver, int(room_id))
     compound = any(key[2] and len(indexed_stamps(key[2])) > 1 for key in named)
     keys, openings, admits, upper = room_keys(root, room_id, upper=upper, include_origin_rows=compound, resolver=resolver)
-    probed = None if compound else room_holds(root, room_id, keys=keys, resolver=resolver)
+    # An undated opening supplies both a candidate position and the proof for the membership filter.
+    undated = {} if compound else owner_message_entries(root, [ref for key, ref in named.items() if not key[2]])
+    probed = None if compound else room_holds(root, room_id, keys=keys, resolver=resolver, undated=undated)
 
     def held(entries, *, already_probed=False):
         if probed is None:
@@ -1305,7 +1314,6 @@ def last_room_position(root: Any, room_id: Any) -> int:
     if compound:
         seqs.update(openings)
     else:
-        undated = owner_message_entries(root, [ref for key, ref in named.items() if not key[2]])
         seqs.update(entry.seq for entry in undated.values() if entry is not None and entry.seq < upper)
     past = sorted(((at.pos, seq) for seq, at in dp.ordinals_of(root, "chat", seqs).items()
                    if at.pos is not None and at.pos > found), reverse=True)

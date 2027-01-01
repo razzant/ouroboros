@@ -236,6 +236,16 @@ def test_a_read_that_fails_leaves_a_partial_page_never_an_error(tmp_path, monkey
         assert any(entry.name == history_lineage.__name__ and entry.levelname == "WARNING" for entry in caplog.records) is warned
 
 
+def test_quiet_helpers_of_a_legacy_tree_do_not_join_its_prefix(tmp_path):
+    tree = "tree\x00old"
+    seed_result(tmp_path, "lead", {"task_id": "lead", "status": "running", "chat_id": 1, "root_task_id": tree})
+    _helper(tmp_path, "helper", parent="lead", tree=tree)
+    _helper(tmp_path, "prefix", parent="lead", tree="tree")
+    write(tmp_path / "logs" / "progress.jsonl", [_said("lead", "Looking")])
+    status, page = request(tmp_path)
+    assert status == 200 and page["window"]["teams"] == {"lead": ["helper"]}, page
+
+
 def test_a_team_stands_in_the_order_it_was_created_whatever_started_or_ended_since(tmp_path):
     """A start copies the helper's own row time over the first one, so by the stored time those still waiting came first."""
     lineage = {"delegation_role": "subagent", "parent_task_id": "work", "root_task_id": "work", "chat_id": 1}

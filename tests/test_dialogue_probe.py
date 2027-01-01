@@ -355,3 +355,58 @@ def test_a_value_compares_with_the_columns_affinity_as_a_bound_parameter_did():
                                ([("client_message_id", 42)], [10]), ([("chat_id", "5")], [10]),
                                ([("chat_id", 6.0), ("root_task_id", 1)], [20]), ([("chat_id", None)], [30])):
             assert [row.seq for row in probe(conn, keys)] == expected, keys
+
+
+def test_probe_seqs_and_probe_rows_preserve_nul_keys_without_prefix_collision():
+    """NUL-bearing keys travel via direct binds instead of ``json_each``, isolating prefix collisions
+    across every indexed column and ``room_appearances`` while preserving ``only``, ``limit`` and order."""
+    with sqlite3.connect(":memory:") as conn:
+        conn.row_factory = sqlite3.Row
+        conn.executescript(ds._SCHEMA)
+        conn.execute(ds.APPEARANCES_DDL)
+        rows = [
+            (10, 1, "pfx", "pfx", "pfx", "pfx", "1:orig", "cid", '{"text": "prefix-only"}'),
+            (20, 1, "pfx\x00bound", "pfx\x00par", "pfx\x00root", "pfx\x00sub", "1:orig\x00a", "cid\x00a", '{"text": "nul-a"}'),
+            (30, 1, "pfx\x00other", "pfx\x00bound", "pfx\x00root", "pfx\x00sub", "1:orig\x00b", "cid\x00b", '{"text": "nul-b"}'),
+            (40, 1, "clean-hit", None, None, None, None, "clean", '{"text": "clean"}'),
+        ]
+        conn.executemany(
+            "INSERT INTO dialogue(stream,seq,length,segment,ordinal,chat_id,task_id,parent_task_id,"
+            "root_task_id,subagent_task_id,origin,client_message_id,body) VALUES('chat',?,20,1,?,?,?,?,?,?,?,?,?)",
+            [(seq, seq, chat, tid, par, root, sub, orig, cid, body)
+             for seq, chat, tid, par, root, sub, orig, cid, body in rows],
+        )
+        conn.executemany("INSERT INTO room_appearances(key,stream,seq) VALUES(?,'chat',?)",
+                         [("task:pfx", 10), ("task:pfx\x00bound", 20), ("task:pfx\x00other", 30)])
+        for keys, expected in (
+            ([("task_id", "pfx\x00bound")], [20]),
+            ([("parent_task_id", "pfx\x00bound")], [30]),
+            ([("root_task_id", "pfx\x00root")], [30, 20]),
+            ([("subagent_task_id", "pfx\x00sub")], [30, 20]),
+            ([("origin", "1:orig\x00a")], [20]),
+            ([("client_message_id", "cid\x00a")], [20]),
+            ([("appearance", "task:pfx\x00bound")], [20]),
+            ([("task_id", "pfx")], [10]),
+            ([("appearance", "task:pfx")], [10]),
+        ):
+            assert [row.seq for row in probe(conn, keys)] == expected, keys
+
+        mixed = [("task_id", "clean-hit"), ("task_id", "pfx\x00bound"), ("task_id", "pfx\x00other")]
+        assert ds._probe_seqs(conn, "chat", mixed, before=None, only=[10, 20, 40]) == {20, 40}
+        assert ds._probe_seqs(conn, "chat", mixed, before=None, limit=2, newest_first=True) == {30, 40}
+        assert ds._probe_seqs(conn, "chat", mixed, before=None, limit=2) == {20, 30}
+        shown = [("appearance", f"task:pfx{suffix}") for suffix in ("", "\x00bound", "\x00other")]
+        assert ds._probe_seqs(conn, "chat", shown, before=40, limit=1, newest_first=True) == {30}
+        assert [row.seq for row in probe(conn, mixed, limit=2, newest_first=True)] == [40, 30]
+        assert [row.seq for row in probe(conn, mixed, limit=2, newest_first=False)] == [20, 30]
+        assert probe(conn, mixed, limit=0) == []
+
+        if hasattr(conn, "setlimit"):
+            conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 9)
+        counted = CountedConnection(conn)
+        many = [("task_id", f"pfx\x00miss-{i}") for i in range(25)] + [
+            ("task_id", "pfx\x00bound"), ("task_id", "pfx\x00other"),
+        ]
+        assert [row.seq for row in probe(counted, many, limit=10, newest_first=True)] == [30, 20]
+        if hasattr(conn, "setlimit"):
+            assert counted.max_bindings <= 9

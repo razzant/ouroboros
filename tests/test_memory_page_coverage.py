@@ -532,6 +532,35 @@ def test_a_resumed_import_keeps_the_rooms_greatest_position(tmp_path, monkeypatc
     assert cc.last_room_position(tmp_path, "1") == 4 and cc.last_room_position(tmp_path, project["chat_id"]) == 3
 
 
+@pytest.mark.parametrize("read", ["rows", "end"])
+def test_a_room_keeps_its_opening_if_a_rival_arrives_after_resolution(tmp_path, monkeypatch, read):
+    from ouroboros import project_dialogue
+    from ouroboros.projects_registry import create_project
+
+    _dialogue.confirm_first_use(tmp_path)
+    project = create_project(tmp_path, "garden")
+    room = project["chat_id"]
+    earlier = _say(tmp_path, 1, "earlier", direction="in")
+    opening = _say(tmp_path, 2, "orchard", direction="in")
+    _bindings(tmp_path, project, {"exact": _owner_ref(earlier), "legacy": _checksum_ref(opening)})
+    lookup, rivals = project_dialogue.owner_message_entries, []
+
+    def append_after_resolution(root, refs):
+        found = lookup(root, refs)
+        if not rivals and any(len(key) == 4 and hit is not None for key, hit in found.items()):
+            rivals.append(_say(root, 3, "orchard", direction="in"))
+        return found
+
+    monkeypatch.setattr(project_dialogue, "owner_message_entries", append_after_resolution)
+    if read == "rows":
+        assert [row for _, row, _ in _whole(tmp_path, room)] == [earlier, opening]
+    else:
+        assert cc.last_room_position(tmp_path, room) == 1
+    assert rivals
+    assert [row for _, row, _ in _whole(tmp_path, room)] == [earlier]
+    assert cc.last_room_position(tmp_path, room) == 0
+
+
 def test_a_projects_other_openings_are_not_read_for_a_period_or_a_pages_end(tmp_path, decodes):
     """Twenty-four tasks of a Project were opened from Main. A period reads the openings it holds and a page's end only
     one that could pass the Project's newest row; an older reference is still resolved, to its one original."""

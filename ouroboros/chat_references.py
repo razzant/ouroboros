@@ -1430,12 +1430,14 @@ def quiz_question_row(root, answer, *, answer_seq):
         return entry
     # On a miss, the question could still be in the unread history preceding its answer.
     ds.require_imported(root, "chat", upper=answer_seq)
+    if (entry := published_question(root, task, str(quiz["quiz_id"]))) is not None:  # imported during the miss
+        return entry
     if dp.skipped_between(root, "chat", upper=answer_seq):
         raise StoreError("Question history source unavailable")
     return None
 
 
-def history_row_anchor(root, address, thread_id, project_ids, source_refs, rooms):
+def history_row_anchor(root, address, thread_id, project_ids, source_refs, rooms, unresolved):
     """Resolve the destination and keep the same question receipt for paging at an exact answer."""
     row, target = resolve_history_row(root, address)
     if row is None:
@@ -1450,15 +1452,14 @@ def history_row_anchor(root, address, thread_id, project_ids, source_refs, rooms
         destination = history_row_destination(root, row, thread_id, project_ids, source_refs, rooms)
     except ValueError:
         raise StoreError("Project room authority unavailable") from None
+    if destination["state"] != "found" and target["source"] == "chat" and "question" not in target and unresolved(row):
+        raise StoreMigrating("Project opening still importing")
     return destination, target
 
 
 def history_row_destination(root, row, thread_id, project_ids, source_refs, rooms):
-    """Prefer a real occurrence in this room; otherwise the row's home, without source-ref copies.
-
-    Only row-derived candidates enter the shared membership rule. Retained origins, the quoting
-    task and the reference's old chat label cannot supply a home. Unreadable authority raises.
-    """
+    """Prefer an occurrence here, else the row's home by membership. Retained copies, the quoting task
+    and the reference's old label cannot supply a home. Unreadable authority raises."""
     from ouroboros.chat_chain import _row_chat_id
     from ouroboros.presence_owner_contact import private_main_row
     from ouroboros.project_admission import reserved_project_for_chat
@@ -1579,7 +1580,7 @@ def _question_quote(root, chat_id, asker: str, quiz_id: str, facts, cache) -> di
     return {**reference, **_preview(title), "derived_question": True, **room}
 
 
-def origin_projection(root, ref, chat_id=None, cache=None, *, typed=None):
+def origin_projection(root, ref, chat_id=None, cache=None, *, typed=None, resolve=None):
     """A projected origin keeps its real source address, never hashes view fields. Shown in Project ``chat_id``, an
     opening that answered a question quotes it (``question_quote``, with the read's ``cache``): by its own row's
     record, or, that row gone, by its binding's retained card fact (``typed``: ``source_input``)."""
@@ -1587,7 +1588,7 @@ def origin_projection(root, ref, chat_id=None, cache=None, *, typed=None):
     from ouroboros.room_membership import binding_origin_allowed
 
     try:
-        row = resolve_owner_message_source(root, ref)
+        row = (resolve or resolve_owner_message_source)(root, ref)
     except StoreError:
         return {}
     if row and not binding_origin_allowed(ref["chat_id"], row):

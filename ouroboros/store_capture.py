@@ -87,3 +87,41 @@ def capture(conn: sqlite3.Connection, sql: str, params: Iterable[Any] = (), colu
     record = conn.execute(f"SELECT json_group_array(json_array({', '.join(names)})) FROM ({sql})",
                           tuple(params)).fetchone()
     return Captured(record[0] or "[]", names)
+
+
+def variable_limit(conn: Any) -> int:
+    """SQLite's bound-parameter limit for ``conn``, or the 999 floor on Python 3.10."""
+    return conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) if hasattr(conn, "getlimit") else 999
+
+
+def in_clauses(items: Iterable[Any], conn: Any, *, reserved: int = 0,
+               affinity: bool = False) -> List[Tuple[str, Tuple[Any, ...]]]:
+    """``IN (...)`` fragments for non-NULL items without truncating NUL strings in older JSON1.
+
+    Ordinary inputs stay one ``json_each`` statement (``+value`` keeps column affinity when requested).
+    Strings containing U+0000 travel as direct ``?`` chunks sized to ``conn``'s variable limit.
+    """
+    value = "+value" if affinity else "value"
+    return [(f"IN (SELECT {value} FROM json_each(?))" if packed else f"IN ({','.join('?' * len(params))})", params)
+            for packed, params in _key_batches(items, conn, reserved)]
+
+
+def value_queries(items: Iterable[str]) -> list[tuple[str, tuple[Any, ...]]]:
+    """One-column SELECTs for exact keys used as rows, prepared before opening the store (999-bind floor)."""
+    return [("SELECT value FROM json_each(?)" if packed else
+             "SELECT column1 AS value FROM (VALUES " + ",".join("(?)" for _ in params) + ")", params)
+            for packed, params in _key_batches(items, None, 0)]
+
+
+def _key_batches(items, conn, reserved):
+    """Keep ordinary probes in one JSON array and bypass old JSON1 only for the affected keys."""
+    clean, nul = [], []
+    for item in items:
+        if item is not None:
+            (nul if isinstance(item, str) and "\x00" in item else clean).append(item)
+    if clean:
+        yield True, (json.dumps(clean),)
+    if nul:
+        step = max(1, min(500, variable_limit(conn) - reserved))
+        for start in range(0, len(nul), step):
+            yield False, tuple(nul[start:start + step])

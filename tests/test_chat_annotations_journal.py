@@ -290,6 +290,21 @@ def _patch_compaction(monkeypatch, module, threshold, carried):
     monkeypatch.setattr(dialogue_store, "carried_ids", lambda root, ids: carried(ids))
 
 
+def test_compaction_and_legacy_placement_keep_the_whole_message_id(tmp_path, monkeypatch):
+    from ouroboros import chat_annotations as journal, dialogue_store as ds
+
+    live, absent = "only\x00live", "pfx\x00absent"
+    for message in (live, "pfx", "ordinary"):
+        ds.append(tmp_path, "chat", {"ts": "2026-04-08T10:00:00Z", "chat_id": 22, "direction": "in",
+                                     "client_message_id": message, "text": "Seeds"})
+    wanted = [live, absent, "ordinary"]
+    path = _journal(tmp_path, [_receipt(message) for message in wanted])
+    monkeypatch.setattr(journal, "_COMPACT_AT_BYTES", 1)
+    journal._compact_annotations_locked(tmp_path, path)
+    assert _canon_ids(path) == {live, "ordinary"}
+    assert ds.annotation_rooms(tmp_path, wanted) == {live: 22, "ordinary": 22}
+
+
 def test_a_compaction_that_cannot_remove_anything_rewrites_nothing(tmp_path, monkeypatch):
     from ouroboros import chat_annotations
 

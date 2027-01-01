@@ -1857,6 +1857,24 @@ def test_an_older_bodys_archive_import_below_the_mark_is_derived_by_its_segment(
     assert {room["chat_id"]: room["revision"] for room in ds.rooms(tmp_path)} == revisions
 
 
+def test_older_imports_cover_more_segments_than_sql_variables(tmp_path):
+    import sqlite3
+    from ouroboros import room_appearances as ra
+
+    ds.append(tmp_path, 'chat', {'chat_id': 1, 'text': 'tail', 'direction': 'in'})
+    ids = list(range(100, 1101))
+    with ds.transaction(tmp_path, write=True) as conn:
+        conn.executemany("INSERT INTO import_ledger (id, stream, name, base, size, state) VALUES (?, 'chat', ?, ?, 1, ?)",
+                         [(i, str(i), i, 'done' if i in (100, 1100) else 'pending') for i in ids])
+        ds._set_meta(conn, ds.APPEARANCES_AWAITING, ids)
+        old = conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999) if hasattr(conn, 'setlimit') else None
+        try:
+            assert sorted(ra._older_imports_in(conn)) == [(100, 100, 101), (1100, 1100, 1101)]
+        finally:
+            if old is not None:
+                conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, old)
+
+
 def test_older_import_batches_role_reads_but_dates_each_row_and_settles_the_whole_segment(tmp_path, monkeypatch):
     from ouroboros import dialogue_import, room_appearances as ra, room_messages, store
     from tests._bindings import _traced
@@ -2072,7 +2090,7 @@ class TestSavedTargetRecovery:
     def test_a_target_not_found_is_read_again_only_after_the_store_moved(self, tmp_path, monkeypatch):
         """The bound of the recovery: a found target is read again only when a chat text was revised since;
         one not found, also when a stream's end moved (an append, a planned segment): never on every read.
-        A miss looks twice in each stream (an import may end during its first look)."""
+        Each stream resolves once per miss; resolve_row itself rechecks after import coverage."""
         from ouroboros import chat_chain, room_membership
         from ouroboros.projects_registry import RoomResolver
 
@@ -2083,22 +2101,28 @@ class TestSavedTargetRecovery:
         missing, _ = _legacy_reply({**_SUMMARY, "text": "never stored"}, "2026-10-01T06:01:00Z", "missing")
         reads = []
         real = chat_chain.resolve_row
-        monkeypatch.setattr(chat_chain, "resolve_row", lambda *a, **k: (reads.append(a[1]), real(*a, **k))[1])
+        def resolve(root, address, *, stream):
+            reads.append((address, stream))
+            return real(root, address, stream=stream)
+
+        monkeypatch.setattr(chat_chain, "resolve_row", resolve)
+        hit = [(found["address"], "chat")]
+        miss = [(missing["address"], stream) for stream in ("chat", "progress")]
         rooms = RoomResolver(tmp_path)
         for _ in range(3):
             assert room_membership._saved_target(rooms, found)[0] == room_membership.TARGET_WORK
             assert room_membership._saved_target(rooms, missing)[0] == room_membership.TARGET_ABSENT
-        assert reads.count(found["address"]) == 1 and reads.count(missing["address"]) == 4  # chat, progress: twice
+        assert reads == hit + miss
         later = ds.append(tmp_path, "chat", {"ts": "2026-10-01T07:00:00Z", "direction": "out", "chat_id": 1, "text": "later"})
         for _ in range(3):
             room_membership._saved_target(rooms, found)
             room_membership._saved_target(rooms, missing)
-        assert reads.count(found["address"]) == 1 and reads.count(missing["address"]) == 8
+        assert reads == hit + miss * 2
         ds.revise_text(tmp_path, "chat", later.seq, "later, as corrected")  # any row's address may answer anew
         for _ in range(3):
             assert room_membership._saved_target(rooms, found)[0] == room_membership.TARGET_WORK
             assert room_membership._saved_target(rooms, missing)[0] == room_membership.TARGET_ABSENT
-        assert reads.count(found["address"]) == 2 and reads.count(missing["address"]) == 12
+        assert reads == hit + miss * 2 + hit + miss
 
     def test_a_revised_target_is_decided_at_its_exact_address_now_by_a_running_and_a_new_process(self, tmp_path):
         """Owner decision 2026-11-11: a Reply whose room its target row decides (one saved without
@@ -3021,3 +3045,67 @@ def test_addressed_web_reply_write_facts_uses_selected_bindings_and_reply_projec
     monkeypatch.setattr(room_membership, "private_owner_turn", read_once)
     assert room_appearances.write_facts(tmp_path, tg_collision) == (["task:tg-turn"], [])
     assert openings == [("tg-turn", "nova")]
+
+
+def test_unknown_targets_preserves_nul_appearance_keys_without_prefix_collision(tmp_path):
+    """Unreadable Reply targets indexed under a NUL task key surface ``reply_target_unreadable``
+    for that Project without colliding with a plain prefix key across ``unknown_targets`` and readers."""
+    from ouroboros import chat_chain, room_appearances, store
+    from ouroboros.chat_references import reference_from_row
+    from ouroboros.gateway.chat_search import search_room
+    from ouroboros.projects_registry import RoomResolver, bind_task_to_project
+    from tests._dialogue import import_all, seed
+
+    nova, decoy = _project(tmp_path, "nova"), _project(tmp_path, "decoy")
+    target_decoy = {"ts": "2026-10-01T05:00:00Z", "direction": "system", "chat_id": 1, "task_id": "pfx",
+                    "type": "project_completion_summary", "text": "Decoy finished."}
+    legacy_decoy = {k: v for k, v in reference_from_row(target_decoy).items() if k != "target_home"}
+    reply_decoy = {"ts": "2026-10-01T05:30:00Z", "direction": "in", "chat_id": 1, "client_message_id": "torn-decoy",
+                   "text": "Reply to torn decoy", "reply_to": legacy_decoy}
+    target_nova = {"ts": "2026-10-01T06:00:00Z", "direction": "system", "chat_id": 1, "task_id": "pfx\x00bound",
+                   "type": "project_completion_summary", "text": "Nova finished."}
+    legacy_nova = {k: v for k, v in reference_from_row(target_nova).items() if k != "target_home"}
+    reply_nova = {"ts": "2026-10-01T06:30:00Z", "direction": "in", "chat_id": 1, "client_message_id": "torn-nova",
+                  "text": "Reply to torn nova", "reply_to": legacy_nova}
+    seed(tmp_path, archives={"chat_20261001T000000.jsonl": [
+        json.dumps(target_decoy)[:48] + "\n", reply_decoy,
+        json.dumps(target_nova)[:48] + "\n", reply_nova,
+    ]})
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.store_task({"task_id": "pfx", "status": "running", "chat_id": 1, "_schema_version": 1})
+        txn.store_task({"task_id": "pfx\x00bound", "status": "running", "chat_id": 1, "_schema_version": 1})
+    import_all(tmp_path)
+    # Derive before binding so only ``task:<id>`` gap keys exist (no ``room:<chat>`` fallback).
+    assert room_appearances.run(tmp_path, lambda: False)["state"] == "done"
+
+    bind_task_to_project(tmp_path, "pfx", "decoy", origin={"absent": "system"})
+    bind_task_to_project(tmp_path, "pfx\x00bound", "nova", origin={"absent": "system"})
+
+    stored_decoy = ds.rows_by_identity(tmp_path, 1, reply_decoy["ts"])[0]
+    stored_nova = ds.rows_by_identity(tmp_path, 1, reply_nova["ts"])[0]
+    end = ds.stream_end(tmp_path, "chat")
+
+    assert room_appearances.unknown_targets(tmp_path, ["task:pfx\x00bound"], stored_nova.seq, stored_nova.seq + 1,
+                                            chat=nova, strict=True)
+    assert not room_appearances.unknown_targets(tmp_path, ["task:pfx\x00bound"], stored_decoy.seq, stored_decoy.seq + 1,
+                                                strict=True)
+    assert room_appearances.unknown_targets(tmp_path, ["task:pfx"], stored_decoy.seq, stored_decoy.seq + 1,
+                                            chat=decoy, strict=True)
+    assert not room_appearances.unknown_targets(tmp_path, ["task:pfx"], stored_nova.seq, stored_nova.seq + 1,
+                                                strict=True)
+    assert not room_appearances.unknown_targets(tmp_path, [f"room:{nova}"], 0, end, chat=nova, strict=True)
+
+    wide_nul = [*(f"task:nul-{i:03d}\x00x" for i in range(600)), "task:pfx\x00bound"]
+    assert room_appearances.unknown_targets(tmp_path, wide_nul, stored_nova.seq, stored_nova.seq + 1,
+                                            chat=nova, strict=True)
+    assert not room_appearances.unknown_targets(tmp_path, wide_nul, stored_decoy.seq, stored_decoy.seq + 1,
+                                                strict=True)
+
+    status, page = _read(tmp_path, nova)
+    assert status == 200 and "chat_reply_target_unreadable" in page["window"]["truncated_by"]
+    assert "reply_target_unreadable" in page["coverage"]["spans"]["chat"]["gaps"]
+    found = search_room(tmp_path, nova, "torn")
+    assert "reply_target_unreadable" in found["searched"]["gaps"]
+    gaps = set()
+    chat_chain.room_keys(tmp_path, nova, gaps=gaps, resolver=RoomResolver(tmp_path, current=True, indexed=True))
+    assert "reply_target_unreadable" in gaps

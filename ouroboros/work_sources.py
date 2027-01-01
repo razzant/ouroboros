@@ -518,10 +518,13 @@ class _WorkSources:
 
     def _page_ref(self, before: int) -> str:
         def read():
-            offset = len(self._gaps)
-            rows, previous, gaps = self._conversation_page(before)
+            # The request deduplicates its own gaps. Each later page needs its own evidence,
+            # even when a decision was missing on an earlier page too.
+            from dataclasses import replace
+            page = replace(self, _gaps=[])
+            rows, previous, gaps = page._conversation_page(before)
             return self._source("conversation", json.dumps(rows, ensure_ascii=False),
-                                refs=[row["ref"] for row in rows], previous=previous, gaps=gaps + self._gaps[offset:])
+                                refs=[row["ref"] for row in rows], previous=previous, gaps=gaps + page._gaps)
         return self._add(("conversation", before), read)
 
     def _conversation_probes(self) -> tuple:
@@ -534,7 +537,7 @@ class _WorkSources:
             resolver, uncertain = RoomResolver(self.root, strict=True, reserved=reserved), set()
             # The invocation reuses this address list. A newly imported chat can be missing
             # in an unfinished segment even when a later page sees a clean ledger.
-            pending = pending_imports(self.root, "chat")[1] if self.source_room == 1 else ()
+            pending = pending_imports(self.root, "chat")[1]  # Project openings can land late too
             if pending is None:  # A stopped cutover has not assigned the archive its spans yet.
                 pending = ((0, self.opening_seq),)
             keys, origins, admits, _ = room_keys(self.root, self.source_room, strict=True, resolver=resolver,

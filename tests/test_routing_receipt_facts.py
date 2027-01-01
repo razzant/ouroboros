@@ -405,8 +405,10 @@ def test_legacy_seed_receipt_uses_distinct_addresses_across_replays(tmp_path, mo
     seed = {"direction": "in", "chat_id": 1, "client_message_id": "seeds", "ts": "2024-04-08T13:45:00Z",
             "text": "Count the peas"}
     bean = {**seed, "client_message_id": "beans"}
+    zero = {**seed, "client_message_id": 0}
+    peas = {**seed, "client_message_id": 42}
     _dialogue.seed(tmp_path, archives={"chat_20240407T000000.jsonl": [seed, bean]}, live={"chat": [
-        seed, {**bean, "text": "Count the beans"}, "{torn\n"]})
+        seed, {**bean, "text": "Count the beans"}, zero, peas, {**bean, "client_message_id": "42", "text": "other"}, "{torn\n"]})
     ds.ensure(tmp_path)
     assert not ds.range_coverage(tmp_path, "chat")["imported"]
     assert ds.annotation_rooms(tmp_path, ["seeds"]) == ds.annotation_sources(tmp_path, ["seeds"]) == {}
@@ -417,6 +419,9 @@ def test_legacy_seed_receipt_uses_distinct_addresses_across_replays(tmp_path, mo
     bridge, frames = _bridge(tmp_path, monkeypatch)
     assert ds.annotation_rooms(tmp_path, ["seeds"]) == {"seeds": 1}
     assert ds.annotation_sources(tmp_path, ["seeds"])[None, "seeds"] == (1, address)
+    sources = ds.annotation_sources(tmp_path, ["0", "42"])
+    assert sources[1, "0"] == (1, format_address(row_address(zero)))
+    assert sources[None, "42"] is sources[1, "42"] is None
     for message in ("seeds", "beans"):
         append_chat_annotation(tmp_path, message, action="steer_task", status="read", routing_token="garden")
     placed = addressed_chat_annotations(tmp_path)

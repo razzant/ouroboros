@@ -166,8 +166,9 @@ def _older_imports_in(conn: Any) -> List[Tuple[int, int, int]]:
     awaiting = ds._meta(conn, ds.APPEARANCES_AWAITING) or []
     if not awaiting:
         return []
-    records = conn.execute(f"SELECT id, base, size FROM import_ledger WHERE id IN ({','.join('?' * len(awaiting))}) "
-                           "AND state='done'", [int(entry) for entry in awaiting]).fetchall()
+    # Upgrades can leave more segments awaiting derivation than there are SQL variables.
+    records = conn.execute("SELECT id, base, size FROM import_ledger WHERE id IN (SELECT value FROM json_each(?)) "
+                           "AND state='done'", (json.dumps([int(entry) for entry in awaiting]),)).fetchall()
     return [(int(record["id"]), int(record["base"]), int(record["base"]) + int(record["size"])) for record in records]
 
 
@@ -228,18 +229,22 @@ def unknown_targets(root: Any, keys: Iterable[str], lower: int, upper: int, *, c
     unreadable fact is a gap too. A strict reader needs the read failure itself to retry."""
     from ouroboros import dialogue_store as ds
     from ouroboros.room_membership import GAP_KEYS, unknown_target_rooms
+    from ouroboros.store_capture import capture, in_clauses
 
-    wanted = [gap + key for gap in GAP_KEYS for key in keys]
+    wanted = [gap + key for key in keys for gap in GAP_KEYS]
     if not wanted or upper <= lower:
         return False
     try:
         with ds.transaction(root, write=False) as conn:
             if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='room_appearances'").fetchone():
                 return False
-            seqs = json.loads(conn.execute(
-                "SELECT json_group_array(DISTINCT seq) FROM room_appearances WHERE stream='chat' AND key IN "
-                "(SELECT value FROM json_each(?)) AND seq>=? AND seq<?",
-                (json.dumps(wanted), int(lower), int(upper))).fetchone()[0])
+            pages = [capture(
+                conn,
+                f"SELECT DISTINCT seq FROM room_appearances WHERE stream='chat' AND key {clause} AND seq>=? AND seq<?",
+                (*params, int(lower), int(upper)),
+                ("seq",),
+            ) for clause, params in in_clauses(wanted, conn, reserved=2)]
+        seqs = sorted({seq for page in pages for (seq,) in page.tuples()})
         if not seqs:
             return False
         rows, (projects, rooms) = ds.rows_at(root, "chat", seqs), _rule(root)

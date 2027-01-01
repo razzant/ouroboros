@@ -133,7 +133,7 @@ Code: `tools/compact_context.py`, `context_compaction.py`, `loop_round_limits.py
 
 Rows of chat and progress live in `state/dialog.sqlite`. A row is stored once but may belong to several rooms. One rule decides which ones when the row is read, so moving a task into a Project moves its history without rewriting a row.
 
-Main freezes stream ends before finding addresses so a cursor cannot skip a first arrival. Where imports could still add addresses, the browser retries overlapping reads and a skill reusing addresses reports a gap. Telegram chats can share Project numbers. Memory checks all reservations while chat imports can add rows, then uses the bridge index when available. It checks both streams including room zero. The browser skips place chats but checks their progress.
+Freeze stream ends before finding Main addresses or Project descendants to keep first arrivals. Project `after` skips descendants if neither global end moved. On import overlap the browser retries; skills reusing keys report gaps. Telegram can share Project numbers. Memory checks both streams, even room zero, and all reservations while chat imports can add rows, then the bridge index if available. The browser skips place chats but keeps their progress.
 
 **`chat_history`** without a filter shows the newest rows of all my chats except the chats of other agents (negative ids). `search` looks for a piece of text, `words` for words in all rooms or in one (`room_id`). A next page with the `snapshot` of an answer is refused if the history has changed since (`CHAT_HISTORY_SNAPSHOT_CHANGED`). What my human said in a call is marked as a program's recognition and not as their exact words.
 

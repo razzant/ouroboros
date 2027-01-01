@@ -131,4 +131,4 @@ def select(txn) -> tuple:
     """``(columns, join)`` to add to a ``tasks AS t`` query for the card columns (empty without the table)."""
     if not present(txn):
         return "", ""
-    return (", " + ", ".join(f"c.{name}" for name in FIELDS), f" LEFT JOIN {TABLE} AS c ON c.task_id = t.task_id")
+    return (", " + ", ".join(f"c.{name}" for name in FIELDS), f" LEFT JOIN {TABLE} AS c ON unlikely(c.task_id = t.task_id)")
