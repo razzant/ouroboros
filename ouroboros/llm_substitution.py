@@ -525,9 +525,18 @@ def _kept(slot: Any) -> tuple[dict | None, str, dict]:
 
 
 def choose_again(usage: dict, model: str, account: str) -> None:
-    """The human named ``account`` for ``model`` on a card: only its own earlier answers no longer refuse it (``refuse_spent``)."""
-    for row in ((usage.get(REDONE_ROUND_KEY) or {}).get("asked") or {}).get(model) or ():
+    """The human named ``account`` for ``model`` on a card: only its own earlier answers no longer refuse it (``refuse_spent``).
+
+    The round also keeps what was chosen — an account, or Auto (``""``) — not only that something was: a later call
+    asking exactly that choice is asked once more (``refuse_spent``), and a choice of another account or of Auto leaves
+    a pin refused. Where the round discarded no answer of this model there is no limit to lift, and nothing is kept."""
+    kept = usage.get(REDONE_ROUND_KEY) or {}
+    rows = (kept.get("asked") or {}).get(model) or ()
+    for row in rows:
         row["chosen_again"] = row["account"] == account
+    if rows:
+        kept["chosen"] = {**(kept.get("chosen") or {}), model: account}
+        usage[REDONE_ROUND_KEY] = kept
 
 
 class SubstitutionBudget:
@@ -545,12 +554,38 @@ class SubstitutionBudget:
         self.memory, self.round_id, self.asked = _kept(slot)
         self.redos = config.get_model_substitution_redos()
         self.discarded = self.asked.get(model) or []
+        self.chosen = self._chosen()
         self.refusal: Any = None  # of this call's own last discarded answer
+
+    def _chosen(self) -> dict:
+        """What this round's latest fresh choice named for each model (``choose_again``): an account, or Auto ("")."""
+        kept = (self.memory or {}).get(REDONE_ROUND_KEY) or {}
+        return dict(kept.get("chosen") or {}) if kept.get("round") == self.round_id else {}
+
+    def _spend_choice(self) -> None:
+        """The fresh choice bought this one request: spend it, so a later call of the round meets the limit again."""
+        if self.memory is None:
+            return
+        kept = self.memory.get(REDONE_ROUND_KEY) or {}
+        kept["chosen"] = {name: named for name, named in (kept.get("chosen") or {}).items() if name != self.model}
+        self.memory[REDONE_ROUND_KEY] = kept
 
     def refuse_spent(self, role: str, account: dict) -> None:
         """The last answer this round may buy from this model is already discarded: nothing is sent. An account pinned
-        since that gave none of them, or named again since on a card, is a new choice of the human's: it is asked once."""
+        since that gave none of them, or named again since on a card, is a new choice of the human's: it is asked once.
+        A fresh choice for exactly this call's model and account — Auto (``""``) for an Auto send, an account for its
+        pin — buys that one request and is spent; a choice that named another account, or Auto against a pin, holds
+        nothing back. The forced rail's own last ask is a new request, never a redo of the answer another model gave,
+        and the round's limit does not bind it."""
+        from ouroboros.compatible_profiles import is_acting_forced_call
+
+        if is_acting_forced_call():
+            return
         pin = account.get("profileId") if account.get("mode") == "pin" else ""
+        fresh = self.chosen.get(self.model)
+        if fresh is not None and fresh == pin:
+            self._spend_choice()
+            return
         tried = [row for row in self.discarded if pin and row["account"] == pin and not row.get("chosen_again")]
         once = any(row["disposition"] == "pinned_account" for row in tried)
         if once or (len(self.discarded) > self.redos and (tried or not pin)):
