@@ -761,6 +761,7 @@ def write_task_message(
     raise_on_unconfirmed: bool = False,
     once: bool = False,
     require_absent_on_failure: bool = False,
+    attachment_manifest: Optional[List[Dict[str, Any]]] = None,
 ) -> bool:
     """Write an addressed task-tree message without forging owner provenance.
 
@@ -811,6 +812,10 @@ def write_task_message(
         entry["review_feedback"] = dict(review_feedback)
     if provenance == "system" and isinstance(work_attention, dict):
         entry["work_attention"] = dict(work_attention)
+    # #6813: carry the manifest as a typed field of the mail entry, as owner mail does.
+    if isinstance(attachment_manifest, list) and attachment_manifest:
+        from ouroboros.artifacts import attachment_manifest_projection
+        entry.update(attachment_manifest_projection(drive_root, task_id, attachment_manifest))
     try:
         return _append_mail(drive_root, task_id, path, entry, admit=admit, once=once,
                             raise_on_unconfirmed=raise_on_unconfirmed,
@@ -835,7 +840,8 @@ def owner_attachment_manifest(
         return []
     manifests: List[Dict[str, Any]] = []
     seen_ids: set[str] = set()
-    kinds = (KIND_OWNER_TEXT, KIND_QUIZ_ANSWER)[:2 if answers else 1]  # controls and task messages carry no inputs
+    # #6813: task messages may now carry an attachment_manifest (place event arrivals with files).
+    kinds = (KIND_OWNER_TEXT, KIND_QUIZ_ANSWER, KIND_TASK_MESSAGE)[:3 if answers else 2]
     try:
         for line in mailbox_lines(path.read_text(encoding="utf-8")):
             try:

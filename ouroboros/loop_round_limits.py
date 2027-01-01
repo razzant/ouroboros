@@ -358,8 +358,18 @@ def _drain_incoming_messages(
                                               _arrival(received=entry.get("ts"))))
                 append_addressed_task_message(messages, owner_ctx, entry, task_id, event_queue,
                                               place_owner_words=arrival.get("confirmed_words") or arrival.get("owner_words"))
+                words_index = len(messages) - 1  # my human's words row, captured BEFORE any image append (#6813)
+                # #6813: build image blocks for place event attachments so photos reach the model input.
+                if provenance == "place_event" and entry.get("attachment_manifest"):
+                    from ouroboros.context import _build_attachment_image_blocks
+                    task_for_images = {**entry, "drive_root": drive_root, "id": task_id,
+                                       "attachment_images": entry.get("attachment_manifest") or [],
+                                       "task_contract": {"attachment_manifest": entry.get("attachment_manifest")}}
+                    image_blocks = _build_attachment_image_blocks(task_for_images)
+                    if image_blocks:
+                        _loop()._append_or_merge_user_content(messages, image_blocks, slot=owner_ctx, kind=OWNER_WORDS_KIND)
                 if provenance == "place_event" and (arrival.get("confirmed_words") or arrival.get("owner_words")):
-                    arrivals.append(len(messages) - 1)  # my human's words, from their confirmed account
+                    arrivals.append(words_index)  # my human's words, from their confirmed account
                 if (entry.get("work_attention") or {}).get("kind") == "act_refused":
                     controls["agent_note"] = True  # what I sent did not land: my final waits one round for it
                 ack_content(entry)

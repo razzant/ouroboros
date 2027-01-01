@@ -370,17 +370,28 @@ def _arrival_append(root, drive, recipient: str, task: dict, event, wake: bool, 
     # Provenance from the arrival's own author as the places confirm it now, never from the focus that hands it on
     # (a stranger's line handed on stays context) and never a verdict about whom it is for; the drain reads it again.
     confirmed_words = "" if reaction else place_confirmed_words(owner_event_now(root, place_id, event), event.text, event.message)
-    files = {key: task[key] for key in ("attachment_manifest", "attachment_manifest_ref") if key in task}
-    if files.get("attachment_manifest"):  # kept in the arrival's own store: read there, a relative path names the reader's
-        files["attachment_manifest"] = [{key: value for key, value in row.items() if key not in ("root", "relpath")}
-                                        for row in files["attachment_manifest"]]
+    # #6813: copy staged files into the recipient's store so the drain can show photos and view_media finds its record.
+    attachment_manifest = task.get("attachment_manifest")
+    typed_manifest = None  # the typed mail field carries ONLY a successfully copied manifest (never the relpath-less fallback)
+    if attachment_manifest:
+        from ouroboros.artifacts import materialize_inherited_attachment_manifest
+        copied, error = materialize_inherited_attachment_manifest(attachment_manifest, drive, recipient)
+        if not error and copied:
+            attachment_manifest = copied
+            typed_manifest = copied
+        else:
+            # Fall back: strip root/relpath so the entry at least names the files (text JSON only).
+            attachment_manifest = [{key: value for key, value in row.items() if key not in ("root", "relpath")}
+                                   for row in attachment_manifest]
     text = json.dumps({"actor": arrival_actor(root, event), "event": event.text, **_non_speech(event, reaction),
                        "source_event_id": event.source_event_id, "conversation_key": event.conversation_key,
                        **({"owner_quote_handle": handle} if confirmed_words and (handle := event_address(root, event)) else {}),
                        "message": dict(event.message), "conversation": arrival_conversation(event.conversation, source),
                        **({"context_source_ref": source} if source else {}),
                        **({"facts": list(event.facts)} if event.facts is not None else {}),
-                       **files}, ensure_ascii=False)
+                       **({"attachment_manifest": attachment_manifest} if attachment_manifest else {}),
+                       **({"attachment_manifest_ref": task["attachment_manifest_ref"]} if "attachment_manifest_ref" in task else {}),
+                       }, ensure_ascii=False)
     def append(admit=None):
         verdicts = []
 
@@ -397,6 +408,7 @@ def _arrival_append(root, drive, recipient: str, task: dict, event, wake: bool, 
                                              "provider": event.provider, "account_id": event.account_id,
                                              "conversation_id": event.conversation_id, "thread_id": event.thread_id,
                                              **({"confirmed_words": confirmed_words} if confirmed_words else {})},
+                              attachment_manifest=typed_manifest,
                               admit=inside_lock):
             return True
         if verdicts == [False]:
