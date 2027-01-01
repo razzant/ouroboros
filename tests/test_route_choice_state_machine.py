@@ -315,3 +315,59 @@ def test_departed_switch_model_and_wait_card_refresh_following_primary_on_settin
         prim_keep = dict(ctx_keep.primary_route)
         assert lead_fact.live_primary_candidate(ctx_keep, prim_keep) == (sub_a, "main", False, True)
         assert prim_keep["model"] == sub_a
+
+
+@pytest.mark.parametrize("departure", ["switch_model", "wait_card"])
+def test_departed_task_does_not_retry_fallback_row_on_the_same_auto_model(tmp_path, monkeypatch, departure):
+    """#6947: a Settings-following task that departed via ``switch_model``/``wait_card`` to B (same engine as
+    Main A, both Auto) with ``fallback:0`` also B (Auto) must not try B a second time in the fallback walk.
+    The departure branch keys the active B against Main's live slot A (a foreign ``None``), while the
+    ``fallback:0`` row keys B as Auto (``""``); with no pin of its own to refuse, the active route stays Auto
+    and one route. The returning primary remains a candidate, and a ``fallback:0`` on another pinned account
+    stays a distinct candidate."""
+    from ouroboros import lead_fact, loop_routes
+
+    sub_a = "claudexor::codex=model-a"
+    sub_b = "claudexor::codex=model-b"
+    save_owner({"OUROBOROS_MODEL": sub_a, "OUROBOROS_MODEL_LIGHT": sub_b,
+                "OUROBOROS_MODEL_FALLBACKS": sub_b, "OPENAI_API_KEY": "key",
+                "OUROBOROS_MODEL_ACCOUNTS": json.dumps({"main": ""})})
+    # The task opened following Main: ``opening_choice`` derives ``following("main")`` from the primary's
+    # role (``_opening_route_choice`` is not read), then it departed via the tested source to B.
+    ctx = SimpleNamespace(
+        task_id=f"t-6947-{departure}", task_metadata={},
+        route_choice=route_choice.explicit(departure),
+        primary_route={"model": sub_a, "use_local": False, "role": "main"},
+        active_model=sub_b, active_use_local=False,
+    )
+    # B carries no pin of its own here: the foreign-account refusal must not replace its Auto with ``None``.
+    assert lead_fact.named_route_binding(sub_b, False, "main", tool_ctx=ctx) == (sub_b, False, "")
+    # The walk offers the returning primary only: ``fallback:0`` (B, Auto) deduplicates against the active B.
+    assert loop_routes.fallback_candidates(ctx, sub_b, False, "main", None) == [(sub_a, "main", False, True)]
+
+
+def test_departed_task_keeps_a_pinned_fallback_row_distinct_from_the_auto_active_model(tmp_path, monkeypatch):
+    """#6947 control: with ``fallback:0`` on another pinned account, B is a distinct binding from the active
+    Auto B and stays a candidate; a foreign pin on the active route still refuses (``None``) as before."""
+    from ouroboros import lead_fact, loop_routes
+
+    sub_a = "claudexor::codex=model-a"
+    sub_b = "claudexor::codex=model-b"
+    save_owner({"OUROBOROS_MODEL": sub_a, "OUROBOROS_MODEL_LIGHT": sub_b,
+                "OUROBOROS_MODEL_FALLBACKS": sub_b, "OPENAI_API_KEY": "key",
+                "OUROBOROS_MODEL_ACCOUNTS": json.dumps({"main": "", "fallback": ["acct-b"]})})
+    ctx = SimpleNamespace(
+        task_id="t-6947-pinned", task_metadata={},
+        route_choice=route_choice.explicit("switch_model"),
+        primary_route={"model": sub_a, "use_local": False, "role": "main"},
+        active_model=sub_b, active_use_local=False,
+    )
+    # The pinned fallback row is another binding: it stays a candidate beside the returning primary.
+    assert loop_routes.fallback_candidates(ctx, sub_b, False, "main", None) == [
+        (sub_a, "main", False, True), (sub_b, "fallback:0", False, False)]
+    # A stale primary against Main's live slot still refuses its foreign account when one is authored.
+    save_owner({"OUROBOROS_MODEL": sub_a, "OUROBOROS_MODEL_LIGHT": sub_b,
+                "OUROBOROS_MODEL_FALLBACKS": sub_b, "OPENAI_API_KEY": "key",
+                "OUROBOROS_MODEL_ACCOUNTS": json.dumps({"main": "acct-main", "fallback": ["acct-b"]})})
+    assert lead_fact.named_route_binding("claudexor::codex=model-old", False, "main", tool_ctx=ctx) == (
+        "claudexor::codex=model-old", False, None)
