@@ -462,13 +462,14 @@ def test_paid_seats_are_priced_seat_by_seat_before_the_first_paid_call(gate, tmp
     monkeypatch.delenv("OUROBOROS_MODEL_PROCESSING_PREFERENCES", raising=False)
 
     def _gate(ctx, *, surface, models, prompt_chars, max_completion_tokens, extra=None,
-              categories="", slot_ids="", processing_preferences="", use_local=None, fetch_tariffs=False):
+              categories="", slot_ids="", processing_preferences="", use_local=None,
+              session_slots=0, fetch_tariffs=False):
         order.append("admission")
         seen.update(surface=surface, models=models, prompt_chars=prompt_chars,
                     max_completion_tokens=max_completion_tokens, extra=extra,
                     categories=categories, slot_ids=slot_ids,
                     processing_preferences=processing_preferences, use_local=use_local,
-                    fetch_tariffs=fetch_tariffs)
+                    session_slots=session_slots, fetch_tariffs=fetch_tariffs)
         return None
 
     monkeypatch.setattr("ouroboros.tools.review_helpers.review_wave_budget_gate", _gate)
@@ -500,6 +501,8 @@ def test_paid_seats_are_priced_seat_by_seat_before_the_first_paid_call(gate, tmp
     assert seen["slot_ids"] == ["slot_native", "slot_1", "slot_2"]
     # Unbound rows: each send resolves its role's tier (none set) on the remote route its model names.
     assert seen["processing_preferences"] == ["", "", ""] and seen["use_local"] == [False, False, False]
+    # An all-API wave holds no agent seat: the session count the gate is asked with is 0 (#6668 defect 3).
+    assert seen["session_slots"] == 0
 
 
 class _EnvelopeLLM(LedgerLLM):
@@ -594,17 +597,44 @@ def test_review_wave_admission_prices_per_slot_and_discloses_holds(gate, monkeyp
 
 
 def test_wave_without_paid_seats_is_admitted_without_pricing(gate, tmp_path):
-    """An all-session wave rides the owner's subscription: nothing to price."""
-    from ouroboros.tools.review_admission import admit_commit_gate_wave, commit_gate_paid_seats
+    """An all-session wave rides the owner's subscription: nothing to price. But its agent
+    seats COUNT (#6668 defect 3): the fence check runs on them like on every other fresh
+    agent run, and only a wave that holds no seat at all is left out of the check."""
+    from ouroboros.tools.review_admission import (admit_commit_gate_wave, commit_gate_paid_seats,
+                                                  commit_gate_session_seat_count)
 
-    seats = commit_gate_paid_seats(
-        {"prompt": "", "models": ["m/session"], "routes": [ReviewRouteKind.AGENT_SESSION],
-         "row_plan": {"models": ["m/session"], "routes": [ReviewRouteKind.AGENT_SESSION], "slot_ids": ["s"],
-                      "retrieves": [True], "parts": [("change", "coupling")], "session_tasks": [BRIEF]}},
-        False,
-    )
-    assert seats == []
-    assert admit_commit_gate_wave(_ctx(gate, tmp_path), seats) is None
+    prepared = {"prompt": "", "models": ["m/session"], "routes": [ReviewRouteKind.AGENT_SESSION],
+                "row_plan": {"models": ["m/session"], "routes": [ReviewRouteKind.AGENT_SESSION],
+                             "slot_ids": ["s"], "retrieves": [True],
+                             "parts": [("change", "coupling")], "session_tasks": [BRIEF]}}
+    seats = commit_gate_paid_seats(prepared, False)
+    session_seats = commit_gate_session_seat_count(prepared, False)
+    assert seats == [] and session_seats == 1
+    scope = ua.UsageScope(drive_root=gate, task_id=ROOT, root_task_id=ROOT, root_limit_usd=4.0)
+
+    # Room on the work's own fence: admitted without pricing — no tariff read, no ledger row.
+    # A wave with no seat at all is the one wave the check is left out of.
+    with ua.usage_scope(scope):
+        assert admit_commit_gate_wave(_ctx(gate, tmp_path), seats, session_seats) is None
+        assert admit_commit_gate_wave(_ctx(gate, tmp_path), [], 0) is None
+    assert _ledger(gate) == []
+
+    # The work's own limit spent: outside agents alone no longer start — the wave is declined
+    # before dispatch, $0, naming the fence; nothing priced (no bound disclosed), nothing reserved.
+    _seed_settled(gate, fence=4.0, cost=4.0)
+    before = _ledger(gate)
+    refused_ctx = _ctx(gate, tmp_path)
+    with ua.usage_scope(scope):
+        refusal = admit_commit_gate_wave(refused_ctx, seats, session_seats)
+    assert refusal is not None and "declined before dispatch ($0 spent)" in refusal
+    assert "Known spend has reached" in refusal and "remaining=$0.000000" in refusal
+    assert "The wave's 1 agent seat rides the owner's subscription" in refusal
+    assert "reservation upper bound" not in refusal  # nothing was priced: no bound to disclose
+    assert "No reviewer seat of the wave was dispatched" in refusal
+    assert _ledger(gate) == before  # $0: neither reservation nor settlement
+    events = [e for e in refused_ctx.pending_events if e.get("type") == "review_wave_budget_insufficient"]
+    assert len(events) == 1 and events[0]["surface"] == "commit_gate"
+    assert events[0]["session_slots"] == 1 and events[0]["seats"] == []
 
 
 # ---------------------------------------------------------------------------

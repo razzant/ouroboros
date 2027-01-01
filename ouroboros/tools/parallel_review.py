@@ -379,12 +379,18 @@ def run_parallel_review(
         # rule of #1487): before ANY seat is dispatched, known spend must be
         # below every fence; otherwise every seat is a typed $0 not_dispatched
         # record and the outcome names the fence. The wave's summed seat
-        # bounds are disclosure, never an earlier refusal. ----
-        from ouroboros.tools.review_admission import admit_commit_gate_wave, commit_gate_paid_seats
+        # bounds are disclosure, never an earlier refusal. The agent-session
+        # seats ride the subscription and are never priced, but they count:
+        # the check runs on them too, and is left out only when the wave holds
+        # no seat at all (#6668 defect 3). ----
+        from ouroboros.tools.review_admission import (admit_commit_gate_wave, commit_gate_paid_seats,
+                                                      commit_gate_session_seat_count)
 
         if not bool(getattr(ctx, "_review_reconcile_only", False)):
             try:
-                wave_refusal = admit_commit_gate_wave(ctx, commit_gate_paid_seats(prepared, exited))
+                wave_refusal = admit_commit_gate_wave(
+                    ctx, commit_gate_paid_seats(prepared, exited),
+                    commit_gate_session_seat_count(prepared, exited))
             except Exception as e:
                 # Fail-open is the enforcement choice (as review_wave_budget_gate's
                 # own), but "admitted" and "admission crashed" are different
