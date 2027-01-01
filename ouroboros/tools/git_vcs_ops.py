@@ -286,7 +286,9 @@ def _pull_from_remote(
 
 
 _PATHS_OMITTED = object()
-_RESTORE_GIT = ("git", "-c", "core.precomposeunicode=false")  # use the spellings the index holds
+# Never start a file monitor the repository names, as every read does (READ_GIT, vcs_read);
+# precomposeunicode keeps the spellings the index holds.
+_RESTORE_GIT = ("git", "-c", "core.fsmonitor=false", "-c", "core.precomposeunicode=false")
 _P9_RESTORE_NOTE = "Before restoring BIBLE.md or P3 rules, record whether the target text was reviewed (BIBLE P9)."
 
 
@@ -316,7 +318,7 @@ def _restore_git(repo: pathlib.Path, args: list[str], *, input: bytes | None = N
     # from the service environment, so use another false spelling when the key is already "0".
     for key in ("GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"):
         env[key] = "false" if env.get(key) == "0" else "0"
-    prefix = ("git",) if native_names else _RESTORE_GIT
+    prefix = ("git", "-c", "core.fsmonitor=false") if native_names else _RESTORE_GIT
     result = work_domain.run([*prefix, *args], cwd=repo, capture_output=True, env=env,
                              timeout=30, **({"input": input} if input is not None else {}))
     if result.returncode and not (missing_ok and result.returncode == 1):

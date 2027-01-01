@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import pathlib
+import shlex
 import stat
 import subprocess
 
@@ -905,3 +906,30 @@ def test_index_lock_failure_is_reported_and_changes_nothing(project):
 
     assert "RESTORE_ERROR" in result and "index.lock" in result, result
     assert _status(repo) == before
+
+
+def test_restore_preview_does_not_start_the_named_file_monitor(project):
+    """The monitor check of tests/test_vcs_read_slice.py:316, for the restore preview (#6659
+    defect 3): a project whose Git settings name a file monitor must not have it started by a
+    confirm=false preview, before anybody confirms the restore."""
+    registry, repo = project
+    marker = repo / "helper-ran"
+    helper = repo / "helper.sh"
+    helper.write_text(f"#!/bin/sh\ntouch {shlex.quote(marker.as_posix())}\nprintf x\n",
+                      encoding="utf-8", newline="\n")
+    helper.chmod(0o755)
+    # Git hands these values to sh, which would eat a Windows path's backslashes: then nothing
+    # could execute and the check below would hold vacuously.
+    command = shlex.quote(helper.as_posix())
+    _git(repo, "config", "core.fsmonitor", command)
+    _changes(repo, "modified")
+    # Prove the configured monitor can execute for this repository: Git itself starts it.
+    _git(repo, "status")
+    assert marker.exists()
+    marker.unlink()
+
+    preview = _restore(registry, confirm=False)
+
+    assert "RESTORE_" not in preview, preview
+    assert "tracked.txt" in preview  # the preview really read the worktree
+    assert not marker.exists()
