@@ -814,6 +814,156 @@ def test_pre_request_failure_on_an_empty_queue_is_visible_but_filtered_events_ar
     _run(scenario)
 
 
+_IDS = {"task_id": "t", "quiz_id": "q"}
+_QUIZ = {**_IDS, "question": "Which db?", "options": [{"label": "Yes"}], "wait_for_answer": True}
+# What a queued event may say in my human's English: the pinned keys, the slot their wording keeps, and the events to
+# publish; the last message of the last one is refused.
+_WORDED = {
+    "question": (["Question", "code:tg.quiz.hint"], "", [("chat.quiz", _QUIZ)]),
+    "keyboard": (["Question", "code:tg.quiz.hint"], "", [("chat.quiz", {**_QUIZ, "question": "q" * 3900})]),
+    "closed": (["Question closed."], "", [("chat.quiz", _QUIZ), ("chat.quiz_state", {**_IDS, "state": "closed"})]),
+    "relay": (["Your message in {place}:"], " {place}", [("chat.outbound", {
+        "role": "assistant", "text": "Passed on.", "system_type": "relay_entry", "relay": {"quotes": [{"text": "Look."}]}})]),
+    "finish": (["Done"], "", [("chat.outbound", {
+        "role": "system", "text": "Finished", "system_type": "project_completion_summary", "target_label": "Atlas",
+        "completion_notice": {"neutral": False, "detail": "", "phase": "done"}})]),
+    "stop": (["Stopped."], "", [("chat.outbound", {
+        "role": "system", "text": "Stopped.", "notice": {"lines": [[{"template": "Stopped."}]]}})]),
+    "pause": (["Paused."], "", [("chat.outbound", {
+        "role": "system", "text": "Paused.", "system_type": "task_pause_notice", "pause_reason": "authority"})]),
+}
+
+
+def _pin(state, text, *keys):
+    from ouroboros import i18n_memory as memory
+
+    def write(doc):
+        for key in keys:
+            memory.set_owner_entry(doc, key, {"text": text})
+        return doc
+    memory.update_memory(state, "en", write, create=True)
+
+
+@pytest.mark.parametrize("part", _WORDED)
+def test_a_retry_says_the_english_its_event_was_accepted_with(tmp_path, monkeypatch, part):
+    """Flood control, a connection that never left and a restart, with my human's wording changed before each next
+    attempt: every request is the first one again. The saved event counts the words it carries, and carries no other."""
+    monkeypatch.setenv("OUROBOROS_UI_LANGUAGE", "en-GB")
+    state, (keys, slot, events) = tmp_path / "state", _WORDED[part]
+
+    async def scenario():
+        async with _Origin(["ok"] * (part in ("keyboard", "closed")) + ["429:3"]) as origin:
+            bridge = _Bridge(state, origin.base, TELEGRAM_NOTIFY_TASKS="on")
+            _pin(state, "Original" + slot, *keys)
+            _pin(state, "Elsewhere", "A label of the window")
+            for event in events:
+                await bridge.publish(*event)
+            [record] = bridge.records()
+            saved = (state / "outbox" / f"{record['id']}.event.json").read_bytes()
+            assert record["reason"] == "HTTP 429" and record["payload_bytes"] == len(saved) and b"Elsewhere" not in saved
+            _pin(state, "Revised" + slot, *keys)
+            bridge.serve(_closed_base())
+            bridge.now += 60
+            await bridge.outbox._resume(record)
+            assert (record["state"], record["reason"]) == ("retry_wait", "ConnectError")
+            _pin(state, "Newest" + slot, *keys)
+            after = _Bridge(state, origin.base, TELEGRAM_NOTIFY_TASKS="on")
+            await after.drain()
+            await after.stop()
+            assert after.records() == [] and after.files() == []
+            *_, refused, retried = origin.sent("editMessageText" if part == "closed" else "sendMessage")
+            assert refused == retried and "original" in refused["text"].lower()
+    _run(scenario)
+
+
+@pytest.mark.parametrize(("chosen", "ahead"), [("", False), ("", True), ("ru", True)],
+                         ids=["refused-before", "waiting-before", "accepted-in-russian"])
+def test_an_event_saved_without_my_humans_english_says_it_as_written(tmp_path, monkeypatch, chosen, ahead):
+    """A queue the former bridge left, or one filled under another language: a card already refused once, or still
+    without a request behind another message. Wordings pinned since change none of its attempts."""
+    monkeypatch.setenv("OUROBOROS_UI_LANGUAGE", chosen)
+    state = tmp_path / "state"
+
+    async def scenario():
+        async with _Origin(["429:3"]) as origin:
+            bridge = _Bridge(state, origin.base)
+            monkeypatch.setattr(bridge.module("telegram_i18n"), "_wake_generator", lambda *_: None)
+            if ahead:
+                await bridge.publish("chat.outbound", {"text": "Ahead.", "transport": {}})
+            await bridge.publish("chat.quiz", _QUIZ)
+            assert bool(bridge.records()[-1]["parts"]) is not ahead
+            monkeypatch.setenv("OUROBOROS_UI_LANGUAGE", "en")
+            origin.script[:] = ["ok"] * ahead + ["429:3"]
+            after = _Bridge(state, origin.base)
+            await after.outbox._recover()
+            after.now += 60
+            _pin(state, "Original", *_WORDED["question"][0])
+            for record in after.records():
+                await after.outbox._resume(record)
+            assert [record["reason"] for record in after.records()] == ["HTTP 429"]
+            _pin(state, "Revised", *_WORDED["question"][0])
+            await after.drain()
+            await after.stop()
+            assert after.records() == [] and after.files() == []
+            cards = [form for form in origin.sent() if "reply_markup" in form]
+            assert len(cards) == 3 - ahead and all(card == cards[0] for card in cards)
+            assert cards[0]["text"].startswith("Question: Which db?")
+    _run(scenario)
+
+
+@pytest.mark.parametrize(("hint", "line"), [
+    ("Ответь", "Answered: {answer}"),
+    ("Ответь на это сообщение или выбери один из вариантов.", "Ответ: {answer} / {answer}"),
+], ids=["short-hint", "repeated-answer"])
+def test_a_translated_quiz_sent_by_1_6_31_retries_its_closing_edit_after_upgrade(tmp_path, monkeypatch, hint, line):
+    """The close arrives before the question. Replaying its confirmed send as two messages would lose the edit."""
+    from tests.test_telegram_i18n import _seed
+
+    monkeypatch.setenv("OUROBOROS_UI_LANGUAGE", "ru")
+    state = tmp_path / "state"
+    question = "я" * (3857 - len(f"Question: \n1. Yes\n{hint}"))
+
+    async def scenario():
+        async with _Origin(["ok", "429:3"]) as origin:
+            former = _Bridge(state, origin.base)
+            quiz = former.module("telegram_quiz")
+            rows = {**quiz._TEXTS_EN, "hint": hint, "answered_line": line}
+            _seed(state, "ru", {f"code:tg.quiz.{key}": {"text": text} for key, text in rows.items()})
+            # 1.6.31 measured the label with an empty answer. Both labels cost 10 units, as in English.
+            monkeypatch.setattr(quiz, "answered_edit_reserve", lambda *_: 232)
+            await former.publish("chat.quiz_state", {**_IDS, "state": "closed"})
+            await former.publish("chat.quiz", {**_QUIZ, "question": question, "wait_for_answer": False})
+            [record] = former.records()
+            assert record["reason"] == "HTTP 429" and origin.sent()[0]["text"].endswith("\n" + hint)
+            assert [part["state"] for part in record["parts"]] == ["confirmed", "retry_wait"]
+            after = _Bridge(state, origin.base)
+            await after.drain()
+            await after.stop()
+            assert [(r["state"], r["reason"]) for r in after.records()] == []
+            assert origin.methods() == ["sendMessage", "editMessageText", "editMessageText"]
+            refused, retried = origin.sent("editMessageText")
+            assert retried == refused and retried["text"].endswith("\nQuestion closed.")
+            assert json.loads(retried["reply_markup"]) == {"inline_keyboard": []}
+    _run(scenario)
+
+
+@pytest.mark.parametrize("change", [{"message_id": 502}, {"text": "Another question"}], ids=["moved", "changed"])
+def test_a_closing_edit_stops_when_its_card_moved_or_says_something_else(tmp_path, change):
+    async def scenario():
+        async with _Origin(["ok", "429:3"]) as origin:
+            bridge = _Bridge(tmp_path / "state", origin.base)
+            for event in _WORDED["closed"][2]:
+                await bridge.publish(*event)
+            quiz = bridge.module("telegram_quiz")
+            token = quiz.mint_token("t", "q")
+            quiz.remember_quiz(bridge.api, _BOT, token, {**quiz.quiz_for_token(bridge.api, _BOT, token), **change})
+            await bridge.drain()
+            await bridge.stop()
+            assert [(record["state"], record["reason"]) for record in bridge.records()] == [("failed", "changed")]
+            assert len(origin.sent("editMessageText")) == 1
+    _run(scenario)
+
+
 def test_quiz_waiting_for_its_card_lock_survives_cancellation_and_reload(tmp_path):
     async def scenario():
         async with _Origin() as origin:

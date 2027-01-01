@@ -56,7 +56,8 @@ _SLOT_TAG_RE = re.compile(r"</?\d+>")
 
 
 # Under English no window reports what it cannot translate, so most labels are in no list.
-_ENGLISH_KEYS = ("under English a label's key is its own text exactly as the window shows it, listed here or not; "
+_ENGLISH_KEYS = ("under English a label's key is its own text exactly as the window shows it or the built-in Telegram bot "
+                 "says it, listed here or not: a template with its {placeholders}, a status with its capital (Done); "
                  "a pin under any other text shows nowhere.")
 _ENGLISH_PLURALS = {"plural_categories": ["one", "other"], "plural_select": {"map": {"1": "one"}}}
 
@@ -263,6 +264,10 @@ def _pin_ui_translation(ctx: ToolContext, action: str = "", key: str = "", scope
         if operation == "unpin":
             if not memory.remove_owner_entry(doc, target):
                 return None
+            if is_english(tag) and memory.is_code_key(target) and target not in doc["entries"]:  # no import came back
+                source = _english(target, catalog, current)
+                if source and memory.key_text(source) in doc["entries"]:
+                    facts["note"] = "The wording saved for its exact English text still applies."
         else:
             unlisted = current is None and target not in catalog and target not in queued and target not in (doc.get("refused") or {})
             if unlisted and is_english(tag) and not memory.is_code_key(target):
@@ -318,7 +323,7 @@ def _pin_ui_translation(ctx: ToolContext, action: str = "", key: str = "", scope
     if not facts["changed"]:
         receipt["reason"] = "already_pinned" if operation == "pin" else "not_pinned"
         return _reply(ctx, receipt, effect=False)
-    if operation == "unpin" and receipt["now"]["provenance"] == "untranslated":
+    if operation == "unpin" and receipt["now"]["provenance"] == "untranslated" and "note" not in receipt:
         receipt["note"] = "The English source shows again." if is_english(tag) else (
             "English shows. The generator previously refused this key; use Regenerate before it can retry."
             if target in (written.get("refused") or {}) else
@@ -391,8 +396,7 @@ def ui_translation_tool_entries() -> list:
                 "pin at their next dictionary read). Use the exact key (and scope) search_ui_translations showed; if "
                 "the owner's words fit several entries and nothing settles which they mean, ask, otherwise act "
                 "without a further confirmation. The memory's writer refuses placeholders or markup the English "
-                "lacks. Unpin restores a hidden imported wording, otherwise English shows until the string is "
-                "translated again."
+                "lacks. Unpin restores a hidden import. Other pins still apply."
             ),
             "parameters": {"type": "object", "properties": {
                 "action": {"type": "string", "enum": ["pin", "unpin"]},

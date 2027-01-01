@@ -32,7 +32,9 @@ from .lib.telegram_api import (
     next_telegram_retry_delay,
     _LOCALIZED_TEXTS,
     _MAX_TELEGRAM_UPLOAD_BYTES,
+    _TELEGRAM_TEXT_LIMIT,
     _u16len,
+    panel_text,
     UNSENT_FAILURES,
 )
 from .lib.telegram_state import (
@@ -153,11 +155,11 @@ def _build_menu_keyboard(command_mode: str, lang: str = "en") -> tuple[str, list
     t = _LOCALIZED_TEXTS[lang]
     if command_mode == _COMMAND_MODE_STRICT:
         return (
-            t["menu_title_strict"],
+            panel_text(lang, "menu_title_strict"),
             [[{"text": t["btn_settings"], "callback_data": "nav:settings"}]],
         )
 
-    header = t.format("menu_title", command_mode=command_mode, language=telegram_i18n.label(lang))
+    header = panel_text(lang, "menu_title", command_mode=command_mode, language=telegram_i18n.label(lang))
     keyboard = [
         [
             {"text": t["btn_metrics"], "callback_data": "nav:status"},
@@ -176,7 +178,7 @@ def _build_menu_keyboard(command_mode: str, lang: str = "en") -> tuple[str, list
 def _build_menu_status(command_mode: str, lang: str = "en", info_text: str = "") -> tuple[str, list[list[dict]]]:
     """Return status header and keyboard with Refresh and Back button."""
     t = _LOCALIZED_TEXTS[lang]
-    header = t.format("metrics_title", info_text=info_text)
+    header = panel_text(lang, "metrics_title", info_text=info_text)
     keyboard = [
         [{"text": t["btn_refresh"], "callback_data": "cmd_act:update_status"}],
         [{"text": t["btn_back"], "callback_data": "nav:menu"}]
@@ -187,27 +189,23 @@ def _build_menu_status(command_mode: str, lang: str = "en", info_text: str = "")
 def _bot_commands(command_mode: str, lang: str = "") -> list:
     """Localized '/' menu: owner Panic in every mode; other controls in full_access."""
     t = _LOCALIZED_TEXTS[lang]
-    cmds = [
-        {"command": "menu", "description": t["cmd_menu"]},
-        {"command": "language", "description": t["cmd_language"]},
-        {"command": "status", "description": t["cmd_status"]},
-        {"command": "help", "description": t["cmd_help"]},
-        {"command": "panic", "description": t["cmd_panic"]},
-    ]
+    names = ["menu", "language", "status", "help", "panic"]
     if command_mode == _COMMAND_MODE_FULL:
-        cmds += [
-            {"command": "evolve", "description": t["cmd_evolve"]},
-            {"command": "bg", "description": t["cmd_bg"]},
-            {"command": "review", "description": t["cmd_review"]},
-            {"command": "restart", "description": t["cmd_restart"]},
-        ]
+        names.extend(("evolve", "bg", "review", "restart"))
+    cmds = []
+    for name in names:
+        key = f"cmd_{name}"
+        description = t[key]
+        if not description.strip() or len(description) > 256:  # One invalid BotCommand rejects the entire menu.
+            description = _LOCALIZED_TEXTS.en[key]
+        cmds.append({"command": name, "description": description})
     return cmds
 
 
 def _build_menu_settings(api, command_mode: str, lang: str = "en") -> tuple[str, list[list[dict]]]:
     """Return (header_text, inline_keyboard_rows) for the Settings panel."""
     t = _LOCALIZED_TEXTS[lang]
-    header = t["settings_title"]
+    header = panel_text(lang, "settings_title")
     silent_on = _is_silent_mode_enabled(_load_settings(api))
     silent_label = t["btn_silent_on"] if silent_on else t["btn_silent_off"]
     keyboard = [
@@ -227,7 +225,7 @@ def _build_language_keyboard(lang: str = "") -> tuple[str, list[list[dict]]]:
     every language with a translation memory on disk (the current one marked), and the
     hint that any other language is one ``/language <name>`` away."""
     t = _LOCALIZED_TEXTS[lang]
-    header = t.format("lang_title", language=telegram_i18n.label(lang))
+    header = panel_text(lang, "lang_title", language=telegram_i18n.label(lang))
     rows = [[{"text": t["lang_english"], "callback_data": "set_lang:en"}]]
     for item in telegram_i18n.known_languages():
         tag = str(item.get("language") or "")
@@ -428,7 +426,7 @@ def _extract_sender_label(sender: dict, fallback_chat_id: int) -> str:
     )
 
 
-async def _compile_status_text(api, lang: str = "en") -> str:
+async def _compile_status_text(api, lang: str | None = "en") -> str:
     """Generate a clean HTML metrics block from state/settings."""
     runtime_state = await _load_runtime_state(api)
     try:
@@ -513,6 +511,8 @@ async def _authorized_owner(api, client, update, pinned_chat: str, lang: str) ->
 
 async def _edit_status_panel(api, command_mode: str, lang: str, replace_panel) -> None:
     header, keyboard = _build_menu_status(command_mode, lang, await _compile_status_text(api, lang))
+    if _u16len(header) > _TELEGRAM_TEXT_LIMIT:  # its rows are too long in these words: as written they always fit
+        header, _ = _build_menu_status(command_mode, lang, await _compile_status_text(api, None))
     await replace_panel(header, keyboard)
 
 
@@ -1397,6 +1397,8 @@ def _make_quiz(api, cue: TypingCue | None = None):
                 question, plain_labels, stake, assumption, wait_for_answer=wait_for_answer, **card)
             compact = telegram_quiz.render_compact_text(
                 plain_labels, project_name=render_project_name, recommended_index=recommended_index, lang=lang)
+            hint = (telegram_quiz.hint_secret(lang) if secret else telegram_quiz.hint(lang) if labels
+                    else telegram_quiz.hint_open(lang))
             prefix = f"{heading}\n" if heading else ""  # TelegramClient.origin_prefix's plain form
             token = telegram_quiz.mint_token(task_id, quiz_id)
             # One button per option; a reply to the card is a free-form answer.
@@ -1406,11 +1408,9 @@ def _make_quiz(api, cue: TypingCue | None = None):
             # miss) a card mid-send.
             async with telegram_quiz.card_lock(token), _cue_message(cue, chat_id) as delivered:
                 message_id, overflowed = await telegram_quiz.send_quiz_card(
-                    client, chat_id, body=body, compact=compact,
-                    hint_text=(telegram_quiz.hint_secret(lang) if secret else telegram_quiz.hint(lang) if labels
-                               else telegram_quiz.hint_open(lang)),
+                    client, chat_id, body=body, compact=compact, hint_text=hint,
                     keyboard=telegram_quiz.quiz_keyboard(token, labels),
-                    reserve=telegram_quiz.answered_edit_reserve(lang) + _u16len(prefix),
+                    reserve=telegram_quiz.answered_edit_reserve(lang, hint) + _u16len(prefix),
                 )
                 delivered()
                 if overflowed:
