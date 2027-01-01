@@ -106,7 +106,7 @@ Before you remove, merge or rewrite a test or a whole kind of tests, answer four
 
 A kind of tests retires by a rule that anyone can run again, `devtools/test_census.py`, which only lists candidates, and by an independent reader who checks a sample. The rule and its list go into the evidence of the pull request, the list never into the tree.
 
-Do not trim or delete a test that an issue labelled `post-merge-red` or a `FLAKY` or `ACCEPTED` record names in the current release cycle, because a real run has failed on it. `tests/protected_tests.json` lists those that issues name (other `FLAKY` ones stand only in CI reports); refresh it first with `devtools/protected_tests.py`.
+Do not trim or delete a test that an issue labelled `post-merge-red` or a `FLAKY` or `ACCEPTED` record names in the current release cycle, because a real run has failed on it. `tests/protected_tests.json` lists those that issues and the verdicts of CI and of the post-merge check name; refresh it first with `devtools/protected_tests.py`.
 
 When you fold several cases into one test, keep every case and every real process that a claim is about. Never replace such a process by an imitation inside the test's own process, because the imitation leaves out exactly what the test claims (CHECKLISTS item 11(d)).
 
