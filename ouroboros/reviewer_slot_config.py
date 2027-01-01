@@ -423,6 +423,15 @@ def compose_review_panel(reviewers: Sequence[str] = (), reason: str = "", *, sur
     for name, slot in coupling:
         if any(seat.slot.slot_id == slot.slot_id for seat in seats):
             ignored.append(name)
+        elif not slot.retrieves:
+            # #6659 defect 6: a packet row has no tools of its own, so the wave sends it the
+            # change packet alone — seating it here would pay for the coupling question it
+            # never saw and read its change answer as the coupling answer. Refuse before send.
+            raise PanelCompositionError(
+                f"REVIEWER_COUPLING_PACKET: coupling_only reviewer {name!r} is a packet row with no tools "
+                f"of its own; the coupling question is asked only of a seat that retrieves, and a packet "
+                f"seat receives the change packet alone. Name it in reviewers to seat it on the change, "
+                f"or name a retrieving row in coupling_only. No review was dispatched ($0).")
         else:
             seats.append(PoolSeat(slot, tuple(seat_parts(slot, coupling_only=True)), True))
     counted_seated = any(not seat.additional for seat in seats)

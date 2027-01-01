@@ -557,17 +557,25 @@ def test_a_cyber_pro_purchase_that_asks_an_adviser_another_question_sends_its_se
 
     set_review_pool(monkeypatch, pool_roster(pool_seat("t1", "openai/gpt-5.6-sol", effort="high", marked=False),
                                              pool_seat("t2", "openai/gpt-5.6-sol", effort="high"),
-                                             pool_seat("t3", "openai/gpt-5.6-sol", effort="high", marked=False)))
+                                             # #6659 defect 6: the coupling adviser must retrieve — a packet
+                                             # row has no tools to answer the coupling question it is asked.
+                                             pool_seat("t3", "openai/gpt-5.6-sol", effort="high", marked=False,
+                                                       delivery="native")))
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
     monkeypatch.setenv("OUROBOROS_REVIEW_MAX_CYCLES", "3")
     coupling = json.dumps({"coupling": shared._coupling_matrix("Synthetic coupling answer")})
-    coupling_role = None
-    reviewer = LedgerReviewer(project.drive, lambda call: coupling if call["model_role"] == coupling_role else CLEAN)
+    # #6659 defect 6: the coupling adviser retrieves, so the first purchase asks it BOTH parts;
+    # one complete object answers them in a single call, and the second purchase scripts it
+    # with the coupling question alone.
+    both = json.dumps({"change": [], "change_clean": True,
+                       "coupling": shared._coupling_matrix("Synthetic coupling answer")})
+    t3_answer = [both]
+    reviewer = LedgerReviewer(project.drive, lambda call: t3_answer[0] if call["model_role"] == "reviewer:t3" else CLEAN)
     monkeypatch.setattr(review_mod, "LLMClient", reviewer)
     ask = dict(subject="index", goal="Bump the value", scope="app.py", reason="second looks only")
     first = run_review_change(project.ctx, **ask, reviewers=["t1", "t3"])
     assert (first["state"], first["panel"]["seats"], len(reviewer.sends)) == ("settled", 0, 2), first
-    coupling_role = "reviewer:t3"  # Script the second purchase by seat, independently of worker order.
+    t3_answer[0] = coupling  # Script the second purchase by seat, independently of worker order.
     second = run_review_change(project.ctx, **ask, reviewers=["t1"], coupling_only=["t3"])
     assert (second["reused"], second["state"], len(reviewer.sends)) == (False, "settled", 4), second
     assert sorted(reviewer.sends[2:]) == sorted([CLEAN, coupling])
