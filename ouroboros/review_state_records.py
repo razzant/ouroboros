@@ -336,6 +336,14 @@ def _merge_attempt(existing: CommitAttemptRecord, incoming: CommitAttemptRecord)
         for name in _ATTEMPT_MERGE_INCOMING_FIRST
     }
     data.update({name: list(getattr(incoming, name)) for name in _ATTEMPT_MERGE_INCOMING_LISTS})
+    # block_reason and its block_details are one pair: the open wave's pending handback wrote
+    # ``review_late_result_pending`` beside its REVIEW_PENDING instruction. A write carrying a reason
+    # of its own replaces that marker, so the finished wave's "still in flight" instruction must not
+    # ride along as an inherited detail: an empty incoming detail is "no detail", never "the old one"
+    # (#6775). A write keeping the marker (still open) keeps the pair as it stands.
+    if (getattr(incoming, "block_reason", "") and getattr(existing, "block_reason", "") == "review_late_result_pending"
+            and data["block_reason"] != "review_late_result_pending"):
+        data["block_details"] = getattr(incoming, "block_details", "") or ""
     data.update(
         attempt=int(incoming.attempt or existing.attempt or 0),
         blocked=bool(incoming.blocked or incoming.status == "blocked"),
