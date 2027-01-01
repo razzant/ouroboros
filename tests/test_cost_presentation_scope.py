@@ -333,6 +333,114 @@ def test_nested_rollup_scope_rule(tmp_path, monkeypatch, rollup, swarm, keeps_ow
     assert result['accounted_upper_bound_usd'] == 0
 
 
+#6863: the transition between two readings of one leaf. The pipeline mirrors its
+#OWN bound into the with-children key at finish; a session estimate corrected to
+#unknown (docs/USAGE_STORE.md §9) is dropped by the ledger and the root, and the
+#proven leaf mirror must follow the corrected own bound instead of stranding the
+#old figure as a foreign subtree with a null carrier.
+def _leaf_finish_write(data_root, own):
+    from ouroboros.task_results import write_task_result
+
+    # The finish write: the pipeline's compatibility mirror of its own bound.
+    write_task_result(data_root, 'child', 'completed', parent_task_id='root', root_task_id='root',
+                      delegation_role='subagent',
+                      accounted_upper_bound_usd=own['accounted_upper_bound_usd'],
+                      accounted_upper_bound_usd_with_children=own['accounted_upper_bound_usd'],
+                      cost_with_children_partial=True)
+
+
+def _book_leaf_tree(data_root):
+    # The billing authority reads the tree's row before it books a session (as
+    # the delegate collector's own fixture books it).
+    from ouroboros.task_results import write_task_result
+
+    write_task_result(data_root, 'root', 'running', root_task_id='root')
+
+
+def _correct_estimate(data_root, run):
+    import json
+
+    from ouroboros import session_cost_correction as correction
+    from ouroboros import usage_store
+    from ouroboros.delegate_custody_usage import session_attempt_id
+
+    with usage_store.read(data_root) as txn:
+        session = txn.attempt(session_attempt_id(run))
+    manifest = {'owner_choice': 'test choice', 'total_original_cost_usd': str(session['cost_usd']),
+                'rows': [{'attempt_id': session['attempt_id'], 'run_id': run, 'task_id': 'child',
+                          'expected_revision': session['revision'], 'expected_ts_last': session['ts'],
+                          'original_cost_usd': str(session['cost_usd']), 'corrected_cost_usd': None,
+                          'cost_final': False,
+                          'evidence': {'path': f'evidence/{run}.json', 'sha256': 'a' * 64}}]}
+    report = correction.correct_estimated_sessions(
+        data_root, json.dumps(manifest).encode(), expected_count=1, apply=True)
+    assert report['status'] == 'applied'
+
+
+def test_a_corrected_leaf_mirror_follows_the_own_bound_instead_of_stranding_the_old_figure(data_root):
+    from ouroboros.task_results import load_task_result
+    from ouroboros.usage_accounting import record_subscription_session
+    from supervisor import events_task_done as done
+    from supervisor.events_task_done import _authoritative_terminal_cost, _terminal_cost_probe
+    from supervisor.state import reconstruct_task_cost
+
+    # A leaf with no descendants: a known $1 call plus a $4 estimated session.
+    _book_leaf_tree(data_root)
+    compaction_fixtures._settle(data_root, cost=1.0, cost_final=True, task_id='child', root_task_id='root')
+    record_subscription_session('leaf-run', drive_root=data_root, route='test', task_id='child',
+                                root_task_id='root', spend_usd=4.0, spend_estimated=True)
+    own = reconstruct_task_cost('child', fields=True, drive_root=data_root)
+    assert own['accounted_upper_bound_usd'] == 5.0  # the own bound and its mirror both say $5
+    _leaf_finish_write(data_root, own)
+    task = {'id': 'child', 'parent_task_id': 'root', 'root_task_id': 'root', 'delegation_role': 'subagent'}
+
+    # Correct just that estimate to unknown, then let the terminal cost pass finish.
+    _correct_estimate(data_root, 'leaf-run')
+    stored = load_task_result(data_root, 'child', strict=True)
+    fields = _authoritative_terminal_cost('child', task, stored, {}, data_root)
+    assert fields['accounted_upper_bound_usd'] == 1.0
+    assert fields['accounted_upper_bound_usd_with_children'] == 1.0
+    assert fields['cost_presentation'] is not None
+    assert fields['cost_presentation']['scope'] == 'own'
+    assert fields['cost_presentation']['tracked_amount'] == 1.0
+    assert fields['cost_presentation']['has_unpriced'] is True
+
+    # The stored result (what GET /api/tasks/{task_id} passes through) agrees, and a
+    # second pass sees the same state: the projection debt is acknowledged, not owed
+    # forever by a mirror that already follows the ledger.
+    done._refresh_terminal_task_cost(data_root, 'child', current=stored)
+    reloaded = load_task_result(data_root, 'child', strict=True)
+    assert reloaded['accounted_upper_bound_usd_with_children'] == 1.0
+    outcome, _, _ = _terminal_cost_probe(data_root, 'child', reloaded)
+    assert outcome == 'equal'
+
+
+def test_a_leaf_mirror_becomes_unknown_when_the_correction_drops_its_only_cost(data_root):
+    from ouroboros.task_results import load_task_result
+    from ouroboros.usage_accounting import record_subscription_session
+    from supervisor.events_task_done import _authoritative_terminal_cost
+    from supervisor.state import reconstruct_task_cost
+
+    # The $4 estimate was the leaf's whole cost; corrected to unknown the own bound
+    # is unknown, and the proven leaf mirror is unknown with it — never a stranded $4.
+    _book_leaf_tree(data_root)
+    record_subscription_session('leaf-run', drive_root=data_root, route='test', task_id='child',
+                                root_task_id='root', spend_usd=4.0, spend_estimated=True)
+    own = reconstruct_task_cost('child', fields=True, drive_root=data_root)
+    assert own['accounted_upper_bound_usd'] == 4.0
+    _leaf_finish_write(data_root, own)
+    task = {'id': 'child', 'parent_task_id': 'root', 'root_task_id': 'root', 'delegation_role': 'subagent'}
+
+    _correct_estimate(data_root, 'leaf-run')
+    stored = load_task_result(data_root, 'child', strict=True)
+    fields = _authoritative_terminal_cost('child', task, stored, {}, data_root)
+    assert fields['accounted_upper_bound_usd'] is None
+    assert fields['accounted_upper_bound_usd_with_children'] is None
+    assert fields['cost_presentation'] is not None
+    assert fields['cost_presentation']['tracked_amount'] is None
+    assert fields['cost_presentation']['has_unpriced'] is True
+
+
 @pytest.mark.parametrize('spends, expected', [((None,), None), ((0.0,), 0.0), ((None, 3.5), 3.5)])
 def test_the_snapshot_before_synthesis_invents_no_zero_for_an_unpriced_tree(tmp_path, spends, expected):
     from types import SimpleNamespace

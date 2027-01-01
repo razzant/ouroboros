@@ -212,17 +212,33 @@ def _authoritative_terminal_cost(
             present, rollup = resolve_cost_pair(
                 evt, "accounted_upper_bound_usd_with_children", "cost_usd_with_children")
         if present:
-            projection["accounted_upper_bound_usd_with_children"] = rollup
             # A child pipeline mirrors its OWN bound into the rollup key (it never
             # walks descendants), so for a leaf that mirror carries no second
             # scope and the own facts stand. A child that ran descendants, or a
             # rollup that differs from the own bound, is a subtree without
             # same-scope row facts: an own carrier must not replace it.
+            # #6863: "the own bound" is the bound AT WRITE TIME. The pipeline
+            # wrote the mirror from that one number, so a stored mirror equal to
+            # the stored own bound is a leaf mirror that was correct when
+            # written: a corrected ledger reading moves it with the own bound
+            # (unknown included) instead of stranding the old figure as a
+            # foreign subtree. A figure that differed from the stored own bound
+            # is genuinely independent and is never replaced by the own cost.
             swarm = result.get("swarm_efficiency")
             fanned_out = isinstance(swarm, dict) and int(swarm.get("subagent_count") or 0) > 0
             own_bound = projection.get("accounted_upper_bound_usd")
-            if fanned_out or (rollup is not None and rollup != own_bound):
-                projection["cost_presentation"] = None
+            stored_own_present, stored_own = resolve_cost_pair(
+                result, "accounted_upper_bound_usd", "cost_usd")
+            if not stored_own_present:
+                stored_own_present, stored_own = resolve_cost_pair(
+                    evt, "accounted_upper_bound_usd", "cost_usd")
+            leaf_mirror = not fanned_out and stored_own_present and rollup == stored_own
+            if leaf_mirror:
+                projection["accounted_upper_bound_usd_with_children"] = own_bound
+            else:
+                projection["accounted_upper_bound_usd_with_children"] = rollup
+                if fanned_out or (rollup is not None and rollup != own_bound):
+                    projection["cost_presentation"] = None
         projection["cost_with_children_partial"] = bool(
             result.get("cost_with_children_partial", evt.get("cost_with_children_partial", True))
         )
