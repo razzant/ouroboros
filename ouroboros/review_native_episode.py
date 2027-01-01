@@ -55,6 +55,7 @@ from ouroboros.review_native_images import NativeReviewImages, staged_image_regi
 from ouroboros.review_seat_outcome import contract_parts
 from ouroboros.triad_review import parse_seat_answer, request_output_shape
 from ouroboros.delegate_custody_usage import any_send_went, observe_failed_review_send
+from ouroboros.plan_window_fallback import first_send_window_fallback
 from ouroboros.usage_accounting import (
     POSITIVE_PHYSICAL_ATTEMPT_STATES,
     BillingAuthorityUnavailable,
@@ -431,6 +432,8 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
         self._tool_abandoned = False  # a loose worker retires this episode's read attribution
         self._episode_ended = False  # set as the episode removes its scratch (``_execute_bounded``'s late removal)
         self._images = NativeReviewImages()
+        self._first_send_ref: Any = None  # the opening's required-source reference, kept for the #7106 window fallback
+        self._window_fallback: Optional[dict] = None  # #7106: the first send's window fallback, tried at most once
 
     def _source_root(self) -> Optional[pathlib.Path]:
         root = (self.assignment.request.policy or {}).get("native_data_root") or self.assignment.custody_root
@@ -849,9 +852,10 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                             # An earlier send counts, but the view prepared after the wait may be for another account.
                             self._rounds_used, last_send_chars = round_idx, None
                         self.attempt_costs.failed(attempts)
-                        if not stamp_failed and self._images.refuse_send(exc, self.assignment.slot, round_idx, transcript_chars):
+                        if not stamp_failed and (self._images.refuse_send(exc, self.assignment.slot, round_idx, transcript_chars)
+                                                 or first_send_window_fallback(self, exc, messages, schemas, transcript_chars, round_idx)):
                             end_reason = "running"
-                            continue  # Same episode, explicit gap; no estimate suppresses an image send.
+                            continue  # Same episode: an explicit image gap, or a window refusal answered by reading the room by address (#7106).
                         if isinstance(exc, (BudgetExceeded, BillingAuthorityUnavailable, ControlAuthorityUnavailable)) and shape == "report" and last_content:
                             break  # nothing was sent; a report keeps its draft
                         if told and isinstance(exc, Exception) and getattr(exc, "control_reason", "") in {"", "deadline", "execution_deadline"}:
@@ -991,6 +995,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                 "native_context": self._context_facts(),
                 **native_mandatory_read_facts(request, self._sizing_hint),
                 "native_end_reason": end_reason,
+                **({"native_first_send_window_fallback": self._window_fallback} if self._window_fallback else {}),
             })
             episode["native_custody_row"] = self._emit_episode_fact(episode)
             self._episode_usage = dict(self.attempt_costs.project(total_usage))
@@ -1067,6 +1072,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
         required = policy.get("native_required_sources")
         ref = None if required is None else (
             policy.get("native_required_sources_ref") or self._store_source("required-sources", required))
+        self._first_send_ref = ref  # the opening's manifest reference, kept for the #7106 window fallback
         messages = native_first_send_messages(self.episode_prompt, ref)
         # Only initial layout: later working views remain the reviewer's choice.
         # Other surfaces may supply a large work order without the brief builder.
