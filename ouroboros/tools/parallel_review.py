@@ -48,6 +48,59 @@ def _reserved_actor_row(slot, operation_id: str) -> dict:
     }
 
 
+_REVIEW_LOCK_CONTENTION_REASONS = frozenset({"contention"})
+
+
+def _reservation_refusal(exc: BaseException) -> dict:
+    """One reservation failure as a typed refusal: did the review-state lock merely stay busy
+    (contention, which clears on its own), or did the state store itself fail (needs repair)?
+
+    ``ReviewStateLockError`` keeps the acquisition facts in its structured ``lock_outcome``
+    (reason, elapsed, budget, errno); the refusal carries them, so the author can tell a held
+    lock from a broken store instead of reading the bare exception string (#6870). Every shape
+    states the same fact: the failure is before dispatch — no reviewer started, nothing
+    reserved or paid — so a retry of the unchanged subject resumes preparation without a
+    duplicate review."""
+    from ouroboros.review_state import ReviewStateLockError
+
+    if isinstance(exc, ReviewStateLockError):
+        outcome = dict(getattr(exc, "lock_outcome", None) or {})
+        reason = str(outcome.get("reason") or "unknown")
+        fact = {"error": f"{type(exc).__name__}: {exc}", "lock_outcome": outcome}
+        if reason in _REVIEW_LOCK_CONTENTION_REASONS:
+            return {
+                "kind": "review_state_lock_contention",
+                "text": (
+                    "⚠️ REVIEW_BLOCKED: durable review custody could not be reserved before dispatch — "
+                    "the review-state lock was still held by another state write when this wave's roster "
+                    f"reservation was due (lock outcome {exc.reported_cause}). No reviewer was started; "
+                    "nothing was reserved or paid. This is lock contention, not a failed state write: "
+                    "the hold clears on its own, and a retry of the unchanged subject resumes "
+                    "preparation without a second review."
+                ),
+                "fact": {"kind": "review_state_lock_contention", **fact},
+            }
+        return {
+            "kind": "review_state_lock_unverified",
+            "text": (
+                "⚠️ REVIEW_BLOCKED: durable review custody could not be reserved before dispatch — "
+                f"the review-state lock could not be acquired or verified (lock outcome "
+                f"{exc.reported_cause}). No reviewer was started; nothing was reserved or paid. The "
+                "review-state store may need repair before a retry."
+            ),
+            "fact": {"kind": "review_state_lock_unverified", **fact},
+        }
+    return {
+        "kind": "review_state_write_failed",
+        "text": (
+            "⚠️ REVIEW_BLOCKED: durable review custody could not be reserved "
+            f"before dispatch — {exc}\nNo reviewer was started; fix the state write and retry."
+        ),
+        "fact": {"kind": "review_state_write_failed", "error": f"{type(exc).__name__}: {exc}",
+                 "lock_outcome": None},
+    }
+
+
 def _reserve_parallel_review_roster(ctx, prepared, *, subject=None) -> None:
     """Reserve the wave's seats before the executor starts.
 
@@ -303,6 +356,7 @@ def run_parallel_review(
     ctx._last_coupling_result = None
     ctx._last_review_verdict = {}
     ctx._last_review_structured = {}
+    ctx._last_review_reservation_failure = None
     _started_ts, wave_refusal = utc_now_iso(), None
     # Managed subject↔binding assertion input: every gate subject built during
     # THIS attempt records its S tree here; the commit gate then asserts the
@@ -436,13 +490,12 @@ def run_parallel_review(
                         early=early, subject=subject)
                     _reserve_parallel_review_roster(ctx, prepared, subject=subject)
             except Exception as e:
-                log.warning("Commit review custody reservation failed: %s", e)
+                refusal = _reservation_refusal(e)
+                log.warning("Commit review custody reservation failed (%s): %s", refusal["kind"], e)
                 ctx._last_review_block_reason = "infra_failure"
                 ctx._last_review_critical_findings = []
-                review_err = (
-                    "⚠️ REVIEW_BLOCKED: durable review custody could not be reserved "
-                    f"before dispatch — {e}\nNo reviewer was started; fix the state write and retry."
-                )
+                ctx._last_review_reservation_failure = refusal["fact"]
+                review_err = refusal["text"]
             else:
                 from ouroboros.review_history_view import queue_review_history_context
                 try:
