@@ -592,6 +592,156 @@ def test_failed_pointer_repair_is_retried_offline(newline_source, tmp_path, monk
     assert git(target, "config", "--local", "--get", "ouroboros.sourceCheckoutPolicy").strip() == b"1"
 
 
+def _interrupt_pointer_preparation(drive, url, commit):
+    """Run the real ``checkout_at_commit`` path in a child that dies at its first checkout,
+    leaving the empty ``index.lock`` a writer would hold and the preparation's writer stamp."""
+    import subprocess
+    import sys
+
+    child = subprocess.run([sys.executable, "-c", """
+import json
+import os
+import pathlib
+import sys
+from ouroboros import skill_source_git as transport
+
+drive, url, commit = json.loads(sys.argv[1])
+git_dir = (transport.sources_state_root(pathlib.Path(drive)) / "pointers"
+           / transport._key(url, commit) / "repo" / ".git")
+real_git = transport._git
+def interrupt(args, **kwargs):
+    if args[0] == "checkout":
+        (git_dir / "index.lock").write_bytes(b"")  # the writer this step was about to be dies holding it
+        os._exit(73)
+    return real_git(args, **kwargs)
+transport._git = interrupt
+transport.checkout_at_commit(pathlib.Path(drive), url, commit)
+""", json.dumps([str(drive), url, commit])],
+        capture_output=True, text=True, timeout=60)
+    assert child.returncode == 73, (child.stdout, child.stderr)
+
+
+def test_interrupted_preparation_index_lock_retry_recovers(newline_source, tmp_path, monkeypatch):
+    """#6779: an interrupted checkout leaves an empty ``index.lock`` with no writer; the retry of
+    the same release reclaims it against its recorded writer proven gone and completes, and the
+    surviving second call stays a clean no-op on the published checkout."""
+    source, git, _config = newline_source
+    commit = git(source, "rev-parse", "HEAD").decode().strip()
+    url = source.as_uri()
+    monkeypatch.setattr(transport, "_INDEX_LOCK_GRACE_SEC", 0.2)
+    _interrupt_pointer_preparation(tmp_path, url, commit)
+    target = transport.sources_state_root(tmp_path) / "pointers" / transport._key(url, commit) / "repo"
+    git_dir = target / ".git"
+    lock = git_dir / "index.lock"
+    stamp = git_dir / transport._INDEX_WRITER_STAMP_NAME
+    assert lock.is_file() and lock.read_bytes() == b""
+    recorded = transport._read_index_writer_stamp(stamp)
+    assert recorded and recorded[0] > 0  # the dead child recorded itself
+    assert git(target, "config", "--local", "--get", "ouroboros.sourceCheckoutPolicy").strip() == b"pending"
+
+    assert transport.checkout_at_commit(tmp_path, url, commit) == target  # the retry recovers the abandoned lock
+    assert (target / "SKILL.md").read_bytes() == (source / "SKILL.md").read_bytes()
+    assert git(target, "config", "--local", "--get", "ouroboros.sourceCheckoutPolicy").strip() == b"1"
+    assert not lock.exists()
+    abandoned = sorted(git_dir.glob("index.lock.abandoned-*"))
+    assert len(abandoned) == 1 and abandoned[0].read_bytes() == b""  # moved aside, never removed
+    assert not stamp.exists()  # the completed preparation removed its own record
+
+    # The surviving positive path: the published checkout stays immutable for the reader's repeat.
+    assert transport.checkout_at_commit(tmp_path, url, commit) == target
+    assert (target / "SKILL.md").read_bytes() == (source / "SKILL.md").read_bytes()
+    assert not lock.exists() and not stamp.exists() and len(sorted(git_dir.glob("index.lock.abandoned-*"))) == 1
+
+
+def test_live_index_lock_is_preserved(newline_source, tmp_path):
+    """#6779: a lock a live Git process holds is neither removed nor moved: the call fails with
+    Git's refusal and the writer finishes undisturbed. The same holds for a lock recorded to a
+    possibly live owner; age and emptiness alone prove nothing (#6771)."""
+    import subprocess
+    import time
+
+    source, git, _config = newline_source
+    commit = git(source, "rev-parse", "HEAD").decode().strip()
+    url = source.as_uri()
+
+    def prepared_clone(name):
+        target = transport.sources_state_root(tmp_path) / "pointers" / transport._key(url, commit) / "repo" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        git(tmp_path, "clone", "--quiet", str(source), str(target))
+        return target
+
+    # A real ``git update-index`` holds ``index.lock`` until its stdin closes; no stamp records it.
+    target = prepared_clone("live")
+    lock = target / ".git" / "index.lock"
+    blob = subprocess.run(["git", "-C", str(target), "hash-object", "-w", "--stdin"],
+                          input=b"live writer payload\n", capture_output=True, check=True).stdout.strip()
+    writer = subprocess.Popen(["git", "-C", str(target), "update-index", "--index-info"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        writer.stdin.write(f"100644 {blob.decode()}\tlive.txt\n".encode())
+        writer.stdin.flush()
+        deadline = time.monotonic() + 10
+        while not lock.exists() and writer.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert lock.exists() and writer.poll() is None, "the fixture writer never took the index lock"
+        held = lock.stat().st_ino
+        with pytest.raises(transport.SkillSourceFetchError, match="index.lock"):
+            transport.fetch_tree(target, url, commit)
+        assert lock.exists() and lock.stat().st_ino == held  # untouched, not moved aside
+        assert not list((target / ".git").glob("index.lock.abandoned-*"))
+        writer.stdin.close()
+        assert writer.wait(timeout=10) == 0  # the live writer finished its own write undisturbed
+    finally:
+        if writer.poll() is None:
+            writer.kill()
+            writer.communicate(timeout=10)
+
+    # A lock recorded to a possibly live owner (this process) is left for Git to refuse as well.
+    recorded = prepared_clone("recorded")
+    lock = recorded / ".git" / "index.lock"
+    lock.write_bytes(b"")
+    from ouroboros.process_identity import own_kernel_birth
+
+    birth = own_kernel_birth()
+    (recorded / ".git" / transport._INDEX_WRITER_STAMP_NAME).write_bytes(
+        (f"pid={os.getpid()}" + (f" birth={birth}" if birth else "") + " ts=0\n").encode("utf-8"))
+    held = lock.stat().st_ino
+    with pytest.raises(transport.SkillSourceFetchError, match="index.lock"):
+        transport.fetch_tree(recorded, url, commit)
+    assert lock.exists() and lock.stat().st_ino == held
+    assert not list((recorded / ".git").glob("index.lock.abandoned-*"))
+
+
+def test_abandoned_lock_grace_lets_a_finishing_writer_publish(newline_source, tmp_path):
+    """#6779: when the recorded writer is proven dead but its lock disappears during the grace
+    (an orphaned child finished its own write), the retry reclaims nothing and proceeds."""
+    import subprocess
+    import sys
+    import threading
+
+    source, git, _config = newline_source
+    commit = git(source, "rev-parse", "HEAD").decode().strip()
+    target = tmp_path / "cache"
+    git(tmp_path, "clone", "--quiet", str(source), str(target))
+    git_dir = target / ".git"
+    lock = git_dir / "index.lock"
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait()  # a pid the platform proves gone
+    (git_dir / transport._INDEX_WRITER_STAMP_NAME).write_bytes(f"pid={proc.pid}\n".encode("utf-8"))
+    lock.write_bytes(b"")
+    finishing = threading.Timer(0.1, lock.unlink)  # the orphaned writer finishes within the grace
+    finishing.start()
+    try:
+        assert transport._INDEX_LOCK_GRACE_SEC > 0.1  # the production grace covers the finish
+        transport._recover_abandoned_index_lock(target)
+        assert not lock.exists()
+        assert not list(git_dir.glob("index.lock.abandoned-*"))  # nothing was moved: the writer published
+        assert transport.fetch_tree(target, str(source), commit) == commit
+        assert (target / "SKILL.md").read_bytes() == (source / "SKILL.md").read_bytes()
+    finally:
+        finishing.cancel()
+
+
 def test_legacy_checkout_with_uninitialized_submodule(newline_source, tmp_path):
     source, git, _config = newline_source
     child_commit = git(source, "rev-parse", "HEAD").decode().strip()
