@@ -245,12 +245,18 @@ _FRONTMATTER_RE = re.compile(
 )
 
 
-def parse_skill_manifest_text(text: str) -> SkillManifest:
-    """Parse JSON, YAML frontmatter, or body-only instruction markdown."""
+def parse_skill_manifest_text(text: str, source_name: str = "") -> SkillManifest:
+    """Parse JSON, YAML frontmatter, or body-only instruction markdown.
+
+    ``source_name`` is the manifest file's name when the caller knows it. A
+    ``.json`` name is read as JSON whatever its first character is, so a
+    declaration wrapped in a list (or any non-``{`` text) is refused as broken
+    JSON instead of silently loading as a scriptless instruction (issue #6668,
+    defect 12). Without a name the old shape heuristic stands."""
     src = text.lstrip("\ufeff")
     stripped = src.lstrip()
 
-    if stripped.startswith("{"):
+    if stripped.startswith("{") or source_name.lower().endswith(".json"):
         try:
             data = json.loads(stripped)
         except json.JSONDecodeError as exc:

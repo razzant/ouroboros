@@ -360,6 +360,58 @@ def test_load_skill_surfaces_broken_manifest(tmp_path):
     assert loaded.available_for_execution is False
 
 
+def test_load_skill_reads_skill_json_as_json_whatever_its_first_character(tmp_path):
+    """Issue #6668 defect 12: a ``skill.json`` whose text does not begin with
+    ``{`` used to fall through to the instruction-markdown branch, so a
+    declaration wrapped in a list loaded as a scriptless skill with no error.
+    The file's name now travels with its text: a ``.json`` manifest is always
+    read as JSON, and a root that is not one object is refused."""
+    drive_root = tmp_path / "drive"
+    drive_root.mkdir()
+    repo_root = tmp_path / "skills"
+    wrapped = json.dumps(
+        [
+            {
+                "name": "listy",
+                "type": "script",
+                "runtime": "python3",
+                "scripts": [{"name": "run.py", "description": "Run it."}],
+            }
+        ]
+    )
+    _write_skill(
+        repo_root,
+        "listy",
+        manifest=wrapped,
+        manifest_name="skill.json",
+        scripts={"run.py": "print('hi')\n"},
+    )
+    loaded = load_skill(repo_root / "listy", drive_root)
+    assert loaded is not None
+    assert loaded.load_error  # refused as broken JSON, not taken for an instruction
+    assert "skill.json" in loaded.load_error
+    assert loaded.available_for_execution is False
+    # Control: a skill.json that IS one valid JSON object still loads.
+    _write_skill(
+        repo_root,
+        "jsony",
+        manifest=json.dumps(
+            {
+                "name": "jsony",
+                "type": "script",
+                "runtime": "python3",
+                "scripts": [{"name": "run.py", "description": "Run it."}],
+            }
+        ),
+        manifest_name="skill.json",
+        scripts={"run.py": "print('hi')\n"},
+    )
+    good = load_skill(repo_root / "jsony", drive_root)
+    assert good is not None and not good.load_error
+    assert good.manifest.type == "script"
+    assert good.manifest_file == "skill.json"
+
+
 def test_load_skill_surfaces_unreadable_manifest(tmp_path):
     """Phase 3 round 16 regression: an existing-but-unreadable manifest
     must surface as ``load_error`` instead of silently looking like
