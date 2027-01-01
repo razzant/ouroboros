@@ -1451,10 +1451,11 @@ def write_pending_restart_marker(
     drive_root: pathlib.Path, *, expected_sha: str, expected_branch: str, reason: str,
     evolution_claim: Optional[Dict[str, Any]] = None,
 ) -> pathlib.Path:
-    """One schema of ``state/pending_restart_verify.json`` for both writers (the
-    supervisor's evolution restart, the agent's ``restart`` tool); ``verify_restart``
-    reads it at boot. The claim key exists only for an exact evolution claim — an
-    empty one would read as a claim mismatch."""
+    """One schema of ``state/pending_restart_verify.json``, written by the supervisor — at
+    evolution-completion and at a restart request's acceptance (the agent's ``request_restart``
+    only names the expected commit on its request; it writes nothing itself, #6659 defect 4);
+    ``verify_restart`` reads it at boot. The claim key exists only for an exact evolution claim —
+    an empty one would read as a claim mismatch."""
     path = pathlib.Path(drive_root) / "state" / "pending_restart_verify.json"
     atomic_write_json(path, {
         "ts": utc_now_iso(),

@@ -958,9 +958,13 @@ def test_evolution_restart_uses_local_commit_not_origin_and_blocks_dirty_tree(tm
     result = _request_restart(ctx, "   ")
 
     assert result.startswith("RESTART_UNCONFIRMED:"), "the diagnostic marker is not a supervisor ACK"
-    assert ctx.pending_events[-1]["phase"] == "intent"
-    marker = json.loads((tmp_path / "state" / "pending_restart_verify.json").read_text())
-    assert marker["reason"] == "agent_requested_restart"
+    # Defect 4 of #6659: the tool names the expected LOCAL commit and its claim on the request;
+    # the verify record is written only when the supervisor accepts, never by the tool.
+    intent = ctx.pending_events[-1]
+    assert intent["phase"] == "intent" and intent["reason"] == "agent_requested_restart"
+    assert intent["expected_sha"] == head
+    assert intent["evolution_claim"]["transaction_id"] == tx["transaction_id"]
+    assert not (tmp_path / "state" / "pending_restart_verify.json").exists()
     assert ctx.pending_restart_is_evolution is True
     (repo / "file.txt").write_text("dirty\n", encoding="utf-8")
     ctx = ToolContext(repo_dir=repo, drive_root=tmp_path, current_task_type="evolution")

@@ -185,14 +185,32 @@ def restart_receipt(data, expected_sha, reason, branch="ouroboros"):
     return write_pending_restart_marker(data, expected_sha=expected_sha, expected_branch=branch, reason=reason)
 
 
+def write_restart_record(data, event):
+    """What the supervisor does when it accepts a restart intent (defect 4 of #6659): the verify
+    record is written THEN, from the expected commit and branch the request itself carries — the
+    tool never writes it, so a refused request leaves no record behind."""
+    from supervisor.evolution_lifecycle import write_pending_restart_marker
+
+    expected_sha = str(event.get("expected_sha") or "").strip()
+    if not expected_sha:
+        return None
+    return write_pending_restart_marker(
+        data, expected_sha=expected_sha,
+        expected_branch=str(event.get("expected_branch") or "").strip(),
+        reason=str(event.get("reason") or ""),
+        evolution_claim=event.get("evolution_claim") or None,
+    )
+
+
 def host_restart_ack(ctx, data, status="accepted"):
     """Stand in for the supervisor's restart intake on ``ctx``'s live event queue.
 
     Each restart intent the tool sends is answered the way the host answers it: a queue
     publication in the host's own data root ``data`` whose ``restart_intent`` names that
-    request, beside a ``queue.alive`` of the same generation. ``request_restart_intent``
-    reads it with the real reader. ``status=None`` publishes nothing (a lost ACK). Returns
-    the intents received, in order.
+    request, beside a ``queue.alive`` of the same generation. An accepted request also writes
+    the verify record from the request's own fields (``write_restart_record``), as the real
+    supervisor does. ``request_restart_intent`` reads the receipt with the real reader.
+    ``status=None`` publishes nothing (a lost ACK). Returns the intents received, in order.
     """
     from types import SimpleNamespace
     from tests._shared import write_queue_document
@@ -203,6 +221,8 @@ def host_restart_ack(ctx, data, status="accepted"):
         received.append(dict(event))
         if event.get("type") != "restart_request" or status is None:
             return
+        if status == "accepted":
+            write_restart_record(data, event)  # the record is the host's, written only at acceptance
         receipt = {key: event[key] for key in ("request_id", "task_id", "task_attempt", "reason")}
         receipt.update(status=status, **({"refusal": "fixture_refusal"} if status in {"refused", "released"} else {}))
         state = pathlib.Path(data) / "state"

@@ -45,8 +45,16 @@ _PROMOTE_CONFIRM_POLL_SEC = 0.05
 _NO_UNCERTAIN_RESEND = ("budget_resume_child", "free_storage", "free_storage_plan")
 
 
-def request_restart_intent(ctx: ToolContext, reason: str, *, evolution: bool = False) -> dict:
-    """Send once per requester attempt; an uncertain ACK never duplicates the request."""
+def request_restart_intent(ctx: ToolContext, reason: str, *, evolution: bool = False,
+                           expected_sha: str = "", expected_branch: str = "",
+                           evolution_claim: dict | None = None) -> dict:
+    """Send once per requester attempt; an uncertain ACK never duplicates the request.
+
+    ``expected_sha``/``expected_branch`` name the commit and branch the restart must verify, and
+    ``evolution_claim`` the exact campaign claim behind it. The request carries them so the
+    SUPERVISOR can write ``state/pending_restart_verify.json`` when it accepts (defect 4 of
+    #6659): the tool never writes that record, so a plain request refused behind a pending
+    Evolution restart can no longer replace Evolution's claim before the refusal lands."""
     import time
     import uuid
 
@@ -59,7 +67,10 @@ def request_restart_intent(ctx: ToolContext, reason: str, *, evolution: bool = F
         if not request or (request["task_id"], request["task_attempt"]) != (task_id, attempt):
             request = {"type": "restart_request", "phase": "intent", "request_id": uuid.uuid4().hex,
                        "task_id": task_id, "task_attempt": attempt, "reason": reason,
-                       "evolution_restart": evolution, "ts": utc_now_iso()}
+                       "evolution_restart": evolution, "ts": utc_now_iso(),
+                       "expected_sha": str(expected_sha or "").strip(),
+                       "expected_branch": str(expected_branch or "").strip(),
+                       **({"evolution_claim": dict(evolution_claim)} if evolution_claim else {})}
             ctx.pending_restart_request = request
             request["transport"] = _emit_control_event(ctx, dict(request))
     deadline = time.monotonic() + (_PROMOTE_CONFIRM_TIMEOUT_SEC if request["transport"] == "live" else 0)

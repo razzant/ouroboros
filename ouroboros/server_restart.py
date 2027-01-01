@@ -742,6 +742,7 @@ def _handle_restart_in_supervisor(server, evt: Dict[str, Any], ctx: Any) -> None
     if evt.get("phase") == "intent":
         if not request_id or not evt.get("task_id") or type(evt.get("task_attempt")) is not int or evt["task_attempt"] < 1:
             return
+        registered = False
         with queue._queue_lock:
             if _AGENT_RESTART.get("request_id") != request_id:
                 if agent_restart_pending():
@@ -751,6 +752,32 @@ def _handle_restart_in_supervisor(server, evt: Dict[str, Any], ctx: Any) -> None
                     return
                 _AGENT_RESTART.clear()
                 _AGENT_RESTART.update({**evt, "status": "awaiting", "started": {}})
+                registered = True
+        if registered:
+            # Defect 4 of #6659: the verify record is the supervisor's to write, and only for a
+            # request it has taken in — the request itself names the expected commit and branch
+            # (``control_events.request_restart_intent``). A plain request refused behind a
+            # pending Evolution restart therefore can never replace that claim before the
+            # refusal lands. A record that cannot be persisted refuses the request instead of
+            # letting the restart proceed without one.
+            if not packaged_body() and str(evt.get("expected_sha") or "").strip():
+                from supervisor.evolution_lifecycle import write_pending_restart_marker
+
+                try:
+                    write_pending_restart_marker(
+                        ctx.DRIVE_ROOT,
+                        expected_sha=str(evt.get("expected_sha") or "").strip(),
+                        expected_branch=str(evt.get("expected_branch") or "").strip(),
+                        reason=str(evt.get("reason") or ""),
+                        evolution_claim=evt.get("evolution_claim") or None,
+                    )
+                except OSError:
+                    with queue._queue_lock:
+                        if (_AGENT_RESTART.get("request_id") == request_id
+                                and _AGENT_RESTART.get("status") == "awaiting"):
+                            _AGENT_RESTART.update(status="refused", refusal="restart_record_write_failed")
+                            queue.publish_queue_snapshot(reason="agent_restart_refused")
+                    return
         _accept_agent_restart(ctx)
         return
     if request_id:

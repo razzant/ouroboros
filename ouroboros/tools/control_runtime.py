@@ -190,11 +190,16 @@ def _request_restart(ctx: ToolContext, reason: str, adopt_commit: str = "") -> s
         return f"⚠️ RESTART_BLOCKED: {exc.code}: {exc.text}"
     if not adoption_note and body_candidate.is_bound(ctx):
         adoption_note = " The candidate is NOT adopted by this restart; it stays retained."
+    # Defect 4 of #6659: the tool never writes ``state/pending_restart_verify.json`` itself. It
+    # names the expected commit and branch (and the exact Evolution claim) on the request, and
+    # the supervisor writes the record only when it ACCEPTS: a plain request refused behind a
+    # pending Evolution restart can no longer replace that claim before the refusal lands.
+    expected_sha = expected_branch = ""
+    evolution_claim = {}
     if not launch_roots.packaged_body():  # the package records a wake only at exit, not a commit to verify
         try:
             sha = handoff["cand"] if handoff else run_cmd(["git", "rev-parse", "HEAD"], cwd=serving_dir)
             branch = run_cmd(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=serving_dir)
-            evolution_claim = {}
             if is_evolution:
                 metadata = getattr(ctx, "task_metadata", {})
                 metadata = metadata if isinstance(metadata, dict) else {}
@@ -206,15 +211,7 @@ def _request_restart(ctx: ToolContext, reason: str, adopt_commit: str = "") -> s
                     "task_id": str(ctx.task_id or tx.get("task_id") or ""),
                     "commit_sha": str(sha or "").strip(),
                 }
-            # One marker schema with the supervisor's evolution restart (W4-F3).
-            from supervisor.evolution_lifecycle import write_pending_restart_marker
-
-            from ouroboros.tool_access_paths import canonical_data_root
-
-            write_pending_restart_marker(
-                canonical_data_root(ctx), expected_sha=sha, expected_branch=branch,
-                reason=restart_reason, evolution_claim=evolution_claim,
-            )
+            expected_sha, expected_branch = str(sha or "").strip(), str(branch or "").strip()
             if evolution_claim:
                 ctx.pending_restart_is_evolution = True
                 try:
@@ -237,7 +234,9 @@ def _request_restart(ctx: ToolContext, reason: str, adopt_commit: str = "") -> s
                     f"be persisted ({exc})."
                 )
     ctx.pending_restart_reason = restart_reason
-    receipt = request_restart_intent(ctx, restart_reason, evolution=is_evolution)
+    receipt = request_restart_intent(ctx, restart_reason, evolution=is_evolution,
+                                     expected_sha=expected_sha, expected_branch=expected_branch,
+                                     evolution_claim=evolution_claim or None)
     if receipt.get("status") not in {"accepted", "ready"}:
         return _restart_receipt_failure(ctx, receipt,
                 f"RESTART_{receipt['status'].upper()}: request {receipt['request_id']}. "
