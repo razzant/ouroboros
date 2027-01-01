@@ -1175,6 +1175,43 @@ def _hand_over(direct_roots: dict, publish: bool, *, transaction=None, undecided
 _RESTORE_REPAIR = "If it fails again after Restart, update Ouroboros or restore the queue from a backup, keeping the current file."
 
 
+def _rearm_confirmed_question_returns(rows: list) -> None:
+    """Replay a confirmed question return the announcing process died before writing (#7087).
+
+    ``recover_question_grant`` verifies the saved receipt against the wait and announces the end, but
+    the card write is deferred and the receipt lives in memory only: a hold write that fails while the
+    queue still retains the held successor, then a process loss before the retry, would erase the
+    confirmed return and a late answer would reach the task without its assumption. The confirmation
+    rides the successor's recovery locator; restore replays the announcement under the grant's own
+    CAS, so a superseded, provisional or control-only row ends nothing. The hold is never touched."""
+    from ouroboros.owner_wait_store import CONFIRMED_QUESTION_RETURN, announce_wait_ended
+
+    for task in rows or ():
+        if not isinstance(task, dict):
+            continue
+        recovery = task.get("_working_recovery")
+        carried = recovery.get(CONFIRMED_QUESTION_RETURN) if isinstance(recovery, dict) else None
+        if not isinstance(carried, dict):
+            continue
+        receipt = carried.get("receipt")
+        if not (isinstance(receipt, dict) and receipt.get("resume_grant_id") and carried.get("ended_at")):
+            continue  # an unshaped carry cannot prove a grant: it owes no announcement
+        try:
+            announce_wait_ended(
+                task.get("budget_drive_root") or _queue().DRIVE_ROOT,
+                str(task.get("id") or ""),
+                str(carried.get("quiz_id") or ""),
+                carried.get("chat_id") or 0,
+                ended_at=str(carried.get("ended_at") or ""),
+                receipt=receipt,
+                quiz_ids=tuple(carried.get("quiz_ids") or ()),
+                direct=True,
+            )
+        except Exception:
+            log.warning("A confirmed question return of %s was not re-armed at restore",
+                        task.get("id"), exc_info=True)
+
+
 def _changed_since_copy(key: str, raw: bytes) -> str:
     try:
         return "" if pathlib.Path(key).read_bytes() == raw else "it changed"
@@ -1330,6 +1367,7 @@ def _restore_pending(key: str, max_age_sec: int, terminalized: Optional[list], *
         snapshot_pending, unseen_pauses, consumed_rows, prior_roots = _retain_snapshot_pending(  # #1183 handoffs
             snapshot_pending, running_rows, stale=stale, certified=ts_unix is not None, direct_caught=direct_caught,
             handoffs=(handoffs := {}), door=door, undecided=(undecided := set()), receipt=receipt, waiting=waiting)
+        _rearm_confirmed_question_returns(snapshot_pending)  # #7087: the confirmed return the failed hold write never landed
         if snap.get("queue_return") or door:
             settle_return_holds(root, snap, snapshot_pending, door)
         from ouroboros.project_lease import spell_folders
