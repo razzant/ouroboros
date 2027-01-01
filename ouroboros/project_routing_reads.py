@@ -1,4 +1,5 @@
-"""Display facts for routing, the live roster and addressed dialogue. Admission checks its own reservations.
+"""Display facts for routing, the live roster and addressed dialogue, and the keyed rule that dates a new binding.
+Admission checks its own reservations.
 
 The JSON reader must decode every record. Keep only the winning records for presentation.
 The activity read can still scan the span of the Projects in a dense dialogue store.
@@ -15,6 +16,7 @@ from ouroboros.binding_keys import binding_address, lens_chat, room_address
 from ouroboros.contracts.chat_id_policy import is_a2a_chat_id
 from ouroboros.dialogue_provenance import row_provenance
 from ouroboros.store import StoreBusy, StoreMigrating, acquisition_budget
+from ouroboros.store_binding_index import decode_facts
 from ouroboros.store_binding_rows import InvalidBinding, lineage_in
 from ouroboros.store_capture import capture
 
@@ -128,6 +130,64 @@ class _DialogueRooms(projects_registry.RoomResolver):
             if occupied_reason(self.root, self._key(task_id)):
                 raise room_membership.InvalidOpeningRecord("Reply target set aside")
         return facts
+
+
+class BindingRooms(projects_registry.RoomResolver):
+    """The indexed current rule for dating one new binding (``room_messages.binding_rooms``). A task answers from its
+    own stored row and links, read with a page's keys or on demand, never from the whole map. The row stays as
+    stored until asked, so a miss, a stored null and a damaged document stay apart, and only a walk that needs the
+    damaged one fails. Every read must find the file and revision of the first (``stamp``). ``confirm`` looks once
+    more, which also covers what its caller read beside this rule."""
+
+    def __init__(self, root, index):
+        super().__init__(root, current=True, indexed=True, reserved=index)
+        self._answers, self._held, self.stamp = {}, {}, None  # these answers serve no other reader
+        self._direct = {}  # inherited answers can vary with the caller's hints, direct addresses cannot
+
+    @property
+    def bindings(self):
+        raise RuntimeError("A new binding's rooms have no whole bindings map")
+
+    def _read(self, task_ids):
+        legacy = store_bindings.legacy_present(self.root)  # before the snapshot: an import can remove the file
+        with store.open_store(self.root, write=False, published_only=True) as txn:
+            if legacy is not False:
+                store_bindings.placement_revision_in(txn, legacy=legacy)
+            lineage = lineage_in(txn, task_ids)
+            captured = store_bindings.select_in(txn, task_ids=lineage)
+        if self.stamp not in (None, captured.stamp):
+            raise store.StoreError("Task bindings changed while a new one was dated")
+        self.stamp = captured.stamp
+        self._local.update(lineage)
+        self._held.update((tid, raw) for page in captured.pages for _hit, tid, _first, raw in page.tuples())
+
+    def confirm(self):
+        self._read(())
+        return self.stamp
+
+    def warm(self, task_ids):
+        if missing := {str(tid) for tid in task_ids if tid} - self._local.keys():
+            self._read(missing)
+        return True
+
+    def _facts(self, task_id):
+        if task_id not in self._local:
+            self._read((task_id,))
+        return self._local[task_id]
+
+    def explicitly_bound(self, task_id):
+        key = self._key(task_id)
+        self._facts(key)
+        return key in self._held
+
+    def binding_chat(self, task_id):
+        self._facts(task_id)
+        if task_id not in self._held:
+            return 0
+        if task_id not in self._direct:
+            row = decode_facts(self._held[task_id])
+            self._direct[task_id] = room_membership.history_address(row, self.reserved, direct_only=self.index.direct_only)
+        return self._direct[task_id]
 
 
 def _dialogue_facts(root, tasks, source_keys, project_gaps):

@@ -640,6 +640,114 @@ def test_message_dating_reads_indexed_candidates_and_only_the_binding_delta(tmp_
         assert large.get("statements:dialog", 0) <= small.get("statements:dialog", 0) + 2, measured
     print("MESSAGE_DATING_COST " + json.dumps({"growth": growth, "counts": measured}, sort_keys=True))
 
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_binding_dating_after_a_real_bind_reads_only_its_admitted_delta(tmp_path, monkeypatch, warm):
+    """Vary just the bindings table. A VM counter alone misses copying the warm map."""
+    from ouroboros import dialogue_store as ds, install_identity, projects_registry as registry, room_messages, store
+    from ouroboros import store_bindings as sb
+    from ouroboros.owner_relay import owner_row_source
+    from ouroboros.task_results import write_task_result
+    from tests._bindings import save_bindings
+    from tests._cost_meter import tag_of
+    from tests._dialogue import import_all, rows as dialogue_rows, seed
+
+    copies, measured = [], {}
+    original = sb._current
+
+    def full(*args, **kwargs):
+        result = original(*args, **kwargs)
+        copies.append((tag_of(), len(result)))
+        return result
+
+    monkeypatch.setattr(sb, "_current", full)
+    old = "2020-01-01T00:00:00Z"
+    seed_rows = [
+        {"chat_id": 1, "ts": "2020-01-01T08:00:00Z", "direction": "out", "task_id": "mover", "text": "Mover line"},
+        {"chat_id": 1, "ts": "2020-01-01T09:00:00Z", "direction": "in", "client_message_id": "ask-incoming",
+         "text": "Start the folder work"},
+        {"chat_id": 1, "ts": "2020-01-01T09:30:00Z", "direction": "out", "task_id": "incoming",
+         "text": "Work before binding"},
+        {"chat_id": 1, "ts": "2020-01-01T09:45:00Z", "direction": "out", "task_id": "mover-kid",
+         "text": "Kid replica one"},
+        {"chat_id": 1, "ts": "2020-01-01T10:00:00Z", "direction": "out", "task_id": "mover-kid",
+         "text": "Kid replica two"},
+        # Newer than the enriched origin: probe its task, but respect the nearer binding.
+        {"chat_id": 1, "ts": "2020-01-01T12:00:00Z", "direction": "out", "type": "photo",
+         "task_id": "quiet-0", "root_task_id": "plain", "text": "Already moved elsewhere"},
+        {"chat_id": 1, "ts": "2020-01-01T11:00:00Z", "direction": "in", "client_message_id": "ask-plain",
+         "text": "Link it now"},
+    ]
+    folder = tmp_path / "folders" / "cost"  # one path for both roots, so their registries hold the same folder
+    folder.mkdir(parents=True)
+    for count in (20, 2000):
+        root = tmp_path / f"n{count}"
+        with install_identity.acting_as(root):
+            install_identity.initialize_install()
+            chat = registry.create_project(root, "cost", name="Cost", working_dir=str(folder))["chat_id"]
+            quiet = registry.create_project(root, "quiet", name="Quiet")["chat_id"]
+            seed(root, archives={"chat_20200101T000000.jsonl": seed_rows})
+            import_all(root)
+            write_task_result(root, "mover-kid", "running", chat_id=1, parent_task_id="mover", root_task_id="mover")
+            plain = dict(task_id="plain", project_id="cost", project_chat_id=chat, bound_at=old,
+                         origin_absent="system")
+            if warm:  # the planner last saw a tiny store; even an equality probe can now hide a scan
+                save_bindings(root, {"bindings": {"plain": plain}})
+                with store.open_store(root, write=True) as txn:
+                    txn.conn.execute("ANALYZE task_bindings")
+            save_bindings(root, {"bindings": {
+                **{f"quiet-{index}": dict(task_id=f"quiet-{index}", project_id="quiet", project_chat_id=quiet,
+                                          bound_at=old, origin_absent="system") for index in range(count)},
+                "plain": plain}})
+            assert room_messages.run(root, lambda: False)["state"] == "done"  # history dated once, the witness covered
+            asks = {stored["client_message_id"]: owner_row_source(stored)
+                    for stored in dialogue_rows(root) if stored.get("client_message_id")}
+
+            def bind(tag, task, at, origin):
+                # Recreate the same initial cache state before *each* operation, not just the first.
+                if warm:
+                    tagged("prime", lambda: sb.projection(root))
+                else:
+                    sb.forget(root)
+                basis = tagged("basis", lambda: registry.project_admission_view(root, "cost"))
+                with sb.one_read():
+                    result = tagged(tag, lambda: registry.bind_task_to_project(
+                        root, task, "cost", chat, origin=origin, admission_basis=basis))
+                assert room_messages.read(root)[0][chat] == at, tag
+                assert ds.meta(root, room_messages.BINDINGS_KEY) == room_messages.bindings_witness(root), tag
+                assert not room_messages.due(root, {}, {}, False), tag
+                return result
+
+            def link(key):
+                ref, text = asks[key]
+                return {"ref": ref, "text": text}
+
+            store.close_connections_under(root)
+            copies.clear()
+            with CostMeter(root, registry_io=True) as meter:
+                bind("insert", "incoming", seed_rows[2]["ts"], link("ask-incoming"))
+                bind("moved", "mover", seed_rows[4]["ts"], {"absent": "system"})
+                row = bind("enriched", "plain", seed_rows[-1]["ts"], link("ask-plain"))
+                assert row["bound_at"] == old and row.get("source_ref") == asks["ask-plain"][0]
+                assert meter.snapshot("enriched")["counts"]["rows_decoded"] > 0
+                before = room_messages.read(root)[1]
+                bind("unchanged", "plain", seed_rows[-1]["ts"], link("ask-plain"))
+                assert room_messages.read(root)[1] == before
+                project, = tagged("consumer", lambda: registry.projects_summary(root, chat_id=chat, by_message=True))
+                assert (project["last_message_source"], project["last_message_at"]) == ("message", seed_rows[-1]["ts"])
+            store.close_connections_under(root)
+            tags = ("insert", "moved", "enriched", "unchanged", "basis", "consumer")
+            measured[count] = {tag: meter.snapshot(tag)["counts"] for tag in tags}
+            print("BINDING_DATING_COST", json.dumps(dict(n=count, warm=warm, counts=measured[count], full=copies)))
+            measured[count]["full"] = [pair for pair in copies if pair[0] in tags]
+    for tag in tags:
+        small, large = measured[20][tag], measured[2000][tag]
+        if tag != "basis":
+            assert min(small.get("vm_steps", 0), large.get("vm_steps", 0)) > 0, tag
+        assert not (growth := contract_breaches(small, large, 100, (*WORK, "rows_crossed"))), (tag, growth)
+    assert not measured[20]["full"] and not measured[2000]["full"]
+
+
 def second_run(run: Callable[[pathlib.Path], Any], root: pathlib.Path) -> Dict[str, int]:
     """The counters of a job's second run over the inputs its first run left. Each run returns its report, read
     outside the count: a refused run did nothing, so no count of it is a rest (``refused``; #2465)."""
@@ -1525,7 +1633,7 @@ def test_project_writers_decode_the_registry_once_per_hold(tmp_path, base, rooms
 
 
 def test_project_writers_with_a_cold_binding_map(tmp_path):
-    """Report cold dating separately: it can still read all bindings. Keep the same writer and publication law."""
+    """Cold dating and the writer must obey the same law as warm reads."""
     from tests import _project_write_cost as cost
 
     samples = [cost.measure(tmp_path / str(size), size, cold=True) for size in (64, 512)]
@@ -1533,9 +1641,8 @@ def test_project_writers_with_a_cold_binding_map(tmp_path):
     for sample in samples:
         cost.check(sample)
     for tag in samples[0]["parts"]:
-        if tag != "bind:dialog":
-            breaches = contract_breaches(*(cost.unrelated(sample, tag) for sample in samples), 8)
-            assert not breaches, (tag, breaches)
+        breaches = contract_breaches(*(cost.unrelated(sample, tag) for sample in samples), 8)
+        assert not breaches, (tag, breaches)
 
 
 def test_registration_scan_controls(tmp_path, monkeypatch):

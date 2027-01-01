@@ -272,7 +272,7 @@ def bind_task_to_project(
     if outcome != "unchanged":
         from ouroboros.room_messages import bound
 
-        bound(drive_root, row, start, end)  # its task's rows and origin now show there (never raises)
+        bound(drive_root, {**row, "task_id": tid}, start, end)  # indexed history uses the table key
     return dict(row)
 
 
