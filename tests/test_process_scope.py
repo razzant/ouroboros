@@ -507,6 +507,26 @@ def test_recorded_launch_and_task_group_refute_a_replacement_before_discovery(mo
     assert not kernel.asked
 
 
+def test_an_unreadable_member_is_owed_only_by_its_own_launch_in_a_shared_census(monkeypatch):
+    """Issue #5823: one census judges every launch of a selection together. A launch whose recorded member cannot be
+    read stays unknown, but the fold must owe that identity to the launch it was recorded for -- never to every
+    launch of the same census. A leftover that names no target cannot be attributed and still owes them all."""
+    leader_settled, member_settled = 765501, 765502
+    leader_unread, member_unread = 765503, 765504
+    monkeypatch.setattr(_pl, "IS_LINUX", True)
+    monkeypatch.setattr(_pl, "IS_WINDOWS", False)
+    monkeypatch.setattr(_pl, "current_process_group_id", lambda: 0)  # the caller's group never names a synthetic launch
+    monkeypatch.setattr(ps, "census", lambda *args, **kwargs: {})  # read and empty: no member is live
+    monkeypatch.setattr(ps, "read_identities", lambda pids, **_kw: {
+        int(pid): ps._Identity(ps.IDENTITY_UNREADABLE if int(pid) == member_unread else ps.IDENTITY_ABSENT)
+        for pid in pids})
+    launches = [{"key": key, "pid": leader, "birth": _SECOND, "leads": False,
+                 "known": [{"pid": member, "birth": _SECOND}]}
+                for key, leader, member in (("settled", leader_settled, member_settled),
+                                            ("unreadable", leader_unread, member_unread))]
+    assert ps.observe_owned_processes(launches) == {"settled": "settled", "unreadable": "unknown"}
+
+
 def test_another_launch_does_not_inherit_the_replacements_retry(monkeypatch):
     new = _born_then(_NUMBER, token=synthetic_birth(1002), markers=[_MARK])
     kernel = _Linux(monkeypatch, new)
