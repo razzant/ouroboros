@@ -1015,6 +1015,32 @@ def test_a_switch_back_to_the_pinned_account_that_answered_as_another_model_asks
     assert run.text == "switched" and run.sent == [(A, "account-a")] * 2
 
 
+#6707: the round's redos are spent on other models' answers, and a Switch back to the same model — on Auto, or for the
+# forced last answer — is a fresh ask, not a redo of the answer another model gave.
+def test_a_switch_back_to_the_same_model_on_auto_sends_the_round_one_more_request(main_call, monkeypatch):
+    """Main runs on Auto: another model answers in its place until the round's redos are used up, the spare is out of
+    quota, and the owner presses Switch back to Main's model on Auto. The Switch is a fresh choice of that model: one
+    more request goes out and its answer is accepted, instead of nothing being sent and the work ending on the refusal.
+    One Switch buys that one request, not a new set of redos."""
+    run = _scripted_round(main_call, monkeypatch, [SIBLING],
+                          {A: [(substituted(), "response_received")] * 3 + [_says("switched")], B: [_QUOTA, _says("spare")]},
+                          switch_to=MODEL, switch_account="", main_account="")
+    assert run.switched == [202] and run.cards == 1
+    assert run.models == [A] * 4  # three discarded answers of another model, then the Switch's one more request
+    assert run.text == "switched" and run.source is None
+
+
+def test_the_forced_last_answer_is_asked_when_a_pinned_account_gave_one_other_answer(main_call, monkeypatch):
+    """Main is pinned and its account gives one answer of another model; the spare then refuses with 400. The forced
+    last answer is the round's final ask — no redo of that discarded answer — so it is sent and the model gives its
+    own words, instead of the work ending on the host's."""
+    run = _scripted_round(main_call, monkeypatch, [SIBLING],
+                          {A: [(substituted(), "response_received"), _says("last words")], B: [_BAD]},
+                          plan_account_pin="account-a")
+    assert run.sent == [(A, "account-a"), (B, "account-b"), (A, "account-a")]
+    assert run.text == "last words" and run.source == "model"
+
+
 def test_only_the_owners_own_choice_after_a_denial_sets_it_aside_and_a_new_one_holds_again(monkeypatch):
     """: the order is the owner's own recorded time against the denial's, not the order the loop reads either."""
     from ouroboros.loop_routes import OWNER_CHOICES_KEY, note_owner_choice, route_declined
@@ -1495,5 +1521,4 @@ def test_review_regressions_locality_unproved_scope_empty_refusal_and_salvage(tm
         },
     )
     assert latest_llm_response_text(drive, "t-salv") == ""
-
 

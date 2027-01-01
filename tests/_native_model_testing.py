@@ -490,7 +490,8 @@ SIBLING_C = {**ROUTE_C, "model": "sibling-model"}  # ROUTE_C alone still names t
 THIRD_B = {**ROUTE_B, "model": "third-model"}
 
 
-def _sibling_main(monkeypatch, ctx, owner, fallbacks, *, accounts=("account-b", "account-c"), task_type="task"):
+def _sibling_main(monkeypatch, ctx, owner, fallbacks, *, accounts=("account-b", "account-c"), task_type="task",
+                  main_account="account-a", plan_account_pin=None):
     """Main on ``MODEL`` (account-a); each fallback is its own model on its own account."""
     for key, value in {"OUROBOROS_CONTEXT_MODE": "max", "OUROBOROS_TASK_REVIEW_MODE": "off", "MCP_ENABLED": "false",
                        "OUROBOROS_MAX_ROUNDS": "4", "OUROBOROS_IMAGE_INPUT_MODE": "inline", "OUROBOROS_MODEL": MODEL,
@@ -499,17 +500,21 @@ def _sibling_main(monkeypatch, ctx, owner, fallbacks, *, accounts=("account-b", 
         monkeypatch.setenv(key, value)
     for key in ("USE_LOCAL_MAIN", "USE_LOCAL_FALLBACK"):
         monkeypatch.delenv(key, raising=False)
-    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "fallback": list(accounts)}))
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": main_account, "fallback": list(accounts)}))
 
     def route_evidence(task, **_kwargs):
         index = int(task["model_role"].removeprefix("fallback:")) if task["model_role"].startswith("fallback:") else 0
-        profile = task.get("credential_profile_id") or ("account-a" if task["model_role"] == "main" else accounts[index])
+        profile = task.get("credential_profile_id") or (main_account if task["model_role"] == "main" else accounts[index])
         return ({"model": task["model"], "provider": "claudexor"}, SimpleNamespace(
             route_fp=f"capacity-{profile}", status="confirmed", stale=False, window_tokens=900_000, source_id="codex",
-            source="advertised", credential_profile_id=profile, account_fingerprint=f"fingerprint-{profile[-1]}"))
+            source="advertised", credential_profile_id=profile,
+            account_fingerprint=f"fingerprint-{profile[-1]}" if profile else ""))
 
     monkeypatch.setattr(context, "_context_fit_route", route_evidence)
-    ctx.context_fit_plan = replace(ctx.context_fit_plan, model_role="main", model_route=deepcopy(ROUTE))
+    plan = {"model_role": "main", "model_route": deepcopy(ROUTE)}
+    if plan_account_pin is not None:  # a real plan's fitted pin ("": Auto)
+        plan["account_pin"] = plan_account_pin
+    ctx.context_fit_plan = replace(ctx.context_fit_plan, **plan)
     tools = _loop_tools(ctx, owner)
     tools._ctx.task_metadata = {"model_role": "main"}
     tools._ctx.is_direct_chat = task_type != "presence"
@@ -551,7 +556,8 @@ _UNDELIVERED = (result(outcome="failed", problem={
 
 
 def _scripted_round(main_call, monkeypatch, fallbacks, steps, *, metadata=None, switch_to=None, switch_account="",
-                    accounts=("account-b", "account-c"), served=None, on_wait=None, probe=None):
+                    accounts=("account-b", "account-c"), served=None, on_wait=None, probe=None,
+                    main_account="account-a", plan_account_pin=None):
     """The real round loop over a scripted engine, with no real sleep: what went out, to whom, and how the run ended.
     ``served``: the account an Auto request to a model was served on (its engine's own answer).
     ``switch_to``: the owner presses Switch to that model on the run's first wait card (any later card is a Retry), on
@@ -559,7 +565,8 @@ def _scripted_round(main_call, monkeypatch, fallbacks, steps, *, metadata=None, 
     ``on_wait``: called with the sleep's place in ``waits`` before each sleep (Settings may change meanwhile).
     ``probe``: the recovery probe's every answer (``{}``: nothing found, so a lost reply is not redialed)."""
     ctx, gateway, owner, events, decide, _observations = main_call
-    tools = _sibling_main(monkeypatch, ctx, owner, fallbacks, accounts=accounts)
+    tools = _sibling_main(monkeypatch, ctx, owner, fallbacks, accounts=accounts,
+                          main_account=main_account, plan_account_pin=plan_account_pin)
     tools._ctx.task_metadata.update(metadata or {})
     steps = steps(tools) if callable(steps) else steps
     waits, sent, create = [], [], gateway.create_model_operation
