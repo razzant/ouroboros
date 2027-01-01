@@ -501,6 +501,18 @@ _TREE_MIRROR_KINDS = {
 }
 
 
+def _labelled_pieces(label: str, text: str) -> List[str]:
+    """A note as journal-sized pieces with the label beside each piece's text (#6668 defect 16).
+    The label in front used to take a long note over the journal's limit, so the generic
+    over-limit guard sliced its end and pointed the reader at task_results, which does not
+    hold a mirrored helper note. A short note stays one labelled row; a long one spans
+    consecutive labelled rows, its end kept in the journal instead of lost behind a notice."""
+    budget = max(64, _MAX_TEXT_CHARS - len(label))  # a pathological label degrades, never crashes the mirror
+    if len(text) <= budget:
+        return [label + text]
+    return [label + text[start:start + budget] for start in range(0, len(text), budget)]
+
+
 def mirror_tree_coordination_to_journal(project_id: str, root_id: str, task_id: str = "", *, append=None) -> None:
     """At root completion, preserve attention beacons and contracts before ledger retirement."""
     pid = sanitize_project_id(project_id)
@@ -525,7 +537,9 @@ def mirror_tree_coordination_to_journal(project_id: str, root_id: str, task_id: 
         if not text:
             continue
         who = str(r.get("role") or "") or str(r.get("task_id") or "")[:8]
-        append(pid, journal_kind, f"[swarm {kind}] ({who}): {text}", task_id=task_id)
+        label = f"[swarm {kind}] ({who}): "
+        for piece in _labelled_pieces(label, text):
+            append(pid, journal_kind, piece, task_id=task_id)
 
 
 @completed_local_read
