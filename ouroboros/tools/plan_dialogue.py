@@ -19,6 +19,7 @@ from typing import Any, Iterator, Mapping
 from ouroboros import store
 from ouroboros.dialogue_evidence import EvidenceRooms, WorkRoom, read_room_source, task_room_record, work_room
 from ouroboros.owner_words import owner_words_text
+from ouroboros.plan_window_fallback import ROOM_DIALOGUE_HEADER
 from ouroboros.projects_registry import reserved_rooms, RoomResolver
 from ouroboros.recorded_text import display_text
 from ouroboros.store_bindings import one_read
@@ -730,10 +731,10 @@ class RoomReading:
         if own.get("gap") or not own.get("text") or not (total or self.others or placement_gap):
             reason = str(own.get("gap") or "no snapshot rows")
             body = f"Explicit gap: own room source unavailable ({ROOM_RULE_GAPS.get(reason, reason)})."
-            return ("## OWN ROOM DIALOGUE (exact recorded snapshot)\n\n" + body + "\n"), "", facts
+            return (f"{ROOM_DIALOGUE_HEADER}\n\n" + body + "\n"), "", facts
         label = own.get("label") or own.get("chat_id")
         conversation_section = (
-            f"## OWN ROOM DIALOGUE (exact recorded snapshot)\n\nRoom {label} · its conversation as numbered snapshot "
+            f"{ROOM_DIALOGUE_HEADER}\n\nRoom {label} · its conversation as numbered snapshot "
             "lines (the snapshot itself — locator, counts, capture time, where to read it whole — follows the plan "
             "under OWN ROOM SNAPSHOT).\n\n"
             + "\n".join(self.lines[omitted:]) + ("\n\n" if first is not None else "")
