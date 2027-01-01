@@ -331,8 +331,9 @@ def _worker_events_since(cursor: Tuple[int, int, int], event_type: str) -> List[
     smaller than my offset") missed every rotation where the new live file had already grown past
     the old offset — exactly what happens under a busy supervisor — and then read the wrong file's
     bytes from a meaningless offset. When the identity moved, the matching segment is read from the
-    SAME offset (the continuation is exact); a cursor whose file is gone entirely falls back to the
-    newest segment whole.
+    SAME offset (the continuation is exact), every segment that rotated AFTER it is walked in order,
+    and only then is the live file appended — so a row that landed in a middle segment is never
+    skipped (#6866); a cursor whose file is gone entirely falls back to the newest segment whole.
 
     A missing live file is an EMPTY read, never an error: the log may not have been written yet (a
     zeroed cursor), a poll may land in the instant between the rotator's ``os.replace`` and its
@@ -355,19 +356,33 @@ def _worker_events_since(cursor: Tuple[int, int, int], event_type: str) -> List[
             from ouroboros.utils import jsonl_archive_segments
 
             segments = jsonl_archive_segments(path)
-            carried = None
-            for segment in reversed(segments):
+            carried_at = None
+            for index, segment in enumerate(segments):
                 try:
                     seg_stat = segment.stat()
                 except OSError:
                     continue
                 if (int(seg_stat.st_dev), int(seg_stat.st_ino)) == (dev, ino):
-                    carried = segment
+                    carried_at = index
                     break
-            if carried is not None:
+            if carried_at is not None:
+                # The cursor's file is one segment of a chain that may have rotated more than once
+                # since the cursor was taken. Read its tail from the SAME offset (the continuation
+                # is exact), then EVERY segment that rotated after it, in log order, then the live
+                # file already read above. Joining the carried tail straight to the live file — the
+                # old behaviour — skipped the middle segments, so a ``worker_ready`` that landed in
+                # one of them was never seen and a ready worker timed out (#6866).
+                carried = segments[carried_at]
                 with carried.open("rb") as sf:
                     sf.seek(min(offset_bytes, carried.stat().st_size))
-                    chunks.insert(0, sf.read().decode("utf-8", errors="replace"))
+                    tail = sf.read().decode("utf-8", errors="replace")
+                later: list[str] = []
+                for segment in segments[carried_at + 1:]:
+                    try:
+                        later.append(segment.read_bytes().decode("utf-8", errors="replace"))
+                    except OSError:
+                        continue
+                chunks[0:0] = [tail, *later]
             elif segments:
                 chunks.insert(0, segments[-1].read_bytes().decode("utf-8", errors="replace"))
     except FileNotFoundError:

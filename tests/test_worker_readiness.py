@@ -952,6 +952,42 @@ def test_a_rotation_gap_during_polling_is_an_empty_read_and_the_row_is_found_on_
         "the pre-cursor noise row is in the rotated segment and stays excluded: the offset is honoured there"
 
 
+@pytest.mark.parametrize("rotations", [0, 1, 2])
+def test_the_reader_walks_every_segment_between_the_cursor_and_the_live_file(pool, rotations):
+    """#6866: a cursor taken at the live log's EOF must see EVERY ``worker_ready`` appended after
+    it, across any number of rotations. The reader located the cursor's segment by identity and
+    joined its tail straight to the live file, skipping the archive segments in between — so after
+    two rotations a ready row that landed in the middle segment was lost and the worker timed out.
+
+    One noise row sits before the cursor (the offset must exclude it); row 11 is appended after the
+    cursor into the cursor's own file. Each rotation renames the live file into its own segment and
+    appends the next ready row to the fresh live file, so with ``rotations`` rotations the rows
+    11..(11+rotations) are spread across the cursor's segment, ``rotations`` middle segments and the
+    live file. All of them must come back, in log order, from the ORIGINAL cursor."""
+    lifecycle = pool.lifecycle
+    events = pool.root / "logs" / "events.jsonl"
+    archive = pool.root / "archive"
+    archive.mkdir()
+
+    append_jsonl(events, {"type": "noise"})
+    append_jsonl(events, {"type": "worker_ready", "pid": 10})
+    cursor = lifecycle.events_log_cursor()  # taken at the EOF after row 10
+
+    append_jsonl(events, {"type": "worker_ready", "pid": 11})  # after the cursor, in the cursor's file
+    expected = [11]
+    for n in range(rotations):
+        segment = archive / f"events_20260905T00000{n}.jsonl"
+        os.replace(events, segment)  # the rotator's rename: the live file becomes a segment
+        pid = 12 + n
+        append_jsonl(events, {"type": "worker_ready", "pid": pid})  # the next row lands in the new live file
+        expected.append(pid)
+
+    pids = [row["pid"] for row in lifecycle._worker_events_since(cursor, "worker_ready")]
+    assert pids == expected, (
+        f"with {rotations} rotation(s) the reader skipped a middle segment: got {pids}, want {expected}"
+    )
+
+
 @pytest.mark.parametrize("failing", ["_worker_events_since", "load_state"])
 def test_a_watcher_failure_uses_bounded_recovery_without_opening_unready_slots(
     pool, seam, monkeypatch, caplog, failing,
