@@ -321,6 +321,46 @@ def test_replacement_receipt_belongs_only_to_the_linked_edit(tmp_path, timed):
     assert ("own_delivery" in edit) is timed and ("authorship_gap" in edit) is not timed
 
 
+def test_a_masked_wakes_whole_text_pointer_opens_its_row(wake, monkeypatch):
+    """The wake links to the original row. Safety keeps the whole description masked across the preview cut."""
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.presence_message_facts import DESCRIPTION_CHARS
+
+    secret = "top-secret-token"
+    monkeypatch.setattr(wake.module, "configured_secret_values", lambda **kw: (secret,))
+    prefix = "x" * (DESCRIPTION_CHARS - len(secret) // 2)
+    tail = " Final checklist item beyond the preview."
+    description = prefix + secret + tail
+    text = f"Text with {secret} inside."
+    row = _place(wake.root, "long", {"message_id": "one",
+                                    "non_text": [{"kind": "checklist", "description": description}]}, text=text)
+    bound = wake.prepare()
+    source = read_actor_source_bytes(wake.root, "work", bound["source"])
+    [line] = [r["line"] for r in map(json.loads, source.splitlines()) if r["kind"] == "correspondent_message"]
+    assert line in wake.ctx.messages[1]["content"] and tail not in line
+    parts = line.split("memory_read(source_ref=")[1:]
+    assert parts, "the cut description left no whole-text pointer"
+    decoder = json.JSONDecoder()
+    for part in parts:
+        address, _end = decoder.raw_decode(part)
+        assert address == chat_chain.context_address(row)
+        found_row, found = chat_chain.resolve_row(wake.root, address)
+        assert found_row is not None, found
+        assert found_row["text"] == text
+        assert found_row["transport"]["message"]["non_text"][0]["description"] == description
+
+    saved = read_actor_source_bytes(wake.root, "work", bound["safety_source"])
+    assert secret.encode() not in saved
+    [captured] = [data for kind, data in json.loads(saved)["rows"] if kind == "correspondent_message"]
+    assert captured["text"] == "Text with *** inside."
+    assert captured["facts"]["non_text"] == [["checklist", prefix + "***" + tail]]
+    assert wake.check()[0]
+    prompt = wake.calls[-1]["user_prompt"]
+    assert secret not in prompt
+    [entry] = _view(prompt)["threads"][0][-1]
+    assert entry[4] == captured["text"] and entry[6]["non_text"] == captured["facts"]["non_text"]
+
+
 def test_report_keeps_transport_identity_only():
     row = {"type": "task_summary", "task_id": "writer"}
     route = {"provider": "slack", "account_id": "team", "conversation_id": "room", "thread_id": "topic"}
