@@ -189,9 +189,13 @@ def _read_record(file: Path, *, op: str = "", data_dir: Optional[Any] = None) ->
         raise SubagentWorktreeRegistryCorrupt(f"{file.name}: {exc}") from exc
 
 
-def _records(data_dir: Optional[Any] = None, *, op: str = "", strict: bool = False) -> List[Dict[str, Any]]:
+def _records(data_dir: Optional[Any] = None, *, op: str = "", strict: bool = False,
+             damaged: Optional[List[str]] = None) -> List[Dict[str, Any]]:
     """Every readable copy record, never rewritten or removed: the copy it names stays. An unreadable record is reported
-    and skipped; ``strict`` raises instead, listing with ``os.listdir`` (``Path.glob`` reads an unlistable directory as empty)."""
+    and skipped; ``strict`` raises instead, listing with ``os.listdir`` (``Path.glob`` reads an unlistable directory as
+    empty). ``damaged`` collects the unreadable files under ``strict`` instead of raising at the first one: the scan
+    reads every record and reports each damaged file as always, and the caller weighs the damage against the answer it
+    needs (``body_candidate.find``, #7037) — one copy's record must not mask another copy's."""
     rows: List[Dict[str, Any]] = []
     directory = _records_dir(data_dir)
     try:
@@ -201,10 +205,19 @@ def _records(data_dir: Optional[Any] = None, *, op: str = "", strict: bool = Fal
             raise
         return rows
     for file in sorted(directory / name for name in names if name.endswith(".json") and not name.startswith(".")):
-        with contextlib.suppress(*(() if strict else (SubagentWorktreeRegistryCorrupt,))):
-            row = _read_record(file, op=op, data_dir=data_dir)
+        if damaged is not None:
+            try:
+                row = _read_record(file, op=op, data_dir=data_dir)
+            except SubagentWorktreeRegistryCorrupt:  # the read reported it; its bytes and the copy it names stay
+                damaged.append(str(file))
+                continue
             if row is not None:
                 rows.append(row)
+        else:
+            with contextlib.suppress(*(() if strict else (SubagentWorktreeRegistryCorrupt,))):
+                row = _read_record(file, op=op, data_dir=data_dir)
+                if row is not None:
+                    rows.append(row)
     return rows
 
 
