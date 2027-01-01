@@ -424,14 +424,38 @@ def _write_request(drive_root: pathlib.Path, decision: Dict[str, Any], task: Dic
     atomic_write_json(path, req)
 
 
+def _owner_stopped(drive_root: pathlib.Path) -> bool:
+    """True when the owner explicitly stopped evolution: the durable
+    ``evolution_owner_stopped`` sentinel, or a received stop — this process's latch,
+    the drive campaign's saved stop intent, or the installation's Panic flag (the
+    signals :func:`apply_pending_request` honors). The chooser is a PAID model call,
+    so a stopped evolution does not pay for the question whether to start (#6668
+    defect 2): ``maybe_promote`` looks here BEFORE ``_decide_promotion``. An
+    unreadable record is NOT a stop: the question stands as before, and the
+    authoritative supervisor gate still holds for a request written before a stop."""
+    try:
+        from supervisor.evolution_lifecycle import _read_evolution_campaign, evolution_stop_reason
+        from supervisor.state import load_state_for
+
+        st = load_state_for(drive_root)
+        if bool(st.get("evolution_owner_stopped")):
+            return True
+        return bool(evolution_stop_reason(_read_evolution_campaign(drive_root)))
+    except Exception:
+        log.debug("post_task_evolution: owner-stop record unreadable; the chooser stands as before",
+                  exc_info=True)
+        return False
+
+
 def maybe_promote(env: Any, task: Dict[str, Any], sealed_final: Optional[Dict[str, Any]],
                   llm_client: Any = None) -> Optional[Dict[str, Any]]:
     """Worker-side: write a durable promotion signal if the envelope is on and the
     chooser finds a worthwhile self-improvement in the finished run's recorded facts
-    (``sealed_final``) and the authored backlog. Returns the decision or None. NEVER
-    enqueues/enables evolution (that is the supervisor's job). A failure raises to
-    the post-task promotion stage: None is only a genuine no-op, never a swallowed
-    chooser failure."""
+    (``sealed_final``) and the authored backlog. An evolution the owner stopped is
+    not asked at all — it does not pay for the promotion question (#6668 defect 2).
+    Returns the decision or None. NEVER enqueues/enables evolution (that is the
+    supervisor's job). A failure raises to the post-task promotion stage: None is
+    only a genuine no-op, never a swallowed chooser failure."""
     from ouroboros.config import (
         get_post_task_evolution_cadence,
         get_post_task_evolution_enabled,
@@ -462,6 +486,12 @@ def maybe_promote(env: Any, task: Dict[str, Any], sealed_final: Optional[Dict[st
     drive_root = pathlib.Path(str(env.drive_root))
     # A stored every_n schedule says WHEN to ask; whether to evolve stays the chooser's judgment.
     if cadence.startswith("every_n") and not _counter_due(drive_root, _parse_every_n(cadence)):
+        return None
+    # #6668 defect 2: an evolution the owner stopped does not pay for the question
+    # whether to start — the durable sentinel and a received stop are looked at here,
+    # BEFORE the chooser (a paid model call). apply_pending_request keeps the
+    # authoritative gate for a request written before a stop.
+    if _owner_stopped(drive_root):
         return None
     decision = _decide_promotion(env, task, sealed_final, llm_client)
     if not decision or not decision.get("promote") or not decision.get("objective"):
@@ -530,7 +560,8 @@ def apply_pending_request(drive_root: Any) -> bool:
             # authoritative gate (the campaign status alone is not: start_evolution_campaign
             # would just mint a fresh active campaign). It also drops a request a worker's
             # maybe_promote re-created after the owner-stop cleared the file (maybe_promote
-            # is ungated on this flag), closing that race deterministically.
+            # checks this flag before the chooser, yet a stop can land between that look
+            # and the write), closing that race deterministically.
             _safe_unlink(path)
             return False
         if bool(st.get("evolution_mode_enabled")):
