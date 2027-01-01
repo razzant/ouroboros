@@ -341,6 +341,55 @@ def test_preflight_children_and_concurrent_runs_leave_owner_sentinels_untouched(
     assert {path.relative_to(owner): path.read_bytes() for path in owner.rglob("*") if path.is_file()} == before
 
 
+def test_preflight_env_hands_the_child_the_real_data_folder_not_scratch(tmp_path, monkeypatch):
+    """#6668 defect 5: the gate's scrub points ``OUROBOROS_DATA_DIR`` and ``HOME`` at scratch and drops
+    an inherited ``OUROBOROS_TEST_LIVE_DATA_ROOT``, so the child's pytest write guard
+    (``assert_test_data_path``) would protect a temporary folder instead of the operator's real data
+    tree. The child must be handed the real one, never a scratch path."""
+    live = tmp_path / "live-data"
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(live))
+    monkeypatch.delenv("OUROBOROS_TEST_LIVE_DATA_ROOT", raising=False)
+    gate = tmp_path / "gate"
+    env = _preflight_env(gate, REPO, create=False)
+    assert env["OUROBOROS_TEST_LIVE_DATA_ROOT"] == str(live)
+    assert not Path(env["OUROBOROS_TEST_LIVE_DATA_ROOT"]).is_relative_to(gate.resolve(strict=False))
+    assert Path(env["OUROBOROS_DATA_DIR"]).is_relative_to(gate)  # the scratch data root stays scratch
+    # A gate a test's pytest started already carries the real folder: the inherited value wins.
+    monkeypatch.setenv("OUROBOROS_TEST_LIVE_DATA_ROOT", str(tmp_path / "named-live"))
+    assert _preflight_env(tmp_path / "gate-2", REPO, create=False)["OUROBOROS_TEST_LIVE_DATA_ROOT"] == str(tmp_path / "named-live")
+
+
+def test_safe_test_stage_two_hands_the_child_the_owner_data_root(tmp_path, monkeypatch, capsys):
+    """#6668 defect 5, the launcher side: stage two's replaced environment points ``OUROBOROS_DATA_DIR``
+    and ``HOME`` at the scratch root, so the child's pytest write guard (``assert_test_data_path``)
+    would read a temporary folder. The supervisor hands it the caller's real data folder, which
+    stage one read before the boundary replaced it."""
+    from ouroboros import safe_test_supervisor
+    from ouroboros.test_evidence import diagnostic_directory
+    from tests import conftest as test_conftest
+
+    root, checkout = tmp_path / "run", tmp_path / "checkout"
+    checkout.mkdir()
+    test_environment.isolated_environment(root, checkout)
+    monkeypatch.setenv("OUROBOROS_TEST_TEMP_ROOT", str(root))
+    live = (tmp_path / "owner-data").resolve()
+    live.mkdir()
+    command = [sys.executable, "-c", "import os; print(os.environ.get('OUROBOROS_TEST_LIVE_DATA_ROOT', ''))"]
+    parent = diagnostic_directory(tmp_path / "evidence", "owner-data-root")
+    # The session's child isolation rewrites OUROBOROS_TEST_LIVE_DATA_ROOT on every Popen of a TEST
+    # child (tests/conftest.py); the supervisor's handoff is its own, so lift the patch for the run.
+    test_conftest._restore_pytest_child_isolation()
+    try:
+        assert safe_test_supervisor.main(root, checkout, command, evidence_parent=parent,
+                                         owner_data_root=str(live)) == 0
+    finally:
+        test_conftest._install_pytest_child_isolation()
+    reported = capsys.readouterr().err.splitlines()
+    run = Path(next(line.split(" ", 1)[1] for line in reported if line.startswith("SAFE_TEST_EVIDENCE ")))
+    child = next(run.glob("command-*/stdout.bin"))
+    assert child.read_text(encoding="utf-8").strip() == str(live)
+
+
 def test_scrubbed_child_reinjects_roots_but_preserves_explicit_synthetic_home(tmp_path):
     from tests.conftest import _isolated_child_env, _PYTEST_DEFAULTS
 

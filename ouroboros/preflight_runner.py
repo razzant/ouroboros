@@ -467,6 +467,14 @@ def _preflight_env(temp_root: pathlib.Path, repo_worktree: pathlib.Path, *, crea
     pointer = temp_root / EVIDENCE_POINTER
     evidence = pointer.read_text(encoding="utf-8").strip() if create and pointer.is_file() else str(temp_root / "evidence")
     env.update({"OUROBOROS_TEST_TEMP_ROOT": str(temp_root), EVIDENCE_ENV: evidence})
+    # The gate's child must know the REAL data folder (#6668 defect 5): the scrub above points
+    # ``OUROBOROS_DATA_DIR`` and ``HOME`` at scratch and drops any inherited ``OUROBOROS_TEST_LIVE_DATA_ROOT``,
+    # so the child's pytest write guard (``assert_test_data_path``) would protect a temporary folder instead.
+    # The inherited value wins when this gate itself runs under a session that already named the real
+    # folder (a test's pytest); otherwise the host's own data root is the real one.
+    from ouroboros.config import resolve_data_dir
+    env["OUROBOROS_TEST_LIVE_DATA_ROOT"] = (
+        str(os.environ.get("OUROBOROS_TEST_LIVE_DATA_ROOT") or "").strip() or str(resolve_data_dir()))
     durations = temp_root / DURATIONS_POINTER  # the install's table (`_durations_target`): read and brought up to date
     if create and durations.is_file():
         env[TEST_DURATIONS_ENV] = durations.read_text(encoding="utf-8").strip()
