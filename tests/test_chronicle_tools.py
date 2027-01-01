@@ -947,6 +947,142 @@ def test_every_read_mode_stays_within_the_limit_names_its_continuation_and_write
     assert snapshot(tmp_path) == before  # reading wrote nothing
 
 
+def test_a_read_of_rows_by_address_passes_two_identical_rows_at_a_page_break(tmp_path):
+    """#6900: two byte-identical rows meeting a page break — a message delivered twice: the continuation names
+    which copy it means (the row's stored position after ``pos=``), checked against the address, and the next
+    page starts at that copy instead of the first identical row's earlier place. The read ends with every row
+    shown once; the bug repeated one page for ever with the same ``from``. A plain read by address still
+    answers with any copy (``chat_chain.resolve_row``)."""
+    twin = "w" * 40_000  # the issue's store: a day read in a synthetic room, two of its rows identical
+    rows = chat(tmp_path, [
+        {"chat_id": 1, "direction": "in", "ts": ts(1), "text": "the day's first question"},
+        {"chat_id": 1, "direction": "in", "ts": ts(2), "text": twin},
+        {"chat_id": 1, "direction": "in", "ts": ts(2), "text": twin},
+    ])
+    assert addr(rows[1]) == addr(rows[2])  # one content identity, two rows: one address names both
+    ctx = ctx_for(tmp_path)
+    seen, query, carried, pages = [], {}, False, 0
+    while pages < 20:  # the bug repeats one page for ever
+        text = _memory_read(ctx, rows=True, **query)
+        pages += 1
+        assert len(text) <= LIMIT
+        seen += [line for line in text.split("\n")[2:] if line.startswith("[")]
+        cont = second_line(text)
+        if cont.startswith("complete"):
+            break
+        found = re.match(r"next: from=(\S+)(?: pos=(\d+))? ", cont)
+        assert found, cont
+        query = {"from": found[1]}
+        carried = carried or bool(found[2])
+        if found[2]:
+            query["pos"] = int(found[2])
+    else:
+        pytest.fail("the read of rows by address never ended")
+    assert carried and len(seen) == 3  # every row shown once: the second copy is not the first's address again
+    plain = _memory_read(ctx, rows=True, **{"from": addr(rows[1]), "to": addr(rows[1])})
+    assert twin in plain  # a plain read by address still answers with a copy
+
+
+def test_the_continuation_between_two_identical_rows_names_which_copy_it_means(tmp_path):
+    """#6900: a page that ends on the first of two identical rows continues at the second: the continuation
+    carries the row's stored position (``pos=``) beside its address, and the read starts at the copy that
+    position names when it still answers the address. A collision-free continuation keeps its old shape, and
+    a read by address alone still answers with any copy (``chat_chain.resolve_row`` takes the first match)."""
+    from ouroboros.tools.chronicle import _read_rows
+
+    rows = chat(tmp_path, [
+        {"chat_id": 1, "direction": "in", "ts": ts(1), "text": "row zero"},
+        {"chat_id": 1, "direction": "in", "ts": ts(2), "text": "row one"},
+        {"chat_id": 1, "direction": "in", "ts": ts(3), "text": "TWIN"},
+        {"chat_id": 1, "direction": "in", "ts": ts(3), "text": "TWIN"},
+        {"chat_id": 1, "direction": "in", "ts": ts(4), "text": "row four"},
+        {"chat_id": 1, "direction": "in", "ts": ts(5), "text": "row five"},
+    ])
+    first = _read_rows(tmp_path, "1", {}, 0, 320)  # the page ends on the first copy
+    assert len([line for line in first.split("\n")[2:] if line.startswith("[")]) == 3
+    found = re.match(rf"next: from={re.escape(addr(rows[2]))} pos=(\d+) ", second_line(first))
+    assert found and int(found[1]) == 3  # the second copy's stored position, not the first's address alone
+    second = _read_rows(tmp_path, "1", {"from": addr(rows[3]), "pos": int(found[1])}, 0, 320)
+    assert len([line for line in second.split("\n")[2:] if line.startswith("[")]) == 3
+    assert second_line(second) == "complete: no further rows (stored order)"  # every row shown once, past the twin
+    tail = _read_rows(tmp_path, "1", {"from": addr(rows[4])}, 0, 220)
+    assert second_line(tail) == f"next: from={addr(rows[5])} (same room and filters; stored order)"  # no collision: no position
+    assert chat_chain.stream_position_of(tmp_path, addr(rows[2])) == 2  # a plain read answers with the first copy
+
+
+def test_two_identical_rows_larger_than_a_page_are_read_as_two_rows(tmp_path):
+    """#6900: the issue's store — two identical rows each larger than a page: the first is read by its
+    character windows, the continuation names the second copy's position (``pos=``), and the second row's
+    own windows keep that position (``pos=`` after ``fingerprint=``), so the read ends with both rows read
+    whole; the bug re-read the first copy's windows for ever."""
+    twin = "w" * (LIMIT + 20_000)
+    chat(tmp_path, [
+        {"chat_id": 1, "direction": "in", "ts": ts(1), "text": "the day's first question"},
+        {"chat_id": 1, "direction": "in", "ts": ts(2), "text": twin},
+        {"chat_id": 1, "direction": "in", "ts": ts(2), "text": twin},
+    ])
+    ctx = ctx_for(tmp_path)
+    gathered, query, carried, pages = "", {}, False, 0
+    while pages < 30:  # the bug re-reads the first copy's windows for ever
+        text = _memory_read(ctx, rows=True, **query)
+        pages += 1
+        assert len(text) <= LIMIT
+        lines = text.split("\n")
+        if len(lines) > 2 and "(chars" in lines[2]:
+            gathered += lines[2].split(") ", 1)[1]
+        cont = second_line(text)
+        if cont.startswith("complete"):
+            break
+        found = re.match(r"next: from=(\S+)(?: start=(\d+) fingerprint=(\S+))?(?: pos=(\d+))? ", cont)
+        assert found, cont
+        query = {"from": found[1]}
+        if found[2]:
+            query["start"] = int(found[2])
+            query["fingerprint"] = found[3]
+        if found[4]:
+            query["pos"] = int(found[4])
+            carried = True
+    else:
+        pytest.fail("the read of two identical rows never ended")
+    assert carried and gathered == twin * 2  # both copies read whole, in stored order
+
+
+def test_a_read_of_rows_passes_an_identical_row_with_another_between_at_page_breaks(tmp_path):
+    """#6900: ``A, B, A, tail`` — A stands twice, byte-for-byte identical including its timestamp, with a
+    different B between. One large row per page: the page holding B names the next row (the second A) and
+    carries its position even though the first A is not on that page; without the carried position the
+    address alone answers with the first copy and the read loops between the two pages of A and B for ever,
+    never reaching the tail."""
+    body, other = "w" * 40_000, "x" * 40_000  # one large row per page: two of them do not fit a page
+    rows = chat(tmp_path, [
+        {"chat_id": 1, "direction": "in", "ts": ts(1), "text": body},
+        {"chat_id": 1, "direction": "in", "ts": ts(2), "text": other},
+        {"chat_id": 1, "direction": "in", "ts": ts(1), "text": body},  # the first A again, byte for byte
+        {"chat_id": 1, "direction": "in", "ts": ts(3), "text": "the tail"},
+    ])
+    assert addr(rows[0]) == addr(rows[2])  # one content identity, two rows with B between them
+    ctx = ctx_for(tmp_path)
+    seen, query, carried, pages = [], {}, False, 0
+    while pages < 20:  # the bug loops between the two pages of A and B
+        text = _memory_read(ctx, rows=True, **query)
+        pages += 1
+        assert len(text) <= LIMIT
+        seen += [line for line in text.split("\n")[2:] if line.startswith("[")]
+        cont = second_line(text)
+        if cont.startswith("complete"):
+            break
+        found = re.match(r"next: from=(\S+)(?: pos=(\d+))? ", cont)
+        assert found, cont
+        query = {"from": found[1]}
+        carried = carried or bool(found[2])
+        if found[2]:
+            query["pos"] = int(found[2])
+    else:
+        pytest.fail("the read of rows never passed the repeated identical row to its tail")
+    assert carried and len(seen) == 4  # every row shown once: the tail is reached, A is read once per page
+    assert seen[0] == seen[2]  # the two copies of A print the same header
+
+
 def test_reading_on_a_fresh_install_activates_once_then_reads_write_nothing(tmp_path):
     chat(tmp_path, [{"chat_id": 1, "direction": "in", "ts": ts(1), "text": "hello"}])
     ctx = ctx_for(tmp_path)
