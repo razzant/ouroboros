@@ -795,6 +795,10 @@ def prepare_conversation_task(agent: Any, task: Dict[str, Any], drive_root: Any,
         task["text"] = card_press_model_text(root, task_metadata.get("card_press"), text)
     # Stage the whole desktop upload set as for CLI/API: native images plus the artifact_store manifest.
     # Only a non-empty manifest replaces the legacy inline image, so older clients keep their single image.
+    # A resumed copy can already hold the manifest a previous attempt bound to its row (#6926): the refill below
+    # reads it as the proof that this turn's document identity predates the attempt.
+    retained = task.get("attachments")
+    staged_manifest = None
     uploads = task_metadata.get("chat_attachment_uploads")
     if uploads:
         from ouroboros.artifacts import (
@@ -840,6 +844,7 @@ def prepare_conversation_task(agent: Any, task: Dict[str, Any], drive_root: Any,
             task["drive_root"] = str(root)
             task.update(authority)
             task["attachments"] = authority["attachment_manifest"]
+            staged_manifest = task["attachments"]  # the row learns this verified set through its bound frame
             task["attachment_images"] = [
                 m for m in manifest
                 if str(m.get("status") or "staged") == "staged" and m.get("is_image")
@@ -872,11 +877,17 @@ def prepare_conversation_task(agent: Any, task: Dict[str, Any], drive_root: Any,
             if interrupted(exc):
                 raise
             if program:
-                program_issue(root, task, "broadcast", exc, "bound" if "_project_admission" in facts else "choice_captured")
+                program_issue(root, task, "broadcast", exc, "bound" if "_project_admission" in facts
+                             else "manifest_bound" if "attachments" in facts else "choice_captured")
             elif "_project_admission" in facts:
                 log.warning("Failed to publish the committed Project binding of turn %s", task["id"])
+            elif "attachments" in facts:  # the turn's work is already staged here: losing the row's retention
+                log.warning("Failed to publish the staged manifest of turn %s to its row", task["id"])  # degrades a later wake, never the turn
             else:
                 raise
+
+    if staged_manifest:  # The park, the restore and the re-dispatch all rebuild from the row: it learns the
+        publish({"attachments": staged_manifest})  # verified manifest of this staging step, not only its draft (#6926).
 
     # A queued opening can have a frozen basis (even folderless) before it has a binding. A completed
     # move already bound it. A fresh turn beside a resolver still binds in this carrier as usual.
@@ -933,10 +944,13 @@ def prepare_conversation_task(agent: Any, task: Dict[str, Any], drive_root: Any,
         publish(admitted)
     from ouroboros.owner_wait import governing_continuation
     # A cold pause can return the server's pre-staging draft of an answer even after the worker filled its copy.
+    # A resumed copy whose row still holds the manifest a previous attempt bound refills the same draft from the
+    # re-staged files, so the wake keeps the selection (#6926); a continuation with nothing bound keeps its contract.
     if (isinstance(draft := task.get("task_contract"), dict) and draft.get("source") == "host_draft"
             and not draft.get("attachment_manifest") and not task_metadata.get("continuation")
             and (deferred_quiz and not task.get("_working_recovery")
-                 or queued and uploads and not governing_continuation(task))):
+                 or queued and uploads and not governing_continuation(task)
+                 or governing_continuation(task) and retained)):
         task["task_contract"] = task["metadata"]["task_contract"] = {
             **draft, "objective": task.get("objective") or task.get("description") or task["text"],
             "attachment_manifest": task.get("attachments", ()),
