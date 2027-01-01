@@ -839,3 +839,22 @@ def test_a_gateway_target_that_holds_half_a_surrogate_pair_keeps_the_escape_it_c
     assert _canonical_bytes([row])
     # A post-hoc reader of the transcript reads the same escape.
     assert unwrap_tool_call_function(envelope["function"])[0] == r"read\ud83d_file"
+
+
+def test_a_directly_called_tools_name_that_holds_half_a_surrogate_pair_serializes_the_next_request():
+    """#6699 review: a directly called tool's name (no gateway envelope to resolve) may hold half a surrogate
+    pair. Argument normalization projected the call's arguments but let the name through as it came, and the
+    next request's serialization (``physical_candidate_bytes``) raised ``UnicodeEncodeError`` on it: the name
+    keeps the escape it came with, as the gateway's resolved target and the arguments' own projection do."""
+    from ouroboros.llm_messages import normalize_replayed_tool_call_arguments
+    from ouroboros.request_wire_contract import physical_candidate_bytes
+
+    half = "read\ud83d_file"  # half an emoji pair, as the model escaped it in the name itself
+    messages = [{"role": "assistant", "content": None, "tool_calls": [
+        {"id": "call-half-direct", "type": "function",
+         "function": {"name": half, "arguments": '{"path": "note.txt"}'}}]}]
+    sent = normalize_replayed_tool_call_arguments(messages)
+    raw = physical_candidate_bytes({"model": "m", "messages": sent})  # the next request serializes; it must encode
+    call = json.loads(raw.decode("utf-8"))["messages"][0]["tool_calls"][0]
+    assert call["function"]["name"] == r"read\ud83d_file"  # the escape it came with, not the half
+    assert call["function"]["arguments"] == '{"path": "note.txt"}'  # the arguments' own projection is untouched

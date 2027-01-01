@@ -250,10 +250,17 @@ def normalize_replayed_tool_call_arguments(messages: List[Dict[str, Any]]) -> Li
                 continue
             raw_args = fn.get("arguments")
             norm_args = normalize_tool_call_arguments_json(raw_args)
-            if isinstance(raw_args, str) and norm_args == raw_args:
+            raw_name = fn.get("name")
+            # Half a surrogate pair a model escaped in a directly called tool's name: the name rides the next
+            # request's serialization (``physical_candidate_bytes``), so it keeps the escape it came with,
+            # as the gateway's resolved target and the arguments' own projection do.
+            norm_name = (raw_name.encode("utf-8", "backslashreplace").decode("utf-8")
+                         if isinstance(raw_name, str) else raw_name)
+            if isinstance(raw_args, str) and norm_args == raw_args and norm_name == raw_name:
                 new_calls.append(call)
             else:
-                new_calls.append({**call, "function": {**fn, "arguments": norm_args}})
+                new_calls.append({**call, "function": {**fn, "arguments": norm_args,
+                                                       **({"name": norm_name} if norm_name != raw_name else {})}})
                 msg_changed = True
         if msg_changed:
             out.append({**msg, "tool_calls": new_calls})
