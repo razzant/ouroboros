@@ -150,6 +150,30 @@ def test_mirror_marks_one_gap_when_the_ledger_cannot_be_read(monkeypatch, tmp_pa
     assert "[swarm mirror gap] (root-9)" in row["text"] and "could not be read" in row["text"]
 
 
+def test_mirror_keeps_a_long_helper_notes_end_with_the_label_beside_its_text(monkeypatch, tmp_path):
+    """#6668 defect 16: the mirror's label in front of a helper's long note used to take the entry past the
+    journal's 4,000-char limit, so the generic guard sliced the note's end and pointed the reader at
+    task_results, which does not hold the note. The note now spans consecutive labelled rows: the label
+    stays beside every piece's text and the end survives in the journal, nothing sliced."""
+    captured = _capture_journal(monkeypatch, tmp_path)
+    # 100-char units put a non-space at every candidate piece boundary, so no row is stripped mid-word.
+    note = ("a" * 99 + "b") * 41 + "TAIL-END"  # 4,108 chars: under the limit alone, over it with the label
+    label = "[swarm interface_contract] (arch): "
+    assert len(label) + len(note) > pj._MAX_TEXT_CHARS  # the label in front is what takes it over
+    rows = [{"kind": "interface_contract", "text": note, "role": "arch"}]
+    monkeypatch.setattr("ouroboros.task_tree_ledger.tree_ledger_rows", lambda rid: rows)
+    pj.mirror_tree_coordination_to_journal("proj1", "root-1", task_id="root-1")
+
+    assert captured, "the note was mirrored"
+    assert len(captured) > 1  # it spans rows rather than one sliced entry
+    assert all(row["kind"] == "note" and row["task_id"] == "root-1" for row in captured)
+    assert all(row["text"].startswith(label) for row in captured)  # the label beside the text, every row
+    assert all(len(row["text"]) <= pj._MAX_TEXT_CHARS for row in captured)
+    assert all("full text in this task's task_results" not in row["text"] for row in captured)
+    assert "".join(row["text"][len(label):] for row in captured) == note  # the whole note, its end included
+    assert captured[-1]["text"].endswith("TAIL-END")
+
+
 # ---------------------------------------- F2 wiring: gated on swarm root (no parent)
 
 
