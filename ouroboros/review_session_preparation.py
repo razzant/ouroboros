@@ -50,7 +50,7 @@ def render_review_session_prompt(request: Any, slot: Any, task: str) -> str:
     ))
 
 
-# Claudexor through 6.12.0 uses the same 10 MiB HTTP body limit to create or look up runs and thread
+# Claudexor through 6.13.0 uses the same 10 MiB HTTP body limit to create or look up runs and thread
 # turns. Its catalog only declares some harnesses' text limits. Recheck all four routes at an engine
 # pin: too high brings back HTTP 413 for busy rooms; too low sends more of the discussion by file.
 # ``delegate_accepted.decide_unclaimed`` uses this bound to prove a larger request was never accepted:
