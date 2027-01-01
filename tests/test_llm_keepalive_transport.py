@@ -7,6 +7,7 @@ server, whoever asks, and a child forked on macOS never asks the system."""
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import socket
 import sys
@@ -441,6 +442,49 @@ def test_env_proxies_detection_ignores_no_proxy_alone(monkeypatch):
         lambda: {"no": "localhost", "https": "http://127.0.0.1:3128"},
     )
     assert net_transport.env_proxies_configured() is True
+
+
+def test_a_lone_no_proxy_warns_once_and_a_failed_connection_says_so(monkeypatch, caplog):
+    """Defect 6 of #6668: ``NO_PROXY`` alone hides this computer's proxy — on macOS and Windows Python reads the
+    environment only then (``loopback_http``'s trap), so model calls leave directly without a word. Behind a
+    proxy-only network nothing works; elsewhere the calls leave by another way than expected. The order stays; the
+    fact is warned once and named in the message of a failed connection."""
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+                 "http_proxy", "https_proxy", "all_proxy", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(net_transport, "_system_proxy_platform", lambda: True)  # a computer whose Python reads one
+    monkeypatch.setattr(net_transport, "_lone_no_proxy_warned", False)
+    monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1")
+    monkeypatch.setattr("urllib.request.getproxies", lambda: {"no": "localhost,127.0.0.1"})  # as Python reads it there
+    target = _target()  # https://openrouter.ai/api/v1: left directly under the trap
+
+    with caplog.at_level(logging.WARNING):
+        assert net_transport.configured_proxies() == {}  # the order stays: the lone entry names no proxy
+        assert net_transport.reaches_directly(target) is True
+        words = net_transport.through_proxy(target)  # the message of a failed connection
+        assert "NO_PROXY" in words and "environment only" in words
+        warned = [record for record in caplog.records if "NO_PROXY" in record.getMessage()]
+        assert len(warned) == 1  # once per process, not with every send
+        assert "NO_PROXY" in net_transport.through_proxy(target) and len(warned) == 1
+
+        # A proxy of its own beside it is no longer lone: the way, and the words, are the proxy's.
+        monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:3128")
+        monkeypatch.setattr("urllib.request.getproxies",
+                            lambda: {"no": "localhost,127.0.0.1", "https": "http://proxy.invalid:3128"})
+        assert net_transport.through_proxy(target).startswith(" through the proxy proxy.invalid:3128")
+        assert len([record for record in caplog.records if "NO_PROXY" in record.getMessage()]) == 1
+
+        # An exception of its own among NO_PROXY's: direct by design, nothing to say.
+        monkeypatch.delenv("HTTPS_PROXY")
+        monkeypatch.setenv("NO_PROXY", "openrouter.ai")
+        monkeypatch.setattr("urllib.request.getproxies", lambda: {"no": "openrouter.ai"})
+        assert net_transport.through_proxy(target) == ""
+
+        # A computer whose Python reads no system setting has no proxy to hide.
+        monkeypatch.setattr(net_transport, "_system_proxy_platform", lambda: False)
+        monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1")
+        monkeypatch.setattr("urllib.request.getproxies", lambda: {"no": "localhost,127.0.0.1"})
+        assert net_transport.through_proxy(target) == ""
 
 
 @pytest.mark.parametrize(("server", "https", "http"), [

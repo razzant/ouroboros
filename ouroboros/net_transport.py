@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import logging
 import os
 import re
 import socket
@@ -47,6 +48,8 @@ from typing import Any, Dict, Optional, Tuple
 
 from ouroboros.loopback_http import is_loopback_base_url
 from ouroboros.net_tls import default_ssl_context, ssl_context_for_bundle
+
+log = logging.getLogger(__name__)
 
 
 class ExtraCaBundleError(RuntimeError):
@@ -601,14 +604,17 @@ def way_out(target: Mapping[str, Any]) -> tuple:
 def through_proxy(route: Any, use_local: bool = False) -> str:
     """The words that name the proxy a request to ``route`` (a target, or a model's id) takes, for one that did not get
     through; "" for a direct one and for the built-in model (``use_local``). Host and port alone: the rest of a proxy's
-    address may be a password."""
+    address may be a password. A direct one whose way is a lone ``NO_PROXY`` hiding this computer's proxy (defect 6 of
+    #6668) says so instead, and the fact is warned once."""
     from ouroboros.llm_routing import resolve_target
 
     try:
         target = resolve_target(route) if isinstance(route, str) else route
         url, proxies = str(target.get("base_url") or ""), configured_proxies()
-        if use_local or not url or reaches_directly(target):
+        if use_local:
             return ""
+        if not url or reaches_directly(target):
+            return _lone_no_proxy_words(target)
         proxy = proxies.get(url.partition(":")[0].lower()) or proxies["all"]
     except Exception:  # a connection or a proxy gone meanwhile: these words never end the wait they stand in
         return ""
@@ -643,12 +649,63 @@ def configured_proxies() -> Dict[str, str]:
     from ouroboros.utils import transport_no_proxy
 
     proxies = (urllib.request.getproxies_environment if transport_no_proxy() else urllib.request.getproxies)()
-    return {scheme: url for scheme, url in proxies.items() if scheme in ("http", "https", "all")}
+    found = {scheme: url for scheme, url in proxies.items() if scheme in ("http", "https", "all")}
+    if not found:
+        warn_lone_no_proxy_once()  # defect 6 of #6668: a lone NO_PROXY hides the computer's proxy; the order stays
+    return found
 
 
 def env_proxies_configured() -> bool:
     """Whether any proxy is configured (``configured_proxies``)."""
     return bool(configured_proxies())
+
+
+_lone_no_proxy_warned = False
+
+
+def _system_proxy_platform() -> bool:
+    """Whether Python reads this computer's own proxy settings — macOS SystemConfiguration, the Windows registry —
+    where the environment names none. There any proxy variable in the environment, ``NO_PROXY`` alone included, makes
+    ``getproxies`` answer with the environment only, hiding the system's proxy (``loopback_http``'s trap)."""
+    return sys.platform == "darwin" or os.name == "nt"
+
+
+def lone_no_proxy() -> bool:
+    """Whether ``NO_PROXY`` is set alone — the only proxy variable with a value — on a computer whose Python reads a
+    system proxy (``_system_proxy_platform``): then Python reads the environment only and this computer's proxy stays
+    hidden, so model calls leave directly. The order of reading (environment first, system after) stays; only the fact
+    is named."""
+    if not _system_proxy_platform():
+        return False
+    env = {name.lower(): value for name, value in os.environ.items()}
+    return bool(env.get("no_proxy")) and not any(env.get(name) for name in ("http_proxy", "https_proxy", "all_proxy"))
+
+
+def warn_lone_no_proxy_once() -> None:
+    """The once-per-process warning of a lone ``NO_PROXY`` hiding this computer's proxy (defect 6 of #6668): behind a
+    proxy-only network nothing then works, and elsewhere the calls leave by another way than expected."""
+    global _lone_no_proxy_warned
+    if _lone_no_proxy_warned or not lone_no_proxy():
+        return
+    _lone_no_proxy_warned = True
+    log.warning("NO_PROXY is set with no proxy beside it: on this computer Python reads the environment alone then, "
+                "so the system's proxy settings stay hidden and model calls may leave directly.")
+
+
+def _lone_no_proxy_words(target: Mapping[str, Any]) -> str:
+    """What the message of a failed connection adds when the call left directly although a lone ``NO_PROXY`` hides this
+    computer's proxy (defect 6 of #6668): "" unless the trap stands for this very target — and the warning goes out
+    once."""
+    url = str(target.get("base_url") or "")
+    if not url or is_loopback_base_url(url) or not lone_no_proxy():
+        return ""
+    from urllib.parse import urlsplit
+
+    if urllib.request.proxy_bypass(urlsplit(url).hostname or ""):  # among NO_PROXY's own exceptions: direct by design
+        return ""
+    warn_lone_no_proxy_once()
+    return (" although NO_PROXY is set alone: on this computer Python reads the environment only, so its proxy "
+            "settings stay hidden and the call left without them")
 
 
 def redirect_free_sdk_client() -> bool:
