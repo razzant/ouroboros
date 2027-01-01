@@ -340,6 +340,177 @@ def test_fallback_card_send_owns_outcome(scenario, choose_wait_card, tmp_path, m
     assert final_words in text and final_words in usage["terminal_provider_notice"]
 
 
+@pytest.mark.parametrize("outage", [False, True], ids=["no-second-fallback", "an-undelivered-second"])
+def test_an_answered_key_card_leaves_the_earlier_walk_behind(scenario, choose_wait_card, monkeypatch, outage):
+    """The answer starts from the chosen route: neither the undelivered request nor the 401 before it opens a wait."""
+    choose_wait_card("retry", role="fallback:0")
+    rows = {"primary": (403, _error(403)), "alternative": (401, _error(401))}
+    monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda *_a: pytest.fail("the old walk opened a wait"))
+
+    def on_post(request, post):
+        if post.model == "second":
+            raise httpx.ConnectError("Synthetic refused connection", request=request)
+        if post.status == 401:
+            rows["alternative"] = (403, _error(403))
+
+    sent, waits, _text, usage = scenario(rows, place_work=True, real_wait=True, on_post=on_post,
+                                         fallback=f"{FALLBACK},openai-compatible::second" if outage else FALLBACK)
+    asked = [post.model for post in sent if post.purpose != "recap"]
+    assert asked[:2] == ["primary", "alternative"] and asked[-1] == "alternative" and len(waits) == 1
+    assert asked.count("primary") == 1 and usage["reason_code"] == "provider_unavailable"
+    assert ("second" in asked) is outage
+
+
+@pytest.mark.parametrize("redial", [False, True], ids=["first-walk", "during-outage"])
+def test_live_fallback_card_supersedes_earlier_network_failure(scenario, choose_wait_card, monkeypatch, redial):
+    choose_wait_card("retry", role="fallback:1")
+    rows = {"primary": (409, _error(409)), "second": (401, _error(401))}
+    final_words = "The second fallback refused after Retry"
+    pauses = []
+
+    def pause(*_args):
+        assert redial and not pauses, "stale network wait"
+        pauses.append(True)
+        return False
+
+    monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", pause)
+    monkeypatch.setattr(loop_transport, "upstream_transport_reachable", lambda *_a, **_k: {})
+
+    def on_post(request, post):
+        if post.model == "alternative" or (redial and not pauses and post.model == "second"):
+            raise httpx.ConnectError("Synthetic refused connection", request=request)
+        if post.status == 401:
+            rows["second"] = (403, _error(403, message=final_words))
+
+    sent, waits, text, usage = scenario(rows, fallback=f"{FALLBACK},openai-compatible::second",
+                                        real_wait=True, place_work=True, on_post=on_post)
+    expected = ["primary"] + ["alternative", "second"] * (2 if redial else 1) + ["second"]
+    assert [p.model for p in sent if p.purpose != "recap"] == expected
+    assert len(waits) == 1 and not waits[0][4] and usage["reason_code"] == "provider_unavailable"
+    if redial:
+        assert all(p.purpose != "recap" for p in sent)
+        assert usage["terminal_provider_cause"] == "access_refused"
+        assert final_words in text and final_words in usage["terminal_provider_notice"]
+
+
+@pytest.mark.parametrize("deferred", [False, True], ids=["live-card", "deferred-card"])
+@pytest.mark.parametrize("grant, ending", [
+    ("spent", "answer"), ("final", "answer"), ("later", "answer"), ("final", "removed"), ("final", "refused"),
+])
+def test_undelivered_card_retry_keeps_primary_limit(scenario, choose_wait_card, monkeypatch, deferred, grant, ending):
+    """The Retry for B never left. Repeat B through another outage lap, without reviving C or resetting A."""
+    from ouroboros.primary_route_observation import round_display_failure
+    from tests._native_model_testing import _parked
+
+    if not deferred:
+        _parked(monkeypatch)  # carry the wait and its call rows through Pause serialization
+    choose_wait_card("retry", role="fallback:0" if deferred else "fallback:1")
+    status = 403 if grant == "final" else 409
+    original, latest = "Primary refused the first request.", "Fallback refused after Retry."
+    rows = {"primary": (status, _error(status, message=original))}
+    walk = ["alternative", "second"] if deferred else ["second", "alternative"]
+    lap = 0
+
+    def pause(*_args):
+        nonlocal lap
+        lap += 1
+        assert lap <= 3
+        if lap == 1:
+            rows["alternative"] = (401, _error(401))
+        elif lap == 2 and ending == "removed":
+            saved_settings(monkeypatch, None, OUROBOROS_MODEL_FALLBACKS="")
+        elif lap == 2 and ending == "refused":
+            rows["alternative"] = (403, _error(403, message=latest))
+        return False
+
+    def probe(*_args, **_kwargs):
+        assert grant != "final"
+        return {"kind": "upstream_http", "status_code": 200} if grant == "spent" or lap == 3 else {}
+
+    def on_post(request, post):
+        if post.model == "second" or (post.model == "alternative" and lap < 3 and post.status == 200):
+            raise httpx.ConnectError("Synthetic refused connection", request=request)
+        if post.status == 401:
+            rows.pop("alternative")
+
+    monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", pause)
+    monkeypatch.setattr(loop_transport, "upstream_transport_reachable", probe)
+    sent, waits, text, usage = scenario(rows, fallback=",".join(f"openai-compatible::{name}" for name in walk),
+                                       real_wait=True, place_work=True, on_post=on_post)
+    expected = ["primary", *walk] + ["primary"] * (grant == "spent") + walk + ["alternative"]
+    if ending != "removed":
+        expected.append("alternative")
+    if ending == "answer":
+        expected += ["primary"] * (grant == "later") + ["alternative"]
+    assert [post.model for post in sent] == expected
+    assert len(waits) == 1 and waits[0][4] is deferred
+    if ending == "answer":
+        assert text == ANSWER
+        return
+    assert lap == 2 and usage["reason_code"] == "provider_unavailable"
+    last = usage["llm_call_refs"][-1]
+    assert last["model"] == FALLBACK and round_display_failure(usage, last["round"])["llm_call_id"] == last["llm_call_id"]
+    mixed = ending == "removed" and not deferred  # the live call includes the 401 before Retry
+    assert loop_transport.mixed_call(last) is mixed
+    cause = "access_refused" if ending == "refused" else None if mixed else "request_not_sent"
+    assert usage.get("terminal_provider_cause") == cause, text
+    for notice in (text, usage["terminal_provider_notice"]):
+        assert original not in notice and "openai-compatible::second" not in notice
+        assert ("did not start generation" if ending == "removed" else latest) in notice
+        if mixed:
+            assert "may have a cost" in notice and "$0" not in notice
+
+
+@pytest.mark.parametrize("route,status", [("primary", 400), ("primary", 503), ("alternative", 400), ("alternative", 503)])
+def test_network_recovery_allows_one_physical_send(scenario, monkeypatch, route, status):
+    """Count POSTs through the real stream repair and transient retry paths, including a new Retry-After."""
+    rows = {"primary": (409, _error(409))}
+    asked = []
+    monkeypatch.setenv("OUROBOROS_FALLBACK_ATTEMPTS_PER_MODEL", "2")
+    monkeypatch.setattr(loop_llm_call, "_sleep_within_deadline", lambda *_a, **_k: True)
+    monkeypatch.setattr(loop_transport, "upstream_transport_reachable",
+                        lambda *_a, **_k: {"kind": "upstream_http", "status_code": 200} if route == "primary" else {})
+
+    def on_post(request, post):
+        asked.append(post.model)
+        if len(asked) == 2:
+            assert post.model == "alternative"
+            raise httpx.ConnectError("Synthetic refused connection", request=request)
+
+    def pause(*_args):
+        assert asked == ["primary", "alternative"]
+        rows["alternative"] = (409, _error(409))
+        rows[route] = ((400, _error("unsupported_parameter", param="stream", message="Unsupported parameter: stream"))
+                       if status == 400 else (503, _error(503), {"Retry-After": "120"} if route == "primary" else {}))
+        return False
+
+    monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", pause)
+    sent, _, _, usage = scenario(rows, fallback=FALLBACK, stream=True, on_post=on_post)
+    assert sent[2].streamed and sent[2].status == status
+    assert asked == ["primary", "alternative", route, "alternative" if route == "primary" else "primary"]
+    assert usage["reason_code"] == "provider_unavailable"
+
+
+@pytest.mark.parametrize("primary", [
+    (200, _error("unsupported_parameter", param="other")), (400, _error(400, message="request body too large")),
+], ids=["symbolic-parameter", "request-too-large"])
+def test_network_recovery_respects_final_refusal(scenario, monkeypatch, primary):
+    rows = {"primary": primary}
+    monkeypatch.setattr(loop_transport, "upstream_transport_reachable", lambda *_a, **_k: pytest.fail("final refusal"))
+    monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda *_a: False)
+    asked = []
+
+    def on_post(request, post):
+        asked.append(post.model)
+        if len(asked) == 2:
+            raise httpx.ConnectError("Synthetic refused connection", request=request)
+
+    _, _, text, usage = scenario(rows, fallback=FALLBACK, on_post=on_post)
+    if primary[0] == 400:
+        assert usage["llm_call_refs"][0]["failure_code"] == "request_too_large"
+    assert asked == ["primary", "alternative", "alternative"] and text == ANSWER
+
+
 @pytest.mark.parametrize("deferred", [False, True], ids=["live-card", "deferred-card"])
 @pytest.mark.parametrize("target,due", [(PRIMARY, 124), ("openai-compatible@named::primary", 4)],
                          ids=["back-to-primary-waits", "another-connection-goes-at-once"])

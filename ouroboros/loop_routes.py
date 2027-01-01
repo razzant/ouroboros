@@ -19,7 +19,8 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from ouroboros.llm import LLMClient, normalize_reasoning_effort
 from ouroboros.tools.registry import ToolRegistry
-from ouroboros.transport_custody import engine_hold
+from ouroboros.transport_custody import engine_hold, last_call_id
+from ouroboros.unsent_fallback_wait import ANSWERED_CARD_KEY, route_answered
 
 log = logging.getLogger(__name__)
 
@@ -195,11 +196,9 @@ def route_declined(usage: dict, model: str, use_local: bool = False, role: str =
 
 
 def _declined(usage: dict, model: str, use_local: bool, role: str, waiter: Any, round_idx) -> dict:
-    """The round's typed denial row that a send prepared for ``model`` would ask again, else ``{}``. A round that met no
-    typed denial answers before any binding or account is resolved, as the base release did."""
-    if not round_scan(usage, round_idx)[0]:
-        return {}
-    return live_declines(usage, round_idx).get(_binding(model, use_local, role, waiter), {})
+    """Resolve the account only when a content refusal still holds in this round."""
+    denials = live_declines(usage, round_idx)
+    return denials.get(_binding(model, use_local, role, waiter), {}) if denials else {}
 
 
 def denial_terminal(tool_ctx: Any) -> bool:
@@ -250,6 +249,8 @@ def walk_route_hold(binding: tuple, recovery: Any) -> tuple[str, str] | None:
     from ouroboros.failure_classification import format_wait_duration
     from ouroboros.route_health import refused_key_in_round
 
+    if route_answered(recovery.usage, recovery.round_idx, binding):
+        return "answered", ""
     if binding[2] is None:  # the send's own check refuses that pin
         return "account", "its pinned account does not fit this route"
     left, refused = recovery.holds(binding)
@@ -310,11 +311,8 @@ def _fallback_route_follows(ctx: Any, *, refused: bool = False, role: Optional[s
 
 
 def held_refusal(usage: dict, held: list, waiter: Any, round_idx) -> tuple:
-    """Of the walk's kept resource refusals ``[(refusal, its call or None, its refused binding or None), ...]`` in walk
-    order: the first whose model has not declined this round and whose route Settings did not replace since (a round that met
-    no typed denial keeps every refusal, as the base release did), the first such
-    the owner may wait on, and that one's call. A refusal of a model that declined on another account is no wait (no
-    rotation); another model's eligible wait is kept; a refusal of a replaced route is forgotten."""
+    """Return the first retained refusal, the first waitable one and its call. A denial excludes all accounts
+    of that model and triggers a check for replaced slots. Each entry carries the refusal, call and optional binding."""
     from ouroboros.model_wait import deferred_owner_wait_allowed
 
     met, declined = declined_in_round(usage, round_idx), live_declines(usage, round_idx)
@@ -336,7 +334,9 @@ def slot_replaced(pair, waiter: Any) -> bool:
 def ask_kept(deferred, held: list, waiter: Any, usage: dict, round_idx):
     """``ask_owner`` for a kept refusal, checking its slot before and after unless a verified retry stands."""
     from ouroboros.lead_fact import ask_kept_wait
-    return ask_kept_wait(deferred, held, waiter, slot_replaced)
+    answer = ask_kept_wait(deferred, held, waiter, slot_replaced)
+    usage[ANSWERED_CARD_KEY] = last_call_id(usage, round_idx)  # what the walk met before this answer is history
+    return answer
 
 
 def declined_in_round(usage: dict, round_idx) -> bool:

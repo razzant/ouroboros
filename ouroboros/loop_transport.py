@@ -42,15 +42,15 @@ from ouroboros.config import (
     NETWORK_WAIT_NOTE_INTERVAL_SEC,
     get_finalization_grace_sec,
 )
-from ouroboros.deadline_utils import dispatch_window_remaining_sec, parse_deadline_ts
+from ouroboros.deadline_utils import dispatch_window_remaining_sec, parse_deadline_ts  # noqa: F401 -- ``observe_upstream`` reads the first here
 from ouroboros.loop_llm_call import HOST_DISPATCH_WITHHELD, RESTORED_UNKNOWN_ROUND_KEY, _TRANSIENT_BACKOFF_CAP_SEC
 from ouroboros.llm_claudexor import (
     CODEX_CONTENT_POLICY_DENIED, CODEX_CONTENT_POLICY_WORDS, DIAGNOSTIC_VENDOR_TYPES, codex_content_policy_denial, daemon_not_delivered,
 )
 from ouroboros.llm_stream import STREAM_403_WORDS, ProviderStreamError
 from ouroboros.primary_route_observation import recorded_stream_403
-from ouroboros import claudexor_model_source, loop_routes, model_wait  # its round's route rules: ``refusal_intro``
-from ouroboros.llm_probe import upstream_transport_reachable
+from ouroboros import claudexor_model_source, loop_routes, model_wait, unsent_fallback_wait  # its round's route rules: ``refusal_intro``
+from ouroboros.llm_probe import upstream_transport_reachable  # noqa: F401 -- ``unsent_fallback_wait.observe_upstream`` reads it here
 from ouroboros.model_concurrency import capacity_refusal
 from ouroboros.physical_attempt_context import LinkedRowsWithheld
 from ouroboros.reply_wait import CONNECTION, ENGINE, Waits, model_request_facts, outage_facts, say
@@ -106,6 +106,9 @@ class TransportWaitEpisode:
     noted_losses: int = 0  # the lost answers a note already told; a missed probe adds none
     published_loss: str = ""  # only a confirmed ledger entry, checked again after restoration
     inline: bool = False  # only the rest of an inline Retry-After a letter cut: the ordinary round follows it
+    model_retry: str = ""  # ``unsent_fallback_wait``: the acting model's one more request, "" until owed, then due or spent
+    model_retry_attempt: str = ""  # only this attempt's non-delivery can return a spent grant
+    fallback_note: str = ""  # that wait's own words, for a chat told of it only once it lasts
     vendor_binding: tuple = ()
     ended_detail: str = ""  # closed: its one durable ``ended`` row names this
     saved: Dict[str, Any] = field(default_factory=dict, repr=False)  # its copy beside the round's usage, for an exact Pause
@@ -249,36 +252,11 @@ def continue_unknown_transport(episode: TransportWaitEpisode, *, llm: Any, tools
                                messages: list, accumulated_usage: dict, drive_logs: Any,
                                task_id: str, model: str, emit_progress: Callable, use_local: Optional[bool] = None) -> bool:
     """Grant one NEW attempt only after upstream recovery, retaining old custody."""
-    from ouroboros.failure_classification import attempt_retry_binding, same_retry_binding
-    from ouroboros.llm import LLMClient
-    from ouroboros.llm_route_options import continuation_probe_binding
     previous = dict(accumulated_usage.get("_pending_transport_outcome") or episode.outcome_custody)
-    ctx, waiter, remaining = tools._ctx, model_wait.current_model_wait(), None
-    if use_local is None: use_local = bool(getattr(ctx, "active_use_local", False))
-
-    def refused() -> bool:  # before and after the free probe; paid sends have their own wire admission
-        nonlocal remaining
-        remaining = dispatch_window_remaining_sec(deadline_ts=task_deadline_epoch(tools), reserve_sec=get_finalization_grace_sec())
-        return bool(remaining == 0.0 or transport_repeat_stop_requested(ctx)
-                    or (waiter is not None and waiter.control_reason()))
-
-    if (previous.get("retain_partial_reply") or refused()
-            or not (live := continuation_probe_binding(ctx, model, use_local, llm))):  # moved or foreign pin
-        return False
-    # Metadata carries no cognitive in-flight lease and may stand in front of the configured routes:
-    # the ordinary connection allowance on every route, never the LLM read window.
-    timeout = min(float(LLMClient._no_proxy_timeout().connect), float("inf") if remaining is None else remaining)
-    role, account = task_model_role({"model_role": getattr(ctx, "model_role", ""), "task_metadata": getattr(ctx, "task_metadata", {})}, context_fit_plan=getattr(ctx, "context_fit_plan", None)), live[2]
-    expected = previous.get("route") or {}
-    matches = (previous.get("model", model) == model and previous.get("model_role", role) in ("", role)
-               and (same_retry_binding(attempt_retry_binding(previous), live) if "requested_profile" in previous
-                    else not (account and expected.get("credentialProfileId") not in (None, account))))
-    observed = upstream_transport_reachable(llm, model, use_local=use_local, timeout=timeout, model_role=role,
-        account_override=account, observed_after=episode.started_at, expected_route=expected if matches else None)
-    if not observed:  # the row that says why this round went on to its configured routes or kept waiting
-        emit_network_wait_event(drive_logs, task_id=task_id, phase="continued", elapsed_sec=episode.waited_sec,
-                                redials=episode.redials, model=model, detail="upstream_not_observed")
-    if not observed or refused() or live != continuation_probe_binding(ctx, model, use_local, llm):
+    if use_local is None: use_local = bool(getattr(tools._ctx, "active_use_local", False))
+    observed, live = ({}, ()) if previous.get("retain_partial_reply") else unsent_fallback_wait.observe_upstream(
+        episode, llm=llm, tools=tools, drive_logs=drive_logs, task_id=task_id, model=model, use_local=use_local, previous=previous)
+    if not observed:
         return False
     # The latest loss may be a configured route's, not the one that opened this episode.
     append_unknown_recovery_input(messages, accumulated_usage, previous, connectivity=observed,
@@ -435,7 +413,14 @@ def reconcile_transport_wait(
         return episode  # may be a dispatch refusal immediately after an observed probe
     pending = usage.get("_pending_transport_outcome") or {}
     unknown = error_kind == "provider_outcome_unknown"
-    if unknown and not new_generation_after_unknown(ctx):
+    # A settled charge can contradict a tier refusal even when no answer counts as lost.
+    if unknown or pending:
+        usage.pop(unsent_fallback_wait.MODEL_FAILURE_KEY, None)
+    elif ours := unsent_fallback_wait.reconcile(
+            episode, ctx, usage, model=model, round_idx=round_idx, error_kind=error_kind, walk_start=walk_start,
+            before_walk=before_walk, drive_logs=drive_logs, task_id=task_id, emit_progress=emit_progress):
+        return ours
+    if (unknown or pending) and not new_generation_after_unknown(ctx):
         if episode is not None and episode.wait_cause != error_kind and not episode.continuation_granted:
             end_episode_budget(episode, drive_logs, task_id, model, detail="error_kind_changed:provider_outcome_unknown")
         return None  # a still-readable accepted operation is only rejoined
@@ -723,7 +708,7 @@ def transport_wait_step(
 
     # A refused dispatch means the owner window is spent (its ``llm_not_dispatched`` row stays); a Pause during the final
     # walk may have parked a timer, never another grant.
-    if closed := ("deadline_refused_dispatch" if error_kind == "deadline_exhausted" else
+    if closed := episode.ended_detail or ("deadline_refused_dispatch" if error_kind == "deadline_exhausted" else
                   "deadline_after_final_redial" if episode.final_redial_done else
                   "deadline_exhausted" if remaining is not None and remaining <= 0 else
                   WORK_FINISHED if lost and answer_has_no_taker(ctx) else ""):
@@ -764,7 +749,9 @@ def transport_wait_step(
                     "retries; the latest request was not sent" if unsent else "redials")
                     + ("; the work keeps its model" if episode.engine_unanswered or episode.consent_unconfirmed else "")
                     + "; will resume automatically."), f"Next try in {format_wait_duration(sec)}."
-            if first:
+            if told and episode.wait_cause == unsent_fallback_wait.CAUSE and not unsent:
+                note = episode.fallback_note
+            elif first:
                 note += f" {CONFIRM_SEND_WORDS}." if episode.consent_unconfirmed else f" {more}"
             say(emit_progress, note, told)
         emit_network_wait_event(drive_logs, task_id=task_id, phase="waiting", elapsed_sec=now_el,

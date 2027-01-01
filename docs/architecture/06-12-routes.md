@@ -87,17 +87,17 @@ Code: `usage_accounting.py`, `transport_custody.py`, `loop_transport.py`, `deleg
 
 ### Who may send a request again
 
-Several places may start another attempt, each with its own bound. Nobody may add a repeat on top of a running one.
+Nobody repeats on top of a running attempt.
 
 | Who repeats | Where | How often and what |
 |---|---|---|
-| Client libraries | `net_transport.py`, `llm_routing.py`, `llm_anthropic.py`, `llm_gigachat.py` | Never (`max_retries` 0), so that no billed request is repeated unseen; a redirect or GigaChat's renewed token may send twice inside one attempt. |
+| Client libraries | `net_transport.py`, `llm_routing.py`, `llm_anthropic.py`, `llm_gigachat.py` | No hidden paid retries (`max_retries` 0). Redirects or GigaChat token renewal can resend within one attempt. |
 | Repair of the shape | `request_wire_recovery.py` | The corrected request, at most `_MAX_COMPOSED_ACTIONS` times a call. |
-| Repairs on the same model | `llm_fallback.py`, `llm_anthropic.py`, `llm_claudexor.py`, `llm_ollama.py` | Once for each kind, before any output: without the refused part, as Standard, shorter, or at other endpoints of the same model. Through Claude Code also once in a round the same request, when a whole reply was written and then lost on the way; outside my loop once in a call its first request, built again if the engine was replaced before the upload. |
+| Same-model repairs | `llm_fallback.py`, `llm_anthropic.py`, `llm_claudexor.py`, `llm_ollama.py` | Once each before output: omit the refused part, use Standard, shorten or try another endpoint. Claude Code may also repeat once per round after losing a complete reply in transit. Outside my loop, rebuild the first request once per call if the engine changed before upload. |
 | My human's turn needs the local engine | `model_concurrency.py`, `llm_attempt.py` | A background request gives way and is sent again behind that turn; never one that may be sent only once. |
 | Burst on the same model | `loop_llm_call.py` | `OUROBOROS_TRANSIENT_RETRY_MAX` attempts as a rule, at least three in my loop, after a temporary error or an empty reply. |
 | Walk over configured routes | `loop_model_call.py` | Each other model and account once a walk, `OUROBOROS_FALLBACK_ATTEMPTS_PER_MODEL` attempts each, one or two. |
-| Waiting and asking again | `loop_transport.py` | Until the deadline, the budget, the task's lifetime or Stop. |
+| Waiting and asking again | `loop_transport.py`, `unsent_fallback_wait.py` | Until the deadline, the budget, the task's lifetime or Stop. |
 | Another model answered | `llm_substitution.py` | Discard the reply if Claudexor reports a mismatch. Retry up to `OUROBOROS_SERVED_MODEL_REDOS` times per model per round, elsewhere per call including waits. Never retry a pin. |
 | The account cannot do it | `llm_substitution.py` | Once on another account with an engine grant before generation. Never retry a pin. |
 | An account's quota is spent | `llm_substitution.py` | Once per account refusing before generation, at most eight. Never retry a pin. |
@@ -105,7 +105,9 @@ Several places may start another attempt, each with its own bound. Nobody may ad
 
 See also size (§6.6), images and originals (`vision_routing.py`, §6.14, drop unconfirmed originals first unless the engine named an image), access waits (`model_wait.py`, §6.8), Safety (`safety.py`, §6.1), web search (`tools/search.py`) and final answers (`loop_forced_finalization.py`, §6.1).
 
-**Waiting for a model.** When all routes fail, wait for an unsent remote request or a lost reply. Also wait for a long `Retry-After` or a temporary refusal on a primary set to wait, except for pinned helpers and outside chats. Quota and sign-in wait separately (§6.8). Else expect `provider_unavailable`. Pauses rise from 4 to 60 seconds, up to 30 minutes after repeated losses because retries can cost money. Attempts are uncapped (§6.8 for helpers without readers). Mail, questions or Hurry can end a pause. Only a model or account change lifts `Retry-After` early. Ending a wait buys no summary.
+**Waiting for a model.** If all routes fail, wait for remote non-delivery, a lost reply, a long `Retry-After` or temporary refusal under `primary="wait"`. The last two exclude pinned helpers and outside chats. After a model error, retry only fallbacks the network blocked. Unless final, the error allows one more send to that model once a free probe reaches it or a fallback gets through. Otherwise expect `provider_unavailable` (§6.8 for access and helpers without readers).
+
+Pauses grow from 4 to 60 seconds, up to 30 minutes after repeated losses since retries may cost money. No attempt cap. Mail, questions or Hurry can end a pause. Only model or account changes lift `Retry-After` early. No summary on exit.
 
 **No walk starts** for a single-route helper. With `primary="wait"`, none follows a temporary or content refusal, loss or spent access. A reachable primary goes first after the first loss. A full local queue or a silent or busy local engine before create keeps its route. Other failed starts and remote expiry follow ordinary rules. Skip OpenRouter if its recipient preferences are unreadable. Safety chooses separately (§6.1).
 

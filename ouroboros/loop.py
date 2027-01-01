@@ -33,7 +33,7 @@ from ouroboros._usage_wait import receiver_abandonable
 from ouroboros.held_note_relay import revalidate_restored
 from ouroboros.reply_source import append_opening_reply
 from ouroboros.chat_chain import written_out
-from ouroboros import loop_output_exhaustion as output_recovery, working_checkpoint
+from ouroboros import loop_output_exhaustion as output_recovery, unsent_fallback_wait, working_checkpoint
 from ouroboros.context import build_user_content  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
 from ouroboros.context_compaction import compact_tool_history_llm, context_reclaim_transcript_sha256  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
 from ouroboros.deadline_utils import parse_deadline_ts, utc_now  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
@@ -429,7 +429,8 @@ def _provider_unavailable_result(
     lost = restore_round_loss(ctx.accumulated_usage, ctx.round_idx,
                               own_end=not (wait_cause or control_reason or kind == HOST_DISPATCH_WITHHELD))
     unknown_outcome = round_provider_outcome_unknown(ctx.accumulated_usage)
-    is_transport_wait = wait_cause == "transport_unavailable" or wait_cause in PRIMARY_REFUSAL_KINDS
+    fallback_wait = wait_cause == unsent_fallback_wait.CAUSE  # its end buys no summary; its words are the model's own error
+    is_transport_wait = fallback_wait or wait_cause == "transport_unavailable" or wait_cause in PRIMARY_REFUSAL_KINDS
     # A spent timeout repeat ran no size recovery: the no-call rail below owns its terminal.
     is_context_overflow = (kind == "context_overflow" and not (record or is_transport_wait)
                            and not ctx.accumulated_usage.get("resource_refusal") and TIMEOUT_REPEAT_KEY not in ctx.accumulated_usage)
@@ -446,7 +447,8 @@ def _provider_unavailable_result(
 
     def host_text(usage=ctx.accumulated_usage):  # the host's own words for this ending
         return _provider_terminal_fallback_text(
-            usage, round_idx=ctx.round_idx, is_context_overflow=show_overflow, is_transport_wait=is_transport_wait,
+            usage, round_idx=ctx.round_idx, is_context_overflow=show_overflow,
+            is_transport_wait=is_transport_wait and (not fallback_wait or engine_unanswered(usage)),
             waited_sec=waited_sec, is_deadline_exhausted=is_deadline_exhausted, control_reason=control_reason,
             wait_cause=wait_cause)
 
@@ -980,6 +982,7 @@ def _transport_wait_after_yield(episode: Any, error: Any, ctx: _RoundLimitContex
     from ouroboros.loop_routes import declined_in_round
 
     usage = ctx.accumulated_usage
+    unsent_fallback_wait.interrupted(episode, error)
     moved = episode is not None and episode is getattr(error, "released_continuation_episode", None)
     declined = declined_in_round(usage, ctx.round_idx)
     denied = episode is not None and declined
@@ -1046,7 +1049,8 @@ def _skip_acting_round_call(transport_wait: Any, limit_ctx: _RoundLimitContext, 
                             active_model: str, active_use_local: bool, passive_move: bool) -> bool:
     """Skip the acting call on a held refusal or uncontinued unknown transport, clearing stale deferral residue."""
     ctx, usage = tools._ctx, limit_ctx.accumulated_usage
-    held = held_acting_refusal(transport_wait, ctx, usage, active_model, limit_ctx.round_idx, passive_move=passive_move)
+    held = (unsent_fallback_wait.held_model(transport_wait, limit_ctx, tools, active_model, active_use_local)
+            or held_acting_refusal(transport_wait, ctx, usage, active_model, limit_ctx.round_idx, passive_move=passive_move))
     if not held and (passive_move or transport_wait is not None):
         from ouroboros.loop_routes import _overruled, model_identity
         from ouroboros.route_health import refused_key_in_round
@@ -1105,7 +1109,6 @@ def run_llm_loop(
     ctx._accumulated_usage = ctx.model_turn_state.usage = accumulated_usage
     ctx._reasoning_retirement_progress = emit_progress
     invalidate_task_cache_splits(task_id or getattr(ctx, "task_id", ""))  # rebuilt attempt = new prefix
-    max_retries = 3
     saved = load_owner_wait(ctx)
     saved_pause = wait_for_store(ctx, lambda: load_budget_pause(ctx)) if not saved else {}
     saved_working = _load_working_recovery(ctx, messages) if not (saved or saved_pause) else {}
@@ -1136,7 +1139,7 @@ def run_llm_loop(
 
     def round_limits(index):
         return _finalize_limit_ctx(_RoundLimitContext(
-            messages, llm, active_model, active_effort, max_retries, drive_logs, task_id, index, event_queue,
+            messages, llm, active_model, active_effort, 3, drive_logs, task_id, index, event_queue,  # max_retries for every route
             accumulated_usage, task_type, active_use_local, MAX_ROUNDS, drive_root=drive_root, emit_progress=emit_progress,
             incoming_messages=incoming_messages, owner_msg_seen=_owner_msg_seen, tool_schemas=tool_schemas), tools, llm_trace)
 
@@ -1260,12 +1263,13 @@ def run_llm_loop(
                     model_call = _RoundModelCallContext(
                         llm=llm, messages=messages, tools=tools, context_fit_plan=context_fit_plan,
                         active_model=active_model, tool_schemas=tool_schemas,
-                        active_effort=active_effort, max_retries=max_retries,
+                        active_effort=active_effort, max_retries=limit_ctx.max_retries,
                         drive_logs=drive_logs, task_id=task_id, round_idx=round_idx,
                         event_queue=event_queue, accumulated_usage=accumulated_usage, task_type=task_type,
                         active_use_local=active_use_local, active_context_mode=active_context_mode,
                         drive_root=drive_root, emit_progress=emit_progress)
                     model_call.transport_continuation = stamp_transport_wait_redial_flags(accumulated_usage, transport_wait, PRIMARY_REFUSAL_KINDS)
+                    unsent_fallback_wait.claim_model_retry(transport_wait, model_call)
                     with round_window(ctx), receiver_abandonable(), working_checkpoint.model_call_scope(limit_ctx):
                         msg, cost, active_context_mode = _call_round_model(model_call)
                     active_model, active_use_local = model_call.active_model, model_call.active_use_local

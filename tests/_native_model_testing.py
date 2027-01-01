@@ -650,3 +650,19 @@ def _refusal_rows():
               "round_id": "e:round:5", "round": 5, "llm_call_id": "a-1", "ts": "2026-12-16T10:00:01+00:00"}
     return denial, {"model": MODEL, "use_local": False, "failure_code": "bad_request", "round_id": "e:round:5", "round": 5,
                      "llm_call_id": "b-1", "ts": "2026-12-16T10:00:02+00:00"}
+
+
+def _parked(monkeypatch):
+    """Every pause of the wait meets an exact Pause: the wait and the round's usage come back from their saved JSON."""
+    step = loop._transport_wait_step
+
+    def parked(episode, *, tools, **options):
+        going, usage = step(episode, tools=tools, **options), tools._ctx._accumulated_usage
+        if going:
+            saved, facts = json.loads(json.dumps([episode.carried(time.monotonic(), time.time()), usage], default=str))
+            vars(episode).update(vars(loop_transport.TransportWaitEpisode.resumed(saved, time.monotonic(), time.time())))
+            usage.clear()
+            usage.update(facts)
+        return going
+
+    monkeypatch.setattr(loop, "_transport_wait_step", parked)
