@@ -208,6 +208,13 @@ def main(root, repo, command, evidence_parent=None, keep=False, timeout=None, ow
         # The command's own runs record inside this run: an explicit parent, never a host default.
         env = {**{key: value for key, value in os.environ.items() if key != EVIDENCE_DEFAULT_ENV},
                EVIDENCE_ENV: str(evidence)}
+        # The child's pytest write guard (``assert_test_data_path``) reads ``OUROBOROS_TEST_LIVE_DATA_ROOT``
+        # to know the folder it must refuse (#6668 defect 5): this run's replaced environment points
+        # ``OUROBOROS_DATA_DIR`` and ``HOME`` at scratch and stage one's scrub dropped any inherited value,
+        # so the guard would protect a temporary folder instead of the operator's real data tree.
+        # ``owner_data_root`` is that real folder, which stage one read before the boundary replaced it.
+        if owner_data_root:
+            env["OUROBOROS_TEST_LIVE_DATA_ROOT"] = str(owner_data_root)
         from ouroboros.node_runtime import carry_pinned_node
 
         # The caller's pinned Node, one executable read by its record, when its environment carried none
