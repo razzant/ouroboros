@@ -58,7 +58,7 @@ from ouroboros.context_assembly_trace import note_image_projection
 from ouroboros.deadline_utils import owner_deadline_exhausted, transport_timeout_with_deadline
 from ouroboros.model_slots import local_lane_label
 from ouroboros.observability import new_call_id, persist_call
-from ouroboros.provider_models import image_input_from_modalities, provider_for_model, supports_vision
+from ouroboros.provider_models import catalog_row_model_id, image_input_from_modalities, provider_for_model, supports_vision
 from ouroboros.media_wire import TOOL_IMAGE_TYPE, is_inline_non_image, request_parts
 from ouroboros.utils import emit_cognitive_operation_event, utc_now_iso
 from ouroboros.vision_image_limits import prepare_caption_image, prepare_route_images, refusal_identity, sent_caption_identity
@@ -242,7 +242,7 @@ def record_catalog_image_input(provider: str, base_url: str, rows: Any, *, sourc
         statements: Dict[str, bool] = {}
         inputs: Dict[str, List[str] | Dict[str, bool]] = {}
         for row in rows if isinstance(rows, list) else []:
-            model = str(row.get("id") or row.get("name") or "") if isinstance(row, dict) else ""
+            model = catalog_row_model_id(row, allow_name=True)
             verdict = image_input_from_row(row)
             if model and verdict is not None:
                 statements[model] = verdict

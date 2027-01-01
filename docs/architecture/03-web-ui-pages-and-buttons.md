@@ -47,7 +47,7 @@ Pages
   widgets.js, widget_*.js, masonry.js — Widgets
 Settings and accounts (§3.2)
   settings_ui.js, settings_home.js, settings_rows.js, settings_controls.js, settings_policy.js — the pages, search and saving
-  settings_provider_cards.js, settings_catalog.js, settings_connections.js, *_preset.js, gateway_presets.js, connection_*.js — providers and keys
+  settings_provider_cards.js, settings_catalog.js, settings_connections.js, *_preset.js, connection_*.js — providers and keys
   settings_secrets.js, settings_github_origin.js, settings_autostart.js — secrets, GitHub copy, autostart
   settings_local_model.js, local_model_status.js, settings_win_hosting.js, settings_win_hosting_passkeys.js — local model, Windows as a host
   settings_models.js, model_roles.js, model_role_values.js, model_chooser.js, model_routing.js, settings_model_rules.js, web_search_choice.js — models, roles, rules, web search

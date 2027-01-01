@@ -320,7 +320,7 @@ def read_metadata_window(model: str, base_url: str, api_key: str, *, provider: s
         redirect = {} if follow_redirects is None else {"follow_redirects": follow_redirects}
         resp = model_read_get(compatible_models_url(provider, base_url), headers=headers, timeout=5.0, **redirect)
         resp.raise_for_status()
-        from ouroboros.provider_models import model_catalog_rows
+        from ouroboros.provider_models import catalog_row_model_id, model_catalog_rows
         items = model_catalog_rows(resp.json(), server_metadata=True)
         if provider == "openai-compatible":  # MiniMax /models carries no modality field
             from ouroboros.vision_routing import record_catalog_image_input
@@ -330,7 +330,7 @@ def read_metadata_window(model: str, base_url: str, api_key: str, *, provider: s
         # The saved model is normally route-prefixed (e.g. ``openai-compatible::llama-3``)
         # while /models lists the BARE id — match either spelling.
         wanted = wanted_ids(model)
-        matched = [item for item in items if (item.get("id") or item.get("name")) in wanted]
+        matched = [item for item in items if catalog_row_model_id(item, allow_name=True) in wanted]
         from ouroboros.response_limits import positive_limit, record_metadata_limit
 
         go_route = is_go_chat_route(provider, base_url)

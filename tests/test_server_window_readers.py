@@ -152,9 +152,21 @@ def test_failed_catalog_preserves_the_servers_image_and_output_evidence(monkeypa
     assert next(iter(saved["response_limits"].values()))["max_output_tokens"] == 4096
 
     for payload in ({"error": {"message": "refused"}}, {"error": "refused", "data": [row]},
-                    {}, {"data": None}, {"data": [{"name": " "}]}):
+                    {"error": 0, "data": [row]}, {"error": {}, "data": [row]},
+                    {}, {"data": None}, {"data": [{"name": " "}]}, {"data": [{"id": 42, "name": "m"}]}):
         assert read(payload) == (0, "")
         assert path.read_bytes() == before
+
+    # Non-error flags, padded IDs and blank IDs with a valid name all match cleanly and update evidence.
+    for payload in (
+        {"error": False, "data": [{"id": " m ", "context_length": 96000, "max_output_tokens": 8192, "supports_vision": False}]},
+        {"error": "", "data": [{"id": "  ", "name": " m ", "context_length": 128000, "max_output_tokens": 16384, "supports_vision": True}]},
+    ):
+        expected_window = payload["data"][0]["context_length"]
+        expected_vision = payload["data"][0]["supports_vision"]
+        assert read(payload) == (expected_window, sw.SOURCE_PROVIDER_METADATA)
+        updated = json.loads(path.read_bytes())
+        assert next(iter(updated["image_input"].values()))["models"] == {"m": expected_vision}
 
     # A successful empty listing, unlike a failed read, withdraws the old statements.
     assert read({"data": [], "error": None}) == (0, "")

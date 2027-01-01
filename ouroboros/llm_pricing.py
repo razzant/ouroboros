@@ -18,7 +18,7 @@ from decimal import Decimal, DecimalException
 from math import isfinite
 from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, Tuple
 
-from ouroboros.provider_models import normalize_model_identity
+from ouroboros.provider_models import catalog_response_data, model_catalog_rows, normalize_model_identity
 from ouroboros.config import runtime_setting
 from ouroboros.net_transport import requests_verify_kwargs
 
@@ -378,8 +378,7 @@ def fetch_openrouter_pricing(*, timeout_sec: float = 5.0) -> Dict[str, Tuple[Opt
         resp = requests.get(url, timeout=max(0.1, min(5.0, float(timeout_sec))), **requests_verify_kwargs())
         resp.raise_for_status()
 
-        data = resp.json()
-        models = data.get("data", [])
+        models = model_catalog_rows(resp.json())
 
         pricing_dict = openrouter_pricing_rows(models)
         log.info(f"Fetched pricing for {len(pricing_dict)} models from OpenRouter")
@@ -482,7 +481,9 @@ def fetch_openrouter_endpoint_pricing(model: str, *, timeout_sec: float = 5.0) -
     try:
         response = requests.get(url, timeout=max(0.1, min(5.0, float(timeout_sec))), **requests_verify_kwargs())
         response.raise_for_status()
-        payload = response.json().get("data") or {}
+        payload = catalog_response_data(response.json())
+        if not isinstance(payload, dict):
+            return {}
         endpoints = payload.get("endpoints")
         if payload.get("id") != model or not isinstance(endpoints, list):
             return {}
@@ -689,15 +690,13 @@ def fetch_cloudru_pricing(*, timeout_sec: float = 5.0, catalog: Optional[Cloudru
         if resp.status_code != 200:
             return {}  # a catalogue at a different recipient cannot qualify this connection
         body = resp.json()
+        models = model_catalog_rows(body)
     except (ImportError, OSError, ValueError, TypeError) as error:
         log.warning("Cloud.ru pricing catalog unavailable (%s)", type(error).__name__)
         return {}
-    models = body.get("data") if isinstance(body, dict) else None
     rows, seen = {}, set()
-    for model in models if isinstance(models, list) else ():
-        if not isinstance(model, dict) or not isinstance(model.get("id"), str) or not model["id"].strip():
-            continue
-        name = f"cloudru/{model['id'].strip()}"
+    for model in models:
+        name = f"cloudru/{model['id']}"
         meta = model.get("metadata")
         if name in seen:  # duplicate rows cannot certify absence of spend
             rows.pop(name, None)

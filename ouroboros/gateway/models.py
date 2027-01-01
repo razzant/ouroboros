@@ -1201,7 +1201,7 @@ def _run_provider_test_with_settings(provider_id: str, settings: dict, connectio
         public["error"] = str(result.get("error") or "Model request failed")
     if result.get("caution"):  # the request went to a server that named no program: said whatever the outcome
         public["caution"] = str(result["caution"])
-    if result.get("model"):  # the model ID a profiled Test named (llm_probe._tested_model)
+    if result.get("model"):  # the model ID a Kimi or Hopscotch Test named (llm_probe._tested_model)
         public["model"] = str(result["model"])
     withheld = get_args(get_args(get_type_hints(ProviderTestResponse, include_extras=True)["code"])[0])
     if not public["ok"] and result.get("code") in withheld:  # what kept a compatible send back

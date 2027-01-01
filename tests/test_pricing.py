@@ -1024,6 +1024,54 @@ def test_cloudru_catalog_uses_exact_model_and_explicit_fx(monkeypatch):
     assert rows["cloudru/vendor/new-model"] == (1.0, None, None, 5.0)
 
 
+@pytest.mark.parametrize("payload", [
+    {"error": "secret-leak", "data": [{"id": "vendor/m", "pricing": {"prompt": "0.000001", "completion": "0.000002"}}]},
+    {"error": {"message": "secret-leak"}, "data": {"id": "vendor/m", "endpoints": []}},
+    {"error": 0, "data": [{"id": "vendor/m"}]},
+    {"data": None},
+    {"data": [{"id": "  "}]},
+])
+def test_tariff_readers_reject_error_and_malformed_catalogs_without_echo(monkeypatch, caplog, payload):
+    from ouroboros.llm_pricing import fetch_openrouter_endpoint_pricing
+
+    monkeypatch.setenv("CLOUDRU_FOUNDATION_MODELS_API_KEY", "secret")
+    monkeypatch.setenv("OUROBOROS_RUB_USD_RATE", "100")
+    response = MagicMock()
+    response.status_code = 200
+    response.raise_for_status.return_value = None
+    response.json.return_value = payload
+    with patch("requests.get", return_value=response):
+        assert fetch_openrouter_pricing(timeout_sec=5.0) == {}
+        assert fetch_openrouter_endpoint_pricing("vendor/m", timeout_sec=5.0) == {}
+        assert fetch_cloudru_pricing(timeout_sec=5.0) == {}
+    assert "secret-leak" not in caplog.text
+
+
+@pytest.mark.parametrize("error_value", [False, ""])
+def test_tariff_readers_accept_non_error_flags_and_padded_ids(monkeypatch, error_value):
+    from ouroboros.llm_pricing import fetch_openrouter_endpoint_pricing
+
+    monkeypatch.setenv("CLOUDRU_FOUNDATION_MODELS_API_KEY", "secret")
+    monkeypatch.setenv("OUROBOROS_RUB_USD_RATE", "100")
+    response = MagicMock()
+    response.status_code = 200
+    response.raise_for_status.return_value = None
+    with patch("requests.get", return_value=response):
+        response.json.return_value = {"error": error_value, "data": [
+            {"id": " vendor/m ", "pricing": {"prompt": "0.000002", "completion": "0.000006"}}]}
+        assert fetch_openrouter_pricing(timeout_sec=5.0)["vendor/m"] == (2.0, None, None, 6.0)
+
+        response.json.return_value = {"error": error_value, "data": {"id": "vendor/m", "endpoints": [{
+            "tag": "vendor/std", "model_id": "vendor/m", "service_tier": None,
+            "pricing": {"prompt": "0.000002", "completion": "0.000006"}}]}}
+        assert "vendor/std" in fetch_openrouter_endpoint_pricing("vendor/m", timeout_sec=5.0)
+
+        response.json.return_value = {"error": error_value, "data": [{"id": " vendor/m ", "metadata": {
+            "is_billable": True, "prompt_tokens_cost": 100, "generated_tokens_cost": 500,
+            "cache_read_tokens_cost": None, "cache_write_tokens_cost": None}}]}
+        assert fetch_cloudru_pricing(timeout_sec=5.0)["cloudru/vendor/m"] == (1.0, None, None, 5.0)
+
+
 @pytest.mark.parametrize("provider", ["openai", "gigachat", "anthropic"])
 def test_routes_without_automatic_catalog_return_empty(provider):
     assert get_pricing(provider=provider) == {}

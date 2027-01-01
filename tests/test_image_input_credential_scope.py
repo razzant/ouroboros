@@ -116,7 +116,8 @@ def test_openrouter_catalog_failure_preserves_the_last_good_read(gateway, monkey
     from tests._shared import _PROVIDER_CATALOG_PRISTINE, _restore_provider_catalog
 
     row = {"id": "vendor/m", **SEES, "context_length": 80000, "supported_parameters": ["tools"],
-           "top_provider": {"max_completion_tokens": 4096}}
+           "top_provider": {"max_completion_tokens": 4096},
+           "pricing": {"prompt": "0.000001", "completion": "0.000003"}}
     answer = SimpleNamespace(status_code=200, json=lambda: {"data": [row]})
     monkeypatch.setattr(requests, "get", lambda *a, **k: answer)
     _restore_provider_catalog(LLMClient, _PROVIDER_CATALOG_PRISTINE)
@@ -127,6 +128,7 @@ def test_openrouter_catalog_failure_preserves_the_last_good_read(gateway, monkey
         assert catalog[0]["vendor/m"]["context_length"] == 80000
         assert gateway.recorded == [""]
         for payload in ({"error": "refused"}, {"error": "refused", "data": [{"id": "other/m"}]},
+                        {"error": 0, "data": [row]}, {"error": {}, "data": [row]},
                         {}, {"data": None}, {"data": [{"name": "no ID"}]},
                         {"data": [{"id": "other/m", "supported_parameters": ["temperature"]},
                                   {"id": "vendor/m", "supported_parameters": [{}]}]}):
@@ -138,8 +140,28 @@ def test_openrouter_catalog_failure_preserves_the_last_good_read(gateway, monkey
             assert recorded_openrouter_catalog() == catalog
             assert _store_text(gateway.root) == before
             assert gateway.recorded == [""]
+        # Next good read with false/empty error, padded id, and non-dict top_provider refreshes caches and evidence.
+        answer.json = lambda: {"error": False, "data": [{
+            "id": " vendor/m ", **BLIND, "context_length": 128000,
+            "supported_parameters": ["tools", "reasoning"], "top_provider": "invalid",
+            "pricing": {"prompt": "0.000002", "completion": "0.000006"},
+        }]}
+        LLMClient._read_openrouter_catalogue()
+        assert LLMClient._CAPABILITIES_FETCH_OK is True and LLMClient._CAPABILITIES_FAILED_AT == ""
+        assert LLMClient._CONTEXT_LENGTH_CACHE == {"vendor/m": 128000}
+        assert LLMClient._SUPPORTED_PARAMS_CACHE == {"vendor/m": {"tools", "reasoning"}}
+        assert recorded_openrouter_catalog()[0]["vendor/m"]["context_length"] == 128000
+        assert recorded_openrouter_catalog()[0]["vendor/m"]["pricing"]["prompt"] == "0.000002"
+        assert vision.route_image_input("openrouter::vendor/m").verdict is False
     finally:
         _restore_provider_catalog(LLMClient, _PROVIDER_CATALOG_PRISTINE)
+
+
+def test_direct_image_evidence_record_normalizes_padded_id_and_blank_id_name_fallback(gateway, monkeypatch):
+    configure(monkeypatch, {"OUROBOROS_CONNECTIONS": _rows({"name": "custom", "api_key": KEY_A, "base_url": ENDPOINT})})
+    vision.record_catalog_image_input("openai-compatible", ENDPOINT, [{"id": "  ", "name": " m ", **SEES}],
+                                      source="direct test", api_key=KEY_A)
+    assert vision.route_image_input("openai-compatible@custom::m").verdict is True
 
 
 def test_openrouter_catalog_stays_public_while_its_refusals_keep_their_key(gateway, monkeypatch):
