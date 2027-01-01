@@ -1062,7 +1062,7 @@ def test_a_write_git_never_started_records_no_time():
     from ouroboros.tools.shell_process import CommandStopped
 
     def git(args, **_options):
-        if args[0] != "read-tree":
+        if "read-tree" not in args:  # the write names the copy's own work tree before it (#6808)
             return subprocess.CompletedProcess(args, 0, b"", b"")
         stopped = CommandStopped(args, "", "", exit_observed=True)
         stopped.process_not_started = True

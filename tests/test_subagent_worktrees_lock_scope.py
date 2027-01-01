@@ -61,8 +61,10 @@ def test_the_record_is_written_before_the_pin_and_the_worktree_it_names(tmp_path
     real_git, real_put = wt._git, wt._put_record
 
     def spy_git(repo_dir, *args, **kw):
-        if args[:1] in (("update-ref",), ("reset",)) or args[:2] == ("worktree", "add"):
+        if args[:1] == ("update-ref",) or args[:2] == ("worktree", "add"):
             order.append(args[0] if args[0] != "worktree" else "worktree add")
+        elif "reset" in args:  # the copy's checkout names its own work tree before the reset (#6808)
+            order.append("reset")
         return real_git(repo_dir, *args, **kw)
 
     def spy_put(row, data_dir=None):

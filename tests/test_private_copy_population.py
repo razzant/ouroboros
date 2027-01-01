@@ -100,7 +100,7 @@ def test_a_source_edit_during_population_never_reaches_the_copy_and_refuses_noth
     real_git = trees._git
 
     def edit_at_checkout(repo_dir, *args, **kwargs):
-        if args[:1] == ("reset",):  # the baseline is pinned and recorded; the checkout has not begun
+        if "reset" in args:  # the baseline is pinned and recorded; the checkout has not begun
             (target / "dirty.cfg").write_bytes(edit)
         return real_git(repo_dir, *args, **kwargs)
 
