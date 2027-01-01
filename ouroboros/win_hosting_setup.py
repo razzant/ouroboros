@@ -1314,8 +1314,11 @@ def _prune_receipt(receipt: dict, result: dict) -> dict:
 
 def _run_undo(root: Any, op: dict, params: dict, elevated: bool) -> None:
     """The elevated part (when the receipt records one), then the account's own key lines; the receipt goes only
-    after both put everything back."""
+    after both put everything back. A complete recorded result that left something behind (a changed firewall rule,
+    defect 1 of #6659) still goes on to the account's own key lines the preview promised, and stays undo_incomplete."""
     rows: list[dict] = []
+    diffs: list[str] = []
+    left_over = ""  # what the elevated part could not put back: the outcome stays undo_incomplete and the record keeps that part
     if elevated:
         run = _elevate(root, op["id"], "undo", params, params["target_sid"])
         result = run["result"]
@@ -1325,7 +1328,8 @@ def _run_undo(root: Any, op: dict, params: dict, elevated: bool) -> None:
             return
         rows = _rows(result.get("actions"), [])
         found = result.get("differences")
-        _set(op, actions=rows, differences=sorted(map(str, found))[:32] if isinstance(found, dict) else [])
+        diffs = sorted(map(str, found))[:32] if isinstance(found, dict) else []
+        _set(op, actions=rows, differences=diffs)
         if run["unrecorded"]:  # Windows did run: its stage folder keeps the result for a later read (_reconcile)
             _set(op, state="failed", outcome="unknown", error=f"the result could not be recorded: {run['unrecorded']}"[:500])
             return
@@ -1333,28 +1337,36 @@ def _run_undo(root: Any, op: dict, params: dict, elevated: bool) -> None:
             errors = result.get("errors") if isinstance(result.get("errors"), dict) else {}
             reported = result.get("outcome")
             said = [str(text) for text in (result.get("error"), *errors.values()) if text]
-            _set(op, state="failed", outcome=reported if reported in ("error", "script_tampered") else "undo_incomplete",
-                 error="; ".join(said or ["the result does not report every recorded step put back"])[:500])
-            return
+            outcome = reported if reported in ("error", "script_tampered") else "undo_incomplete"
+            error = "; ".join(said or ["the result does not report every recorded step put back"])[:500]
+            _set(op, state="failed", outcome=outcome, error=error)
+            if outcome != "undo_incomplete":
+                return
+            left_over = error  # #6659 defect 1: the preview also promised the account's own key lines; take them back too
     account = win_hosting.read_account()
     with _keys_file_lock(account):
         if why := _settle_removal(root, params["target_sid"], account):
-            _set(op, actions=rows, state="failed", outcome="undo_incomplete", error=why[:500])
+            _set(op, actions=rows, state="failed", outcome="undo_incomplete",
+                 error="; ".join(part for part in (left_over, why) if part)[:500])
             return
         receipt = win_hosting.load_state(root)["receipt"]
         if receipt is None or _receipt_problem(receipt, params["target_sid"]):
             _set(op, state="failed", outcome="receipt_invalid", error="the setup record changed while Undo ran")
             return
         users = list(receipt["key_lines_added"]["user"])
-        try:  # the record goes first; a failure puts it back (_forget_then_remove)
-            left = _forget_then_remove(root, params["target_sid"], account, users, whole=True)
+        try:  # the record goes first; a failure puts it back (_forget_then_remove). What the elevated part left stays
+              # in the record (whole only when nothing is left over): just the account's own lines go.
+            left = _forget_then_remove(root, params["target_sid"], account, users, whole=not left_over)
         except HostingError as exc:
             left = exc.message
         if users:
             rows = [*rows, {"name": "user_key", "result": "failed" if left else "applied"}]
         if left:
-            _set(op, actions=rows, differences=["user_key_lines"] if users else [], state="failed",
-                 outcome="undo_incomplete", error=left[:500])
+            _set(op, actions=rows, differences=[*diffs, "user_key_lines"] if users else diffs, state="failed",
+                 outcome="undo_incomplete", error="; ".join(part for part in (left_over, left) if part)[:500])
+            return
+        if left_over:  # the key lines are back; the elevated part still could not put everything back
+            _set(op, actions=rows)
             return
     _set(op, actions=rows, state="done", outcome="undone")
 

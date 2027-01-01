@@ -1262,6 +1262,41 @@ def test_an_incomplete_undo_keeps_only_what_is_left_for_the_next_one(host, monke
     assert params["key_sha_admin"] == [] and params["service_before"] is None
 
 
+def test_an_incomplete_undo_still_takes_the_accounts_own_key_lines_back(host, monkeypatch):
+    """#6659 defect 1: the preview also promised the account's own key lines. An Undo whose recorded elevated result
+    found the firewall rule changed (undo_incomplete) goes on to the locked removal of the user's key: the outcome
+    stays undo_incomplete, the rule's record stays for the next Undo, and a removal that fails is listed as
+    user_key_lines beside the difference the elevated part reported."""
+    host.view = _view("key_authorized", admin=False, ownership="adoptable", own_install=False)
+    line = _line(KEYS[1])
+    sha = win_hosting.line_sha256(line)
+    keys = _seed_user_keys(host, f"{line}\r\n".encode("ascii"))
+    _with_receipt(host.root, key_lines_added={"admin": [], "user": [sha]}, admin_keys_existed=None)
+    result = {"version": 2, "kind": "undo", "complete": True, "outcome": "undo_incomplete", "error": "", "errors": {},
+              "actions": {"firewall": "skipped:rule_changed"},
+              "differences": {"rule_changed": {"expected": "the rule Setup left", "observed": {}}}}
+    monkeypatch.setattr(hosting_setup, "_launch_elevated", _launcher(host, result=result))
+    client = _client(host.root)
+    real_replace = hosting_setup._replace_user_keys
+    monkeypatch.setattr(hosting_setup, "_replace_user_keys", _disk_full)
+    _start(client, "undo")
+    operation = _operation(client)
+    assert operation["state"] == "failed" and operation["outcome"] == "undo_incomplete", operation
+    assert operation["differences"] == ["rule_changed", "user_key_lines"], operation
+    assert "disk full" in operation["error"], operation
+    assert keys.read_bytes() == f"{line}\r\n".encode("ascii")  # the removal failed: the line stays and the record names it
+    left = win_hosting.load_state(host.root)["receipt"]
+    assert left["key_lines_added"]["user"] == [sha] and left["rule_before"] == {"enabled": True, "profile": ["Any"]}
+    monkeypatch.setattr(hosting_setup, "_replace_user_keys", real_replace)
+    _start(client, "undo")
+    operation = _operation(client)
+    assert operation["outcome"] == "undo_incomplete" and operation["differences"] == ["rule_changed"], operation
+    assert {"name": "user_key", "result": "applied"} in operation["actions"], operation
+    assert keys.read_bytes() == b""  # the key line the preview promised is gone
+    left = win_hosting.load_state(host.root)["receipt"]
+    assert left["key_lines_added"]["user"] == [] and left["rule_before"] is not None  # the rule's record stays for the next Undo
+
+
 def test_an_undo_result_that_omits_a_step_keeps_that_step_in_the_receipt(host, monkeypatch):
     """RR2 A12 (fix 3): a part counts as put back only when the result reports its step applied or already and finds
     no difference; a partial result that names only the network keeps the key, the rule and the service records,
