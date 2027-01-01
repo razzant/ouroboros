@@ -964,12 +964,19 @@ def test_expired_model_index_survives_store_migration(env, path):
     '{"private":', "null", "[]", '"private"',
     "nesting", "integer",
 ])
-def test_upgrade_indexes_good_calls_and_reports_bad_json_without_losing_the_row(env, caplog, extra):
+def test_upgrade_indexes_good_calls_and_reports_bad_json_without_losing_the_row(env, caplog, extra, monkeypatch):
     if extra == "nesting":
-        depth = sys.getrecursionlimit() + 1
-        extra = '{"private":' + "[" * depth + "]" * depth + "}"
-        with pytest.raises(RecursionError):
-            json.loads(extra)
+        # JSON's native decoder can have a stack limit independent of Python's
+        # recursion limit. Exercise the error path at the decoder boundary.
+        extra = '{"private": []}'
+        real_loads = json.loads
+
+        def loads(raw, *args, **kwargs):
+            if raw == extra:
+                raise RecursionError("simulated JSON decoder recursion limit")
+            return real_loads(raw, *args, **kwargs)
+
+        monkeypatch.setattr(usage_store, "json", SimpleNamespace(**{**vars(json), "loads": loads}))
     elif extra == "integer":
         limit = getattr(sys, "get_int_max_str_digits", lambda: 0)()
         if not limit:
