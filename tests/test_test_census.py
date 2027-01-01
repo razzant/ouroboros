@@ -1,6 +1,8 @@
 """The test-retirement instruments: census rules, protected set, coverage digest."""
+import io
 import json
 import sqlite3
+import zipfile
 from contextlib import closing
 
 import pytest
@@ -241,6 +243,72 @@ def test_the_protected_set_takes_red_records_at_function_level(tmp_path):
                                     protect.keep_list_files(keep))
     assert set(files) == {floor, "tests/test_kept.py", "tests/test_carried.py"}
     assert files[floor].startswith("gate floor: ")
+
+
+def test_a_function_only_a_verdict_names_is_protected_beside_the_issues():
+    # A CI report's FLAKY verdict and the check after a merge's classify both name what no issue names.
+    ci = {"run": 31, "table": {"verdict": "flaky",
+                               "flaky": [{"label": "ci-evidence-full-test-ubuntu-latest-shard-1/parallel",
+                                          "nodeid": "tests/test_a.py::test_x[case-1]"}],
+                               "accepted": [{"label": "parallel", "nodeid": "tests/test_d.py::test_z", "issue": 9}],
+                               "failed": [{"label": "parallel", "nodeid": "tests/test_e.py::test_w"}],
+                               "not_run": ["tests/test_g.py::test_never_ran"]}}
+    after_a_merge = {"run": 42, "table": {"format": 1, "complete": True,
+                                          "flaky": [{"id": "tests/test_b.py::TestC::test_y", "retry": "passed"}],
+                                          "failed": [{"id": "tests/test_h.py::test_v", "retry": "failed"},
+                                                     {"id": "size tests/test_s.py::test_size", "retry": "failed"},
+                                                     {"id": "node-lane", "retry": "failed"}],
+                                          "not_run": {}}}
+    verdicts = [ci, after_a_merge]
+    assert protect.verdict_functions(verdicts) == {
+        "tests/test_a.py::test_x": [31], "tests/test_b.py::TestC::test_y": [42],
+        "tests/test_d.py::test_z": [31], "tests/test_e.py::test_w": [31], "tests/test_h.py::test_v": [42]}
+    # A test that never ran failed on nothing; a size or a lane id is no function.
+    # An issue naming the same function stands beside the run that reported the verdict.
+    records = [{"number": 7, "body": "- `tests/test_a.py::test_x[case-1]`\n"}]
+    assert protect.named_functions(records, [], verdicts)["tests/test_a.py::test_x"] == [7, 31]
+
+
+def test_fetch_verdicts_reads_published_verdicts_until_the_since_date():
+    def archive(member, payload):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as package:
+            package.writestr(member, json.dumps(payload))
+        return buffer.getvalue()
+
+    ci_table = {"flaky": [{"nodeid": "tests/test_a.py::test_x[1]"}], "accepted": [], "failed": []}
+    classification = {"format": 1, "flaky": [{"id": "tests/test_b.py::test_y", "retry": "passed"}], "failed": []}
+    rows = {
+        11: {"id": 11, "name": "test-verdict-77-1", "created_at": "2026-12-30T00:00:00Z", "expired": False,
+             "workflow_run": {"id": 77}, "archive": archive("test-verdict.json", ci_table)},
+        12: {"id": 12, "name": "post-merge-evidence-linux-78-1", "created_at": "2026-12-29T00:00:00Z", "expired": False,
+             "workflow_run": {"id": 78}, "archive": archive("evidence/classification.json", classification)},
+        13: {"id": 13, "name": "post-merge-evidence-windows-79-1", "created_at": "2026-12-28T00:00:00Z", "expired": True,
+             "workflow_run": {"id": 79}},
+        14: {"id": 14, "name": "ci-evidence-full-test-ubuntu-latest-shard-1-77-1", "created_at": "2026-12-28T00:00:00Z",
+             "expired": False, "workflow_run": {"id": 77}},
+        15: {"id": 15, "name": "test-verdict-76-1", "created_at": "2026-10-21T00:00:00Z", "expired": False,
+             "workflow_run": {"id": 76}},
+    }
+    calls = []
+
+    def read(path):
+        calls.append(path)
+        if "?" in path:
+            page = int(path.rpartition("page=")[2])
+            chosen = ([rows[11]] + [{"name": f"filler-{i}", "id": 200 + i, "created_at": "2026-12-30T00:00:00Z",
+                                     "expired": False, "workflow_run": {"id": 77}} for i in range(99)]
+                      if page == 1 else [rows[12], rows[13], rows[14], rows[15]])
+            return json.dumps({"total_count": 104,
+                               "artifacts": [{key: value for key, value in row.items() if key != "archive"}
+                                             for row in chosen]}).encode()
+        return rows[int(path.split("/actions/artifacts/")[1].partition("/")[0])]["archive"]
+
+    verdicts, skipped = protect.fetch_verdicts("o/r", "2026-10-22", read=read)
+    assert verdicts == [{"run": 77, "table": ci_table}, {"run": 78, "table": classification}]
+    assert skipped == ["post-merge-evidence-windows-79-1: expired"]
+    assert [path.rpartition("page=")[2] for path in calls if "?" in path] == ["1", "2"]
+    assert "/13/" not in "".join(calls) and "/15/" not in "".join(calls)  # expired and older rows are never read
 
 
 def _numbits(lines):
