@@ -510,7 +510,13 @@ class _LocalLaneMixin:
                     projected, allow_message_cache_control=False, flatten_tool_content_blocks=True)))
             # Our llama.cpp lane is launched without a vision handler: keep base64 out
             # of the text prompt and name the lane, never the model.
+            # A picture row's parts are where the join below puts them (#6598): before the marker replaces the pixels.
+            pictures = {index for index, msg in enumerate(clean) if isinstance(msg.get("content"), list)
+                        and any(isinstance(b, dict) and (str(b.get("type") or "") in ("image_url", "image")
+                                                         or b.get("_evicted_image"))
+                                for b in msg["content"])}
             clean = self._replace_image_blocks_with_placeholder(clean, "local llama.cpp")
+            picture_parts: Dict[int, List[List[int]]] = {}
             for index, msg in enumerate(clean):
                 content = msg.get("content")
                 if msg.get("role") == "assistant":  # a row an older history kept with the SDK's nulls goes without them
@@ -522,15 +528,21 @@ class _LocalLaneMixin:
                     if (notice and index == notice["message"] and notice.get("part") == "own" and len(texts) > 1
                             and len(texts[0]) == notice["chars"] + 2):
                         texts[0] = texts[0][:-2]  # the notice's own part: the join below puts its blank line
+                    if index in pictures:  # each part's own range in the one string, as ``system_spans`` does for a system
+                        parts, start = [], 0
+                        for text in texts:
+                            parts.append([start, start + len(text)])
+                            start += len(text) + len(_PART_JOIN)
+                        picture_parts[index] = parts
                     msg["content"] = _PART_JOIN.join(texts)
-            return clean, moved, notice, spans, notes
+            return clean, moved, notice, spans, notes, picture_parts
 
         normalized = self._normalize_system_message_placement(messages)
         declared = (normalized[0] if normalized and isinstance(normalized[0], dict) else {}).get(STABLE_PREFIX_BLOCKS_KEY)
-        clean_messages, moved, notice, spans, notes = projected(paged and pages_allowed(strict))
+        clean_messages, moved, notice, spans, notes, picture_parts = projected(paged and pages_allowed(strict))
         if "pieces" in (notice or {}) and not pages_fit(  # the whole ceiling beside it: its exact count has no slack
                 target, {"messages": clean_messages, "tools": clean_tools or [], "max_tokens": local_max}, whole=True):
-            clean_messages, moved, notice, spans, notes = projected(False)
+            clean_messages, moved, notice, spans, notes, picture_parts = projected(False)
         kwargs: Dict[str, Any] = {"model": LOCAL_WIRE_MODEL, "messages": clean_messages, "max_tokens": local_max}
         if clean_tools:
             kwargs["tools"] = clean_tools
@@ -548,6 +560,12 @@ class _LocalLaneMixin:
             layout[NOTE_ROWS_KEY] = notes
         if strict:
             kwargs["messages"], layout[ALTERNATING_TURNS_KEY] = alternating_turns(clean_messages, notes)
+            if picture_parts:  # a row this copy joined or bridged past holds no range of its own anymore (#6598)
+                by_row = {id(clean_messages[index]): parts for index, parts in picture_parts.items()}
+                picture_parts = {index: by_row[id(row)] for index, row in enumerate(kwargs["messages"])
+                                 if id(row) in by_row}
+        if picture_parts:  # where the join put each part of a picture row; the proof reads each by its own range (#6598)
+            layout["picture_spans"] = picture_parts
         if layout:
             target["wire_layout"] = layout
         return target, kwargs

@@ -490,8 +490,10 @@ def physical_message_rows(payload: Any) -> list | None:
 
 
 def _source_atoms(messages: Sequence[Mapping[str, Any]], *, canonical: bool = False, fields: Optional[Counter] = None,
-                  ordered: Optional[list] = None) -> Counter:
-    """Count visible atoms; ``fields`` receives route-only parts, ``ordered`` the shown ones in order with exact results."""
+                  ordered: Optional[list] = None, picture_spans: Optional[Mapping[int, Sequence[Sequence[int]]]] = None) -> Counter:
+    """Count visible atoms; ``fields`` receives route-only parts, ``ordered`` the shown ones in order with exact
+    results. ``picture_spans`` (a wire copy's, never the canonical's): where a lane's join put each part of a picture
+    row (``llm_local``), each proved by its own range instead of the one string the join made (#6598)."""
     from ouroboros.llm_messages import HOST_ONLY_MESSAGE_KEYS, project_tool_call_arguments_object, route_only_block, text_part
 
     atoms: Counter = Counter()
@@ -534,7 +536,7 @@ def _source_atoms(messages: Sequence[Mapping[str, Any]], *, canonical: bool = Fa
                 return {"result": value}  # native function-result JSON envelope
         return value
 
-    for message in messages:
+    for index, message in enumerate(messages):
         role, body = message.get("role"), message.get("content")
         if not role and message.get("type") == "function_call":
             if call_id := message.get("call_id"):
@@ -556,6 +558,8 @@ def _source_atoms(messages: Sequence[Mapping[str, Any]], *, canonical: bool = Fa
         text = "".join(str(block.get("text") or "") for block in blocks if isinstance(block, Mapping) and id(block) not in hidden)
         if role == "assistant" and text:
             add("text", text)
+        parts = (picture_spans.get(index) if picture_spans and not canonical and role == "user"
+                 and isinstance(body, str) else None)  # the join's parts of this picture row, by their own ranges
         for block in blocks:
             kind = block.get("type") if isinstance(block, Mapping) else None
             if id(block) in hidden:
@@ -568,7 +572,11 @@ def _source_atoms(messages: Sequence[Mapping[str, Any]], *, canonical: bool = Fa
                 call = calls_by_id.get(str(block.get("tool_use_id") or "")) or last_call
                 add("result", *call, result_content(block.get("content")))
             elif role == "user" and kind in WIRE_TEXT_TYPES and block.get("text"):
-                add("host_text", str(block["text"]))
+                for piece in ([body[start:end] for start, end in parts
+                               if isinstance(start, int) and isinstance(end, int) and 0 <= start <= end <= len(body)]
+                              if parts is not None else [block["text"]]):
+                    if piece:
+                        add("host_text", str(piece))
             elif role == "assistant" and not text_part(block):  # shown content its text does not hold
                 add("assistant:block", {k: v for k, v in block.items() if k not in HOST_ONLY_MESSAGE_KEYS | {"signature"}}
                     if isinstance(block, Mapping) else block)
@@ -589,11 +597,13 @@ def _source_atoms(messages: Sequence[Mapping[str, Any]], *, canonical: bool = Fa
     return atoms
 
 
-def exposed_context_units(messages: list, physical_messages: list) -> Tuple[Dict[str, str], ...]:
+def exposed_context_units(messages: list, physical_messages: list, *,
+                          picture_spans: Optional[Mapping[int, Sequence[Sequence[int]]]] = None) -> Tuple[Dict[str, str], ...]:
     """Exact canonical source identities whose complete contents reached the wire, proved by a send's unordered text,
-    calls and results (``model_send_seal.prove_shown_units``)."""
+    calls and results (``model_send_seal.prove_shown_units``); ``picture_spans``: where the send's join put a picture
+    row's parts, each proved by its own range (``llm_local``, #6598)."""
     from ouroboros.model_send_seal import prove_shown_units
-    return prove_shown_units(messages, _source_atoms(physical_messages), {})
+    return prove_shown_units(messages, _source_atoms(physical_messages, picture_spans=picture_spans), {})
 
 
 def _part(source_id: str, text: str, start: int = 0) -> _Part:

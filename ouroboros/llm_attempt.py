@@ -540,12 +540,15 @@ def _applied_payload_cache_ttl(payload: Dict[str, Any]) -> Optional[str]:
     return "default" if breakpoints else None
 
 
-# What the sealed manifest keeps of how a send placed its system blocks, from the sender's ``target["wire_layout"]``: the
-# local projection's insertion fact, each block's range in a system message sent as one string, and the sent blocks that
-# hold each one where the send cut or moved some. Every reader of the sent copy locates a block by these alone, save
-# an item-end send, which records nothing: resident memory's two items (``llm_messages._item_blocks``) and the notice
-# after them, itself a system item in Claude Code's split start, are found by place and bound by the block's digest.
-_SEALED_LAYOUT = {"notice": "local_notice", "system_spans": "system_spans", "system_parts": "system_parts"}
+# What the sealed manifest keeps of how a send placed its rows' parts, from the sender's ``target["wire_layout"]``: the
+# local projection's insertion fact, each system block's range in a system message sent as one string, the sent blocks
+# that hold each one where the send cut or moved some, and each picture row's part ranges where the local join made the
+# row one string (its proof reads them, ``context_compaction._source_atoms``, #6598). Every reader of the sent copy
+# locates a block by these alone, save an item-end send, which records nothing: resident memory's two items
+# (``llm_messages._item_blocks``) and the notice after them, itself a system item in Claude Code's split start, are
+# found by place and bound by the block's digest.
+_SEALED_LAYOUT = {"notice": "local_notice", "system_spans": "system_spans", "system_parts": "system_parts",
+                  "picture_spans": "picture_spans"}
 # A serving choice this send's routing set aside, and why (``openrouter_routing.compose_openrouter_routing_for_dispatch``).
 _ROUTE_DROP = ("_dropped_layer", "_drop_code", "_drop_message", "_dropped_keys")
 
