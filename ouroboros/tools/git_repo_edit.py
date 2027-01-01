@@ -16,6 +16,7 @@ import pathlib
 import stat
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from ouroboros.platform_layer import IS_WINDOWS
 from ouroboros.tools.registry import ToolContext
 from ouroboros.tool_access import ResolvedResourceBinding, binding_targets_system_repo
 from ouroboros.tools.tool_result import publish_no_effect
@@ -166,7 +167,7 @@ def land_bytes(ctx: ToolContext, target: pathlib.Path, content: str, *, append: 
             work_domain.write_text(target, content)
         else:
             target.parent.mkdir(parents=True, exist_ok=True)
-            write_text_atomic(target, content)
+            write_text_atomic(target, content, fsync=IS_WINDOWS)
         remember_landed(ctx, target, hashlib.sha256(data))
         return None
     if work_domain.present(target) is False:
