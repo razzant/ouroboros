@@ -194,6 +194,32 @@ def test_explicit_stop_of_paused_managed_resolver_keeps_existing_rollback(manage
     assert not update_merge.read_update_tx()
 
 
+def test_later_commit_over_the_paused_merge_is_diverged_not_reset(managed_commit):
+    """#6668 defect 15: a commit on top of the resolver's paused merge is a proven descendant of
+    that merge, never the merge itself. Stopping the update must hold instead of counting the
+    later commit as the merge and resetting it away with the unfinished merge."""
+    from ouroboros.cancel_intents import request_cancel
+
+    f = managed_commit
+    assert "OWNER_PAUSE" in git._repo_commit_push(f.ctx, "reviewed managed resolution")
+    merge = assisted._git(f.repo, "rev-parse", "HEAD").stdout.strip()
+    assert update_merge.read_update_tx()["merge_commit"] == merge
+    # Somebody commits on top of the resolver's merge while the update is paused.
+    (f.repo / "later.txt").write_text("later owner work\n")
+    assert assisted._git(f.repo, "add", "-A").returncode == 0
+    assert assisted._git(f.repo, "commit", "-qm", "later work over the paused merge").returncode == 0
+    later = assisted._git(f.repo, "rev-parse", "HEAD").stdout.strip()
+    assert later != merge
+    # The later commit descends from the recorded merge: it answers diverged, never committed.
+    assert update_merge._assisted_head_state(update_merge.read_update_tx()) == "diverged"
+    assert request_cancel(f.drive, "resolver", source="owner", requested_by="owner")["request_id"]
+    result = update_merge.abort_orphaned_assisted_tx("resolver", f.ctx.task_metadata)
+    # The stop holds the update: the later commit stays on the branch, not on failed-update-*.
+    assert not result.get("rolled_back"), result
+    assert assisted._git(f.repo, "rev-parse", "HEAD").stdout.strip() == later
+    assert update_merge.read_update_tx()["assisted_recovery_hold"] == "orphan_rollback_pending"
+
+
 def test_managed_pause_before_commit_keeps_precommit_resolution(managed_commit, monkeypatch):
     f = managed_commit
     native_phase = git._managed_committing_phase_error

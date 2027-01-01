@@ -548,8 +548,13 @@ def assisted_head_state(tx: Dict[str, Any]) -> str:
         return "in_progress"
     if merge_commit:
         rc = _g.rescue_git_capture(["git", "merge-base", "--is-ancestor", merge_commit, "HEAD"])[0]
+        if rc == 0:
+            # HEAD is a later commit built ON the recorded merge, never the merge itself
+            # (#6668 defect 15): a proven descendant answers diverged, so a stop holds the
+            # update instead of resetting the owner's later work together with the merge.
+            return "diverged"
         if rc != 1:
-            return "committed" if rc == 0 else "unknown"
+            return "unknown"
     if pre and target_sha:
         rc_p, parents, _pe = _g.rescue_git_capture(["git", "rev-list", "--parents", "-n", "1", "HEAD"])
         descends = _g.rescue_git_capture(["git", "merge-base", "--is-ancestor", pre, "HEAD"])[0] == 0
