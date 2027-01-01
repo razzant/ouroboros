@@ -1740,6 +1740,31 @@ def test_a_missing_report_does_not_establish_removal_and_a_skip_does_not_establi
     assert found == dict(zip(ids, ["skipped", "unknown", "absent"]))
 
 
+def test_a_test_the_probed_module_does_not_define_is_absent_when_the_module_ran_whole_and_clean(tmp_path):
+    """#6942: a merge adds a test to a module that already exists. At an earlier commit the tree's module does not
+    define it, so the probe runs the whole module. The module collects clean and the session holds no row for the id:
+    absent there, as a missing module already counts. A module that skipped at collection or a row within the id keeps
+    the answer unknown."""
+    module, old, new = "tests/test_demo.py", "tests/test_demo.py::test_old", "tests/test_demo.py::test_new"
+    source = dict.fromkeys([module], "def test_old():\n    pass\n").get
+
+    def run(args, directory):
+        assert args == [module]  # the tree's module defines no test_new: the argument is the whole module
+        return _results(directory, _whole(old))
+
+    assert pmc.check_ids([new], tmp_path, read_source=source, run=run) == {new: "absent"}
+
+    def skipped(args, directory):  # a module that skipped at collection says nothing about its contents
+        return _results(directory, [], skips=[module])
+
+    assert pmc.check_ids([new], tmp_path / "skip", read_source=source, run=skipped) == {new: "unknown"}
+
+    def partial(args, directory):  # a row within the id: the session saw the test, only not whole
+        return _results(directory, [*_whole(old), _row(new, phase="setup"), _row(new)])
+
+    assert pmc.check_ids([new], tmp_path / "partial", read_source=source, run=partial) == {new: "unknown"}
+
+
 def test_a_recheck_runs_only_the_listed_tests_and_absence_needs_their_modules_complete_collection(tmp_path):
     ids = ["tests/t.py::test_ok", "tests/t.py::test_param", "tests/t.py::test_renamed", "tests/t.py::test_deselected",
            "tests/u.py::test_x", "tests/v.py::TestK::test_y", "tests/gone.py::test_z"]
@@ -2612,6 +2637,26 @@ def test_a_probe_that_could_not_run_attributes_nothing():
     probe, _ = _prober({"a": "m6"}, errors={"m4"})
     assert pmc.bisect(CHAIN, ["a"], probe)[0]["verdict"] == "unattributed"
     assert pmc.bisect(["base"], ["a"], probe)[0]["verdict"] == "pre-existing"  # nothing landed since the base
+
+
+def test_a_merge_that_adds_a_failing_test_to_an_existing_module_is_its_culprit(tmp_path, monkeypatch, no_process):
+    """#6942 end to end: the merge adds test_new to a module that already exists. The base probe runs the module
+    whole; the module collects clean and the session holds no row for the new test, so the base answers absent, a
+    pass there, and the search ends at the merge. Before the fix the base answered unknown: an error, unattributed."""
+    module, old, new = "tests/test_demo.py", "tests/test_demo.py::test_old", "tests/test_demo.py::test_new"
+    base = "b" * 40
+    trees = {base: {PROTECTED: "a" * 40, module: "1" * 40}, HEAD: {PROTECTED: "a" * 40, module: "2" * 40}}
+    monkeypatch.setattr(pmc, "_git", _git_reader(trees, sources={module: "def test_old(): pass\n"}))
+    monkeypatch.setattr(pmc, "remove_worktree", lambda tree: None)
+
+    def run(args, directory, cwd=None):
+        assert args == [module]  # the base's module defines no test_new: the argument is the whole module
+        return _results(directory, _whole(old))
+
+    prober = pmc.Prober(tmp_path / "evidence", tmp_path / "work", HEAD, run=run, node=lambda tree: 0)
+    assert prober(base, [new]) == {new: "pass"}
+    [verdict] = pmc.bisect([base, HEAD], [new], prober)
+    assert (verdict["verdict"], verdict["culprit"], verdict["last_good"]) == ("culprit", HEAD, base)
 
 
 def _git(repo, *args):
