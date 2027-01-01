@@ -152,6 +152,71 @@ def test_held_answer_uses_the_frozen_worker_receipt_before_resume(runtime, monke
     assert queue.PENDING == [held] and held["_budget_pause_hold"]
 
 
+def test_a_confirmed_return_survives_a_failed_hold_and_a_second_interruption(runtime, monkeypatch):
+    """#7087: the ``received`` and ``restarted`` paths combined. A hold write that fails while the queue still
+    retains the saved successor, then a process loss before the next retry, must not erase the confirmed return:
+    the late answer keeps ``wait_ended_at`` and the assumption, the hold survives, and recovery released nothing."""
+    from contextlib import closing
+
+    from ouroboros import owner_mailbox, owner_quiz, owner_wait, owner_wait_store, working_checkpoint
+    from ouroboros.store import acquisition_budget
+    from supervisor.restart_retention import recover_saved_running
+    from tests._budget_pause_exact_helpers import _loop_ctx
+    from tests._store_journal_shared import write_hold
+
+    root, task_id = runtime.root, runtime.task["id"]
+    monkeypatch.setattr(owner_wait_store, "_pending", {})
+    monkeypatch.setattr(owner_quiz, "_DELIVERED", {})
+    ctx, limit = _loop_ctx(root, task_id)
+    owner_quiz.record_asked(root, task_id, quiz_id="q", question="Proceed?", options=["Yes", "No"],
+                            assumption="Keep the draft", wait_for_answer=True, chat_id=1)
+    assert runtime.bridge.send_quiz(1, "q", "Proceed?", [{"label": "Yes"}, {"label": "No"}],
+                                    wait_for_answer=True, task_id=task_id)[0]
+    owner_quiz.request_quiz_wait(ctx, "q")
+    working_checkpoint.save_round(limit, "post_batch")
+    wait = owner_wait.checkpoint_owner_wait(ctx, limit.messages, {}, {}, 4, [], set())
+    owner_wait.set_owner_wait(root, task_id, {**wait, "state": "waiting"})
+    grant = owner_wait.set_owner_wait(root, task_id, lambda row: {
+        **row, "state": "resumed", "resume_grant_id": "token", "resume_reason": "timeout"})
+    owner_wait_store.confirm_question_return(ctx, wait, "timeout", "token", (queue_module.Queue(), {}))
+    assert working_checkpoint.save_round(limit, "ready")
+
+    def recover_asker():
+        return recover_saved_running([{"task": runtime.task, "attempt": 1}], root, transaction={}, cause="app_stop")
+
+    # The first interruption: neither the hold nor the deferred card write can reach the readable store.
+    with closing(write_hold(root / "state/current.sqlite")), acquisition_budget(0):
+        [held] = recover_asker()
+        owner_wait_store.retry_wait_writes()
+    assert block(runtime)["wait_for_answer"] and owner_wait_store._pending
+    assert block(runtime).get("wait_ended_at") is None  # the failed hold ended nothing
+
+    # The second interruption: the writer is released, the snapshot keeps the held successor, and the process
+    # is lost before the next retry.
+    queue.RUNNING.clear()
+    queue.PENDING.append(held)
+    assert held["_budget_pause_hold"] and held["_attempt"] == 2
+    assert queue.publish_queue_snapshot(reason="main_loop")
+    queue.PENDING.clear()
+    owner_wait_store._pending.clear()
+    owner_quiz._DELIVERED.clear()
+    assert queue.restore_pending_from_snapshot() == 1
+    [restored] = queue.PENDING
+    assert restored["_working_recovery"] == held["_working_recovery"]
+    assert restored["_budget_pause_hold"] == held["_budget_pause_hold"]
+    held = restored
+
+    # The click fixes the answer's snapshot while the work still awaits Resume.
+    assert _answer(runtime, "q", request_id="winner")[0] == 200
+    [entry] = owner_mailbox.drain_owner_entries(root, task_id, set())
+    winner = entry["quiz_delivery"]["answer_snapshot"]
+    assert "Keep the draft" in entry["text"]
+    assert winner.get("wait_ended_at") == grant["wait_ended_at"]
+    owner_wait_store.retry_wait_writes()
+    assert block(runtime).get("wait_ended_at") == winner.get("wait_ended_at")
+    assert queue.PENDING == [held] and held["_budget_pause_hold"]
+
+
 def test_history_failure_recovers_without_client_retry_or_history_scan(runtime, monkeypatch):
     from ouroboros.memory import Memory
     from ouroboros.owner_mailbox import drain_owner_entries, acknowledge_transcript_entry

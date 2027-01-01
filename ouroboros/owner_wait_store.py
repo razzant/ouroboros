@@ -24,6 +24,15 @@ class OwnerWaitSuperseded(ValueError):
     """A compare-and-set lost: the wait row changed identity or state since its read."""
 
 
+# The recovery-locator field carrying a question return the saved receipt already confirmed (#7087).
+# The end announcement is a deferred card write and the receipt lives in memory only: a hold write that
+# fails while the queue still retains the held successor, then a process loss before the retry, would
+# otherwise erase the confirmed return. The successor's locator survives the queue snapshot, so the
+# restore can replay the announcement; the grant's own CAS refuses a superseded, provisional or
+# control-only row, and nothing here releases the hold.
+CONFIRMED_QUESTION_RETURN = "confirmed_question_return"
+
+
 def wait_at_attempt(row, task_id, attempt, parking=None, *, successor=None):
     """The live stack names the attempt. Its best-effort RUNNING copy can be
     absent, zero on first dispatch, or behind after retry, but never ahead.
@@ -240,10 +249,17 @@ def recover_question_grant(root, task_id, attempt, row, state, *, verified):
     except OwnerWaitSuperseded:
         return {}
     quizzes = row.get("owner_quiz")
+    carried = {}
     if (verified and wait.get("source_ref") and matches_quiz_grant(wait, receipt)
             and wait.get("task_attempt") == attempt and _still_waiting(quizzes, wait)):
         announce_wait_ended(root, task_id, wait["quiz_id"], row.get("chat_id") or 0,
                             ended_at=wait["wait_ended_at"], receipt=receipt, quiz_ids=wait.get("quiz_ids"))
+        # #7087: carry the confirmed return on the locator so a restore replays it when the card write
+        # above failed to land (a failed hold write and a process loss before the retry). Only the
+        # confirmed branch carries: a provisional, superseded or control-only receipt never reaches it.
+        carried[CONFIRMED_QUESTION_RETURN] = {
+            "quiz_id": wait["quiz_id"], "chat_id": row.get("chat_id") or 0, "ended_at": wait["wait_ended_at"],
+            "receipt": quiz_grant(wait, wait.get("resume_grant_id")), "quiz_ids": list(wait.get("quiz_ids") or ())}
     elif wait_id and wait_id == wait.get("wait_id") and wait.get("source_ref") and _still_waiting(quizzes, wait):
         address = quiz_grant(wait, wait.get("resume_grant_id"))
         if matches_quiz_grant(wait, address):
@@ -252,9 +268,9 @@ def recover_question_grant(root, task_id, attempt, row, state, *, verified):
         if wait and wait["task_attempt"] < attempt and "previous_wait_id" not in working:
             batch["earlier_attempt"] = wait["task_attempt"]
         elif wait.get("wait_id") != working.get("previous_wait_id"):
-            return {}
-        return {"interrupted_question": {**batch, "previous_wait_id": wait.get("wait_id")}}
-    return {}
+            return carried
+        return {**carried, "interrupted_question": {**batch, "previous_wait_id": wait.get("wait_id")}}
+    return carried
 
 
 def _project_unparked_batch(ctx, row, batch, ended, stamp, *, consuming=False):
