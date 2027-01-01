@@ -459,14 +459,8 @@ def test_a_frame_naming_an_unknown_upload_records_an_honest_unavailable_ref(tmp_
 # --- one canonical row: own bubble, echo and history alike ------------------------
 
 def _history(tmp_path, chat_id=1):
-    from ouroboros.dialogue_import import export_for_older_body
     from ouroboros.gateway.history import make_chat_history_endpoint
 
-    # Transition (unit Q1b migrates the history reader onto the dialogue store): the reader still
-    # reads the chain files, so the rows the store holds are exported to them first -- the exact
-    # bytes an older body reads. Drop this call when the reader reads the store.
-    export_for_older_body(tmp_path)
-    (tmp_path / "logs" / "progress.jsonl").touch()
     endpoint = make_chat_history_endpoint(tmp_path)
     query = {"limit": "20", **({"chat_id": str(chat_id)} if chat_id != 1 else {})}
     response = asyncio.run(endpoint(SimpleNamespace(query_params=query)))

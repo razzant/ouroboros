@@ -703,15 +703,15 @@ def _quiesce_repo_writers(reason: str) -> list[str]:
 
 def _stop_repo_writers(reason: str) -> list[str]:
     """Close new writers, drain in-process turns, settle the server's own maintenance, then prove the pool stopped."""
+    from ouroboros.server_maintenance import check_stopped_update_returns
     from supervisor.git_ops import DRIVE_ROOT
-    from supervisor import conversation_lane, restart_retention as returns, workers as worker_state
+    from supervisor import conversation_lane, restart_retention as returns, worker_owner_wait, workers as worker_state
     from supervisor.worker_health import observe_stopping_calls
-    from supervisor.workers import begin_repo_writer_drain, drain_repo_writers
 
     restart_transaction_id = uuid.uuid4().hex if reason != "manual_rollback" else ""
-    undo_gate = begin_repo_writer_drain(f"managed_update:{reason}", restart_transaction_id)
+    undo_gate = worker_state.begin_repo_writer_drain(f"managed_update:{reason}", restart_transaction_id)
     update_progress.advance("draining_writers")
-    blocked = drain_repo_writers()
+    blocked = worker_state.drain_repo_writers()
     if blocked:
         blocked[:] = [f"active:{label}" for label in blocked]  # keep the drain's matching writer facts
     else:  # the server's own maintenance yields before any author is interrupted; its lanes read this gate
@@ -734,7 +734,6 @@ def _stop_repo_writers(reason: str) -> list[str]:
         undo_gate(keep_closed=True)  # an unverified return batch must still hold admission
         return [f"saved_work_handoff:{type(exc).__name__}: {exc}"]
     preserve_running_task_ids: set[str] = set()
-    return_ids: set[str] = set()
     if restart_transaction_id:
         try:
             from ouroboros.delegate_recovery import prepare_planned_restart_handoffs
@@ -763,18 +762,19 @@ def _stop_repo_writers(reason: str) -> list[str]:
             undo_gate()
             log.warning("Managed update owner-wait handoff preparation failed", exc_info=True)
             return [f"owner_wait_handoff:{type(exc).__name__}: {exc}"]
-    with worker_state._queue_lock:
-        for task_id, captured in update_returns["rows"].items():
-            captured["returning"] = task_id in return_ids
+        with worker_state._queue_lock:
+            for task_id, captured in update_returns["rows"].items():
+                captured["returning"] = task_id in return_ids
     update_progress.advance("stopping_workers")
     with observe_stopping_calls(DRIVE_ROOT, worker_state.RUNNING) as interrupted:
-        survivors = worker_state.kill_workers_for_update(
-            result_reason="Task interrupted by an owner-requested managed update.",
-            terminal_status="interrupted", preserve_running_task_ids=preserve_running_task_ids)
+        survivors = worker_owner_wait.after_park_writes(lambda: worker_state.kill_workers_for_update(
+            result_reason="Task interrupted by an owner-requested managed update.", terminal_status="interrupted",
+            preserve_running_task_ids=preserve_running_task_ids, update_return_id=restart_transaction_id))
     if survivors:
-        if survivors[0].startswith("services: "):
+        if survivors[0].startswith(("services: ", "owner_wait_handoff: ")):
             undo_gate()  # refused before any work was asked to end
         return survivors
+    check_stopped_update_returns(DRIVE_ROOT, update_returns)
     update_returns["quiesced"] = True  # every author ended: its saved work may go back, whatever service does not end
     try:
         from ouroboros.tools.services import kill_all_services

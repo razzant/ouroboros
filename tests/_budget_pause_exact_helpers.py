@@ -6,6 +6,7 @@ sleep and the supervisor-side context and parked row (``test_budget_pause_exact`
 
 from __future__ import annotations
 
+import copy
 import os
 import time
 from types import SimpleNamespace
@@ -115,14 +116,49 @@ def _controls(*reasons):
     return lambda _ctx: remaining.pop(0) if remaining else ""
 
 
-def _save_warm_sleep(root, task_id, *, attempt=1):
+def _save_warm_sleep(root, task_id, *, attempt=1, question=False):
+    """``question``: the wait for an answer of my human instead."""
     from ouroboros import owner_wait
 
     ctx, loop = _loop_ctx(root, task_id, attempt=attempt)
-    ctx._model_sleep = {"sleep_id": f"sleep-{task_id}", "mode": "warm", "senders": [],
-                        "wake_at": "2099-01-01T00:00:00+00:00"}
+    if not question:
+        ctx._model_sleep = {"sleep_id": f"sleep-{task_id}", "mode": "warm", "senders": [],
+                            "wake_at": "2099-01-01T00:00:00+00:00"}
     wait = owner_wait.checkpoint_owner_wait(ctx, loop.messages, {}, loop.accumulated_usage, 4, [], set())
     return owner_wait.set_owner_wait(root, task_id, {**wait, "state": "waiting"})
+
+
+IN_PLACE = {"workspace_kind": "git", "strategy": "in_place"}
+
+
+def _delegated(root, task_id, folder, ref, *, tree="", run_id="run-1", **engine):
+    """An engine run of ``task_id`` open in custody and working in ``folder`` as ``ref`` says. Call it to prove its end."""
+    from ouroboros import delegate_custody as custody
+
+    assert custody.record_started(root, custody.RunCustody(
+        run_id=run_id, task_id=task_id, root_task_id=tree or task_id, route_id="fake", invocation_id=f"{run_id}-start",
+        execution_root=str(folder), target_root=str(folder), resource_ref=ref, **engine))
+    return lambda: custody.emit(root, custody.SETTLED, {"run_id": run_id, "task_id": task_id, "state": "succeeded"})
+
+
+def _own_start(root, task):
+    """The binding ``delegate_start`` records of a task's own run: leaf, order and the task as its worker's context
+    states it, never as its queue row does."""
+    from ouroboros.consciousness_authority import apply_consciousness_authority
+    from ouroboros.contracts.task_constraint import normalize_task_constraint
+    from ouroboros.contracts.task_contract import attach_task_contract
+    from ouroboros.presence_message_facts import with_told_objective
+    from ouroboros.subagent_work_order import start_binding_fingerprints
+
+    held = with_told_objective(attach_task_contract(apply_consciousness_authority(copy.deepcopy(
+        {**task, "drive_root": task.get("drive_root") or str(root)}))))
+    ctx = SimpleNamespace(task_id=held["id"], task_metadata=held["metadata"], task_contract=held["task_contract"],
+                          task_constraint=normalize_task_constraint(held.get("task_constraint")), **{
+                              name: held.get(name) for name in ("drive_root", "workspace_root", "workspace_mode",
+                                                                "executor_ref")})
+    order, authority = start_binding_fingerprints(ctx, "the order")
+    return {"selected_subagent_id": "writer", "config_fingerprint": "c" * 64, "work_order_fingerprint": order,
+            "authority_fingerprint": authority}
 
 
 def _fast_hold(monkeypatch, budget_pause):
@@ -253,9 +289,10 @@ def _supervisor_ctx(tmp_path, workers, queue, persisted, pushed):
     )
 
 
-def cold_park(root, monkeypatch, workers, queue, task_id, *, tree="", **selected):
-    """Arm and take a real cold sleep of RUNNING ``task_id`` (member of ``tree``), then park it in PENDING."""
-    from ouroboros import budget_pause as bp, model_sleep
+def cold_park(root, monkeypatch, workers, queue, task_id, *, tree="", keeps_runs=False, **selected):
+    """Arm and take a real cold sleep of RUNNING ``task_id`` (member of ``tree``), then park it in PENDING.
+    ``keeps_runs``: the body takes the runs it leaves behind, as the supervisor's pass does while the park waits."""
+    from ouroboros import budget_pause as bp, model_sleep, sleep_custody
     from supervisor.events_budget import install_exact_budget_pause
 
     ctx, limit = _loop_ctx(root, task_id)
@@ -263,6 +300,10 @@ def cold_park(root, monkeypatch, workers, queue, task_id, *, tree="", **selected
     ctx.task_metadata = {"root_task_id": tree or task_id}
     _fast_hold(monkeypatch, bp)
     _quiet_external(monkeypatch, bp)
+    if keeps_runs:
+        body = SimpleNamespace(ensure_runs=lambda _runs, *, task_id="": True, identity=lambda: {"runtime_id": "body"})
+        monkeypatch.setattr(bp, "_hold_control_reason",
+                            lambda _ctx: (sleep_custody.reconcile(queue, runtime=body), "")[1])
     armed = model_sleep.request_sleep(ctx, model_sleep.selectors(ctx, **selected), model_sleep.MODE_COLD)
     assert armed["reason"] == "sleep_armed", armed
     try:

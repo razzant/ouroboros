@@ -56,6 +56,7 @@ _LINEAGE_FIELDS = ("delegation_role", "parent_task_id", "root_task_id", "role", 
 _PAUSE_FIELDS = ("_budget_pause", "_budget_pause_hold", "_working_recovery", "_budget_pause_resume")
 # A refusal offers Resume, but these say the row's dispatch or publication is unknown, or that the owner holds it.
 _KEPT_REFUSALS = frozenset({"dispatch_outcome_unknown", "continuation_publication_unconfirmed", "_owner_hold"})
+PRIOR_OWNER_UNCONFIRMED = "ownership_unconfirmed"  # only boot or Update may advance the in-memory gate to True
 
 
 def closes_only_parked_row(intent: Optional[Dict[str, Any]]) -> bool:
@@ -744,32 +745,97 @@ def cancelled_after_look(q: Any, task: Dict[str, Any], task_id: str, *, result: 
                                  artifact_capture=captured)
 
 
-def _ended_by_itself(q: Any, root: pathlib.Path, task: Dict[str, Any], task_id: str, cost_fields: Dict[str, Any],
-                     settle: Any) -> str:
-    """The verdict of a queued row whose own attempt had already ended: that result and its event stand, its files
-    published first. "" when nothing of its own ended; raises while that publication is unresolved. ``settle`` closes the
-    request over the kept status and says whether its requester heard it."""
+def recover_split_ending(root: pathlib.Path, task: dict, *, observed=None) -> Optional[dict]:
+    """Boot and Stop after confirmed exit. Only the old handoff identifies the producer.
+    Return None for verified absence and raise while the source or publication is uncertain."""
+    from ouroboros import headless, store
+    from ouroboros.install_identity import require_task_roots
+    from ouroboros.startup_task_files import child_drive_absent
+    from ouroboros.store_import import legacy_child_result_present
+    from ouroboros.task_results import load_task_result, task_result_ended
+    from ouroboros.task_status import NONTERMINAL_STATUSES
+    from ouroboros.terminal_time import same_drive
+
+    require_task_roots(task)
+    tid = task["id"]
+    if observed is None:
+        with store.open_store(root, write=False) as txn:
+            debt = txn.get_row("pending_drives", tid)
+        current = load_task_result(root, tid, strict=True) or {}
+    else:
+        current, debt = observed  # Stop has already checked the card signature beside the handoff.
+    if headless.terminal_task_files_ready(root, task, current):
+        return current  # already adopted, even if the producer has since been retired
+    child = headless._startup_child_drive(root, current, debt)
+    if not current or not child or not task.get("drive_root"):
+        raise ValueError("unconfirmed execution drive of saved work")
+    same = same_drive(task["drive_root"], child)
+    if same is None:
+        raise OSError("execution drive identity unavailable")
+    if not same:
+        raise ValueError("execution drive differs from the saved return")
+    if not task_result_ended(current):
+        from ouroboros.history_retention import retire_displaced_split_ending
+
+        canonical = root.resolve(strict=False)
+        if child == canonical or child_drive_absent(root, child, tid):
+            return None
+        source = load_task_result(child, tid, strict=True)
+        if source is None:
+            if legacy_child_result_present(canonical, child, tid):
+                raise ValueError("unverified legacy result on execution drive")
+            return None
+        if source["status"] in NONTERMINAL_STATUSES or retire_displaced_split_ending(root, child, task, current, source, debt):
+            return None
+    prepared = headless.prepare_terminal_task_files(
+        root, {**task, "drive_root": str(child)}, startup_result=current, startup_debt=debt, strict=True)
+    if prepared["error"] or not headless.terminal_task_files_ready(root, task, prepared["result"]):
+        raise RuntimeError(prepared["error"] or "terminal files still owed")
+    return prepared["result"]
+
+
+def _parked_ending(root: pathlib.Path, task: dict, task_id: str) -> Optional[dict]:
+    """An ordinary park can supply its own dispatch to copy-back."""
     from ouroboros.headless import (
-        _child_drive_from_task, prepare_terminal_task_files, terminal_source_present, terminal_task_files_ready,
+        _child_drive_from_task, _terminal_source_basis, prepare_terminal_task_files, terminal_source_present,
+        terminal_task_files_ready,
     )
     from ouroboros.task_results import load_task_result
-    from supervisor.cancel_publication import CANCEL_ALREADY_SETTLED, CANCEL_FAILED, with_terminal_parent
 
     stored = load_task_result(root, task_id, strict=True) or {}
+    if terminal_task_files_ready(root, task, stored):
+        return stored
     child = _child_drive_from_task(task)
-    # Another attempt's or a withdrawn capture's settled replica is no end of this live one.
-    if (child is not None and not terminal_task_files_ready(root, task, stored)
-            and terminal_source_present(stored, load_task_result(child, task_id, strict=True),
-                                        root=root, task_id=task_id, producer=child)):
-        if prepare_terminal_task_files(root, task).get("terminal_source_present") is not True:
-            raise RuntimeError("terminal file publication is unresolved")
-        stored = load_task_result(root, task_id, strict=True) or {}
-        if not terminal_task_files_ready(root, task, stored):
-            # Its own settled end is confirmed; a publication still held by another publisher (a temporary
-            # ``CustodyBusy``) is no ending to replace with this cancel. The row and the intent go back to
-            # the watchdog, whose next pass completes the same publication.
-            raise RuntimeError("terminal file publication is still pending")
+    if child is None:
+        return None
+    source = load_task_result(child, task_id, strict=True)
+    basis, claim = _terminal_source_basis(root, child, task, stored, source)
+    if claim is None or not terminal_source_present(basis, source, root=root, task_id=task_id, producer=child):
+        return None
+    if prepare_terminal_task_files(root, task).get("terminal_source_present") is not True:
+        raise RuntimeError("terminal file publication is unresolved")
+    stored = load_task_result(root, task_id, strict=True) or {}
     if not terminal_task_files_ready(root, task, stored):
+        # A confirmed end whose publication is busy must wait for the watchdog.
+        raise RuntimeError("terminal file publication is still pending")
+    return stored
+
+
+def _ended_by_itself(q: Any, root: pathlib.Path, task: Dict[str, Any], task_id: str, cost_fields: Dict[str, Any],
+                     settle: Any) -> str:
+    """Keep the queue row's natural ending and publish its files before settling the request.
+    Return "" if there is no ending, and raise while the verdict is unresolved."""
+    from supervisor.cancel_publication import CANCEL_ALREADY_SETTLED, CANCEL_FAILED, with_terminal_parent
+
+    if gate := task.get("_prior_terminal_unchecked"):
+        # Capture took the successor out of PENDING. Check for other owners as
+        # well as the previous worker whose exit only boot or update could prove.
+        if gate is not True or q.task_settlement_liveness(task_id) is not False:
+            raise RuntimeError("prior execution ownership unconfirmed")
+        stored = recover_split_ending(root, task)
+    else:
+        stored = _parked_ending(root, task, task_id)
+    if stored is None:
         return ""
     told = settle(str(stored["status"]))
     q._emit_cancel_task_done(with_terminal_parent(task, stored), task_id,

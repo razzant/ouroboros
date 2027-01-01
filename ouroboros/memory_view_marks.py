@@ -9,7 +9,6 @@ review's full source travels as the reader this actor can resolve (``source_read
 """
 from __future__ import annotations
 
-import json
 import logging
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Mapping, Optional
 
@@ -19,6 +18,7 @@ from ouroboros.mark_anchors import describe as describe_anchor
 from ouroboros.memory_inventory import minute as _minute
 from ouroboros.memory_view_legacy import INDENT, indented as _indented
 from ouroboros.memory_view_parts import mapping as _mapping, rendered as _rendered
+from ouroboros.recorded_text import display_text, recorded_json
 from ouroboros.store import StoreError
 
 if TYPE_CHECKING:
@@ -48,9 +48,9 @@ def source_reader(target: Mapping[str, Any], source_read: Any = None) -> str:
     ``memory_read`` over the compact ref, verified on read. An author's own ``read`` recipe resolves in
     the author's drive only, so it never travels (BIBLE P1: a source this actor can actually resolve)."""
     if isinstance(source_read, Mapping):
-        return f"{source_read.get('tool')}({json.dumps(source_read.get('arguments') or {}, ensure_ascii=False, sort_keys=True)})"
+        return f"{source_read.get('tool')}({recorded_json(source_read.get('arguments') or {}, sort_keys=True)})"
     ref = _portable_ref(target)
-    return f"memory_read(source_ref={json.dumps(ref, ensure_ascii=False, sort_keys=True)})"
+    return f"memory_read(source_ref={recorded_json(ref, sort_keys=True)})"
 
 
 def late_review_entry(mark: Mapping[str, Any], label: Callable[..., str]) -> Dict[str, Any]:
@@ -58,9 +58,9 @@ def late_review_entry(mark: Mapping[str, Any], label: Callable[..., str]) -> Dic
     its release. Other rooms' late reviews are no entries: the waiting facts count them (``memory_waiting.measure``)
     and ``memory_read(room_id='late_reviews')`` lists them by room and work."""
     review, target = _mapping(mark.get("review")), _mapping(mark.get("target_ref"))
-    return {"id": mark["id"], "scope": "room", "room": label(mark.get("room_id")),
+    return {"id": mark["id"], "scope": "room", "room": display_text(label(mark.get("room_id"))),
             "text": str(mark.get("text") or ""),
-            "by": "host", "date": _minute(mark.get("ts")).split(" ")[0], "target": _mark_target(target), "quote": "",
+            "by": "host", "date": _minute(mark.get("ts")).split(" ")[0], "target": display_text(_mark_target(target)), "quote": "",
             "late_review": {"task_id": str(review.get("task_id") or ""),
                             **({"source_ref": _portable_ref(target)} if target.get("kind") == "task_source"
                                and not review.get("source_read") else {}),
@@ -187,16 +187,18 @@ def mark_entry(mark: Mapping[str, Any], label: Callable[..., str], sources: Mapp
     row, quote = str(target.get("row_sha256") or "") if target.get("kind") == "chat_row" else "", str(mark.get("quote") or "") if full else ""
     source, place = sources.get(row, {}) if row else {}, _mark_target(target)
     holds = next((part for part in source.get("parts", ()) if quote and quote in part), "")
+    place, shown = display_text(place), display_text(quote)
     foreign = bool(source and quote and not holds)  # a thread recorded with the row: words of someone it does not name
     by = _mapping(author.get("focus")).get("role") or (
         "the old dialogue writer" if author.get("kind") == "legacy_helper" else author.get("kind") or "not recorded")
     return {"id": mark["id"], "scope": str(mark.get("scope") or "room"),
-            "room": label(mark.get("room_id")), "text": str(mark.get("text") or ""), "by": str(by),
-            "date": _minute(mark.get("ts")).split(" ")[0], "target": place, "quote": quote,
+            "room": display_text(label(mark.get("room_id"))), "text": str(mark.get("text") or ""), "by": str(by),
+            "date": _minute(mark.get("ts")).split(" ")[0], "target": place, "quote": shown,
+            **({"quote_chars": len(quote)} if shown != quote else {}),
             "on": (f"[recorded with {place}, speaker not named]" if foreign else source.get("header")
                    or (f"[speaker not read; {place}]" if row and place != "?" else place)),
             "human": bool(source.get("human")) and not foreign, "of": len(holds) if len(holds) > len(quote) else 0,
-            "pressed": source.get("pressed", "") if full and not foreign else "", "wrote": bool(source.get("parts")),
+            "pressed": display_text(source.get("pressed", "")) if full and not foreign else "", "wrote": bool(source.get("parts")),
             "anchor": describe_anchor(mark["anchor"]) if isinstance(mark.get("anchor"), dict) else ""}
 
 
@@ -315,7 +317,7 @@ def said_there(mark: Mapping[str, Any]) -> str:
     beside = " and wrote" if quote else " and wrote words beside it, not quoted" if mark.get("wrote") else ""
     return ((f' pressed "{_indented(pressed).lstrip()}" (the option is the card\'s text){beside}' if pressed else "")
             + (f': "{_indented(quote).lstrip()}"' if quote else "")
-            + (f" ({len(quote):,} of {mark['of']:,} characters)" if mark.get("of") else ""))
+            + (f" ({mark.get('quote_chars', len(quote)):,} of {mark['of']:,} characters)" if mark.get("of") else ""))
 
 
 def mark_lines(mark: Mapping[str, Any]) -> List[str]:

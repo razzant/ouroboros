@@ -23,12 +23,13 @@ from ouroboros.post_task_checkpoint import (
     canonical_keeps_replica_ending, project_replica_task_result_fields, replica_attempt_matches,
 )
 from ouroboros.delegate_named_evidence import published_workspace_evidence
-from ouroboros.history_retention import build_memory_export, has_readable_memory_export, recovery_memory_export
+from ouroboros.history_retention import _with_late, build_memory_export, has_readable_memory_export, recovery_memory_export
 from ouroboros.workspace_file_outputs import UNAPPLIED_FILE_ARTIFACT, _directory_direct_artifacts, share_earlier_saves
 from ouroboros.task_results import (
     STATUS_RUNNING, cancellation_blocks_child_result, load_task_result, task_result_ended as _ended,
     terminal_source_present, validate_task_id, write_task_result,
 )
+from ouroboros.terminal_time import accept_resume_notice, held_result, refused_resume, split_attempt_fields, split_handoff_displaced
 from ouroboros.utils import atomic_write_json, utc_now_iso
 from ouroboros.headless_status import (  # noqa: F401
     ARTIFACT_STATUS_FAILED, ARTIFACT_STATUS_FINALIZING, ARTIFACT_STATUS_MISSING, ARTIFACT_STATUS_PENDING,
@@ -189,6 +190,18 @@ def copy_child_task_result(parent_drive_root: pathlib.Path, task: Dict[str, Any]
     return None if child_drive is None else adopt_child_drive(parent_drive_root, child_drive, task_id, task=task)
 
 
+def _terminal_source_basis(root, child, task, current, source, *, txn=None):
+    """Stop and copy-back share the projected assignment and its patch (None for a displaced handoff)."""
+    claim = {}
+    if _ended(source) and not _ended(current) and (
+            refused_resume(source) and held_result(current, root=root, fields=claim, replica=source)
+            or split_handoff_displaced(root, child, task, current, source, txn=txn)):
+        return current, None
+    claim.update(split_attempt_fields(root, child, task, {**current, **claim} if claim else current, source, txn=txn))
+    projected = {**current, **claim} if claim else current
+    return (current, None) if claim and not replica_attempt_matches(projected, source) else (projected, claim)
+
+
 def _copy_child_task_result_locked(parent_drive_root: pathlib.Path, task: Optional[Dict[str, Any]], task_id: str,
                                    canonical_existing: Dict[str, Any], child_drive: pathlib.Path,
                                    *, stop: Any = None, source: Optional[Dict[str, Any]] = None,
@@ -199,6 +212,10 @@ def _copy_child_task_result_locked(parent_drive_root: pathlib.Path, task: Option
     child_result = source if source is not None else load_task_result(child_drive, task_id, strict=strict_source)
     if not isinstance(child_result, dict):
         return None
+    dispatch, original = (None if startup is not None else task), canonical_existing
+    canonical_existing, claim = _terminal_source_basis(parent_drive_root, child_drive, dispatch, canonical_existing, child_result)
+    if claim is None:
+        return canonical_existing
     if task is None:
         task = {**child_result, **canonical_existing, "id": task_id}
     own = replica_attempt_matches(canonical_existing, child_result)
@@ -206,9 +223,8 @@ def _copy_child_task_result_locked(parent_drive_root: pathlib.Path, task: Option
             canonical_existing, child_result, root=parent_drive_root, task_id=task_id, producer=child_drive):
         return canonical_existing  # neither a foreign live row nor a retired ending adopts this drive
     late_source = child_result  # the unmodified child record a rejected ending keeps whole (never the prepared replica)
-    # Adopt the answer and deliverables now; historical sources keep their exact references and
-    # child drive until the off-loop custody pass verifies the archive. Another attempt's files
-    # stay its own: settlement places them create-only.
+    # Adopt the answer and files now. History keeps its refs and drive until archive verification;
+    # settlement places another attempt's files create-only.
     from ouroboros.history_retention import prepare_result_retention
     from ouroboros.outcomes import artifact_bundle_from_result
     from ouroboros.workspace_capture_result import (
@@ -224,7 +240,7 @@ def _copy_child_task_result_locked(parent_drive_root: pathlib.Path, task: Option
             staged, rows, held, targets = replica_files_for_copyback(
                 parent_drive_root, task_id, child_result, producer, canonical_existing)
             child_result = {**child_result, "artifacts": rows}
-            capture_basis = canonical_existing, startup[0]
+            capture_basis = original, startup[0]  # compare the unprojected row again at commit
     if capture_basis is None and own:
         targets = copied_replica_targets(parent_drive_root, task_id, child_drive, canonical_existing, child_result)
     child_result, ref_promotion = prepare_result_retention(
@@ -268,15 +284,7 @@ def _copy_child_task_result_locked(parent_drive_root: pathlib.Path, task: Option
 
     return _retry_child_task_refs_locked(parent_drive_root, child_drive, task_id,
                                          replica={**child_result, "task_id": task_id, "status": child_status},
-                                         stop=stop, late_source=late_source, capture_basis=capture_basis)
-
-
-def _with_late(held: Any, entry: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """The row's kept late results with ENTRY: one per retained digest, so a repeated copy-back adds nothing."""
-    rows = [row for row in held if isinstance(row, dict)] if isinstance(held, list) else []
-    digest = entry["source_ref"].get("sha256")
-    return rows if any(isinstance(row.get("source_ref"), dict) and row["source_ref"].get("sha256") == digest
-                       for row in rows) else [*rows, entry]
+                                         stop=stop, late_source=late_source, capture_basis=capture_basis, dispatch=dispatch)
 
 
 class _GenerationClosed(Exception):
@@ -304,7 +312,7 @@ def retry_child_task_refs(parent: pathlib.Path, child: pathlib.Path, task_id: st
 
 def _retry_child_task_refs_locked(parent: pathlib.Path, child: pathlib.Path, task_id: str,
                                   *, replica: Optional[Dict[str, Any]] = None, stop: Any = None,
-                                  late_source: Optional[Dict[str, Any]] = None, capture_basis=None) -> Dict[str, Any]:
+                                  late_source: Optional[Dict[str, Any]] = None, capture_basis=None, dispatch=None) -> Dict[str, Any]:
     """Publish from CURRENT; copyback supplies the original row for retention, ref-only retry supplies neither row."""
     from ouroboros.confined_files import physical_path
     from ouroboros.observability import (
@@ -320,6 +328,9 @@ def _retry_child_task_refs_locked(parent: pathlib.Path, child: pathlib.Path, tas
                 return source  # a closed generation starts no file promotion, not only no commit
             if replica is None and not source:
                 raise ValueError("pending child-ref authority is missing")
+            source, claim = _terminal_source_basis(parent, child, dispatch, source, late_source or replica)
+            if claim is None:
+                return source
             own = replica is None or replica_attempt_matches(source, replica)
             keeps_ending = replica is not None and own and canonical_keeps_replica_ending(source, replica)
             # Archive the exact original off-lock for this basis alone; the row transaction rechecks its rejection.
@@ -359,6 +370,8 @@ def _retry_child_task_refs_locked(parent: pathlib.Path, child: pathlib.Path, tas
                     raise _GenerationClosed()  # re-asked at the commit, not only before the walk
                 if replica is not None and cancellation_blocks_child_result(current):
                     return None  # cancelled under the row lock: the child enriches nothing, not even by replica
+                if claim:
+                    current = {**current, **claim}  # accept_replica revalidates the handoff in this transaction
                 if replica is not None and (replica_attempt_matches(current, replica) != own
                                             or (not own and not _ended(current))):
                     raise _RefPublicationChanged()  # the attempt or its end moved since this preparation
@@ -373,6 +386,8 @@ def _retry_child_task_refs_locked(parent: pathlib.Path, child: pathlib.Path, tas
                 return {**(selected if replica is not None else {}), **patch, **kept, "status": selected["status"]}
 
             def accept_replica(txn, current, document):
+                if _terminal_source_basis(parent, child, dispatch, current, late_source or replica, txn=txn)[1] != claim:
+                    raise _RefPublicationChanged()
                 if capture_basis is not None:
                     from ouroboros.task_custody import CustodyBusy
 
@@ -384,6 +399,7 @@ def _retry_child_task_refs_locked(parent: pathlib.Path, child: pathlib.Path, tas
                 if own and not keeps_ending and _ended(replica):
                     from ouroboros.obligations import owe_project_letters
 
+                    accept_resume_notice(txn, child, current, late_source or replica, document)
                     return owe_project_letters(txn, current, document, replica=late_source)
                 return document
 
@@ -411,14 +427,12 @@ def _child_result_adopted(child: pathlib.Path, result: Dict[str, Any]) -> bool:
 
 
 def terminal_task_files_ready(canonical_root: pathlib.Path, task: Dict[str, Any], result: Any) -> bool:
-    """Read-only CURRENT readiness, not proof that every ref is available.
-    Split tasks require adopted body facts, not an early terminal checkpoint.
-    """
+    """CURRENT readiness requires split adoption, not just a checkpoint; refs may still be pending."""
     task_id = str(task.get("id") or task.get("task_id") or "")
-    if not isinstance(result, dict) or not task_id or str(result.get("task_id") or "") != task_id:
+    if not _ended(result) or not task_id or str(result.get("task_id") or "") != task_id:
         return False
-    if str(result.get("status") or "") not in _FINAL_STATUSES:
-        return False
+    if result.get("resume_notice") and task.get("_phase_generation", result.get("execution_handoff")) == result.get("execution_handoff"):
+        return False  # this launch still owes the transfer, even on a restart after successful copy-back
     if cancellation_blocks_child_result(result):
         return True
     try:
@@ -434,14 +448,15 @@ def terminal_task_files_ready(canonical_root: pathlib.Path, task: Dict[str, Any]
 
 
 def _same_startup_capture_owner(before, after):
-    """Revalidate one addressed producer, without upgrading legacy rows' attempt evidence."""
-    from ouroboros.terminal_time import same_attempt_witness, task_attempt_witness
+    """Compare two canonical reads. Only the separate replica check can authorize an ending."""
+    from ouroboros.terminal_time import UNREADABLE_ATTEMPT, named_attempt, same_attempt_witness, task_attempt_witness
 
-    return (replica_attempt_matches(before, after)
+    marks = (row["admitted_dispatch_attempt"] for row in (before, after) if "admitted_dispatch_attempt" in row)
+    return (named_attempt(before) is not UNREADABLE_ATTEMPT and all(type(n) is int and n > 0 for n in marks)
             and same_attempt_witness(task_attempt_witness(before), task_attempt_witness(after))
             and all(before.get(key) == after.get(key) for key in (
-                "task_id", "execution_owner", "admitted_dispatch", "admitted_dispatch_attempt",
-                "drive_root", "child_drive_root"))
+                "task_id", "execution_owner", "execution_handoff", "admitted_dispatch", "admitted_dispatch_attempt",
+                "admitted_dispatch_mark", "drive_root", "child_drive_root"))
             and _workspace_root_from_task(before) == _workspace_root_from_task(after))
 
 
@@ -514,9 +529,9 @@ def _startup_historical_materials(root, task_id, before_adoption, current, task,
 
 
 def prepare_terminal_task_files(canonical_root: pathlib.Path, task: Dict[str, Any], *,
-                                startup_result: Optional[Dict[str, Any]] = None, startup_debt=None,
+                                startup_result: Optional[Dict[str, Any]] = None, startup_debt=None, strict: bool = False,
                                 source_recovery: Literal["terminal", "terminal_or_absent", "absent_only"] = "terminal") -> Dict[str, Any]:
-    """Finish one file-save attempt without turning an I/O failure into a worker crash.
+    """Report a file-save attempt. Strict recovery needs the original exception to distinguish I/O from a mismatch.
 
     ``terminal_source_present`` is True after a strict terminal read, False for absent/nonterminal or another attempt's
     end beside a live row, None for unknown. Re-read CURRENT; pending refs stay held. A later write error keeps the
@@ -544,7 +559,7 @@ def prepare_terminal_task_files(canonical_root: pathlib.Path, task: Dict[str, An
             spellings = restored_store_spellings(canonical_root)
             child = physical_path(spellings, child)
             child = None if child == spellings[0] else child  # canonical is not a separate producer
-        if child is not None and not startup:
+        elif child is not None:
             require_owned_root(child)
         with (task_custody_lock(root, task_id, timeout_sec=PUBLICATION_LOCK_SEC) if startup else nullcontext(True)) as held:
             if not held:
@@ -578,9 +593,10 @@ def prepare_terminal_task_files(canonical_root: pathlib.Path, task: Dict[str, An
                     or startup and _artifact_state(current) not in ARTIFACT_TERMINAL_STATUSES):
                 with published_transactions() if source_recovery != "terminal" else nullcontext():
                     source = (current if adopted else None) if child_missing else load_task_result(child, task_id, strict=True)
-            report["terminal_source_present"] = terminal_source_present(
-                current, source, root=canonical_root, task_id=task_id, producer=None if source is current else child)
-            observed, own_source = current or source, replica_attempt_matches(current or source, source)
+            basis, claim = _terminal_source_basis(root, child, None if startup else task, current, source)
+            report["terminal_source_present"] = claim is not None and terminal_source_present(
+                basis, source, root=canonical_root, task_id=task_id, producer=None if source is current else child)
+            observed, own_source = basis or source, replica_attempt_matches(basis or source, source)
             if source_recovery == "absent_only" or not report["terminal_source_present"]:
                 if (source_recovery != "terminal" and startup and child is not None and not child_missing and source is not current
                         and (source is None or source_recovery == "terminal_or_absent"
@@ -602,6 +618,10 @@ def prepare_terminal_task_files(canonical_root: pathlib.Path, task: Dict[str, An
                     current = copy_child_task_result(root, {**task, "id": task_id}) or current
             if not _ended(current):
                 raise ValueError("terminal task result is missing or not settled")
+            if current.get("resume_notice"):
+                from ouroboros.terminal_outbox import transfer_resume_notice
+
+                current = transfer_resume_notice(root, None if startup else task, current, report)
             capture_task = task
             if startup and not cancelled and isinstance(source, dict):
                 capture_task = {**(source if own_source else {}), **current, "id": task_id}
@@ -647,12 +667,12 @@ def prepare_terminal_task_files(canonical_root: pathlib.Path, task: Dict[str, An
     except StoreForeign as exc:
         report.update(error=str(exc), reason_code=exc.reason, reason_detail=str(exc))
         log.warning("Terminal file preparation for %s refused: %s", task_id, exc)
-    except CustodyBusy as exc:
-        # Another publisher (a settlement or copy-back) holds the store: the next attempt
-        # completes the same work; nothing failed and no failure is stamped.
-        report["error"] = f"CustodyBusy: {exc}"
-        log.warning("Terminal file preparation for %s waits: %s", task_id, exc)
     except Exception as exc:
+        if strict:
+            raise
+        if isinstance(exc, CustodyBusy):  # Leave the work for retry without stamping failure.
+            log.warning("Terminal file preparation for %s waits: %s", task_id, exc)
+            return {**report, "error": f"CustodyBusy: {exc}"}
         from ouroboros.observability import redact_projection
 
         report["error"] = str(redact_projection(f"{type(exc).__name__}: {exc}").value)
@@ -671,16 +691,15 @@ def prepare_terminal_task_files(canonical_root: pathlib.Path, task: Dict[str, An
                 fields = dict(artifact_status=ARTIFACT_STATUS_FAILED, artifact_error=report["error"],
                               artifact_finalized_at=utc_now_iso())
                 def stamp(live: Dict[str, Any], _incoming: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-                    # Judged on the row under the lock, without I/O: still the attempt that was read and not stopped.
-                    # Open or ended alike — its own file-save is what failed; another attempt's row stamps nothing.
-                    if (cancellation_blocks_child_result(live)
-                            or not replica_attempt_matches(observed, live)):
+                    # Under lock, stamp only this attempt. Until adoption a refused Resume still belongs to its pause.
+                    if (not live or cancellation_blocks_child_result(live) or not replica_attempt_matches(live, observed)
+                            or "budget_pause" in claim and not _ended(live)):
                         return None
                     return {**_artifact_projection(live, fields), "status": live["status"]}
 
                 report["result"] = write_task_result(  # the live row's bundle and outcome axis take the failure
                     canonical_root, task_id, existing["status"], strict_existing_dict=True, **fields,
-                    _field_projector=stamp)
+                    _field_projector=stamp, _last_word=lambda t, r, d: None if _terminal_source_basis(root, child, task, r, source, txn=t)[1] is None else d)
         except Exception:
             log.warning("Terminal file failure could not be persisted for %s", task_id, exc_info=True)
     return report

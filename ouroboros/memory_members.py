@@ -54,6 +54,7 @@ from ouroboros import chat_chain, memory_inventory
 from ouroboros.chronicle_import import LEGACY_ROOM_ID, legacy_frontier, row_lineage
 from ouroboros.chronicle_store import STORY_KINDS, ChronicleStore, capture, draft_signer
 from ouroboros.dialogue_provenance import in_reading_order, rooms_read_by_time, row_author
+from ouroboros.recorded_text import display_text
 from ouroboros.store import StoreError
 from ouroboros.text_sentences import first_sentence
 from ouroboros.tool_capabilities import result_window
@@ -157,7 +158,8 @@ def _filtered(entries: List["_Entry"], words: List[str]) -> List["_Entry"]:
             opening = first_sentence(" ".join(str(entry.record.get("text") or "").split()))
             near = "" if hit[0] == "text" and match_text(query, opening) else excerpt(query, hit[1], 200)
             label = "excerpt" if hit[0] == "text" else f"excerpt ({hit[0]})"
-            kept.append(_Entry(entry.line + (f"; {label}: «{near}»" if near else ""), entry.record, entry.fields))
+            detail = f"; {label}: «{display_text(near)}»" if near else ""
+            kept.append(_Entry(entry.line + detail, entry.record, entry.fields))
     return [item if isinstance(item, _Entry) else _Entry(_search_line(words, *item)) for item in kept]
 
 
@@ -411,11 +413,12 @@ class _Lister:
         words = first_sentence(" ".join(str(record.get("text") or "").split()))
         if meta.get("transfer") and words:  # a transfer's words are data, never a line of their own
             words = memory_inventory.quoted(words)
-        opening = (f"«{words}»" if words else "(no words)") + ("" if "lead_rule" in meta else NO_LEAD)
+        opening = (f"«{display_text(words)}»" if words else "(no words)") + ("" if "lead_rule" in meta else NO_LEAD)
         readers = [reader or f"memory_read(node_id='{ident}')"]
         if kind in RELATIONS:
             readers.append(f"under it: memory_read(members=true, node_id='{ident}')")
-        return f"- {kind} {ident} [" + "; ".join(fact for fact in facts if fact) + f"] {opening}; " + "; ".join(readers)
+        details = "; ".join(display_text(fact) for fact in facts if fact)
+        return f"- {kind} {ident} [{details}] {opening}; " + "; ".join(readers)
 
     def _period(self, record: Dict[str, Any]) -> str:
         kind = record["kind"]
@@ -443,7 +446,7 @@ class _Lister:
         span = memory_inventory.period_text(_time_span(meta.get("ts") for _address, meta, _pos in run))
         speakers = Counter(str(row_author(meta, pos=pos, **self.lineage).get("label") or "author not recorded")
                            for _address, meta, pos in run)
-        named = ", ".join(f"{label} {count}" for label, count in speakers.most_common())
+        named = ", ".join(f"{display_text(label)} {count}" for label, count in speakers.most_common())
         readers = "; ".join(f"memory_read(room_id='{room}', rows=true, from='{chat_chain.format_address(a)}', "
                             f"to='{chat_chain.format_address(b)}')" for a, b in _slices(run, stored, index))
         return (f"- {what} rows of room:{room}: {_n(len(run), 'row')}, {span}; speakers: {named}; from {first} to {last} "

@@ -3,12 +3,14 @@ import hashlib
 import json
 import pathlib
 import queue
+import re
 from types import SimpleNamespace
 
 import pytest
 
 import ouroboros.loop as loop
-from ouroboros.loop_delivery import selected_completion_text
+from ouroboros.delivery_facts import FACTS_NOTED_CONTROL, FACTS_NOTED_LINE, FACTS_NOTED_QUIET, note_delivery_facts
+from ouroboros.loop_delivery import DeliveryCandidate, selected_completion_text
 from ouroboros.outcomes import derive_loop_outcome
 from ouroboros.tools.registry import ToolRegistry
 
@@ -776,3 +778,76 @@ def test_a_saved_finish_is_taken_first_and_held_for_words_the_restart_brought(tm
     assert bool(state['delivery']['_completion_request'].get('wake_silent')) is silent
     assert text == draft and asked == [1, 2] and 'task_completion' not in trace
     assert trace['delivery_candidate']['content_sha256'] == sha and 'displaced_answer' not in trace
+
+
+def _notice(*, line=FACTS_NOTED_LINE, scheduled_prose=False, **fields):
+    selected = {"source": "finish_task", "action": "finish", "answer": "Report.", **fields}
+    candidate = DeliveryCandidate("Report.", hashlib.sha256(b"Report.").hexdigest(), 1, 0, "", {},
+                                  quiet=scheduled_prose or selected.get("wake_silent", False))
+    ctx = SimpleNamespace(_delivery_candidate=candidate, _completion_selected=selected)
+    if scheduled_prose:
+        ctx._completion_selected = None
+        ctx.task_metadata = {"presence": {}, "schedule_occurrence": {}}
+        ctx.task_contract = {"capability_ceiling": {}}
+    turn, trace = SimpleNamespace(messages=[]), {}
+    note_delivery_facts(SimpleNamespace(_ctx=ctx), turn, trace, line=line)
+    assert trace["delivery_candidate"]["finalization_control"] == FACTS_NOTED_CONTROL
+    assert not ctx._delivery_control_required
+    return [row["content"] for row in turn.messages]
+
+
+@pytest.mark.parametrize("fields, names", [
+    ({"wake_summary": "Sent the report.", "told": ["#123456789abc"]}, {"summary", "told"}),
+    ({"wake_summary": "Read the replies.", "fold_read": True, "wake_silent": True}, {"summary", "fold_read"}),
+    ({"about_work_task_id": "report-task"}, {"about_work"}),
+    ({"swarm_comparison": "A helper caught a missing row."}, {"swarm_comparison"}),
+], ids=["settled-messages", "quiet-fold", "work-link", "comparison"])
+def test_notice_names_only_the_fields_to_restate(fields, names):
+    [notice] = _notice(**fields)
+    assert notice.startswith("[SYSTEM NOTICE]\n")
+    parameters = {"summary", "told", "fold_read", "about_work", "swarm_comparison"}
+    assert parameters.intersection(re.findall(r"\w+", notice)) == names
+    assert all(value not in notice for value in fields.values() if isinstance(value, str))
+    assert all(code not in notice for code in fields.get("told", []))
+    assert FACTS_NOTED_LINE not in notice
+    quiet = fields.get("wake_silent", False)
+    assert (FACTS_NOTED_QUIET in notice) == quiet
+    assert ("silent=true" in notice) == quiet
+
+
+@pytest.mark.parametrize("fixed", ["action", "summary", "told"])
+def test_notice_omits_told_when_the_ceiling_fixes_part_of_the_finish(monkeypatch, fixed):
+    monkeypatch.setattr("ouroboros.loop_completion_schema.fixed_arguments",
+                        lambda ctx, tool, names: [fixed] if fixed in names else [])
+    [notice] = _notice(wake_summary="Sent the report.", told=["#123456789abc"])
+    assert "summary" in notice and "told" not in notice
+
+
+@pytest.mark.parametrize("fields", [
+    {"swarm_comparison": " \n\t"},
+    {"wake_silent": True},
+    {"rationale": "I accept the review findings."},
+], ids=["blank-comparison", "bare-silence", "review-decision"])
+def test_handback_without_finish_fields_keeps_the_original_notice(fields):
+    assert _notice(**fields) == [FACTS_NOTED_LINE + (FACTS_NOTED_QUIET if fields.get("wake_silent") else "")]
+
+
+def test_older_schedule_never_offers_finish_task():
+    assert _notice(source="presence_finish", wake_silent=True) == [FACTS_NOTED_LINE]
+    assert _notice(scheduled_prose=True) == [FACTS_NOTED_LINE]
+
+
+def test_record_note_only_needs_a_notice_for_fields():
+    assert _notice(line="") == []
+    [notice] = _notice(line="", wake_summary="Draft saved.")
+    assert notice == notice.lstrip() and "summary" in notice and FACTS_NOTED_LINE not in notice
+
+
+def test_record_note_returns_stop_fields_but_the_reason_is_already_recorded():
+    stop = {"action": "stop", "rationale": "Time ran out."}
+    assert _notice(line="", **stop) == []
+    [notice] = _notice(line="", **stop, wake_summary="Draft only.", fold_read=True)
+    assert "summary" in notice and "fold_read" in notice and "finish_task" in notice
+    assert "Draft only." not in notice and stop["rationale"] not in notice
+    assert "action=finish" in notice
+    assert "action=stop" in notice and "rationale" in notice

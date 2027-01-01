@@ -21,8 +21,8 @@ intake on 27.11.2026:
   mark owed and its next attempt no sooner than ``BUDGET_PROJECTION_RETRY_SEC``;
 * ordinary bound owner input's last activity and, independently, its latest dated zone report, including a
   report whose synchronous state write was refused;
-* the after-update facts (``update_generation_facts.publish_pending``), coalesced to the latest
-  observations, with their operation, outcome and generation checks.
+* the after-update facts (``update_generation_facts.publish_pending``) and late sleep
+  measurements, whose tree receipt can wait on a file lock.
 
 A mark made while a pass runs is the next pass's; a pass that cannot start leaves its work due. The
 state pair keeps its synchronous writer under ``locks/state.lock``. While a replace stands here, a transition
@@ -308,13 +308,14 @@ def _write_owner_activity(activity: OwnerActivity) -> None:
 
 def take(ctx: Any) -> Optional[ProjectionWork]:
     """Take due roots and budget on the loop. The activity mark stays visible until its paired write succeeds."""
-    from ouroboros import update_generation_facts
+    from ouroboros import owner_wait_store, update_generation_facts
 
     drive_root = getattr(ctx, "DRIVE_ROOT", None)
     roots = LIVE_ROOT_COSTS.take(getattr(ctx, "RUNNING", None), drive_root)
     budget = _take_budget_mark(ctx)
     activity = _activity_mark(ctx)
-    if roots or budget is not None or activity is not None or _rows_queued() or update_generation_facts.pending():
+    if (roots or budget is not None or activity is not None or _rows_queued() or update_generation_facts.pending()
+            or owner_wait_store.sleep_measurements_pending()):
         return ProjectionWork(drive_root, roots, budget, activity)
     return None
 
@@ -387,7 +388,7 @@ def project(work: Optional[ProjectionWork], latch: Any = None,
     pass queues its own closing row (its watchdog entry, ``duty_of``), so the last pass, which reads the queued
     rows under that latch (``drain``), finds it; then it releases the latch, and after the lifespan's last pass,
     when no pass writes again, writes the queue itself on this thread: a census read meanwhile finds no pass."""
-    from ouroboros import update_generation_facts
+    from ouroboros import owner_wait_store, update_generation_facts
 
     steps: List[Tuple[str, Callable[[], None]]] = [("journal rows", _write_rows)]
     if work is not None:
@@ -397,6 +398,7 @@ def project(work: Optional[ProjectionWork], latch: Any = None,
         if work.activity is not None:
             steps.append(("owner activity", lambda: _write_owner_activity(work.activity)))
     steps.append(("after-update facts", update_generation_facts.publish_pending))
+    steps.append(("sleep measurements", lambda: owner_wait_store.retry_wait_writes(measurements=True)))
     try:
         for name, step in steps:
             try:

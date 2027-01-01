@@ -28,6 +28,10 @@ What is counted, per tag:
   ``rows_decoded``: the stored dialogue row bodies among them (``ROW_DECODER``); ``json_dumps`` and
   ``json_dumps_chars``: every ``json.dumps`` and the text it made;
 - ``fsync`` and ``replace``: ``os.fsync`` and the ``os.replace`` that publishes a file, named by file in ``names``;
+- with ``registry_io=True``, the Project primary, witness and their atomic stages: ``registry_read_bytes``
+  (including ``registry_update_reads`` through r+b), ``registry_write_bytes`` accepted by os.write,
+  ``registry_clone_attempts``, successful ``registry_clones`` and their logical ``registry_clone_bytes``, and successful
+  ``registry_replaces`` of the primary alone;
 - ``under_q:<kind>``: the same work done while the calling thread holds the supervisor's queue lock (``fsync``,
   ``replace``, ``json_dumps_chars``): what an owner's control waits behind;
 - per store (``current``, ``dialog``, ``usage``, ``other``, from the connection's file name):
@@ -68,6 +72,7 @@ import contextvars
 import functools
 import io
 import json
+import math
 import os
 import pathlib
 import re
@@ -88,9 +93,20 @@ BOUNDARY: contextvars.ContextVar = contextvars.ContextVar("cost_boundary", defau
 # N of each prepared statement's own instruction count, a phase the statement carries across its executions, the
 # boundaries that run it and Python's statement cache: identical work counted in chunks of 100 read up to 100 apart per
 # statement, and a statement that runs fewer than 100 read 0 (#2691). ``VM_STEP`` stays the unit the allowances are
-# written in, one chunk of that former period (tests/test_cost_contract.py ``vm_allowance``,
+# written in, one chunk of that former period (``vm_allowance``,
 # tests/test_store_capture_readers.py): counting exactly changes none of them.
 VM_STEP = 100
+K_SMALL = 1
+COUNT_JITTER = 2  # two concurrent reads can both miss a cold cache
+# Only the decoded characters carry the width of the live epoch (a float of varying length).
+GAP_JITTER = {"json_chars": 64}
+
+
+def vm_allowance(large: int, small: int = K_SMALL) -> int:
+    """Allow logarithmic index depth and the former progress granularity of two statements."""
+    return 128 * math.ceil(math.log2(large / small)) + COUNT_JITTER * VM_STEP
+
+
 # Unrelated-history locations of a data root (POSIX separators, relative to the root).
 CATEGORIES = (("archive/", "archive"), ("state/headless_tasks/", "headless"),
               ("task_drives/", "task_drives"), ("task_results/", "task_results"),
@@ -166,7 +182,7 @@ class CostMeter:
 
     def __init__(self, data_root: Any = None, *, execution_root: Any = None,
                  thread_rules: Iterable[Tuple[str, str]] = (),
-                 lineage: Optional[Dict[str, Optional[str]]] = None) -> None:
+                 lineage: Optional[Dict[str, Optional[str]]] = None, registry_io: bool = False) -> None:
         self._roots = _forms(data_root)
         self._execution_roots = _forms(execution_root)
         self.thread_rules: List[Tuple[str, str]] = list(thread_rules)
@@ -180,6 +196,8 @@ class CostMeter:
         self._lock = threading.Lock()
         self._fd_category: Dict[int, str] = {}
         self._fd_names: Dict[int, str] = {}
+        self.registry_io = registry_io
+        self._registry_fds: Dict[int, bool] = {}  # membership means payload, True means r+b
         self._rebound: List[Tuple[Any, str, Any]] = []
         self._patched: List[Tuple[Any, str, Any]] = []
 
@@ -252,6 +270,25 @@ class CostMeter:
             if text.startswith(root):
                 return text[len(root):]
         return text
+
+    def _registry_name(self, path: Any) -> Optional[str]:
+        if not self.registry_io or isinstance(path, int):
+            return None
+        from ouroboros.temp_sweep import is_atomic_temp
+
+        folder, name = os.path.split(self._relative(os.path.abspath(os.fsdecode(path))))
+        if folder != "state":
+            return None
+        target = name[1:].rsplit(".tmp.", 1)[0] if is_atomic_temp(name) else name
+        return name if target in ("projects.json", "projects.json.committed") else None
+
+    def note_read(self, fd: int, amount: int, category: str) -> None:
+        self.add("read_bytes", amount, category=category)
+        update = self._registry_fds.get(fd)
+        if update is not None:
+            self.add("registry_read_bytes", amount)
+            if update:
+                self.add("registry_update_reads", amount)
 
     def note_statement(self, statement: str, store: str = "other") -> None:
         head = statement.lstrip().split(None, 1)[0].upper() if statement.strip() else ""
@@ -414,6 +451,10 @@ def _w_os_open(path, flags, *args, **kwargs):
         category = meter.category(path)
         meter.add("os_open", path=path, category=category)
         meter._fd_category[fd] = category
+        if meter._registry_name(path):
+            meter._registry_fds[fd] = False
+        elif meter.registry_io:
+            meter._registry_fds.pop(fd, None)  # a previous owner may have closed via fdopen
         if not isinstance(path, int):
             meter._fd_names[fd] = os.path.basename(os.fspath(path))
         if category == "lock" and flags & os.O_EXCL:
@@ -437,7 +478,7 @@ def _w_os_read(fd, n, *args, **kwargs):
     if meter is not None and data:
         category = meter._fd_category.get(fd)
         if category is not None:
-            meter.add("read_bytes", len(data), category=category)
+            meter.note_read(fd, len(data), category)
     return data
 
 
@@ -447,8 +488,27 @@ def _w_os_pread(fd, n, offset, *args, **kwargs):
     if meter is not None and data:
         category = meter._fd_category.get(fd)
         if category is not None:
-            meter.add("read_bytes", len(data), category=category)
+            meter.note_read(fd, len(data), category)
     return data
+
+
+def _w_os_write(fd, data):
+    written = _ORIG["os.write"](fd, data)
+    meter = _ACTIVE
+    if meter is not None and fd in meter._registry_fds:
+        meter.add("registry_write_bytes", written)
+    return written
+
+
+def _w_clone_file(source, destination):
+    cloned = _ORIG["clone_file"](source, destination)
+    meter = _ACTIVE
+    if meter is not None and meter._registry_name(destination):
+        meter.add("registry_clone_attempts")
+        if cloned:
+            meter.add("registry_clone_bytes", _ORIG["os.stat"](destination).st_size)
+            meter.add("registry_clones")
+    return cloned
 
 
 def _w_os_close(fd, *args, **kwargs):
@@ -456,6 +516,7 @@ def _w_os_close(fd, *args, **kwargs):
     if meter is not None:
         meter._fd_category.pop(fd, None)
         meter._fd_names.pop(fd, None)
+        meter._registry_fds.pop(fd, None)
     return _ORIG["os.close"](fd, *args, **kwargs)
 
 
@@ -472,7 +533,10 @@ def _w_replace(src, dst, *args, **kwargs):
     if meter is not None:
         meter.note_name("replace", os.path.basename(os.fspath(dst)))
         meter.note_queue_held("replace")
-    return _ORIG["os.replace"](src, dst, *args, **kwargs)
+    result = _ORIG["os.replace"](src, dst, *args, **kwargs)
+    if meter is not None and meter._registry_name(dst) == "projects.json":
+        meter.add("registry_replaces")
+    return result
 
 
 class _CountingFileIO(io.FileIO):
@@ -483,7 +547,13 @@ class _CountingFileIO(io.FileIO):
     def _count(self, amount: int) -> None:
         meter = _ACTIVE
         if meter is not None and amount:
-            meter.add("read_bytes", amount, category=self._cost_category)
+            meter.note_read(self.fileno(), amount, self._cost_category)
+
+    def close(self):
+        meter = _ACTIVE
+        if meter is not None and meter.registry_io and not self.closed and self.closefd:
+            meter._registry_fds.pop(self.fileno(), None)  # FileIO closes below os.close
+        return super().close()
 
     def readinto(self, buffer):
         amount = super().readinto(buffer)
@@ -511,15 +581,21 @@ def _w_open(file, mode="r", buffering=-1, encoding=None, errors=None, newline=No
         return _ORIG["io.open"](file, mode, buffering, encoding, errors, newline, closefd, opener)
     category = meter.category(file)
     meter.add("open", path=file, category=category)
-    if not _read_only(mode):
+    registry = file in meter._registry_fds if isinstance(file, int) else bool(meter._registry_name(file))
+    update = registry and mode in ("r+b", "rb+")
+    writing = registry and mode in ("wb", "xb", "ab")
+    if not (update or writing or _read_only(mode)):
         return _ORIG["io.open"](file, mode, buffering, encoding, errors, newline, closefd, opener)
-    raw = _CountingFileIO(file, "r", closefd, opener)
+    raw = _CountingFileIO(file, mode if update or writing else "r", closefd, opener)
     raw._cost_category = category
     meter._fd_category[raw.fileno()] = category  # ``os.pread`` on it (store._borrow) is counted too
+    if registry:
+        meter._registry_fds[raw.fileno()] = update
     if "b" in mode:
         if buffering == 0:
             return raw
-        return io.BufferedReader(raw, buffering if buffering > 1 else io.DEFAULT_BUFFER_SIZE)
+        buffer_type = io.BufferedRandom if update else io.BufferedWriter if writing else io.BufferedReader
+        return buffer_type(raw, buffering if buffering > 1 else io.DEFAULT_BUFFER_SIZE)
     buffer = io.BufferedReader(raw, buffering if buffering > 1 else io.DEFAULT_BUFFER_SIZE)
     text = io.TextIOWrapper(buffer, encoding, errors, newline, buffering == 1)
     text.mode = mode
@@ -660,7 +736,7 @@ _ACCESSOR_PATCHES = (("stat", _w_stat), ("scandir", _w_scandir), ("listdir", _w_
                      ("open", _w_accessor_open)) if _ACCESSOR is not None else ()
 _SKIP_REBIND = {"os", "posix", "nt", "io", "_io", "builtins", "json", "sqlite3", "pathlib", __name__}
 _WRAPPERS = {wrapper for *_rest, wrapper in _MODULE_PATCHES} | {wrapper for _attr, wrapper in _ACCESSOR_PATCHES} \
-    | {_w_popen_init, _w_thread_start, _w_bootstrap_inner, _w_submit}
+    | {_w_popen_init, _w_thread_start, _w_bootstrap_inner, _w_submit, _w_os_write, _w_clone_file}
 
 
 def install(meter: CostMeter) -> None:
@@ -689,7 +765,12 @@ def _replace(meter: CostMeter, owner: Any, attr: str, value: Any) -> Any:
 
 def _install(meter: CostMeter) -> None:
     originals = {}
-    for module, attr, key, wrapper in _MODULE_PATCHES:
+    patches = _MODULE_PATCHES
+    if meter.registry_io:
+        from ouroboros import artifact_storage
+        patches += ((os, "write", "os.write", _w_os_write),
+                    (artifact_storage, "clone_file", "clone_file", _w_clone_file))
+    for module, attr, key, wrapper in patches:
         if not hasattr(module, attr):  # ``os.pread`` is POSIX-only: Windows has no such door to count
             continue
         _ORIG[key] = _replace(meter, module, attr, wrapper)

@@ -297,17 +297,12 @@ def _prompt_cache_ttl_request(request, route, catalog, drive, continuation_token
 
 def _processing_start_request(request, actor, catalog, route):
     """Carry only captured actor intent supported by this start's admitted catalog."""
+    from ouroboros.effort_evidence import session_processing_request
+
     start_request(request, actor)  # its reasoning mode passed check_start_route before preparation
-    preference = str(actor.get("processing_preference") or "")
-    if not preference:
-        return request, {"requested": ""} if "processing_preference" in actor else {}
-    row = next((item for item in (catalog or {}).get("harnesses") or []
-                if isinstance(item, dict) and item.get("id") == route.route_id), {})
-    if preference in (row.get("processingPreferences") or []):
-        request["processingPreference"] = preference
-    return request, {"requested": preference, "submitted": request.get("processingPreference"),
-                     "observed": "unknown", "source": "host_request",
-                     "reason": "submitted" if "processingPreference" in request else "processing_not_submitted"}
+    preference = str(actor.get("processing_preference") or "") if "processing_preference" in actor else None
+    return session_processing_request(request, route_id=route.route_id if preference else "",
+                                      capabilities=catalog, preference=preference)
 
 
 def _start_argument_refusal(ctx: ToolContext, text: str, selector_root: str, retry_of: str,

@@ -242,10 +242,7 @@ def test_activity_question_uses_same_memo_and_preserves_wait_semantics(tmp_path,
     assert rows[0]["required_question"]["stake"] == "The rest of the run"
     # A card painted from the census alone still badges the recommended option (index zero included).
     assert rows[0]["required_question"]["recommended_index"] == 0
-    # Folding an older Main card needs the named question's OWN asked_at, so the census
-    # pointer carries it as `ts`. Losing that stamp does not fail loudly — it silently
-    # stops every fold (web/modules/chat_decision.js::appendActivityQuestion), so the
-    # cross-boundary contract is pinned on the producer side too.
+    # The pointer keeps the question's own time even when several share a wait.
     assert rows[0]["required_question"]["ts"] == asked_at
     assert reads.count("t1") == 1
     gs._chat_activities_snapshot_safe(tmp_path, direct_turns=[])
@@ -443,6 +440,52 @@ def _census_row_with_quiz_wait(tmp_path, monkeypatch, *, project_id: str = "", c
     monkeypatch.setattr(queue, "RUNNING", {"t1": {"task": {"id": "t1", "project_id": project_id, "chat_id": chat_id}}})
     gs._FINALIZING_MEMO.clear()
     return gs
+
+
+@pytest.mark.parametrize("project_bound", [False, True])
+def test_question_readers_need_the_receipt_of_a_pooled_return(tmp_path, monkeypatch, project_bound):
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+    from ouroboros.gateway.main_decisions import main_decisions_snapshot
+    from ouroboros.gateway.tasks import api_task_get
+    from ouroboros.owner_quiz import mark_wait_ended, record_publication
+    from ouroboros.task_results import load_task_result
+
+    project = create_project(tmp_path, "room", name="Room") if project_bound else {}
+    chat = project.get("chat_id", 1)
+    gs = _census_row_with_quiz_wait(tmp_path, monkeypatch, project_id=project.get("id", ""), chat_id=chat)
+    write_task_result(tmp_path, "t1", STATUS_RUNNING, chat_id=chat)
+    record_publication(tmp_path, "t1", "q1", chat)
+    ds.append(tmp_path, "chat", {"type": "quiz", "direction": "out", "chat_id": chat, "task_id": "t1",
+              "ts": "2026-09-16T00:00:00Z", "text": "?",
+              "quiz": {"quiz_id": "q1", "options": ["a", "b"], "wait_for_answer": True}})
+    app = Starlette(routes=[Route("/api/tasks/{task_id}", api_task_get)])
+    app.state.drive_root = tmp_path
+    client = TestClient(app)
+    wait = set_owner_wait(tmp_path, "t1", lambda row: {**row, "state": "resumed", "resume_grant_id": "sent",
+                           "resume_reason": "timeout"}, "w1", expected_state="waiting")
+    for accepted in (False, True):
+        if accepted:
+            assert mark_wait_ended(tmp_path, "t1", "q1", ended_at=wait["wait_ended_at"], grant_id="sent")
+        expected = "resumed" if accepted else "waiting"
+        activity = gs._chat_activities_snapshot_safe(tmp_path, direct_turns=[])[0]
+        [current] = main_decisions_snapshot(tmp_path, [], {})["current_questions"]
+        [row] = json.loads(_assemble_history_response(tmp_path, chat, 10, 0))["messages"]
+        copies = [current, row["quiz"], activity["owner_wait"]]
+        if project_bound:
+            [main] = json.loads(_assemble_history_response(tmp_path, 1, 10, 0))["messages"]
+            copies.extend([main, activity["required_question"]])
+        for copy in copies:
+            assert copy["owner_wait_state"] == expected
+            assert copy.get("owner_wait_resume_reason") == ("timeout" if accepted else None)
+            assert copy.get("wait_ended_at") == (wait["wait_ended_at"] if accepted else None)
+        for suffix in ("", "?quiz_id=q1"):
+            detail = client.get("/api/tasks/t1" + suffix).json()
+            assert detail["owner_wait"]["state"] == expected
+            assert detail["owner_wait"].get("resume_reason") == ("timeout" if accepted else None)
+            assert bool(detail["owner_quiz"]["q1"].get("wait_for_answer")) != accepted
+        assert load_task_result(tmp_path, "t1")["owner_wait"] == wait
 
 
 def test_unreadable_question_detail_is_disclosed_per_row_never_read_as_unblocked(tmp_path, monkeypatch):

@@ -1109,7 +1109,7 @@ def _old_readings(store, named):
             "folded_members": {key: store.folded_members(named[key]) for key in ("era", "inner", "outer")},
             "sealed": {room: sorted(store.sealed_row_refs(room)) for room in rooms},
             "heads": {room: store.room_head(room) for room in rooms},
-            "acting": [store.acting_pages(), store.acting_parts(), store.waiting_drafts()],
+            "acting": [store.acting_pages(), store.acting_parts(), [row[:2] for row in store.waiting_drafts()]],
             "told": store.telling_selections([record["id"] for record in records]),
             "marks": store.active_marks(), "tables": _index_tables(store, "page_rows", "folded", "told")}
 
@@ -1395,7 +1395,7 @@ def test_a_helpers_telling_drafts_at_once_over_rows_and_offers_over_the_minds_re
     draft = telling(store, rooms={"a": ["a7"]}, over=[own["id"]], author=CHILD, room="a").record
     # Over rows and its own draft it acts at once, a signed draft the mind has not met.
     assert store.interpret([draft])[0]["status"] == "draft" and store.holder_of(own["id"]) == draft["id"]
-    assert "a7" in store.sealed_row_refs("a") and ("a", draft["ts"]) in store.waiting_drafts()
+    assert "a7" in store.sealed_row_refs("a") and ("a", draft["ts"], draft["id"]) in store.waiting_drafts()
     # Over a record the mind wrote it is an offer: stored, signed, readable by id, and it takes nothing.
     offer = telling(store, rooms={"a": ["a8"]}, over=[mine[0]["id"]], author=CHILD, room="a")
     rival = telling(store, over=[mine[0]["id"]], author={**CHILD, "task_id": "kid2"}, room="a")  # two offers never collide
@@ -1403,7 +1403,7 @@ def test_a_helpers_telling_drafts_at_once_over_rows_and_offers_over_the_minds_re
     assert store.interpret([offer.record])[0]["status"] == "candidate" and store.get(offer.record["id"])["author"] == CHILD
     assert store.holder_of(mine[0]["id"]) is None and "a8" not in store.sealed_row_refs("a")
     assert [r["id"] for r in store.room_records("a", kinds=("telling",))] == [draft["id"]]
-    assert [room for room, _ts in store.waiting_drafts()] == ["a", "a"]  # the page and the draft telling; no offer waits
+    assert [(room, ident) for room, _ts, ident in store.waiting_drafts()] == [("a", own["id"]), ("a", draft["id"])]  # no offer waits
     assert telling(store, over=[offer.record["id"]]).reason == "invalid"  # a pending offer does not act
     by_hand = store.publish([{**body(offer.record), "id": "by-hand", "metadata": {}}])
     assert by_hand.reason == "not_integrator" and store.get("by-hand") is None
@@ -1479,7 +1479,7 @@ def test_a_journal_with_tellings_reads_the_same_from_the_index_a_capture_and_a_r
     ids = [record["id"] for record in store.records()] + ["absent"]
     tables = _index_tables(store, "page_rows", "held_by", "folded", "told")
     outside = _telling_readings(store, named, ids)
-    assert all(tables.values()) and outside["drafts"] == [("b", draft.record["ts"])]
+    assert all(tables.values()) and outside["drafts"] == [("b", draft.record["ts"], draft.record["id"])]
     entered, real = [], ChronicleStore._index
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(ChronicleStore, "_index", lambda self: entered.append(1) or real(self))

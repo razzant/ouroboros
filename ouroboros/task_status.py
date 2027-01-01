@@ -34,12 +34,12 @@ from ouroboros.outcomes import (
 )
 from ouroboros.budget_pause import LIVE_PAUSE_STATES
 from ouroboros.post_task_checkpoint import (
-    _TERMINAL_ACCOUNTING_SCRUB_FIELDS,
-    is_root_post_task,
-    project_replica_task_result_fields,
+    _TERMINAL_ACCOUNTING_SCRUB_FIELDS, canonical_keeps_replica_ending,
+    is_root_post_task, project_replica_task_result_fields, replica_attempt_matches,
 )
-from ouroboros.task_reads import TaskReads
+from ouroboros.task_reads import TaskReads, replica_handoff
 from ouroboros.task_store import select_lineage
+from ouroboros.terminal_time import ending_checkpoint
 from ouroboros.task_results import (
     STATUS_CANCEL_REQUESTED,
     STATUS_CANCELLED,
@@ -95,29 +95,12 @@ _ARTIFACT_LIFECYCLE_FIELDS: frozenset[str] = frozenset({
 })
 
 
-def _outcome_execution_status(result: Dict[str, Any]) -> str:
-    axes = normalize_outcome_axes(result)
-    execution = axes.get("execution") if isinstance(axes.get("execution"), dict) else {}
-    return str(execution.get("status") or "").strip().lower()
-
-
-def _outcome_objective_status(result: Dict[str, Any]) -> str:
-    axes = normalize_outcome_axes(result)
-    objective = axes.get("objective") if isinstance(axes.get("objective"), dict) else {}
-    return str(objective.get("status") or "").strip().lower()
-
-
 def _terminal_failure_from_outcome(result: Dict[str, Any]) -> bool:
-    status = str(result.get("status") or "").strip().lower()
-    if status == STATUS_CANCELLED:
+    if str(result.get("status") or "").strip().lower() in {STATUS_CANCELLED, STATUS_FAILED}:
         return True
-    if status == STATUS_FAILED:
-        return True
-    execution = _outcome_execution_status(result)
-    objective = _outcome_objective_status(result)
-    if execution in {EXECUTION_FAILED, EXECUTION_INFRA_FAILED}:
-        return True
-    return objective == OBJECTIVE_FAIL
+    axes = normalize_outcome_axes(result)
+    return (str(axes["execution"].get("status") or "").strip().lower() in {EXECUTION_FAILED, EXECUTION_INFRA_FAILED}
+            or str(axes["objective"].get("status") or "").strip().lower() == OBJECTIVE_FAIL)
 
 
 def _fail_nonterminal_artifact_bundle(bundle: Dict[str, Any], message: str) -> Dict[str, Any]:
@@ -630,7 +613,10 @@ def _is_stale_orphan_running_task(
         events_index = _EventsTailIndex(pathlib.Path(drive_root))
     latest_task_event = max(heartbeat, events_index.latest_event_ts(task_id))
     latest_worker_boot = events_index.latest_worker_boot()
-    return bool(latest_worker_boot and latest_worker_boot > latest_task_event)
+    if not (latest_worker_boot and latest_worker_boot > latest_task_event):
+        return False
+    reader = reads if isinstance(reads, TaskReads) else TaskReads(drive_root)
+    return not reader.orphan_waits_for_copy(drive_root, task_id, result, snapshot)
 
 
 PRESENCE_ATTEMPT_LOST = "presence_attempt_lost"
@@ -769,8 +755,24 @@ def load_effective_task_result(
 class _SweepReads(TaskReads):
     """One sweep's queue document, intents and events tail, read once; WHOLE documents (a heal persists them)."""
 
+    def __init__(self, drive_root: Any) -> None:
+        super().__init__(drive_root)
+        self.replica_checks: Dict[str, list] = {}
+
+    def reset_row(self) -> None:
+        self.replica_checks.clear()
+        self.orphan_drives.clear()
+        self._handoffs.clear()
+        self._replica_roots.clear()
+
     def load(self, root: Any, task_id: str) -> Optional[Dict[str, Any]]:
-        return load_task_result(root, task_id)
+        root_path, tid = pathlib.Path(root), str(task_id)
+        doc = load_task_result(root_path, tid)
+        if doc is None or root_path == self.root:
+            self._replica_roots.pop(tid, None)
+        else:
+            self._replica_roots[tid] = str(root_path)
+        return doc
 
 
 def reconcile_orphaned_running_tasks(
@@ -816,6 +818,7 @@ def reconcile_orphaned_running_tasks(
         task_id = str(row.get("task_id") or row.get("id") or "")
         if not task_id or task_id in exclude_task_ids:
             continue
+        reads.reset_row()
         try:
             effective = effective_task_result(root, row, materialize_artifacts=False, _boot=boot, reads=reads)
         except Exception:
@@ -839,6 +842,9 @@ def reconcile_orphaned_running_tasks(
         persist_fields = {key: effective[key] for key in (
             "result", "reason_code", "outcome_axes", "status_reconciled_from", "artifact_status", "artifact_bundle",
         ) if effective.get(key) is not None}
+        source_tid = str(effective.get("task_id") or task_id)
+        checks = reads.replica_checks.get(source_tid)
+        owe_letters = False
         phase = effective.get("root_phase_checkpoint")
         if (isinstance(phase, dict) and phase.get("project_result", False) is None
                 and effective.get("task_id") == task_id and is_root_post_task(row)):
@@ -848,11 +854,30 @@ def reconcile_orphaned_running_tasks(
                 continue
             # Use the same date as later copy-back. Only the installation's own
             # synthesis can already be running or paid. Copy-back still owns files.
-            persist_fields.update(ts=effective["ts"], _last_word=owe_project_letters,
-                                  root_phase_checkpoint={**(row.get("root_phase_checkpoint") or {}), "project_result": None})
+            owe_letters = True
+            persist_fields.update(ts=effective["ts"],
+                                  root_phase_checkpoint={**(ending_checkpoint(row) or {}), "project_result": None})
         try:
             applied: List[bool] = []
             observed = (attempt_basis(row), row.get("updated_at"))
+            drive_check = reads.orphan_drives.get((root, source_tid))
+            if checks or owe_letters or drive_check is not None:
+                def _last_word(txn: Any, current: Dict[str, Any], document: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                    # A new handoff need not have changed the task body or its attempt.
+                    if drive_check is not None and txn.get_row("pending_drives", source_tid) != drive_check[0]:
+                        applied.clear()
+                        return None
+                    if checks:
+                        target = current if source_tid == task_id else (txn.load(source_tid) or {"task_id": source_tid})
+                        for rep_drive, rep_doc, verdict in checks:
+                            if (verdict == "overlay" and (not replica_attempt_matches(target, rep_doc)
+                                                         or canonical_keeps_replica_ending(target, rep_doc))
+                                    or replica_handoff(root, rep_drive, target, rep_doc, txn=txn) != verdict):
+                                applied.clear()
+                                return None
+                    return owe_project_letters(txn, current, document) if owe_letters else document
+
+                persist_fields["_last_word"] = _last_word
             with (write_guard(task_id) if write_guard else nullcontext(True)) as allowed:
                 if not allowed:
                     continue
@@ -915,15 +940,11 @@ def _apply_cancel_state_projection(
         from ouroboros.cancel_intents import cancel_state_fields
 
         intents = reads.cancel_intents(drive_root) if reads is not None else None
-        cancel_fields = cancel_state_fields(
-            pathlib.Path(drive_root), requested_task_id, intents=intents,
-        )
+        cancel_fields = cancel_state_fields(pathlib.Path(drive_root), requested_task_id, intents=intents)
         if not cancel_fields:
             physical_task_id = str(merged.get("task_id") or "").strip()
             if physical_task_id and physical_task_id != requested_task_id:
-                cancel_fields = cancel_state_fields(
-                    pathlib.Path(drive_root), physical_task_id, intents=intents,
-                )
+                cancel_fields = cancel_state_fields(pathlib.Path(drive_root), physical_task_id, intents=intents)
         merged.update(cancel_fields)
     except Exception:
         pass
@@ -966,12 +987,9 @@ def effective_task_result(
         retry_result = load(drive_root, retry_id) or {}
         if retry_result:
             effective_retry = effective_task_result(
-                pathlib.Path(drive_root),
-                retry_result,
-                materialize_artifacts=materialize_artifacts,
-                _seen=frozenset(set(_seen) | {task_id}),
-                _events_index=_events_index, _boot=_boot, **({"reads": reads} if reads is not None else {}),
-            )
+                pathlib.Path(drive_root), retry_result, materialize_artifacts=materialize_artifacts,
+                _seen=frozenset(set(_seen) | {task_id}), _events_index=_events_index, _boot=_boot,
+                **({"reads": reads} if reads is not None else {}))
             if effective_retry:
                 merged_retry = dict(effective_retry)
                 lineage = list(merged_retry.get("retry_lineage") or [])
@@ -1007,41 +1025,40 @@ def effective_task_result(
                 # runs are a fact about runs that may STILL be live — the
                 # retry projection must not drop the disclosure the raw row
                 # retains. Union with the retry's own list, order-preserving.
-                inherited = [
-                    str(rid) for rid in (result.get("delegated_runs_unreconciled") or [])
-                    if str(rid)
-                ]
+                inherited = [str(rid) for rid in (result.get("delegated_runs_unreconciled") or []) if str(rid)]
                 if inherited:
-                    own = [
-                        str(rid)
-                        for rid in (merged_retry.get("delegated_runs_unreconciled") or [])
-                        if str(rid)
-                    ]
-                    merged_retry["delegated_runs_unreconciled"] = own + [
-                        rid for rid in inherited if rid not in own
-                    ]
-                _apply_cancel_state_projection(
-                    pathlib.Path(drive_root), task_id, merged_retry, reads,
-                )
+                    own = [str(rid) for rid in (merged_retry.get("delegated_runs_unreconciled") or []) if str(rid)]
+                    merged_retry["delegated_runs_unreconciled"] = own + [rid for rid in inherited if rid not in own]
+                _apply_cancel_state_projection(pathlib.Path(drive_root), task_id, merged_retry, reads)
                 return merged_retry
 
     merged = dict(result)
-    child_result: Dict[str, Any] = {}
-    child_text = ""
-    producer_drive = None
+    awaiting_copy = False
+    child_result, child_text, child_source, producer_drive = {}, "", None, None
     if not cancellation_blocks_child_result(result):
         from ouroboros.install_identity import StoreForeign
         from ouroboros.workspace_capture_result import read_replica
 
         for child_drive in _child_drive_candidates(result):
             try:
-                child_result, producer_drive = read_replica(drive_root, task_id, result, child_drive, load,
-                                                            rows=reads.manifest_rows if reads is not None else None)
+                found, selected = read_replica(drive_root, task_id, result, child_drive, load,
+                                               rows=reads.manifest_rows if reads is not None else None)
             except StoreForeign:  # another install's drive: this install keeps only its own row
-                child_result = {}
-            if child_result:
-                child_text = str(child_drive)
+                continue
+            source = ((reads._replica_roots.get(task_id)
+                       if hasattr(reads, "_replica_roots") and pathlib.Path(drive_root) == reads.root else None)
+                      or selected or child_drive)
+            if not found:
+                continue
+            verdict = replica_handoff(drive_root, source, result, found, reads=reads)
+            if verdict == "overlay":
+                child_result, producer_drive, child_source, child_text = found, selected, source, str(child_drive)
                 break
+            if verdict != "displaced":
+                awaiting_copy = True
+                break
+            if isinstance(reads, _SweepReads):
+                reads.replica_checks.setdefault(task_id, []).append((source, found, verdict))
 
     if child_result:
         parent_status = str(result.get("status") or "").lower()
@@ -1049,23 +1066,16 @@ def effective_task_result(
         copied_child_status = str(result.get("child_status") or "").lower()
         metadata = result.get("metadata") if isinstance(result.get("metadata"), dict) else {}
         result_is_workspace = bool(str(result.get("workspace_root") or "").strip() or str(metadata.get("workspace_root") or "").strip())
-        copied_child_terminal = (
-            result_is_workspace
-            and copied_child_status in FINAL_STATUSES
-            and parent_status == copied_child_status
-        )
-        parent_owns_terminal = (
-            parent_status in {STATUS_FAILED, STATUS_CANCELLED, STATUS_REJECTED_DUPLICATE}
-            and not copied_child_terminal
-        )
-        stale_replica = (
-            child_status not in FINAL_STATUSES
-            and parent_status not in {STATUS_REQUESTED, STATUS_SCHEDULED, STATUS_RUNNING}
-        )
+        copied_child_terminal = result_is_workspace and copied_child_status in FINAL_STATUSES and parent_status == copied_child_status
+        parent_owns_terminal = parent_status in {STATUS_FAILED, STATUS_CANCELLED, STATUS_REJECTED_DUPLICATE} and not copied_child_terminal
+        stale_replica = child_status not in FINAL_STATUSES and parent_status not in {STATUS_REQUESTED, STATUS_SCHEDULED, STATUS_RUNNING}
         parent_authoritative_fields = {"admitted_dispatch", "admitted_dispatch_attempt"}  # the admission writer's, never a replica's
         # History may need the pinned words to select the same ending as the full read.
         child_overlay = (reads.replica_overlay(result, child_result, drive_root, task_id)
                          if reads is not None else project_replica_task_result_fields(result, child_result))
+        if (parent_status not in FINAL_STATUSES and child_status in FINAL_STATUSES
+                and "status" in child_overlay and isinstance(reads, _SweepReads)):
+            reads.replica_checks.setdefault(task_id, []).append((child_source, child_result, "overlay"))
         if "status" not in child_overlay:
             # The overlay rejected this ending; its workspace capture cannot become current either.
             producer_drive = None
@@ -1126,19 +1136,8 @@ def effective_task_result(
                 hold["queue_freshness"] = freshness
             # The census's reading of the same row: a held row stays ``scheduled`` in its queue.
             merged["current_stop"] = task_current_stop(drive_root, queue_snapshot, task_id)
-            for key in (
-                "parent_task_id",
-                "root_task_id",
-                "session_id",
-                "actor_id",
-                "delegation_role",
-                "role",
-                "memory_mode",
-                "drive_root",
-                "child_drive_root",
-                "budget_drive_root",
-                "task_constraint",
-            ):
+            for key in ("parent_task_id", "root_task_id", "session_id", "actor_id", "delegation_role", "role",
+                        "memory_mode", "drive_root", "child_drive_root", "budget_drive_root", "task_constraint"):
                 if not merged.get(key) and queue_task.get(key):
                     merged[key] = queue_task.get(key)
         else:
@@ -1148,7 +1147,7 @@ def effective_task_result(
                 _project_lost_attempt(merged, PRESENCE_ATTEMPT_LOST, parent_status, PRESENCE_ATTEMPT_LOST_NOTICE)
             elif queue_status == "unknown":
                 merged["queue_reconciliation_warning"] = "queue snapshot missing or invalid"
-            elif _terminal_failure_from_outcome(merged):
+            elif not awaiting_copy and _terminal_failure_from_outcome(merged):
                 terminal_projection = "recorded_outcome"
                 merged["status"] = STATUS_CANCELLED if str(merged.get("status") or "").strip().lower() == STATUS_CANCELLED else STATUS_FAILED
                 merged["status_reconciled_from"] = parent_status
@@ -1160,7 +1159,7 @@ def effective_task_result(
                         bundle,
                         "task ended before artifact finalization",
                     )
-            elif _is_stale_orphan_running_task(
+            elif not awaiting_copy and _is_stale_orphan_running_task(
                 pathlib.Path(drive_root), task_id, merged, _events_index,
                 queue_snapshot=queue_snapshot, boot=_boot, reads=reads,
             ):

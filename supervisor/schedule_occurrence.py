@@ -11,22 +11,15 @@ result and the queue snapshot — never a second ledger or scheduler:
   schedule list show it, and the mind decides whether to say anything;
 - task result ``schedule_admission``: ``{schedule_id, token, due_at, status,
   dispatch: none|possible, task}`` — the frozen task an accepted occurrence runs;
-- queued task ``metadata.schedule_occurrence``: identity/timing plus the matching previous-run outcome and, for a
-  watch, what its claim observed (``watch``: counts and times, or window keys and times; labelled data).
+- ``metadata.schedule_occurrence``: identity, timing, room proof, previous outcome and any labelled watch data.
 
-A pass reads signed receipts and prepares resources outside the queue+table
-locks. Under the locks it rechecks signatures, occurrence identity, edits and
-current controls before enqueue, a committed receipt, the advanced row and a
-snapshot whose False return counts as failure. Conditional receipt writes and
-final policy checks remain locked; this is no general nonblocking-I/O promise.
-A failed durable step
-takes the pending task back out; the next pass reconciles from durable facts
-only; confirmed contention (``contention``) defers the same identity without a
-hold. ``dispatch=possible`` is written BEFORE a worker receives the task, in the
-launcher's one result write with the Project mark (``dispatch_projection``,
-``worker_assignment._commit_launch``), so a possibly-started occurrence is never
-replayed; existing orphan/custody recovery owns it. No exactly-once external
-effect is promised.
+Read receipts and prepare resources off-lock. Under queue+table locks recheck signatures,
+identity, edits and policy, enqueue, commit the receipt, advance the row and save the snapshot
+(False counts as failure). A failed durable step unqueues; recover only from durable facts.
+Confirmed contention defers the same identity without a hold. Before handoff the launcher
+writes ``dispatch=possible`` with the Project mark (``dispatch_projection``,
+``worker_assignment._commit_launch``). Only orphan/custody recovery owns a possible start;
+external effects need not be exactly once.
 
 A claimed occurrence with no result and no dispatch mark may prepare again once
 absent from the locked live queue: enqueue alone cannot reach a worker, and
@@ -656,9 +649,10 @@ def _room_moved(item: Dict[str, Any]) -> Any:
 
     room = item["owner_room"]
     try:
-        now, _known = task_project_membership(_queue().DRIVE_ROOT, {**item["task"], "project_id": room["source"]})
+        now, known = task_project_membership(_queue().DRIVE_ROOT, {**item["task"], "project_id": room["source"]})
     except Exception as exc:
         return True if contention(exc) else (getattr(exc, "reason", "registry_unreadable"), str(exc))
+    item["task"]["metadata"]["schedule_occurrence"]["room_proven"] = known  # same id may now be bound
     return now != room["chosen"]
 
 
@@ -669,6 +663,7 @@ def _owner_work_room(task: Dict[str, Any]) -> Optional[tuple]:
 
     try:
         project_id, known_room = task_project_membership(_queue().DRIVE_ROOT, task)
+        task["metadata"]["schedule_occurrence"]["room_proven"] = known_room
         if project_id:
             task["project_id"] = project_id
             task["_project_admission"] = project_admission_view(
@@ -827,6 +822,7 @@ def resolve_resource(task: Dict[str, Any], record: Dict[str, Any], *,
 
     try:
         project_id, known_room = task_project_membership(_queue().DRIVE_ROOT, task)
+        meta["schedule_occurrence"]["room_proven"] = known_room  # _bind can still name a folder's scope
         if lineage_room is not None:
             lineage_room["chosen"] = project_id
         if project_id:
@@ -1145,6 +1141,12 @@ def admit(prepared: List[Dict[str, Any]], *, stop: Optional[Callable[[], bool]] 
                         _refused(record, block, outcome, store=data if fresh_claim else None)
                         continue
                     enqueued = True
+                    if fresh_claim and (pid := outcome.get("project_id")) and (
+                            (not item.get("project_admission") and not prepared_task.get("project_id")) or
+                            (record.get("retarget_recovered_resource") is True and
+                             str(record["task"].get("project_id") or "").strip() == pid)):
+                        meta = outcome["metadata"]  # a deferred preparation may still share the nested record
+                        outcome["metadata"] = {**meta, "schedule_occurrence": {**meta["schedule_occurrence"], "room_proven": True}}
                     item["task"] = outcome  # preserve host-stamped continuation and admission facts
                     landed = _write_receipt(item, record, admitted_closure=admitted_closure, due=due)
                     if landed is not True:

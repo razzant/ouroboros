@@ -67,7 +67,7 @@
   "waits": true
  },
  {
-  "case": "the task moved on to a newer wait",
+  "case": "another card can name the same wait",
   "block": {
    "state": "open",
    "wait_for_answer": true
@@ -78,8 +78,25 @@
   },
   "row": {
    "quiz_state": "open",
-   "owner_wait_state": "resumed",
    "wait_for_answer": true
+  },
+  "status": "Waiting for your answer",
+  "waits": true
+ },
+ {
+  "case": "a completed wait survives a new question",
+  "block": {
+   "state": "open",
+   "wait_ended_at": "2026-09-16T00:01:00Z"
+  },
+  "owner_wait": {
+   "quiz_id": "another",
+   "state": "waiting"
+  },
+  "row": {
+   "quiz_state": "open",
+   "owner_wait_state": "resumed",
+   "wait_ended_at": "2026-09-16T00:01:00Z"
   },
   "status": "Unanswered · task continued",
   "waits": true

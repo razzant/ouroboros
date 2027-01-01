@@ -672,7 +672,7 @@ class TaskModelWait:
         self.seen_controls: set[str] = set()
         self.mailbox_stamp = None
         resume = task.get("_budget_pause_resume") or {}
-        sleep_since = resume.get("sleep_exclusion_since")
+        sleep_since = resume.get("sleep_exclusion_since") or native_sleep_started_at(task.get("_owner_wait_resume"))
         self.sleep_started_monotonic: float | None = (
             time.monotonic() - max(0.0, time.time() - float(sleep_since)) if sleep_since else None)
         # Public facts every new row of this owner carries (a review operation

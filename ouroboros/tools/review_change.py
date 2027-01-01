@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
-from ouroboros import review_frames, review_pause, review_records
+from ouroboros import review_frames, review_pause, review_records, review_session_usage
 from ouroboros.config import (
     adaptive_quorum, get_finalization_grace_sec, get_llm_transport_read_timeout_sec,
     get_runtime_mode, get_task_abs_ceiling_sec,
@@ -1015,9 +1015,11 @@ def system_seat_plan(row: Any) -> Dict[str, Any]:
     ``parallel_review._describe_review_wave`` and the gate write): route, effort, session
     target and profile, catalog id, a retrieving delivery — so the record names the row
     actually chosen, and names it even when the review is refused before any send."""
+    from ouroboros.review_execution_projection import session_processing_fields
     from ouroboros.reviewer_slot_config import row_effort
 
     return {"slot_id": row.slot_id, "model": row.target_id, "route": row.kind,
+            **session_processing_fields(row.kind, getattr(row, "row_processing", None)),
             "effort": row_effort(row), "session_target": row.session_target,
             "session_profile": row.profile_id, "subagent_id": row.subagent_id,
             "retrieves": True, "parts": [PART_CHANGE], "additional": False, "brief_sha": ""}
@@ -1035,10 +1037,8 @@ def run_system_review(ctx: ToolContext, *, reviewer: str = "", effort: str = "",
     moved under the review, or that Git could not compare, is a degraded reason). The report becomes
     ``memory/deep_review.md`` unless the review failed. Returns the record's result plus ``report``
     and ``usage``; ``BudgetExceeded`` propagates."""
-    from dataclasses import replace
-
     from ouroboros.deadline_utils import parse_deadline_ts
-    from ouroboros.deep_self_review import SystemReviewAsk, _start_gap, run_deep_self_review
+    from ouroboros.deep_self_review import SystemReviewAsk, report_failure_fields, run_deep_self_review
     from ouroboros.review_records import RECORDED_REVIEW_AUTHORITY, new_review_wave_id, reported_review_cost, review_failure_facts
     from ouroboros.tools.review import _owner_deadline_at
     from ouroboros.usage_accounting import UsageScope, current_usage_scope, usage_scope
@@ -1059,7 +1059,7 @@ def run_system_review(ctx: ToolContext, *, reviewer: str = "", effort: str = "",
     tree, head = _system_tree(system)  # the tree the reviewer is about to read
     scope = current_usage_scope() or UsageScope()
     wave = str(getattr(scope, "review_wave_id", "") or "") or new_review_wave_id()
-    with usage_scope(replace(scope, review_wave_id=wave)):  # the record and its sends share one round
+    with usage_scope(dataclasses.replace(scope, review_wave_id=wave)):  # the record and its sends share one round
         report, usage = run_deep_self_review(
             system, pathlib.Path(ctx.drive_root), llm,
             emit_progress or getattr(ctx, "emit_progress_fn", None) or (lambda _text: None),
@@ -1067,7 +1067,7 @@ def run_system_review(ctx: ToolContext, *, reviewer: str = "", effort: str = "",
     usage = dict(usage or {})
     failed = str(usage.get("execution_status") or "") == "infra_failed"
     refused = failed and str(usage.get("reason_code") or "") == "deep_self_review_unavailable"
-    cost = reported_review_cost(usage)
+    status = report_failure_fields(usage) if failed else {"status": "responded"}
     fact = body_fact(system, system_repo=system, data_dir=drive, treat_as_body=False)
     degraded = [f"system_review_failed: {usage.get('reason_code')}"] if failed and not refused else []
     after = _system_tree(system)
@@ -1075,6 +1075,13 @@ def run_system_review(ctx: ToolContext, *, reviewer: str = "", effort: str = "",
         degraded.append("system_tree_comparison_unavailable: Git did not name the files' state both before and after the review")
     if any(was and now and was != now for was, now in zip((tree, head), after)):
         degraded.append(f"system_tree_moved_during_review: tree {tree[:12]}->{after[0][:12]} head {head[:12]}->{after[1][:12]}")
+    report_fields = {"status": "not_dispatched"} if refused else {
+        **status, "raw_text": "" if failed else report, "model_id": str(usage.get("resolved_model") or ""),
+        "capability_delta": list(usage.get("capability_delta") or []),
+        "usage": review_session_usage.system_report_usage(usage, status, session=row.is_session),
+        # A failed /review keeps its reason on the row, before the report text can be pruned.
+        **(review_failure_facts({**status, "error": report}) if failed else {}),
+    }
     record = build_wave_record({
         "task_id": task_id, "root_task_id": str(getattr(ctx, "root_task_id", "") or task_id),
         "review_wave_id": wave,
@@ -1085,14 +1092,7 @@ def run_system_review(ctx: ToolContext, *, reviewer: str = "", effort: str = "",
         "enforcement": RECORDED_REVIEW_AUTHORITY,
         "structured": {"started_ts": started, "rows": [system_seat_plan(row)]},
         "slot_executions": dict(getattr(ctx, "_last_review_slot_executions", {}) or {}),  # the model the review ran on
-        "triad_raw": [] if refused else [{
-            "slot_id": row.slot_id, "status": "error" if failed else "responded", "raw_text": "" if failed else report,
-            "model_id": str(usage.get("resolved_model") or ""), "cost_usd": cost,
-            "capability_delta": list(usage.get("capability_delta") or []),
-            "usage": {"review_source_delivery": _start_gap(usage)[0]},
-            # A failed /review keeps its reason on the row, before the report text can be pruned.
-            **(review_failure_facts({"status": "error", "error": report,
-                                     "failure_code": str(usage.get("reason_code") or "")}) if failed else {})}],
+        "triad_raw": [{"slot_id": row.slot_id, **report_fields, "cost_usd": reported_review_cost(usage)}],
         "dispatch_refusal": {"kind": "reviewer_unavailable", "message": report} if refused else None,
         "degraded_reasons": degraded,
         "composition": "composed", "composition_reason": ask.reason, "chosen_by": "ouroboros" if reviewer else "owner",

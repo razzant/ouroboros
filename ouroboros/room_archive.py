@@ -679,7 +679,7 @@ def archive_page(drive_root: Any, room: str = MAIN, cursor: Any = None) -> Dict[
 
 
 def _page(conn, root, room, cursor, files: _RoomFiles):
-    from ouroboros.gateway.history_paging import import_floor
+    from ouroboros.chat_chain import import_floor
 
     room = str(room or MAIN)
     token = _cursor_token(cursor, room)

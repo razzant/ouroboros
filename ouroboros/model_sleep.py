@@ -285,8 +285,8 @@ def _pending_question(run: Any) -> bool:
                 TERMINAL_STATES and run.pending_interaction_ids and run.interaction_source)
 
 
-def _question_runs(ctx: Any) -> dict:
-    """Implicit attention is opportunistic, never a new arm-time prerequisite."""
+def _question_runs(ctx: Any) -> dict | None:
+    """Implicit attention is opportunistic, never a new arm-time prerequisite. ``None``: it could not be read now."""
     from ouroboros.store import acquisition_budget
 
     try:
@@ -294,7 +294,7 @@ def _question_runs(ctx: Any) -> dict:
             return _owned_runs(ctx, held_only=True)
     except Exception:
         log.debug("Sleep question observations unavailable for %s", ctx.task_id, exc_info=True)
-        return {}
+        return None
 
 
 def question_sources(ctx: Any, runs: Any = None) -> list:
@@ -304,34 +304,48 @@ def question_sources(ctx: Any, runs: Any = None) -> list:
     seen = seen_interactions(ctx)
     return [{"run_id": rid, "pending_interaction_ids": list(run.pending_interaction_ids),
              "interaction_source": dict(run.interaction_source)}
-            for rid, run in (_question_runs(ctx) if runs is None else runs).items()
+            for rid, run in ((_question_runs(ctx) or {}) if runs is None else runs).items()
             if _pending_question(run) and set(run.pending_interaction_ids) - set(seen.get(rid) or ())]
 
 
-def append_question_notice(ctx: Any, reason: str, messages: list, shown: Any = ()) -> None:
+def append_question_notice(ctx: Any, reason: str, messages: list, shown: Any = (), granted: Any = None,
+                           sleep: Any = None) -> None:
     """Expose the retained source on every return path, then remember notification only.
 
     ``shown`` rows already reached this transcript (the cold custody census): their refs
     count as delivered, so only questions beyond them are repeated, and the question
     that woke the author could not be re-read when neither they nor a fresh read
-    show it pending. A failed fresh read marks nothing it did not show.
+    show it pending. A failed fresh read marks nothing it did not show. ``granted`` is
+    the observation an explicit Resume or an applied update returned its own runs on: when a control took
+    this turn or that read failed, its questions are said as of then, never as current ones.
+    ``sleep`` is the saved sleep a new process returns from. An unknown-provider hold's own
+    (``delegate_hold``) leaves its question unseen: that process knows of no park, so only an
+    unseen question makes the hold send the round that can answer it.
     """
     import json
+    from types import SimpleNamespace
     from ouroboros.sleep_custody import record_question_notice
 
     record_question_notice(ctx, shown)
-    if reason.startswith("control:"):
-        return
-    runs = _question_runs(ctx)
+    runs, as_of = None if reason.startswith("control:") else _question_runs(ctx), ""
+    if runs is None:
+        granted = granted or {}
+        runs = {row["run_id"]: SimpleNamespace(**{**row, "settled": False})
+                for row in granted.get("runs") or [] if row.get("run_id")}
+        as_of = (f" as of {_utc(granted.get('observed_at')) or 'an unrecorded time'} (this return's own check; not "
+                 "read again since, so a question may have lapsed)")
     questions = question_sources(ctx, runs)
     waking = reason[13:] if reason.startswith("run_question:") else ""
     delivered = {str(row.get("run_id") or "") for row in shown if isinstance(row, dict)
                  and row.get("interaction_source") and row.get("pending_interaction_ids")}
     if questions:
-        messages.append({"role": "user", "content": "[SYSTEM NOTICE]\nDelegated question observation: "
+        messages.append({"role": "user", "content": f"[SYSTEM NOTICE]\nDelegated question observation{as_of}: "
                          + json.dumps(questions, ensure_ascii=False)
-                         + "\nRead the retained source or use delegate_wait; nothing answered the question."})
-        record_question_notice(ctx, questions)
+                         + "\nNothing answered a question shown here. Its interaction_source holds it whole, "
+                         "delegate_answer settles it, escalate passes it up, and delegate_wait may sleep past it until "
+                         "something new."})
+        if not ((sleep or {}).get("run_wait") or {}).get("hold"):
+            record_question_notice(ctx, questions)
     elif waking and waking not in delivered and not _pending_question(runs.get(waking)):
         messages.append({"role": "user", "content": "[SYSTEM NOTICE]\nThe question that woke you could not "
                          "be re-read now. Nothing was acknowledged; inspect " + waking + "."})
@@ -654,7 +668,7 @@ def wake_reason(ctx: Any, chosen: Dict[str, Any], *, seen: Any = (), review_entr
     # Questions need their responsible author, even when it selected another
     # branch. Reviewer custody belongs to its panel, never to this sleeper.
     interactions = seen_interactions(ctx)
-    for run_id, run in _question_runs(ctx).items():
+    for run_id, run in (_question_runs(ctx) or {}).items():
         shown = set(interactions.get(run_id) or ()) | set((chosen.get("interaction_seen") or {}).get(run_id) or ())
         if _pending_question(run) and set(run.pending_interaction_ids) - shown:
             return f"run_question:{run_id}"
@@ -896,6 +910,22 @@ def _own_lane_folder(ctx: Any) -> str:
                         "metadata": getattr(ctx, "task_metadata", None) or {}})
 
 
+def _written_folders(ctx: Any, chosen: Dict[str, Any]) -> List[str]:
+    """The folders this task's own delegated runs may still write (``project_lease.writer_rows``), by its custody now.
+    A run the sleep names is left out, since its end wakes it. Custody that cannot be read names none: it never refuses
+    a warm sleep, and a cold one's blockers say it."""
+    from ouroboros.delegate_custody_current import task_snapshot
+    from ouroboros.project_lease import writer_rows
+
+    try:
+        custody = task_snapshot(_canonical_root(ctx), str(ctx.task_id))
+    except Exception:
+        log.debug("Delegated writers of %s unreadable as its sleep arms", ctx.task_id, exc_info=True)
+        return []
+    runs = {run_id: run for run_id, run in custody["runs"].items() if run_id not in (chosen.get("runs") or ())}
+    return [row["workspace_root"] for row in writer_rows(runs, custody["pending"])]
+
+
 def _cold_sleep_words(ctx: Any, chosen: Dict[str, Any]) -> str:
     """What a cold sleep without accepted custody gives up with its process, said in every arming answer
     (``gives_up``): a root's folder's turn (``_own_lane_folder``), a root's retry included, as its lineage tells a
@@ -914,8 +944,9 @@ def _cold_sleep_words(ctx: Any, chosen: Dict[str, Any]) -> str:
         return ("If your work ends while you sleep, you are closed with it and your saved words and files are kept; "
                 "name your parent's task or set a wake time to be woken instead.")
     folder = "" if execution_owner(ctx).get("lane") == LANE_CONVERSATION else _own_lane_folder(ctx)
-    return (f"The turn in your folder {folder} goes with this process unless a writing helper of yours still runs: "
-            "another work may write there before you wake (commit first, or sleep warm to keep it).") if folder else ""
+    return (f"The turn in your folder {folder} goes with this process unless a writing helper of yours still runs or a "
+            "delegated run of yours still writes there: another work may write there before you wake (commit first, or "
+            "sleep warm to keep it).") if folder else ""
 
 
 #: What an arming answer adds to its reason when there is any; each waiting tool's answer carries them.
@@ -1001,26 +1032,31 @@ def request_sleep(ctx: Any, chosen: Dict[str, Any], mode: str) -> Dict[str, Any]
             retains_lane = bool(custody_project(ctx) and transferable_pairs(_canonical_root(ctx), str(ctx.task_id)))
         except Exception:
             retains_lane = False  # cold_blockers reports the actual unavailable custody
+    own, written = "", _written_folders(ctx, chosen) if live else []  # a delegated writer keeps its folder by itself
     if retains_lane:
-        from ouroboros.owner_pause import _member_coordinates
-        tree_id = _member_coordinates(ctx)[1]
         # The tree holds its root's folder lane (``project_lease.lane_folder``), whatever room waits for it: a root's
-        # own, a helper's or a retry's root's as the queue lists it. A root that records none keeps no lane: nothing
-        # below is read, so a busy store cannot refuse its sleep.
+        # own, a helper's or a retry's root's as the queue lists it. A root that records none keeps no lane: unless a
+        # run of its own writes somewhere nothing below is read, so a busy store cannot refuse its sleep.
         from ouroboros.task_results import resolve_ctx_lineage
 
         own = _own_lane_folder(ctx) if resolve_ctx_lineage(ctx)["is_root_task"] else None  # a root's retry is a root
         retains_lane = own != ""
-    if retains_lane:
+    if retains_lane or written:
         from ouroboros.native_task_wait import lane_rows, tree_folder_waits
+        from ouroboros.owner_pause import _member_coordinates
 
+        tree_id = _member_coordinates(ctx)[1]
         # Who answers for each named task (a queued retry for its original) is the work that needs the lane: one
         # reader for a task wait and an ordinary sleep, as their end is one effective result.
         selected_rows = lane_rows(ctx, named_tasks(chosen))
         queued = {selected: str(row.get("task_id") or selected) for selected, row in selected_rows.items()
                   if row.get("status") in {"requested", "scheduled"} and str(row.get("root_task_id") or selected) != tree_id}
-        folder, waits = tree_folder_waits(ctx, tree_id, own, queued.values()) if queued else ("", {})
+        folder, waits = tree_folder_waits(ctx, tree_id, own, queued.values(), written) if queued else ("", {})
         if folder and any(folder in waits.get(answer, ()) for answer in queued.values()):  # each folder it waits for
+            if folder in written:
+                raise ValueError(f"a delegated run of yours still writes in {folder}, which the selected queued work "
+                                 "waits for, so it cannot start before that run ends: wait for the run first, or name "
+                                 "it beside the task in await_messages(runs)")
             raise ValueError(f"this sleep keeps the lane of your folder {folder}, which the selected queued work waits "
                              "for, so it cannot start while you wait for it here: wait on another source or end this "
                              "turn; a cold sleep releases the lane unless your bound external runs or live writing "
@@ -1194,17 +1230,18 @@ def resumer_words(by: Any) -> str:
             + (f', saying "{reason}"' if reason else ""))
 
 
+def _utc(stamp: Any) -> str:
+    try:
+        return (datetime.datetime.fromtimestamp(float(stamp), datetime.timezone.utc).isoformat(timespec="seconds")
+                if stamp and not isinstance(stamp, bool) else "")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return ""
+
+
 def _wake_times(ready_at: Any, granted_at: Any, started_at: Any) -> str:
     """A cold return's times, each said only when known (an epoch time, never invented): when its wake became ready,
     when it was granted and when the work started, with the wait for a turn after readiness named apart."""
-    def utc(stamp: Any) -> str:
-        try:
-            return (datetime.datetime.fromtimestamp(float(stamp), datetime.timezone.utc).isoformat(timespec="seconds")
-                    if stamp and not isinstance(stamp, bool) else "")
-        except (TypeError, ValueError, OverflowError, OSError):
-            return ""
-
-    ready, granted, started = utc(ready_at), utc(granted_at), utc(started_at)
+    ready, granted, started = _utc(ready_at), _utc(granted_at), _utc(started_at)
     wake = " and ".join(filter(None, (ready and f"became ready at {ready}", granted and f"was granted at {granted}")))
     turn = (f": you waited {max(0.0, float(started_at) - float(ready_at)):.0f}s for your turn after the wake was ready"
             if ready and started else "")

@@ -75,6 +75,9 @@ def test_update_engine_split_keeps_release_invariant_protection():
         "supervisor/update_merge_plan.py",
         "supervisor/update_carriers.py",
         "supervisor/update_candidate.py",
+        "supervisor/update_handoff.py",
+        "supervisor/offline_installation.py",
+        "scripts/finish_rollback.py",
     ):
         assert path in RELEASE_INVARIANT_PATHS, path
         assert protected_path_category(path) == "release-invariant", path

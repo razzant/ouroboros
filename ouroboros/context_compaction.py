@@ -21,10 +21,11 @@ from dataclasses import asdict, replace
 from collections import Counter
 from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Sequence, Tuple
 
+from ouroboros.recorded_text import recorded_json
 from ouroboros.context_budget import (
     FACTS_DELTA_KEY,
     HOST_CONTEXT_KIND_KEY,
-    HOST_TEXT_SHA_KEY,
+    HOST_DISPLAY_SHA_KEY, HOST_TEXT_SHA_KEY,
     NATIVE_TOOL_FOLD_HOLD_KEY,
     NATIVE_VISIBLE_SOURCE_KEY,
     OWNER_REPLY_CITATION_KEY, PROGRAM_HISTORY_KIND, REPLY_SOURCE_SHA_KEY,
@@ -69,7 +70,7 @@ _BODY_ARGUMENT_CHARS = 120
 
 
 def _canonical_json(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    return recorded_json(value, sort_keys=True, separators=(",", ":"), default=str)
 
 
 def _canonical_bytes(value: Any) -> bytes:
@@ -93,8 +94,7 @@ def _context_tokens_for_messages(
 
 
 def _sha256(value: Any) -> str:
-    raw = value if isinstance(value, bytes) else str(value).encode("utf-8")
-    return hashlib.sha256(raw).hexdigest()
+    return hashlib.sha256(value if isinstance(value, bytes) else str(value).encode("utf-8")).hexdigest()
 
 
 def _utc(value: Any) -> Optional[datetime.datetime]:
@@ -372,7 +372,7 @@ def _atomic_units(
 
 
 # Complete prose carries only recognized keys; other host-typed rows stay raw.
-_PLAIN_ROW_KEYS = frozenset({"role", "content", "name", "cache_control", HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, REPLY_SOURCE_SHA_KEY, OWNER_REPLY_CITATION_KEY})
+_PLAIN_ROW_KEYS = frozenset({"role", "content", "name", "cache_control", HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, HOST_DISPLAY_SHA_KEY, REPLY_SOURCE_SHA_KEY, OWNER_REPLY_CITATION_KEY})
 # Assistant rows carry a Responses receipt, or the mark of a discarded one, and a route's reasoning; a fold retires all.
 _ASSISTANT_PROSE_KEYS = _PLAIN_ROW_KEYS | {"reasoning", "reasoning_content", "reasoning_details", "refusal",
                                           "annotations", NATIVE_TOOL_FOLD_HOLD_KEY, NATIVE_VISIBLE_SOURCE_KEY,
@@ -636,7 +636,7 @@ def _persist_reclaim_checkpoint(
         return store_actor_source_bytes(
             pathlib.Path(drive_root), str(task_id or "context_compaction"),
             category="context_checkpoints", source_id=selection.fingerprint,
-            data=json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8"),
+            data=recorded_json(payload, sort_keys=True, separators=(",", ":")).encode("utf-8"),
             extension="json",
         )
     except Exception as exc:

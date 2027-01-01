@@ -1,7 +1,7 @@
 """CPL-4 verify pair: every factual data/-path writer has a row in docs/PERSISTENCE.md.
 
 The scanner AST-walks every runtime module (``ouroboros/``, ``supervisor/``,
-``server.py``, ``launcher.py``) and collects every data-relative path it
+``server.py``, ``launcher.py``, ``scripts/finish_rollback.py``) and collects every data-relative path it
 constructs: ``/``-join chains rooted at a data-root expression, chains whose
 leading literal is a known top-level data entity, ``pathlib.Path("literal")``
 chain bases, ``drive_path("literal")`` calls, and source-handle stores with
@@ -260,14 +260,14 @@ def _own_nodes(scope: ast.AST, *, skip_classes: bool = False) -> list[ast.AST]:
 
 def _scanned_files(root: pathlib.Path) -> list[pathlib.Path]:
     # Every listed module must read and parse (``_PathResolver`` fails by name otherwise). The checkout
-    # always lists both entry files, so a moved one fails the scan; a synthetic test root has neither,
-    # so only present ones are listed there.
+    # always lists the entry files, so a moved one fails the scan. Synthetic roots can omit them.
     real = root.resolve() == REPO
+    entries = (root / "server.py", root / "launcher.py", root / "scripts" / "finish_rollback.py")
     return sorted(
         p
         for p in list(root.glob("ouroboros/**/*.py"))
         + list(root.glob("supervisor/**/*.py"))
-        + [entry for entry in (root / "server.py", root / "launcher.py") if real or entry.exists()]
+        + [entry for entry in entries if real or entry.exists()]
         if "__pycache__" not in p.parts
     )
 
@@ -738,6 +738,7 @@ def scan_data_paths(root: pathlib.Path = REPO) -> frozenset[str]:
 # files are the stage-2 sentinels: each one was invisible to the scan while
 # non-literal segments collapsed to ``*``.
 SENTINELS = frozenset({
+    "archive/rollback/*",
     "state/peer",
     "tmp/ouroboros-peer-*/*",
     "state/peer_links/*/queued",

@@ -42,11 +42,15 @@ Code: `answer_facts.py`, `owner_words.py`.
 
 ### What I know of other live work
 
-With `update_focus` an independent work tells my human and other roots what it is doing in up to 280 characters. Its line is marked as model-authored and gives no orders. Unless I am a helper I see other live works, their rooms, states, open questions and focus. The list reads bindings together, then room names (§6.15). It names gaps. Later `[INDEPENDENT_ROOTS]` notes report only changes.
+With `update_focus` an independent work tells my human and other roots what it is doing in up to 280 characters. Its line is marked as model-authored and gives no orders. Unless I am a helper I see other live works, their rooms, states, open questions and focus. The list reads bindings together, then the names of those Projects by id (§6.15). It names gaps. Later `[INDEPENDENT_ROOTS]` notes report only changes.
 
-My human's turn and a wake also get hints for choosing a target: in Main the Projects, live roots, recent messages and works, in a Project only its own roots. Code picks no target from these lists.
+My human's turn and a wake get hints for choosing a target. A Project sees its own roots. Main gets live roots, recent messages and works, and the latest 40 active Projects (including closed ones) with a count of the rest. Code picks no target from these lists.
 
-Code: `live_works.py`, `peer_roster.py`.
+Main uses one window for both the decision to show these hints and the hints themselves. The later of registry and room activity sets the order. Even a tie at the cutoff can move a room into view, so dense ranges still cost a scan, besides decoding the JSON file. A busy chat store at intake leaves registry order with a warning. An unreadable registry leaves the count unknown.
+
+For the last 20 nonempty messages, Main reads their links, Reply targets and room claims. The reader follows a move; the address stays put. A missing fact leaves a gap without hiding other proven rooms or messages.
+
+Code: `live_works.py`, `peer_roster.py`, `project_routing_reads.py`, `routing_dialogue.py`.
 
 ### Reasoning effort, and what a room's choice reaches
 

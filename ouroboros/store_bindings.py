@@ -42,6 +42,7 @@ import pathlib
 import re
 import shutil
 import sqlite3
+import stat
 import sys
 import threading
 import uuid
@@ -146,25 +147,77 @@ def _require_writable(txn: Any, state: Dict[str, Any]) -> None:
 
 # ---------------------------------------------------------------------------------------------- reads
 
-def _readable_state(txn: Any) -> Dict[str, Any]:
+_EMPTY_IMPORT_PROBE_BYTES = 4096  # room for whitespace around the empty schema-1 object
+
+
+def legacy_present(root: Any) -> bool | str:
+    """Before the display snapshot, return False for absence, a small file's SHA-256
+    or True for presence alone. The digest also keys reuse of the publication."""
+    path = legacy_path(root)
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(info.st_mode) or info.st_size > _EMPTY_IMPORT_PROBE_BYTES:
+        return True
+    try:
+        with path.open("rb") as source:
+            raw = source.read(info.st_size + 1)
+    except OSError:
+        return True  # The file was present. Only an empty import needs its bytes.
+    return hashlib.sha256(raw).hexdigest() if len(raw) == info.st_size else True
+
+
+def _import_ready(state: dict, legacy: bool | str | None) -> bool:
+    """A non-empty table needs an export fence to reach an older writer. An empty
+    import can leave its file unfenced, so its receipt covers only the same bytes."""
+    if not legacy:
+        return legacy is False  # an unreadable file probe proves no absence
+    receipt = state["import"]
+    digest = receipt.get("file_sha256")
+    rows = receipt.get("rows")
+    unchanged_empty = type(rows) is int and rows == 0 and legacy == digest
+    return (state["export"] is None and receipt.get("state") == "done"
+            and isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest) is not None
+            and (state["seq"] > 0 or unchanged_empty))
+
+
+def _readable_state(txn: Any, *, legacy: bool | str = False) -> Dict[str, Any]:
     state = _state(txn)
     _require_readable(state)
+    if not _import_ready(state, legacy):
+        raise store.StoreMigrating("Project bindings await import")
     return state
+
+
+def placement_revision_in(txn: Any, *, legacy: bool | str) -> tuple[str, int]:
+    """Raw epoch and sequence, even before the first move. A token and a negative
+    address need the same evidence. This reads no binding rows or openings."""
+    state = _readable_state(txn, legacy=legacy)
+    _check_table(txn, state)
+    return state["epoch"], state["seq"]
 
 
 def _read(txn: Any, where: str = "", params: Tuple[Any, ...] = (), *, texts: bool,
           task_ids: Iterable[str] | None = None) -> _Rows:
     """Capture one selection from a readable store. Only content readers join retained copies."""
-    state = _readable_state(txn)
-    _check_table(txn, state)
+    revision = placement_revision_in(txn, legacy=False)
     rows = _Rows(txn, where, params, texts=texts, task_ids=task_ids)
-    rows.revision = state["epoch"], state["seq"]
+    rows.revision = revision
     return rows
 
 
 def _content(root: Any, where: str = "", params: Tuple[Any, ...] = (), *, task_ids: Iterable[str] | None = None) -> _Rows:
     with store.open_store(root, write=False) as txn:
         return _read(txn, where, params, texts=True, task_ids=task_ids)
+
+
+def reply_snapshot(*, effect=False) -> bool:
+    """A pure Reply read joins one_read. Delivery needs a fresh selection; neither may start I/O under Q."""
+    scope = _ONE_READ.get()
+    if scope is not None and (effect or None in scope):
+        raise store.StoreError("Reply placement needs an independent read outside the queue lock")
+    return scope is not None
 
 
 def require_independent_read() -> None:
@@ -177,6 +230,13 @@ def slim_rows_in(txn: Any, task_ids: Iterable[str]) -> _Rows:
     """Capture by primary key in an independent read. Decode with .slim() after release."""
     require_independent_read()
     return _read(txn, texts=False, task_ids=tuple(task_ids))
+
+
+def display_rows_in(txn: Any, task_ids: Iterable[str], *, legacy: bool | str) -> _Rows:
+    """Ordinary keyed reads already check the revision. Only a file needs the extra proof."""
+    if legacy is not False:
+        _readable_state(txn, legacy=legacy)
+    return slim_rows_in(txn, task_ids)
 
 
 def result_project(txn: Any, task_id: str) -> dict:
@@ -267,7 +327,7 @@ def task_row(root: Any, task_id: str) -> Tuple[bool, Any]:
     """``(held, value)``: whether the store holds a binding for the task and its value as written (its copy joined;
     a held value can be a malformed legacy ``None``). Typed store errors propagate; a copy that is missing or
     damaged leaves the row without it, marked (``_marked``; the export names it too)."""
-    for tid, row, intact in _content(root, "WHERE b.task_id=?", (str(task_id),)).full():
+    for tid, row, intact in _content(root, "WHERE unlikely(b.task_id=?)", (str(task_id),)).full():
         if not intact:
             log.warning("The retained opening of task %s's binding is missing or damaged", tid)
         return True, _marked(row, intact)
@@ -363,13 +423,11 @@ def with_texts(root: Any, rows: Iterable[Any]) -> List[Any]:
             else row for row in rows]
 
 
-def revision(root: Any) -> Tuple[str, int]:
-    """``(epoch, seq)`` of ROOT's bindings: one meta read; typed errors when they cannot be read now."""
+def revision(root: Any, *, legacy: bool | str = False) -> Tuple[str, int]:
+    """Public point of ROOT's readable bindings, shared by all empty maps."""
 
     with store.open_store(root, write=False) as txn:
-        state = _state(txn)
-    _require_readable(state)
-    return tuple(_index.point(state["epoch"], state["seq"]))
+        return tuple(_index.point(*placement_revision_in(txn, legacy=legacy)))
 
 
 def rooms_since(root: Any, seq: Optional[int]) -> Tuple[set, list]:
@@ -396,6 +454,20 @@ def one_read():
         yield
         return
     token = _ONE_READ.set({})
+    try:
+        yield
+    finally:
+        _ONE_READ.reset(token)
+
+
+@contextlib.contextmanager
+def independent_read():
+    """Set the operation's pinned map aside while it reads what its own commit changed, then restore it.
+    Under the queue lock (``read_before``) refuse before any I/O."""
+    scope = _ONE_READ.get()
+    if scope is not None and None in scope:
+        raise store.StoreError("Task bindings cannot be read again under the queue lock")
+    token = _ONE_READ.set(None)
     try:
         yield
     finally:
@@ -511,6 +583,13 @@ class _Projection(dict):
     stamp: BindingStamp
 
 
+def projection_matches(txn: Any, rows: _Projection, *, legacy: bool | str) -> bool:
+    """Confirm the import and revision before using a decoded map with this task snapshot."""
+    state = _readable_state(txn, legacy=legacy)
+    _check_table(txn, state)
+    return rows.stamp == BindingStamp.observed(txn, txn.root, state, _identity)
+
+
 def _check_table(txn, state: Dict[str, Any]) -> bool:
     """Only a pre-15 store lacks both witnesses. An absent root has an empty in-memory schema."""
     if _present(txn):
@@ -536,8 +615,19 @@ def _current(root: Any, key: str) -> Dict[str, Any]:
                 del _HELD[key]
         held = None
     before_open = held
+    scope = _ONE_READ.get()
+    if scope is not None:
+        # Probe before the pinned snapshot: an import can remove the file afterwards,
+        # and a later activity check under Q must use memory alone.
+        try:
+            legacy = legacy_present(root)
+        except OSError:
+            legacy = None
     with store.open_store(root, write=False) as txn:
         state = _readable_state(txn)
+        if scope is not None:
+            # A receipt can change without moving a row, even on a warm map hit.
+            scope["activity", key] = _import_ready(state, legacy)
         stamp = BindingStamp.observed(txn, key, state, _identity)
         identity = stamp.file
         if held is not None and held.file != identity:
@@ -573,8 +663,8 @@ def forget(root: Any = None) -> None:
             _HELD.pop(str(pathlib.Path(root)), None)
 
 
-def _capture(txn, request):
-    state = _readable_state(txn)
+def _capture(txn, request, *, legacy=False):
+    state = _readable_state(txn, legacy=legacy)
     stamp = BindingStamp.observed(txn, txn.root, state, _identity)
     if not _check_table(txn, state):
         return _index.BindingCapture(request, stamp)
@@ -593,16 +683,28 @@ def select_in(txn, *, task_ids=(), source_keys=(), project_chats=(), project_ids
     return _capture(txn, BindingRequest.of(task_ids, source_keys, project_chats, project_ids, placement_chats))
 
 
-def _selection(root, request):
+def scoped_projection(root: Any, *, require_imported: bool = False) -> Optional[Dict[str, Any]]:
+    """Use the operation's map, including its import proof when needed to infer absence.
+    None means the caller owns an independent read."""
     scope = _ONE_READ.get()
+    if scope is None:
+        return None
+    key = str(pathlib.Path(root))
+    if None in scope and key not in scope:
+        raise store.StoreError("Task bindings were not read for this root before the lock")
+    rows = projection(root)
+    if require_imported and not scope.get(("activity", key)):
+        raise store.StoreMigrating("Project bindings await import")
+    return rows
+
+
+def _selection(root, request):
     try:
-        if scope is not None:
-            if None in scope and str(pathlib.Path(root)) not in scope:
-                raise store.StoreError("Task bindings were not read for this root before the lock")
-            rows = projection(root)
+        if (rows := scoped_projection(root, require_imported=request.activity)) is not None:
             return _index.BindingCapture(request, rows.stamp, pinned=rows)
+        legacy = request.activity and legacy_present(root)
         with store.open_store(root, write=False) as txn:
-            return _capture(txn, request)
+            return _capture(txn, request, legacy=legacy)
     except sqlite3.Error as exc:  # a stand-in store reader may leave SQLite errors untyped
         raise store.StoreError("Task bindings unavailable") from exc
 
@@ -624,7 +726,7 @@ def display_activity(root, project_ids: set[str]) -> tuple[frozenset[str], bool]
     try:
         with store.acquisition_budget(0), store.published_transactions():
             return project_activity(root, project_ids)
-    except store.StoreError:
+    except (store.StoreError, OSError):
         return frozenset(), False
 
 
@@ -696,7 +798,7 @@ def bind(root: Any, row: Dict[str, Any], origin: Dict[str, Any]) -> Tuple[Dict[s
     with store.open_store(root, write=True) as txn:
         state = _state(txn)
         _require_writable(txn, state)
-        found = _Rows(txn, "WHERE b.task_id=?", (tid,), texts=True).full()  # a write: decided inside it
+        found = _Rows(txn, "WHERE unlikely(b.task_id=?)", (tid,), texts=True).full()  # decide inside the write
         existing = found[0][1] if found else None
         start = _index.point(state["epoch"], state["seq"])
         outcome = "inserted"

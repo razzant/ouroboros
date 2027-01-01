@@ -12,7 +12,7 @@ models, days and times, never words, and names no room, work or account.
   move it: the room ``--room`` names, else the one with most receipts. Compare two periods with the same ``--room``.
   ``room_talk_since`` is since when the room's conversation stands whole where no telling covers it, the middle of the
   day's starts (the earlier of two): the earlier, the more stands. ``all`` is no row shortened, ``none`` is even the
-  newest one shortened, ``-`` is starts that did not say it yet.
+  newest one shortened, ``-`` is starts that did not say it yet. The message a wake answers is left aside.
 - starts: ``context_memory_view`` receipts of integrating roles (all but a child and a nanny). One work writes one at
   its start and one at each later rebuild. The Max gate weighs the memory in host tokens: ``memory_whole`` in its
   ordinary form, ``memory_told`` in its shortest telling, weighed only where the ordinary form did not fit. ``need``

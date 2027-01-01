@@ -2,11 +2,9 @@
 
 The first root terminal transition records provenance; readiness precedes all
 effects and the Project receipt retains Main disposition after readiness retires.
-A separate short-lived projection
-lock serializes callbacks, never holding the result lock across reentrant IO.
-The chat row's token heals append/receipt-write crashes. Main retains its exact addressed event and retry schedule in readiness until
-the strict sender acknowledges it or records an unconfirmed first send. The bounded
-outbox remains a transport cache; its eviction/retry limits never discharge canonical debt.
+A projection lock serializes callbacks without holding the result lock over reentrant IO.
+The chat token heals append/receipt crashes. Readiness keeps Main's exact addressed event and retry
+schedule until a strict ACK or an unconfirmed first send. Outbox eviction never discharges that debt.
 External send/register crash gaps remain at-least-once.
 
 The same rows are the source of a memory page's host stamp (``stamp_facts``,
@@ -24,6 +22,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterable
 
 from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
+from ouroboros.recorded_text import display_text
 from ouroboros.task_results import (
     _TRULY_TERMINAL_STATUSES,
     is_reconciled_presence_placeholder, load_task_result, resolve_task_lineage, task_result_path, write_task_result,
@@ -607,12 +606,12 @@ def _prepare(root: Any, tid: str, task: dict, event: dict) -> tuple[dict, bool]:
             return None
         chat_id = effective.get("chat_id")
         if chat_id is None:
-            chat_id = event.get("chat_id", 0)
+            chat_id = event.get("chat_id")
         minted = True
         return {"status": current["status"], "canonical_terminal_projection_ready": {
             "summary_id": f"task-terminal:{tid}", "token": uuid.uuid4().hex,
             "attempt": attempt, "task_done_ts": utc_now_iso(),
-            "terminal_time": terminal_time_fact(current), "chat_id": int(chat_id or 0),
+            "terminal_time": terminal_time_fact(current), "chat_id": None if chat_id is None else int(chat_id or 0),
             **({"live_recovery": True} if live_recovery else {}),
         }}
 
@@ -782,8 +781,10 @@ def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dic
     role = str(row.get("role") or ("root" if is_root else "child"))
     parent = str(lineage["parent_task_id"] or "")
     placement = _placement(row)
-    chat_id = (placement["bound_chat"] if is_root and placement and placement["bound_chat"] is not None
-               else int(ready.get("chat_id", row.get("chat_id", event.get("chat_id", 0))) or 0))
+    chat = ready.get("chat_id", row.get("chat_id", event.get("chat_id")))
+    if is_root and placement:  # Recovery can lack the live event. Explicit zero remains hidden.
+        chat = placement["bound_chat"] if placement["bound_chat"] is not None else placement["chat_id"] if chat is None else chat
+    chat_id = int(chat or 0)
     from ouroboros.presence_recovery import call_start_failure, retained_turn_facts
 
     if failure := call_start_failure(row):
@@ -1376,10 +1377,10 @@ def settle_terminal_projection(drive_root: Any, task_id: str, *, task: dict | No
             # Includes the receipt-only re-entry after the answer ack, when nothing is owed.
             stored, receipts = _bound_from_snapshot(drive_root, tid, stored)
             stored = _place_root(drive_root, tid, task, stored)
-            ready = stored.get("canonical_terminal_projection_ready")
+            ready = (stored or {}).get("canonical_terminal_projection_ready")
             if not isinstance(ready, dict) or is_reconciled_presence_placeholder(stored):
-                waits["on"] = "nothing_owed"
-                return SETTLEMENT_NONE
+                waits["on"] = "project_phase" if stored is None else "nothing_owed"
+                return SETTLEMENT_DEFERRED if stored is None else SETTLEMENT_NONE
             marker = stored.get("canonical_terminal_projection")
             if not isinstance(marker, dict) or marker.get("token") != ready.get("token"):
                 cause, receipts = _publication_inputs(drive_root, tid, task, stored, receipts=receipts)
@@ -1494,30 +1495,29 @@ def _source_address(address: Any) -> str | None:
 def _stamp_entry(task_id: str, row: dict, source: str, address: Any = None) -> dict:
     """One task's stamp: the keys every page carries, then optional facts copied from the same source.
 
-    Copied, never interpreted: ``outcome_final``, ``outcome_authority`` and ``reason_code``
-    as the source holds them, ``objective_status`` with its ``objective_source`` and
-    ``objective_reason`` from its ``outcome_axes`` (an author's acceptance is never a reviewer's
-    pass); the axes themselves stay with their source (one axis can be kilobytes of policy denials).
+    Copy finality, authority and reason from the record, escaping only the host's
+    words for display. Keep references exact and the objective's source and reason
+    beside its status (author acceptance is not reviewer approval). The full axes
+    can hold kilobytes of policy denials and stay at the source.
     """
-    entry = {"task_id": task_id, "status": str(row.get("status") or ""), "outcome": str(row.get("outcome") or ""),
-             "outcome_phase": str(row.get("outcome_phase") or ""), "source": source,
+    entry = {"task_id": task_id, **{key: display_text(str(row.get(key) or ""))
+                                   for key in ("status", "outcome", "outcome_phase")}, "source": source,
              "result_ref": row.get("result_ref") or {"kind": "task_result", "task_id": task_id,
                                                       "reader": "get_task_result"}}
     if row.get("reason_detail"):
-        entry["review_verdict"] = str(row["reason_detail"])
+        entry["review_verdict"] = display_text(str(row["reason_detail"]))
     if isinstance(row.get("outcome_final"), bool):
         entry["outcome_final"] = row["outcome_final"]
     if isinstance(row.get("outcome_authority"), str) and row["outcome_authority"].strip():
-        entry["outcome_authority"] = row["outcome_authority"].strip()
+        entry["outcome_authority"] = display_text(row["outcome_authority"].strip())
     if row.get("reason_code"):
-        entry["reason_code"] = str(row["reason_code"])
+        entry["reason_code"] = display_text(str(row["reason_code"]))
     axes = row.get("outcome_axes")
     objective = axes.get("objective") if isinstance(axes, dict) else None
     if isinstance(objective, dict) and objective.get("status"):
-        entry["objective_status"] = str(objective["status"])
-        entry.update({f"objective_{key}": str(objective[key]) for key in ("source", "reason") if objective.get(key)})
-    where = _source_address(address) if address is not None else None
-    if where:
+        entry.update({f"objective_{key}": display_text(str(objective[key]))
+                      for key in ("status", "source", "reason") if objective.get(key)})
+    if address is not None and (where := _source_address(address)):
         entry["source_address"] = where
     return entry
 

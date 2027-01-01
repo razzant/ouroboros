@@ -18,6 +18,7 @@ import pathlib
 import time
 from typing import Any
 from ouroboros.observability import stamp_finalization_enqueue
+from ouroboros.terminal_time import mark_start_refusal, resume_identity, same_drive
 from ouroboros.utils import error_fields, utc_now_iso
 from supervisor.log_addressing import task_event_queue
 
@@ -694,8 +695,8 @@ def worker_main(wid: int, in_q: Any, out_q: Any, repo_dir: str, drive_root: str,
                 # Only an outstanding probe or an owed custody write is rechecked, at the hold
                 # cadence: never an idle timer.
                 task = in_q.get(timeout=_HOLD_POLL_SEC) if probe or custody_owed.pending() else in_q.get()
-                if task is not None and task.get("type") == "custody_owed_wake":
-                    raise _queue.Empty  # the owed write is this wake's only duty
+                if task is not None and "id" not in task and task.get("type") in ("custody_owed_wake", "owner_wait"):
+                    raise _queue.Empty  # a wake or late reply to an interrupted park carries no new task
             except _queue.Empty:
                 custody_owed.drain()
                 if probe is None:
@@ -726,13 +727,11 @@ def worker_main(wid: int, in_q: Any, out_q: Any, repo_dir: str, drive_root: str,
 
 def run_worker_task(agent: Any, task: dict, *, wid: int, out_q: Any, repo_dir: str, drive_root: str,
                     on_failure: Any = None) -> None:
-    """One task's body, in whichever process carries it: a conversation turn's first step
-    (``worker_chat_lane.prepare_conversation_task``), the agent's ``handle_task`` and the returned
-    frames. The inline executors run this same body on a thread of the server process;
-    ``on_failure(runner, error)`` may claim a failure (a live call's own close and refusal) by
-    returning True before the ordinary exception terminal is recorded."""
-    from ouroboros import store_timing
+    """Prepare, run and publish one task in a worker or an inline server thread.
+    A live call can handle its own refusal by returning True from on_failure(runner, error)."""
+    from ouroboros import memory_view_job, store_timing
     from ouroboros.agent import make_agent
+    from supervisor.worker_chat_lane import CarrierTurn, pooled_turn_phases
 
     _drive = pathlib.Path(drive_root)
     task_drive_root = str(task.get("drive_root") or drive_root)
@@ -745,23 +744,11 @@ def run_worker_task(agent: Any, task: dict, *, wid: int, out_q: Any, repo_dir: s
             budget_drive_root=str(task.get("budget_drive_root") or drive_root),
         )
         runner.owner_wait_callback = agent.owner_wait_callback
-    # A conversation turn's execution facts: its receipt, its endpoint hooks (the Stop
-    # marker, the namer, the phase observer) and this thread's store meter. Any other
-    # task's endpoint observes only its start phases (#2862), through the same producer.
-    carrier_turn = None
-    if task.get("_conversation_prepare"):
-        from supervisor.worker_chat_lane import CarrierTurn
-
-        carrier_turn = CarrierTurn(task, task_drive_root, out_q, worker_id=wid)
-        hooks = carrier_turn.hooks()
-    else:
-        from supervisor.worker_chat_lane import pooled_turn_phases
-
-        hooks = {"on_frame": pooled_turn_phases(task, out_q, worker_id=wid).observe}
-    # The task's own endpoint (the direct lane's TurnEventQueue shape): every
-    # telemetry frame this task emits — live, or from a callback that
-    # outlives it — carries its chat and lineage by value, so the
-    # supervisor can handle it after task_done without a RUNNING row.
+    # Conversations also own a receipt, Stop marker, namer and store meter. Other tasks report start phases only.
+    carrier_turn = CarrierTurn(task, task_drive_root, out_q, worker_id=wid) if task.get("_conversation_prepare") else None
+    hooks = (carrier_turn.hooks() if carrier_turn is not None
+             else {"on_frame": pooled_turn_phases(task, out_q, worker_id=wid).observe})
+    # Late callbacks keep this task's chat and lineage even after task_done retires its RUNNING row.
     task_queue = task_event_queue(out_q, task, **hooks)
     pool_queue = getattr(runner, "_event_queue", None)
     runner._event_queue = task_queue
@@ -770,8 +757,6 @@ def run_worker_task(agent: Any, task: dict, *, wid: int, out_q: Any, repo_dir: s
     catalog = getattr(runner, "tools", None)
     if hasattr(catalog, "copy_for"):
         runner.tools = catalog.copy_for(catalog._ctx)
-    from ouroboros import memory_view_job
-
     memory_view_job.bind_turn(task.get("id"), lambda: runner._emit_task_heartbeat(str(task.get("id") or ""), "running"))
     try:
         try:
@@ -784,10 +769,8 @@ def run_worker_task(agent: Any, task: dict, *, wid: int, out_q: Any, repo_dir: s
                 return
             events = None
             if not task.get("_presence_run") and (carrier_turn is not None or _owner_input_refused(task, task_error)):
-                # A conversation turn's failure is its own terminal, with the owner's keyed final (the old
-                # lane's words); a saved pause or unreadable evidence is left to recovery, as below. The spent
-                # budget's refusal before the body is returned like a carrier refusal: the slot stays alive. That
-                # refusal of the owner's fresh input ends the same way whatever first step its carrier still owed.
+                # A conversation failure or pre-start budget refusal keeps the owner's keyed final and
+                # the slot alive. A saved pause or unreadable evidence goes to recovery.
                 from supervisor.worker_chat_lane import conversation_exception_terminal
 
                 events = conversation_exception_terminal(runner, task, task_error, task_queue, drive_root,
@@ -800,25 +783,32 @@ def run_worker_task(agent: Any, task: dict, *, wid: int, out_q: Any, repo_dir: s
             runner._event_queue = pool_queue
             if carrier_turn is not None:
                 carrier_turn.ended()
+        notice = None
         for e in events:
-            e2 = dict(e)
-            e2["worker_id"] = wid
-            if (
-                e2.get("type") == "task_done"
-                and e2.get("task_id") == task.get("id")
-                and not task.get("_is_direct_chat")
-            ):
-                # Earlier frames (including the answer) keep their order.
-                # Do not release this slot until its first save attempt ends.
+            e2 = {**e, "worker_id": wid}
+            own = e.get("task_id") == task.get("id") and not task.get("_is_direct_chat")
+            if (own and e.get("type") == "send_message" and e.get("terminal_origin") == "host_notice"
+                    and task.get("delegation_role") == "subagent" and task.get("_budget_pause_resume")
+                    and not e.get("is_progress") and same_drive(task_drive_root, _drive) is not True):
+                # The executor saved this frame with its proposal. Only copy-back can authorize the send.
+                notice = e2
+                continue
+            if own and e.get("type") == "task_done":
                 try:
                     from ouroboros.headless import prepare_terminal_task_files
 
+                    answer_id = e2.pop("_child_answer_id", None) if notice else None
+                    if answer_id and answer_id == notice.get("delivery_id"):
+                        e2["_resume_notice"] = (task.get("_phase_generation"), resume_identity(task["_budget_pause_resume"]), notice)
                     prepared = prepare_terminal_task_files(_drive, task)
-                    if prepared.get("error"):
-                        log.warning("Terminal file preparation for %s: %s", task.get("id"), prepared["error"])
+                    if "_resume_notice" in e2 and (prepared.get("resume_notice") or {}).get("delivery_id") == answer_id:
+                        del e2["_resume_notice"]
+                        task_queue.put(stamp_finalization_enqueue(notice))
+                        e2["_child_answer_id"] = notice["delivery_id"]
                 except Exception:
-                    # File publication must not enter the model's crash-retry rail.
-                    log.exception("Terminal file preparation failed for %s", task.get("id"))
+                    # Always release through task_done. File recovery must never repeat the model's work.
+                    log.exception("Terminal publication failed for %s", task.get("id"))
+                notice = None
                 e2["_files_prepared_attempt"] = int(task.get("_attempt") or 1)
             task_queue.put(stamp_finalization_enqueue(e2))
     finally:
@@ -832,10 +822,8 @@ def run_worker_task(agent: Any, task: dict, *, wid: int, out_q: Any, repo_dir: s
 
 
 def _owner_input_refused(task: dict, error: BaseException) -> bool:
-    """Whether ERROR is the start gate's spent-budget refusal before the body (``agent.handle_task``'s typed
-    ``budget_exhausted``) of the owner's own fresh direct input (``usage_admission.start_gate_owns``, never a wake's):
-    by that origin and outcome it is the turn's own end, though the row carries no first step of its carrier, as a
-    message an older release saved for after Restart does (writers before b7316f35463 removed it, #5062)."""
+    """The start gate refused the owner's fresh input for spent budget. Identify it by origin and cause
+    even when a pre-b7316f35463 Restart dropped the conversation preparation step (#5062)."""
     from ouroboros.consciousness_authority import is_consciousness_origin
     from ouroboros.usage_admission import start_gate_owns
 
@@ -845,17 +833,9 @@ def _owner_input_refused(task: dict, error: BaseException) -> bool:
 
 def _run_task_body(runner: Any, task: dict, task_drive_root: str, task_queue: Any, repo_dir: str = "",
                    wid: Any = None) -> list:
-    """The carrier's first step for a conversation turn, then the agent's loop; a refusal is the turn's own terminal
-    (an exception is too: ``run_worker_task`` routes it to ``conversation_exception_terminal``).
-
-    A Presence turn is its own runner, never the pool's generic ``handle_task``: a Host-admitted one
-    (``presence_runner.PRESENCE_RUN_KEY``) re-admits from durable facts, takes the gate, runs and reports its
-    settlement as a frame; a moved turn's saved record (a Resume, a restart's return) continues there too.
-    Its gate, allowance, autonomy and cost cap are read before its agent starts, so it takes the task start's
-    settings here, as ``handle_task`` does: a worker's own environment is the one it was born with (a forkserver
-    child keeps the server's from the forkserver's start), and a saved change would never reach a fresh carrier.
-    A failed reload is disclosed on the turn's own endpoint, which names its chat (the pooled agent may still
-    carry its previous task's)."""
+    """Run the conversation carrier's first step and the task. Presence owns its admission and settlement,
+    also on return. Reload its controls here, before its agent starts: a forkserver keeps old settings.
+    Report failures through this turn's endpoint since the agent may still name its previous chat."""
     if task.get("_presence_run") or task.get("_presence_turn"):
         from ouroboros.config import task_settings_scope
         from ouroboros.presence_carrier import carry_presence_turn
@@ -869,32 +849,40 @@ def _run_task_body(runner: Any, task: dict, task_drive_root: str, task_queue: An
             return carry_presence_turn(task, task_queue, repo_dir, task_drive_root, worker_id=wid,
                                        owner_wait_callback=getattr(runner, "owner_wait_callback", None)) or []
     from ouroboros.deployment_extensions import HOLD_REASON, hold_reason
+    from ouroboros.llm_attempt import PhysicalDispatchInterrupted
 
-    if task.get("_conversation_prepare"):
+    if conversation := bool(task.get("_conversation_prepare")):  # preparation removes the marker
         from supervisor.worker_chat_lane import ConversationRefusal, prepare_conversation_task, refusal_terminal
 
         try:
             prepare_conversation_task(runner, task, task_drive_root, broadcast=lambda msg: task_queue.put(dict(msg)))
         except ConversationRefusal as refusal:
+            mark_start_refusal(refusal.usage)
             return refusal_terminal(runner, task, refusal, task_queue)
-    if hold_reason() == HOLD_REASON:  # a required extension not running in THIS process: the task's own end
-        return _held_terminal(runner, task, task_queue)
-    return runner.handle_task(task)
+    if hold_reason() != HOLD_REASON:
+        try:
+            return runner.handle_task(task)
+        except PhysicalDispatchInterrupted as exc:  # the same hold at the agent's second check
+            if (not getattr(exc, "before_task_start", False) or exc.control_reason != HOLD_REASON
+                    or conversation and not task.get("_budget_pause_resume")):
+                raise
+    return _held_terminal(runner, task, task_queue)
 
 
 def _held_terminal(runner: Any, task: dict, task_queue: Any) -> list:
-    """A deployment's hold before any body (``deployment_extensions.hold_reason``): the task's typed host notice,
-    returned like a carrier refusal, so the slot stays alive; no model call, no tool, no other task's facts.
-    A Presence turn meets the same check in ``handle_task`` inside its own settlement."""
+    """Both checks refuse before work without borrowing facts. An unused root Resume returns to its pause.
+    Presence checks its own deployment in handle_task."""
     from ouroboros.agent_task_pipeline import emit_task_results
     from ouroboros.deployment_extensions import HOLD_REASON, hold_text
+    from ouroboros.post_task_synthesis import skipped_post_task
 
     events: list = []
-    emit_task_results(
-        runner.env, runner.memory, runner.llm, events, task, hold_text(),
-        {"terminal_origin": "host_notice", "execution_status": "infra_failed", "reason_code": HOLD_REASON},
-        {"reasoning_notes": [], "tool_calls": []}, time.time(), runner.env.drive_path("logs"),
-        ctx=None, event_queue=task_queue)
+    task["_skip_post_task_synthesis"] = True
+    trace = {"reasoning_notes": [], "tool_calls": [], "root_phase_checkpoint": skipped_post_task(HOLD_REASON)}
+    usage = {"terminal_origin": "host_notice", "execution_status": "infra_failed", "reason_code": HOLD_REASON}
+    mark_start_refusal(usage)
+    emit_task_results(runner.env, runner.memory, runner.llm, events, task, hold_text(), usage, trace,
+                      time.time(), runner.env.drive_path("logs"), ctx=None, event_queue=task_queue)
     return events
 
 

@@ -16,7 +16,7 @@ from tests.test_project_routing_v664 import _ctx
 
 
 class _Now:
-    def __init__(self, target, args=(), kwargs=None, daemon=False):
+    def __init__(self, target, args=(), kwargs=None, daemon=False, name=None):
         self.target, self.args, self.kwargs = target, args, kwargs or {}
 
     def start(self):
@@ -117,12 +117,9 @@ def test_a_busy_store_is_a_disclosed_gap_and_the_message_still_gets_its_turn(mai
     assert metadata["main_routing_manifest"]["omissions"]["root_tasks"] is None  # unknown, not zero
 
 
-def test_a_converted_root_never_vanishes_from_its_room_while_the_bindings_cannot_be_read(tmp_path, caplog, monkeypatch):
-    """A Project room with a converted root (begun in Main) and a native one. Readable bindings: both are the room's
-    roots, and the owner's room words reach both. Unreadable (an owed import): the snapshot names its gap, never the
-    native root alone, which the single target rule would have taken; the words still reach the live roots this host
-    admitted to the Project (the native one, as before the bindings moved into the store), never fewer, and the
-    log names the gap and the count."""
+def test_a_binding_gap_retains_native_candidates_but_proves_no_sole_reader(tmp_path, caplog, monkeypatch):
+    """A converted and a native root both qualify. With an owed import, only the native one
+    remains a candidate for a fresh check at delivery. Neither may take the primary turn."""
     import logging
     from types import SimpleNamespace
 
@@ -151,7 +148,7 @@ def test_a_converted_root_never_vanishes_from_its_room_while_the_bindings_cannot
     with caplog.at_level(logging.WARNING, logger=server_owner_routing.__name__):
         server_owner_routing._carry_project_room_context(ctx, room, "alpha", room, "m-2", snap, "")
     assert carried[-1] == ["t-nat"], "the gap narrows nothing the admitted Project names"
-    assert "reach the 1 live root(s) admitted to Project alpha" in caplog.text
+    assert "checking 1 live candidate(s) admitted to Project alpha" in caplog.text
     heal_bindings(tmp_path)
 
 
@@ -167,13 +164,17 @@ def test_web_project_context_requires_membership_when_numeric_chat_matches(tmp_p
         {"task_id": "unrelated-private"},
     )))
     relays = []
-    ctx = _ctx(tmp_path, direct=lambda *_a, **_kw: None)
+    ctx = _ctx(tmp_path, running={
+        "bound-member": {"task": _root("bound-member")},
+        "admitted-member": {"task": _root("admitted-member", chat_id=chat, project_id=room["id"])},
+        "unrelated-private": {"task": _root("unrelated-private", chat_id=chat, _project_scope_none=True)},
+    })
     monkeypatch.setattr(server_owner_routing, "addressable_roots", lambda _ctx: roots)
     monkeypatch.setattr(server_owner_routing, "_route_project_chat_to_running_task", lambda *_a, **_kw: "")
     monkeypatch.setattr(routing, "_recent_root_results", lambda *_a: ([], {}))
 
     def carry(_drive, source, message, members, routed_to, *, reply=None, source_ref=None, delivery_unconfirmed=False,
-              accepted_row=None):
+              accepted_row=None, **kwargs):
         assert delivery_unconfirmed is False
         relays.append((source, message, [member["task_id"] for member in members], routed_to, source_ref))
 
@@ -186,6 +187,304 @@ def test_web_project_context_requires_membership_when_numeric_chat_matches(tmp_p
     _route(ctx, "m-members", chat_id=chat, row=row)
 
     assert relays == [(chat, "m-members", ["bound-member", "admitted-member"], "", owner_relay.owner_row_source(row)[0])]
+
+
+@pytest.mark.parametrize("telegram", [False, True], ids=["ordinary", "telegram-room"])
+@pytest.mark.parametrize("outage", [False, True], ids=["available", "binding-gap"])
+def test_project_context_checks_the_opening_even_with_a_matching_folder(
+        tmp_path, tmp_path_factory, monkeypatch, caplog, telegram, outage):
+    from ouroboros import delegate_interactions, dialogue_store
+    from ouroboros.owner_mailbox import drain_owner_entries
+    from ouroboros.owner_relay import ROUTED_BY_HEAD, owner_row_source
+    from ouroboros.project_admission import project_scope_admission
+    from tests._bindings import break_bindings
+
+    folder = str(tmp_path_factory.mktemp("garden").resolve())
+    chat = create_project(tmp_path, "garden", working_dir=folder)["chat_id"]
+    scope = project_scope_admission(tmp_path, workspace_root=folder)
+    assert scope["project_id"] == "garden"
+    write_task_result(tmp_path, "phone", "completed", chat_id=chat, _is_direct_chat=True,
+                      metadata={"source": "skill:telegram", "client_message_id": f"tg:123:{chat}:8"})
+    private = _root("from-phone", chat_id=chat, project_id="garden", _project_admission=scope,
+                    workspace_root=folder, source="promote_chat_to_task",
+                    metadata={"objective_author": {"kind": "task", "task_id": "phone"}})
+    asleep = _root("asleep", chat_id=chat, project_id="garden",
+                   _budget_pause={"reason": "sleep", "sleep": {"sleep_id": "s"}})
+    for tid in ("from-phone", "asleep"):
+        write_task_result(tmp_path, tid, "running", root_task_id=tid, chat_id=chat)
+        write_task_result(tmp_path, tid + "-helper", "running", parent_task_id=tid,
+                          root_task_id=tid, delegation_role="subagent")
+    turns, frames = [], []
+    damaged = _root("damaged", chat_id=chat, project_id="garden", _project_admission=None)
+    ctx = _ctx(tmp_path, running={"from-phone": {"task": private}}, pending=[damaged, asleep],
+               direct=lambda chat, *a, **kw: turns.append((chat, kw["task_metadata"]["project_id"])))
+    monkeypatch.setattr(delegate_interactions, "place_at_receipt", lambda root, tree, rows: frames.append(tree))
+    monkeypatch.setattr(routing, "_recent_root_results", lambda *_a: ([], {}))
+    if outage:
+        break_bindings(tmp_path)
+    ingress = 42 if telegram else chat
+    mid = "tg:123:42:50" if telegram else "web-50"
+    reply = {"address": "task:asleep", "telegram_room_chat_id": chat} if telegram else {}
+    row = dialogue_store.append(tmp_path, "chat", {
+        "direction": "in", "chat_id": ingress, "client_message_id": mid,
+        "source": "skill:telegram" if telegram else "web", "text": "Check the dates.",
+        "ts": "2026-12-30T10:15:00+00:00", **({"reply_to": reply} if telegram else {}),
+    }).row
+    server_owner_routing._route_owner_message(object(), ctx, {
+        **row, "log_text": row["text"], "origin_message_ref": owner_row_source(row)[0],
+        "accepted_source_row": row,
+        "task_metadata": {"_host_operation": True, "reply_reference": reply} if telegram else {},
+    })
+    assert turns == [(chat, "garden")]
+    assert not drain_owner_entries(tmp_path, "from-phone")
+    assert not drain_owner_entries(tmp_path, "from-phone-helper")
+    assert not drain_owner_entries(tmp_path, "damaged")
+    if outage:
+        assert "binding unavailable at delivery to asleep" in caplog.text
+        assert not drain_owner_entries(tmp_path, "asleep") and not drain_owner_entries(tmp_path, "asleep-helper")
+        assert frames == []
+        return
+    for tid in ("asleep", "asleep-helper"):
+        [entry] = drain_owner_entries(tmp_path, tid)
+        assert entry["host_carried"]["went_to"] == ROUTED_BY_HEAD
+        assert entry["owner_rows"][0]["chat_id"] == ingress
+        assert entry["owner_rows"][0]["client_message_id"] == mid
+    assert frames == ["asleep"]
+
+
+@pytest.mark.parametrize("before,after", [(True, True), (False, True), (True, False), (False, False)])
+def test_context_follows_moves_after_the_roster(tmp_path, monkeypatch, before, after):
+    from ouroboros import conversation_lease as lease, owner_relay
+
+    chat = create_project(tmp_path, "here")["chat_id"]
+    create_project(tmp_path, "away")
+    ctx = _ctx(tmp_path, running={
+        "joining": {"task": _root("joining")},
+        "leaving": {"task": _root("leaving", chat_id=chat, project_id="here")},
+    })
+    facts = [{"task_id": state, "state": state, "local": False, "row": {"chat_id": 42}}
+             for state in ("running", "preparing", "unreadable")]
+    monkeypatch.setattr(lease, "resolved_presence_turns", lambda root: {"roots": facts})
+    monkeypatch.setattr(lease, "author_intake_accepting", lambda *_a: before)
+    roots = routing.addressable_roots(ctx)
+    assert not roots.gap
+    monkeypatch.setattr(lease, "author_intake_accepting", lambda *_a: after)
+    for tid in ("joining", "running", "preparing", "unreadable", "leaving"):
+        bind_task_to_project(tmp_path, tid, "away" if tid == "leaving" else "here",
+                             origin={"absent": "system"})
+    carried = []
+    monkeypatch.setattr(owner_relay, "carry_room_context", lambda root, chat, mid, members, *a, **kw:
+                        carried.extend(r["task_id"] for r in members))
+    server_owner_routing._carry_project_room_context(ctx, chat, "here", chat, "m", roots, "")
+    assert sorted(carried) == (["joining", "running"] if after else ["joining"])
+
+
+@pytest.mark.parametrize("moved", [False, True], ids=["native", "moved-before-mail"])
+def test_binding_outage_at_context_append_withholds_only_that_tree(tmp_path, monkeypatch, moved):
+    from contextlib import contextmanager
+    from ouroboros import delegate_interactions, dialogue_store, store_bindings, task_custody
+    from ouroboros.owner_mailbox import drain_owner_entries
+    from ouroboros.owner_relay import ROUTED_BY_HEAD, owner_row_source
+
+    here = create_project(tmp_path, "here")["chat_id"]
+    away = create_project(tmp_path, "away")["chat_id"]
+    sleep = {"reason": "sleep", "sleep": {"sleep_id": "s"}}
+    observers = [_root(tid, chat_id=here, project_id="here", _budget_pause=sleep) for tid in ("first", "second")]
+    for tid in ("first", "second"):
+        write_task_result(tmp_path, tid, "running", root_task_id=tid, chat_id=here)
+        write_task_result(tmp_path, tid + "-helper", "running", parent_task_id=tid,
+                          root_task_id=tid, delegation_role="subagent")
+    turns, frames, faulted = [], [], []
+    ctx = _ctx(tmp_path, pending=observers,
+               direct=lambda chat, *a, **kw: turns.append((chat, kw["task_metadata"]["project_id"])))
+    monkeypatch.setattr(delegate_interactions, "place_at_receipt", lambda root, tree, rows: frames.append(tree))
+    monkeypatch.setattr(routing, "_recent_root_results", lambda *_a: ([], {}))
+    real_mail = task_custody.task_mail_lock
+
+    def busy(*args, **kwargs):
+        faulted.append("first")
+        raise store.StoreBusy("bindings busy", reason="contention")
+
+    @contextmanager
+    def mail(drive, tid, *args, **kwargs):
+        if tid == "first" and not faulted:
+            if moved:
+                bind_task_to_project(tmp_path, "first", "away", origin={"absent": "system"})
+            with real_mail(drive, tid, *args, **kwargs) as held, monkeypatch.context() as patch:
+                patch.setattr(store_bindings, "slim_rows_in", busy)
+                yield held
+        else:
+            with real_mail(drive, tid, *args, **kwargs) as held:
+                yield held
+
+    monkeypatch.setattr(task_custody, "task_mail_lock", mail)
+
+    def send(chat, mid):
+        row = dialogue_store.append(tmp_path, "chat", {
+            "direction": "in", "chat_id": chat, "client_message_id": mid,
+            "source": "web", "text": mid, "ts": "2026-12-30T10:15:00+00:00"}).row
+        server_owner_routing._route_owner_message(object(), ctx, {
+            **row, "log_text": row["text"], "origin_message_ref": owner_row_source(row)[0], "accepted_source_row": row})
+
+    def received(tid):
+        rows = drain_owner_entries(tmp_path, tid)
+        assert all(entry["host_carried"]["went_to"] == ROUTED_BY_HEAD for entry in rows)
+        return [entry["owner_rows"][0]["client_message_id"] for entry in rows]
+
+    send(here, "m-1")
+    assert faulted == ["first"] and turns == [(here, "here")]
+    assert received("first") == received("first-helper") == []
+    assert received("second") == received("second-helper") == ["m-1"]
+    assert frames == ["second"]
+    send(here, "m-2")
+    assert turns == [(here, "here"), (here, "here")]
+    assert received("second") == received("second-helper") == ["m-1", "m-2"]
+    if not moved:
+        assert received("first") == received("first-helper") == ["m-2"]
+        assert frames == ["second", "first", "second"]
+    else:
+        assert received("first") == received("first-helper") == []
+        assert frames == ["second", "second"]
+        send(away, "m-3")
+        assert turns[-1] == (away, "away")
+        assert received("first") == received("first-helper") == ["m-3"]
+        assert frames == ["second", "second", "first"]
+
+
+@pytest.mark.parametrize("role", ["reader", "observer", "unconfirmed", "moved", "unrelated"])
+def test_ordinary_mail_reaches_a_retrys_tree_at_receipt(tmp_path, monkeypatch, role):
+    """Bind only the old attempt for a real retry. A separate work has its own binding
+    and cannot borrow the old tree by naming it. Check mail before and after the drain."""
+    import json
+    from types import SimpleNamespace
+
+    from ouroboros import delegate_custody, delegate_interactions, dialogue_store, owner_mailbox, task_custody
+    from ouroboros.owner_relay import owner_row_address
+    from ouroboros.projects_registry import project_id_for_task
+    from tests._delegate_start_shared import _Stub, _install, _open_run
+    from tests._helper_owner_words_shared import _drain, _root as worker_root
+
+    chat = create_project(tmp_path, "here")["chat_id"]
+    lineage = dict(root_task_id="first", original_task_id="first", timeout_retry_from="first",
+                   supersedes_task_id="first")
+    write_task_result(tmp_path, "first", "interrupted", chat_id=1, delegation_role="root", root_task_id="first",
+                      **({} if role == "unrelated" else {"superseded_by": "second", "retry_task_id": "second"}))
+    write_task_result(tmp_path, "second", "running", chat_id=1, delegation_role="root", **lineage)
+    bind_task_to_project(tmp_path, "second" if role == "unrelated" else "first", "here", origin={"absent": "system"})
+    observer = role in ("observer", "unconfirmed", "moved")
+    task = _root("second", **lineage, _owner_hold=observer)
+    running = {"second": {"task": task}}
+    if observer:
+        running["answerer"] = {"task": _root("answerer", project_id="here", chat_id=chat)}
+    turns, acks = [], []
+    ctx = _ctx(tmp_path, running=running, direct=lambda *a, **kw: turns.append(a))
+    monkeypatch.setattr(delegate_custody, "_CUSTODY", {})
+    monkeypatch.setattr(delegate_interactions, "threading", SimpleNamespace(Thread=_Now))
+    stub = _install(monkeypatch, _Stub(result={"outcome": "delivered", "reason": ""}))
+    for helper, parent in (("early", "first"), ("late", "second")):
+        write_task_result(tmp_path, helper, "running", parent_task_id=parent, root_task_id="first",
+                          delegation_role="subagent")
+    for starter in ("early", "late", "second"):
+        _open_run(tmp_path, f"run-{starter}", task_id=starter, root_task_id="first")
+    _open_run(tmp_path, "run-review", task_id="early", root_task_id="first", source="review_substrate")
+    _open_run(tmp_path, "run-elsewhere", task_id="elsewhere", root_task_id="elsewhere")
+
+    if role == "unconfirmed":
+        append = owner_mailbox.append_jsonl
+
+        def lose_confirmation(path, *args, **kwargs):
+            return append(path, *args, **kwargs) and path != owner_mailbox._mailbox_path(tmp_path, "answerer")
+
+        monkeypatch.setattr(owner_mailbox, "append_jsonl", lose_confirmation)
+    elif role == "moved":
+        create_project(tmp_path, "away")
+        lock = task_custody.task_mail_lock
+
+        def move_before_append(root, tid, **kwargs):
+            if tid == "second":
+                bind_task_to_project(root, tid, "away", origin={"absent": "system"})
+            return lock(root, tid, **kwargs)
+
+        monkeypatch.setattr(task_custody, "task_mail_lock", move_before_append)
+
+    row = dialogue_store.append(tmp_path, "chat", {
+        "direction": "in", "chat_id": chat, "source": "web", "client_message_id": "correction",
+        "ts": "2026-12-30T10:15:00+00:00", "text": "Include the early measurements."}).row
+    address = owner_row_address(row)
+    _route(ctx, "correction", chat_id=chat, row=row, bridge=SimpleNamespace(broadcast=acks.append),
+           root_task_id="elsewhere")
+
+    def mail(tid):
+        return owner_mailbox.mail_records(owner_mailbox._mailbox_path(tmp_path, tid))
+
+    target = "answerer" if observer else "second"
+    quiet = role == "unconfirmed"
+    [ack] = acks
+    assert (ack["target"], ack["status"]) == (target, "unconfirmed" if quiet else "delivered")
+    assert not turns and not mail("first")
+    [primary] = mail(target)
+    assert (primary["kind"], primary["msg_id"], primary["text"]) == ("owner_text", f"correction:{target}", row["text"])
+    if role == "moved":
+        assert project_id_for_task(tmp_path, "second", strict=True) == "away"
+        assert not mail("second") and not mail("early") and not mail("late") and not stub.posts
+        return
+    if role == "unrelated":  # no reciprocal retry: a root id alone cannot reach the earlier tree
+        assert not mail("early") and not any(post["run_id"] == "run-early" for post in stub.posts)
+        return
+
+    fact = {"went_to": target if observer else ""}
+    if quiet:
+        fact.update(context_only=True, delivery_unconfirmed=True, project_reply_context=True)
+    if observer:
+        [copy] = mail("second")
+        assert copy["host_carried"] == fact and copy["source_task_id"] == "second"
+    kind = "carry-context" if observer else "carry"
+    for helper in ("early", "late"):
+        [entry] = mail(helper)
+        assert entry["msg_id"] == f"relay:{kind}:{address}:{helper}" and entry["source_task_id"] == "first"
+        assert entry["host_carried"] == fact and entry["owner_rows"][0]["text"] == row["text"]
+        assert not owner_mailbox.asks_this_work(entry) and owner_mailbox.passive_mail(entry) == quiet
+    assert sorted(post["run_id"] for post in stub.posts) == ([] if quiet else ["run-early", "run-late", "run-second"])
+    for post in stub.posts:
+        frame = json.loads(post["text"])["frame"]
+        assert frame["owner_words"]["address"] == address and post["run_id"] == "run-" + frame["source_task_id"]
+
+    worker = worker_root(tmp_path, metadata=task, owner_said=False)
+    worker.task_id, worker.task_attempt = "second", 1
+    messages, _ = _drain(worker)
+    assert row["text"] in str(messages)
+    delegate_interactions.place_rows_into_runs(worker)
+    assert len(mail("second")) == len(mail("early")) == len(mail("late")) == 1
+    assert len(stub.posts) == (0 if quiet else 3)
+
+
+def test_move_away_just_before_context_append_reaches_neither_root_nor_helper(tmp_path, monkeypatch):
+    from ouroboros import dialogue_store, owner_relay
+    from ouroboros.owner_mailbox import drain_owner_entries
+
+    chat = create_project(tmp_path, "here")["chat_id"]
+    create_project(tmp_path, "away")
+    task = _root("leaving", chat_id=chat, project_id="here")
+    write_task_result(tmp_path, "leaving", "running", chat_id=chat)
+    write_task_result(tmp_path, "helper", "running", parent_task_id="leaving", root_task_id="leaving",
+                      delegation_role="subagent")
+    row = dialogue_store.append(tmp_path, "chat", {
+        "direction": "in", "chat_id": chat, "client_message_id": "m-move", "source": "web",
+        "text": "For this room.", "ts": "2026-12-30T10:15:00+00:00"}).row
+    ctx = _ctx(tmp_path, running={"leaving": {"task": task}})
+    send, calls = owner_relay.write_relay, []
+
+    def moving(root, tid, **kwargs):
+        calls.append(tid)
+        if tid == "leaving":
+            bind_task_to_project(root, tid, "away", origin={"absent": "system"})
+        return send(root, tid, **kwargs)
+
+    monkeypatch.setattr(owner_relay, "write_relay", moving)
+    server_owner_routing._carry_project_room_context(ctx, chat, "here", chat, "m-move",
+        routing.addressable_roots(ctx), "", source_ref=owner_relay.owner_row_source(row)[0], accepted_row=row)
+    assert calls == ["leaving"]
+    assert not drain_owner_entries(tmp_path, "leaving") and not drain_owner_entries(tmp_path, "helper")
 
 
 @pytest.mark.parametrize("from_main", [False, True], ids=["project", "main-mirror"])
@@ -327,6 +626,16 @@ def test_a_room_row_reaches_the_other_live_roots_as_context_once_whatever_the_ro
     assert len(mail("root-a")) == 5 and len(mail("root-b")) == 4
 
 
+def test_a_split_reader_observes_canonical_pause_before_the_queue_latch(main_host):
+    from ouroboros import owner_pause
+
+    ctx, _ = main_host
+    write_task_result(ctx.DRIVE_ROOT, "run-split", "running", child_drive_root=str(ctx.DRIVE_ROOT / "child-drive"))
+    owner_pause.install_fence(ctx.DRIVE_ROOT, "run-split", request_id="pause-reader")
+    readers = {r["task_id"] for r in routing.addressable_roots(ctx).rows() if r["room_reader"]}
+    assert readers == {"run-a"}
+
+
 def test_settlement_is_read_on_the_actors_own_drive(tmp_path):
     child = tmp_path / "child"
     child.mkdir()
@@ -375,6 +684,107 @@ def test_a_reading_direct_turn_replaces_its_own_queue_row(tmp_path, monkeypatch)
     monkeypatch.setattr(routing, "_active_direct_roots", lambda _ctx: [{**direct, "room_reader": False}])
     assert [(row["task_id"], bool(row.get("direct_chat"))) for row in routing.addressable_roots(ctx).rows(1)] == [
         ("same", False), ("other", False)]
+
+
+def test_root_bindings_cost_one_addressed_read_with_unrelated_history(main_host, monkeypatch):
+    from unittest.mock import Mock
+
+    from ouroboros import conversation_lease, store_bindings
+    from tests._bindings import _traced, save_bindings
+
+    ctx, _ = main_host
+    ctx.PENDING.extend([_root("helper", delegation_role="subagent"), _root("carrier", _presence_turn=True)])
+    direct = [{"task_id": tid, "direct_chat": True, "chat_id": 0, "room_reader": True}
+              for tid in ("run-a", "direct")]
+    monkeypatch.setattr(routing, "_active_direct_roots", lambda _ctx: direct)
+    turns = [{"task_id": tid, "local": local, "state": "running", "row": {"chat_id": 77}}
+             for tid, local in (("local", True), ("closed", True), ("remote", False), ("unmoved", False))]
+    monkeypatch.setattr(conversation_lease, "resolved_presence_turns", lambda _root: {"roots": turns})
+    monkeypatch.setattr(conversation_lease, "author_intake_open", lambda _root, tid: tid == "local")
+    monkeypatch.setattr(conversation_lease, "author_intake_accepting", lambda _root, tid: tid in {"remote", "unmoved"})
+
+    keys = {"direct", "local", "pend-c", "remote", "run-a", "run-split", "unmoved"}
+    costs = []
+    placed = {"project_id": "atlas", "project_chat_id": 101}
+    for count in (10, 2000):
+        # Cold each time. A whole-map read also takes one statement, but steps over every unrelated row.
+        save_bindings(ctx.DRIVE_ROOT, {"bindings": {
+            **{f"old-{i}": placed for i in range(count)},
+            **{tid: placed for tid in ("run-split", "pend-c", "direct", "local", "remote")},
+            "closed": None, "done-d": None,
+        }})
+        steps = []
+        with monkeypatch.context() as patch:
+            reads = Mock(wraps=store_bindings.slim_rows)
+            patch.setattr(store_bindings, "slim_rows", reads)
+            statements = _traced(patch, steps=steps)
+            snapshot = routing.addressable_roots(ctx)
+        assert not snapshot.gap
+        reads.assert_called_once_with(ctx.DRIVE_ROOT, keys, strict=True)
+        assert sum("FROM task_bindings" in sql for sql in statements) == 1
+        assert not any("binding_texts" in sql for sql in statements)
+        costs.append(len(steps))
+        assert [row["task_id"] for row in snapshot.rows()] == ["run-split", "pend-c", "run-a", "direct", "local", "remote"]
+        assert [row["task_id"] for row in snapshot.rows(0)] == ["run-a", "direct"]
+        assert [row["task_id"] for row in snapshot.rows(101)] == ["run-split", "pend-c", "direct", "local", "remote"]
+        assert [(row["task_id"], row["project_id"], row["inline_presence"]) for row in snapshot.rows(77)] == [
+            ("local", "atlas", True), ("remote", "atlas", True)]
+    assert 0 < costs[0] and 0 < costs[1] <= 2 * costs[0], costs
+
+    # A busy read after success must not reuse remembered addresses or retry by role.
+    busy = Mock(side_effect=store.StoreBusy("bindings busy", reason="contention"))
+    monkeypatch.setattr(store_bindings, "slim_rows_in", busy)
+    assert routing.addressable_roots(ctx) == routing.RootSnapshot(gap="StoreBusy")
+    busy.assert_called_once()
+
+
+def test_presence_intake_precedes_binding_and_only_a_move_exposes_a_status_gap(tmp_path, monkeypatch):
+    from ouroboros import conversation_lease, store_bindings
+    from tests._bindings import save_bindings
+
+    ctx = _ctx(tmp_path)
+    fact = {"task_id": "author", "local": False, "state": "unreadable", "error": "StoreBusy", "row": {}}
+    monkeypatch.setattr(conversation_lease, "resolved_presence_turns", lambda _root: {"roots": [fact]})
+    monkeypatch.setattr(conversation_lease, "author_intake_accepting", lambda *_: False)
+    calls = []
+    _count(monkeypatch, store_bindings, "slim_rows", calls, key="bindings")
+    assert routing.addressable_roots(ctx) == routing.RootSnapshot()
+    assert calls == []  # no candidate keys
+
+    monkeypatch.setattr(conversation_lease, "author_intake_accepting", lambda *_: True)
+    assert routing.addressable_roots(ctx) == routing.RootSnapshot()  # unbound
+    assert calls == ["bindings"]
+    save_bindings(tmp_path, {"bindings": {"author": {"project_id": "atlas", "project_chat_id": 101}}})
+    assert routing.addressable_roots(ctx) == routing.RootSnapshot(gap="OSError")
+    fact["state"] = "preparing"
+    assert routing.addressable_roots(ctx) == routing.RootSnapshot()
+
+
+@pytest.mark.parametrize("damaged", [
+    None, {"project_id": "atlas", "project_chat_id": "101"},
+    {"task_id": "other", "project_id": "atlas", "project_chat_id": 101},
+])
+def test_a_damaged_direct_binding_makes_the_whole_snapshot_unknown(tmp_path, damaged):
+    from tests._bindings import save_bindings
+
+    save_bindings(tmp_path, {"bindings": {"damaged": damaged}})
+    ctx = _ctx(tmp_path, pending=[_root("ordinary"), _root("damaged")])
+    assert routing.addressable_roots(ctx) == routing.RootSnapshot(gap="InvalidBinding")
+
+
+def test_root_rooms_respect_an_outer_binding_snapshot_and_a_later_failure(tmp_path):
+    from ouroboros import store_bindings
+    from tests._bindings import break_bindings, save_bindings
+
+    ctx = _ctx(tmp_path, pending=[_root("task"), _root("retry", root_task_id="task")])
+    save_bindings(tmp_path, {"bindings": {"task": {"project_id": "atlas", "project_chat_id": 101}}})
+    with store_bindings.one_read():
+        assert "task" in store_bindings.projection(tmp_path)
+        break_bindings(tmp_path)
+        snapshot = routing.addressable_roots(ctx)
+        assert [row["task_id"] for row in snapshot.rows(101)] == ["task"]
+        assert [row["task_id"] for row in snapshot.rows(0)] == ["retry"]  # no inherited binding
+    assert routing.addressable_roots(ctx) == routing.RootSnapshot(gap="StoreMigrating")
 
 
 def test_one_field_readers_take_the_typed_column_not_the_body(tmp_path, monkeypatch):

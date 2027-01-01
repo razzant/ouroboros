@@ -8,8 +8,10 @@ occupancy never invalidates admission; each pass parses registry and bindings on
 from __future__ import annotations
 
 import copy
-from contextlib import contextmanager
-from typing import Any, Iterable, Optional
+import os
+import stat
+from contextlib import ExitStack, contextmanager, nullcontext
+from typing import Any, Collection, Iterable, Optional
 
 from ouroboros.contracts.chat_id_policy import project_chat_id
 from ouroboros.project_facts import (
@@ -17,9 +19,10 @@ from ouroboros.project_facts import (
     project_name_key, same_project_name, sanitize_project_id,
 )
 from ouroboros.project_registry_recovery import (
-    PROJECT_ACTIVE, PROJECT_DELETING, could_be_first_registry, read_document, registry_path,
-    routing_row as _routing_row, validated_registry,
+    PROJECT_ACTIVE, PROJECT_DELETING, could_be_first_registry, history_generation as _history_generation,
+    read_document, registry_path, routing_row as _routing_row, validated_registry, writer_owns,
 )
+from ouroboros.utils import file_identity
 
 
 class ProjectAdmissionError(RuntimeError):
@@ -195,22 +198,24 @@ def holds_for_reader(data: Any, reader: str = "", *, reader_dispatch: dict | Non
             **({"project_admission_hold": dict(hold)} if isinstance(hold, dict) and hold else {})}
 
 
-def _registry_snapshot(drive_root: Any, *, allow_missing: bool = False,
-                       require_known_absence: bool = False) -> tuple[dict, bool]:
-    """Read one revision. An absence-sensitive reader admits ENOENT only as first use.
-
-    Only a confirmed profile generation reads or proves the registry: a Reset still cleaning up, and an
-    initialization witness that cannot be read or parsed, leave every room's authority unconfirmed -- a
-    readable, valid primary cannot re-establish which profile owns it."""
-    from ouroboros.launch_roots import RESETTING, read_witness
+def _confirmed_registry_path(drive_root: Any):
+    """A readable registry cannot override a pending Reset or a damaged initialization witness."""
     path = registry_path(drive_root)
-    status = read_witness(drive_root)[0]
-    if status == RESETTING:
+    generation = _history_generation(drive_root)
+    if generation == "reset_pending":
         raise FileNotFoundError(f"Reset cleanup is unconfirmed for {path}")
-    if status not in ("missing", "ok"):
+    if generation != "current":
         raise FileNotFoundError(f"Profile initialization is unconfirmed for {path}")
+    return path
+
+
+def _registry_snapshot(drive_root: Any, *, allow_missing: bool = False,
+                       require_known_absence: bool = False, pin=None) -> tuple[dict, bool]:
+    """Read one revision. An absence-sensitive reader admits ENOENT only as first use."""
+    path = _confirmed_registry_path(drive_root)
     try:
-        with path.open(encoding="utf-8") as source:
+        stream = path.open(encoding="utf-8")
+        with (pin(stream) if pin else stream) as source:
             return read_document(source), True
     except FileNotFoundError:
         if not allow_missing:
@@ -288,16 +293,23 @@ def _addressed_rows(rows: list, ids: set[str], chats: set[int]) -> Iterable[dict
 _SIDEBAR_LIFECYCLES = (PROJECT_ACTIVE, PROJECT_DELETING)
 
 
-def display_row(raw: Any, *, sidebar: bool = False) -> dict | None:
-    """One identifiable reservation. The sidebar only counts rows it excludes, without reading their fields."""
+def display_chat_id(raw: Any) -> int | None:
+    """Check a display identity without copying the record. Only a missing chat gets a legacy address."""
     if not isinstance(raw, dict):
         return None
     pid = raw.get("id")
     if not isinstance(pid, str) or not pid or sanitize_project_id(pid) != pid:
         return None
-    row = {"lifecycle": PROJECT_ACTIVE, "chat_id": project_chat_id(pid), **raw}
-    if type(row["chat_id"]) is not int or row["chat_id"] <= 0:
-        return None  # invalid identity cannot mint a substitute chat reservation
+    chat = raw["chat_id"] if "chat_id" in raw else project_chat_id(pid)
+    return chat if type(chat) is int and chat > 0 else None
+
+
+def display_row(raw: Any, *, sidebar: bool = False) -> dict | None:
+    """One identifiable reservation. The sidebar only counts rows it excludes, without reading their fields."""
+    chat = display_chat_id(raw)
+    if chat is None:
+        return None
+    row = {"lifecycle": PROJECT_ACTIVE, "chat_id": chat, **raw}
     if sidebar and row["lifecycle"] not in _SIDEBAR_LIFECYCLES:
         return row
     if not isinstance(row["lifecycle"], str):
@@ -312,13 +324,27 @@ def display_row(raw: Any, *, sidebar: bool = False) -> dict | None:
     return row
 
 
-def display_candidates(root: Any, *, ids: Iterable[str] = (), chat_ids: Iterable[int] = ()) -> list[dict]:
+def _check_display_source(root, present, records):
+    """An empty selection can only stand for a readable document or an unwitnessed absence."""
+    from ouroboros.project_registry_recovery import witness_path
+
+    if not present and witness_path(root).exists():
+        raise FileNotFoundError("Project registry is missing beside its commit witness")
+    if records and not any(display_chat_id(raw) is not None for raw in records):
+        raise ValueError("Project registry contains no readable room")
+
+
+def display_candidates(root: Any, *, ids: Iterable[str] = (), chat_ids: Iterable[int] = (),
+                       require_readable: bool = False) -> list[dict]:
     """Display matches in file order, retaining duplicates and every lifecycle. Document errors propagate."""
     wanted, chats = _batch_keys(ids, str), _batch_keys(chat_ids, int)
     if not wanted and not chats:
         return []
-    data, _ = _registry_snapshot(root, allow_missing=True)
-    return [row for raw in _addressed_rows(data["projects"], wanted, chats) if (row := display_row(raw)) is not None]
+    data, present = _registry_snapshot(root, allow_missing=True)
+    rows = [row for raw in _addressed_rows(data["projects"], wanted, chats) if (row := display_row(raw)) is not None]
+    if require_readable and not rows:
+        _check_display_source(root, present, data["projects"])
+    return rows
 
 
 def _read_mark_claims(rows: list, requested: set[str], stamped: set[int]) -> Iterable[dict]:
@@ -350,7 +376,7 @@ def read_mark_rooms(root: Any, ids: Iterable[str], chat_ids: Iterable[int]) -> t
 
 
 class InvalidRoomRoute(ValueError):
-    """A prepared reservation names the room but fails its routing check."""
+    """The prepared registry lacks the bound Project or its reservation fails the routing check."""
 
 
 def reserved_project_for_chat(drive_root: Any, chat_id: int, *, rows: Optional[list] = None) -> dict:
@@ -392,12 +418,10 @@ def display_registry_snapshot(drive_root: Any, *, require_readable: bool = False
     ``prove_absence`` asks that evidence of the sidebar's completeness alone: the same rows, and
     a missing file complete only on first use (a lost or unconfirmed registry proves no absence).
     """
-    from ouroboros.projects_registry import PROJECT_TOMBSTONED, _registry_witness_path
+    from ouroboros.projects_registry import PROJECT_TOMBSTONED
 
     data, present = _registry_snapshot(
         drive_root, allow_missing=True, require_known_absence=require_known_absence)
-    if require_readable and not present and _registry_witness_path(drive_root).exists():
-        raise FileNotFoundError("Project registry is missing beside its commit witness")
     rows, tombstones, invalid_lifecycle = [], 0, False
     for raw in data["projects"]:
         row = display_row(raw, sidebar=sidebar)
@@ -411,18 +435,26 @@ def display_registry_snapshot(drive_root: Any, *, require_readable: bool = False
             continue
         rows.append(row)
     complete = (present or require_readable) and len(data["projects"]) == len(rows) + tombstones
-    if require_readable and not rows and not complete:
+    if require_readable and not rows:
+        _check_display_source(drive_root, present, data["projects"])
         if invalid_lifecycle:
             raise ValueError("Project registry contains a room with an invalid lifecycle")
-        if tombstones:
+        if not complete:
             raise ValueError("Project registry contains unreadable sidebar rows")
-        raise ValueError("Project registry contains no readable room")
     if prove_absence and complete and not present:
         try:
             complete = could_be_first_registry(drive_root)
         except OSError:  # a history still importing or a trace that cannot be examined: first use is unconfirmed
             complete = False
     return {**data, "projects": rows, **({"sidebar_complete": complete} if sidebar else {})}
+
+
+def frozen_admission(view: dict) -> dict:
+    """Keep the admitted route. The folder census is only for the final check before enqueue."""
+    basis = dict(view)
+    basis.pop("workspace_claims", None)
+    basis["frozen"] = True
+    return basis
 
 
 def validate_project_admission(view: Any) -> dict:
@@ -635,16 +667,73 @@ def direct_turn_basis(drive_root: Any, project_id: str) -> dict:
     return basis
 
 
-def _folder_owners(rows: Any, canonical: str) -> list:
+def _folder_claim(row: dict) -> list:
+    return [row["id"], row["routing_generation"], row.get("routing_incarnation"), row.get("created_at")]
+
+
+def _folder_owners(rows: Any, canonical: str, *, skip_unresolved: bool = False) -> list:
     """Ordered claims of the active rooms whose folder resolves to ``canonical`` now.
 
     Every folder is resolved at each call: an earlier normcase(realpath) cannot
     certify a path that an external rename or symlink swap has since redirected.
+    Only display snapshots pass ``skip_unresolved=True``: they stop at the first
+    owner and skip rows before it whose folder fails to resolve.
     """
     from ouroboros.project_facts import _normalized_workspace
-    return [[row["id"], row["routing_generation"], row.get("routing_incarnation"), row.get("created_at")]
-            for row in rows if row["lifecycle"] == PROJECT_ACTIVE and row["working_dir"]
-            and _normalized_workspace(row["working_dir"]) == canonical]
+
+    owners = []
+    for row in rows:
+        if row["lifecycle"] != PROJECT_ACTIVE or not (wd := row.get("working_dir")):
+            continue
+        try:
+            if _normalized_workspace(wd) != canonical:
+                continue
+        except (OSError, ValueError, RuntimeError, OverflowError):
+            if not skip_unresolved:
+                raise
+            continue
+        owners.append(_folder_claim(row))
+        if skip_unresolved:
+            break
+    return owners
+
+
+def select_folder_scope(rows: Collection[dict], canonical: str, *, skip_unresolved: bool = False,
+                        recheck: bool = False) -> tuple[str, list]:
+    """First exact owner in registry order, else the folder's own shelf and any claim on it (#6787).
+
+    A recheck streams full routing validation over the identity-only snapshot. Display alone
+    may skip a broken path and stop at the first match. All rows still reserve their ids.
+    Only a collision needs an index and a test for two spellings of the same directory.
+    Folder generations use a different hash input from a room named after the old id.
+    A bare shelf opens no chat, so a matching chat number alone never moves it.
+    """
+    import hashlib
+    import pathlib
+    from itertools import count
+
+    owners = _folder_owners(map(_routing_row, rows) if recheck else rows, canonical,
+                            skip_unresolved=skip_unresolved)
+    if owners:
+        return owners[0][0], owners
+
+    base = candidate = "proj_" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
+    if all(row["id"] != base for row in rows):
+        return base, []
+
+    from ouroboros.workspace_admission import directory_file_id
+
+    rooms = {row["id"]: row for row in rows}
+    for generation in count(1):
+        if (room := rooms.get(candidate)) is None:
+            return candidate, []
+        if recheck:
+            room = _routing_row(room)
+        if room["lifecycle"] == PROJECT_ACTIVE and (wd := room.get("working_dir")):
+            folder = directory_file_id(pathlib.Path(canonical))
+            if folder and directory_file_id(pathlib.Path(wd)) == folder:
+                return candidate, [_folder_claim(room)]
+        candidate = f"proj_{hashlib.sha256(f'folder:{base}:{generation}'.encode()).hexdigest()[:12]}"
 
 
 def project_scope_admission(drive_root: Any, *, project_id: str = "", workspace_root: str = "") -> dict:
@@ -653,25 +742,26 @@ def project_scope_admission(drive_root: Any, *, project_id: str = "", workspace_
     Path matching uses normcase(realpath). For a derived scope, the ordered
     ownership claims are fenced at the final read, which resolves the folders
     again; activity and presentation fields never participate in that comparison.
+    An unclaimed folder whose hash a registered Project already holds by id takes
+    the folder's first free derived generation, never that Project's room, shelf
+    or deletion fence, unless that room is active on this very directory (#6787).
     """
     if not project_id and not workspace_root:
         return project_admission_basis("", None, frozen=True)
     from ouroboros.project_facts import _normalized_workspace
-    import hashlib
 
     derived = not project_id  # its folder census reads every row's routing strictly
     data, present = _strict_admission_snapshot(drive_root, allow_missing=True, identity_only=not derived)
     rows = data["projects"]
     if derived:
         canonical = _normalized_workspace(workspace_root)
-        owners = _folder_owners(rows, canonical)
-        project_id = owners[0][0] if owners else ""
-        if not project_id:
-            project_id = "proj_" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
+        project_id, owners = select_folder_scope(rows, canonical)
         census = {"workspace": canonical, "owners": owners}
     else:
         census = None
-    project = next((_routing_row(row) for row in rows if row["id"] == project_id), None)
+    project = None
+    if census is None or census["owners"]:  # an unclaimed folder's chosen id is already known to be free
+        project = next((_routing_row(row) for row in rows if row["id"] == project_id), None)
     view = {**project_admission_basis(project_id, project, frozen=True), "registry_present": present}
     if census is not None:
         view["workspace_claims"] = census
@@ -698,7 +788,7 @@ def project_admission_guard(drive_root: Any, view: dict, *, snapshot: Optional[t
     released hold judges the work's own binding itself.
     """
     validate_project_admission(view)
-    pid, prior = view["project_id"], view["project"]
+    pid = view["project_id"]
     if snapshot is None:
         data, present = _strict_admission_snapshot(
             drive_root, allow_missing=not view.get("registry_present", True), identity_only=True)
@@ -709,8 +799,53 @@ def project_admission_guard(drive_root: Any, view: dict, *, snapshot: Optional[t
         indexed, present = snapshot
         if not present and view.get("registry_present", True):
             raise FileNotFoundError("Project registry is unavailable")
-    rows = indexed.values()
-    current = indexed.get(pid)
+    yield _checked_admission(view, indexed.get(pid), indexed.values(), admitted=admitted, bound=bound)
+
+
+def _writer_document(drive_root: Any, view: Optional[dict]) -> dict:
+    """Under the writer lock, reuse only the revision we checked, before normalizing the target."""
+    if view is not None:
+        pid = validate_project_admission(view)["project_id"]
+        with ExitStack() as hold:
+            opened = None
+
+            def pin(source):
+                nonlocal opened
+                # Prevent inode reuse on POSIX. On Windows an open handle would prevent replacement.
+                if os.name != "nt":
+                    hold.enter_context(source)
+                try:
+                    opened = os.fstat(source.fileno())
+                except OSError:
+                    pass  # no identity: keep the old strict reload
+                return source if os.name == "nt" else nullcontext(source)
+
+            raw, present = _registry_snapshot(drive_root, allow_missing=not view.get("registry_present", True),
+                                              require_known_absence=True, pin=pin)
+            data = validated_registry(raw, identity_only=True, preserve_raw=True)
+            rows = data["projects"]
+            _checked_admission(view, next((row for row in rows if row["id"] == pid), None), rows)
+            # Reset has a separate lock. A displaced predecessor could still publish during the check.
+            if present and _still_current(_confirmed_registry_path(drive_root), opened):
+                return data
+        # Drop the whole first revision before decoding another on volumes without stable identities.
+        del raw, data, rows
+    return _strict_admission_snapshot(drive_root, allow_missing=True, identity_only=True, preserve_raw=True)[0]
+
+
+def _still_current(path, opened) -> bool:
+    if not (opened and opened.st_ino and stat.S_ISREG(opened.st_mode) and writer_owns(path)):
+        return False
+    try:
+        return file_identity(opened) == file_identity(path.lstat())
+    except OSError:
+        return False
+
+
+def _checked_admission(view: dict, current: Optional[dict], rows: Collection[dict], *,
+                       admitted: bool = False, bound: bool = False) -> Optional[dict]:
+    """Compare a validated basis with its reservation and, for a folder, all reservations in file order."""
+    prior = view["project"]
     current = None if current is None else _routing_row(current)
     if current is not None and current["lifecycle"] != PROJECT_ACTIVE:
         gone = "is being" if current["lifecycle"] == PROJECT_DELETING else "was"
@@ -719,8 +854,7 @@ def project_admission_guard(drive_root: Any, view: dict, *, snapshot: Optional[t
     if prior is None and current is None and bound:
         raise ProjectAdmissionError("project_routing_fence_changed", "The registered Project is missing.")
     if prior is None and admitted:
-        yield None
-        return
+        return None
     keys = ("id", "chat_id", "lifecycle", "routing_incarnation", "created_at")
     if not view.get("frozen"):
         keys += ("routing_generation", "working_dir")
@@ -735,10 +869,10 @@ def project_admission_guard(drive_root: Any, view: dict, *, snapshot: Optional[t
         from ouroboros.project_facts import _normalized_workspace
 
         claims = view["workspace_claims"]
-        # The task folder and every active room folder resolve again under Q, so a
+        # The task folder and every active room folder resolve again under the caller's lock, so a
         # symlink swap before this read cannot admit a second identity for one
         # folder; a swap after admission stays unfenced. The census is whole-registry strict.
         if (_normalized_workspace(claims["workspace"]) != claims["workspace"]
-                or _folder_owners(map(_routing_row, rows), claims["workspace"]) != claims["owners"]):
+                or select_folder_scope(rows, claims["workspace"], recheck=True) != (view["project_id"], claims["owners"])):
             raise ProjectAdmissionError("project_routing_fence_changed", "Project folder ownership changed during preparation.")
-    yield current
+    return current

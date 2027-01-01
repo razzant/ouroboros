@@ -6,14 +6,15 @@ import json
 import logging
 import os
 import pathlib
-import re
 from collections import Counter
 from datetime import datetime, timezone
+from functools import partial
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from ouroboros.contracts.chat_id_policy import is_a2a_chat_id
+from ouroboros.recorded_text import display_text as chat_history_page_text
 from ouroboros.utils import (
-    append_jsonl, atomic_write_json, json_dumps_utf8, one_line, read_json_dict, read_text, short, utc_now_iso, write_text,
+    append_jsonl, atomic_write_json, one_line, read_json_dict, read_text, short, utc_now_iso, write_text,
 )
 from ouroboros.platform_layer import (
     file_lock_exclusive as _lock_ex,
@@ -145,30 +146,17 @@ def chat_history_read_error(exc: Exception) -> str:
     return f"⚠️ TOOL_ERROR (chat_history): {exc}"
 
 
-_HISTORY_SURROGATE = re.compile(r"[\ud800-\udfff]")
-
-
-def chat_history_page_text(text: str) -> str:
-    """Quote only lines that cannot travel as UTF-8, after matching and snapshotting."""
-    if not _HISTORY_SURROGATE.search(text):
-        return text
-    lines = text.split("\n")
-    for index, line in enumerate(lines):
-        if _HISTORY_SURROGATE.search(line):
-            literal = json_dumps_utf8(line, ensure_ascii=False)
-            # After JSON has doubled literal backslashes, escape any remaining non-POSIX surrogates.
-            lines[index] = "[JSON literal] " + literal.encode("utf-8", "backslashreplace").decode("utf-8")
-    return "\n".join(lines)
-
-
 def _chat_history_renderer(root: pathlib.Path | None) -> Callable[[Mapping[str, Any]], str]:
     """The row's text a search reads (a signed Project notice behind its issuer and exact address, which its page
     heading says), its renderer resolved once for a whole read."""
     from ouroboros.dialogue_provenance import dialogue_text, row_author
     from ouroboros.host_notice import project_notice_skill
 
+    # Match and fingerprint before display escapes the bytes of any embedded JSON.
+    raw_json = partial(json.dumps, ensure_ascii=False)
+
     def render(entry: Mapping[str, Any]) -> str:
-        text = dialogue_text(entry) if root is None else dialogue_text(entry, root=root)
+        text = dialogue_text(entry, root=root, dumps=raw_json)
         if not project_notice_skill(entry):
             return text
         from ouroboros.chat_chain import format_address, row_address

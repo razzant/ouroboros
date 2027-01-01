@@ -79,13 +79,12 @@ from typing import Any, Callable, Dict, Hashable, Iterable, Iterator, List, Tupl
 import pytest
 
 from tests._cost_driver import ACTIVITIES, NO_WAL_LOG, name_owed, refused, schedule_child_job
-from tests._cost_meter import EXECUTION, HISTORY, VM_STEP, CostMeter, tagged
+from tests._cost_meter import COUNT_JITTER, EXECUTION, GAP_JITTER, HISTORY, K_SMALL, CostMeter, tagged, vm_allowance
 from tests._stand_cache import STAND_MARKS, measuring
 from tests._turn_law import TURN_GAPS, TurnLawBreach, hold_turn_law, hold_work_equal, readers_of, turn_gap
 
 pytestmark = [pytest.mark.scale, *STAND_MARKS]
 
-K_SMALL = 1
 LOCATIONS = ("root", *HISTORY, EXECUTION)
 # Counted per location; lock files (``lock``) are left out: how often a lock is probed and retried
 # follows the contention between this process's threads at that instant, not the history. Its
@@ -105,18 +104,8 @@ WORK = ("connect", "statements", "begins", "commits", "writes", "json_loads", "j
 # - BYTE_JITTER: bytes read and characters decoded differ by the digits of a timestamp or a duration
 #   written during the boot itself (9.98 s vs 10.02 s); 4 KiB stays below the smallest history unit
 #   here (one 20 KB settled body, one ~25 KB archive segment).
-COUNT_JITTER = 2
 BYTE_JITTER = 4096
 BYTE_KEYS = ("json_chars", *(f"read_bytes:{where}" for where in (*LOCATIONS, "outside")))
-# A known room gap keeps exact archive and decoded-byte ceilings; only the decoded characters carry the width of the
-# live epoch the reader child parses (a float of varying length: +39,046 seen against 39,044 recorded).
-GAP_JITTER = {"json_chars": 64}
-
-
-def vm_allowance(large: int, small: int = K_SMALL) -> int:
-    """SQLite VM steps a deeper index may add (logarithmic in the history, never a share of it), plus the
-    progress-handler granularity of the statements ``COUNT_JITTER`` lets differ."""
-    return 128 * math.ceil(math.log2(large / small)) + COUNT_JITTER * VM_STEP
 
 
 def _gap(table: Dict[Any, str], name: Hashable) -> tuple:
@@ -650,6 +639,114 @@ def test_message_dating_reads_indexed_candidates_and_only_the_binding_delta(tmp_
         assert large.get("rows_decoded", 0) <= small.get("rows_decoded", 0), measured
         assert large.get("statements:dialog", 0) <= small.get("statements:dialog", 0) + 2, measured
     print("MESSAGE_DATING_COST " + json.dumps({"growth": growth, "counts": measured}, sort_keys=True))
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_binding_dating_after_a_real_bind_reads_only_its_admitted_delta(tmp_path, monkeypatch, warm):
+    """Vary just the bindings table. A VM counter alone misses copying the warm map."""
+    from ouroboros import dialogue_store as ds, install_identity, projects_registry as registry, room_messages, store
+    from ouroboros import store_bindings as sb
+    from ouroboros.owner_relay import owner_row_source
+    from ouroboros.task_results import write_task_result
+    from tests._bindings import save_bindings
+    from tests._cost_meter import tag_of
+    from tests._dialogue import import_all, rows as dialogue_rows, seed
+
+    copies, measured = [], {}
+    original = sb._current
+
+    def full(*args, **kwargs):
+        result = original(*args, **kwargs)
+        copies.append((tag_of(), len(result)))
+        return result
+
+    monkeypatch.setattr(sb, "_current", full)
+    old = "2020-01-01T00:00:00Z"
+    seed_rows = [
+        {"chat_id": 1, "ts": "2020-01-01T08:00:00Z", "direction": "out", "task_id": "mover", "text": "Mover line"},
+        {"chat_id": 1, "ts": "2020-01-01T09:00:00Z", "direction": "in", "client_message_id": "ask-incoming",
+         "text": "Start the folder work"},
+        {"chat_id": 1, "ts": "2020-01-01T09:30:00Z", "direction": "out", "task_id": "incoming",
+         "text": "Work before binding"},
+        {"chat_id": 1, "ts": "2020-01-01T09:45:00Z", "direction": "out", "task_id": "mover-kid",
+         "text": "Kid replica one"},
+        {"chat_id": 1, "ts": "2020-01-01T10:00:00Z", "direction": "out", "task_id": "mover-kid",
+         "text": "Kid replica two"},
+        # Newer than the enriched origin: probe its task, but respect the nearer binding.
+        {"chat_id": 1, "ts": "2020-01-01T12:00:00Z", "direction": "out", "type": "photo",
+         "task_id": "quiet-0", "root_task_id": "plain", "text": "Already moved elsewhere"},
+        {"chat_id": 1, "ts": "2020-01-01T11:00:00Z", "direction": "in", "client_message_id": "ask-plain",
+         "text": "Link it now"},
+    ]
+    folder = tmp_path / "folders" / "cost"  # one path for both roots, so their registries hold the same folder
+    folder.mkdir(parents=True)
+    for count in (20, 2000):
+        root = tmp_path / f"n{count}"
+        with install_identity.acting_as(root):
+            install_identity.initialize_install()
+            chat = registry.create_project(root, "cost", name="Cost", working_dir=str(folder))["chat_id"]
+            quiet = registry.create_project(root, "quiet", name="Quiet")["chat_id"]
+            seed(root, archives={"chat_20200101T000000.jsonl": seed_rows})
+            import_all(root)
+            write_task_result(root, "mover-kid", "running", chat_id=1, parent_task_id="mover", root_task_id="mover")
+            plain = dict(task_id="plain", project_id="cost", project_chat_id=chat, bound_at=old,
+                         origin_absent="system")
+            if warm:  # the planner last saw a tiny store; even an equality probe can now hide a scan
+                save_bindings(root, {"bindings": {"plain": plain}})
+                with store.open_store(root, write=True) as txn:
+                    txn.conn.execute("ANALYZE task_bindings")
+            save_bindings(root, {"bindings": {
+                **{f"quiet-{index}": dict(task_id=f"quiet-{index}", project_id="quiet", project_chat_id=quiet,
+                                          bound_at=old, origin_absent="system") for index in range(count)},
+                "plain": plain}})
+            assert room_messages.run(root, lambda: False)["state"] == "done"  # history dated once, the witness covered
+            asks = {stored["client_message_id"]: owner_row_source(stored)
+                    for stored in dialogue_rows(root) if stored.get("client_message_id")}
+
+            def bind(tag, task, at, origin):
+                # Recreate the same initial cache state before *each* operation, not just the first.
+                if warm:
+                    tagged("prime", lambda: sb.projection(root))
+                else:
+                    sb.forget(root)
+                basis = tagged("basis", lambda: registry.project_admission_view(root, "cost"))
+                with sb.one_read():
+                    result = tagged(tag, lambda: registry.bind_task_to_project(
+                        root, task, "cost", chat, origin=origin, admission_basis=basis))
+                assert room_messages.read(root)[0][chat] == at, tag
+                assert ds.meta(root, room_messages.BINDINGS_KEY) == room_messages.bindings_witness(root), tag
+                assert not room_messages.due(root, {}, {}, False), tag
+                return result
+
+            def link(key):
+                ref, text = asks[key]
+                return {"ref": ref, "text": text}
+
+            store.close_connections_under(root)
+            copies.clear()
+            with CostMeter(root, registry_io=True) as meter:
+                bind("insert", "incoming", seed_rows[2]["ts"], link("ask-incoming"))
+                bind("moved", "mover", seed_rows[4]["ts"], {"absent": "system"})
+                row = bind("enriched", "plain", seed_rows[-1]["ts"], link("ask-plain"))
+                assert row["bound_at"] == old and row.get("source_ref") == asks["ask-plain"][0]
+                assert meter.snapshot("enriched")["counts"]["rows_decoded"] > 0
+                before = room_messages.read(root)[1]
+                bind("unchanged", "plain", seed_rows[-1]["ts"], link("ask-plain"))
+                assert room_messages.read(root)[1] == before
+                project, = tagged("consumer", lambda: registry.projects_summary(root, chat_id=chat, by_message=True))
+                assert (project["last_message_source"], project["last_message_at"]) == ("message", seed_rows[-1]["ts"])
+            store.close_connections_under(root)
+            tags = ("insert", "moved", "enriched", "unchanged", "basis", "consumer")
+            measured[count] = {tag: meter.snapshot(tag)["counts"] for tag in tags}
+            print("BINDING_DATING_COST", json.dumps(dict(n=count, warm=warm, counts=measured[count], full=copies)))
+            measured[count]["full"] = [pair for pair in copies if pair[0] in tags]
+    for tag in tags:
+        small, large = measured[20][tag], measured[2000][tag]
+        if tag != "basis":
+            assert min(small.get("vm_steps", 0), large.get("vm_steps", 0)) > 0, tag
+        assert not (growth := contract_breaches(small, large, 100, (*WORK, "rows_crossed"))), (tag, growth)
+    assert not measured[20]["full"] and not measured[2000]["full"]
+
 
 def second_run(run: Callable[[pathlib.Path], Any], root: pathlib.Path) -> Dict[str, int]:
     """The counters of a job's second run over the inputs its first run left. Each run returns its report, read
@@ -1273,9 +1370,8 @@ def test_the_meter_puts_every_door_back_past_a_module_that_refuses(tmp_path, mon
 
 
 # ---- Registrations P: independent of k and of the number of rooms with dialogue -------------------
-# For whole requests use the opt-in stand: Main's history key expansion, the
-# ingress has_projects read, full memory view and state activity/question details
-# are not exercised by these isolated reader calls.
+# For whole requests use the opt-in stand. These calls isolate the Main window
+# from its ingress gate, history key expansion, memory view and state details.
 
 class RegistrationGrowth(Exception):
     """Only the measured scan of the named reader may satisfy its strict xfail."""
@@ -1287,12 +1383,12 @@ _REGISTRATION_BOUNDARIES = ("main", "dialogue", "project", "pointer", "results",
                             "memory", "bindings", "cold", "warm", "changed")
 # First consumers past shared registry machinery. Each must lose one document length.
 _REGISTRY_READS = {
-    "main": "server_routing_context._main_routing_manifest",
-    "dialogue": "server_routing_context._recent_routing_dialogue",
+    "main": "project_routing_reads.routing_window",
+    "dialogue": "project_routing_reads.dialogue_reservations",
     "project": "message_ingress.reopen_for_owner_message",
     "pointer": "server_routing_context._latest_project_task_result",
     "bindings": "projects_registry.all_task_project_bindings",
-    "reply": "work_reply._admissible",
+    "reply": "room_membership.history_reservations",
     "admission": "project_admission.project_scope_admission",
     "folder": "project_admission.project_scope_admission",
     "fence": "project_admission.project_admission_guard",
@@ -1354,9 +1450,15 @@ def _registration_sample(root, size, axis):
         with project_admission.project_admission_guard(root, folder) as current:
             assert current["id"] == p.ADMIT and current["working_dir"] == path
 
+    def reply():
+        task = dict(id="live-author", chat_id=target, project_id=p.TARGET)
+        room, project = work_reply._room(root, task["id"], task, logical=task["id"])
+        assert (room, project["id"]) == (target, p.TARGET)
+        return work_reply._admissible(room, task, {}, project=project)
+
     def history():
-        # Project page candidate selection. Main's extra Telegram probes are
-        # measured separately in tests._registration_stand (main_history).
+        # Project page candidate selection. test_history_addressed measures Main's page
+        # and quiet after reads. The registration stand also measures main_history.
         from ouroboros.gateway.history_paging import room_lens
 
         reserved, refs, bindings, rooms, complete = _project_history_context(root, target, strict=True)
@@ -1388,7 +1490,7 @@ def _registration_sample(root, size, axis):
             room = tagged("results", lambda: routing._project_routing_manifest(ctx, p.WAITING, routing.RootSnapshot()))
             assert [row["task_id"] for row in room["final_results"]] == [p.ASKER]
             tagged("project", lambda: reopen_for_owner_message(root, inbound))
-            assert tagged("reply", lambda: work_reply._admissible(ctx, target, {}, {})) is True
+            assert tagged("reply", reply) is True
             basis = tagged("admission", lambda: project_admission.project_scope_admission(root, project_id=p.ADMIT))
             assert basis["project"]["id"] == p.ADMIT and basis["project"]["chat_id"] == p.project_chat_id(p.ADMIT)
             path = str(root.parent / "folders" / p.ADMIT)
@@ -1514,6 +1616,33 @@ def _registration_case(tag):
 @pytest.mark.parametrize("tag", [_registration_case(tag) for tag in _REGISTRATION_BOUNDARIES])
 def test_registration_growth_by_reader(registration_samples, axis, tag):
     _registration_law(registration_samples("base"), registration_samples(axis), tag)
+
+
+@pytest.mark.parametrize("base, rooms", [(64, 512), pytest.param(20, 2000, marks=pytest.mark.integration)])
+def test_project_writers_decode_the_registry_once_per_hold(tmp_path, base, rooms):
+    """With a warm binding map and a prepared basis, decode the registry once per hold on identifiable files."""
+    from tests import _project_write_cost as cost
+
+    before, after = (cost.measure(tmp_path / str(size), size) for size in (base, rooms))
+    print("PROJECT_WRITE_COST " + json.dumps([before, after], sort_keys=True))
+    for tag in before["parts"]:
+        breaches = contract_breaches(cost.unrelated(before, tag), cost.unrelated(after, tag), rooms // base)
+        assert not breaches, (tag, breaches)
+    for sample in (before, after):
+        cost.check(sample)
+
+
+def test_project_writers_with_a_cold_binding_map(tmp_path):
+    """Cold dating and the writer must obey the same law as warm reads."""
+    from tests import _project_write_cost as cost
+
+    samples = [cost.measure(tmp_path / str(size), size, cold=True) for size in (64, 512)]
+    print("COLD_PROJECT_WRITE_COST " + json.dumps(samples, sort_keys=True))
+    for sample in samples:
+        cost.check(sample)
+    for tag in samples[0]["parts"]:
+        breaches = contract_breaches(*(cost.unrelated(sample, tag) for sample in samples), 8)
+        assert not breaches, (tag, breaches)
 
 
 def test_registration_scan_controls(tmp_path, monkeypatch):

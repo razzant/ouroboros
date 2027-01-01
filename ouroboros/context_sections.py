@@ -15,12 +15,12 @@ import re
 from datetime import datetime
 from typing import Any, List, Optional
 
-from ouroboros.context_budget import LARGE_CONTEXT_SECTION_CHARS
+from ouroboros.context_budget import LARGE_CONTEXT_SECTION_CHARS as _LARGE_CONTEXT_SECTION_CHARS
+from ouroboros.recorded_text import recorded_json
 from ouroboros.section_floor import BindingSection, HostSection, report_text
 from ouroboros.context_timing import timed_section
 
 log = logging.getLogger(__name__)
-_LARGE_CONTEXT_SECTION_CHARS = LARGE_CONTEXT_SECTION_CHARS
 
 
 def revision_line(noun: str, shown: str, revision: str) -> str:
@@ -549,7 +549,7 @@ def _drive_state_section(env: Any) -> str:
                f"UNKNOWN controls: {', '.join(observed.unconfirmed)}." if observed.quality != "current" else "")
             + ((" Omitted keys: " + ", ".join(omitted) + ". Full raw source: "
                 "read_file(root='runtime_data', path='state/state.json').") if omitted else ""))
-    values = json.dumps(projected, ensure_ascii=False, indent=1, sort_keys=True, default=str)
+    values = recorded_json(projected, indent=1, sort_keys=True, default=str)
     body = "## Drive state\n\n" + values + _switch_fact(root, observed, authority)
     from supervisor.panic_choice import wake_fact
     if choice := wake_fact(root, getattr(env, "task", None)):  # an own wake's right after my human's Turn on, while it holds
@@ -609,8 +609,8 @@ def runtime_host_section(data: dict, coordination: str = "", *, binds: tuple = (
             if isinstance(node, dict) and isinstance(node.get(path[-1]), kind):
                 node[path[-1]] = {fact: len(node[path[-1]]), "details": "retained full runtime section"}
     heading = "## Runtime context\n\n"
-    return BindingSection("runtime", heading + json.dumps(data, ensure_ascii=False, separators=(",", ":")) + coordination,
-                          heading + json.dumps(projected, ensure_ascii=False, separators=(",", ":")) + lines + coordination,
+    return BindingSection("runtime", heading + recorded_json(data, separators=(",", ":")) + coordination,
+                          heading + recorded_json(projected, separators=(",", ":")) + lines + coordination,
                           binds=binds, notes=notes)
 
 
@@ -691,7 +691,7 @@ def _sanitize_works_lines_block(block: str) -> tuple[str, bool]:
             if projector is not None and isinstance(raw_val, dict):
                 projected = projector(raw_val)
                 if projected != raw_val:
-                    rebuilt.append(f" {key}={json.dumps(projected, ensure_ascii=False, separators=(',', ':'))}")
+                    rebuilt.append(f" {key}={recorded_json(projected, separators=(',', ':'))}")
                     line_changed = changed = True
                     pos = val_end
                     continue
@@ -760,10 +760,10 @@ def _refresh_runtime_text(text: str, *, fresh_live: Optional[dict], only_if_smal
         clean_lines, lines_dirty = _sanitize_works_lines_block(lines_text)
         if baked_dirty or lines_dirty:
             clean_obj = {**runtime_data, "live_works_present": sanitized_live}
-            sanitized_slice = marker + json.dumps(clean_obj, ensure_ascii=False, separators=(",", ":")) + clean_lines
+            sanitized_slice = marker + recorded_json(clean_obj, separators=(",", ":")) + clean_lines
     elif baked_dirty:
         clean_obj = {**runtime_data, "live_works_present": sanitized_live}
-        sanitized_slice = marker + json.dumps(clean_obj, ensure_ascii=False, separators=(",", ":"))
+        sanitized_slice = marker + recorded_json(clean_obj, separators=(",", ":"))
     live_slice = None
     if isinstance(fresh_live, dict):
         same_live = (not baked_dirty and not lines_dirty and isinstance(baked_live, dict)

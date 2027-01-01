@@ -360,12 +360,13 @@ def mode_words(plan, mode):
     (a rebind, a refusal) is a measured Max; a route whose requests are prepared within a limit meanwhile
     (``response_limits.preparation_limit``) says that number. A first send that a refusal recorded on its connection lowered (the Body
     Map at its parts, every telling kept) is the same Low for this window; its cause is that refusal, which stated no window.
-    Whatever the mode, a view that shortens this conversation says since when its untold rows stand whole (``talk_since``)."""
+    Whatever the mode, a view that shortens this conversation says from which of its untold rows on they all stand whole
+    (``talk_since``), what this very request brings aside: a place in the conversation, named by that row's minute."""
     facts = (plan.projection(mode).memory_facts or {}) if hasattr(plan, "projection") else {}
     since = (facts.get("floor") or {}).get("talk_since")
     return _mode_words(plan, mode, facts) + (
-        "" if since is None else f"; what I have not told of this conversation stands whole since {since}" if since
-        else "; the newest row I have not told of this conversation does not stand whole")
+        "" if since is None else f"; this input aside, the untold talk here is whole from its {since} row on" if since
+        else "; this input aside, even the newest row of the untold talk here is short")
 
 
 def _mode_words(plan, mode, facts):

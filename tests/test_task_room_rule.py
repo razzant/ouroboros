@@ -1376,6 +1376,7 @@ def test_strict_direct_bindings_and_results_check_the_normalized_key(tmp_path):
 
 def test_for_tasks_distinguishes_bad_values_from_a_failed_source(tmp_path, monkeypatch):
     from ouroboros import store, store_bindings as sb
+    from ouroboros.project_admission import InvalidRoomRoute
     from ouroboros.store_binding_index import UnreadableBinding
     from ouroboros.store_binding_rows import InvalidBinding
     from tests._bindings import break_bindings, save_bindings
@@ -1408,10 +1409,14 @@ def test_for_tasks_distinguishes_bad_values_from_a_failed_source(tmp_path, monke
         with pytest.raises(InvalidBinding):
             rooms(tid, "ok")
     for tid in ("gone", "broken"):
-        with pytest.raises(ValueError) as error:
+        with pytest.raises(InvalidRoomRoute) as error:
             rooms(tid, "ok")
         assert not isinstance(error.value, InvalidBinding), "the registry may change independently"
     assert rooms("missing", "ok") == rooms("ok") == 9
+    path.write_text('{"projects":[{"id":"gone","chat_id":11}]}')
+    assert pr.RoomResolver.for_tasks(tmp_path, ["gone"])("gone") == 11
+    with pytest.raises(InvalidRoomRoute, match="project_source_unknown"):
+        rooms("gone")  # the earlier snapshot still has no reservation
     path.write_text("{")
     with pytest.raises(ValueError):
         pr.RoomResolver.for_tasks(tmp_path, ["ok"])

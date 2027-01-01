@@ -10,7 +10,6 @@ Stop reaches late-bound runs without POSTs.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import os
@@ -33,8 +32,9 @@ from ouroboros.delegate_restart_records import transaction_path as _restart_tran
 from ouroboros.delegate_restart_records import write as _write_restart_transaction
 from ouroboros.installation_stop import confirm_absent
 from ouroboros.platform_layer import IS_WINDOWS
+from ouroboros.recorded_text import recorded_json
 from ouroboros.subagent_work_order import work_order_fingerprint
-from ouroboros.utils import append_jsonl, atomic_write_json, utc_now_iso
+from ouroboros.utils import append_jsonl, atomic_write_json, sha256_text, utc_now_iso
 
 log = logging.getLogger(__name__)
 
@@ -54,10 +54,7 @@ _restart_ack_lock = threading.Lock()  # a reader cannot mistake an in-flight one
 
 
 def _canonical_hash(value: Any) -> str:
-    return hashlib.sha256(
-        json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
-        .encode("utf-8")
-    ).hexdigest()
+    return sha256_text(recorded_json(value, sort_keys=True, separators=(",", ":"), default=str))
 
 
 def authority_fingerprint_from_task(task: Mapping[str, Any]) -> str:
@@ -165,7 +162,7 @@ def _received_here(row: Mapping[str, Any]) -> bool:
 
 def _mark_received(root: Any, row: dict) -> None:
     # Admission precedes store publication. An already active record needs no GC notification.
-    row.update(status=_RETURN_BOUND, return_generation=_PROCESS_GENERATION,
+    row.update(records.unsaid_update(row), status=_RETURN_BOUND, return_generation=_PROCESS_GENERATION,
                return_pid=os.getpid(), updated_at=utc_now_iso())
     atomic_write_json(_restart_transaction_path(root, row["transaction_id"]), row, fsync=True)
 
@@ -1012,7 +1009,7 @@ def _handoff_wait_source(drive_root: Any, task: Mapping[str, Any], attempt: int)
                 state["runs"].setdefault(run.run_id, {**holder, "status": "wake_pending" if holder.get("pending_wake") else "adopted"})
         else:
             deferred[holder["pending_invocation_id"]] = dict(holder)
-    state.update(deferred_holders=deferred, blocked_holders=blocked)
+    state.update(deferred_holders=deferred, blocked_holders=blocked, previous=previous)
     return state
 
 
@@ -1067,7 +1064,7 @@ def prepare_handoff(
            "worker_id": int(worker_id), "generation": _PROCESS_GENERATION, "supervisor_pid": os.getpid(),
            "exitcode": exitcode, "restart_transaction_id": str(restart_transaction_id or ""),
            "no_resume_veto_causes": list(NO_RESUME_CAUSES), "created_at": utc_now_iso(),
-           **checkpoints.task_facts(supervision)}
+           **checkpoints.task_facts(supervision), **holders.displaced(supervision["previous"], int(old_attempt))}
     _write(drive_root, row)
     return holders.read_view(row)
 
@@ -1200,7 +1197,6 @@ def prepare_planned_restart_handoffs(
             old_attempt=old_attempt,
             new_attempt=old_attempt + 1,
             worker_id=int(meta.get("worker_id") or 0),
-            exitcode=None,
             restart_transaction_id=transaction_id,
         )
         if not row or not any(h.get("status") == "reserved" for h in row["holders"]):
@@ -1301,8 +1297,11 @@ def pre_adopt_planned_handoffs(
             mismatch = "previous_supervisor_generation_not_dead"
         elif int(row.get("new_attempt") or 0) != int(task.get("_attempt") or 1):
             mismatch = "startup_attempt_mismatch"
+        own = holders.of_attempt(row, int(task.get("_attempt") or 1)) if task and not restricted else row
         try:
-            if mismatch:
+            if own is not row and own:  # it returned itself, held or not: a later Resume still needs what it adopted
+                _write(drive_root, own)
+            elif mismatch:
                 veto_handoff(drive_root, task_id, mismatch, boot_record=row)
             elif _pre_adopt_holders(drive_root, task, row):
                 adopted.add(task_id)
@@ -1409,7 +1408,7 @@ def veto_handoff(drive_root: Any, task_id: str, reason: str, *, handle: str = ""
     return row
 
 
-def _adoption_problem(drive: Any, row: dict, task: Mapping[str, Any]) -> str:
+def _adoption_problem(drive: Any, row: dict, task: Mapping[str, Any], *, returning: bool = False) -> str:
     from ouroboros.work_stop import current_stop
     from ouroboros.cancel_intents import cancel_pending
 
@@ -1418,6 +1417,8 @@ def _adoption_problem(drive: Any, row: dict, task: Mapping[str, Any]) -> str:
         return "work_stopped"
     if row.get("cause") not in _ALLOWED_CAUSES or int(row.get("new_attempt") or 0) != int(task.get("_attempt") or 1):
         return "successor_binding_mismatch"
+    if returning and any(holder.get("status") == "adopted" for holder in row["holders"]):
+        return ""  # the attempt returns to what it adopted under that proof, in any server; other holders owe their own
     if row.get("cause") == CAUSE_WORKER_CRASH:
         return "" if _made_here(row) and not records.receiver_revoked() else "successor_generation_mismatch"
     tx_id = str(row.get("restart_transaction_id") or "")
@@ -1453,10 +1454,9 @@ def _adopt_holder(ctx: Any, task: Mapping[str, Any], row: dict, holder: dict, id
     identity.update(pending_metadata)
     said: dict = {}  # what the start's own answer said beside the binding adopted here: its replay's, else as saved
     replayed = bool(pending) and not saved
-    if replayed:
-        # No task row is substituted for this invocation's immutable saved binding.
-        if problem := _adoption_problem(drive, row, task):
-            return {**identity, "status": "refused", "reason": problem}
+    if (replayed or saved and holder.get("status") != "adopted") and (problem := _adoption_problem(drive, row, task)):
+        return {**identity, "status": "refused", "reason": problem}  # a returning sibling proves no first adoption
+    if replayed:  # no task row is substituted for this invocation's immutable saved binding
         from ouroboros.tools.delegate import exact_start
         from ouroboros.delegate_shared import delegate_payload
 
@@ -1515,23 +1515,25 @@ def _adopt_holder(ctx: Any, task: Mapping[str, Any], row: dict, holder: dict, id
 
 def adopt_handoff(ctx: Any, task: Mapping[str, Any]) -> dict[str, Any]:
     """Consume every holder's receipt independently, before any configured-session return."""
-    drive, task_id = custody.custody_root(ctx), str(task.get("id") or "")
+    from ouroboros.owner_wait import governing_continuation
+
+    drive, task_id, saved = custody.custody_root(ctx), str(task.get("id") or ""), bool(governing_continuation(task))
     try:
-        row = _read(drive, task_id, strict=True)
+        record = _read(drive, task_id, strict=True)
     except (OSError, ValueError):
         return {"status": "recovery_required", "reason": "handoff_unreadable"}
+    row = holders.of_attempt(record, int(task.get("_attempt") or 1))
+    if record and not row:  # this attempt returned itself and had adopted nothing: only its successor's reservation ends
+        veto_handoff(drive, task_id, "attempt_returned_itself", boot_record=record)
     if not row or row.get("status") not in {"reserved", "pre_adopted", "adopted", "deferred"}:
         return {"status": "none"}
     try:
-        problem = _adoption_problem(drive, row, task)
+        problem = _adoption_problem(drive, row, task, returning=saved)
     except (OSError, ValueError):
         return {"status": "recovery_required", "reason": "restart_receipt_unreadable"}
     if problem:
         veto_handoff(drive, task_id, problem)
         return {"status": "recovery_required", "reason": problem}
-    from ouroboros.owner_wait import governing_continuation
-
-    saved = bool(governing_continuation(task))
     receipts = []
     for holder in row["holders"]:
         identity = {key: holder.get(key, "") for key in ("run_id", "pending_invocation_id")}
@@ -1539,21 +1541,17 @@ def adopt_handoff(ctx: Any, task: Mapping[str, Any]) -> dict[str, Any]:
             receipts.append({**identity, "status": "refused",
                              "reason": holder.get("veto_reason", "holder_refused")})
             continue
+        returning = saved and holder.get("status") == "adopted"  # this attempt's own: a failed read does not undo that
         try:
             receipt = _adopt_holder(ctx, task, row, holder, identity, saved=saved)
         except Exception:
             receipt = {**identity, "status": "deferred", "reason": "adoption_record_unwritable"}
         if len(row["holders"]) == 1 and receipt.get("reason") == "custody_unreadable":
             return {"status": "recovery_required", "reason": "custody_unreadable"}
-        holder["status"] = receipt["status"]
+        holder["status"] = "adopted" if returning and receipt["status"] == "deferred" else receipt["status"]
         if receipt.get("reason"):
             holder["deferred_reason"] = receipt["reason"]
         receipts.append(receipt)
-        if receipt["status"] == "refused":
-            try:
-                custody.reconcile_task_runs(drive, task_id, run_ids=set())
-            except Exception:
-                pass
     row["status"] = ("adopted" if all(h["status"] == "adopted" for h in row["holders"]) else
                      "vetoed" if all(h["status"] == "refused" for h in row["holders"]) else "deferred")
     try:

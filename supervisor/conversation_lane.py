@@ -481,6 +481,39 @@ def prepare_waiting_project(root, task: dict) -> None:
         task["_project_admission"] = basis
 
 
+def prepare_detached_projects(queue, missing: list) -> None:
+    """Pin the choice before the pool compares folders. Even if binding fails again,
+    the worker's room lens must use that choice, including an explicit No folder."""
+    from ouroboros.project_admission import PROJECT_ACTIVE, returned_basis
+    from ouroboros.project_lease import needs_turn_project
+    from ouroboros.store import acquisition_budget
+    from ouroboros.task_results import load_task_result
+
+    root, choices = queue.DRIVE_ROOT, []
+    for row, draft in missing:
+        try:
+            # A provisional legacy stamp cannot displace a real opening or the carrier's own choice.
+            draft.pop("_project_admission", None)
+            if not (draft.get(PREPARE_KEY) or {}).get("project"):
+                # A carrier's frame may be missing even when its own attempt recorded the choice.
+                with acquisition_budget(0):
+                    stored = load_task_result(root, draft["id"], strict=True, body_only=True) or {}
+                draft.update(returned_basis(draft, stored, draft.get("_attempt", 1)))
+            prepare_waiting_project(root, draft)
+            basis = draft["_project_admission"]
+            if not needs_turn_project(draft) and basis["project"]["lifecycle"] == PROJECT_ACTIVE:
+                choices.append((row, draft, {**basis, "frozen": True}))
+        except Exception:
+            log.debug("Detached turn %s waits for its Project choice", draft.get("id"), exc_info=True)
+    with queue._queue_lock:
+        pending = set(map(id, queue.PENDING))
+        for row, draft, basis in choices:
+            if (id(row) in pending and not row.get("_launch_claim") and needs_turn_project(row)
+                    and all(row.get(k) == draft.get(k) for k in ("id", "_attempt", "project_id", "chat_id"))
+                    and row.get(PREPARE_KEY) is draft.get(PREPARE_KEY)):
+                row["_project_admission"] = basis
+
+
 def _unstarted_opening(task: dict, reads: ExitStack) -> bool:
     """Prepare a copy and hold its admission reads until the queue takes the turn."""
     from ouroboros.store_bindings import projection

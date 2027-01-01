@@ -462,7 +462,7 @@ def test_a_view_whose_parts_lie_loose_in_the_container_and_in_a_legacy_pack_read
 def test_a_scope_that_is_no_task_keeps_loose_gzip_bodies(tmp_path, scope):
     refs = persist_call(tmp_path, task_id=scope, call_id="c1", call_type="llm_request", payload=_request_view(0))
     assert "task_id" not in refs["redacted_projection_ref"]
-    assert (tmp_path / "observability" / "blobs").is_dir() and any((tmp_path / "observability" / "blobs").iterdir())
+    assert (tmp_path / "observability" / "blobs").is_dir() and any((tmp_path / "observability" / "blobs").glob("*.gz"))
     assert not (tmp_path / "observability" / "call_containers").exists()
     assert read_blob_ref(tmp_path, refs["redacted_projection_ref"]) == _request_view(0)
 

@@ -380,7 +380,7 @@ test('command and plan producer variants are covered', () => {
         // The route walk's attempt, adoption and no-adoption rows all open with the one known prefix.
         ['ouroboros/loop_model_call.py', 'host_progress', '⚡ Fallback: trying ', 'alt/a after a rejected request on primary.'],
         ['ouroboros/primary_route_observation.py', 'host_progress', '⚡ Fallback: ', 'alt/a is now the active route; it answered.'],
-        ['ouroboros/loop_model_call.py', 'host_progress', '⚡ Fallback: the last attempt, on ', 'alt/a, ended without a usable reply.'],
+        ['ouroboros/primary_route_observation.py', 'host_progress', '⚡ Fallback: the last attempt, on ', 'alt/a, ended without a usable reply.'],
         // The engine wait's entry and recovery rows (`loop_transport.reconcile_transport_wait`).
         ['ouroboros/loop_transport.py', 'host_progress', '🌐 The local Claudexor engine is not answering, ', 'so this request was not sent ($0 for it).'],
         ['ouroboros/loop_transport.py', 'host_progress', '🌐 Model response received after ', '2.0 min — resuming.'],

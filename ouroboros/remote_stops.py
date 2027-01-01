@@ -76,6 +76,23 @@ def task_group_id(invocation_id: str) -> str:
     return str(uuid.uuid5(_TASK_GROUP_NAMESPACE, f"{installation_id()}/{invocation_id}"))
 
 
+def start_task_group(gateway: Any, request: Mapping[str, Any], key: str, *, workspace: str = "") -> dict:
+    """Choose once, before sizing or staging. A workspace run has no copy folder, so Emergency Stop needs
+    the group to find a lost start on this store without resending it."""
+    one_shot = not any(field in request for field in ("threadId", "delegatedFromRunId", "kind", "_thread_id"))
+    if one_shot and key and gateway.serves(*TASK_GROUPS_ROUTE):
+        return {"taskGroupId": task_group_id(str(key))}
+    if workspace:
+        from ouroboros.gateways.claudexor import ClaudexorUnavailable
+
+        raise ClaudexorUnavailable("remote_engine_too_old" if one_shot else "remote_workspace_thread_unsupported",
+            ("This remote engine cannot find a start again by its task group" if one_shot else
+             "A thread turn or delegated start cannot carry the task group a lost answer is "
+             "looked for by") + ", so a run in a remote workspace could not be stopped by "
+            "Emergency Stop if its answer were lost; nothing was started.")
+    return {}
+
+
 def remote_configured(root: Any = None) -> bool:
     """Whether this installation has remote engine work to attend to: a connection the raw setting names, else (a
     removed last connection leaves its recorded work behind) current custody at ``root`` still holding a remote run,
@@ -893,4 +910,4 @@ __all__ = ["PANIC_STOP_UNCONFIRMED", "SWEEP_OWNED_SOURCE", "TASK_GROUPS_ROUTE", 
            "grant_found",
            "incident_after", "kept_answer", "locate_started", "lookup_due", "maintained", "owed", "owed_start",
            "owed_stop_counts", "panic_stop_work", "record_owed_stops", "refuse_owed_start", "remote_configured",
-           "resolve_owed_start", "resolve_unsent_start", "task_group_id", "unsent"]
+           "resolve_owed_start", "resolve_unsent_start", "start_task_group", "task_group_id", "unsent"]

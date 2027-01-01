@@ -10,6 +10,7 @@ from ouroboros import delegate_recovery as recovery
 from ouroboros import delegate_supervision as supervision
 from ouroboros import delegate_supervision_state as checkpoints
 from tests._run_wait_shared import wake_now
+from tests._stub_delegate_engines import stub_delegate_engines as stub_delegate_engines
 
 
 def task_and_context(root):
@@ -46,6 +47,84 @@ def asks(ctx, run_id, question):
     return json.loads(wake_now(ctx, run_id, lambda *_a, **_k: json.dumps({
         "status": "waiting_on_user", "run_id": run_id, "last_seq": 7,
         "pending_interactions": [{"interaction_id": question}]})).text)
+
+
+def _fates(answer):
+    return {holder["run_id"]: (holder["status"], holder.get("reason", "")) for holder in answer["holders"]}
+
+
+@pytest.mark.parametrize("server", ["the one that prepared the handoff", "the next one"])
+def test_a_returning_run_does_not_prove_the_first_adoption_of_its_sibling(tmp_path, monkeypatch, server,
+                                                                         stub_delegate_engines):
+    """A retry adopted one of two runs, could not see the other and slept. It returns to the first in any server; the
+    second would now be adopted for the first time, and only the server that prepared the handoff proves that. In the
+    next one that run alone is refused. No engine is asked about either."""
+    task, ctx = task_and_context(tmp_path)
+    for name in ("own", "unseen"):
+        add_holder(tmp_path, task, name)
+    reserve(tmp_path, task)
+    with monkeypatch.context() as engine:
+        engine.setattr(recovery, "_run_probe_error", lambda _drive, run, *_a: run.run_id == "unseen")
+        assert _fates(recovery.adopt_handoff(ctx, task)) == {
+            "own": ("adopted", ""), "unseen": ("deferred", "run_unobserved")}
+    supervision._save_state(ctx, {**supervision._load_state(ctx, "own"), "journal_cursor": 40})
+
+    task["_budget_pause_resume"] = {"pause_id": "sleep-one", "grant_id": "grant-one"}
+    fate = ("adopted", "")
+    if server == "the next one":
+        monkeypatch.setattr(recovery, "_PROCESS_GENERATION", "next-generation")
+        fate = ("refused", "successor_generation_mismatch")
+    assert _fates(recovery.adopt_handoff(ctx, task)) == {"own": ("adopted", ""), "unseen": fate}
+    assert {holder["run_id"]: holder["status"] for holder in recovery._read(tmp_path, "root")["holders"]} == {
+        "own": "adopted", "unseen": fate[0]}
+    assert supervision._load_state(ctx, "own")["journal_cursor"] == 40
+    assert not stub_delegate_engines
+
+
+@pytest.mark.parametrize(("record", "reason"), [("custody", "custody_unreadable"),
+                                                ("wait", "adoption_record_unwritable")])
+def test_a_return_that_cannot_read_an_adopted_run_does_not_undo_its_adoption(tmp_path, monkeypatch, record, reason,
+                                                                             stub_delegate_engines):
+    """Two runs are this attempt's own, and one return cannot read what is saved of one of them. Its receipt says so,
+    but the handoff still proves both: the next return, in another server, has each where its wait stood. A run it can
+    read and finds to be another's is refused as before."""
+    from ouroboros import delegate_custody_current as current
+
+    task, ctx = task_and_context(tmp_path)
+    task["_working_recovery"] = {}
+    cursors = {"one": 17, "two": 40}
+    for name in cursors:
+        add_holder(tmp_path, task, name)
+    reserve(tmp_path, task)
+    assert set(_fates(recovery.adopt_handoff(ctx, task)).values()) == {("adopted", "")}
+    for name, cursor in cursors.items():
+        supervision._save_state(ctx, {**supervision._load_state(ctx, name), "journal_cursor": cursor})
+
+    module, reader = {"custody": (current, "task_snapshot"), "wait": (checkpoints, "edit_view")}[record]
+    read, asked = getattr(module, reader), []
+
+    def first_fails(*args, **kwargs):
+        asked.append(True)
+        if len(asked) == 1:
+            raise OSError("controlled unavailable record")
+        return read(*args, **kwargs)
+
+    with monkeypatch.context() as unavailable:
+        unavailable.setattr(module, reader, first_fails)
+        answer = recovery.adopt_handoff(ctx, task)
+    assert answer["status"] == "adopted" and sorted(_fates(answer).values()) == [("adopted", ""), ("deferred", reason)]
+    row = recovery._read(tmp_path, "root")
+    assert [row["status"], *(holder["status"] for holder in row["holders"])] == ["adopted"] * 3
+
+    monkeypatch.setattr(recovery, "_PROCESS_GENERATION", "next-generation")
+    assert set(_fates(recovery.adopt_handoff(ctx, task)).values()) == {("adopted", "")}
+    assert {name: supervision._load_state(ctx, name)["journal_cursor"] for name in cursors} == cursors
+    row = recovery._read(tmp_path, "root")
+    row["holders"][0]["snapshot_id"] = "foreign"
+    recovery._write(tmp_path, row)
+    assert sorted(_fates(recovery.adopt_handoff(ctx, task)).values()) == [
+        ("adopted", ""), ("refused", "saved_holder_binding_mismatch")]
+    assert not stub_delegate_engines
 
 
 @pytest.mark.parametrize("door", ["startup", "worker"])

@@ -16,9 +16,9 @@ The mechanism is in ARCHITECTURE §6.2 (subscriptions, accounts, the usage ledge
 
 **The history has one shape.** Messages and tools are stored in the function form. A provider's dialect exists only in the outgoing copy and in the reading of the reply, and gets no history or shortening of its own. Only reasoning that is signed, encrypted or of an unknown form ties a work to its endpoint, unless its family is listed as portable. Readable reasoning may go elsewhere, except that of Kimi and Z.ai.
 
-**A hint may be dropped, an explicit option may not.** An option passed as a hint, such as `default_temperature`, is left out where the route does not take it. An explicit one that a route cannot carry must be refused before the send, so that no wish of a caller is ignored in silence; a repeat as a rule leaves it out only if the provider refused the field. Gaps are open, for example: the local, the native Anthropic and the GigaChat routes ignore `response_format`.
+**Never silently ignore a request.** Omit unsupported hints like `default_temperature`. Record omitted session tiers before send. Refuse other unsupported explicit options before send; retries normally drop one only on provider refusal. Open gaps include local, native Anthropic and GigaChat ignoring `response_format`.
 
-**What was asked and what was applied are two facts.** Record both, and read a missing or malformed report of the provider as unknown. For a delegated run, the session of an outside agent, take them from its final attempt (`final_attempt_facts`), because a summary may borrow from earlier ones. A difference in effort is shown to the owner and stops nothing.
+**Record requested and applied values separately.** Missing or malformed reports mean unknown. Use `final_attempt_facts` for delegated runs: summaries can mix attempts. Show effort mismatches to my human without stopping.
 
 **A reviewer's brief is never shortened on its way.** If one is too large for a request, a reviewer that can read files gets the address of the whole text, and one that cannot is not asked (chapter 04, "Invariant: Full availability in reasoning flows").
 

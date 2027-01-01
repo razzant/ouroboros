@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests._budget_pause_exact_helpers import _install_queue, _loop_ctx
+from tests._restart_saved_work_helpers import _start_record, _stop_and_boot, prepare_split_drive, restore_ready_queue
 from tests.test_budget_pause_holds import _idle_worker
 from tests.test_budget_pause_lineage_restore import _consume
 from tests.test_model_sleep import _ctx
@@ -113,10 +114,10 @@ def _published(ctx):
     return result.text
 
 
-def _root_ctx(tmp_path):
+def _root_ctx(tmp_path, task_id="root-1"):
     from ouroboros.tools.tool_result import _TOOL_RESULT_ATTR
 
-    ctx = _ctx(tmp_path, "root-1", root="root-1")
+    ctx = _ctx(tmp_path, task_id, root="root-1")
     setattr(ctx, _TOOL_RESULT_ATTR, None)  # the registry's sidecar slot for published results
     return _drain(ctx, tmp_path)
 
@@ -795,7 +796,6 @@ def _app_stop_tree(tmp_path, monkeypatch, *, already_asleep=False, with_queued=F
     from ouroboros.task_results import STATUS_SCHEDULED, write_task_result
     from supervisor.events_budget import HOLD_SAVED_WORK, budget_hold_fact
     from tests.test_restart_retention import _pool_events, _queued
-    from tests.test_restart_saved_work import _stop_and_boot
 
     queue, state, workers = _install_queue(tmp_path, monkeypatch)
     _pool_events(workers, monkeypatch)
@@ -810,16 +810,15 @@ def _app_stop_tree(tmp_path, monkeypatch, *, already_asleep=False, with_queued=F
             lineage.update(parent_task_id="helper-b" if nested and task_id == "helper-a" else "root-1",
                            delegation_role="subagent")
         write_task_result(tmp_path, task_id, STATUS_SCHEDULED, chat_id=0, **lineage)
-        workers.PENDING.append(_queued(task_id, **lineage))
+        task = _queued(task_id, **lineage)
+        if split and task_id == "helper-a":
+            tree.child_drive = prepare_split_drive(tmp_path, task)
+        workers.PENDING.append(task)
         _worker(tree, wid)
     workers.assign_tasks()
     assert sorted(row["id"] for row in tree.sent) == ["helper-a", "helper-b", "root-1"]
     if split:
-        from tests.test_resume_handover import _start_record
-
-        child = workers.RUNNING["helper-a"]["task"]
-        tree.child_drive = tmp_path / "state" / "headless_tasks" / "helper-a" / "data"
-        child.update(drive_root=str(tree.child_drive), budget_drive_root=str(tmp_path))
+        child = next(row for row in tree.sent if row["id"] == "helper-a")
         _start_record(tree.child_drive, child)  # the worker writes its own RUNNING and its canonical mirror
     for task_id, meta in workers.RUNNING.items():
         assert meta["task"]["admitted_dispatch"] == "possible", task_id
@@ -835,7 +834,7 @@ def _app_stop_tree(tmp_path, monkeypatch, *, already_asleep=False, with_queued=F
 
         _save_warm_sleep(tmp_path, "helper-a", attempt=workers.RUNNING["helper-a"]["attempt"])
     workers.WORKERS.clear()  # the processes end with the application
-    assert _stop_and_boot(queue, workers) == 3 + with_queued
+    assert _stop_and_boot(queue, workers, ready=split) == 3 + with_queued
     held = {row["id"]: row for row in workers.PENDING}
     assert held.keys() == {"root-1", *HELPERS, *(["helper-queued"] if with_queued else [])}
     for task_id, row in held.items():
@@ -1142,6 +1141,66 @@ def test_running_root_selects_only_its_app_stop_helper(tmp_path, monkeypatch, al
             assert bool(sent[0].get("_working_recovery")) == (target == "helper-a")
 
 
+@pytest.mark.parametrize(("door", "root", "refused"), [
+    ("parent", "woken", ""), ("parent", "resumed", ""), ("owner", "woken", ""),
+    pytest.param("parent", "woken", "external_runs_unsettled", id="session-of-another-authority"),
+    pytest.param("parent", "asleep", "selection_authority_changed", id="sleeping-root-resumed-during-the-read"),
+    pytest.param("parent", "held", "selection_authority_changed", id="held-root-resumed-during-the-read"),
+])
+def test_either_explicit_door_returns_a_helper_once_to_its_own_open_session(tmp_path, monkeypatch, door, root, refused):
+    """The application stop saved the helper's warm sleep and its session went on. Its running parent's selection and my
+    human's press each return that helper with that session. A session bound to another authority returns nothing, nor
+    does a selection made while the root slept without a grant, once my human resumes that root during its read. The
+    Resume of a root held by that stop changes only the grant it lends, and refuses such a selection just as well."""
+    from ouroboros import sleep_custody
+    from ouroboros.tools import join_ledger
+    from supervisor import events_budget as eb, owner_pause_resume
+    from tests._budget_pause_exact_helpers import _own_start
+    from tests._run_wait_shared import held_run
+    from tests._work_stop_helpers import act_at
+
+    own, asleep = refused != "external_runs_unsettled", root in {"asleep", "held"}
+    tree = _app_stop_tree(tmp_path, monkeypatch, already_asleep=root != "held", keep_root_held=root == "held",
+                          warm_child=True, nested=asleep)
+    if asleep:  # my human resumed the helper's own parent alone
+        assert _press_resume(tree.queue, "helper-b")["ok"]
+        tree.workers.assign_tasks()
+    dispatched = (tree.sent[-1] if asleep else
+                  _wake_app_stop_root(tree, tmp_path, monkeypatch, explicit=root == "resumed"))
+    assert dispatched["id"] == ("helper-b" if asleep else "root-1")
+    [helper] = [row for row in tree.workers.PENDING if row["id"] == "helper-a"]
+    held_run(tmp_path, "helper-session", "helper-a", root_task_id="root-1", access="workspace_write", **{
+        **_own_start(tmp_path, helper), **({} if own else {"authority_fingerprint": "f" * 64})})
+    session, asked, outcomes = [["helper-session", "invoke-helper-session"]], [], []
+    monkeypatch.setattr(sleep_custody, "_runtime", lambda _root: SimpleNamespace(
+        ensure_runs=lambda pairs, *, task_id="": asked.append((pairs, task_id)) or True))
+
+    def resume_root():
+        assert _press_resume(tree.queue, "root-1")["ok"]
+
+    if asleep:
+        act_at(monkeypatch, owner_pause_resume, "observe_resume_task_runs", resume_root)
+    if door == "owner":
+        outcomes.append(_press_resume(tree.queue, "helper-a"))
+    else:
+        parent, events = _root_ctx(tmp_path, dispatched["id"]), []
+        parent.model_wait_context.task, parent.event_queue = dispatched, SimpleNamespace(put_nowait=events.append)
+        monkeypatch.setattr(join_ledger, "_record_child_decision_beacon", lambda *_a, **_k: None)
+        join_ledger._resume_child_task(parent, "helper-a", reason="its session is still open")
+        eb._handle_budget_resume_child(events.pop(), _bridge(tree, outcomes))
+    [outcome], before = outcomes, len(tree.sent)
+    assert outcome["ok"] is (not refused) and asked == ([(session, "helper-a")] if own else []), outcome
+    _worker(tree, 1)
+    tree.workers.assign_tasks()
+    tree.workers.assign_tasks()  # another tick must not repeat an accepted launch
+    sent = tree.sent[before:]
+    assert [row["id"] for row in sent] == (["root-1"] if asleep else [] if refused else ["helper-a"])
+    if refused:
+        assert outcome["error"] == refused and eb.budget_hold_fact(helper), outcome
+    else:
+        assert sent[0]["_budget_pause_resume"]["external_runs"]["body_custody"]["runs"] == session
+
+
 @pytest.mark.parametrize("limit,expected,explicit_grant", [
     ("deadline", "deadline_passed", False), ("lifetime", "lifetime_exhausted", False),
     ("split_paid", "budget_still_exhausted", False), ("split_zero", None, False),
@@ -1315,7 +1374,15 @@ def test_saved_app_stop_helper_checks_its_clock_after_payer_and_at_put(tmp_path,
     clock = [time.time()]
     monkeypatch.setattr(time, "time", lambda: clock[0])
     monkeypatch.setenv("OUROBOROS_TASK_ABS_CEILING_SEC", "600")
-    helper.setdefault("drive_root", str(tmp_path / "helper-drive"))  # exercise deferred RUNNING publication
+    if split:
+        # Before the next dispatch mark, only a fresh hold outranks the running replica.
+        assert tree.queue.persist_queue_snapshot(reason="held-before-selection")
+        assert _read(tmp_path, tid)["status"] == "scheduled"
+        with monkeypatch.context() as stale:
+            stale.setattr("ouroboros.task_status._SNAPSHOT_OWNERSHIP_FRESH_SEC", float("-inf"))
+            assert _read(tmp_path, tid)["status"] == "running"
+    else:
+        prepare_split_drive(tmp_path, helper)  # exercise deferred RUNNING publication
     recovery = helper["_working_recovery"]
     recovery.update(started_at=clock[0] - 599.75, model_wait_quota_clock={}, budget_paused_sec=0.0)
     recovery.pop("paused_duration_sec", None)
@@ -1478,7 +1545,7 @@ def test_saved_app_stop_helper_checks_its_clock_after_payer_and_at_put(tmp_path,
                 assert saved[notice_key] == debt
                 # Reload the real saved queue, with the already-parked root's independent wait unchanged.
                 tree.workers.PENDING.clear()
-                assert tree.queue.restore_pending_from_snapshot() == 3
+                assert restore_ready_queue(tree.queue) == 3
                 helper = next(row for row in tree.workers.PENDING if row["id"] == tid)
                 assert helper[notice_key] == debt and eb.budget_hold_fact(helper)["door"] == "app_stop"
             worker_assignment._tick_parked_work(tree.queue)
@@ -1501,7 +1568,9 @@ def test_saved_app_stop_helper_checks_its_clock_after_payer_and_at_put(tmp_path,
         assert load_task_result(tmp_path, tid, strict=True)["admitted_dispatch_mark"] == marks[0]["admitted_dispatch_mark"]
         assert notice["msg_id"] != marks[0]["admitted_dispatch_mark"]
         if mail_fault == "before_append":
-            assert writes == [notice["msg_id"]] * 2 and not queue_transitions.pending_member_replay_safe(tree.queue, helper)[0]
+            assert writes == [notice["msg_id"]] * 2
+            assert queue_transitions.pending_member_replay_safe(tree.queue, helper) == (
+                False, "dispatch_outcome_unknown", "lifetime_exhausted")
             return  # a boot can also add an independent Project verification hold
         if mail_fault:
             assert writes == [notice["msg_id"]]
@@ -1530,7 +1599,9 @@ def test_saved_app_stop_helper_checks_its_clock_after_payer_and_at_put(tmp_path,
         assert f"Task {tid} [scheduled]" in join_ledger._peek_task(actor, tid)
         with monkeypatch.context() as stale:
             stale.setattr("ouroboros.task_status._SNAPSHOT_OWNERSHIP_FRESH_SEC", float("-inf"))  # at any stamp
-            assert _read(tmp_path, tid)["status"] == "running"  # a stale queue cannot refute the result
+            # The possible successor dispatch displaces the old replica without proving a start.
+            assert load_task_result(tree.child_drive, tid, strict=True)["status"] == "running"
+            assert _read(tmp_path, tid)["status"] == "scheduled"
         write_task_result(tmp_path, tid, "running", task_attempt=helper["_attempt"])
         assert _read(tmp_path, tid)["status"] == "running"  # the started successor beats the older PENDING snapshot
         write_task_result(tmp_path, tid, "completed", result="A real terminal")

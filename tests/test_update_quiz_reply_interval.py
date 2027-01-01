@@ -680,6 +680,59 @@ def test_main_withdrawal_follows_a_late_answer_through_a_project_move(runtime, i
     assert "Do not publish." in notice["content"] and "Unrelated Project words." not in notice["content"]
 
 
+def test_moved_warm_quiz_returns_to_its_project_with_the_saved_main_answer(runtime, ingress, monkeypatch, tmp_path_factory):
+    """The first worker already read the Main interval. Its open session pins execution across a later move."""
+    from copy import deepcopy
+    from ouroboros.agent import OuroborosAgent
+    from ouroboros.project_placement import pending_placement, readmit_placement, refresh_pending_placement
+    from ouroboros.projects_registry import project_binding_for_task
+    from ouroboros.quiz_input_facts import bound_late_answer
+    from supervisor.terminal_delivery import lineage_chat_id
+    from supervisor.update_quiz_turn import append_post_answer_context
+    from supervisor.worker_chat_lane import ConversationRefusal, admit_owner_turn, prepare_conversation_task
+
+    root = runtime.root
+    tx, _ = _assisted_lane(runtime, monkeypatch)
+    tx.update(phase="materializing_assisted")
+    destination = create_project(root, "reports", working_dir=str(tmp_path_factory.mktemp("reports")))["chat_id"]
+    answer, _, _ = _waiting(root, ingress, 1)
+    origin, late = answer["origin_message_ref"], answer["metadata"]["late_answer"]
+    admit_owner_turn(1, "1. Yes", task_metadata={"origin_message_ref": origin, "late_answer": late})
+    [seed] = runtime.workers.PENDING
+    first = prepare_conversation_task(None, deepcopy(seed), root)
+    assert OuroborosAgent._persist_running_record(SimpleNamespace(env=SimpleNamespace(drive_root=root)), first)
+    tid = seed["id"]
+    ctx = SimpleNamespace(task_id=tid, task_attempt=first["_execution_owner"]["task_attempt"], drive_root=root,
+                          budget_drive_root=root, current_chat_id=1, task_metadata=first["metadata"])
+    _web(root, ingress, 1, "withdraw", "Do not publish.")
+    append_post_answer_context(ctx, [])
+    seed.update(task_contract=deepcopy(first["task_contract"]), _owner_wait_resume={
+        "reason": "sleep", "observed_runs": {"sessions": ["own-session"]}})
+    binding = _move(runtime, tid)["binding"]
+    assert refresh_pending_placement(root, seed, lane=True)
+    assert readmit_placement(root, seed, running={}, pending=[seed])
+    returned = prepare_conversation_task(None, deepcopy(seed), root)
+    assert returned["chat_id"] == destination == lineage_chat_id(root, returned, tid)
+    assert returned["project_id"] == "reports" and returned["_project_admission"]["frozen"]
+    assert returned["task_contract"] == first["task_contract"] and not returned.get("workspace_root")
+    assert returned["metadata"]["resource_intent"]["kind"] == "system_repo"
+    assert pending_placement(root, returned)["bound_at"] == binding["bound_at"]
+    stored = project_binding_for_task(root, tid, strict=True)
+    assert stored["source_ref"] == origin == returned["origin_message_ref"] == returned["metadata"]["origin_message_ref"]
+    assert stored["source_text"] == "1. Yes" and stored["bound_at"] == binding["bound_at"]
+    opening = accepted_row(root, 1, origin["client_message_id"]).row
+    assert bound_late_answer(opening) == returned["metadata"]["late_answer"] == late
+    ctx.current_chat_id, ctx.project_id, ctx.task_metadata = destination, "reports", returned["metadata"]
+    messages = []
+    append_post_answer_context(ctx, messages)
+    [withdrawal] = ctx.task_metadata["late_answer"][AFTER_ANSWER]
+    assert (withdrawal["answer_room"], withdrawal["chat_id"], withdrawal["text"]) == (1, 1, "Do not publish.")
+    assert "Do not publish." in messages[0]["content"]
+    with pytest.raises(ConversationRefusal) as refused:
+        prepare_conversation_task(None, {**deepcopy(seed), "chat_id": 1}, root)
+    assert refused.value.code == "update_quiz_project_unavailable"
+
+
 @pytest.mark.parametrize("moved", [None, "asker", "waiting"], ids=["project-mirror", "moved-asker", "moved-waiting-task"])
 def test_cross_room_reply_to_displayed_question_keeps_only_its_chain(tmp_path, ingress, moved):
     root = tmp_path

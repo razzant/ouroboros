@@ -246,7 +246,7 @@ def test_the_gigachat_lane_seals_its_line_before_measurement(tmp_path, monkeypat
     completion = SimpleNamespace(
         choices=[SimpleNamespace(message=SimpleNamespace(content="ok", function_call=None), finish_reason="stop")],
         usage=SimpleNamespace(prompt_tokens=5, completion_tokens=1, precached_prompt_tokens=0))
-    monkeypatch.setattr(client, "_get_gigachat_client", lambda target, timeout=None: SimpleNamespace(
+    monkeypatch.setattr(client, "_get_gigachat_client", lambda target: SimpleNamespace(
         chat=lambda candidate: sent.append(copy.deepcopy(candidate)) or completion))
     target = {"provider": "gigachat", "resolved_model": "GigaChat-2", "usage_model": "gigachat::GigaChat-2"}
     with ua.usage_scope(_scope(root, "task-giga")), sc.MainSendClock(MOSCOW).bound() as clock:
@@ -280,8 +280,8 @@ def _real_gigachat(monkeypatch, chat_statuses):
     real = _GigaChatLaneMixin._new_gigachat_client
     built = []
 
-    def new(target, timeout=None, max_retries=None):
-        client = real(target, timeout=timeout, max_retries=max_retries)
+    def new(target, timeout=None, max_retries=None, *, trust=None):
+        client = real(target, timeout=timeout, max_retries=max_retries, trust=trust)
         client._client_instance = httpx.Client(base_url=client._settings.base_url, transport=httpx.MockTransport(chat))
         client._auth_client_instance = httpx.Client(transport=httpx.MockTransport(auth))
         built.append(client)

@@ -79,7 +79,9 @@ Code: `budget_pause.py` (saving and Resume), `work_stop.py` (what holds and who 
 
 **A cold sleep** closes the browser and frees the worker. The host watches ordinary delegated runs and stops none on wake. Live services or local reviews rule out cold to protect unsent requests, even a skill review starting after install or update. A root usually yields its folder (§6.15), so I commit first or sleep warm.
 
-**A sleep holds only the task that sleeps:** its helpers go on, and queued ones start. Waking is not a permission to work: a Stop, a Pause, spent money, a passed limit or a taken folder can still hold the task. After my human's Restart a sleeper waits for a Resume, after a Panic for my human; after a crash or another stop of the app a cold sleeper sleeps on. A helper in cold sleep that nothing can wake is closed when the work it helped has ended, after a Restart or a shutdown only once that work's Continue is admitted. Its words and files are kept.
+**A sleep holds only the task that sleeps.** Helpers run and start. A Stop, Pause, spent budget, expired limit or taken folder can still block waking. My human's Restart requires Resume. After Panic my human decides. Otherwise cold sleep survives shutdown or crash. A cold helper with no wake closes when its work ends, after shutdown or Restart only on admission of that work's Continue. Its words and files stay.
+
+**A busy store** defers a cold wake one pass. Only this pause's unused automatic grant with no queued or running holder is reclaimed. A warm worker goes on. The display pass retries with the wake time and updates the tree receipt.
 
 **`continue_in_background`** moves a conversation turn to a project worker with the same id, card and limits. The global ceiling also applies, counting time already used. An open service, review or wait for my human's answer can prevent it.
 
@@ -87,7 +89,7 @@ Code: `model_sleep.py`, `tools/control_events.py`, `sleep_custody.py` (runs hand
 
 ### Coming back from a sleep
 
-**A quick return keeps its beginning.** A provider's cache holds only an unchanged beginning, and a new one makes the provider store the whole transcript again. So if a cold sleep ends by itself less than 55 minutes after the last answered request was sent, the first request repeats the old system text and tools byte for byte. Route, sender, model, account, mode, tools and everything that binds the work, such as rules, Safety and accesses, must be the same, no words of my human may wait unread, and the request must still fit. In doubt, and after a Resume, a control or a restart of the app, the host builds the beginning anew.
+**A quick return keeps its beginning.** A changed prefix makes a provider cache the transcript anew. When cold sleep ends automatically less than 55 minutes after sending the last answered request, the first request repeats the system text and tools byte for byte. Route, sender, model, account, mode, tools, rules, Safety, accesses and other constraints must match, no words of my human may wait unread and the request must fit. In doubt or after Resume, a control or an app restart, the host rebuilds the beginning.
 
 If the beginning is kept, a row after the transcript (`return_changes`) says what reads otherwise now. My memory stays as it was shown, so a change made elsewhere during the sleep stays unseen until I read it or the view is rebuilt.
 
@@ -140,9 +142,9 @@ Code: `owner_continue.py` (which endings qualify), `supervisor/continuation_admi
 
 ### Saved working state and application stops
 
-**One saved state for each attempt.** While a task runs, its loop saves the transcript and my context before the next request, around each batch of tools and before review or delivery. A crash leaves the old state or the new one whole; a power failure is not covered. If the save before a batch fails, none of its tools starts and the task is held (`working_checkpoint_unwritable`). Mail is confirmed only after the state that holds it is saved, so a crash loses none but may deliver one again.
+**One saved state per attempt.** Before requests, around tool batches and before review or delivery, the loop saves context, transcript, question IDs and any grant received (§5.1). A crash leaves the old or new state whole. Power loss can break it. A failed save before a batch holds the task and starts no tools (`working_checkpoint_unwritable`). Mail is confirmed once saved, so a crash may repeat it but loses none.
 
-**Which state counts.** Return uses the wait state first, then an exact pause, then working state. Failed verification holds the task without falling back. Two cases restart from the original request, possibly after earlier effects: a crash left neither usable state nor an earlier copy, or the worker cannot open the working state.
+**Which state counts.** A verified split ending wins. Stop and orphan repair trust absence only after prior workers exit. Boot rechecks exit and failed reads. Early single HTTP Stops mark known splits on receipt. A providerless boot retries marked Stops after exit and saved queue checks. Interrupted retries keep the wait. Return takes a wait, exact pause, then working state. Failed checks hold without fallback. A crash with no readable save may repeat the request and effects.
 
 **What a recovery can repeat.** A round saved before its answer arrived asks the model again, so it may be paid twice. The host runs no tool call again, even one without a result. A complete answer goes to review and delivery, as a rule without a new draft; if it was already owed or sent, the work is not continued. A task past its deadline or time limit gets no second attempt. What a Restart brings back, and how long copies stay, is in §5.1 "Saved states after a crash or a restart".
 

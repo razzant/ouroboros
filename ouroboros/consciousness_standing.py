@@ -13,8 +13,8 @@ cancelled and ``ended_without_success`` holds. A root that starts later in the p
 or closing the project takes it off the list; nothing ages it out. Presence's own rows (a speaker turn, work acting
 for a binding, a carrier that lost its id) neither stand nor retire; the owner's work related to a binding does both.
 Not covered: works with no project, and a root that fails while a later-started root of its project exists. Cost per
-wake: one index probe per open project, one primary-key read of the roots bound to open projects and the bodies of
-the candidates, all in the same snapshot; nothing is stored. An unreadable binding store or a damaged row, or an
+wake: validate every slim binding, probe once per open project, read bound roots by id and only candidate bodies.
+The task snapshot must confirm the bindings' revision. An unreadable binding store or a damaged row, or an
 empty registry not proved empty (lost beside its commit witness, or no row readable), is the section's named gap.
 
 Own clock (``_clock_section``): ``consciousness_clock.own_clock_lines`` over the admitted wake's clock facts, while
@@ -30,6 +30,7 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, NamedTuple, Opt
 
 from ouroboros.consciousness_authority import is_consciousness_origin, wake_cause
 from ouroboros.deadline_utils import ago_text
+from ouroboros.store_access import published_transactions
 
 
 def _parse_iso(value: Any) -> Optional[float]:
@@ -57,13 +58,23 @@ def _question_line(prefix, question, *, for_safety=False):
 
 
 def _card_line(task_id: str, quiz_id: str, block: Dict[str, Any], *, now: float, owner_wait: Any = None,
-               closed: Optional[str] = None, for_safety=False) -> str:
+               closed: Optional[str] = None, for_safety=False, faults=None) -> str:
     """One card's status line; ``closed`` (a transition's own stamp, or none) replaces its asked age and wait."""
-    from ouroboros.project_dialogue import owner_wait_projection, question_status
+    from ouroboros.project_dialogue import QUESTION_STATUS, owner_wait_projection, question_status
 
-    facts = owner_wait_projection(quiz_id, owner_wait, block)
-    waits = closed is None and bool(block.get("wait_for_answer"))
-    label = question_status(str(block.get("state") or "open"), facts, waits)
+    try:
+        if closed is None and owner_wait is not None:
+            ids = owner_wait.get("quiz_ids", []) if isinstance(owner_wait, dict) else None
+            if not isinstance(ids, list) or not all(map(_named, ids)):
+                raise ValueError("invalid wait")
+        facts = owner_wait_projection(quiz_id, owner_wait, block) if closed is None else {}
+        waits = closed is None and bool(block.get("wait_for_answer"))
+        label = question_status(block.get("state", "open"), facts, waits)
+    except WORK_DOCUMENT_ERRORS:
+        # The card still proves when and what was asked.
+        if faults is not None:
+            faults.setdefault(task_id, "card status unavailable")
+        label = QUESTION_STATUS["unknown"]
     age = closed
     if age is None:  # still open: its asked age
         asked_ts = _parse_iso(str(block.get("asked_at") or ""))
@@ -78,6 +89,7 @@ def _answered_card_line(task_id: str, quiz_id: str, block: Dict[str, Any], *, no
     question preview and no verdict on what the answer meant. A secret request's answer is the
     host's typed outcome: its event, plugin and field ids, never a value."""
     from ouroboros.answer_facts import answered_card_reply, option_answer, pressed_index, quoted_part
+    from ouroboros.chat_uploads import answer_files, retained_attachments_note
     from ouroboros.owner_quiz import secret_outcome_block, secret_outcome_summary
 
     parts = []
@@ -100,9 +112,14 @@ def _answered_card_line(task_id: str, quiz_id: str, block: Dict[str, Any], *, no
         answer = option_answer(block, index, block.get("comment"), asker=task_id, model_input=True)
     elif (comment := str(block.get("comment") or "")).strip():
         answer = f"answered in own words: {comment}"
+    elif block.get("attachments"):
+        answer = "answered with a file and no words"
     else:
         answer = "answer text unavailable"
-    answer += f" {part}" if (part := quoted_part(block)) else ""
+    if not block.get("secret_request"):
+        answer += f" {part}" if (part := quoted_part(block)) else ""
+        if not for_safety and block.get("attachments"):
+            answer += " " + retained_attachments_note(answer_files(block["attachments"]))
     return _question_line(f"{prefix}{answer}; question: ", block.get("question"), for_safety=for_safety)
 
 
@@ -119,18 +136,158 @@ def _closed_card_line(task_id, quiz_id, block, *, now, for_safety=False):
                           for_safety=for_safety)
 
 
-def outstanding_cards(results: Mapping[str, Dict[str, Any]], *, now: float, for_safety=False) -> Tuple[str, ...]:
+def _named(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _saved_form(block, *, published):
+    """Only the public facts of secret_requests.finalize_save. Cancellation closes a card.
+    An older history row can omit the request's field mapping."""
+    request, outcome = block.get("secret_request"), block.get("secret_outcome")
+    if not isinstance(request, dict) or not isinstance(outcome, dict):
+        return None
+    event, plugin, fields = (outcome.get(k) for k in ("event", "pluginName", "fields"))
+    if (event not in ("secret_filled", "secret_replaced") or not _named(plugin) or plugin != request.get("plugin_name")
+            or not isinstance(fields, list) or not fields or not all(map(_named, fields))
+            or len(set(fields)) != len(fields)):
+        return None
+    if not published or "fields" in request:
+        asked = request.get("fields")
+        if (not isinstance(asked, list) or not all(isinstance(item, dict) for item in asked)
+                or [item.get("id") for item in asked] != fields
+                or "settings_keys" in outcome and [item.get("setting_key") for item in asked] != outcome["settings_keys"]):
+            return None
+    if "secret_save" in block or "replaced_fields" in outcome:
+        replaced = outcome.get("replaced_fields", [])
+        if (not isinstance(replaced, list) or bool(replaced) != (event == "secret_replaced")
+                or replaced != [field for field in fields if field in replaced]):
+            return None
+    return {"secret_outcome": [event, plugin, fields]}
+
+
+def _references(refs):
+    """An empty list is a valid absence. Never silently filter a malformed member."""
+    return isinstance(refs, list) and all(
+        isinstance(item, dict) and _named(item.get("name"))
+        and all(_named(item[k]) for k in ("task_id", "kind", "mime", "sha256", "unavailable") if k in item)
+        and all(type(item[k]) is int and item[k] >= 0 for k in ("size", "limit_bytes") if k in item)
+        for item in refs)
+
+
+def published_answer(row):
+    """Older rows can carry the answering files beside the card."""
+    block = row.get("quiz")
+    if isinstance(block, dict) and not block.get("attachments") and row.get("attachments"):
+        return {**block, "attachments": row["attachments"]}
+    return block
+
+
+def decision_evidence(block, state, *, published=False):
+    """The offered terms and the recorded act. Delivery and grant progress can change.
+    Older publications can name only the card. A task's answer must prove an act, words or files."""
+    from ouroboros.answer_facts import CARD_FIELDS, pressed_index
+    from ouroboros.chat_uploads import answer_evidence as stored_evidence, answer_files
+    from ouroboros.owner_quiz import CLOSURE_FIELDS, SECRET_FIELDS
+
+    if not isinstance(block, dict) or block.get("state", state) != state:
+        return None
+    if state == "answered" and any(key in block for key in SECRET_FIELDS):
+        outcome = _saved_form(block, published=published)
+        if outcome is None:
+            return None
+        terms = ("question", "asked_at", "answered_at", "request_id")
+        return {**outcome, **{k: block[k] for k in terms if block.get(k)}}
+    options, details = block.get("options", []), block.get("option_details", [])
+    files, words = block.get("attachments", []), block.get("comment", "")
+    if (not all(isinstance(block.get(k, ""), str) for k in ("comment", "question", "stake", "assumption", "host_facts"))
+            or not isinstance(options, list) or not all(map(_named, options))
+            or not isinstance(details, list) or not all(isinstance(item, str) for item in details)
+            or "option_details" in block and len(details) != len(options)
+            or not _references(files) or not _references(block.get("materials", []))
+            or (not published and len(stored_evidence(files)) != len(files))):
+        return None
+    evidence = {k: block[k] for k in (*CARD_FIELDS, "request_id") if k != "quiz_id" and block.get(k)}
+    if "recommended_index" in block:
+        evidence["recommended_index"] = block["recommended_index"]
+    if not any(details):
+        evidence.pop("option_details", None)
+    if block.get("computer_offer"):
+        evidence["computer_offer"] = True  # program authorship, never the fingerprint
+    if state == "closed":
+        if any(not isinstance(block[k], str) for k in CLOSURE_FIELDS if block.get(k) is not None):
+            return None
+        return {**evidence, **{k: block[k] for k in CLOSURE_FIELDS if block.get(k)}}
+    index = pressed_index(block)
+    if "answered_index" in block:
+        if index is None or index < 0 or (not published or "options" in block) and index >= len(options):
+            return None
+    elif not published and not (words.strip() or files):
+        return None
+    if not words.strip():
+        evidence.pop("comment", None)
+    if "reply_excerpt" in block:
+        from ouroboros.chat_references import sender_excerpt
+
+        try:
+            evidence["reply_excerpt"] = sender_excerpt(block["reply_excerpt"])
+        except ValueError:
+            return None
+    if index is not None:  # zero is the first option
+        evidence["answered_index"] = index
+    if files:
+        evidence["attachments"] = answer_files(files)
+    return evidence
+
+
+def wake_cards(task_id, row, faults=None):
+    """Read the same card states for transitions and both standing views. Older blocks
+    can name the card only by the map key. A conflicting id or damaged state proves nothing."""
+    if "owner_quiz" not in row:
+        return
+    from ouroboros.owner_quiz import CLOSURE_FIELDS
+    from ouroboros.project_dialogue import question_for_display
+    from ouroboros.recorded_text import has_surrogate
+
+    quizzes = row["owner_quiz"]
+    if not isinstance(quizzes, dict):
+        if faults is not None:
+            faults[task_id] = "invalid question map"
+        return
+    for quiz_id, raw in quizzes.items():
+        block = question_for_display(raw)
+        if (block is not None and quiz_id.strip() and not has_surrogate(quiz_id)
+                and block.get("quiz_id", quiz_id) == quiz_id
+                and (block["state"] == "answered" or not block.get("answered_at"))
+                and (block["state"] == "closed" or not any(block.get(k) for k in CLOSURE_FIELDS))):
+            yield quiz_id, block
+        elif faults is not None:
+            faults[task_id] = "invalid card"
+
+
+def card_transitions(task_id, row, faults):
+    """Every closed state, including expiry. Only answers and explicit closures have a decision to compare."""
+    for quiz_id, block in wake_cards(task_id, row, faults):
+        state = block["state"]
+        if state == "open":
+            continue
+        stamp = _parse_iso(block.get("closed_at") or block.get("answered_at") or block.get("reconciled_at"))
+        fact = {"kind": "card_answer" if state == "answered" else "card_state", "task_id": task_id,
+                "quiz_id": quiz_id, "block": block, "stamp": stamp, "proven": stamp is not None}
+        yield f"card:{task_id}:{quiz_id}:{state}", fact
+
+
+def outstanding_cards(results: Mapping[str, Dict[str, Any]], *, now: float, for_safety=False,
+                      faults=None, withheld=()) -> Tuple[str, ...]:
     """Every answerable card (``open``/``expired_terminal`` — В17a) of the rows read, newest asked first."""
     from ouroboros.owner_quiz import STATE_EXPIRED_TERMINAL, STATE_OPEN
 
     cards = []
     for task_id, row in results.items():
-        quizzes = row.get("owner_quiz") if isinstance(row.get("owner_quiz"), dict) else {}
-        for quiz_id, block in quizzes.items():
-            if isinstance(block, dict) and not block.get("answered_at") and block.get("state") in (
-                    STATE_OPEN, STATE_EXPIRED_TERMINAL):
-                cards.append((str(block.get("asked_at") or ""), _card_line(
-                    task_id, str(quiz_id), block, now=now, owner_wait=row.get("owner_wait"), for_safety=for_safety)))
+        for quiz_id, block in wake_cards(task_id, row):
+            if block["state"] in (STATE_OPEN, STATE_EXPIRED_TERMINAL) and (task_id, quiz_id) not in withheld:
+                line = _card_line(task_id, quiz_id, block, now=now, owner_wait=row.get("owner_wait"),
+                                  for_safety=for_safety, faults=faults)
+                cards.append((str(block.get("asked_at") or ""), line))
     return tuple(line for _stamp, line in sorted(cards, reverse=True))
 
 
@@ -152,15 +309,27 @@ class StandingSection:
 
 
 @dataclass(frozen=True)
+class FallenRead:
+    """The binding revision confirmed by the root probes, even if no root stands.
+    Missing bindings leave terminals to an addressed read. Rows are (Project id, document), newest first;
+    None means no candidates, () that none qualified. Only a candidate read supplies Safety's tuple."""
+
+    bindings: Optional[dict] = None
+    rows: Optional[Tuple[Tuple[str, dict], ...]] = None
+
+
+@dataclass(frozen=True)
 class StandingFacts:
     """What a section is computed from in the wake's carrier: the data root, the wake's instant, the project
-    registry its observation read (``None``: unreadable) and the own clock's facts the alarm admitted it with
+    registry its observation read and the own clock's facts the alarm admitted it with
     (``consciousness._launch``: this wake's appointment, the named time and my human's last reported zone under their
     state keys, the owner's MIN and MAX as ``floor`` and ``ceiling``; ``None`` when none travelled)."""
 
     root: Any
     now: float
-    registry: Optional[List[Dict[str, Any]]]
+    registry: WakeProjects
+    fallen: FallenRead
+    labels: dict
     clock: Optional[Mapping[str, Any]] = None
     named_above: frozenset = frozenset()  # tasks this observation's interrupted project work lines name
     safety_lines: Optional[Dict[str, Optional[Tuple[str, ...]]]] = None
@@ -216,14 +385,90 @@ def ended_without_success(row: Any) -> bool:
     return not (claim.get("successor_task_id") and claim.get("state") != "bound")
 
 
-def open_projects(projects: Iterable[Mapping[str, Any]]) -> Dict[str, str]:
-    """``{project id: name}`` of the open projects among registry rows: lifecycle active and no ``closed`` record."""
-    from ouroboros.project_closure import select_projects
-    from ouroboros.projects_registry import PROJECT_ACTIVE
+class WakeProjects:
+    """One primary document or one first-use proof. Only Main needs every reservation checked."""
 
-    active = [row for row in projects if isinstance(row, Mapping) and row.get("lifecycle") == PROJECT_ACTIVE]
-    return {str(row["id"]): str(row.get("name") or row["id"]) for row in select_projects(active, closed=False)
-            if str(row.get("id") or "")}
+    def __init__(self, root, gaps):
+        from ouroboros import project_admission
+
+        self.root, self.gaps, self.error = root, gaps, None
+        try:
+            self.document, _ = project_admission._registry_snapshot(
+                root, allow_missing=True, require_known_absence=True)
+        except Exception as exc:
+            self.document, self.error = {"projects": []}, exc
+            gaps.add(f"project names unreadable: {type(exc).__name__}")
+
+    def select_fallen(self) -> FallenRead:
+        """Select before rendering any terminal. A failed probe leaves the other sections independent."""
+        try:
+            if isinstance(self.error, FileNotFoundError):
+                raise self.error
+            if self.error:
+                raise LookupError("project registry unreadable") from self.error
+            return _select_fallen(self.root, self.document["projects"], self.gaps)
+        except Exception as exc:
+            self.gaps.add(f"{FALLEN_KIND} unreadable: {type(exc).__name__}")
+            return FallenRead()
+
+    def reservations(self):
+        from ouroboros.project_admission import validated_registry
+
+        if self.error:
+            raise self.error
+        return validated_registry(self.document, identity_only=True)["projects"]
+
+
+def project_labels(records, ids, chats=(), *, gaps=None):
+    """Only display claims touching these ids or chats, including conflicts on the other key.
+    HistoryReservations checks even a damaged neighbour's surviving claim. Never use this for Main."""
+    from ouroboros.project_admission import _addressed_rows, display_chat_id
+    from ouroboros.room_membership import HistoryReservations
+
+    ids, chats = set(ids), set(chats)
+    if not ids and not chats:
+        return HistoryReservations(())
+    keys, numbers = set(ids), set(chats)
+    for raw in _addressed_rows(records, ids, chats):
+        if (chat := display_chat_id(raw)) is not None:
+            keys.add(raw["id"])
+            numbers.add(chat)
+    # Routing and revision fields play no part in a label. A damaged revision must
+    # neither drop the reservation nor prevent us from naming another room.
+    labels = HistoryReservations.display(
+        {field: raw[field] for field in ("id", "chat_id", "name", "lifecycle") if field in raw}
+        for raw in _addressed_rows(records, keys, numbers))
+    if gaps is not None and any(row is None for row in labels.by_id.values()):
+        gaps.add("project names incomplete: ambiguous reservation")
+    return labels
+
+
+def open_projects(projects: Iterable[Mapping[str, Any]], gaps=None) -> set[str]:
+    """An exact open id can stand even when its room number cannot be shown."""
+    from ouroboros.binding_keys import room_address
+    from ouroboros.project_facts import sanitize_project_id
+    from ouroboros.project_admission import display_chat_id
+    from ouroboros.projects_registry import PROJECT_ACTIVE, PROJECT_LIFECYCLES
+
+    opened, present, readable, incomplete = set(), False, False, False
+    for row in projects:
+        present = True
+        lifecycle = row.get("lifecycle", PROJECT_ACTIVE) if isinstance(row, dict) else None
+        chat = display_chat_id(row)
+        if not isinstance(lifecycle, str) or lifecycle not in PROJECT_LIFECYCLES or room_address(chat) <= 1:
+            incomplete = True
+        if chat is None:
+            pid = row.get("id") if isinstance(row, dict) else None
+            if not isinstance(pid, str) or not pid or sanitize_project_id(pid) != pid:
+                continue
+        readable = True
+        if lifecycle == PROJECT_ACTIVE and "closed" not in row:
+            opened.add(row["id"])
+    if present and not readable:
+        raise ValueError("Project registry contains no readable project")
+    if incomplete and gaps is not None:
+        gaps.add("fallen_work incomplete: unreadable project reservations")
+    return opened
 
 
 def continue_offer_words(offer: Mapping[str, Any]) -> str:
@@ -238,11 +483,11 @@ def continue_offer_words(offer: Mapping[str, Any]) -> str:
     return f"Continue refused ({offer.get('refusal') or 'not offered'}{successor})"
 
 
-def safety_project_label(project_id: str) -> str:
-    """Both a project's name and its folder id can be clipped from a title before masking."""
-    from ouroboros.contracts.chat_id_policy import project_chat_id
+def safety_project_label(chat: int | None) -> str:
+    """Only an unambiguous registry number. Both name and id can be clipped from a title."""
+    from ouroboros.binding_keys import room_address
 
-    return f"room {project_chat_id(project_id)}"
+    return f"room {chat}" if room_address(chat) > 1 else "room unknown"
 
 
 def fallen_line(row: Dict[str, Any], *, project: str, now: float, named_above: bool = False, for_safety=False) -> str:
@@ -267,6 +512,8 @@ def fallen_line(row: Dict[str, Any], *, project: str, now: float, named_above: b
     if of.get("predecessor_task_id"):
         lineage = f"; continuation of {of['predecessor_task_id']}" + (f", work {of['work_id']}" if of.get("work_id") else "")
     outcome = told_outcome(row)
+    # Check the offer before shortening the line so both views use the same readable documents.
+    continuing = continue_offer_words(offer_view(row, task_id) or {})
     if named_above and not for_safety:
         return (f"- task {task_id} {outcome} in project {project}, {ended}: title, cause, Continue and reader on its "
                 f"interrupted project work line above{lineage}")
@@ -277,13 +524,23 @@ def fallen_line(row: Dict[str, Any], *, project: str, now: float, named_above: b
     cause = typed_cause(row) or "not recorded"  # a pre-start ceiling or deadline names itself, as on the wake's line
     if origin.get("source"):  # a cancel records its cause as its origin
         cause += f"; cancel source {origin['source']}"
-    continuing = continue_offer_words(offer_view(row, task_id) or {})
     return (f"- task {task_id} {outcome} in project {project}, {ended}: {title}cause {cause}; {continuing}{lineage}; "
             f"get_task_result(task_id='{task_id}')")
 
 
-def fallen_works(root: Any, *, now: float, projects: Iterable[Mapping[str, Any]],
-                 named_above: frozenset = frozenset(), safety_lines=None) -> List[FallenWork]:
+WORK_DOCUMENT_ERRORS = (ValueError, TypeError, AttributeError, LookupError, OverflowError, RecursionError)
+
+
+def _unreadable_work(task_id, gaps):
+    if gaps is None:
+        from ouroboros.store import StoreError
+
+        raise StoreError(f"Unreadable work body for {task_id}")
+    gaps.add(f"{FALLEN_KIND} unreadable: document of task {task_id}")
+
+
+@published_transactions()
+def _select_fallen(root, projects, gaps) -> FallenRead:
     """The works that stand, newest-started first: in each open project its newest-started work root when it ended
     failed or cancelled and ``ended_without_success`` holds. A root's project is its binding when it has one (owner
     B4=A, ``projects_registry.project_id_for_task``; read strictly: a broken store or row raises): the stored
@@ -291,15 +548,12 @@ def fallen_works(root: Any, *, now: float, projects: Iterable[Mapping[str, Any]]
     reaches, so a root bound elsewhere is skipped there and the roots bound to an open project are read beside it by
     primary key. Rows Presence's authority governs (``presence_authority_recorded``) are skipped by that typed column.
     Bodies are read only for the candidates, by primary key in the probes' snapshot, and decoded after it closes."""
-    from ouroboros import task_store
-    from ouroboros.projects_registry import project_task_bindings
+    from ouroboros import store, store_bindings, task_store
+    from ouroboros.store_binding_rows import checked_binding
 
-    names = open_projects(projects)
-    if not names:
-        return []
-    bindings = project_task_bindings(root, strict=True)
-    bound = {task_id: str(row.get("project_id") or "") for task_id, row in bindings.items()}
-    moved = sorted(task_id for task_id, project_id in bound.items() if project_id in names)
+    opened = open_projects(projects, gaps)
+    if not opened:
+        return FallenRead()
     own = f"{task_store.ROOT_RESULT_WHERE} AND presence_authority_recorded=0"
     newest = (f"SELECT task_id, status, ts FROM tasks INDEXED BY tasks_project_root_ts WHERE project_id=? AND {own} "
               f"{task_store._NEWEST_ORDER}")
@@ -310,48 +564,86 @@ def fallen_works(root: Any, *, now: float, projects: Iterable[Mapping[str, Any]]
         if project_id not in best or key[:3] > best[project_id][:3]:
             best[project_id] = key
 
-    fetched = []
-    with task_store.open_store(root, write=False) as txn:
-        for project_id in names:
-            for task_id, status, ts in txn.conn.execute(newest, (project_id,)):
-                if (bound.get(task_id) or project_id) == project_id:  # one bound elsewhere is that project's root
-                    keep(project_id, task_id, status, ts)
-                    break
-        if moved:  # by primary key: the ids lead (CROSS JOIN); the parent index, null for every root, is never walked
-            bound_roots = ("SELECT tasks.task_id, status, ts FROM json_each(?) CROSS JOIN tasks "
-                           f"ON tasks.task_id = json_each.value WHERE {own}")
-            for task_id, status, ts in txn.conn.execute(bound_roots, (json.dumps(moved),)):
-                keep(bound[task_id], task_id, status, ts)
-        candidates = [(known, ts, task_id, project_id) for project_id, (known, ts, task_id, status) in best.items()
-                      if status in FALLEN_STATUSES]
-        if candidates:
-            fetched = task_store._fetch(txn, "t.task_id IN (SELECT value FROM json_each(?))",
-                                        (json.dumps(sorted(task_id for _known, _ts, task_id, _p in candidates)),))
-    bodies = dict(task_store._documents(fetched))
-    works = [FallenWork(task_id, project_id, fallen_line(bodies[task_id], project=names[project_id], now=now,
-                                                       named_above=task_id in named_above))
-            for _known, _ts, task_id, project_id in sorted(candidates, reverse=True)
-            if ended_without_success(bodies.get(task_id))]
-    if safety_lines is not None:
+    for _ in range(2):
+        # Borrow the immutable map. Validate all rows and prepare the probes outside the task read.
+        bindings = store_bindings.projection(root)
+        moved = [tid for tid, row in bindings.items() if checked_binding(row, tid)["project_id"] in opened]
+        probes = json.dumps(moved) if moved else None
+        # An older writer can change just the file while the map is warm.
+        legacy = store_bindings.legacy_present(root)
+        with task_store.open_store(root, write=False) as txn:
+            if not store_bindings.projection_matches(txn, bindings, legacy=legacy):
+                continue  # a bind raced the probe: discard this selection before reading any tasks
+            for project_id in opened:
+                for task_id, status, ts in txn.conn.execute(newest, (project_id,)):
+                    if task_id not in bindings or bindings[task_id]["project_id"] == project_id:
+                        keep(project_id, task_id, status, ts)
+                        break
+            if probes:  # by primary key: the ids lead (CROSS JOIN), never the parent index shared by all roots
+                bound_roots = ("SELECT tasks.task_id, status, ts FROM json_each(?) CROSS JOIN tasks "
+                               f"ON tasks.task_id = json_each.value WHERE {own}")
+                for task_id, status, ts in txn.conn.execute(bound_roots, (probes,)):
+                    keep(bindings[task_id]["project_id"], task_id, status, ts)
+            candidates = [(known, ts, task_id, project_id) for project_id, (known, ts, task_id, status) in best.items()
+                          if status in FALLEN_STATUSES]
+            if not candidates:
+                return FallenRead(bindings)
+            documents = task_store.capture_selected_documents(txn, (tid for _, _, tid, _ in candidates))
+            break
+    else:
+        raise store.StoreBusy("Project bindings changed during the standing read")
+
+    bodies = {tid: body for tid, body, fault in documents if not fault or tid in bindings}
+    rows = []
+    for _, _, tid, pid in sorted(candidates, reverse=True):
+        body = bodies.get(tid)
+        if body is None:
+            _unreadable_work(tid, gaps)
+            continue
         try:
-            safety_lines[FALLEN_KIND] = tuple(
-                fallen_line(bodies[work.task_id], project=safety_project_label(work.project_id), now=now, for_safety=True)
-                for work in works)
-        except Exception:  # this view's failure must not hide the mind's standing section
-            safety_lines[FALLEN_KIND] = None
+            if ended_without_success(body):
+                rows.append((pid, body))
+        except WORK_DOCUMENT_ERRORS:
+            _unreadable_work(tid, gaps)
+    return FallenRead(bindings, tuple(rows))
+
+
+def fallen_works(root: Any, *, now: float, projects: List[Dict[str, Any]],
+                 named_above: frozenset = frozenset(), safety_lines=None, gaps=None,
+                 selected: Optional[FallenRead] = None, labels=None) -> List[FallenWork]:
+    """Render the confirmed roots after the wake knows which interruptions it has named."""
+    rows = (selected or _select_fallen(root, projects, gaps)).rows
+    if rows is None:
+        return []
+    if labels is None:
+        labels = project_labels(projects, (pid for pid, _ in rows), gaps=gaps).by_id
+    works = []
+    safe = [] if safety_lines is not None else None
+    for pid, body in rows:
+        task_id = str(body["task_id"])
+        label = labels.get(pid) or {}
+        try:
+            name = str(label.get("name") or pid)
+            line = fallen_line(body, project=name, now=now, named_above=task_id in named_above)
+        except WORK_DOCUMENT_ERRORS:
+            _unreadable_work(task_id, gaps)
+            continue
+        works.append(FallenWork(task_id, pid, line))
+        if safe is not None:
+            try:
+                room = safety_project_label(label.get("chat_id"))
+                safe.append(fallen_line(body, project=room, now=now, for_safety=True))
+            except Exception:  # A partial Safety view cannot stand in for all the works shown.
+                safe = None
+    if safety_lines is not None:
+        safety_lines[FALLEN_KIND] = tuple(safe) if safe is not None else None
     return works
 
 
 def _fallen_section(facts: StandingFacts) -> Optional[StandingSection]:
-    from ouroboros.projects_registry import list_reserved_projects
-
-    if facts.registry is None:
-        raise LookupError("project registry unreadable")
-    # empty is "no projects" only where the registry proves it (``readable_rooms``' rule), and the rows that read
-    # validated are the ones listed: a registry repaired after the wake's lenient read still names its projects
-    projects = facts.registry or list_reserved_projects(facts.root, require_readable=True)
-    works = fallen_works(facts.root, now=facts.now, projects=projects, named_above=facts.named_above,
-                         safety_lines=facts.safety_lines)
+    works = fallen_works(facts.root, now=facts.now, projects=facts.registry.document["projects"],
+                         selected=facts.fallen, labels=facts.labels, named_above=facts.named_above,
+                         safety_lines=facts.safety_lines, gaps=facts.registry.gaps)
     return StandingSection(FALLEN_KIND, FALLEN_TITLE, FALLEN_WORDS, tuple(work.line for work in works)) if works else None
 
 

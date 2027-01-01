@@ -73,19 +73,19 @@ def question_for_display(block: Any) -> dict | None:
 
 
 def owner_wait_projection(quiz_id: str, owner_wait: Any, block: Any) -> Dict[str, Any]:
-    """Wait facts for one quiz, from evidence only: the task's ``owner_wait`` record when
-    it names this quiz (``waiting`` / ``resumed`` plus the timeout reason), a record that
-    moved on to another quiz (this wait is over), and the block's closed bound."""
+    """A different question may share this wait. Only this card's end outlives the wait."""
+    from ouroboros.owner_quiz import wait_for_display, wait_questions
+
     waiting = owner_wait if isinstance(owner_wait, dict) else {}
     block = block if isinstance(block, dict) else {}
     facts: Dict[str, Any] = {}
-    if waiting.get("quiz_id") == quiz_id and waiting.get("state"):
-        facts["owner_wait_state"] = str(waiting["state"])
-        if waiting.get("resume_reason"):
+    if waiting.get("state") and quiz_id in wait_questions(waiting):
+        waiting = wait_for_display(waiting, {quiz_id: block}, quiz_id=quiz_id)
+        if waiting.get("state"):
+            facts["owner_wait_state"] = str(waiting["state"])
+        if waiting.get("quiz_id") == quiz_id and waiting.get("resume_reason"):
             facts["owner_wait_resume_reason"] = str(waiting["resume_reason"])
-    elif (waiting.get("quiz_id") and str(waiting.get("quiz_id")) != quiz_id
-          and (block.get("wait_for_answer") is True or block.get("wait_ended_at"))):
-        # Only a question the task actually waited on can have been resumed.
+    elif block.get("wait_ended_at") and waiting.get("quiz_id"):
         facts["owner_wait_state"] = "resumed"
     if block.get("wait_ended_at"):
         facts["wait_ended_at"] = str(block["wait_ended_at"])

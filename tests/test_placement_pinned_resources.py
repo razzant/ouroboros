@@ -14,8 +14,8 @@ from tests.body_candidate_support import make_ctx
 from ouroboros.projects_registry import create_project, project_binding_for_task
 from ouroboros.project_lease import spell_folders
 from ouroboros.project_placement import (
-    append_placement_notice, move_task_to_project, placement_basis, prepare_moved_workspace, readmit_placement,
-    refresh_pending_placement,
+    append_placement_notice, move_task_to_project, placement_basis, prepare_moved_workspace, queued_lane_folders,
+    readmit_placement, refresh_pending_placement,
 )
 from supervisor.events_project_routing import _handle_promote_chat_to_task
 from supervisor import workers
@@ -148,6 +148,77 @@ def test_readmitted_direct_actor_keeps_its_resource_in_every_default_consumer(bo
     assert append_placement_notice(ctx, messages)
     assert f"working folder is {ctx.active_repo_dir()}." in messages[-1]["content"]
     assert not list(destination.iterdir())
+
+
+@pytest.mark.parametrize("direct", [True, False], ids=["direct", "pooled"])
+def test_a_granted_warm_return_moved_into_a_room_still_writes_in_its_body(body, tmp_path, monkeypatch, direct):
+    """Main work that recorded neither a folder nor an intent was in the body, and an explicit Resume proved its open
+    session against that. Moved before it starts, it joins the room. Its relative files keep landing in its candidate:
+    a direct turn's would otherwise go to the room's folder, a pooled one's to an empty scratch."""
+    from ouroboros import body_candidate, budget_pause, owner_wait, sleep_custody
+    from ouroboros.task_results import write_task_result
+    from supervisor.restart_retention import park_saved_pause
+    from tests._budget_pause_exact_helpers import _install_queue, _own_start, _save_warm_sleep
+    from tests._run_wait_shared import held_run
+    serving, data = body
+    destination = _room(data, tmp_path)
+    queue, _state, pool = _install_queue(data, monkeypatch)
+    monkeypatch.setattr(queue, "persist_queue_snapshot", lambda **_kw: True)
+    monkeypatch.setattr("supervisor.message_bus.get_bridge", lambda: SimpleNamespace(broadcast=lambda event: None))
+    monkeypatch.setattr(sleep_custody, "_runtime", lambda _root: SimpleNamespace(ensure_runs=lambda *_a, **_kw: True))
+    task = {"id": "one", "type": "task", "text": "Keep authoring", "chat_id": 1, "root_task_id": "one", "_attempt": 1,
+            "_is_direct_chat": direct, "metadata": {}}
+    write_task_result(data, "one", "running", chat_id=1, root_task_id="one", task_attempt=1)
+    candidate = Path(body_candidate.prepare(make_ctx(serving, data, "one", is_direct_chat=direct))["path"])
+    held_run(data, "own-session", "one", access="workspace_write", **_own_start(data, task))
+    _save_warm_sleep(data, "one")
+    pool.PENDING.append(park_saved_pause(task, 1, data, pause_source="test_kept_sleep"))
+    resumed = queue.resume_budget_paused_task("one")
+    [task] = pool.PENDING
+    assert resumed["ok"] and sleep_custody.returns_warm(task), resumed
+    move_task_to_project(data, "one", "room", origin=ORIGIN, basis=placement_basis(data, "one", "room"),
+                         running=pool.RUNNING, pending=pool.PENDING)
+    assert refresh_pending_placement(data, task, lane=True) and task["project_id"] == "room"
+    if direct:
+        assert task["chat_id"] == task["_project_admission"]["project"]["chat_id"]
+    agent, ctx = _started(serving, data, task, monkeypatch)
+    monkeypatch.setattr(owner_wait, "rebind_restored_route", lambda *_a: (None, "max"))
+    budget_pause.resume_paused_loop(agent.tools, budget_pause.load_budget_pause(ctx), [], {}, {}, set(),
+                                    budget_remaining_usd=5.0)
+    assert ctx.project_id == "room" and body_candidate.is_bound(ctx) and Path(ctx.system_repo_dir) == candidate
+    _assert_defaults(agent, ctx, task, candidate, "system_repo", monkeypatch)
+    assert not list(destination.iterdir())
+
+
+@pytest.mark.parametrize("sessions", [["own-session"], []], ids=["its session", "a letter alone"])
+def test_a_wait_an_update_returned_keeps_the_folder_its_sessions_write(host, tmp_path, sessions):
+    """A sleep an update stopped returns by itself once its open sessions are proved against the work as it stopped.
+    Moved before it starts, it joins the room, and its folder, contract and lane stay the ones they write by. Where
+    nothing it left open can write here, the room's folder replaces them, as for any moved work."""
+    from ouroboros.contracts.task_contract import attach_task_contract
+
+    destination = _room(host.root, tmp_path)
+    (started_in := tmp_path / "started-in").mkdir()
+    task = attach_task_contract({
+        "id": "one", "type": "task", "text": "Go on after the update", "chat_id": 1, "root_task_id": "one",
+        "workspace_root": str(started_in), "workspace_mode": "external",
+        "metadata": {"resource_intent": {"kind": "room_default", "project_id": "old"}},
+        "_owner_wait_resume": {"state": "waiting", "reason": "sleep",
+                               "observed_runs": {"observed_at": 1.0, "sessions": sessions, "runs": []}}})
+    contract = copy.deepcopy(task["task_contract"])
+    move_task_to_project(host.root, "one", "room", origin=ORIGIN, basis=placement_basis(host.root, "one", "room"),
+                         running={}, pending=[task])
+    if sessions:
+        presence = {**copy.deepcopy(task), "_is_direct_chat": True, "_presence_turn": True, "chat_id": 77}
+        assert refresh_pending_placement(host.root, presence, lane=True) and presence["chat_id"] == 77
+    expected = str(started_in if sessions else destination)
+    assert refresh_pending_placement(host.root, task, lane=True) and task["project_id"] == "room"
+    assert queued_lane_folders(host.root, task)[0] == (expected,)
+    spell_folders([task])
+    task["_placement_workspace_check"] = prepare_moved_workspace(host.root, task, repo_dir=workers.REPO_DIR)
+    assert readmit_placement(host.root, task, running={}, pending=[task])
+    assert task["workspace_root"] == task["task_contract"]["workspace"]["root"] == expected
+    assert (task["task_contract"] == contract) is bool(sessions)
 
 
 def test_ordinary_room_author_keeps_the_room_default_beside_its_candidate(body, tmp_path, monkeypatch):

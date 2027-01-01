@@ -28,6 +28,7 @@ from ouroboros.memory_forms import (LADDER, list_elements as _list_elements, ord
                                     take_last_forms, work_room_replies, by_turns, BESIDE, beside_held)
 from ouroboros.memory_form_facts import addressed_text, forms_text, talk_since
 from ouroboros.memory_view_parts import StoryPrices
+from ouroboros.recorded_text import recorded_json
 from ouroboros.memory_view_work import PROGRAM_HISTORY_HEAD, has_program_history, model_room as model_room
 from ouroboros.chat_chain import parse_address
 from ouroboros.context_layout import INDEX_STEPS, WHOLE_OR_OUTLINE_STEPS
@@ -180,7 +181,7 @@ class _Elements:
     @cached_property
     def order(self) -> str:
         """A fingerprint of each step's ids in their order: what index runs count against."""
-        return hashlib.sha256(json.dumps(self.ids, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+        return hashlib.sha256(recorded_json(self.ids).encode("utf-8")).hexdigest()[:16]
 
     def runs(self, level: mv.FloorLevel) -> Dict[str, List[List[int]]]:
         """Each step's addressed elements as ``[first, last]`` positions in that step's order."""

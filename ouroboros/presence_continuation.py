@@ -2,8 +2,7 @@
 
 A Presence author waiting for a review it left for an addressed message (a commit,
 change or result review, ``review_pause``), or its own private Main question, keeps
-its live stack, task, controls and paid review, but not its conversation: at the park
-(``owner_wait.wait_after_tools``) this narrow
+its live stack, task, controls and paid review. At the park (``owner_wait.wait_after_tools``)
 ``review_wait_callback`` qualifies the boundary, persists one source-bound initial
 envelope on the canonical task row and reads it back, adds the turn to the
 conversation projection, publishes that envelope to its Host execution (which returns
@@ -11,9 +10,8 @@ the transport's in-flight reservation once) and only then lends the conversation
 active slot (``PresenceTurnLease.lend``). It waits with the existing direct wait and
 controls, and before any further model or tool step reacquires both in admission order
 and appends the conversation facts that arrived meanwhile. A hard stop while parked or
-reacquiring ends the turn on the loop's zero-call control rail. Nothing here is a
-queue, scheduler or second author; a lost process leaves visible unfinished work and
-is never restarted automatically.
+reacquiring ends the turn without a call. No second author takes over here.
+A lost process leaves visible unfinished work and is never restarted automatically.
 
 A boundary with still-live tool invocations, processes or services is not passive:
 the author waits holding the conversation, as before. Persistence failure lends
@@ -42,7 +40,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from ouroboros.utils import json_dumps_utf8, utc_now_iso
+from ouroboros.recorded_text import display_text, recorded_json
+from ouroboros.utils import utc_now_iso
 from ouroboros.task_store import patch_document
 
 log = logging.getLogger(__name__)
@@ -238,8 +237,7 @@ def presence_review_wait(binding: ReviewWaitBinding, ctx: Any, checkpoint: dict,
 
     parked_by = "review"
     if checkpoint.get("reason") == REASON_OWNER_PAUSE_WARM:
-        # A moved author's warm park under the owner's Pause while critics it started still run (#2566): its own
-        # tools, processes and services settle first (Stop ends this wait), then it lends the conversation.
+        # Under Pause a moved author waits for its own tools, processes and services before lending (#2566).
         from ouroboros.mcp_task_session import close_context_sessions
         from ouroboros.presence_carrier import _HOLD_POLL_SEC  # the cold park's cadence, and its scope memory
 
@@ -251,19 +249,22 @@ def presence_review_wait(binding: ReviewWaitBinding, ctx: Any, checkpoint: dict,
     elif not checkpoint.get("review_binding"):
         from ouroboros.owner_quiz import quiz_states
         from ouroboros.presence_owner_contact import private_main_contact
-        parked_by, block = "question", quiz_states(binding.drive_root, binding.task_id).get(checkpoint.get("quiz_id")) or {}
+        from ouroboros.owner_wait_store import wait_for_store
+        questions = wait_for_store(ctx, lambda: quiz_states(binding.drive_root, binding.task_id, strict=True))
+        parked_by, block = "question", questions.get(checkpoint.get("quiz_id")) or {}
         if not private_main_contact(block, binding.task_id) or checkpoint.get("reason") != "owner":
             raise ValueError("Presence can park only for its review or private owner question")
     lent = _yield_conversation(binding, ctx, checkpoint)
-    # A carried author parks through the pooled owner wait its carrier bound to the lease (the slot is lent);
-    # an author run by a Host thread keeps the in-process wait. Neither is the agent's generic capability.
     wait = getattr(binding.lease, "review_wait", None)
+    pending = ctx._on_reacquire = [] if lent and parked_by == "question" else None
     try:
         outcome = wait(ctx, checkpoint) if callable(wait) else direct_owner_wait(ctx, checkpoint)
     except BaseException:
         if lent:
             ctx._presence_conversation_lost = "task_ended"
         raise
+    finally:
+        ctx._on_reacquire = None
     if not lent:
         return outcome
     reason = outcome.split(":", 1)[1] if outcome.startswith("control:") else ""
@@ -271,6 +272,8 @@ def presence_review_wait(binding: ReviewWaitBinding, ctx: Any, checkpoint: dict,
     if reason in HARD_STOPS or not binding.lease.reacquire(stop):
         ctx._presence_conversation_lost = reason if reason in HARD_STOPS else (stop.reason or "cancelled")
         return outcome
+    for confirm in pending or ():
+        confirm()
     observation = {}
     messages.append({"role": "user", "content": reentry_note(binding, ctx, parked_by=parked_by, observation=observation)})
     record_reentry_contribution(ctx, messages[-1], observation)
@@ -352,10 +355,7 @@ def _handoff_ref(ctx: Any) -> str:
 def _yield_conversation(binding: ReviewWaitBinding, ctx: Any, checkpoint: dict) -> bool:
     """Lend the conversation at a qualified review/question park; True when lent.
 
-    Order is the guarantee: the conversation projection is written and read back (a
-    successor must see this open author), then the canonical row commits the envelope and
-    reads it back, and only then is the envelope published and the conversation lent. Any
-    failure before the commit lends and publishes nothing.
+    Read back the open author first, then the committed envelope, before publishing or lending.
     """
     lease = binding.lease
     if not lease.lendable():
@@ -551,40 +551,41 @@ def _gap_line(gap: Mapping[str, Any]) -> str:
         words = words.format(**{"path": "state/dialog.sqlite", **gap})
     except (KeyError, IndexError):
         pass
-    return f"- {words}" + ("; it names this conversation" if gap.get("mentions_conversation") else "")
+    return f"- {display_text(words)}" + ("; it names this conversation" if gap.get("mentions_conversation") else "")
 
 
 def _row_fact(binding: ReviewWaitBinding, row: Mapping[str, Any]) -> str:
     owner = str(row.get("task_id") or "")
-    turn = "this turn" if owner == binding.task_id else f"turn {owner}" if owner else "an unattributed turn"
+    turn = "this turn" if owner == binding.task_id else f"turn {display_text(owner)}" if owner else "an unattributed turn"
     from ouroboros.dialogue_provenance import (dialogue_text, place_message_facts, reaction_action_words,
                                                reaction_fact, wordless_reaction)
     from ouroboros.presence_message_facts import AHEAD
-    text = json_dumps_utf8(str(row.get("text") or ""), ensure_ascii=False)  # their exact words, and only those
+    text = recorded_json(str(row.get("text") or ""))  # their exact words, and only those
     facts = place_message_facts(row)  # the connector's, beside the quoted words in their own labelled block
-    text += "".join(f"\n  {line}" for line in facts.splitlines())
-    reaction = reaction_fact((row.get("transport") or {}).get("message"))
+    text += "".join(f"\n  {display_text(line)}" for line in facts.splitlines())
     if row.get("type") == "presence_delivery":
-        state = str(((row.get("transport") or {}).get("delivery") or {}).get("state") or "unknown")
-        action = reaction_action_words(reaction, state) if reaction else ""
+        transport = row.get("transport") or {}
+        reaction = reaction_fact(transport.get("message"))
+        state = str((transport.get("delivery") or {}).get("state") or "unknown")
+        action = display_text(reaction_action_words(reaction, state)) if reaction else ""
         if action and not row.get("text"):
             return f"- reaction action for {turn}, not speech: {action}"
-        return f"- delivery {state} for {turn}: {text}" + (f"; reaction action, not speech: {action}" if action else "")
+        return f"- delivery {display_text(state)} for {turn}: {text}" + (f"; reaction action, not speech: {action}" if action else "")
+    sender = display_text(str(row.get("sender_label") or row.get("sender_session_id") or "an unnamed participant"))
+    event = display_text(str(row.get("client_message_id")))
     imported = row.get("historical_import")
     if isinstance(imported, dict):  # recorded since the yield, sent long before: room history, no turn's input
-        sender = row.get("sender_label") or row.get("sender_session_id") or "an unnamed participant"
         own = " (the connected account itself)" if imported.get("authorship") == "platform_account" else ""
-        return (f"- earlier message imported as history, sent {row.get('ts') or 'at an unrecorded time'} "
-                f"by {sender}{own} (event {row.get('client_message_id')}; not a new arrival): {text}")
+        return (f"- earlier message imported as history, sent {display_text(str(row.get('ts') or 'at an unrecorded time'))} "
+                f"by {sender}{own} (event {event}; not a new arrival): {text}")
     if row.get("direction") == "in":
-        sender = row.get("sender_label") or row.get("sender_session_id") or "an unnamed participant"
         taken = AHEAD if row.get("recorded_before_turn") else f"taken by {turn}"  # it names a turn that may never begin
         if wordless_reaction(row):
-            return f"- reaction from {sender} (event {row.get('client_message_id')}, {taken}): {dialogue_text(row)}"
-        return f"- message from {sender} (event {row.get('client_message_id')}, {taken}): {text}"
+            return f"- reaction from {sender} (event {event}, {taken}): {display_text(dialogue_text(row))}"
+        return f"- message from {sender} (event {event}, {taken}): {text}"
     if row.get("direction") == "out":
         return f"- reply recorded by {turn} (authored; delivery unconfirmed): {text}"
-    return f"- {row.get('type') or row.get('direction') or 'row'} recorded by {turn}: {text}"
+    return f"- {display_text(str(row.get('type') or row.get('direction') or 'row'))} recorded by {turn}: {text}"
 
 
 def _history_reader(ctx: Any, event: Any, since: str, *, retained_source: bool = False) -> str:
@@ -598,7 +599,7 @@ def _history_reader(ctx: Any, event: Any, since: str, *, retained_source: bool =
         return "No history reader is among this turn's tools; " + location + "."
     arguments = {"provider": event.provider, "account_id": event.account_id,
                  "conversation_id": event.conversation_id, "thread_id": event.thread_id, "date_from": since}
-    return f"chat_history({json.dumps(arguments, ensure_ascii=False)}) reads them."
+    return f"chat_history({recorded_json(arguments)}) reads them."
 
 
 def _arrivals_in_mail(binding: ReviewWaitBinding, ctx: Any) -> set | None:
@@ -660,7 +661,7 @@ def reentry_note(binding: ReviewWaitBinding, ctx: Any, *, parked_by: str = "revi
     # Older frozen ceilings need not contain either reader. Without an accessible,
     # verified source retain all observed facts inline, including one oversized row.
     kept, room = [], _REENTRY_NOTE_CHARS if source else sum(map(len, facts))
-    for row, fact in zip(reversed(rows), reversed(facts)):
+    for fact in reversed(facts):
         if len(fact) > room:
             break
         kept.append(fact)
@@ -682,11 +683,11 @@ def reentry_note(binding: ReviewWaitBinding, ctx: Any, *, parked_by: str = "revi
         lines.append("- your mailbox could not be read whole: a message above may also follow as a place event")
     if omitted:
         lines.insert(0, f"({len(omitted)} earlier row(s) of this conversation are not repeated here: "
-                        f"{format_address(row_address(omitted[0]))} through {format_address(row_address(omitted[-1]))})")
+                        f"{display_text(format_address(row_address(omitted[0])))} through {display_text(format_address(row_address(omitted[-1])))})")
     work_ref = _handoff_ref(ctx)
     if work_ref:
         status = str((load_task_result(binding.drive_root, work_ref) or {}).get("status") or "absent")
-        lines.append(f"- your promoted work {work_ref} is {status}")
+        lines.append(f"- your promoted work {display_text(work_ref)} is {display_text(status)}")
     body = "\n".join(lines) or ("- no complete rows fit in this note; read the source below" if omitted
                                else "- nothing new was recorded in this conversation")
     shown = gaps[:_REENTRY_GAPS_SHOWN] if source else gaps
@@ -712,15 +713,15 @@ def reentry_note(binding: ReviewWaitBinding, ctx: Any, *, parked_by: str = "revi
 
 def _queue_note(observation: dict, *, bounded: bool) -> str:
     if observation.get("status") != "available":
-        return "\nTransport queue: unavailable (" + str(observation.get("reason") or "unknown") + ")."
+        return "\nTransport queue: unavailable (" + display_text(str(observation.get("reason") or "unknown")) + ")."
     snapshot = observation["snapshot"]
-    lines = ["\nTransport queue observation: " + json_dumps_utf8({key: snapshot.get(key) for key in (
-        "source", "observed_at", "after_source_event_id", "pending_count")}, ensure_ascii=False),
+    lines = ["\nTransport queue observation: " + recorded_json({key: snapshot.get(key) for key in (
+        "source", "observed_at", "after_source_event_id", "pending_count")}),
         "These are transport-observed pending events; leased rows may already be in flight. "
         "They are not canonical chat or owner directives."]
     room, shown = _REENTRY_NOTE_CHARS, 0
     for event in snapshot["events"]:
-        fact = "- queued event: " + json_dumps_utf8(event, ensure_ascii=False, sort_keys=True)
+        fact = "- queued event: " + recorded_json(event, sort_keys=True)
         if bounded and len(fact) > room:
             break
         lines.append(fact)
@@ -751,10 +752,8 @@ def _retain_reentry(binding: ReviewWaitBinding, ctx: Any, rows: list, gaps: list
                 "cursor": binding.cursor, "rows": rows, "gaps": gaps,
                 "history": capture_reentry_history(binding.drive_root, binding.cursor),
                 "transport_queue": transport_queue}
-    # json_dumps_utf8 keeps a raw POSIX name byte carried by any row (docs/PERSISTENCE.md
-    # "POSIX name bytes") encodable in the snapshot's own UTF-8 without changing the
-    # serialized bytes of ordinary content: old digests and hashes stay stable.
-    raw = json_dumps_utf8(snapshot, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    # Escape archived lone halves like raw POSIX bytes, keeping ordinary snapshot digests stable.
+    raw = recorded_json(snapshot, sort_keys=True).encode("utf-8")
     try:
         ref = store_actor_source_bytes(binding.drive_root, binding.task_id, category="context_checkpoints",
                                        source_id="presence-reentry", data=raw, extension="json")
@@ -766,8 +765,8 @@ def _retain_reentry(binding: ReviewWaitBinding, ctx: Any, rows: list, gaps: list
         return ""
     if observation is not None:
         observation['presence_reentry_sha256'] = ref['sha256']
-    return ("get_task_result(" + json.dumps({"task_id": binding.task_id,
-            "presence_reentry_sha256": ref["sha256"]}, ensure_ascii=False)
+    return ("get_task_result(" + recorded_json({"task_id": binding.task_id,
+            "presence_reentry_sha256": ref["sha256"]})
             + ") returns complete_chars and hash; use source_start_char/source_end_char to page exact text. "
             "For the frozen canonical interval, use presence_reentry_offset=history_start, then each next_offset. "
             "Oversized pages return length/hash; use character ranges with the same offset for their exact JSON. "
@@ -874,7 +873,7 @@ def reentry_source_projection(root: Path, task_id: str, digest: str,
         history = snapshot.get("history") or {}
         if history_offset is not None:
             page = reentry_history_page(root, history, snapshot["conversation_key"], history_offset)
-            body = json_dumps_utf8(page, ensure_ascii=False, sort_keys=True)
+            body = recorded_json(page, sort_keys=True)
             if page["status"] != "ok" or (len(body) <= _REENTRY_NOTE_CHARS
                                             and start_char is None and end_char is None):
                 return {**page, "task_id": task_id, "source_ref": ref}

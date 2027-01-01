@@ -1,4 +1,4 @@
-"""Core health/state HTTP endpoints for the gateway boundary."""
+"""Health and the live census of turns, queued work, helpers, holds and owner decisions."""
 
 from __future__ import annotations
 
@@ -100,7 +100,7 @@ def _runtime_repo_identity(st: Dict[str, Any], checkout: Optional[tuple] = None)
 
 
 def _evolution_state_public(evolution_state: Dict[str, Any]) -> Dict[str, Any]:
-    """ABI-3 projection boundary for ``/api/state`` (fix-round-3).
+    """ABI-3 projection boundary for ``/api/state``.
 
     Campaign history rows are durable supervisor state: a row written by an
     older release still carries the retired ``cost_usd`` spelling. Resolve the
@@ -243,6 +243,7 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: 
     from ouroboros.tools.github import github_token_from_env_or_settings
     from ouroboros.config import load_settings
     from ouroboros.composer_cognition import main_chat_choice, main_cognition
+    from ouroboros.gateway.work_projection import WorkBindings
     from ouroboros.model_slots import processing_tiers
     from ouroboros.route_choice import configured_references, live_route_scope
     from ouroboros.routing_policy import public_settings as model_routing_settings
@@ -272,8 +273,7 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: 
     # upper bounds stay separately visible in the accounting block.
     spent = float(accounting.get("settled_usd") or 0.0) if accounting_available else None
     activity_availability = {"complete": True, "explained": False}  # what each means: ``_gap``
-    task_bindings = _task_bindings_safe(request, availability=activity_availability)
-    bindings_complete = activity_availability["complete"]
+    task_bindings = WorkBindings(drive_root)
     if direct is None:
         direct_turns = _direct_turns_snapshot_safe(availability=activity_availability)
     else:
@@ -296,8 +296,10 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: 
     close_unconfirmed = any(facts.get("close_unconfirmed") is True for facts in work_facts.values())
     census_complete = activity_availability["complete"] and not activity_availability["explained"]
     from ouroboros.gateway.main_decisions import main_decisions_snapshot
-    from ouroboros.gateway.state_publication import checkout_identities, map_revision, wire_bindings
-    sent_bindings = wire_bindings(task_bindings)  # what a reader receives; the census below keeps the named map
+    from ouroboros.gateway.state_publication import checkout_identities
+    # A failed selection affects the whole batch. An isolated placement gap leaves the
+    # independent question and action reader free to prove the rooms it needs.
+    bindings_complete = not task_bindings.failed
     verdicts = {}  # what this one measurement decided of each row's owner action (its address and availability)
     recovery_rooms = {row["task_id"]: {} for row in panic_recovery}
     decisions = main_decisions_snapshot(drive_root, decision_owners, task_bindings, activities_complete=census_complete,
@@ -312,41 +314,39 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: 
     works = works_snapshot(drive_root, decision_owners, work_facts, complete=census_complete,
                            bindings=task_bindings, publication=publication,
                            questions=decisions["current_questions"], verdicts=verdicts)
-    # Registered-project facts (never raise): the compact sidebar list, and the
-    # COMPLETE (uncapped, all-status) project chat_ids for the live WS fan-out
-    # isolation SSOT — distinct from the capped/filtered sidebar list, so
-    # isolation never lapses for projects beyond the summary limit or hidden rows.
-    try:
-        from ouroboros.projects_registry import list_sidebar_projects, projects_summary
-        from ouroboros.room_messages import project_revision
+    # Browse includes every pin and every listable room waiting for the owner. Its revision
+    # can invalidate an open list, but activity order says nothing about message dates.
+    # A malformed neighbour can withhold the strict action map. Borrow only labels
+    # for known pairs, never a decision, from the page's independent display read.
+    actors = []
+    if {"reason": "project_registry_unavailable"} in decisions["main_attention_gaps"]:
+        from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
+        from ouroboros.gateway.work_projection import durable_binding
 
-        listable = list_sidebar_projects(root := request_drive_root(request), require_readable=True)
-        messages_revision = project_revision(root, listable)  # read before the feed: a later move reads the list again
-        # A listed room that is the owner's turn always has its row: the amber on Ouroboros's picture stands for a row
-        # the owner can reach, however long ago its work ended (after the recent slice, in the same message order).
-        waiting = {int(chat) for chat, room in (works.get("rooms") or {}).items()
-                   if room.get("amber") and str(chat).isdigit()}
-        projects = projects_summary(root, include_pinned=True, sidebar_rows=listable, by_message=True, keep=waiting,
-                                    main_route=main_pair)
-        project_listable_count = len(listable)
+        # At Main's number only a move, not a folder lease, names the legacy Project.
+        actors = [(r, (r["project_id"], r["chat_id"])) for r in activities
+                  if isinstance(r.get("project_id"), str) and type(r.get("chat_id")) is int
+                  and r["activity_id"] not in task_bindings.unplaced
+                  and (r["chat_id"] > WEB_UI_CHAT_ID or r["chat_id"] == WEB_UI_CHAT_ID
+                       and durable_binding(r, r["activity_id"], task_bindings))]
+        publication["addressed_names"] = dict.fromkeys(pair for _, pair in actors)
+    try:
+        from ouroboros.project_pages import project_page
+
+        waiting = [int(chat) for chat, room in (works.get("rooms") or {}).items()
+                   if room.get("amber") and str(chat).isdigit()]
+        page = project_page(drive_root, mode="browse", keep=waiting, main_route=main_pair, publication=publication)
+        projects, project_listable_count = page["projects"], page["total"]
+        messages_revision = page["catalog_revision"] if page["basis"] == "message" else None
+        for row, pair in actors:
+            if name := publication["addressed_names"][pair]:
+                row["project_name"] = name
     except Exception:
-        projects, messages_revision = [], None
-        project_listable_count = None
-    try:
-        from ouroboros.projects_registry import readable_rooms
-
-        rooms = readable_rooms(request_drive_root(request))
-        project_chat_ids = None if rooms is None else sorted(rooms)
-    except Exception:  # unknown, never "no Projects": a reader keeps the set it holds
-        project_chat_ids = None
-    if project_chat_ids is None:
-        # The same registry counts the feed: while it vouches for no room, the count is unknown too (never "none
-        # listed"). The bindings map a reader receives names no Project, so a registry that reads but vouches for no
-        # room leaves its revision standing; one that cannot be read fails the bindings read too.
-        project_listable_count = None
+        log.debug("Project page unavailable", exc_info=True)
+        projects, messages_revision, project_listable_count = [], None, None
     from ouroboros.gateway.ui_preferences import main_room_revision
 
-    main_visible_revision = main_room_revision(request_drive_root(request))
+    main_visible_revision = main_room_revision(drive_root)
     core, builtin = checkout if checkout is not None else checkout_identities(_builtin_dir(request))  # off the loop
     return {
         "st": st,
@@ -383,11 +383,7 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: 
         "projects": projects,
         "project_messages_revision": messages_revision,
         "project_listable_count": project_listable_count,
-        "project_chat_ids": project_chat_ids,
         "main_visible_revision": main_visible_revision,
-        "task_bindings": sent_bindings,
-        # The map names its own revision (a digest of what a reader receives); a failed read has none.
-        "task_bindings_revision": map_revision(sent_bindings) if bindings_complete else "",
         # A carried Presence turn is a census row of its own kind (CLIENT_CONTRACT), never the owner's direct turn.
         "active_direct_turns": [{key: value for key, value in row.items() if key != "model_routing_result"}
                                 for row in direct_turns if row.get("kind") != "presence"],
@@ -396,7 +392,8 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None, checkout: 
         # A failed Evolution or question read does not become reusable just because the independent census succeeded.
         "census_reusable": (publication.get("reusable", False) and activity_availability["complete"]
                             and not question_reads.get("unread")
-                            and project_listable_count is not None and main_visible_revision is not None
+                            and (project_listable_count is not None or bool(projects)) and main_visible_revision is not None
+                            and publication.get("project_activity_read", False)
                             and not close_unconfirmed and accounting_available and not evolution_pause_unconfirmed
                             and evolution_state.get("cost_accounting_status") != "unavailable"),
         "park_clock_range": (max((limit for limit in park_limits if limit <= observed_at), default=None),
@@ -559,6 +556,8 @@ def _task_activity_facts(drive_root: Any, task_id: str) -> dict:
     synthesis = str(checkpoint.get("post_task_synthesis") or "") if isinstance(checkpoint, dict) else ""
     wait = data.get("owner_wait") if isinstance(data.get("owner_wait"), dict) else {}
     quizzes = data.get("owner_quiz") if isinstance(data.get("owner_quiz"), dict) else {}
+    from ouroboros.owner_quiz import wait_for_display
+    wait = wait_for_display(wait, quizzes)  # select the card and wait facts from the same snapshot
     quiz_id = wait.get("quiz_id")
     quiz = question_for_display(quizzes.get(quiz_id)) if isinstance(quiz_id, str) else None
     if quiz is None or quiz.get("quiz_id") != quiz_id:
@@ -938,6 +937,14 @@ def _chat_activities_snapshot_safe(drive_root: Any, task_bindings: Any = None, *
     owners += [(tid, row) for tid, row, _attempt, _waits in late_owners]
     owners += [(tid, {}) for tid in fence_rows]
     owners += presence_rows
+    from ouroboros.gateway.work_projection import WorkBindings
+
+    if isinstance(task_bindings, WorkBindings):
+        # Use this very copy, outside Q. A second queue look could name a different set of actors.
+        task_bindings.include(key for tid, row in owners
+                              for key in (tid, row.get("parent_task_id"), row.get("root_task_id")))
+        if task_bindings.failed:
+            _gap(availability)
     requests = []
     for tid, row in owners:
         root = row.get("budget_drive_root") or drive_root
@@ -968,10 +975,11 @@ def _moved_text_pausable(bindings: dict, task_id: Any, *, started: bool, executo
     """A moved text Presence turn takes its Project's lifecycle (#2566): started (its stack is what Pause and Restart
     save), bound to a Project it was not born in, never a live call (its ``inline_call`` carrier or its
     ``execution_transport``). The work's own fact, through a warm Pause too; ``work_status.controls_for`` gates each action."""
+    from ouroboros.gateway.work_projection import durable_binding
     from ouroboros.task_carrier import is_live_call
 
-    binding = bindings.get(task_id) if isinstance(bindings.get(task_id), dict) else {}
-    return bool(started and binding.get("project_id") and not binding.get("origin_bound")
+    binding = durable_binding({}, task_id, bindings)  # Only the turn's own move opens Pause.
+    return bool(started and binding and binding.get("project_id")
                 and not is_live_call({"execution_owner": {"executor": executor}, "metadata": metadata}))
 
 
@@ -1108,11 +1116,10 @@ def _chat_activities_snapshot(drive_root, task_bindings, direct_rows, pending_ro
                               question_reads=None) -> list:
     """Combine direct turns, managed roots and live inline Presence in one list.
 
-    Leave ``active_direct_turns`` unchanged for compatibility. The client gets managed phases
-    from the queue, not typing frames: ``queued`` (PENDING), ``working`` (RUNNING) or
-    ``finalizing`` (RUNNING with an open post-task checkpoint).
+    Leave ``active_direct_turns`` unchanged for compatibility. Managed phases come from
+    ``queue_control`` and the actor's post-task checkpoint.
 
-    The published ``task_bindings`` place activities in their current rooms after conversion,
+    The actors' own bindings place activities in their current rooms after conversion,
     leaving source rows in their original chats. ``origin_bound`` only gates conversion. A post-task
     wait uses the task row's own ``_is_direct_chat``, so an answered direct turn stays direct.
 
@@ -1129,7 +1136,7 @@ def _chat_activities_snapshot(drive_root, task_bindings, direct_rows, pending_ro
         # Affirmative queue custody is stamped below only for rows present in PENDING/RUNNING.
         for tid in census_ids:
             work_facts.setdefault(tid, {})["queue_custodied"] = False
-    bindings = task_bindings if isinstance(task_bindings, dict) else {}
+    bindings = task_bindings if task_bindings is not None else {}
     _mark_carried_presence(drive_root, activities, bindings, work_facts, owners_only)
     parks: Dict[str, str] = {}  # past the hard deadline (pending, warm) or answered roots (late): the door offers Close
     try:
@@ -1257,8 +1264,6 @@ def _chat_activities_snapshot(drive_root, task_bindings, direct_rows, pending_ro
                 if owners_only:
                     activities.append(_activity(task_id, row, "working", started_at, root=root))
                     continue
-                # #1196: a RUNNING root whose durable budget_pause row says
-                # "pausing" is neither working nor paused yet — additive phase.
                 control = queue_control(drive_root, row, fence_rows, running=True)
                 phase = control["phase"]
                 if phase == "running":
@@ -1353,11 +1358,15 @@ def _chat_activities_snapshot(drive_root, task_bindings, direct_rows, pending_ro
     # convert-gate fact only (#902) — that task was never bound, and its chat
     # rows are still where it was started, so moving its live card into the
     # project room would strand the card from its own history.
-    from ouroboros.gateway.work_projection import durable_binding
+    from ouroboros.gateway.work_projection import WorkBindings, durable_binding
 
     owners_by_id = {row["activity_id"]: row for row in activities}
     for activity in activities:
-        binding = durable_binding(activity, activity.get("activity_id"), bindings)
+        task_id = activity["activity_id"]
+        binding = durable_binding(activity, task_id, bindings)
+        if isinstance(bindings, WorkBindings) and task_id in bindings.unplaced:
+            _gap(availability)
+            continue  # Keep the actor and its controls, without borrowing another owner's room.
         if binding is None and not activity.get("project_id"):
             binding = next((owners_by_id[key] for key in (activity.get("parent_task_id"), activity.get("root_task_id"))
                 if key in owners_by_id and owners_by_id[key].get("project_id")), None)
@@ -1433,34 +1442,47 @@ def current_work_in_room(drive_root: Any, task_bindings: Any, matches: Callable[
 
 def _production(request: Request, direct: Optional[tuple], checkout: Optional[tuple], authors: Any,
                 folder_waits: dict, model_catalog: tuple) -> Dict[str, Any]:
-    """One production of the publication: the snapshot, its produced fields, the bindings map apart."""
+    """One census and one page, independent of which reader asked first."""
+    from ouroboros.gateway.state_addresses import placement_revision
     from ouroboros.gateway.state_publication import produced_fields
 
+    try:
+        placement = placement_revision(request_drive_root(request))  # before the census, never ahead of its evidence
+    except Exception:
+        log.debug("Placement revision unavailable", exc_info=True)
+        placement = None
     snap = _state_snapshot(request, direct=direct, checkout=checkout, authors=authors,
                            folder_waits=folder_waits, model_catalog=model_catalog)
-    kept = ("task_bindings", "task_bindings_revision", "roots", "jobs", "member_run_activity",
+    compact = {"view": "compact", "placement_revision": placement,
+               "project_messages_revision": snap["project_messages_revision"],
+               "project_listable_count": snap["project_listable_count"]}
+    kept = ("roots", "jobs", "member_run_activity",
             "panic_recovery_complete", "census_reusable", "park_clock_range", "builtin_revision")
-    return {"fields": produced_fields(snap), **{name: snap[name] for name in kept}}
+    return {"fields": produced_fields(snap), "compact": compact, **{name: snap[name] for name in kept}}
 
 
 async def api_state(request: Request) -> Response:
     """``StateResponse``, never stored: an open page compares ``served_ui.revision``, an older one ``sha``, to spot a new build.
 
-    Served from the data root's display publication (``state_publication``): one production per revision unless its
-    census met a failed or unconfirmed read, shared by every concurrent reader and encoded once; the process facts and
-    the bindings map the client may already hold (``bindings_since``) are added per request."""
+    Both views share the same census. Only older readers ask for the full reservation set
+    and bindings map. A matching ``bindings_since`` suppresses just that map."""
     from ouroboros.gateway.state_publication import AGE_HEADER, GENERATION_HEADER, live_fields, publisher, response_body
 
     try:
         ready = _state_attr(request, "supervisor_ready_event")
         supervisor_error = _state_attr(request, "get_supervisor_error")
+        compact = request.query_params.get("view") == "compact"
         publication = await publisher(getattr(request.app, "state", None), request_drive_root(request)).current(
             lambda *observed: _production(request, *observed),
             tasks_ready=bool(ready is not None and ready.is_set()),
-            supervisor_failed=bool(callable(supervisor_error) and supervisor_error()), builtin_dir=_builtin_dir(request))
-        since = str(request.query_params.get("bindings_since") or "")  # the revision of a map the client holds
-        unchanged = bool(since) and since == publication.bindings_revision  # a failed read's "" never is
-        body = response_body(publication, live_fields(request, publication), bindings_unchanged=unchanged)
+            supervisor_failed=bool(callable(supervisor_error) and supervisor_error()), builtin_dir=_builtin_dir(request),
+            legacy=not compact)
+        live = live_fields(request, publication)
+        if compact:
+            body = response_body(publication, live, compact=True, since="")
+        else:
+            body = await asyncio.to_thread(response_body, publication, live, compact=False,
+                                           since=request.query_params.get("bindings_since", ""))
         response = Response(body, media_type="application/json", headers={
             GENERATION_HEADER: str(publication.generation),
             AGE_HEADER: f"{max(0.0, time.time() - publication.published_at):.3f}"})
@@ -1470,23 +1492,14 @@ async def api_state(request: Request) -> Response:
     return response
 
 
-def _task_bindings_safe(request: Request, *, availability=None) -> dict:
-    """{task_id: {project_id, chat_id}} for tasks BOUND to a project. The frontend
-    uses this to recognise a bound task card: it suppresses the stray "turn into
-    project" button (P2) AND turns the card into a pointer that opens the bound
-    project's panel (F4).
-
-    Bound is not the same as project-SCOPED: a headless/CLI run carries a
-    project_id for lease and memory without ever being bound (that stays the
-    owner-facing convert/promote act), so it is absent here BY DESIGN. It needs
-    no button gate either — such a run is addressed to its project thread at
-    admission, so it never mints a card in Main. Never raises.
-
-    """
+def _task_bindings_safe(request: Request | str, *, availability=None) -> dict:
+    """The older interface's full list of moves. A Project scope alone is no move.
+    A failed read has no revision, so callers keep the map they already have."""
     try:
         from ouroboros.projects_registry import all_task_project_bindings
 
-        return all_task_project_bindings(request_drive_root(request), strict=True)
+        root = request if isinstance(request, str) else request_drive_root(request)
+        return all_task_project_bindings(root, strict=True)
     except Exception:
         _gap(availability)
         return {}

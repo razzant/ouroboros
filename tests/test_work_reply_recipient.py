@@ -122,6 +122,94 @@ def test_the_logical_roots_owner_pause_holds_its_retry_and_the_room_answers(worl
     assert [row["host_carried"]["handled_by_source_room"] for row in _mail(world, "second")] == [True]
 
 
+def test_a_reply_receipt_without_the_body_keeps_the_indexed_root_binding_only(world, monkeypatch):
+    from ouroboros import task_results
+    from ouroboros.projects_registry import bind_task_to_project
+    from ouroboros.store import StoreBusy
+
+    room = create_project(world.root, "survey")["chat_id"]
+    _retry(world)
+    _running(world, _root("unbound"))
+    bind_task_to_project(world.root, "first", "survey", room, origin={"absent": "system"})
+
+    def busy(*args, **kwargs):
+        raise StoreBusy("body unavailable", reason="contention")
+
+    monkeypatch.setattr(task_results, "load_task_result", busy)
+    assert work_reply.received_place(world.root, "second") == [str(room), "survey"]
+    assert work_reply.received_place(world.root, "unbound") is None
+    monkeypatch.setattr(task_results, "load_task_result", lambda *a, **kw: {"chat_id": 1})
+    assert work_reply.received_place(world.root, "second") == [str(room), "survey"]
+
+
+def test_a_missing_registry_preserves_unbound_main_only_while_bindings_are_proved(world):
+    from ouroboros.project_registry_recovery import witness_path
+    from tests._bindings import break_bindings, save_bindings
+
+    _retry(world)
+    for tid in ("main", "broken"):
+        _running(world, _root(tid))
+    save_bindings(world.root, {"bindings": {"first": {"project_id": "lost", "project_chat_id": 7}, "broken": None}})
+    witness_path(world.root).touch()
+    delivery = _route(world, "main")
+    assert (delivery.outcome, delivery.room, delivery.project_id) == ("delivered", 1, "")
+    assert work_reply.received_place(world.root, "main") == ["1", ""]
+    for tid in ("second", "broken"):
+        assert _route(world, tid).reason == "unresolved" and not _mail(world, tid)
+        assert work_reply.received_place(world.root, tid) is None
+    break_bindings(world.root)
+    assert _route(world, "main", row="b").reason == "unresolved" and len(_mail(world, "main")) == 1
+    assert work_reply.received_place(world.root, "main") is None
+
+
+def test_a_missing_registry_preserves_main_folder_scope_without_relaxing_bindings_or_reservation_one(world, monkeypatch):
+    from ouroboros import route_choice
+    from ouroboros.project_registry_recovery import registry_path, witness_path
+    from ouroboros.tools import vision_media_recipient
+    from supervisor import queue
+    from tests._bindings import break_bindings, heal_bindings, save_bindings
+
+    monkeypatch.setattr(queue, "PENDING", world.ctx.PENDING)
+    monkeypatch.setattr(queue, "RUNNING", world.ctx.RUNNING)
+    monkeypatch.setattr(route_choice, "route_settings_view", lambda: {})
+    monkeypatch.setattr(vision_media_recipient, "addressed_media_route", lambda _task, tid, *_: tid)
+    scopes = (("lane", "proj_0123456789ab"), ("leased", "survey"), ("bound", "survey"), ("damaged", "proj_0123456789ab"))
+    for tid, pid in scopes:
+        _running(world, _root(tid, project_id=pid))
+        write_task_result(world.root, tid, "running", project_id=pid)
+    save_bindings(world.root, {"bindings": {"bound": {"project_id": "survey", "project_chat_id": 7}, "damaged": None}})
+    witness_path(world.root).touch()
+
+    for tid, sha in (("lane", "1"), ("leased", "2")):
+        assert work_reply.accepted_reply_attachment_route(world.root, tid, []) == tid
+        delivery = _route(world, tid, row=sha)
+        assert (delivery.outcome, delivery.room, delivery.project_id) == ("delivered", 1, "")
+        assert work_reply.received_place(world.root, tid) == ["1", ""]
+    for tid, sha in (("bound", "3"), ("damaged", "4")):
+        assert work_reply.accepted_reply_attachment_route(world.root, tid, []) is None
+        assert _route(world, tid, row=sha).reason == "unresolved" and not _mail(world, tid)
+        assert work_reply.received_place(world.root, tid) is None
+
+    break_bindings(world.root)
+    for tid, sha in (("lane", "5"), ("leased", "6")):
+        assert work_reply.accepted_reply_attachment_route(world.root, tid, []) is None
+        assert _route(world, tid, row=sha).reason == "unresolved" and len(_mail(world, tid)) == 1
+        assert work_reply.received_place(world.root, tid) is None
+    heal_bindings(world.root)
+
+    for lifecycle, sha in (("active", "7"), ("deleting", "8")):
+        registry_path(world.root).write_text(
+            json.dumps({"projects": [{"id": "legacy", "chat_id": 1, "lifecycle": lifecycle}]}), encoding="utf-8")
+        delivery = _route(world, "lane", row=sha)
+        if lifecycle == "active":
+            assert (delivery.outcome, delivery.room, delivery.project_id) == ("delivered", 1, "legacy")
+            assert work_reply.accepted_reply_attachment_route(world.root, "lane", []) == "lane"
+        else:
+            assert delivery.reason == "unresolved"
+            assert work_reply.accepted_reply_attachment_route(world.root, "lane", []) is None
+        assert work_reply.received_place(world.root, "lane") is None
+
+
 # --- Old nested rows name only a parent: the root is proved through them, never guessed --------------------------------
 
 
@@ -306,6 +394,174 @@ def test_the_answering_work_moved_while_its_reply_waits_names_its_new_room(world
     monkeypatch.setattr(owner_relay, "write_relay", move_first)
     delivery = _route(world, "target")
     assert (delivery.outcome, delivery.room) == ("delivered", nova), "the room readers hear is the one it answers in"
+
+
+def test_a_refusal_before_mail_write_returns_the_reply_to_the_writing_room(world, monkeypatch):
+    from ouroboros import utils
+
+    _running(world, _root("target"))
+    assert open_author_intake(world.root, "target", "work:target", attempt=1)
+    append = utils.append_jsonl
+
+    def refuse(path, entry, **kwargs):
+        if path == _mailbox_path(world.root, "target"):
+            kwargs["outcome"]["write_attempted"] = False
+            return False
+        return append(path, entry, **kwargs)
+
+    monkeypatch.setattr(utils, "append_jsonl", refuse)
+    row = _reply_row(world, "target")
+    _door(world, monkeypatch, row)
+    assert world.turns == [(1, row["text"])] and not _mail(world, "target")
+
+
+def test_a_live_work_before_its_first_result_uses_its_current_chat_at_each_door(world, monkeypatch):
+    from ouroboros import route_choice
+    from ouroboros.tools import vision_media_recipient
+    from supervisor import queue
+
+    room = create_project(world.root, "survey")["chat_id"]
+    task = _root("opening", chat_id=str(room))
+    world.ctx.PENDING.append(task)
+    monkeypatch.setattr(queue, "PENDING", world.ctx.PENDING)
+    monkeypatch.setattr(queue, "RUNNING", world.ctx.RUNNING)
+    monkeypatch.setattr(route_choice, "route_settings_view", lambda: {})
+    monkeypatch.setattr(vision_media_recipient, "addressed_media_route", lambda task, tid, *_: tid)
+    assert work_reply.accepted_reply_attachment_route(world.root, "opening", []) == "opening"
+    assert work_reply.received_place(world.root, "opening") is None
+    write = owner_relay.write_relay
+
+    def change_before_append(*args, **kwargs):
+        world.ctx.PENDING[0] = _root("opening", chat_id=1)
+        return write(*args, **kwargs)
+
+    monkeypatch.setattr(owner_relay, "write_relay", change_before_append)
+    delivery = _route(world, "opening")
+    assert (delivery.outcome, delivery.room, delivery.project_id) == ("delivered", 1, "")
+
+
+@pytest.mark.parametrize("chat", [True, 1.0])
+def test_a_number_coerced_to_one_is_neither_main_nor_a_reply_receipt(world, chat):
+    _running(world, _root("malformed", chat_id=chat))
+    assert _route(world, "malformed").reason == "unresolved"
+    assert work_reply.received_place(world.root, "malformed") is None
+    assert not _mail(world, "malformed")
+
+
+@pytest.mark.parametrize("lifecycle", ["active", "deleting"])
+def test_a_legacy_reservation_of_one_never_becomes_main_or_a_schedule_grant(world, lifecycle):
+    from ouroboros.project_registry_recovery import registry_path
+    from tests._bindings import save_bindings
+
+    _running(world, _root("work"))
+    # The binding predates the current reservation. Its Project id still wins.
+    save_bindings(world.root, {"bindings": {"work": {"project_id": "legacy", "project_chat_id": 7}}})
+    project = {"id": "legacy", "chat_id": 1, "lifecycle": lifecycle}
+    registry_path(world.root).write_text(json.dumps({"projects": [project]}), encoding="utf-8")
+    delivery = _route(world, "work")
+    if lifecycle == "active":
+        assert (delivery.outcome, delivery.room, delivery.project_id) == ("delivered", 1, "legacy")
+    else:
+        assert delivery.reason == "unresolved" and not _mail(world, "work")
+    assert work_reply.received_place(world.root, "work") is None
+    assert work_reply.recorded_reply_place({"chat_id": 1, "project_id": "legacy"}) is None
+
+
+@pytest.mark.parametrize("from_main", [False, True])
+def test_a_reply_to_a_legacy_project_at_one_reaches_its_project_observers(world, monkeypatch, from_main):
+    from ouroboros.owner_mailbox import PROJECT_REPLY_CONTEXT
+    from ouroboros.project_registry_recovery import registry_path
+    from tests._bindings import save_bindings
+
+    source = create_project(world.root, "source", name="Source")
+    for tid in ("work", "observer", "main"):
+        _running(world, _root(tid))
+    save_bindings(world.root, {"bindings": {tid: {"project_id": "legacy", "project_chat_id": 7}
+                                            for tid in ("work", "observer")}})
+    legacy = {"id": "legacy", "name": "Legacy", "chat_id": 1, "lifecycle": "active"}
+    registry_path(world.root).write_text(json.dumps({"projects": [source, legacy]}), encoding="utf-8")
+    _door(world, monkeypatch, _reply_row(world, "work", chat_id=1 if from_main else source["chat_id"]))
+    assert not world.turns and [item["work_reply"] for item in _mail(world, "work")] == [True]
+    assert [item["host_carried"] for item in _mail(world, "observer")] == [
+        {"went_to": "work", "context_only": True, PROJECT_REPLY_CONTEXT: True}]
+    assert [item["host_carried"] for item in _mail(world, "main")] == (
+        [{"went_to": "work", "context_only": True}] if from_main else [])
+
+
+def test_a_private_telegram_number_matching_a_project_only_admits_the_owners_letter(world):
+    from ouroboros import peer_letter_reply
+
+    chat = create_project(world.root, "survey")["chat_id"]
+    metadata = {"source": "skill:telegram", "client_message_id": f"tg:123:{chat}:10", "origin_suppressed": True}
+    _running(world, _root("author", chat_id=chat, metadata=metadata))
+    write_task_result(world.root, "author", "running", metadata=metadata)
+    assert _route(world, "author").reason == "unresolved" and not _mail(world, "author")
+    digest = "a" * 64
+    address = "row:1@2026-12-24T00:00:00Z#"
+    key = f"letter:answer:{address}{digest}"
+    reply = {"address": key, "kind": "peer_letter", "row_address": address + digest[:12], "row_sha256": digest,
+             "letter_part": "answer", "task_id": "author", "letter_id": "letter", "ordinary": True,
+             peer_letter_reply.CAPTURE: {"key": key, "author": "Peer", "words": "A peer's reply"}}
+    delivery = work_reply.route_work_reply(world.ctx, reply, SOURCE, None)
+    assert (delivery.outcome, delivery.room, delivery.project_id) == ("delivered", chat, "")
+    assert work_reply.received_place(world.root, "author") is None
+
+
+def test_the_observer_selection_includes_the_retry_root_and_the_rows_distinct_work_address(world, monkeypatch):
+    from ouroboros import store_bindings
+    from ouroboros.projects_registry import bind_task_to_project
+
+    room = create_project(world.root, "survey")["chat_id"]
+    _retry(world)
+    _running(world, _root("elsewhere", chat_id=2))
+    for tid in ("first", "card"):
+        bind_task_to_project(world.root, tid, "survey", room, origin={"absent": "system"})
+    row = {**QUOTE["owner_row"], "direction": "in", "source": "web", "task_id": "entry",
+           "parent_task_id": "parent", "root_task_id": "root",
+           "reply_to": {"work_task_id": "card", "task_id": "writer", "address": "task:card"}}
+    delivery = work_reply.WorkReply("delivered", "target", _root("target", chat_id=room, project_id="survey"), room,
+                                    quote={**QUOTE, "owner_row": row}, logical="target", project_id="survey")
+    roots = RootSnapshot(pairs=tuple(({"task_id": tid, "status": "running", "room_reader": True}, frozenset())
+                                     for tid in ("elsewhere", "second")))
+    selected, read = [], store_bindings.slim_rows_in
+
+    def capture(txn, ids):
+        selected.append(set(ids))
+        return read(txn, selected[-1])
+
+    monkeypatch.setattr(store_bindings, "slim_rows_in", capture)
+    monkeypatch.setattr(store_bindings, "projection", lambda *_: pytest.fail("a Reply read the whole bindings map"))
+    monkeypatch.setattr(owner_relay, "carry_at_receipt", lambda *a, **kw: None)
+    work_reply.carry_reply_context(world.ctx, roots, 1, delivery)
+    assert not _mail(world, "elsewhere")
+    assert [entry["host_carried"]["went_to"] for entry in _mail(world, "second")] == ["target"]
+    reader = {"first", "second", "entry", "parent", "root", "card", "target"}
+    assert selected == [reader | {"elsewhere"}, reader]
+
+
+def test_a_pinned_binding_snapshot_cannot_authorize_mail_even_if_entered_only_at_append(world, monkeypatch):
+    from ouroboros import store_bindings
+
+    for tid in ("target", "observer"):
+        _running(world, _root(tid))
+    with store_bindings.one_read():
+        assert _route(world, "target").reason == "unresolved"
+    assert not _mail(world, "target")
+    delivery = _route(world, "target")
+    assert delivery.outcome == "delivered"
+    write, attempted = owner_relay.write_relay, []
+
+    def pinned(drive, tid, **kwargs):
+        attempted.append(tid)
+        with store_bindings.one_read():
+            return write(drive, tid, **kwargs)
+
+    monkeypatch.setattr(owner_relay, "write_relay", pinned)
+    assert _route(world, "target", row="a").reason == "unresolved"
+    roots = RootSnapshot(pairs=(({"task_id": "observer", "status": "running", "room_reader": True}, frozenset({1})),))
+    work_reply.carry_reply_context(world.ctx, roots, 1, delivery)
+    assert attempted == ["target", "observer"]
+    assert len(_mail(world, "target")) == 1 and not _mail(world, "observer")
 
 
 @pytest.mark.parametrize("fence, moved", [({"status": "active"}, True), ({"status": "sealed"}, False), (None, False)])
@@ -606,6 +862,74 @@ def test_a_project_reply_observers_mailbox_and_audience_are_rechecked_at_append(
         assert RoomResolver(world.root, strict=True)("observer" if change == "room" else "target") == other
     assert not _mail(world, "observer") and not _mail(world, "helper")
     assert not _mailbox_path(world.root / "new-drive", "observer").exists()
+
+
+@pytest.mark.parametrize("moved_at_append", [False, True])
+def test_mirrored_reply_to_an_old_unbound_project_work_verifies_addressee_and_requires_proved_observers(
+        world, monkeypatch, moved_at_append, tmp_path_factory):
+    from ouroboros import store_bindings
+    from ouroboros.owner_mailbox import PROJECT_REPLY_CONTEXT
+    from ouroboros.projects_registry import bind_task_to_project, project_scope_admission
+
+    folder = str(tmp_path_factory.mktemp("fieldwork").resolve())
+    room = create_project(world.root, "survey", name="Survey", working_dir=folder)["chat_id"]
+    other = create_project(world.root, "other", name="Other")["chat_id"]
+    _running(world, _root("target", chat_id=room))
+    assert open_author_intake(world.root, "target", "work:target", attempt=1)
+    _running(world, _root("admitted", chat_id=room, project_id="survey"))
+    _running(world, _root("bound"))
+    bind_task_to_project(world.root, "bound", "survey", room, origin={"absent": "system"})
+    _running(world, _root("unproved", chat_id=room))
+    _running(world, _root("elsewhere", chat_id=other, project_id="other"))
+    for tid in ("admitted", "bound", "unproved", "elsewhere"):
+        _member(world, f"{tid}-helper", tid, tid)
+    # Both starts use Survey's folder. Only one reads the room where the Reply was written.
+    scope = project_scope_admission(world.root, workspace_root=folder)
+    assert scope["project_id"] == "survey"
+    for tid, chat, source, mid in (("main-folder", 1, "web", "web-8"),
+                                   ("phone-folder", room, "skill:telegram", f"tg:123:{room}:8")):
+        opener = f"{tid}-turn"
+        write_task_result(world.root, opener, "completed", chat_id=chat, _is_direct_chat=True,
+                          metadata={"source": source, "client_message_id": mid})
+        metadata = {"objective_author": {"kind": "task", "task_id": opener},
+                    "resource_intent": {"kind": "explicit_resource", "root": folder}}
+        fields = dict(chat_id=chat, project_id="survey", _project_admission=scope, workspace_root=folder,
+                      source="promote_chat_to_task", metadata=metadata)
+        _running(world, _root(tid, **fields))
+        write_task_result(world.root, tid, "running", **fields)
+        write_task_result(world.root, f"{tid}-helper", "running", chat_id=chat, project_id="survey",
+                          parent_task_id=tid, root_task_id=tid, delegation_role="subagent")
+    row = _reply_row(world, "target")
+    real_write, real_projection, moved = owner_relay.write_relay, store_bindings.projection, []
+
+    def write(drive, tid, **kw):
+        if moved_at_append and tid in ("admitted", "bound") and not moved:
+            moved.append(tid)
+            monkeypatch.setattr(store_bindings, "projection", real_projection)
+            bind_task_to_project(world.root, "target", "other", other, origin={"absent": "system"})
+            monkeypatch.setattr(store_bindings, "projection",
+                                lambda *_: pytest.fail("a Reply read the whole bindings map"))
+        return real_write(drive, tid, **kw)
+
+    monkeypatch.setattr(owner_relay, "write_relay", write)
+    monkeypatch.setattr(store_bindings, "projection", lambda *_: pytest.fail("a Reply read the whole bindings map"))
+    address = _door(world, monkeypatch, row)
+    assert not world.turns and [item.get("work_reply") for item in _mail(world, "target")] == [True]
+    assert [item["host_carried"] for item in _mail(world, "main-folder")] == [
+        {"went_to": "target", "context_only": True}]
+    for tid in ("unproved", "unproved-helper", "elsewhere", "elsewhere-helper",
+                "main-folder-helper", "phone-folder", "phone-folder-helper"):
+        assert not _mail(world, tid)
+    if moved_at_append:
+        assert len(moved) == 1
+        for tid in ("admitted", "admitted-helper", "bound", "bound-helper"):
+            assert not _mail(world, tid)
+    else:
+        for tid in ("admitted", "bound"):
+            assert [item["host_carried"] for item in _mail(world, tid)] == [
+                {"went_to": "target", "context_only": True, PROJECT_REPLY_CONTEXT: True}]
+            assert [item["msg_id"] for item in _mail(world, f"{tid}-helper")] == [
+                f"relay:carry-context:{address}:{tid}-helper"]
 
 
 @pytest.mark.parametrize("outcome", ["main_fallback", "project_unconfirmed", "older_observer"])
@@ -950,10 +1274,10 @@ def test_other_project_trees_do_not_expand_or_lose_the_source_room_after_receipt
         elif change == "target_room_unreadable":
             resolve = RoomResolver.__call__
 
-            def read_target(resolver, task_id, *args):
+            def read_target(resolver, task_id, *args, **kwargs):
                 if task_id == "target":
                     raise StoreBusy("target lineage busy", reason="contention")
-                return resolve(resolver, task_id, *args)
+                return resolve(resolver, task_id, *args, **kwargs)
 
             monkeypatch.setattr(RoomResolver, "__call__", read_target)
         else:
@@ -1376,9 +1700,11 @@ def test_a_return_tool_withheld_while_the_reply_waits_for_its_mail_lock_gives_th
     assert [row["host_carried"]["handled_by_source_room"] for row in _mail(world, "work")] == [True]
 
 
-def test_only_real_mailbox_readers_hear_a_reply_as_context_and_none_needs_a_return_tool(world):
+def test_only_real_mailbox_readers_hear_a_reply_as_context_and_none_needs_a_return_tool(world, monkeypatch):
     """The roster's reader flag is a first look; a deep review runs no loop, a place's work or a ceiling-bound task is
     no owner's reader, an old owner root is, and a work without its return tool may still observe."""
+    from ouroboros import project_admission
+
     _running(world, _root("target"))
     assert open_author_intake(world.root, "target", "work:target", attempt=1)
     delivery = _route(world, "target")
@@ -1389,6 +1715,8 @@ def test_only_real_mailbox_readers_hear_a_reply_as_context_and_none_needs_a_retu
     tasks = {tid: _running(world, _root(tid, **extra)) for tid, extra in readers.items()}
     roots = RootSnapshot(pairs=tuple(({"task_id": tid, "status": "running", "room_reader": True}, frozenset({1}))
                                      for tid in tasks))
+    monkeypatch.setattr(project_admission, "_registry_snapshot",
+                        lambda *a, **k: pytest.fail("Main-only context read Project reservations"))
     work_reply.carry_reply_context(world.ctx, roots, 1, delivery)
     heard = {tid for tid in tasks if _mail(world, tid)}
     assert heard == {"old_owner_root", "plain", "observer"}

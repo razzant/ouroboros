@@ -12,16 +12,17 @@ In a row a name without a folder takes the last one shown before it (`ouroboros/
 
 The folders: `supervisor/` runs in a thread of the server (§5). In `ouroboros/`, `contracts/` holds the frozen contracts (§11.1), `gateway/` everything that comes in over HTTP and WebSocket (§1, §4), `gateways/` thin adapters for what I call outside, without rules of their own (§1), `tools/` my tools, where a file is found by itself (§6.1), and `marketplace/` the skill hub ClawHub (§13).
 
-**Supervisor: queue, workers, events and runtime control.** The way in is the loop `_run_supervisor` in `server.py`. `supervisor/queue.py` holds the queue, and a worker's reports come back through `supervisor/events.py`.
+**Supervisor.** `server.py::_run_supervisor` assigns queued work. Workers report through `supervisor/events.py`.
 
 ```
-supervisor/queue.py, queue_publication.py, queue_snapshot.py, queue_transitions.py, ouroboros/queue_observation.py — the task queue and its saved copy (§5.1)
-supervisor/dispatch_choice.py, worker_assignment.py, task_admission.py, task_ownership.py — which task is admitted and who gets it (§5)
-supervisor/workers.py, worker_pool_lifecycle.py, pool_admission.py, worker_process.py, worker_health.py, task_reaper.py — the worker processes: how many, what one runs, a dead one (§5, §5.1)
+supervisor/queue.py, queue_publication.py, queue_snapshot.py, queue_transitions.py, ouroboros/queue_observation.py — live and saved queue (§5.1)
+supervisor/queue_transfer.py, queue_transfer_codec.py, queue_transfer_check.py, queue_return.py — rollback queues (§5.1)
+supervisor/dispatch_choice.py, worker_assignment.py, task_admission.py, task_ownership.py — admission, restore, Project holds and dispatch (§5)
+supervisor/workers.py, worker_pool_lifecycle.py, pool_admission.py, worker_process.py, worker_health.py, task_reaper.py — worker count, tasks and exits (§5, §5.1)
 supervisor/queue_timeouts.py, cognitive_operations.py, silence_attention.py — time limits; silence alone ends nothing (§5.1)
-supervisor/__init__.py — only marks `supervisor/` as a Python package
+supervisor/__init__.py — Python package marker
 supervisor/state.py, state_initialization.py, first_meeting.py — `state/state.json`, budget left, new or reset installation (§2)
-supervisor/work_stop_migration.py, direct_roots.py — one-time takeover of what older versions saved about tasks
+supervisor/work_stop_migration.py, direct_roots.py — convert old stops, recover orphaned turns, waits and legacy roster (§5.1)
 supervisor/message_bus.py, message_ingress.py, log_addressing.py, ouroboros/owner_commands.py — messages taken once, addressed, commands (§4.1)
 supervisor/worker_chat_lane.py, program_turn.py, conversation_lane.py, inline_carrier.py, active_activity.py, update_quiz_turn.py — conversation workers and admission (§5)
 supervisor/worker_promotion.py, events_project_routing.py, events_coop_checkpoint.py, ouroboros/promotion_source.py — tasks and Projects begun from chat, a Project folder's commit (§6.7)
@@ -65,9 +66,9 @@ server_auth.py, browser_boundary.py, peer_door.py — who may reach the server: 
 starlette_backport.py, multipart_backport.py — later fixes for two libraries kept for Python 3.10 (DEPLOYMENT)
 gateway/router.py, __init__.py, endpoint_index.py, schema.py, _helpers.py — routes, endpoint list and checks of bodies (§4, §11)
 gateway/ws.py, chat_receipts.py, task_events.py — live frames to pages and a task's event stream (§3.1, §4.1)
-gateway/state.py, state_publication.py, work_projection.py, work_status.py, member_usage.py — `/api/state`, each work's status and what its helpers spent (§3.1)
+gateway/state.py, state_publication.py, state_addresses.py, work_projection.py, work_status.py, member_usage.py — work status, placement and helper spend (§3.1, §4)
 gateway/main_decisions.py, ouroboros/obligations.py — what is still owed and what waits for my human in Main (§3.1)
-server_owner_routing.py, server_routing_context.py, work_reply.py, room_reader.py — where my human's message goes (§5)
+server_owner_routing.py, server_routing_context.py, routing_dialogue.py, work_reply.py, room_reader.py — where my human's message goes (§5, §6.7)
 client_surface.py, chat_references.py, peer_letter_reply.py — a message's screen and quoted words (§11.1)
 gateway/control.py, agent_note.py — commands, reset, Git, update and Evolution endpoints (§3, §8)
 gateway/tasks.py, task_list_projection.py, task_archive.py, task_reviews.py — `/api/tasks`, task files and reviews (§1, §4)
@@ -113,6 +114,7 @@ loopback_http.py, platform_tcp_owner.py, platform_peer.py — local connections:
 win_hosting.py, win_hosting_setup.py, win_hosting_script.py, win_hosting_copy.py, win_hosting_keys.py, ouroboros/gateway/win_hosting.py — SSH access to a Windows computer: needs, Setup, Undo, keys (§12.1)
 win_hosting_consent.py, win_hosting_passkeys.py, ouroboros/gateway/win_hosting_passkeys.py — my human's approval of one exact Windows hosting change (§12.1)
 utils.py — shared base: whole writes, locked JSON, logs, masking, shortening (DEVELOPMENT)
+recorded_text.py — recorded words in JSON, raw digests and the reading view (§6.11, PERSISTENCE)
 confined_files.py, tree_reading.py, git_observation.py — reading files and checkouts without following links, writing or hanging
 jsonl_tail.py, shared_values.py — record files: newest log rows, repeated values stored once (PERSISTENCE)
 markdown_source.py, reference_books.py, text_sentences.py — Markdown of books and notes, and first sentences (§6.15)
@@ -135,7 +137,8 @@ body_git_store.py — upkeep of the Git store that my checkout and its copies sh
 evolution_history.py — the version history of the Evolution view (§3)
 repo_remotes.py, supervisor/git_ops_remotes.py, ouroboros/gateway/github_origin.py — official repository and my human's copy (§8)
 supervisor/git_ops.py, git_ops_reset.py, git_ops_rescue.py, git_ignore_transition.py — moving my checkout, unsaved work rescued (§2)
-supervisor/update_merge.py, update_merge_plan.py, update_candidate.py, update_carriers.py, update_merge_policy.py, update_recovery.py — applying an official update, and the way back from it (§8)
+supervisor/update_merge.py, update_merge_plan.py, update_candidate.py, update_carriers.py, update_merge_policy.py, update_recovery.py — official updates and recovery (§8)
+supervisor/update_handoff.py, offline_installation.py, scripts/finish_rollback.py — verify and finish a rollback offline (§2)
 supervisor/update_source.py, git_ops_updates.py, ouroboros/update_channels.py — update channels and which update is waiting (§8)
 update_letter.py, update_qualification.py, update_impact.py, update_generation_facts.py, ouroboros/gateway/update_progress.py — what a waiting update brings and what the last one did (§3)
 colab_bootstrap.py — starts me from source in a Google Colab notebook (§8)

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
+from ouroboros.recorded_text import display_text
 from ouroboros import chat_chain, memory_inventory
 from ouroboros.chronicle_store import ChronicleStore, draft_signer, source_time_span
 from ouroboros.deadline_utils import parse_deadline_ts
@@ -140,8 +141,8 @@ def kept_quotes(store: ChronicleStore, record: Mapping[str, Any]) -> List[Dict[s
 def quote_line(quote: Mapping[str, Any]) -> str:
     """A verified quote under a page's, part's or account's words, or kept from a record below: who spoke, where and, for my
     human, what it answered (``memory_sealing.with_answered``), then the words."""
-    to = f"; to {quote['answered']}" if quote.get("answered") else ""
-    return f"- {'kept ' if quote.get('kept') else ''}quote ({quote.get('speaker')}, {quote.get('address')}{to}): {quote.get('text')}"
+    to = f"; to {display_text(quote['answered'])}" if quote.get("answered") else ""
+    return f"- {'kept ' if quote.get('kept') else ''}quote ({quote.get('speaker')}, {quote.get('address')}{to}): {display_text(quote.get('text') or '')}"
 
 
 def page_quotes(entry, gone=(), *, short=False):

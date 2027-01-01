@@ -292,9 +292,9 @@ def open_held_runs(root):
     return held_runs(root, _MAYBE_OPEN)
 
 
-def _capture_open_work(root):
+def _capture_open_work(root, also=_MAYBE_OPEN):
     with store.open_store(root, write=False) as txn:
-        held = _capture_held(txn, root, _MAYBE_OPEN)
+        held = _capture_held(txn, root, also)
         starts = txn.conn.execute("SELECT id, facts FROM obligations WHERE set_name='custody_open' "
                                   "AND id GLOB 'invocation:*' ORDER BY id").fetchall()
     return held, starts
@@ -306,6 +306,21 @@ def open_held_and_pending(root):
 
     held, starts = _capture_open_work(root)
     return _read_held(root, *held), current_rows(root, [json_loads(row["facts"]) for row in starts])
+
+
+def open_direct_work(root, seen=None):
+    """``open_held_and_pending`` of the runs that write a folder themselves, with the stamp of every row it read: while
+    that equals ``seen`` nothing is parsed and the runs are None. Below the stamped schema there is no stamp."""
+    from ouroboros.delegate_directory import writes_directly
+    from ouroboros.delegate_pending import current_rows
+
+    (listing, raw), starts = _capture_open_work(root, "")
+    stamp = (listing[0], [tuple(row) for row in starts]) if listing is not None else None
+    if stamp is not None and stamp == seen:
+        return stamp, None, ()
+    held = _held_facts(root, listing) if stamp is not None else {rid: _parsed(text) for rid, text in raw.items()}
+    direct = {rid: facts for rid, facts in held.items() if writes_directly(facts)}
+    return stamp, _decode_all(direct), current_rows(root, [json_loads(row["facts"]) for row in starts])
 
 
 def open_work_custody(root):

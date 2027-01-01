@@ -16,7 +16,9 @@ from typing import Any, Callable, Dict, NamedTuple, Optional, Tuple
 from ouroboros.server_process import DATA_DIR, _exit_signalled, _restart_requested, _supervisor_stop, log
 from ouroboros import custody_owed, display_projections, host_notice, owned_shutdown, server_control
 from ouroboros.config import BODY_MAINTENANCE_INTERVAL_SEC
+from ouroboros.startup_task_files import recover_terminal_task_files as _recover_terminal_task_files, recheck_recovery_gaps
 from ouroboros.terminal_cost_reconciliation import reconcile_abandoned_usage as _reconcile_abandoned_usage
+from ouroboros.terminal_time import same_drive
 from ouroboros.utils import utc_now_iso
 from supervisor import schedule_watch
 
@@ -1327,13 +1329,11 @@ def _startup_live_task_ids(drive_root: pathlib.Path, *, include_pending: bool = 
             ids.update(str(task.get("id") or "") for task in queue.PENDING)
         ids.update(w.busy_task_id for w in workers.WORKERS.values() if w.busy_task_id)
     ids.update(row["activity_id"] for row in get_direct_activity_registry().snapshot())
-    ids.update(accepted_owner_ids(queue))
     root = str(pathlib.Path(drive_root).resolve(strict=False))
     with POST_TASK_SYNTHESIS_LOCK:
         ids.update(task_id for (path, task_id) in POST_TASK_SYNTHESIS_INFLIGHT if path == root)
     if include_pending:
-        # No-provider startup has not restored PENDING. The saved continuation
-        # remains owned by queue restore, never by file/post-task recovery.
+        # Queue restore owns saved continuations even before a provider is configured.
         if saved is None:
             from ouroboros.task_status import _load_queue_snapshot
 
@@ -1343,17 +1343,13 @@ def _startup_live_task_ids(drive_root: pathlib.Path, *, include_pending: bool = 
             saved = [row["task"] for row in snapshot.get("pending", [])
                      if isinstance(row, dict) and isinstance(row.get("task"), dict)]
         ids.update(str(task.get("id") or "") for task in saved if task.get("_owner_wait_resume"))
-        ids.update(accepted_owner_ids(queue, direct=saved))
+    ids.update(accepted_owner_ids(queue, direct=saved if include_pending else ()))
     return ids - {""}
 
 
 def _startup_worker_pids(drive_root: pathlib.Path) -> dict[int, dict] | None:
-    """Capture prior worker ownership from the process ledger before spawn: each number with its whole row,
-    which custody may strike before recovery asks whose the number is now.
-
-    These observations only defer recovery; they grant no signal authority. An
-    unconfirmed survivor or unreadable record never proves safe file capture.
-    """
+    """Keep whole worker records before spawn and custody can erase them. Unknown exit
+    or an unreadable ledger defers capture. These records authorize no signals."""
     from ouroboros.process_custody import _read_ledger_strict
     try:
         readable, entries = _read_ledger_strict(pathlib.Path(drive_root))
@@ -1377,9 +1373,103 @@ def _prior_worker_ended(row: dict) -> bool:
     return bool(measured_identity_mismatch(row)) or owned_shutdown._exit_proven(int(row["pid"]))
 
 
-def _recover_terminal_task_files(drive_root: pathlib.Path, protected: set[str]) -> dict:
-    from ouroboros.startup_task_files import recover_terminal_task_files
-    return recover_terminal_task_files(drive_root, protected)
+def _hold_split_returns(root, *, update=None):
+    """Recheck every queued return whose worker may have ended first (``split_return_attempt``), also after a stop
+    that could not. Boot and Update both hold admission; a tick asks a wait again (``settle_update_waits``).
+    Pair the candidate with its in-memory gate. RUNNING is serialized whole, so its gate
+    belongs only to the captured update. A None entry owes proof of ownership."""
+    from supervisor import queue, restart_retention, workers
+    from supervisor.active_activity import get_direct_activity_registry
+    from supervisor.ended_work_helpers import PRIOR_OWNER_UNCONFIRMED
+    from supervisor.restart_returns import AWAITING_UPDATE, split_return_attempt
+
+    bound = same_drive(queue.DRIVE_ROOT, root) and (update is None or same_drive(update.get("root"), root))
+    if bound is False:
+        return {}
+    batch = update["rows"] if update is not None else {}
+    if bound and batch and same_drive(workers.DRIVE_ROOT, root):
+        update["root"] = workers.DRIVE_ROOT  # abort compares the pool's spelling under Q, without another stat
+    with queue._queue_lock:
+        candidates = {tid: (task, task) for task in queue.PENDING if (tid := task.get("id"))
+                      and (update is None or tid in batch) and split_return_attempt(task) is not None}
+        for tid, captured in batch.items():
+            meta = captured["meta"]
+            if (tid not in candidates and queue.RUNNING.get(tid) is meta
+                    and meta.get(restart_retention.RETAINED_FOR_BOOT) and (meta.get("task") or {}).get("drive_root")):
+                candidates[tid] = dict(meta["task"]), captured
+        running = set(queue.RUNNING) if batch else set()
+    direct = {str(entry.activity_id) for entry in get_direct_activity_registry().actors()} if batch else set()
+    returns = {}
+    for tid, (task, gate) in candidates.items():
+        captured = batch.get(tid)
+        prior = (captured["meta"].get("task") or {}) if captured else {}
+        local = same_drive(task["drive_root"], root)
+        if bound and local and same_drive(prior.get("drive_root") or root, root):
+            # Restore held this spelling until it could be compared outside the queue lock.
+            if gate.get("_prior_terminal_unchecked") == PRIOR_OWNER_UNCONFIRMED:
+                with queue._queue_lock:
+                    gate.pop("_prior_terminal_unchecked", None)
+            continue
+        ready = bound and local is not True  # a folder that does not answer is asked again, as its file is
+        if captured:
+            ready = (ready and tid not in direct and prior.get("id") == tid
+                     and restart_retention.captured_worker_ended(captured["meta"], captured))
+            if gate is task:
+                ready = (ready and tid not in running and same_drive(task["drive_root"], prior.get("drive_root"))
+                         and split_return_attempt(task) == captured["attempt"])
+        with queue._queue_lock:
+            gate["_prior_terminal_unchecked"] = PRIOR_OWNER_UNCONFIRMED
+            AWAITING_UPDATE.add(tid)
+        returns[tid] = (task, gate) if ready else None
+    return returns
+
+
+def check_stopped_update_returns(root, batch):
+    """The update proved its pool stopped and still holds launch admission."""
+    from supervisor import queue, restart_retention
+
+    if (batch is restart_retention._update_returns and batch.get("rows") and batch.get("supervisor_pid") == os.getpid()
+            and batch.get("running") is queue.RUNNING and (returns := _hold_split_returns(root, update=batch))):
+        report = {"recovered": [], "unresolved": [], "errors": []}
+        _check_split_returns(root, returns, report)
+        if report["errors"]:
+            log.warning("Saved work still awaits file recovery at restart: %s", report)
+
+
+def _check_split_returns(root, returns, report, *, live=()):
+    """Stop may retry a file read after exit, never an unconfirmed owner.
+    Ordinary assignment drops ended rows and still checks every independent hold."""
+    from ouroboros.install_identity import StoreForeign
+    from supervisor import queue
+    from supervisor.ended_work_helpers import recover_split_ending
+    from supervisor.worker_assignment import disclose_foreign_root
+
+    for tid, candidate in returns.items():
+        if candidate is None or tid in live:
+            report["unresolved"].append(tid)
+            report["errors"].append(f"{tid}: split return ownership unconfirmed")
+            continue
+        task, gate = candidate
+        try:
+            ended = recover_split_ending(root, task) is not None
+        except Exception as exc:
+            report["unresolved"].append(tid)
+            report["errors"].append(f"{tid}: {type(exc).__name__}: {exc}")
+            with queue._queue_lock:
+                gate["_prior_terminal_unchecked"] = True  # Stop may now retry the file check
+                if isinstance(exc, StoreForeign):
+                    # This held row never reaches the chooser's ownership check.
+                    disclose_foreign_root(root, task, exc)
+        else:
+            if ended:
+                report["recovered"].append(tid)
+            with queue._queue_lock:
+                # A retry cannot dispatch. It still owes the stored winner's event,
+                # or its own ending after verified absence. Only a successful check releases it.
+                if ended and task is gate and not isinstance(task.get("_terminalization_retry"), dict):
+                    gate["_prior_terminal_unchecked"] = True  # assignment drops the settled row
+                else:
+                    gate.pop("_prior_terminal_unchecked", None)
 
 
 def _run_startup_task_recovery(
@@ -1387,20 +1477,27 @@ def _run_startup_task_recovery(
     prior_worker_pids: dict[int, dict] | None = None,
     providerless_hold: Optional[Callable[[], bool]] = None,
 ) -> dict:
-    """File recovery precedes the orphan reconcile and the caller's actual prune.
-
-    Provider boot calls this from the supervisor, after process custody; the
-    no-provider lifespan calls it without spawning anything. There is no racing
-    lifespan recovery once a supervisor can run. Unknown/live prior ownership, or a
-    saved queue the restore would not read as it is (``read_saved_queue``: unreadable,
-    an absence not confirmed, damaged or newer) or whose restore raised, defers the
-    destructive work, without waiting or resurrecting a model task.
-    A completed pass then resumes the replies a restart left owed to linked
-    Ouroboroses (``server_boot.resume_peer_replies``); a deferred one leaves them owed.
-    """
+    """The supervisor after custody, or the providerless lifespan alone, recovers files
+    before orphan repair and pruning. A live or unknown prior owner, undecided snapshot
+    or failed restore defers destructive work and owed peer replies. Never wait for a
+    worker or launch a model here."""
     report = {"recovered": [], "unresolved": [], "protected": [], "errors": []}
     if skip_live_data:
         return report
+    from supervisor import queue
+
+    # Keep the generation's own object. A late check cannot release a rebound pool.
+    try:
+        prior_exit = queue.prior_worker_exit(drive_root)
+    except ValueError:
+        report["errors"].append("prior_worker_ownership_unconfirmed")
+        return report
+    if providerless_hold is not None and not providerless_hold():
+        return report  # Settings started a supervisor while the providerless boot read the ledger.
+    if prior_exit is not None:
+        prior_exit.clear()
+    split_returns = _hold_split_returns(drive_root) if providerless_hold is None else {}
+    report["unresolved"].extend(split_returns)  # until the owner check below, including an early return
     from ouroboros.store import StoreMigrating
     from ouroboros.store_switch import require_published
 
@@ -1424,10 +1521,11 @@ def _run_startup_task_recovery(
     report["prior_workers_ended"] = True  # the one positive answer; an early return above leaves it unknown
     try:
         from ouroboros.queue_observation import read_saved_queue
-        from supervisor.queue_snapshot import _RESTORE_FAILED, QUEUE_SNAPSHOT_SCHEMA_VERSION
+        from supervisor.queue_snapshot import QUEUE_SNAPSHOT_SCHEMA_VERSION, saved_queue_undecided
         found = read_saved_queue(drive_root, schema_version=QUEUE_SNAPSHOT_SCHEMA_VERSION, with_liveness=False)
-        key = str(pathlib.Path(drive_root, "state", "queue_snapshot.json").absolute())
-        if found.status not in {"ok", "missing"} or key in _RESTORE_FAILED:
+        path = pathlib.Path(drive_root, "state", "queue_snapshot.json")
+        if (found.status not in {"ok", "missing"} or saved_queue_undecided(path)
+                or (prior_exit is not None or split_returns) and saved_queue_undecided()):
             raise RuntimeError("saved task queue undecided")  # nothing is reconciled against a queue not read (#5136)
         saved = [row["task"] for row in found.document.get("pending", [])
                  if isinstance(row, dict) and isinstance(row.get("task"), dict)]
@@ -1435,6 +1533,7 @@ def _run_startup_task_recovery(
         from supervisor.workspace_preparation import recover_interrupted_preparations
         preparations = recover_interrupted_preparations(drive_root, stop=_stop_requested)
         protected = _startup_live_task_ids(drive_root, include_pending=True, saved=saved)
+        live = _startup_live_task_ids(drive_root) if split_returns else ()
     except Exception as exc:
         report["errors"].append(f"startup_ownership_unconfirmed: {type(exc).__name__}")
         log.warning("Startup task recovery deferred: live/pending ownership is unreadable", exc_info=True)
@@ -1447,7 +1546,18 @@ def _run_startup_task_recovery(
     except Exception:
         intent_errors.append("promotion_intent_reconcile_failed")
         log.warning("Startup new-work intent reconciliation deferred", exc_info=True)
+    if prior_exit is not None:
+        if providerless_hold is not None and not providerless_hold():
+            return report  # Settings took over while the saved queue was being checked.
+        # File recovery itself may need to recognize a started split occurrence.
+        prior_exit.set()
     report = {**_recover_terminal_task_files(drive_root, protected), "prior_workers_ended": True}
+    if prior_exit is not None and providerless_hold is not None and providerless_hold():
+        from supervisor.cancel_publication import resume_split_stops
+
+        resume_split_stops(queue, prior_exit, providerless_hold)
+    if split_returns:
+        _check_split_returns(drive_root, split_returns, report, live=live)
     report["unresolved"].extend(preparations["retained"] + preparations["uncertain"])
     report["errors"].extend(f"preparation:{item}" for item in preparations["errors"])
     report["errors"].extend(intent_errors)
@@ -1480,7 +1590,6 @@ def _run_startup_task_recovery(
     except Exception:
         report["errors"].append("synthesis_recovery_failed")
         log.warning("Root post-task synthesis recovery at startup failed", exc_info=True)
-    from ouroboros.startup_task_files import recheck_recovery_gaps
     recheck_recovery_gaps(drive_root, report, log=log)
     from ouroboros.server_boot import resume_peer_replies
 

@@ -13,11 +13,11 @@ import json
 import sqlite3
 import threading
 from contextlib import nullcontext
-from typing import Any, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Tuple
+from typing import Any, Callable, Collection, Dict, Iterable, Iterator, List, NamedTuple, Optional, Tuple
 
-from ouroboros import store, store_task_cards
+from ouroboros import store, store_hot_facts, store_task_cards
 from ouroboros.store import Txn, open_store
-from ouroboros.store_capture import Captured, capture
+from ouroboros.store_capture import Captured, capture, in_halves
 
 FACT_KEYS = ("task_id", "status", "ts", "updated_at", "delegation_role", "parent_task_id", "project_id", "root_task_id",
              "child_drive_root", "headless_child_drive_root", "superseded_by", "retry_task_id",
@@ -319,6 +319,82 @@ def _decode(pages: List[Tuple[Captured, Captured]]) -> List[Dict[str, Any]]:
     return [document for _task_id, document in _documents(pages)]
 
 
+def capture_selected_documents(txn: Txn, task_ids: Iterable[str]) -> Iterator[Tuple[str, Optional[dict], str]]:
+    """After release yield (SQL key, document, fault) per distinct key. Check all operations,
+    project known fields without card progress. A project mismatch requires a binding or a gap."""
+    ids = sorted(set(task_ids))
+    if not ids:
+        return iter(())
+    chat = "t.chat_id" if int(txn.meta("schema_version") or 1) >= store_hot_facts.CHAT_VERSION else "NULL"
+    routing = ("parent_task_id", "delegation_role", "project_id")
+    columns = ", ".join(f"CASE typeof(t.{k}) WHEN 'null' THEN '' WHEN 'text' THEN t.{k} END" for k in routing)
+    derived = ", ".join(f"CASE typeof({k}) WHEN 'null' THEN 0 WHEN 'text' THEN {k} END" for k in ("t.root_task_id", chat))
+
+    def take(keys):
+        # Direct binding keeps NUL; unlikely avoids a full scan per key with one prolific handoff owner.
+        values = ",".join(["(?)"] * len(keys))
+        bodies = txn.conn.execute(
+            "SELECT CAST(json_group_array(json_array(q.column1, t.status IS NULL, "
+            "CASE WHEN typeof(t.status)='text' THEN t.status END, b.task_id IS NOT NULL, "
+            f"CASE WHEN typeof(b.body)='text' THEN b.body END, {derived}, {columns})) AS BLOB) "
+            f"FROM (VALUES {values}) AS q LEFT JOIN tasks AS t ON t.task_id=q.column1 "
+            "LEFT JOIN task_bodies AS b ON b.task_id=t.task_id", keys).fetchone()[0]
+        handoffs = txn.conn.execute(
+            "SELECT CAST(json_group_array(json_array(h.rowid, task_id, CASE WHEN typeof(kind)='text' THEN kind END, "
+            "CASE WHEN typeof(op_id)='text' THEN op_id END, CASE WHEN typeof(facts)='text' THEN facts END)) AS BLOB) "
+            f"FROM (VALUES {values}) AS q CROSS JOIN task_handoffs AS h ON unlikely(h.task_id=q.column1)", keys).fetchone()[0]
+        return bodies, handoffs
+
+    pages = [page for start in range(0, len(ids), _PAGE)
+             for page in in_halves(txn.conn, take, ids[start:start + _PAGE])]
+    return _selected_documents(pages, routing)
+
+
+def _selected_rows(page: bytes) -> list:
+    try:
+        return json.loads(page.decode("utf-8"))
+    except UnicodeDecodeError:
+        from ouroboros.recorded_text import has_surrogate
+
+        # The outer array quotes stored JSON escapes, so a surrogate here marks an invalid byte.
+        return [[None if isinstance(value, str) and has_surrogate(value) else value for value in row]
+                for row in json.loads(page.decode("utf-8", "surrogateescape"))]
+
+
+def _selected_documents(pages, routing):
+    pages.reverse()
+    while pages:
+        bodies, handoffs = pages.pop()
+        operations: dict = {}
+        for _seq, tid, kind, op_id, facts in sorted(_selected_rows(handoffs)):
+            operations.setdefault(tid, []).append(dict(task_id=tid, kind=kind, op_id=op_id, facts=facts))
+        for tid, no_status, status, present, text, root, chat, *columns in sorted(_selected_rows(bodies)):
+            document, fault = store_hot_facts.own_document(tid, (text or "") if present else None)
+            if not tid.strip():
+                document, fault = None, "identity_missing"
+            elif document is not None:
+                address = document.get("chat_id")
+                links = ["" if document.get(k) is None else str(document[k]).strip() for k in routing]
+                if not (status and status.strip() and document.get("status") == status
+                        or no_status and "status" not in document):
+                    document, fault = None, "status_mismatch"
+                elif (links[:2] != columns[:2] or root != 0 and root != store_hot_facts.lineage_root(document)
+                      or isinstance(address, (dict, list)) or chat != 0 and chat != store_hot_facts.admitted_chat(address)):
+                    document, fault = None, "lineage_mismatch"
+                elif links != columns:
+                    fault = "project_mismatch"
+            if document is not None and (rows := operations.get(tid)):
+                if any(row["kind"] in (None, "", "task_id", "status") or row["op_id"] is None for row in rows):
+                    yield tid, None, "handoff_invalid"
+                    continue
+                try:
+                    held = store.decode_handoffs([tid], rows)[tid]
+                    store.project_handoffs(document, {kind: held[kind] for kind in store.ROW_BACKED_FIELDS})
+                except (TypeError, ValueError, RecursionError):
+                    document, fault = None, "handoff_unreadable"
+            yield tid, document, fault
+
+
 class Reprepare(Exception):
     """A mutator's answer when the write needs an input it may only prepare OUTSIDE the lock
     (a mailbox read, an event-chain snapshot, an artifact write): the transaction rolls back
@@ -448,14 +524,12 @@ def filtered_list_candidates(root: Any, statuses: Iterable[str], limit: Optional
     Old schemas/NULLs fall back per row, without GET writes. Maintenance's
     existing hot_facts job derives legacy NULLs under the body's write_seq CAS.
     """
-    from ouroboros.store_hot_facts import LIST_VERSION
-
     wanted = sorted(set(statuses))
     if not wanted:
         return
     with open_store(root, write=False) as txn:
         where, params = "1", ()
-        if int(txn.meta("schema_version") or 1) >= LIST_VERSION:
+        if int(txn.meta("schema_version") or 1) >= store_hot_facts.LIST_VERSION:
             bound = "" if limit is None else " LIMIT ?"
             params = (*wanted,) if limit is None else (*wanted, int(limit))
             selected = ("SELECT task_id FROM tasks WHERE list_stable=1 "
@@ -471,10 +545,9 @@ def filtered_list_candidates(root: Any, statuses: Iterable[str], limit: Optional
 def _ended_uncertain(txn: Txn, limit: str = "") -> List[str]:
     """Ended rows held uncertain with no retry pointer: an earlier rule left every ended child here for naming its
     drive, the present one only a row whose workspace capture is unfinished."""
-    from ouroboros.store_hot_facts import LIST_VERSION
     from ouroboros.task_status import FINAL_STATUSES
 
-    if int(txn.meta("schema_version") or 1) < LIST_VERSION:
+    if int(txn.meta("schema_version") or 1) < store_hot_facts.LIST_VERSION:
         return []
     ended = sorted(FINAL_STATUSES)
     return [row[0] for row in capture(
@@ -494,7 +567,6 @@ def list_order_due(root: Any, row: Dict[str, Any], _facts: Any, child: bool) -> 
 def settle_list_order(root: Any, should_stop: Callable[[], bool]) -> Dict[str, Any]:
     """Derive ``list_stable`` again for those rows, in the maintenance child. No body or ``write_seq`` changes, a
     racing body writer wins, and a settled row is not selected again: a stopped pass goes on where it stood."""
-    from ouroboros.store_hot_facts import own_document
     from ouroboros.task_status import stored_list_order_is_final
 
     with open_store(root, write=False) as txn:
@@ -506,7 +578,7 @@ def settle_list_order(root: Any, should_stop: Callable[[], bool]) -> Dict[str, A
         with open_store(root, write=False) as txn:
             page = [(txn.row(task_id, "write_seq"), task_id, txn.body_text(task_id)) for task_id in ids[start:start + _PAGE // 4]]
         settled = [(seq, task_id) for seq, task_id, body in page
-                   if (document := own_document(task_id, body)[0]) and stored_list_order_is_final(document)]
+                   if (document := store_hot_facts.own_document(task_id, body)[0]) and stored_list_order_is_final(document)]
         if settled:
             with open_store(root, write=True) as txn:
                 items += txn.conn.executemany("UPDATE tasks SET list_stable=1 WHERE write_seq=? AND task_id=? "
@@ -666,6 +738,7 @@ def documents_by_ids(root: Any, task_ids: Iterable[str]) -> Dict[str, Dict[str, 
 
 _NOTE_KEYS = ("task_id", "status", "working_notes")
 _QUESTION_KEYS = ("task_id", "status", "owner_quiz", "owner_wait")
+_EPISODE_KEYS = ("task_id", "status", "continued_by", "continuation_admission")
 
 
 def working_note_documents(root: Any, task_ids: Iterable[str]) -> Dict[str, Dict[str, Any]]:
@@ -711,13 +784,63 @@ def question_documents(root: Any, task_ids: Optional[Iterable[str]] = None) -> D
     return _field_documents(pages, _QUESTION_KEYS, required=ids if task_ids is None else ())
 
 
+def episode_documents(root: Any, task_ids: Iterable[str]) -> Dict[str, Dict[str, Any]]:
+    """Identity, status and Continue links, captured briefly and decoded after the snapshot closes."""
+    ids = sorted({str(task_id) for task_id in task_ids})
+    if not ids:
+        return {}
+    with open_store(root, write=False) as txn:
+        pages = _field_pages(txn, ids, _EPISODE_KEYS)
+    return _field_documents(pages, _EPISODE_KEYS)
+
+
+class UnindexedEpisode(NamedTuple):
+    view: Optional[str]
+    raw: Optional[str]
+
+    def document(self) -> Dict[str, Any]:
+        return _field_document(_EPISODE_KEYS, *self)
+
+
+def episode_stamps(root: Any, ids: Collection[str], *, txn: Optional[Txn] = None) -> Dict[str, tuple]:
+    """Without an index row, compare the captured episode fields themselves at close."""
+    found: Dict[str, tuple] = signatures(root, ids, txn=txn)
+    if len(found) < len(ids):
+        with open_store(root, write=False) if txn is None else nullcontext(txn) as reader:
+            sql = _field_select(_EPISODE_KEYS, include_unindexed=True)
+            rows = reader.conn.execute(sql, (json.dumps(sorted(set(ids) - found.keys())),)).fetchall()
+        found.update((tid, UnindexedEpisode(view, raw)) for tid, view, raw in rows)
+    return found
+
+
+def occupied_in(txn: Txn) -> bytes:
+    from ouroboros.store_import import OCCUPIED
+
+    record = txn.conn.execute(
+        "SELECT CAST(value AS BLOB) FROM meta WHERE key=?", (OCCUPIED,)).fetchone()
+    return b"{}" if record is None else record[0]
+
+
+def decode_occupied(raw: bytes) -> Optional[dict]:
+    try:
+        occupied = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return None
+    return occupied if isinstance(occupied, dict) else None
+
+
 def _field_pages(txn: Txn, ids: List[str], keys: Tuple[str, ...], *, include_unindexed: bool = False) -> List[Captured]:
+    select = _field_select(keys, include_unindexed=include_unindexed)
+    return [rows for _page, rows in _pages(txn, ids, select, ("task_id", "view", "raw"))]
+
+
+def _field_select(keys: Tuple[str, ...], *, include_unindexed: bool) -> str:
     """Capture named body fields together for decoding after the snapshot closes.
 
     Multi-path extraction preserves JSON types. TEXT outside strict JSON (including the
     NaN/Infinity ``machine_json`` writes) travels whole. Even a string that passes json_valid
-    can contain invalid UTF-8. Carry question fields in hex to isolate damage to one row,
-    keeping the compact text encoding of working-note pointers.
+    can contain invalid UTF-8. Carry question and episode fields in hex to isolate damage to one
+    row, keeping the compact text encoding of working-note pointers.
     """
     paths = ", ".join(f"'$.{key}'" for key in keys)
     extract = f"json_extract(b.body, {paths})"
@@ -726,6 +849,10 @@ def _field_pages(txn: Txn, ids: List[str], keys: Tuple[str, ...], *, include_uni
         # A quiz can precede the first status. Neither field, when written, may be JSON null.
         view = f"""CASE WHEN typeof(b.body) = 'text' AND json_type(b.body, '$.owner_quiz') IS NOT 'null'
                       AND json_type(b.body, '$.status') IS NOT 'null' THEN hex({extract}) END"""
+    elif keys == _EPISODE_KEYS:
+        # Multi-path extraction returns null for both an absent link and an explicit JSON null.
+        present = ", ".join(f"json_type(b.body, '$.{key}') IS NOT NULL" for key in keys)
+        view = f"hex(json_array({extract}, {present}))"
     if include_unindexed:
         # Seek both halves by the requested id. The body's own id still has to pass admission.
         identity, source = "ids.value", """FROM json_each(?) AS ids
@@ -735,11 +862,10 @@ def _field_pages(txn: Txn, ids: List[str], keys: Tuple[str, ...], *, include_uni
     else:
         identity, source = "t.task_id", """FROM tasks AS t LEFT JOIN task_bodies AS b ON b.task_id = t.task_id
             WHERE t.task_id IN (SELECT value FROM json_each(?))"""
-    select = f"""SELECT {identity} AS task_id, CASE WHEN json_valid(b.body) THEN
+    return f"""SELECT {identity} AS task_id, CASE WHEN json_valid(b.body) THEN
         CASE WHEN json_type(b.body) = 'object' THEN {view} END END AS view,
         CASE WHEN typeof(b.body) = 'text' AND NOT json_valid(b.body) THEN hex(b.body) END AS raw
         {source}"""
-    return [rows for _page, rows in _pages(txn, ids, select, ("task_id", "view", "raw"))]
 
 
 def _field_documents(pages: List[Captured], keys: Tuple[str, ...], *,
@@ -754,13 +880,19 @@ def _field_documents(pages: List[Captured], keys: Tuple[str, ...], *,
 def _field_document(keys: Tuple[str, ...], view: Optional[str], raw: Optional[str]) -> Dict[str, Any]:
     try:
         if view is not None:
-            if keys == _QUESTION_KEYS:
+            if keys in (_QUESTION_KEYS, _EPISODE_KEYS):
                 view = bytes.fromhex(view).decode("utf-8")
-            fields = dict(zip(keys, json.loads(view)))
+            values = json.loads(view)
+            if keys == _EPISODE_KEYS:
+                values, *present = values
+                return {key: value for key, value, seen in zip(keys, values, present) if seen}
+            fields = dict(zip(keys, values))
         else:
             document = json.loads(bytes.fromhex(raw).decode("utf-8")) if raw is not None else None
             if not isinstance(document, dict):
                 return {}
+            if keys == _EPISODE_KEYS:
+                return {key: document[key] for key in keys if key in document}
             if keys == _QUESTION_KEYS and any(document.get(k, False) is None for k in ("status", "owner_quiz")):
                 return {}
             fields = {key: document.get(key) for key in keys}
@@ -779,13 +911,11 @@ def origin_documents(root: Any, origin: str) -> Tuple[Dict[str, Dict[str, Any]],
     ``faults`` names each selected row whose body is missing or not its own task's object (``own_document``):
     unknown, never absent. The key is discovery: the caller validates the complete origin of every document it
     uses. Once every row derives its origin, unrelated rows cost nothing here."""
-    from ouroboros.store_hot_facts import ORIGIN_VERSION, own_document
-
     client_message_id = str(origin).partition(":")[2]
     needles = sorted({json.dumps(client_message_id, ensure_ascii=escaped) for escaped in (False, True)})
     holds = " OR ".join("instr(b.body, ?) > 0" for _needle in needles)
     with open_store(root, write=False) as txn:
-        if int(txn.meta("schema_version") or 1) >= ORIGIN_VERSION:
+        if int(txn.meta("schema_version") or 1) >= store_hot_facts.ORIGIN_VERSION:
             select, params = ("SELECT task_id FROM tasks INDEXED BY tasks_origin WHERE origin=? AND origin<>'' UNION "
                               "SELECT t.task_id FROM tasks AS t INDEXED BY tasks_underived_origin JOIN task_bodies AS b "
                               f"ON b.task_id=t.task_id WHERE t.origin IS NULL AND ({holds})"), (str(origin), *needles)
@@ -796,7 +926,7 @@ def origin_documents(root: Any, origin: str) -> Tuple[Dict[str, Dict[str, Any]],
     documents: Dict[str, Dict[str, Any]] = {}
     faults: Dict[str, str] = {}
     for record in _with_bodies([{"task_id": task_id} for task_id in ids], pages):  # each selected id, body or None
-        document, fault = own_document(record["task_id"], record["body"])
+        document, fault = store_hot_facts.own_document(record["task_id"], record["body"])
         if fault:
             faults[record["task_id"]] = fault
         else:
@@ -1009,7 +1139,6 @@ def stable_finals(root: Any, task_ids: Iterable[str]) -> Dict[str, Optional[bool
     row its writer committed with the body, not a fresh read of that body. ``None`` while the row is underived; ``{}``
     below the schema that holds the column. An id the store does not hold with a body, or not a valid id as given,
     is absent."""
-    from ouroboros.store_hot_facts import LIST_VERSION
     from ouroboros.task_results import validate_task_id
 
     def exact(task_id: Any) -> bool:  # only an id its own reader would take as given: a padded one is not this row
@@ -1022,7 +1151,7 @@ def stable_finals(root: Any, task_ids: Iterable[str]) -> Dict[str, Optional[bool
     if not ids:
         return {}
     with open_store(root, write=False) as txn:
-        if int(txn.meta("schema_version") or 1) < LIST_VERSION:
+        if int(txn.meta("schema_version") or 1) < store_hot_facts.LIST_VERSION:
             return {}
         captured = capture(txn.conn, "SELECT t.task_id, t.list_stable FROM tasks AS t JOIN task_bodies AS b "
                            "ON b.task_id=t.task_id WHERE t.task_id IN (SELECT value FROM json_each(?))",
@@ -1053,6 +1182,41 @@ def task_ids(root: Any) -> List[str]:
     with open_store(root, write=False) as txn:
         captured = capture(txn.conn, "SELECT task_id FROM tasks", (), ("task_id",))
     return sorted(row[0] for row in captured.tuples())
+
+
+# Python's strip alphabet ends at U+3000. Only these code points travel through json_each.
+_PLAN_SPACES = json.dumps([code for code in range(0x3001) if chr(code).isspace()])
+# Walk existing whitespace prefixes on either side of the literal tree id (the step with no upper bound).
+# Under BINARY, [prefix + c, prefix + successor(c)) tests one branch with one seek, even across NUL.
+# Drive both equality lookups from these spellings after ANALYZE too, skipping entire non-space suffixes.
+_PLAN_CANDIDATES = """
+WITH RECURSIVE step(lo, hi) AS (
+    SELECT ?1, NULL UNION ALL SELECT char(value), char(value + 1) FROM json_each(?2)
+), spelling(prefix, matched) AS (
+    VALUES ('', ?1 = '')
+    UNION ALL
+    SELECT prefix || lo, matched OR hi IS NULL FROM spelling CROSS JOIN step
+    WHERE CASE WHEN hi IS NULL THEN NOT matched ELSE
+        EXISTS (SELECT 1 FROM tasks INDEXED BY tasks_root
+                WHERE root_task_id >= prefix || lo AND root_task_id < prefix || hi)
+        OR EXISTS (SELECT 1 FROM tasks WHERE task_id >= prefix || lo AND task_id < prefix || hi)
+    END
+)
+SELECT task_id FROM spelling CROSS JOIN tasks INDEXED BY tasks_root WHERE matched AND root_task_id = prefix
+UNION
+SELECT task_id FROM spelling CROSS JOIN tasks WHERE matched AND task_id = prefix
+"""
+
+
+def plan_candidates(txn: Txn, tree_id: str) -> Captured:
+    """Capture raw keys for the binding lookup. Only a document can confirm the plan root.
+
+    A plan uses the stripped top-level root or the stripped task id. A legacy NULL root leaves only
+    the latter. Today's lineage_root can index a nested metadata root instead, so probe both columns.
+    """
+    if not tree_id.strip():
+        return Captured("[]", ("task_id",))
+    return capture(txn.conn, _PLAN_CANDIDATES, (tree_id.strip(), _PLAN_SPACES), ("task_id",))
 
 
 class TreeCensus(NamedTuple):
@@ -1115,17 +1279,15 @@ def underived_tree_unchanged(txn: Txn, known: UnderivedTreeRows) -> bool:
 def _validated(tree_id: str, selected: Dict[str, dict], captured: list) -> Tuple[dict, dict, dict]:
     """``(members, rows, faults)`` once each CAPTURED body is validated as its own row's object:
     ``rows`` hold the root each captured row may be read with (``None``: unknown)."""
-    from ouroboros.store_hot_facts import lineage_root, own_document
-
     members, rows, faults = dict(selected), {}, {}
     for record in captured:
         tid, row = record["task_id"], {name: record[name] for name in _TREE_ROW}
-        document, fault = own_document(tid, record["body"])
+        document, fault = store_hot_facts.own_document(tid, record["body"])
         if fault:
             faults[tid], row["root_task_id"] = fault, None
             members.pop(tid, None)  # a flagged row's typed root may be another task's
         elif row["root_task_id"] is None:
-            row["root_task_id"] = lineage_root(document)
+            row["root_task_id"] = store_hot_facts.lineage_root(document)
             if row["root_task_id"] == tree_id:
                 members[tid] = row
         rows[tid] = row
@@ -1188,11 +1350,10 @@ def tree_facts(root: Any, tree_id: str, *, descendants: bool = False,
     ``underived`` selection and rechecks that witness before moving. Damaged rows tied to
     neither the indexed tree nor its links do not hold an unrelated drive.
     """
-    from ouroboros.store_hot_facts import VERSION
-
     tree_id = str(tree_id)
     with open_store(root, write=False) as txn:
-        flagged = int(txn.meta("schema_version") or VERSION) >= VERSION  # control_valid exists
+        version = store_hot_facts.VERSION  # first schema with control_valid
+        flagged = int(txn.meta("schema_version") or version) >= version
         conditions, params = ([] if underived is not None else ["t.root_task_id IS NULL"]), ()
         if flagged:
             conditions.append("(t.root_task_id=? AND t.control_valid=0)")

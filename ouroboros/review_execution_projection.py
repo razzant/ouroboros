@@ -1,10 +1,7 @@
 """Says how each reviewer really worked, `api`, `harness` or `native`, and which model answered.
 
-Tiny public read-side projections from review actor records.
-
-This leaf owns the cross-surface presentation wire: execution receipts and the
-bounded finding rows. It deliberately imports no review engine: callers pass
-returned actor facts, and only actual receipt/finding content is projected.
+Derive execution facts for Settings and the review ledger from actor receipts.
+The same facts and bounded findings serve readers without deciding a verdict.
 """
 
 from __future__ import annotations
@@ -104,6 +101,49 @@ def api_reply_model(usage: Dict[str, Any]) -> str:
         route = facts.get("route") if isinstance(facts, dict) else None
         named = route.get("model") if isinstance(route, dict) else None
     return named.strip() if isinstance(named, str) and named.strip().lower() != "unknown" else ""
+
+
+def session_processing_fields(route: Any, choice: Any, usage: Any = None) -> dict:
+    """Only the requested tier leaves the session choice. A captured {} means the row had no tier of its own.
+
+    A rejoined slot comes from the synthetic prompt, which retains the paid identity alone.
+    Its own START receipt can still name the original request, including an omitted option.
+    """
+    from ouroboros.model_slots import CALL_TIERS
+
+    if getattr(route, "value", route) != "agent_session":
+        return {}
+    usage = usage if isinstance(usage, dict) else {}
+    delivery = usage.get("review_source_delivery")
+    processing = delivery.get("processing") if isinstance(delivery, dict) else None
+    # A closed start may retain only the request, independently of delivery.
+    tier = processing.get("requested") if isinstance(processing, dict) else usage.get("processing_preference")
+    if tier in ("", *CALL_TIERS):
+        return {"processing_preference": tier}
+    if isinstance(choice, dict) and (tier := choice.get("processing_preference", "")) in ("", *CALL_TIERS):
+        return {"processing_preference": tier}
+    return {}
+
+
+def requested_slot_tier(slot: Any, usage: Any = None) -> str:
+    """API seats and slots predating the capture keep their saved preference."""
+    fields = session_processing_fields(getattr(slot, "route", ""), getattr(slot, "row_processing", None), usage)
+    return fields.get("processing_preference", str(getattr(slot, "processing_preference", "") or ""))
+
+
+def plan_session_processing(plan: dict, index: int, route: Any) -> dict:
+    """One aligned row of the panel, with absent tails left in their historical shape."""
+    choices = plan.get("row_processing") or ()
+    return session_processing_fields(route, choices[index] if index < len(choices) else None)
+
+
+def unsent_review_usage(usage: dict) -> dict:
+    """Withdraw provisional send facts after a proven non-start. Keep independent receipts such as paging."""
+    delivery = usage.get("review_source_delivery")
+    if not isinstance(delivery, dict):
+        return usage
+    kept = {key: value for key, value in delivery.items() if key not in ("service_gap", "processing")}
+    return {**usage, **session_processing_fields("agent_session", None, usage), "review_source_delivery": kept}
 
 
 def ledger_seat_model(seat: Dict[str, Any]) -> str:

@@ -10,12 +10,17 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import agent_task_pipeline as pipeline, post_task_checkpoint as phase
+from ouroboros import obligations, projects_registry as projects, task_store, terminal_projection
 from ouroboros import usage_accounting as money
 from ouroboros.artifacts import read_actor_source_bytes
 from ouroboros.task_results import load_task_result, write_task_result
+from supervisor import terminal_delivery
 from tests._budget_pause_exact_helpers import _install_queue
+from tests._dialogue import chat_rows
+from tests._post_task_synthesis import _charge, _move, _rows, _stubbed_stages, room as _room
 from tests.test_delegate_body_collection import _until
 
+room = _room
 
 
 @pytest.fixture
@@ -224,6 +229,127 @@ def test_real_agent_start_record_allows_the_original_unstamped_task_to_finish(wo
     assert not phase.post_task_synthesis_in_flight(work.root, task["id"])
 
 
+@pytest.fixture
+def recovery(room, monkeypatch):
+    room.q, _, _ = _install_queue(room.root, monkeypatch)
+    room.calls = []
+    _stubbed_stages(monkeypatch, room.calls)
+    # Keep the real claim and checkpoint writes, finishing them before the next pass.
+    dispatch = pipeline._run_post_task_processing_async
+    monkeypatch.setattr(pipeline, "_run_post_task_processing_async",
+                        lambda *a, **kw: dispatch(*a, **{**kw, "blocking": True}))
+    return room
+
+
+def test_stop_can_finish_over_a_legacy_naming_refresh_without_synthesis(recovery):
+    root, tid, events = recovery.root, "stop-harvest", []
+    write_task_result(root, tid, "running", task_attempt=0,
+                      root_phase_checkpoint={"post_task_synthesis": "refresh"})
+    task = {"id": tid, "type": "task", "_is_direct_chat": True, "chat_id": 1,
+            "_execution_owner": {"task_id": tid, "task_attempt": 0}}
+    reason = pipeline.REASON_OWNER_REQUESTED_FINALIZATION
+    usage = {"reason_code": reason, "execution_status": "infra_failed", "terminal_origin": "host_notice"}
+    env = SimpleNamespace(drive_root=root, repo_dir=root, drive_path=root.joinpath)
+    pipeline.emit_task_results(env, None, None, events, task, "Stopped", usage, {"tool_calls": []},
+                               0.0, root / "logs", ctx=SimpleNamespace(_skip_post_task_synthesis=True))
+    row = load_task_result(root, tid, strict=True)
+    assert (row["status"], row["task_attempt"], row["reason_code"]) == ("failed", 0, reason)
+    assert row["result"] == "Stopped"
+    assert [e["status"] for e in events if e["type"] == "task_done"] == ["failed"]
+    did = terminal_delivery.delivery_id_for(tid, "Stopped")
+    assert terminal_delivery.terminal_answer_receipts(root, tid)["owed_delivery_ids"] == [did]
+    assert not row.get("root_phase_checkpoint") and tid not in obligations.members(root, "project_letters")
+    assert recover(recovery) == 0
+    assert recovery.calls == ["facts"]
+
+
+def _legacy_ending(root, tid, status="completed"):
+    task = {"id": tid, "type": "task", "_attempt": 1, "project_id": "plot", "chat_id": 1}
+    usage = {"rounds": 1, "terminal_origin": "model_final"}
+    if status == "failed":
+        usage.update(execution_status="infra_failed", reason_code="task_exception")
+    row = pipeline._store_task_result(SimpleNamespace(drive_root=root, repo_dir=root), task,
+                                      "Harvest report.", usage, {"tool_calls": [], "reasoning_notes": []})
+    assert row["status"] == status and row["root_phase_checkpoint"]["project_result"] is None
+    assert tid in obligations.members(root, "project_letters")
+    # Reproduce the checkpoint left on disk by the old writer, keeping the accepted ending and its debt.
+    return write_task_result(root, tid, status, root_phase_checkpoint={
+        **row["root_phase_checkpoint"], "post_task_synthesis": "refresh"})
+
+
+def test_unknown_owner_cannot_start_legacy_synthesis(recovery):
+    root, tid = recovery.root, "unconfirmed"
+    _legacy_ending(root, tid)
+    pipeline.recover_pending_root_post_task_synthesis(root, startup=False, owner_liveness=lambda _: None)
+    assert not recovery.calls
+    checkpoint = load_task_result(root, tid, strict=True)["root_phase_checkpoint"]
+    assert checkpoint["post_task_synthesis"] == "refresh"
+
+
+@pytest.mark.parametrize("status,paid,startup", [
+    ("completed", False, False), ("failed", False, True), ("completed", True, False),
+])
+def test_recovery_records_the_moved_result_once_and_waits_for_the_answer(recovery, status, paid, startup):
+    root, tid = recovery.root, "harvest"
+    _charge(root, tid, synthesis=paid)
+    old = _legacy_ending(root, tid, status)
+    _move(root, tid)
+    did = terminal_delivery.delivery_id_for(tid, old["result"])
+    event = {"task_id": tid, "chat_id": recovery.chat, "resolved_chat_id": recovery.chat,
+             "task_attempt": 1, "text": old["result"], "delivery_id": did, "terminal_origin": "model_final"}
+    assert terminal_delivery.register_pending_delivery(root, event)
+    recovered = pipeline.recover_pending_root_post_task_synthesis(root) if startup else recover(recovery)
+    checkpoint = load_task_result(root, tid, strict=True)["root_phase_checkpoint"]
+    # An empty synthesis ledger does not exclude prior unmetered work.
+    assert checkpoint["post_task_synthesis"] == "degraded" and checkpoint.get("post_task_stop_reason")
+    assert recovered == 1 and not recovery.calls
+    assert not recovery.sent and tid in obligations.members(root, "terminal_projection")
+    assert terminal_delivery.terminal_answer_receipts(root, tid)["owed_delivery_ids"] == [did]
+    assert terminal_delivery.register_delivery(root, did, emitted=event, strict=True)
+    for _ in range(2):
+        terminal_projection.reconcile_terminal_projections(root)
+        assert recover(recovery) == 0
+
+    row = load_task_result(root, tid, strict=True)
+    assert (row["status"], row["result"], row["terminal_time"]) == (status, old["result"], old["terminal_time"])
+    assert row["root_phase_checkpoint"]["post_task_synthesis"] == checkpoint["post_task_synthesis"]
+    assert not recovery.calls
+    assert len(money.read_usage_records(root)) == 1
+    assert terminal_delivery.terminal_answer_receipts(root, tid)["state"] == "delivered"
+    marker = row["canonical_terminal_projection"]
+    assert marker["main_disposition"] == "delivered" and marker["chat_id"] == recovery.chat
+    assert [e["terminal_projection_token"] for e in recovery.sent] == [marker["token"]]
+    assert [c["chat_id"] for c in chat_rows(root) if c.get("type") == "task_summary"] == [recovery.chat]
+    assert [r["task_id"] for r in _rows()] == [tid] and not _rows("plot")
+    assert projects.get_project(root, "garden")["last_task_result_id"] == tid
+    for debt in ("project_letters", "synthesis", "terminal_projection"):
+        assert tid not in obligations.members(root, debt)
+
+
+@pytest.mark.parametrize("case", ["unknown_phase", "missing_mark", "missing_origin", "missing_debt", "wrong_attempt"])
+def test_recovery_requires_the_literal_phase_and_matching_placement_authority(recovery, case):
+    root, tid = recovery.root, "crop"
+    phase = _legacy_ending(root, tid)["root_phase_checkpoint"]
+    if case == "unknown_phase":
+        phase["post_task_synthesis"] = "refreshing"
+    elif case == "missing_mark":
+        del phase["project_result"]
+    elif case == "missing_origin":
+        task_store.patch_document(root, tid, lambda row: {
+            k: v for k, v in row.items() if k != "canonical_terminal_projection_origin"})
+    elif case == "missing_debt":
+        obligations.remove(root, "project_letters", tid)
+    else:
+        debt = obligations.members(root, "project_letters")[tid]
+        obligations.add(root, "project_letters", tid, {**debt, "attempt": {**debt["attempt"], "task_attempt": 2}})
+    write_task_result(root, tid, "completed", root_phase_checkpoint=phase)
+    before = obligations.members(root, "project_letters")
+    assert recover(recovery) == 0
+    assert load_task_result(root, tid, strict=True)["root_phase_checkpoint"] == phase
+    assert obligations.members(root, "project_letters") == before
+    assert not recovery.calls and not recovery.sent and not _rows("plot")
+
+
 @pytest.mark.parametrize(("state", "source", "category"), [
     ("dispatched", "memory_fallback", "consolidation"),
     ("settled", "post_task_synthesis", "post_task"),
@@ -252,6 +378,71 @@ def test_a_positively_unrun_release_does_not_remove_synthesis_recovery(work):
     assert recover(work) == 1
     _until(lambda: checkpoint(work)["post_task_synthesis"] == "completed")
     assert work.calls == ["fallback", "promotion"]
+
+
+@pytest.mark.parametrize("case", ["busy", "reserved", "other_attempt", "paid", "unknown", "wrap_up", "hardened", "retry"])
+def test_stop_settlement_matches_the_physical_phase_and_keeps_an_unconfirmed_stop(work, monkeypatch, case):
+    from ouroboros import cancel_intents as stops
+    from tests._cancel_intents_shared import _write_root_retry_pair
+
+    root, tid = work.root, work.task["id"]
+    target = tid
+    if case == "retry":
+        target = "first"
+        _write_root_retry_pair(root, target, tid, new_status="failed")
+    policy = stops.STOP_POLICY_FINALIZE if case in ("wrap_up", "hardened") else stops.STOP_POLICY_IMMEDIATE
+    stops.request_cancel(root, target, source="http_cascade", scope="cascade", allow_settled_target=True,
+                         requested_stop_policy=policy)
+    if case == "hardened":
+        stops.request_cancel(root, tid, source="http_single", requested_stop_policy=stops.STOP_POLICY_IMMEDIATE)
+    if case == "paid":
+        _charge(root, tid, synthesis=True)
+    if case == "unknown":
+        def unavailable(*_):
+            raise OSError("Unreadable usage ledger")
+        monkeypatch.setattr(phase, "post_task_dispatch_evidence", unavailable)
+
+    def retire():
+        return stops.settle_intent(root, target, outcome=stops.SETTLED_CANCELLED, allow_cascade_scope=True)
+
+    if case == "reserved":
+        key = phase.reserve_post_task_synthesis(root, tid)
+        try:
+            with pytest.raises(RuntimeError, match="still owns"):
+                retire()
+            assert stops.active_intent(root, target, strict=True)
+            assert checkpoint(work)["post_task_synthesis"] == "pending_once"
+        finally:
+            phase.release_post_task_synthesis(key)
+    if case in ("busy", "other_attempt"):
+        patch = task_store.patch_document
+
+        def race(drive, key, update, **kwargs):
+            assert phase.post_task_synthesis_in_flight(root, tid)
+            assert stops.active_intent(root, target, strict=True)
+            if case == "busy":
+                raise contention()
+            patch(drive, key, lambda row: {**row, "task_attempt": 2})
+            return patch(drive, key, update, **kwargs)
+
+        with monkeypatch.context() as fault:
+            fault.setattr(task_store, "patch_document", race)
+            with pytest.raises(type(contention()) if case == "busy" else phase.PostTaskCheckpointChanged):
+                retire()
+        assert checkpoint(work)["post_task_synthesis"] == "pending_once"
+        assert stops.active_intent(root, target, strict=True)
+        assert not phase.post_task_synthesis_in_flight(root, tid)
+        if case == "other_attempt":
+            return
+    assert retire() and not stops.active_intent(root, target, strict=True)
+    if case == "wrap_up":
+        assert checkpoint(work)["post_task_synthesis"] == "pending_once"
+    else:
+        assert checkpoint(work)["post_task_synthesis"] == "degraded"
+        assert checkpoint(work)["post_task_stop_reason"] == (
+            "owner_ended_indeterminate_post_task" if case in ("paid", "unknown")
+            else "owner_stopped:skipped=memory_fallback_draft,promotion")
+        assert recover(work) == 0 and not work.calls
 
 
 def test_unreadable_legacy_dispatch_history_keeps_debt_without_a_paid_retry(work, monkeypatch):

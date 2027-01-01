@@ -138,8 +138,6 @@ EVENT_DISPOSITIONS: Dict[str, EventDisposition] = {
         "supervisor.events_runtime_controls", "ouroboros/loop_round_limits.py"),
     "owner_wait": _handled("supervisor.worker_owner_wait", "ouroboros/owner_wait.py", idle_input=True),
     "worker_quiescent": _handled("supervisor.worker_pool_lifecycle", "supervisor/worker_process.py"),
-    "project_digest": _handled(
-        "supervisor.events_project_routing", "ouroboros/agent_task_pipeline.py"),
     "promote_chat_to_task": _handled(
         "supervisor.events_project_routing", "ouroboros/tools/control_routing.py", progress_barrier=TREE_BARRIER),
     "rollback_request": _handled("supervisor.events_runtime_controls", "ouroboros/tools/git_rollback.py"),
@@ -173,9 +171,8 @@ EVENT_DISPOSITIONS: Dict[str, EventDisposition] = {
         "supervisor.events_chat_delivery", "ouroboros/tools/core_artifacts.py", progress_barrier=TREE_BARRIER),
     "send_quiz_state": _handled(
         "supervisor.events_chat_delivery", "ouroboros/tools/core_artifacts.py",
-        "ouroboros/gateway/task_decision.py", progress_barrier=TREE_BARRIER,
-        note="persists an explicit closure reason and discharges its delivery; "
-             "the live quiz_state frame is a separate transport discriminator"),
+        "ouroboros/gateway/task_decision.py", "ouroboros/owner_wait_store.py", progress_barrier=TREE_BARRIER,
+        note="delivers an explicit closure or refreshes open cards after a saved return"),
     "send_video": _handled(
         "supervisor.events_chat_delivery", "ouroboros/tools/core_artifacts.py", progress_barrier=TREE_BARRIER),
     "mcp_configuration_changed": _handled(

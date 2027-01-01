@@ -236,6 +236,47 @@ def _checking_capture(drive, start: dict, run, *, request: dict, subject: dict, 
     )
 
 
+def _processing_evidence(receipt: dict, start: dict, usage: dict) -> None:
+    """Separate the captured request, the bound POST and the engine's final attempt.
+
+    A missing START or a predecessor's body proves no option for this run. Only
+    scalar tiers enter the packet. The payment evidence stays in custody.
+    """
+    from ouroboros.model_slots import CALL_TIERS
+
+    run_id = usage.get("delegated_run_id")
+    if not run_id or not start:
+        return
+    if start.get("run_id") == run_id:
+        body = _object(start.get("request"))
+        asked = _object(start.get("processing")).get("requested")
+        if asked in ("", *CALL_TIERS):
+            receipt["requested"] = {"processing_preference": asked}
+            if "processingPreference" not in body:
+                receipt["dispatched"]["processing_preference"] = None
+        if (sent := body.get("processingPreference")) in CALL_TIERS:
+            receipt["dispatched"]["processing_preference"] = sent
+
+    # A legacy chain keeps each run's attempts in its own usage event.
+    events = usage.get("session_usage_events")
+    final = _object(events[-1]) if isinstance(events, list) and events else usage
+    engine = _object(final.get("claudexor"))
+    attempt = _object(usage.get("observed_attempt"))
+    attempt_id = attempt.get("attempt_id")
+    attempts = final.get("attempt_execution")
+    if (not isinstance(attempt_id, str) or not attempt_id.strip() or not isinstance(attempts, list)
+            or final.get("provider") != "claudexor" or engine.get("delegated_route") != attempt.get("harness_id")
+            or final.get("delegated_run_id") != run_id or engine.get("run_id") != run_id
+            or engine.get("observed_attempt") != attempt or final.get("observed_attempt") != attempt):
+        return
+    matching = [row for row in attempts if isinstance(row, dict) and row.get("attemptId") == attempt_id]
+    if len(matching) != 1:
+        return
+    mode = _object(matching[0].get("processing")).get("observed")
+    if mode in (*CALL_TIERS, "mixed"):
+        receipt["observed"]["processing_preference"] = mode
+
+
 def _window_witness(model: str, attempt: dict, harness: str, usage: dict, start: dict) -> bool:
     """The same run's final attempt asked for the literal requested window, not proof of its size."""
     from ouroboros.subscription_install_presets import HARNESS_CLAUDE
@@ -326,6 +367,7 @@ def bind_session_execution(drive, runs: dict | None, *, actor: dict, request: di
     start, gap = ({}, "")
     if "access" in row or _WINDOW_REQUEST.search(str(route.get("target_id") or "")):
         start, gap = _bound_start(drive, runs or {}, run, expected=expected, request=request, row=row, subject=subject)
+    _processing_evidence(receipt, start, usage)
     if runs is None:
         mismatches.append(f"session_custody_replay_unreadable:{name}")
     elif run is None:

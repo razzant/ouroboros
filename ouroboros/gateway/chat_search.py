@@ -374,7 +374,7 @@ def search_room(data_dir: pathlib.Path, thread_id: int, raw_query: Any, cursor: 
     try:  # the strict rule decides every row read here; one it cannot place raises ValueError (``RoomResolver``)
         rows, before, gaps = reader.older(top, _SCAN_ROWS, counts, _SCAN_ROWS, byte_ceiling=_SCAN_BYTES)
         importing = not chrono and 0 < reader.floor == before
-        shown = [key for column, key in lens["chat"].keys if column == "appearance"]
+        shown = [key for column, key in reader.lens.keys if column == "appearance"]
         if shown and not chrono and before < top:
             gaps = set(gaps) | read_gaps(data_dir, thread_id, shown, before, top)
         has_more, beginning = before > 0 and not importing, before == 0 and not importing

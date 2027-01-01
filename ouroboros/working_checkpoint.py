@@ -44,6 +44,7 @@ import logging
 import pathlib
 import sys
 import time
+import uuid
 from typing import Any, Dict, List, Optional
 
 from ouroboros import working_checkpoint_encoding
@@ -91,6 +92,7 @@ def _signature(limit_ctx: Any) -> tuple:
     usage = getattr(limit_ctx, "accumulated_usage", None)
     recovery = json.dumps([usage.get(key) for key in RECORD_KEYS], sort_keys=True, default=repr) if isinstance(usage, dict) else ""
     return (int(getattr(ctx, "task_attempt", 1) or 1), int(limit_ctx.round_idx), id(messages), len(messages), tail,
+            getattr(ctx, "_received_owner_grant", None),  # receipt alone can advance a post-batch save
             len(limit_ctx.owner_msg_seen or ()), getattr(getattr(ctx, "_delivery_candidate", None), "revision", None), recovery)
 
 
@@ -167,6 +169,11 @@ def _write(ctx: Any, limit_ctx: Any, boundary: str, *, model_call: Any = None,
     state["working"] = {"boundary": boundary, "seq": seq, "saved_at": utc_now_iso(),
                         "budget_tail": getattr(limit_ctx, "budget_tail", "tool"),
                         "pending_tool_call_ids": pending_tool_call_ids(state["messages"])}
+    if boundary == "post_batch" and (batch := getattr(ctx, "_waiting_questions", None)):
+        # The first park write may never land. The completed batch already knows its cards.
+        state["working"].update(question_wait_id=uuid.uuid4().hex, quiz_ids=list(batch))
+        if prior := getattr(ctx, "_last_returned_wait_id", None):
+            state["working"]["previous_wait_id"] = prior
     degraded: List[str] = []
 
     def opaque(value: Any) -> Dict[str, str]:
@@ -192,6 +199,7 @@ def _write(ctx: Any, limit_ctx: Any, boundary: str, *, model_call: Any = None,
         write_bytes_atomic(path, data)
     written = time.perf_counter()
     ctx._working_checkpoint_seq, ctx._working_checkpoint_signature = seq, signature
+    ctx._working_question_wait_id = state["working"].get("question_wait_id")
     ctx._working_checkpoint_trial = getattr(model_call, "fallback_is_primary", None) is not None  # a trial's claim
     stats = usage.setdefault("working_checkpoint", {"saves": 0, "max_bytes": 0, "encode_ms": 0.0, "write_ms": 0.0,
                                                     "parts_written": 0})
@@ -479,6 +487,33 @@ def final_answer_registered(root: Any, task_id: str, *, strict: bool = False) ->
 REASON_FINALIZATION_INCOMPLETE = "finalization_incomplete"
 
 
+class RegisteredAnswerPending(RuntimeError):
+    """The reaper must reconcile an already registered answer, even on the last attempt."""
+
+
+def registered_result_after_error(root: Any, task: dict) -> dict:
+    """A lost acknowledgement permits a read, never a second execution or a guessed task_done."""
+    from ouroboros.task_carrier import INLINE_EXECUTORS, carrier_executor
+    from ouroboros.task_results import load_task_result, task_result_ended
+    from ouroboros.terminal_time import held_result, source_task_attempt, superseded_attempt
+
+    tid, attempt = task["id"], source_task_attempt(task)
+    try:
+        row = load_task_result(root, tid, strict=True) or {}
+        if task_result_ended(row) or held_result(row) or superseded_attempt(row, attempt):
+            return row  # retained_end_events owns the winning end, park or displacement
+        # A worker unwinds to the reaper. An inline turn has no reaper: after a confirmed
+        # open row, settle its registered answer here under the same transaction checks.
+        if carrier_executor(task) in INLINE_EXECUTORS and attempt is not None:
+            adopted = adopt_registered_answer(root, task, tid, attempt=attempt, cause="result_store",
+                                              registry_root=task.get("budget_drive_root") or root)
+            if adopted:
+                return adopted
+    except Exception as exc:
+        raise RegisteredAnswerPending(f"Could not verify the ending of {tid}") from exc
+    raise RegisteredAnswerPending(f"The registered answer of {tid} still needs its ending")
+
+
 def delivered_answer_cause(record: Dict[str, Any], reason: str = REASON_FINALIZATION_INCOMPLETE) -> str:
     """Display an adopted final's proven delivery, preserving the legacy display only for already stored records."""
     recovery = record.get("finalization_recovery")
@@ -490,15 +525,15 @@ def delivered_answer_cause(record: Dict[str, Any], reason: str = REASON_FINALIZA
 
 def adopt_registered_answer(root: Any, task: Dict[str, Any], task_id: str, *, attempt: int, cause: str,
                             registry_root: Any = None, registry: Any = None) -> Optional[Dict[str, Any]]:
-    """Finalize a dead attempt whose answer the host already holds, instead of running its prompt again.
+    """Finalize an interrupted attempt whose answer the host already holds, instead of running its prompt again.
 
     Reap and dead-worker recovery check this before retry, cancellation custody before a direct boot fence.
     Answer-first (owner 1A(1)) can leave owed, exhausted, delivered or unreadable outbox evidence before the store.
     Keep its text and the cause of the interrupted finalization (``failed``, ``infra_failed``,
     ``finalization_incomplete``); owed delivery still replays, exhaustion names the given-up send.
     Returns the stored ending (possibly already settled by the monotonic writer), or None only for no registered
-    answer. A failed store write propagates; once stored, binding its delivery is settlement's to retry, never a
-    reason for a caller to write another ending. A registered answer cannot authorize a new model run.
+    answer. An unresolved handoff or failed store write propagates. Settlement can retry binding the delivery
+    without writing another ending. A registered answer cannot authorize a new model run.
     ``registry``: the caller's own read of the outbox, which then is the only one the ending rests on.
     """
     answer = registered_answer(registry_root if registry_root is not None else root, task_id, attempt=attempt,
@@ -511,7 +546,8 @@ def adopt_registered_answer(root: Any, task: Dict[str, Any], task_id: str, *, at
     from ouroboros.terminal_projection import bind_recovered_answer_delivery
 
     # Only causes whose phrase claims no retry name themselves; the rest stay typed.
-    ended = _CAUSES[cause] if cause in {"worker_crash", "app_stop"} else f"its attempt was stopped ({cause or 'unknown cause'})"
+    ended = (_CAUSES[cause] if cause in {"worker_crash", "app_stop", "result_store"}
+             else f"its attempt was stopped ({cause or 'unknown cause'})")
     copy = f"; its copy is kept at {answer['preserved_path']}" if answer.get("preserved_path") else ""
     held = {"owed": ("was authored and is owed to the chat (the outbox delivers it)" if answer["text"]
                      else "has an owed outbox entry, but its words could not be confirmed at recovery"),
@@ -552,10 +588,30 @@ def adopt_registered_answer(root: Any, task: Dict[str, Any], task_id: str, *, at
         fields["terminal_origin"] = origin
     from ouroboros.dialogue_provenance import is_presence_task
     from ouroboros.task_carrier import admitted_opening
+    from ouroboros.terminal_time import (
+        dispatched_attempt, displaced_handoff, ending_attempt, held_result, named_attempt,
+        source_task_attempt, superseded_attempt, task_result_ended,
+    )
 
     delivery, presence = answer.get("presence_delivery"), is_presence_task(task or {})
 
-    def keep_delivery(existing: Dict[str, Any], projected: Dict[str, Any]) -> Dict[str, Any]:
+    def keep_delivery(existing: Dict[str, Any], projected: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        # Even a failed winner is final: the generic writer allows same-status enrichment.
+        if (task_result_ended(existing) or type(attempt) is not int or attempt < 0
+                or (task.get("id") or task.get("task_id") or task_id) != task_id
+                or held_result(existing) or superseded_attempt(existing, attempt)):
+            return None
+        # The outbox identifies the answer, not the dispatch. Only a captured handoff can
+        # replace an older start. Unnumbered legacy recoveries keep their original witness.
+        issued = dispatched_attempt(task, root)
+        if issued is not None:
+            claim = ending_attempt(task, existing, root)
+            if issued != attempt or claim is None:
+                return None
+            projected.update(claim)
+        elif (source_task_attempt(existing, recovered=True) not in (None, attempt)
+              or named_attempt(existing) not in (None, attempt)):
+            return None
         # My human's direct turn adopted before its worker placed it keeps its opening ref (``admitted_opening``).
         projected = admitted_opening(task or {}, existing, projected)
         # A RUNNING row may still carry an older terminal's origin. Unconfirmed
@@ -573,9 +629,15 @@ def adopt_registered_answer(root: Any, task: Dict[str, Any], task_id: str, *, at
             return projected
         return {**projected, "metadata": metadata}
 
+    def still_owned(txn, current, document):
+        return None if displaced_handoff(task, current, txn.root, txn=txn) else document
+
     log.warning("Task %s attempt %s: finalizing from its registered answer (%s) instead of a retry (%s)",
                 task_id, attempt, answer["basis"], cause)
-    stored = write_task_result(pathlib.Path(root), task_id, STATUS_FAILED, _field_projector=keep_delivery, **fields)
+    stored = write_task_result(pathlib.Path(root), task_id, STATUS_FAILED,
+                               _field_projector=keep_delivery, _last_word=still_owned, **fields)
+    if not task_result_ended(stored):
+        raise RegisteredAnswerPending(f"Attempt {attempt} cannot settle the current row of {task_id}")
     try:  # an unreadable room rule or a busy store leaves the stored answer unbound until its settlement
         return bind_recovered_answer_delivery(root, stored, registry_root=registry_root)
     except Exception:
@@ -608,11 +670,14 @@ def prepare_recovery(root: Any, task_id: str, *, from_attempt: int, cause: str, 
     keeps its existing (original-prompt or terminal) path rather than guess.
     """
     from ouroboros.artifacts import store_actor_source_bytes
+    from ouroboros.task_results import load_task_result
 
     data, state = read(_recovery_bytes, root, task_id, from_attempt, retain_unavailable=retain_unavailable,
                        expected_sha256=expected_sha256)
-    if (not state or read(final_answer_registered, root, task_id, strict=True)
-            or read(live_park, root, task_id, from_attempt)):
+    if not state or read(final_answer_registered, root, task_id, strict=True):
+        return {}
+    current = read(load_task_result, pathlib.Path(root), task_id, strict=True) or {}
+    if recorded_park(current, from_attempt):
         return {}
     working = state["working"]
     locator = {"pending_rolling_sha256": state.get("_pending_rolling_sha256")}
@@ -621,6 +686,10 @@ def prepare_recovery(root: Any, task_id: str, *, from_attempt: int, cause: str, 
         # not a request to wait for the archive. A duty already holding a digest keeps it on write failure.
         locator = {"source_ref": store_actor_source_bytes(pathlib.Path(root), str(task_id), category="context_checkpoints",
                    source_id=f"working-a{from_attempt}-s{int(working.get('seq') or 0)}", data=data, extension="json")}
+    if working.get("question_wait_id") or (data and state.get("received_owner_grant")):
+        from ouroboros.owner_wait_store import recover_question_grant
+
+        locator.update(recover_question_grant(root, task_id, from_attempt, current, state, verified=bool(data)))
     return {"source_kind": SOURCE_WORKING, **locator, "source_task_id": str(task_id),
             "from_attempt": int(from_attempt), "boundary": str(working.get("boundary") or ""),
             "seq": int(working.get("seq") or 0), "saved_at": str(working.get("saved_at") or ""),
@@ -775,7 +844,13 @@ def load_recovery(ctx: Any, handoff: Optional[Dict[str, Any]] = None, *, whole: 
         raise ValueError("working recovery belongs to an earlier attempt")  # kept by a failed relay; a lane retry meets no queue
     source_task = str(handoff.get("source_task_id") or ctx.task_id)
     kind = str(handoff.get("source_kind") or SOURCE_WORKING)
-    state = json.loads(read_actor_source_bytes(_root(ctx), source_task, handoff["source_ref"]))
+    if own and kind == SOURCE_OWNER_WAIT:  # a live worker returning from Quit or a crash, never queue admission
+        from ouroboros.owner_wait_store import wait_for_store
+
+        raw = wait_for_store(ctx, lambda: read_actor_source_bytes(_root(ctx), source_task, handoff["source_ref"]))
+    else:
+        raw = read_actor_source_bytes(_root(ctx), source_task, handoff["source_ref"])
+    state = json.loads(raw)
     if kind == SOURCE_WORKING and state.get("format") == WORKING_SHARED_FORMAT:  # the file itself, not its expansion
         state = expand_working(_root(ctx), state, source_task) if whole else state["state"]
     if (kind not in {SOURCE_WORKING, SOURCE_OWNER_WAIT} or state.get("task_id") != source_task
@@ -799,75 +874,129 @@ def load_recovery(ctx: Any, handoff: Optional[Dict[str, Any]] = None, *, whole: 
 
         # The loop's next Pause must keep the same queue exclusion as agent start.
         state["model_wait"] = adopt_handoff_clock(state.get("model_wait") or {}, handoff)
-    return {**state, "_working_handoff": dict(handoff)}
+    selected = dict(handoff)
+    if interrupted := selected.get("interrupted_question"):
+        working = state.get("working") or {}
+        # A wait left by an older attempt is checked against its own row on entry.
+        earlier = interrupted.get("earlier_attempt")
+        older_park = type(earlier) is int and 0 < earlier < handoff["from_attempt"] and "previous_wait_id" not in working
+        if (working.get("boundary") != "post_batch" or working.get("question_wait_id") != interrupted.get("wait_id")
+                or working.get("seq") != handoff.get("seq") or interrupted.get("task_attempt") != handoff["from_attempt"]
+                or ("quiz_ids" in working or "previous_wait_id" in interrupted)
+                and working.get("quiz_ids") != interrupted.get("quiz_ids")
+                or "previous_wait_id" in interrupted and not older_park
+                and working.get("previous_wait_id") != interrupted["previous_wait_id"]):
+            selected.pop("interrupted_question")
+    return {**state, "_working_handoff": selected}
 
 
-def recovery_source_for_task(root: Any, task: Dict[str, Any]) -> Dict[str, Any]:
-    """Verify the frozen source and its exact successor, without consuming either.
+def recovery_predecessor(task: dict) -> tuple[str, int] | None:
+    """Identify the immediate predecessor from the locator alone, without opening its source.
 
-    The queue owns dispatch permission; this reader binds one proposed attempt
-    to its immediate predecessor and exact saved cognition (which can precede
-    that receiver when it died before saving). A new-id idle retry must carry
-    the retry owner's explicit predecessor relation as well.
+    A receiver that died before saving can relay an older source. A new-id
+    idle retry must carry the retry owner's explicit predecessor relation.
     """
-    from types import SimpleNamespace
-
     handoff = task.get("_working_recovery")
     if not isinstance(handoff, dict) or not isinstance(handoff.get("source_ref"), dict):
-        return {}
+        return None
     task_id, source_id = str(task.get("id") or ""), str(handoff.get("source_task_id") or "")
     attempt, previous = task.get("_attempt"), handoff.get("from_attempt")
     if (not task_id or not source_id or type(attempt) is not int or type(previous) is not int
             or previous < 1):
-        return {}
-    predecessor = source_id
+        return None
+    predecessor, preceding = source_id, previous
     if any(key in handoff for key in ("target_task_id", "target_attempt", "continued_from_task_id", "continued_from_attempt")):
         preceding = handoff.get("continued_from_attempt")
         predecessor = handoff.get("continued_from_task_id")
         if (handoff.get("target_task_id") != task_id or type(handoff.get("target_attempt")) is not int
                 or handoff["target_attempt"] != attempt or type(preceding) is not int
-                or preceding < previous or attempt != preceding + 1 or not isinstance(predecessor, str)
+                or preceding < previous or not isinstance(predecessor, str)
                 or not predecessor):
-            return {}
-    elif attempt != previous + 1:
-        return {}
+            return None
+    if attempt != preceding + 1:
+        return None
     if predecessor != task_id and not (task.get("original_task_id") == predecessor
                                        and task.get("timeout_retry_from") == predecessor):
+        return None
+    return predecessor, preceding
+
+
+def recovery_source_for_task(root: Any, task: Dict[str, Any]) -> Dict[str, Any]:
+    """Verify the frozen source and its exact successor. The queue owns dispatch permission."""
+    from types import SimpleNamespace
+
+    if recovery_predecessor(task) is None:
         return {}
-    return load_recovery(SimpleNamespace(task_id=task_id, drive_root=root,
-                                         budget_drive_root=task.get("budget_drive_root") or root), handoff, whole=False)
+    return load_recovery(SimpleNamespace(task_id=str(task["id"]), drive_root=root,
+                                         budget_drive_root=task.get("budget_drive_root") or root),
+                         task["_working_recovery"], whole=False)
 
 
 def consume_recovery(ctx: Any, handoff: Dict[str, Any]) -> None:
-    """The consumer captured the frozen source: retire what it replaces (best effort).
+    """The consumer entered its first round with the verified source.
 
-    A rolling source removes the dead attempt's mutable file; an owner-wait source
-    marks that wait ``resumed`` (an answer is still accepted as a message), so the
-    old park never dominates this attempt's own later working state.
+    Retire a rolling file best effort. A recovered wait and its question
+    must agree before this attempt can act or park again.
     """
-    from ouroboros.owner_wait import set_owner_wait
-    from ouroboros.task_results import load_task_result
-
+    from ouroboros.owner_quiz import matches_quiz_grant, wait_questions
+    from ouroboros.owner_wait_store import OwnerWaitSuperseded, notify_return, set_owner_wait, wait_at_attempt, wait_for_store
     from ouroboros.saved_state_retirement import retire_rolling
 
     source_task = str(handoff.get("source_task_id") or ctx.task_id)
-    rolling = str(handoff.get("source_kind") or SOURCE_WORKING) == SOURCE_WORKING
-    try:
-        if rolling:
+    parked = handoff.get("source_kind") == SOURCE_OWNER_WAIT
+    same = not parked and source_task == ctx.task_id
+    interrupted = handoff.get("interrupted_question") if same else None
+    pending = None
+    if interrupted and "previous_wait_id" in interrupted:
+        from ouroboros.owner_wait_store import end_unparked_questions
+
+        pending = end_unparked_questions(ctx, _root(ctx), interrupted)
+        interrupted = None
+    receipt = (interrupted or getattr(ctx, "_received_owner_grant", None)) if same else None
+    if parked or (isinstance(receipt, dict) and receipt.get("wait_id") and not receipt.get("paused")):
+        from ouroboros.task_results import load_task_result
+
+        wait_id = (handoff if parked else receipt)["wait_id"]
+        if interrupted:
+            from ouroboros.utils import utc_now_iso
+            returned_at = utc_now_iso()
+
+        def resume(wait):
+            if parked and wait.get("source_ref") != handoff["source_ref"]:
+                raise OwnerWaitSuperseded("the recovered source changed")
+            if interrupted:
+                return {**wait, "resume_reason": "recovered_after_stop", "wait_ended_at": returned_at}
+            return {**wait, "state": "resumed", "resume_reason": "recovered_after_stop"} if parked else wait
+
+        def settled():
+            row = load_task_result(_root(ctx), source_task, strict=True) or {}
+            wait = wait_at_attempt(row, source_task, handoff["from_attempt"], successor=ctx.task_attempt)
+            matches = wait.get("source_ref") == handoff["source_ref"] if parked else matches_quiz_grant(wait, receipt)
+            if wait.get("wait_id") != wait_id or not matches:
+                raise OwnerWaitSuperseded("the recovered wait changed")
+            if parked:
+                return wait if wait.get("state") != "waiting" else None
+            quizzes = row.get("owner_quiz") or {}
+            if any((quizzes.get(qid) or {}).get("wait_ended_at") == wait.get("wait_ended_at") for qid in wait_questions(wait)):
+                return wait
+
+        with contextlib.suppress(OwnerWaitSuperseded):
+            wait = wait_for_store(ctx, lambda: set_owner_wait(_root(ctx), source_task, resume,
+                          expected_wait_id=wait_id, expected_state="waiting" if parked else "resumed",
+                          received_grant=receipt, expected_attempt=handoff["from_attempt"],
+                          successor_attempt=ctx.task_attempt), reconcile=settled)
+            if stamp := wait.get("wait_ended_at"):
+                notify_return(ctx, dict.fromkeys(wait_questions(wait), stamp), task_id=source_task)
+        ctx._received_owner_grant = None
+    if pending:  # The same save can also have carried the previous wait's receipt.
+        ctx._received_owner_grant = pending
+    if not parked:
+        try:
             path = checkpoint_path(_root(ctx), source_task, int(handoff.get("from_attempt") or 0))
             retire_rolling(_root(ctx), source_task, path)
-            return
-        wait = (load_task_result(_root(ctx), source_task, strict=True) or {}).get("owner_wait") or {}
-        if wait.get("wait_id") == handoff.get("wait_id") and wait.get("state") == "waiting":
-            set_owner_wait(_root(ctx), source_task, {**wait, "state": "resumed",
-                                                      "resume_reason": "recovered_after_stop"},
-                           expected_wait_id=str(handoff["wait_id"]))
-    except Exception:
-        if rolling:
+        except Exception:
             log.warning("Could not retire %s's earlier rolling checkpoint after recovery; maintenance can retire it once eligible",
                         source_task, exc_info=True)
-        else:
-            log.warning("Could not mark the recovered owner wait of %s resumed", source_task, exc_info=True)
 
 
 def close_unanswered_calls(messages: List[Dict[str, Any]], kind: str) -> List[str]:
@@ -886,6 +1015,7 @@ def close_unanswered_calls(messages: List[Dict[str, Any]], kind: str) -> List[st
 
 
 _CAUSES = {"worker_crash": "its worker process ended unexpectedly",
+           "result_store": "its result write failed",
            "idle_timeout": "its stalled attempt was stopped and retried",
            "restart": "its worker was stopped for a planned restart", "app_stop": "the application stopped",
            "update_aborted": "an update or a Restore was refused before its restart"}

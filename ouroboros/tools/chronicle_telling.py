@@ -41,6 +41,7 @@ from ouroboros.memory_view_telling import UNKNOWN_KEY
 from ouroboros.chronicle_store import ChronicleStore, PublishResult
 from ouroboros.dialogue_provenance import owner_speech, row_class
 from ouroboros.memory_reading import record_of
+from ouroboros.recorded_text import recorded_json
 from ouroboros.tool_call_log import chronicle_lead_metadata
 from ouroboros.tools.chronicle_coverage import (HIDES_UNTOLD, _arg_error, _expand, _published, _quote_resolver, _refused, _room, marks_on,
                                                 host_stamp, opening_refs, page_room_label, record_source, told_out)
@@ -210,7 +211,7 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
         return _arg_error(ctx, "No telling was written: accept takes helpers' offers with it, and that needs reason")
     named_ids, accepted = {ref["id"] for ref in named}, set(accept)
     named += [{"id": offer} for offer in accept if offer not in named_ids]
-    ident = hashlib.sha256(json.dumps([author.get("task_id"), home, a["text"], over, cite, accept, quotes, *([told] if told else [])],
+    ident = hashlib.sha256(recorded_json([author.get("task_id"), home, a["text"], over, cite, accept, quotes, *([told] if told else [])],
                                       sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()[:32]
     while (first := store.get(ident)) is not None:  # the same call again returns its first receipt and writes nothing
         if first.get("kind") == "telling":

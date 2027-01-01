@@ -15,43 +15,11 @@ from ouroboros.gateway.main_decisions import main_decisions_snapshot
 from ouroboros.owner_quiz import record_asked, record_publication
 from ouroboros.projects_registry import bind_task_to_project, create_project
 from ouroboros.task_results import STATUS_RUNNING, write_task_result
+from tests._bindings import save_bindings
 from tests._queue_state import gateway, read_state  # noqa: F401
+from tests._state_publication import _chain, _held, _nested, fail_actor_selection
 
 # ---- the real /api/state: a root in one room, a helper below a task another room owns ---------------------------
-
-def _chain(root, bound_to):
-    """``atlas-root → atlas-middle (bound to ``bound_to``) → atlas-parent → atlas-helper``: Main work whose middle
-    task the owner turned into a Project. The census re-homes ``atlas-helper`` from its root's room, skipping that."""
-    names = ["atlas-root", "atlas-middle", "atlas-parent", "atlas-helper"]
-    for index, task_id in enumerate(names):
-        write_task_result(root, task_id, "running", chat_id=1, root_task_id="atlas-root",
-                          parent_task_id=names[index - 1] if index else "",
-                          delegation_role="subagent" if index else "root")
-    if bound_to is not None:
-        bind_task_to_project(root, "atlas-middle", bound_to["id"], origin={"absent": "system"})
-
-
-def _held(gateway, task_id="atlas-helper", parent="atlas-parent"):  # noqa: F811
-    """A helper held until its owner's Resume, as its queue row carries it."""
-    helper = {"id": task_id, "chat_id": 1, "budget_drive_root": str(gateway.root), "parent_task_id": parent,
-              "root_task_id": "atlas-root", "delegation_role": "subagent",
-              "_budget_pause_hold": {"reason": "owner_restart_hold", "selected": False, "dispatchable": False}}
-    gateway.pending.append(helper)
-    return helper
-
-
-def _nested(gateway, *, bound=True):  # noqa: F811
-    """The live root leases the OUTER room; its held helper sits below a middle task bound to the NEARER room."""
-    outer = create_project(gateway.root, "outer-room", name="Outer room")
-    nearer = create_project(gateway.root, "nearer-room", name="Nearer room")
-    _chain(gateway.root, nearer if bound else None)
-    bind_task_to_project(gateway.root, "atlas-root", outer["id"], origin={"absent": "system"})
-    root = {"id": "atlas-root", "root_task_id": "atlas-root", "chat_id": outer["chat_id"], "project_id": outer["id"],
-            "budget_drive_root": str(gateway.root), "_attempt": 3}
-    gateway.running["atlas-root"] = {"task": root, "attempt": 3, "started_at": 1.0}
-    _held(gateway)
-    return outer, nearer
-
 
 def _turn(room):
     return [(item["kind"], item["task_id"]) for item in room["turn"]]
@@ -76,19 +44,30 @@ def test_a_nested_helpers_action_lights_the_room_it_is_offered_in_not_its_roots(
     assert body["works_gaps"] == []
 
 
-def test_a_changed_root_chat_does_not_overrule_the_nearer_binding(gateway):  # noqa: F811
+def _change_registration(serving, outer, *, remove):
     import json
 
-    outer, nearer = _nested(gateway)
-    path = projects_registry._registry_path(gateway.root)
+    path = projects_registry._registry_path(serving.root)
     registry = json.loads(path.read_text(encoding="utf-8"))
-    next(p for p in registry["projects"] if p["id"] == outer["id"])["chat_id"] = 9001
+    row = next(p for p in registry["projects"] if p["id"] == outer["id"])
+    if remove:
+        registry["projects"].remove(row)
+    else:
+        row["chat_id"] = 9001
     path.write_text(json.dumps(registry), encoding="utf-8")
+
+
+@pytest.mark.parametrize("remove", [False, True], ids=["renumbered", "removed"])
+def test_a_changed_root_chat_does_not_overrule_the_nearer_binding(gateway, remove):  # noqa: F811
+    outer, nearer = _nested(gateway)
+    _change_registration(gateway, outer, remove=remove)
     body = read_state(gateway)
-    assert body["main_attention_gaps"] == []
+    assert body["main_attention_complete"] and not body["main_attention_gaps"]
     [offer] = body["main_attention"]
+    assert offer["can_resume"]
     assert (offer["task_id"], offer["project_id"], offer["chat_id"]) == ("atlas-helper", nearer["id"], nearer["chat_id"])
     assert _amber(body, nearer) == (True, [("action", "atlas-helper")])
+    assert _amber(body, outer) == (False, [])
     assert body["work_summary"]["turn"] == 1
     recovery = {"atlas-helper": {}}
     main_decisions_snapshot(gateway.root, [parked("atlas-helper", parent_task_id="atlas-parent",
@@ -97,24 +76,194 @@ def test_a_changed_root_chat_does_not_overrule_the_nearer_binding(gateway):  # n
     assert recovery["atlas-helper"] == {"project_id": nearer["id"], "chat_id": nearer["chat_id"]}
 
 
-def test_a_read_that_cannot_prove_the_address_advertises_none_and_names_it(gateway, monkeypatch):  # noqa: F811
-    """While the census cannot read the bindings the helper's room is the census's alone (``main_attention`` offers
-    none). Its root's room is no proof either: no amber stands there, and the gap names the task."""
+@pytest.mark.parametrize("query", ["", "?view=compact"])
+def test_a_missing_root_waits_for_the_nearer_binding_read_then_recovers(gateway, monkeypatch, query):  # noqa: F811
     outer, nearer = _nested(gateway)
-    census_read = projects_registry.all_task_project_bindings
+    _change_registration(gateway, outer, remove=True)
+    with monkeypatch.context() as busy:
+        fail_actor_selection(busy, "atlas-middle")
+        gap = gateway.client.get("/api/state" + query).json()
+    assert not gap["main_attention_complete"] and not gap["main_attention"]
+    assert gap["main_attention_gaps"] == [{"reason": "action_room_unknown", "task_id": "atlas-helper"}]
+    assert _amber(gap, outer) == (False, []) and gap["work_summary"]["turn"] == 0
+    fresh = gateway.client.get("/api/state" + query).json()
+    [offer] = fresh["main_attention"]
+    assert fresh["main_attention_complete"] and offer["can_resume"]
+    assert (offer["task_id"], offer["chat_id"]) == ("atlas-helper", nearer["chat_id"])
+    assert _amber(fresh, nearer) == (True, [("action", "atlas-helper")])
 
-    def unreadable(*args, strict=False, **kwargs):
-        if strict:
-            raise ValueError("Project bindings are unavailable")
-        return census_read(*args, **kwargs)
-    monkeypatch.setattr(projects_registry, "all_task_project_bindings", unreadable)
+
+def test_a_missing_root_project_without_a_nearer_binding_is_a_gap(gateway):  # noqa: F811
+    outer, _ = _nested(gateway, bound=False)
+    _change_registration(gateway, outer, remove=True)
     body = read_state(gateway)
+    assert not body["main_attention_complete"] and not body["main_attention"]
+    assert body["main_attention_gaps"] == [{"reason": "action_room_unknown", "task_id": "atlas-helper"}]
+    assert body["works_gaps"] == [{"reason": "owner_action_unconfirmed", "task_id": "atlas-helper"}]
+    assert _amber(body, outer) == (False, [])
+    assert body["work_summary"]["turn"] == 0
+
+
+@pytest.mark.parametrize("target", ["atlas-helper", "atlas-root"])
+def test_a_read_that_cannot_prove_the_address_advertises_none_and_names_it(gateway, monkeypatch, target):  # noqa: F811
+    """Neither an inherited room nor a moved Project's old address proves where Resume belongs."""
+    outer, nearer = _nested(gateway)
+    if target == "atlas-root":
+        _change_registration(gateway, outer, remove=False)
+        root = gateway.running.pop(target)["task"]
+        root["_budget_pause_hold"] = gateway.pending.pop()["_budget_pause_hold"]
+        gateway.pending.append(root)
+    with monkeypatch.context() as busy:
+        fail_actor_selection(busy, target)
+        body = read_state(gateway)
+    assert body["task_bindings"]["atlas-middle"]["chat_id"] == nearer["chat_id"]
     assert body["main_attention"] == [] and body["main_attention_complete"] is False
     assert _amber(body, outer) == (False, []) and _amber(body, nearer) is None
     assert body["work_summary"]["turn"] == 0
-    assert body["works_gaps"] == [{"reason": "owner_action_unconfirmed", "task_id": "atlas-helper"}]
+    assert body["works_gaps"] == [{"reason": "owner_action_unconfirmed", "task_id": target}]
     [work] = body["works"]
     assert work["room"] == outer["chat_id"], "the work stays where the census put it"
+    assert not work["confirmed"] and work["gaps"] == [{"reason": "task_bindings_unavailable", "task_id": "atlas-root"}]
+    assert [c["target"] for c in work["controls"] if c["action"] == "stop"] == ["atlas-root"]
+    fresh = read_state(gateway)
+    [offer] = fresh["main_attention"]
+    destination = nearer if target == "atlas-helper" else {**outer, "chat_id": 9001}
+    assert fresh["main_attention_complete"] and offer["can_resume"]
+    assert (offer["task_id"], offer["chat_id"]) == (target, destination["chat_id"])
+    assert _amber(fresh, destination) == (True, [("action", target)]) and _amber(fresh, outer) == (False, [])
+
+
+@pytest.mark.parametrize("action", ["resume", "model_wait"])
+def test_a_moved_external_action_waits_for_its_binding_then_recovers(gateway, monkeypatch, action):  # noqa: F811
+    project = create_project(gateway.root, "garden")
+    origin = {"chat_id": 9, "_is_direct_chat": True, "source": "presence"}
+    write_task_result(gateway.root, "visitor", STATUS_RUNNING, **origin)
+    task = {"id": "visitor", "_presence_turn": True, **origin}
+    if action == "resume":
+        gateway.pending.append({**task, "_budget_pause_hold": {"reason": "owner_restart_hold"}})
+    else:
+        gateway.running["visitor"] = {"attempt": 1, "task": {**task, "model_waits": {"w1": WAIT}}}
+
+    before = read_state(gateway)
+    assert before["main_attention_complete"] and not before["main_attention"]
+    assert _amber(before, origin) == (True, [("action", "visitor")])
+    bind_task_to_project(gateway.root, "visitor", project["id"], origin={"absent": "system"})
+    with monkeypatch.context() as busy:
+        fail_actor_selection(busy, "visitor")
+        gap = read_state(gateway)
+    assert not gap["main_attention_complete"] and not gap["main_attention"]
+    assert _amber(gap, origin) == (False, []) and gap["work_summary"]["turn"] == 0
+    assert gap["works_gaps"] == [{"reason": "owner_action_unconfirmed", "task_id": "visitor"}]
+    [work] = gap["works"]
+    assert [c["target"] for c in work["controls"] if c["action"] == "stop"] == ["visitor"]
+
+    fresh = read_state(gateway)
+    [offer] = fresh["main_attention"]
+    assert fresh["main_attention_complete"] and offer["chat_id"] == project["chat_id"]
+    assert offer["can_resume"] if action == "resume" else "w1" in offer["model_waits"]
+    assert _amber(fresh, project) == (True, [("action", "visitor")]) and fresh["work_summary"]["turn"] == 1
+
+
+def _ended_with_helpers(serving, *helpers):
+    root = serving.root
+    room = create_project(root, "outer")
+    write_task_result(root, "ended", "completed", chat_id=1)
+    helper = {"chat_id": 1, "parent_task_id": "ended", "root_task_id": "ended", "delegation_role": "subagent"}
+    own = {"chat_id": room["chat_id"], "project_id": room["id"]}
+    for tid in (*helpers, "own"):
+        fields = own if tid == "own" else helper
+        write_task_result(root, tid, STATUS_RUNNING, **fields)
+        serving.running[tid] = {"attempt": 1, "task": {"id": tid, **fields}}
+    serving.running["own"]["task"]["model_waits"] = {"w1": WAIT}
+    return room, {"project_id": room["id"], "project_chat_id": room["chat_id"]}
+
+
+@pytest.mark.parametrize("path", ["/api/state", "/api/state?view=compact"])
+def test_an_ended_roots_room_depends_on_its_live_helper(gateway, monkeypatch, path):  # noqa: F811
+    root = gateway.root
+    room, move = _ended_with_helpers(gateway, "helper")
+
+    def read():
+        response = gateway.client.get(path)
+        assert response.status_code == 200
+        body = response.json()
+        assert [(a["task_id"], a["chat_id"]) for a in body["main_attention"]] == [("own", room["chat_id"])]
+        assert _amber(body, room) == (True, [("action", "own")])
+        works = {work["work_id"]: work for work in body["works"]}
+        work = works["ended"]
+        assert work["episode"] == {"task_id": "ended", "live": False}
+        assert [(c["action"], c["target"]) for c in work["controls"]] == [("pause", "ended"), ("stop", "ended")]
+        return body, work, works["own"]
+
+    save_bindings(root, {"bindings": {"ended": move}})
+    with monkeypatch.context() as busy:
+        fail_actor_selection(busy, "helper")
+        failed, provisional, _ = read()
+    fresh, placed, _ = read()  # same revision, only the read recovered
+    assert fresh["works_complete"] and placed["confirmed"] and placed["room"] == room["chat_id"]
+
+    save_bindings(root, {"bindings": {"ended": move, "helper": None}})
+    damaged, withheld, sibling = read()
+    assert sibling["confirmed"] and damaged["works_gaps"] == withheld["gaps"]
+    for body, work in ((failed, provisional), (damaged, withheld)):
+        assert not body["works_complete"] and not work["confirmed"] and not work["convertible_to_project"]
+        assert (work["room"], work["project_id"]) == (1, "")
+        assert work["gaps"] == [{"reason": "task_bindings_unavailable", "task_id": "helper"}]
+
+
+@pytest.mark.parametrize("missing", ["status", "body"])
+def test_a_damaged_ended_root_keeps_its_live_helpers_own_stop(gateway, missing):  # noqa: F811
+    from starlette.routing import Route
+
+    from ouroboros import cancel_intents, store
+    from ouroboros.gateway.tasks import _record_stop, api_task_cancel
+    from tests._store_shared import independent_writer
+
+    room, move = _ended_with_helpers(gateway, "helper")
+    save_bindings(gateway.root, {"bindings": {"ended": move}})
+    with independent_writer(store.store_path(gateway.root)) as conn:
+        if missing == "body":
+            conn.execute("DELETE FROM task_bodies WHERE task_id='ended'")
+        else:
+            conn.execute("UPDATE task_bodies SET body=json_remove(body,'$.status') WHERE task_id='ended'")
+    body = read_state(gateway)
+    works = {w["work_id"]: w for w in body["works"]}
+    work = works["ended"]
+    assert works["own"]["confirmed"] and not body["works_complete"] and not work["confirmed"]
+    assert work["gaps"] == body["works_gaps"] == [{"reason": "episode_record_unavailable", "task_id": "ended"}]
+    assert work["room"] == room["chat_id"] and "outcome" not in work and not work["convertible_to_project"]
+    assert work["controls"] == [{"action": "stop", "target": "ended", "scope": "cascade"}]
+    assert work["members"]["ids"] == ["helper"]
+    helper = work["members"]["states"]["helper"]
+    assert helper["confirmed"] and helper["live"]
+    [stop] = [c for c in helper["controls"] if c["action"] == "stop"]
+    assert stop == {"action": "stop", "target": "helper", "scope": "cascade"}
+    if missing == "status":
+        # The root's strict read refuses the press. The helper's own Stop still records its intent.
+        gateway.client.app.router.routes.append(Route("/api/tasks/{task_id}/cancel", api_task_cancel, methods=["POST"]))
+        refused = gateway.client.post("/api/tasks/ended/cancel", json={"cascade": True})
+        assert refused.status_code == 503 and refused.json()["reason_code"] == "cancel_intent_write_failed"
+        assert cancel_intents.active_intent(gateway.root, "ended", strict=True) is None
+    assert _record_stop(stop["target"], cascade=True, stop_action_id="own-stop")
+    assert cancel_intents.active_intent(gateway.root, "helper", strict=True)["scope"] == "cascade"
+
+
+@pytest.mark.parametrize("helpers", [("bad", "good"), ("good", "bad")])
+def test_every_helper_placing_an_ended_work_counts_in_either_order(gateway, helpers):  # noqa: F811
+    from ouroboros.gateway.tasks import _record_stop
+
+    room, move = _ended_with_helpers(gateway, *helpers)
+    save_bindings(gateway.root, {"bindings": {"ended": move, "bad": None}})
+    body = read_state(gateway)
+    works = {w["work_id"]: w for w in body["works"]}
+    work = works["ended"]
+    assert works["own"]["confirmed"] and not body["works_complete"] and not work["confirmed"]
+    assert work["gaps"] == body["works_gaps"] == [{"reason": "task_bindings_unavailable", "task_id": "bad"}]
+    assert (work["room"], work["outcome"]) == (room["chat_id"], "completed")
+    assert set(work["members"]["ids"]) == set(helpers)
+    [stop] = [c for c in work["controls"] if c["action"] == "stop"]
+    assert stop == {"action": "stop", "target": "ended", "scope": "cascade"}
+    assert _record_stop(stop["target"], cascade=True, stop_action_id="tree-stop")["task_id"] == "ended"
 
 
 def test_an_old_body_gives_way_to_the_fresh_one_when_a_binding_lands(gateway):  # noqa: F811
@@ -164,6 +313,8 @@ def test_the_projection_reads_the_registry_no_more_for_more_helpers(gateway, mon
     monkeypatch.setattr(projects_registry, "RoomResolver", CountedResolver)
 
     def read():
+        # Compare cold publications. A warm legacy reader can borrow the earlier map.
+        monkeypatch.setattr(gateway.client.app.state, "state_publication", None, raising=False)
         for key in counts:
             counts[key] = 0
         body = read_state(gateway)
@@ -330,7 +481,9 @@ def test_scope_without_an_action_address_is_a_stable_gap_until_bound(gateway, mo
 
 
 def test_missing_handoffs_keep_live_waits_and_exclude_parks_and_hidden_rows(tmp_path):
-    actors = [row("live", model_waits={"w1": WAIT}), parked("park"), row("hidden", chat_id=0)]
+    project = create_project(tmp_path, "other-room")
+    actors = [row("live", model_waits={"w1": WAIT}), parked("park"), row("hidden", chat_id=0),
+              row("contextual", chat_id=9, project_id=project["id"])]
     reads = {"details": [(actor, {"unavailable": True, "invalid": True}) for actor in actors]}
     body = main_decisions_snapshot(tmp_path, actors, {}, question_reads=reads)
     assert body["main_attention_gaps"] == [{"reason": "model_wait_action_unknown", "task_id": "live"}]
@@ -339,8 +492,53 @@ def test_missing_handoffs_keep_live_waits_and_exclude_parks_and_hidden_rows(tmp_
     assert not reads, "stored damage is a gap at this revision"
 
 
-def test_transient_signed_doc_gap_keeps_project_live_wait_turn_without_weakening_unknown(tmp_path, monkeypatch, adapter):
+def _miss_signed_read_once(monkeypatch, only=None):
     from ouroboros import task_store
+
+    read, missed = task_store.read_document, set()
+
+    def flaky_read(root, task_id, **kwargs):
+        if kwargs.get("signed") and task_id not in missed and (only is None or task_id == only):
+            missed.add(task_id)
+            raise OSError("signed document temporarily unavailable")
+        return read(root, task_id, **kwargs)
+
+    monkeypatch.setattr(task_store, "read_document", flaky_read)
+
+
+@pytest.mark.parametrize("live", [False, True], ids=["handoff-only", "also-live"])
+def test_unread_helper_wait_follows_the_nearer_binding_and_recovers(gateway, monkeypatch, live):  # noqa: F811
+    from ouroboros import utils
+    from ouroboros.model_wait import mutate_wait
+
+    monkeypatch.setattr(utils, "_RACY_NS", 0)
+    outer, nearer = _nested(gateway)
+    _change_registration(gateway, outer, remove=True)
+    helper = gateway.pending.pop()
+    del helper["_budget_pause_hold"]
+    if live:
+        helper["model_waits"] = {"w1": WAIT}
+    gateway.running["atlas-helper"] = {"task": helper, "attempt": 1, "started_at": 1.0}
+    mutate_wait(gateway.root, "atlas-helper", "w1", lambda _: WAIT)
+    _miss_signed_read_once(monkeypatch, "atlas-helper")
+    partial = gateway.client.get("/api/state?view=compact").json()
+    publisher = gateway.client.app.state.state_publication
+    failed = publisher.held
+    assert not partial["main_attention_complete"] and not failed.census_reusable
+    assert partial["main_attention_gaps"] == [{"reason": "model_wait_action_unknown", "task_id": "atlas-helper"}]
+    fresh = gateway.client.get("/api/state?view=compact").json()
+    assert publisher.held.key == failed.key and fresh["main_attention_complete"] and not fresh["main_attention_gaps"]
+    [offer] = fresh["main_attention"]
+    assert (offer["task_id"], offer["chat_id"]) == ("atlas-helper", nearer["chat_id"])
+    assert offer["model_waits"] == {"w1": WAIT}
+    assert _amber(partial, outer) == _amber(fresh, outer) == (False, [])
+    assert _amber(fresh, nearer) == (True, [("action", "atlas-helper")])
+    assert _amber(partial, nearer) == (_amber(fresh, nearer) if live else None)
+    assert [(item["chat_id"], item["model_waits"]) for item in partial["main_attention"]] == (
+        [(nearer["chat_id"], {"w1": WAIT})] if live else [])
+
+
+def test_transient_signed_doc_gap_keeps_project_live_wait_turn_without_weakening_unknown(tmp_path, monkeypatch, adapter):
     from ouroboros.gateway import state as gateway_state
 
     project = create_project(tmp_path, "live-room", name="Live room")
@@ -350,16 +548,7 @@ def test_transient_signed_doc_gap_keeps_project_live_wait_turn_without_weakening
         bind_task_to_project(tmp_path, tid, room["id"], origin={"absent": "system"})
     write_task_result(tmp_path, "park", STATUS_RUNNING, chat_id=1)
     write_task_result(tmp_path, "hidden", STATUS_RUNNING, chat_id=0)
-    real_read = task_store.read_document
-    missed = set()
-
-    def flaky_read(root, task_id, *args, **kwargs):
-        if kwargs.get("signed") and task_id not in missed:
-            missed.add(task_id)
-            raise OSError("signed document temporarily unavailable")
-        return real_read(root, task_id, *args, **kwargs)
-
-    monkeypatch.setattr(task_store, "read_document", flaky_read)
+    _miss_signed_read_once(monkeypatch)
     calm = {**WAIT, "wait_id": "w2", "reason": "quota", "requires_owner_action": False}
     ended = {**WAIT, "wait_id": "w3", "state": "resolved"}
     actors = [

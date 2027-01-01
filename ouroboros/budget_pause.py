@@ -5,13 +5,9 @@ A pooled task that meets ANY monetary rail after work has already been done
 soft landing, a refused dispatch) no longer spends a wrap-up call and ends as
 ``failed/budget_exhausted``. It PAUSES instead:
 
-1. ``pausing`` — a process-local dispatch fence closes for this task id:
-   ``usage_accounting.reserve_attempt`` refuses every NEW physical send under
-   the task's scope (the loop itself, tools, reviewers, verdict extraction),
-   so nothing sent after this point can outrun the checkpoint. Already-sent
-   local producers keep their durable identities; nothing is re-POSTed and
-   nothing is extracted with a Light model on the way out. The fence does not
-   reopen here: once it closes, the task is committed to pausing.
+1. ``pausing`` — the process-local dispatch fence makes ``usage_accounting.reserve_attempt``
+   refuse every new send for this task, including tools, reviews and extraction.
+   Already-sent producers keep their durable identities. Nothing is re-POSTed.
 2. Quiescence HOLD — the task keeps its worker and stays NONTERMINAL in
    ``pausing`` until BOTH local producer families have settled: review
    attempts already sent, and tool futures that keep running after their
@@ -26,10 +22,8 @@ soft landing, a refused dispatch) no longer spends a wrap-up call and ends as
    verified cancel seam (owner Q8). The typed outcome (requested / confirmed /
    failed / containment fault) is recorded per run; an unknown stop never
    licenses a second writer.
-4. Checkpoint — the ONE loop serializer (``owner_wait.continuation_state``)
-   captures the exact continuation plus a program counter: which tool calls of
-   the last batch still have no result, so a resume executes only those and
-   never replays a completed call.
+4. Checkpoint — ``owner_wait.continuation_state`` saves the loop. Resume marks
+   unfinished calls UNKNOWN and replays none.
 5. Durable ``budget_pause`` row on the task result (state ``pausing``), THEN
    ``BudgetPauseRequested`` unwinds the loop nonterminally. The worker reports
    ``budget_pause`` with ``exact_continuation=True``; the supervisor moves the
@@ -60,12 +54,8 @@ Every refusal to restore, grant or dispatch is typed and RETAINS the pause:
 source and revocation failures live on the continuation point, read through
 ``work_stop.continuation_refusal``. A lifted root fence leaves a sibling's
 selection stop (``work_stop.hold_fact``), never cancellation or silent dispatch.
-A grant is bound to ONE pause id
-and ONE resume generation, so ``pauseA -> Resume -> pauseB -> restart`` can
-never dispatch on the earlier grant. This module adds no scheduler, ledger or
-recovery framework: it reuses the queue's ``_budget_pause`` carrier, the actor
-source store, the task-result authority and the delegated custody rows that
-already exist.
+A grant names one pause id and one generation. After a later Pause or
+restart the queue cannot dispatch on the earlier grant.
 """
 
 from __future__ import annotations
@@ -356,9 +346,10 @@ def pending_tool_call_ids(messages: List[Dict[str, Any]]) -> List[str]:
 # --- external custody (owner Q8): ``external_runs`` owns the one observer ------------
 
 from ouroboros.external_runs import (  # noqa: E402,F401 -- the pause's historical import surface
-    ANY_MAY_STILL_RUN, EXTERNAL_RUNNING, EXTERNAL_STOP_CONFIRMED, EXTERNAL_STOP_REQUESTED, EXTERNAL_STOP_UNKNOWN,
+    EXTERNAL_RUNNING, EXTERNAL_STOP_CONFIRMED, EXTERNAL_STOP_REQUESTED, EXTERNAL_STOP_UNKNOWN,
     STOP_POLICIES, STOP_POLICY_ALL, STOP_POLICY_OBSERVE, STOP_POLICY_TASK_OWNED,
-    episode_fields, held_run_lines, observe_task_runs, owner_pause_runs, passed_reviews_notice, task_owned_runs_open,
+    episode_fields, held_run_lines, observe_task_runs, owner_pause_runs, passed_reviews_notice, returned_runs_notice,
+    task_owned_runs_open,
 )
 from ouroboros.review_operation import drain_local_review_attempts  # noqa: E402
 
@@ -614,9 +605,7 @@ def _exact_continuation_row(limit_ctx: Any, ctx: Any, *, pause_id: str, rail: st
     messages = limit_ctx.messages
     trace = limit_ctx.llm_trace if isinstance(limit_ctx.llm_trace, dict) else {}
     point = pause_resume_point(limit_ctx, ctx, delivery_candidate=delivery_candidate)
-    # The rail already stamped its terminal projection on the live usage, a hold leaves its
-    # own transient row there, and the round's started stamp is a monotonic reading the pause
-    # would stretch into the round's duration; none may travel into the resumed loop.
+    # Keep terminal and hold markers local. A monotonic round start would count the pause as work.
     usage_for_state = {key: value for key, value in limit_ctx.accumulated_usage.items()
                        if key not in ("execution_status", "reason_code",
                                       "_best_effort_extracted", "budget_pause_hold", "_llm_round_started")}
@@ -624,6 +613,7 @@ def _exact_continuation_row(limit_ctx: Any, ctx: Any, *, pause_id: str, rail: st
         **continuation_state(ctx, messages, trace, usage_for_state, pause_round(limit_ctx),
                              list((getattr(limit_ctx, "own_view", None) or (limit_ctx.tool_schemas,))[-1] or []), set(limit_ctx.owner_msg_seen or ()), context_view=context_view),
         "pause_id": pause_id, "reason": reason, "rail": rail, "scope": scope,
+        **({"previous_wait_id": prior} if (prior := getattr(ctx, "_last_returned_wait_id", None)) else {}),
         "resume_point": point, "external_runs": external, "local_producers": local,
     }
     with observe_pause_save(fault, "continuation_source_store"):
@@ -705,7 +695,7 @@ def request_pause(limit_ctx: Any, *, rail: str, scope: str, reason_text: str,
     ctx = getattr(getattr(limit_ctx, "tools", None), "_ctx", None)
     if ctx is None or rail not in RAILS:
         return None
-    # Missing owner/id/root is reported, not parked. Direct chat binds direct_owner_wait at the pooled seam;
+    from ouroboros.owner_wait_store import pause_publication
     from ouroboros.presence_carrier import saves_exact_pause  # a moved Presence turn needs no callback (#2566)
     ineligible = ("no_continuation_owner" if not (callable(getattr(ctx, "owner_wait_callback", None))
                                                   or saves_exact_pause(ctx, rail))
@@ -756,9 +746,7 @@ def request_pause(limit_ctx: Any, *, rail: str, scope: str, reason_text: str,
     except Exception:
         generation = 1
     setattr(ctx, "_budget_pause_generation", generation)
-    # Durable "pausing" FIRST (before any wait), so a death while the task is
-    # still settling meets the crash-retry fence instead of a replay.
-    # Direct-turn ``park_task`` sits as a sibling field outside ``budget_pause`` so hot SQLite columns stay tiny.
+    # A durable seed fences retries before quiescence. Keep the direct carrier outside the hot pause columns.
     carrier = getattr(getattr(ctx, "model_wait_context", None), "task", None)
     park_task = (parkable_direct_task(carrier) if isinstance(carrier, dict)
                  and carrier.get("id") == task_id and (carrier.get("_is_direct_chat") or carrier.get("_presence_turn")) else None)
@@ -805,8 +793,8 @@ def request_pause(limit_ctx: Any, *, rail: str, scope: str, reason_text: str,
                 from ouroboros.owner_pause import launch_lock
 
                 # Close durable cold-tree admission before quiescence, releasing the lock before observation or wait.
-                with launch_lock(root, root_task_id), observe_pause_save(fault, "pause_row_write"):
-                    set_budget_pause(root, task_id, seed_write)
+                with pause_publication(ctx) as update, launch_lock(root, root_task_id), observe_pause_save(fault, "pause_row_write"):
+                    set_budget_pause(root, task_id, seed_write, **update)
                 opened = True
             except Exception as exc:
                 save_error = exc
@@ -847,8 +835,8 @@ def request_pause(limit_ctx: Any, *, rail: str, scope: str, reason_text: str,
                                 "The exact sleep request was withdrawn; your external work remains yours.")})
                             return
                     else:
-                        with observe_pause_save(fault, "pause_row_publication"):
-                            set_budget_pause(root, task_id, prepared, expected_pause_id=pause_id)
+                        with pause_publication(ctx) as update, observe_pause_save(fault, "pause_row_publication"):
+                            set_budget_pause(root, task_id, prepared, expected_pause_id=pause_id, **update)
                         row = prepared
                     break
                 except ColdDetachBlocked as exc:
@@ -1348,18 +1336,16 @@ def _resume_disclosure(ctx: Any, row: Dict[str, Any], state: Dict[str, Any], gra
         slept = max(0.0, float(ready.get("observed_at") or start) - float(row.get("paused_at") or ready.get("observed_at") or start))
         messages.append(model_sleep.wake_notice({**(row.get("sleep") or {}), "mode": "cold"}, str(ready.get("reason") or ""), slept,
                         ctx=ctx, by=grant.get("by"), ready_at=ready.get("observed_at"), granted_at=grant.get("granted_at_ts"), started_at=start))
-        if row.get("external_custody"):
-            messages.append({"role": "user", "content": (
-                "[SYSTEM NOTICE]\nThe body retained your exact external runs while you slept. "
-                f"You remain their author and may inspect, answer, message or cancel them; {ANY_MAY_STILL_RUN}. "
-                "Retained output is not consumed or accepted. Current observations: "
-                + json.dumps(external, ensure_ascii=False))})
-        model_sleep.append_question_notice(ctx, str(ready.get("reason") or ""), messages,
-                                           shown=external if row.get("external_custody") else ())
+        receipt = row.get("external_custody")  # the body's census, printed whole, already shows every question it saw
+        if returned := returned_runs_notice(external_observation, receipt=receipt):
+            messages.append({"role": "user", "content": returned})
+        model_sleep.append_question_notice(
+            ctx, str(ready.get("reason") or ""), messages, shown=external if receipt else (),
+            granted=external_observation if returned and not receipt else None, sleep=row.get("sleep"))
         if owner_runs:  # the owner's Pause stopped or observed these runs while it slept
             messages.append({"role": "user", "content": "[SYSTEM NOTICE]\nWhile you slept the Pause stopped or observed "
                              "these delegated runs (current custody; engine facts are evidence, never a grant):\n" + owner_runs})
-        elif not row.get("external_custody") and (passed := passed_reviews_notice(external_observation)):
+        elif not receipt and (passed := passed_reviews_notice(external_observation)):
             messages.append({"role": "user", "content": passed})
         return
     kind = {REASON_OWNER: "Pause", REASON_SLEEP: "sleep"}.get(row.get("reason"), "budget pause")
@@ -1412,6 +1398,7 @@ def resume_paused_loop(tools: Any, state: Dict[str, Any], messages: list, trace:
     pause, one after it this source, never an older saved locator (#1716).
     """
     from ouroboros.owner_wait import rebind_restored_route, restore_continuation_state
+    from ouroboros.owner_wait_store import notify_return, settle_pause_questions
     from ouroboros.consciousness_allowance import RESUMED_ALLOWANCE_KEY
     from ouroboros.task_pacing import restore_cost_ceiling
     from ouroboros.transport_custody import arm_legacy_resume
@@ -1433,6 +1420,14 @@ def resume_paused_loop(tools: Any, state: Dict[str, Any], messages: list, trace:
                    **{key: renewed[key] for key in ("additional_usd", "available_now_usd") if key in renewed}}
     elif graceful:
         refresh = _refresh_planning_threshold(ctx, budget_remaining_usd, usage)
+
+    ended = {}
+
+    def on_consumption(current):
+        if renewed:
+            current[RESUMED_ALLOWANCE_KEY] = {k: v for k, v in renewed.items() if k != "available_now_usd"}
+        return settle_pause_questions(ctx, current, ended)
+
     waiter = getattr(ctx, "model_wait_context", None)
     restored, published, exposure = len(messages), "", getattr(ctx, "_sleep_interaction_seen", None)
     attention = getattr(ctx, "_wait_attention_cursors", None)
@@ -1471,8 +1466,7 @@ def resume_paused_loop(tools: Any, state: Dict[str, Any], messages: list, trace:
                              expected_pause_id=str(row.get("pause_id") or ""),
                              expected_state=STATE_RESUME_GRANTED,
                              expected_grant_id=str(grant.get("grant_id") or ""),
-                             row_update=(lambda current: {**current, RESUMED_ALLOWANCE_KEY: {
-                                 k: v for k, v in renewed.items() if k != "available_now_usd"}}) if renewed else None)
+                             row_update=on_consumption)
             break
         except Exception as exc:
             ctx._budget_paused_sec, ctx._sleep_interaction_seen = live[0], exposure  # unshown with its disclosure
@@ -1516,6 +1510,11 @@ def resume_paused_loop(tools: Any, state: Dict[str, Any], messages: list, trace:
                 raise ModelWaitInterrupted(control) from exc
             time.sleep(_HOLD_POLL_SEC)
     usage.pop("budget_pause_hold", None)
+    notify_return(ctx, ended)
+    ctx._received_owner_grant = None
+    # The verified source names the preceding wait, or the park this pause itself retained.
+    retained = row.get("retained_owner_wait_id")
+    ctx._last_returned_wait_id = retained if retained and retained == state.get("wait_id") else state.get("previous_wait_id")
     if str(row.get("reason") or "") == REASON_OWNER or grant.get("owner_pause_fence_id"):
         _reopen_owner_fence(ctx, usage, fence_id=str(grant.get("owner_pause_fence_id") or ""),
                             grant_id=str(grant.get("grant_id") or ""))

@@ -52,7 +52,6 @@ Nothing here publishes a record or calls a model.
 from __future__ import annotations
 
 import datetime
-import hashlib
 import json
 import pathlib
 import re
@@ -63,6 +62,7 @@ from itertools import islice, pairwise
 from typing import AbstractSet, Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Tuple
 
 from ouroboros import chat_chain
+from ouroboros.recorded_text import sha256_recorded
 from ouroboros.chronicle_heads import fill_heads, tail_status
 from ouroboros.chronicle_import import legacy_frontier
 from ouroboros.chronicle_pages import FactPage, TASK_KEYS, ViewReadPlan
@@ -92,7 +92,7 @@ _META_FIELDS = ("chat_id", "ts", "type", "kind",  # ``kind``: the display stamp 
                 "read_spans",  # what that work was shown whole of its room: what its acts there count as read
                 "wake_summary_own")  # that its finishing attempt staged that sentence (``task_finalization``)
 # ``telegram_room_chat_id`` keeps the room the host decided for the bundled bridge's incoming Reply.
-_REPLY_FIELDS = ("address", "chat_id", "task_id", "role", "target_home", "unresolved", "telegram_room_chat_id", "work_task_id")
+_REPLY_FIELDS = ("address", "chat_id", "task_id", "role", "target_home", "room_verified", "unresolved", "telegram_room_chat_id", "work_task_id")
 # What a row's ``transport`` keeps: its scalars, which ``dialogue_provenance.place_row_facts`` spreads as the row's
 # place facts (``place_activity`` reads the event, place and conversation keys) and which name its provider, account,
 # conversation and thread (``dialogue_provenance``, ``RoomLabelResolver.label``), so a row that came over a transport
@@ -120,7 +120,7 @@ _TRANSPORT_NESTED = {
 # ``memory_tail`` refills it: ten minutes of first answers on a long-lived install, so a fact joins only if something must
 # know it before the row is read (author, room, lane, repeat, terminal). What a shown row alone says comes from the row itself.
 # A missing key reads as "no", never as "unknown": no reader takes another version's facts (#6340; the stored-facts golden).
-_META_VERSION = 17
+_META_VERSION = 18
 
 Entry = Tuple[Dict[str, Any], Dict[str, Any], int]
 
@@ -177,7 +177,7 @@ def row_meta(row: Mapping[str, Any]) -> Dict[str, Any]:
         if row.get("direction") == "in":
             meta["text_sha256"] = _text_sha256(words)
             if facts := row_provenance(row) == "place" and place_message_facts(row):  # same words, different forwards/files: no repeat
-                meta["message_facts_sha256"] = hashlib.sha256(facts.encode("utf-8")).hexdigest()
+                meta["message_facts_sha256"] = sha256_recorded(facts)
         if not note and (keys := _entry_source_identities(row)):  # a program's note is never an owner source
             meta["source_keys"] = tuple(sorted(keys))
     return meta

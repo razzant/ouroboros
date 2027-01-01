@@ -6,7 +6,6 @@ import json
 import threading
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
@@ -197,7 +196,7 @@ def test_exit_does_not_join_a_blocked_read(local_gateway, monkeypatch, during):
         if during == "picker":
             assert (method, path, body) == ("POST", "/api/projects/page", {"mode": "cli", "limit": 30})
         else:
-            assert (method, path) == ("GET", "/api/state")
+            assert (method, path) == ("GET", "/api/state?view=compact")
         blocked.read()
         if during == "picker":
             return {"projects": [], "basis": "message", "next_key": None, "complete": True,
@@ -528,25 +527,32 @@ def test_public_health_does_not_mask_a_refused_setup_read(monkeypatch, status):
     assert requests == ["/api/health", "/api/onboarding/bootstrap"]
 
 
-def test_state_reuses_only_the_latest_read_bindings_revision():
-    queries = []
-    changed = "next+/&="
-    sequence = iter([
-        (200, {"works": [], "task_bindings_revision": "a", "task_bindings": {}}),
-        (503, {"error": "Read unavailable"}),
-        (200, {"works": [{"name": "fresh"}], "task_bindings_revision": "a", "task_bindings": None,
-               "task_bindings_unchanged": True}),
-        (200, {"works": [], "task_bindings_revision": changed}),
-        (200, {"works": [], "task_bindings_revision": ""}),
-        (200, {"works": []}),  # legacy server
-        (200, {"works": []}),
-    ])
+def test_state_reads_stay_compact_after_legacy_replies_and_failures():
+    requests = []
+    older = {"works": [{"name": "legacy"}], "task_bindings_revision": "r1",
+             "task_bindings": {}, "task_bindings_unchanged": False, "project_chat_ids": [7]}
+    unchanged = {**older, "works": [{"name": "updated"}], "task_bindings": None, "task_bindings_unchanged": True}
+    compact = {"view": "compact", "placement_revision": "place",
+               "works": [{"name": "fresh", "room": 1, "episode": {"task_id": "work"},
+                          "members": {"states": {"work": {"queue_attempt": 1, "task_attempt": 0}}}}]}
+    seen = "&bindings_since=r1"
+    sequence = [
+        ("", 200, older),  # A server that ignores the view sends the full body.
+        (seen, 503, {"error": "Read unavailable"}),
+        (seen, 200, unchanged),
+        (seen, 200, {**older, "task_bindings_revision": "next+/&="}),
+        ("&bindings_since=next%2B%2F%26%3D", 200, {**older, "task_bindings_revision": ""}),
+        ("", 200, older),
+        (seen, 200, {"works": []}),  # A core predating revisions.
+        ("", 200, older),
+        (seen, 200, {**compact, "task_bindings_revision": "ignored"}),
+        ("", 200, compact),
+        ("", 200, compact),
+    ]
 
     async def respond(request):
-        address = urlsplit(str(request.url))
-        assert address.path == "/api/state"
-        queries.append(parse_qs(address.query).get("bindings_since", []))
-        status, body = next(sequence)
+        _, status, body = sequence[len(requests)]
+        requests.append((request.method, str(request.url)))
         return httpx.Response(status, json=body)
 
     async def check():
@@ -555,13 +561,14 @@ def test_state_reuses_only_the_latest_read_bindings_revision():
             gateway.http = http
             async with _editor(gateway) as (session, keys, running, _text):
                 await _ready(session)
-                state = [await session.read_state() for _ in range(7)]
-                assert state[1] == {} and state[2]["works"] == [{"name": "fresh"}]
+                for _, status, body in sequence:
+                    assert await session.read_state() == (body if status == 200 else {})
+                assert session.works() == compact["works"]
                 keys("/exit\r")
                 assert await asyncio.wait_for(running, 3) == 0
 
     asyncio.run(check())
-    assert queries == [[], ["a"], ["a"], ["a"], [changed], [], []]
+    assert requests == [("GET", REMOTE + "/api/state?view=compact" + suffix) for suffix, _, _ in sequence]
 
 
 @pytest.mark.parametrize("newer", ["same-room", "failed", "other-room", "other-socket"])
@@ -577,9 +584,9 @@ def test_overtaken_explicit_state_read_returns_only_a_newer_confirmed_snapshot(n
                 started.set()
                 await release.wait()
                 return httpx.Response(200, json={"works": [{"name": "old offers"}], "task_bindings_revision": "old"})
-            assert len(paths) == 2
-            return (httpx.Response(503, json={"error": "unavailable"}) if newer == "failed"
-                    else httpx.Response(200, json=fresh))
+            if len(paths) == 2 and newer == "failed":
+                return httpx.Response(503, json={"error": "unavailable"})
+            return httpx.Response(200, json=fresh)
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
             gateway = wire.Gateway(REMOTE)
@@ -598,7 +605,9 @@ def test_overtaken_explicit_state_read_returns_only_a_newer_confirmed_snapshot(n
                     release.set()
                     assert await asyncio.wait_for(explicit, 2) == (fresh if newer == "same-room" else {})
                     assert session.state == ({} if newer == "failed" else fresh)
-                    assert session.bindings_revision == ("" if newer == "failed" else "latest")
+                    assert await session.read_state() == fresh
+                    path = REMOTE + "/api/state?view=compact"
+                    assert paths == [path, path, path if newer == "failed" else path + "&bindings_since=latest"]
                 finally:
                     explicit.cancel()
                     await asyncio.gather(explicit, return_exceptions=True)

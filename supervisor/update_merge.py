@@ -28,7 +28,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros.git_observation import local_git_objects
 from ouroboros.utils import append_jsonl, utc_now_iso
-from supervisor import git_ops as _g, git_ops_updates as _checkout
+from supervisor import git_ops as _g, git_ops_updates as _checkout, restart_returns
 from supervisor.git_ops_updates import UPDATE_TX_MARKER_NAME as UPDATE_TX_MARKER_NAME
 # Candidate primitives live in supervisor.update_candidate (module-size split);
 # re-exported: every caller and test reaches them via this module (F401 intended).
@@ -36,8 +36,7 @@ from supervisor.update_candidate import (  # noqa: F401
     _MERGE_NEUTRAL_FLAGS, _git_run, _merge_head_sha, _preserve_failed_update_attempt,
     _rev_parse, existing_failed_update_ref, live_unmerged_paths, capture_update_step,
     UpdateTxCorrupt, managed_assisted_marker_check, managed_tests_evidence_covers,
-    record_managed_tests_evidence,
-    record_managed_tests_proof, update_tx_phase, update_tx_phase_or_keep,
+    record_managed_tests_evidence, record_managed_tests_proof, update_tx_phase, update_tx_phase_or_keep,
     worktree_snapshot_tree,
     find_update_stash_sha, restore_stash_with_marker, restore_update_stash,
     stash_local_changes_for_update, lookup_update_stash, stash_recovery_command,
@@ -1454,12 +1453,13 @@ def _recover_replace_on_boot(tx: Dict[str, Any], supervisor_ready: bool) -> Dict
     return {"finalized": False, "rolled_back": ok, "msg": msg, "stash_note": msg}
 
 
-def finalize_managed_update_on_boot(supervisor_ready: bool = True, *, boot_source: Optional[Tuple[pathlib.Path, str]] = None) -> Dict[str, Any]:
+def finalize_managed_update_on_boot(supervisor_ready: bool = True, *, boot_source: Optional[Tuple[pathlib.Path, str]] = None,
+                                    check_return_source=None) -> Dict[str, Any]:
     """Finish boot recovery under one update lock, never raising.
 
     Rollback retains custody across re-exec: HEAD may equal the base while imports came from an assisted merge.
     The restored generation clears the handoff without resetting again. ``observed`` names the processed transaction
-    and expected served SHA for attempt display and recovery-point corroboration; it never authorizes a checkout.
+    and expected served SHA for attempt display, recovery points and returned waits; it never authorizes a checkout.
     """
     lock_fh = None
     try:
@@ -1473,6 +1473,7 @@ def finalize_managed_update_on_boot(supervisor_ready: bool = True, *, boot_sourc
             _hold_assisted_boot({}, "The current Colab source did not match its launch witness", record=False)
             return {"finalized": False, "reason": "colab_boot_source_mismatch"}
         result = with_rollback_disclosure(lambda: _finalize_managed_update_locked(supervisor_ready))
+        restart_returns.confirm_update_returns(_g.DRIVE_ROOT, result if supervisor_ready else {}, check_return_source)
         if result.get("finalized") or result.get("reason") == "no pending update":
             _clear_assisted_hold({})
         if boot_source is not None and supervisor_ready:

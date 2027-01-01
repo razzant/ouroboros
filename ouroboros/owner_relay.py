@@ -27,14 +27,12 @@ from ouroboros.chat_uploads import (
     NOT_GIVEN as NOT_GIVEN, retained_attachments_note, row_attachments, selected_birth_files, stage_birth_files, stage_quoted,
 )
 from ouroboros.context_budget import OWNER_WORDS_KIND
-from ouroboros.owner_held_state import flush_held_state as flush_held_state
-from ouroboros.owner_held_state import held_copy as _held_copy
-from ouroboros.owner_held_state import owner_row_identity as owner_row_identity
-from ouroboros.owner_held_state import owner_source_row as owner_source_row
-from ouroboros.owner_held_state import persist_held_state as persist_held_state
-from ouroboros.owner_held_state import quote_content as quote_content
-from ouroboros.owner_held_state import takes_source as takes_source
-from ouroboros.owner_held_state import uncarried as _uncarried
+from ouroboros.owner_held_state import (
+    flush_held_state as flush_held_state, held_copy as _held_copy, owner_row_identity as owner_row_identity,
+    owner_source_row as owner_source_row, persist_held_state as persist_held_state, quote_content as quote_content,
+    takes_source as takes_source, uncarried as _uncarried,
+)
+from ouroboros.recorded_text import display_text, recorded_json
 from ouroboros.owner_source import QUOTED_SPEECH, SPEECH, recognized_speech
 from ouroboros.reply_source import captured_selection as captured_selection
 from ouroboros.safety_evidence import CLOSED_STAMP, UNKINDED_STAMP
@@ -479,7 +477,7 @@ def write_relay(root, task_id: str, *, relay_id: str, note: str, quotes: list, c
                 return entry, True
         except OSError:
             log.debug("Relay mailbox append failed for %s", task_id, exc_info=True)
-        if outcome.get("write_attempted") is False and not work_reply:
+        if outcome.get("write_attempted") is False:
             raise OSError("relay mailbox append did not begin")
         error = RelayWriteUnconfirmed("relay mailbox append outcome unknown")
         if quotes and not work_reply and host_carried is None:
@@ -615,13 +613,13 @@ def _quote_body(row: dict, line: str, living: dict | None = None, root=None, *,
     if attachment_note:
         body += "\n" + attachment_note
     elif row.get("attachments"):
-        body += "\n[Host-retained attachments]\n" + json.dumps(row["attachments"], ensure_ascii=False)
+        body += "\n[Host-retained attachments]\n" + recorded_json(row["attachments"])
     # The answer's own waiting-period restrictions ride inside the shared internal quote, so every renderer of it
     # (direct injection, carried catch-up to a running helper, a session's placement frame) keeps them; the visible
     # relay envelope is built from the quotes' source/text, never from this body, so they stay off the note card.
     if limits := answer_limits_text(row):
         body += "\n" + limits
-    return body
+    return display_text(body)
 
 
 def _quotes_by_row(entry: dict) -> list:
@@ -848,7 +846,8 @@ def words_unseen_in(ctx: Any, text: Any) -> list[dict[str, Any]]:
         if row["ref"]:
             return row["ref"] in seen or earlier.get(row["ref"]) in seen
         words = row["text"].strip()
-        return bool(words) and any(when == row["ts"] and (block == words or block.startswith(words + "\n"))
+        # A reference-free literal could be the display of different recorded words. Repeat it.
+        return bool(words) and "[JSON literal] " not in words and any(when == row["ts"] and (block == words or block.startswith(words + "\n"))
                                    for when, block in blocks)
 
     return named_parts([row for row in rows if not (seen and held(row))])
@@ -1523,11 +1522,9 @@ def _delivery_source(root, client_message_id: str, *, source_ref=None, rooms=Non
 
 
 def carry_held_at_receipt(drive_root, work_id: str, row, *, reply=None, tree: str = "") -> Any:
-    """``carry_at_receipt`` of my human's quotable ``row`` (or a callable reading it) quoted as the work that received it
-    will hold it (``retain_owner_message``: beside its source root), with a replied passage's source (``captured_selection``;
-    ``reply``: the reference as delivery carried it, holding that source as acceptance captured it, so members name it
-    whole when history cannot be read). An unquotable row carries nothing and logs nothing; a failure (the row's read,
-    its quote, a session's placement) is logged, the delivery stands and the work's drain carries."""
+    """Quote the row (or call its reader) as ``retain_owner_message`` will hold it, with its source root and the
+    passage captured in ``reply`` even if history is unavailable. Ignore unquotable rows. Log failed reads, quotes
+    and placements: delivery stands and the work's drain carries."""
     try:
         row = row() if callable(row) else row
         if not quotable_owner_row(row, drive_root):
@@ -1542,10 +1539,11 @@ def carry_held_at_receipt(drive_root, work_id: str, row, *, reply=None, tree: st
 
 
 def carry_row_at_receipt(drive_root, work_id: str, chat_id: int, client_message_id: str, reply=None, *,
-                         source_ref=None, accepted_row=None) -> Any:
-    """``carry_held_at_receipt`` of the accepted chat row the room delivered to ``work_id`` (``server_owner_routing``)."""
+                         source_ref=None, accepted_row=None, tree: str = "") -> Any:
+    """Carry the room's accepted row from the physical reader to its logical tree."""
     return carry_held_at_receipt(drive_root, work_id, lambda: _delivery_source(
-        drive_root, client_message_id, source_ref=source_ref, rooms={chat_id}, accepted_row=accepted_row), reply=reply)
+        drive_root, client_message_id, source_ref=source_ref, rooms={chat_id}, accepted_row=accepted_row),
+        reply=reply, tree=tree)
 
 
 def carry_relay_at_receipt(root, target: str, entry: dict) -> Any:
@@ -1567,10 +1565,9 @@ def carry_relay_at_receipt(root, target: str, entry: dict) -> Any:
 
 
 def carry_room_context(drive_root, chat_id: int, client_message_id: str, roots: list, went_to: str,
-                       reply=None, *, source_ref=None, delivery_unconfirmed=False, accepted_row=None) -> None:
-    """After Project routing, carry the accepted row to the other live roots (``addressable_roots``) and their trees.
-    ``went_to`` names the recipient; ``ROUTED_BY_HEAD`` names fallback to a head. Unconfirmed routing leaves passive
-    copies. Failure for one root stops neither the others nor the original delivery; each drain catches up its tree."""
+                       reply=None, *, source_ref=None, delivery_unconfirmed=False, accepted_row=None, admit=None) -> None:
+    """Other Project roots hear the row as context. A refused observer's tree hears nothing;
+    unconfirmed delivery leaves passive copies. Each drain catches up its own tree."""
     from ouroboros.owner_mailbox import PROJECT_REPLY_CONTEXT
     from supervisor.queue_timeouts import _task_drive_for_task
 
@@ -1592,9 +1589,12 @@ def carry_room_context(drive_root, chat_id: int, client_message_id: str, roots: 
         if not tid or tid == went_to:
             continue
         try:
-            write_relay(_task_drive_for_task(root, tid, canonical=drive_root), tid, relay_id=f"carry-context:{address}",
-                        note="", quotes=[quote], chat_id=int(chat_id), teller_task_id=tid, canonical_root=drive_root,
-                        host_carried={"went_to": destination, **quiet})
-            carry_at_receipt(drive_root, tid, [quote], went_to=destination, quiet=quiet)
+            entry, _ = write_relay(_task_drive_for_task(root, tid, canonical=drive_root), tid,
+                relay_id=f"carry-context:{address}", note="", quotes=[quote], chat_id=int(chat_id), teller_task_id=tid,
+                canonical_root=drive_root, host_carried={"went_to": destination, **quiet},
+                admit=(lambda: admit(tid)) if admit is not None else None)
+            if entry:
+                carry_at_receipt(drive_root, tid, [quote], went_to=destination,
+                                 tree=root.get("root_task_id", ""), quiet=quiet)
         except Exception:
             log.warning("Carriage: room %s row %s could not be carried to root %s", chat_id, address, tid, exc_info=True)

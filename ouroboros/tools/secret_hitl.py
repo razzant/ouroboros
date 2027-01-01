@@ -44,13 +44,14 @@ def _unavailable(ctx: ToolContext) -> str:
         return "it needs a root task with a live continuation owner to wait for the form"
     if is_a2a_chat_id(getattr(ctx, "current_chat_id", None)):
         return "this machine-to-machine chat has no owner form"
-    return ""
+    from ouroboros.native_task_wait import armed_conflict
+    return armed_conflict(ctx, question=True)
 
 
 def _show_secret_hitl(ctx: ToolContext, pluginName: str = "", fields: Any = None) -> str:  # noqa: N803 - public names
-    from ouroboros.owner_quiz import record_asked
+    from ouroboros.owner_quiz import record_asked, request_quiz_wait
     from ouroboros.secret_requests import SecretRequestError, field_ids, question_text, resolve_secret_request
-    from ouroboros.tools.core_artifacts import _quiz_host_facts
+    from ouroboros.tools.core_artifacts import QUESTION_WAKE, _quiz_host_facts
     from ouroboros.tools.owner_delivery import deliver_owner_event
 
     reason = _unavailable(ctx)
@@ -72,7 +73,8 @@ def _show_secret_hitl(ctx: ToolContext, pluginName: str = "", fields: Any = None
     host_facts = _quiz_host_facts(ctx, root, task_id, chat_id)
     question = question_text(request)
     asked = record_asked(root, task_id, quiz_id=quiz_id, question=question, options=[], wait_for_answer=True,
-                         chat_id=chat_id, host_facts=host_facts, secret_request=request)
+                         chat_id=chat_id, host_facts=host_facts, secret_request=request,
+                         received_grant=getattr(ctx, "_received_owner_grant", None))
     if asked.get("refused"):
         return argument_refusal(ctx, "SECRET_HITL_REFUSED", [
             "the owner-question address could not be registered" if asked["refused"] == "owner_questions_unavailable"
@@ -83,16 +85,13 @@ def _show_secret_hitl(ctx: ToolContext, pluginName: str = "", fields: Any = None
         "stake": "", "assumption": "", "state": "open", "task_id": task_id, "host_facts": host_facts,
         "wait_for_answer": True,
     })
-    ctx._owner_wait_requested = quiz_id
-    ctx._owner_wait_deadline_at, ctx._owner_wait_max_minutes = "", 0
+    request_quiz_wait(ctx, quiz_id)
     names: List[str] = field_ids(request)
     return (f"OK: secret request {quiz_id} for {request['plugin_name']} ({', '.join(names)}) "
-            f"{'accepted' if mode == 'live' else 'queued'} for delivery; the task waits after this tool batch "
-            "while the owner fills the protected form. The values go to Settings and are not shown to you. "
-            "You receive secret_filled or secret_replaced {pluginName, fields} after a confirmed save, or "
-            "secret_cancelled. Any incoming mail or an owner hurry request also ends the wait; Stop and task "
-            "deadlines still apply. If this task ends first, the form stays usable: a later save is recorded "
-            "in the chat but does not resume this work.")
+            f"{'accepted' if mode == 'live' else 'queued'} for delivery. Waiting after this batch. "
+            "Settings saves the values unseen by you. You get secret_filled or secret_replaced {pluginName, fields} "
+            f"after a confirmed save, or secret_cancelled. {QUESTION_WAKE} Stop and deadlines apply. "
+            "If this task ends first, the form stays usable. A later save appears in chat without resuming it.")
 
 
 _SCHEMA = {

@@ -48,7 +48,8 @@ STOP_POLICIES = frozenset({STOP_POLICY_OBSERVE, STOP_POLICY_TASK_OWNED, STOP_POL
 def observe_task_runs(root: Any, task_id: str, *, reason: str = "budget_resume_uncovered_cost",
                       read_error: str = "", request_stop: bool = True,
                       pause_tree: str = "", stop_policy: Optional[str] = None,
-                      prior: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                      prior: Optional[Dict[str, Any]] = None,
+                      returning: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """The ONE observer body behind the loop-side pause and the supervisor-side grant.
 
     A FRESH custody read for ``task_id`` on ``root`` (never a pause row's saved
@@ -70,6 +71,8 @@ def observe_task_runs(root: Any, task_id: str, *, reason: str = "budget_resume_u
     ``prior`` is this same pause's earlier observation: a run whose stop it
     already issued is only re-READ (terminal or absent confirms it), never
     cancelled again — a repeated control is neither proof nor progress.
+    ``returning`` is the queued row an explicit Resume would give its own open runs back to: they are proved from the
+    very rows this read found (``sleep_custody.observe_warm_return``), never from a second one.
     """
     if stop_policy is None:
         stop_policy = STOP_POLICY_ALL if request_stop else STOP_POLICY_OBSERVE
@@ -165,12 +168,14 @@ def observe_task_runs(root: Any, task_id: str, *, reason: str = "budget_resume_u
         observed = {"runs": [_row(run) for run in runs] + pending_rows, "observed_at": time.time(),
                     "custody_read": "ok", "coverage_basis": "observed_without_stop_request"}
         try:
-            from ouroboros.sleep_custody import observe_return
+            from ouroboros.sleep_custody import observe_return, observe_warm_return
             body = observe_return(root, str(task_id), observed)
+            if not body and returning is not None:
+                body = observe_warm_return(root, returning, observed, runs)
             if body:
                 observed["body_custody"] = body
         except Exception:
-            log.debug("Cold-return body observation unavailable", exc_info=True)
+            log.debug("Return body observation unavailable for %s", task_id, exc_info=True)
         return observed
     stopping = [run for run in runs if accepted_activity(run) not in TERMINAL_STATES
                 and (stop_policy == STOP_POLICY_ALL or not review_owned_source(getattr(run, "source", "")))]
@@ -477,6 +482,24 @@ def passed_reviews_notice(observation: Any) -> str:
                                     if row.get("stop_policy") == "request_stop" else "") for row in rows)
     return (f"[SYSTEM NOTICE]\nThis return was granted without waiting for {named}: independent review that cannot "
             "change this work. Its outcome and cost were unresolved at that grant.") if rows else ""
+
+
+def returned_runs_notice(observation: Any, *, receipt: Any = None) -> str:
+    """A sleep's return to its author's own runs: with the body's cold ``receipt``, every run it kept; without it,
+    those an explicit Resume proved for a sleep saved only as its worker stopped (``sleep_custody.observe_warm_return``;
+    a review that cannot change the work is not among them). ``""`` for any other return."""
+    observation, author = observation or {}, "You remain their author and may inspect, answer, message or cancel them"
+    if receipt:
+        return (f"[SYSTEM NOTICE]\nThe body retained your exact external runs while you slept. {author}; "
+                f"{ANY_MAY_STILL_RUN}. Retained output is not consumed or accepted. Current observations: "
+                + json.dumps(observation.get("runs") or [], ensure_ascii=False))
+    if not observation.get("body_custody"):
+        return ""
+    own = [row for row in observation["runs"] if row.get("independent_review") is not True]
+    return ("[SYSTEM NOTICE]\nThis Resume returned you to your own delegated runs and started none of them again. "
+            f"{author}. The stop that saved this sleep may already have asked one to end: that request stands, so it "
+            "may end at any moment. Retained output is not consumed or accepted. As this Resume observed them:"
+            + held_run_lines({"runs": own}))
 
 
 def held_run_lines(observation: Dict[str, Any]) -> str:

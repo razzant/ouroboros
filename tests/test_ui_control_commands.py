@@ -36,6 +36,7 @@ def host(tmp_path, monkeypatch):
                                         stop=lambda source="": ctx.stops.append(source) or "Background consciousness disabled")
     ctx.stops = []  # the door each stop named: every owner surface sends /bg, the owner's door
     ctx.send_with_budget = message_bus.send_with_budget
+    ctx.DRIVE_ROOT = tmp_path
     ctx.WORKERS, ctx.PENDING, ctx.RUNNING = {}, [], {}
     monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
     monkeypatch.setattr(message_bus, "load_state", ctx.load_state)
@@ -328,7 +329,7 @@ def test_the_repair_task_reads_its_prompt_as_the_host_s_and_enables_on_the_press
         assert error.startswith("an existing owner message"), other
 
 
-def test_a_press_never_turns_routed_words_into_my_human_s_and_a_skill_s_press_carries_no_words(host, monkeypatch):
+def test_a_press_never_turns_routed_words_into_my_human_s_and_a_skill_s_press_carries_no_words(host):
     """A press mark only withholds the owner row: a non-command text it marks reaches the turn as the host's words
     (``objective_author`` ``ui_control``, so ``initial_text``), never as an owner turn the door stamped; ``owner_text``
     rides only a slash command the host executes, and a skill's control (``/chat/inject``) may carry none."""
@@ -350,26 +351,13 @@ def test_a_press_never_turns_routed_words_into_my_human_s_and_a_skill_s_press_ca
     assert host.bridge.get_updates(0, timeout=0) == [], "nothing was queued"
 
     routed: list = []
-    monkeypatch.setattr(server, "_reserved_project_for_chat", lambda *_a: {})
-    host.ctx.get_chat_agent = lambda: SimpleNamespace(_busy=False)
     host.ctx.handle_chat_direct = lambda _cid, _text, _img, task_constraint=None, task_metadata=None: routed.append(task_metadata)
 
-    class ImmediateThread:  # the direct lane runs inline, for this drain only
-        def __init__(self, target=None, args=(), kwargs=None, **_options):
-            self.target, self.args, self.kwargs = target, args, kwargs or {}
-
-        def start(self):
-            self.target(*self.args, **self.kwargs)
-
     assert client.post("/api/command", json={"cmd": "Check the release notes", "ui_control": {"name": "some_panel"}}).status_code == 200
-    real = server.threading.Thread
-    monkeypatch.setattr(server.threading, "Thread", ImmediateThread)
-    try:
-        _drain(host)
-    finally:
-        monkeypatch.setattr(server.threading, "Thread", real)
+    _drain(host)
     assert [row for row in _history(host.root) if row.get("role") == "user"] == [], "the press wrote no owner row"
     [metadata] = routed
+    assert not metadata.get("main_routing_manifest", {}).get("error")
     assert metadata["origin_suppressed"] is True and metadata["objective_author"] == {"kind": "ui_control", "control": "some_panel"}
     turn = SimpleNamespace(task_id="turn", task_metadata=metadata, drive_root=host.root)
     _initialize_owner_directives(turn, [{"role": "user", "content": "Check the release notes"}])

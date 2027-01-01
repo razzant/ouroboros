@@ -393,8 +393,9 @@ def _compare_dispatch(
     if kind == "api_chat" and row.get("subagent_id") and row.get("delivery"):
         if dispatched_slot.get("native_retrieval_override") is not (row["delivery"] == "native"):
             mismatches.append(f"dispatch_delivery_mismatch:{surface}:{slot_id}")
-    dispatched.update({key: dispatched_slot[key] for key in ("engine", "session_access", "processing_preference")
-                       if dispatched_slot.get(key)})
+    dispatched.update({key: dispatched_slot[key] for key in ("engine", "session_access") if dispatched_slot.get(key)})
+    if dispatched_slot.get("route") == "api_chat" and dispatched_slot.get("processing_preference"):
+        dispatched["processing_preference"] = dispatched_slot["processing_preference"]
     return dispatched
 
 
@@ -413,6 +414,7 @@ def bind_execution_receipts(
     whose call records hold every seat's receipts, the packs reader's cost hint). ``plan_reread_gap`` names why
     the settings could not be reread after the verdict: a gap of that secondary check, disclosed beside the
     receipts, which alone prove what ran; a plan that reads back different is drift."""
+    from ouroboros.model_slots import CALL_TIERS
     from ouroboros.review_execution_projection import api_reply_model, review_executions_from_actor_usage
     from ouroboros.tools.review_multi_model import review_request_task_id
 
@@ -453,9 +455,10 @@ def bind_execution_receipts(
         producer = _object(response.get("producer_outcome"))
         if operation_id and producer and producer.get("operation_id") != operation_id:
             mismatches.append(f"response_operation_mismatch:{surface}:{slot_id}")
+        prompt_slot = _object(prompt.get("slot"))
         dispatched = _compare_dispatch(
             surface=surface, slot_id=slot_id, row=row,
-            dispatched_slot=_object(prompt.get("slot")), mismatches=mismatches,
+            dispatched_slot=prompt_slot, mismatches=mismatches,
         )
         usage = dict(_object(response.get("usage")))
         expected_kind = str(route.get("kind") or "")
@@ -496,6 +499,10 @@ def bind_execution_receipts(
             "model_verification": "not_requested", "capability_delta": deltas,
             **({"api_response_target": response_target or None} if expected_kind == "api_chat" else {}),
         }
+        # The synthetic prompt binds the paid seat even when the engine received no tier.
+        if (prompt_slot.get("route") == "agent_session"
+                and (tier := prompt_slot.get("processing_preference")) in ("", *CALL_TIERS)):
+            receipt["identity"] = {"processing_preference": tier}
         receipts.append(receipt)
 
         message = _object(response.get("message"))

@@ -574,7 +574,8 @@ class TestOwnerReplyLink:
             assert any(f.get("status") == "delivered" and f.get("action") == "mailbox_delivery" for f in room.host.frames)
         else:
             assert not turns  # the append landed, but the sender couldn't know; never answer via a second author
-            assert any(f.get("status") == "unconfirmed" and f.get("action") == "mailbox_delivery" for f in room.host.frames)
+            assert any(f.get("status") == "unconfirmed" and f.get("action") == "mailbox_delivery"
+                       and {"project_id", "project_chat_id"}.isdisjoint(f) for f in room.host.frames)
         (heard,) = map(json.loads, _mailbox_path(room.root, watcher.task_id).read_text(encoding="utf-8").splitlines())
         assert heard["owner_rows"] == [row] and row["text"] == "Update the priority?"
         assert heard["host_carried"]["context_only"] is True and not heard.get("work_reply")
@@ -595,8 +596,9 @@ class TestOwnerReplyLink:
         """The write to the addressed work began without a receipt: it stays that work's alone to answer (no retry, no
         other turn). Other running readers hear the words as context that says the delivery is unconfirmed; its helper,
         a held, sleeping or unrelated work hear nothing, and the same client id handed in again changes nothing."""
-        from ouroboros import owner_words, utils
+        from ouroboros import owner_words, store_bindings, utils
         from ouroboros import server_owner_routing as router
+        from ouroboros.chat_references import visible_source_reply
         from ouroboros.conversation_lease import root_intake
         from ouroboros.loop_round_limits import _drain_incoming_messages
         from ouroboros.model_sleep import wake_reason
@@ -618,7 +620,8 @@ class TestOwnerReplyLink:
         asleep = {"id": "asleep", "chat_id": room.nova, "project_id": "nova",
                   "_budget_pause": {"reason": "sleep", "sleep": {"sleep_id": "s"}}}
         for task in (*running.values(), asleep):
-            write_task_result(room.root, task["id"], "running", chat_id=task["chat_id"], title=task["id"],
+            title = "Compare sets" if task["id"] == "nova-root" else task["id"]
+            write_task_result(room.root, task["id"], "running", chat_id=task["chat_id"], title=title,
                               **{k: v for k, v in task.items() if k in ("project_id", "root_task_id", "parent_task_id",
                                                                         "delegation_role")})
         turns = []
@@ -638,7 +641,8 @@ class TestOwnerReplyLink:
             return False
 
         monkeypatch.setattr(utils, "append_jsonl", no_receipt)
-        with root_intake(room.root, running["nova-root"]):
+        with root_intake(room.root, running["nova-root"]), monkeypatch.context() as routing:
+            routing.setattr(store_bindings, "projection", lambda *_a, **_k: pytest.fail("Reply read all bindings"))
             router._route_owner_message(room.bridge, ctx, {**admitted[0], "text": row["text"],
                                                            "origin_message_ref": admitted[0]["accepted_source_ref"]})
 
@@ -649,8 +653,14 @@ class TestOwnerReplyLink:
         written = mailboxes()
         assert set(written) == {"peer", "main-peer"} | ({"nova-root"} if landed else set()), written
         assert not turns and len(attempts) == 1, "no second responder and no retried write"
-        assert any(f.get("action") == "mailbox_delivery" and f.get("target") == "nova-root"
-                   and f.get("status") == "unconfirmed" for f in room.host.frames)
+        [ack] = [f for f in room.host.frames if f.get("action") == "mailbox_delivery"]
+        assert (ack["target"], ack["status"], ack["routing_notice_carrier"]) == ("nova-root", "unconfirmed", "routing_ack")
+        assert (ack["target_titles"], ack["target_label"]) == (["Compare sets"], "Nova › Compare sets")
+        assert {"project_id", "project_chat_id"}.isdisjoint(ack)
+        assert ack["reply_to"]["address"] == format_address(row_address(row))
+        assert visible_source_reply(room.root, None, room.nova, row=row) == ack["reply_to"]
+        assert visible_source_reply(room.root, None, other, row=row) == {}
+        assert visible_source_reply(room.root, None, 1, row=row, display_row={"task_id": "far"}) == {}
         if landed:
             (addressed,) = map(json.loads, written["nova-root"].splitlines())
             assert addressed["work_reply"] is True and "host_carried" not in addressed
@@ -843,13 +853,54 @@ class TestOwnerReplyLink:
                         message_id="owner-legacy-branch")
         assert row["reply_to"]["work_task_id"] == "nova-root" and row["reply_to"]["snippet"] == "Earlier reply"
 
+    def test_web_reply_to_private_words_never_uses_the_transport_number_as_a_project(self, room):
+        from ouroboros.room_appearances import write_facts
+
+        chat = room.nova
+        source = ds.append(room.root, "chat", {"ts": "2026-10-28T06:04:00Z", "direction": "in", "chat_id": chat,
+                           "source": "skill:telegram", "client_message_id": f"tg:123:{chat}:5", "text": "A new path"}).row
+        row, _ = _owner(room.bridge, room.root, "Follow this path.", format_address(row_address(source)),
+                        message_id="web-to-private")
+        assert row["reply_to"]["target_home"] == "none"
+        assert "Follow this path." in _texts(room.root, 1)
+        assert "Follow this path." not in _texts(room.root, chat)
+        for legacy in ({"target_home": "room"}, {}):
+            ref = dict(row["reply_to"])
+            del ref["target_home"]
+            assert write_facts(room.root, {**row, "reply_to": {**ref, **legacy}}) == ([], [])
+
     def test_a_reply_to_an_owner_row_written_in_the_project_is_in_that_project(self, room):
         ds.append(room.root, "chat", {"ts": "2026-10-28T06:05:00Z", "direction": "in", "chat_id": room.nova,
                                       "client_message_id": "p-own", "text": "Project note from me."})
         target = format_address(row_address(ds.rows_by_identity(room.root, room.nova, "2026-10-28T06:05:00Z")[0].row))
         row, _ = _owner(room.bridge, room.root, "Following up from Main.", target, message_id="owner-5")
-        assert row["reply_to"]["target_home"] == "room"
+        assert row["reply_to"]["target_home"] == "room" and row["reply_to"]["room_verified"] is True
         assert "Following up from Main." in _texts(room.root, room.nova)
+
+    def test_a_verified_room_survives_text_revision_in_history_and_memory(self, tmp_path):
+        from ouroboros.chat_references import reference_from_row, resolve_reply
+        from ouroboros.gateway.reference_contracts import ChatReplyReference
+        from ouroboros.memory_inventory import row_meta
+        from ouroboros.projects_registry import RoomResolver, create_project
+        from ouroboros.room_membership import TARGET_ABSENT, TARGET_ROOM, reply_target, row_rooms
+
+        chat = create_project(tmp_path, "garden")["chat_id"]
+        original = ds.append(tmp_path, "chat", {"direction": "in", "source": "web", "chat_id": chat,
+                              "ts": "2026-10-28T06:05:00Z", "text": "Flowers", "client_message_id": "g"})
+        current = reference_from_row(original.row, tmp_path)
+        older = {k: v for k, v in current.items() if k != "room_verified"}
+        for revised in (False, True):
+            if revised:
+                ds.revise_text(tmp_path, "chat", original.seq, "Sunflowers")
+            assert bool(resolve_reply(tmp_path, current["address"]).get("unresolved")) == revised
+            for ref in (older, current):
+                reply = {"chat_id": 1, "direction": "in", "source": "web", "reply_to": ref}
+                visible = not revised or ref is current
+                for form in (reply, row_meta(reply)):
+                    rooms = RoomResolver(tmp_path, indexed=True)
+                    assert reply_target(rooms, form["reply_to"])[0] == (TARGET_ROOM if visible else TARGET_ABSENT)
+                    assert row_rooms(1, form, {chat}, rooms) == ({1, chat} if visible else {1})
+        assert "room_verified" in ChatReplyReference.__optional_keys__
 
     def test_a_reply_to_main_work_moved_later_follows_the_binding(self, room):
         ds.append(room.root, "chat", {"ts": "2026-10-28T06:10:00Z", "direction": "out", "chat_id": 1,
@@ -1208,6 +1259,50 @@ class TestOwnerReplyLink:
         assert turn["task_metadata"]["routing_contract"]["work_reply"]["state"] == "unresolved"
         assert list(iter_mail_records(_mailbox_path(room.root, tid))) == [mail]
 
+    @pytest.mark.parametrize("move", ["never", "before_delivery", "after_delivery", "named_after_delivery"])
+    def test_letter_reply_receipt_keeps_the_project_proved_at_delivery(self, room, monkeypatch, move):
+        """A Project registers the writer's private number after selection. Only a real move earns a link."""
+        from ouroboros import server_owner_routing as router
+        from ouroboros.contracts.chat_id_policy import project_chat_id
+        from ouroboros.projects_registry import bind_task_to_project
+        from ouroboros.task_results import write_task_result
+
+        chat = project_chat_id("garden")
+        metadata = {"source": "skill:telegram", "client_message_id": f"tg:123:{chat}:10", "origin_suppressed": True}
+        late_name = move == "named_after_delivery"
+        card, task, ctx, turns = self._letter_author(room, "asleep", chat_id=chat, metadata=metadata,
+                                                    title="" if late_name else "Letters")
+        row, packet = self._letter_reply(room, card, "Check the source.", "letter-receipt")
+        tid = task["id"]
+        assert _project(room.root, "garden") == chat
+
+        if move == "before_delivery":
+            bind_task_to_project(room.root, tid, "garden", chat, origin={"absent": "system"})
+        elif move in {"after_delivery", "named_after_delivery"}:
+            record = router._record_routing_receipt
+
+            def move_then_record(*args, **kwargs):
+                bind_task_to_project(room.root, tid, "garden", chat, origin={"absent": "system"})
+                if late_name:
+                    write_task_result(room.root, tid, "running", suggested_name="Letters", project_id="garden")
+                record(*args, **kwargs)
+
+            monkeypatch.setattr(router, "_record_routing_receipt", move_then_record)
+        router._route_owner_message(room.bridge, ctx, packet)
+        assert not turns
+        [live] = [frame for frame in room.host.frames if frame.get("action") == "mailbox_delivery"]
+        [saved] = [item["chat_annotation"] for item in _read(room.root, 1)[1]["messages"]
+                   if item.get("row_address") == format_address(row_address(row))]
+        for receipt in (live, saved):
+            assert (receipt["status"], receipt["target"]) == ("delivered", tid)
+            assert (receipt["target_task_ids"], receipt["target_titles"]) == ([tid], ["Letters"])
+            if move == "before_delivery":
+                assert (receipt["project_id"], receipt["project_chat_id"]) == ("garden", chat)
+                assert (receipt["project_name"], receipt["target_label"]) == ("Garden", "Garden › Letters")
+            else:
+                assert {"project_id", "project_chat_id"}.isdisjoint(receipt)
+                assert (receipt["project_name"], receipt["target_label"]) == ("Main", "Letters")
+
     @pytest.mark.parametrize("opener", ["nobody", "a-note", "presence", "a-note-in-main"])
     def test_a_letters_reply_is_never_followed_to_a_turn_my_human_did_not_open(self, room, opener):
         """An open intake, an ``owner:`` key and a chat number prove no owner door. A turn nobody stamped, one an
@@ -1321,6 +1416,8 @@ class TestOwnerReplyLink:
         with root_intake(room.root, paused):
             router._route_owner_message(room.bridge, ctx, packet)
         assert not turns, "open Main owner turn must take the fallback without starting a second turn"
+        [receipt] = [f for f in room.host.frames if f.get("action") == "mailbox_delivery"]
+        assert receipt["target"] == "main-turn" and "project_id" not in receipt
         main_ctx, main_transcript = _ctx(room.root, "main-turn", 1), []
         main_ctx.task_attempt = 1
         _drain_incoming_messages(main_transcript, queue.Queue(), room.root, "main-turn", None, set(), main_ctx)
@@ -2862,3 +2959,65 @@ class TestStampedRoomEchoKeepsItsDisplayAddress:
         assert "Owner words replying" in _texts(tmp_path, vega)  # the Reply appearance reaches vega's reader
         assert "Owner words replying" in _texts(tmp_path, nova)
         assert "Owner words replying" not in _texts(tmp_path, 1)
+
+
+def test_addressed_web_reply_write_facts_uses_selected_bindings_and_reply_project(tmp_path, monkeypatch):
+    from ouroboros import project_admission, room_appearances, store_bindings
+    from ouroboros.room_membership import appearance_keys, reply_target_room
+    from ouroboros.task_results import write_task_result
+
+    nova = _project(tmp_path, "nova")
+
+    from ouroboros.room_membership import reply_rooms
+    write_task_result(tmp_path, "tg-turn", "running", chat_id=nova,
+                      metadata={"source": "skill:telegram", "client_message_id": f"tg:123:{nova}:88"})
+    resolver = reply_rooms(tmp_path, ["tg-turn"])
+    tg_collision = {"chat_id": 1, "direction": "in", "source": "web",
+                    "reply_to": {"address": "task:tg-turn", "task_id": "tg-turn",
+                                 "target_home": "work", "work_task_id": "tg-turn"}}
+    assert reply_target_room(tg_collision, {nova}, resolver) == 0
+    assert appearance_keys(tg_collision, {nova}, resolver) == ["task:tg-turn"]
+    assert reply_target_room(tg_collision, {nova}, lambda tid: nova if tid == "tg-turn" else 0) == nova
+    tg_decided = {"chat_id": 1, "direction": "in", "source": "skill:telegram",
+                  "reply_to": {"address": "task:tg-turn", "task_id": "tg-turn",
+                               "target_home": "work", "telegram_room_chat_id": nova}}
+    assert reply_target_room(tg_decided, {nova}, resolver) == nova
+
+    _bound(tmp_path, "nova-root", "nova", nova)
+    write_task_result(tmp_path, "nova-child", "running", chat_id=1,
+                      parent_task_id="nova-root", root_task_id="nova-root", delegation_role="subagent")
+    _bound(tmp_path, "unrelated", "nova", nova)
+    write_task_result(tmp_path, "late-work", "running", chat_id=1)
+    store_bindings.forget(tmp_path)
+
+    parses = []
+    snapshot = project_admission._registry_snapshot
+    monkeypatch.setattr(project_admission, "_registry_snapshot", lambda *a, **k: parses.append(1) or snapshot(*a, **k))
+    monkeypatch.setattr(store_bindings, "projection",
+                        lambda *_a, **_k: pytest.fail("addressed web reply write_facts read the whole bindings map"))
+
+    reply = {"chat_id": 1, "direction": "in", "source": "web", "ingress_accepted": True,
+             "reply_to": {"address": "task:nova-child", "task_id": "nova-child",
+                          "target_home": "work", "work_task_id": "nova-child"}}
+    assert room_appearances.write_facts(tmp_path, reply) == ([f"room:{nova}", "task:nova-child"], [nova])
+    assert len(parses) == 1 and not store_bindings.last_known(tmp_path)
+    assert room_appearances.frame_rooms(tmp_path, reply) == {"also_rooms": [nova]}
+    assert len(parses) == 2 and not store_bindings.last_known(tmp_path)
+
+    late = {"chat_id": 1, "direction": "in", "source": "web", "ingress_accepted": True,
+            "reply_to": {"address": "task:late-work", "task_id": "late-work",
+                         "target_home": "work", "work_task_id": "late-work"}}
+    assert room_appearances.write_facts(tmp_path, late) == (["task:late-work"], [])
+
+    from ouroboros import room_membership
+
+    openings = []
+    original = room_membership.private_owner_turn
+
+    def read_once(*args, **kwargs):
+        openings.append((args[1], kwargs["reserved_project_id"]))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(room_membership, "private_owner_turn", read_once)
+    assert room_appearances.write_facts(tmp_path, tg_collision) == (["task:tg-turn"], [])
+    assert openings == [("tg-turn", "nova")]

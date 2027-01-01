@@ -25,17 +25,20 @@ from tests._delegated_transport_shared import (  # noqa: F401  (autouse fixture 
 )
 
 TASK = "t-mixed"
+WORK = {"id": TASK, "root_task_id": TASK, "type": "task"}
 
 
 def _mixed_population(drive):
     """One task owning: its own leaf, a live reviewer, a settled reviewer, and a
     review invocation that never bound a run. Reviewer rows carry the read-only
     Ask shape their producer (``review_execution``) records."""
+    from tests._budget_pause_exact_helpers import _own_start
+
     seat = {"access": "readonly", "mode": "ask"}
     dc._CUSTODY.clear()
     dc.record_started(drive, dc.RunCustody(
         run_id="run-leaf", task_id=TASK, route_id="codex", model="leaf-model",
-        ledger_root=str(drive)))
+        ledger_root=str(drive), invocation_id="inv-leaf", **_own_start(drive, WORK)))
     dc.record_started(drive, dc.RunCustody(
         run_id="run-review", task_id=TASK, route_id="codex", model="review-model",
         source="review_substrate", category="task_acceptance_review",
@@ -57,7 +60,8 @@ def _mixed_population(drive):
 
 @pytest.mark.parametrize("consumer", [
     "terminal_audit", "execution_evidence", "unknown_hold",
-    "orphan_sweep", "pending_invocation", "owner_cancellation", "continue_writer_check",
+    "orphan_sweep", "pending_invocation", "owner_cancellation", "continue_writer_check", "warm_return", "update_return",
+    "folder_lane",
 ])
 def test_only_the_tasks_own_delegation_is_its_delegation(
     tmp_path, monkeypatch, consumer,
@@ -126,6 +130,68 @@ def test_only_the_tasks_own_delegation_is_its_delegation(
                                         for row in rows if row["kind"] == "delegated_run")
         assert delegated(conflicting_writers(queue, TASK)) == ["inv-review", "run-leaf", "run-review"]
         assert delegated(conflicting_writers(queue, TASK, purpose=CONTINUE_PURPOSE)) == ["run-leaf"]
+        dc._CUSTODY.clear()
+        return
+
+    if consumer == "warm_return":
+        # An explicit Resume of a saved warm sleep gives its author the leaf; the panel keeps its run and its start.
+        from types import SimpleNamespace
+
+        from ouroboros import sleep_custody
+        from ouroboros.external_runs import observe_task_runs
+        from ouroboros.task_results import write_task_result
+        from supervisor.restart_retention import park_saved_pause
+        from tests._budget_pause_exact_helpers import _save_warm_sleep
+
+        write_task_result(tmp_path, TASK, "running", root_task_id=TASK, chat_id=0)
+        _save_warm_sleep(tmp_path, TASK)
+        row, asked = park_saved_pause({**WORK, "_attempt": 1}, 1, tmp_path, pause_source="test_kept_sleep"), []
+        monkeypatch.setattr(sleep_custody, "_runtime", lambda _root: SimpleNamespace(
+            ensure_runs=lambda pairs, *, task_id="": asked.extend(pairs) or True))
+        observed = observe_task_runs(tmp_path, TASK, request_stop=False, returning=row)
+        assert {run["run_id"] or run["invocation_id"] for run in observed["runs"]} == {
+            "run-leaf", "run-review", "inv-review"}
+        assert observed["body_custody"]["runs"] == asked == [["run-leaf", "inv-leaf"]]
+        dc._CUSTODY.clear()
+        return
+
+    if consumer == "update_return":
+        # A sleep an update stopped returns by itself over the leaf alone; the panel keeps its run and its start.
+        from types import SimpleNamespace
+
+        from ouroboros import sleep_custody
+        from ouroboros.task_results import write_task_result
+
+        write_task_result(tmp_path, TASK, "running", root_task_id=TASK, chat_id=0)
+        row, asked = {**WORK, "_attempt": 1}, []
+        monkeypatch.setattr(sleep_custody, "_runtime", lambda _root: SimpleNamespace(
+            ensure_runs=lambda pairs, *, task_id="": asked.extend(pairs) or True))
+        observed = sleep_custody.observe_update_return(tmp_path, row)
+        assert observed["sessions"] == ["inv-leaf"] and asked == [["run-leaf", "inv-leaf"]]
+        dc._CUSTODY.clear()
+        return
+
+    if consumer == "folder_lane":
+        # #6932: a folder waits for whoever may still write it. A panel's seat only reads, so its rows hold no folder,
+        # not even the one their subject is in; the task's own run that writes it in place holds it for its task.
+        from ouroboros import project_lease
+        from tests._budget_pause_exact_helpers import _install_queue
+
+        queue, _state, _workers = _install_queue(tmp_path, monkeypatch)
+        (shared := tmp_path / "shared").mkdir()
+        there = {"task_id": TASK, "route_id": "codex", "target_root": str(shared)}
+        other = {"id": "other", "workspace_root": str(shared), "workspace_mode": "external"}
+
+        def writers():
+            project_lease.read_writers(queue, keep=True)
+            return [row["root_task_id"] for row in project_lease._WRITERS[""]["rows"]]
+
+        dc.record_started(tmp_path, dc.RunCustody(run_id="run-seat", source="review_substrate", **there),
+                          shape={"access": "readonly", "mode": "ask"})
+        assert writers() == [] and project_lease.candidate_is_leasable(other, project_lease.lane_holders([], []))
+        dc.record_started(tmp_path, dc.RunCustody(
+            run_id="run-in-place", resource_ref={"workspace_kind": "git", "strategy": "in_place"}, **there))
+        assert writers() == [TASK] and not project_lease.candidate_is_leasable(other, project_lease.lane_holders([], []))
         dc._CUSTODY.clear()
         return
 

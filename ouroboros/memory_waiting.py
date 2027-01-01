@@ -19,7 +19,7 @@ WAITING_CLASSES = MappingProxyType({
               "focus": "integrating", "moment": "when folding"},
     "drafts": {"subject": "helper drafts awaiting my decision", "action": "chronicle_write",
                "parameter": ("accepted",),
-               "reader": "memory_read(room_id=<room>, members=true) in each room named",
+               "reader": "memory_read(room_id='drafts', start=0)",
                "act": "chronicle_write(kind='decision', target_id=..., accepted=true|false, reason=...)",
                "focus": "integrating", "moment": "when folding"},
     "conversations": {"subject": "conversations whose words no page holds", "action": "chronicle_write",
@@ -59,10 +59,10 @@ def measure(marks, notes, conversations=(), drafts=None):
                              "unrecorded": sum(1 for outcome in outcomes if outcome is None)},
             "notes": {**facts(unsealed, lambda item: item[1].get("date")),
                       "rooms": sorted(rooms.items(), key=lambda item: (-item[1], item[0]))[:3]},
-            **({"drafts": {**facts(drafts, lambda item: item[1][:10]),  # each draft labelled there, folded ones too
-                           "rooms": [list(i) for i in sorted(Counter(room for room, _ts in drafts).items(),
+            **({"drafts": {**facts(drafts, lambda item: item[1][:10]), "without_room": sum(not room for room, _ts, _id in drafts),
+                           "rooms": [list(i) for i in sorted(Counter(room for room, _ts, _id in drafts if room).items(),
                                                              key=lambda i: (-i[1], i[0]))[:3]],  # lists: the frame is JSON
-                           "in_rooms": len({room for room, _ts in drafts if room})}} if drafts is not None else {}),
+                           "in_rooms": len({room for room, _ts, _id in drafts if room})}} if drafts is not None else {}),
             **({} if conversations is None else {"conversations": {
                 **facts(debts, lambda item: str(item["earliest"])[:10]),
                 "chars": sum(item["chars"] for item in debts),
@@ -117,7 +117,7 @@ def owed_listing(groups):
     return f"Conversations whose words no page holds: {len(owed)}", "\n".join(lines)
 
 
-def listing(kind, marks, notes, label=None, outcome=mark_outcome, landing=None):
+def listing(kind, marks, notes, label=None, outcome=mark_outcome, landing=None, drafts=()):
     """Exact ids and dates for the existing memory_read's paged list modes; no source prose. Late reviews are grouped
     by the room of their work, the room with the oldest first (``label`` names a room), each with the review it is
     (``late_review_marks.SURFACE_NAMES``), its work, its date, its outcome in words and its exact reader: what a
@@ -163,7 +163,9 @@ def listing(kind, marks, notes, label=None, outcome=mark_outcome, landing=None):
                 + f"; {sum(row['clean'] for row in rows)} PASS with no findings"
                 + (f"; {sum(row['idle'] for row in rows)} PASS commit reviews with no commit under that review and no "
                    "merged receipt of their task" if landing else ""), "\n".join(lines))
-    rows = [{"id": n["id"], "room": room, "date": str(n.get("date") or "unknown")} for room, n in mind_notes(notes)]
-    rows.sort(key=lambda row: (row["date"], row["id"]))
+    rows = [{"id": ident, "room": room or "none", "date": ts[:10] or "unknown"}
+            for room, ts, ident in sorted(drafts, key=lambda draft: draft[1:])] if kind == "drafts" else sorted(
+        ({"id": n["id"], "room": room, "date": str(n.get("date") or "unknown")} for room, n in mind_notes(notes)),
+        key=lambda row: (row["date"], row["id"]))
     return (f"{WAITING_CLASSES[kind]['subject']}: {len(rows)}",
             "\n".join(f"{row['id']}; room {row['room']}; {row['date']}; memory_read(node_id='{row['id']}')" for row in rows))

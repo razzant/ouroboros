@@ -1371,7 +1371,8 @@ def _copy_refusals(watch: Optional[CopyWatch]) -> Any:
 def session_checking(gateway: Any, *, custody_drive: Any, task_id: str, operation_id: str, root: str,
                      source: Optional[Mapping[str, Any]], shape: Any, thread_seat: str = "",
                      thread_id: Optional[str] = None, route_id: str = "", facts: Optional[Dict[str, Any]] = None,
-                     delivery_facts: Optional[Dict[str, Any]] = None, watch: Optional[CopyWatch] = None) -> Dict[str, Any]:
+                     delivery_facts: Optional[Dict[str, Any]] = None, watch: Optional[CopyWatch] = None,
+                     capabilities: Optional[dict] = None) -> Dict[str, Any]:
     """Execution binding, instructions and custody facts of ONE writable reviewer seat.
 
     Typed refusals happen before any paid stamp or POST: no frozen source, an
@@ -1426,7 +1427,8 @@ def session_checking(gateway: Any, *, custody_drive: Any, task_id: str, operatio
     )
     from ouroboros.workspace_preflight import preparation_failure
 
-    service = seat_service_directories(gateway, route_id, shape, custody_drive, task_id, operation_id, area, thread_seat)
+    service = seat_service_directories(gateway, route_id, shape, custody_drive, task_id, operation_id, area, thread_seat,
+                                       capabilities=capabilities)
     words = seat_usable_service(service, gateway)  # its words and its gap name only what it can use on its host
     if delivery_facts is not None and (gap := preparation_failure(words.limitation)):
         delivery_facts["service_gap"] = gap

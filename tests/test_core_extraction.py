@@ -256,8 +256,9 @@ def test_core_catalog_schema_bytes_and_handler_owners_are_stable():
     # Rolled for escalate alone: the details of a step that my human's own words already allow are the mind's to settle, and
     # what breaks their premise or was not named is still asked; the fields of switch_model pay for it, so the first
     # request does not grow; 0 structure drift (41f213d1... before).
+    # Only escalate.wait_for_answer changed. It now names which mail wakes the shared wait.
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "be37cb5915126d20be0a12ed3675084cde6dec9b257133d565e64baf47abde9e"
+        "3ba111d033e87f1572b22fe342b72c60115305961837bafa316f74060893bf20"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)

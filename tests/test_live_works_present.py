@@ -244,14 +244,15 @@ def test_an_unmatched_move_has_an_address_and_a_name_gap(tmp_path):
 
 
 def test_roster_keeps_available_facts_when_project_store_is_busy(tmp_path, monkeypatch):
-    from ouroboros import projects_registry
+    from ouroboros import project_routing_reads
     from ouroboros.peer_roster import independent_roots
     from ouroboros.store import StoreBusy
 
     project, focus = _fixture(tmp_path)
-    def busy(*_args, **_kwargs):
+    def busy(root, ids, *, require_readable):
+        assert root == tmp_path and set(ids) == {project["id"]} and require_readable
         raise StoreBusy("project names busy")
-    monkeypatch.setattr(projects_registry, "list_reserved_projects", busy)
+    monkeypatch.setattr(project_routing_reads, "display_reservations", busy)
     roster = independent_roots(tmp_path)
     assert roster["incomplete"] is True
     moved = next(row for row in roster["roots"] if row["task_id"] == "moved")

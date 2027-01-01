@@ -545,7 +545,7 @@ def delegate_wait_custody(drive_root: Any) -> Tuple[set, set]:
     """Protection and exclusions for the current sweep's already-read custody rows."""
     from itertools import chain
 
-    from ouroboros.delegate_recovery import continuation_handles, owner_restart_in_progress, recoverable_handles
+    from ouroboros.delegate_recovery import continuation_handles, recoverable_handles
     from ouroboros.delegate_restart_records import RestartLook
     from ouroboros.owner_wait import restore_owner_wait_allowed
     from supervisor.queue import PENDING, RUNNING, _queue_lock
@@ -559,11 +559,9 @@ def delegate_wait_custody(drive_root: Any) -> Tuple[set, set]:
                     if task.get("id") and isinstance(wait := task.get("_owner_wait_resume"), dict)
                     and wait.get("without_delegates") is True and wait.get("state") == "waiting"
                     and wait.get("wait_id") and wait.get("source_ref") and wait.get("task_attempt") == task.get("_attempt", 1)}
-    # Share only the receipt look, not the boot's bypass of the live owner-Restart latch.
-    look = RestartLook(drive_root)
+    look = RestartLook(drive_root)  # one receipt look for every wait of the sweep
     continued = {str(task["id"]) for task in pending_waits
-                 if not owner_restart_in_progress(drive_root) and restore_owner_wait_allowed(
-                     drive_root, task, protect_delegates=True, boot_look=look)}
+                 if restore_owner_wait_allowed(drive_root, task, protect_delegates=True, boot_look=look)}
     return recoverable_handles(drive_root, look=look) | continuation_handles(drive_root, continued), detached
 
 
@@ -1211,7 +1209,14 @@ def _reconcile_one(drive_root: Any, gateway: Any, custody: RunCustody, *,
             result = {"run_id": custody.run_id, "task_id": custody.task_id, "action": "cancelled",
                       "outcome": cancelled["outcome"], **_run_stop_facts(cancelled), **c.output_disposition(custody)}
         else:
-            c.record_containment_fault(drive_root, custody, "reconcile_unreadable", f"{exc.code}: {exc}")
+            from ouroboros.delegate_collection import _peer_observation_lost, record_observation_loss
+
+            if _peer_observation_lost(custody, exc):
+                record_observation_loss(drive_root, custody, peer_error=exc)
+            elif c.daemon_says_absent(exc):  # a 404, but not proved by this run's store above
+                record_observation_loss(drive_root, custody)
+            else:
+                c.record_containment_fault(drive_root, custody, "reconcile_unreadable", f"{exc.code}: {exc}", yields=True)
             result = {"run_id": custody.run_id, "task_id": custody.task_id, "action": "unreadable"}
         # NO capture of a run's own copy here (C1-R2): across the D30 boundary an absent run may
         # still be WRITING its snapshot; an eager capture would freeze an

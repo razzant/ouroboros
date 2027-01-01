@@ -48,6 +48,7 @@ from ouroboros.deadline_utils import ago_text
 from ouroboros.dialogue_provenance import RoomLabelResolver, owner_speech, recorded_person, row_author, row_provenance
 from ouroboros.knowledge_versions import JOURNAL_NAME, is_commit
 from ouroboros.outcome_ending import told_outcome
+from ouroboros.recorded_text import display_text
 from ouroboros.text_sentences import first_sentence
 
 SECTION_ID = "return_facts"  # = ``context_budget.RETURN_FACTS_KIND``, the running row's kind
@@ -117,7 +118,10 @@ def _title(text: Any) -> str:
 
 
 def _reader(first: ds.Row, last: ds.Row) -> str:
-    return (f"memory_read(room_id='{_chat(last.row)}', rows=true, from='{format_address(row_address(first.row))}', "
+    # Main holds the bridge's incoming word even when a Project reserves its physical number.
+    bridge = last.row.get("direction") == "in" and RoomLabelResolver.is_telegram_chat(last.row)
+    room = 1 if bridge else _chat(last.row)
+    return (f"memory_read(room_id='{room}', rows=true, from='{format_address(row_address(first.row))}', "
             f"to='{format_address(row_address(last.row))}')")
 
 
@@ -431,7 +435,8 @@ def render(found: Mapping[str, Any]) -> Tuple[str, str, str]:
 
 
 def _forms(found: Mapping[str, Any]) -> Tuple[str, str, str]:
-    return _structure(found), _newest_words(found), _totals(found)
+    # A running work retains the full account directly, without the start's section capture.
+    return display_text(_structure(found)), display_text(_newest_words(found)), display_text(_totals(found))
 
 
 def _head(found: Mapping[str, Any]) -> List[str]:

@@ -932,6 +932,7 @@ def test_the_mode_says_since_when_this_conversation_stands_whole_and_never_calls
     """The line called a Low of many weeks temporary and said nothing of what it left standing. In any mode it now gives
     the time after which every untold row of this conversation is whole, and only where one of them is not."""
     from ouroboros.context_view_facts import mode_words
+    from ouroboros.memory_forms import mark_reply_protection
     lane = [syn.spoken(n, "ouroboros", 900) for n in range(6)]
     snapshot = syn.snapshot(room_facts=syn.room(lane1=lane))
 
@@ -939,11 +940,26 @@ def test_the_mode_says_since_when_this_conversation_stands_whole_and_never_calls
         level = mf.level_with(snapshot, mv.FULL_VIEW, [f"F2:{lane[n]['address']}" for n in short])
         facts = mf.view_facts(snapshot, level, window_tokens=200_000, mode=mode, allowances={})
         return mode_words(SimpleNamespace(preferred_mode=preferred, projection=lambda _mode: SimpleNamespace(memory_facts=facts)), mode)
-    after = "; what I have not told of this conversation stands whole since 2026-09-08 00:0{}Z"
+    after = "; this input aside, the untold talk here is whole from its 2026-09-08 00:0{}Z row on"
     assert said().startswith("low for this window (my human's mode: max)") and "whole" not in said()
     assert said(0, 2) == said() + after.format(3)
     assert said(1, preferred="low") == "low" + after.format(2) and said(preferred="low") == "low"
-    assert said(5) == said() + "; the newest row I have not told of this conversation does not stand whole"
+    assert said(5) == said() + "; this input aside, even the newest row of the untold talk here is short"
+    # The message a wake answers is left aside, since its own frame carries it: another message there is not, nor is a
+    # reply of mine or a program's late result filed under the same id.
+    newest, lane[5]["ref"] = said(5), "chat 7 / Ev1"
+    for facts, event, aside in (({"kind": "human"}, "Ev2", False), ({"kind": "ouroboros"}, "Ev1", False),
+                                ({"kind": "program", "program_source": "late_result"}, "Ev1", False), ({"kind": "human"}, "Ev1", True)):
+        lane[5].pop("program_source", None)
+        lane[5].update(facts)
+        mark_reply_protection(lane, {"chat_id": 7, "metadata": {"client_message_id": event}})
+        assert said(5) == (said() if aside else newest)
+    assert said(4, 5) == newest and said(2, 5) == said(2)
+    # My human's own message opens a turn under its id too: it stands whole in the room, so it is counted there.
+    lane[5].update(owner_side=True, answered=False)
+    mark_reply_protection(lane, {"chat_id": 7, "metadata": {"client_message_id": "Ev1"}})
+    assert lane[5]["immune"] and not lane[5]["answered"] and said(4) == said() + after.format(5)
+    lane[5].update(kind="ouroboros", owner_side=False)
     # A program's late result stands by its address in every view: what came after it is whole, it is not.
     lane[3].update(kind="program", program_source="late_result")
     assert said() == said(0) and said().endswith(after.format(4))

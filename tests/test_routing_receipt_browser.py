@@ -50,10 +50,11 @@ def _receipt(producer, root, bridge, cmid, *, row, project, monkeypatch):
         from ouroboros.server_routing_context import RootSnapshot
         from tests.test_project_routing_v664 import _ctx
 
-        work = {"id": "work-1", "chat_id": project["chat_id"], "title": TITLE, "drive_root": str(root)}
+        work = {"id": "work-1", "chat_id": project["chat_id"], "title": TITLE, "drive_root": str(root),
+                "metadata": {"late_answer": {"task_id": "earlier-question", "quiz_id": "rss-question"}}}
         host = _ctx(root, running={"work-1": {"task": work}},
                     direct=lambda *_a, **_kw: pytest.fail("the existing work should take the message"))
-        candidate = {"task_id": "work-1", "room_reader": True, "late_input_of": "earlier-question"}
+        candidate = {"task_id": "work-1", "room_reader": True, **server_owner_routing._late_input_author(work)}
         monkeypatch.setattr(server_owner_routing, "addressable_roots",
                             lambda _ctx: RootSnapshot(((candidate, {1, project["chat_id"]}),)))
         monkeypatch.setattr("supervisor.queue.DRIVE_ROOT", root)

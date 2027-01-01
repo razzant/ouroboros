@@ -10,25 +10,26 @@ A Project has one room with its own chat, journal, workpad, knowledge and usuall
 
 Strict batches and addressed summaries need valid, unique ids and chats throughout but check only matched routes. Display skips bad rows. Read marks need the registry and unique pairs for the rooms in question, not launch routes. For stable pages, `project_pages.py` reads dates and revisions together, reports registry completeness in `complete`, and rejects keys after registry, order or history-coverage changes (CLIENT_CONTRACT §6).
 
-**Choosing a folder.** A work can specify `workspace_root` or opt out with `workspace="none"`. Until the Project has a choice, it adopts a named folder unless temporary, or the first `start_task` with neither option creates one with an empty Git repository. A recorded No folder gives each task its own temporary area unless it works on my repository. A `source` sets the Project folder even after No folder. `manage_project_folder` diagnoses problems, attaches an existing folder or records No folder. It creates and moves nothing and never replaces a usable folder. Clones avoid all registered folders, even those of deleted Projects.
+**Choosing a folder.** Work can name `workspace_root` or choose `workspace="none"`. An undecided Project adopts a named permanent folder. With neither option its first `start_task` creates one with an empty Git repository. No folder gives each task private scratch unless it works on my repository. A `source` sets the folder even after No folder. `manage_project_folder` diagnoses problems, attaches existing folders or records No folder. It creates or moves nothing and keeps usable folders. Clones avoid even deleted Projects’ registered folders.
 
-**By folder.** `project_folders.py` reads JSON for the nearest open room. The terminal offers ties; a first folder note lands in Main on ties or misses. A saved key or explicit room bypasses lookup. Expand service links up to a mapping, then use pinned reads. Unknown identity stops lookup. `project_admission.py` checks ordered exact claims, closed too, at preparation and enqueue.
+**By folder.** Absent a saved key or named room, `project_folders.py` reads JSON for the nearest open room. The terminal offers ties; first notes use Main on ties or misses. Expand service links to a mapping, then pin reads; unknown identity stops lookup. Folder-only starts take the first exact claim (even closed), else the first derived id free or active on that same directory. `project_admission.py` rechecks at enqueue.
 
-**Background trees take turns in the same real folder** across rooms. The later root queues with its reason in `lane_wait`. Read-only helpers never wait for a folder. A helper that writes can queue without a stated reason. Other trees run together even across dependencies. This orders starts without locking files.
+**Background trees take turns per folder** across rooms. Roots name blockers in `lane_wait`. Writing helpers wait silently. Read-only helpers and mid-run switches to my checkout are exempt. Nested folders count separately. After reserving a start the host rechecks aliases without locking files.
 
-- A conversation turn neither waits for nor holds the folder. Once it goes to the background, later trees wait for it.
-- Nested folders count separately.
-- A root switching to my serving checkout after it starts is exempt (`in_place` in Cyber Pro).
+- Chat holds no folder. A background turn keeps its room choice, even No folder, or waits to read it. It holds the folder while active and waits for other such turns and direct delegated writers. Warm returns skip this check.
+- In-place helpers hold their folder past the root's end. Direct delegated writers (§6.3), even unanswered starts, hold theirs through Pause and Stop until proven done. Unreadable local custody delays all folder starts. An unreadable separate drive delays only work paid from it.
 
-**Sleep and Pause.** A root sleeping warm keeps its process and folder. A sleeping background turn holds no folder. Cold sleep releases the folder, as does a Pause or money limit that ends the process. Another tree may write before I return, so I commit first or sleep warm. Only an engine run for a Project root or a write-capable helper running or selected to start keeps it through cold sleep. Sleep is refused when the awaited task queues for the folder the sleeper would keep. This misses a folder held only by a helper, so two trees can wait for each other until one wakes or stops. A Stop during sleep usually saves the task's last text and folder changes (possibly another work's) with its result or says why it couldn't.
+**Sleep and Pause.** Warm roots keep worker and folder. Cold sleep and pauses ending the process release both (§6.8). Through cold sleep a Project root's engine run or a writing helper can keep the folder. Running or queued helpers count even on restart hold. A parked helper counts only if it can wake itself.
+
+I cannot sleep if my folder blocks a selected task or my unawaited run might. A helper alone can still cause mutual waits until wake or Stop. Stop usually saves text and changes (possibly another tree's) or says why it couldn't.
 
 **Deleting** through the app (`POST /api/projects/{project_id}/delete`, unavailable to my tools) bars new work, ends even waiting and sleeping work and leaves a tombstone. Until all work ends the host retries, with the reason in `delete_error` while `deleting`. History, folder and memory stay. Reusing the name inherits no notes.
 
-**Bindings** in `state/current.sqlite` place a task by its entry, ancestors, then admitted Project chat. For question detail `RoomResolver.for_tasks` reads just those links and bindings together, then checks the selected route. Grouping can borrow a missing child's parent; indexed reads use each row's own links and one map for selection and membership. Strict read failures keep answers owed, never reroute to Main, delay deletion, bar starts and implicit chronicle writes and leave plan gaps. Retries keep the admitted row as folders can change.
+**Bindings** in `state/current.sqlite` place a task by its entry, ancestors, then admitted Project chat. `RoomResolver.for_tasks` checks question routes by those keys. To date a binding or its new opening, `BindingRooms` reads page keys and follows Replies at one binding revision or leaves the job owed. Grouping can borrow a missing child's parent; indexed history uses each row's links. Strict read failures keep answers owed, never reroute to Main, delay deletion, bar starts and implicit chronicle writes and leave plan gaps. Retries keep the admitted row as folders can change.
 
-One opening can lead to several Projects. `select_bindings` returns matches in insertion order without text; `select_in` shares a snapshot, closed before decoding. Neither returns a whole map. Only dialogue resolves partial addresses. History accepts string room numbers; placement needs integers. Older writes mark changed keys for repair (PERSISTENCE). `project_activity` keeps proven ids beside malformed ones. Summaries omit unproved activity.
+One opening can lead to several Projects. `select_bindings` returns matches in insertion order without text; `select_in` shares a snapshot, closed before decoding. Only dialogue resolves partial addresses. String room numbers serve history, not placement. Older writes mark changed keys for repair (PERSISTENCE). `project_activity` keeps proven ids beside malformed ones; summaries omit the unproved.
 
-Code: `projects_registry.py`, `project_pages.py`, `project_folder.py`, `project_lease.py` (the turns), `store_bindings.py`, `store_binding_rows.py`, `binding_keys.py`, `store_binding_index.py`.
+Code: `projects_registry.py`, `project_pages.py`, `project_routing_reads.py` (§6.7), `project_folder.py`, `project_lease.py` (the turns), `store_bindings.py`, `store_binding_rows.py`, `binding_keys.py`, `store_binding_index.py`.
 
 ### Work of a Project after a restart
 
@@ -38,7 +39,7 @@ A saved task that had not begun starts only if its record proves this, and prove
 - `project_dispatch_unconfirmed`: an earlier start cannot be ruled out. Neither a move nor the deadline ends this wait, but a Stop does.
 - If the registry, the bindings or the folder cannot be read, the host checks again on its own. If the Project on the task's record is deleted, gone or not the same one, the task ends as failed, and its result says what differs.
 
-A task can carry an id that no Project had when it was admitted, for example one taken from its folder. A Project registered under that id later neither ends the task nor takes it in: after a restart, a crash of its worker or a released hold the task goes on in its own chat and folder. The two share what is kept under the id, such as the Project's memory, and deleting the Project ends the task too. A helper that the task schedules later, or a work that it starts without naming a Project, is new work and is admitted to the Project.
+A task may carry an unregistered id, e.g. from its folder. Registering a Project under it leaves the task in its own chat and folder even after restart, worker crash or release from a hold. They share memory and other data kept by id. Deleting the Project ends the task too. Later helpers and inheriting starts join it. Follow-ups saved with that id use its admission rules but keep their chat.
 
 Work that a Quit or a crash left in the queue starts only after Resume, except what slept cold (§9). Resume lifts none of these holds, and its answer names the one that stands.
 
@@ -131,6 +132,8 @@ Code: `tools/compact_context.py`, `context_compaction.py`, `loop_round_limits.py
 ### Reading the stored conversation
 
 Rows of chat and progress live in `state/dialog.sqlite`. A row is stored once but may belong to several rooms. One rule decides which ones when the row is read, so moving a task into a Project moves its history without rewriting a row.
+
+Main freezes stream ends before finding addresses so a cursor cannot skip a first arrival. Where imports could still add addresses, the browser retries overlapping reads and a skill reusing addresses reports a gap. Telegram chats can share Project numbers. Memory checks all reservations while chat imports can add rows, then uses the bridge index when available. It checks both streams including room zero. The browser skips place chats but checks their progress.
 
 **`chat_history`** without a filter shows the newest rows of all my chats except the chats of other agents (negative ids). `search` looks for a piece of text, `words` for words in all rooms or in one (`room_id`). A next page with the `snapshot` of an answer is refused if the history has changed since (`CHAT_HISTORY_SNAPSHOT_CHANGED`). What my human said in a call is marked as a program's recognition and not as their exact words.
 

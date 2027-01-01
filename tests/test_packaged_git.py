@@ -317,7 +317,7 @@ def test_a_long_review_of_the_installed_files_is_read_from_the_tasks_store(packa
     from ouroboros import claudexor_daemon
 
     monkeypatch.setattr(claudexor_daemon, "ensure_owned_gateway", fake_route)
-    monkeypatch.setattr(fake_route, "ask_input_limits", lambda _self: {"fake-review": {"prompt_budget": SEND_LIMIT}},
+    monkeypatch.setattr(fake_route, "ask_input_limits", lambda _self, *, capabilities=None: {"fake-review": {"prompt_budget": SEND_LIMIT}},
                         raising=False)
     fake_route.detail = _terminal_detail(REPORT)
     text = reviewed_as_installed(package, monkeypatch, "fake-review=fake-small")
@@ -335,7 +335,7 @@ def test_a_long_review_on_another_engine_brings_the_installed_files_and_its_text
 
     monkeypatch.setattr(subagents, "route_health", lambda *_args, **_kwargs: ("", ""))  # the stand keeps no inventory
     monkeypatch.setattr(remote_engines.RemoteEngineGateway, "ask_input_limits",
-                        lambda _self: {"codex": {"prompt_budget": SEND_LIMIT}})
+                        lambda _self, *, capabilities=None: {"codex": {"prompt_budget": SEND_LIMIT}})
     host.state.update(run_state="succeeded", primary_output={"text": REPORT, "truncated": False}, start_bytes=[])
     text = reviewed_as_installed(package, monkeypatch, "codex=gpt-6", engine="vps")
     [sent] = [json.loads(body) for body in host.state["start_bytes"]]

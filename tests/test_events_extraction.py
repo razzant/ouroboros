@@ -68,7 +68,6 @@ _MOVED_OWNERS = {
     "_reject_schedule_task": events_schedule_task,
     "_emit_routing_receipt": events_project_routing,
     "_handle_ensure_project_scope": events_project_routing,
-    "_handle_project_digest": events_project_routing,
     "_handle_promote_chat_to_task": events_project_routing,
     "_persist_promote_rejection": events_project_routing,
     "_prepare_promote_source_off_loop": events_project_routing,

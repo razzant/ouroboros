@@ -39,6 +39,8 @@ on:
       - 'skills/device_voice/**'
       - 'ouroboros/client_surface.py'
       - 'ouroboros/server_routing_context.py'
+      - 'ouroboros/routing_dialogue.py'
+      - 'ouroboros/project_routing_reads.py'
       - 'ouroboros/queue_observation.py'
       - 'ouroboros/reference_books.py'
       - 'ouroboros/subagent_runtime.py'

@@ -1039,19 +1039,29 @@ _LAUNCHER_FIRST_IMPORTED = pytest.StashKey()  # this test imported launcher firs
 def _isolate_restart_generation(monkeypatch, request):
     """Panic and parent observation belong to one process generation, not later tests;
     so do a returning stop's named queue, cancellation fences, launch/schedule memory, the WAL checkpoint
-    looks' memory, a launcher's Quit, the server generation a launcher start published (#5189)
-    and the boot's one reading of its serving checkout (unread: not in place)."""
+    looks' memory, a launcher's Quit, the server generation a launcher start published (#5189),
+    the boot's one reading of its serving checkout (unread: not in place) and the last one of delegated writers."""
     from ouroboros import (
         delegate_recovery,
         installation_stop,
         launcher_bootstrap,
         launcher_server_reaper,
+        owner_wait_store,
         peer_ssh,
         project_lease,
         server_control,
         store_checkpoint,
     )
-    from supervisor import dispatch_choice, pool_admission, queue, schedule_occurrence, task_lifecycle, worker_assignment
+    from supervisor import (
+        dispatch_choice,
+        pool_admission,
+        queue,
+        restart_returns,
+        schedule_occurrence,
+        task_lifecycle,
+        worker_assignment,
+        worker_owner_wait,
+    )
 
     monkeypatch.setattr(server_control, "_restart_successors", [])
     monkeypatch.setattr(server_control, "_restart_stop_requested", False)
@@ -1072,9 +1082,15 @@ def _isolate_restart_generation(monkeypatch, request):
         request.node.stash[_LAUNCHER_FIRST_IMPORTED] = True
     monkeypatch.setattr(delegate_recovery, "_restart_parent", None)
     monkeypatch.setattr(project_lease, "_SERVING_BODY", [None])
+    monkeypatch.setattr(project_lease, "_WRITERS", {})
     monkeypatch.setattr(queue, "RETURNS_NAMED", {})
     monkeypatch.setattr(queue, "UNREAD_RECEIPTS", {})  # a host admission's unread receipts and withdrawals: this test's
     monkeypatch.setattr(queue, "WITHDRAWING", {})
+    monkeypatch.setattr(restart_returns, "AWAITING_UPDATE", set())  # the waits this boot's restore or stop marked
+    monkeypatch.setattr(restart_returns, "UNAPPLIED_HERE", set())  # and the receipts it found under an open merge
+    monkeypatch.setattr(worker_owner_wait, "_RESUMES_BEGUN", set())  # the Resumes that are writing their grant
+    monkeypatch.setattr(owner_wait_store, "_pending", {})  # and the writes a busy store left: an update's stop reads both
+    monkeypatch.setattr(owner_wait_store, "_retrying", set())
     # Even an unrelated fence makes the dispatcher index the queue for child ancestry.
     monkeypatch.setattr(task_lifecycle, "CANCELLED_ROOT_FENCES", {})
     monkeypatch.setattr(task_lifecycle, "_ACTIVE_CASCADE_FENCES", {})

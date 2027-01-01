@@ -22,6 +22,7 @@ from ouroboros.deadline_utils import parse_deadline_ts
 from ouroboros.llm import LLMClient
 from ouroboros.loop_budget import lost_in_round, no_call_answer
 from ouroboros.loop_llm_call import REFUSED_CANDIDATE_KEY, RESTORED_UNKNOWN_ROUND_KEY
+from ouroboros.recorded_text import display_content, display_text, recorded_json
 from ouroboros.reply_source import addressed_target, append_reply_source
 from ouroboros.loop_tool_execution import prune_reclaim_trace_refs, reclaim_trace_refs
 from ouroboros.loop_transport import TransportWaitEpisode, end_episode_budget, finalize_now_transport_terminal as _finalize_now_transport_terminal
@@ -126,7 +127,7 @@ def _append_owner_mail_input(messages, owner_ctx, entry, content, fact, *, wordl
     if wordless:
         # The arrival fact replaces only the caption, leaving the files in this delivery.
         arrival = [{"type": "text", "text": fact}, *content[1:]] if isinstance(content, list) else fact
-        messages.append({"role": "user", "content": arrival})
+        messages.append({"role": "user", "content": display_content(arrival)})
         return len(messages) - 1
     from ouroboros.client_surface import noted_owner_text
 
@@ -139,7 +140,7 @@ def _append_owner_mail_input(messages, owner_ctx, entry, content, fact, *, wordl
                                           kind=OWNER_WORDS_KIND)
     pos = len(messages) - 1
     if fact:
-        messages.append({"role": "user", "content": fact})
+        messages.append({"role": "user", "content": display_text(fact)})
     return pos
 
 
@@ -156,7 +157,7 @@ def _append_mail_dialogue(messages, owner_ctx, drive_root, task_id, entry, livin
     held = _stamp_row(owner_ctx, entry)  # the corpus row names the same room and time as its held source
     live_source = entry.get("origin_message_row") is not None
     if live_source and not held:
-        words = json.dumps(str(entry.get("text") or ""), ensure_ascii=False)
+        words = recorded_json(str(entry.get("text") or ""))
         messages.append({"role": "user", "content": f"[Host fact: this mailbox message's canonical source could not be verified. Unverified mailbox text: {words}]"})
         return None
 
@@ -723,7 +724,7 @@ def _run_authored_context_view(messages, ctx, pending, selected_names):
         import hashlib
         head = compact.receipt_head(receipt, proposal["observed"]["messages"] if pending is not None else None, candidate)
 
-        raw = json.dumps({"stage": "candidate_materialization", "published": False,
+        raw = recorded_json({"stage": "candidate_materialization", "published": False,
                           "receipt": receipt}, ensure_ascii=False, sort_keys=True).encode("utf-8")
         try:
             source = store_actor_source_bytes(

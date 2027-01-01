@@ -153,18 +153,57 @@ def test_a_view_does_not_depend_on_the_order_a_rows_rooms_come_in(tmp_path, monk
 
 
 def test_a_child_view_carries_its_parents_story_floor_through_the_job(tmp_path, monkeypatch):
-    env, _memory, _rooms = world(tmp_path)
+    env, _memory, rooms = world(tmp_path)
     root = env.drive_root
     from ouroboros.memory_floor import FORMS_VERSION
 
     task = {**_TASK, "id": "kid", "delegation_role": "subagent", "story_floor": {"forms": FORMS_VERSION, "sequence": 1}}
-    spec, here, there = dataclasses.replace(mv.ROLE_DEFAULTS["child"], room_id="1"), [], []
+    # The archived reply names kid's parent. Only the live task's own lineage can give it Alpha's words.
+    unbound = job.held_view(root, task, _spec(root, task))
+    assert unbound.spec.room_id == "1" and "alpha again" not in unbound.owner_words
+    task = {**task, "parent_task_id": "bound", "root_task_id": "bound"}
+    spec, here, there = _spec(root, task), [], []
+    assert spec.room_id == str(rooms["alpha"])
     local = job.held_view(root, task, spec, rendered=here)
     monkeypatch.setattr(job, "JOBS_SINCE", time.time())
     monkeypatch.setattr(job, "LAST_JOB", {})  # this test's own: a later test of this process reads none
     assert mv.snapshot_json(job.held_view(root, task, spec, rendered=there)) == mv.snapshot_json(local)
     assert local.story_floor == task["story_floor"]  # the level its parent carried rides the view
+    assert job.LAST_JOB and there == here
+    assert any(row["text"] == "alpha again" for row in here) and "alpha again" in local.owner_words
+
+
+def test_child_job_carries_a_mark_and_original_words_with_unpaired_bytes(tmp_path, monkeypatch):
+    from ouroboros import chat_chain, dialogue_store, memory_inventory
+    from ouroboros.memory_floor import FORMS_VERSION
+    from ouroboros.tools.chronicle import _memory_mark
+    from ouroboros.tools.tool_context import ToolContext
+    from tests._memory_inventory_shared import msg
+
+    env, _memory, _rooms = world(tmp_path)
+    root = env.drive_root
+    words = "Use caf\udce9"
+    row = msg("2026-09-08T10:00:00+00:00", "Marked\udcef", source="web", client_message_id="marked")
+    dialogue_store.append(root, "chat", row)
+    address = chat_chain.format_address(chat_chain.row_address(row))
+    ctx = ToolContext(repo_dir=env.repo_dir, drive_root=root, task_id="parent", current_chat_id=1)
+    assert json.loads(_memory_mark(ctx, text="Keep", address=address, quote=row["text"]))["ok"]
+    task = {**_TASK, "id": "kid-main", "parent_task_id": "parent", "delegation_role": "subagent",
+            "story_floor": {"forms": FORMS_VERSION, "sequence": 1},
+            "governing_owner_words": [{"source": "initial_user", "text": words, "ref": "chat 1 / file"}]}
+    spec, here, there = dataclasses.replace(mv.ROLE_DEFAULTS["child"], room_id="1", room_page=False), [], []
+    monkeypatch.setattr(memory_inventory, "open_room_rows", lambda *a, **kw: pytest.fail("read an unrequested room"))
+    local = job.held_view(root, task, spec, rendered=here)
+    monkeypatch.setattr(job, "JOBS_SINCE", time.time())
+    monkeypatch.setattr(job, "LAST_JOB", {})  # this test's own: a later test of this process reads none
+    monkeypatch.setattr(job, "_captured", lambda *_a, **_k: pytest.fail("the child view never reached the job"))
+    remote = job.held_view(root, task, spec, rendered=there)
+    assert mv.snapshot_json(remote) == mv.snapshot_json(local)
+    assert remote.active and set(remote.room) == {"room_id", "label", "lane1"}
+    assert r'[JSON literal] "Marked\udcef"' in mv.render_room(remote) and any(r["text"] == row["text"] for r in there)
+    assert local.story_floor == task["story_floor"]  # the level its parent carried rides the view
     assert here and there == here  # the rows of my human's words its block printed, for the brief beside it
+    assert any(row["text"] == words for row in there) and r'[JSON literal] "Use caf\udce9"' in local.owner_words
 
 
 def test_under_the_owners_pause_a_job_is_told_nothing_and_one_beside_it_reads(tmp_path, monkeypatch, caplog):

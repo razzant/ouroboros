@@ -40,7 +40,6 @@ lineage epoch.
 """
 from __future__ import annotations
 
-import json
 import sqlite3
 import uuid
 from collections import Counter
@@ -58,6 +57,7 @@ from ouroboros.knowledge import focus_signature
 from ouroboros.mark_anchors import describe as describe_anchor
 from ouroboros import memory_fold_receipt as receipts
 from ouroboros.memory_coverage import RUNNING_LEFT, NotShown, WriteLineage, bound, foldable, owner_words, untold
+from ouroboros.recorded_text import display_text, recorded_json
 from ouroboros.memory_reading import note_listed, note_node, note_read, record_of, row_window_fingerprint
 from ouroboros.memory_sealing import with_answered
 from ouroboros.memory_view_account import kept_quotes, quote_line, selection_facts, source_change_lines, told_by
@@ -529,7 +529,7 @@ def _record_header(record: Dict[str, Any], period: Optional[memory_inventory.Per
     elif record.get("revision"):
         parts.append(f"revision {record['revision']}")
     parts.append(f"seq {record.get('sequence')}")
-    return "[" + "; ".join(parts) + "]"
+    return "[" + "; ".join(map(display_text, parts)) + "]"
 
 
 def _listed(record: Dict[str, Any], periods: Dict[str, memory_inventory.Period], told: Optional[Dict[str, Any]] = None) -> str:
@@ -537,7 +537,7 @@ def _listed(record: Dict[str, Any], periods: Dict[str, memory_inventory.Period],
     header = _record_header(record, periods.get(record["id"]), (told or {}).get(record["id"]) or "")
     if record.get("kind") == "mark":
         quote = record.get("quote") if record.get("visibility") == "full" else None
-        return header + "\n" + str(record.get("text") or "") + (f"\nquote: {quote}" if quote else "")
+        return header + "\n" + str(record.get("text") or "") + (f"\nquote: {display_text(quote)}" if quote else "")
     return header + "\n" + str(record.get("current_text", record.get("text")) or "")
 
 
@@ -571,7 +571,7 @@ def _collect(source: Iterator[Any], render: Callable[[Any], str], limit: int) ->
     kept, texts, total = [], [], 0
     for value in source:
         kept.append(value)
-        texts.append(render(value))
+        texts.append(display_text(render(value)))
         total += len(texts[-1]) + 1
         if total > limit and len(kept) >= 2:
             return kept, texts, False
@@ -580,7 +580,7 @@ def _collect(source: Iterator[Any], render: Callable[[Any], str], limit: int) ->
 
 def _window(head: str, text: str, start: int, limit: int, resume: Callable[[int], str]) -> str:
     """A character window of one record or list, read older to newer (``tool_capabilities.result_window``)."""
-    return result_window(head, text, start, limit, resume, _ORDER)
+    return result_window(display_text(head), display_text(text), start, limit, resume, _ORDER)
 
 
 # --- memory_read: modes --------------------------------------------------------------------------
@@ -653,7 +653,7 @@ def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit:
             from_addr, lower, carried = None, coordinate, True
     source = chat_chain.iter_room_rows(root, room, from_addr=from_addr, lower=lower, to_addr=bounds.get("to") or None,
                                        task_ids=[task_id] if task_id else None, period=bounds.get("period") or None,
-                                       gaps=gaps)
+                                       gaps=gaps, pin_exact=True)  # #7003: an exact read pins its row
     if bounds.get("untold"):  # ``memory_inventory.open_room_rows``' rule, before the page is filled: what is told takes no room of it
         store = ChronicleStore(root)
         told, since = store.sealed_row_refs(room), legacy_frontier(store).get("pos")
@@ -678,8 +678,9 @@ def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit:
                 if fingerprint != first_fingerprint:
                     raise ValueError("row text or fingerprint changed; restart this row from start=0 without fingerprint")
             if offset:
-                body = f"(chars {min(offset, len(body))}–{len(body)} of {len(body)}) " + body[offset:]
-        return header + " " + body
+                header += f" (chars {min(offset, len(body))}–{len(body)} of {len(body)})"
+                body = body[offset:]
+        return header + " " + display_text(body)
 
     kept, texts, exhausted = _collect(source, render, limit)
     texts = unanswered_row_facts(root, kept, texts)  # #5099: the host fact beside my human's words
@@ -719,8 +720,15 @@ def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit:
     room_left = max(limit - len(head) - max(len(resume + str(total) + suffix), len(after)) - len(first_header) - len(marker) - 3, 0)
     begin = min(offset, total)
     end = min(begin + room_left, total)
+    shown = display_text(first_words[begin:end])
+    if len(shown) > room_left:  # escapes cost space, but the reader advances through the original
+        from bisect import bisect_right
+
+        fit = bisect_right(range(begin + 1, end), room_left, key=lambda stop: len(display_text(first_words[begin:stop])))
+        end = begin + max(1, fit)
+        shown = display_text(first_words[begin:end])
     cont = f"{resume}{end}{suffix}" if end < total else after
-    piece = f"{first_header} (chars {begin}–{end} of {total}) {first_words[begin:end]}"
+    piece = f"{first_header} (chars {begin}–{end} of {total}) {shown}"
     note_read(ctx, room, [], window=(kept[0], begin, end, total, piece, first_fingerprint))
     return f"{head}\n{cont}\n{piece}"
 
@@ -786,7 +794,7 @@ def _node_document(store: ChronicleStore, record: Dict[str, Any], revision: str 
                 f"{ref.get('kind')} {ref.get('id')} (revision {ref.get('revision')})" for ref in told.get("tellings") or ()) or "none"))
         sections += ["cites, each keeping its place: " + ", ".join(
             f"{ref.get('kind')} {ref.get('id')} (revision {ref.get('revision')})" for ref in record["cite"])] if record.get("cite") else []
-        sections += [f"{name}: {json.dumps(told[name], ensure_ascii=False, sort_keys=True)}"
+        sections += [f"{name}: {recorded_json(told[name], sort_keys=True)}"
                      for name in ("through_gist", "left") if told.get(name)]
     elif kind == "account":
         sections.append(f"written {str(record.get('ts') or '')[:10]} by {memory_inventory.author_byline(record.get('author'))} over "
@@ -805,13 +813,13 @@ def _node_document(store: ChronicleStore, record: Dict[str, Any], revision: str 
         source = isinstance(target, dict) and target.get("kind") == "task_source"
         if source:  # the author's own read recipe resolves in the author's drive only
             target = {key: value for key, value in target.items() if key != "read"}
-        sections.append(f"target: {json.dumps(target, ensure_ascii=False, sort_keys=True)}")
+        sections.append(f"target: {recorded_json(target, sort_keys=True)}")
         if source:
             from ouroboros.memory_view import source_reader
 
             sections.append("source: " + source_reader(target, (record.get("review") or {}).get("source_read")))
         if record.get("quote"):
-            sections.append(f"quote: {record['quote']}")
+            sections.append(f"quote: {display_text(record['quote'])}")
     if revision:
         sections.append(f"as of revision {revision}: " + ("the original alone" if revision == record["id"]
                                                           else "the original and its corrections up to that one")
@@ -847,12 +855,12 @@ def _node_document(store: ChronicleStore, record: Dict[str, Any], revision: str 
     meta = record.get("metadata") or {}
     if meta.get("legacy_source_ref") and meta.get("transfer"):  # its source's own address, not a retelling read here
         sections.append("recorded legacy_source_ref of its source, not read here: "
-                        + json.dumps(meta["legacy_source_ref"], sort_keys=True))
+                        + recorded_json(meta["legacy_source_ref"], sort_keys=True, ensure_ascii=True))
     elif meta.get("legacy_source_ref"):
         sections.append("retelling source: memory_read(source_ref="
-                        + json.dumps(meta["legacy_source_ref"], ensure_ascii=False, sort_keys=True) + ")")
+                        + recorded_json(meta["legacy_source_ref"], sort_keys=True) + ")")
     for ref in record.get("source_refs") or []:
-        sections.append("retained source: memory_read(source_ref=" + json.dumps(ref, ensure_ascii=False, sort_keys=True) + ")")
+        sections.append("retained source: memory_read(source_ref=" + recorded_json(ref, sort_keys=True) + ")")
     for account in store.records(kinds=("account",)):  # the accounts this record informs, with the frozen version read
         for src in account.get("sources") or ():
             if src.get("id") == record["id"]:
@@ -977,7 +985,7 @@ def _memory_read(ctx: Any, node_id: str = "", room_id: Any = None, after_seq: in
                  task_id: str = "", period: Any = None, source_ref: Any = None, start: int = 0, revision: str = "",
                  story: bool = False, fingerprint: str = "", owner_words: bool = False,
                  source: Any = None, version: Any = None, members: bool = False, words: Any = None, untold: bool = False,
-    **bounds: Any) -> str:
+                 **bounds: Any) -> str:
     unknown = sorted(set(bounds) - {"from", "to", "pos"})
     if unknown:
         return _arg_error(ctx, f"unknown argument(s): {', '.join(unknown)}")
@@ -992,7 +1000,7 @@ def _memory_read(ctx: Any, node_id: str = "", room_id: Any = None, after_seq: in
     asked = [name for name, value in {"task_id": task_id, **bounds, "period": period, "untold": untold}.items() if _asks(value)]
     if asked and not rows:  # only rows take these, so a call that names one and no other reading asks for rows
         if rows is None and not (node_id or source_ref or story or owner_words or members or words is not None or after_seq
-                                 or str(room_id) in {"*", "conversations", "late_reviews", "notes", LEGACY_ROOM_ID}):
+                                 or str(room_id) in {"*", "conversations", "drafts", "late_reviews", "notes", LEGACY_ROOM_ID}):
             rows = True
         else:  # an explicit false stands, a place's grant may bind it, and so does another reading: both are said
             notes = [*notes, f"{', '.join(asked)} ignored: only rows=true takes them"]
@@ -1028,7 +1036,7 @@ def _memory_read(ctx: Any, node_id: str = "", room_id: Any = None, after_seq: in
             text = _read_story(root, store, start, limit)
         elif str(room_id) in {"*", "conversations"}:
             text = _read_rooms(root, store, start, limit, room_id=str(room_id))
-        elif str(room_id) in {"late_reviews", "notes"}:
+        elif str(room_id) in {"drafts", "late_reviews", "notes"}:
             from ouroboros.late_review_marks import mark_landing, mark_outcome
             from ouroboros.memory_view import _notes_by_room, room_labeler
             from ouroboros.memory_waiting import listing
@@ -1036,6 +1044,7 @@ def _memory_read(ctx: Any, node_id: str = "", room_id: Any = None, after_seq: in
             with capture(root, tail="none"):  # a mark older than its outcome facts: its review record as it reads now
                 head, body = listing(str(room_id), store.active_marks(None) if room_id == "late_reviews" else (),
                                      _notes_by_room(store) if room_id == "notes" else {},
+                                     drafts=store.waiting_drafts() if room_id == "drafts" else (),
                                      label=room_labeler(root) if room_id == "late_reviews" else None,
                                      outcome=lambda mark: mark_outcome(mark, root),
                                      landing=lambda mark: mark_landing(mark, root))
@@ -1117,7 +1126,7 @@ def chronicle_tools() -> List[ToolEntry]:
         "source": {"type": "string", "description": "identity, world, workpad (this task's project) or workpad:<project id>."},
         "version": {"type": "string", "description": "Revision of the source, not a chronicle record's."},
         "node_id": {"type": "string", "description": "One record, as it acts now: coverage as counts, decisions under it, the stamp one line per task, and its sources."},
-        "room_id": {**room, "description": room["description"].removesuffix(".") + ", not always its view's This room; name the room_id its readers print. '*' lists all open rooms by conversation (label, period, counts, reader); 'conversations' lists the conversations whose words no page holds, with the act that seals each; 'late_reviews' lists unreleased host review marks; 'notes' lists unsealed mind notes. Lists name ids, rooms, dates and exact readers, oldest first."},
+        "room_id": {**room, "description": room["description"].removesuffix(".") + ", not always its view's This room; name the room_id its readers print. '*' lists open rooms by conversation (label, period, counts, reader); 'conversations' those whose words no page holds, with the act that seals each; 'late_reviews' unreleased host review marks; 'notes' unsealed mind notes; 'drafts' undecided helper drafts. Lists name ids, rooms, dates and exact readers, oldest first."},
         "after_seq": {"type": "integer", "minimum": 0, "description": "Room records and marks after it (e.g. the previous page's next_after_seq)."},
         "rows": {"type": "boolean", "description": "true: verbatim room chat in stored order (send order: chat_history); from/to, task_id, period and untold filter it."},
         "from": {"type": "string", "description": "rows: the first row's address as printed; a time goes into period."},

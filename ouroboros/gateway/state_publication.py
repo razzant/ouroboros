@@ -1,16 +1,13 @@
-"""``/api/state``'s display publication: one producer and one encoded body per revision (cost law L6).
+"""``/api/state``'s display publication: one producer and one encoded common body per revision (cost law L6).
 
-Every ``GET /api/state`` used to run the whole census (a queue copy under Q, a hot-fact snapshot, strict
-document loads, usage reads, every held custody run, the project registry) in the default executor,
-with no single-flight; a client that gave up left its build running and its retry started another.
-
-Now the serving app holds ONE publication of its data root. A request with no refresh in flight starts one executor job
+The serving app holds one publication of its data root. A request with no refresh in flight starts one executor job
 that probes the revision (``probe``: cheap reads) and, only when it differs from the held
 publication's, produces the body (``gateway/state.py:_state_snapshot`` plus ``produced_fields``) and
 encodes it once. Requests that arrive meanwhile await that same job; a cancelled waiter leaves without
 starting anything, and the shared job finishes for the others (a thread is never abandoned midway;
 its publication serves the next reader). Readers who joined after the job's reads began may postdate a failed read
-it reports (a Retry): they share one later job, once. A committed settings receipt invalidates this app's publisher
+it reports (a Retry), or observe a newer queue mark: they share one later job, once.
+A committed settings receipt invalidates this app's publisher
 before the save answers. A reader arriving after that receipt waits for a publication begun after it: an older flight
 finishes once, then those readers share one replacement. This in-memory revision adds no reads or durable state;
 ordinary file probes still discover writes made outside this app. It prevents post-save confirmation from reading
@@ -27,6 +24,7 @@ mid-production makes the next probe differ: one more production, never a stale b
              ``publication_marker`` of the same roots, its count of local days and the local day now;
 ``dialogue`` the file, both stream ends and the revisions of changes outside append, in one snapshot;
 ``bindings`` ``projects_registry.bindings_revision`` (the bindings' store revision and the registry file: the census names Projects too);
+``project_files`` the profile and current database that own those addresses, including a pending legacy file;
 ``files``    the identities of ``state.json`` (and its last-good copy), ``settings.json`` and the
              evolution campaign; ``places`` those of the place store and the link registry, which the
              consciousness state line reads (a linked Ouroboros that may start work names the switch's Off);
@@ -58,7 +56,10 @@ what a later production can read, even when two probes fail in the same way. A g
 
 Process facts (uptime, workers, supervisor readiness, the boot document, served UI, runtime/context/
 safety modes, effort range) are assembled per request without I/O and spliced in front of the encoded
-body; ``task_bindings`` follows the request's ``bindings_since``, compared with the map's own digest (``map_revision``). ``boot.jobs`` is the store's job rows
+body. Only an older reader requests the complete map and reservations. That read has its own shared flight,
+matched to the common generation, so a compact reader can finish while the map is still being built.
+The addresses outlive changes to message dates. Only the legacy date token needs a matching date observation.
+``bindings_since`` compares with the digest of the encoded map itself. ``boot.jobs`` is the store's job rows
 as the last production read them: the in-memory value ``/api/health`` serves without a store read.
 
 Display only: no mutation authority is derived from a publication (every door re-reads its own);
@@ -74,8 +75,8 @@ import logging
 import pathlib
 import threading
 import time
-from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Optional, Tuple
+from dataclasses import dataclass, field, replace
+from typing import Any, Callable, Dict, NamedTuple, Optional, Tuple
 
 from ouroboros import utils
 from ouroboros.store_access import published_dialogue_reads
@@ -87,15 +88,50 @@ AGE_HEADER = "X-Ouroboros-State-Age"
 
 
 @dataclass(frozen=True)
+class _DialogueRevision:
+    ends: tuple
+    text: Any
+    state: Any
+    dates: tuple  # includes the store incarnation
+
+
+@dataclass(frozen=True)
+class _ProjectFiles:
+    registry: Any
+    committed: bool
+    database: tuple | None
+    legacy: bool | str
+
+
+@dataclass(frozen=True)
+class LegacyFields:
+    """The old wire's two unbounded fields, encoded independently of the page's clocks."""
+
+    bindings: bytes = b"{}"
+    revision: str = ""
+    rooms: bytes | None = None
+    messages: str | None = None
+    count: int | None = None
+    reusable: bool = False
+    moves: tuple | None = None
+    files: _ProjectFiles | None = None
+    catalog: str | None = None
+
+
+@dataclass(frozen=True)
 class Publication:
     """One produced display body and the revision it was produced at."""
 
     key: Tuple[Any, ...]
     generation: int
     published_at: float
-    body: bytes  # the encoded JSON object of every produced field
-    bindings: bytes  # the encoded task_bindings map
-    bindings_revision: str
+    body: bytes  # shared by both views
+    compact: dict
+    project_files: _ProjectFiles | None
+    moves: tuple | None
+    dates: tuple | None
+    partial_feed: bool
+    legacy: LegacyFields | None = None
     roots: frozenset = frozenset()  # other data roots this production read: the next probe stamps them too
     jobs: Dict[str, Any] = field(default_factory=dict)  # the store's named-job rows this production read
     settings_revision: int = 0  # acknowledged app writes preceding this production
@@ -117,28 +153,30 @@ def encode(value: Any) -> bytes:
     return text.encode("utf-8")
 
 
-def wire_bindings(bindings: Any) -> Dict[str, Dict[str, Any]]:
-    """The bindings map as a reader receives it: each bound task's Project id and room, without the Project's name.
-    The server's own map keeps the name for the census rows that show it; a reader opens only the id, and a name in
-    every entry made each rename a new map for every reader and tied the map's revision to the registry."""
-    return {str(task): {key: value for key, value in row.items() if key != "project_name"}
-            for task, row in (bindings if isinstance(bindings, dict) else {}).items() if isinstance(row, dict)}
+def wire_bindings(bindings: dict) -> Dict[str, Dict[str, Any]]:
+    """Only public addresses. A rename must not invalidate every reader's map."""
+    return {str(task): {"project_id": row["project_id"], "chat_id": row["chat_id"]}
+            for task, row in bindings.items()}
 
 
-def map_revision(bindings: Any) -> str:
-    """The revision a reader holds its ``task_bindings`` map by: a digest of the bytes it was sent. The map itself
-    names its revision, so it stands while those bytes would be the same, whatever else was written meanwhile (a
-    Project touched, the serving process restarted), and it moves exactly when a reader's map would differ."""
-    return hashlib.sha256(encode(bindings)).hexdigest()[:16]
+def map_revision(encoded: bytes) -> str:
+    """Hash the very bytes sent to an older reader, independent of registry and process generations."""
+    return hashlib.sha256(encoded).hexdigest()[:16]
 
 
-def response_body(publication: Publication, live: Dict[str, Any], *, bindings_unchanged: bool) -> bytes:
-    """The response bytes: the request's bindings answer and the per-request process facts (``live``) in front of
-    the publication's encoded fields. Both sides always hold fields and their keys never meet (``produced_fields``
-    owns the rest), so the join is the bytes of one object; no produced byte is decoded or encoded again."""
-    head = encode({**live, "task_bindings_unchanged": bool(bindings_unchanged)})
-    bindings = b"null" if bindings_unchanged else publication.bindings
-    return b'{"task_bindings":' + bindings + b"," + head[1:-1] + b"," + publication.body[1:]
+def response_body(publication: Publication, live: Dict[str, Any], *, compact: bool, since: str) -> bytes:
+    """Splice the requested view and live process facts into the common object, with disjoint field names."""
+    if compact:
+        return encode({**live, **publication.compact})[:-1] + b"," + publication.body[1:]
+    legacy = publication.legacy
+    if legacy is None:
+        raise ValueError("No legacy fields for this publication")
+    unchanged = bool(since) and since == legacy.revision
+    head = encode({**live, "task_bindings_unchanged": unchanged, "task_bindings_revision": legacy.revision,
+                   "project_messages_revision": legacy.messages, "project_listable_count": legacy.count})
+    return b"".join((b'{"task_bindings":', b"null" if unchanged else legacy.bindings, b",",
+                     b'"project_chat_ids":', legacy.rooms or b"null", b",", head[1:-1], b",",
+                     memoryview(publication.body)[1:]))
 
 
 # ---- the revision ------------------------------------------------------------------------------
@@ -148,7 +186,14 @@ def _unprovable() -> object:
     return object()
 
 
-def _queue_revision(folder_waits: Optional[dict] = None) -> Tuple[Any, ...]:
+class _QueueRevision(NamedTuple):
+    mark: int
+    pending: tuple
+    running: tuple
+    reserved: tuple
+
+
+def _queue_revision(folder_waits: Optional[dict] = None) -> _QueueRevision:
     """The queue's revision, the live ids, each RUNNING row's model activity, sent attempt context, lead, tier receipt
     and Preparing phase/reason (in-memory facts the documents omit), and the admission reservations (id and
     token: one withholds an expired park's Close offer, and its arrival or release moves no document). A work's Standard
@@ -171,7 +216,7 @@ def _queue_revision(folder_waits: Optional[dict] = None) -> Tuple[Any, ...]:
         running.append((str(task_id), attempt, json.dumps(live, sort_keys=True, default=str),
                         str(meta.get("turn_phase") or "")))
     reserved = tuple(sorted((str(tid), str(token)) for tid, token in dict(queue.ADMISSION_RESERVATIONS).items()))
-    return (queue_revision(), tuple(pending), tuple(running), reserved)
+    return _QueueRevision(queue_revision(), tuple(pending), tuple(running), reserved)
 
 
 def _store_revision(root: str) -> Any:
@@ -258,9 +303,10 @@ def _dialogue_revision(root: str) -> Any:
         with ds.transaction(root, write=False, existing_only=True) as conn:
             ends = tuple(conn.execute("SELECT next_seq FROM streams WHERE stream=?", (stream,)).fetchone()[0]
                          for stream in ds.STREAMS)
-            marks = tuple(ds._meta(conn, key) for key in ("created_at", "chat_text_revision", ds.STATE_REVISION,
-                                                          room_messages.GENERATION_KEY, room_messages.REVISION_KEY))
-        return (identity, ends, marks) if store.file_identity(path) == identity else None
+            dates = (identity, ds._meta(conn, "created_at"), ds._meta(conn, room_messages.GENERATION_KEY),
+                     ds._meta(conn, room_messages.REVISION_KEY))
+            stamp = _DialogueRevision(ends, ds._meta(conn, "chat_text_revision"), ds._meta(conn, ds.STATE_REVISION), dates)
+        return stamp if store.file_identity(path) == identity else None
     except Exception:
         return None
 
@@ -272,6 +318,95 @@ def _bindings_revision(root: str) -> Any:
         return bindings_revision(root) or _unprovable()
     except Exception:
         return _unprovable()
+
+
+def _project_files(root: str) -> _ProjectFiles | None:
+    """The atomic registry replacement can be compared across one read even within a clock tick."""
+    from ouroboros import projects_registry as registry, store, store_bindings
+
+    try:
+        stamp = registry._reply_registry_identity(root)
+        if stamp is None:
+            return None
+        return _ProjectFiles(registry=stamp, committed=registry._registry_witness_path(root).exists(),
+                             database=store.file_identity(store.store_path(root)),
+                             legacy=store_bindings.legacy_present(root))
+    except OSError:
+        return None
+
+
+def _moves(root: str, files: _ProjectFiles | None) -> tuple | None:
+    """What identifies the map even when the registry, the queue or message clocks change."""
+    from ouroboros import store, store_bindings
+    from ouroboros.projects_registry import registry_profile
+    from ouroboros.store_access import published_transactions
+
+    if files is None:
+        return None
+    try:
+        with store.acquisition_budget(0), published_transactions():
+            return registry_profile(files.registry), files.database, store_bindings.revision(root, legacy=files.legacy)
+    except Exception:
+        return None
+
+
+def _legacy_fields(root: str, publication: Publication, previous: LegacyFields | None) -> LegacyFields:
+    """Only a full reader pays for reservations, Project-only dates and the public bindings map."""
+    from ouroboros.gateway.state import _task_bindings_safe
+    from ouroboros.projects_registry import list_sidebar_projects, readable_rooms, registry_reusable
+    from ouroboros.room_messages import project_revision
+
+    if publication.moves is None or not previous or previous.moves != publication.moves:
+        previous = None
+    # A missing registry needs a fresh first-use proof. A racy file certifies no later read.
+    files = publication.project_files
+    if (files is None or not registry_reusable(files.registry)
+            or not isinstance(_component(publication.key, "bindings"), str)):
+        files = None
+    same_registry = previous is not None and files is not None and files == previous.files
+    catalog = publication.compact["project_messages_revision"]
+    count = publication.compact["project_listable_count"]
+    # Qualify dates before the potentially long export. Later messages leave this observation intact.
+    dated = catalog is not None
+    messages = None
+    if dated and same_registry and previous.catalog == catalog and previous.messages and not publication.partial_feed:
+        messages = previous.messages
+    elif (dated or publication.partial_feed) and publication.project_files is not None:
+        try:
+            listable = list_sidebar_projects(root, require_readable=True)
+            if publication.partial_feed:
+                count = len(listable)  # legacy counts the readable neighbours of a damaged row
+            if dated:
+                candidate = project_revision(root, listable)
+                # A later message must not make an older page look current. It cannot invalidate addresses.
+                now = _dialogue_revision(root)
+                if isinstance(now, _DialogueRevision) and now.dates == publication.dates:
+                    messages = candidate
+        except Exception:
+            log.debug("Legacy Project feed unavailable", exc_info=True)
+            count = None
+
+    rooms = previous.rooms if same_registry else None
+    if rooms is None and publication.project_files is not None:
+        try:
+            reserved = readable_rooms(root)  # includes tombstones
+            if reserved is not None:
+                rooms = encode(sorted(reserved))
+        except Exception:
+            log.debug("Legacy Project reservations unavailable", exc_info=True)
+    if rooms is None:
+        count = None
+    bindings, revision = b"{}", ""
+    if previous and rooms is not None:
+        bindings, revision = previous.bindings, previous.revision
+    elif publication.moves is not None:
+        # A missing registry can still leave a valid map. A torn one cannot.
+        availability = {"complete": True}
+        bindings = encode(wire_bindings(_task_bindings_safe(root, availability=availability)))
+        revision = map_revision(bindings) if availability["complete"] else ""
+    reusable = bool(revision) and count is not None and (not dated or messages is not None)
+    return LegacyFields(bindings=bindings, revision=revision, rooms=rooms, messages=messages, count=count,
+                        reusable=reusable, moves=publication.moves, files=files, catalog=catalog)
 
 
 def _file_stamps(paths) -> Tuple[Any, ...]:
@@ -310,8 +445,7 @@ def _place_files(drive_root: str) -> Tuple[Any, ...]:
 
 
 def _direct_turns_source() -> Tuple[list, bool]:
-    """The direct turns the census starts from, with whether the read was complete: the one seam for their
-    source (today the process registry; the conversation lane's RUNNING rows replace it)."""
+    """The inline registry and the conversation lane's RUNNING turns, with their coverage."""
     from ouroboros.gateway import state as gateway_state
 
     availability: Dict[str, Any] = {"complete": True}
@@ -407,6 +541,11 @@ def probe(drive_root: str, roots=frozenset(), *, direct: Optional[Tuple[list, bo
 
 # ---- the single-flight publisher -------------------------------------------------------------
 
+def _component(key: tuple, name: str) -> Any:
+    """A named pair in the probe. Other entries, such as the live census, have several values."""
+    return next((part[1] for part in key if isinstance(part, tuple) and len(part) == 2 and part[0] == name), None)
+
+
 def _panic_queue_state(drive_root: str, tasks_ready: bool) -> str:
     """Whether the Panic census may speak for the saved queue: ``ready``, or why not: ``not_ready`` (tasks are
     starting), ``queue_unowned`` (the saved queue is not in this process's custody, so its census says nothing about
@@ -438,6 +577,11 @@ def panic_recovery_reason(queue_state: str, census_complete: bool) -> Optional[s
     return "read_failed" if queue_state == "read_failed" or not census_complete else "queue_unowned"
 
 
+class _ExportFlight(NamedTuple):
+    generation: int
+    future: asyncio.Future
+
+
 class Publisher:
     """One data root's held publication and its one refresh in flight."""
 
@@ -449,6 +593,8 @@ class Publisher:
         self._settings_revision = 0
         # The refresh in flight: its loop, its future and whether its reads have begun.
         self._flight: Optional[Tuple[asyncio.AbstractEventLoop, asyncio.Future, threading.Event]] = None
+        self._legacy_flight: _ExportFlight | None = None
+        self._last_export: LegacyFields | None = None
         self.productions = 0  # bodies produced in this process (the reuse is observable)
 
     def invalidate_settings(self) -> None:
@@ -472,10 +618,12 @@ class Publisher:
         authors = live_presence_roots(self.drive_root)
         model_catalog = model_routing_catalog()
         folder_waits, spend = {}, observed_allowance(self.drive_root)
+        files = _project_files(self.drive_root)
         key = (*probe(self.drive_root, held.roots if held else frozenset(), direct=direct, checkout=checkout,
                       authors=authors, folder_waits=folder_waits, model_catalog=model_catalog, spend=spend),
+               ("project_files", files),
                ("panic_recovery_ready", panic_queue), ("supervisor_start", tasks_ready, supervisor_failed))
-        probed = all((source, None) not in key for source in ("stores", "usage", "dialogue"))
+        probed = files is not None and all((source, None) not in key for source in ("stores", "usage", "dialogue"))
         if (held is not None and probed and held.census_reusable and held.key == key
                 and held.settings_revision == settings_revision and held.covers_clock(time.time())):
             if not held.member_run_activity:
@@ -484,17 +632,24 @@ class Publisher:
 
             if held.member_run_activity == current_activities(self.drive_root, held.member_run_activity):
                 return held
+        dialogue = _component(key, "dialogue")
+        moves = _moves(self.drive_root, files)
         produced = produce(direct, checkout, authors, folder_waits, model_catalog)
-        bindings = produced.pop("task_bindings") or {}
+        compact = produced.get("compact", {})
+        body = encode(produced["fields"])
         roots, verified = _owned_dependencies(produced.get("roots") or (), self.drive_root)
         # A read of the spend that landed since the probe may stand in this body: then the key is not its own.
         verified = verified and observed_allowance(self.drive_root) == spend
+        if compact and (compact["placement_revision"] is None or moves is None):
+            verified = False
         with self._lock:
             self._generation += 1
             self.productions += 1
             publication = Publication(
-                key=key, generation=self._generation, published_at=time.time(), body=encode(produced["fields"]),
-                bindings=encode(bindings), bindings_revision=str(produced.get("task_bindings_revision") or ""),
+                key=key, generation=self._generation, published_at=time.time(), body=body,
+                compact=compact, project_files=files, moves=moves,
+                dates=dialogue.dates if isinstance(dialogue, _DialogueRevision) else None,
+                partial_feed=compact.get("project_listable_count") is None and bool(produced["fields"].get("projects")),
                 roots=roots, census_reusable=probed and verified and produced.get("census_reusable") is not False,
                 jobs=dict(produced.get("jobs") or {}), member_run_activity=produced.get("member_run_activity") or {},
                 settings_revision=settings_revision,
@@ -505,19 +660,62 @@ class Publisher:
             self.held = publication
         return publication
 
+    @published_dialogue_reads()
+    def _extend(self, publication: Publication) -> Publication | None:
+        """Publish an extension only for the generation whose sources it read. Never hold the
+        settings lock across a read or encoding, nor replace a newer common publication."""
+        with self._lock:
+            previous = self._last_export
+        legacy = _legacy_fields(self.drive_root, publication, previous)
+        files = _project_files(self.drive_root)
+        matched = files == publication.project_files and _moves(self.drive_root, files) == publication.moves
+        extended = replace(publication, legacy=legacy if matched else None,
+                           census_reusable=publication.census_reusable and matched and legacy.reusable)
+        with self._lock:
+            if self.held is publication:
+                self.held = extended
+            # A faster compact read can already own a later generation. The address bytes
+            # are still good at their own source revision, even if the date read raced.
+            if matched:
+                self._last_export = legacy if legacy.revision else None
+        return extended if matched else None
+
+    async def _with_legacy(self, publication: Publication) -> Publication | None:
+        if publication.legacy is not None:
+            return publication
+        loop = asyncio.get_running_loop()
+        flight = self._legacy_flight
+        while flight is not None and flight.future.get_loop() is loop:
+            # A fast-changing census must not leave one full export running per generation.
+            if flight.generation == publication.generation:
+                return await asyncio.shield(flight.future)
+            if flight.future.done():
+                break
+            await asyncio.shield(flight.future)
+            flight = self._legacy_flight
+        future = asyncio.create_task(asyncio.to_thread(self._extend, publication))
+        self._legacy_flight = _ExportFlight(publication.generation, future)
+        future.add_done_callback(_retrieve)
+        return await asyncio.shield(future)
+
     async def current(self, produce: Callable[..., Dict[str, Any]], *, tasks_ready: bool = False,
-                      supervisor_failed: bool = False, builtin_dir: Any = None) -> Publication:
-        """Share a flight with this request's startup state, current local Stop and acknowledged settings. A flight
-        already reading on arrival may report an older failure or park deadline state. A later flight shared by
-        such readers checks once more if the read failed or its park clock range excludes their arrival."""
+                      supervisor_failed: bool = False, builtin_dir: Any = None, legacy: bool = False) -> Publication:
+        """Share a flight with this request's startup state, current local Stop and acknowledged settings.
+        Readers arriving during a failed read, after a queue change or after a parked deadline share one later check.
+        A legacy reader also retries once if its separate address read raced a move."""
         from supervisor.consciousness_carriers import observed_stop_here
+        from supervisor.queue_publication import queue_revision
 
         arrived = time.time()
+        moved = False
         loop = asyncio.get_running_loop()
         with self._lock:
             minimum = self._settings_revision
         flight = self._flight
         begun = flight[1] if flight is not None and flight[0] is loop and flight[2].is_set() else None
+        mark = queue_revision() if begun is not None else None  # a control receipt may postdate a successful read
+        export = self._legacy_flight
+        joining = export.generation if export and export.future.get_loop() is loop and not export.future.done() else None
         while True:
             flight = self._flight
             if flight is None or flight[0] is not loop or flight[1].done():
@@ -534,16 +732,31 @@ class Publisher:
             else:
                 future = flight[1]
             value = await asyncio.shield(future)  # a cancelled waiter leaves; the shared refresh goes on
-            if future is begun and (value.panic_recovery_reason == "read_failed" or not value.census_reusable
-                                    or not value.covers_clock(arrived)):
-                begun = None  # once: another deadline or a persistent failure does not loop
-                continue
+            if future is begun:
+                queue = _component(value.key, "queue")
+                if (value.panic_recovery_reason == "read_failed" or not value.census_reusable
+                        or not value.covers_clock(arrived) or queue is not None and queue.mark != mark):
+                    begun = None  # once: another deadline or a persistent failure does not loop
+                    continue
             stop = observed_stop_here(self.drive_root)
             same_stop = all(part[1:] == (stop,) for part in value.key
                             if isinstance(part, tuple) and part[:1] == ("consciousness_stop_here",))
-            if (value.settings_revision >= minimum and same_stop
-                    and ("supervisor_start", tasks_ready, supervisor_failed) in value.key):
+            if (value.settings_revision < minimum or not same_stop
+                    or ("supervisor_start", tasks_ready, supervisor_failed) not in value.key):
+                continue
+            if not legacy:
                 return value
+            extended = await self._with_legacy(value)
+            if observed_stop_here(self.drive_root) != stop:
+                continue
+            if extended is not None:
+                if joining == value.generation and not extended.legacy.reusable:
+                    joining = None  # Retry may have arrived after this failed legacy read.
+                    continue
+                return extended
+            if moved:  # A second race leaves only the legacy fields unknown, never a mismatched map.
+                return replace(value, legacy=LegacyFields())
+            moved = True
 
 
 def settings_written(request: Any) -> None:
@@ -659,8 +872,7 @@ def _accounting_block(accounting: Dict[str, Any], available: bool, limit: float)
 
 
 def produced_fields(snap: Dict[str, Any]) -> Dict[str, Any]:
-    """Every ``StateResponse`` field the production owns, from one ``_state_snapshot``: all but the process
-    facts and the bindings map, which ``live_fields`` and the request add at serve time."""
+    """Fields shared by both views, without live process facts or the view's Project metadata."""
     from supervisor.state import STATE_READ_KEY, control_value
 
     st = snap["st"]
@@ -706,11 +918,7 @@ def produced_fields(snap: Dict[str, Any]) -> Dict[str, Any]:
         "github_token_configured": snap["github_token_configured"],
         "accounting": _accounting_block(snap["accounting"], available, limit),
         "projects": snap["projects"],
-        "project_messages_revision": snap.get("project_messages_revision"),
-        "project_listable_count": snap.get("project_listable_count"),
-        "project_chat_ids": snap["project_chat_ids"],
         "main_visible_revision": snap.get("main_visible_revision"),
-        "task_bindings_revision": snap["task_bindings_revision"],
         "active_direct_turns": snap.get("active_direct_turns") or [],
         "active_chat_activities": snap.get("active_chat_activities") or [],
         "active_chat_activities_complete": snap.get("active_chat_activities_complete") is True,

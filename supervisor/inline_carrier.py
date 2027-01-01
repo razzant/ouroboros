@@ -194,7 +194,8 @@ def _disclose(task: Dict[str, Any], executor: str, reason: str) -> None:
 
 
 def start_inline_turn(meta: Dict[str, Any], *, executor: str, reason: str, agent: Any = None, gate: tuple | None = None,
-                      realtime_turn: Any = None, on_failure: Optional[Callable[[Any, BaseException], bool]] = None) -> Any:
+                      realtime_turn: Any = None, on_failure: Optional[Callable[[Any, BaseException], bool]] = None,
+                      execution: Any = None) -> Any:
     """Prepare outside Q, then bind the admitted RUNNING row and start its body under Q.
 
     ``meta`` is the lane's RUNNING meta (``conversation_lane.admit_turn``), no carrier's
@@ -273,10 +274,12 @@ def start_inline_turn(meta: Dict[str, Any], *, executor: str, reason: str, agent
             if presence and not armed() and pool.RUNNING.get(task_id) is meta:
                 raise InlineExecutorUnavailable("Presence admission changed. Retry the same event.")
             return None
-        return _bind_inline_turn(meta, executor, reason, agent, out_q, realtime_turn, on_failure, may_register)
+        return _bind_inline_turn(meta, executor, reason, agent, out_q, realtime_turn, on_failure, may_register,
+                                 execution=execution)
 
 
-def _bind_inline_turn(meta, executor, reason, agent, out_q, realtime_turn, on_failure, may_register):
+def _bind_inline_turn(meta, executor, reason, agent, out_q, realtime_turn, on_failure, may_register, *,
+                      execution: Any = None):
     """Under Q. Only the exact waiting row may register, and a drain must see its actor or prevent it."""
     import queue as stdqueue
     from functools import partial
@@ -313,19 +316,20 @@ def _bind_inline_turn(meta, executor, reason, agent, out_q, realtime_turn, on_fa
             task_id, int(task.get("chat_id") or 0), client_message_id=str(meta.get("client_message_id") or ""),
             project_id=str(task.get("project_id") or ""), kind="presence" if presence else "direct_chat",
             origin_message_ref=task.get("origin_message_ref"), actor=agent,
-            reply_expected=bool(meta.get("reply_expected")),
+            reply_expected=bool(meta.get("reply_expected")), execution=execution,
         )
         entry.executor = executor
         task["_execution_owner"] = owner
-    if entry.execution is not None:
-        entry.execution.advance("started")
     slot = pool.Worker(wid=wid, proc=None, in_q=in_q, busy_task_id=task_id, lane=LANE_CONVERSATION, executor=executor)
     slot.booting, slot.reaping = False, False
 
     def body() -> None:
-        from supervisor.worker_process import run_worker_task
-
         try:
+            if entry.execution is not None:
+                entry.execution.bind_thread()
+                entry.execution.advance("started")
+            from supervisor.worker_process import run_worker_task
+
             _disclose(task, executor, reason)  # only a thread that actually started can record an execution
             run_worker_task(agent, dispatched, wid=wid, out_q=out_q, repo_dir=str(pool.REPO_DIR),
                             drive_root=str(pool.DRIVE_ROOT), on_failure=on_failure)
@@ -465,7 +469,7 @@ def run_inline_turn(
                 gate = _pool().repo_writer_admission_fact(quiz=True)
                 if start_inline_turn(
                     meta, executor=executor, reason="live_call" if realtime_turn is not None else "degraded",
-                    realtime_turn=realtime_turn, gate=gate,
+                    realtime_turn=realtime_turn, gate=gate, execution=execution,
                     on_failure=lambda runner, error: _inline_failure({**admitted, "agent": runner}, error),
                 ) is None:
                     raise RuntimeError(f"conversation turn {task['id']} left the queue before its executor started")

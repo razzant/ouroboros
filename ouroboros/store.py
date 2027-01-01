@@ -1359,9 +1359,28 @@ class Txn:
         return [record["task_id"] for record in self.conn.execute("SELECT task_id FROM tasks ORDER BY task_id")]
 
     def write_seqs(self) -> Dict[str, Tuple[int, Any]]:
-        """Every task's ``(write_seq, updated_at)`` (``task_store.signature``): one narrow scan of which rows changed."""
-        return {record["task_id"]: (record["write_seq"], record["updated_at"])
-                for record in self.conn.execute("SELECT task_id, write_seq, updated_at FROM tasks")}
+        """Every task's (write_seq, updated_at). Invalid UTF-8 in a stamp, like a BLOB,
+        leaves that task unstamped. Without a readable key the inventory itself is unknown."""
+        def text(raw):
+            try:
+                return raw.decode("utf-8")
+            except UnicodeDecodeError:
+                return raw
+
+        # This lease is exclusive, including against nested reads. Restore its decoder
+        # even on a failed scan; no second pass or per-row casts on the whole store.
+        decoder = self.conn.text_factory
+        try:
+            self.conn.text_factory = text
+            rows = self.conn.execute("SELECT task_id, write_seq, updated_at FROM tasks")
+            stamps = {}
+            for tid, seq, updated in rows:
+                if not isinstance(tid, str):
+                    raise StoreError("unreadable task id in the write stamps")
+                stamps[tid] = seq, updated
+            return stamps
+        finally:
+            self.conn.text_factory = decoder
 
     def body_text(self, task_id: str) -> Optional[str]:
         record = self.conn.execute("SELECT body FROM task_bodies WHERE task_id=?", (task_id,)).fetchone()

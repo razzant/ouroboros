@@ -31,6 +31,7 @@ LAUNCHER_ACK = "launcher_waitpid"
 LAUNCHER_OFFER_PREFIX = "launcher-return-"
 QUIZ_RETURN_NAMES = "quiz_reader_task_ids"
 QUIZ_UNSEEN_EXCLUDED = "quiz_reader_unseen_excluded"
+UPDATE_CONFIRMED = "update_confirmed_at"  # only on an update's receipt: empty until the next boot confirms that update
 
 
 def receiver_revoked() -> bool:
@@ -63,6 +64,15 @@ def carried_id(row: dict, field: str = "carried_from") -> str:
 
 def acknowledged(row: dict) -> bool:
     return row.get("status") in (EXIT_ACK, RETURN_BOUND) and row.get("exit_code") == 42
+
+
+def unsaid_update(row: Mapping) -> dict:
+    """What an older version left out of an update's receipt. One received while an update's marker is still here owes
+    that update's word, as it would from the present writer (``restart_returns.record_named_returns``)."""
+    from ouroboros.settings_tier_boot import read_marker
+
+    told = UPDATE_CONFIRMED in row or row.get("door") == "owner_restart"
+    return {} if told or read_marker()[0] == "absent" else {UPDATE_CONFIRMED: ""}
 
 
 def record_launcher_exit(root: Any, row: dict, *, bind_successor: bool) -> None:

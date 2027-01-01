@@ -684,7 +684,7 @@ def _starting_turn(root, scenario, *, running=None):
     return seen["task_id"]
 
 
-def _api_state(root):
+def _api_state(root, query: bytes = b"", *, app=None):
     """The owner's whole ``GET /api/state`` body, through its real handler."""
     import asyncio
 
@@ -692,9 +692,12 @@ def _api_state(root):
 
     from ouroboros.gateway.state import api_state
 
-    request = Request({"type": "http", "method": "GET", "path": "/api/state", "query_string": b"", "headers": [],
-                       "app": SimpleNamespace(state=SimpleNamespace(drive_root=root, repo_dir=REPO))})
-    return json.loads(asyncio.run(api_state(request)).body)
+    target = app if app is not None else SimpleNamespace(state=SimpleNamespace(drive_root=root, repo_dir=REPO))
+    request = Request({"type": "http", "method": "GET", "path": "/api/state", "query_string": query, "headers": [],
+                       "app": target})
+    response = asyncio.run(api_state(request))
+    assert response.status_code == 200, response.body
+    return json.loads(response.body)
 
 
 def test_a_starting_turn_is_preparing_in_its_room_with_no_door_never_an_empty_complete_census(root):
@@ -987,3 +990,126 @@ def test_a_refused_witness_delete_leaves_a_leftover_no_reader_believes_and_other
         patch.setattr(pathlib.Path, "unlink", refused(OSError(errno.EIO, "disk failure")))
         assert presence_execution_witness("turn-a", drive_root=tmp_path) is None
     assert live_authors(drive_root=tmp_path) == [] and not witness.exists()
+
+
+@pytest.mark.parametrize("chat", [1, 1 << 53])
+def test_moved_text_presence_keeps_a_stored_project_outside_the_web_lookup_range(root, chat):
+    from ouroboros import projects_registry
+    from ouroboros.presence_carrier import moved_text_turn
+
+    seen = {}
+
+    def scenario(author, task):
+        legacy = {"id": PROJECT, "name": "Earlier room", "chat_id": chat}
+        projects_registry._registry_path(root).write_text(json.dumps({"projects": [legacy]}), encoding="utf-8")
+        seen["chat"] = _move(root, task["id"], PROJECT)
+        seen["pausable"] = moved_text_turn(root, task["id"], task["metadata"])
+        seen["views"] = [_api_state(root, query) for query in (b"", b"view=compact")]
+
+    tid = _live_turn(root, scenario)
+    assert seen["chat"] == chat and seen["pausable"]
+    full, compact = seen["views"]
+    assert full["task_bindings"][tid] == {"project_id": PROJECT, "chat_id": chat}
+    assert compact["view"] == "compact"
+    for body in (full, compact):
+        row, work = _row(body["active_chat_activities"], tid), _work(body, tid)
+        assert body["active_chat_activities_complete"] and body["works_complete"] and work["confirmed"]
+        assert (row["chat_id"], row["project_id"]) == (work["room"], work["project_id"]) == (chat, PROJECT)
+        assert row["presence_pause"] and [c["action"] for c in work["controls"]] == ["pause", "stop"]
+
+
+def test_a_legacy_main_number_needs_a_move_to_borrow_the_display_label(root):
+    from ouroboros import projects_registry
+    from supervisor.active_activity import get_direct_activity_registry
+
+    def scenario(author, task):
+        path = projects_registry._registry_path(root)
+        room = {"id": PROJECT, "name": "Earlier room", "chat_id": 1}
+        path.write_text(json.dumps({"projects": [room]}), encoding="utf-8")
+        tid = task["id"]
+        assert _move(root, tid, PROJECT) == 1
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc["projects"].append({"chat_id": 999})  # the strict registry cannot give names
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        direct = get_direct_activity_registry()
+        direct.register("main-lease", 1, project_id=PROJECT, kind="direct_chat", phase="working")
+        try:
+            for query in (b"", b"view=compact"):
+                body = _api_state(root, query)
+                actors = body["active_chat_activities"]
+                assert {"reason": "project_registry_unavailable"} in body["main_attention_gaps"]
+                assert _row(actors, "main-lease")["project_name"] == ""
+                assert _row(actors, tid)["project_name"] == "Earlier room"
+                assert _row(actors, tid)["presence_pause"]
+        finally:
+            direct.unregister("main-lease")
+
+    _live_turn(root, scenario)
+
+
+def test_an_unreadable_binding_row_marks_moved_presence_partial_keeps_healthy_sibling_and_recovers(root):
+    from ouroboros import store, store_bindings
+    from tests._bindings import break_bindings, heal_bindings
+
+    seen = {}
+    presence_room = None
+    app = SimpleNamespace(state=SimpleNamespace(drive_root=root, repo_dir=REPO))
+
+    def set_binding_facts(task_id, facts):
+        with store.open_store(root, write=True) as txn:
+            prior = txn.conn.execute(
+                f"SELECT facts FROM {store_bindings.TABLE} WHERE task_id=?", (task_id,)
+            ).fetchone()[0]
+            next_seq = int(txn.meta(store_bindings.SEQ) or 0) + 1
+            txn.conn.execute(
+                f"UPDATE {store_bindings.TABLE} SET seq=?, facts=? WHERE task_id=?", (next_seq, facts, task_id)
+            )
+            txn.set_meta(store_bindings.SEQ, next_seq)
+        store_bindings.forget(root)
+        return prior
+
+    def scenario(author, task):
+        nonlocal presence_room
+        tid = task["id"]
+        presence_room = int(task["chat_id"])
+        control = _DirectActor(root)
+        unmoved = _DirectActor(root, "direct-unmoved")
+        try:
+            seen["chat"] = _move(root, tid, PROJECT)
+            seen["other_chat"] = _move(root, control.task_id, OTHER)
+            seen["healthy"] = _api_state(root, b"view=compact", app=app)
+            original_facts = set_binding_facts(tid, "{bad")
+            seen["damaged"] = _api_state(root, b"view=compact", app=app)
+            set_binding_facts(tid, original_facts)
+            seen["repaired"] = _api_state(root, b"view=compact", app=app)
+            break_bindings(root)
+            seen["broken"] = _api_state(root, b"view=compact", app=app)
+            heal_bindings(root)
+            seen["healed"] = _api_state(root, b"view=compact", app=app)
+        finally:
+            unmoved.close()
+            control.close()
+
+    task_id = _live_turn(root, scenario)
+
+    for label in ("healthy", "damaged", "repaired", "broken", "healed"):
+        body = seen[label]
+        moved = label in {"healthy", "repaired", "healed"}
+        project = (seen["chat"], PROJECT) if moved else (presence_room, "")
+        other = (1, "") if label == "broken" else (seen["other_chat"], OTHER)
+        assert body["view"] == "compact"
+        assert body["active_chat_activities_complete"] is moved and body["works_complete"] is moved
+        for tid, expected in ((task_id, project), ("direct-control", other), ("direct-unmoved", (1, ""))):
+            row, work = _row(body["active_chat_activities"], tid), _work(body, tid)
+            assert (row["chat_id"], row["project_id"]) == (work["room"], work["project_id"]) == expected
+            if tid == task_id:
+                assert bool(row.get("presence_pause")) is moved
+                assert _actions(work) == (["pause", "stop"] if moved else ["stop"])
+            elif tid == "direct-control" and label != "broken":
+                assert {"pause", "stop"} <= set(_actions(work))
+    for label in ("damaged", "broken"):
+        work = _work(seen[label], task_id)
+        assert work["confirmed"] is False
+        assert work["gaps"] == [{"reason": "task_bindings_unavailable", "task_id": task_id}]
+    assert _work(seen["damaged"], "direct-control")["confirmed"]
+    assert _work(seen["healed"], task_id)["confirmed"]

@@ -80,7 +80,7 @@ from ouroboros.chronicle_records import (ACTING_PAGES as _ACTING_PAGES, PAGE_VIE
                                         store_page_view)
 from ouroboros.chronicle_rules import (AUTHOR_KINDS, CORRECTABLE, DELEGATED_FOCUS_ROLES,  # noqa: F401  (the store's import surface)
                                        DRAFTABLE, HEAD_KINDS, KINDS, LATE_REVIEW_OPERATION, ChronicleBusy, ChronicleWriteUnconfirmed, PublishResult,
-                                       RecordRules, is_late_review_mark, mapping, offers, refuse, seal_rooms)
+                                       RecordRules, index_json as _json, is_late_review_mark, journal_record, mapping, offers, refuse, seal_rooms)
 from ouroboros.context_timing import counted, timed
 from ouroboros.platform_layer import (acquire_exclusive_file_lock, kernel_file_locks_enforced,
                                       release_exclusive_file_lock)
@@ -122,10 +122,6 @@ _SCHEMA = """
 _RESET = ("; ".join(TAIL_RESET) + "; DELETE FROM records; DELETE FROM state; DELETE FROM active_marks; "
           "DELETE FROM page_rows; DELETE FROM folded; DELETE FROM told; DELETE FROM held_by; "
           f"DELETE FROM sqlite_sequence WHERE name='records'; PRAGMA user_version={SCHEMA_VERSION};")
-
-
-def _json(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
 def body_sha256(record: Mapping[str, Any]) -> str:
@@ -687,7 +683,7 @@ class ChronicleStore(RecordRules):
             self._set_state(db, "scan", {**self._state(db, "scan", {}), **scan})
 
     def _apply(self, db, record):
-        encoded = _json(record)
+        encoded = _json(record)  # replay the recorded body, including words a new writer could not submit
         old = db.execute("SELECT body FROM records WHERE id=?", (record["id"],)).fetchone()
         if old:
             if old[0] != encoded:
@@ -957,11 +953,12 @@ class ChronicleStore(RecordRules):
 
     def mark(self, target_ref: Dict[str, Any], text: str, author: Dict[str, Any], *, room_id: Any,
              scope: str = "room", quote: Optional[str] = None, record_id: Optional[str] = None,
-             anchor: Optional[Dict[str, Any]] = None) -> PublishResult:
+             anchor: Optional[Dict[str, Any]] = None, quote_verified: bool = False) -> PublishResult:
         # ``anchor``: the action the mark's words meet once per task (``mark_anchors.anchored_note``)
-        return self.publish([{"kind": "mark", "room_id": str(room_id), "target_ref": target_ref, "text": text,
-                              "author": author, "scope": scope, "quote": quote, "visibility": "full",
-                              **({"anchor": anchor} if anchor is not None else {}), **({"id": str(record_id)} if record_id else {})}])
+        record = {"kind": "mark", "room_id": str(room_id), "target_ref": target_ref, "text": text,
+                  "author": author, "scope": scope, "quote": quote, "visibility": "full",
+                  **({"anchor": anchor} if anchor is not None else {}), **({"id": str(record_id)} if record_id else {})}
+        return self._publish(lambda db: self._commit(db, [record], quotes_verified=quote_verified))
 
     def set_mark_view(self, mark_id: str, visibility: str, author: Dict[str, Any], reason: str) -> PublishResult:
         return self._mark_decision("mark_view", mark_id, author, reason, visibility=visibility)
@@ -980,13 +977,15 @@ class ChronicleStore(RecordRules):
     def _commit(self, db, records, scan_state=None, *, quotes_verified=False, pre=None) -> PublishResult:
         if scan_state is not None and not isinstance(scan_state, dict):
             return refuse("invalid", "scan_state is an object merged by top-level key")
+        if scan_state is not None:
+            json.dumps(scan_state, ensure_ascii=False).encode("utf-8")
         if not isinstance(records, (list, tuple)) or not all(isinstance(r, dict) for r in records):
             return refuse("invalid", "records is a list of objects")
         if any(r.get("kind") == "activation" for r in records) and (active := self._state(db, "activation")):
             return PublishResult(True, "unchanged", self._get(db, active["id"]) or active)
         identities = {}
         for supplied in records:
-            record = json.loads(_json(supplied))
+            record = json.loads(journal_record(supplied, verified=quotes_verified))
             record["id"] = str(record.get("id") or uuid.uuid4().hex)
             record["room_id"] = str(record.get("room_id", ""))
             old = db.execute("SELECT body FROM records WHERE id=?", (record["id"],)).fetchone()
@@ -1505,8 +1504,8 @@ class ChronicleStore(RecordRules):
                                            "metadata": {"candidate": candidate}}) not in ("rejected", "candidate")
                        for ident, kind, candidate in look.acting_parts())
 
-    def waiting_drafts(self) -> List[Tuple[str, str]]:
-        """``(room, published)`` of each acting helper draft no decision of mine met (a retired candidate is none,
+    def waiting_drafts(self) -> List[Tuple[str, str, str]]:
+        """``(room, published, id)`` of each acting helper draft no decision of mine met (a retired candidate is none,
         and neither is a telling offered: an offer acts on nothing and returns in its author's result)."""
         with self._reading() as look:
             # Only a helper's record can be a draft (``undecided``): the inventory's author kind skips the rest.
@@ -1517,9 +1516,9 @@ class ChronicleStore(RecordRules):
             records += [({"room_id": room, "ts": ts}, {"id": i, "kind": "telling", "author": {"kind": "helper"},
                                                        "metadata": {"candidate": c}})
                         for _s, room, i, ts, c in look.helper_tellings()]
-            drafts = [facts or look.get(record["id"]) or {} for facts, record in records
+            drafts = [(facts or look.get(record["id"]) or {}, record["id"]) for facts, record in records
                       if self._status(look, record) == "draft"]
-            return [(str(facts.get("room_id") or ""), str(facts.get("ts") or "")) for facts in drafts]
+            return [(str(facts.get("room_id") or ""), str(facts.get("ts") or ""), ident) for facts, ident in drafts]
 
     def sealed_row_refs(self, room_id: Any) -> set:
         """Row refs (``row_sha256`` and ``note:<id>``) the room's acting pages seal; the rest is open."""

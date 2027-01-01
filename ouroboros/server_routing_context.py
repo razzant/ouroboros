@@ -25,9 +25,10 @@ from __future__ import annotations
 
 import pathlib
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, Optional
 
+from ouroboros.routing_dialogue import _recent_routing_dialogue
 from ouroboros.server_process import log
 from ouroboros.store import acquisition_budget
 
@@ -43,6 +44,9 @@ class RootSnapshot:
 
     pairs: tuple = ()
     gap: str = ""
+    # Keep the census identities, including authors between drains. A new
+    # event can reopen intake and a move can change the room before append.
+    _presence: tuple[tuple[str, bool, str], ...] = field(default=(), repr=False, compare=False)
 
     def rows(self, chat_id: Optional[int] = None) -> list:
         """Copies of the rows one chat (``None``: any) may address; a reading direct turn
@@ -60,14 +64,13 @@ class RootSnapshot:
         return out
 
 
-def _task_chats(ctx: Any, task_id: str, task: Dict[str, Any]) -> frozenset:
-    """A root's own ``chat_id`` and its bound Project room (0 when unbound), read now: bindings the store cannot
-    answer raise to ``addressable_roots``, whose snapshot then names its gap, never a root missing from its room."""
-    from ouroboros.projects_registry import project_chat_for_task
+def _task_chats(chat_id: Any, binding: Optional[dict]) -> frozenset:
+    """Keep the original chat and the direct binding's room (0 if absent). A damaged binding raises."""
+    from ouroboros.store_binding_rows import binding_chat
 
-    chats = {project_chat_for_task(ctx.DRIVE_ROOT, task_id, strict=True)}
+    chats = {binding_chat(binding, strict=True)}
     try:
-        chats.add(int(task.get("chat_id") or 0))
+        chats.add(int(chat_id or 0))
     except (TypeError, ValueError):
         pass
     return frozenset(chats)
@@ -135,53 +138,68 @@ def admitted_project_roots(ctx: Any, project_ids: set[str]) -> list:
     return rows
 
 
-def _moved_presence_readers(ctx: Any) -> list:
-    """Live inline Presence authors a move bound to a Project, while their loop takes mail: addressable there like a
-    direct turn. One in this process answers under its admission lock (``author_intake_open``); one its conversation
-    lane carries in another process by its durable intake fact (``author_intake_accepting``), which the delivery
-    re-checks under the mail lock. An unmoved author reads no room, and a closed intake or another author's
-    unreadable facts never hide a reader; a reader's own unreadable facts are the snapshot's gap."""
+def _root_rooms(root: Any, candidates: list[tuple[dict, Any]]) -> RootSnapshot:
+    """Place queue rows, direct turns and accepting Presence authors from one strict read.
+
+    Candidates keep each original chat beside the manifest row. Local Presence authors answer under
+    their admission lock, other processes by their durable intake fact. An unreadable Presence status
+    matters only once the binding proves a move.
+    """
     from ouroboros.conversation_lease import author_intake_accepting, author_intake_open, resolved_presence_turns
     from ouroboros.lead_fact import lead_fields
-    from ouroboros.projects_registry import project_id_for_task
+    from ouroboros.room_membership import reply_chat
     from ouroboros.room_reader import is_reading
+    from ouroboros.store_binding_rows import binding_in
+    from ouroboros.store_bindings import slim_rows
 
-    roots = []
-    for fact in resolved_presence_turns(ctx.DRIVE_ROOT)["roots"]:
+    def key(row: dict) -> str:
+        return str(row["task_id"] or "").strip()
+
+    keys = {key(row) for row, _ in candidates}
+    presence = []
+    census = resolved_presence_turns(root)["roots"]
+    for fact in census:
+        accepts = author_intake_open if fact["local"] else author_intake_accepting
+        if accepts(root, fact["task_id"]):
+            presence.append(fact)
+            keys.add(key(fact))
+
+    keys.discard("")
+    bindings = slim_rows(root, keys, strict=True) if keys else {}
+    pairs = [(row, _task_chats(reply_chat({"chat_id": chat_id}), binding_in(bindings, key(row), strict=True)))
+             for row, chat_id in candidates]
+    for fact in presence:
         task_id, row = fact["task_id"], fact["row"]
-        reading = (author_intake_open(ctx.DRIVE_ROOT, task_id) if fact["local"]
-                   else author_intake_accepting(ctx.DRIVE_ROOT, task_id))
-        project_id = project_id_for_task(ctx.DRIVE_ROOT, task_id, strict=True) if reading else ""
-        if not project_id:
+        binding = binding_in(bindings, key(fact), strict=True)
+        if binding is None:
             continue
         if fact["state"] == "unreadable":
             raise OSError(f"live author {task_id}: {fact['error']}")
         if fact["state"] == "running":
-            roots.append({"task_id": task_id, "status": "running", "project_id": project_id,
-                          "title": _clip_marked(row.get("suggested_name") or row.get("title"), 120),
-                          "objective": "", "chat_id": row.get("chat_id"), "started_at": row.get("started_at"),
-                          "steerable": True, "inline_presence": True,
-                          **lead_fields(row.get("lead"), row),
-                          "room_reader": is_reading(ctx.DRIVE_ROOT, task_id, row, running=True)})
-    return roots
+            moved = {"task_id": task_id, "status": "running", "project_id": binding["project_id"],
+                     "title": _clip_marked(row.get("suggested_name") or row.get("title"), 120),
+                     "objective": "", "chat_id": row.get("chat_id"), "started_at": row.get("started_at"),
+                     "steerable": True, "inline_presence": True, **lead_fields(row.get("lead"), row),
+                     "room_reader": is_reading(root, task_id, row, running=True)}
+            pairs.append((moved, _task_chats(reply_chat(moved), binding)))
+    return RootSnapshot(tuple(pairs), _presence=tuple((key(f), f["local"], f["state"]) for f in census))
 
 
 def addressable_roots(ctx: Any) -> RootSnapshot:
     """The roots one owner message may address, without choosing a target (``RootSnapshot``).
 
-    One typed read gives every root's status and own drive; no result body is decoded. A root
+    One typed read gives every queued root's status and own drive without decoding its result. A root
     its actor's drive reports settled is left out (a split root's child drive: copyback can
     lag): RUNNING can mean only paid post-work remains, and a terminal result cannot drain a
     new owner or peer message, so it is never suggested as steerable. The running roots'
     owner-Pause fences are read in one statement per store and handed to each reader check.
     A carried Presence turn's lane row is its place's conversation, never a steerable root (#2604):
-    a moved author, in this process or the lane carrier's, is addressed as ``_moved_presence_readers``
-    says (``steer_task`` still offers another process's author nothing: ``presence_author_elsewhere``).
+    a moved author, in this process or the lane carrier's, is addressed through ``_root_rooms``
+    (``steer_task`` still offers another process's author nothing: ``presence_author_elsewhere``).
     """
     try:
         from ouroboros.lead_fact import lead_fields
         from ouroboros.room_reader import is_reading
-        from ouroboros.store_bindings import one_read  # every root's room from one read of the bindings
         from ouroboros.store_hot_facts import snapshot as hot_facts
         from ouroboros.task_carrier import execution_kind
         from ouroboros.task_status import SETTLED_STATUSES
@@ -206,14 +224,15 @@ def addressable_roots(ctx: Any) -> RootSnapshot:
             statuses.update(((drive, tid), fact[0]) for tid, fact in task_drive_status(drive, ids).items())
         live = [(root, drive) for root, drive in zip(roots, drives)
                 if statuses.get((drive, root[0]), "") not in SETTLED_STATUSES]
-        pairs = []
-        with hot_facts([(drive, str(task.get("root_task_id") or tid))  # a store that cannot answer raises below
-                        for (tid, task, status, _at), drive in live if status == "running"]), one_read():
+        candidates = []
+        # The owner closes the canonical fence before publishing the queue latch, even for a split actor.
+        with hot_facts([(task.get("budget_drive_root") or canonical, str(task.get("root_task_id") or tid))
+                        for (tid, task, status, _at), _drive in live if status == "running"]):
             for (tid, task, status, started_at), drive in live:
                 objective = str(task.get("objective") or task.get("description") or task.get("text") or "").strip()
-                reader = is_reading(drive, tid, task, running=status == "running",
+                reader = is_reading(drive, tid, task, running=status == "running", canonical=task.get("budget_drive_root") or canonical,
                                     fences=getattr(ctx, "BUDGET_ROOT_FENCES", None), drain_ended=False)
-                pairs.append(({
+                candidates.append(({
                     "task_id": tid,
                     "status": status,
                     "title": _clip_marked(task.get("title"), 120),
@@ -222,10 +241,9 @@ def addressable_roots(ctx: Any) -> RootSnapshot:
                     "started_at": started_at,
                     "steerable": True, "room_reader": reader, **_late_input_author(task),
                     **lead_fields(task.get("lead"), task, queued=status == "pending"),
-                }, _task_chats(ctx, tid, task)))
-            pairs += [(row, _task_chats(ctx, row["task_id"], row))
-                      for row in [*_active_direct_roots(ctx), *_moved_presence_readers(ctx)]]
-        return RootSnapshot(tuple(pairs))
+                }, task.get("chat_id")))
+            candidates.extend((row, row.get("chat_id")) for row in _active_direct_roots(ctx))
+            return _root_rooms(ctx.DRIVE_ROOT, candidates)
     except Exception as exc:
         log.warning("Addressable roots are unavailable to this routing read", exc_info=True)
         return RootSnapshot(gap=type(exc).__name__)
@@ -514,7 +532,21 @@ def _cancel_state_facts(ctx: Any, task_id: str) -> Dict[str, Any]:
         return {}
 
 
-def _project_routing_manifest(ctx: Any, project_id: str, roots: Optional[RootSnapshot] = None) -> Dict[str, Any]:
+def _local_roots(ctx, roots, chat_id, project_id, *, foreground=False):
+    """Scope only the local lists. Main's global hints still see the entire roster."""
+    from ouroboros.room_reader import RoomMembers
+
+    try:
+        with acquisition_budget(0) if foreground else nullcontext():
+            local = RoomMembers(ctx, roots, chat_id, project_id)
+        return RootSnapshot(tuple((row, frozenset({chat_id})) for row in local.rows), local.gap)
+    except Exception as exc:
+        log.warning("Cannot confirm the live roots in chat %s", chat_id, exc_info=True)
+        return RootSnapshot(gap=type(exc).__name__)
+
+
+def _project_routing_manifest(ctx: Any, project_id: str, roots: Optional[RootSnapshot] = None, *,
+                              local: Optional[RootSnapshot] = None) -> Dict[str, Any]:
     """The room's bounded HINT for a "continue this work" decision: the project's
     recent ROOT results and the roots still live in it, each with the small typed
     facts that separate the two choices - a settled root is promote's predecessor,
@@ -527,16 +559,20 @@ def _project_routing_manifest(ctx: Any, project_id: str, roots: Optional[RootSna
     name its own interrupted root at all.
     """
     finals, omissions = _recent_root_results(ctx, project_id)
-    roots = roots if roots is not None else addressable_roots(ctx)
+    if local is None:
+        from ouroboros.project_admission import by_ids
+
+        roots = roots if roots is not None else addressable_roots(ctx)
+        chat = by_ids(ctx.DRIVE_ROOT, [project_id]).get(project_id, {}).get("chat_id") if roots.pairs else None
+        local = _local_roots(ctx, roots, chat, project_id)
     active = [
         {**row, **_cancel_state_facts(ctx, str(row.get("task_id") or ""))}
-        for row in roots.rows()
-        if str(row.get("project_id") or "") == project_id
+        for row in local.rows()
     ]
     return {
         "final_results": [_result_reference(row) for row in finals],
         "active_roots": active[:40],
-        "omissions": {**omissions, "active_roots": None if roots.gap else max(0, len(active) - 40)},
+        "omissions": {**omissions, "active_roots": None if local.gap else max(0, len(active) - 40)},
     }
 
 
@@ -602,78 +638,31 @@ def _latest_project_task_result(ctx: Any, project_id: str) -> Optional[Dict[str,
     return row
 
 
-def _recent_routing_dialogue(root: pathlib.Path, dialogue_rows: list, gaps: set) -> None:
-    """Project the history part independently of Main's routing facts.
+def _routing_projects(root, *, foreground: bool) -> tuple[list[dict], int | None, bool]:
+    """The gate and manifest share even a failed read. Unknown size still calls for a decision."""
+    from ouroboros.project_routing_reads import routing_window
+    from ouroboros.store import StoreError
 
-    A reader names a room that shows the row by the rule memory_read uses (``chat_chain.room_keys``): a work
-    moved from Main keeps its ``row:1@…`` address while its Project shows it. ``chat_id`` stays the written chat.
-    A row no room shows (A2A) is read there, and that reader says it did not return the row. While a segment
-    imports or failed, the room rule may be unable to read a Reply's saved target (``room_membership.reply_target``):
-    keep that row's written chat and the reader before the rule, and name the gap rather than assuming a projection.
-    """
-    from ouroboros import dialogue_store as ds
-    from ouroboros.chat_chain import _row_chat_id, row_address, format_address
-    from ouroboros.projects_registry import RoomResolver, list_reserved_projects
-    from ouroboros.room_membership import row_rooms
-
-    upper = before = ds.stream_end(root, "chat")
-    rows = []
-    while before and len(rows) < 20:
-        page = ds.newest(root, "chat", before=before, limit=20)
-        if not page:
-            before = 0
-            break
-        rows.extend(entry for entry in reversed(page) if str(entry.row.get("text") or "").strip())
-        before = page[0].seq
-    coverage = ds.range_coverage(root, "chat", lower=rows[19].seq if len(rows) >= 20 else 0, upper=upper)
-    if not coverage["imported"]:
-        gaps.add("a segment could not be imported" if coverage["mismatch"] else "history is still importing")
-    if coverage["gaps"]:
-        gaps.add("recorded invalid intervals")
-    rows = [entry.row for entry in reversed(rows[:20])]
-    reserved, rule = {int(project["chat_id"]) for project in list_reserved_projects(root)}, RoomResolver(root)
-    # The rows' task lineages in one read a generation (``RoomResolver.warm``), not one read per task.
-    rule.warm({str(row.get(key) or "") for row in rows for key in ("task_id", "parent_task_id", "root_task_id")} - {""})
-    for row in rows:
-        text = str(row.get("text") or "").strip()
-        if text:
-            written, address = _row_chat_id(row), format_address(row_address(row))
-            try:
-                shown = row_rooms(written, row, reserved, rule)
-            except ds.StoreError as exc:  # importing or failed (``require_imported``) in a stream the rule reads
-                held = [c for c in (ds.range_coverage(root, stream) for stream in ds.STREAMS) if not c["imported"]]
-                if not held or type(exc) not in (ds.StoreError, ds.HistoryGap, ds.StoreMigrating):
-                    raise
-                gaps.update("a segment could not be imported" if c["mismatch"] else "history is still importing"
-                            for c in held)
-                shown = frozenset()
-            room = written if written in shown or not shown else min(shown)
-            dialogue_rows.append({
-                "ts": str(row.get("ts") or ""),
-                "direction": str(row.get("direction") or ""),
-                "chat_id": row.get("chat_id", 1),
-                "chars": len(text),
-                "reader": {"tool": "memory_read", "arguments": {"room_id": str(room), "rows": True,
-                                                                "from": address, "to": address}},
-                "task_id": str(row.get("task_id") or ""),
-                "client_message_id": str(row.get("client_message_id") or ""),
-            })
+    try:
+        return routing_window(root, foreground=foreground)
+    except Exception as exc:
+        if isinstance(exc, StoreError) and not foreground:
+            raise
+        log.warning("Unable to inspect Projects for owner routing", exc_info=True)
+        return [], None, False
 
 
-def _main_routing_manifest(ctx: Any, roots: Optional[RootSnapshot] = None, *, foreground: bool = False) -> Dict[str, Any]:
+def _main_routing_manifest(ctx: Any, roots: Optional[RootSnapshot] = None, *, foreground: bool = False,
+                           project_window: tuple | None = None) -> Dict[str, Any]:
     """Routing identities and exact readers; the memory view owns spoken rows."""
-    from ouroboros.projects_registry import list_projects
     from ouroboros.store import StoreBusy, StoreMigrating
 
     root = pathlib.Path(ctx.DRIVE_ROOT)
     dialogue_rows, gaps = [], set()
-    try:
-        with acquisition_budget(0) if foreground else nullcontext():
-            active_projects = list_projects(root)
-    except (StoreBusy, StoreMigrating):
-        if not foreground:
-            raise
-        active_projects = list_projects(root, dialogue_facts=False)
+    if project_window is None:
+        project_window = _routing_projects(root, foreground=foreground)
+    active_projects, total_active, activity_unavailable = project_window
+    if activity_unavailable:
         gaps.add("Project dialogue activity unavailable at foreground intake; using registry order")
     projects = [{
         "project_id": str(row.get("id") or ""),
@@ -691,18 +680,22 @@ def _main_routing_manifest(ctx: Any, roots: Optional[RootSnapshot] = None, *, fo
     try:
         # Either the writer's slot or a retained retry can be committing; even an empty slot cannot make this wait safe.
         with acquisition_budget(0) if foreground else nullcontext():
-            _recent_routing_dialogue(root, dialogue_rows, gaps)
+            if total_active is None:
+                gaps.add("Project reservations unavailable; recent dialogue rooms unknown")
+            else:
+                _recent_routing_dialogue(root, dialogue_rows, gaps)
     except (StoreBusy, StoreMigrating):
         if not foreground:
             raise
         gaps.add("recent dialogue unavailable at foreground intake")
     return {
-        "projects": projects[:40],
+        **({"error": "routing_manifest_unavailable"} if total_active is None else {}),
+        "projects": projects,
         "root_tasks": roots[:40],
         "final_results": [_result_reference(row) for row in finals],
         "recent_canonical_dialogue": dialogue_rows,
         "omissions": {
-            "projects": max(0, len(projects) - 40),
+            "projects": None if total_active is None else total_active - len(projects),
             "root_tasks": None if snapshot.gap else max(0, len(roots) - 40),
             **result_omissions,
             # A bounded read cannot count bytes/rows it deliberately did not
@@ -722,7 +715,7 @@ NEW_WORK_RULE = ("My human sent these words as new work. This turn answers them.
 
 def _decision_turn_metadata(ctx: Any, chat_id: int, client_message_id: str, task_metadata: Any,
                             roots: Optional[RootSnapshot] = None, *, decided_project_id: Optional[str] = None,
-                            foreground: bool = False) -> Any:
+                            foreground: bool = False, project_window: tuple | None = None) -> Any:
     """Enrich a chat turn's metadata with the structural facts the decision turn
     needs: the RUNNING tasks in THIS chat (so it can tell_task the right one
     instead of spawning a duplicate) and the originating message id (for idempotent
@@ -736,19 +729,23 @@ def _decision_turn_metadata(ctx: Any, chat_id: int, client_message_id: str, task
     unreadable result store, the same with Projects or without."""
     md = dict(task_metadata) if isinstance(task_metadata, dict) else {}
     roots = roots if roots is not None else addressable_roots(ctx)
-    addressable_here = roots.rows(chat_id)
+    project_id = decided_project_id
+    if project_id is None:
+        project_id = (str(md.get("project_id") or "").strip() or _project_id_for_registered_chat(ctx, chat_id)
+                      if chat_id > 1 else "")
+    local = _local_roots(ctx, roots, chat_id, project_id, foreground=foreground)
+    addressable_here = local.rows()
     running_here = [row for row in addressable_here if row.get("status") == "running"]
-    project_id = decided_project_id if decided_project_id is not None else (
-        str(md.get("project_id") or "").strip() or _project_id_for_registered_chat(ctx, chat_id))
     is_main_lane = not bool(project_id)
     try:
         # Every non-Project owner transport is the Main lane.  External transports
         # commonly use a real provider chat id rather than Web's numeric ``1``;
         # keying this decision to ``chat_id == 1`` made their canonical router see
         # neither Projects nor globally addressable roots.
-        main_manifest = _main_routing_manifest(ctx, roots, foreground=foreground) if is_main_lane else {}
+        main_manifest = _main_routing_manifest(
+            ctx, roots, foreground=foreground, project_window=project_window) if is_main_lane else {}
         if main_manifest and not (
-            main_manifest.get("projects") or main_manifest.get("root_tasks")
+            main_manifest.get("error") or main_manifest.get("projects") or main_manifest.get("root_tasks")
             or main_manifest.get("final_results")
             or (main_manifest.get("omissions") or {}).get("final_results_error")
         ):
@@ -756,7 +753,7 @@ def _decision_turn_metadata(ctx: Any, chat_id: int, client_message_id: str, task
     except Exception:
         log.warning("Unable to build Main routing manifest", exc_info=True)
         main_manifest = {"error": "routing_manifest_unavailable"} if is_main_lane else {}
-    if not addressable_here and not client_message_id and not main_manifest and not roots.gap:
+    if not addressable_here and not client_message_id and not main_manifest and not local.gap:
         return md
     if addressable_here:
         md["current_chat"] = {
@@ -776,7 +773,7 @@ def _decision_turn_metadata(ctx: Any, chat_id: int, client_message_id: str, task
         except Exception:
             log.debug("project last-task-result projection failed", exc_info=True)
         try:
-            md["project_routing_manifest"] = _project_routing_manifest(ctx, project_id, roots)
+            md["project_routing_manifest"] = _project_routing_manifest(ctx, project_id, local=local)
         except Exception:
             log.warning("Unable to build the project routing manifest", exc_info=True)
     if client_message_id:
@@ -789,7 +786,7 @@ def _decision_turn_metadata(ctx: Any, chat_id: int, client_message_id: str, task
     source_room = receipt_source_room(ref, client_message_id, chat_id)
     routing_contract = routing_contract_for_turn(
         source_lane="main" if is_main_lane else "project",
-        source_chat_id=source_room if client_message_id else None, live_roots_gap=roots.gap)
+        source_chat_id=source_room if client_message_id else None, live_roots_gap=local.gap)
     if fallback := md.pop("work_reply_fallback", None):
         from ouroboros.work_reply import FALLBACK_RULE
 
@@ -838,7 +835,7 @@ def main_lane_routing_metadata(ctx: Any, chat_id: int) -> Dict[str, Any]:
     host shows an owner turn: the manifest is the hint both decide from, while the
     door judges the named result itself, listed or not.
     """
-    facts = _decision_turn_metadata(ctx, int(chat_id or 0), "", {})
+    facts = _decision_turn_metadata(ctx, int(chat_id or 0), "", {}, decided_project_id="")
     return dict(facts) if isinstance(facts, dict) else {}
 
 
@@ -861,7 +858,7 @@ def _owner_binding_chat_id(ctx: Any, chat_id: int, is_external_transport: bool) 
     death, consciousness). External transports bind to their own chat; a WEB owner
     always binds to MAIN (1), never a project panel — so if the first post-reset
     web message lands in a project room, owner notices still reach main."""
-    if not is_external_transport and _project_id_for_registered_chat(ctx, chat_id):
+    if not is_external_transport and chat_id != 1 and _project_id_for_registered_chat(ctx, chat_id):
         return 1
     try:
         return int(chat_id or 0)
@@ -880,15 +877,10 @@ def _project_id_for_registered_chat(ctx: Any, chat_id: int) -> str:
     reserved chat cannot be resurrected through ordinary routing.
     """
     try:
-        from ouroboros.projects_registry import list_projects
+        from ouroboros.project_routing_reads import active_project_id_for_chat
 
         cid = int(chat_id or 0)
-        for project in list_projects(ctx.DRIVE_ROOT, dialogue_facts=False):
-            try:
-                if int(project.get("chat_id") or 0) == cid:
-                    return str(project.get("id") or "").strip()
-            except (TypeError, ValueError):
-                continue
+        return active_project_id_for_chat(ctx.DRIVE_ROOT, cid) if cid > 1 else ""
     except Exception:
         log.debug("Project chat_id lookup failed", exc_info=True)
     return ""
@@ -896,8 +888,7 @@ def _project_id_for_registered_chat(ctx: Any, chat_id: int) -> str:
 
 def _reserved_project_for_chat(ctx: Any, chat_id: int) -> Dict[str, Any]:
     """Resolve a logical room; the caller handles proven physical ingress separately."""
-    from ouroboros.contracts.chat_id_policy import is_project_chat_id
     from ouroboros.project_admission import reserved_project_for_chat
 
     cid = int(chat_id or 0)
-    return reserved_project_for_chat(ctx.DRIVE_ROOT, cid) if is_project_chat_id(cid) else {}
+    return reserved_project_for_chat(ctx.DRIVE_ROOT, cid) if cid > 1 else {}

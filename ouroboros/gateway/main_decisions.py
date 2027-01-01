@@ -57,8 +57,8 @@ def _project_at(rooms, chat, project_ids=None):
     return routed_reservation(rooms.root, chat, rows=rows)
 
 
-def _bound_project(rooms, task_id, *hints, project_ids=None):
-    chat = rooms(task_id, *hints)
+def _bound_project(rooms, task_id, *hints, project_ids=None, admitted=True):
+    chat = rooms(task_id, *hints) if admitted else rooms(task_id, *hints, admitted=False)
     if chat == 0:
         return None
     project = _project_at(rooms, chat, project_ids)
@@ -550,18 +550,22 @@ def main_decisions_snapshot(drive_root: Any, activities: list[dict], bindings: d
     row asked here (never a lineage read or a registry parse per row), within one store wait.
     """
     from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
+    from ouroboros.gateway.work_projection import WorkBindings
     from ouroboros.project_admission import routed_reservation
 
+    census = bindings if isinstance(bindings, WorkBindings) else None
     verdicts = {} if verdicts is None else verdicts
     reads = {} if question_reads is None else question_reads
     unaddressed = reads.pop("unaddressed", ())
     details = reads.pop("details", ())
-    missing_waits = {row["activity_id"] for row, facts in details if facts.get("unavailable")}
+    # A wait may live only in the unread handoffs. Check its room just as for a live offer.
+    missing_waits = {row["activity_id"] for row, facts in details
+                     if facts.get("unavailable") and row.get("phase") not in _PARKED}
     readers = [row["activity_id"] for row, _ in details if row.get("owner_wait")]
     for activity in activities if bindings_complete else ():
         task_id = str(activity.get("activity_id") or "")
         if task_id and (task_id in (recovery_rooms or ()) or activity.get("phase") != "unknown"
-                        and _action_offer(activity, expired)[-1]):
+                        and (task_id in missing_waits or _action_offer(activity, expired)[-1])):
             readers += [str(activity[key]) for key in ("activity_id", "parent_task_id", "root_task_id") if activity.get(key)]
     with _one_wait():
         current = read_current_questions(drive_root, readers=readers)
@@ -583,12 +587,12 @@ def main_decisions_snapshot(drive_root: Any, activities: list[dict], bindings: d
         action_gaps.append({"reason": "project_registry_unavailable"})
     gaps += current.gaps
 
-    def action_project(activity):
+    def action_project(activity, *, admitted=True):
         """Return the proven Project, None to keep the live address, or raise if the read failed."""
         if current.rooms is None:
             raise ValueError("task rooms unavailable")
         return _bound_project(current.rooms, activity["activity_id"], activity.get("parent_task_id"),
-                              activity.get("root_task_id"))
+                              activity.get("root_task_id"), admitted=admitted)
 
     for activity in activities:
         task_id = str(activity.get("activity_id") or "")
@@ -612,34 +616,40 @@ def main_decisions_snapshot(drive_root: Any, activities: list[dict], bindings: d
         # Main work can lease a Project's folder. Its scope alone never supplies a room.
         main = type(chat_id) is int and chat_id == WEB_UI_CHAT_ID
         possible_project = chat_id is None or type(chat_id) is int and chat_id > 0
-        if not main and (not scoped or not possible_project):
-            # ELSEWHERE keeps the action in the census's provisional room (work_status.settle_actions).
-            uncertain = current.projects is None and possible_project and activity.get("project_id")
+        # The live census skips ended ancestors. Only the strict walk can exclude their moves.
+        nested = bool({str(activity.get(key) or "") for key in ("parent_task_id", "root_task_id")} - {"", task_id})
+        check_pair = current.projects is not None and chat_id is not None and activity.get("project_id")
+        if check_pair and not scoped and current.rooms is None and not nested and bindings_complete:
+            # An unread ancestor may override this pair. The census can identify its own
+            # binding, never offer the action in the absence of the strict reader.
+            check_pair = census is not None and _carries_binding(census, activity)
+        if not main and (not possible_project or not (scoped or check_pair)):
+            # ELSEWHERE keeps the original chat's turn. An unread move can be its only link to a Project.
+            unplaced = census is not None and task_id in census.unplaced
+            uncertain = possible_project and (unplaced or current.projects is None and activity.get("project_id"))
             verdicts[task_id] = {"state": UNCONFIRMED if uncertain else ELSEWHERE}
             continue
         if activity.get("phase") == "unknown":
             continue  # it already marks the census incomplete
-        if task_id in missing_waits and activity.get("phase") not in _PARKED:
-            # A wait can live only in the document's handoffs. Keep any independently known offers.
-            action_gaps.append({"reason": "model_wait_action_unknown", "task_id": task_id})
         current_waits, close, withheld, offers = _action_offer(activity, expired)
-        if not offers:
+        if not offers and task_id not in missing_waits:
             continue
-        mismatch = not main and chat_id is not None and chat_id != scoped["chat_id"]
-        # Without bindings only a root at its registered address stands. A nested row's
-        # provisional room may skip the binding of an ancestor that already finished.
-        nested = bool({str(activity.get(key) or "") for key in ("parent_task_id", "root_task_id")} - {"", task_id})
+        mismatch = not main and chat_id is not None and (not scoped or chat_id != scoped["chat_id"])
+        # Without bindings only a root at its registered address stands. A different
+        # chat may be the Project's old address, not proof of another room's turn.
         if not native_rooms_known and (main or nested or mismatch or chat_id is None):
-            verdicts[task_id] = {"state": ELSEWHERE if mismatch else UNCONFIRMED}
+            verdicts[task_id] = {"state": UNCONFIRMED}
             continue
         try:
-            if mismatch and current.rooms is not None and not _carries_binding(current.rooms, activity):
+            # A root must carry the exact old binding. A helper may instead have inherited
+            # a provisional pair. Never let a reassigned chat stand in for a real move.
+            if mismatch and not nested and current.rooms is not None and not _carries_binding(current.rooms, activity):
                 verdicts[task_id] = {"state": ELSEWHERE}
                 continue
-            project = action_project(activity) if native_rooms_known else None
-            # The old pair proves the census source, not precedence over a nearer ancestor.
+            project = action_project(activity, admitted=not mismatch) if native_rooms_known else None
             if mismatch and project is None:
-                raise ValueError("Unconfirmed change of Project address")
+                verdicts[task_id] = {"state": ELSEWHERE}
+                continue
             if project is None and not main:
                 if chat_id is None:
                     raise InvalidBinding("A Project scope alone supplies no action address")
@@ -652,6 +662,10 @@ def main_decisions_snapshot(drive_root: Any, activities: list[dict], bindings: d
             action_gaps.append({"reason": "action_room_unknown", "task_id": task_id})
             verdicts[task_id] = {"state": UNCONFIRMED}
             continue
+        if task_id in missing_waits:
+            action_gaps.append({"reason": "model_wait_action_unknown", "task_id": task_id})
+            if not offers:
+                continue
         placed = {}
         if project:
             placed = {"project_id": project["id"], "chat_id": project["chat_id"]}

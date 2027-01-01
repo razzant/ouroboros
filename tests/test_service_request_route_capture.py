@@ -85,6 +85,105 @@ def _gigachat_target(**over):
     return target
 
 
+@pytest.mark.parametrize("rotated", [False, True], ids=["cold", "rotated"])
+def test_concurrent_calls_share_the_same_gigachat_client(monkeypatch, rotated):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from ouroboros.llm import LLMClient
+
+    ready = Barrier(2, timeout=10)
+
+    def build(target, **options):
+        ready.wait()  # both lookups missed; neither has published its client yet
+        return object()
+
+    client = LLMClient()
+    if rotated:
+        from ouroboros import net_transport
+
+        monkeypatch.setattr(client, "_new_gigachat_client", lambda *args, **kwargs: object())
+        monkeypatch.setattr(net_transport, "extra_ca_bundle", lambda: "old.pem")
+        old = client._get_gigachat_client(_gigachat_target())
+        monkeypatch.setattr(net_transport, "extra_ca_bundle", lambda: "replacement.pem")
+    monkeypatch.setattr(client, "_new_gigachat_client", build)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        a, b = pool.map(client._get_gigachat_client, [_gigachat_target(), _gigachat_target()])
+    assert a is b is client._get_gigachat_client(_gigachat_target())
+    if rotated:
+        assert a is not old
+
+
+def test_slow_gigachat_construction_does_not_displace_a_newer_client(monkeypatch):
+    from itertools import chain, repeat
+
+    from ouroboros import net_transport
+    from ouroboros.llm import LLMClient
+
+    client = LLMClient()
+    target = _gigachat_target()
+    roots = chain(["initial", "slow"], repeat("new"))
+    monkeypatch.setattr(net_transport, "extra_ca_bundle", lambda: next(roots))
+    installed = []
+
+    def build(target, *, trust, **kwargs):
+        if trust[0] == "slow":  # a newer lookup finishes while this constructor is still running
+            installed.append(client._get_gigachat_client(target))
+        return object()
+
+    monkeypatch.setattr(client, "_new_gigachat_client", build)
+    client._get_gigachat_client(target)
+    client._get_gigachat_client(target)
+    assert client._get_gigachat_client(target) is installed[0]
+
+
+def test_competing_gigachat_rotation_still_publishes_after_cold_build_wins(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, Event
+
+    from ouroboros import net_transport
+    from ouroboros.llm import LLMClient
+
+    client = LLMClient()
+    target = _gigachat_target()
+    current_bundle = "old.pem"
+    monkeypatch.setattr(net_transport, "extra_ca_bundle", lambda: current_bundle)
+
+    old_building = Event()
+    release_old = Event()
+    new_barrier = Barrier(3, timeout=10)
+    release_new = Event()
+    built = []
+
+    def build(target, *, trust, **kwargs):
+        built.append(trust[0])
+        if trust[0] == "old.pem":
+            old_building.set()
+            assert release_old.wait(timeout=10)
+        else:
+            new_barrier.wait()
+            assert release_new.wait(timeout=10)
+        return object()
+
+    monkeypatch.setattr(client, "_new_gigachat_client", build)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        fut_old = pool.submit(client._get_gigachat_client, target)
+        assert old_building.wait(timeout=10)
+        current_bundle = "new.pem"
+        fut_new_1 = pool.submit(client._get_gigachat_client, target)
+        fut_new_2 = pool.submit(client._get_gigachat_client, target)
+        new_barrier.wait()
+        release_old.set()
+        client_old = fut_old.result(timeout=10)
+        release_new.set()
+        client_new_1 = fut_new_1.result(timeout=10)
+        client_new_2 = fut_new_2.result(timeout=10)
+
+    assert client_new_1 is client_new_2 is client._get_gigachat_client(target)
+    assert client_new_1 is not client_old
+    assert built.count("new.pem") == 2 and built.count("old.pem") == 1
+
+
 def test_a_reused_client_keeps_each_connection_and_token_apart(monkeypatch):
     """Equal credentials and endpoint are not one identity: a named connection never borrows the operator token."""
     from ouroboros import llm_gigachat
@@ -93,7 +192,7 @@ def test_a_reused_client_keeps_each_connection_and_token_apart(monkeypatch):
     built: list = []
     monkeypatch.setattr(llm_gigachat, "_bind_library_requests", lambda client: client)
 
-    def fake_new(self, target, timeout=None, max_retries=None):
+    def fake_new(self, target, timeout=None, max_retries=None, *, trust=None):
         built.append(dict(target))
         return object()
 

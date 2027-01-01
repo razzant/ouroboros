@@ -32,6 +32,11 @@ final class RuntimeClient {
         return request(path, method, new JSONObject());
     }
 
+    /** Compact core census for the native status dialog: never waits for the default view's full binding maps. */
+    static JSONObject state() throws Exception {
+        return request("/api/state?view=compact", "GET");
+    }
+
     /** Panic over HTTP: done only when the core says its stop is saved ({@code "persisted": true}, that very value:
      *  optBoolean takes the string "true" too); any other success, an older core's answered before its save
      *  included, confirms nothing (#5015). */

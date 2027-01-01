@@ -69,6 +69,20 @@ def scoped(row: dict, holder: dict) -> dict:
             **holder}
 
 
+def of_attempt(row: dict, attempt: int) -> dict:
+    """The record as ``attempt`` left it. A reservation for its successor covers that until the successor adopts: when
+    ``attempt`` returns itself, the reservation is unused and what stood before it (``displaced``) holds again."""
+    unused = row.get("status") in {"reserved", "pre_adopted"} and int(row.get("old_attempt") or 0) == attempt
+    return read_view(row.get("displaced") or {}) if unused else row
+
+
+def displaced(row: dict, attempt: int) -> dict:
+    """What a reservation for ``attempt``'s successor keeps of the record it overwrites, once (``of_attempt``)."""
+    own = of_attempt(row, attempt)
+    return ({"displaced": {key: value for key, value in write_view(own).items() if key != "displaced"}}
+            if int(own.get("new_attempt") or 0) == attempt else {})
+
+
 def pending_wake(state: dict, copy: dict) -> dict:
     """The wake a run owes when a reserved ``copy`` of its wait returns.
 

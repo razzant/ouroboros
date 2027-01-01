@@ -8,7 +8,7 @@ import os
 import pathlib
 import threading
 import time
-from typing import Any, Dict, NamedTuple, Optional
+from typing import Any, Callable, Dict, NamedTuple, Optional
 
 from ouroboros.contracts.schema_versions import SCHEMA_VERSION_KEY
 from ouroboros.shared_values import SHARED_KEY, SharedValueMissing, token_digest
@@ -37,6 +37,57 @@ def queue_stamp(document: dict, *, boot: bool = False) -> dict:
         return document
     stamp = document.get("_queue_alive") or {}
     return stamp if document.get("generation") and document["generation"] == stamp.get("generation") else {}
+
+
+class PriorPool:
+    def __init__(self, root: pathlib.Path):
+        self.root, self.host_pid = root, os.getpid()
+        self.ended = threading.Event()
+        # Only this boot's permission lives here. Waiting Stops stay in cancel_intents.
+        self.providerless_hold: Optional[Callable[[], bool]] = None
+
+    def owned_here(self) -> bool:
+        from supervisor import queue
+
+        return self.host_pid == os.getpid() and (not queue.INITIALIZED or queue.is_queue_owner())
+
+
+_PRIOR_POOL: Optional[PriorPool] = None
+
+
+def bind_prior_pool(root: Optional[pathlib.Path]) -> None:
+    """Each server lifespan and each queue restore starts with a fresh, unconfirmed exit."""
+    global _PRIOR_POOL
+    _PRIOR_POOL = PriorPool(root) if root is not None else None
+
+
+def prior_pool(root: Any = None) -> Optional[PriorPool]:
+    """The host binds the check before serving, without importing or initializing the queue."""
+    pool = _PRIOR_POOL
+    if pool is None or root is None:  # the publisher under Q asks about its own pool
+        return pool
+    from ouroboros.terminal_time import same_drive
+
+    bound = same_drive(pool.root, root)
+    if bound is None or pool is not _PRIOR_POOL:
+        raise ValueError("queue drive identity unconfirmed")
+    return pool if bound else None
+
+
+def prior_workers_ended(root, document: Optional[dict] = None) -> Optional[bool]:
+    """None for a standalone or legacy queue, False while a prior worker may still write.
+    The server knows its own boot even before queue init. Other readers see
+    the check on the matching certificate. Stop requires the server itself."""
+    try:
+        prior = prior_pool(root)
+    except ValueError:
+        return False
+    if prior is not None and prior.owned_here():
+        return prior.ended.is_set()
+    stamp = queue_stamp(document) if document is not None else {}
+    if "prior_workers_ended" in stamp:
+        return stamp["prior_workers_ended"] is True
+    return None if prior is None else False
 
 
 def pool_observation_status(document: dict) -> str:
@@ -375,6 +426,35 @@ def valid_dispatch_facts(document):
     members = document.get("members", {})
     return (isinstance(rows, list) and all(isinstance(row, dict) for row in rows)
             and isinstance(members, dict) and all(isinstance(member, dict) for member in members.values()))
+
+
+def dispatch_projection(snapshot: dict) -> dict:
+    """The writer's exact dispatch facts, also for comparison with a saved, expanded snapshot.
+
+    Dispatch has its own generation. Only the fence and member content ties it to a snapshot.
+    The writer publishes nulls in task envelopes, but a reader of a member tests key presence.
+    """
+    fences = snapshot["budget_root_fences"]
+    fenced = {str(row.get("root_task_id") or "") for row in fences}
+    members = {}
+    for lane in ("pending", "running"):
+        for row in snapshot[lane]:
+            task = row["task"]
+            if str(task.get("root_task_id") or task.get("id") or "") not in fenced:
+                continue
+            member = {key: task[key] for key in ("id", "_budget_pause", "_continuation_prepared")
+                      if task.get(key) is not None}
+            for key, fields in (("_budget_pause_hold", ("reason", "release")),
+                                ("_owner_wait_resume", ("refusal",)), ("_working_recovery", ("refusal",)),
+                                ("_resume_selection", ("fence_id", "refusal")),
+                                ("_budget_pause_resume", ("pause_id", "grant_id", "authority", "root_fence_id",
+                                                         "selected_by", "selection_door", "root_grant_id",
+                                                         "root_resume_generation"))):
+                if task.get(key) is not None:
+                    value = task[key]
+                    member[key] = {k: value[k] for k in fields if k in value} if isinstance(value, dict) else value
+            members[str(task.get("id") or "")] = member
+    return {"budget_root_fences": fences, "members": members}
 
 
 def dispatch_probe(drive_root):

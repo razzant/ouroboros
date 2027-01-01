@@ -24,7 +24,7 @@ Restart Claudexor (§3.2) ends the engine too. As a rule a `server_shutdown` row
 | ran and has none | ends as `cancelled` | ends as `cancelled`, before an update as `interrupted` | ends as `cancelled` | the same |
 | was accepted and had not started | waits | starts if named, otherwise waits | the same | waits for my human |
 | slept without a worker | sleeps on | the same | waits | waits for my human |
-| slept and kept its worker | waits | sleeps on if named, otherwise waits | waits | waits for my human |
+| slept and kept its worker | waits | sleeps on if named (update: §5.1), otherwise waits | waits | waits for my human |
 | was paused by the host for a technical reason | returns once the reason is gone, but waits if a Safety objection could not be saved | the same | waits | waits for my human |
 | was paused by my human, by me or for money | stays paused | the same | the same | the same |
 
@@ -91,7 +91,7 @@ Code: `supervisor/restart_retention.py`, `supervisor/panic_choice.py`, `supervis
 
 Update, Replace, Restore and `vcs_rollback` close the writer gate. Server turns get 30 seconds to finish (`REPO_WRITER_DRAIN_SEC`), maintenance up to 30 more. A saved wait alone cannot release an inline thread. Before capturing work and stopping workers and services, the host checks for turns awaiting handoff. A helper's data folder can hide a kept service, and a process can leave its parent's tree. Earlier maintenance known only by group number is spared (`process_group_unproven`).
 
-**A timeout or a pending handoff** stops no work and restores the prior gate. Try again after the named turns finish. After teardown the same server usually returns saved work. Restore or unverified state leaves it awaiting Resume. Unsaved tasks may end as `interrupted`. Stopped services stay stopped. Restart if `restart_required`. With `custody_ownership:unknown` only repairing `state/owned_processes.json` or a copy beside it helps. On Windows, an unconfirmed descendant (`exit_unmeasured`) blocks the update until the program that stopped it sees the end or the computer restarts.
+**A timeout, a pending handoff, or a wait or Resume still being saved** stops no work and restores the prior gate. Retry after the named turns finish. After teardown the same server usually returns saved work. Restore or unverified state leaves it awaiting Resume. Unsaved tasks may end as `interrupted`. Stopped services stay stopped. Restart if `restart_required`. With `custody_ownership:unknown` only repairing `state/owned_processes.json` or a copy beside it helps. On Windows, an unconfirmed descendant (`exit_unmeasured`) blocks the update until whoever stopped it sees the end or the computer restarts.
 
 **While the gate is closed,** my human's written words are saved (`worker_chat_lane.admit_owner_turn`) or the chat reports failure. They start when it opens, after Restore only with Resume. Live calls are refused, connectors are asked to retry new turns and no maintenance starts. Conversations and calls continue during conflict resolution but cannot change the repository.
 

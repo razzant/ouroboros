@@ -1,9 +1,9 @@
 """Cancellation settlement PUBLICATION: typed outcomes, result fields, delivery.
 
 Split from ``supervisor.task_lifecycle`` by the module-size gate — a code
-boundary only, exactly like ``supervisor.queue_transitions``: the queue module
-object (``q``) is always passed in by the caller, so ``supervisor.queue``
-remains the single state authority and every mutation still runs under its
+boundary only, exactly like ``supervisor.queue_transitions``: the caller passes
+its publication context (``q``). ``supervisor.queue`` remains the single state
+authority for the pool and every mutation still runs under its
 existing process lock. ``task_lifecycle`` re-imports every name here, so
 callers, tests, and ``supervisor.queue``'s public re-exports keep ONE import
 surface.
@@ -582,17 +582,8 @@ def _deliver_on_miss(
     q: Any, task_id: str, row: Dict[str, Any], status: str,
     *, unreconciled_runs: Optional[List[str]] = None,
 ) -> bool:
-    """Owner 5=A on the miss lane — the routing logic lives in the shared
-    delivery seam (``deliver_miss_lane_outcome``); this adapter only supplies
-    the queue-owned drive facts. Fail-soft.
-
-    ``unreconciled_runs`` (GR5-3) threads the delegated-custody audit result
-    into the miss-lane message, so the owner disclosure matches the kill path.
-
-    Returns the seam's durable-accounting verdict (GR4-1): ``False`` means the
-    owed registration failed and the caller must leave the cancel intent OPEN
-    (claim released) instead of settling over an unowed answer. A truthy
-    return from a monkeypatched/legacy delivery counts as accounted."""
+    """Supply the drive and custody audit to the shared delivery seam.
+    False leaves the Stop open because registration failed."""
     row = row if isinstance(row, dict) else {}
     try:
         from supervisor.terminal_delivery import deliver_miss_lane_outcome
@@ -1104,6 +1095,78 @@ class MissCopybackPending(RuntimeError):
     """An addressed file recovery whose proof is still owed (messages contain no paths)."""
 
 
+class PriorExitPending(MissCopybackPending):
+    def __init__(self, pool):
+        super().__init__("prior execution ownership unconfirmed")
+        self.pool = pool
+
+
+def _require_split_exit(root, task_id):
+    from ouroboros.queue_observation import prior_workers_ended
+    from supervisor import queue
+
+    # A providerless host can prove exit before it has any queue to dispatch from.
+    # Once initialized, the new queue must also prove absence on a miss.
+    if not queue.INITIALIZED:
+        pool = queue.prior_pool(root)
+        if pool is not None and pool.owned_here() and not pool.ended.is_set():
+            raise PriorExitPending(pool)
+    ended = prior_workers_ended(root)
+    if ended is False or (ended and queue.INITIALIZED and queue.task_settlement_liveness(task_id) is not False):
+        raise MissCopybackPending("prior execution ownership unconfirmed")
+
+
+def resume_split_stops(q, prior_exit, holding):
+    """Publish the handoff before reading active Stops. A later release sees it and retries itself."""
+    from ouroboros.cancel_intents import SPLIT_EXIT_WAIT, active_intents
+
+    with q._queue_lock:
+        pool = q.prior_pool()
+        if q.INITIALIZED or pool is None or pool.ended is not prior_exit or not prior_exit.is_set():
+            return
+        pool.providerless_hold = holding
+    for task_id, row in active_intents(pool.root, disclose_corruption=True).items():
+        if not holding():
+            break
+        if SPLIT_EXIT_WAIT in row:
+            _retry_split_stop(q, pool, task_id, row)
+
+
+def _single_split_stop(row):
+    from ouroboros.cancel_intents import SCOPE_SINGLE, STOP_POLICY_IMMEDIATE, conditional_park_close, stop_policy
+    from supervisor.ended_work_helpers import closes_only_parked_row
+
+    return (row.get("scope") == SCOPE_SINGLE and stop_policy(row) == STOP_POLICY_IMMEDIATE
+            and not (conditional_park_close(row) or closes_only_parked_row(row) or row.get("cascade_latch")))
+
+
+def _retry_split_stop(q, pool, task_id, intent):
+    """Only one driver can take the handoff. claim_intent checks its mark and any live owner under lock."""
+    with q._queue_lock:
+        if q.INITIALIZED or pool is None or pool is not q.prior_pool():
+            return CANCEL_FAILED
+        holding = pool.providerless_hold
+    request_id, generation = intent.get("request_id"), intent.get("generation")
+    if (holding is None or not isinstance(request_id, str) or not request_id
+            or type(generation) is not int or generation < 1):
+        return CANCEL_FAILED
+
+    def still_owed(row):
+        return (row.get("task_id") == task_id and row.get("request_id") == request_id
+                and type(row.get("generation")) is int and row["generation"] == generation
+                and _single_split_stop(row)
+                and not q.INITIALIZED and q.prior_pool() is pool and pool.ended.is_set()
+                and pool.providerless_hold is holding and holding())
+
+    try:
+        if not holding() or q.prior_worker_exit(q.DRIVE_ROOT) is not pool.ended:
+            return CANCEL_FAILED
+        return q.cancel_task_custody(task_id, split_retry=still_owed)
+    except Exception:
+        log.warning("Could not retry early Stop for %s", task_id, exc_info=True)
+        return CANCEL_FAILED
+
+
 def _copy_back_on_miss(q, task_id, current, intent, stamp, *, verify_only=False):
     """Recover the stopped attempt's files, or verify that another custodian already recovered them."""
     from ouroboros.cancel_intents import claimed_cascade
@@ -1117,6 +1180,7 @@ def _copy_back_on_miss(q, task_id, current, intent, stamp, *, verify_only=False)
     from ouroboros.task_results import (
         STATUS_RUNNING, STATUS_SCHEDULED, cancellation_blocks_child_result, load_task_result, task_result_ended,
     )
+    from ouroboros.terminal_time import execution_owner_attempt, same_drive
 
     root = pathlib.Path(q.DRIVE_ROOT)
     if cancellation_blocks_child_result(current):
@@ -1125,12 +1189,18 @@ def _copy_back_on_miss(q, task_id, current, intent, stamp, *, verify_only=False)
     ended = task_result_ended(current)
     retry = retry_root_shape(task_id, current)["is_retry_root_attempt"]
     unmirrored_retry = not child and retry and (ended or current["status"] in {STATUS_SCHEDULED, STATUS_RUNNING})
+    # With a same-id retry the last start can still say "interrupted". Stop
+    # suppresses the saved successor, leaving only the pool's handoff and card.
+    unmirrored = not child and not retry and not ended
     file_debt = ended and not terminal_task_files_ready(root, current, current)
-    if not (unmirrored_retry or file_debt):
+    if not (unmirrored or unmirrored_retry or file_debt):
         if not child or ended:
             return current if ended else None
         if verify_only:
             raise MissCopybackPending("terminal source or file receipt still unconfirmed")
+        if same_drive(child, root) is not True:
+            # A mirrored start locates the worker. It can still publish an ending.
+            _require_split_exit(root, task_id)
         adopted = adopt_child_drive(root, pathlib.Path(child), task_id, strict_source=True)
         # Adoption returns the canonical row observed or committed under custody. A ready
         # ending from the addressed drive needs no second, independently contended read.
@@ -1145,7 +1215,6 @@ def _copy_back_on_miss(q, task_id, current, intent, stamp, *, verify_only=False)
 
     from ouroboros.store import open_store
     from ouroboros.task_store import signature
-    from ouroboros.terminal_time import execution_owner_attempt
     from ouroboros.workspace_capture_result import restored_store_spellings
 
     with open_store(root, write=False) as txn:
@@ -1170,8 +1239,20 @@ def _copy_back_on_miss(q, task_id, current, intent, stamp, *, verify_only=False)
                     and not (debt.get("drive_root") or debt.get("execution_drive_root"))):
                 raise MissCopybackPending("retry execution placement unproven")
             unmirrored_retry = False  # a capture-only row locates no separate producer
+    if unmirrored:
+        if debt is not None and (debt.get("task_id") != task_id
+                or bool(debt.get("handoff")) != bool(debt.get("execution_drive_root"))):
+            raise MissCopybackPending("incomplete execution handoff")
+        if not (debt or current.get("drive_root") or current.get("headless_child_drive_root")):
+            return None
     spellings = restored_store_spellings(root)
     selected = _startup_child_drive(root, current, debt)
+    if unmirrored and selected is not None:
+        local = same_drive(selected, root)
+        if local is None:
+            raise MissCopybackPending("execution drive identity unconfirmed")
+        if local:
+            return None
     if unmirrored_retry and selected != _startup_child_drive(root, {}, debt):
         raise MissCopybackPending("retry result and recorded handoff disagree on placement")
     split = selected is not None and selected != spellings[0]
@@ -1186,6 +1267,12 @@ def _copy_back_on_miss(q, task_id, current, intent, stamp, *, verify_only=False)
         return current
     if verify_only:
         raise MissCopybackPending("terminal source or file receipt still unconfirmed")
+    if not ended:
+        _require_split_exit(root, task_id)
+    if unmirrored:
+        from supervisor.ended_work_helpers import recover_split_ending
+
+        return recover_split_ending(root, task, observed=(current, debt))
     source_recovery = "terminal"
     if unmirrored_retry and split:
         attempt = current.get("task_attempt")
@@ -1254,6 +1341,33 @@ def failed_cancel_is_resolved(q, task_id):
         return False
 
 
+def _deliver_settled_stop(q, task_id, status, unreconciled, *, deliver):
+    """Refresh even for a quiet Stop. Only the current row can owe the answer and its custody notice."""
+    from ouroboros.task_results import load_task_result
+
+    confirmed: List[str] = []
+    try:
+        from ouroboros.delegate_terminal import refresh_terminal_reconciliation
+
+        root = pathlib.Path(q.DRIVE_ROOT)
+        # The refresh reads this task's own custody after the result and cost it compares with; a snapshot taken
+        # here would be older and could overwrite a disclosure a sweep published in between.
+        refresh_terminal_reconciliation(root, task_id, trigger="kill_path_clear", confirmed=confirmed,
+                                        addressed_snapshot=True)
+    except Exception:
+        log.debug("Custody-disclosure refresh failed for %s", task_id, exc_info=True)
+    if not deliver:
+        return True
+    # The caller releases its claim on a read failure. An empty row would retire an unseen answer.
+    current = load_task_result(q.DRIVE_ROOT, task_id, strict=True)
+    if not current or current.get("status") != status:
+        raise MissCopybackPending("settled result changed before delivery")
+    # A concurrent sweep may change the disclosure between refresh and delivery. Use the row that owns the
+    # answer after a confirmed audit; a failed audit cannot withdraw the earlier warning.
+    owed = list(current.get("delegated_runs_unreconciled") or []) if confirmed else list(unreconciled)
+    return _deliver_on_miss(q, task_id, current, status, unreconciled_runs=owed)
+
+
 def _finalize_cancel_intent_on_miss(
     q: Any, task_id: str, *, intent: Optional[Dict[str, Any]] = None, deliver: bool = True,
 ) -> str:
@@ -1269,7 +1383,7 @@ def _finalize_cancel_intent_on_miss(
     Nor does a direct restore fence bury an answer the host already owes or delivered under cancel text and a
     "no salvageable output" notice: that attempt is finalized from the answer.
     """
-    from ouroboros.cancel_intents import SCOPE_CASCADE, SETTLED_NOT_FOUND
+    from ouroboros.cancel_intents import SCOPE_CASCADE, SETTLED_NOT_FOUND, SPLIT_EXIT_WAIT
     from supervisor.queue_publication import saved_queue_blocks_absence
     from supervisor.queue_transitions import settled_status_of, single_stop_miss_queue_blocked
     from supervisor.task_lifecycle import (
@@ -1361,23 +1475,7 @@ def _finalize_cancel_intent_on_miss(
         unreconciled = list(audit.get("unreconciled") or [])
         if settled:
             _recover_stranded_reaping_slot(q, task_id, active)
-            # D1b (R4): this branch performs no terminal write of its own, so
-            # the same guarded stale-only refresh the fast already-settled
-            # cancel lane runs clears a stale stored disclosure here — never
-            # minting a row and never rewriting a current one.
-            try:
-                from ouroboros.delegate_terminal import refresh_terminal_reconciliation
-
-                refresh_terminal_reconciliation(
-                    pathlib.Path(q.DRIVE_ROOT), task_id, trigger="kill_path_clear",
-                )
-            except Exception:
-                log.debug("Miss-lane custody-disclosure refresh failed for %s",
-                          task_id, exc_info=True)
-            owed_ok = not deliver or _deliver_on_miss(
-                q, task_id, existing, settled,
-                unreconciled_runs=unreconciled,
-            )
+            owed_ok = _deliver_settled_stop(q, task_id, settled, unreconciled, deliver=deliver)
             _settle_or_reopen_intent(q, task_id, owed_ok=owed_ok, intent=intent,
                                      outcome=SETTLED_ALREADY, detail=settled)
             return CANCEL_ALREADY_SETTLED
@@ -1485,5 +1583,9 @@ def _finalize_cancel_intent_on_miss(
     except Exception as exc:
         log.debug("Cancel finalize-on-miss failed for %s", task_id, exc_info=True)
         cause = str(exc) if isinstance(exc, MissCopybackPending) else type(exc).__name__
-        _release_intent_claim(q, task_id, error=f"finalize-on-miss failed: {cause}", intent=intent)
+        wait = isinstance(exc, PriorExitPending) and deliver and _single_split_stop(intent or {})
+        _release_intent_claim(q, task_id, error=f"finalize-on-miss failed: {cause}", intent=intent,
+                              waiting_for=SPLIT_EXIT_WAIT if wait else "")
+        if wait:
+            return _retry_split_stop(q, exc.pool, task_id, intent)
         return CANCEL_FAILED

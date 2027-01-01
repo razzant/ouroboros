@@ -4,6 +4,7 @@ from __future__ import annotations
 from tests import _dialogue as dialogue_test
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -44,9 +45,15 @@ def test_room_resolution_is_current_read_only_and_not_lineage(tmp_path, monkeypa
     projects_registry.update_project(tmp_path, "alpha", name="Renamed")
     path = tmp_path / "state" / "projects.json"
     before = path.read_bytes()
-    read = projects_registry.list_reserved_projects
+    read = Path.open
     calls = []
-    monkeypatch.setattr(projects_registry, "list_reserved_projects", lambda root: (calls.append(root), read(root))[1])
+
+    def counted(file, *args, **kwargs):
+        if file == path:
+            calls.append(file)
+        return read(file, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", counted)
     resolver = RoomLabelResolver(tmp_path)
     for _ in range(10):
         assert resolver.label({"chat_id": 1, "project_id": "alpha"}) == "Main"
@@ -54,7 +61,7 @@ def test_room_resolution_is_current_read_only_and_not_lineage(tmp_path, monkeypa
             f"Project Renamed [chat_id={project['chat_id']}]"
         )
         assert resolver.label({"project_id": "alpha"}) == "Unresolved room [chat_id=missing]"
-    assert calls == [tmp_path]
+    assert calls == [path]
     assert path.read_bytes() == before
 
 
@@ -76,6 +83,50 @@ def test_reserved_names_and_removed_or_ambiguous_rooms(tmp_path, lifecycle):
     assert not path.exists()
 
 
+def test_a_repeated_project_id_leaves_both_numbers_reserved_and_ambiguous(tmp_path, monkeypatch):
+    _registry(tmp_path, [{"id": "desk", "chat_id": 777, "name": "Desk"},
+                         {"id": "desk", "chat_id": 2, "name": "Duplicate"},
+                         {"id": "other", "chat_id": 3, "name": "Other"}])
+    monkeypatch.setattr("ouroboros.dialogue_store.latest_inbound_transport", lambda *_: pytest.fail("place lookup"))
+    labels = RoomLabelResolver(tmp_path)
+    assert labels.project_chat_ids == {777, 2, 3}
+    labels.warm([777, 2, 3])
+    for chat in (777, 2):
+        assert labels.label({"chat_id": chat}) == f"Ambiguous room [chat_id={chat}]"
+    assert labels.label({"chat_id": 3}) == "Project Other [chat_id=3]"
+
+    monkeypatch.setattr("ouroboros.project_admission._registry_snapshot", lambda *a, **kw: pytest.fail("second snapshot"))
+    narrow = RoomLabelResolver(tmp_path, projects=[{"chat_id": 3}, {"chat_id": 4, "name": "Fourth"}], ambiguous={777})
+    assert narrow.project_chat_ids == {3, 4, 777}
+    assert narrow.label({"chat_id": 777}) == "Ambiguous room [chat_id=777]"
+    assert narrow.label({"chat_id": 3}) == "Project name unavailable [chat_id=3]"
+    assert narrow.label({"chat_id": 4}) == "Project Fourth [chat_id=4]"
+
+
+@pytest.mark.parametrize("damage", [
+    {"id": "desk", "chat_id": False}, {"id": "desk", "chat_id": None}, {"id": "Bad id", "chat_id": 777},
+])
+def test_a_damaged_claim_keeps_the_surviving_key_for_room_labels(tmp_path, monkeypatch, damage):
+    _registry(tmp_path, [{"id": "desk", "chat_id": 777, "name": "Desk"}, damage,
+                         {"id": "other", "chat_id": 3, "name": "Other"}])
+    assert [(p["id"], p["chat_id"]) for p in projects_registry.list_reserved_projects(tmp_path)] == [
+        ("desk", 777), ("other", 3)]
+    monkeypatch.setattr("ouroboros.dialogue_store.latest_inbound_transport", lambda *_: pytest.fail("place lookup"))
+    labels = RoomLabelResolver(tmp_path)
+    assert labels.project_chat_ids == {777, 3}
+    assert labels.label({"chat_id": 777}) == "Ambiguous room [chat_id=777]"
+    assert labels.label({"chat_id": 3}) == "Project Other [chat_id=3]"
+
+
+@pytest.mark.parametrize("chats", [(1, 777), (777, 1)])
+def test_a_legacy_claim_on_main_makes_its_duplicate_ambiguous(tmp_path, chats):
+    _registry(tmp_path, [{"id": "desk", "chat_id": chat, "name": "Desk"} for chat in chats])
+    labels = RoomLabelResolver(tmp_path)
+    assert labels.project_chat_ids == {777}
+    assert labels.label({"chat_id": 1}) == "Main"
+    assert labels.label({"chat_id": 777}) == "Ambiguous room [chat_id=777]"
+
+
 @pytest.mark.parametrize("entry,label", [
     ({}, "Unresolved room [chat_id=missing]"),
     ({"chat_id": "oops"}, "Unresolved room [chat_id=oops]"),
@@ -83,6 +134,56 @@ def test_reserved_names_and_removed_or_ambiguous_rooms(tmp_path, lifecycle):
 ])
 def test_unknown_address_never_defaults_to_main(entry, label):
     assert RoomLabelResolver(projects=[]).label(entry) == label
+
+
+@pytest.mark.parametrize("chat, target, shown", [
+    (1500, 1500, "Main, Project Desk [chat_id=1500]"),
+    (1500, 0, "Main (written in chat 1500)"),
+    (1501, 0, "Main, Telegram [chat_id=1501]"),
+])
+def test_history_names_the_room_showing_a_telegram_reply(tmp_path, chat, target, shown):
+    from ouroboros import dialogue_store
+
+    _registry(tmp_path, [{"id": "desk", "chat_id": 1500, "name": "Desk"}])
+    row = dialogue_store.append(tmp_path, "chat", {
+        "direction": "in", "source": "skill:telegram", "chat_id": chat, "client_message_id": f"tg:42:{chat}:9",
+        "ts": "2030-03-17T17:45:00Z", "text": "From my phone.", "ingress_accepted": True,
+        "reply_to": {"address": "task:earlier", "telegram_room_chat_id": target}}).row
+    assert RoomLabelResolver(tmp_path).label(row) == f"Telegram [chat_id={chat}]"
+    assert f" · {shown} · " in Memory(tmp_path).chat_history()
+
+
+@pytest.mark.parametrize("client", ["tg:1500:9", "tg:42:1500:9"])
+def test_the_telegram_bridge_names_its_physical_chat_in_return_facts(tmp_path, client):
+    from ouroboros import dialogue_store, return_facts
+
+    _registry(tmp_path, [{"id": "desk", "chat_id": 1500, "name": "Desk"}])
+    bridge = {"direction": "in", "source": "skill:telegram", "chat_id": 1500, "client_message_id": client,
+              "user_id": 1, "ingress_accepted": True, "ts": "2030-03-17T17:45:00Z", "text": "From my phone."}
+    labels = RoomLabelResolver(tmp_path)
+    assert labels.label(bridge) == "Telegram [chat_id=1500]"
+    for other in ({"source": "web"}, {"client_message_id": "tg:42:1501:9"},
+                  {"client_message_id": "card_input:asker:card"}):
+        assert labels.label({**bridge, **other}) == "Project Desk [chat_id=1500]"
+    dialogue_store.append(tmp_path, "chat", bridge)
+    dialogue_store.append(tmp_path, "chat", {**bridge, "source": "web", "chat_id": 1, "client_message_id": "back",
+                                              "ts": "2030-03-17T17:46:00Z", "text": "Back."})
+    word = dialogue_store.accepted_row(tmp_path, 1, "back")
+    facts = return_facts.facts(tmp_path, word, return_facts.Own(room=1), since={"seq": 0, "ts": bridge["ts"]})
+    full = return_facts.render(facts)[0]
+    assert "previous word: Telegram [chat_id=1500] via skill:telegram" in full
+    assert "- Telegram [chat_id=1500]," in full and "From my phone." in full and "Desk" not in full
+    from types import SimpleNamespace
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.tools.chronicle import _memory_read
+
+    # The address names the physical chat. Read it from a room that actually shows the row.
+    addr = format_address(row_address(dialogue_store.accepted_row(tmp_path, 1500, client).row))
+    room = full.split("; memory_read(room_id='", 1)[1].split("'", 1)[0]
+    assert f"memory_read(room_id='{room}', rows=true, from='{addr}', to='{addr}')" in full
+    read = _memory_read(SimpleNamespace(drive_root=tmp_path), room_id=room, rows=True, **{"from": addr, "to": addr})
+    assert "From my phone." in read and "Back." not in read, read
+    assert room == "1" and addr.startswith("row:1500@")
 
 
 def test_actual_main_context_names_every_room_by_its_registry_label(tmp_path):
@@ -159,7 +260,7 @@ def test_project_room_and_explicit_history_keep_the_row_author_and_its_body(tmp_
     from ouroboros.chat_chain import format_address, row_address
     main, project, sibling = (format_address(row_address(row)) for row in dialogue_test.chat_rows(root)[:3])
     # Main shows a chat no Project owns; with two claims on one room the reservations are unread, and the page says so.
-    unread = (" Note: rooms_unreadable (ValueError): project reservations could not be read; only confirmed"
+    unread = (" Note: rooms_unreadable (InvalidProjectRegistry): project reservations could not be read; only confirmed"
               " memberships are shown.") if ambiguous else ""
     expected_history = (
         "Showing 3 of 3 messages; 0 older remain. Continue with offset=3, snapshot=fixture."

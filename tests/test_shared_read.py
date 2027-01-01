@@ -134,6 +134,17 @@ def test_read_facts_are_host_owned(rooms, body, reason):
     assert rooms.client.get("/api/ui/preferences").json()["read_ahead_revisions"] == {}
 
 
+def test_bad_shared_timestamp_is_not_a_chat_range_error(rooms):
+    _prefs(rooms, sidebar_width=300)
+    path = rooms.root / "state/ui_preferences.json"
+    before = path.read_bytes()
+    body = {"shared_read": [rooms.m3["row_address"], "row:1@\ud800#abcdefabcdef"], "sidebar_width": 400}
+    response = rooms.client.post("/api/ui/preferences", content=json.dumps(body),
+                                 headers={"content-type": "application/json"})
+    assert response.status_code == 400 and "UTF-8 timestamp" in response.text
+    assert "out of range" not in response.text and path.read_bytes() == before
+
+
 def test_a_message_counted_in_one_room_only_records_no_other_room(rooms):
     q = queue.Queue()
     assert _send_user_message(_ctx(rooms.root, "nova-root", rooms.nova, q), "p4: only in Nova.").startswith("OK:")

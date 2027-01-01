@@ -68,6 +68,34 @@ def test_a_long_note_is_copied_by_its_ends_with_the_read_that_shows_it_whole_and
     assert f"[… {shown - 1_024 - 2_048:,} chars not shown …]" in copy and len(copy) < 4_000
 
 
+@pytest.mark.parametrize("status,standing", [("SUSPICIOUS", False), ("DANGEROUS", True)])
+def test_return_quotes_the_masked_spans_after_selection_even_over_a_wake_objection(supervisor, status, standing):
+    from ouroboros.safety_records import WorkFlags, subject_digest
+    from ouroboros.tools.tool_result import safety_refusal
+
+    h = supervisor
+    args = {"text": SENT, "to": "D1"}
+    if standing:
+        WorkFlags(h.ctx, subject_digest("remote_write", args)).settle("DANGEROUS", view="a" * 64)
+    secret = "ghp_" + "0123456789abcdefghijklmnopqrstuvwxyz"
+    note = "caf\udce9 and caf\\udce9 " + "д" * 5000 + f" token {secret} \udce9"
+    _approved(h, note)
+    h.replies.append({"status": status, "reason": "compare the draft"})
+    result = h.module.check_safety("remote_write", args, ctx=h.ctx)
+    ok, warning = result
+    warning.encode("utf-8")
+    assert not ok and result.status == status and safety_refusal(warning) == ("blocked", "SAFETY_RETURNED")
+    assert ("standing objection" in warning) is standing
+    prompt = h.calls[0]["user_prompt"]
+    masked = note.replace(secret, "***REDACTED***")
+    assert secret not in prompt and secret not in warning
+    bundle = json.loads(prompt.split("Host evidence (provenance is not consent):\n")[1].split("\nProposed tool call:")[0])
+    assert bundle["occasion"]["sources"][0]["reply_to"]["text"] == masked
+    spans = [json.loads(line.removeprefix("[JSON literal] ")) for line in warning.split("\n")
+             if line.startswith("[JSON literal] ")]
+    assert spans == [masked[:1024], masked[-2048:]]
+
+
 def test_a_flag_returns_the_same_masked_work_card_preview_the_helper_check_read(supervisor):
     from ouroboros.delegated_owner_projection import WORK_CARD_REPLY
     from ouroboros.owner_words import FIELD

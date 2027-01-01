@@ -211,6 +211,7 @@ def collect_routes(
     )
     from ouroboros.gateway import projects
     from ouroboros.gateway.state import api_consciousness, api_contract, api_health, api_state
+    from ouroboros.gateway.state_addresses import api_state_resolve
     from ouroboros.gateway.skill_publish import skill_publish_routes
     from ouroboros.gateway.task_reviews import task_review_routes
     from ouroboros.gateway.task_model import api_task_model
@@ -246,6 +247,7 @@ def collect_routes(
         Route("/api/health", endpoint=api_health),
         Route("/api/contract", endpoint=api_contract, methods=["GET"]),
         Route("/api/state", endpoint=api_state),
+        Route("/api/state/resolve", endpoint=api_state_resolve, methods=["POST"]),
         Route("/api/consciousness", endpoint=api_consciousness, methods=["GET"]),
         Route("/api/widgets", endpoint=api_widgets, methods=["GET"]),
         Route("/api/widgets/fault", endpoint=api_widget_fault_post, methods=["POST"]),

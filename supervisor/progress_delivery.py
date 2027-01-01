@@ -837,3 +837,89 @@ def replay(ctx, rows: list, *, hints: set, active: set, remembered, send, resume
         if not _after_child_ending(fence.source_root, fence.probe, fence) and resume(fence):
             continued.append(index[1])
     return continued
+
+
+def claim_early_exception_delivery(root: Any, drive_root: Any, task: dict, stored: dict,
+                                   event_queue: Any, answer_delivery: dict, *, quiet: bool = False) -> bool:
+    """Claim the one keyed error final of an early loop exception that died before registering or sending."""
+    from ouroboros.task_finalization import TERMINAL_ORIGIN_HOST_NOTICE, UNREGISTERED_FINAL_DELIVERY
+    from ouroboros.task_store import patch_document
+    from ouroboros.terminal_projection import _unregistered_id
+    from ouroboros.terminal_time import (
+        displaced_handoff, ending_attempt, held_result, same_attempt_witness, same_drive,
+        source_task_attempt, superseded_attempt, terminal_time_fact,
+    )
+    from supervisor import terminal_delivery
+    from supervisor.log_addressing import TurnEventQueue
+
+    task_id = str(task.get("id") or "")
+    attempt = source_task_attempt(task)
+    owner = task.get("_execution_owner")
+    expected_tt = terminal_time_fact(stored)
+
+    def same_owner(candidate: Any) -> bool:
+        if owner is None and candidate is None:
+            return True
+        return isinstance(owner, dict) and same_attempt_witness(owner, candidate)
+
+    def same_time(row: dict) -> bool:
+        raw = row.get("terminal_time")
+        if not (isinstance(raw, dict) and type(raw.get("v")) is int and raw.get("v") == 1):
+            return False
+        fact = terminal_time_fact(row)
+        return (fact["source"] == "executor_terminal" and fact["occurred_at"] == expected_tt["occurred_at"]
+                and same_attempt_witness(expected_tt["attempt"], fact["attempt"]))
+
+    def undecided(row: dict) -> bool:
+        row_attempt = source_task_attempt(row, recovered=True)
+        return (row.get("status") == "failed" and row.get("reason_code") == "task_exception"
+                and row.get("terminal_origin") == TERMINAL_ORIGIN_HOST_NOTICE and "completion_observations" not in row
+                and type(row_attempt) is int and row_attempt == attempt
+                and not held_result(row) and not superseded_attempt(row, attempt)
+                and ending_attempt(task, row, root) is not None and same_owner(row.get("execution_owner"))
+                and _unregistered_id(task_id, row) is None and same_time(row))
+
+    def handoff_ok(txn: Any, row: dict, doc: dict) -> dict | None:
+        nonlocal claimed
+        if same_drive(txn.root, root) and displaced_handoff(task, row, txn.root, txn=txn):
+            return None
+        claimed = True
+        return doc
+
+    if (not task_id or type(attempt) is not int or attempt < 0
+            or displaced_handoff(task, stored, root) or not undecided(stored)):
+        return False
+    claimed = False
+    key = answer_delivery.get(UNREGISTERED_FINAL_DELIVERY) if isinstance(answer_delivery, dict) else None
+    did = key.get("delivery_id") if isinstance(key, dict) else None
+    no_reply_owed = quiet or type(task.get("chat_id")) is not int or task["chat_id"] <= 0
+    valid_key = (not no_reply_owed
+                 and isinstance(did, str) and did.startswith(f"final:{task_id}:") and did.count(":") == 2
+                 and type(key.get("task_attempt")) is int and key["task_attempt"] == attempt)
+    receipts = terminal_delivery.terminal_answer_receipts(root, task_id)
+    if receipts.get("registry") == "unreadable":
+        return False  # §5.1: an outbox read failure never proves absence
+    clear_only = (no_reply_owed or receipts.get("state") in {"owed", "delivered", "exhausted"}
+                  or bool(receipts.get("unverified_delivery_ids")))
+    if not clear_only and (not valid_key or not isinstance(event_queue, TurnEventQueue)
+                           or event_queue.task_id != task_id or event_queue.handed_final):
+        return False
+
+    def decide(row: dict) -> dict | None:
+        nonlocal claimed
+        claimed = False
+        if not undecided(row):
+            return None
+        result = dict(row)
+        if clear_only:
+            result.pop(UNREGISTERED_FINAL_DELIVERY)
+        else:
+            result[UNREGISTERED_FINAL_DELIVERY] = key
+        return result
+
+    try:
+        patch_document(drive_root, task_id, decide, last_word=handoff_ok)
+    except (StoreError, OSError):
+        log.warning("Could not record the early exception delivery decision for %s", task_id, exc_info=True)
+        return False
+    return claimed and not clear_only

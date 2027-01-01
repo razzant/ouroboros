@@ -97,16 +97,20 @@ def sleep_choice(sleep_mode: Any, timeout_sec: Any, wake_after_sec: Any, wake_at
     return mode, ""
 
 
-def armed_conflict(ctx: Any, *, native: bool = False) -> str:
-    """Why another voluntary wait cannot arm in this tool batch (``""``: it can). An owed native
-    wait is never overwritten; a native arm also refuses over a sleep or owner-question wait this
-    batch armed. Closing an existing question is no wait and stays allowed."""
+def armed_conflict(ctx: Any, *, native: bool = False, question: bool = False, peer: bool = False) -> str:
+    """Required owner questions share a wait. A sender's question has a different recipient.
+    A background handoff yields to a question at the batch boundary (preserve_owner_question)."""
+    from ouroboros.model_detach import is_detach
+
     if getattr(ctx, "_pending_task_wait", None):
         return "a task wait armed in this batch is owed its result; one wait per turn: it answers when you wake"
     requested, sleep = str(getattr(ctx, "_owner_wait_requested", "") or ""), getattr(ctx, "_model_sleep", None)
-    if native and isinstance(sleep, dict) and requested == "sleep:" + str(sleep.get("sleep_id") or ""):
+    if requested.startswith("peer-question:"):
+        return "" if peer else "a wait for the sender's answer is already armed in this tool batch"
+    if (isinstance(sleep, dict) and requested == "sleep:" + str(sleep.get("sleep_id") or "")
+            and (native or (question or peer) and not is_detach(sleep))):
         return "another sleep is already armed in this tool batch; choose one wait per turn"
-    if native and requested and not requested.startswith("sleep:"):
+    if not question and requested and not requested.startswith("sleep:"):
         return "an owner question wait is already armed in this tool batch; wait for that answer first"
     return ""
 
@@ -206,10 +210,12 @@ def _published_held_folders(snapshot: dict, tree_id: str) -> list[str]:
     return paths(lane_holders(running, pending))
 
 
-def tree_folder_waits(ctx: Any, tree_id: str, own: Optional[str], task_ids: Any) -> Tuple[str, Dict[str, tuple]]:
+def tree_folder_waits(ctx: Any, tree_id: str, own: Optional[str], task_ids: Any,
+                      writes: Any = ()) -> Tuple[str, Dict[str, tuple]]:
     """One held folder relevant to this wait, and each target's folders (aliases named as the held path).
 
-    A root supplies its own folder; a helper reads the tree's lanes from the queue. After a move a helper may
+    A root supplies its own folder; a helper reads the tree's lanes from the queue; ``writes`` are the folders this
+    task's own delegated runs keep, whatever lane its sleep does. After a move a helper may
     see both the new root and an old writer: refuse only if a target needs one of their folders. A missing queue
     or unlisted target leaves the sleep unarmed because the dependency is unknown."""
     from ouroboros.project_lease import (
@@ -223,18 +229,20 @@ def tree_folder_waits(ctx: Any, tree_id: str, own: Optional[str], task_ids: Any)
     from ouroboros.tools.control_task_results import _status_root
     from supervisor.conversation_lane import resumes_on_lane
 
-    if own != "":  # the lanes below read whether this process's serving checkout is edited in place
-        note_serving_body(getattr(ctx, "serving_repo_dir", None) or getattr(ctx, "repo_dir", None))
+    if own == "" and not writes:
+        return "", {}
+    # The lanes below read whether this process's serving checkout is edited in place.
+    note_serving_body(getattr(ctx, "serving_repo_dir", None) or getattr(ctx, "repo_dir", None))
     root = _status_root(ctx)
-    snapshot = {} if own == "" else _load_queue_snapshot(root)
+    snapshot = _load_queue_snapshot(root)
     if snapshot.get("_snapshot_missing") or snapshot.get("_snapshot_invalid"):
         raise ValueError("the queue cannot be read to tell whether a selected task waits for this tree's folder; "
                          "wait in the slot or retry the sleep")
     # A restored retry keeps its logical tree ID even when the queue has only the physical id.
-    held = _published_held_folders(snapshot, tree_id) if own is None else [own] if own else []
+    held = [*writes, *(_published_held_folders(snapshot, tree_id) if own is None else [own] if own else ())]
     if not held:
         return "", {}
-    bindings, waits = None, {}
+    bindings, waits, rooms = None, {}, {}
     for task_id in map(str, task_ids):
         status, task = _queue_task_status(snapshot, task_id)
         if status not in {STATUS_RUNNING, STATUS_SCHEDULED}:
@@ -245,12 +253,24 @@ def tree_folder_waits(ctx: Any, tree_id: str, own: Optional[str], task_ids: Any)
             waits[task_id] = ()  # already started or returning outside the folder queue, even after a move
         else:
             bindings = projection(root) if bindings is None else bindings
-            waits[task_id] = queued_lane_folders(root, row, bindings_snapshot=bindings)
-    selected = tuple(dict.fromkeys(folder for folders in waits.values() for folder in folders))
-    spelled = folder_spellings(dict.fromkeys([*held, *selected]))
+            waits[task_id], room = queued_lane_folders(root, row, bindings_snapshot=bindings)
+            if writes and room is None:
+                raise ValueError(f"the Project folder for queued task {task_id} is unknown. Your delegated runs "
+                                 "may be writing there. Wait for them to end or include their IDs in "
+                                 "await_messages(runs=...) alongside the task.")
+            if writes and room:
+                rooms[task_id] = room
+    selected = {folder for folders in waits.values() for folder in folders}
+    spelled = folder_spellings(dict.fromkeys([*held, *selected, *rooms.values()]))
     observed = {}
     keep_spellings(observed, spelled)
     keep_file_ids(observed, spelled, folder_file_ids(spelled))
+    # A detached chat waits for direct writers, but can start beside an ordinary
+    # native holder. Match only the writer's folders, even if we hold both kinds.
+    for task_id, room in rooms.items():
+        if any(same_folder(observed, room, folder) for folder in writes):
+            waits[task_id] += (room,)
+            selected.add(room)
     relevant = next((folder for folder in held if any(same_folder(observed, name, folder) for name in selected)), held[0])
     same = {folder for folder in selected if same_folder(observed, folder, relevant)}
     return relevant, {task_id: tuple(dict.fromkeys(relevant if folder in same else folder for folder in folders))

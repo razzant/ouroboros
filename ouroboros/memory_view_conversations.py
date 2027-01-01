@@ -42,8 +42,9 @@ from typing import AbstractSet, Any, Callable, Dict, Iterable, Iterator, List, M
 
 from ouroboros import chat_chain, memory_inventory, memory_view_events as events
 from ouroboros.context_timing import timed, timed_section
+from ouroboros.recorded_text import display_text, has_surrogate
 from ouroboros.memory_view_rows import row_facts, row_mark, row_time, rows_upto
-from ouroboros.memory_view_work import entry_reader_rank, stored_row_fields
+from ouroboros.memory_view_work import entry_reader_rank, stored_row_fields, task_lines
 from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
 from ouroboros.dialogue_provenance import (AGENT_AUTHOR, _derives, label_under_route, owner_speech, place_row_facts,
                                            recorded_person, recorded_speaker, row_class, transport_facts, warm_lineage)
@@ -84,20 +85,19 @@ def _task_line(root_id: str, group: List[Tuple[Entry, Dict[str, Any]]], summarie
     facts and the root's closing sentence (the block names the task's reader once); children by count, never their
     words."""
     from ouroboros.memory_view import _task_status_row
-    from ouroboros.memory_view_work import first_sentence
+    from ouroboros.memory_view_work import gist_opening
 
     terminal = _task_status_row(root_id, group)
     # The card's stored word ("Stopped", "Done"), as this task's own room reads it; a row without one keeps its status.
     status = (str(terminal[1].get("outcome") or terminal[1].get("status") or "status not recorded") if terminal is not None
               else "running or unreported")
-    sentence = first_sentence((summaries.get(root_id) or {}).get("summary", ""))
+    sentence = gist_opening(summaries.get(root_id) or {})
     children = {str(entry[1].get("task_id")) for entry, _cls in group
                 if entry[1].get("task_id") and str(entry[1].get("task_id")) != root_id}
     first, last = group[0][0], group[-1][0]
     parts = ([f"children {len(children)}"] if children else []) + [f"rows {len(group)}"]
-    head = f"[{row_time(first[1].get('ts'), upto)}; host; task {root_id}] "
-    return {"task": root_id, "line": head + "; ".join([status, *([f"«{sentence}»"] if sentence else []), *parts]),
-            "line_without_gist": head + "; ".join([status, *parts]),
+    summary = f"; «{sentence}»" if sentence else ""
+    return {"task": root_id, **task_lines(root_id, row_time(first[1].get("ts"), upto), status, parts, summary),
             "first": chat_chain.format_address(first[0]), "last": chat_chain.format_address(last[0]),
             **stored_row_fields([entry for entry, _ in group]),
             "pos": first[2], "last_pos": last[2], "chars": sum(int(e[1].get("text_chars") or 0) for e, _c in group)}
@@ -188,7 +188,7 @@ def _capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_roo
     unnamed = [room for room, meta in samples.items() if _scalars([meta] if meta else []) is None]
     places = (conversation_of(room, in_hand[room], notes.get(room, []), membership.project_chat_ids)[1]
               for room in unnamed)
-    getattr(label, "warm", lambda _rooms: None)([*unnamed, *(_conversation_chat(place) for place in places if place)])
+    getattr(label, "warm", lambda _rooms: None)([*unnamed, *(chat for place in places if place and (chat := _conversation_chat(place)) is not None)])
     warm_lineage(lineage, ((meta, pos) for room in rooms for _address, meta, pos in sealed.get(room, ())))
     groups: Dict[str, Dict[str, Any]] = {}
     shown: List[Tuple[Dict[str, Any], Entry, Dict[str, Any], Any]] = []  # (room, row, author, earlier copy or None)
@@ -274,7 +274,7 @@ def _capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_roo
                                 "last": max((entry[2] for entry in entries), default=-1)}
         stated = _room_route(room, in_hand[room]) if place and engaged else ""
         if stated:
-            item["via"] = stated  # its room line states the route once (``render_group``)
+            item["via"] = display_text(stated)  # its room line states the route once (``render_group``)
         group.setdefault("label", item["label"])
         group["rooms"].append(item)
         if not engaged:
@@ -438,7 +438,10 @@ def conversation_label(label: Callable[..., str], place: Mapping[str, Any], rows
     account and conversation without a thread, named by the newest of ``rows`` that carries the conversation's scalars."""
     flow = {**{key: place.get(key) for key in ("provider", "account_id", "conversation_id")}, "thread_id": ""}
     scalars = _scalars(rows)
-    named = label(_conversation_chat(place), {"transport": {**flow, **({"conversation": scalars} if scalars else {})}})
+    chat = _conversation_chat(place)
+    if chat is None:
+        return "Place " + " ".join(display_text(str(flow[key] or "")) for key in ("provider", "conversation_id"))
+    named = label(chat, {"transport": {**flow, **({"conversation": scalars} if scalars else {})}})
     return named.rsplit(" [chat_id=", 1)[0]
 
 
@@ -449,13 +452,14 @@ def _scalars(rows: List[Mapping[str, Any]]) -> Optional[Mapping[str, Any]]:
                 None)
 
 
-def _conversation_chat(place: Mapping[str, Any]) -> int:
+def _conversation_chat(place: Mapping[str, Any]) -> Optional[int]:
     """A place conversation's own chat id, without a thread: the room ``conversation_label`` names it by."""
     from ouroboros.presence_bindings import conversation_key
     from ouroboros.presence_runner import presence_chat_id
 
     keys = [place.get(key) for key in ("provider", "account_id", "conversation_id")]
-    return presence_chat_id(conversation_key(*keys, ""))
+    key = conversation_key(*keys, "")
+    return None if has_surrogate(key) else presence_chat_id(key)
 
 
 def _room_route(room: str, rows: List[Entry]) -> str:

@@ -185,6 +185,36 @@ def test_saved_run_handoff_accepts_settlement_since_reservation(tmp_path, monkey
     assert result["settled"] is (transition == "settled")
 
 
+def test_the_attempt_that_adopted_a_run_returns_to_it_in_another_server(tmp_path, monkeypatch):
+    """A retry adopted its run, went on and slept; then the server that prepared its handoff ended. The Resume of that
+    same attempt needs no second proof of that server: the run is neither refused nor stopped, and its wait stands
+    where the attempt left it. A stop of the work still refuses it."""
+    from ouroboros import delegate_supervision as ds
+    from ouroboros.cancel_intents import request_cancel
+
+    custody, recovery, task, _, invocation, _, _ = _pending_handoff(tmp_path, "nanny")
+    _bound(tmp_path, task, invocation)
+    recovery._write(tmp_path, {**recovery._read(tmp_path, "nanny"), "pending_invocation_id": "", "run_id": "bound-run",
+                               "journal_cursor": 17})
+    task["_working_recovery"] = {}
+    ctx = SimpleNamespace(task_id="nanny", task_attempt=2, drive_root=tmp_path, budget_drive_root=tmp_path)
+    assert recovery.adopt_handoff(ctx, task)["run_id"] == "bound-run"
+    assert ds._load_state(ctx, "bound-run")["journal_cursor"] == 17
+    ds._save_state(ctx, {**ds._load_state(ctx, "bound-run"), "journal_cursor": 40})
+
+    monkeypatch.setattr(recovery, "_PROCESS_GENERATION", "next-generation")
+    stopped = []
+    monkeypatch.setattr(custody, "reconcile_task_runs", lambda *_a, **_k: stopped.append(True))
+    del task["_working_recovery"]
+    task["_budget_pause_resume"] = {"pause_id": "sleep-one", "grant_id": "grant-one"}
+    returned = recovery.adopt_handoff(ctx, task)
+    assert (returned["status"], returned.get("run_id")) == ("adopted", "bound-run") and not stopped, returned
+    assert recovery._read(tmp_path, "nanny")["status"] == "adopted"
+    assert ds._load_state(ctx, "bound-run")["journal_cursor"] == 40
+    assert request_cancel(tmp_path, "nanny", reason="stop it", source="test")
+    assert recovery.adopt_handoff(ctx, task)["reason"] == "work_stopped" and stopped
+
+
 @pytest.mark.parametrize("fault", ["attempt", "generation", "cause"])
 def test_saved_carrier_does_not_relax_local_handoff_authority(tmp_path, monkeypatch, fault):
     custody, recovery, task, _, _, _, _ = _pending_handoff(tmp_path, "nanny")
@@ -299,6 +329,21 @@ def test_prior_body_selected_files_keep_the_planned_handoff_fingerprint(
     assert not stub_delegate_engines
 
 
+def _restore_saved_delegate(case, source, *, pre_adopted=False):
+    from ouroboros import delegate_recovery as recovery
+    from supervisor import queue
+    from tests._restart_saved_work_helpers import saved_work_boot
+
+    root = case.host.root
+    # The fixture changed process identity. The successor must own its queue.
+    queue.init(root, restore_owed=True)
+    with saved_work_boot(root):
+        restore(case)
+        assert case.host.pending[0]["_working_recovery"] == source
+        if not pre_adopted:
+            assert recovery.pre_adopt_planned_handoffs(root, case.host.pending) == {"child1"}
+
+
 @pytest.mark.parametrize("prepared", [(False, False, "saved"), (True, False, "saved")],
                          indirect=True, ids=["unscoped", "project"])
 @pytest.mark.parametrize("adopt_before_restore", [False, True], ids=["startup-order", "pre-adopted-snapshot"])
@@ -330,10 +375,7 @@ def test_planned_saved_task_crosses_startup_admission_bootstrap_and_real_loop(
         recovery.receive_restart_return(root)
         assert recovery.pre_adopt_planned_handoffs(root, case.host.pending) == {"child1"}
         assert queue.persist_queue_snapshot()
-    restore(case)
-    assert case.host.pending[0]["_working_recovery"] == source
-    if not adopt_before_restore:
-        assert recovery.pre_adopt_planned_handoffs(root, case.host.pending) == {"child1"}
+    _restore_saved_delegate(case, source, pre_adopted=adopt_before_restore)
     assert recovery._read(root, "child1")["status"] == "pre_adopted"
     sent = worker(case.host, monkeypatch)
     workers.assign_tasks()
@@ -372,21 +414,25 @@ def test_planned_saved_task_crosses_startup_admission_bootstrap_and_real_loop(
                          indirect=True, ids=["unscoped", "project"])
 def test_planned_failed_cognition_freeze_keeps_source_gap_without_engine_admission(
         prepared, monkeypatch, stub_delegate_engines):
-    from ouroboros import claudexor_daemon, delegate_recovery as recovery
-    from ouroboros.working_checkpoint import recovery_source_for_task
+    from unittest.mock import patch
+
+    from ouroboros import claudexor_daemon, delegate_recovery as recovery, working_checkpoint
     from supervisor import workers
     from tests.test_project_hold_recovery import worker
 
     case = prepared
     source = case.host.pending[0]["_working_recovery"]
     assert source == {"source_task_id": "child1", "from_attempt": case.handoff["old_attempt"], "cause": "restart"}
-    assert not recovery_source_for_task(case.host.root, case.host.pending[0])
+    assert not working_checkpoint.recovery_source_for_task(case.host.root, case.host.pending[0])
     monkeypatch.setattr(claudexor_daemon, "ensure_owned_gateway",
                         lambda: pytest.fail("an unreadable source cannot become a fresh leaf start"))
-    restore(case)
-    assert recovery.pre_adopt_planned_handoffs(case.host.root, case.host.pending) == {"child1"}
+    _restore_saved_delegate(case, source)
     sent = worker(case.host, monkeypatch)
-    workers.assign_tasks()
+    # A refusal before admission ever reads this broken source would pass "not sent" too.
+    with patch.object(working_checkpoint, "recovery_source_for_task",
+                      wraps=working_checkpoint.recovery_source_for_task) as read:
+        workers.assign_tasks()
+    read.assert_any_call(case.host.root, case.host.pending[0])
     assert not sent and case.host.pending[0]["_working_recovery"] == source
     assert recovery._read(case.host.root, "child1")["status"] == "pre_adopted"
     assert not stub_delegate_engines
@@ -785,6 +831,30 @@ def test_authority_fingerprint_reads_metadata_executor_ref_fallback(tmp_path):
                           task_metadata={"executor_ref": ref}, executor_ref={})
     assert fp_top == fp_meta == recovery.authority_fingerprint_from_context(ctx)
     assert fp_top != fp_empty
+
+
+def test_start_and_recovery_bind_the_original_objective_with_an_ordinary_prompt():
+    import hashlib
+
+    from ouroboros import delegate_recovery as recovery, subagent_work_order as orders
+    from ouroboros.recorded_text import display_text
+
+    prompt = "Inspect the files"
+    fingerprints = set()
+    for objective in ("Café", "Café-\udcff", r"Café-\udcff"):
+        contract = {"objective": objective}
+        task = {"id": "helper", "task_constraint": {}, "task_contract": contract}
+        ctx = SimpleNamespace(task_id=task["id"], task_contract=contract)
+        brief, authority = orders.start_binding_fingerprints(ctx, prompt)
+        assert brief == hashlib.sha256(prompt.encode()).hexdigest()
+        assert authority == recovery.authority_fingerprint_from_task(task)
+        fingerprints.add(authority)
+        instructions = orders.assignment_instructions(ctx).encode()
+        assert json.loads(instructions.split(b"\n")[1])["objective"] == objective
+        digest, body = next(orders.work_order_versions(task))
+        assert display_text(objective) in body and hashlib.sha256(body.encode()).hexdigest() == digest
+    assert len(fingerprints) == 3
+    assert recovery._canonical_hash({"objective": "Café"}) == hashlib.sha256('{"objective":"Café"}'.encode()).hexdigest()
 
 
 @pytest.mark.parametrize("door", ["restart", "source-launcher", "quit", "child-fails-before-receipt", "legacy-target"])

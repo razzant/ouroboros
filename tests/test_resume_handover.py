@@ -28,10 +28,10 @@ from supervisor import queue, workers
 from supervisor.events_budget import budget_hold_fact, install_exact_budget_pause
 from supervisor.owner_pause_control import request_owner_pause
 from tests._budget_pause_exact_helpers import _loop_ctx
+from tests._restart_saved_work_helpers import _ack, _start_record, restore_ready_queue
 from tests.test_context_fit_v664 import _plan
 from tests.test_loop_transport_wait import _loop_kwargs
 from tests.test_project_hold_recovery import worker
-from tests.test_restart_saved_work import _ack
 from tests.test_swarm_host_admission import host  # noqa: F401
 from tests.test_working_checkpoint import _registry
 from tests.test_working_recovery_admission import _running
@@ -62,29 +62,29 @@ class _DeadProcess:
         self.alive = False
 
 
-def _stop_boot(monkeypatch, *, returning=False):
+def _stop_boot(monkeypatch, *, returning=False, ready=False):
     """The application's own stop teardown, then the next generation's boot restore."""
+    from supervisor import worker_pool_lifecycle
     from supervisor.restart_retention import prepare_restart_returns
 
     if returning:  # an acknowledged Restart names what it returns before stopping
         prepare_restart_returns(queue.DRIVE_ROOT, workers.RUNNING, workers.PENDING, transaction_id="tx-1716")
-        _ack(queue.DRIVE_ROOT, "tx-1716")
+        if not ready:
+            _ack(queue.DRIVE_ROOT, "tx-1716")
     process = _DeadProcess()
     workers.WORKERS.clear()
     workers.WORKERS[0] = SimpleNamespace(wid=0, proc=process, busy_task_id=next(iter(workers.RUNNING), None),
                                          reaping=False)
-    monkeypatch.setattr(workers, "kill_worker_tree", lambda pid, **_kw: process.kill(pid))
+    for module in (workers, worker_pool_lifecycle):
+        monkeypatch.setattr(module, "kill_worker_tree", lambda pid, **_kw: process.kill(pid))
     monkeypatch.setattr(workers, "_kill_survivors", lambda *_slots: None)
     assert workers.kill_workers(force=True, terminal_status="cancelled", result_reason="Server shutdown.",
                                 stop_source="server_shutdown", retain_saved_work=True)
     workers.PENDING[:] = []
     workers.RUNNING.clear()
+    if ready:
+        return restore_ready_queue(queue, restart_id="tx-1716" if returning else None)
     return queue.restore_pending_from_snapshot()
-
-
-def _start_record(root, task):
-    agent.OuroborosAgent._persist_running_record(SimpleNamespace(
-        env=SimpleNamespace(drive_root=root), _task_started_ts=time.time()), task)
 
 
 def _dispatch_one(host, monkeypatch):  # noqa: F811
@@ -145,7 +145,7 @@ def _recovered_then_paused(host, tmp_path, monkeypatch, scope, *,  # noqa: F811
                            rail=budget_pause.RAIL_OWNER_PAUSE, tail="tool", plan=None):
     """a1/r4 saved → stop → boot → Resume → a2 loads r4 → exact pause at r29 → Resume granted."""
     _running(host, tmp_path, monkeypatch, scope)
-    assert _stop_boot(monkeypatch) == 1
+    assert _stop_boot(monkeypatch, ready=True) == 1
     assert queue.resume_budget_paused_task("held")["ok"]
     attempt2 = _dispatch_one(host, monkeypatch)
     assert attempt2["_attempt"] == 2 and attempt2["_working_recovery"]["from_attempt"] == 1
@@ -272,7 +272,7 @@ def test_consumed_exact_resume_then_application_stop_never_restores_older_cognit
     consumed = budget_pause.budget_pause_row(host.root, "held")
     assert consumed["state"] == budget_pause.STATE_RESUMED and consumed["grant"]["consumed_at"]
     carried = _carried(monkeypatch)
-    assert _stop_boot(monkeypatch) == 1
+    assert _stop_boot(monkeypatch, ready=True) == 1
     [successor] = host.pending
     assert successor["_attempt"] == 3 and "_budget_pause_resume" not in successor and budget_hold_fact(successor)
     assert queue.resume_budget_paused_task("held")["ok"]
@@ -308,7 +308,7 @@ def test_every_cut_of_the_handover_continues_exact_or_newer_cognition(
     assert wc.checkpoint_path(host.root, "held", 2).exists() is (cut != "before_bridge"), "written before the CAS"
     assert fence_closed(read_fence(host.root, "held")) is (cut != "after_fence")
     carried = _carried(monkeypatch)
-    assert _stop_boot(monkeypatch) == 1
+    assert _stop_boot(monkeypatch, ready=True) == 1
     [row] = host.pending
     if not consumed:
         # The stop revoked the unconsumed grant: the live pause still owns recovery
@@ -335,7 +335,7 @@ def test_acknowledged_return_of_a_root_with_a_closed_consumed_fence_waits_for_re
 
     _recovered_then_paused(host, tmp_path, monkeypatch, "project")
     _run_loop(host, monkeypatch, _dispatch_one(host, monkeypatch), "after_cas")
-    assert _stop_boot(monkeypatch, returning=True) == 1
+    assert _stop_boot(monkeypatch, returning=True, ready=True) == 1
     sent = worker(host, monkeypatch)
     workers.assign_tasks()
     assert not sent and fence_closed(read_fence(host.root, "held")), "boot never releases a Pause by itself"
@@ -847,7 +847,7 @@ def test_the_handover_rejoins_the_exact_budget_tail_before_any_model_call(
 ):
     _recovered_then_paused(host, tmp_path, monkeypatch, "project", tail=tail)
     exact = _run_loop(host, monkeypatch, _dispatch_one(host, monkeypatch), "finisher")
-    assert _stop_boot(monkeypatch) == 1
+    assert _stop_boot(monkeypatch, ready=True) == 1
     assert queue.resume_budget_paused_task("held")["ok"]
     handed = _run_loop(host, monkeypatch, _dispatch_one(host, monkeypatch), "finisher")
     assert (exact["kind"], handed["kind"], handed["boundary"]) == ("pause", "working", wc.RESUMED)
@@ -966,7 +966,7 @@ def test_a_newer_pause_during_the_handover_stays_closed_through_consumption_stop
     seen = _run_loop(host, monkeypatch, resumed, "after_resume")
     assert seen["round_idx"] == 29 and budget_pause.budget_pause_row(host.root, "held")["state"] == "resumed"
     assert read_fence(host.root, "held") == newer, "the consumed grant releases nothing it did not name"
-    assert _stop_boot(monkeypatch) == 1
+    assert _stop_boot(monkeypatch, ready=True) == 1
     sent = worker(host, monkeypatch)
     workers.assign_tasks()
     assert not sent and fence_closed(read_fence(host.root, "held")), "boot never releases the newer Pause"
