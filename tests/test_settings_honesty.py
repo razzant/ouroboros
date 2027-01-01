@@ -381,6 +381,7 @@ def test_every_default_has_one_effect_without_changing_actor_snapshot_policy():
     assert setting_effect("OUROBOROS_SAFETY_OWNER_RULES") == "next_task"
     assert setting_effect("OUROBOROS_NETWORK_PASSWORD") == "now"
     assert setting_effect("OUROBOROS_FINALIZATION_GRACE_SEC") == "now"
+    assert setting_effect("OUROBOROS_TASK_ABS_CEILING_SEC") == "now"  # the timeout pass reads it on every pass (#6659)
     assert setting_effect("OUROBOROS_EXTRA_CA_BUNDLE") == "next_task_engine"  # new tasks, and the engine's next own start
     assert setting_effect("OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS") == "now"
 
@@ -854,6 +855,37 @@ def test_now_labels_read_the_new_value_even_with_an_old_actor_snapshot(isolated_
     assert (server_auth.get_configured_network_password() == old if key == "OUROBOROS_NETWORK_PASSWORD" else
             queue.FINALIZATION_GRACE_SEC == old if key == "OUROBOROS_FINALIZATION_GRACE_SEC" else config.get_auto_grant_enabled())
 
+
+def test_a_lowered_task_ceiling_counts_now_and_still_ends_the_running_work(isolated_settings, monkeypatch):
+    """#6659 (defect 2): the supervisor's timeout pass reads the absolute ceiling on every pass
+    (``queue_timeouts._enforce_task_timeouts_locked`` -> ``get_task_abs_ceiling_sec``), outside any
+    actor's snapshot, so a saved lower ceiling bites the work that is already running: a save of 900
+    seconds ends a task at 1,200. Settings must say "now", as it says for the finalization grace,
+    not promise "new tasks" — and the enforcement itself stays."""
+    import os
+    from ouroboros import config
+    from ouroboros.gateway import settings as settings_mod
+    from ouroboros.runtime_limits import get_task_abs_ceiling_sec
+    from ouroboros.settings_integrity import task_settings_scope, task_settings_snapshot
+    from ouroboros.settings_scales import setting_effect
+
+    key = "OUROBOROS_TASK_ABS_CEILING_SEC"
+    isolated_settings.write_text(json.dumps({key: 1200}), encoding="utf-8")
+    monkeypatch.setenv(key, "1200")
+    snapshot = task_settings_snapshot(config.load_settings(), dict(os.environ))
+    app = _settings_app(monkeypatch, isolated_settings)
+    monkeypatch.setattr(settings_mod, "_apply_settings_to_env", config.apply_settings_to_env)
+    client = TestClient(app)
+    assert setting_effect(key) == "now"
+    response = client.post("/api/settings", json={key: 900})
+    assert response.status_code == 200, response.text
+    assert response.json().get("immediate_changed") is True  # the save says it counts now...
+    assert not response.json().get("next_task_changed")
+    # ...and the clock/queue, outside an actor's scope, reads the saved ceiling on every pass.
+    assert get_task_abs_ceiling_sec() == 900
+    # The actor's snapshot policy is untouched: a task that started under 1200 keeps its own read.
+    with task_settings_scope(snapshot):
+        assert get_task_abs_ceiling_sec() == 1200
 
 
 def test_unreadable_settings_keep_the_two_worker_caps_in_force(isolated_settings, monkeypatch):

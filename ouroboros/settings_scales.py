@@ -344,6 +344,9 @@ def setting_effect(key: str) -> str:
     if key in IMMEDIATE_SETTINGS or key in {
         "OUROBOROS_NETWORK_PASSWORD",  # server_auth.NetworkAuthGate: every request
         "OUROBOROS_FINALIZATION_GRACE_SEC",  # queue.refresh_timeouts_from_settings -> queue_timeouts
+        # supervisor/queue_timeouts._enforce_task_timeouts_locked reads get_task_abs_ceiling_sec() on every
+        # pass, outside any actor snapshot: a saved lower ceiling ends the work that is already running (#6659).
+        "OUROBOROS_TASK_ABS_CEILING_SEC",
         "OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS",  # config._settings_flag_enabled: disk on every read
         "OUROBOROS_ENGINE_SILENT_PERIODS",  # remote_session_policy: a remote start reads disk; begun ones keep theirs
     }:
