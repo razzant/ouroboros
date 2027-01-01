@@ -38,7 +38,11 @@ native episodes by their exact first send — each under the usage scope its
 substrate sends under, and ``admit_commit_gate_wave`` admits them as ONE wave
 through the shared ``review_wave_budget_gate`` while known spend is below
 every fence. The summed bounds are disclosed; a wave declined there is a typed
-$0 refusal naming the binding fence.
+$0 refusal naming the binding fence. The wave's AGENT-SESSION seats are never
+priced (they ride the owner's subscription), but ``admit_commit_gate_wave``
+counts them too and runs the same check on them: a wave of outside agents alone
+does not start although the work's own limit is spent (#6668 defect 3); the
+check is left out only when the wave holds no seat at all.
 """
 
 from __future__ import annotations
@@ -1049,7 +1053,29 @@ def commit_gate_paid_seats(prepared, exited) -> list:
     return seats
 
 
-def admit_commit_gate_wave(ctx, seats) -> str | None:
+def commit_gate_session_seat_count(prepared, exited) -> int:
+    """The wave's AGENT-SESSION seats — the rows ``commit_gate_paid_seats`` never prices.
+    A session seat rides the owner's subscription (its ledger row is written at settlement,
+    never reserved), so no reservation bound is disclosed for it; but it is a seat the wave
+    STARTS, and every other fresh agent run is refused once the work's own limit is spent
+    (``delegate_start_claims.spent_work_refusal``). #6668 defect 3: the wave admission counts
+    these seats too and leaves the check out only when the wave holds no seat at all."""
+    from ouroboros.review_execution import ReviewRouteKind
+
+    if exited or not prepared:
+        return 0
+    row_plan = prepared.get("row_plan") or {}
+    models = list(prepared.get("models") or row_plan.get("models") or [])
+    routes = list(prepared.get("routes") or row_plan.get("routes") or [])
+    count = 0
+    for index in range(len(models)):
+        route = routes[index] if index < len(routes) else "api_chat"
+        if str(getattr(route, "value", route) or "") == ReviewRouteKind.AGENT_SESSION.value:
+            count += 1
+    return count
+
+
+def admit_commit_gate_wave(ctx, seats, session_seats: int = 0) -> str | None:
     """Money admission of one commit-gate wave (owner decision 2026-09-05, on
     the known-spend rule of #1487): before ANY seat is dispatched, KNOWN spend
     must be below every fence ``reserve_attempt`` enforces (the global
@@ -1062,7 +1088,12 @@ def admit_commit_gate_wave(ctx, seats) -> str | None:
     at a reached limit the wave reads, on this thread, the tariff of each seat
     it cannot price before refusing (``fetch_tariffs``), as each seat's
     reservation would; a funded wave reads none (#5062)."""
-    if not seats:
+    # #6668 defect 3: the wave's agent-session seats ride the owner's subscription and are
+    # never priced, but they are seats the wave starts — every other fresh agent run is
+    # refused at a spent work limit (``delegate_start_claims.spent_work_refusal``) — so
+    # ``session_seats`` counts them beside the priced ones and the check runs on them too;
+    # it is left out only when the wave holds no seat at all.
+    if not seats and not session_seats:
         return None
     from ouroboros.review_substrate import review_usage_category
     from ouroboros.tools import review_helpers as rh
@@ -1080,6 +1111,7 @@ def admit_commit_gate_wave(ctx, seats) -> str | None:
         slot_ids=[seat["slot_id"] for seat in seats],
         processing_preferences=[seat.get("processing_preference", "") for seat in seats],
         use_local=[seat.get("use_local") for seat in seats],
+        session_slots=session_seats,
         fetch_tariffs=True,
         extra={"seats": [f"{seat['surface']}:{seat['slot_id']}" for seat in seats],
                **({"uncounted_frame_images": uncounted} if uncounted else {})},
@@ -1118,6 +1150,17 @@ def admit_commit_gate_wave(ctx, seats) -> str | None:
     else:
         fence = work_fence
     remedy = rh.review_wave_binding_fence(admission)[1]
+    if not seats:
+        # #6668 defect 3: an agent-only wave holds no priced seat, so no reservation bound is
+        # disclosed — its agent seats are named instead, declined like every other fresh agent
+        # run at a spent work limit.
+        noun, verb = ("seat", "rides") if session_seats == 1 else ("seats", "ride")
+        return (
+            "⚠️ REVIEW_BLOCKED: Review wave declined before dispatch ($0 spent). "
+            f"Known spend has reached {fence}. The wave's {session_seats} agent {noun} {verb} the owner's "
+            "subscription, never priced. "
+            f"No reviewer seat of the wave was dispatched: {remedy}, then retry this review."
+        )
     return (
         "⚠️ REVIEW_BLOCKED: Review wave declined before dispatch ($0 spent). "
         f"Known spend has reached {fence}. The wave's reservation upper bound would have been {usd(wave)} ("
