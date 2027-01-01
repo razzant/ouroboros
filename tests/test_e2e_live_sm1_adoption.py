@@ -542,7 +542,7 @@ def test_the_request_is_the_one_the_host_holds_from_the_rows_the_real_loop_wrote
             from ouroboros.tools import control_events
             from ouroboros.tools.registry import ToolRegistry
             from tests._shared import write_queue_document
-            from tests.body_candidate_support import host_restart_ack
+            from tests.body_candidate_support import host_restart_ack, write_restart_record
 
             serving = make_serving(tmp_path)
             data = isolate(monkeypatch, tmp_path)
@@ -563,6 +563,10 @@ def test_the_request_is_the_one_the_host_holds_from_the_rows_the_real_loop_wrote
                     held = {key: ctx.pending_restart_request[key] for key in ("request_id", "task_id", "task_attempt", "reason")}
                     write_queue_document(data / "state" / "queue_snapshot.json", {
                         "pending": [], "running": [], "restart_intent": {**held, "status": "accepted"}})
+                    # The host writes the verify record when it accepts (defect 4 of #6659),
+                    # from the held request's own expected commit and branch.
+                    [held_event] = [event for event in sent if event.get("type") == "restart_request"]
+                    write_restart_record(data, held_event)
                     continue
                 attempt, arguments = step
                 ctx.task_attempt = attempt

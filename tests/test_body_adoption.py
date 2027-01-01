@@ -670,7 +670,10 @@ def test_request_restart_repeated_in_one_attempt_keeps_its_first_request(scene, 
     marker = scene.data / "state" / "pending_restart_verify.json"
 
     first = registry.execute("request_restart", {"reason": "adopt reviewed fix", "adopt_commit": scene.cand})
-    receipt, handoff = marker.read_bytes(), body_adoption.read(scene.data)
+    # Defect 4 of #6659: the host writes the verify record only when it accepts, so a refused
+    # or silent host leaves no record behind (the tool never writes one itself).
+    receipt = marker.read_bytes() if host == "accepted" else None
+    handoff = body_adoption.read(scene.data)
     again = registry.execute("request_restart", {"reason": "a different reason"})  # no commit: would not adopt
 
     [intent] = sent
@@ -682,7 +685,7 @@ def test_request_restart_repeated_in_one_attempt_keeps_its_first_request(scene, 
         status = "REFUSED" if host == "refused" else "UNCONFIRMED"
         for reply in (first, again):
             assert reply.startswith(f"RESTART_{status}: request {request_id}") and "Restart requested" not in reply
-    assert (marker.read_bytes(), body_adoption.read(scene.data)) == (receipt, handoff)
+    assert (marker.read_bytes() if marker.exists() else None, body_adoption.read(scene.data)) == (receipt, handoff)
     assert (intent["reason"], scene.ctx.pending_restart_reason) == ("adopt reviewed fix", "adopt reviewed fix")
     assert scene.ctx.pending_restart_request["request_id"] == request_id
 

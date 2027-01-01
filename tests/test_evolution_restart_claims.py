@@ -483,28 +483,36 @@ def test_boot_exact_claim_never_passes_without_active_transaction(tmp_path):
 
 
 def test_evolution_restart_write_failure_does_not_become_generic_restart(tmp_path, monkeypatch):
+    """Defect 4 of #6659, at the supervisor's seam: the tool writes no record itself — it names
+    the expected commit and its claim on the request — and the supervisor refuses a request whose
+    record it cannot persist, so the restart never proceeds without one, never as a generic one."""
+    import server
+    from ouroboros import server_restart
     from ouroboros.tools import control_runtime as control
+    from supervisor import evolution_lifecycle
 
+    campaign, tx = _active_transaction(tmp_path, task_id="evo")
     monkeypatch.setattr(control, "_evolution_restart_block_reason", lambda ctx: "")
     monkeypatch.setattr(
         control, "run_cmd",
         lambda cmd, cwd=None: "f" * 40 if cmd[-1] == "HEAD" else "ouroboros",
     )
-    # The marker write lives in the shared writer helper (W4-F3: one schema for
-    # the tool and the supervisor), so the disk failure is injected at its seam.
-    from supervisor import evolution_lifecycle
-
+    # The record write lives in the shared writer helper (W4-F3: one schema for the supervisor's
+    # intake and its evolution restart), so the disk failure is injected at its seam.
     monkeypatch.setattr(
         evolution_lifecycle, "atomic_write_json",
         lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")),
     )
+    monkeypatch.setattr(server_restart, "_AGENT_RESTART", {})
+    monkeypatch.setattr(server_restart, "_AGENT_RESTART_REPLY", {})
     ctx = SimpleNamespace(
         current_task_type="evolution",
         repo_dir=tmp_path,
         drive_root=tmp_path,
         drive_path=lambda name: tmp_path / name,
         task_id="evo",
-        task_metadata={"evolution_transaction": {}},
+        task_metadata={"evolution_transaction": tx},
+        pending_events=[],
         pending_restart_reason=None,
         last_push_succeeded=True,
         last_reviewed_commit_sha="f" * 40,
@@ -512,8 +520,91 @@ def test_evolution_restart_write_failure_does_not_become_generic_restart(tmp_pat
 
     result = control._request_restart(ctx, "apply reviewed evolution")
 
-    assert "RESTART_BLOCKED" in result
-    assert ctx.pending_restart_reason is None
+    # The tool sends the request with the expected commit and claim; it wrote no record itself.
+    assert result.startswith("RESTART_UNCONFIRMED:")
+    [event] = ctx.pending_events
+    assert event["expected_sha"] == "f" * 40
+    assert event["evolution_claim"]["transaction_id"] == tx["transaction_id"]
+    assert not (tmp_path / "state" / "pending_restart_verify.json").exists()
+
+    # The supervisor's intake refuses the request: no restart without a persisted record, and
+    # never a generic one in its place.
+    host = SimpleNamespace(DRIVE_ROOT=tmp_path, load_state=lambda: {})
+    server._handle_restart_in_supervisor(event, host)
+    assert server_restart._AGENT_RESTART["status"] == "refused"
+    assert server_restart._AGENT_RESTART["refusal"] == "restart_record_write_failed"
+
+
+def test_a_plain_request_cannot_take_the_evolution_restart_away(tmp_path, monkeypatch):
+    """Defect 4 of #6659: Evolution's claim waits for a running task to finish; a plain request
+    of that task is refused behind the pending restart. Because the supervisor — not the tool —
+    writes the verify record, the refusal can no longer replace the claim: Evolution's restart
+    still finds its receipt when the drain completes, and the campaign is not blocked."""
+    import server
+    from ouroboros import server_restart
+    from ouroboros.tools import control_events, control_runtime
+    from supervisor import evolution_lifecycle
+    from supervisor.evolution_lifecycle import write_pending_restart_marker
+
+    campaign, tx = _active_transaction(tmp_path, task_id="evo-task")
+    sha = "a" * 40
+    claim = {"campaign_id": campaign["id"], "transaction_id": tx["transaction_id"],
+             "task_id": tx["task_id"], "commit_sha": sha}
+    assert evolution_lifecycle.record_evolution_commit(**claim)["ok"] is True
+    # Evolution's claim, written by its own restart path while a running task holds the drain.
+    write_pending_restart_marker(tmp_path, expected_sha=sha, expected_branch="ouroboros",
+                                 reason="cycle", evolution_claim=claim)
+    monkeypatch.setattr(server_restart, "_AGENT_RESTART", {
+        "request_id": "evo-req", "task_id": tx["task_id"], "task_attempt": 1, "status": "awaiting",
+        "reason": "cycle", "evolution_restart": True, "started": {}})
+    monkeypatch.setattr(server_restart, "_AGENT_RESTART_REPLY", {})
+
+    # A plain request of that task: the tool sends it (naming its own expected commit on the
+    # request) and the supervisor refuses it behind the pending Evolution restart.
+    monkeypatch.setattr(control_events, "_PROMOTE_CONFIRM_TIMEOUT_SEC", 0)
+    monkeypatch.setattr(control_runtime, "run_cmd",
+                        lambda cmd, cwd=None: "b" * 40 if cmd[-1] == "HEAD" else "")
+    sent = []
+    plain = SimpleNamespace(
+        current_task_type="task", repo_dir=tmp_path, drive_root=tmp_path, task_id=tx["task_id"],
+        task_attempt=1, task_metadata={}, pending_events=[], event_queue=SimpleNamespace(put_nowait=sent.append),
+        pending_restart_reason=None, last_push_succeeded=True, last_reviewed_commit_sha="",
+    )
+    answer = control_runtime._request_restart(plain, "plain request")
+    assert answer.startswith("RESTART_UNCONFIRMED:")  # the refusal is published after the send
+    [event] = sent
+    assert event["phase"] == "intent" and event["expected_sha"] == "b" * 40
+    host = SimpleNamespace(DRIVE_ROOT=tmp_path, REPO_DIR=tmp_path, load_state=lambda: {"owner_chat_id": 1},
+                           send_with_budget=lambda *a, **kw: None)
+    server._handle_restart_in_supervisor(event, host)
+
+    assert server_restart._AGENT_RESTART_REPLY["refusal"] == "restart_already_pending"
+    assert server_restart._AGENT_RESTART["request_id"] == "evo-req"  # Evolution's own request stands
+    marker = json.loads((tmp_path / "state" / "pending_restart_verify.json").read_text())
+    assert (marker["evolution_claim"], marker["reason"], marker["expected_sha"]) == (claim, "cycle", sha)
+
+    # The drain completes with Evolution's reason: the receipt is still there, so the restart is
+    # not cancelled for a missing record — it passes the receipt check and stops only at the
+    # checkout check (this fixture's HEAD is elsewhere).
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    (repo / "file.txt").write_text("elsewhere\n")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "elsewhere"], cwd=repo, check=True, capture_output=True)
+    restarted, messages = [], []
+    host = SimpleNamespace(
+        DRIVE_ROOT=tmp_path, REPO_DIR=repo, load_state=lambda: {"owner_chat_id": 1},
+        safe_restart=lambda **k: restarted.append(k) or (True, "ok"),
+        send_with_budget=lambda *a, **kw: messages.append(a),
+    )
+    server._perform_supervisor_restart(host, restart_reason="cycle", evolution_restart=True)
+
+    assert restarted == []
+    assert "receipt is missing" not in messages[0][1]
+    assert "no longer matches" in messages[0][1]
 
 
 def test_supervisor_rechecks_evolution_claim_immediately_before_restart(tmp_path):
