@@ -14,19 +14,19 @@ A **warm** wait keeps the process, a **cold** one releases it. I choose how to s
 
 ### The saved queue
 
-One thread normally saves the queue to `state/queue_snapshot.json`. Read via `queue_observation.py` to expand shared text. Missing or unreadable files never prove emptiness.
+One thread normally saves `state/queue_snapshot.json`. `queue_observation.py` expands shared text. Missing or unreadable files never prove emptiness.
 
-**What may spend.** `state/queue_dispatch.json` names trees a limit stopped (§6.2). Restrictions may precede the snapshot. Grants must follow it. An unreadable file or one missing beside a snapshot blocks task model calls.
+**What may spend.** `state/queue_dispatch.json` names trees a limit stopped (§6.2). If unreadable or missing beside a snapshot, it blocks task model calls. Restrictions may precede the snapshot. Grants must follow.
 
-**Version switch** (inactive): `queue_transfer` freezes writes and isolates snapshot, dispatch and `queue.alive`. Possible repeats or overlaps, even rearmed timers, block isolation. Checked readers need both lanes free of Update waits and returned holds, plus matching pauses if revocation loses stops.
+**Version switch** (inactive). `queue_transfer` freezes writes and isolates snapshot, dispatch and `queue.alive` unless work could repeat or overlap, even via rearmed timers. Hash stored Windows DACLs: other views vary by path. Checked readers need both lanes free of Update waits and returned holds, plus matching pauses if revocation loses stops.
 
-Once the intent is spent, `queue_return.before_restore` checks and joins both queues once. Shared ids need identical pending assignments, sources and attempts. Conflicts block publication. Stops and endings win. New Panic receipts cover hidden work; equal ones cannot prove continuity. Keep the strongest hold, room, launch evidence and publication debts. Old tokenless promotions stay held. Receipts never grant a start.
+Once the intent is spent, `queue_return.before_restore` checks and joins both queues once. Shared ids need identical pending assignments, sources and attempts. Conflicts block publication. Stops and endings win. New Panic receipts cover hidden work; equal ones cannot prove continuity. Keep the strongest hold, room, launch evidence and publication debts. Old tokenless promotions stay held. No receipt grants a start.
 
-**Ordinary restore.** Queued and paused work survives at any age unless stopped or finished. The host usually cancels an unsaved interrupted root and its helpers except those paused at saved points. A saved parent keeps its helpers unless losing a running helper also cancels unstarted ones.
+**Ordinary restore.** Queued and paused work survives at any age unless stopped or finished. The host usually cancels interrupted unsaved roots and their helpers except those paused at saved points. Saved parents keep helpers unless losing a running helper cancels unstarted ones.
 
 Main warns of damage and names the copy kept. An unreadable task due back may still exist. The server usually shows pages but assigns nothing until Restart retries ("The saved task queue is whole, so do not replace it").
 
-Code in `supervisor/` includes `queue_publication.py`, `queue_snapshot.py`, `restart_returns.py` and `workspace_preparation.py` (interrupted helper starts).
+See `supervisor/` for `queue_publication.py`, `queue_snapshot.py`, `restart_returns.py` and `workspace_preparation.py` (interrupted helper starts).
 
 ### Waiting, holds and Resume
 
