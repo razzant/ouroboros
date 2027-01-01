@@ -30,7 +30,9 @@ def _refused(ctx: ToolContext, text: str) -> str:
 
 def _delivery_path(ctx: ToolContext, file_path: str) -> tuple[Optional[pathlib.Path], str]:
     """The file a delivery verb names, or its published refusal. A relative path means the active workspace
-    (read_file's default root), never the process cwd, and refuses without one; absolute and ``~`` stay as is."""
+    (read_file's default root), never the process cwd, and refuses without one; absolute and ``~`` stay as is.
+    Before the file is looked at, the task's protected-artifact policy is asked once: a file that may be run
+    but not read cannot be delivered out of the chat (defect 4 of #6668)."""
     fp = pathlib.Path(file_path).expanduser()
     if not fp.is_absolute():
         try:
@@ -38,7 +40,11 @@ def _delivery_path(ctx: ToolContext, file_path: str) -> tuple[Optional[pathlib.P
             fp = pathlib.Path(active_repo_dir_for(ctx)).expanduser() / fp
         except Exception as e:
             return None, _refused(ctx, f"⚠️ Relative file path {file_path!r} has no active workspace to resolve against: {e}. Name the file by its absolute path.")
-    return fp.resolve(), ""
+    resolved = fp.resolve()
+    from ouroboros.protected_artifacts import block_reason_for_path
+    if reason := block_reason_for_path(ctx, resolved, "read_bytes"):
+        return None, _refused(ctx, reason)
+    return resolved, ""
 
 
 def _file_not_found(ctx: ToolContext, file_path: str, fp: pathlib.Path) -> str:
