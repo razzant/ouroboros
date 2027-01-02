@@ -217,6 +217,46 @@ def member_result_loader(custody_root: Any, tree: str) -> Any:
 CONTINUE_PURPOSE = "owner_continue"
 
 
+def _released_under_owner_fence(task: Any, fence_id: str, durable_selected: Any, custody_root: Any) -> bool:
+    """Whether ``task`` was already resumed under this owner Pause's fence.
+
+    A member selected under the fence it is being censused for is independent
+    work released from the Pause: its queued or running state, and its own
+    custody, must not hold a sibling's Resume or the tree's. The signals are
+    the queue carriers (a grant handoff or a selection naming the fence) and
+    the durable record (``selected_members`` for a warm child, or the saved
+    pause's grant naming the fence). An unreadable durable record proves
+    nothing, so it never releases a member on its own.
+    """
+    if not isinstance(task, dict) or not fence_id:
+        return False
+    if str(task.get("id") or "") in durable_selected:
+        return True
+    handoff = task.get("_budget_pause_resume")
+    if isinstance(handoff, dict) and str(handoff.get("owner_pause_fence_id") or "") == fence_id:
+        return True
+    selection = task.get("_resume_selection")
+    if isinstance(selection, dict) and str(selection.get("fence_id") or "") == fence_id:
+        return True
+    try:
+        from ouroboros.budget_pause import budget_fence_selected
+        if budget_fence_selected(task, {"fence_id": fence_id}):
+            return True
+    except Exception:
+        pass
+    try:
+        from ouroboros.budget_pause import saved_budget_pause
+        from ouroboros.task_results import load_task_result
+        saved = saved_budget_pause(load_task_result(custody_root, str(task.get("id") or ""), strict=True) or {})
+        grant = saved.get("grant") if isinstance(saved.get("grant"), dict) else {}
+        if (str(grant.get("owner_pause_fence_id") or "") == fence_id and grant.get("grant_id")
+                and not grant.get("revoked_at") and saved.get("state") in {"resume_granted", "resumed"}):
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def conflicting_writers(q: Any, predecessor: str, *, drive_root: Any = None, owner_pause_fence_id: str = "",
                         purpose: str = "", gaps: Optional[List[Dict[str, str]]] = None) -> List[Dict[str, Any]]:
     """Observe all retained tree custody, regardless of the member's lifecycle.
@@ -272,8 +312,30 @@ def conflicting_writers(q: Any, predecessor: str, *, drive_root: Any = None, own
     owner_latched = bool(owner_pause_fence_id and latch.get("cause") == "owner_pause"
                          and str(latch.get("status") or "") in {"active", "paused"}
                          and str(latch.get("fence_id") or "") == str(owner_pause_fence_id))
+    # Members already resumed under this fence are released from it: their
+    # queued/running state and their own custody are independent work, never
+    # unfinished effects of the Pause a sibling or the tree's Resume waits on.
+    selected_ids: set = set()
+    if owner_latched:
+        try:
+            from ouroboros.owner_pause import read_fence
+            durable_fence = read_fence(custody_root, predecessor) or {}
+        except Exception:
+            durable_fence = {}
+        durable_selected = (set(durable_fence.get("selected_members") or {})
+                            if str(durable_fence.get("fence_id") or "") == str(owner_pause_fence_id) else set())
+        for _tid, _task, _warm in running:
+            if str(_task.get("root_task_id") or _tid) == predecessor and _released_under_owner_fence(
+                    _task, str(owner_pause_fence_id), durable_selected, custody_root):
+                selected_ids.add(str(_tid))
+        for _task in pending:
+            if str(_task.get("root_task_id") or _task.get("id") or "") == predecessor and _released_under_owner_fence(
+                    _task, str(owner_pause_fence_id), durable_selected, custody_root):
+                selected_ids.add(str(_task.get("id") or ""))
     for task_id, task, warm in running:
         if str(task.get("root_task_id") or task_id) == predecessor:
+            if task_id in selected_ids:
+                continue
             members.add(task_id)
             if warm:
                 continue  # saved warm under the owner's Pause: its stack waits, it writes nothing
@@ -286,6 +348,8 @@ def conflicting_writers(q: Any, predecessor: str, *, drive_root: Any = None, own
     for task in pending:
         tid = str(task.get("id") or "")
         if str(task.get("root_task_id") or tid) == predecessor:
+            if tid in selected_ids:
+                continue
             members.add(tid)
             if owner_latched and (queued_admitted_dispatch(task) or held_for_release(task)):
                 continue
@@ -301,7 +365,7 @@ def conflicting_writers(q: Any, predecessor: str, *, drive_root: Any = None, own
         blockers.append({"kind": "attempt_custody_unreadable", "detail": str(exc)[:200] or type(exc).__name__})
     # The tree's durable facts come from the one memo; what depends on the moment is derived below.
     facts = writer_facts(custody_root, predecessor, linked=members | model_members)
-    members.update(facts.tree_ids)
+    members = (members | set(facts.tree_ids)) - selected_ids
     if facts.tree_error:
         links_known = False
         blockers.append({"kind": "tree_census_unreadable", "detail": facts.tree_error})
@@ -310,6 +374,8 @@ def conflicting_writers(q: Any, predecessor: str, *, drive_root: Any = None, own
             raise ValueError(facts.census_error)
         from ouroboros.tool_custody import retained_tool_custody
         for task_id, row in facts.rows.items():
+            if task_id in selected_ids:
+                continue
             members.add(task_id)
             # A blocker carries its claim outward: the held row stays this census's own.
             try:
@@ -317,6 +383,8 @@ def conflicting_writers(q: Any, predecessor: str, *, drive_root: Any = None, own
             except Exception as exc:
                 blockers.append({"kind": "member_record_unreadable", "task_id": task_id, "detail": str(exc)[:200]})
         for task_id, fact in facts.unresolved.items():
+            if task_id in selected_ids:
+                continue
             if fact["linked"] or not links_known:  # its runs and processes are still observed by id below
                 members.add(task_id)
                 blockers.append({"kind": "member_record_unreadable", "task_id": task_id, "detail": fact["reason"]})
@@ -359,8 +427,9 @@ def conflicting_writers(q: Any, predecessor: str, *, drive_root: Any = None, own
         blockers.extend({"kind": "process_custody_unreadable", "detail": gap} for gap in process_gaps)
     except Exception as exc:
         blockers.append({"kind": "process_custody_unreadable", "detail": str(exc)[:200]})
-    blockers.extend(model_handoffs(custody_root, predecessor, member_results=facts.rows,
-                                   for_continue=for_continue, attempts=attempts))
+    blockers.extend(b for b in model_handoffs(custody_root, predecessor, member_results=facts.rows,
+                                   for_continue=for_continue, attempts=attempts)
+                    if str(b.get("task_id") or "") not in selected_ids)
     return blockers
 
 

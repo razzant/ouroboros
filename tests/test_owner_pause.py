@@ -371,7 +371,10 @@ def test_a_pause_pressed_after_a_helper_of_an_answered_root_was_resumed_holds_it
     again = request_owner_pause(lineage.ROOT, request_id="once-more")
     assert again["fence_id"] == later["fence_id"], "nothing works under this one yet: the next press joins it"
     park()
-    assert queue.resume_budget_paused_task("sibling")["error"] == "selection_owner_held"
+    # #5887 small (b): the answered root's own Pause holds this member, so the
+    # refusal names the main task's Resume, not a generic separate stop.
+    refused = queue.resume_budget_paused_task("sibling")
+    assert refused["error"] == "root_still_paused" and refused["action"] == "resume_root_first", refused
     if resumed == "helper":
         assert queue.resume_budget_paused_task(lineage.CHILD)["ok"]
         start(lineage.CHILD)

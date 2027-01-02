@@ -14,6 +14,35 @@ def _continue_in_background(ctx, reason: str = "") -> str:
     return json.dumps(arm_detach(ctx, reason), ensure_ascii=False)
 
 
+def _capture_asked_pause(ctx, target: str) -> dict:
+    """The Pause a Resume is asked on, read when Ouroboros asks, not when the
+    queued event is handled: a Pause pressed after the call must refuse the
+    queued Resume, and an unreadable reading must refuse it too rather than
+    re-reading a later state. Serializable as event fields."""
+    import pathlib
+
+    drives = []
+    for value in (getattr(ctx, "budget_drive_root", ""), getattr(ctx, "drive_root", "")):
+        if value and str(value) not in drives:
+            drives.append(str(value))
+    if not drives:
+        return {"asked_pause": [], "asked_pause_unreadable": True}
+    try:
+        from ouroboros.owner_pause import asked_pause
+        from ouroboros.task_results import load_task_result, resolve_task_lineage
+
+        stored = load_task_result(pathlib.Path(drives[0]), target, strict=True) or {}
+        lineage = resolve_task_lineage(target, **{key: stored.get(key) for key in (
+            "metadata", "root_task_id", "parent_task_id", "delegation_role",
+            "original_task_id", "timeout_retry_from")})
+        root_id = lineage["root_task_id"] if lineage["is_retry_root_attempt"] else target
+        asked = asked_pause(drives, root_id)
+    except Exception:
+        return {"asked_pause": [], "asked_pause_unreadable": True}
+    entries = [[str(drive), root_id, fence] for (drive, _tree), fence in asked.items() if _tree == root_id]
+    return {"asked_pause": entries, "asked_pause_unreadable": not entries}
+
+
 def _request_control(ctx, action: str, task_id, reason: str, accept_unknown=None, task_ids=None,
                      chosen_hold=None) -> str:
     """One control event per named work. ``task_ids`` (Pause and Resume): the roots, de-duplicated, each as an
@@ -61,6 +90,8 @@ def _request_control(ctx, action: str, task_id, reason: str, accept_unknown=None
             rows.append({"task_id": target, "ok": False, "error": "self_pause_refused"})
             continue
         nonce = hashlib.sha256(json.dumps([actor, target, action, call_id]).encode("utf-8")).hexdigest()
+        captured = (_capture_asked_pause(ctx, target)
+                    if action == "resume_task" and chosen_hold is None else {})
         emitted = _emit_control_event(ctx, {
             "type": "mind_task_control", "action": action, "task_id": target,
             "actor": "mind", "actor_task_id": actor, "action_nonce": nonce,
@@ -68,7 +99,8 @@ def _request_control(ctx, action: str, task_id, reason: str, accept_unknown=None
             **({"list_call": call_id, **({"general": True} if action == "resume_task" else {})} if batch else {}),
             **({"accept_unknown": [str(value) for value in accept_unknown if value]}
                if isinstance(accept_unknown, list) and accept_unknown else {}),
-            **({"chosen_hold": chosen_hold} if chosen_hold is not None else {})})
+            **({"chosen_hold": chosen_hold} if chosen_hold is not None else {}),
+            **captured})
         rows.append({"task_id": target, "action_nonce": nonce, "transport": emitted,
                      **({"ok": False, "error": "control_event_serialization_failed"}
                         if emitted == "serialization_failed" else {"ok": True, "status": "requested"})})
