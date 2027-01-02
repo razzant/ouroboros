@@ -1998,7 +1998,7 @@ def door(world, monkeypatch):
         assert held["status"] == "reserved", held
         outcome = workers.promote_chat_to_task(event, SimpleNamespace(
             enqueue_task=queue.enqueue_task, persist_queue_snapshot=queue.persist_queue_snapshot,
-            load_state=lambda: dict(owner)))
+            DRIVE_ROOT=root, load_state=lambda: dict(owner)))
         assert outcome["status"] == "scheduled", outcome
         return next(row for row in queue.PENDING if row["id"] == event["task_id"])
 

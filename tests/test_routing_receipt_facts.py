@@ -681,23 +681,64 @@ def test_a_picker_click_replays_the_room_its_live_receipt_named(tmp_path, monkey
     assert {key: replay.get(key) for key in DESTINATION} == {key: live.get(key) for key in DESTINATION}
 
 
-def test_a_picker_closing_row_is_written_when_its_dispatch_receipt_cannot_be_read(tmp_path, monkeypatch):
-    """The dispatch-receipt read is new: when it fails, the closing row the replay path reads
-    back is still written, without the destination, as it always was."""
+def test_a_picker_receipt_read_failure_before_dispatch_leaves_the_same_press_retryable(tmp_path, monkeypatch):
+    """Without the prior outcome the picker cannot claim the card or start work."""
     from ouroboros import project_dialogue
+    from ouroboros.projects_registry import update_project
+    from tests.test_routing_decision import _journal, _manual_picker
+
+    client, click, _card, queue, workers, _frames = _manual_picker(tmp_path, monkeypatch)
+    update_project(tmp_path, "p1", no_folder={"at": "2026-11-15T12:00:00+00:00", "by": "owner"})
+    click["option_index"] = 1
+    journal = _journal(tmp_path)
+    with monkeypatch.context() as failing:
+        failing.setattr(project_dialogue, "chat_annotation_receipt", _unreadable)
+        response = client.post("/api/decisions", json=click)
+    assert (response.status_code, response.json()["error"]) == (503, "dispatch_unavailable")
+    assert _journal(tmp_path) == journal
+    assert queue.events[1:] == [] and not workers.PENDING  # the first event created the picker
+
+    retry = client.post("/api/decisions", json=click)
+    assert (retry.status_code, retry.json()["dispatched"]) == (200, "scheduled")
+    assert [event["type"] for event in queue.events[1:]] == ["promote_chat_to_task"]
+    assert [task["id"] for task in workers.PENDING] == [retry.json()["task_id"]]
+
+
+def test_a_picker_closing_row_is_written_when_its_dispatch_receipt_cannot_be_read(tmp_path, monkeypatch):
+    """Once admitted, the start closes the card even if its navigation fields cannot be read."""
+    from ouroboros import project_dialogue
+    from ouroboros.gateway.routing_decision import _derived_identity
     from ouroboros.project_dialogue import latest_chat_annotations
     from tests.test_routing_decision import _manual_picker
 
-    client, click, card, _queue, _workers, _frames = _manual_picker(tmp_path, monkeypatch)
-    monkeypatch.setattr(project_dialogue, "chat_annotation_receipt", _unreadable)
+    client, click, card, queue, workers, _frames = _manual_picker(tmp_path, monkeypatch)
     click["option_index"] = 1
+    dispatch_token, task_id = _derived_identity("cm-1", card["routing_token"], 1)
+    read = project_dialogue.chat_annotation_receipt
+    failed_reads = []
+
+    def fail_navigation_read(root, message, token, **scope):
+        row = read(root, message, token, **scope)
+        if message == "cm-1" and token == dispatch_token and row.get("status") == "scheduled":
+            failed_reads.append(row)
+            _unreadable()
+        return row
+
+    monkeypatch.setattr(project_dialogue, "chat_annotation_receipt", fail_navigation_read)
     response = client.post("/api/decisions", json=click)
     assert response.status_code == 200, response.text
+    assert (response.json()["dispatched"], response.json()["task_id"]) == ("scheduled", task_id)
+    assert failed_reads and failed_reads[0]["project_id"] == "p1"
 
     closing = latest_chat_annotations(tmp_path)["cm-1"]
     assert (closing["routing_token"], closing["status"], closing["detail"]) == (
         card["routing_token"], "scheduled", f"request:{click['request_id']}")
     assert "project_id" not in closing
+
+    again = client.post("/api/decisions", json=click)
+    assert (again.status_code, again.json()["duplicate"], again.json()["dispatched"]) == (200, True, "scheduled")
+    assert [event["type"] for event in queue.events[1:]] == ["promote_chat_to_task"]
+    assert [task["id"] for task in workers.PENDING] == [task_id]
 
 
 def test_a_scheduled_promote_publishes_the_facts_its_row_was_written_with(tmp_path, monkeypatch):
