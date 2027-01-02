@@ -70,6 +70,15 @@ class CheckingAreaUnavailable(RuntimeError):
     """A private checking copy could not be frozen or materialized."""
 
 
+class ReceiptUnreadable(CheckingAreaUnavailable):
+    """A receipt or the marker naming it exists but could not be read.
+
+    Distinct from no receipt: an unreadable receipt may stand for a save whose
+    removal stopped part-way, so callers must keep the copy rather than treat
+    the read error as "nothing saved yet" and re-save or remove it (#5840).
+    """
+
+
 def _checking_area_present(path: pathlib.Path) -> bool:
     try:
         path.lstat()
@@ -600,6 +609,8 @@ def _prepare_locked(data_root: Any, task_id: str, operation_id: str, source: Map
         raise CheckingAreaUnavailable(f"checking marker unreadable ({exc}); copy retained") from exc
     if recorded and recorded.get("source") != dict(source):
         raise CheckingAreaUnavailable("the same checking operation cannot change its frozen source")
+    # An unreadable receipt raises ReceiptUnreadable here: the copy is neither reused,
+    # removed nor remade over a save that may already stand for it (#5840).
     receipt = _receipt(data_root, task_id, operation_id)
     if recorded and area.is_dir() and not recorded.get("materializing") and receipt.get("status") not in _RECEIPTED:
         made_by = recorded.pop("allocated_by", None)  # reused: its maker can no longer prove it unused
@@ -1031,7 +1042,10 @@ def _capture_locked(data_root: Any, task_id: str, operation_id: str, *, hold: bo
             physical = json.loads((area.parent / "checking.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             physical = {}
-    prior = _receipt(data_root, task_id, operation_id)
+    try:
+        prior = _receipt(data_root, task_id, operation_id)
+    except ReceiptUnreadable as exc:  # an unreadable prior receipt may stand for a save: neither re-save nor release
+        return {"status": "capture_failed", "area": str(area), "error": f"checking receipt unreadable: {exc}"}
     holder = (physical.get("operation_id") if thread_copy else physical.get("holder_operation_id")
               or physical.get("operation_id") or ("" if held_home else operation_id))
     if str(holder or "") != operation_id:
@@ -1113,13 +1127,27 @@ def _capture_locked(data_root: Any, task_id: str, operation_id: str, *, hold: bo
 
 def _receipt(data_root: Any, task_id: str, operation_id: str) -> Dict[str, Any]:
     """The durable capture receipt of one operation's current generation, any status, or ``{}``
-    (found through the seat, never through a path stored in it: the data root may have moved)."""
+    when no marker or receipt is there (found through the seat, never through a path stored in
+    it: the data root may have moved). A marker or receipt that exists but cannot be read raises
+    ``ReceiptUnreadable`` instead: absence is the only empty answer (#5840)."""
     home = seat_dir(data_root, task_id, operation_id)
     try:
         marker = json.loads((home / "checking.json").read_text(encoding="utf-8"))
-        return _capture_summary(home, marker)
-    except (OSError, ValueError, CheckingAreaUnavailable):
+    except FileNotFoundError:
         return {}
+    except (OSError, ValueError) as exc:
+        raise ReceiptUnreadable(f"checking receipt unreadable: {exc}") from exc
+    if not isinstance(marker, dict):
+        raise ReceiptUnreadable("checking receipt unreadable: marker is not an object")
+    try:
+        receipt = _capture_summary(home, marker)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, CheckingAreaUnavailable) as exc:
+        raise ReceiptUnreadable(f"checking receipt unreadable: {exc}") from exc
+    if not isinstance(receipt, dict):
+        raise ReceiptUnreadable("checking receipt unreadable: receipt is not an object")
+    return receipt
 
 
 def _capture_summary(home: pathlib.Path, marker: Mapping[str, Any]) -> dict:
@@ -1223,6 +1251,8 @@ def _retire_previous_turn(data_root: Any, task_id: str, previous: Mapping[str, A
         home.mkdir(parents=True, exist_ok=True)
         atomic_write_json(home / "checking.json", dict(previous))
     _capture_locked(data_root, task_id, operation)
+    # An unreadable receipt raises ReceiptUnreadable: the previous turn is not
+    # proven captured, so the new turn is refused and the copy stays (#5840).
     receipt = _receipt(data_root, task_id, operation)
     if not receipt:
         raise CheckingAreaUnavailable("the previous thread turn could not be captured; copy retained")
@@ -1273,8 +1303,11 @@ def _thread_locked(data_root: Any, task_id: str, seat: str, source: Mapping[str,
                 if why:
                     op_id = str(previous.get("operation_id") or "")
                     target = unindexed(seat_dir(data_root, task_id, op_id), "area")
+                    # Read before moving: an unreadable receipt raises and the copy stays
+                    # where it is, out of the new turn's hands (#5840).
+                    prev_receipt = _receipt(data_root, task_id, op_id)
                     _move_area(area, target, previous.get("git"))
-                    if prev_receipt := _receipt(data_root, task_id, op_id):
+                    if prev_receipt:
                         _persist_kept_summary(data_root, prev_receipt, target, str(why))
                 else:
                     _remove_checking_area(area, previous.get("git"), data_root)

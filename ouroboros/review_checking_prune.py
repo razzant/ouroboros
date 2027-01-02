@@ -58,6 +58,7 @@ from ouroboros.owner_keep import OWNER_KEEP, gate, is_kept
 from ouroboros.tools.review_checkout import _checkout_marker
 from ouroboros.review_checking import (
     VIEWS_LOCK_NAME,
+    ReceiptUnreadable,
     _RECEIPTED,
     _bind_legacy_capture_locked,
     _capture_locked,
@@ -101,7 +102,10 @@ def seat_capture_owed(data_root: Any, row: Any) -> bool:
     if not marker:
         return False
     holder = str(marker.get("holder_operation_id") or marker.get("operation_id") or "")  # a handed-on copy's holder
-    return _receipt(data_root, str(marker.get("task_id") or ""), holder).get("status") not in _RECEIPTED
+    try:
+        return _receipt(data_root, str(marker.get("task_id") or ""), holder).get("status") not in _RECEIPTED
+    except ReceiptUnreadable:
+        return True  # an unreadable receipt is owed, not a release (#5840)
 
 
 def _last_use(path: pathlib.Path) -> float:
@@ -267,11 +271,16 @@ def _save_unreceipted(data_root: Any, home: pathlib.Path, area: pathlib.Path, ma
         if folder:  # its capture reads the marker there; a tree's writes it with the receipt
             reader.mkdir(parents=True, exist_ok=True)
             atomic_write_json(reader / "checking.json", named)
+    except (OSError, ValueError):
+        return {}, "receipt_unreadable"  # an unreadable marker is not a missing one: save nothing (#5840)
     if folder:
         _capture_locked(data_root, task_id, operation, release=False)
     elif not (auto := prepare_review_seat_release(pathlib.Path(data_root), task_id, area, reader, marker=named)).get("ok"):
         return {}, str(auto.get("reason") or CAPTURE_UNPROVEN)
-    receipt = _receipt(data_root, task_id, operation)  # only what the pass itself will read counts
+    try:
+        receipt = _receipt(data_root, task_id, operation)  # only what the pass itself will read counts
+    except ReceiptUnreadable:
+        return {}, "receipt_unreadable"  # what the save wrote cannot be read back: keep the copy (#5840)
     return receipt, "" if receipt.get("status") in _RECEIPTED else str(receipt.get("status") or CAPTURE_UNPROVEN)
 
 
@@ -814,14 +823,20 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
                     task_id == "api_skill_review" or task_id in live())
                 if continuation or thread_home and task_id in live():
                     return stays("task_live")
-                receipt = _receipt(data_root, task_id, operation) if operation else {}
+                try:
+                    receipt = _receipt(data_root, task_id, operation) if operation else {}
+                except ReceiptUnreadable:
+                    return stays("receipt_unreadable")  # neither re-save nor remove over a save that may stand (#5840)
             # Residual capture needs a local tree. Against the parent it would take the author's staged work.
             local_git = local and basis.get("kind") == "git_tree" and bool(basis.get("tree"))
             folder = local and basis.get("kind") in ("directory", "workspace")
             if not skill and (over or receipt.get("status") == "capture_failed") and operation and not (
                     unmade or receipt.get("status") in _RECEIPTED):
                 _capture_locked(data_root, task_id, operation, release=False)  # the run ended unobserved
-                receipt = _receipt(data_root, task_id, operation)  # only a durable receipt counts
+                try:
+                    receipt = _receipt(data_root, task_id, operation)  # only a durable receipt counts
+                except ReceiptUnreadable:
+                    return stays("receipt_unreadable")
                 homeless = not (seat_dir(data_root, task_id, operation) / "checking.json").exists()  # a cleanup removed it
                 if not receipt and not (over and (local_git or folder and homeless)):  # a full volume: a later pass
                     return stays("capture_failed")

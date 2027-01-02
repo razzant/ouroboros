@@ -1,6 +1,7 @@
 """A frozen folder and the edits and named evidence a reviewer leaves in its private copy."""
 from __future__ import annotations
 
+import errno
 from pathlib import Path
 
 from ouroboros import review_checking as rc
@@ -37,3 +38,19 @@ def _seat(root: Path, source, operation: str, task: str = TASK) -> Path:
 
 def _boom(*_args, **_kwargs):
     raise OSError(5, "Input/output error")
+
+
+def _unreadable_summary(monkeypatch) -> None:
+    """Inject a read error on every ``summary.json`` (the receipt) under ``monkeypatch``.
+
+    The marker still reads, so only the receipt is unreadable -- the #5840 fact
+    that used to answer exactly like no receipt. Use under ``monkeypatch.context()``.
+    """
+    real_read_text = Path.read_text
+
+    def read_text(self, *args, **kwargs):
+        if self.name == "summary.json":
+            raise PermissionError(errno.EACCES, "injected receipt read error", str(self))
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)

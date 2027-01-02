@@ -31,6 +31,7 @@ from ouroboros import server_maintenance as sm
 from ouroboros.delegate_custody import RunCustody
 from ouroboros.utils import utc_now_iso
 from tests import _worlds
+from tests._review_checkout import _unreadable_summary
 from tests._store_shared import seed_result
 from tests.test_review_checkout_lifecycle import (
     EDIT, LOG, TASK, _boom, _frozen, _seat, _thread, _work, directory_source,
@@ -2587,3 +2588,44 @@ def test_a_folders_copy_stays_while_it_can_be_used_or_its_capture_fails(tmp_path
     for reason in reasons:
         report = rp.prune_review_checkouts(root, {TASK} if obstacle == "owner_live" else set(), now=time.time() + LATER)
         assert (report["released"], _held(report)) == (0, [reason]) and (area / "check.py").read_bytes() == EDIT
+
+
+def _receipted_kept_copy(tmp_path, monkeypatch, operation="op-1"):
+    """A directory seat captured with ``release=False``: its receipt stands, its copy is still there."""
+    root, source = _frozen(tmp_path)
+    area = _seat(root, source, operation)
+    with rc._seat_locked(rc.seat_dir(root, TASK, operation)) as held:
+        assert held and rc._capture_locked(root, TASK, operation, release=False)["status"] == "retained"
+    assert area.is_dir() and rc._receipt(root, TASK, operation)["status"] == "retained"
+    _custody(monkeypatch, settled=[area])
+    return root, area
+
+
+def test_an_unreadable_receipt_keeps_the_copy_with_a_typed_reason(tmp_path, monkeypatch):
+    """A receipt that cannot be read is not "nothing saved yet": the prune neither re-saves nor removes the
+    copy over a save that may already stand for it, and keeps it as ``receipt_unreadable`` (#5840). Once the
+    read works again the same pass releases it on the first receipt."""
+    root, area = _receipted_kept_copy(tmp_path, monkeypatch)
+    summary = Path(rc._receipt(root, TASK, "op-1")["evidence_dir"]) / "summary.json"
+    kept = summary.read_bytes()
+    with monkeypatch.context() as fault:
+        _unreadable_summary(fault)
+        report = rp.prune_review_checkouts(root, set())
+        assert (report["released"], _held(report)) == (0, ["receipt_unreadable"])
+    assert area.is_dir() and (area / "check.py").read_bytes() == EDIT
+    assert summary.read_bytes() == kept and [path.name for path in area.parent.glob("evidence*")] == ["evidence"]
+    assert rp.prune_review_checkouts(root, set())["released"] == 1 and not area.exists()
+    assert rc._receipt(root, TASK, "op-1")["status"] == "retained"
+
+
+def test_save_unreceipted_keeps_the_copy_when_its_receipt_cannot_be_read_back(tmp_path, monkeypatch):
+    """The save path's own read-back distinguishes unreadable from absent: an unreadable receipt keeps the
+    copy with a typed reason instead of reporting a save that cannot be verified (#5840)."""
+    root, area = _receipted_kept_copy(tmp_path, monkeypatch)
+    marker = json.loads((area.parent / "checking.json").read_text(encoding="utf-8"))
+    summary = Path(rc._receipt(root, TASK, "op-1")["evidence_dir"]) / "summary.json"
+    kept = summary.read_bytes()
+    with monkeypatch.context() as fault:
+        _unreadable_summary(fault)
+        assert rp._save_unreceipted(root, area.parent, area, marker, "op-1") == ({}, "receipt_unreadable")
+    assert area.is_dir() and summary.read_bytes() == kept

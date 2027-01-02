@@ -17,6 +17,7 @@ from ouroboros import review_checking as rc
 from ouroboros import review_checking_prune as rp
 from ouroboros.review_continuation import checking_copy_holder, transfer_checking_copy
 from tests._review_session_route_shared import _owned_gateway_uses_each_test_transport  # noqa: F401 - no real engine
+from tests._review_checkout import _unreadable_summary
 from tests.test_review_checking_prune import LATER, _custody, _half_removed, _held, _kept_copy
 from tests.test_review_checkout_lifecycle import EDIT, TASK, _boom, _frozen, _seat, _thread, _work
 
@@ -103,6 +104,32 @@ def test_a_copy_whose_only_save_was_written_is_not_handed_on(tmp_path, monkeypat
         transfer_checking_copy(root, TASK, "op-next", "op-last")
     transfer_checking_copy(root, TASK, operation, "op-next")  # the same hand-on again
     assert {path: path.read_bytes() for path in area.parent.parent.glob("*/checking.json")} == markers
+
+
+def test_an_unreadable_receipt_is_not_handed_on(tmp_path, monkeypatch):
+    """A receipt that cannot be read may stand for a save whose removal stopped part-way, so a new hand-on
+    is refused both at the offer and again under the copy's lock (#5840); a hand-on already made still
+    answers as done. Once the read works again the hand-on goes through."""
+    root, source = _frozen(tmp_path)
+    area = _seat(root, source, "op-1")
+    rc.terminal_seat_evidence(root, TASK, "op-1", TERMINAL, hold=True)
+    assert checking_copy_holder(root, TASK, "op-1") == (True, "")
+    home = rc.seat_dir(root, TASK, "op-1")
+    marker = (home / "checking.json").read_bytes()
+    with monkeypatch.context() as fault:
+        _unreadable_summary(fault)
+        held, why = checking_copy_holder(root, TASK, "op-1")
+        assert held is False and "unreadable" in why
+        with pytest.raises(rc.CheckingAreaUnavailable, match="unreadable"):
+            transfer_checking_copy(root, TASK, "op-1", "op-2")
+    assert area.is_dir() and (home / "checking.json").read_bytes() == marker
+    assert not (rc.seat_dir(root, TASK, "op-2") / "checking.json").exists()
+    transfer_checking_copy(root, TASK, "op-1", "op-2")
+    assert checking_copy_holder(root, TASK, "op-2") == (True, "")
+    with monkeypatch.context() as fault:  # the hand-on already made still answers as done
+        _unreadable_summary(fault)
+        transfer_checking_copy(root, TASK, "op-1", "op-2")
+    assert area.is_dir() and checking_copy_holder(root, TASK, "op-2") == (True, "")
 
 
 def test_a_thread_seat_moves_to_its_successor_turn_without_rematerializing(tmp_path):

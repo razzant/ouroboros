@@ -296,7 +296,7 @@ def _holder(physical: Dict[str, Any], kind: str) -> str:
 def checking_copy_holder(custody: Any, task_id: str, operation: str) -> Tuple[bool, str]:
     """Whether ``operation`` still holds a writable checking copy its explicit successor can take over. One whose only
     save was written is on its way out: an interrupted removal can have taken any of its files."""
-    from ouroboros.review_checking import _checking_area_present, _receipt
+    from ouroboros.review_checking import ReceiptUnreadable, _checking_area_present, _receipt
     from ouroboros.unindexed import unindexed
 
     try:
@@ -310,8 +310,11 @@ def checking_copy_holder(custody: Any, task_id: str, operation: str) -> Tuple[bo
         return False, f"checking marker unreadable: {exc}"
     if _holder(physical, kind) != operation:
         return False, f"the copy belongs to operation {_holder(physical, kind)}"
-    if (not _checking_area_present(unindexed(home, "area", physical.get("area")))
-            or _receipt(custody, task_id, operation).get("auto_captured")):
+    try:
+        receipt = _receipt(custody, task_id, operation)
+    except ReceiptUnreadable as exc:
+        return False, f"checking receipt unreadable: {exc}"  # a new hand-on is refused, not offered a half-removed copy (#5840)
+    if not _checking_area_present(unindexed(home, "area", physical.get("area"))) or receipt.get("auto_captured"):
         return False, "the copy was already released; its saved receipt is evidence, not a restored copy"
     return True, ""
 
@@ -322,7 +325,8 @@ def transfer_checking_copy(custody: Any, task_id: str, source: str, successor: s
     Under the copy's home lock: the successor's marker is written first, then the holder flips, so a
     crash leaves the old holder in charge. A thread seat's home moves to the successor turn without
     rematerializing; a one-shot home records ``holder_operation_id`` and the successor names ``held_home``."""
-    from ouroboros.review_checking import CheckingAreaUnavailable, _checking_area_present, _receipt, _seat_locked, seat_dir
+    from ouroboros.review_checking import (CheckingAreaUnavailable, ReceiptUnreadable, _checking_area_present,
+                                           _receipt, _seat_locked, seat_dir)
     from ouroboros.unindexed import unindexed
     from ouroboros.utils import atomic_write_json, utc_now_iso
 
@@ -334,10 +338,13 @@ def transfer_checking_copy(custody: Any, task_id: str, source: str, successor: s
         physical = marker if kind == "own" else json.loads((home / "checking.json").read_text(encoding="utf-8"))
         holder, area = _holder(physical, kind), unindexed(home, "area", physical.get("area"))
         if holder == successor and target.exists():
-            return
-        if (holder not in (source, successor) or not _checking_area_present(area)
-                or _receipt(custody, task_id, source).get("auto_captured")):  # its removal has begun
-            raise CheckingAreaUnavailable(f"the checking copy of {source} is gone or held by {holder}")
+            return  # a hand-on already made still answers as done, receipt unreadable or not
+        try:
+            receipt = _receipt(custody, task_id, source)
+        except ReceiptUnreadable as exc:
+            raise CheckingAreaUnavailable(f"the checking receipt of {source} is unreadable: {exc}") from exc
+        if holder not in (source, successor) or not _checking_area_present(area) or receipt.get("auto_captured"):
+            raise CheckingAreaUnavailable(f"the checking copy of {source} is gone or held by {holder}")  # its removal has begun
         held_home = "" if kind == "thread" else str(marker.get("held_home") or source)
         own = {**physical, "operation_id": successor, "created_at": utc_now_iso()} if kind == "thread" else {
             "schema": 1, "created_at": utc_now_iso(), "task_id": task_id, "operation_id": successor,

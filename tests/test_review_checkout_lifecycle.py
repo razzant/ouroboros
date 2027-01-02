@@ -20,7 +20,7 @@ import pytest
 from ouroboros import review_checking as rc
 from ouroboros import subagent_worktrees as sw
 from tests._cases import case_folders
-from tests._review_checkout import EDIT, LOG, TASK, _boom, _frozen, _seat, _work, directory_source
+from tests._review_checkout import EDIT, LOG, TASK, _boom, _frozen, _seat, _unreadable_summary, _work, directory_source
 
 STATES = ("succeeded", "failed", "cancelled", "interrupted")
 # The engine's compact process-scope projections; none of them changes what is released.
@@ -162,6 +162,53 @@ def test_an_unreadable_marker_is_not_absence(tmp_path):
     with pytest.raises(rc.CheckingAreaUnavailable, match="unreadable"):
         _thread(root, source, "turn-2")
     assert thread.is_dir()
+
+
+def test_an_unreadable_receipt_is_not_no_receipt_at_preparation_or_capture(tmp_path, monkeypatch):
+    """A receipt that cannot be read may stand for a save whose removal stopped part-way. Preparation
+    refuses the copy and a capture refuses to re-save over it, instead of treating the read error as
+    "nothing saved yet" and handing or re-saving the half-removed copy (#5840). Absence stays empty."""
+    root, source = _frozen(tmp_path)
+    area = _seat(root, source, "op-1")
+    with rc._seat_locked(rc.seat_dir(root, TASK, "op-1")) as held:
+        assert held and rc._capture_locked(root, TASK, "op-1", release=False)["status"] == "retained"
+    assert area.is_dir() and rc._receipt(root, TASK, "op-1")["status"] == "retained"
+    summary = Path(rc._receipt(root, TASK, "op-1")["evidence_dir"]) / "summary.json"
+    kept = summary.read_bytes(), (area.parent / "checking.json").read_bytes()
+    absent = _seat(root, source, "op-absent")
+    assert rc._receipt(root, TASK, "op-absent") == {}  # no receipt yet: still the empty answer
+    with monkeypatch.context() as fault:
+        _unreadable_summary(fault)
+        with pytest.raises(rc.ReceiptUnreadable):
+            rc._receipt(root, TASK, "op-1")
+        with pytest.raises(rc.CheckingAreaUnavailable, match="unreadable"):
+            rc.prepare_seat_area(root, TASK, "op-1", source)
+        failed = rc.capture_seat_evidence(root, TASK, "op-1")
+        assert failed["status"] == "capture_failed" and "unreadable" in failed["error"]
+    assert area.is_dir() and (area / "check.py").read_bytes() == EDIT
+    assert summary.read_bytes() == kept[0] and (area.parent / "checking.json").read_bytes() == kept[1]
+    assert [path.name for path in area.parent.glob("evidence*")] == ["evidence"]
+    assert rc._receipt(root, TASK, "op-1")["status"] == "retained"
+    assert rc.capture_seat_evidence(root, TASK, "op-1")["status"] == "retained" and not area.exists()
+    assert Path(rc.prepare_seat_area(root, TASK, "op-absent", source)) == absent
+
+
+def test_a_corrupt_receipt_summary_is_not_no_receipt(tmp_path):
+    """A receipt file that does not parse is unreadable, not absent: the copy is kept, not re-saved over."""
+    root, source = _frozen(tmp_path)
+    area = _seat(root, source, "op-1")
+    with rc._seat_locked(rc.seat_dir(root, TASK, "op-1")) as held:
+        assert held and rc._capture_locked(root, TASK, "op-1", release=False)["status"] == "retained"
+    summary = Path(rc._receipt(root, TASK, "op-1")["evidence_dir"]) / "summary.json"
+    good = summary.read_bytes()
+    summary.write_bytes(b"{torn")
+    with pytest.raises(rc.ReceiptUnreadable):
+        rc._receipt(root, TASK, "op-1")
+    with pytest.raises(rc.CheckingAreaUnavailable, match="unreadable"):
+        rc.prepare_seat_area(root, TASK, "op-1", source)
+    assert rc.capture_seat_evidence(root, TASK, "op-1")["status"] == "capture_failed" and area.is_dir()
+    summary.write_bytes(good)
+    assert rc._receipt(root, TASK, "op-1")["status"] == "retained" and area.is_dir()
 
 
 def test_a_missing_operation_marker_is_recovered_from_the_thread_marker(tmp_path):
