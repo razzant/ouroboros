@@ -204,6 +204,51 @@ def test_a_protected_folder_is_not_read_through_its_own_tree(world, monkeypatch)
         assert read(ref, "note.txt").text.startswith("first\n")
 
 
+def test_a_protected_folder_is_not_diffed_through_its_own_tree(world):
+    """Under the folder's own tree ``legacy.txt`` names no protected path, so ``base=<empty tree>`` /
+    ``head=<private tree>`` passed the literal ``path`` check and showed the protected file. As with
+    ``action=file``, a task that protects a path diffs commits only; unprotected tasks still diff trees."""
+    registry, ctx, _, project = world
+    first = git(project, "rev-parse", "HEAD")
+    (project / "private").mkdir()
+    (project / "private" / "legacy.txt").write_text("PROTECTED HISTORY\n", encoding="utf-8", newline="\n")
+    (project / "note.txt").write_text("second\n", encoding="utf-8", newline="\n")
+    git(project, "add", ".")
+    git(project, "commit", "-qm", "history")
+    git(project, "tag", "-a", "v1", "-m", "release")
+    head = git(project, "rev-parse", "HEAD")
+    folder, root = git(project, "rev-parse", "HEAD:private"), git(project, "rev-parse", "HEAD^{tree}")
+    empty = subprocess.check_output(["git", "mktree"], cwd=project, input=b"", text=True).strip()
+
+    def diff(base, head, path="legacy.txt"):
+        return registry.execute_result("vcs_read", {"action": "diff", "base": base, "head": head, "path": path})
+
+    # Unprotected: any tree id diffs, including a folder's own tree under another path.
+    assert diff(empty, folder).status == "ok" and "PROTECTED HISTORY" in diff(empty, folder).text
+    assert diff(empty, root, "note.txt").status == "ok" and "+second" in diff(empty, root, "note.txt").text
+    ctx.task_metadata = {"task_contract": {"resource_policy": {"protected_artifacts": [
+        {"id": "private", "role": "black_box_reference", "paths": ["./private"], "allow": ["execute"]}]}}}
+    for base, head_ref, path in ((empty, folder, "legacy.txt"), (empty, "HEAD:private", "legacy.txt"),
+                                 (root, folder, "legacy.txt"), (first, folder, "legacy.txt"),
+                                 (folder, head, "legacy.txt"), (empty, root, "note.txt")):
+        refused = diff(base, head_ref, path)
+        assert refused.code == "GIT_ERROR" and "did not resolve to a commit" in refused.text, (base, head_ref, refused.text)
+        assert "PROTECTED HISTORY" not in refused.text
+    # A bare tree as the lone base is refused the same way; a commit base is not.
+    lone = registry.execute_result("vcs_read", {"action": "diff", "base": folder, "path": "legacy.txt"})
+    assert lone.code == "GIT_ERROR" and "did not resolve to a commit" in lone.text, lone.text
+    # Commit revisions still diff: a plain commit, an annotated tag peeling to one, and the
+    # comparison metadata still names their trees.
+    for head_ref in (head, "v1", "HEAD"):
+        shown = diff(first, head_ref, "note.txt")
+        assert shown.status == "ok" and "+second" in shown.text and "PROTECTED HISTORY" not in shown.text, shown.text
+        assert shown.meta["comparison"]["base_tree"] == git(project, "rev-parse", f"{first}^{{tree}}")
+        assert shown.meta["comparison"]["head_tree"] == git(project, "rev-parse", f"{head}^{{tree}}")
+    # The literal protected path stays blocked at a commit, as before.
+    blocked = diff(first, head, "private/legacy.txt")
+    assert blocked.code == "RESOURCE_POLICY_BLOCKED" and "PROTECTED HISTORY" not in blocked.text, blocked.text
+
+
 def test_docker_backend_paths_map_to_the_workspace_for_every_action(world):
     registry, ctx, _, project = world
     (project / "note.txt").write_text("changed\n")
