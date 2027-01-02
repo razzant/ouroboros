@@ -164,13 +164,18 @@ def _git_diff(
         repo_dir = binding.repository_path or binding.base_path
         base, head = str(kwargs.get("base") or ""), str(kwargs.get("head") or "")
         # vcs_read refused head without base, or with staged, among the call's other argument problems.
-        from ouroboros.tools.vcs_read import _object
+        from ouroboros.tools.vcs_read import _object, _protected_content_reason
 
+        # A folder's own tree gives a protected file another path, as with action=file: where a
+        # protected path denies static introspection, base and head name commits only, so a bare
+        # tree id cannot re-root the diff under the protected folder.
+        kind = "commit" if (base or head) and _protected_content_reason(ctx, binding, "", "show") else "tree"
         comparison = {}
         revisions = []
         for name, ref in (("base", base), ("head", head)):
             if ref:
-                tree = _object(repo_dir, ref, "tree", field=name)  # an unresolved one is named with Git's answer
+                resolved = _object(repo_dir, ref, kind, field=name)  # an unresolved one is named with Git's answer
+                tree = _object(repo_dir, resolved, "tree") if kind == "commit" else resolved
                 revisions.append(tree)
                 comparison.update({f"{name}_ref": ref, f"{name}_tree": tree})
         cmd = ["git", "diff", "--no-ext-diff", "--no-textconv", "--no-color"]
