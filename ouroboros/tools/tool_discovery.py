@@ -573,7 +573,11 @@ def gateway_target(name: str, args: Any) -> tuple:
         if not is_mcp_tool_name(target):
             return name, args
     inner = mcp_gateway_arguments(args.get("arguments"))
-    return (name, args) if inner is None else (target, inner)
+    if inner is None:
+        return name, args
+    # Half a surrogate pair a model escaped in a target: the resolved name is stored and hashed
+    # (a result row's tool, the next round's transcript), so it keeps the escape it came with.
+    return target.encode("utf-8", "backslashreplace").decode("utf-8"), inner
 
 
 def unwrap_tool_call_function(function: Any) -> tuple[str, Any, str]:
@@ -661,6 +665,7 @@ def resolve_gateway_call(
         return call
     resolved = {**function, "name": name, "arguments": json.dumps(inner, ensure_ascii=False)}
     sent = args["name"] if isinstance(args.get("name"), str) else name  # as the model wrote it, before any binding
+    sent = sent.encode("utf-8", "backslashreplace").decode("utf-8")  # half a surrogate pair stays the escape it came with
     return {**call, "function": resolved, "via": outer, **({"raw_tool": sent} if sent != name else {}),
             **{key: bound_args[key] for key in (OWNER_EVIDENCE,) if bound_args.get(key) not in (None, "")}}  # never the target's argument
 

@@ -1387,7 +1387,12 @@ def _available_review_notes(ctx, notes, *, requested_from=None):
                              "remark": note["remark"], "reason": note["reason"], **({"ended": stamp} if stamp is not None else {})})
             asked[id(accepted[-1])] = index
         except (ValueError, TypeError, AttributeError) as exc:
-            gap = {"selection": copy.deepcopy(note), "reason": str(exc)}
+            selection = copy.deepcopy(note)
+            if isinstance(selection, dict):  # the words a rejected note carries reach the fold's receipt as the fold prints them
+                for key in ("remark", "reason"):
+                    if isinstance(selection.get(key), str):
+                        selection[key] = selection[key].encode("utf-8", "backslashreplace").decode("utf-8")
+            gap = {"selection": selection, "reason": str(exc)}
             if requested_from is not None and index >= requested_from:
                 gap["request_index"] = index - requested_from
             gaps.append(gap)

@@ -157,3 +157,66 @@ def test_physical_backstop_preserves_nested_opaque_keys_and_model_switch_keeps_r
     switched = _MessageShapingMixin.sanitize_reasoning_on_model_switch(messages, "first/model", "second/model")
     assert switched[-1][KEY] == messages[-1][KEY]
     assert read_tool_result_record(switched[-1])["facts"]["exit_code"] == 17
+
+
+def test_a_result_that_repeats_half_a_surrogate_pair_still_reaches_its_row_and_record(tmp_path):
+    """#6699: ``search_code`` for a single file answers "No matches found for literal `query`", repeating the
+    query; a model may have escaped half a surrogate pair in it. The row and its record must encode: the text
+    keeps the escape it came with, as every other stored text does, and the next round can hash the transcript."""
+    import hashlib
+
+    from ouroboros.context_compaction import _canonical_bytes
+    from ouroboros.loop_tool_execution import process_tool_results
+
+    query = "half \ud83d a pair"
+    ctx = SimpleNamespace(task_id="t-half-pair", task_attempt=1, drive_root=tmp_path,
+                          budget_drive_root=str(tmp_path),
+                          task_metadata={"root_task_id": "t-half-pair", "delegation_role": "root"})
+    messages, trace = [], {"tool_calls": []}
+    process_tool_results(
+        [{"fn_name": "search_code", "tool_call_id": "call-half", "is_error": False,
+          "result": f"No matches found for literal `{query}` in note.txt (1 files searched).",
+          "args_for_log": {}, "tool_args": {}, "result_meta": {"status": "ok", "tool_result_meta": {}}}],
+        messages, trace, emit_progress=lambda _m, *, incident=None: None,
+        tools=SimpleNamespace(_ctx=ctx))
+    (row,) = [message for message in messages if message.get("role") == "tool"]
+    assert r"`half \ud83d a pair`" in row["content"]  # the escape it came with, not the half
+    record = row[KEY]
+    assert record["tool"] == "search_code"
+    assert record["content_sha256"] == hashlib.sha256(row["content"].encode("utf-8")).hexdigest()
+    assert _canonical_bytes(messages)  # the next round hashes the transcript holding the row
+    assert trace["tool_calls"][0]["result"] == row["content"]  # the trace keeps the same text
+
+
+def test_a_single_file_search_miss_that_repeats_half_a_surrogate_pair_survives_delivery_under_a_known_capacity(tmp_path):
+    """#6699 review: the round's own fix at the row was too late. A single-file ``search_code`` miss under a
+    known capacity from ``fit_candidate`` is framed by the measured delivery first, and there the lone
+    surrogate the answer repeats raised ``UnicodeEncodeError`` in ``_standin_source_ref`` — before the row's
+    own escape ever ran. The delivery keeps the escape it came with, and the row still does."""
+    import hashlib
+
+    from ouroboros.context_compaction import _canonical_bytes
+    from ouroboros.loop_tool_execution import process_tool_results
+
+    query = "half \ud83d a pair"
+    ctx = SimpleNamespace(task_id="t-half-search", task_attempt=1, drive_root=tmp_path,
+                          budget_drive_root=str(tmp_path),
+                          task_metadata={"root_task_id": "t-half-search", "delegation_role": "root"})
+
+    def fit(_candidate, _schemas):  # the round's Main measurement: a known window
+        return {"accepted": True, "estimated_input_tokens": 100, "capacity_total_tokens": 8192,
+                "target_total_tokens": 8192, "response_reserve_tokens": 256}
+
+    messages, trace = [], {"tool_calls": []}
+    process_tool_results(
+        [{"fn_name": "search_code", "tool_call_id": "call-half-search", "is_error": False,
+          "result": f"No matches found for literal `{query}` in note.txt (1 files searched).",
+          "args_for_log": {}, "tool_args": {}, "result_meta": {"status": "ok", "tool_result_meta": {}}}],
+        messages, trace, emit_progress=lambda _m, *, incident=None: None,
+        tools=SimpleNamespace(_ctx=ctx), fit_candidate=fit)
+    (row,) = [message for message in messages if message.get("role") == "tool"]
+    assert r"`half \ud83d a pair`" in row["content"]  # the escape it came with, not the half
+    record = row[KEY]
+    assert record["tool"] == "search_code"
+    assert record["content_sha256"] == hashlib.sha256(row["content"].encode("utf-8")).hexdigest()
+    assert _canonical_bytes(messages)  # the next round hashes the transcript holding the row

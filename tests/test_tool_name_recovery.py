@@ -814,3 +814,47 @@ def test_a_wait_end_without_a_sent_name_invents_none_and_an_empty_name_sent_stay
     assert row["result_meta"]["status"] == "ok" and "hello" in row["result"] and saved(row) == ("read_file", "")
     waited = _make_timeout_result("read_file", "bound", False, bound, logs, 5, task_id="task-pad", tools=registry)
     assert saved(waited) == ("read_file", "")
+
+
+def test_a_gateway_target_that_holds_half_a_surrogate_pair_keeps_the_escape_it_came_with():
+    """#6699: A model may escape half a surrogate pair in a ``call_tool`` target. The resolved name is stored and
+    hashed — a result row's tool, the next round's transcript — so it keeps the escape it came with, and the name
+    as sent stays ``raw_tool`` beside it in the same escape."""
+    from ouroboros.context_compaction import _canonical_bytes
+    from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY
+    from ouroboros.tools.tool_discovery import resolve_gateway_call, unwrap_tool_call_function
+
+    half = "read\ud83d_file"  # half an emoji pair, as the model escaped it in the target
+    envelope = {"id": "half", "function": {"name": "call_tool", "arguments": json.dumps(
+        {"name": half, "arguments": {"path": "note.txt"}})}}
+    resolved = resolve_gateway_call(envelope, tools=None)
+    assert resolved["function"]["name"] == r"read\ud83d_file" and resolved["via"] == "call_tool"
+    assert "raw_tool" not in resolved  # sent and resolved agree once both keep the escape
+    padded = {"id": "padded", "function": {"name": "call_tool", "arguments": json.dumps(
+        {"name": f"  {half}  ", "arguments": {"path": "note.txt"}})}}
+    assert resolve_gateway_call(padded, tools=None)["raw_tool"] == r"  read\ud83d_file  "  # as sent, beside the target
+    # The result row stores the name, and the next round hashes the transcript holding it.
+    row = {"role": "tool", "tool_call_id": "half", "content": "read",
+           TOOL_RESULT_RECORD_KEY: {"tool": resolved["function"]["name"]}}
+    assert _canonical_bytes([row])
+    # A post-hoc reader of the transcript reads the same escape.
+    assert unwrap_tool_call_function(envelope["function"])[0] == r"read\ud83d_file"
+
+
+def test_a_directly_called_tools_name_that_holds_half_a_surrogate_pair_serializes_the_next_request():
+    """#6699 review: a directly called tool's name (no gateway envelope to resolve) may hold half a surrogate
+    pair. Argument normalization projected the call's arguments but let the name through as it came, and the
+    next request's serialization (``physical_candidate_bytes``) raised ``UnicodeEncodeError`` on it: the name
+    keeps the escape it came with, as the gateway's resolved target and the arguments' own projection do."""
+    from ouroboros.llm_messages import normalize_replayed_tool_call_arguments
+    from ouroboros.request_wire_contract import physical_candidate_bytes
+
+    half = "read\ud83d_file"  # half an emoji pair, as the model escaped it in the name itself
+    messages = [{"role": "assistant", "content": None, "tool_calls": [
+        {"id": "call-half-direct", "type": "function",
+         "function": {"name": half, "arguments": '{"path": "note.txt"}'}}]}]
+    sent = normalize_replayed_tool_call_arguments(messages)
+    raw = physical_candidate_bytes({"model": "m", "messages": sent})  # the next request serializes; it must encode
+    call = json.loads(raw.decode("utf-8"))["messages"][0]["tool_calls"][0]
+    assert call["function"]["name"] == r"read\ud83d_file"  # the escape it came with, not the half
+    assert call["function"]["arguments"] == '{"path": "note.txt"}'  # the arguments' own projection is untouched

@@ -596,7 +596,10 @@ def project_tool_result_batch(
     """
     rows = [{**row, **({"result_meta": dict(row["result_meta"])} if isinstance(row.get("result_meta"), dict) else {})}
             for row in results]
-    full = [str(row["result"]) for row in rows]
+    # A tool that repeats its input may repeat half a surrogate pair with it (a query, a name), and the delivery
+    # prices, quotes and saves that text (a stand-in address, a retained source) before the row is ever built:
+    # it keeps the escape it came with, as every other stored text does.
+    full = [str(row["result"]).encode("utf-8", "backslashreplace").decode("utf-8") for row in rows]
     render = as_message or (lambda row, text: {"role": "tool", "tool_call_id": row["tool_call_id"], "content": text})
 
     pending = sum(not batch_member_not_started(row) for row in rows)
