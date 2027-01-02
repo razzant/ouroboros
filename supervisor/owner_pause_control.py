@@ -311,6 +311,12 @@ def request_owner_pause(task_id: str, *, request_id: str, by: Optional[Dict[str,
     released = {**answer, "duplicate": True, "state": "released"}
     if not fence_closed(fence):
         return released  # a replay of an action already resumed: no queue effect
+    # The fence is durable: a hold that changed while it landed (an
+    # update/restart re-parking the row) does not undo the Pause. The
+    # second phase below still revalidates the fence and the stop on the
+    # latest row, and only ever clears the hold it first saw.
+    import copy as _copy
+    seen_hold = _copy.deepcopy(task.get("_budget_pause_hold"))
     with acquisition_budget(0), q._queue_lock:
         try:
             # Resume consumption can run outside the queue lock. Revalidate
@@ -321,15 +327,13 @@ def request_owner_pause(task_id: str, *, request_id: str, by: Optional[Dict[str,
                 if not fence_closed(current) or fence.get("fence_id") != current.get("fence_id"):
                     return released
                 latest, _lane = _locate_root_locked(q, task_id)
-                if (latest or {}).get("_budget_pause_hold") != task.get("_budget_pause_hold"):
-                    return {"ok": False, "error": "selection_authority_changed"}
                 if refusal := release_refusal(observed_control_stop(
                         root_drive, latest, budget=q.BUDGET_ROOT_FENCES, owner=current), control_actor()):
                     return refusal
                 # The accepted Pause replaces only the decision this actor may release.
                 # Independent exact continuation custody stays on its own marker.
                 for member in [*q.PENDING, *(m.get("task") or {} for m in q.RUNNING.values())]:
-                    if member.get("id") == task_id:
+                    if member.get("id") == task_id and member.get("_budget_pause_hold") == seen_hold:
                         member.pop("_budget_pause_hold", None)
                 latch = _set_root_budget_pause_locked(root_id, {
                     "fence_id": str(fence["fence_id"]), "cause": "owner_pause",

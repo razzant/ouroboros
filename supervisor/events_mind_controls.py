@@ -3,9 +3,25 @@
 Mind lifecycle requests use the same owners as the owner's buttons."""
 
 import json
+import pathlib
 
 from ouroboros.control_actor import accepting_unknown, list_row, mind_control
 from ouroboros.utils import append_jsonl, utc_now_iso
+
+
+def _captured_asked(evt: dict):
+    """The Pause captured when the mind asked (``asked_pause`` fields), or
+    ``(None, False)`` for an event that predates capture. An unreadable
+    capture is ``(None, True)``: the request must refuse, never re-read."""
+    if "asked_pause" not in evt:
+        return None, False
+    if evt.get("asked_pause_unreadable"):
+        return None, True
+    asked = {}
+    for drive, root_id, fence in evt.get("asked_pause") or []:
+        if isinstance(fence, dict):
+            asked[(pathlib.Path(drive), str(root_id))] = fence
+    return asked, False
 
 
 def _apply(evt: dict) -> dict:
@@ -45,9 +61,12 @@ def _apply(evt: dict) -> dict:
             return {"ok": False, "error": "invalid_panic_selection"}
         with mind_control(actor, reason):
             return resume_chosen(task_id, actor, str(evt.get("chosen_hold") or ""))
-    asked: dict = {}  # the Pause a general Resume looked at: the one it may lift
+    captured_asked, captured_unreadable = _captured_asked(evt)
+    if action == "resume_task" and captured_unreadable:
+        return {"ok": False, "error": "owner_pause_custody_unreadable"}
+    asked: dict = dict(captured_asked) if captured_asked is not None else {}  # the Pause this Resume may lift
     with mind_control(actor, reason), accepting_unknown(named, reason), list_row(listed):
-        if action == "resume_task" and evt.get("general") and (kept := _kept_pause(task_id, asked)):
+        if action == "resume_task" and evt.get("general") and (kept := _kept_pause(task_id, asked, captured=captured_asked)):
             from ouroboros.work_stop import resume_outcome
 
             return resume_outcome(kept)
@@ -88,7 +107,7 @@ def _sender_stopped(actor: str) -> dict | None:
     return {"ok": False, "error": "sender_stopped"} if stopped else None
 
 
-def _kept_pause(task_id: str, asked: dict | None = None) -> dict | None:
+def _kept_pause(task_id: str, asked: dict | None = None, *, captured: dict | None = None) -> dict | None:
     """The refusal a general (list) Resume owes ``task_id``, else ``None`` (the single door decides). Read where
     the single door and the owner's Pause read: the row in RUNNING or PENDING, its storage root (``_root_drive``),
     its result strictly, the fence of its tree (its logical root's for a retry attempt). In order: a stop the mind
@@ -121,7 +140,14 @@ def _kept_pause(task_id: str, asked: dict | None = None) -> dict | None:
         if not lineage["is_root_task"]:
             return {"ok": False, "error": "not_a_root_task", "root_task_id": lineage["root_task_id"]}
         tree = lineage["root_task_id"] if lineage["is_retry_root_attempt"] else task_id
-        fence = read_fence(drive, tree)
+        if captured is not None:
+            # The fence the mind saw when it asked: a Pause pressed since
+            # must refuse this Resume, not be adopted as its own basis.
+            fence = next((f for (_d, tree_id), f in captured.items() if tree_id == tree), None)
+            if fence is None:
+                return {"ok": False, "error": "owner_pause_custody_unreadable"}
+        else:
+            fence = read_fence(drive, tree)
     except Exception:
         return {"ok": False, "error": "task_result_unreadable"}
     if asked is not None:

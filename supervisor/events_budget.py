@@ -848,7 +848,18 @@ def budget_resume_dispatch_allowed(q: Any, task: Dict[str, Any], *, actor_id: Op
             # the same monetary latch or in a sleep does not supersede it; actor and owner
             # fence identities (and the latch check above) still bind it.
             basis = {**basis, 'budget': state['basis']['budget']}
-        if basis != state['basis']:
+        # A selection made under the SAME stop survives the root's own Resume
+        # grant: the grant fields (and the actor) move when the root resumes,
+        # but the pause identity -- its pause and owner-fence generations --
+        # does not. A newer stop mints a new pause_id or fence generation and
+        # still defeats the older choice here.
+        if isinstance(basis, dict) and isinstance(state['basis'], dict) and 'budget' in basis and 'owner' in basis:
+            def _pause_identity_of(b):
+                return ((b.get('budget') or {}).get('pause_id'), (b.get('budget') or {}).get('pause_generation'),
+                        (b.get('owner') or {}).get('fence_id'), (b.get('owner') or {}).get('generation'))
+            if _pause_identity_of(basis) != _pause_identity_of(state['basis']):
+                return False
+        elif basis != state['basis']:
             return False
         # A current queue selection still supersedes an older choice, except an owner choice on the latch that still
         # stands: the root was chosen on it too, and its next park mints a new one. With no lender, unchanged durable
@@ -1027,8 +1038,24 @@ def hold_root_resume_descendants(q: Any, root_id: str, fence: dict, grant: dict,
         if (not member_id or member_id in {root_id, actor_id}
                 or str(member.get("root_task_id") or "") != root_id):
             continue
+        preserved = False
         if isinstance(member.get("_budget_pause_resume"), dict):
-            revoke_exact_budget_resume(member, "root_resume_generation_changed")
+            handoff = member["_budget_pause_resume"]
+            if str(fence.get("fence_id") or "") and str(handoff.get("root_fence_id") or "") == str(fence.get("fence_id")):
+                # Granted under the very fence being lifted: this Resume was
+                # accepted after the stop it answers for, so the root's Resume
+                # does not cancel it. Rebind it to the new grant and drop the
+                # lifted fence id (the latch is gone; dispatch compares it).
+                handoff["root_fence_id"] = ""
+                handoff["root_grant_id"] = grant["grant_id"]
+                handoff["root_resume_generation"] = int(grant["generation"])
+                if isinstance(grant.get("root_resume_basis"), dict):
+                    handoff["root_resume_basis"] = grant["root_resume_basis"]
+                preserved = True
+            else:
+                revoke_exact_budget_resume(member, "root_resume_generation_changed")
+        if preserved:
+            continue
         pause = member.get("_budget_pause")
         fence_derived = bool(isinstance(pause, dict) and not pause.get("exact_continuation")
                              and pause.get("scope") == "root" and pause.get("root_task_id") == root_id
@@ -1043,6 +1070,17 @@ def hold_root_resume_descendants(q: Any, root_id: str, fence: dict, grant: dict,
             # selected child fail the dispatch fence comparison. Rollback above
             # retains the original hold, including that id.
             member[BUDGET_HOLD_KEY].pop("fence_id", None)
+        # A selection borrowed from the fence being lifted keeps its place
+        # under the new grant, exactly as a preserved handoff above.
+        selection = member.get(SELECTION_KEY)
+        if (isinstance(selection, dict) and selection.get("root_grant_id")
+                and str(selection.get("fence_id") or "") == str(fence.get("fence_id") or "")
+                and str(fence.get("fence_id") or "")):
+            selection["root_grant_id"] = grant["grant_id"]
+            selection["root_resume_generation"] = int(grant["generation"])
+            if isinstance(grant.get("root_resume_basis"), dict):
+                selection["root_resume_basis"] = grant["root_resume_basis"]
+            selection.pop("fence_id", None)
         # Existing choices survive this transaction; dispatch revalidates their old fence.
         if ((pause is not None and not fence_derived) or hold is not None
                 or isinstance(member.get(SELECTION_KEY), dict)):
@@ -1211,7 +1249,15 @@ def select_held_budget_row(q: Any, task: Dict[str, Any], hold: Dict[str, Any], *
         if interrupted is not True:
             return {"ok": False, "error": "selection_authority_unavailable" if interrupted is None
                     else "selection_owner_held"}
-    if current["cancel_pending"] or current["owner_fence"] and not completing or current["owner_restart"]:
+    if current["cancel_pending"] or current["owner_restart"]:
+        return {"ok": False, "error": "selection_owner_held"}
+    if current["owner_fence"] and not completing:
+        # An answered root's own Pause holds this member: Resume the main
+        # task first, never a generic "separate stop" refusal.
+        from ouroboros.work_stop import root_is_terminal
+        if root_is_terminal(result_root, root_task_id):
+            return {"ok": False, "error": "root_still_paused", "root_task_id": root_task_id,
+                    "action": "resume_root_first"}
         return {"ok": False, "error": "selection_owner_held"}
     # Even after Restart, only explicit Resume can return to a wait for proven running writers (owner, 1 Nov).
     # Unknown starts still need the work's named choice now or one already used.

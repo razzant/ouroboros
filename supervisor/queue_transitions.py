@@ -676,6 +676,12 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
             return {"ok": False, "error": "replay_unsafe", "action": "cancel_or_new_run"}
         authority = observation["authority"]  # a member's consumed Resume completes at its selection
         if authority["owner_fence"] and (selected_by or not authority["consumed_resume"]):
+            # An answered root's own Pause holds this member: Resume the main
+            # task first, never a generic "separate stop" refusal.
+            from ouroboros.work_stop import root_is_terminal
+            if root_is_terminal(result_root, candidate_root):
+                return {"ok": False, "error": "root_still_paused", "root_task_id": candidate_root,
+                        "action": "resume_root_first"}
             return {"ok": False, "error": "selection_owner_held"}
         nominated_safe = observation["safe"]
         # A zero-dispatch pause, or (owner 4A) held saved work this observation just revalidated: never a replay.

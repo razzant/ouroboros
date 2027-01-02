@@ -1402,6 +1402,16 @@ def retire_child_resume_outcome(root: pathlib.Path, requester: str, request_id: 
     _child_resume_outcome_path(root, requester, request_id).unlink(missing_ok=True)
 
 
+def root_is_terminal(root: Any, root_task_id: str) -> bool:
+    """Whether the root's stored row is answered/terminal (unreadable is False)."""
+    try:
+        from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, load_task_result
+        row = load_task_result(pathlib.Path(root), str(root_task_id or ""), strict=True) or {}
+    except Exception:
+        return False
+    return row.get("status") in _TRULY_TERMINAL_STATUSES
+
+
 def _keep_attempt(root: pathlib.Path, task_id: str, record: dict) -> bool:
     """Whether ``record`` was offered to the task's own record (a write that fails is logged and keeps nothing)."""
     from ouroboros.task_results import require_writable_task_result_schema, validate_task_id
@@ -1416,6 +1426,11 @@ def _keep_attempt(root: pathlib.Path, task_id: str, record: dict) -> bool:
         prior = current.get(ATTEMPT_KEY) if isinstance(current.get(ATTEMPT_KEY), dict) else {}
         prior_order = _instant(prior.get("at"))
         if order is None or (prior_order is not None and prior_order > order):
+            return None
+        # An attempt whose control could not be read says nothing beside any
+        # stop; it must never erase a sayable refusal (bound to its control)
+        # a later look already kept.
+        if not record.get("control") and prior.get("control") and prior.get("ok") is False:
             return None
         if record["by"]["actor"] == "host" and (  # the host's re-check changes nothing the record says
                 all(prior.get(key) == record.get(key) for key in ("by", "control", "ok", "selected_by", "answer"))
