@@ -848,7 +848,7 @@ def test_a_separately_started_root_reads_its_destination_on_its_own_admission(ro
     assert "lead" not in events[0]
     client.post("/api/owner/chat-model", json={"kind": "model", "model": OPUS, "project_id": "alpha"})
     host = types.SimpleNamespace(enqueue_task=queue.enqueue_task, persist_queue_snapshot=queue.persist_queue_snapshot,
-                                 load_state=lambda: {"owner_chat_id": 1})
+                                 DRIVE_ROOT=root, load_state=lambda: {"owner_chat_id": 1})
     reservation = queue.reserve_task_admission(events[0]["task_id"], events[0]["routing_token"], drive_root=root)
     assert reservation["status"] == "reserved", reservation
     outcome = workers.promote_chat_to_task(events[0], host)
@@ -1147,7 +1147,7 @@ def test_promotion_keeps_the_primary_and_only_owner_choices_enter_recents(room, 
     assert text.startswith('Queued to start: separate task')
     event = events[0]
     host = types.SimpleNamespace(enqueue_task=queue.enqueue_task, persist_queue_snapshot=queue.persist_queue_snapshot,
-                                 load_state=lambda: {'owner_chat_id': 1})
+                                 DRIVE_ROOT=root, load_state=lambda: {'owner_chat_id': 1})
     assert queue.reserve_task_admission(event['task_id'], event['routing_token'], drive_root=root)['status'] == 'reserved'
     assert workers.promote_chat_to_task(event, host)['status'] == 'scheduled'
     task = queue.PENDING[-1]
