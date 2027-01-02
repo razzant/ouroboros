@@ -942,12 +942,18 @@ class DesktopApi(DesktopHostingApproval):
 
     def set_native_appearance(self, theme: str = "", page: float | None = None, sequence: int | None = None) -> dict:
         """The page's painted palette for this window's native caption; the newest request wins."""
-        return self._background.appearance.request(theme, page, sequence)
+        appearance = getattr(self._background, "appearance", None)
+        if appearance is None:
+            return {"ok": False, "state": "unsupported"}
+        return appearance.request(theme, page, sequence)
 
     def set_interface_size(self, percent: int = 100, page: float | None = None, sequence: int | None = None) -> dict:
         """The owner's Interface size for this window, in percent (Settings → Appearance, ⌘/Ctrl + − 0); the newest
         request wins, and the next window opens at it."""
-        return self._background.zoom.request(percent, page, sequence)
+        zoom = getattr(self._background, "zoom", None)
+        if zoom is None:
+            return {"ok": False, "state": "unsupported", "percent": 100}
+        return zoom.request(percent, page, sequence)
 
     def shell_info(self) -> dict:
         """Installed bundle and loaded shell are separate facts; capabilities are read from this process."""
