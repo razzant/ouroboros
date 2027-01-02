@@ -205,29 +205,53 @@ def test_a_press_outside_only_closes(shell_ui, tmp_path):
 
 # The motion held still at its two ends and let go, with a key pressed in its middle; what of the room is written meanwhile.
 TURN = """(place) => {
-    const box = document.getElementById('place-window'), paper = document.querySelector('.place-window:not(#place-window)'), facts = window.__turn = {writes: 0, sizes: []};
+    const box = document.getElementById('place-window'), paper = document.querySelector('.place-window:not(#place-window)'), veil = document.getElementById('place-scrim');
+    const facts = window.__turn = {writes: 0, sizes: [], finished: []};
+    const failed = (error) => { facts.error = String(error); };
+    const visible = () => getComputedStyle(paper).visibility === 'visible' && Number(getComputedStyle(paper).opacity) > 0;
+    const tracks = () => [paper, box, veil].flatMap((node) => node.getAnimations());
     const round = (node) => { const b = node.getBoundingClientRect(); return [b.left, b.top, b.width, b.height].map(Math.round); };
-    new MutationObserver((all) => { facts.writes += all.length; }).observe(document.getElementById('content'), {attributes: true, attributeFilter: ['inert', 'data-still']});
+    const room = new MutationObserver((all) => { facts.writes += all.length; });
+    room.observe(document.getElementById('content'), {attributes: true, attributeFilter: ['inert', 'data-still']});
     window.addEventListener('ouro:page-shown', () => requestAnimationFrame(() => {
-        const moving = [paper, box, document.getElementById('place-scrim')].flatMap((node) => node.getAnimations());
-        const at = (time) => { moving.forEach((one) => { one.currentTime = time; }); return {paper: round(paper), page: getComputedStyle(box).opacity, veil: getComputedStyle(document.getElementById('place-scrim')).opacity}; };
+        const moving = tracks(), times = () => moving.map((one) => one.currentTime);
+        const at = (time) => { moving.forEach((one) => { one.currentTime = time; }); return {paper: round(paper), page: getComputedStyle(box).opacity, veil: getComputedStyle(veil).opacity}; };
         moving.forEach((one) => one.pause());
         Object.assign(facts, {moving: moving.length, box: round(box), start: at(0), middle: at(170), end: at(340)});
         at(170);
         moving.forEach((one) => { one.updatePlaybackRate(0.1); one.play(); });  // the key comes on the way on a slow computer too
-        requestAnimationFrame(() => {
+        Promise.all(moving.map((one) => one.ready)).then(() => requestAnimationFrame(() => {
+            // The whole return can fit between frames. See the turn at the write and each end before move() cancels the tracks.
+            const leaving = () => box.hasAttribute('data-leaving'), since = document.timeline.currentTime;
+            new MutationObserver((_, watch) => {
+                if (leaving()) {
+                    const now = tracks();
+                    facts.same = now.length === moving.length && moving.every((one, i) => one === now[i]);
+                    facts.turn = times();
+                    facts.visible = visible();
+                    facts.width = round(paper)[2];
+                } else {
+                    watch.disconnect();
+                    facts.closed = true;
+                }
+            }).observe(box, {attributes: true, attributeFilter: ['data-leaving']});
+            moving.forEach((one, i) => one.finished.then(() => {
+                facts.finished[i] = {rate: one.playbackRate, time: one.currentTime, took: document.timeline.currentTime - since,
+                    drawn: leaving() && paper.classList.contains('open') && visible()};
+                if (one.effect.target === paper) facts.returned = round(paper);
+            }).catch(failed));
+            facts.key = times();
             window.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true, cancelable: true}));
-            const since = performance.now();
             requestAnimationFrame(function step() {
-                if (box.hasAttribute('data-leaving')) facts.sizes.push(round(paper)[2]);
-                else if (facts.sizes.length) {
-                    facts.took = performance.now() - since;
-                    facts.left = [paper, box].flatMap((node) => node.getAnimations()).length;
+                if (facts.closed) {
+                    room.disconnect();
+                    facts.left = tracks().length;
                     return;
                 }
+                if (leaving()) facts.sizes.push(round(paper)[2]);
                 requestAnimationFrame(step);
             });
-        });
+        })).catch(failed);
     }), {once: true});
     const icon = document.querySelector(`.nav-rail [data-nav-page="${place}"]`);
     icon.dispatchEvent(new PointerEvent('pointerdown', {bubbles: true}));
@@ -237,6 +261,8 @@ TURN = """(place) => {
 
 @pytest.mark.parametrize('place', ['files', 'widgets'])  # Widgets opens wider than the rest: its paper grows to that width too
 def test_it_grows_out_of_its_icon_and_a_key_on_the_way_turns_it_round(shell_ui, tmp_path, place):
+    from playwright.sync_api import Error, TimeoutError
+
     page = seed_page(shell_ui, *DESK)
     rows(page)
     facts = {}
@@ -245,22 +271,37 @@ def test_it_grows_out_of_its_icon_and_a_key_on_the_way_turns_it_round(shell_ui, 
         before = page.evaluate(SNAP, room)
         icon = page.locator(f'.nav-rail [data-nav-page="{place}"]').bounding_box()
         facts['icon'] = [round(icon[key]) for key in ('x', 'y', 'width', 'height')]
-        page.on('pageerror', lambda error: facts.update(error=str(error)))
         page.evaluate(TURN, place)
-        page.wait_for_function('() => window.__turn.left != null')
+        try:
+            result = page.wait_for_function('() => { const t = window.__turn; return (t.left != null || t.error) && t; }')
+        except TimeoutError:
+            try:
+                facts.update(page.wait_for_function('() => window.__turn', polling=100, timeout=1_000).json_value())
+            except Error as error:
+                facts['read_error'] = str(error)
+            raise
+        facts.update(result.json_value())
+        assert 'error' not in facts, facts
         page.wait_for_function(CLOSED)
         page.wait_for_timeout(200)
         after = page.evaluate(SNAP, room)
         caret = page.evaluate("document.activeElement?.closest('.chat-field') !== null")
     finally:
-        if not page.is_closed():
-            facts.update(page.evaluate('window.__turn || {}'))
+        facts['page_errors'] = shell_ui['errors'].report()
         evidence(tmp_path, f'place-window-turned-{place}-{shell_ui["engine"]}', facts)
         page.close()
-    assert 'error' not in facts and facts['moving'] == 3, facts
+    assert facts['moving'] == 3, facts
     assert all(abs(a - b) <= 1 for a, b in zip(facts['start']['paper'], facts['icon'])), ('from the very icon', facts)
     assert facts['end']['paper'] == facts['box'], ('to the window', facts)
     assert (facts['start']['page'], facts['end']['page'], facts['start']['veil'], facts['end']['veil']) == ('0', '1', '0', '1'), facts
+    assert all(0 < time < 340 for time in facts['key'] + facts['turn']), ('the key came on the way', facts)
+    assert facts['same'] and facts['turn'] == pytest.approx(facts['key'], abs=2), ('the same motion turns where it was', facts)
+    assert len(facts['finished']) == 3 and all(facts['finished']), facts
+    for time, end in zip(facts['key'], facts['finished']):
+        # At -1 the way back takes at least the remaining distance in ms (allow for clock rounding), even with no frames sampled.
+        assert end['drawn'] and end['rate'] == -1 and abs(end['time']) <= 0.001 and end['took'] >= time - 2, ('all the way back', facts)
+    assert facts['returned'] == facts['start']['paper'], ('back into the icon', facts)
+    assert facts['visible'] and facts['width'] > facts['returned'][2], ('the window shrank', facts)
     assert facts['sizes'] == sorted(facts['sizes'], reverse=True), ('from where it was it only shrinks', facts)
     assert facts['left'] == 0 and facts['writes'] == 0, ('nothing is left of it, and the room was never written', facts)
     assert after == before and caret, ('everything as it was', before, after)
