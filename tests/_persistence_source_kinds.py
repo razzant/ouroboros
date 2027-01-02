@@ -108,7 +108,8 @@ def _target_pairs(target, value):
     if isinstance(target, ast.Name):
         return {target.id: value}
     if isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List)):
-        if len(target.elts) == len(value.elts) and all(isinstance(t, ast.Name) for t in target.elts):
+        if (len(target.elts) == len(value.elts) and all(isinstance(t, ast.Name) for t in target.elts)
+                and not any(isinstance(v, ast.Starred) for v in value.elts)):
             return {t.id: v for t, v in zip(target.elts, value.elts)}
     return {}
 
@@ -142,6 +143,37 @@ class Scope:
         if self.names.get(name, target) != target:
             self.unsettled.add(name)
         self.names[name] = target
+
+    def record_binding(self, node):
+        """Record the imports and assignments shared by both persistence scans."""
+        if isinstance(node, ast.ImportFrom):
+            prefix = self.module.split(".")[:-node.level] if node.level else []
+            module = ".".join([*prefix, *([node.module] if node.module else [])])
+            for a in node.names:
+                self.bind_name(a.asname or a.name, f"{module}.{a.name}")
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                name = a.asname or a.name.split(".")[0]
+                self.bind_name(name, a.name if a.asname else name)
+                self.modules.add(name)
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                pairs = _target_pairs(target, node.value)
+                for name in ast.walk(target):  # an unpaired name (``PREFIX, _ = pair``) is unknown
+                    if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store):
+                        self.bind(name.id, pairs.get(name.id))
+                if isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
+                    key = target.slice.value if isinstance(target.slice, ast.Constant) else None
+                    self.dict_edits.setdefault(target.value.id, set()).add(key)
+        # Other rebinding (``+=``, ``:=``, comprehension, ``with``/``except as``) makes the name unknown.
+        rebound = (node.target if isinstance(node, (ast.AugAssign, ast.NamedExpr, ast.comprehension, ast.For, ast.AsyncFor))
+                   else node.optional_vars if isinstance(node, ast.withitem) else None)
+        for name in ast.walk(rebound) if rebound is not None else ():
+            if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store):
+                self.bind(name.id, None)
+        if isinstance(node, ast.ExceptHandler) and node.name:
+            self.bind(node.name, None)
 
     def settled(self, node):
         """``node``'s first name is one imported or defined object in its scope: no other binding or ``*`` import."""
@@ -242,10 +274,8 @@ class SourceScan:
                 if isinstance(item, _FN):
                     self.visit(item, scope, loops, cls=key)
             return
+        scope.record_binding(node)
         if isinstance(node, ast.For):
-            for name in ast.walk(node.target):
-                if isinstance(name, ast.Name):
-                    scope.bind(name.id, None)
             self.visit(node.iter, scope, loops)
             for item in node.body:
                 self.visit(item, scope, (*loops, node))
@@ -254,34 +284,6 @@ class SourceScan:
             return
         if isinstance(node, ast.Lambda):
             return  # no production writer uses a lambda as its naming scope
-        if isinstance(node, ast.ImportFrom):
-            prefix = scope.module.split(".")[:-node.level] if node.level else []
-            module = ".".join([*prefix, *([node.module] if node.module else [])])
-            for a in node.names:
-                scope.bind_name(a.asname or a.name, f"{module}.{a.name}")
-        if isinstance(node, ast.Import):
-            for a in node.names:
-                name = a.asname or a.name.split(".")[0]
-                scope.bind_name(name, a.name if a.asname else name)
-                scope.modules.add(name)
-        if isinstance(node, (ast.Assign, ast.AnnAssign)):
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            for target in targets:
-                pairs = _target_pairs(target, node.value)
-                for name in ast.walk(target):  # an unpaired name (``PREFIX, _ = pair``) is unknown
-                    if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store):
-                        scope.bind(name.id, pairs.get(name.id))
-                if isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
-                    key = target.slice.value if isinstance(target.slice, ast.Constant) else None
-                    scope.dict_edits.setdefault(target.value.id, set()).add(key)
-        # Other rebinding (``+=``, ``:=``, comprehension, ``with``/``except as``) makes the name unknown.
-        rebound = (node.target if isinstance(node, (ast.AugAssign, ast.NamedExpr, ast.comprehension))
-                   else node.optional_vars if isinstance(node, ast.withitem) else None)
-        for name in ast.walk(rebound) if rebound is not None else ():
-            if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store):
-                scope.bind(name.id, None)
-        if isinstance(node, ast.ExceptHandler) and node.name:
-            scope.bind(node.name, None)
         if isinstance(node, ast.Return) and node.value is not None:
             scope.returns.append(node.value)
         if isinstance(node, ast.Call):
