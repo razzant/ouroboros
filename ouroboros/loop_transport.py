@@ -540,7 +540,7 @@ def transport_repeat_stop_requested(ctx: Any) -> bool:
         from ouroboros.owner_mailbox import KIND_FINALIZE_NOW, drain_owner_entries
         from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
         from supervisor.owner_stop import (REASON_OWNER_STOPPED_DIRECT_TURN, _owner_stop_control_is_current,
-                                           host_stop_source)
+                                           host_stop_source, restart_return_named)
 
         root, seen, attempt = pathlib.Path(ctx.drive_root), set(getattr(ctx, "_loop_mailbox_seen_ids", ()) or ()), getattr(ctx, "task_attempt", None) or 1
         entries = drain_owner_entries(root, ctx.task_id, seen, attempt)
@@ -548,6 +548,11 @@ def transport_repeat_stop_requested(ctx: Any) -> bool:
             if entry.get("kind") != KIND_FINALIZE_NOW:
                 continue
             first_line = str(entry.get("text") or "").splitlines()[0]
+            if (first_line.strip() == REASON_OWNER_STOPPED_DIRECT_TURN and host_stop_source(entry.get("text"))
+                    and restart_return_named(ctx.drive_root, ctx.task_id)):
+                # A shutdown request to the previous executor of a Restart
+                # return, not a Stop of this attempt (#6845).
+                continue
             if first_line.strip() != REASON_OWNER_REQUESTED_FINALIZATION or _owner_stop_control_is_current(
                 ctx, ctx.drive_root, ctx.task_id, str(entry.get("msg_id") or ""),
             ):

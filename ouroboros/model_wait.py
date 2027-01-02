@@ -910,6 +910,14 @@ class TaskModelWait:
             reason = str(entry.get("text") or "").splitlines()[0].strip()
             if reason != REASON_OWNER_REQUESTED_FINALIZATION or _owner_stop_control_is_current(
                     self.tool_context, self.canonical_root, self.task_id, entry.get("msg_id", "")):
+                from supervisor.owner_stop import restart_return_named
+
+                if host_stop_source(entry.get("text")) and restart_return_named(self.canonical_root, self.task_id):
+                    # A shutdown request to the previous executor, not a Stop of
+                    # this successor: the Restart already named it to return, so
+                    # its pre-start check must not cancel it (#6845). An owner's
+                    # durable Stop is checked above and still wins.
+                    continue
                 self.control_cause = reason  # its typed cause: my human's Wrap up or the host's ceiling or deadline
                 self.control_origin = host_stop_origin(host_stop_source(entry.get("text")))  # a teardown's, else none
                 return "finalize_requested"

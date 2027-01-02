@@ -1586,6 +1586,16 @@ def recover_saved_running(rows: Iterable[Dict[str, Any]], drive_root: Any, *,
                         detail=f"work saved before the application stopped ({cause}); continues after an explicit Resume",
                         extra={"root_task_id": str(task.get("root_task_id") or task["id"]), "door": stop_door or cause})
         recovered.append(task)
+    for _task, _attempt, root, _auto in candidates:
+        # The previous executor's host shutdown frame (if any) belongs to the
+        # attempt that just died, not to this successor: revoke only host
+        # frames, so an owner's Stop written meanwhile stays live (#6845).
+        try:
+            from supervisor.owner_stop import revoke_host_shutdown_controls
+
+            revoke_host_shutdown_controls(root, str(_task.get("id") or ""))
+        except Exception:
+            log.debug("Host shutdown controls of recovered %s could not be revoked", _task.get("id"), exc_info=True)
     return recovered
 
 

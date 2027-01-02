@@ -381,9 +381,15 @@ def arm_inline_stop(task_id: str) -> None:
     records as its origin: no one's Stop, and no further call."""
     from supervisor import queue as q
     from supervisor import workers
-    from supervisor.owner_stop import HOST_STOP_PREFIX, REASON_OWNER_STOPPED_DIRECT_TURN
+    from supervisor.owner_stop import HOST_STOP_PREFIX, REASON_OWNER_STOPPED_DIRECT_TURN, restart_return_named
     from supervisor.task_reaper import request_finalization_grace
 
+    if restart_return_named(pathlib.Path(q.DRIVE_ROOT), task_id):
+        # The Restart already named this turn to return: a shutdown request to
+        # its previous executor must not finalize it, or cancel its successor
+        # when the frame survives unread (#6845). The process exit ends the
+        # daemon thread; an owner's Stop uses a different door and still wins.
+        return
     turn = workers.direct_chat_turn(task_id)
     if turn is None or turn.get("stop_control_msg_id"):
         return
