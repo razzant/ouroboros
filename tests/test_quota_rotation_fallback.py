@@ -15,26 +15,31 @@ import json
 import queue
 import time
 from dataclasses import replace
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from ouroboros.send_clock import CLOCK_NOTE_PREFIX
-from ouroboros import loop, loop_llm_call, model_wait
+from ouroboros import deadline_utils, loop, loop_llm_call, loop_transport, model_wait
 from ouroboros import llm_claudexor as transport
 from ouroboros import usage_accounting as ua
 from ouroboros.loop_llm_call import call_llm_with_retry, provider_no_call_source
 from ouroboros.loop_model_call import RESOURCE_REFUSAL_KEY
+from ouroboros.loop_routes import walk_route_hold
 from ouroboros.loop_transport import provider_recovery_hint
 from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
 from ouroboros.presence_runner import _presence_delivery
+from ouroboros.primary_route_observation import terminal_display_cause, untold_reason
 from tests.test_llm_claudexor import MODEL, ROUTE, ledger, result
 from tests.test_llm_claudexor import setup as gateway_fixture
 from tests.test_model_wait import live_wait as wait_fixture
 from tests.test_model_wait_controls import _loop_tools
 from tests.test_subscription_main_wait import linked_rows, main_call as main_call_fixture
 from tests._usage_store_testing import dispatched_attempts
-from tests._native_model_testing import _pool_quota
+from tests._native_model_testing import _pool_quota, claude as claude
+from tests.test_unknown_fallback_first import _priced, _RouteLLM, _run as _main_turn, data_root as data_root
 
 setup = gateway_fixture
 live_wait = wait_fixture
@@ -1262,6 +1267,240 @@ def test_dated_pool_classifier_retains_forecast_without_inventing_quota():
     assert fact.reset_at == RESET and fact.retry_same_request is False and fact.retry_after_sec is None
     quota = loop_llm_call.classify_llm_exception(transport.ClaudexorModelError(_vendor_quota()["problem"], route=ROUTE))
     assert quota.kind == "subscription_window_exhausted"  # a proved quota window retains its own meaning
+
+
+@pytest.mark.parametrize("context", [
+    {"resetsAt": RESET},
+    {"poolCause": "mixed", "resetsAt": RESET}, {"poolCause": "mixed"},
+    {"poolCause": "quota", "resetsAt": RESET}, {"poolCause": "quota"},
+])
+@pytest.mark.parametrize("name", ["personal", "timeout-lab"])
+def test_pool_resource_refusal_never_retries_the_same_request(context, name):
+    error = transport.ClaudexorModelNotDispatched({"code": "credential_pool_exhausted",
+        "message": f"No usable account ({name})", "context": context}, route=ROUTE)
+    error.physical_attempt_capture = SimpleNamespace(state="released", provider="claudexor")
+    fact = loop_llm_call.classify_llm_exception(error)
+    assert (fact.kind, fact.retry_same_request) == ("provider_error", False)
+    assert (fact.provider_code, fact.reset_at) == (error.code, context.get("resetsAt", ""))
+    assert fact.retry_after_sec is None
+
+
+@pytest.mark.parametrize("name", ["personal", "work-403", "billing", "team-503", "timeout-lab",
+                                  "max_tokens", "context_length_exceeded"])
+@pytest.mark.parametrize("source", ["model", "run"])
+def test_pool_without_resource_evidence_ignores_account_names(source, name):
+    from ouroboros.gateways.claudexor import run_failure_error
+
+    code, message = "credential_pool_exhausted", f"No usable account ({name})"
+    if source == "model":
+        error = transport.ClaudexorModelNotDispatched({"code": code, "message": message,
+            "context": {"poolCause": "unavailable"}}, route=ROUTE)
+        error.physical_attempt_capture = SimpleNamespace(state="released", provider="claudexor")
+        expected = "transport_unavailable"
+    else:
+        error = run_failure_error("run-1", "failed", {"code": code, "safeMessage": message})
+        expected = "provider_error"
+    fact = loop_llm_call.classify_llm_exception(error)
+    assert (fact.kind, fact.retry_same_request) == (expected, True)
+    assert (fact.provider_code, fact.reset_at) == (code, "")
+
+
+@pytest.mark.parametrize("status,context,kind,retry", [
+    (409, {"poolCause": "structural"}, "provider_error", False),
+    (429, {}, "provider_transient", True),
+    (429, {"poolCause": "quota"}, "provider_error", False),
+    (429, {"poolCause": "mixed"}, "provider_error", False),
+    (429, {"resetsAt": RESET}, "provider_error", False),
+])
+def test_pool_control_problem_keeps_http_status(status, context, kind, retry):
+    from tests.test_delegated_subagent_transport import _control_problem
+
+    error = _control_problem("credential_pool_exhausted", context, status)
+    fact = loop_llm_call.classify_llm_exception(error)
+    assert (fact.kind, fact.retry_same_request, fact.status_code) == (kind, retry, status)
+    assert (fact.provider_code, fact.reset_at) == (error.code, context.get("resetsAt", ""))
+
+
+@pytest.mark.parametrize("context,kind,same_model_again", [
+    pytest.param({"poolCause": "quota", "resetsAt": RESET}, "provider_error", False, id="quota-dated"),
+    pytest.param({"poolCause": "quota", "resetsAt": None}, "provider_error", False, id="quota-undated"),
+    pytest.param({"poolCause": "mixed", "resetsAt": RESET}, "provider_error", False, id="mixed-dated"),
+    pytest.param({"poolCause": "mixed", "resetsAt": None}, "provider_error", False, id="mixed-undated"),
+    pytest.param({"poolCause": "unavailable", "resetsAt": None, "quotaResetsAt": RESET},
+                 "transport_unavailable", True, id="unanswered-sign-in"),
+    pytest.param({}, "transport_unavailable", True, id="older-engine"),
+])
+def test_a_pool_refusal_reads_as_a_request_never_sent(setup, monkeypatch, context, kind, same_model_again):
+    """From the engine's not_started receipt to the cause a person reads and a reviewer's second try, for every pool cause."""
+    from ouroboros.review_custody import retryable_review_exception
+    seen, classify = [], loop_llm_call.classify_llm_exception
+    monkeypatch.setattr(loop_llm_call, "classify_llm_exception", lambda error, *args: seen.append(error) or classify(error, *args))
+    root, gateway, client = setup
+    monkeypatch.setattr(loop_llm_call, "_sleep_within_deadline", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(transport, "_note_limit_failure", lambda _problem: None)
+    gateway.results = [result(outcome="failed", route={}, problem={
+        "code": "credential_pool_exhausted", "message": "No usable account (timeout-lab)",
+        "retryable": False, "context": {"source": "codex", **context}})] * 4
+    gateway.dispatch = ["not_started"] * 4
+    (root / "logs").mkdir(parents=True, exist_ok=True)
+    usage = {}
+
+    call_llm_with_retry(client, [{"role": "user", "content": "hi"}], MODEL, [], "high", 3,
+                        root / "logs", "task-one", 1, queue.Queue(), usage, model_role="main")
+
+    assert terminal_display_cause(usage, 1) == "request_not_sent"
+    assert usage["_last_llm_failure"]["failure_code"] == kind
+    assert bool(usage["_last_llm_retry_same_request"]) is same_model_again
+    assert retryable_review_exception(seen[0], None) is same_model_again
+    assert len(gateway.accepted_operations) == 1
+
+
+# -- The Fallback row names why the engine left a model without an account ---------------------------------------------
+
+FABLE, SPARE = "claudexor::claude=claude-fable-5", "claudexor::claude=claude-fable-5-2"
+POOL, WINDOW = "credential_pool_exhausted", "subscription_window_exhausted"
+ENGINE_SAID = ("No managed account", "night-login", "work-login", "kept-login")  # its sentence and the accounts it names
+
+
+def _at_local(month, day, hour, minute):
+    """An instant as the engine sends it, for one reading of this computer's clock in any time zone."""
+    return datetime(2027, month, day, hour, minute).astimezone().astimezone(timezone.utc).isoformat()
+
+
+TODAY, OTHER_DAY, PAST = _at_local(1, 1, 14, 0), _at_local(1, 6, 4, 39), _at_local(1, 1, 8, 59)
+
+
+def _no_account(code=POOL, **context):
+    """The engine's refusal before dispatch, with every account it names (Claudexor #942)."""
+    asked, kept = ([{"credentialProfileId": name}] for name in ENGINE_SAID[2:])
+    return result(outcome="failed", route={}, problem={
+        "code": code, "message": f"{ENGINE_SAID[0]} can serve this request; sign-in required: {ENGINE_SAID[1]}",
+        "retryable": False, "context": {"source": "claude", "signInAccounts": asked, "heldAccounts": kept, **context}})
+
+
+class _EngineRoutes(_RouteLLM):
+    """Claudexor routes go through the real client to the engine simulator; the others follow their scripts."""
+
+    def __init__(self, root, claude, replies):
+        super().__init__(root, **{"fb/one": [_priced("Answered.")]})
+        (_root, self.gateway, self.client), self.replies, self.default_model = claude, replies, lambda: FABLE
+
+    def chat(self, **kwargs):
+        if (model := kwargs["model"]) not in self.replies:
+            return super().chat(**kwargs)
+        self.sent.append((model, []))
+        at = len(self.gateway.accepted_operations)
+        self.gateway.results[at:], self.gateway.dispatch[at:] = [self.replies[model]] * 2, ["not_started"] * 2
+        return self.client.chat(**kwargs)
+
+
+@pytest.fixture
+def fallback_rows(data_root, tmp_path, monkeypatch, claude):
+    """One turn from the engine's replies to its finished Fallback rows; the computer's clock reads 9:00 on January 1."""
+    monkeypatch.setattr(deadline_utils, "utc_now", lambda: datetime(2027, 1, 1, 9, 0).astimezone())
+    monkeypatch.setattr(loop_llm_call, "_sleep_within_deadline", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(transport, "_note_limit_failure", lambda _problem: None)
+    monkeypatch.setattr("ouroboros.loop_model_call.walk_route_hold", lambda binding, recovery: (
+        ("retry_after", "it asked to wait") if binding[0] == "fb/held" else walk_route_hold(binding, recovery)))
+
+    def rows(spares, **replies):
+        monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", ",".join(spares))
+        llm, notes = _EngineRoutes(data_root, claude, {FABLE: replies["fable"], SPARE: replies.get("spare")}), []
+        _text, usage, _trace, _registry = _main_turn(tmp_path, llm, direct=True, notes=notes)
+        return [note for note in notes if note.startswith("⚡ Fallback: ")], usage
+
+    return rows
+
+
+@pytest.mark.parametrize("code,context,opens,words", [
+    pytest.param(WINDOW, {"poolCause": "quota", "resetsAt": TODAY}, TODAY, "usage limits on {} until at least 14:00", id="window-today"),
+    pytest.param(WINDOW, {"resetsAt": OTHER_DAY}, OTHER_DAY, "usage limits on {} until at least Jan 6, 04:39", id="window-other-day"),
+    pytest.param(WINDOW, {}, "", "usage limits on {}", id="window-undated"),
+    pytest.param(POOL, {"poolCause": "quota", "resetsAt": OTHER_DAY}, OTHER_DAY, "usage limits on {} until at least Jan 6, 04:39", id="quota"),
+    pytest.param(POOL, {"poolCause": "mixed", "resetsAt": TODAY}, TODAY, "usage limits on {} until at least 14:00", id="mixed"),
+    pytest.param(POOL, {"poolCause": "mixed", "resetsAt": None}, "", "usage limits on {}", id="mixed-undated"),
+    pytest.param(POOL, {"poolCause": "mixed", "resetsAt": PAST}, PAST, "usage limits on {}", id="already-past"),
+    pytest.param(POOL, {"poolCause": "quota", "resetsAt": "when night-login opens"}, "", "usage limits on {}", id="unreadable-date"),
+    pytest.param(POOL, {"poolCause": "unavailable", "quotaResetsAt": TODAY}, TODAY, "usage limits on {} until at least 14:00", id="unanswered"),
+    pytest.param(POOL, {"poolCause": "unavailable", "quotaResetsAt": None}, "", "usage limits on {}", id="unanswered-undated"),
+    pytest.param(POOL, {"poolCause": "unavailable", "resetsAt": None}, None, "no account was available for {}", id="no-limit-proved"),
+    pytest.param(POOL, {"poolCause": "unavailable", "resetsAt": TODAY}, None, "no account was available for {}", id="a-date-proves-none"),
+    pytest.param(POOL, {}, None, "no account was available for {}", id="older-engine"),
+])
+def test_the_fallback_row_says_why_the_model_had_no_account(fallback_rows, tmp_path, code, context, opens, words):
+    """From the engine's own reply to the finished row. The refusal's record and its event carry the same typed fact;
+    the accounts the engine names and its own sentence stay out of the row, and the event keeps them for diagnosis."""
+    rows, usage = fallback_rows(["fb/one"], fable=_no_account(code, **context))
+    assert rows[0] == f"⚡ Fallback: trying fb/one after {words.format('claude-fable-5')}."
+    written = (tmp_path / "events.jsonl").read_text(encoding="utf-8")
+    event = next(row for line in written.splitlines() if (row := json.loads(line))["type"] == "llm_api_error")
+    assert event["no_account"] == usage["llm_call_refs"][0]["no_account"] == {
+        "limit_confirmed": opens is not None, "opens_at": opens or ""}
+    assert event["model"] == FABLE and not [said for said in ENGINE_SAID if said in str(rows)]
+    assert all(any(said in event[field] for said in ENGINE_SAID) for field in ("error", "provider_message"))
+
+
+@pytest.mark.parametrize("code,context,named,alone", [
+    (WINDOW, {"resetsAt": TODAY}, "usage limits on claude-fable-5-2 until at least 14:00", "usage limits until at least 14:00"),
+    (POOL, {"poolCause": "mixed", "resetsAt": OTHER_DAY}, "usage limits on claude-fable-5-2 until at least Jan 6, 04:39",
+     "usage limits until at least Jan 6, 04:39"),
+    (POOL, {"quotaResetsAt": None}, "usage limits on claude-fable-5-2", "usage limits"),
+    (POOL, {}, "no account was available for claude-fable-5-2", "no account was available"),
+], ids=["today", "other_day", "undated", "not_proved"])
+def test_a_refused_spare_reads_the_same_in_the_next_row_and_in_the_last(fallback_rows, code, context, named, alone):
+    replies = {"fable": _no_account(WINDOW, resetsAt=TODAY), "spare": _no_account(code, **context)}
+    trying = f"⚡ Fallback: trying {SPARE} (account: Auto) after usage limits on claude-fable-5 until at least 14:00."
+    rows, _usage = fallback_rows([SPARE, "fb/one"], **replies)
+    assert rows == [trying, f"⚡ Fallback: trying fb/one after {named}.", "⚡ Fallback: fb/one is now the active route; it answered."]
+    rows, _usage = fallback_rows([SPARE], **replies)
+    assert rows == [trying, f"⚡ Fallback: the last attempt, on {SPARE}, ended without a usable reply after {alone}."]
+
+
+def test_the_reason_outlives_a_spare_on_hold(fallback_rows):
+    """The held spare takes no request: the next row shown, or the hold's own where none follows, says why the model
+    stopped. A spare whose own row never appears: ``test_the_reason_of_a_stopped_claude_code_request_waits_past_…``."""
+    limit, why = _no_account(WINDOW, resetsAt=TODAY), "after usage limits on claude-fable-5 until at least 14:00."
+    held = "⚡ Fallback: the request to fb/held was not sent: it asked to wait."
+    assert fallback_rows(["fb/held", "fb/one"], fable=limit)[0] == [
+        held, f"⚡ Fallback: trying fb/one {why}", "⚡ Fallback: fb/one is now the active route; it answered."]
+    assert fallback_rows(["fb/held"], fable=limit)[0] == [f"{held} That came {why}"]
+
+
+def test_a_missing_account_is_told_only_of_the_attempt_it_stopped():
+    """A call that sent nothing leaves the row it found, and a route that names no model keeps its whole label."""
+    def told(row_model, model, fresh=True):
+        usage = {"_last_llm_error_kind": "provider_error", "_last_llm_failure": {
+            "model": row_model, "failure_code": "provider_error", "no_account": {"limit_confirmed": False, "opens_at": ""}}}
+        return [words for words in (loop_transport.fallback_reason_text(usage, model, fresh=fresh),
+                                    loop_transport.fallback_last_attempt_words(usage, model, fresh=fresh),
+                                    untold_reason(usage, model, False, fresh)) if "no account was available" in words]
+
+    assert told(FABLE, FABLE) == [" after no account was available for claude-fable-5.",
+                                  ", ended without a usable reply after no account was available.",
+                                  " after no account was available for claude-fable-5."]
+    assert told(FABLE, FABLE, fresh=False) == told(FABLE, SPARE) == []
+    assert told("claudexor::claude", "claudexor::claude")[0] == " after no account was available for claudexor::claude."
+
+
+def _kimi_window():
+    error = RuntimeError("You've reached your 5-hour usage limit")
+    error.status_code, error.kimi_code_refusal = 429, (WINDOW, "Kimi Code", "You've reached your 5-hour usage limit")
+    return error
+
+
+@pytest.mark.parametrize("refusal,words", [
+    (lambda: httpx.ConnectError("connection refused"), "a request that never reached the provider on primary/model."),
+    (_kimi_window, 'a spent subscription window on primary/model. Kimi Code said: "You\'ve reached your 5-hour usage limit"'),
+    (lambda: transport.ClaudexorModelError({"code": "provider_failed", "message": "Slow down", "context": {
+        "failure": {"cause": "quota", "scope": "account", "generation": "not_started"}}}), "a spent subscription window on primary/model."),
+], ids=["connection_lost", "kimi", "another_engine_code"])
+def test_other_failures_keep_their_words(data_root, tmp_path, monkeypatch, refusal, words):
+    monkeypatch.setattr(loop_llm_call, "_sleep_within_deadline", lambda *_args, **_kwargs: True)
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "fb/one")
+    llm, notes = _RouteLLM(data_root, **{"primary/model": [refusal] * 3}), []
+    _main_turn(tmp_path, llm, direct=True, notes=notes)
+    assert next(note for note in notes if note.startswith("⚡ Fallback: ")) == f"⚡ Fallback: trying fb/one after {words}"
+    assert "no_account" not in (tmp_path / "events.jsonl").read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("presence", [False, True])

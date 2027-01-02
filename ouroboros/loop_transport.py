@@ -48,7 +48,7 @@ from ouroboros.llm_claudexor import (
     CODEX_CONTENT_POLICY_DENIED, CODEX_CONTENT_POLICY_WORDS, DIAGNOSTIC_VENDOR_TYPES, codex_content_policy_denial, daemon_not_delivered,
 )
 from ouroboros.llm_stream import STREAM_403_WORDS, ProviderStreamError
-from ouroboros.primary_route_observation import recorded_stream_403
+from ouroboros.primary_route_observation import no_account_words, recorded_stream_403
 from ouroboros import claudexor_model_source, loop_routes, model_wait, unsent_fallback_wait  # its round's route rules: ``refusal_intro``
 from ouroboros.llm_probe import upstream_transport_reachable  # noqa: F401 -- ``unsent_fallback_wait.observe_upstream`` reads it here
 from ouroboros.model_concurrency import capacity_refusal
@@ -1352,6 +1352,8 @@ def fallback_reason_text(accumulated_usage: Dict[str, Any], model: str, use_loca
         return f" after the request{route} did not start generation. {failure['presend_guidance']}"
     if reported_failure_cause(failure):
         return f"{route}." + provider_failure_hint(accumulated_usage, failure=failure)
+    if no_account := no_account_words(failure, local_lane_label(model, use_local) if named else ""):
+        return no_account  # complete: a quote could name accounts
     unanswered = claudexor_model_source.unanswered_words(failure)  # the reason Claude Code gave stands in place of the class
     after = {"auth_error": "; sign-in is still needed there",
              "provider_outcome_unknown": "; the earlier attempt’s outcome and any unreported cost stay unknown"}.get(

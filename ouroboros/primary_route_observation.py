@@ -267,6 +267,54 @@ def fallback_adoption_text(tool_ctx, model: str, use_local: bool, role: str, wai
             else f"⚡ Fallback: {adopted}, with no usable answer{fallback_reason_text(usage, model, named=False, fresh=fresh)}")
 
 
+#: The engine's refusals that leave a model without an account.
+_NO_ACCOUNT_CODES = ("credential_pool_exhausted", "subscription_window_exhausted")
+
+
+def error_display_fields(error: Any) -> dict:
+    """The typed fields a failed call's row and event keep for the owner's words alone.
+
+    ``no_account`` (Claudexor #942): whether the engine proved a usage limit and when it may open ("" unknown). A pool
+    refusal by itself, also one with a date, proves none. Class, repeats, waits and ``reset_at`` never read this field."""
+    from ouroboros.deadline_utils import parse_deadline_ts
+    from ouroboros.llm_claudexor import ClaudexorModelError
+
+    unanswered = getattr(error, "unanswered_display_kind", "")
+    fields: dict = {"unanswered_display_kind": unanswered} if unanswered else {}
+    if not isinstance(error, ClaudexorModelError) or error.code not in _NO_ACCOUNT_CODES:
+        return fields
+    context = error.problem.get("context") or {}
+    limited = error.code == "subscription_window_exhausted" or context.get("poolCause") in ("quota", "mixed")
+    opens = parse_deadline_ts(context.get("resetsAt" if limited else "quotaResetsAt"))
+    fields["no_account"] = {"limit_confirmed": limited or "quotaResetsAt" in context, "opens_at": opens.isoformat() if opens else ""}
+    return fields
+
+
+def no_account_words(failure: dict, route: str) -> str:
+    """`` after …``: why the model of a failure row had no account; "" for another failure. ``route`` is the label of a
+    route the notice has not named yet, told by its model alone. The time is this computer's, another day's with its date."""
+    from ouroboros.deadline_utils import parse_deadline_ts, utc_now
+    from ouroboros.provider_models import parse_claudexor_model
+
+    if not isinstance(fact := failure.get("no_account"), dict):
+        return ""
+    try:
+        name = parse_claudexor_model(route)[1]
+    except ValueError:
+        name = route
+    if not fact.get("limit_confirmed"):
+        return f" after no account was available{f' for {name}' if name else ''}."
+    until, now, opens = "", utc_now().astimezone(), parse_deadline_ts(fact.get("opens_at"))
+    if opens and opens > now:
+        try:
+            opens = opens.astimezone()
+            day = "" if opens.date() == now.date() else f"{opens.ctime()[4:7]} {opens.day}, "  # ctime ignores the locale
+            until = f" until at least {day}{opens:%H:%M}"
+        except (OverflowError, OSError, ValueError):
+            pass  # no such moment on this computer's clock
+    return f" after usage limits{f' on {name}' if name else ''}{until}."
+
+
 def untold_reason(usage: dict, model: str, use_local: bool, fresh: bool) -> str:
     """The specific reason in ``model``'s own failure, in the words of the walk's next row. That row is never shown when its
     route is refused before the send (``fallback_attempt_announcer``), so a later one tells it. ``trying …`` past a request
@@ -275,7 +323,8 @@ def untold_reason(usage: dict, model: str, use_local: bool, fresh: bool) -> str:
     from ouroboros.claudexor_model_source import unanswered_words
     from ouroboros.loop_transport import fallback_reason_text, own_failure
 
-    return fallback_reason_text(usage, model, use_local, fresh=fresh) if unanswered_words(own_failure(usage, model, fresh)) else ""
+    own = own_failure(usage, model, fresh)
+    return fallback_reason_text(usage, model, use_local, fresh=fresh) if unanswered_words(own) or own.get("no_account") else ""
 
 
 class FallbackNotices:
@@ -306,10 +355,10 @@ class FallbackNotices:
         """The next attempt's explanation and the part to carry if it never gets announced."""
         from ouroboros.loop_transport import fallback_reason_text
 
-        if skip:
+        specific = self.opening if entry else untold_reason(self.usage, model, use_local, fresh)
+        if skip and not specific:
             lead = f"{untold} The" if untold else " after the"
             return f"{lead} request to {skip['route']} {skip.get('ended') or 'was not sent.'}", untold
-        specific = self.opening if entry else untold_reason(self.usage, model, use_local, fresh)
         words = specific or fallback_reason_text(self.usage, model, use_local, entry=entry, fresh=fresh)
         return words + (f" That came{untold}" if untold else ""), untold or specific
 
@@ -324,7 +373,7 @@ class FallbackNotices:
                 self.emit_progress(unasked)
             return
         route = local_lane_label(model, use_local)
-        if skip:
+        if skip and not untold_reason(self.usage, model, use_local, fresh):
             why = " because it did not fit that context window" if skip.get("size") else ""
             ended = skip.get("ended") or f"was not sent{why}."
             text = f"⚡ Fallback: the request to {route} {ended}"

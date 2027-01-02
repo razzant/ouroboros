@@ -46,7 +46,7 @@ from ouroboros.model_wait import (
 )
 from ouroboros.llm_stream import LATER_OUTPUT_LIMIT_USAGE_KEY, STREAM_403_WORDS, ProviderStreamError
 from ouroboros.held_note_relay import LinkedRowsWithheld, queue_wait_admission, revalidate_acting
-from ouroboros.primary_route_observation import error_refusal_telemetry, note_content_refusal, note_error_content_refusal
+from ouroboros.primary_route_observation import error_display_fields, error_refusal_telemetry, note_content_refusal, note_error_content_refusal
 from ouroboros.openai_chat_dispatch import CUSTOM_RECEIPTS_USAGE_KEY, pop_custom_validation_receipts
 from ouroboros.llm_attempt import PROVIDER_POLICY_REFUSAL, ROUTING_REFUSED, ROUTING_WITHHELD, _PhysicalSendNotStarted, _is_provider_policy_refusal, is_size_refusal, single_physical_send, track_physical_attempts
 from ouroboros.observability import mark_last_answer, new_call_id, new_execution_id, persist_call
@@ -608,7 +608,7 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
     retry_after = extract_retry_after_sec(exc)
     if wcode == SUBSCRIPTION_WINDOW_EXHAUSTED:
         return LlmErrorClassification(wcode, False, status_code, retry_after_sec=retry_after, reset_at=reset_at)
-    if wcode == "credential_pool_exhausted" and reset_at:
+    if wcode == "credential_pool_exhausted" and (reset_at or reason):
         return LlmErrorClassification("provider_error", False, status_code, wcode, reset_at=reset_at)
     # The final status sets the family: only a client refusal, or an answer with no status, is read for size.
     size_family = not status_code or status_code in SIZE_REFUSAL_STATUSES
@@ -622,8 +622,8 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
                 and isinstance(exc, ClaudexorModelError) and (exc.problem.get("context") or {}).get("stage") in {"event", "terminal"}
                 and getattr(physical_attempt_capture_from_exception(exc), "state", None) == "settled"))):
         return LlmErrorClassification("provider_transient", True, status_code, vendor_code, retry_after_sec=retry_after)
-    # The printout can repeat the rejected input even when the validator stated no sentence of its own.
-    printed = "" if answer.validator_echo else safe
+    # The printout can repeat the rejected input even when the validator stated no sentence of its own; a pool refusal's names accounts.
+    printed = "" if answer.validator_echo or wcode == "credential_pool_exhausted" else safe
     said = "\n".join(text for _, text, history in answer.said if not history)
     low = (said or printed).lower()
     # A connection that broke or never opened brought no words of the provider's; and the numbers any failure with an
@@ -739,10 +739,10 @@ def _record_llm_call_error(
     policy_words = STREAM_403_WORDS.get(classification.kind)  # a policy refusal's diagnostic may quote the input
     # Shared first-round no-send observation; inline Presence consumes it under its own separate retry policy.
     ctx.accumulated_usage["_presence_pre_dispatch_only"] = bool(ctx.accumulated_usage.get("_presence_pre_dispatch_only", True) and presence_refusal_unstarted(error, ctx.round_idx))
+    display_fields = error_display_fields(error)
     provider_message = private_batch or policy_words or _exception_provider_message(error, safe_error)
     # Display metadata must not enter the classifier's text heuristics.
     private_frame = isinstance(error, ProviderStreamError) and error.numeric_stream_403
-    display_fields = {"unanswered_display_kind": unanswered} if (unanswered := getattr(error, "unanswered_display_kind", "")) else {}
     if held:
         display_fields["attempt_not_released"] = True
         if isinstance(original := getattr(error, "original_refusal", None), ClaudexorModelError):
