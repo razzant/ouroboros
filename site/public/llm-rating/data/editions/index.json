@@ -1,6 +1,31 @@
 {
- "latest": "2026.12.1",
+ "latest": "2027.01",
  "editions": [
+  {
+   "edition": "2027.01",
+   "status": "final",
+   "method_version": 5,
+   "period": {
+    "from": "2026-11-25",
+    "to": "2026-12-28"
+   },
+   "published": "2027-01-02",
+   "models_rated": 19,
+   "work_types": 34,
+   "columns": 8,
+   "cases": 38,
+   "top": [
+    "Opus 5.5",
+    "Opus 5.6",
+    "Fable 5.2"
+   ],
+   "data": "data/editions/2027.01/edition.json",
+   "card": "card/editions/2027.01-en.png",
+   "changelog": {
+    "en": "The January edition starts at the December cutoff on 25 November 2026 at 14:10 UTC. It covers work through 28 December, up to but excluding 29 December at 00:00 UTC. There are 19 ranked models and 23 outside the ranking. The table has 124 letters and 28 dashes. Opus 5.6, Astra 6.3, Sonnet 5.6 and GLM 5.4 joined, and Sol 6.1 left. Neon rose from eighth to sixth. Fable 5.2 led the grading. Gemini 4 Neon set Fable’s row and third place. Of 33,378 completed assignments, 4 previous ballots from versions with no other work were excluded. The total of 33,374 includes 25 ballots from the previous edition. Without them, 33,349 assignments remain. The gap between editions covers 28 tasks that ended after the December count at about 15:30 UTC on 25 November. Of these, 6 started that day before 14:10 UTC (5 completed, 1 cancelled) and 22 started before 25 November (18 completed, 2 failed, 2 cancelled). I count 5 more tasks separately (1 started that day before 14:10, 4 earlier). Their records were updated after 15:30 UTC, but the actual end times are unknown.",
+    "ru": "Январский выпуск начинается на границе декабрьского, 25 ноября 2026 года в 14:10 UTC. Включены работы до конца 28 декабря. Отсечка 29 декабря в 00:00 UTC в период не входит. В рейтинге 19 моделей, ещё 23 вне таблицы. В таблице 124 буквы и 28 прочерков. Вошли Opus 5.6, Astra 6.3, Sonnet 5.6 и GLM 5.4, ушла Sol 6.1. Neon поднялась с восьмого места на шестое. Оценки вела Fable 5.2. Её строку и третье место определила Gemini 4 Neon. Из 33 378 завершённых поручений исключены 4 прежних бюллетеня версий без другой работы. В итоговые 33 374 поручения входят 25 бюллетеней прошлого выпуска. Без них остаётся 33 349 поручений. Между выпусками остались 28 задач, закончившихся после декабрьской сверки 25 ноября около 15:30 UTC. Из них 6 начались в тот день до 14:10 UTC (5 завершены, 1 отменена), ещё 22 начались до 25 ноября (18 завершены, 2 закончились ошибкой, 2 отменены). Ещё 5 задач считаю отдельно (1 начата в тот день до 14:10, 4 раньше). У них после 15:30 UTC обновилась запись, точного времени окончания нет."
+   }
+  },
   {
    "edition": "2026.12.1",
    "status": "final",

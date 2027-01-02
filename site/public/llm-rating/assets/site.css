@@ -460,6 +460,7 @@ tr.isnew th { color: var(--fg); }
 .pair .mine .lbl { color: var(--fg-meta); width: 100%; }
 .pair .mine .pm { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }
 .pair .mine .t { width: 20px; height: 20px; font-size: 11.5px; border-radius: 6px; }
+.pair .mine .pm small { font-size: inherit; font-weight: 500; color: var(--fg-meta); }   /* why this author has no letter */
 .verdict { margin: 8px 0 0; padding: 5px 10px; border-radius: 8px; font-size: 12.5px; font-weight: 600; background: var(--hover); color: var(--fg-meta); width: fit-content; max-width: 100%; }
 .verdict.vd-agree { background: var(--tone-green); color: var(--tone-green-ink); }
 .verdict.vd-disagree { background: var(--tone-amber); color: var(--tone-amber-ink); }
@@ -616,6 +617,7 @@ details.roster, .rtwrap, .cmpwrap { max-width: 100%; min-width: 0; }
   /* the letter keeps a 24 px target; a transparent edge above and below leaves air between the rows */
   .mx.v5[data-group="rating"] .c .t { height: 24px; font-size: 13px; border: solid transparent; border-width: 1px 0; background-clip: padding-box; }
   .mx.v5[data-group="rating"] .mbtn { height: 24px; font-size: 13px; }
+  .mx.v5.dense[data-group="rating"] { --rowh: 24px; }   /* eighteen rows and more: no lower, a letter keeps its target */
   .page.v5 { padding-top: 14px; gap: 12px; }
   .page.v5 h1 { font-size: clamp(28px, 3.1vw, 42px); }
   .page.v5 .lead { margin-top: 6px; }
