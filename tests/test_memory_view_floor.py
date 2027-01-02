@@ -1606,3 +1606,65 @@ def test_a_telling_of_one_sentence_stands_beside_the_talk_or_in_my_story_and_nev
         assert drawn.count(said) <= 1 and tokens(snapshot, level) <= bound, bound
         beside += story[5]["id"] in beside_talk(snapshot, level)
     assert beside
+
+
+def _note_by_written_snapshot():
+    """Four notes in written order: old and newest without a lead, the two between with one, so the stage walk
+    (leads first, then the rest) is not the written order."""
+    notes = [
+        {"id": "note-old", "date": "2026-09-01", "ts": "2026-09-01T09:00:00+00:00", "role": "root",
+         "text": "Old opening. " + "Authored detail. " * 240},
+        {"id": "note-mid", "date": "2026-09-02", "ts": "2026-09-02T09:00:00+00:00", "role": "root",
+         "text": "Middle opening. " + "Authored detail. " * 240, "lead_rule": 1},
+        {"id": "note-new", "date": "2026-09-03", "ts": "2026-09-03T09:00:00+00:00", "role": "root",
+         "text": "New opening. " + "Authored detail. " * 240, "lead_rule": 1},
+        {"id": "note-newest", "date": "2026-09-04", "ts": "2026-09-04T09:00:00+00:00", "role": "root",
+         "text": "Newest opening. " + "Authored detail. " * 240},
+    ]
+    room = syn.room("1")
+    room["notes"] = notes
+    return syn.snapshot(room_facts=room)
+
+
+def _note_added(table):
+    """The walk's ``added`` for the notes, in priced (stage) order, each saving its whole less its label."""
+    return [(("F8", ident), whole - short) for step, ident, whole, short in table.priced if step == "F8"]
+
+
+def test_notes_come_back_from_the_fresh_end_by_when_written_not_by_stage():
+    from ouroboros import memory_forms as forms
+
+    snapshot = _note_by_written_snapshot()
+    table = mf._elements(snapshot)
+    added = _note_added(table)
+    # The stage walk takes leads (story_ordinary) before notes without a lead (story_openings).
+    assert [pair[1] for pair, _saving in added] == ["note-mid", "note-new", "note-old", "note-newest"]
+    taken = forms.Selection(table, [pair for pair, _saving in added])
+    queues = forms._sides(snapshot, table, taken, added, mf.view_tokens)
+    assert len(queues) == 1
+    # A queue's next piece is its last, so written order (oldest first) puts the freshest note first to return.
+    assert [piece[0][0][1] for piece in queues[0]] == ["note-old", "note-mid", "note-new", "note-newest"]
+    assert queues[0][-1][0][0] == ("F8", "note-newest")
+
+
+def test_a_note_in_the_list_is_priced_whole_not_over_its_label():
+    from ouroboros import memory_forms as forms
+
+    snapshot = _note_by_written_snapshot()
+    table = mf._elements(snapshot)
+    priced = {(step, ident): (whole, short) for step, ident, whole, short in table.priced}
+    added = _note_added(table)
+    # Labels stand: a note returns from its label, so its saving (whole less label) is its cost.
+    taken = forms.Selection(table, [pair for pair, _saving in added])
+    queue = forms._sides(snapshot, table, taken, added, mf.view_tokens)[0]
+    assert [piece[1] for piece in queue] == [priced[piece[0][0]][0] - priced[piece[0][0]][1] for piece in queue]
+    # The list stands (F8a taken): a note in it returns whole, its label having never stood in the view,
+    # so pricing it over its label understates its cost by the label's price.
+    listed = ("F8a", table.ids["F8a"][0])
+    taken = forms.Selection(table, [pair for pair, _saving in added] + [listed])
+    queue = forms._sides(snapshot, table, taken, [*added, (listed, 7)], mf.view_tokens)[0]
+    notes = [piece for piece in queue if len(piece[0]) == 1 and piece[0][0][0] == "F8"]
+    assert [piece[0][0][1] for piece in notes] == ["note-old", "note-mid", "note-new", "note-newest"]
+    assert all(piece[1] == priced[piece[0][0]][0] for piece in notes)
+    assert all(piece[1] > priced[piece[0][0]][0] - priced[piece[0][0]][1] for piece in notes)
+    assert listed in queue[-1][0] and queue[-1][1] == 7  # the list itself still returns with its own saving

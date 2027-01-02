@@ -450,7 +450,7 @@ def _sides(snapshot, table, taken, added, price, needed=(), laid=(), tellings=Fa
     finished work's replies are two, the last one and those before it. ``tellings``: they take their turn, not my accounts
     alone, and ``beside`` the talk (``BESIDE``), so that the story reads the same in every room; ``laid``: those the view had
     there."""
-    form, line, text = _catalogued(snapshot), {}, {}
+    form, line, text, note_whole = _catalogued(snapshot), {}, {}, {}
     unread = _unread_return_prices(snapshot, price) if ("F6a", "unread") in taken else {}
     for step, ident, whole, short in table.priced:  # what a conversation's shortest line, listed last, adds to its count
         if step == "F6g":
@@ -459,6 +459,9 @@ def _sides(snapshot, table, taken, added, price, needed=(), laid=(), tellings=Fa
             line[ident] = line.get(ident, whole) - short + unread.get(ident, 0)
         elif step in ("F5l", "F5"):
             text.setdefault(ident, whole)
+        elif step == "F8":
+            note_whole[ident] = whole
+    listed = bool(taken.by_step.get("F8a"))  # the list stands: a note in it has no label in view
     talk, results, labels, notes, theirs, records, others, earlier = {}, [], [], [], {}, {}, [], []
     for pair, saving in added:
         step, ident = pair
@@ -477,7 +480,9 @@ def _sides(snapshot, table, taken, added, price, needed=(), laid=(), tellings=Fa
         elif step == "F8a" or step == "F8" and not saving:  # labels that weigh more than their notes go back with the list
             labels.append((pair, saving))
         elif step == "F8":
-            notes.append(([pair], saving, True))
+            # Price a note by the form in view: its label when labels stand, nothing when the list stands,
+            # so coming back whole costs its whole text, not whole less label.
+            notes.append(([pair], note_whole.get(ident, saving) if listed else saving, True))
         elif step == "F7":
             theirs.setdefault(ident.removeprefix("bare:"), []).append((pair, saving))
         elif (step == "F5l" or step == "F5" and ident not in table.positions.get("F5l", ())) and (  # one sentence: only an address
@@ -488,6 +493,12 @@ def _sides(snapshot, table, taken, added, price, needed=(), laid=(), tellings=Fa
             others.append(([pair], line[ident], False))
         elif step == "F6g" and ident.startswith("last:"):
             earlier.append(([pair], saving, True))
+    # The stage walk puts notes with a lead before notes without one, whatever their age; a queue's next piece is
+    # its last, so order notes oldest first by when written and the freshest return first.
+    room_order = {note.get("id"): n for n, note in enumerate((snapshot.room or {}).get("notes", ()) or ())}
+    written = {ident: (record or {}).get("ts") or (record or {}).get("date") or ""
+               for ident, record in form["records"].items()}
+    notes.sort(key=lambda piece: (written.get(piece[0][0][1], ""), room_order.get(piece[0][0][1], 0)))
     talk = [(pairs, sum(price(r["line"]) for r in rows), told)
             for rows, pairs, told, _first in sorted(talk.values(), key=lambda piece: (piece[3], piece[0][-1]["pos"]))]
     results = notes + [piece for _pos, piece in sorted(results, key=lambda entry: entry[0])] + (
