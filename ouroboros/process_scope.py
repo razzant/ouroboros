@@ -906,12 +906,18 @@ def observe_owned_processes(targets: Iterable[Mapping[str, Any]], *,
         def mine(pid: Any, key: Any = item["key"]) -> bool:
             return key in (origins.get(int(pid)) or every)
 
+        def owed(entry: Mapping[str, Any], key: Any = item["key"]) -> bool:
+            """An unverified identity is owed by the launch it was recorded for, never by another launch of the
+            same census (issue #5823). With no target recorded it cannot be attributed, so it stays owed to all."""
+            target = entry.get("target")
+            return target == key if target is not None else key in every
+
         # A zombie runs nothing: its parent (a worker still holding the Popen) has not reaped it yet. The stop already
         # counts it ended (``owned_shutdown._exit_proven``); a reader calling it live would keep an ended launch open.
         live = any(mine(pid) for pid, row in view["members"].items()
                    if pid not in held and row.state != IDENTITY_ZOMBIE)
         unsure = any(mine(pid) for pid in held if pid in view["members"]) or any(
-            mine(entry["pid"]) for entry in view["captured_unverified"]) or item["pid"] in unmeasured
+            owed(entry) for entry in view["captured_unverified"]) or item["pid"] in unmeasured
         if item["leads"] and not (live or unsure or item["pid"] in view["groups_reused"]) and (
                 item["birth"] or item["unmeasured"]):
             unsure = process_custody.process_group_has_live_members(item["pid"])
