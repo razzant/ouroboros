@@ -182,12 +182,15 @@ async def _fetch_openai_compatible_model_catalog(
         **({"follow_redirects": False} if (target or {}).get("follow_redirects") is False else {}),
     )
     response.raise_for_status()
-    raw_models = model_catalog_rows(response.json())
+    payload = response.json()
+    raw_models = model_catalog_rows(payload)
 
     if record_image_input:
         from ouroboros.vision_routing import record_catalog_image_input
 
-        await asyncio.to_thread(record_catalog_image_input, provider_id, api_root, raw_models,
+        # The picker needs an id; image evidence keeps the name fallback the server-window read stores it under.
+        evidence_rows = model_catalog_rows(payload, server_metadata=True)
+        await asyncio.to_thread(record_catalog_image_input, provider_id, api_root, evidence_rows,
                                 source=f"the {provider_label} /models catalog", api_key=api_key if "Authorization" in headers else "")
 
     models: list[dict[str, str]] = []

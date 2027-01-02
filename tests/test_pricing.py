@@ -1027,6 +1027,10 @@ def test_cloudru_catalog_uses_exact_model_and_explicit_fx(monkeypatch):
 @pytest.mark.parametrize("payload", [
     {"error": "secret-leak", "data": [{"id": "vendor/m", "pricing": {"prompt": "0.000001", "completion": "0.000002"}}]},
     {"error": {"message": "secret-leak"}, "data": {"id": "vendor/m", "endpoints": []}},
+    {"error": "secret-leak", "data": {"id": "vendor/m", "endpoints": [{
+        "tag": "vendor/std", "model_id": "vendor/m", "service_tier": None,
+        "pricing": {"prompt": "0.000002", "completion": "0.000006"}}]}},
+    {"error": "secret-leak", "data": [{"id": "vendor/m", "metadata": {"is_billable": False}}]},
     {"error": 0, "data": [{"id": "vendor/m"}]},
     {"data": None},
     {"data": [{"id": "  "}]},

@@ -153,6 +153,8 @@ def test_openrouter_catalog_failure_preserves_the_last_good_read(gateway, monkey
         assert recorded_openrouter_catalog()[0]["vendor/m"]["context_length"] == 128000
         assert recorded_openrouter_catalog()[0]["vendor/m"]["pricing"]["prompt"] == "0.000002"
         assert vision.route_image_input("openrouter::vendor/m").verdict is False
+        limits = json.loads(_store_text(gateway.root))["response_limits"]  # a malformed top_provider keeps the maximum
+        assert {record["max_output_tokens"] for record in limits.values()} == {4096}
     finally:
         _restore_provider_catalog(LLMClient, _PROVIDER_CATALOG_PRISTINE)
 
@@ -162,6 +164,18 @@ def test_direct_image_evidence_record_normalizes_padded_id_and_blank_id_name_fal
     vision.record_catalog_image_input("openai-compatible", ENDPOINT, [{"id": "  ", "name": " m ", **SEES}],
                                       source="direct test", api_key=KEY_A)
     assert vision.route_image_input("openai-compatible@custom::m").verdict is True
+
+
+def test_the_model_list_keeps_image_evidence_for_a_row_named_without_an_id(gateway, monkeypatch):
+    configure(monkeypatch, {"OUROBOROS_CONNECTIONS": _rows({"name": "custom", "api_key": KEY_A, "base_url": ENDPOINT})})
+    # The server-window read stores a name-only model's refusal; the model list reads the same key and scope next.
+    vision.record_catalog_image_input("openai-compatible", ENDPOINT, [{"id": "", "name": "m", **BLIND}],
+                                      source="server window", api_key=KEY_A)
+    assert vision.route_image_input("openai-compatible@custom::m").verdict is False
+    gateway.answers = {KEY_A: [{"id": "other", **SEES}, {"id": " ", "name": "m", **BLIND}]}
+    discover()
+    assert vision.route_image_input("openai-compatible@custom::m").verdict is False  # not erased: Auto sends no pixels
+    assert vision.route_image_input("openai-compatible@custom::other").verdict is True
 
 
 def test_openrouter_catalog_stays_public_while_its_refusals_keep_their_key(gateway, monkeypatch):

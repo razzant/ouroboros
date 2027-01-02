@@ -274,7 +274,8 @@ class _CapabilityPolicyMixin:
                 if mid and isinstance(m.get("pricing"), dict):  # the tariff a display reads without a fetch (``llm_pricing``)
                     recorded.setdefault(mid, {})["pricing"] = m["pricing"]
                 tp = m.get("top_provider")
-                limits.append((mid, tp.get("max_completion_tokens") if isinstance(tp, dict) else None))
+                if tp is None or isinstance(tp, dict):  # a malformed value keeps the maximum recorded before
+                    limits.append((mid, (tp or {}).get("max_completion_tokens")))
             record_catalog_limits(canonical_evidence_root(), limits, provider="openrouter",
                 base_url="https://openrouter.ai/api/v1", field="top_provider.max_completion_tokens", source="OpenRouter")
             cls._SUPPORTED_PARAMS_CACHE.update(parameters)
