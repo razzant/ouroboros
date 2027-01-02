@@ -6,6 +6,8 @@ installation has.
 """
 from __future__ import annotations
 
+from datetime import date
+
 from ouroboros import memory_inventory as mi
 from ouroboros.chronicle_store import ChronicleStore
 from ouroboros.dialogue_provenance import render_row_text, row_author
@@ -95,8 +97,12 @@ def test_a_correction_stands_signed_under_the_records_words_wherever_the_record_
     store = ChronicleStore(tmp_path)
     story = _story(tmp_path)
     block = _block(story, made.corrected)
-    original, line = shape.part_text(f"legacy-b00-r{made.alpha}"), correction_line(store.get(made.addition))
-    assert line.startswith(f"[correction {made.addition} by mind (root, task t1), 2026-")
+    original = shape.part_text(f"legacy-b00-r{made.alpha}")
+    addition = store.get(made.addition)
+    published = addition["ts"].split("T", 1)[0]
+    assert date.fromisoformat(published).isoformat() == published
+    line = correction_line(addition)
+    assert line == f"[correction {made.addition} by mind (root, task t1), {published}]"
     order = [block.index(f"  {original}"), block.index(f"  {line}"), block.index(f"  {shape.ADDITION}"),
              block.index("(drafted by a helper (nanny, task nan00001), accepted by me)")]
     assert order == sorted(order) and "corrected by me" not in story

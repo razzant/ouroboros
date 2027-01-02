@@ -49,7 +49,7 @@ import re
 
 import pytest
 
-from tests._persistence_source_kinds import STORE, debt_findings, file_kinds, match_rows, source_scan, store_rows
+from tests._persistence_source_kinds import STORE, Scope, debt_findings, file_kinds, match_rows, source_scan, store_rows
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 DOC = REPO / "docs" / "PERSISTENCE.md"
@@ -204,60 +204,6 @@ def _literal_path_chain(node: ast.expr) -> str | None:
     return _normalize(parts) or None
 
 
-def _module_constants(tree: ast.AST, *, exact_strings: bool = False) -> dict[str, str]:
-    """``NAME`` -> its literal string/path value, when the file binds it once.
-
-    A name the file rebinds (or binds to something non-literal) resolves to
-    nothing: an ambiguous constant must not become a claimed file name.
-    ``exact_strings`` limits source-store arguments to module string literals,
-    excluding path expressions, partially known f-strings and function locals.
-    """
-    seen: dict[str, set] = {}
-    for node in _own_nodes(
-            tree, skip_classes=isinstance(tree, (ast.FunctionDef, ast.AsyncFunctionDef))):
-        if not isinstance(node, (ast.Assign, ast.AnnAssign)):
-            continue
-        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-        value = node.value
-        literal = None
-        if exact_strings:
-            if isinstance(value, ast.Constant) and isinstance(value.value, str):
-                literal = value.value
-        elif value is not None:
-            literal = _literal_segment(value)
-            if literal is None:
-                literal = _literal_path_chain(value)
-        for target in targets:
-            if isinstance(target, ast.Name):
-                seen.setdefault(target.id, set()).add(literal)
-    return {
-        name: next(iter(values))
-        for name, values in seen.items()
-        if len(values) == 1 and next(iter(values)) is not None
-    }
-
-
-def _own_nodes(scope: ast.AST, *, skip_classes: bool = False) -> list[ast.AST]:
-    """Own nodes without nested functions; constants also exclude nested classes.
-
-    Return statements of a nested helper describe that helper, not its parent;
-    attributing them to the parent made both prefixes ambiguous and dropped.
-    """
-    out: list[ast.AST] = []
-
-    def walk(node: ast.AST) -> None:
-        for child in ast.iter_child_nodes(node):
-            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-                continue
-            if skip_classes and isinstance(child, ast.ClassDef):
-                continue
-            out.append(child)
-            walk(child)
-
-    walk(scope)
-    return out
-
-
 def _scanned_files(root: pathlib.Path) -> list[pathlib.Path]:
     # Every listed module must read and parse (``_PathResolver`` fails by name otherwise). The checkout
     # always lists the entry files, so a moved one fails the scan. Synthetic roots can omit them.
@@ -305,10 +251,10 @@ def _is_named(rel: str) -> bool:
 class _PathResolver:
     """Resolves the data-relative paths one source tree constructs.
 
-    Three resolution planes, each a fact the source states:
+    Four resolution planes, each a fact the source states:
 
-    * **constants** — a segment spelled as a module constant (own file first,
-      then the repo-wide map, which covers imported names and ``mod.NAME``);
+    * **constants** — follow the binding in this scope, including explicit
+      imports, re-exports and call-time module handles like ``_queue().NAME``;
     * **returned prefixes** — a function whose returns all resolve to one
       data-relative path lends that prefix to its callers, file-local first
       then repo-wide-if-unambiguous (fixed point, so ``skill_state_dir`` ->
@@ -323,11 +269,15 @@ class _PathResolver:
     """
 
     def __init__(self, root: pathlib.Path) -> None:
+        from ouroboros.code_shape_facts import _is_handle
+
         self.root = root
-        self.trees: dict[pathlib.Path, ast.AST] = {}
-        self.consts: dict[pathlib.Path, dict[str, str]] = {}
-        self.source_consts: dict[pathlib.Path, dict[str, str]] = {}
-        repo_wide: dict[str, set] = {}
+        self.trees: dict[pathlib.Path, ast.Module] = {}
+        self.modules: dict[str, Scope] = {}
+        self.bindings: dict[ast.AST, Scope] = {}
+        self._iteration_names: set[ast.Name] = set()
+        self.scopes: dict[pathlib.Path, list] = {}
+        self._nodes: dict[ast.AST, list] = {}
         for path in _scanned_files(root):
             try:
                 tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -335,73 +285,150 @@ class _PathResolver:
                 # Skipping it would silently drop every path only this module spells.
                 raise RuntimeError(f"persistence scan cannot read {path}: {exc}") from exc
             self.trees[path] = tree
-            self.consts[path] = _module_constants(tree)
-            self.source_consts[path] = _module_constants(tree, exact_strings=True)
-            for name, value in self.consts[path].items():
-                repo_wide.setdefault(name, set()).add(value)
-        self.repo_consts = {
-            name: next(iter(values))
-            for name, values in repo_wide.items()
-            if len(values) == 1
-        }
-        self.source_modules = {
-            ".".join(path.relative_to(root).with_suffix("").parts): values
-            for path, values in self.source_consts.items()
-        }
-        self.functions = {
-            path: [n for n in ast.walk(tree)
-                   if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
-            for path, tree in self.trees.items()
-        }
-        # Function -> the functions around it, outermost first. A class body is
-        # no scope for its methods' names; a function around the class is.
-        self.enclosing: dict[int, tuple] = {}
-        pending = [(tree, ()) for tree in self.trees.values()]
-        while pending:
-            node, around = pending.pop()
-            for child in ast.iter_child_nodes(node):
-                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    self.enclosing[id(child)] = around
-                    pending.append((child, around + (child,)))
-                else:
-                    pending.append((child, around))
+            module = ".".join(path.relative_to(root).with_suffix("").parts)
+            # Keep __init__ for the relative import base, drop it for the lookup.
+            scope = self.modules[module.removesuffix(".__init__")] = Scope(module, module)
+            self.scopes[path] = []
+            self._index_scope(tree, scope, self.scopes[path])
+        # Only a single, unshadowed definition can supply a call-time module.
+        self.handles: dict[tuple[str, str], str] = {}
+        modules = frozenset(self.modules)
+        for path, tree in self.trees.items():
+            outer = self.bindings[tree]
+            rel = path.relative_to(root).as_posix()
+            for fn in tree.body:
+                if not _is_handle(fn, rel, modules) or fn.decorator_list:
+                    continue
+                if fn.name in outer.names or "*" in outer.names or len(outer.assigned[fn.name]) != 1:
+                    continue
+                inner, returned = self.bindings[fn], fn.body[-1].value
+                if inner.settled(returned):
+                    self.handles[outer.module, fn.name] = inner.callee(returned)
         self.prefixes: dict[str, str] = {}
         self.file_prefixes: dict[pathlib.Path, dict[str, str]] = {}
         # The file whose scopes are being resolved right now: name/attribute
         # prefixes are file-local facts (see ``_base_prefix``).
         self.current: pathlib.Path | None = None
-        # Scope -> its own nodes. Keyed by identity and owned by THIS resolver,
-        # so it dies with the parsed trees it describes; the prefix fixed point
-        # would otherwise re-walk every scope once per round.
-        self._nodes: dict[int, list] = {}
-        # Constants depend only on these fixed trees, not on the prefix round.
-        self._scoped: dict[int, dict[str, str]] = {}
         self._resolve_prefixes()
 
-    def own_nodes(self, scope: ast.AST) -> list[ast.AST]:
-        cached = self._nodes.get(id(scope))
-        if cached is None:
-            cached = _own_nodes(scope)
-            self._nodes[id(scope)] = cached
-        return cached
+    def _index_scope(self, tree: ast.AST, scope: Scope, scopes: list) -> None:
+        """Index each scope once, before the prefix rounds. A class does not enclose its methods."""
+        scopes.append(tree)
+        self.bindings[tree] = scope
+        nodes = self._nodes[tree] = []
+
+        def walk(node, targets=frozenset()):
+            if isinstance(node, ast.Lambda):
+                return
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                scope.bind(node.name, None)
+                parent = scope.parent if isinstance(tree, ast.ClassDef) else scope
+                self._index_scope(node, Scope(node.name, scope.module, parent), scopes)
+                return
+            nodes.append(node)
+            if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                # Only the first iterable is evaluated outside the comprehension.
+                walk(node.generators[0].iter, targets)
+                targets = targets.union(n.id for gen in node.generators for n in ast.walk(gen.target)
+                                        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))
+                for child in ast.iter_child_nodes(node):
+                    if isinstance(child, ast.comprehension):
+                        walk(child.target, targets)
+                        if child is not node.generators[0]:
+                            walk(child.iter, targets)
+                        for condition in child.ifs:
+                            walk(condition, targets)
+                    else:
+                        walk(child, targets)
+                return
+            if isinstance(node, ast.Name) and node.id in targets:
+                self._iteration_names.add(node)
+            if isinstance(node, ast.arg):
+                scope.bind(node.arg, None)
+            elif isinstance(node, (ast.Global, ast.Nonlocal)):
+                for name in node.names:
+                    scope.bind(name, None)
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Del):
+                scope.bind(node.id, None)
+            else:
+                scope.record_binding(node)
+            for child in ast.iter_child_nodes(node):
+                walk(child, targets)
+
+        for node in ast.iter_child_nodes(tree):
+            walk(node)
 
     # -- segments and chains ------------------------------------------------
 
-    def _segment(self, node: ast.expr, consts: dict[str, str]) -> str:
+    def _receiver(self, node: ast.expr, scope: Scope) -> Scope | None:
+        """The module behind a handle call or a possibly re-exported import."""
+        if isinstance(node, ast.Call):
+            fn = node.func
+            if not isinstance(fn, ast.Name) or fn in self._iteration_names or node.args or node.keywords:
+                return None
+            owner = scope.defining(fn.id)
+            if owner and owner.parent is None:
+                return self.modules.get(self.handles.get((owner.module, fn.id)))
+            return None
+        if not scope.settled(node):
+            return None
+        target = scope.callee(node)
+        seen = set()
+        while target and target not in seen:
+            if target in self.modules:
+                return self.modules[target]
+            seen.add(target)
+            module, _, name = target.rpartition(".")
+            parent = self.modules.get(module)
+            if not parent or name in parent.assigned or name in parent.unsettled or "*" in parent.names:
+                return None
+            target = parent.names.get(name)
+        return None
+
+    def _constant(self, node: ast.expr, scope: Scope, *, module_only=False) -> ast.expr | None:
+        """One assigned expression, here or at the end of an explicit import chain."""
+        root = node
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        if root in self._iteration_names:
+            return None
+        if isinstance(node, ast.Name):
+            name, owner = node.id, scope.defining(node.id)
+        elif isinstance(node, ast.Attribute):
+            name, owner = node.attr, self._receiver(node.value, scope)
+        else:
+            return None
+        seen = set()
+        while owner and "*" not in owner.names and name not in owner.unsettled:
+            if name in owner.assigned:
+                # A closed-over variable can change. Source ids need module literals even locally.
+                if name in owner.names or (owner.parent and (owner is not scope or module_only)):
+                    return None
+                values = owner.assigned[name]
+                value = values[0] if len(values) == 1 else None
+                # Path(IMPORTED_NAME) wraps a constant in the declaring module (task_custody).
+                if (not module_only and isinstance(value, ast.Call) and _call_name(value) in PATH_CTORS
+                        and len(value.args) == 1 and not value.keywords and isinstance(value.args[0], ast.Name)):
+                    return self._constant(value.args[0], owner, module_only=True)
+                return value
+            target = owner.names.get(name)
+            if not target or target in seen or name in owner.modules:
+                return None
+            seen.add(target)
+            module, _, name = target.rpartition(".")
+            owner = self.modules.get(module)
+        return None
+
+    def _segment(self, node: ast.expr, consts: Scope) -> str:
         literal = _literal_segment(node)
         if literal is not None:
             return literal
-        if isinstance(node, ast.Name):
-            value = consts.get(node.id) or self.repo_consts.get(node.id)
-            if value:
-                return value
-        if isinstance(node, ast.Attribute):
-            value = self.repo_consts.get(node.attr)
-            if value:
-                return value
+        value = self._constant(node, consts)
+        if value is not None:
+            return _literal_segment(value) or _literal_path_chain(value) or "*"
         return "*"
 
-    def _chain(self, node: ast.expr, consts: dict[str, str]):
+    def _chain(self, node: ast.expr, consts: Scope):
         parts, cur = [], node
         while isinstance(cur, ast.BinOp) and isinstance(cur.op, ast.Div):
             parts.append(self._segment(cur.right, consts))
@@ -413,7 +440,7 @@ class _PathResolver:
         parts.reverse()
         return cur, parts
 
-    def _base_prefix(self, base: ast.expr, consts: dict[str, str],
+    def _base_prefix(self, base: ast.expr, consts: Scope,
                      local: dict[str, str]) -> str | None:
         """The data-relative prefix a chain base already stands for.
 
@@ -447,7 +474,7 @@ class _PathResolver:
             return own.get(base.attr)
         return None
 
-    def resolve(self, node: ast.expr, consts: dict[str, str],
+    def resolve(self, node: ast.expr, consts: Scope,
                 local: dict[str, str]) -> tuple[str, bool]:
         """``(data-relative path, is-data-relative)`` for a path expression."""
         if isinstance(node, ast.Call) and _call_name(node) == UNINDEXED_CALL and len(node.args) >= 2:
@@ -470,7 +497,7 @@ class _PathResolver:
 
     # -- scopes -------------------------------------------------------------
 
-    def _locals(self, scope: ast.AST, consts: dict[str, str],
+    def _locals(self, scope: ast.AST, consts: Scope,
                 nodes: list[ast.AST]) -> dict[str, str]:
         local: dict[str, str] = {}
         if self.current.name == "image_preparation.py" and getattr(scope, "name", "") == "retain_original":
@@ -511,43 +538,10 @@ class _PathResolver:
                 local[node.target.id] = f"{rel}/{leaf}"
         return local
 
-    def _bound_names(self, scope: ast.AST) -> set[str]:
-        """Parameters and stored names of a function and of every function around it.
-
-        Python reads a free name of a nested function from the nearest enclosing
-        function that binds it, never from the module, so neither a file constant
-        nor a repository one may stand in for such a name. Conservative: no value
-        flows in from outside, and a ``global`` declaration stays unknown too.
-        """
-        names: set[str] = set()
-        for fn in self.enclosing.get(id(scope), ()) + (scope,):
-            names.update(node.arg for node in ast.walk(fn.args) if isinstance(node, ast.arg))
-            names.update(node.id for node in self.own_nodes(fn)
-                         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store))
-        return names
-
-    def _scope_constants(self, path: pathlib.Path, scope: ast.AST):
-        cached = self._scoped.get(id(scope))
-        if cached is not None:
-            return cached
-        consts = dict(self.consts[path])
-        if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            # A truthy unknown masks the repository fallback as well as file constants.
-            # Only the function's own single literal is known; an enclosing one is not read.
-            consts.update(dict.fromkeys(self._bound_names(scope), "*"))
-            consts.update(_module_constants(scope))
-        self._scoped[id(scope)] = consts
-        return consts
-
     def _scopes(self, path: pathlib.Path):
-        consts = self.consts[path]
-        for fn in self.functions[path]:
-            nodes = self.own_nodes(fn)
-            scoped = self._scope_constants(path, fn)
-            yield fn, scoped, nodes, self._locals(fn, scoped, nodes)
-        module_nodes = self.own_nodes(self.trees[path])
-        yield (self.trees[path], consts, module_nodes,
-               self._locals(self.trees[path], consts, module_nodes))
+        for scope in self.scopes[path]:
+            consts, nodes = self.bindings[scope], self._nodes[scope]
+            yield scope, consts, nodes, self._locals(scope, consts, nodes)
 
     def _resolve_prefixes(self) -> None:
         """Fixed point over ``<function> -> <data-relative prefix>``.
@@ -563,9 +557,10 @@ class _PathResolver:
             for path in self.trees:
                 self.current = path
                 found: dict[str, set] = {}
-                for fn in self.functions[path]:
-                    consts = self._scope_constants(path, fn)
-                    nodes = self.own_nodes(fn)
+                for fn in self.scopes[path]:
+                    if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        continue
+                    consts, nodes = self.bindings[fn], self._nodes[fn]
                     local = self._locals(fn, consts, nodes)
                     for node in nodes:
                         if not isinstance(node, ast.Return) or node.value is None:
@@ -605,32 +600,18 @@ class _PathResolver:
 
     # -- the scan -----------------------------------------------------------
 
-    def _source_handle_path(self, node: ast.Call, scope: ast.AST) -> str | None:
+    def _source_handle_path(self, node: ast.Call, scope: Scope) -> str | None:
         """Name literal source-store calls by the artifact writer's contract.
 
         Unlike a path f-string, a dynamic source id passes through sanitation
         and truncation before becoming a filename. Only exact strings can be
         resolved here; a guessed wildcard must not stand in for those bytes.
         """
-        shadowed = (self._bound_names(scope)
-                    if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)) else set())
-        own_bindings = {node.id for node in self.own_nodes(self.trees[self.current])
-                        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)}
-        imports = {}
-        for item in self.own_nodes(self.trees[self.current]) + self.own_nodes(scope):
-            if isinstance(item, ast.ImportFrom) and item.level == 0:
-                for alias in item.names:
-                    imports.setdefault(alias.asname or alias.name, set()).add((item.module, alias.name))
-
         def exact_string(value: ast.expr) -> str | None:
+            if isinstance(value, ast.Name):
+                value = self._constant(value, scope, module_only=True)
             if isinstance(value, ast.Constant) and isinstance(value.value, str):
                 return value.value
-            if isinstance(value, ast.Name) and value.id not in shadowed:
-                if value.id in self.source_consts[self.current]:
-                    return self.source_consts[self.current][value.id]
-                if value.id not in own_bindings and len(imports.get(value.id, ())) == 1:
-                    module, name = next(iter(imports[value.id]))
-                    return self.source_modules.get(module, {}).get(name)
             return None
 
         args = {arg.arg: exact_string(arg.value) for arg in node.keywords}
@@ -699,7 +680,7 @@ class _PathResolver:
                         if isinstance(name, ast.BinOp) and isinstance(name.op, ast.Add) and isinstance(name.left, ast.Constant):
                             found.add(f"task_results/artifacts/*/source_handles/context_checkpoints/{name.left.value}*-*.json")
                     elif isinstance(node, ast.Call) and _call_name(node) == "store_actor_source_bytes":
-                        rel = self._source_handle_path(node, scope)
+                        rel = self._source_handle_path(node, consts)
                         if rel:
                             found.add(rel)
         return found
@@ -1182,6 +1163,100 @@ def test_constant_named_durable_files_are_visible_to_the_scan():
         "logs/chat_annotations.jsonl",
     ) if p not in paths)
     assert not hidden, f"constant-named durable files invisible to the scan: {hidden}"
+
+
+def test_path_segments_follow_the_import_that_binds_them(tmp_path):
+    """Only queue_transfer builds the snapshot path here; another writer cannot mask a miss."""
+    supervisor = tmp_path / "supervisor"
+    supervisor.mkdir()
+    (tmp_path / "ouroboros").mkdir()
+    (tmp_path / "ouroboros" / "delegate_progress.py").write_text(
+        '_SNAPSHOT = "run_detail_timeline_snapshot"\n', encoding="utf-8")
+    (supervisor / "queue_transfer_codec.py").write_text(
+        '_SNAPSHOT, _DISPATCH, _ALIVE = "queue_snapshot.json", "queue_dispatch.json", "queue.alive"\n'
+        '[FIRST, LAST] = ["first.json", "last.json"]\n', encoding="utf-8")
+    (supervisor / "queue_transfer.py").write_text(
+        "import pathlib\n"
+        "from supervisor.queue_transfer_codec import _SNAPSHOT\n"
+        "from .queue_transfer_codec import _DISPATCH as dispatch\n"
+        "from . import queue_transfer_codec as codec\n"
+        "WRAPPED = pathlib.Path(dispatch)\n"
+        "class Backup:\n"
+        "    _SNAPSHOT = 'backup.json'\n"
+        "    PATH = DATA_DIR / 'state' / _SNAPSHOT\n"
+        "    def original(self):\n"
+        "        return DATA_DIR / 'archive' / _SNAPSHOT\n"
+        "def transfer(q):\n"
+        "    snapshot = q.DRIVE_ROOT / 'state' / _SNAPSHOT\n"
+        "    return q.DRIVE_ROOT / 'state' / dispatch, q.DRIVE_ROOT / 'state' / codec._ALIVE\n"
+        "def another(data_root, dispatch):\n"
+        "    import supervisor.queue_transfer_codec as names\n"
+        "    return data_root / 'logs' / names.LAST, data_root / 'tmp' / WRAPPED\n", encoding="utf-8")
+    assert _PathResolver(tmp_path).paths() == {
+        "state/queue_snapshot.json", "state/queue_dispatch.json", "state/queue.alive", "logs/last.json",
+        "state/backup.json", "archive/queue_snapshot.json", "tmp/queue_dispatch.json"}
+
+
+def test_unknown_or_shadowed_imports_never_borrow_an_unrelated_path(tmp_path):
+    package = tmp_path / "ouroboros"
+    package.mkdir()
+    (package / "other.py").write_text("from .names import cycle\nLEAF = 'other.json'\n", encoding="utf-8")
+    (package / "names.py").write_text(
+        "from .other import cycle\n"
+        "LEAF = 'original.json'\nLEAF, _ = pair\nKNOWN = 'known.json'\n", encoding="utf-8")
+    (package / "writer.py").write_text(
+        "from .names import LEAF, KNOWN, cycle\n"
+        "from . import names\n"
+        "from .names import KNOWN as REBOUND\n"
+        "REBOUND = choose()\n"
+        "def write(data_root, names, KNOWN):\n"
+        "    return (data_root / 'state' / LEAF, data_root / 'logs' / REBOUND,\n"
+        "            data_root / 'uploads' / names.KNOWN, data_root / 'memory' / KNOWN)\n"
+        "def missing(data_root):\n"
+        "    from .absent import LEAF\n"
+        "    from . import absent\n"
+        "    cyclic = data_root / 'cache' / cycle.KNOWN\n"
+        "    return data_root / 'archive' / LEAF, data_root / 'tmp' / absent.KNOWN\n", encoding="utf-8")
+    assert _PathResolver(tmp_path).paths() == {
+        "state/*", "logs/*", "uploads/*", "memory/*", "cache/*", "archive/*", "tmp/*"}
+
+
+def test_path_segments_through_a_module_getter_and_an_imported_module(tmp_path):
+    package = tmp_path / "supervisor"
+    package.mkdir()
+    (package / "queue.py").write_text(
+        "SCHEDULED_TASKS_FILE = Path('state/scheduled_tasks.json')\n"
+        "STORE_REL = Path('state/current.sqlite')\n", encoding="utf-8")
+    (package / "usage_store.py").write_text("STORE_REL = Path('state/usage.sqlite')\n", encoding="utf-8")
+    (package / "store_switch.py").write_text("from . import usage_store\n", encoding="utf-8")
+    (package / "writer.py").write_text(
+        "from . import store_switch as switch\n"
+        "from .store_switch import usage_store as us\n"
+        "def _queue():\n"
+        '    """Read the parent module at call time."""\n'
+        "    from supervisor import queue\n"
+        "    return queue\n"
+        "def shadowed(drive_root, _queue):\n"
+        "    return drive_root / 'memory' / _queue().SCHEDULED_TASKS_FILE\n"
+        "def write(drive_root, root):\n"
+        "    scheduled = Path(drive_root or _queue().DRIVE_ROOT) / _queue().SCHEDULED_TASKS_FILE\n"
+        "    opaque = drive_root / 'archive' / switch.runtime.SCHEDULED_TASKS_FILE\n"
+        "    unknown = drive_root / 'tmp' / factory().SCHEDULED_TASKS_FILE\n"
+        "    imported = drive_root / 'uploads' / us.STORE_REL\n"
+        "    return root / switch.usage_store.STORE_REL, drive_root / 'logs' / _queue().STORE_REL\n",
+        encoding="utf-8")
+    assert _PathResolver(tmp_path).paths() == {
+        "state/scheduled_tasks.json", "logs/state/current.sqlite", "state/usage.sqlite",
+        "uploads/state/usage.sqlite", "archive/*", "memory/*", "tmp/*"}
+
+
+def test_comprehension_target_shadows_only_inside_the_comprehension(tmp_path):
+    (tmp_path / "server.py").write_text(
+        "LEAF = 'fixed.json'\n"
+        "def write(data_root, files):\n"
+        "    paths = [data_root / 'logs' / LEAF for LEAF in files]\n"
+        "    return data_root / 'state' / LEAF\n", encoding="utf-8")
+    assert _PathResolver(tmp_path).paths() == {"logs/*", "state/fixed.json"}
 
 
 def test_unresolved_wildcard_never_certifies_an_exact_row():
