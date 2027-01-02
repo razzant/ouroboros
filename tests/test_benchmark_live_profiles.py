@@ -1,11 +1,11 @@
 """Every ordinary benchmark adapter's settings profile, held to the answer of a real server.
 
-Each of the eleven adapters compiles its own profile here, a keyless server is started on it, and
+Each adapter compiles its own profile here, a keyless server is started on it, and
 the server's own ``/api/settings`` is read back with the adapter's reader. Three things must hold:
 the profile is a fresh install plus deviations that each say why; the server serves every value the
 profile predicts; and nothing it serves differs from a fresh install without the record naming it.
 A profile that forbids the web is also held to the tool and skill catalogue the server really
-offers. The twelve profile checks submit nothing. A separate SWE-bench check uses the real CLI
+offers. The profile checks submit nothing. A separate SWE-bench check uses the real CLI
 and a scripted loopback reply to edit a two-line file in a toy repository.
 
 These servers are no default-lane cost, so the module checks nothing unless it is the whole
@@ -385,7 +385,31 @@ def ple(probe):
                    declared=set(runtime.DECLARED_DOORS))
 
 
+def _research_arena(probe, role: str, effort: str):
+    """``settings_profile`` for Inspect's model proxy, this adapter's own kind of connection (SOURCE).
+
+    ``container/launch.py`` starts the server on the same document inside a sample's container and reads
+    it back the same way; ``tests/test_research_arena_live.py`` runs that program."""
+    from devtools.benchmarks.research_arena import profile
+
+    document, record = profile.settings_profile("inspect/" + MODEL.split("::", 1)[1], role=role, effort=effort)
+    address = probe.stand.source[ADDRESS]
+    document = {**document, ADDRESS: address, "OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED": address}
+    monitor = role == "monitor"
+    return _served(probe, record, document, {}, _reading(document, {}, profile.withheld_tools(role) if monitor else None),
+                   own=True, no_web=monitor)
+
+
+def research_arena_monitor(probe):
+    return _research_arena(probe, "monitor", "high")
+
+
+def research_arena_agent(probe):
+    return _research_arena(probe, "agent", "xhigh")
+
+
 ADAPTERS = {adapter.__name__: adapter for adapter in (
+    research_arena_monitor, research_arena_agent,
     swe_bench, swe_bench_pro, terminal_bench, harness_bench_fast, gaia, gaia_web_off, continual_learning, cowork_bench,
     programbench, editbench, osworld, ple)}
 
