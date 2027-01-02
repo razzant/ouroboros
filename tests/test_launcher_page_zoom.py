@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import sys
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -64,6 +65,8 @@ def test_clamp_keeps_whole_steps_inside_the_window_range():
 
 
 def test_a_stored_size_is_the_first_paint_and_a_request_is_kept_for_the_next_window(mac):
+    from tests._desktop_bridge import native_file_api
+
     zoom, view, _queued, changed, root = mac
     (root / "state").mkdir()
     (root / "state" / pz.STATE_NAME).write_text(json.dumps({"percent": 125}), encoding="utf-8")
@@ -72,7 +75,8 @@ def test_a_stored_size_is_the_first_paint_and_a_request_is_kept_for_the_next_win
     window.events.before_show.handlers[0]()
     assert view.zooms == [1.25], "before_show gives the stored size before the first load"
     assert zoom.info() == {"supported": True, "min": 50, "max": 200, "step": 5, "percent": 125}
-    answer = zoom.request(80, page=1.0, sequence=1)
+    bridge, _ = native_file_api(0, data_root=root, background=SimpleNamespace(zoom=zoom))
+    answer = bridge.set_interface_size(80, page=1.0, sequence=1)
     assert answer == {"ok": True, "state": "scheduled", "percent": 80}
     assert view.zooms[-1] == 0.8 and changed, "the title band is measured again after a change"
     assert json.loads((root / "state" / pz.STATE_NAME).read_text(encoding="utf-8")) == {"percent": 80}

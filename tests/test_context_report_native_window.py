@@ -357,9 +357,14 @@ _LOGS_ENTRY = r'''(label => {
   const list = document.getElementById('page-logs');
   const kinds = [...(rail?.querySelectorAll('button:not([hidden])') || [])];
   const tail = kinds.at(-1);
+  // The place window marks the room still when its own entry ends. Other notices can keep animating.
+  const placeSettled = document.documentElement.dataset.placeOpen === 'dashboard'
+    && Boolean(document.getElementById('content')?.hasAttribute('data-still'));
   return {
     page: document.querySelector('.page.active')?.id ?? null,
     tab: document.querySelector('[data-dashboard-tab][aria-selected="true"]')?.dataset.dashboardTab ?? null,
+    placeSettled,
+    historyHidden: Boolean(list?.querySelector('.logs-history-status')?.hidden),
     entries: found.map(action),
     clear: clear && action(clear),
     rail: rail && rect(rail.getBoundingClientRect()),
@@ -367,6 +372,7 @@ _LOGS_ENTRY = r'''(label => {
     railScroll: rail?.scrollLeft,
     tailReachable: !!tail && hit(tail, tail.getBoundingClientRect()),
     kinds: kinds.map(node => node.dataset.logKind),
+    counts: kinds.map(node => node.querySelector('.filter-count')?.textContent?.trim() ?? ''),
     list: list && rect(list.getBoundingClientRect()),
     listScroll: list?.scrollTop,
     openedNotice: [...document.querySelectorAll('#toast-stack [role="status"] .toast-words')]
@@ -392,10 +398,13 @@ def _press_logs_entry(window, api, artifacts):
                 seconds=20)
     window.run_js('''document.querySelector('[data-dashboard-tab="logs"]').click()''')
     probe = f'{_LOGS_ENTRY}({json.dumps(ENTRY)})'
+    # All seven chips are already visible during loading, before the six rows scroll the list to its newest entry.
     offered = _await_page(
         window, f'Dashboard > Logs offers {ENTRY!r} beside populated filters',
-        lambda p: p['tab'] == 'logs' and any(e['box'][2] > e['box'][0] for e in p['entries'])
-        and p['kinds'] == ['', 'tools', 'llm', 'errors', 'tasks', 'system', 'consciousness'], probe, seconds=20)
+        lambda p: p['tab'] == 'logs' and p['placeSettled'] and p['historyHidden']
+        and any(e['box'][2] > e['box'][0] for e in p['entries'])
+        and p['kinds'] == ['', 'tools', 'llm', 'errors', 'tasks', 'system', 'consciousness']
+        and p['counts'] == ['6', '1', '1', '1', '1', '1', '1'], probe, seconds=20)
     assert offered['railOverflow'], ('the populated filter strip did not exercise its scroll edge', offered)
     opener, = offered['entries']
     clear = offered['clear']
@@ -510,7 +519,10 @@ def test_native_beautiful_context_switches_to_single_request_project(tmp_path, m
     child = run_in_group([sys.executable, '-m', 'tests.test_context_report_native_window', str(root), str(artifacts)],
                          timeout=150, cwd=ROOT)
     print(child.stdout, end='')
+    if child.stderr:
+        print(child.stderr, end='', file=sys.stderr)
     assert child.returncode == 0, (child.returncode, child.stderr)
+    assert 'Traceback' not in child.stderr, child.stderr
     records = [json.loads(line.removeprefix('NATIVE_CONTEXT_REPORT ')) for line in child.stdout.splitlines()
                if line.startswith('NATIVE_CONTEXT_REPORT ')]
     observed, = records
@@ -543,6 +555,8 @@ def test_windows_case_serves_the_shipped_page_and_the_launchers_bridge(monkeypat
 
     monkeypatch.setitem(sys.modules, 'webview', SimpleNamespace(guilib=SimpleNamespace(renderer='cocoa')))
     api = _observed_desktop_api()  # a bridge without a launcher behind it still answers the page's capability read
+    assert api.set_native_appearance('dark', 1.0, 1) == {'ok': False, 'state': 'unsupported'}
+    assert api.set_interface_size(110, 1.0, 1) == {'ok': False, 'state': 'unsupported', 'percent': 100}
     assert api.shell_info()['local_context_archive'] is False
     assert api.open_local_context_report() == {'state': 'unavailable'}
     assert api._calls == [()] and api._answers == [{'state': 'unavailable'}]
