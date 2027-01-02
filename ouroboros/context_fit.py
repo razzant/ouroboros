@@ -1165,10 +1165,35 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
     def optional_map():  # the required handbook's next yield: optional maps, then an unread Low start's Body Map
         receipts[:] = yield_for_book(sections[mode], receipts, core, retain=retain, maps=can_yield_maps and mode == "low") or receipts
         return measure(mode, sent, section_views(sections[mode], receipts))
-    story, room, room_data, receipt, book_note_chars = _final_view(shown, snapshot, whole_core, mode, room_fact, fixed=fixed, ratio=ratio,
-        window=window, reserve=reserve, output_reserve=output_reserve, work=work, window_record=limits(mode)[3], optional_map=optional_map,
-        start_room=known_window and (kept is None or start_work), cold_return=cold_resume, schemas=sent.schemas,
-        host_sections=receipts, require_admission=kept is None and known_window and current_messages is None and provider != "local")
+    def final_view():
+        return _final_view(shown, snapshot, whole_core, mode, room_fact, fixed=fixed, ratio=ratio,
+            window=window, reserve=reserve, output_reserve=output_reserve, work=work, window_record=limits(mode)[3], optional_map=optional_map,
+            start_room=known_window and (kept is None or start_work), cold_return=cold_resume, schemas=sent.schemas,
+            host_sections=receipts, require_admission=kept is None and known_window and current_messages is None and provider != "local")
+    try:
+        story, room, room_data, receipt, book_note_chars = final_view()
+    except MinimumViewUnfit:
+        # The ordinary walk above charged no handbook, so a Max (or Low) frame that holds the
+        # ordinary view can still refuse the required book while a lowered frame, whose Body Map
+        # may step to its parts, holds the same book. Refusing here would make admission
+        # non-monotonic in the window: a smaller window lowers to Low and starts, a larger one
+        # stays in Max and refuses. A fresh start therefore steps down for the book alone,
+        # re-fitting each lower frame, until a frame holds it or none does (#4352).
+        if not (whole_core.development_required and kept is None and current_messages is None
+                and provider != "local" and not cold_resume and select is None) or mode == "nano":
+            raise
+        lowered = {"max": "low", "low": "nano"}.get(mode)
+        while lowered is not None:
+            mode, running_shown, low_maps = lowered, None, shown_maps
+            sent, fixed, reserve, window, boundary, allowances, receipts = timed(f"fit.frame_{mode}", frame, mode)
+            shown = render()
+            try:
+                story, room, room_data, receipt, book_note_chars = final_view()
+                break
+            except MinimumViewUnfit:
+                lowered = {"low": "nano"}.get(mode)
+                if lowered is None:
+                    raise
     counted("view_texts_kept", 2 if snapshot else 0)  # the story and the room text this fit delivers
     whole = shown.level is None or floor.mv.story_is_whole(shown.level)  # the delivered level's own fact: no render
     def capture(m, rows):

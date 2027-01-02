@@ -2660,3 +2660,54 @@ def test_a_renewal_without_a_book_prices_the_seed_at_the_requests_own_anchor(
     assert not context_renewal.renew_after_refusal(ctx, SimpleNamespace(_ctx=SimpleNamespace(
         context_fit_plan=p, messages=rows)))
     assert seen == ["renewed"] + ["cut"] * cuts
+
+
+def _admitted_modes(tmp_path, preferred, windows, **core_kwargs):
+    """``(window, initial_mode or None)`` for one required-handbook capture at each window."""
+    admitted = []
+    for window in windows:
+        try:
+            plan = _plan(tmp_path, _core(tmp_path, required=True, **core_kwargs), preferred, window)
+        except fit.MinimumViewUnfit:
+            admitted.append((window, None))
+        else:
+            assert len(_book_blocks(plan, plan.initial_mode)) == 1
+            admitted.append((window, plan.initial_mode))
+    return admitted
+
+
+def _assert_monotonic(admitted):
+    rank = {"nano": 0, "low": 1, "max": 2}
+    last = None  # the largest window that started, with its mode
+    for window, mode in admitted:
+        if last is not None:
+            assert mode is not None, f"refused at {window} after starting at {last}"
+            assert rank[mode] >= rank[last[1]], f"mode fell from {last} to {window}:{mode}"
+        if mode is not None:
+            last = (window, mode)
+
+
+def test_required_book_admission_is_monotonic_in_the_window_for_owner_max(tmp_path, fixed_density):
+    """#4352: an owner-Max required-handbook start that holds at a smaller window must hold at every larger
+    one, in the same or a higher mode. Here Max holds the ordinary view at 215-235k but not the book beside
+    the whole Body Map, while the lowered Low frame holds the book beside the Map at its parts -- the Max
+    frame used to refuse where the smaller Low start succeeded."""
+    admitted = _admitted_modes(tmp_path, "max", range(190_000, 255_001, 5_000), arch_words=20_000)
+    assert {mode for _window, mode in admitted} >= {"low", "max"}
+    assert all(mode == "low" for window, mode in admitted if 205_000 <= window <= 235_000)
+    _assert_monotonic(admitted)
+
+
+def test_required_book_admission_is_monotonic_without_memory(tmp_path, fixed_density):
+    """The same monotonicity where no memory snapshot walks the view: the Low frame's Map at its parts
+    holds the book at 135-145k, where the Max frame holding the Map whole refused it."""
+    admitted = _admitted_modes(tmp_path, "max", range(110_000, 165_001, 5_000), arch_words=20_000, memory=False)
+    assert {mode for _window, mode in admitted} >= {"low", "max"}
+    assert all(mode == "low" for window, mode in admitted if 135_000 <= window <= 145_000)
+    _assert_monotonic(admitted)
+
+
+@pytest.mark.parametrize("preferred", ["max", "low"])
+def test_required_book_admission_never_refuses_after_starting(tmp_path, fixed_density, preferred):
+    """Sweeping the window upward never turns a start into a refusal, for a Low-preferred start as well."""
+    _assert_monotonic(_admitted_modes(tmp_path, preferred, range(120_000, 320_001, 10_000), arch_words=20_000))
