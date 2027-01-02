@@ -1129,6 +1129,39 @@ def one_line(text: Any) -> str:
     return " ".join("".join(" " if unicodedata.category(char)[0] == "C" else char for char in str(text or "")).split())
 
 
+# Issue #7051: a whitespace-delimited run that carries a path separator or a
+# double underscore is a path or file name, not prose — its underscores and
+# asterisks are the author's characters, never emphasis markup.
+# ``strip_markdown`` holds each such token aside behind an inert placeholder,
+# runs the marker rules over the rest, and restores the tokens verbatim, so
+# ``src/__init__.py`` survives whole while ``**bold**`` and ``_em_`` outside
+# it still strip.
+_HELD_TOKEN_OPEN = "\ue000"
+_HELD_TOKEN_CLOSE = "\ue001"
+_HELD_TOKEN_RE = _re.compile("\ue000(\\d+)\ue001")
+
+
+def _hold_path_tokens(text: str) -> Tuple[str, List[str]]:
+    """Replace every path/file-name token with a placeholder; return the text
+    and the held tokens in placeholder order."""
+    held: List[str] = []
+
+    def hold(match: Any) -> str:
+        token = match.group(0)
+        if "/" in token or "\\" in token or "__" in token:
+            held.append(token)
+            return f"{_HELD_TOKEN_OPEN}{len(held) - 1}{_HELD_TOKEN_CLOSE}"
+        return token
+
+    return _re.sub(r"[^\s`]+", hold, text), held
+
+
+def _restore_held_tokens(text: str, held: List[str]) -> str:
+    if not held:
+        return text
+    return _HELD_TOKEN_RE.sub(lambda m: held[int(m.group(1))] if int(m.group(1)) < len(held) else m.group(0), text)
+
+
 def strip_markdown(text: str) -> str:
     """Best-effort markdown-to-plain-text projection.
 
@@ -1139,7 +1172,15 @@ def strip_markdown(text: str) -> str:
     ``markdown: true``). Line-anchored patterns (headings, list bullets) only
     match while newlines still exist, so callers must strip BEFORE flattening
     whitespace.
+
+    A whitespace-delimited token that carries a path separator (``/`` or
+    ``\\``) or a double underscore is a path or file name, not prose: its
+    underscores and asterisks are the author's characters, never emphasis
+    markup (#7051). Such a token is held aside for the marker rules and
+    restored verbatim, so ``src/__init__.py`` survives whole while ordinary
+    emphasis outside it still strips.
     """
+    text, held_path_tokens = _hold_path_tokens(text)
     text = _re.sub(r"```[^\n]*\n([\s\S]*?)```", r"\1", text)
     text = _re.sub(r"`([^`]+)`", r"\1", text)
     text = _re.sub(r"\*\*\*(.+?)\*\*\*", r"\1", text)
@@ -1152,7 +1193,7 @@ def strip_markdown(text: str) -> str:
     text = _re.sub(r"^[\*\-]\s+", "• ", text, flags=_re.MULTILINE)
     text = text.replace("**", "").replace("__", "").replace("~~", "")
     text = text.replace("`", "")
-    return text
+    return _restore_held_tokens(text, held_path_tokens)
 
 
 def estimate_tokens(text: str) -> int:
