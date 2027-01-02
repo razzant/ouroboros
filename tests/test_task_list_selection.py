@@ -96,6 +96,34 @@ def test_workspace_terminal_pending_is_in_running_http_list(tmp_path):
             assert listed.json()["tasks"][0]["artifact_status"] == detail.json()["artifact_status"]
 
 
+def test_failed_wake_pause_matches_its_detail_and_queue_marker_without_rewriting_the_grant(tmp_path):
+    from ouroboros.budget_pause import RESUME_POLICY, exact_pause_marker
+    from ouroboros.pause_notices import SAFETY_RECORD_UNWRITABLE, authority_envelope, authority_wait_text
+    from ouroboros.work_stop import stop_presentation
+
+    grant = {"grant_id": "g", "revoked_at": 2, "return_refusal": "saved_work_unverified"}
+    pause = {"state": "paused", "reason": "authority", "pause_id": "p", "task_attempt": 1,
+             "grant": grant, "auto_resume": False, "resume_policy": RESUME_POLICY}
+    cases = {"automatic": ("dispatch_fence_invalid", "saved_work_unverified"),
+             "manual": (SAFETY_RECORD_UNWRITABLE, SAFETY_RECORD_UNWRITABLE)}
+    for tid, (cause, _) in cases.items():
+        seed_result(tmp_path, tid, {"status": "scheduled", "budget_pause": {**pause, **authority_envelope(cause)}})
+    with client_for(tmp_path) as client:
+        listed = {row["task_id"]: row["budget_pause"] for row in client.get("/api/tasks").json()["tasks"]}
+        for tid, (cause, expected) in cases.items():
+            detail = client.get(f"/api/tasks/{tid}").json()["budget_pause"]
+            stored = task_store.read_document(tmp_path, tid)["budget_pause"]
+            assert stored == {**pause, **authority_envelope(cause)}
+            assert detail["grant"] == grant and "grant" not in listed[tid]
+            assert detail["resume_policy"] == RESUME_POLICY
+            marker = exact_pause_marker(stored)
+            for shown in (listed[tid], detail, marker):
+                assert shown["cause"] == expected and shown["auto_resume"] is False
+            if cause == SAFETY_RECORD_UNWRITABLE:
+                for source in ({"budget_pause": stored}, {"_budget_pause": marker}):
+                    assert stop_presentation(source)["reason"]["text"] == authority_wait_text(cause)
+
+
 def test_effective_global_order_envelope_and_repeated_copyback(tmp_path):
     from ouroboros.gateway.task_list_projection import compact_list_row
 

@@ -449,6 +449,18 @@ def required_book_unavailable(core: Any) -> Dict[str, Any]:
             "recovery_choices": ["retry_after_source_recovery", "start_explicit_fresh_task"]}
 
 
+_INPUT_PREFIX = ("[Exact task input source]\nThe complete original user input is stored as JSON at this source. "
+                 "Read its full content through the given reader in ranges before substantive decisions. "
+                 "This pointer is not a summary or a change to the task.\n")
+
+
+def task_input_source(text: str) -> Optional[dict]:
+    """The host's exact-input address, before any interruption notes appended by rescued_start."""
+    if text.startswith(_INPUT_PREFIX):
+        return json.loads(text[len(_INPUT_PREFIX):].partition("\n")[0])
+    return None
+
+
 def task_input_pointer(env: Any, task: Dict[str, Any], user_content_json: str, raw_opening: Any = None) -> Optional[str]:
     """The exact task input as a source pointer (user content JSON), or ``None`` when it cannot be retained.
 
@@ -464,10 +476,7 @@ def task_input_pointer(env: Any, task: Dict[str, Any], user_content_json: str, r
     except (OSError, ValueError, KeyError):
         log.warning("Exact task input source could not be retained; preserving complete input", exc_info=True)
         return None
-    return json.dumps("[Exact task input source]\nThe complete original user input is stored as JSON at this source. "
-                      "Read its full content through the given reader in ranges before substantive decisions. "
-                      "This pointer is not a summary or a change to the task.\n"
-                      + json.dumps(source, ensure_ascii=False, sort_keys=True), ensure_ascii=False)
+    return json.dumps(_INPUT_PREFIX + json.dumps(source, ensure_ascii=False, sort_keys=True), ensure_ascii=False)
 
 
 # A start view's receipt fact (``rescued_start``): the serving instance's exact count that admitted it whole.
@@ -884,14 +893,30 @@ def rescued_start(env: Any, task: Dict[str, Any], user_content_json: str, unfit:
     raise refused
 
 
-def nano_wake_start_pointer(message: Dict[str, Any], plan: Any, wake: Dict[str, Any]) -> Optional[str]:
-    """Only the exact extra form that ``rescued_start`` installed on the Nano projection, not a text prefix."""
+def nano_wake_start_pointer(message: Dict[str, Any], plan: Any, wake: Dict[str, Any], *, slot: Any = None) -> Optional[str]:
+    """The Nano rescue installed at start, or its verified opening after a zero-dispatch Pause."""
+    from ouroboros.loop_round_limits import COLD_RETURN_ATTR
+
+    content = message.get("content")
+    if not isinstance(content, str) or content in _wake_forms(wake):
+        return None
     start = getattr(plan, "start", ())
     shown = getattr(getattr(plan, "nano_projection", None), "user_content_json", None)
-    if not shown or shown == getattr(plan, "user_content_json", None) or start[:1] != ("nano",):
+    whole = getattr(plan, "user_content_json", None)
+    if shown and shown != whole and start[:1] == ("nano",) and content == json.loads(shown):
+        return content
+    # A wider return may need no fresh override. Only rebind_restored_route sets this
+    # mark to False. restore_wake verified the saved opening and its separate JSON.
+    if getattr(slot, COLD_RETURN_ATTR, None) is not False or not isinstance(whole, str):
         return None
-    content = message.get("content")
-    return content if isinstance(content, str) and content == json.loads(shown) and content not in _wake_forms(wake) else None
+    opening = next((row for row in getattr(slot, "_owner_directives", ())
+                    if isinstance(row, dict) and row.get("source") == "initial_text"), {})
+    if opening.get("content") == content and (opening.get("wake_form") == "nano_pointer"
+            or wake.get("safety_source_error") and opening.get("wake_source_sha256")):
+        ref = task_input_source(content)
+        if isinstance(ref, dict) and ref.get("sha256") == hashlib.sha256(whole.encode()).hexdigest():
+            return content
+    return None
 
 
 def whole_wake_input(message: Dict[str, Any], plan: Any, wake: Dict[str, Any], *,

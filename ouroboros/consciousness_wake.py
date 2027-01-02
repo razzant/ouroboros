@@ -25,10 +25,10 @@ from collections import ChainMap, Counter, defaultdict
 from dataclasses import dataclass, field, replace
 from typing import Any, Dict, List, Optional, Tuple
 
-from ouroboros.recorded_text import display_text, has_surrogate, recorded_json
+from ouroboros.recorded_text import display_text, has_surrogate, recorded_json, sha256_recorded
 from ouroboros.consciousness_authority import (CONSCIOUSNESS_CATEGORY, CONSCIOUSNESS_INITIATOR, WAKE_CAUSE_OWN_CLOCK,
                                                WORK_KIND_CONSCIOUSNESS, disabled_tools_for, is_consciousness_origin,
-                                               normalize_level, runtime_mode_cap_for)
+                                               is_own_clock_wake, normalize_level, runtime_mode_cap_for)
 from ouroboros.consciousness_observation_views import (INTERRUPTED_MAIN_TURN, INTERRUPTED_PROJECT_TURN,
                                                        INTERRUPTION_KINDS, RegistryRead, RoomRuleRead,
                                                        TransitionUnreadable, WakeMessageViews, _binding,
@@ -40,8 +40,8 @@ from ouroboros.consciousness_standing import (FALLEN_KIND, WORK_DOCUMENT_ERRORS,
                                               project_labels, published_answer, standing_sections)
 from ouroboros.consciousness_transitions import (CHAT_BOUNDARY_KEYS, TRANSITIONS_VERSION, TransitionChain,
                                                  _transition_facts, accepted_transitions, bind_link, next_transitions,
-                                                 check_publications, record_terminal_announcement, reselect_decisions,
-                                                 resume_decision_bootstrap, transitions_since)
+                                                 check_publications, read_link, record_terminal_announcement,
+                                                 reselect_decisions, resume_decision_bootstrap, transitions_since)
 from ouroboros.chat_chain import format_address, row_address, source_row_id
 from ouroboros.context_health import safe_read
 from ouroboros.deadline_utils import ago_text
@@ -1209,6 +1209,16 @@ def observe_wake(drive_root: Any, *, boundary: Any, since: float, now: float, re
                            knowledge_gaps=frozenset(knowledge_gaps))
 
 
+def _set_wake_text(task, text):
+    """Only a host draft derived from the previous text follows the rendering. Queue copies can be distinct."""
+    old, task["text"] = task.get("text"), text
+    for owner in (task, task.get("metadata") or {}):
+        draft = owner.get("task_contract")
+        if (isinstance(draft, dict) and draft.get("source") == "host_draft"
+                and draft.get("objective") == str(old or "").strip()):
+            draft["objective"] = str(task.get("objective") or task.get("description") or text).strip()
+
+
 def prepare_wake(task: Dict[str, Any], drive_root: Any) -> None:
     """The wake's first step in its carrier: observe the window, render the message, bind the source.
 
@@ -1220,8 +1230,17 @@ def prepare_wake(task: Dict[str, Any], drive_root: Any) -> None:
     (``consciousness._settle_wake``), as do the notes it carries (``previous_wake_text``). A failure
     here leaves the admitted text as the only input.
     """
+    from ouroboros.owner_wait import governing_continuation
+
     facts = task.pop("_wake_prepare", None)
-    if not isinstance(facts, dict):
+    # Inline carriers get a shallow copy. A pre-body Pause must still find the untouched
+    # admission in RUNNING, including both possible copies of its draft.
+    task["metadata"] = dict(task.get("metadata") or {})
+    for owner in (task, task["metadata"]):
+        if isinstance(draft := owner.get("task_contract"), dict):
+            owner["task_contract"] = dict(draft)
+    # The server keeps its unconsumed seed. Only a start without saved work owes the observation.
+    if not isinstance(facts, dict) or governing_continuation(task):
         return
     from ouroboros.safety_wake import masks
     from ouroboros.consciousness_view import (cache_writes_text, cause_views, format_wake_places, place_views,
@@ -1229,7 +1248,8 @@ def prepare_wake(task: Dict[str, Any], drive_root: Any) -> None:
     from ouroboros.safety import _redact_secrets_in_text, configured_secret_values
 
     root = pathlib.Path(drive_root)
-    now = float(facts.get("now") or 0.0)
+    # A pre-body hold keeps the window's lower bound. Its queued dispatch supplies a fresh wall sample.
+    now = float(task.get("_execution_dispatched_at") or facts.get("now") or 0.0)
     # Capture the predecessor before unrelated observation work can fail. This carry is kept even
     # when the wake runs on its admitted text alone; it does not certify a delivered observation.
     carried: Dict[str, Any] = {}
@@ -1252,6 +1272,8 @@ def prepare_wake(task: Dict[str, Any], drive_root: Any) -> None:
     place_lines = wake_place_lines(root, places)
     place_text = format_wake_places(place_lines)
     template = safe_read(pathlib.Path(facts["repo_dir"]) / PROMPT_REL) or _FALLBACK_TEMPLATE
+    if facts.get("now") and now != facts["now"]:
+        template += f"\nAllowance and counted roots as of admission at {_iso(facts['now'])}.\n"
     context = {"spend_by_cause": cause_views(window.get("spend_by_cause"), places), "template_text": template,
                "counted_roots": root_views(list(facts.get("counted_roots") or []), places),
                "cache_writes": cache_writes_text(root, now)}  # read once: ``render`` runs for each form of the wake
@@ -1265,12 +1287,228 @@ def prepare_wake(task: Dict[str, Any], drive_root: Any) -> None:
             previous_wake=previous, appointment_at=float(facts.get("appointment_at") or 0.0),
             places_rendered=place_text, **context)
 
-    opening = render(observation.full_text())
-    task["text"] = str(opening)
+    _set_wake_text(task, str(render(observation.full_text())))
     accepted = bind_wake_observation(root, task, observation, render, safety_mask=mask, previous=previous,
                                      place_views=places)
     if accepted is not None:
         task.setdefault("metadata", {}).setdefault(WAKE_OBSERVATION_KEY, {})["accepted_boundary"] = accepted
+
+
+def read_wake_return(read):
+    """Wait out positive contention under the worker's controls. Retry another read failure just once
+    before giving up a source the next RUNNING write would replace."""
+    from ouroboros._usage_wait import retry_presend
+    from ouroboros.evidence_packs import evidence_read_contended
+    from ouroboros.store import StoreBusy, StoreError
+
+    def probe():
+        try:
+            return read()
+        except (OSError, ValueError) as exc:
+            if evidence_read_contended(exc) or evidence_read_contended(exc.__cause__):
+                raise StoreBusy("Wake source busy", reason="contention") from exc
+            raise
+
+    try:
+        return retry_presend(probe, check=False)
+    except (OSError, ValueError, StoreError):
+        return retry_presend(probe, check=False)  # final failure belongs to the worker's recovery
+
+
+def unconfirmed_return(task, row, *, unstarted=None):
+    """A start failure can leave the preceding attempt's observation under this same id. An ending written before
+    this attempt's start (``unstarted``, its fields) read nothing: a return keeps the row's earlier read."""
+    from ouroboros.owner_wait import governing_continuation
+    from ouroboros.terminal_time import source_task_attempt
+
+    returning = governing_continuation(task)
+    if unstarted is not None:
+        if returning and isinstance(row.get("metadata"), dict):
+            return {"metadata": row["metadata"]}
+        return withdraw_wake_position(row) or withdraw_wake_position(unstarted)
+    if returning and "accepted_boundary" in (task["metadata"].get(WAKE_OBSERVATION_KEY) or {}):
+        return {}
+    if not returning and type(row.get("task_attempt")) is int and row["task_attempt"] == source_task_attempt(task):
+        return {}
+    return withdraw_wake_position(row, keep_notes=bool(returning) and WAKE_CONTINUITY_KEY in task["metadata"])
+
+
+def withdraw_wake_position(row, *, keep_notes=False):
+    """Keep the sources for diagnosis. Without verified notes the next wake uses the clock's last accepted ones."""
+    prior = row.get("metadata") or {}
+    wake = prior.get(WAKE_OBSERVATION_KEY)
+    if not isinstance(wake, dict) and WAKE_CONTINUITY_KEY not in prior:
+        return {}
+    kept = dict(prior)
+    if isinstance(wake, dict):
+        kept[WAKE_OBSERVATION_KEY] = {k: v for k, v in wake.items() if k != "accepted_boundary"}
+    if not keep_notes:
+        kept.pop(WAKE_CONTINUITY_KEY, None)
+    return {"metadata": kept}
+
+
+def _confirmed_observation(drive_root, task_id, wake):
+    """Read only this observation and its tip. A pruned tip costs the advance alone."""
+    from ouroboros.artifacts import read_actor_source_bytes
+
+    def read_header():
+        raw = read_actor_source_bytes(drive_root, task_id, wake["source"])
+        return json.loads(raw[:raw.index(b"\n")])
+
+    header = read_wake_return(read_header)
+    if (not isinstance(header, dict) or header.get("kind") != "wake_observation"
+            or header.get("captured_at") != wake.get("captured_at") or header.get("window") != wake.get("window")):
+        return None
+    if "accepted_boundary" in wake:
+        boundary = header.get("boundary")
+        if not isinstance(boundary, dict) or wake["accepted_boundary"] != {
+                **boundary, "captured_at": header["captured_at"], "task_id": task_id}:
+            return None
+        if "transition_chain" in boundary:
+            try:
+                read_wake_return(lambda: read_link(drive_root, boundary["transition_chain"]))
+            except (OSError, ValueError):
+                return {k: v for k, v in wake.items() if k != "accepted_boundary"}
+    return wake
+
+
+def restore_wake(task: dict, drive_root: Any, saved_start: dict) -> None:
+    """Rejoin the clock's observation before the agent replaces its RUNNING document.
+
+    The queue has the admission, the saved loop has the opening and the task document has the
+    capture. An earlier worker could have replaced that document with a second look under the
+    same id. Its boundary would skip events the saved loop never saw.
+    """
+    from ouroboros.owner_wait import _restores_unsent_pause
+    from ouroboros.safety_wake import STAMP
+    from ouroboros.task_results import load_task_result
+
+    metadata, task_id = task["metadata"], task.get("id")
+    if (not task_id or task.get("parent_task_id") or task.get("delegation_role")
+            or (task.get("root_task_id") or task_id) != task_id or task.get("_presence_turn")
+            or metadata.get("presence") or metadata.get("schedule_writer_kind") or metadata.get("schedule_id")):
+        return
+    task.pop("_wake_assignment_sha256", None)
+    openings = [row for row in saved_start.get("owner_directives") or ()
+                if isinstance(row, dict) and row.get("source") == "initial_text"]
+    if saved_start.get("task_id") != task_id or len(openings) != 1 or not isinstance(text := openings[0].get("content"), str):
+        raise ValueError("The saved wake has no matching opening")
+    opening = openings[0]
+    stamp = opening.get(STAMP)
+    if STAMP in opening and stamp != sha256_recorded(text):
+        raise ValueError("The saved wake's opening changed")
+    # The loop kept this input even if the observation is gone.
+    admitted = task.get("text")
+    _set_wake_text(task, text)
+    record = read_wake_return(lambda: load_task_result(drive_root, task_id, strict=True, body_only=True)) or {}
+    previous = record.get("metadata")
+    parked = record.get("park_task")
+    if not isinstance(parked, dict) or parked.get("id") != task_id or not parked.get("_is_direct_chat"):
+        parked = {}
+    # A direct pause can outlive a failed first RUNNING write. Never retry a mismatched capture.
+    if previous is None or (isinstance(previous, dict) and WAKE_OBSERVATION_KEY not in previous):
+        previous = parked.get("metadata")
+    wake = _matching_capture(drive_root, task_id, previous, opening, metadata)
+    form = opening.get("wake_form")
+    messages = saved_start.get("messages") or ()
+
+    def opening_inputs():
+        for row in messages:
+            if not isinstance(row, dict) or row.get("role") not in ("system", "user"):
+                break  # only the opening, possibly after a host notice
+            if row.get("role") == "user":
+                yield row.get("content")
+
+    unsent, exact_input = _restores_unsent_pause(saved_start), None
+    if form != "full":
+        # Even an abandoned send can leave the next request needing this pointer.
+        # Only proof of no send lets the loop change its delivery.
+        from ouroboros.context_input_selection import task_input_source, unconsumed_input
+        from ouroboros.artifacts import read_actor_source_bytes
+
+        ref = task_input_source(text) if form in (None, "nano_pointer") else None
+        if (ref is not None and text in opening_inputs()
+                and unconsumed_input(messages, None, saved_start.get("usage"), None) is not None):
+            exact_input = read_wake_return(lambda: read_actor_source_bytes(drive_root, task_id, ref))
+        if unsent and not wake and exact_input is None and (form or ref is not None or opening.get("wake_source_sha256")):
+            raise ValueError("The unsent wake's source could not be verified")
+    if not wake:
+        return
+    forms = wake.get("opening_forms")
+    metadata[WAKE_OBSERVATION_KEY] = wake
+    if isinstance(carried := previous.get(WAKE_CONTINUITY_KEY), dict):
+        metadata[WAKE_CONTINUITY_KEY] = carried
+    if form != "full" and isinstance(forms, dict):
+        # The first round can restore the whole input after a short start (_project_wake_input).
+        # A direct park can also carry it. Only the original binding identifies those bytes.
+        for value in (admitted, record.get("text"), parked.get("text"), *opening_inputs()):
+            if isinstance(value, str) and sha256_recorded(value) == forms.get("full"):
+                _set_wake_text(task, value)
+                break
+    elif (unsent and exact_input is not None and wake.get("safety_source_error")
+          and isinstance(value := parked.get("text"), str) and recorded_json(value).encode() == exact_input):
+        # A failed mask left no forms. The pointer independently binds the parked text.
+        _set_wake_text(task, value)
+    # attach_task_contract built one draft for the task and its metadata from the queue's seed.
+    # Restore only its aim. A short opening may have no whole rendering left in the checkpoint.
+    draft = task.get("task_contract")
+    if (form != "full" and task["text"] == text and not task.get("objective") and not task.get("description")
+            and isinstance(draft, dict) and draft.get("source") == "host_draft" and draft.get("objective") == text.strip()
+            and isinstance(saved := previous.get("task_contract"), dict) and saved.get("source") == "host_draft"
+            and isinstance(objective := saved.get("objective"), str) and objective and objective != text.strip()):
+        draft["objective"] = objective
+        task["_wake_assignment_sha256"] = sha256_recorded(objective)
+
+
+def _matching_capture(drive_root, task_id, previous, opening, metadata):
+    """A different capture is a gap. A read failure leaves the saved work to its recovery owner."""
+    from ouroboros.safety_wake import STAMP, VERSION
+
+    wake = previous.get(WAKE_OBSERVATION_KEY) if is_own_clock_wake(previous) else None
+    if not isinstance(wake, dict):
+        return
+    root = str(pathlib.Path(drive_root).resolve())
+
+    def own(ref):
+        return isinstance(ref, dict) and ref.get("task_id") == task_id and ref.get("canonical_root") == root
+
+    source, evidence = wake.get("source"), wake.get("safety_source")
+    digest = opening.get("wake_source_sha256")
+    matches = own(source) and source.get("sha256") and ("wake_source_sha256" not in opening or digest == source["sha256"])
+    if matches and not digest and STAMP not in opening:
+        # An old overview names its source. The same task can have several captures.
+        matches = (opening["content"] in (wake.get("projection_text"), wake.get("pointer_text"))
+                   and isinstance(source["sha256"], str) and source["sha256"] in opening["content"])
+    if "safety_version" not in wake and STAMP not in opening:
+        # An old process-local stamp cannot confirm a boundary.
+        if matches:
+            metadata[WAKE_OBSERVATION_KEY] = {k: v for k, v in wake.items() if k != "accepted_boundary"}
+        return
+    if wake.get("safety_version") != VERSION:
+        return
+    forms, form, stamp = wake.get("opening_forms"), opening.get("wake_form"), opening.get(STAMP)
+    if wake.get("safety_source_error") and not evidence and STAMP not in opening:
+        if not matches:
+            metadata[WAKE_OBSERVATION_KEY] = {"safety_version": VERSION, "safety_source_error": wake["safety_source_error"]}
+            return
+    elif (not matches or not own(evidence) or not evidence.get("sha256") or evidence["sha256"] != opening.get("wake_evidence_sha256")
+          or not stamp or not isinstance(forms, dict) or not isinstance(form, str)
+          or form != "nano_pointer" and forms.get(form) != stamp):
+        return
+    elif not digest and "accepted_boundary" in wake:
+        # Before the clock stamped its source, only the stamped mask record linked
+        # the opening to one observation among captures under the same task id.
+        from ouroboros.artifacts import read_actor_source_bytes
+
+        try:
+            proof = json.loads(read_wake_return(lambda: read_actor_source_bytes(drive_root, task_id, evidence)))
+        except (OSError, ValueError):
+            wake = {k: v for k, v in wake.items() if k != "accepted_boundary"}
+        else:
+            if (not isinstance(proof, dict) or proof.get("task_id") != task_id
+                    or proof.get("source_sha256") != source["sha256"] or proof.get("forms") != forms):
+                return
+    return _confirmed_observation(drive_root, task_id, wake)
 
 
 def bind_wake_observation(drive_root: Any, task: Dict[str, Any], observation: WakeObservation,

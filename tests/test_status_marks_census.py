@@ -106,3 +106,30 @@ def test_a_cold_sleep_waits_by_itself_on_both_sides():
     assert _server_mark("budget_paused", pause_cause="sleep") == "still"
     assert _server_mark("budget_paused", pause_cause="owner") == "pause"
     assert "phase === 'budget_paused' && pauseCause === 'sleep' ? 'still'" in CHIP.read_text(encoding="utf-8")
+
+
+def test_failed_sleep_return_is_paused_in_the_census_and_work(tmp_path, monkeypatch):
+    from ouroboros.budget_pause import exact_pause_marker
+    from ouroboros.task_results import write_task_result
+    from ouroboros.work_stop import stop_presentation
+    from tests._budget_pause_exact_helpers import _install_queue
+    from tests._work_projection_shared import state_fields
+
+    _, _, workers = _install_queue(tmp_path, monkeypatch)
+    pause = {"state": "paused", "reason": "sleep", "sleep": {"mode": "cold", "sleep_id": "s"},
+             "pause_id": "p", "task_attempt": 1, "scope": "task", "root_task_id": "wake",
+             "grant": {"grant_id": "g", "revoked_at": 2, "return_refusal": "saved_work_unverified"}}
+    task = {"id": "wake", "type": "task", "chat_id": 1, "root_task_id": "wake",
+            "_budget_pause": exact_pause_marker(pause, default_root="wake")}
+    workers.PENDING.append(task)
+    write_task_result(tmp_path, "wake", "scheduled", chat_id=1, root_task_id="wake", budget_pause=pause)
+    body = state_fields(tmp_path)
+    [row] = body["active_chat_activities"]
+    [work] = body["works"]
+    assert row["phase"] == "budget_paused" and row["can_resume"] and not row["stop"]
+    assert row["pause_cause"] == stop_presentation({"budget_pause": pause})["pause_cause"] != "sleep"
+    assert work["activity"] == "paused" and work["mark"] == "pause"
+    assert work["because"][0]["code"] == "saved_work_unverified"
+    assert stop_presentation(task, {"budget": {"wake": {"status": "active"}}})["pause_cause"] == "budget"
+    held = stop_presentation({**task, "_budget_pause_hold": {"reason": "panic_hold"}})
+    assert held["reason"]["code"] == "after_panic" and held["release"] == "owner"

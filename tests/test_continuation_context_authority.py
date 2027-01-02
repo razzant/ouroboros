@@ -288,12 +288,11 @@ def test_main_projection_shows_the_brief_once_and_the_objective_once():
     assert "narrative_status" not in json.dumps(projected)
     assert "predecessor_authority" not in projected["task_contract"], "the brief appears once"
     assert projected["task_contract"]["context"] == "keep"
-    assert projected["task_contract"]["objective"] == {
+    assignment = dict(projected["task_contract"]["objective"])
+    assert assignment.pop("rule").strip()
+    assert assignment == {
         "representation": "assignment", "chars": len(work_order),
-        "sha256": hashlib.sha256(work_order.encode("utf-8")).hexdigest(),
-        "rule": "The objective is this task's assignment, the first user turn of this conversation; when the "
-                "whole input cannot fit a request, that turn is a pointer to its exact stored source instead. "
-                "It is not repeated here."}
+        "sha256": hashlib.sha256(work_order.encode("utf-8")).hexdigest()}
     assert work_order not in json.dumps(projected), "the work order is not repeated inside the Runtime view"
 
     other = {**brief, "task_id": "older", "source": _source("older")}

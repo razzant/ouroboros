@@ -1,16 +1,12 @@
 """Post-task result emission, root post-task work, and review context.
 
-``emit_task_results`` derives the loop outcome once, emits the lifecycle and
-usage events, registers the final answer in the durable outbox, stores the
-result (``_store_task_result`` via ``write_task_result``, which stamps
-``task_result_schema``) and dispatches the root-only post-task synthesis
-(checkpointed by ``post_task_checkpoint``).
+``emit_task_results`` derives one outcome, emits lifecycle and usage events, registers the answer in the outbox,
+stores it (``_store_task_result`` via ``write_task_result``, which stamps ``task_result_schema``) and dispatches
+root-only synthesis (``post_task_checkpoint``).
 
-``total_rounds``/``prompt_tokens``/``completion_tokens`` on the stored result
-come from the usage ledger (``reconstruct_task_cost``); the loop's own tally
-rides ``loop_outcome.usage``. A capture the ledger could not read is ``None``
-(unknown), never zero. A task exception is ``failure.kind = "runtime"``, not a
-provider failure (``derive_loop_outcome``).
+Stored ``total_rounds``/``prompt_tokens``/``completion_tokens`` come from the ledger (``reconstruct_task_cost``);
+unreadable means ``None``, never zero. The loop's tally is in ``loop_outcome.usage``. ``derive_loop_outcome``
+classifies a task exception as ``failure.kind = "runtime"``, not provider failure.
 """
 
 from __future__ import annotations
@@ -1203,7 +1199,7 @@ def retained_end_events(env, task, row, *, evaluated=None):
     return [_build_task_done_event({**task, **row}, row, {}, axes or {}, row.get("reason_code") or "", {}, {}, "")]
 
 
-def _result_claim(env, task, current, text, usage, *, delivery=False, initial=False, fields=None):
+def _result_claim(env, task, current, text, usage, *, delivery=False, initial=False, fields=None, prestart=False):
     """The same eligibility and attempt projection before effects and inside the result write."""
     first, legacy = (None, False) if initial else (usage.get("_exception_end"), "_exception_end" not in usage)
     root = task.get("budget_drive_root") or getattr(env, "budget_drive_root", None) or env.drive_root
@@ -1215,6 +1211,11 @@ def _result_claim(env, task, current, text, usage, *, delivery=False, initial=Fa
         if (not delivery and current.get("status") == STATUS_CANCELLED
                 or not _owns_ending(task, first, current, text, fields or usage, legacy_finish=legacy)):
             return None
+    if fields is not None and (prestart or usage.get("_start_refused") is True):
+        from ouroboros.consciousness_authority import is_own_clock_wake
+        if is_own_clock_wake(task.get("metadata")):
+            from ouroboros.consciousness_wake import unconfirmed_return
+            claim.update(unconfirmed_return(task, current, unstarted=fields))
     # The field projector cannot open another store. The issuing transaction checks its own handoff below.
     return None if claim and fields is None and displaced_handoff(task, current, root) else claim
 
@@ -1333,10 +1334,8 @@ def _store_task_result(env: Any, task: Dict[str, Any], text: str,
                     "cost_accounting_status": "unavailable",
                     "cost_final": False,
                 })
-        # Compatibility projection only. The physical-attempt ledger is the sole
-        # monetary authority; the supervisor replaces the root projection with the
-        # exact subtree total at terminal handling. Do not independently walk task
-        # results here: that was a second accounting engine and could double-count.
+        # The physical-attempt ledger owns money. The supervisor replaces this root projection with the
+        # subtree total at terminal handling; walking results here would risk double-counting.
         _cost_with_children = cost_fields.get("accounted_upper_bound_usd")
         review_projection = _compact_review_projection(llm_trace, task, env.drive_root)
         attempt = source_task_attempt(task)

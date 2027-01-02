@@ -590,10 +590,9 @@ def install_exact_budget_pause(ctx: Any, task_id: str, checkpoint: Dict[str, Any
                 paused_task.update(preserve_carrier(meta["task"], paused_task))
                 carry_note_binding(meta, attempt, paused_task, meta["task"], evt.get("task"))
             ctx.RUNNING.pop(task_id, None)
-            paused_task["_budget_pause"] = marker
-            paused_task["_park_confirmation"] = ticket
+            paused_task.pop("_wake_prepare", None)
             # The worker recorded detachment on the durable pause, after it received its task.
-            paused_task.update(detached_fields(paused_task, row))
+            paused_task.update(detached_fields(paused_task, row), _budget_pause=marker, _park_confirmation=ticket)
             if task.get("_is_direct_chat") or evt.get("_is_direct_chat"):
                 counter = getattr(queue_mod, "QUEUE_SEQ_COUNTER_REF", None)
                 if isinstance(counter, dict) and "_queue_seq" not in paused_task:

@@ -329,7 +329,7 @@ def _owned_live_task_ids(ctx: Any, *, saved_pauses: bool = False) -> list:
     with POST_TASK_SYNTHESIS_LOCK:
         task_ids.extend(task_id for (path, task_id) in POST_TASK_SYNTHESIS_INFLIGHT if path == root)
     task_ids = [tid for tid in dict.fromkeys(task_ids) if tid]
-    return task_ids if saved_pauses else census_without_saved_pauses(task_ids, DATA_DIR)
+    return task_ids if saved_pauses else census_without_saved_pauses(task_ids, DATA_DIR, ctx.RUNNING)
 
 
 def _stop_owned_work(ctx: Any) -> list:
@@ -361,7 +361,8 @@ def _stop_owned_work(ctx: Any) -> list:
         withheld = {tid for tid, meta in dict(ctx.RUNNING or {}).items()
                     if isinstance(meta, dict) and requires_quiz_reader(meta.get("task"))}
         withheld.update(task["id"] for task in direct_chat_turns() if requires_quiz_reader(task) and task.get("id"))
-    stopped = [tid for tid in census_without_saved_pauses(census, DATA_DIR) if tid not in returning | withheld]
+    candidates = census_without_saved_pauses(census, DATA_DIR, ctx.RUNNING)
+    stopped = [tid for tid in candidates if tid not in returning | withheld]
     for task_id in stopped:
         try:
             request_cancel(DATA_DIR, task_id, reason="Owner restart", source="owner_restart",

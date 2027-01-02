@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
+from ouroboros.work_stop import failed_wake_return_fields
 from ouroboros.work_stop_view import refusal_view, stop_view
 
 # Neither carrier feeds a surviving public normalization (loop cost stays inside loop_outcome).
@@ -174,6 +175,14 @@ def _prepare_list_row(row: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def project_task_pause(row: dict) -> dict:
+    """Resolve the return for both task reads before the list drops the grant. Detail keeps its evidence."""
+    pause = row.get("budget_pause")
+    if isinstance(pause, dict) and (fields := failed_wake_return_fields(pause, stop=row.get("current_stop"))):
+        return {**row, "budget_pause": {**pause, **fields}}
+    return row
+
+
 def compact_list_row(row: Dict[str, Any], *, project_public: bool = False) -> Dict[str, Any]:
     """Compact a task row; on HTTP reads use the shared public adapter before the remaining cuts."""
     row = _prepare_list_row(row)
@@ -182,7 +191,7 @@ def compact_list_row(row: Dict[str, Any], *, project_public: bool = False) -> Di
 
         row = public_task_result(row)
     out: Dict[str, Any] = {}
-    for key, value in row.items():
+    for key, value in project_task_pause(row).items():
         if key in LIST_ROW_DROPPED_FIELDS:
             continue
         if key == "metadata" and isinstance(value, dict):

@@ -13,6 +13,7 @@ from tests._budget_pause_exact_helpers import _fast_hold, _install_queue, _loop_
 
 def technical(root, mp):
     from ouroboros import budget_pause as bp
+    from ouroboros.pause_notices import authority_envelope
 
     q, state, workers = _install_queue(root, mp)
     mp.setattr(state, "budget_remaining", lambda *a, **kw: 5.0)
@@ -24,9 +25,8 @@ def technical(root, mp):
         reason="authority",
         scope="task",
         rail=bp.RAIL_CONTROL_AUTHORITY,
-        cause="dispatch_fence_invalid",
         state="paused",
-        auto_resume=True,
+        **authority_envelope("dispatch_fence_invalid"),
     )
     bp.set_budget_pause(root, task["id"], row)
     task["_budget_pause"] = bp.exact_pause_marker(row)
@@ -321,6 +321,147 @@ def test_consumed_notice(tmp_path, monkeypatch):
     notice = messages[-1]["content"].split("(paused ")[0]
     assert handoff["authority"] == "authority_readable" and not handoff["by"]
     assert "explicit Resume" not in notice and ("dispatch_fence_invalid" in notice or "stopped for" in notice)
+
+
+@pytest.mark.parametrize("revoked", [False, True])
+def test_restart_before_running_recovers_the_failed_wake_grant(tmp_path, monkeypatch, revoked):
+    """The last snapshot carries the grant, or its proposal beside the pause if only revocation landed."""
+    from ouroboros import budget_pause as bp
+    from ouroboros.queue_observation import load_queue_document
+    from ouroboros.task_results import load_task_result
+    from ouroboros.work_stop import continuation_refusal, stop_presentation
+    from supervisor.budget_resume import revoke_exact_budget_resume
+    from supervisor.exact_resume_publication import record_failed_wake_return
+    from supervisor.sleep_wake import wake_ready_sleepers
+
+    q, workers, task = technical(tmp_path, monkeypatch)
+    assert wake_ready_sleepers(q)[0]["ok"]
+    if not revoked:
+        assert q.publish_queue_snapshot("before_dispatch")
+    [pending] = load_queue_document(tmp_path, fresh=True)["pending"]
+    assert bool(pending["task"]["_budget_pause"]) is revoked
+    ctx, _ = _loop_ctx(tmp_path, task["id"])
+    handoff = ctx.budget_pause_resume = task["_budget_pause_resume"]
+    assert pending["task"]["_budget_pause_resume"]["grant_id"] == handoff["grant_id"]
+    record_failed_wake_return(ctx)
+    if revoked:
+        assert revoke_exact_budget_resume(task, "worker_death_before_consumption")
+        # A different proposed handoff beside this same pause never inherited the failed grant.
+        proposal = {**pending["task"], "_budget_pause_resume": {**handoff, "grant_id": "another"}}
+        assert revoke_exact_budget_resume(proposal, "restart_before_dispatch")
+        assert not continuation_refusal(proposal) and not proposal.get("_park_confirmation")
+    workers.PENDING.clear()
+    q.init(tmp_path)
+    assert q.restore_pending_from_snapshot() == 1
+    [parked] = workers.PENDING
+    row = load_task_result(tmp_path, ctx.task_id, strict=True)
+    assert row["status"] == "scheduled" and row["reason_code"] == "restore_refused"
+    assert row["budget_pause"]["grant"]["revoked_at"] and not parked.get("_budget_pause_resume")
+    refusal = continuation_refusal(parked)
+    assert refusal == {"reason": "restore_refused:saved_work_unverified", "task_attempt": ctx.task_attempt,
+                       "pause_id": handoff["pause_id"], "grant_id": handoff["grant_id"]}
+    events = map(json.loads, (tmp_path / "logs/events.jsonl").read_text(encoding="utf-8").splitlines())
+    [event] = [e for e in events if e.get("type") == "budget_scope_paused" and e.get("park_grant_id") == handoff["grant_id"]]
+    assert event["refusal"] == row["resource_limit"]["refusal"] == refusal
+    assert event["auto_resume"] is row["resource_limit"]["auto_resume"] is False
+    for source in (parked, row):
+        view = stop_presentation(source)
+        assert view["reason"]["code"] == "saved_work_unverified" and view["resumable"]
+        assert view["stop"]["auto_resume"] is False
+    held = stop_presentation({**parked, "_budget_pause_hold": {"reason": "panic_hold"}})
+    assert held["release"] == "owner" and held["reason"]["code"] == "after_panic"
+    assert not any(result["ok"] for result in wake_ready_sleepers(q))
+    # A failed publication must undo the press, including the first grant's refusal.
+    with monkeypatch.context() as fault:
+        fault.setattr(q, "publish_queue_snapshot", lambda **kw: False)
+        assert q.resume_budget_paused_task(ctx.task_id)["error"] == "snapshot_not_persisted"
+    assert continuation_refusal(parked) == refusal and parked["_budget_pause"]["auto_resume"] is False
+    assert q.resume_budget_paused_task(ctx.task_id)["ok"]
+    assert not bp.budget_pause_row(tmp_path, ctx.task_id)["grant"].get("return_refusal")
+
+    # An ordinary withdrawal before dispatch restores the underlying technical pause.
+    [pending] = load_queue_document(tmp_path, fresh=True)["pending"]
+    retry = pending["task"]["_budget_pause_resume"]
+    assert revoke_exact_budget_resume(parked, "budget_exhausted_before_dispatch")
+    point = bp.budget_pause_row(tmp_path, ctx.task_id)
+    assert point["grant"]["grant_id"] == retry["grant_id"] != handoff["grant_id"]
+    assert not continuation_refusal(parked)
+    for key in ("cause", "auto_resume", "resume_policy"):
+        assert retry["pause"][key] == parked["_budget_pause"][key] == point[key]
+    assert stop_presentation(parked)["stop"]["auto_resume"] is True
+    assert wake_ready_sleepers(q)[0]["ok"]
+    ctx.budget_pause_resume = parked["_budget_pause_resume"]
+    record_failed_wake_return(ctx)
+    assert revoke_exact_budget_resume(parked, "restart_before_dispatch")
+    assert continuation_refusal(parked) == {**refusal, "grant_id": ctx.budget_pause_resume["grant_id"]}
+
+
+@pytest.mark.parametrize("fault, reason, code", [
+    ("budget_pause_row", "budget_exhausted_before_dispatch", "pause_record_unreadable_at_revoke"),
+    ("set_budget_pause", "budget_exhausted_before_dispatch", "resume_grant_revocation_unwritten"),
+    ("set_budget_pause", "restart_before_dispatch", "restart_revocation_unwritten"),
+], ids=["read", "write", "restart-write"])
+def test_failed_withdrawal_needs_resume_until_a_fresh_grant_is_withdrawn(tmp_path, monkeypatch, fault, reason, code):
+    from ouroboros import budget_pause as bp
+    from ouroboros.gateway.main_decisions import owner_actions
+    from ouroboros.gateway.state import _chat_activities_snapshot_safe
+    from ouroboros.gateway.tasks import _task_get_response, _tasks_list_payload
+    from ouroboros.work_stop import STOP_TEXT, continuation_refusal, stop_presentation
+    from supervisor.budget_resume import revoke_exact_budget_resume
+    from supervisor.exact_resume_publication import record_failed_wake_return
+    from supervisor.sleep_wake import wake_ready_sleepers
+
+    q, _, task = technical(tmp_path, monkeypatch)
+    assert wake_ready_sleepers(q)[0]["ok"]
+    ctx, _ = _loop_ctx(tmp_path, task["id"])
+    ctx.budget_pause_resume = task["_budget_pause_resume"]
+    record_failed_wake_return(ctx)
+    assert revoke_exact_budget_resume(task, "restart_before_dispatch")
+    retry = q.resume_budget_paused_task(task["id"])
+    assert retry["ok"] and task["_budget_pause_resume"]["pause"]["auto_resume"] is True
+
+    def unavailable(*args, **kwargs):
+        raise OSError("pause store unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(bp, fault, unavailable)
+        assert not revoke_exact_budget_resume(task, reason)
+    refusal = continuation_refusal(task)
+    assert (refusal["reason"], refusal["grant_id"]) == (code, retry["grant_id"])
+    assert not task.get("_budget_pause_resume") and task["_budget_pause"]["resume_policy"] == bp.RESUME_POLICY
+    assert not any(result["ok"] for result in wake_ready_sleepers(q))
+    view = stop_presentation(task)
+    assert view["resumable"] and view["reason"]["code"] == code and view["stop"]["auto_resume"] is False
+    [activity] = _chat_activities_snapshot_safe(tmp_path, copied=([], [task], {}, [], [], []))
+    assert activity["pause_reason"] == STOP_TEXT[code] and owner_actions(activity) == ({}, True)
+    assert q.publish_queue_snapshot("failed_withdrawal")
+
+    def check_manual_return(state):
+        page = _tasks_list_payload(tmp_path, set(), 50, False)
+        [pending] = page["queue"]["pending"]
+        [listed] = page["tasks"]
+        detail = _task_get_response(SimpleNamespace(
+            path_params={"task_id": task["id"]}, app=SimpleNamespace(state=SimpleNamespace(drive_root=tmp_path))))
+        for marker in (pending["task"]["_budget_pause"], listed["budget_pause"], json.loads(detail.body)["budget_pause"]):
+            assert marker["cause"] == code and marker["auto_resume"] is False
+        stored = bp.budget_pause_row(tmp_path, task["id"])
+        assert stored["state"] == state and stored["auto_resume"] is True
+        assert stored["grant"]["grant_id"] == retry["grant_id"]
+        assert bool(stored["grant"].get("revoked_at")) is (state == "paused")
+        for changed in ({"grant_id": "another"}, {"queue_freshness": "stale"}):
+            other = {"budget_pause": stored, "current_stop": {**listed["current_stop"], **changed}}
+            assert stop_presentation(other)["stop"]["auto_resume"] is True
+
+    check_manual_return("resume_granted")
+    with monkeypatch.context() as patch:
+        patch.setattr(q, "publish_queue_snapshot", lambda **kw: False)
+        assert q.resume_budget_paused_task(task["id"])["error"] == "snapshot_not_persisted"
+    assert continuation_refusal(task) == refusal and not any(result["ok"] for result in wake_ready_sleepers(q))
+    check_manual_return("paused")
+    assert q.resume_budget_paused_task(task["id"])["ok"]
+    assert revoke_exact_budget_resume(task, "budget_exhausted_before_dispatch")
+    assert not continuation_refusal(task) and task["_budget_pause"]["auto_resume"] is True
+    assert wake_ready_sleepers(q)[0]["ok"]
 
 
 @pytest.mark.parametrize("technical_wait", [False, True])

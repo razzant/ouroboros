@@ -36,12 +36,13 @@ from ouroboros.utils import (
 from ouroboros.budget_pause import BudgetPauseRequested
 from ouroboros.usage_accounting import BudgetExceeded
 from ouroboros.llm import LLMClient
+from ouroboros.llm_attempt import PhysicalDispatchInterrupted, require_physical_dispatch_window
 from ouroboros.model_wait import ModelWaitInterrupted, current_model_wait, settle_execution_carry
 from ouroboros.tools import ToolRegistry
 from ouroboros.tools.registry import ToolContext
 from ouroboros.memory import Memory
 from ouroboros.context import build_llm_messages
-from ouroboros.loop import _resolve_task_cost_ceiling, carried_inline_round_cap, run_llm_loop
+from ouroboros.loop import _resolve_task_cost_ceiling, carried_inline_round_cap, load_saved_wake, run_llm_loop
 from ouroboros.observability import task_timing_scope
 from ouroboros.process_custody import current_custody_session_id
 from ouroboros.agent_startup_checks import (
@@ -59,7 +60,7 @@ from ouroboros.terminal_time import (captured_task_attempt, displaced_handoff, e
                                      mark_start_refusal, source_task_attempt)
 from ouroboros.task_results import STATUS_RUNNING, write_task_result
 from ouroboros.contracts.task_constraint import normalize_task_constraint
-from ouroboros.consciousness_authority import apply_consciousness_authority
+from ouroboros.consciousness_authority import apply_consciousness_authority, is_own_clock_wake
 from ouroboros.contracts.task_contract import attach_task_contract
 from ouroboros.outcomes import infra_failed_axes
 from ouroboros import body_candidate, extension_late_result, mcp_task_session, route_choice, route_rules
@@ -163,6 +164,12 @@ def _task_exception_terminal(env: Any, task: Dict[str, Any], exc: Exception, dri
         place = result_placement(env, task) if root and not keep_terminal and not task.get("_skip_post_task_synthesis") else None
         accepted = False
 
+        def project(row, new):
+            if is_own_clock_wake(task.get("metadata")):
+                from ouroboros.consciousness_wake import unconfirmed_return
+                new.update(unconfirmed_return(task, row))  # Keep sources without advancing past an unverified opening.
+            return project_executor_result(env, task, usage, row, new, initial=True)
+
         def first(txn, current, document):
             nonlocal accepted
             if displaced_handoff(task, current, txn.root, txn=txn):
@@ -174,8 +181,7 @@ def _task_exception_terminal(env: Any, task: Dict[str, Any], exc: Exception, dri
 
         stored = write_task_result(
             env.drive_root, str(task.get("id") or ""), STATUS_FAILED,
-            _field_projector=lambda *row: project_executor_result(env, task, usage, *row, initial=True),
-            _last_word=first,
+            _field_projector=project, _last_word=first,
             **({"ts": utc_now_iso(), "_is_direct_chat": bool(task.get("_is_direct_chat"))} if place else {}),
             _terminal_observed=True, result=text, reason_code="task_exception", loop_outcome={k: v for k, v in loop_outcome.items() if k != "trace_refs"},
             outcome_axes=loop_outcome.get("outcome_axes") or infra_failed_axes(
@@ -203,29 +209,25 @@ def _settle_start_origin(task: Dict[str, Any]) -> float:
 
 
 def _load_start_continuation(ctx: Any, task: Dict[str, Any], saved: Optional[dict] = None) -> dict:
-    """Bind the same carriers before dispatch and at loop setup, reusing the first read."""
+    """Bind the same carriers before dispatch and at loop setup, reusing the first validated read."""
+    from ouroboros import budget_pause, owner_wait, working_checkpoint
+    from ouroboros.owner_wait_store import wait_for_store
+
     ctx.owner_wait_resume = task.get("_owner_wait_resume")
     ctx.budget_pause_resume = task.get("_budget_pause_resume")
     ctx.working_recovery = (task.get("_working_recovery") or {}) if "_working_recovery" in task else None
-    if saved is not None:
-        return saved
-    from ouroboros.owner_wait import governing_continuation, load_owner_wait
-    carrier = governing_continuation(task)
-    if carrier == "owner_wait":
-        return load_owner_wait(ctx)
-    if carrier == "exact_pause":
-        from ouroboros.budget_pause import load_budget_pause
-        from ouroboros.owner_wait_store import wait_for_store
-        return wait_for_store(ctx, lambda: load_budget_pause(ctx))
-    if carrier == "working":
-        from ouroboros.working_checkpoint import load_recovery
-        try:
-            return load_recovery(ctx)
-        except ModelWaitInterrupted:
+    if saved is not None or not (carrier := owner_wait.governing_continuation(task)):
+        return saved or {}
+    load = {"owner_wait": owner_wait.load_owner_wait, "exact_pause": budget_pause.load_budget_pause,
+            "working": working_checkpoint.load_recovery}[carrier]
+    if is_own_clock_wake(task.get("metadata")):
+        return load_saved_wake(ctx, load, task=task)
+    try:
+        return wait_for_store(ctx, lambda: load(ctx)) if carrier == "exact_pause" else load(ctx)
+    except Exception as exc:
+        if carrier != "working" or isinstance(exc, ModelWaitInterrupted):
             raise
-        except Exception:
-            pass  # The loop discloses the selected source's gap, without fallback.
-    return {}
+        return {}  # The loop discloses the selected source's gap, without fallback.
 
 
 def _restore_saved_clocks(ctx: Any, task: Dict[str, Any], saved_wait: Optional[dict] = None) -> None:
@@ -580,13 +582,7 @@ class OuroborosAgent:
                 **{key: task[key] for key in ("suggested_name",) if task.get(key)},  # the name its queue row carries
                 _field_projector=lambda current, fields: executor_fields(current, {
                     k: v for k, v in fields.items() if k != "suggested_name" or not current.get(k)}),
-                chat_id=task.get("chat_id"),
                 _is_direct_chat=bool(task.get("_is_direct_chat")),
-                parent_task_id=task.get("parent_task_id"),
-                root_task_id=task.get("root_task_id"),
-                session_id=task.get("session_id"),
-                actor_id=task.get("actor_id"),
-                delegation_role=task.get("delegation_role"),
                 # The producer's raw origin marker (promote_chat_to_task, presence_promote,
                 # api, ...): ``dialogue_provenance.run_origin`` reads it from this record.
                 source=task.get("source"),
@@ -596,6 +592,7 @@ class OuroborosAgent:
                 objective=task.get("objective") or task.get("description"),
                 child_drive_root=task.get("child_drive_root") or task.get("drive_root"),
                 **{key: task.get(key) for key in (
+                    "chat_id", "parent_task_id", "root_task_id", "session_id", "actor_id", "delegation_role",
                     "role", "description", "expected_output", "constraints", "context", "memory_mode", "drive_root",
                     "budget_drive_root", "workspace_root", "workspace_mode", "task_constraint", "task_contract",
                     "model_lane", "requested_model_lane", "parent_model_lane", "requested_executor",
@@ -721,6 +718,9 @@ class OuroborosAgent:
         sanitized_task = sanitize_task_for_event(task, drive_logs)
         if persisted := self._persist_running_record(task):  # its source stored first (DEVELOPMENT 03): the event counts the lists
             sanitized_task = count_routing_lists(sanitized_task)
+        elif is_own_clock_wake(task.get("metadata")):
+            require_physical_dispatch_window(raise_busy=False)  # A Stop during the write owns the ending.
+            raise OSError("Could not confirm the wake's opening and attempt")
         if late_refusal := extension_late_result.claim_running_return_execution(self.env.drive_root, task, persisted=persisted):
             return None, [], {"authority_source_unavailable": late_refusal}
         append_jsonl(drive_logs / "events.jsonl", {"ts": utc_now_iso(), "type": "task_received", "task": sanitized_task,
@@ -1016,7 +1016,6 @@ class OuroborosAgent:
                 # refusal (an accepted Stop, Pause or deadline decides first); only this bounded probe may repeat.
                 from ouroboros._usage_wait import retry_presend
                 from ouroboros.model_wait import dispatch_control_reason
-                from ouroboros.llm_attempt import PhysicalDispatchInterrupted
                 from ouroboros.deployment_extensions import hold_reason  # a required extension not running HERE
                 reason = retry_presend(lambda: dispatch_control_reason(waiter, before_task_start=True),
                                        check=False, before_task_start=True) or (
@@ -1279,9 +1278,11 @@ class OuroborosAgent:
                 except (BudgetExceeded, BudgetPauseRequested):
                     raise
                 except Exception as e:
-                    if (isinstance(e, ModelWaitInterrupted) and not getattr(e, "control_rails_seen", False)
-                            and evidence_read_contended(e.__cause__)):
-                        raise  # the loop rechecks the grant before its first round
+                    # The loop rechecks the grant before its first round. The handler below applies Stop,
+                    # and the worker's live-pause check leaves an unconsumed grant to the reaper.
+                    if getattr(e, "_wake_pause_read_failed", False) or (isinstance(e, ModelWaitInterrupted)
+                            and not getattr(e, "control_rails_seen", False) and evidence_read_contended(e.__cause__)):
+                        raise
                     if _worker_immediate_stop(e, current_model_wait()):
                         # Empty events leave its queue slot/project owned until
                         # supervisor cancellation kills and settles this task.
@@ -1319,17 +1320,17 @@ class OuroborosAgent:
             _retire_working_checkpoint(self.tools._ctx, task)  # retire only after durable persistence readback
             return events
 
-        except (MinimumViewUnfit, OllamaUpgradeRequired, ModelWaitInterrupted) as refusal:
-            if isinstance(refusal, ModelWaitInterrupted):
+        except (MinimumViewUnfit, OllamaUpgradeRequired, ModelWaitInterrupted, PhysicalDispatchInterrupted) as refusal:
+            if isinstance(refusal, (ModelWaitInterrupted, PhysicalDispatchInterrupted)):
                 from ouroboros.working_checkpoint import SOURCE_OWNER_WAIT
                 from supervisor.owner_stop import runner_reads_stop
 
-                if not evidence_read_contended(refusal.__cause__):
+                waiter, gate = current_model_wait(), isinstance(refusal, PhysicalDispatchInterrupted)
+                if not gate and not evidence_read_contended(refusal.__cause__):
                     raise
-                waiter = current_model_wait()
                 if not runner_reads_stop(waiter) and _worker_immediate_stop(refusal, waiter):
-                    return []
-                if not task.get("_owner_wait_resume") and (task.get("_budget_pause_resume")
+                    return []  # Stop owns the slot and the ending, also while reading a saved wake.
+                if gate or not task.get("_owner_wait_resume") and (task.get("_budget_pause_resume")
                         or (task.get("_working_recovery") or {}).get("source_kind") != SOURCE_OWNER_WAIT):
                     raise  # an unconsumed exact grant belongs to worker recovery
             elif inline_execution(task) and (getattr(self, "_realtime_turn", None) is not None or execution_kind(task) == "presence"):

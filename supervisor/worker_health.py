@@ -606,13 +606,22 @@ def _complete_exact_budget_pause_after_death(job: dict, root: pathlib.Path, task
     from ouroboros.budget_pause import (
         LIVE_PAUSE_STATES, STATE_RESUME_GRANTED, STATE_RESUMED, budget_pause_row,
     )
-    from supervisor.events_budget import install_exact_budget_pause
+    from ouroboros.store import StoreBusy, StoreError, StoreLost
+    from supervisor.events_budget import _parking_lock, install_exact_budget_pause
+    from supervisor.restart_retention import _latch_unseen_pause, exact_pause_row, pause_ids, unseen_pause
     from supervisor.task_reaper import TerminalFileRecoveryPending
 
     result_root = pathlib.Path(task.get("budget_drive_root") or root)
     try:
         row = budget_pause_row(result_root, task_id)
-    except Exception:
+    except Exception as exc:
+        # Revocation replaces the handoff with its exact marker before the park's own read can defer.
+        handoff = task.get("_budget_pause_resume")
+        has_grant = isinstance(handoff, dict) and handoff.get("pause_id") and handoff.get("grant_id")
+        # Even opening the store's name lock can fail before the store can report consumption.
+        if (isinstance(exc, (OSError, StoreError)) and not isinstance(exc, StoreLost)
+                and (has_grant or exact_pause_row(task))):
+            raise TerminalFileRecoveryPending("exact Resume pause record is unavailable") from exc
         return False, True
     state = str(row.get("state") or "") if row else ""
     grant = row.get("grant") if isinstance(row.get("grant"), dict) else {}
@@ -621,7 +630,6 @@ def _complete_exact_budget_pause_after_death(job: dict, root: pathlib.Path, task
     if fenced and state in LIVE_PAUSE_STATES and not row.get("source_ref"):
         # Died while still settling, before its source existed: the same attempt's
         # working state completes the exact pause instead of a terminal (#1543).
-        from ouroboros.store import StoreBusy
         from ouroboros.working_checkpoint import complete_pause_from_working
         stops: dict = {}  # the pause's stops are issued before its archive is read, and carried if it waits
         try:
@@ -637,7 +645,7 @@ def _complete_exact_budget_pause_after_death(job: dict, root: pathlib.Path, task
     if not (fenced and state in LIVE_PAUSE_STATES and row.get("source_ref")):
         return False, fenced
     source = "worker_death_during_pausing"
-    with _queue_lock:
+    with _parking_lock() as revoked:
         if not _dead_job_is_current(job):
             return False, fenced
         if state == STATE_RESUME_GRANTED:
@@ -647,11 +655,13 @@ def _complete_exact_budget_pause_after_death(job: dict, root: pathlib.Path, task
             from ouroboros.work_stop import continuation_refusal, hold_fact
             from ouroboros.budget_pause import exact_pause_marker
             from supervisor.events_budget import BUDGET_HOLD_KEY
+            from supervisor.queue_publication import _saved_ticket, mark_dirty_locked
 
             task.setdefault("_budget_pause_resume", {
                 "pause_id": row.get("pause_id"), "grant_id": grant.get("grant_id"),
                 "pause": exact_pause_marker(row, default_root=str(task.get("root_task_id") or task_id)),
             })
+            before = pause_ids(task)
             if not revoke_exact_budget_resume(task, "worker_death_before_consumption"):
                 if continuation_refusal(task).get("grant_state") == "consumed":
                     return False, fenced  # a concurrent consumption keeps crash custody, never re-arms
@@ -684,8 +694,17 @@ def _complete_exact_budget_pause_after_death(job: dict, root: pathlib.Path, task
             running = _pool().RUNNING.get(task_id)
             if isinstance(running, dict) and isinstance(running.get("task"), dict):
                 running["task"].pop("_budget_pause_resume", None)
+                if exact_pause_row(task):
+                    running["task"]["_budget_pause"] = dict(task["_budget_pause"])
+                    # Shutdown can take this row before the park reads it again. A probe skips an already paused row.
+                    if ticket := task.get("_park_confirmation"):
+                        running["task"].update(_saved_ticket(task, ticket))
+                    if unseen_pause(running["task"], before):
+                        _latch_unseen_pause(running["task"], revoked)
+                    task["_budget_pause"] = dict(running["task"]["_budget_pause"])
                 if hold := hold_fact(task):  # the stop its unused grant had lifted returns with the pause
                     running["task"][BUDGET_HOLD_KEY] = hold
+                mark_dirty_locked("worker_death_before_grant_consumed")
             source = "worker_death_before_grant_consumed"
         # install_exact_budget_pause takes its copy from RUNNING.
         carry_note_binding(job["meta"], attempt, job["meta"]["task"], task)
@@ -765,6 +784,14 @@ def _working_after_consumed_resume(root: Any, task_id: str, attempt: int, *,
     return {}, {}
 
 
+def _fresh_wake(task: dict) -> bool:
+    """Only a fresh start observes again. The queue cannot tell what a returning worker verified."""
+    from ouroboros.consciousness_authority import is_own_clock_wake
+    from ouroboros.owner_wait import governing_continuation
+
+    return is_own_clock_wake(task.get("metadata")) and not governing_continuation(task)
+
+
 def crash_terminal(root: pathlib.Path, task: dict, task_id: str, attempt: int, *, budget_pausing: bool,
                    replay_unsafe: bool, exitcode: Any, cost_fields: dict, closed: dict, still: Any = None,
                    commit: Any = None) -> str:
@@ -772,9 +799,11 @@ def crash_terminal(root: pathlib.Path, task: dict, task_id: str, attempt: int, *
     the toast and the delegated-run reconciliation; ``task_done`` stays with the caller, after its own withdrawal.
     This reaper decides it at the death; the archive recovery pass decides it later, for the pause such a death left
     settling, once it proves that working state lost (``restart_retention._end_lost_pause``). ``closed``
-    (``execution_close`` at the observed death) keeps one clock; ``still(current)``, asked in the result transaction
-    under ``commit`` (``write_task_result._publication``), lets the later one yield: ``""``, else the reason code."""
-    from ouroboros.task_results import STATUS_FAILED, STATUS_RUNNING, write_task_result
+    (``execution_close`` at the observed death) keeps one clock. A prior terminal or a refusal by ``still(current)``
+    in the transaction under ``commit`` (``write_task_result._publication``) returns ``""`` without a crash notice.
+    Otherwise return the reason code."""
+    from ouroboros.task_carrier import admitted_opening
+    from ouroboros.task_results import STATUS_FAILED, STATUS_RUNNING, task_result_ended, write_task_result
     from supervisor.task_reaper import TerminalFileRecoveryPending
 
     if budget_pausing:
@@ -791,15 +820,19 @@ def crash_terminal(root: pathlib.Path, task: dict, task_id: str, attempt: int, *
             f"❌ Task failed after {crashes} crash(es) (exit {exitcode}). "
             "Worker process died repeatedly — likely a platform-level issue. "
             "Please try again or use a different approach.")
-    from ouroboros.task_carrier import admitted_opening
 
     landed = [still is None]
 
     def admitted(current: dict, incoming: dict) -> Optional[dict]:
-        if still is not None:
-            landed[0] = bool(still(current))
+        landed[0] = not task_result_ended(current) and (still is None or bool(still(current)))
+        if not landed[0]:
+            return None
+        if _fresh_wake(task):
+            from ouroboros.consciousness_wake import unconfirmed_return
+
+            incoming.update(unconfirmed_return(task, current))
         # A direct owner turn its worker never ran in keeps its admitting row's ref: reading evidence, no Continue field.
-        return admitted_opening(task, current, incoming) if landed[0] else None
+        return admitted_opening(task, current, incoming)
 
     try:
         write_task_result(
@@ -984,9 +1017,10 @@ def _recover_crashed_task_without_terminal(job: dict, queue: Any, *, current: Op
     terminal_event = None
     if crashes > _pool().QUEUE_MAX_RETRIES or replay_unsafe:
         closed = execution_close(task, meta, now=job.get("observed_dead_at"))
-        terminal_event = ("failed", crash_terminal(root, task, task_id, attempt, budget_pausing=budget_pausing,
-                                                   replay_unsafe=replay_unsafe, exitcode=exitcode,
-                                                   cost_fields=r_cost_fields(), closed=closed))
+        reason = crash_terminal(root, task, task_id, attempt, budget_pausing=budget_pausing,
+                                replay_unsafe=replay_unsafe, exitcode=exitcode, cost_fields=r_cost_fields(), closed=closed)
+        if reason:
+            terminal_event = ("failed", reason)
     elif task_type == "evolution" and not control_is(_pool().load_state(), "evolution_mode_enabled", True):
         # Evolution was stopped (or its control is unknown, #1307): do not resurrect
         # a dead evolution worker into another cycle (mirrors the hard-timeout gate
@@ -1055,17 +1089,33 @@ def _recover_crashed_task_without_terminal(job: dict, queue: Any, *, current: Op
                 except Exception:
                     log.warning("Signal death of %s: its delegated runs were not released; the sweep re-judges them",
                                 task_id, exc_info=True)
-            try:
-                from ouroboros.task_carrier import admitted_opening
+            from ouroboros.task_carrier import admitted_opening
 
-                write_task_result(  # a direct turn whose worker died before its own rows keeps its opening ref
-                    root, task_id, STATUS_INTERRUPTED, _field_projector=lambda *row: admitted_opening(task, *row),
+            fresh_wake = _fresh_wake(task)
+
+            def interrupted(row, fields):
+                # A fresh retry can prune the dead attempt's tip before it writes RUNNING.
+                # Withdraw its position and notes first, even if Stop writes the next row.
+                if fresh_wake:
+                    from ouroboros.consciousness_wake import withdraw_wake_position
+
+                    fields.update(withdraw_wake_position(row))
+                return admitted_opening(task, row, fields)
+
+            try:
+                written = write_task_result(
+                    root, task_id, STATUS_INTERRUPTED, _field_projector=interrupted,
                     result=(f"Worker process died mid-task (attempt {attempt}"
                             f"{f', signal {crash_signal}' if crash_signal else ''}). Retrying."),
                     **r_cost_fields(),
                 )
-            except Exception:
+            except Exception as exc:
+                if fresh_wake:
+                    raise TerminalFileRecoveryPending("could not withdraw the previous wake position") from exc
                 log.debug("Failed to write interrupted status for %s", task_id, exc_info=True)
+            else:
+                if fresh_wake and written.get("status") != STATUS_INTERRUPTED:
+                    raise TerminalFileRecoveryPending("the wake ended before its retry")
             try:
                 from ouroboros.owner_hurry import retry_reset
 
@@ -1332,7 +1382,14 @@ def _recover_terminal_files(job: dict) -> None:
                 repark = (not terminal and pause.get("state") == "paused" and grant.get("revoked_at")
                           and grant.get("grant_id") == resume["grant_id"] and pause.get("pause_id") == resume["pause_id"])
                 if repark and meta["task"].get("_budget_pause_resume") is selected and selected:
+                    from ouroboros.budget_pause import exact_pause_marker
+                    from supervisor.queue_publication import mark_dirty_locked
+
                     meta["task"].pop("_budget_pause_resume")
+                    if pause.get("source_ref"):
+                        meta["task"]["_budget_pause"] = exact_pause_marker(
+                            pause, default_root=str(meta["task"].get("root_task_id") or task_id))
+                    mark_dirty_locked("terminal_file_recovery")
             if repark:  # A lifecycle fault would end the saved pause.
                 from supervisor.events_budget import install_exact_budget_pause
 

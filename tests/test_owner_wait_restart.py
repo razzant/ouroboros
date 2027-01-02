@@ -11,7 +11,6 @@ import datetime as dt
 import json
 import os
 import queue as stdqueue
-from itertools import count
 import threading
 import time
 from types import SimpleNamespace
@@ -27,32 +26,7 @@ from ouroboros.utils import atomic_write_json
 from supervisor import queue, workers
 from tests._store_shared import result_signature, unreadable_result
 from tests._source_store_helpers import delete_source
-
-
-class InertProcess:
-    """A handle whose termination never reaches an operating-system PID."""
-
-    _pids = count(2147483000)
-
-    def __init__(self):
-        self.pid = next(self._pids)
-        self.alive = True
-
-    def is_alive(self):
-        return self.alive
-
-    def terminate(self):
-        self.alive = False
-
-    def join(self, timeout=None):
-        pass
-
-
-def kill_inert(pid, **kwargs):
-    """The pool's tree kill for an inert handle: terminate the slot its fake PID names."""
-    for slot in workers.WORKERS.values():
-        if slot.proc.pid == pid:
-            slot.proc.terminate()
+from tests._worker_recovery_helpers import InertProcess, kill_inert
 
 
 @pytest.fixture

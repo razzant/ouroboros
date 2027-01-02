@@ -930,11 +930,12 @@ def _task_get_response(request: Request) -> JSONResponse:
         data = None  # the store cannot answer for this id: unavailable, not absent
     if not data:
         return json_error("task result is unavailable", 503)
-    payload = short_gist(public_task_result(data))
     from ouroboros.dialogue_provenance import presence_task_binding
     from ouroboros.gateway.model_routing import result_view
+    from ouroboros.gateway.task_list_projection import project_task_pause
     from ouroboros.project_completion_facts import detail_ending_facts, recorded_attempt
 
+    payload = short_gist(project_task_pause(public_task_result(data)))
     payload.update(detail_ending_facts(drive_root, task_id, data, payload))  # held: finalizing; else the current delivery
     payload.pop("model_routing_result", None)  # the generic open result cannot publish this owner's routing details
     if not (data.get("_presence_turn") or presence_task_binding(data)) and (routed := result_view(data)):

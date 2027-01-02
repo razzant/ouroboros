@@ -25,7 +25,7 @@ Restart Claudexor (§3.2) ends the engine too. As a rule a `server_shutdown` row
 | was accepted and had not started | waits | starts if named, otherwise waits | the same | waits for my human |
 | slept without a worker | sleeps on | the same | waits | waits for my human |
 | slept and kept its worker | waits | sleeps on if named (update: §5.1), otherwise waits | waits | waits for my human |
-| was paused by the host for a technical reason | returns once the reason is gone, but waits if a Safety objection could not be saved | the same | waits | waits for my human |
+| technical pause | returns when clear; waits on unsaved Safety objections or failed returns (§6.8) | the same | waits | waits for my human |
 | was paused by my human, by me or for money | stays paused | the same | the same | the same |
 
 Some work ends even with a saved state: a running task with a recorded Stop, a turn in an outside chat that no receipt names, and a helper whose parent or root was cut off with nothing saved. A written message whose turn had not reached a model yet may start again after a Restart.
@@ -79,7 +79,7 @@ Code: `supervisor/restart_{retention,returns}.py`, `store_switch.py`, `task_sour
 
 ### What stays held after a stop
 
-Held work shows `saved_work_hold` (`door` names the stop), after a manual Restart `owner_restart_hold`, after a Panic also `panic_hold`. A Resume that was used cannot permit a second start, and a stop revokes an unused one.
+Holds: `saved_work_hold` (`door` names the stop), `owner_restart_hold` after Restart, also `panic_hold` after Panic. Resume works once. Shutdown revokes unused grants and retains unreadable exact handoffs for rechecking.
 
 **Release after a Panic.** My human releases each hold separately, or lets me decide: then my wakes may choose among the works held at that moment, one at a time. Only a native dialog on the desktop gives this permission, not switching my wakes on again. It ends when my wakes are switched off and at every new start. One gap: even after a Panic I can resume work that an earlier Close, fault or Restart holds.
 

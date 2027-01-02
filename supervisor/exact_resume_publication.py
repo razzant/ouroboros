@@ -16,6 +16,53 @@ from ouroboros.work_stop import (
 log = logging.getLogger(__name__)
 
 
+def _same_wake_grant(pause, grant, handoff, attempt):
+    # A money grant can already have lifted the tree's fence when the wake fails before its first mail drain.
+    return (pause.get("reason") in ("sleep", "authority", "budget") and pause.get("task_attempt") == attempt
+            and not grant.get("consumed_at") and grant.get("grant_id") and grant["grant_id"] == handoff.get("grant_id")
+            and grant.get("generation") == handoff.get("grant_generation")
+            and all(pause.get(key) == handoff.get(key) for key in ("pause_id", "pause_generation", "source_ref")))
+
+
+def record_failed_wake_return(ctx):
+    """Mark the failed read on its live grant. Only the supervisor can revoke it."""
+    from ouroboros._usage_wait import retry_presend
+    from ouroboros.budget_pause import budget_pause_row, set_budget_pause
+    from ouroboros.llm_attempt import PhysicalDispatchInterrupted
+
+    def record():
+        root = ctx.budget_drive_root or ctx.drive_root
+        pause = budget_pause_row(root, ctx.task_id)
+        grant = pause.get("grant") or {}
+        if (pause.get("state") != STATE_RESUME_GRANTED or grant.get("revoked_at")
+                or not _same_wake_grant(pause, grant, ctx.budget_pause_resume, ctx.task_attempt or 1)):
+            return
+        set_budget_pause(root, ctx.task_id, {**pause, "grant": {**grant, "return_refusal": "saved_work_unverified"}},
+                         expected_request=pause, expected_state=STATE_RESUME_GRANTED, expected_grant_id=grant["grant_id"])
+
+    try:
+        retry_presend(record, check=False)  # reread after contention, under the same controls as the failed read
+    except PhysicalDispatchInterrupted:
+        raise
+    except Exception:
+        log.warning("Could not record the failed return of wake %s", ctx.task_id, exc_info=True)
+
+
+def restore_failed_wake_return(task, handoff, row):
+    """The worker can fail before RUNNING reaches disk. Recover its park even if revocation already landed."""
+    grant = row.get("grant") or {}
+    if (row.get("state") != STATE_PAUSED or not isinstance(grant, dict) or not grant.get("return_refusal")
+            or not _same_wake_grant(row, grant, handoff, task.get("_attempt") or 1)):
+        return False
+    marker = exact_pause_marker(row, default_root=str(task.get("root_task_id") or task["id"]))
+    if not marker.get("refusal"):
+        return False
+    task.update(_budget_pause=marker, _park_confirmation="restart_during_pausing",
+                _park_confirmation_grant=grant["grant_id"])
+    task.pop("_budget_pause_resume", None)
+    return True
+
+
 def apply_handoff(q, task, handoff, grant, prior_pause, lift, *, actor, observed_fence, park_rows=(), contract=None):
     """Under Q: install selection, lift its latch, and keep the synchronous publication undo.
 

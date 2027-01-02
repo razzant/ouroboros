@@ -1143,7 +1143,8 @@ def test_unreadable_unrelated_row_does_not_remove_manual_restart_returns(tmp_pat
 def test_conversion_failure_without_project_hold_recovers_on_resume(tmp_path, monkeypatch, legacy, ack):
     queue, state, workers = _install_queue(tmp_path, monkeypatch)
     _pool_events(workers, monkeypatch)
-    _, _, wait, _ = _park(tmp_path, workers, "owner_pause")
+    _, _, wait, task = _park(tmp_path, workers, "owner_pause")
+    task["_wake_prepare"] = {"reason": "heartbeat"}
     selected = _handoff(tmp_path, workers, wait, legacy=legacy, ack=ack)
     with monkeypatch.context() as broken:
         def cannot_publish(*_a, **_k):
@@ -1152,6 +1153,9 @@ def test_conversion_failure_without_project_hold_recovers_on_resume(tmp_path, mo
         restored = _stop_boot(queue, workers, selected)
         assert not restored.get("_budget_pause")
         assert not restored.get("_project_admission_restore_hold")
+        assert "_wake_prepare" not in restored
+        [published] = json.loads(queue.QUEUE_SNAPSHOT_PATH.read_text())["pending"]
+        assert "_wake_prepare" not in published["task"]
     monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 5.0)
     outcome = queue.resume_budget_paused_task("saved-warm")
     assert outcome["ok"], outcome

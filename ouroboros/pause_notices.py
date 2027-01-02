@@ -115,7 +115,7 @@ def pause_hold_facts(reason: str, *, exc: BaseException | None = None, detail: d
 
 
 def notice_fields(current: dict, root: Any, task_id: str, episode_id: str, reason: str, *,
-                  fence: dict | None = None, cause: str | None = None) -> dict:
+                  fence: dict | None = None, cause: str | None = None, pause: dict | None = None) -> dict:
     """Called inside the result writer, only for a newly confirmed pause episode.
 
     ``fence`` is the owner Pause this episode confirms: the author it declared
@@ -129,10 +129,22 @@ def notice_fields(current: dict, root: Any, task_id: str, episode_id: str, reaso
         return {}
     # Rechecking an unreadable authority can pause repeatedly without asking the owner to act.
     # A new failure to save a Safety objection changes the next step and needs its own notice.
+    if pause is not None:
+        cause = pause.get("cause")
     once_per_work = reason == "authority" and cause != SAFETY_RECORD_UNWRITABLE
     identity = f"pause:{task_id}:{'authority' if once_per_work else episode_id}"
     pending = dict(current.get("pause_notices") or {})
     if once_per_work:
+        from ouroboros.work_stop import failed_wake_return_fields
+
+        if current.get("wake_return_notice_registered"):
+            return {}
+        if pause and failed_wake_return_fields(pause):
+            # Replace the promise in its one slot, even if already acknowledged. A late
+            # acknowledgement of the promise cannot retire the changed notice.
+            pending[identity] = {"reason": reason, "cause": cause, **pending.get(identity, {}),
+                                 "confirmed_at": utc_now_iso(), "wake_return_refused": True}
+            return {"pause_notices": pending, "authority_notice_registered": True, "wake_return_notice_registered": True}
         if current.get("authority_notice_registered"):
             return {}
         if identity in pending:
@@ -181,6 +193,7 @@ def gap_words(gaps: Any, lead: str = "The Pause did not wait for") -> str:
 
 
 SAFETY_RECORD_UNWRITABLE = "safety_record_unwritable"  # technical pause requiring manual Resume
+WAKE_RETURN_REFUSED = "The saved wake could not be verified. Use Resume to try again."
 _AUTHORITY_SUBJECTS = {
     "dispatch_fence_unreadable": "which tasks are stopped for spending",
     "dispatch_fence_invalid": "a valid list of tasks stopped for spending",
@@ -294,6 +307,8 @@ def _pause_notice(notice: dict) -> tuple[str, dict]:
             head = f"{actor} paused this task." if actor else "This task was paused."
         return phrase("pause_owner", f"{head} {_RETAINED}{gap}", **values)
     authority = notice.get("reason") == "authority"
+    if authority and notice.get("wake_return_refused"):
+        return phrase("pause_authority", WAKE_RETURN_REFUSED)
     if authority and (words := authority_wait_text(notice.get("cause"))):
         return phrase("pause_authority", f"{words} Its work is saved.")
     if authority:
@@ -368,21 +383,26 @@ def reconcile_pause_notices(drive_root: Any, *, stop_requested=None) -> None:
                         return
                     if not isinstance(notice, dict):
                         continue
-                    receipt = notice_receipts.pause_receipt_id(chat_id, identity)
+                    row_id = f"{identity}:wake_return_refused" if notice.get("wake_return_refused") else identity
+                    receipt = notice_receipts.pause_receipt_id(chat_id, row_id)
                     # Read per notice: a failed send whose row DID land (a live
                     # transport error after the append) is seen on the next pass.
-                    if receipt not in obligations.members(root, "pause_notice_receipts"):
+                    receipts = obligations.members(root, "pause_notice_receipts")
+                    if receipt not in receipts:
                         text, said = _pause_notice(notice)
                         message_bus.send_with_budget(
                             chat_id, text, task_id=task_id, role="system",
                             system_type="task_pause_notice", narration=False, require_write=True,
                             ensure_record_boundary=True,
                             progress_meta={**{k: event[k] for k in ("root_task_id", "parent_task_id") if k in event},
-                                           "pause_reason": notice.get("reason"), "card_row": "timeline", "card_row_id": identity,
+                                           "pause_reason": notice.get("reason"), "card_row": "timeline", "card_row_id": row_id,
                                            **said},
                         )
                     if stop_requested is not None and stop_requested():
                         return
+                    # The first row may have landed just before its acknowledgement was lost.
+                    if row_id != identity and (prior := notice_receipts.pause_receipt_id(chat_id, identity)) in receipts:
+                        obligations.remove(root, "pause_notice_receipts", prior)
                     _acknowledge(root, task_id, identity, notice)
                     obligations.remove(root, "pause_notice_receipts", receipt)
             except Exception:

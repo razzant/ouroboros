@@ -196,14 +196,21 @@ def test_worker_death_during_pausing_completes_the_park_not_a_retry(tmp_path, mo
     assert worker_health._complete_exact_budget_pause_after_death(job, tmp_path, task, ctx.task_id, 2) == (False, False)
 
 
-def test_worker_death_holding_an_unconsumed_grant_reparks_instead_of_terminalizing(tmp_path, monkeypatch):
+@pytest.mark.parametrize("reason,replay", [
+    ("contention", False), ("uninspectable", False), ("contention", True),
+    ("store-error", False), ("store-error", True), ("os-error", False), ("os-error", True),
+])
+def test_worker_death_holding_an_unconsumed_grant_reparks_instead_of_terminalizing(
+        tmp_path, monkeypatch, reason, replay):
     """F4: a grant nothing consumed is revoked and the SAME task id returns to its
     exact pause. The loop writes ``consumed_at`` before any new effect, so an
     unconsumed grant proves the continuation never started — a refused
     continuation load kills the worker exactly here, and the saved pause must
     survive it. A CONSUMED grant is ordinary crash custody and never reopened."""
     from ouroboros import budget_pause
+    from ouroboros.store import StoreBusy, StoreError
     from supervisor import worker_health
+    from supervisor.task_reaper import TerminalFileRecoveryPending
 
     queue, state, workers = _install_queue(tmp_path, monkeypatch)
     monkeypatch.setattr(state, "budget_remaining", lambda _st, **_k: 5.0)
@@ -219,7 +226,30 @@ def test_worker_death_holding_an_unconsumed_grant_reparks_instead_of_terminalizi
     monkeypatch.setattr(queue, "persist_queue_snapshot", lambda reason="": True)
     job = {"worker": workers.WORKERS[0], "task_id": "death-1", "task": dict(task), "meta": meta,
            "worker_id": 0, "exitcode": 1, "drive_root": str(tmp_path)}
-    assert worker_health._complete_exact_budget_pause_after_death(job, tmp_path, task, "death-1", 1) == (True, True)
+
+    def recover():
+        return worker_health._complete_exact_budget_pause_after_death(job, tmp_path, job["task"], "death-1", 1)
+
+    read = budget_pause.budget_pause_row
+    with monkeypatch.context() as busy:
+        def blocked(*args):
+            if replay and "_budget_pause_resume" in job["task"]:
+                return read(*args)  # let revocation land, then block the park's read and the next pass
+            if reason == "store-error":
+                raise StoreError("pause read unavailable")
+            if reason == "os-error":
+                raise OSError("pause lock unavailable")
+            raise StoreBusy("pause read", reason=reason)
+
+        busy.setattr(budget_pause, "budget_pause_row", blocked)
+        if replay:
+            with pytest.raises(TerminalFileRecoveryPending):
+                recover()
+            assert "_budget_pause_resume" not in job["task"] and job["task"]["_budget_pause"]["exact_continuation"]
+        with pytest.raises(TerminalFileRecoveryPending):
+            recover()
+    assert workers.RUNNING["death-1"] is meta and not workers.PENDING
+    assert recover() == (True, True)
     assert workers.RUNNING == {}
     parked = workers.PENDING[0]
     assert parked["id"] == "death-1" and parked["_budget_pause"]["exact_continuation"] is True
@@ -228,12 +258,27 @@ def test_worker_death_holding_an_unconsumed_grant_reparks_instead_of_terminalizi
     assert row["state"] == budget_pause.STATE_PAUSED
     assert row["grant"]["grant_id"] == grant_id
     assert row["grant"]["revoke_reason"] == "worker_death_before_consumption"
-    assert row["pause_source"] == "worker_death_before_grant_consumed"
+    assert row["pause_source"] == ("worker_death_during_pausing" if replay else "worker_death_before_grant_consumed")
+    events = map(json.loads, (tmp_path / "logs/events.jsonl").read_text(encoding="utf-8").splitlines())
+    assert [e["grant_id"] for e in events if e.get("type") == "budget_resume_grant_revoked"] == [grant_id]
     # The owner may Resume the same id again; the dead grant is dead for good.
     ctx, _limit = _loop_ctx(tmp_path, "death-1")
     with pytest.raises(ValueError):
         budget_pause.load_budget_pause(ctx, {"pause_id": row["pause_id"], "grant_id": grant_id})
     assert queue.resume_budget_paused_task("death-1")["ok"] is True
+
+
+def test_worker_death_with_a_lost_pause_store_still_fences_retry(tmp_path, monkeypatch):
+    from ouroboros import budget_pause
+    from ouroboros.store import StoreLost
+    from supervisor.worker_health import _complete_exact_budget_pause_after_death
+
+    def lost(*args):
+        raise StoreLost("missing beside its completed stamp")
+
+    monkeypatch.setattr(budget_pause, "budget_pause_row", lost)
+    task = {"id": "lost", "_budget_pause_resume": {"pause_id": "p", "grant_id": "g"}}
+    assert _complete_exact_budget_pause_after_death({}, tmp_path, task, "lost", 1) == (False, True)
 
 
 def test_worker_death_after_a_consumed_grant_is_not_reopened(tmp_path, monkeypatch):

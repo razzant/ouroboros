@@ -925,6 +925,52 @@ def _resume_continuation(tools: Any, carriers: tuple, messages: list, trace: dic
     return resumed
 
 
+def load_saved_wake(ctx, load, *, task=None):
+    """Restore the opening at entry. The loop rechecks the exact grant before consuming it."""
+    from ouroboros.consciousness_wake import WAKE_CONTINUITY_KEY, WAKE_OBSERVATION_KEY, read_wake_return, restore_wake
+    from ouroboros.owner_wait import governing_continuation
+    from ouroboros.store import StoreError
+
+    if task is not None:
+        task["metadata"].pop(WAKE_OBSERVATION_KEY, None)
+        task["metadata"].pop(WAKE_CONTINUITY_KEY, None)
+    try:
+        saved = read_wake_return(lambda: load(ctx))
+        if task is not None:
+            restore_wake(task, ctx.drive_root, saved)
+        return saved
+    except (OSError, ValueError, StoreError) as exc:
+        if task is None or governing_continuation(task) == "exact_pause":
+            from supervisor.exact_resume_publication import record_failed_wake_return
+
+            exc._wake_pause_read_failed = True
+            record_failed_wake_return(ctx)
+        raise
+
+
+def _reload_wait_or_pause(ctx):
+    """Recheck the live handoff after the context build, before consuming a wait or grant."""
+    from ouroboros.consciousness_authority import is_own_clock_wake
+
+    clock = is_own_clock_wake(getattr(ctx, "task_metadata", None))
+    if clock and getattr(ctx, "owner_wait_resume", None):
+        from ouroboros.consciousness_wake import read_wake_return
+
+        return read_wake_return(lambda: load_owner_wait(ctx)), {}
+    if saved := load_owner_wait(ctx):
+        return saved, {}
+    if clock and getattr(ctx, "budget_pause_resume", None):
+        from ouroboros.llm_attempt import PhysicalDispatchInterrupted
+
+        try:
+            return {}, load_saved_wake(ctx, load_budget_pause)
+        except PhysicalDispatchInterrupted as exc:
+            # A control ended the wait before consumption. Keep its reason and leave the grant to recovery.
+            exc._wake_pause_read_failed = True
+            raise
+    return {}, wait_for_store(ctx, lambda: load_budget_pause(ctx))
+
+
 def _load_working_recovery(ctx: Any, messages: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Load this start's frozen checkpoint; disclose unusable sources without changing retry eligibility. The source it
     replaces retires once restored (``run_llm_loop``), never before."""
@@ -1109,8 +1155,7 @@ def run_llm_loop(
     ctx._accumulated_usage = ctx.model_turn_state.usage = accumulated_usage
     ctx._reasoning_retirement_progress = emit_progress
     invalidate_task_cache_splits(task_id or getattr(ctx, "task_id", ""))  # rebuilt attempt = new prefix
-    saved = load_owner_wait(ctx)
-    saved_pause = wait_for_store(ctx, lambda: load_budget_pause(ctx)) if not saved else {}
+    saved, saved_pause = _reload_wait_or_pause(ctx)
     saved_working = _load_working_recovery(ctx, messages) if not (saved or saved_pause) else {}
     continuation = saved or saved_pause or saved_working
     if not continuation:

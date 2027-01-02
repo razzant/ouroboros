@@ -124,7 +124,7 @@ def _composed_assignment_lead(objective: str, task: Mapping[str, Any]) -> bool:
 def _assignment_reference(objective: str, task: Mapping[str, Any]) -> Dict[str, Any]:
     """The objective as a reference to the assignment as a request actually delivers it.
 
-    The first user turn carries the assignment whole or, after a physical nonfit, its exact
+    The opening assignment follows any leading host notice. It arrives whole or by its exact
     source pointer: a wake's observation (``context_input_selection.rescued_start`` at first
     build, ``loop_model_call._project_wake_input`` later), or an owner-Nano input
     (``context_input_selection.task_input_pointer``). This view precedes those decisions;
@@ -132,9 +132,8 @@ def _assignment_reference(objective: str, task: Mapping[str, Any]) -> Dict[str, 
     """
     from ouroboros.consciousness_wake import WAKE_OBSERVATION_KEY
 
-    rule = ("The objective is this task's assignment, the first user turn of this conversation; when the "
-            "whole input cannot fit a request, that turn is a pointer to its exact stored source instead. "
-            "It is not repeated here.")
+    rule = ("The objective is this task's opening assignment. If the input did not fit, the assignment "
+            "points to its exact stored source. It is not repeated here.")
     metadata = task.get("metadata") if isinstance(task.get("metadata"), Mapping) else {}
     wake = metadata.get(WAKE_OBSERVATION_KEY)
     source = wake.get("source") if isinstance(wake, Mapping) else None
@@ -248,13 +247,14 @@ def project_main_task_authority(task: Mapping[str, Any], *, owner_rows: Any = No
 
     The materialized predecessor (the brief) appears once, at the top level; an
     equal copy nested in the task's own contract is dropped from this view. A
-    contract objective equal to the assignment — the first user turn of the
-    conversation — and a contract context byte-identical to the task block's
+    contract objective equal to the opening assignment and a contract
+    context byte-identical to the task block's
     own ``context`` are shown as typed references, so the work order and its
     context appear once per request. The objective comparison applies the
     contract's own normalization to both sides (``_assignment_form``): a task
     text ending in a line break (a wake's rendered template) is still the one
-    assignment. The context needs none, since the contract keeps it verbatim.
+    assignment. For a wake resumed on a short opening, ``restore_wake`` identifies
+    the objective of that same observation. The context needs no normalization.
     ``owner_rows``: the rows of my human's words the same request's view printed
     (``_beside_printed``); a brief's opening printed whole there is not repeated.
     An opening folded into ``task_authority_origin`` keeps the letter part it replied to
@@ -280,8 +280,10 @@ def project_main_task_authority(task: Mapping[str, Any], *, owner_rows: Any = No
         objective = projected_contract.get("objective")
         given = task.get("description") or task.get("text")  # as the task keeps it; its contract tells it (``with_told_objective``)
         given = given if _assignment_form(opening_told(task, given)) == objective else objective
+        restored = task.get("_wake_assignment_sha256")
         if (isinstance(objective, str) and _assignment_form(objective)
-                and _assignment_form(given) == _assignment_form(task.get("text"))):
+                and (_assignment_form(given) == _assignment_form(task.get("text"))
+                     or restored and sha256_recorded(objective) == restored)):
             projected_contract["objective"] = _assignment_reference(objective, task)
         elif isinstance(objective, str) and _composed_assignment_lead(given, task):
             projected_contract["objective"] = _shown_elsewhere(objective, "assignment_lead", (

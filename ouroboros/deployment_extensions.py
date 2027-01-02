@@ -552,7 +552,7 @@ def record_prestart_result(env: Any, task: dict, status: str, text: str, *, open
     def project(current: dict, incoming: dict) -> Optional[dict]:
         nonlocal accepted
         accepted = False
-        claim = _result_claim(env, task, current, text, {}, initial=True, fields=incoming)
+        claim = _result_claim(env, task, current, text, {}, initial=True, fields=incoming, prestart=True)
         if claim is None:
             return None
         out = {**incoming, **claim}

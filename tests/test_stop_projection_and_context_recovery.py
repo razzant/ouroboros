@@ -184,6 +184,32 @@ def test_task_list_and_queue_projection_drop_megabyte_carriers_while_keeping_ui_
     assert not {"task_contract", "work_order_room_words", "work_order_room_gaps"} & set(t)
 
 
+def test_compact_task_pause_applies_the_failed_return_before_dropping_the_grant():
+    from ouroboros.budget_pause import exact_pause_marker
+    from ouroboros.gateway.task_list_projection import compact_list_row, compact_queue_snapshot
+
+    grant = {"grant_id": "g", "revoked_at": 2, "return_refusal": "saved_work_unverified"}
+    pause = {"state": "paused", "pause_id": "p", "task_attempt": 1, "grant": grant, "source_ref": {"path": "private"}}
+    for fields in ({"reason": "authority", "cause": "read_failed", "auto_resume": True},
+                   {"reason": "sleep", "auto_resume": False}):
+        stored = {**pause, **fields}
+        listed = compact_list_row({"task_id": "wake", "status": "scheduled", "budget_pause": stored},
+                                  project_public=True)["budget_pause"]
+        queued = compact_queue_snapshot({"pending": [{"task": {"_budget_pause": exact_pause_marker(stored)}}]})
+        marker = queued["pending"][0]["task"]["_budget_pause"]
+        assert listed == {"state": "paused", "pause_id": "p", "reason": fields["reason"],
+                          "cause": "saved_work_unverified", "auto_resume": False}
+        assert marker["cause"] == listed["cause"] and marker["auto_resume"] is False
+        assert stored == {**pause, **fields}
+
+    for fields in ({"cause": "safety_record_unwritable", "auto_resume": False},
+                   {"reason": [], "cause": "unknown", "auto_resume": False},
+                   {"cause": "read_failed", "auto_resume": True, "grant": {**grant, "consumed_at": 1}}):
+        listed = compact_list_row({"budget_pause": {**pause, "reason": "authority", **fields}})["budget_pause"]
+        assert listed["cause"] == fields["cause"] and listed["auto_resume"] is fields["auto_resume"]
+        assert "grant" not in listed
+
+
 def test_swarm_list_projection_distinguishes_unknown_and_omitted_evidence():
     from ouroboros.gateway.task_list_projection import compact_list_row
 

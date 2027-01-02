@@ -1,23 +1,19 @@
 """Writes the queue of tasks to state/queue_snapshot.json, state/queue_dispatch.json and state/queue.alive.
 
-Each transition marks a revision under Q. The supervisor tick captures containers there, sharing immutable
-strings, and its writer serializes outside Q. Only an initialized process publishes. Large repeated task values appear
-once, by content address (``$shared``). ``queue_observation.load_queue_document`` expands them.
+Each transition marks a revision under Q. The tick copies containers there, sharing immutable strings.
+Its writer keeps only the newest capture and writes outside Q. Only an initialized process publishes.
+``queue_observation.load_queue_document`` expands large repeated values shared by content address (``$shared``).
 
-Two documents. The snapshot is certified by ``queue.alive``: the old certificate is revoked, the snapshot
-lands (fsync, rename), the new certificate names its generation (no fsync). ``queue.alive`` carries the rows'
-heartbeats, calls and waits, pool counts and prior worker exit check. Refresh it on change, a new generation
-or after ``QUEUE_ALIVE_REFRESH_SEC``. The dispatch projection
-(``queue_dispatch.json``, the money paths' fence) certifies itself: an atomic replacement under its own
-generation, so admission to a paid call never waits for the snapshot. A tightening may land before the snapshot;
-a relaxation lands only after the durable snapshot and its stamp; a mixed change first publishes the
-intersection of old and new permissions. A failed replacement leaves the preceding fence readable and forces
-the next capture to rewrite.
+Revoke ``queue.alive`` before replacing the snapshot (fsync, rename), then certify its generation without fsync.
+Refresh heartbeats, calls, waits, pool counts and prior worker exit check on change, a new generation or after
+``QUEUE_ALIVE_REFRESH_SEC``. The dispatch fence has its own atomic generation so paid calls need not wait for
+the snapshot. A tightening may land first, a relaxation only after snapshot certification. Mixed changes
+publish the intersection first. A failed replacement leaves the prior fence readable and forces a rewrite.
 
-``publish_queue_snapshot`` is the explicit durability barrier. The writer keeps only the newest capture.
-The tick reports each failure once and after LOOP_CRASH_LIMIT failures answers False until a write lands.
-Without a live tick, marks publish synchronously. An undecided saved queue (#5136) keeps its bytes: tick and
-barrier answer None. While a late pause-envelope decision is owed the tick answers None, the barrier False.
+Without a live tick, ``persist_queue_snapshot`` publishes synchronously. Manual Resume can hold Q through
+the durability barrier ``publish_queue_snapshot``. The tick reports each failure once and after ``LOOP_CRASH_LIMIT``
+consecutive failures answers False until a write lands. An undecided saved queue (#5136) keeps its bytes.
+Both then return None. While boot retries unread pause envelopes, the tick returns None and the barrier False.
 Process exits embed rows for rollback. During a queue transfer even a late capture or pulse must leave the
 files alone until proven abandonment. Rebinding the queue in this process cannot end a transfer.
 """
@@ -559,8 +555,8 @@ def saved_queue_blocks_absence() -> bool:
 
 def _capture(reason: str, *, census: Optional[str] = None, pool: Optional[Dict[str, Any]] = None,
              waits: Optional[Dict[str, Dict[str, Any]]] = None) -> Optional[Dict[str, Any]]:
-    """Under Q: thin rows and facts, or None to keep the saved queue. Reuse the tick's measurements;
-    a barrier measures once here and records waits so the next tick won't mark them again."""
+    """Under Q, capture thin rows and facts, or return None during transfer or while keeping the saved queue.
+    Reuse the tick's measurements. A barrier measures once and records waits so the next tick won't mark them again."""
     if _TRANSFER is not None or _kept_by_memo():
         return None
     pool = _pool_counts() if pool is None else pool
@@ -612,8 +608,10 @@ def _capture(reason: str, *, census: Optional[str] = None, pool: Optional[Dict[s
 
 
 def _rows(pending_items, running_items, waits):
-    """Under Q, the same immutable view for publication and its last comparison at handoff."""
+    """Under Q, freeze the same rows for publication and handoff comparison. Park confirmations keep live references."""
+    from ouroboros.owner_wait import governing_continuation
     from ouroboros.project_lease import without_folder_observations
+    from supervisor.restart_retention import exact_pause_row
 
     pending_rows, park_confirmations = [], []
     for t in pending_items:
@@ -637,6 +635,9 @@ def _rows(pending_items, running_items, waits):
                                                         ) if key in t}}),
             **({"lane_wait": waits[str(t.get("id") or "")]} if str(t.get("id") or "") in waits else {}),
         })
+        # On rollback, the old prepare_wake would use this seed to observe again even on a saved continuation.
+        if "_wake_prepare" in t and not (exact_pause_row(t) or governing_continuation(t)):
+            pending_rows[-1]["task"]["_wake_prepare"] = _frozen(t["_wake_prepare"])
         # Any newer capture can overtake the release barrier. Only the snapshot loses the live dispatch hold.
         if t.get("_continuation_prepared") and CONTINUE_PUBLICATIONS.get(t.get("id")) is t:
             pending_rows[-1]["task"]["_continuation_prepared"] = None
@@ -841,10 +842,8 @@ def _before_snapshot(old, new):
 
 
 def _publish(capture: Dict[str, Any], *, writer: Optional[_TickWriter] = None) -> bool:
-    """Outside Q, one writer at a time: encode, compare, then revoke -> changed documents -> certify.
-
-    ``writer``: the tick's thread names itself, so a capture of a generation that ended while it was encoding
-    (``reset`` replaced the writer) is never written over the next generation's documents.
+    """Encode before taking the publication lock, then compare, revoke, write changes and certify.
+    The tick identifies its writer so a reset during encoding cannot overwrite the new generation.
     """
     if _TRANSFER is not None:
         return False

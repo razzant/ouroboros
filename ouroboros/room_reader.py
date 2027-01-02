@@ -404,7 +404,11 @@ def unheld_cold_sleep(root, task_id: str, task: dict, *, fences=None, canonical=
         return False
     from ouroboros.owner_mailbox import mailbox_drain_ended
     from ouroboros.owner_pause import fence_closed, read_fence
+    from ouroboros.work_stop import continuation_refusal
     from supervisor.queue_transitions import budget_pause_fact
+    # Ignore the sleep itself for the fence check, but keep the refusal it can carry.
+    if continuation_refusal(task):
+        return False
     if budget_pause_fact({k: v for k, v in task.items() if k != "_budget_pause"}, fences) is not None:
         return False  # a hold, or a money fence over its tree
     if fence_closed(read_fence(canonical or root, str(task.get("root_task_id") or task_id))):

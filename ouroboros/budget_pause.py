@@ -419,7 +419,7 @@ def set_budget_pause(root: Any, task_id: str, row: Dict[str, Any],
         retained_wait = ({"owner_wait": {**expected_owner_wait, "state": "retained"}}
                          if expected_owner_wait is not None else {})
         from ouroboros.pause_notices import notice_fields
-        notice = (notice_fields(current, root, task_id, str(pause_row.get("pause_id") or ""), str(pause_row.get("reason")), cause=pause_row.get("cause"))
+        notice = (notice_fields(current, root, task_id, str(pause_row.get("pause_id") or ""), str(pause_row.get("reason")), pause=pause_row)
                   if pause_row.get("state") == STATE_PAUSED and pause_row.get("reason") in {"budget", REASON_AUTHORITY}
                   and (old.get("state") != STATE_PAUSED or old.get("pause_id") != pause_row.get("pause_id")) else {})
         from ouroboros.model_detach import detached_fields
@@ -1084,7 +1084,8 @@ STATUS_PAUSED_EXACT = "paused_exact_continuation"
 
 
 def exact_pause_marker(row: Dict[str, Any], *, default_root: str = "") -> Dict[str, Any]:
-    """Project the queue and worker locator from the durable pause."""
+    """Project the same pause and any failed wake's refusal before and after the queue parks the task."""
+    from ouroboros.work_stop import failed_wake_return_fields
     return {
         "status": STATUS_PAUSED_EXACT,
         "scope": str(row.get("scope") or "global"),
@@ -1095,11 +1096,9 @@ def exact_pause_marker(row: Dict[str, Any], *, default_root: str = "") -> Dict[s
         "auto_resume": bool(row.get("auto_resume")),
         "resume_policy": str(row.get("resume_policy") or RESUME_POLICY),
         "rail": str(row.get("rail") or ""),
-        **({"cause": row["cause"]} if row.get("cause") else {}),
         "reason": str(row.get("reason") or "budget"),
-        **({"settlement": row["settlement"]} if row.get("settlement") else {}),
+        **{key: row[key] for key in ("cause", "settlement", "external_custody") if row.get(key)},
         **({"sleep": row["sleep"]} if isinstance(row.get("sleep"), dict) else {}),
-        **({"external_custody": row["external_custody"]} if row.get("external_custody") else {}),
         "paused_at": row.get("paused_at"),
         "checkpoint": {
             key: row.get(key) for key in (
@@ -1108,6 +1107,7 @@ def exact_pause_marker(row: Dict[str, Any], *, default_root: str = "") -> Dict[s
                 "model_wait_quota_clock", "external_runs", "rail", "scope", "reason_text",
             )
         },
+        **failed_wake_return_fields(row),
     }
 
 

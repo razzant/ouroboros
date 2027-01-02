@@ -1235,7 +1235,7 @@ def _project_wake_input(ctx: _RoundModelCallContext, *, overflowed: bool = False
     captured = getattr(tool_ctx, "_wake_input_delivery", None)
     if captured is None:
         current = ctx.messages[index]
-        exact_start = nano_wake_start_pointer(current, ctx.context_fit_plan, wake) if is_own_clock_wake(meta) else None
+        exact_start = nano_wake_start_pointer(current, ctx.context_fit_plan, wake, slot=tool_ctx) if is_own_clock_wake(meta) else None
         if exact_start is None and not wake.get("projection_text"):
             return False
         full = whole_wake_input(current, ctx.context_fit_plan, wake, exact_start=exact_start)

@@ -65,23 +65,25 @@ def _check_inventory(inventory: Any) -> None:
         raise ValueError("transition inventory has an unexpected shape")
 
 
+def read_link(drive_root: Any, reference: Any) -> Tuple[str, dict, int]:
+    """Verify one named link. A returning wake needs only its still-unaccepted tip."""
+    name = reference.get("link") if isinstance(reference, dict) and reference.get("version") == CHAIN_VERSION else None
+    if not isinstance(name, str) or not _NAME.fullmatch(name):
+        raise ValueError("transition link is not named by a sha256")
+    data = (pathlib.Path(drive_root) / CHAIN_REL / f"{name}.json").read_bytes()
+    record = json.loads(data.decode("utf-8")) if hashlib.sha256(data).hexdigest() == name else None
+    if not isinstance(record, dict) or record.get("version") != CHAIN_VERSION or not all(
+            isinstance(record.get(key), dict) for key in _FIELDS):
+        raise ValueError(f"transition link {name[:12]} does not match its name or format")
+    return name, record, len(data)
+
+
 def read_chain(drive_root: Any, reference: Any) -> TransitionChain:
     """The state a ``transition_chain`` reference assembles, from its base forward; each file must hash to its name
     and hold the format's fields, anything else raises."""
-    directory, links = pathlib.Path(drive_root) / CHAIN_REL, []
-    name = reference.get("link") if isinstance(reference, dict) and reference.get("version") == CHAIN_VERSION else None
-    while True:
-        if not isinstance(name, str) or not _NAME.fullmatch(name):
-            raise ValueError("transition link is not named by a sha256")
-        data = (directory / f"{name}.json").read_bytes()
-        record = json.loads(data.decode("utf-8")) if hashlib.sha256(data).hexdigest() == name else None
-        if not isinstance(record, dict) or record.get("version") != CHAIN_VERSION or not all(
-                isinstance(record.get(key), dict) for key in _FIELDS):
-            raise ValueError(f"transition link {name[:12]} does not match its name or format")
-        links.append((name, record, len(data)))
-        if "parent" not in record:
-            break
-        name = record["parent"]
+    links = [read_link(drive_root, reference)]
+    while "parent" in (record := links[-1][1]):
+        links.append(read_link(drive_root, {"version": CHAIN_VERSION, "link": record["parent"]}))
     *changes, (_name, base, base_bytes) = links
     state = {"version": TRANSITIONS_VERSION, "scan_at": links[0][1].get("scan_at"),
              **{key: dict(base[key]) for key in _FIELDS}}
