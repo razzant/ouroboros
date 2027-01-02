@@ -108,6 +108,76 @@ def test_a_rotated_key_reads_unknown_without_a_read_while_aliases_of_one_key_sha
     assert not any(key in _store_text(gateway.root) for key in (KEY_A, KEY_B, KEY_C))
 
 
+def test_openrouter_catalog_failure_preserves_the_last_good_read(gateway, monkeypatch):
+    import requests
+
+    from ouroboros.llm import LLMClient
+    from ouroboros.llm_capability_policy import recorded_openrouter_catalog
+    from tests._shared import _PROVIDER_CATALOG_PRISTINE, _restore_provider_catalog
+
+    row = {"id": "vendor/m", **SEES, "context_length": 80000, "supported_parameters": ["tools"],
+           "top_provider": {"max_completion_tokens": 4096},
+           "pricing": {"prompt": "0.000001", "completion": "0.000003"}}
+    answer = SimpleNamespace(status_code=200, json=lambda: {"data": [row]})
+    monkeypatch.setattr(requests, "get", lambda *a, **k: answer)
+    _restore_provider_catalog(LLMClient, _PROVIDER_CATALOG_PRISTINE)
+    try:
+        LLMClient._read_openrouter_catalogue()
+        before = _store_text(gateway.root)
+        catalog = recorded_openrouter_catalog()
+        assert catalog[0]["vendor/m"]["context_length"] == 80000
+        assert gateway.recorded == [""]
+        for payload in ({"error": "refused"}, {"error": "refused", "data": [{"id": "other/m"}]},
+                        {"error": 0, "data": [row]}, {"error": {}, "data": [row]},
+                        {}, {"data": None}, {"data": [{"name": "no ID"}]},
+                        {"data": [{"id": "other/m", "supported_parameters": ["temperature"]},
+                                  {"id": "vendor/m", "supported_parameters": [{}]}]}):
+            answer.json = lambda: payload
+            LLMClient._read_openrouter_catalogue()
+            assert LLMClient._CAPABILITIES_FETCH_OK is False and LLMClient._CAPABILITIES_FAILED_AT
+            assert LLMClient._CONTEXT_LENGTH_CACHE == {"vendor/m": 80000}
+            assert LLMClient._SUPPORTED_PARAMS_CACHE == {"vendor/m": {"tools"}}
+            assert recorded_openrouter_catalog() == catalog
+            assert _store_text(gateway.root) == before
+            assert gateway.recorded == [""]
+        # Next good read with false/empty error, padded id, and non-dict top_provider refreshes caches and evidence.
+        answer.json = lambda: {"error": False, "data": [{
+            "id": " vendor/m ", **BLIND, "context_length": 128000,
+            "supported_parameters": ["tools", "reasoning"], "top_provider": "invalid",
+            "pricing": {"prompt": "0.000002", "completion": "0.000006"},
+        }]}
+        LLMClient._read_openrouter_catalogue()
+        assert LLMClient._CAPABILITIES_FETCH_OK is True and LLMClient._CAPABILITIES_FAILED_AT == ""
+        assert LLMClient._CONTEXT_LENGTH_CACHE == {"vendor/m": 128000}
+        assert LLMClient._SUPPORTED_PARAMS_CACHE == {"vendor/m": {"tools", "reasoning"}}
+        assert recorded_openrouter_catalog()[0]["vendor/m"]["context_length"] == 128000
+        assert recorded_openrouter_catalog()[0]["vendor/m"]["pricing"]["prompt"] == "0.000002"
+        assert vision.route_image_input("openrouter::vendor/m").verdict is False
+        limits = json.loads(_store_text(gateway.root))["response_limits"]  # a malformed top_provider keeps the maximum
+        assert {record["max_output_tokens"] for record in limits.values()} == {4096}
+    finally:
+        _restore_provider_catalog(LLMClient, _PROVIDER_CATALOG_PRISTINE)
+
+
+def test_direct_image_evidence_record_normalizes_padded_id_and_blank_id_name_fallback(gateway, monkeypatch):
+    configure(monkeypatch, {"OUROBOROS_CONNECTIONS": _rows({"name": "custom", "api_key": KEY_A, "base_url": ENDPOINT})})
+    vision.record_catalog_image_input("openai-compatible", ENDPOINT, [{"id": "  ", "name": " m ", **SEES}],
+                                      source="direct test", api_key=KEY_A)
+    assert vision.route_image_input("openai-compatible@custom::m").verdict is True
+
+
+def test_the_model_list_keeps_image_evidence_for_a_row_named_without_an_id(gateway, monkeypatch):
+    configure(monkeypatch, {"OUROBOROS_CONNECTIONS": _rows({"name": "custom", "api_key": KEY_A, "base_url": ENDPOINT})})
+    # The server-window read stores a name-only model's refusal; the model list reads the same key and scope next.
+    vision.record_catalog_image_input("openai-compatible", ENDPOINT, [{"id": "", "name": "m", **BLIND}],
+                                      source="server window", api_key=KEY_A)
+    assert vision.route_image_input("openai-compatible@custom::m").verdict is False
+    gateway.answers = {KEY_A: [{"id": "other", **SEES}, {"id": " ", "name": "m", **BLIND}]}
+    discover()
+    assert vision.route_image_input("openai-compatible@custom::m").verdict is False  # not erased: Auto sends no pixels
+    assert vision.route_image_input("openai-compatible@custom::other").verdict is True
+
+
 def test_openrouter_catalog_stays_public_while_its_refusals_keep_their_key(gateway, monkeypatch):
     import requests
 

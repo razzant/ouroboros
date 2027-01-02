@@ -192,6 +192,72 @@ def test_no_local_row_without_a_configured_local_model(monkeypatch):
     assert payload["items"] == []
 
 
+@pytest.mark.parametrize("payload", [
+    {"error": {"message": "private-key-echo"}},
+    {"error": "private-key-echo", "data": [{"id": "stale"}]},
+    {"error": 0, "data": [{"id": "stale"}]},
+    {"error": {}, "data": [{"id": "stale"}]},
+    {"error": [], "data": [{"id": "stale"}]},
+    {"data": None},
+    {"data": {"id": "not-a-list"}},
+    {"data": [None, {"id": "  "}]},
+])
+def test_catalog_failure_does_not_replace_known_capabilities_or_echo_a_secret(monkeypatch, caplog, payload):
+    monkeypatch.setattr(model_catalog_api, "env_proxies_configured", lambda: False)
+    recorded = []
+    monkeypatch.setattr("ouroboros.vision_routing.record_catalog_image_input",
+                        lambda *args, **kwargs: recorded.append(args))
+
+    async def read():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=payload))) as client:
+            return [await model_catalog_api._load_provider(client, source["id"], loader)
+                    for source, loader in model_catalog_api._provider_specs({
+                        "OPENAI_COMPATIBLE_BASE_URL": "https://catalog.invalid/v1",
+                        "OPENROUTER_API_KEY": "fixture", "ANTHROPIC_API_KEY": "fixture",
+                    }, record_image_input=True)]
+
+    results = asyncio.run(read())
+    assert len(results) == 3
+    assert all(not items and error and error["stage"] == "parse" for items, error in results)
+    assert recorded == []
+    assert "private-key-echo" not in caplog.text and "private-key-echo" not in str(results)
+
+
+def test_catalog_preserves_an_empty_list_and_accepts_valid_rows_beside_malformed_ones():
+    async def read(rows):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda _: httpx.Response(200, json={"error": None, "data": rows}),
+        )) as client:
+            return await model_catalog_api._fetch_openai_compatible_model_catalog(
+                client, "openai-compatible", "Compatible", "", "https://catalog.invalid/v1")
+
+    assert asyncio.run(read([])) == []
+    rows = [None, {"id": 42}, {"id": " "}, {"id": " vendor/chat "}, {"id": "other"}]
+    assert [item["id"] for item in asyncio.run(read(rows))] == ["vendor/chat", "other"]
+
+
+@pytest.mark.parametrize("error_value", [None, False, ""])
+def test_catalog_accepts_non_error_flags_and_normalizes_padded_ids_for_evidence(monkeypatch, error_value):
+    monkeypatch.setattr(model_catalog_api, "env_proxies_configured", lambda: False)
+    recorded = []
+    monkeypatch.setattr("ouroboros.vision_routing.record_catalog_image_input",
+                        lambda provider, _base, rows, **_kw: recorded.append((provider, [row["id"] for row in rows])))
+    payload = {"error": error_value, "data": [{"id": " vendor/chat ", "name": "Chat"}]}
+
+    async def read():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=payload))) as client:
+            return [await model_catalog_api._load_provider(client, source["id"], loader)
+                    for source, loader in model_catalog_api._provider_specs({
+                        "OPENAI_COMPATIBLE_BASE_URL": "https://catalog.invalid/v1",
+                        "OPENROUTER_API_KEY": "fixture", "ANTHROPIC_API_KEY": "fixture",
+                    }, record_image_input=True)]
+
+    results = asyncio.run(read())
+    assert all(items and error is None for items, error in results)
+    assert all(item["id"] == "vendor/chat" for items, _error in results for item in items)
+    assert sorted(recorded) == [("anthropic", ["vendor/chat"]), ("openai-compatible", ["vendor/chat"]), ("openrouter", ["vendor/chat"])]
+
+
 def test_openai_compatible_model_fetch_omits_blank_bearer_header():
     captured = {}
 

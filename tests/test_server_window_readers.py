@@ -132,6 +132,49 @@ def _metadata(monkeypatch, tmp_path, routes, *, base_url="http://127.0.0.1:18080
     return reading, asked
 
 
+def test_failed_catalog_preserves_the_servers_image_and_output_evidence(monkeypatch, tmp_path):
+    from ouroboros import net_transport
+
+    monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)
+
+    def read(payload):
+        monkeypatch.setattr(net_transport, "model_read_get", lambda *a, **k: _Response(200, payload))
+        return sw.read_metadata_window("openai-compatible::m", "https://gateway.invalid/v1", "fixture",
+                                       provider="openai-compatible", evidence_root=tmp_path)
+
+    # Older servers may return a bare list and identify the model by name.
+    row = {"name": "m", "context_length": 80000, "max_output_tokens": 4096, "supports_vision": True}
+    assert read([row]) == (80000, sw.SOURCE_PROVIDER_METADATA)
+    path = ce._store_path(tmp_path)
+    before = path.read_bytes()
+    saved = json.loads(before)
+    assert next(iter(saved["image_input"].values()))["models"] == {"m": True}
+    assert next(iter(saved["response_limits"].values()))["max_output_tokens"] == 4096
+
+    for payload in ({"error": {"message": "refused"}}, {"error": "refused", "data": [row]},
+                    {"error": 0, "data": [row]}, {"error": {}, "data": [row]},
+                    {}, {"data": None}, {"data": [{"name": " "}]}, {"data": [{"id": 42, "name": "m"}]}):
+        assert read(payload) == (0, "")
+        assert path.read_bytes() == before
+
+    # Non-error flags, padded IDs and blank IDs with a valid name all match cleanly and update evidence.
+    for payload in (
+        {"error": False, "data": [{"id": " m ", "context_length": 96000, "max_output_tokens": 8192, "supports_vision": False}]},
+        {"error": "", "data": [{"id": "  ", "name": " m ", "context_length": 128000, "max_output_tokens": 16384, "supports_vision": True}]},
+    ):
+        expected_window = payload["data"][0]["context_length"]
+        expected_vision = payload["data"][0]["supports_vision"]
+        assert read(payload) == (expected_window, sw.SOURCE_PROVIDER_METADATA)
+        updated = json.loads(path.read_bytes())
+        assert next(iter(updated["image_input"].values()))["models"] == {"m": expected_vision}
+
+    # A successful empty listing, unlike a failed read, withdraws the old statements.
+    assert read({"data": [], "error": None}) == (0, "")
+    cleared = json.loads(path.read_bytes())
+    assert next(iter(cleared["image_input"].values()))["models"] == {}
+    assert next(iter(cleared["response_limits"].values()))["max_output_tokens"] == 0
+
+
 def test_the_stands_first_contact_read_now_knows_the_window(monkeypatch, tmp_path):
     """The stand's first request was this very GET (evidence2/00001); before P1 its meta.n_ctx read as unknown."""
     reading, asked = _metadata(monkeypatch, tmp_path, {

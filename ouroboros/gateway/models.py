@@ -43,6 +43,7 @@ from ouroboros.provider_models import (
     compatible_endpoint_configured,
     connection_id,
     endpoint_identity,
+    model_catalog_rows,
     parse_model_route,
 )
 from ouroboros import hopscotch, qwencloud
@@ -120,8 +121,7 @@ async def _fetch_openrouter_model_catalog(
     response = await client.get(base + "models",
                                 headers={"Authorization": f"Bearer {api_key}"}, follow_redirects=False)
     response.raise_for_status()
-    data = response.json()
-    raw_models = data.get("data", []) or []
+    raw_models = model_catalog_rows(response.json())
 
     if record_image_input:  # a saved connection's read states its route's image, video, audio and file inputs
         from ouroboros.vision_routing import record_catalog_image_input
@@ -133,8 +133,8 @@ async def _fetch_openrouter_model_catalog(
 
     models: list[dict] = []
     for item in raw_models:
-        model_id = str(item.get("id", "") or "").strip()
-        if not model_id or (public and "/" not in model_id):
+        model_id = item["id"].strip()
+        if public and "/" not in model_id:
             continue
         entry = _build_model_catalog_entry(
             "openrouter",
@@ -182,20 +182,20 @@ async def _fetch_openai_compatible_model_catalog(
         **({"follow_redirects": False} if (target or {}).get("follow_redirects") is False else {}),
     )
     response.raise_for_status()
-    data = response.json()
-    raw_models = data.get("data", []) or []
+    payload = response.json()
+    raw_models = model_catalog_rows(payload)
 
     if record_image_input:
         from ouroboros.vision_routing import record_catalog_image_input
 
-        await asyncio.to_thread(record_catalog_image_input, provider_id, api_root, raw_models,
+        # The picker needs an id; image evidence keeps the name fallback the server-window read stores it under.
+        evidence_rows = model_catalog_rows(payload, server_metadata=True)
+        await asyncio.to_thread(record_catalog_image_input, provider_id, api_root, evidence_rows,
                                 source=f"the {provider_label} /models catalog", api_key=api_key if "Authorization" in headers else "")
 
     models: list[dict[str, str]] = []
     for item in raw_models:
-        model_id = str(item.get("id", "") or "").strip()
-        if not model_id:
-            continue
+        model_id = item["id"].strip()
         # AI/ML API lists every surface in one /models, each row typed. Checked 2026-12-12 (public GET, no key; both
         # /v1/models and /v1/models?include=all): 1504 rows, all typed, 357 ``openai/chat-completions``, among them
         # the default ids. Re-check with those two reads. The chat lane sends to /chat/completions, so the picker
@@ -242,7 +242,7 @@ async def _fetch_anthropic_model_catalog(
     )
     response.raise_for_status()
     data = response.json()
-    raw_models = data.get("data", []) or []
+    raw_models = model_catalog_rows(data)
     if data.get("has_more"):
         raise ValueError("the Anthropic /models catalog did not fit in one page of 1000 models")
 
@@ -254,9 +254,7 @@ async def _fetch_anthropic_model_catalog(
 
     models: list[dict[str, str]] = []
     for item in raw_models:
-        model_id = str(item.get("id", "") or "").strip()
-        if not model_id:
-            continue
+        model_id = item["id"].strip()
         models.append(
             _build_model_catalog_entry(
                 "anthropic",

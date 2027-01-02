@@ -1121,6 +1121,60 @@ def compute_direct_review_seats(
     return [seats.get(role, seats["main"]) for role in roles]
 
 
+def catalog_response_data(payload: object) -> Any:
+    """Return ``payload['data']`` when a JSON /models object carries no non-empty error field."""
+    if isinstance(payload, dict):
+        error = payload.get("error")
+        if error is not None and error is not False and error != "":
+            # An upstream error message may echo the Authorization header.
+            raise ValueError("Provider returned an error or invalid model catalog")
+        return payload.get("data")
+    return None
+
+
+def catalog_row_model_id(row: object, *, allow_name: bool = False) -> str:
+    """Canonical bare model identifier from one /models row, stripping outer whitespace."""
+    if not isinstance(row, dict):
+        return ""
+    raw_id = row.get("id")
+    if isinstance(raw_id, str):
+        stripped = raw_id.strip()
+        if stripped or not allow_name:
+            return stripped
+    elif raw_id is not None:
+        return ""
+    if allow_name:
+        raw_name = row.get("name")
+        return raw_name.strip() if isinstance(raw_name, str) else ""
+    return ""
+
+
+def model_catalog_rows(payload: object, *, server_metadata: bool = False) -> list[dict]:
+    """Only a successful /models listing can replace a route's evidence, including with an empty list.
+
+    Local server metadata also accepts a bare list and models identified by name.
+    """
+    data = catalog_response_data(payload) if isinstance(payload, dict) else (payload if server_metadata else None)
+    if not isinstance(data, list):
+        # An upstream error message may echo the Authorization header.
+        raise ValueError("Provider returned an error or invalid model catalog")
+    rows = []
+    for row in data:
+        model = catalog_row_model_id(row, allow_name=server_metadata)
+        if model:
+            normalized = dict(row)
+            if isinstance(row.get("id"), str) and row["id"].strip():
+                normalized["id"] = model
+            elif server_metadata and isinstance(row.get("name"), str):
+                normalized["name"] = model
+                if "id" in normalized:
+                    normalized["id"] = model
+            rows.append(normalized)
+    if data and not rows:
+        raise ValueError("Provider returned no usable model IDs")
+    return rows
+
+
 def image_input_from_modalities(value: Any) -> bool | None:
     """Image input stated by one input-modality list: True/False, or None when it says nothing.
 
