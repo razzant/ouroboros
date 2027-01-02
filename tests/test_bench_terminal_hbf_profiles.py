@@ -20,7 +20,8 @@ from devtools.benchmarks.common import server_runner
 from devtools.benchmarks.common.model_slots import review_pool_projection, single_model_subagents_setting
 from devtools.benchmarks.harness_bench_fast import ouroboros_cli_wrapper as wrapper
 from devtools.benchmarks.harness_bench_fast import run_harness_bench_fast as hbf
-from devtools.benchmarks.terminal_bench import container_profile, run_harbor_smoke, run_tb
+from devtools.benchmarks.harbor_agent import container_profile
+from devtools.benchmarks.terminal_bench import run_harbor_smoke, run_tb
 from devtools.benchmarks.terminal_bench.harbor_installed_agent import OuroborosTerminalBenchAgent
 from ouroboros.gateway.owner_authorship import in_force
 from ouroboros.provider_models import ALL_PROVIDER_CREDENTIAL_KEYS
@@ -332,7 +333,7 @@ def test_container_network_preflight_probes_the_configured_legacy_openai_endpoin
 
 
 def test_container_credit_preflight_uses_only_the_selected_key_and_never_sends_gateway_keys(tmp_path, monkeypatch):
-    from devtools.benchmarks.terminal_bench import harbor_installed_agent as adapter
+    from devtools.benchmarks.harbor_agent import container_env as adapter
 
     monkeypatch.setenv("OPENROUTER_API_KEY", "synthetic-ambient")
     queried = []
@@ -594,6 +595,8 @@ class Container:
                 record_service_binding(self.data_root, "main", "127.0.0.1", int(address.rsplit(":", 1)[1]), pid=os.getpid())
                 plan = {**json.loads(env[container_profile.PLAN_ENV]), "url": address, "data_root": str(self.data_root)}
                 out = json.dumps(container_profile.wait_and_observe(plan, sleep=lambda _s: None))
+        elif " workspace " in command:
+            out = json.dumps({"dir": "/app", "requested": "/app", "git": True, "trust": False})
         elif command.endswith("container_task_runner.py run"):
             self.steps.append("task")
             (self.agent.logs_dir / "ouroboros-task-result.json").write_text(json.dumps(self.record), encoding="utf-8")
@@ -840,7 +843,7 @@ def test_tb_smoke_gives_every_role_the_name_its_only_provider_takes(tmp_path, mo
     assert "openai/model-1" not in json.dumps(manifest["available_subagents"])
     command = manifest["official_command"]
     assert {"ouroboros_model=openai::model-1", "ouroboros_light_model=openai::model-1"} <= set(command)
-    assert command[command.index("--model") + 1] == "ouroboros-openai-model-1"
+    assert command[command.index("--model") + 1] == "openai/model-1"
 
 
 @pytest.mark.parametrize("launcher", [run_tb, run_harbor_smoke])

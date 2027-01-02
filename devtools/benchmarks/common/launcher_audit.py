@@ -90,6 +90,7 @@ MIGRATED_LAUNCHERS: tuple[str, ...] = (
     "cowork_bench/run_cowork_bench.py",
     "swe_bench_pro/e1v2/run_pro.py",
     "swe_bench_pro/e1v2/auto_run.py",
+    "posttrain_bench/run_posttrain_bench.py",
     "continual_learning/run_clb.py",
     "cybergym/run_cybergym.py",
     "osworld/run_step_agent.py",

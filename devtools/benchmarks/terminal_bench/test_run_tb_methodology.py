@@ -1,7 +1,7 @@
 """Focused tests for the leaderboard-faithfulness invariants of run_tb.py.
 
 Run explicitly (it lives under devtools, not tests/, to stay merge-clean):
-    PYTHONPATH=<repo> python -m pytest devtools/benchmarks/terminal_bench/test_run_tb_methodology.py
+    python scripts/run_tests.py devtools/benchmarks/terminal_bench tests/test_bench_terminal_hbf_profiles.py
 """
 from __future__ import annotations
 
@@ -423,6 +423,9 @@ def test_harbor_smoke_child_uses_the_durable_pinned_actor(
         }
         assert agent_kwargs["ouroboros_model"] == model
         assert agent_kwargs["ouroboros_light_model"] == light_model
+        # Harbor's parse_kwargs decodes JSON strings and objects before calling the agent.
+        for key in run_tb.agent_options(run_tb.DEFAULT_DATASET):
+            agent_kwargs[key] = json.loads(agent_kwargs[key])
         manifest = json.loads((run_root / "run_manifest.json").read_text(encoding="utf-8"))
         actor = manifest["harness"]["fixed_model_actor"]
         env = kwargs["env"]
@@ -476,7 +479,7 @@ def test_harbor_smoke_child_uses_the_durable_pinned_actor(
         assert "OUROBOROS_MODEL_HEAVY" not in container_env
         return subprocess.CompletedProcess(cmd, 1)
 
-    monkeypatch.setattr(smoke.subprocess, "run", fake_harbor)
+    monkeypatch.setattr(smoke, "run_harbor", lambda cmd, **options: fake_harbor(cmd, **options).returncode)
     monkeypatch.setattr(smoke.sys, "argv", [
         "run_harbor_smoke.py", "--model", model,
         "--ouroboros-light-model", light_model,
@@ -625,7 +628,7 @@ def test_run_manifest_and_metadata_carry_the_rows_the_container_cannot_run(tmp_p
     monkeypatch.delenv("OUROBOROS_WEBSEARCH_MODEL", raising=False)
     monkeypatch.setattr(run_tb, "harbor_version", lambda _binary: "test-harbor")
     assert run_tb.main([
-        "--model", model, "--allow-low-k", "--allow-dirty-seed",
+        "--model", model, "--light-model", "google/gemini-3.5-flash", "--allow-low-k", "--allow-dirty-seed",
         "--run-root", str(run_root), "--submission-root", str(tmp_path / "submission"),
         "--settings-path", str(settings),
     ]) == 0
@@ -809,6 +812,8 @@ def test_disclosure_ledger_counts(tmp_path):
     _write_trial(jobs / "t3", "beta", None, exc="RuntimeError")  # provider/infra (Harbor exception)
     _write_trial(jobs / "t4", "beta", 0.0, reason="provider_unavailable")  # clean reward-0, 429 artifact
     _write_trial(jobs / "t5", "gamma", 0.0)  # genuine wrong answer (no exc, no provider reason)
+    (jobs / "lock.json").write_text(json.dumps({"schema_version": 3, "trials": [
+        {"task": {"name": name}} for name in ("alpha", "alpha", "beta", "beta", "gamma")]}), encoding="utf-8")
     led = run_tb.write_disclosure_ledger(job_dir=jobs, out_path=tmp_path / "led.json", run_meta={})
     assert led["n_trials"] == 5
     assert led["agent_timeout_count"] == 1
@@ -883,12 +888,7 @@ def test_redacted_command_never_publishes_a_malformed_token_as_a_name():
     assert _UNSPLITTABLE_TOKEN not in " ".join(out)
 
 
-def test_tb21_submission_subtree_is_unchanged():
-    """A derived path must reproduce the published TB2.1 tree exactly."""
-    assert run_tb.submission_subtree(run_tb.DEFAULT_DATASET) == ("terminal-bench", "2.1")
-
-
-# --- Frontier-Bench readiness (dataset identity + execution backend disclosure) ---
+# --- Historical Frontier-Bench jobs (dataset identity + execution backend disclosure) ---
 
 def test_frontier_bench_identity_threads_through_job_config_and_argv(tmp_path):
     """Frontier-Bench is a DATASET, not a second launcher: the same identity that already feeds

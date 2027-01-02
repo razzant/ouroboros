@@ -1042,7 +1042,7 @@ def test_env_forwarded_modes_survive_the_documented_startup_path(isolated_settin
     The startup path is ``apply_settings_to_env(load_settings())`` (server.py, agent.py). Because
     load_settings does not let env author these keys, the dict it returns carries a DEFAULT wherever
     settings.json is silent — and projecting that default overwrote (or popped) a value the launcher
-    forwarded on purpose. ``devtools/benchmarks/terminal_bench/harbor_installed_agent.py`` runs the
+    forwarded on purpose. ``devtools/benchmarks/harbor_agent/agent.py`` runs its
     container with NO settings.json at all and forwards ``OUROBOROS_CONTEXT_MODE`` (plus the
     explicit false tombstone for owner-Low runs); ``server_runner._patch_settings_ports`` and
     ``run_gaia._resolve_provider_keys`` both document the same "settings.json over env" clobber; and

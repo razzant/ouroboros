@@ -256,7 +256,7 @@ def terminal_bench(probe):
 
     An installation the launch did not name lends its connection. The placeholder key travels as a
     real one does, under the adapter's own consent to carry a credential into a container."""
-    from devtools.benchmarks.terminal_bench import container_profile
+    from devtools.benchmarks.harbor_agent import container_profile
     from devtools.benchmarks.terminal_bench.harbor_installed_agent import OuroborosTerminalBenchAgent
 
     consent = "OUROBOROS_BENCH_ALLOW_CONTAINER_SECRETS"

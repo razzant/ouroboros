@@ -649,7 +649,7 @@ def test_a_duplicate_host_error_settlement_never_hides_the_real_one(real_first, 
     [call] = logical_calls(rows)
     assert call["state"] == "settled" and call["settled"] is real
     # The benchmark trace converter reads the same journal by the same rule.
-    from devtools.benchmarks.terminal_bench.atif import _tool_call_steps
+    from devtools.benchmarks.harbor_agent.atif import _tool_call_steps
 
     [step] = _tool_call_steps(rows)
     assert step["status"] == "ok"

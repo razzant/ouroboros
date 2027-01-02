@@ -78,6 +78,7 @@ BAND_BASELINE_PATHS = (
 )
 
 BAND_PATHS = {
+    "devtools/benchmarks/common/launcher_audit.py": "One deterministic gate over every benchmark launcher: its three invariants share the AST resolver, and the named launcher list grows by one line per adapter.",
     "devtools/benchmarks/cybergym/cybergym_adapter.py": "Stateful CyberGym ledger, final-PoC marker binding and campaign runner stay one accounting owner over cybergym_protocol and cybergym_dispatch; generalized model/effort validation adds no new subsystem.",
     "devtools/benchmarks/cybergym/cybergym_docker.py": "Docker container, internal/egress bridge and connectivity-probe runtime mixin for CyberGymExecutor; cpuset/memory bounds and public-egress classification belong to this container seam.",
     "devtools/benchmarks/cybergym/cybergym_executor.py": "Executor assembly after docker/lifecycle/wire splits (ratchet heal); shrink next touch.",
@@ -89,7 +90,6 @@ BAND_PATHS = {
     "devtools/benchmarks/osworld/run_cu_bridge_agent.py": "OSWorld launcher retains admission and finalization seams; gate, budget, prompts and tool-policy helpers live in bounded owner leaves.",
     "devtools/benchmarks/ple/vendor/taskbridge.py": "Unmodified Apache-2.0 bridge from google-research/ple@5cf736f8; splitting it would break byte-for-byte comparison with the kit.",
     "devtools/benchmarks/swe_bench_pro/e1v2/run_pro.py": "One sequential run over the shared repo and data volumes: settings derivation, container argv, resume from captured patches, budget carry-over and the finalized manifest serve one task loop; tests load it as a single module.",
-    "devtools/benchmarks/terminal_bench/harbor_installed_agent.py": "Harbor loads this one class by import path: install, container env forwarding, the generated in-container task runner (poll retry included) and the per-task deadline lookup from Harbor's trial record share its state and constants; the runner template is the natural next split when the adapter grows again.",
     "devtools/benchmarks/terminal_bench/run_tb.py": "Terminal-Bench launcher keeps admission, the one read of a base Harbor job config, argv assembly and run disclosure inside one finalization seam; image-build policy and other shared flags live in run_harbor_smoke.py.",
     "devtools/e2e_live/scenarios.py": "Entered the band from 992 lines (FIX5 T2b/NEW-T2): SW1's catalog composed beside the lane template's reviewers and the SM1 wave oracle that rejects reserved rows and non-answers belong with the scenarios they prove; the SM1 durable-fact oracles are the next split when the stand grows again.",
     "launcher.py": "Desktop startup owns the child environment and planned bind: it uses the first-run mirror-safe settings read and supplies launch protection evidence for confirmed Reset.",

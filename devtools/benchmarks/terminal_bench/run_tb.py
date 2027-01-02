@@ -1,10 +1,5 @@
 #!/usr/bin/env python3
-"""Terminal-Bench 2.1 runner/submission helper for Ouroboros.
-
-The official leaderboard requires at least k=5 trials, default timeout/resource
-settings, metadata.yaml, and full Harbor artifacts. This wrapper keeps those
-methodology constraints visible instead of relying on ad-hoc shell history.
-"""
+"""Plan or run Terminal-Bench 4.1, a historical 2.1 run or FrontierHarness through Harbor."""
 
 from __future__ import annotations
 
@@ -17,6 +12,7 @@ import re
 import shlex
 import subprocess
 import sys
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from errno import ENAMETOOLONG
 from hashlib import sha256
@@ -47,34 +43,31 @@ from devtools.benchmarks.common.run_roots import (
     safe_benchmark_id,
     safe_join_under,
 )
-from devtools.benchmarks.terminal_bench.container_profile import launch_models, lent_settings, require_container_routes
-from devtools.benchmarks.terminal_bench.harbor_installed_agent import review_cycles_provenance
+from devtools.benchmarks.harbor_agent.container_profile import (
+    launch_models, lent_settings, require_container_routes, review_cycles_provenance,
+)
+from devtools.benchmarks.terminal_bench.datasets import (
+    FRONTIER_BENCH_DATASET as FRONTIER_BENCH_DATASET, FRONTIER_HARNESS_DATASET, HARBOR_VERSION, PRESETS,
+    TASK_COUNTS, TB21, TB41, agent_options, check_job_config, harbor_model, registry_name,
+)
 from devtools.benchmarks.terminal_bench.run_harbor_smoke import (
     AGENT_IMPORT,
     add_force_build_option,
+    add_model_price_option,
     agent_environment_force_build,
+    declared_effort,
     direct_trial_results,
     force_build_flag,
     generated_job_name,
+    job_prices,
+    run_harbor,
+    trial_payload,
 )
 from ouroboros.config import EFFORT_SCALE
 from ouroboros.configured_subagents import configured_subagents_dict, parse_configured_subagents
 
 
-DEFAULT_DATASET = "terminal-bench/terminal-bench-2-1"
-FRONTIER_HARNESS_DATASET = "frontier-harness-eval/frontier-harness-v1.1"
-
-# Frontier-Bench (Terminal-Bench's successor, harbor + Laude Institute). It is a HARBOR DATASET
-# with the same task shape as TB2.x (`task.toml` + `instruction.md` + `environment/Dockerfile` +
-# `tests/test.sh` + `solution/solve.sh`), so it needs NO new launcher and NO new package — only
-# this identity. Harbor resolves it as `<org>/<name>` and defaults the ref to `latest`, which is a
-# MUTABLE tag row: a reproducible run must pin an immutable ref via `--dataset
-# frontier-bench/frontier-bench@v0.1.0` (or `@<revision>` / `@sha256:<digest>`). Verified on the
-# installed harbor 0.18.0 with a negative control: `@v0.1.0` resolves 74 tasks while a bogus
-# `@v9.9.9` exits non-zero. `harbor dataset download frontier-bench/frontier-bench --cache` populates
-# `~/.cache/harbor/tasks/packages/frontier-bench/<task>/<digest>/task.toml`, which is exactly the
-# subtree the adapter's dataset-parametric wall-clock lookup already globs.
-FRONTIER_BENCH_DATASET = "frontier-bench/frontier-bench"
+DEFAULT_DATASET = TB41
 
 # Every model slot the in-container adapter forwards (plus the review pool, which rides the
 # roster: ``review_slots`` identical seats on the measured model, written as catalog rows).
@@ -165,6 +158,12 @@ class HarborCommandConfig:
     settings_named: bool = True
     # The model as asked for, where ``model`` is the name the container's server uses for it.
     typed_model: str = ""
+    prices: dict[str, Any] | None = None
+    # A preset's effort for a launch that declares none.
+    preset_effort: str = ""
+
+    def effort(self) -> str:
+        return declared_effort(self.reasoning_effort, self.agent_env) or self.preset_effort
 
     def host_settings(self) -> dict[str, Any]:
         return _host_settings(self.settings_path, named=self.settings_named)
@@ -364,7 +363,8 @@ def report_grade(*, k: int, leaderboard_valid: bool, low_k_floor: int = 5) -> tu
       - local_low_k       : anything else not leaderboard-valid (1 < k < floor, or
                             k >= 5 with a non-faithful setting like web-on).
     `main` grades an explicit `job_name` `named_job` (or `partial_named_job` when
-    reused with stored `config.json` or prior direct trials) with `leaderboard_valid=False`.
+    reused with stored `config.json` or prior direct trials) with `leaderboard_valid=False`,
+    a run from an unclean checkout `unclean_seed` and one that was refused `not_admitted`.
     Returns (grade, human_warning); warning is '' for a leaderboard-valid run.
     """
     if leaderboard_valid:
@@ -380,11 +380,11 @@ def report_grade(*, k: int, leaderboard_valid: bool, low_k_floor: int = 5) -> tu
             "high variance. Use k>=5 with leaderboard-faithful settings for any reported number."
         )
     # k >= floor but NOT leaderboard-valid: the reason is an off-spec leaderboard setting
-    # (agent web enabled / timeout multiplier / resource override), NOT low-k variance — so the
+    # (agent web, a multiplier, a resource or verifier override), NOT low-k variance — so the
     # warning must NOT claim "k < floor".
     return "local_low_k", (
         f"⚠️ k={k} is >= {low_k_floor} but this run is NOT leaderboard-valid — a leaderboard-faithful "
-        "setting is off-spec (agent web enabled / timeout multiplier / resource override). "
+        "setting is off-spec (agent web enabled / timeout multiplier / resource override / a 4.1 verifier's variables). "
         "Do not report it as a leaderboard number."
     )
 
@@ -457,6 +457,18 @@ def redacted_command(cmd: list[str]) -> list[str]:
             continue
         out.append(token)
         redact_next = token in _ENV_PASSTHROUGH_FLAGS
+    return out
+
+
+def redacted_argv(argv: Sequence[str], assignments: Collection[str]) -> list[str]:
+    """This launcher's own argv for its manifest, without the values of the pairs that argparse took from it. A pair is a
+    whole token, or all that follows ``--flag=``, however the flag was abbreviated."""
+    out = []
+    for token in argv:
+        flag, _, value = token.partition("=") if token.startswith("--") else ("", "", token)
+        if value in assignments:
+            token = (f"{flag}=" if flag else "") + value.partition("=")[0] + "=<redacted>"
+        out.append(token)
     return out
 
 
@@ -538,6 +550,8 @@ def submission_subtree(dataset: str) -> tuple[str, str]:
     `@sha256:…`) is harbor registry addressing, not part of the leaderboard tree, and leaving it in
     would put a literal `@` in a submission directory name."""
     name = str(dataset or "").split("/")[-1].split("@", 1)[0]
+    if dataset in TASK_COUNTS:
+        return name, "4.1.0"
     parts = name.rsplit("-", 2)
     if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
         return parts[0], f"{parts[1]}.{parts[2]}"
@@ -613,9 +627,12 @@ def _write_agent_job_config(config: HarborCommandConfig) -> tuple[pathlib.Path, 
         "server_start_timeout_sec": 240,
         "disable_agent_web": bool(config.disable_agent_web),
         "dataset": config.dataset,
+        **agent_options(config.dataset),
     }
     if not config.settings_named:
         kwargs["host_settings_named"] = False
+    if config.prices:
+        kwargs["server_settings"] = config.prices
     # Harbor resumes from these kwargs without the launcher's process environment.
     # Store the fixed recipe, never an operator's free-text catalog in a portable job.
     roster = config.roster()
@@ -631,29 +648,24 @@ def _write_agent_job_config(config: HarborCommandConfig) -> tuple[pathlib.Path, 
         kwargs["context_mode"] = config.context_mode
     if config.websearch_backend:
         kwargs["websearch_backend"] = config.websearch_backend
-    effort = (config.reasoning_effort or os.environ.get("OUROBOROS_EFFORT_TASK", "")).strip().lower()
-    if effort:
+    if effort := config.effort():
         kwargs["reasoning_effort"] = effort
     job_config: dict[str, object] = {
         "agents": [
             {
                 "name": "Ouroboros Installed",
                 "import_path": AGENT_IMPORT,
-                "model_name": f"ouroboros-{(config.typed_model or config.model).replace('/', '-')}",
+                "model_name": harbor_model(config.dataset, config.typed_model or config.model),
                 "kwargs": kwargs,
             }
         ]
     }
-    if config.override_storage_mb > 0 and effective_harbor_env(config.harbor_env, (
-        _load_job_config(config.base_job_config) if config.base_job_config is not None else None
-    )) == "runta":
+    base = _load_job_config(config.base_job_config) if config.base_job_config is not None else {}
+    if config.override_storage_mb > 0 and effective_harbor_env(config.harbor_env, base) == "runta":
         job_config["environment"] = {"override_storage_mb": int(config.override_storage_mb)}
-    if config.base_job_config is not None:
-        # A leaderboard/dataset may publish its own JobConfig (env allowlists, verifier
-        # settings, resource shape). Deep-merge OURS on top so every upstream key we do not
-        # set survives verbatim, while the agents[] block — including agents[0].name, whose
-        # absence permanently invalidates a submission — always stays ours.
-        job_config = _deep_merge(_load_job_config(config.base_job_config), job_config)
+    job_config = _deep_merge(base, job_config)  # replace the agents list, preserve backend settings
+    if config.dataset in TASK_COUNTS:
+        check_job_config(job_config)
     if config.job_name and "job_name" not in job_config:
         job_config["job_name"] = config.job_name
     if "job_name" in job_config and harbor_job_dir(config.jobs_dir, job_config) is None:
@@ -707,6 +719,8 @@ def resolved_model_slots(config: HarborCommandConfig) -> dict[str, str]:
         slots["OUROBOROS_MODEL_FALLBACKS"] = config.model
     if config.light_model:
         slots["OUROBOROS_MODEL_LIGHT"] = config.light_model
+    if effort := config.effort():
+        slots["OUROBOROS_EFFORT_TASK"] = effort
     return {key: value for key, value in slots.items() if key in ACTIVE_MODEL_SLOT_KEYS}
 
 
@@ -777,34 +791,9 @@ def harbor_invocation(config: HarborCommandConfig) -> tuple[list[str], dict[str,
         cmd.extend(["--agent-setup-timeout-multiplier", str(float(config.setup_timeout_multiplier))])
     if float(config.build_timeout_multiplier) != 1.0:
         cmd.extend(["--environment-build-timeout-multiplier", str(float(config.build_timeout_multiplier))])
-    # Agent-/verifier-phase env passthrough (harbor's own `--ae` / `--ve`, present in 0.18 and
-    # 0.20). Some datasets require a verifier-side base URL or an agent-side region; these are
-    # deploy knobs like --n-concurrent, not leaderboard-config fields, so they do not affect
-    # static_validation.
-    #
-    # HONESTY FIX (v6.79.0): the previous comment here claimed "VALUES ARE NEVER WRITTEN TO THE
-    # RUN ROOT". That was FALSE, and false on the path where it matters most (Harbor-Index, where
-    # the judge key goes through `--ve` and the submission upload is PUBLIC). What is true:
-    #   * THIS launcher's own artifacts carry NAMES only — `official_command` in the manifest,
-    #     `harbor_command.txt` and stdout all go through `redacted_command()`, and the manifest
-    #     records `agent_env_keys` / `verifier_env_keys`;
-    #   * but HARBOR persists its own JobConfig into the job directory, which sits INSIDE the
-    #     submission tree: `harbor/job.py` does
-    #     `self._job_config_path.write_text(self.config.model_dump_json(indent=4,
-    #     exclude_defaults=True))` → `<jobs-dir>/<job_name>/config.json` (one timestamp level
-    #     below the `--jobs-dir` we pass), and the same values are re-serialized into the job
-    #     `lock.json` and every trial's `config.json` / `lock.json` / `result.json`.
-    #     `--ae` lands in `agents[].env`, `--ve` in `verifier.env`.
-    #   * harbor filters those values through `templatize_sensitive_env`
-    #     (`harbor/utils/env.py`), which is keyed on the variable NAME only. Measured on the
-    #     installed 0.18.0: a value equal to `os.environ[NAME]` becomes `${NAME}` (no leak); a
-    #     NAME matching `KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL|AUTH` is written as
-    #     `value[:4] + "****" + value[-3:]` (a PARTIAL disclosure — 7 characters of a live
-    #     credential); any other NAME (e.g. `MY_BEARER`) is written VERBATIM in cleartext.
-    # So the submission copy has to be scrubbed by VALUE, not just by name: pass every
-    # `--ae`/`--ve` pair to `scrub_submission_secrets.py --env-passthrough NAME=VALUE`, which
-    # sweeps the whole tree (harbor's config/lock/result files included), also sweeps harbor's
-    # own partial form, and refuses to finish if any needle survives.
+    # Only the launcher redacts these values. Harbor persists phase environments throughout the job,
+    # including config/lock/result files. Use environment references and scrub a copy before sharing
+    # (METHODOLOGY.md and scrub_submission_secrets.py).
     for value in config.agent_env:
         cmd.extend(["--ae", value])
     for value in config.verifier_env:
@@ -840,16 +829,6 @@ def harbor_job_dir(jobs_dir: pathlib.Path, job_config: Mapping[str, Any]) -> pat
     return path
 
 
-def _parse_trial_payload(raw: bytes) -> dict[str, Any] | None:
-    try:
-        data = json.loads(raw)
-    except ValueError:
-        return None
-    if not isinstance(data, dict) or ("task_name" not in data and "verifier_result" not in data):
-        return None
-    return data
-
-
 def _existing_job_state(
     job_dir: pathlib.Path, *, need_fingerprints: bool = True,
 ) -> tuple[bool, bool, dict[str, str | None] | None]:
@@ -871,7 +850,7 @@ def _existing_job_state(
         for trial, raw in direct_trial_results(job_dir):
             if fingerprints is not None:
                 fingerprints[trial] = None if raw is None else hashlib.sha256(raw).hexdigest()
-            if raw is None or _parse_trial_payload(raw) is not None:
+            if raw is None or trial_payload(raw) is not None:
                 has_prior_trials = True
                 if not need_fingerprints:
                     return has_config, True, None
@@ -900,6 +879,7 @@ def _check_legacy_named_job(
         if legacy_job is None:
             raise ValueError(f"cannot verify named Harbor job under previous jobs directory {legacy_jobs_dir}")
         # is_dir/exists can hide permission errors. Only absence permits starting over.
+        legacy_job.stat()  # A fresh layout has no previous directory to scan.
         try:
             (legacy_job / "config.json").lstat()
         except FileNotFoundError:
@@ -958,7 +938,7 @@ def attributed_harbor_job(
                         continue
                     if trial in before and before[trial] in (None, hashlib.sha256(raw).hexdigest()):
                         continue
-                    if _parse_trial_payload(raw) is not None:
+                    if trial_payload(raw) is not None:
                         counted.append((trial, raw))
             except OSError:
                 counted = []
@@ -974,8 +954,7 @@ def write_disclosure_ledger(
     from devtools.benchmarks.terminal_bench.tb_trial_audit import write_disclosure_ledger as _write_ledger
 
     return _write_ledger(
-        job_dir=job_dir, out_path=out_path, run_meta=run_meta,
-        parse_trial_payload=_parse_trial_payload, results=results,
+        job_dir=job_dir, out_path=out_path, run_meta=run_meta, results=results,
     )
 
 
@@ -1004,7 +983,7 @@ def classify_harbor_outcome(ledger: dict | None, returncode: int) -> tuple[str, 
     # `null` is the disclosure ledger's bucket for a trial with no numeric reward, i.e. one the
     # verifier never scored (errored, cancelled before verification, unparseable result).
     unscored = int((distribution or {}).get("null") or 0) if isinstance(distribution, dict) else n_trials
-    if n_trials - unscored <= 0:
+    if n_trials - unscored <= 0 or ledger.get("n_scored_trials") == 0:
         return "no_scored_trials", 1
     return "completed", 0
 
@@ -1021,12 +1000,10 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--methodology",
-        default="tb2.1",
-        choices=["tb2.1", "frontier-harness-v1.1"],
-        help="benchmark methodology preset (default tb2.1; frontier-harness-v1.1 enables k=4, subagents, "
-             "ddgs+keenable web retrieval without OpenRouter server search, and build-timeout-multiplier=2.0)",
+        choices=list(PRESETS),
+        help="default tb4.1 (66 tasks). tb4.1-cpu selects 63 tasks. tb2.1 and frontier-harness-v1.1 keep their prior settings.",
     )
-    parser.add_argument("--dataset", default="")
+    parser.add_argument("--dataset", type=registry_name, default="")
     parser.add_argument("--model", default="", help="measured/declared model; or use --all-model to set every slot")
     parser.add_argument("--k", type=int, default=None)
     parser.add_argument("--low-k-floor", type=int, default=5, help="k below this is graded local/low-confidence (debug_only at k=1) in report_grade (default 5).")
@@ -1044,12 +1021,16 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--submission-root", default="")
     parser.add_argument("--settings-path", default="")
     parser.add_argument("--harbor-bin", default="harbor")
-    parser.add_argument("--light-model", default="google/gemini-3.5-flash")
+    parser.add_argument("--light-model", help="defaults to Main on 4.1, google/gemini-3.5-flash on historical runs")
+    parser.add_argument("--reasoning-effort", choices=EFFORT_SCALE, default="")
+    add_model_price_option(parser)
     parser.add_argument("--timeout-multiplier", type=float, default=1.0)
     parser.add_argument("--resource-override", action="append", default=[])
     parser.add_argument("--agent-name", default="Ouroboros")
     parser.add_argument("--org-name", default="Ouroboros")
-    parser.add_argument("--execute", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--execute", action="store_true")
+    mode.add_argument("--dry-run", action="store_true", help="write the plan without launching Harbor trials (default)")
     add_force_build_option(parser)
     parser.add_argument("--setup-timeout-multiplier", type=float, default=1.0)
     parser.add_argument("--build-timeout-multiplier", type=float, default=None)
@@ -1068,13 +1049,13 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         dest="disable_agent_web",
         action="store_true",
         default=None,
-        help="block the in-container agent's web/browser tools (default on tb2.1; reward-hacking guard)",
+        help="block the in-container agent's web/browser tools (default for Terminal-Bench)",
     )
     parser.add_argument(
         "--allow-agent-web",
         dest="disable_agent_web",
         action="store_false",
-        help="LOCAL-only: allow the agent's web tools (NOT TB2.1 leaderboard-faithful)",
+        help="LOCAL-only: allow the agent's web tools (not a leaderboard run)",
     )
     parser.add_argument(
         "--all-model",
@@ -1151,9 +1132,18 @@ def main(argv: list[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
 
+    preset = args.methodology
+    implicit_dataset = not (preset or args.dataset)
+    args.dataset = args.dataset or (PRESETS[preset] if preset else DEFAULT_DATASET)
+    if preset and args.dataset in TASK_COUNTS and PRESETS[preset] != args.dataset:
+        parser.error("the chosen methodology conflicts with the pinned Terminal-Bench 4.1 dataset")
+    if preset in ("tb4.1", "tb4.1-cpu") and PRESETS[preset] != args.dataset:
+        parser.error("use the exact registry dataset of the selected 4.1 methodology")
+    tb41 = args.dataset in TASK_COUNTS
+    args.methodology = preset or (("tb4.1" if args.dataset == TB41 else "tb4.1-cpu") if tb41 else "tb2.1")
     fh = args.methodology == "frontier-harness-v1.1"
-    if not args.dataset:
-        args.dataset = FRONTIER_HARNESS_DATASET if fh else DEFAULT_DATASET
+    if args.light_model is None and not tb41:
+        args.light_model = "google/gemini-3.5-flash"
     if args.k is None:
         args.k = 4 if fh else 5
     if args.build_timeout_multiplier is None:
@@ -1196,7 +1186,8 @@ def main(argv: list[str] | None = None) -> int:
 
     repo = repo_root_from_devtools()
     run_root = assert_outside_repo(
-        pathlib.Path(args.run_root).expanduser() if args.run_root else pathlib.Path.cwd() / "tb21_ouroboros_run",
+        pathlib.Path(args.run_root).expanduser() if args.run_root else pathlib.Path.cwd() / (
+            "tb41_ouroboros_run" if tb41 else "tb21_ouroboros_run"),
         repo,
     )
     settings_path = caller_settings_path(args.settings_path)
@@ -1216,19 +1207,23 @@ def main(argv: list[str] | None = None) -> int:
     # Backend + harness provenance, finalized from the merged job config once admitted (CLI > base
     # job config > Harbor's default) and shared by the manifest and the ledger.
     harbor_env_effective = str(args.harbor_env or "").strip() or ("" if args.base_job_config else HARBOR_DEFAULT_ENV)
-    leaderboard_valid = bool(
+    by_the_rules = bool(
         int(args.k) >= 5
         and float(args.timeout_multiplier) == 1.0
         and float(args.setup_timeout_multiplier) == 1.0
         and float(args.build_timeout_multiplier) == 1.0
         and bool(args.disable_agent_web)
         and not list(args.resource_override or [])
+        and not (tb41 and args.verifier_env)  # it can replace what a task's own verifier measures against
     )
+    leaderboard_valid = by_the_rules and (args.dataset.partition("@")[0] == TB21 or (args.dataset == TB41 and not args.task))
     # D: 3-tier honesty grade + warning, printed on ALL paths (incl. dry-run / command-gen,
     # which returns before --execute) so a low-k run is never silently cited as a measurement.
     report_grade_value, report_grade_warning = report_grade(
         k=int(args.k), leaderboard_valid=leaderboard_valid, low_k_floor=int(args.low_k_floor)
     )
+    if tb41 and by_the_rules and not leaderboard_valid:
+        report_grade_value, report_grade_warning = "subset", "Only the full, unfiltered 4.1 dataset qualifies for the 4.1 leaderboard."
     if report_grade_warning:
         print(report_grade_warning, file=sys.stderr)
     manifest_path = run_root / "run_manifest.json"
@@ -1244,12 +1239,15 @@ def main(argv: list[str] | None = None) -> int:
         repo_dir=repo,
         requested_task_ids=list(args.task or []),
         require_clean=not args.allow_dirty_seed,
+        argv=redacted_argv(sys.argv if argv is None else [sys.argv[0], *argv], [*args.agent_env, *args.verifier_env]),
         # dataset + official_command are promoted to top-level by benchmark_run_manifest;
         # everything else must go through `extra` (the helper drops unknown top-level keys).
         dataset=args.dataset,
         extra={
             "outcome": "started",
             "methodology": args.methodology,
+            "expected_dataset_tasks": TASK_COUNTS.get(args.dataset),
+            "harbor_version_pin": HARBOR_VERSION if tb41 else "",
             "k": int(args.k),
             "n_concurrent": int(args.n_concurrent),
             "timeout_multiplier": float(args.timeout_multiplier),
@@ -1268,8 +1266,10 @@ def main(argv: list[str] | None = None) -> int:
             # numbers `model_slots` carries once `augment_manifest` runs.
             "model": args.model,
             "light_model": args.light_model,
-            "leaderboard_valid": leaderboard_valid,
-            "report_grade": report_grade_value,
+            # A fitness for the leaderboard goes on record only with its grounds: a run that was let in, from a clean
+            # checkout and with a complete plan, and for 4.1 the trials too. One that ends before that keeps this.
+            "leaderboard_valid": False,
+            "report_grade": "not_admitted" if leaderboard_valid else report_grade_value,
             "report_grade_warning": report_grade_warning,
             "leaderboard_submission_root": str(submission_root),
             "submission_subtree": "/".join(subtree),
@@ -1297,6 +1297,10 @@ def main(argv: list[str] | None = None) -> int:
             ),
         },
     )
+    if leaderboard_valid and not manifest["seed_gate"]["ok"]:  # --allow-dirty-seed let it in
+        leaderboard_valid, report_grade_value = False, "unclean_seed"
+        report_grade_warning = f"No clean checkout to reproduce this run from ({manifest['seed_gate']['reason']}): not for the leaderboard."
+        print(report_grade_warning, file=sys.stderr)
     with finalize_run_manifest(manifest_path, manifest) as final:
         # Rendered FIRST inside the seam (after admission, before the submission
         # skeleton exists): a malformed reviewer panel, or a row the container
@@ -1309,6 +1313,7 @@ def main(argv: list[str] | None = None) -> int:
             # the name that server uses. Harbor's record and the leaderboard keep the one asked for.
             agent_env = dict(item.split("=", 1) for item in args.agent_env or [])
             served_model, served_light = launch_models(args.model, args.light_model, host_settings, os.environ, agent_env)
+            prices = job_prices(served_model, args.model_price, host_settings, agent_env)
             if args.all_model:
                 fixed_actor = apply_all_model(
                     served_model, review_slots=args.review_slots,
@@ -1360,6 +1365,7 @@ def main(argv: list[str] | None = None) -> int:
             dataset=args.dataset,
             model=served_model,
             typed_model=args.model,
+            prices=prices,
             k=args.k,
             jobs_dir=job_dir,
             harbor_bin=args.harbor_bin,
@@ -1387,18 +1393,22 @@ def main(argv: list[str] | None = None) -> int:
             force_build=args.force_build,
             job_config_path=run_root / f"agent_job_config.{invocation}.json",
             job_name=invocation,
-            reasoning_effort=(
-                next((str(e).split("=", 1)[1].strip() for e in reversed(args.agent_env or ()) if str(e).startswith("OUROBOROS_EFFORT_TASK=")), "")
-                or os.environ.get("OUROBOROS_EFFORT_TASK", "").strip()
-                or ("max" if fh else "")
-            ),
+            reasoning_effort=args.reasoning_effort,
+            preset_effort="max" if fh else "",
         )
-        augment_manifest(manifest, harbor_config)
         try:
+            augment_manifest(manifest, harbor_config)
             cmd, job_config = harbor_invocation(harbor_config)
             generated_job = job_config.get("job_name") == invocation
             if not generated_job and model_dir != legacy_component:
                 _check_legacy_named_job(submission_root, subtree, legacy_component, job_dir, job_config)
+            # An old named launch repeated verbatim must not silently pay for a fresh 4.1 job.
+            if not generated_job and implicit_dataset:
+                previous_root = (submission_root if args.submission_root or args.run_root else
+                                 pathlib.Path.cwd() / "tb21_ouroboros_run" / "submission")
+                previous_tree = confined_submission_subtree(args.submission_subtree, dataset=TB21)
+                for component in dict.fromkeys((model_dir, legacy_component)):
+                    _check_legacy_named_job(previous_root, previous_tree, component, job_dir, job_config)
         except ValueError as exc:
             final.update({
                 "outcome": "refused", "exit_code": 1,
@@ -1454,18 +1464,21 @@ def main(argv: list[str] | None = None) -> int:
         harbor_env_effective = effective_harbor_env(args.harbor_env, job_config)
         harbor_version_value = harbor_version(args.harbor_bin)
         manifest["official_command"] = redacted_command(cmd)
+        actor = job_config["agents"][0]
         manifest["extra"].update({
             "harbor_version": harbor_version_value,
+            "harbor_model": actor["model_name"],
+            "reasoning_effort": actor["kwargs"].get("reasoning_effort"),
             "harbor_env_effective": harbor_env_effective,
             "agent_environment_force_build": force_build_policy,
             "harbor_job": planned_harbor_job,
-            "leaderboard_valid": leaderboard_valid,
-            "report_grade": report_grade_value,
-            "report_grade_warning": report_grade_warning,
         })
         safe_cmd = shlex.join(redacted_command(cmd))
         (run_root / "harbor_command.txt").write_text(safe_cmd + "\n", encoding="utf-8")
         print(safe_cmd)
+        if tb41:
+            print(f"[run_tb] {args.methodology}, {actor['model_name']}, effort={actor['kwargs'].get('reasoning_effort') or 'default'}, "
+                  f"k={args.k}, {report_grade_value}, Harbor {harbor_version_value or 'unknown'} (pin {HARBOR_VERSION})")
         passthrough_keys = [str(item).split("=", 1)[0]
                             for item in [*(args.agent_env or []), *(args.verifier_env or [])]]
         if passthrough_keys:
@@ -1476,14 +1489,19 @@ def main(argv: list[str] | None = None) -> int:
                   "job dir. Before ANY upload, scrub a COPY with: scrub_submission_secrets.py --root "
                   "<job_copy> --secrets-from … --env-passthrough NAME=VALUE (one per value above).",
                   file=sys.stderr)
+        # The plan is complete, and nothing can fail between its word and the outcome or the checkpoint that carries it.
+        claim = {"leaderboard_valid": leaderboard_valid, "report_grade": report_grade_value, "report_grade_warning": report_grade_warning}
         if not args.execute:
-            final.update({"outcome": "command_generated", "exit_code": 0})
+            final.update({"outcome": "command_generated", "exit_code": 0, **claim})
             return 0
-        # Empty already in the dispatch checkpoint; names this invocation's ledger only once written.
-        manifest["extra"]["disclosure_ledger"] = ""
+        by_trials = tb41 and leaderboard_valid
+        if by_trials:
+            claim = {"leaderboard_valid": False, "report_grade": "incomplete", "report_grade_warning": "There is no record of the trials."}
+        # The ledger is empty already in the dispatch checkpoint; it names this invocation's only once written.
+        manifest["extra"].update(claim, disclosure_ledger="")
         # Durable before Harbor can spend: a run stopped mid-job still records its command and policy.
         final.checkpoint("harbor_dispatch")
-        completed = subprocess.run(cmd, cwd=repo, env={**os.environ, "PYTHONPATH": str(repo)})
+        code = run_harbor(cmd, cwd=repo, env={**os.environ, "PYTHONPATH": str(repo), "HARBOR_TELEMETRY": "0"})
         ledger: dict | None = None
         try:
             harbor_job, counted, final["harbor_job"] = attributed_harbor_job(
@@ -1499,6 +1517,8 @@ def main(argv: list[str] | None = None) -> int:
                     "invocation": invocation,
                     "dataset": args.dataset,
                     "k": int(args.k),
+                    "task_filters": list(args.task or []),
+                    "reasoning_effort": actor["kwargs"].get("reasoning_effort"),
                     "assigned_tasks": list(args.task or []) if all(not any(c in task for c in "*?[]")
                                                                     for task in args.task or []) else [],
                     "n_concurrent": int(args.n_concurrent),
@@ -1508,15 +1528,16 @@ def main(argv: list[str] | None = None) -> int:
                     "leaderboard_valid": leaderboard_valid,
                     "report_grade": report_grade_value,
                     "report_grade_warning": report_grade_warning,
+                    "source_head": manifest["source"].get("head"),
                     "model": args.model,
-                    "model_provider_prefix": (args.model.split("/", 1)[0] if "/" in args.model else ""),
+                    "model_provider_prefix": (actor["model_name"].partition("/")[0] if tb41 else args.model.partition("/")[0] if "/" in args.model else ""),
                     "all_model": args.all_model or "",
                     "harbor_bin": str(args.harbor_bin),
                     "harbor_version": harbor_version_value,
                     "harbor_env_effective": harbor_env_effective,
                     "agent_environment_force_build": force_build_policy,
                     "harbor_job": final["harbor_job"],
-                    "harbor_returncode": int(completed.returncode),
+                    "harbor_returncode": code,
                 },
             )
             if ledger is not None:
@@ -1528,11 +1549,15 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"[run_tb] latest disclosure ledger alias skipped: {exc!r}", file=sys.stderr)
         except Exception as exc:  # disclosure is best-effort; never mask the harbor result
             print(f"[run_tb] disclosure ledger skipped: {exc!r}", file=sys.stderr)
-        code = int(completed.returncode)
         # THE STATUS COMES FROM THE TRIALS, NOT FROM HARBOR'S EXIT CODE (see
         # `classify_harbor_outcome`). The raw harness code is kept next to the verdict so an
         # audit never confuses "harbor exited 0" with "the job produced a result".
         outcome, exit_code = classify_harbor_outcome(ledger, code)
+        if tb41:
+            for field in ("trial_coverage_complete", "accuracy_pct", "hub_accuracy_pct", "n_scored_trials"):
+                final[field] = (ledger or {}).get(field)
+            if by_trials and ledger:
+                final.update({key: ledger["run"][key] for key in ("leaderboard_valid", "report_grade", "report_grade_warning")})
         trials = {
             "n_trials": int((ledger or {}).get("n_trials") or 0),
             "reward_distribution": dict((ledger or {}).get("reward_distribution") or {}),

@@ -4,15 +4,17 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
 import pathlib
 import secrets
 import shlex
+import signal
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from datetime import datetime
 from typing import Any, Mapping
 
@@ -37,7 +39,13 @@ from devtools.benchmarks.common.run_roots import (
     run_root as default_run_root,
     safe_join_under,
 )
-from devtools.benchmarks.terminal_bench.container_profile import launch_models, lent_settings, trial_evidence, trial_metadata
+from devtools.benchmarks.harbor_agent.container_profile import (
+    forwarded_connection_settings, launch_models, lent_settings, trial_evidence, trial_metadata,
+)
+from devtools.benchmarks.harbor_agent.pricing import model_price, price_settings
+from devtools.benchmarks.terminal_bench.datasets import TASK_COUNTS, TB41, agent_options, harbor_model, registry_name
+from ouroboros.config import EFFORT_SCALE
+from ouroboros.manual_pricing import SETTING_KEY
 
 
 AGENT_IMPORT = "devtools.benchmarks.terminal_bench.harbor_installed_agent:OuroborosTerminalBenchAgent"
@@ -46,6 +54,39 @@ AGENT_IMPORT = "devtools.benchmarks.terminal_bench.harbor_installed_agent:Ourobo
 def generated_job_name() -> str:
     """Invocation-unique Harbor job name in Harbor's timestamp shape plus a random suffix."""
     return f"{datetime.now():%Y-%m-%d__%H-%M-%S}__{secrets.token_hex(4)}"
+
+
+def declared_effort(flag: str = "", agent_env: Iterable[str] = ()) -> str:
+    """The effort that a launch declares by its flag, ``--agent-env`` or its shell, for the job, the container and the record
+    alike; "" when it declares none. Both launchers ask here."""
+    given = [pair.partition("=")[2] for pair in agent_env if pair.startswith("OUROBOROS_EFFORT_TASK=")][-1:]
+    effort = (flag or "".join(given).strip() or os.environ.get("OUROBOROS_EFFORT_TASK", "")).strip().lower()
+    if effort and effort not in EFFORT_SCALE:
+        raise ValueError(f"the reasoning effort must be one of {', '.join(EFFORT_SCALE)}")
+    return effort
+
+
+def add_model_price_option(parser: argparse.ArgumentParser) -> None:
+    def checked(text: str) -> dict[str, float]:
+        try:
+            return model_price(text)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from exc  # never echo a mistyped credential
+
+    parser.add_argument("--model-price", type=checked, metavar="input=USD,...",
+                        help="Main's input=...,cache_read=...,cache_write=...,output=... per million tokens "
+                             "for ordinary text calls without a catalog price")
+
+
+def job_prices(model: str, rates: Mapping[str, float] | None, host: Mapping[str, Any],
+               agent_env: Mapping[str, str]) -> dict[str, Any]:
+    """Validate the served route after admission. The portable job carries only its explicit rates."""
+    if rates is None:
+        return {}
+    if SETTING_KEY in agent_env:
+        raise ValueError(f"Choose either --model-price or --agent-env {SETTING_KEY}, not both")
+    connection = forwarded_connection_settings(host, os.environ, agent_env, report_agent_env=False)
+    return price_settings(model, rates, settings={key: value for key, (value, _) in connection.items()})
 
 
 def add_force_build_option(parser: argparse.ArgumentParser) -> None:
@@ -89,7 +130,7 @@ def harbor_command(
     task_names: list[str],
     model: str,
     run_root: pathlib.Path,
-    dataset: str = "terminal-bench/terminal-bench-2-1",
+    dataset: str = TB41,
     harbor_bin: str = "harbor",
     n_tasks: int = 1,
     n_concurrent: int = 1,
@@ -112,7 +153,7 @@ def harbor_command(
         "--agent-import-path",
         AGENT_IMPORT,
         "--model",
-        f"ouroboros-{str(opts.get('typed_model') or model).replace('/', '-')}",  # Harbor's record: as asked for
+        harbor_model(dataset, str(opts.get("typed_model") or model)),
         "--agent-kwarg",
         f"ouroboros_model={model}",
         "--agent-kwarg",
@@ -125,16 +166,22 @@ def harbor_command(
         "--agent-kwarg",
         f"dataset={dataset}",
     ]
+    for key, value in agent_options(dataset).items():
+        cmd.extend(["--agent-kwarg", f"{key}={json.dumps(value)}"])
+    if effort := opts.get("reasoning_effort"):
+        cmd.extend(["--agent-kwarg", f"reasoning_effort={effort}"])
+    if prices := opts.get("prices"):
+        cmd.extend(["--agent-kwarg", f"server_settings={json.dumps(prices)}"])
     if host_settings_path:
         cmd.extend(["--agent-kwarg", f"host_settings_path={host_settings_path}"])
         if not opts.get("host_settings_named", True):
             cmd.extend(["--agent-kwarg", "host_settings_named=false"])
+    for flag, multiplier in (("--agent-setup-timeout-multiplier", agent_setup_timeout_multiplier),
+                             ("--environment-build-timeout-multiplier", environment_build_timeout_multiplier)):
+        if dataset not in TASK_COUNTS or multiplier != 1.0:
+            cmd.extend([flag, str(float(multiplier))])
     cmd.extend(
         [
-            "--agent-setup-timeout-multiplier",
-            str(float(agent_setup_timeout_multiplier)),
-            "--environment-build-timeout-multiplier",
-            str(float(environment_build_timeout_multiplier)),
             "-k",
             str(int(k)),
             "--n-concurrent",
@@ -174,6 +221,12 @@ def direct_trial_results(job_dir: pathlib.Path) -> Iterator[tuple[str, bytes | N
         except (OSError, ValueError):
             raw = None
         yield trial, raw
+
+
+def trial_payload(raw: bytes) -> dict[str, Any] | None:
+    """A trial's own ``result.json``; None for what cannot be read as one, such as a job's summary."""
+    data = _json_or_none(raw)
+    return data if isinstance(data, dict) and ("task_name" in data or "verifier_result" in data) else None
 
 
 def _json_or_none(raw: bytes | None) -> Any:
@@ -373,9 +426,83 @@ def _read_harbor_job_outcomes(result_path: pathlib.Path) -> tuple[list[dict[str,
     return outcomes, errors
 
 
+def run_harbor(cmd: list[str], **options: Any) -> int:
+    """Harbor's exit code. An interrupt, a TERM or a closed terminal makes it stop its trials and their containers, and this
+    launcher waits for that and records what there is. ``subprocess.run`` would kill Harbor a quarter of a second after
+    the interrupt, and the agents in those containers would go on working and spending until their own deadline.
+
+    Harbor has a session of its own, so it hears of a stop from here alone, and once: a second interrupt would break its
+    cleaning up. INT and TERM always mean a stop, though a script's background job is born with INT ignored; Harbor then
+    starts with the default, because ``exec`` ends any handler. Only HUP can stay ignored, as ``nohup`` asks."""
+    asked: list[int] = []
+    numbers = [getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP") if hasattr(signal, name)]
+    previous = {number: signal.signal(number, lambda number, _frame: asked.append(number)) for number in numbers
+                if number in (signal.SIGINT, signal.SIGTERM) or signal.getsignal(number) != signal.SIG_IGN}
+    told = False
+    try:
+        harbor = subprocess.Popen(cmd, start_new_session=True, **options)
+        while True:
+            try:
+                return harbor.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                if asked and not told:
+                    told = True
+                    with contextlib.suppress(ValueError):  # Windows has no sessions: its console tells Harbor too
+                        harbor.send_signal(signal.SIGINT)
+                    with contextlib.suppress(OSError):  # the terminal may be gone
+                        print(f"interrupted: waiting for Harbor (pid {harbor.pid}) to stop its containers", file=sys.stderr, flush=True)
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+        for name in ("stdout", "stderr"):  # a terminal or a ``tee`` that is gone refuses every print, and would cost the record
+            try:
+                print(file=getattr(sys, name), flush=True)
+            except (OSError, ValueError):
+                setattr(sys, name, open(os.devnull, "w", encoding="utf-8"))
+
+
+def _settle_tb41(manifest: dict[str, Any], job_dir: pathlib.Path, task_names: list[str], selected: list[str], k: int,
+                 ) -> tuple[list[dict[str, Any]], str]:
+    """``(an index row a task, what the run lacks)`` by the disclosure ledger, which counts a 4.1 job for ``run_tb.py`` too:
+    every attempt that Harbor assigned stays in the denominator, whatever became of it or of the job."""
+    from devtools.benchmarks.terminal_bench.tb_trial_audit import write_disclosure_ledger
+
+    path = job_dir.parent / f"disclosure_ledger.{job_dir.name}.json"
+    ledger = write_disclosure_ledger(job_dir=job_dir, out_path=path, run_meta={
+        "dataset": manifest["dataset"], "k": k, "task_filters": selected, "assigned_tasks": selected, "report_grade": "smoke",
+        "leaderboard_valid": False, "source_head": manifest["source"].get("head"),
+        "reasoning_effort": manifest["extra"]["reasoning_effort"]}) if job_dir.is_dir() else None
+    if ledger is None:
+        return [{"instance_id": name, "reward": None} for name in task_names], "Harbor left no job folder"
+    rates, assigned = ledger["per_task_pass_rate"], ledger["assigned_trial_count"]
+    attempts: dict[str, list[dict[str, Any]]] = {}
+    for trial in ledger["trials"]:
+        attempts.setdefault(trial["task_name"], []).append(
+            {key: trial[key] for key in ("trial_name", "reward", "reward_valid", "score", "hub_score", "exception_type", "reason_code")})
+    seen = [*(rates or attempts)]  # a first-N selection learns the names from Harbor; what it did not name keeps its slot
+    rows = [{"instance_id": name, "reward": rates.get(name), "hub_reward": ledger["hub_per_task_pass_rate"].get(name),
+             "trials": done, "trial_count": len(done), "scored_trials": sum(trial["reward_valid"] for trial in done)}
+            for name in (selected or [*seen, *task_names[len(seen):]]) for done in [attempts.get(name, [])]]
+    lacking = []
+    if assigned != k * len(task_names) or len(rates) != len(task_names) or selected and set(rates) != set(selected):
+        lacking.append(f"Harbor assigned {assigned} attempts on {len(rates)} tasks, not {k} on each of {len(task_names)}")
+    if ledger["missing_trial_count"] or ledger["unreadable_trials"]:
+        lacking.append(f"{ledger['missing_trial_count']} attempts left no record, {len(ledger['unreadable_trials'])} an unreadable one")
+    if not ledger["n_scored_trials"]:
+        lacking.append("no attempt was graded")
+    summary = job_dir / "result.json"
+    manifest["output_paths"].update(disclosure_ledger=str(path), harbor_result=str(summary) if summary.is_file() else "")
+    manifest["observed_task_ids"] = sorted(attempts)
+    manifest["server_evidence"] = ledger["server_evidence"]
+    manifest["official_result_summary"] = {
+        "result_path": str(path), "completed_outcomes": len(attempts), "completed_trials": ledger["n_readable_trials"],
+        "scored_trials": ledger["n_scored_trials"], "accuracy_pct": ledger["accuracy_pct"], "hub_accuracy_pct": ledger["hub_accuracy_pct"]}
+    return rows, "; ".join(lacking)
+
+
 def _harbor_child_env(repo_root: pathlib.Path,
                       pinned_env: dict[str, str]) -> dict[str, str]:
-    env = dict(pinned_env)
+    env = {**pinned_env, "HARBOR_TELEMETRY": "0"}
     existing = env.get("PYTHONPATH", "")
     entries = [str(repo_root)]
     if existing:
@@ -388,7 +515,9 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--task", action="append", default=[], help="task name; repeat for a deterministic subset")
     parser.add_argument("--model", default="google/gemini-3.5-flash")
-    parser.add_argument("--dataset", default="terminal-bench/terminal-bench-2-1")
+    parser.add_argument("--dataset", type=registry_name, default=TB41)
+    parser.add_argument("--reasoning-effort", choices=EFFORT_SCALE, default="")
+    add_model_price_option(parser)
     parser.add_argument("--harbor-bin", default="harbor")
     parser.add_argument("--n-tasks", type=int, default=5)
     parser.add_argument("--n-concurrent", type=int, default=1)
@@ -405,11 +534,17 @@ def main() -> int:
         action="store_true",
         help="record and proceed with an unclean/unidentifiable seed checkout instead of refusing",
     )
-    parser.add_argument("--execute", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--execute", action="store_true")
+    mode.add_argument("--dry-run", action="store_true", help="generate the plan only (default)")
     add_force_build_option(parser)
     args = parser.parse_args()
     if args.k < 1:
         parser.error("-k/--k must be >= 1")
+    try:
+        effort = declared_effort(args.reasoning_effort)
+    except ValueError as exc:
+        parser.error(str(exc))
     if not args.task and args.n_tasks < 0:
         parser.error("--n-tasks must be >= 0")
 
@@ -441,7 +576,7 @@ def main() -> int:
         "environment_build_timeout_multiplier": args.environment_build_timeout_multiplier,
         "options": {"force_build": args.force_build, "host_settings_path": str(settings_path),
                     "host_settings_named": bool(args.settings_path), "job_name": job_name,
-                    "typed_model": args.model},
+                    "typed_model": args.model, "reasoning_effort": effort},
     }
     # The record of the run begins with the names as typed; the settings are read once it exists.
     cmd = harbor_command(model=args.model, light_model=effective_light, **launch)
@@ -480,6 +615,7 @@ def main() -> int:
             "k": int(args.k),
             "requested_n_tasks_arg": int(args.n_tasks),
             "n_concurrent": int(args.n_concurrent),
+            "reasoning_effort": effort or None,
             "source_dirty_allowed": bool(args.allow_dirty_seed),
             "agent_environment_force_build": agent_environment_force_build(args.force_build),
             "selection": {
@@ -495,6 +631,7 @@ def main() -> int:
         # With a single provider's own key the container's server respells Main, Light and Fallbacks and leaves
         # the other fixed roles and the roster as typed, so one model gets one name in every role: the one it uses.
         served_model, served_light = launch_models(args.model, effective_light, host_settings, child_env, {})
+        launch["options"]["prices"] = job_prices(served_model, args.model_price, host_settings, {})
         fixed_actor = fixed_model_actor_snapshot(
             served_model, light_model=served_light, target=child_env, target_is_env=True,
             roster_default=host_settings.get("OUROBOROS_SUBAGENTS"),
@@ -537,13 +674,10 @@ def main() -> int:
             harbor_result_error = ""
             parse_errors: list[str] = []
             observed_outcomes: list[dict[str, object]] = []
+            ledger_tasks: list[dict[str, object]] = []
             if args.execute:
                 try:
-                    completed = subprocess.run(
-                        cmd,
-                        cwd=repo_root,
-                        env=_harbor_child_env(repo_root, child_env),
-                    )
+                    returncode = run_harbor(cmd, cwd=repo_root, env=_harbor_child_env(repo_root, child_env))
                 except Exception as exc:
                     harbor_result_error = f"{type(exc).__name__}: {exc}"
                     status = "harness_failed"
@@ -551,12 +685,16 @@ def main() -> int:
                     official_eval_status = "failed"
                     returncode = 2
                 else:
-                    returncode = completed.returncode
                     status = "harness_completed" if returncode == 0 else "harness_failed"
                     reason = "harbor_returncode_0" if returncode == 0 else "harbor_returncode_nonzero"
                     official_eval_status = "completed" if returncode == 0 else "failed"
                     try:
-                        harbor_result = _own_harbor_result(run_root, job_name)
+                        if args.dataset in TASK_COUNTS:
+                            ledger_tasks, lacking = _settle_tb41(manifest, own_job_dir, task_names, actual_include_filters, int(args.k))
+                            if lacking:
+                                raise RuntimeError(lacking)
+                        else:
+                            harbor_result = _own_harbor_result(run_root, job_name)
                     except Exception as exc:
                         harbor_result_error = str(exc)
                         status = "harness_failed"
@@ -624,10 +762,9 @@ def main() -> int:
                             sum(int(item["scored_trials"]) for item in observed_outcomes) if not parse_errors else 0
                         ),
                     }
-            ledger_tasks: list[dict[str, object]] = []
             if observed_outcomes and not harbor_result_error:
                 ledger_tasks.extend(observed_outcomes)
-            else:
+            elif not ledger_tasks:
                 outcome_by_task = (
                     {str(item["instance_id"]): item for item in observed_outcomes} if not parse_errors else {}
                 )
@@ -653,7 +790,7 @@ def main() -> int:
                             "output_paths": {
                                 "harbor_output_dir": str(run_root),
                                 "manifest": str(invocation_manifest_path),
-                                "harbor_result": str(harbor_result) if harbor_result is not None else "",
+                                "harbor_result": manifest["output_paths"].get("harbor_result", ""),
                             },
                             "error": harbor_result_error,
                             "details": {
@@ -661,7 +798,9 @@ def main() -> int:
                                 "include_filters": actual_include_filters,
                                 "n_tasks": effective_n_tasks,
                                 "k": int(args.k),
+                                "reasoning_effort": manifest["extra"]["reasoning_effort"],
                                 "official_reward": task.get("reward"),
+                                **({"hub_reward": task["hub_reward"]} if "hub_reward" in task else {}),
                                 "trial_count": int(task.get("trial_count") or 0),
                                 "scored_trials": int(task.get("scored_trials") or 0),
                                 "trials": list(task.get("trials") or []),

@@ -22,9 +22,9 @@ import json
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from atif import build_trajectory, write_trajectory  # noqa: E402
+from devtools.benchmarks.harbor_agent.atif import build_trajectory, write_trajectory  # noqa: E402
 
 
 def _trial_model_name(trial_dir: Path) -> str | None:
