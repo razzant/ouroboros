@@ -283,8 +283,9 @@ def app_stop_child_hold(task: dict | None, root_id: str) -> bool:
         return False
     pause = pause_marker(task)
     if is_saved_work_hold(hold):
-        return hold.get("door") == "app_stop" and not pause
-    return (hold.get("reason") == "saved_sleep_recovery" and hold.get("door") in (None, "app_stop")
+        # A refused Restore returns saved work under door ``update_aborted`` (#6044), like an app stop.
+        return hold.get("door") in ("app_stop", "update_aborted") and not pause
+    return (hold.get("reason") == "saved_sleep_recovery" and hold.get("door") in (None, "app_stop", "update_aborted")
             and saved_warm_sleep(pause) and not continuation_refusal(task))
 
 

@@ -1141,6 +1141,45 @@ def test_running_root_selects_only_its_app_stop_helper(tmp_path, monkeypatch, al
             assert bool(sent[0].get("_working_recovery")) == (target == "helper-a")
 
 
+def test_update_aborted_helpers_wake_from_a_root_that_slept_and_woke_by_itself(tmp_path, monkeypatch):
+    """#6044: a refused Restore holds every saved task under door ``update_aborted``, not ``app_stop``.
+    The owner resumes the root, it sleeps on its still-held helpers, then wakes by itself (sleep readiness,
+    no live root grant). Its own request must wake a helper, as it does after an ordinary restart, and
+    leave the other helper held."""
+    from ouroboros import work_stop
+    from ouroboros.tools import join_ledger
+    from supervisor import events_budget as eb
+
+    tree = _app_stop_tree(tmp_path, monkeypatch)  # owner-resumed root, dispatched, then asleep on both helpers
+    # The refusal's origin, as ``recover_aborted_update`` / ``recover_saved_running`` write it.
+    for row in tree.workers.PENDING:
+        if row["id"] in HELPERS:
+            eb.budget_hold_fact(row)["door"] = "update_aborted"
+    dispatched = _wake_app_stop_root(tree, tmp_path, monkeypatch)  # wakes by itself, not by an owner press
+    assert not eb.live_root_resume_grant(tree.queue, "root-1", tmp_path)
+    events, outcomes = [], []
+    root = _root_ctx(tmp_path)
+    root.model_wait_context.task = dispatched
+    root.event_queue = SimpleNamespace(put_nowait=events.append)
+    monkeypatch.setattr(join_ledger, "_record_child_decision_beacon", lambda *_a, **_k: None)
+    assert "Resume requested" in join_ledger._resume_child_task(root, "helper-a", reason="still needed")
+    [request] = events
+    eb._handle_budget_resume_child(request, _bridge(tree, outcomes))
+    [outcome] = outcomes
+    assert outcome["ok"], outcome
+    held = next(row for row in tree.workers.PENDING if row["id"] == "helper-a")
+    selection = held[eb.SELECTION_KEY]
+    assert not work_stop.direct_selection(selection) and not selection.get("root_grant_id"), selection
+    assert selection["selected_by"] == selection["by"]["task_id"] == "root-1"
+    assert selection["root_resume_basis"]["actor_id"] == "root-1"
+    [sibling] = [row for row in tree.workers.PENDING if row["id"] == "helper-b"]
+    assert eb.budget_hold_fact(sibling) and eb.budget_hold_fact(sibling)["door"] == "update_aborted"
+    before = len(tree.sent)
+    _worker(tree, 1)
+    tree.workers.assign_tasks()
+    assert [row["id"] for row in tree.sent[before:]] == ["helper-a"]
+
+
 @pytest.mark.parametrize(("door", "root", "refused"), [
     ("parent", "woken", ""), ("parent", "resumed", ""), ("owner", "woken", ""),
     pytest.param("parent", "woken", "external_runs_unsettled", id="session-of-another-authority"),

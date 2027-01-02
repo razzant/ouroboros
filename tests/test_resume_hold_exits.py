@@ -75,6 +75,27 @@ def test_retained_warm_sleep_keeps_its_legacy_app_stop_door_but_no_other_stop():
     assert not app_stop_child_hold({**row, "_owner_hold": True}, "root")
     hold["door"] = "panic"
     assert not app_stop_child_hold(row, "root")
+    hold["door"] = "update_aborted"
+    assert app_stop_child_hold(row, "root")  # a refused Restore holds like an app stop (#6044)
+
+
+def test_saved_work_hold_names_a_refused_restore_as_app_stop_child():
+    from ouroboros.work_stop import app_stop_child_hold
+
+    hold = {"root_task_id": "root", "reason": "saved_work_hold"}
+    row = {"id": "child", "root_task_id": "root", "_budget_pause_hold": hold}
+    assert not app_stop_child_hold(row, "root")  # no door: not a stop the root's own act can lift
+    hold["door"] = "app_stop"
+    assert app_stop_child_hold(row, "root")
+    hold["door"] = "update_aborted"
+    assert app_stop_child_hold(row, "root")
+    hold["door"] = "panic"
+    assert not app_stop_child_hold(row, "root")  # Panic stays owner-only
+    hold["door"] = "owner_restart"
+    assert not app_stop_child_hold(row, "root")  # an owner's Restart is not the root's own act
+    hold["door"] = "update_aborted"
+    assert not app_stop_child_hold({**row, "_owner_hold": True}, "root")
+    assert not app_stop_child_hold({**row, "_budget_pause": {"reason": "sleep"}}, "root")
 
 
 def test_a_direct_wait_keeps_only_its_own_stop_for_the_same_attempt():
