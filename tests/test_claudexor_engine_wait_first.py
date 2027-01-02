@@ -727,11 +727,11 @@ def test_choice_is_for_the_current_hold_only(settings):
         return routes.send_refused(usage, F1, False, "main", None, number, lambda: False)
 
     usage["llm_call_refs"].append(dict(row))
-    routes.note_owner_choice(usage, F1, False, kept=source)
+    routes.note_owner_choice(usage, F1, False, ts="2027-01-01T10:00:00+00:00", kept=source)  # two choices can share one clock tick
     assert not refused(1)
     usage["llm_call_refs"].append(dict(row, round=2, round_id="e:round:2", physical_attempt_id="b"))
     assert refused(2)
-    routes.note_owner_choice(usage, F1, False, kept=source)
+    routes.note_owner_choice(usage, F1, False, ts="2027-01-01T10:00:01+00:00", kept=source)
     assert not refused(2)
 
 
