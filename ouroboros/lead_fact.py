@@ -104,7 +104,10 @@ def named_route_binding(model: str, use_local: bool, role: str, *, overrides: di
                         prim_role = str((getattr(tool_ctx, "primary_route", None) or {}).get("role") or "")
                         if open_role and role in {open_role, prim_role, followed_billing_role(tool_ctx, open_role)}:
                             followed = open_role
-                    if (followed and _configured_following_primary(followed) is not None
+                    # The refusal names a pin of another source this route would carry: with no pin of its
+                    # own (Auto ``""``) there is none to refuse, and the route stays Auto for the walk's
+                    # dedup (``fallback_candidates``) instead of a second ``None`` key beside ``""``.
+                    if (followed and account and _configured_following_primary(followed) is not None
                             and not route_choice_excluded(tool_ctx, followed, reconcile=False)
                             and slot_foreign_account(followed, name, local)):
                         return name, local, None
