@@ -22,7 +22,7 @@ REPO = pathlib.Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from devtools.benchmarks.terminal_bench.atif import _final_answer  # noqa: E402
+from devtools.benchmarks.harbor_agent.atif import _final_answer  # noqa: E402
 from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID  # noqa: E402
 
 
@@ -130,8 +130,8 @@ def test_the_degraded_reason_change_moves_no_benchmark_classification():
     inputs, so a newly specific reason cannot silently re-bucket a run.
     """
     index = (REPO / "devtools/benchmarks/common/result_index.py").read_text(encoding="utf-8")
-    harbor = (REPO / "devtools/benchmarks/terminal_bench/harbor_installed_agent.py").read_text(encoding="utf-8")
-    runner = (REPO / "devtools/benchmarks/terminal_bench/container_task_runner.py").read_text(encoding="utf-8")
+    harbor = (REPO / "devtools/benchmarks/harbor_agent/agent.py").read_text(encoding="utf-8")
+    runner = (REPO / "devtools/benchmarks/harbor_agent/container_task_runner.py").read_text(encoding="utf-8")
 
     assert '"degraded_reason"' in index and '"degraded_reason"' in runner
     # The classification inputs are independent of the reason string.
@@ -164,7 +164,7 @@ def test_the_two_toasts_this_sprint_touched_stay_out_of_a_headless_progress_log(
     admission = (REPO / "supervisor/events_subagent_admission.py").read_text(encoding="utf-8")
     assert "if chat_id is None or chat_id == HIDDEN_CHAT_ID:" in admission
 
-    atif = (REPO / "devtools/benchmarks/terminal_bench/atif.py").read_text(encoding="utf-8")
+    atif = (REPO / "devtools/benchmarks/harbor_agent/atif.py").read_text(encoding="utf-8")
     assert '_dialogue_rows(data_dir, "progress"' in atif and 'narration_rows' in atif, (
         "if ATIF stops reading progress rows this guard can be revisited"
     )
@@ -238,7 +238,7 @@ def test_the_real_grace_toast_reaches_the_trajectory_as_a_system_step(tmp_path, 
     from collections import deque
     from types import SimpleNamespace
 
-    from devtools.benchmarks.terminal_bench.atif import build_trajectory
+    from devtools.benchmarks.harbor_agent.atif import build_trajectory
     from ouroboros.utils import append_jsonl
     from supervisor import events_chat_delivery as delivery, message_bus, task_reaper, workers
 

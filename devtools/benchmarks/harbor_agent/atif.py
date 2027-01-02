@@ -1,4 +1,4 @@
-"""Build ATIF (Agent Trajectory Interchange Format) trajectories for TB trials.
+"""Build ATIF (Agent Trajectory Interchange Format) trajectories for Harbor trials.
 
 Harbor Hub leaderboard static validation requires every passing trial to carry
 ``agent/trajectory.json`` (ATIF, schema ``ATIF-v1.7``). This module reconstructs
@@ -38,6 +38,7 @@ from typing import Any
 
 ATIF_SCHEMA_VERSION = "ATIF-v1.7"
 _PREVIEW_LIMIT = 20_000
+DATA_FOLDER = "ouroboros-data"  # the data root inside ``agent/``, unless the trial kept it elsewhere (``data_dir``)
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -183,7 +184,7 @@ def _journal_final_rows(path: Path) -> list[dict[str, Any]] | None:
     return list(final_by_attempt.values())
 
 
-def _physical_metrics(agent_dir: Path) -> dict[str, Any] | None:
+def _physical_metrics(agent_dir: Path, data_dir: Path | None = None) -> dict[str, Any] | None:
     """Replay final physical attempts for this trial's root task.
 
     The physical-attempt ledger is the monetary/token authority.  A corrupt or
@@ -191,7 +192,7 @@ def _physical_metrics(agent_dir: Path) -> dict[str, Any] | None:
     legacy events + run-summary fallback for pre-ledger artifacts.
     """
     agent_dir = Path(agent_dir)
-    state_dir = agent_dir / "ouroboros-data" / "state"
+    state_dir = (data_dir or agent_dir / DATA_FOLDER) / "state"
     if (state_dir / "usage_attempts.quarantine.jsonl").exists():
         return None
     summary = _read_json(agent_dir / "ouroboros-run-summary.json")
@@ -293,9 +294,9 @@ def _detect_version(events: list[dict[str, Any]]) -> str | None:
     return None
 
 
-def _final_answer(agent_dir: Path) -> str:
+def _final_answer(agent_dir: Path, data_dir: Path | None = None) -> str:
     task_id = str(_read_json(agent_dir / "ouroboros-run-summary.json").get("task_id") or "")
-    chat = _dialogue_rows(agent_dir / "ouroboros-data", "chat", task_id=task_id, final=True)
+    chat = _dialogue_rows(data_dir or agent_dir / DATA_FOLDER, "chat", task_id=task_id, final=True)
     for row in reversed(chat):
         if row.get("type"):
             # Typed structural rows (quiz/links/document/photo/video,
@@ -387,10 +388,12 @@ def build_trajectory(
     agent_name: str = "Ouroboros",
     agent_version: str | None = None,
     model_name: str | None = None,
+    data_dir: Path | None = None,
+    source_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Build an ATIF trajectory dict from a Harbor trial ``agent/`` directory."""
     agent_dir = Path(agent_dir)
-    data_dir = agent_dir / "ouroboros-data"
+    data_dir = Path(data_dir) if data_dir else agent_dir / DATA_FOLDER
     task_id = str(_read_json(agent_dir / "ouroboros-run-summary.json").get("task_id") or "")
     events = _read_jsonl_chain(data_dir, "events.jsonl", "events")
     tool_rows = _tool_call_steps(_read_jsonl_chain(data_dir, "tools.jsonl", "tools"))
@@ -473,7 +476,7 @@ def build_trajectory(
         pending_narration = []
 
     final_parts = list(pending_narration)
-    answer = _final_answer(agent_dir)
+    answer = _final_answer(agent_dir, data_dir)
     if answer:
         final_parts.append(answer)
     steps.append(
@@ -484,7 +487,7 @@ def build_trajectory(
         }
     )
 
-    physical = _physical_metrics(agent_dir)
+    physical = _physical_metrics(agent_dir, data_dir)
     token_evidence = None
     if physical is not None:
         prompt_tokens = int(physical["prompt_tokens"])
@@ -494,10 +497,9 @@ def build_trajectory(
         total_cost = physical.get("cost_usd")
     else:
         # Load the pure shared reader without importing the application package:
-        # this script also runs directly in uploaded source trees, stdlib-only.
-        summarize_tokens = runpy.run_path(str(
-            Path(__file__).resolve().parents[3] / "ouroboros" / "event_token_totals.py"
-        ))["event_token_totals"]
+        # this script also runs alone in a task container, stdlib-only.
+        source_dir = source_dir or Path(__file__).resolve().parents[3]
+        summarize_tokens = runpy.run_path(str(source_dir / "ouroboros" / "event_token_totals.py"))["event_token_totals"]
         usage_rows = [row for row in events if row.get("type") == "llm_usage"]
         token_evidence = summarize_tokens(usage_rows)
         saw_usage = bool(usage_rows)
@@ -538,13 +540,13 @@ def build_trajectory(
     }
 
 
-def write_trajectory(agent_dir: Path, trajectory: dict[str, Any]) -> Path:
+def write_trajectory(agent_dir: Path, trajectory: dict[str, Any], data_dir: Path | None = None) -> Path:
     agent_dir = Path(agent_dir)
     out = agent_dir / "trajectory.json"
     out.write_text(
         json.dumps(trajectory, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
-    physical = _physical_metrics(agent_dir)
+    physical = _physical_metrics(agent_dir, data_dir)
     if physical is not None:
         _sync_run_summary(agent_dir, physical)
     return out
@@ -556,6 +558,8 @@ def main() -> int:
 
     parser = argparse.ArgumentParser(description="Build ATIF trajectory for one trial")
     parser.add_argument("agent_dir", type=Path, help="trial agent/ directory")
+    parser.add_argument("--data-dir", type=Path, default=None, help="data root kept outside agent_dir")
+    parser.add_argument("--source-dir", type=Path, default=None, help="Ouroboros's source; this checkout by default")
     parser.add_argument("--model", default=None)
     parser.add_argument("--agent-name", default="Ouroboros")
     parser.add_argument("--agent-version", default=None)
@@ -566,12 +570,14 @@ def main() -> int:
         agent_name=args.agent_name,
         agent_version=args.agent_version,
         model_name=args.model,
+        data_dir=args.data_dir,
+        source_dir=args.source_dir,
     )
-    out = write_trajectory(args.agent_dir, trajectory)
+    out = write_trajectory(args.agent_dir, trajectory, args.data_dir)
     print(json.dumps({
         "trajectory_path": str(out),
         "steps": len(trajectory["steps"]),
-        "physical_metrics": _physical_metrics(args.agent_dir) or {},
+        "physical_metrics": _physical_metrics(args.agent_dir, args.data_dir) or {},
     }, ensure_ascii=False))
     return 0
 

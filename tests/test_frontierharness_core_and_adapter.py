@@ -127,7 +127,8 @@ def test_s3_main_two_clock_stream_completes_inside_reserve_and_cuts_at_deadline(
 
 
 def test_s4_subagent_density_pinned_openrouter_probe_and_seed_capabilities(tmp_path, monkeypatch):
-    from devtools.benchmarks.terminal_bench import container_task_runner, harbor_installed_agent as tb_agent
+    from devtools.benchmarks.harbor_agent import container_task_runner
+    from devtools.benchmarks.terminal_bench import harbor_installed_agent as tb_agent
     from ouroboros import capability_evidence as ce, config as cfg, deadline_utils, pricing, response_limits
     from ouroboros.llm_pricing import _endpoint_pricing_schedule
 
@@ -211,7 +212,7 @@ def test_wave2_socket_window_sparse_save_and_audit_attribution(tmp_path, monkeyp
     from ouroboros.observability import persist_call
     from ouroboros.tool_result_delivery import persist_result_source
     from ouroboros.utils import truncate_for_log, utc_now_iso
-    from devtools.benchmarks.terminal_bench import container_task_runner as runner
+    from devtools.benchmarks.harbor_agent import container_task_runner as runner
     from devtools.benchmarks.terminal_bench import run_tb, tb_trial_audit as audit
     import pytest
 

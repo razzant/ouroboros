@@ -85,7 +85,7 @@ MIGRATED_LAUNCHERS: tuple[str, ...] = (
     "programbench/run_programbench.py",
     "programbench/run_programbench_e2e.py",
     "swe_bench/swebench_predictions.py",
-    "swe_bench_pro/pro_predictions.py",
+    "swe_bench_pro/v2/run_v2.py",
     "harness_bench_fast/run_harness_bench_fast.py",
     "cowork_bench/run_cowork_bench.py",
     "swe_bench_pro/e1v2/run_pro.py",
@@ -214,7 +214,7 @@ def _admission_argument_calls(statement: ast.stmt, stop_callee: str) -> list[str
 
     Python evaluates arguments before entering the callee, so anything nested here runs while the
     manifest is still unwritten — pre-admission work that merely LOOKS like admission, which is
-    where `pro_predictions` read every ``--attestation`` file. Only the argument subtrees are
+    where one launcher read every ``--attestation`` file. Only the argument subtrees are
     walked; the rest of the statement is genuinely post-admission.
     """
     found: list[str] = []

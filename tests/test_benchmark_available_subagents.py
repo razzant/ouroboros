@@ -421,8 +421,23 @@ def test_second_check_is_optional_and_only_the_saved_model_is_an_actor(tmp_path,
     settings[model] = "other/checker"
     assert any(model in error for error in runtime_actor_snapshot(settings, expected_model=measured)["mismatches"])
     # The isolated Terminal-Bench adapter never forwards these settings from the host.
-    config = types.SimpleNamespace(model=measured, light_model="", settings_named=True, settings_path=path)
-    assert not set(SAFETY_RECHECK_KEYS).intersection(run_tb.resolved_model_slots(config))
+    config = run_tb.HarborCommandConfig(
+        dataset=run_tb.DEFAULT_DATASET,
+        model=measured,
+        k=1,
+        jobs_dir=tmp_path,
+        harbor_bin="harbor",
+        n_concurrent=1,
+        task_filters=[],
+        settings_path=path,
+        settings_named=True,
+        execute=False,
+        light_model="",
+        reasoning_effort="low",
+    )
+    slots = run_tb.resolved_model_slots(config)
+    assert not set(SAFETY_RECHECK_KEYS).intersection(slots)
+    assert slots["OUROBOROS_EFFORT_TASK"] == "low"
 
 
 def test_runtime_actor_snapshot_compares_main_and_canonical_actor():

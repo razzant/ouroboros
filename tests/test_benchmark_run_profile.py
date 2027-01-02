@@ -586,7 +586,7 @@ def test_a_runtime_mode_that_waits_for_a_restart_is_refused(measured):
 
 @pytest.mark.parametrize("running", ["max", "nano"])
 def test_terminal_profile_admits_the_running_context_and_leaves_settings_untouched(measured, running):
-    from devtools.benchmarks.terminal_bench import container_profile
+    from devtools.benchmarks.harbor_agent import container_profile
 
     doc, _asked = measured
     routes = _serving(doc)

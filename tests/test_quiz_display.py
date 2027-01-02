@@ -393,7 +393,7 @@ def test_atif_final_answer_skips_typed_delivery_rows(tmp_path):
 
     spec = importlib.util.spec_from_file_location(
         "atif_under_test",
-        pathlib_root() / "devtools" / "benchmarks" / "terminal_bench" / "atif.py",
+        pathlib_root() / "devtools" / "benchmarks" / "harbor_agent" / "atif.py",
     )
     module = importlib.util.module_from_spec(spec)
     try:

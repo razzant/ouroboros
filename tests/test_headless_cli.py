@@ -562,7 +562,9 @@ def test_terminal_bench_harbor_adapter_imports_without_harbor():
     spec.loader.exec_module(module)
 
     assert module.OuroborosTerminalBenchAgent.name() == "Ouroboros Installed"
-    assert module._repo_root() == pathlib.Path(__file__).resolve().parent.parent
+    from devtools.benchmarks.harbor_agent.source_copy import repo_root
+
+    assert repo_root() == pathlib.Path(__file__).resolve().parent.parent
 
 
 def test_queue_restore_accepts_headless_chat_zero(tmp_path, monkeypatch):

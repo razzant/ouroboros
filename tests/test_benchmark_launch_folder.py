@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import threading
+import time
 
 import pytest
 
@@ -10,8 +11,10 @@ from devtools.benchmarks.common import launcher_audit
 from devtools.benchmarks.common.launch_folder import claim_launch_folder
 
 
-def test_launches_started_together_never_share_a_folder(tmp_path):
+def test_launches_started_together_never_share_a_folder(tmp_path, monkeypatch):
     requested, claimed, together = tmp_path / "runs" / "new", [], threading.Barrier(8)
+    clock = time.strftime
+    monkeypatch.setattr(time, "strftime", lambda *args: (time.sleep(0.05), clock(*args))[1])  # another thread's turn
 
     def start():
         together.wait()

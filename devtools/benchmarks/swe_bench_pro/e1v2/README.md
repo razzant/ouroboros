@@ -56,7 +56,7 @@ predictions/timeline schemas are exactly the baseline ones.
 
 - The evolution objective is built per task from public inputs only
   (`problem_statement` / `requirements` / `interface`); hidden tests, gold
-  patches, and evaluator artifacts stay out of scope (see `METHODOLOGY.md` §6).
+  patches, and evaluator artifacts stay out of scope (see `../METHODOLOGY_V1.md` §6).
 - Flow inside the container: `evolve start` with the mounted
   `/opt/pretask_evolution_prompt.txt` → wait for absorption / no-promotion /
   degraded (or `--pretask-evolution-wait-max` seconds; `0` = no cutoff) →
@@ -94,7 +94,7 @@ verified answers. Name `--volume-suffix` to choose other volumes (use
 and drops carried evolution; `--reset-state` archives the answers under
 `reset_results-*` and recreates the volumes even for an empty selection. Rerun
 an interrupted reset. Unknown spend stops dispatch. The solve profile does not
-attest separate [evolution tasks](../METHODOLOGY.md#3-streaming-or-evolutionary-runs).
+attest separate [evolution tasks](../METHODOLOGY_V1.md#3-streaming-or-evolutionary-runs).
 
 Bench-only steer caveat: `prompt_evolution_steer.txt` limits churn (at most one
 reviewed commit plus one restart per cycle) AND, in this benchmark environment

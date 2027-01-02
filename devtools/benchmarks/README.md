@@ -6,18 +6,21 @@ runtime core and are not packaged as app runtime code.
 
 ## Integrations
 
-- `terminal_bench/` — Harbor installed-agent adapter for Terminal-Bench 2.1.
-  Use `run_tb.py` for leaderboard-shaped k-trial runs and submission layout;
-  use `run_harbor_smoke.py` for small local smoke runs.
+- [harbor_agent/](harbor_agent/README.md) provides the shared installed Ouroboros agent,
+  container runner, task MCP support, network endpoints and ATIF traces for Harbor.
+- [terminal_bench/](terminal_bench/README.md) defaults to Terminal-Bench 4.1 on Harbor 0.32.0.
+  Use `run_tb.py` for a recorded plan or run, `--methodology tb4.1-cpu` for the 63 CPU tasks,
+  `tb2.1` for historical runs, and `frontier-harness-v1.1` for FrontierHarness.
+  `run_harbor_smoke.py` records small local runs in the common result index.
 - `osworld/` — OSWorld 2.0-aligned step-loop adapter (pinned
   `xlang-ai/OSWorld-V2@c261cb57`, 500-step budget, official `show_result.py`
   result layout, VM-state-aware prompting + terminal `final_answer` audit
   capture) plus logs-only audit tooling; runnable against a local
   vmware/docker OSWorld checkout, cloud providers and checkpoint curves not
   implemented — see `osworld/METHODOLOGY.md`.
-- `swe_bench_pro/` — SWE-bench Pro patch capture/grading. Frozen prepared
-  repos use `pro_predictions.py`; persistent evolutionary runs use
-  `e1v2/run_pro.py` / `e1v2/auto_run.py`.
+- `swe_bench_pro/` — SWE-bench Pro V2 under its locked protocol: `v2/run_v2.py`, with the
+  paired Codex run. The v1 code that made our published pair stays beside it, and persistent
+  evolutionary runs on v1 use `e1v2/run_pro.py` / `e1v2/auto_run.py`.
 - `swe_bench/` — standard SWE-bench prediction helpers.
 - `editbench/` — isolated measurement of file-editing tools on a toy repository.
 - `gaia/` — Inspect solver, isolated attempts and scoring against the selected sample ids.
