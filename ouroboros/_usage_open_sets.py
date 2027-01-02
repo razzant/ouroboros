@@ -71,6 +71,21 @@ INDEXES = {name: f"CREATE INDEX IF NOT EXISTS {name} ON attempts({keys}) WHERE {
                *_PROJECTION_KEYS)}
 
 
+def decode_selected(captured: Captured, decode: Callable, *, unreadable: set[str] | None):
+    """Decode a selected set through the store's codec; ordinary reads must remain complete.
+    A recovery caller may collect unreadable JSON row ids and keep the work owed without exposing the payload.
+    """
+    rows = []
+    for record in captured.rows(key=lambda record: record["seq"]):
+        try:
+            rows.append(decode(record))
+        except json.JSONDecodeError:
+            if unreadable is None:
+                raise
+            unreadable.add(record["attempt_id"])
+    return rows
+
+
 def indexed_model_evidence(row):
     failure = row.get("physical_failure")
     return row.get("interruption_cause") or isinstance(failure, dict) and HOST_REFUSAL in failure
