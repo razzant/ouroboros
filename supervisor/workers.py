@@ -1586,6 +1586,19 @@ def kill_workers(
             retained_running_ids = retention.retain_saved_running(RUNNING, preserve_running, DRIVE_ROOT, pending=PENDING,
                 dead_workers=dead_workers) \
                 if retain_saved_work else []
+            if retained_running_ids:
+                # A teardown may already have written a host shutdown frame for
+                # a retained inline turn (armed before its return was known, or
+                # while the naming receipt was unreadable). Revoke only host
+                # frames: the successor must not read its previous executor's
+                # shutdown as a Stop (#6845); an owner's control stays live.
+                try:
+                    from supervisor.owner_stop import revoke_host_shutdown_controls
+
+                    for retained_id in retained_running_ids:
+                        revoke_host_shutdown_controls(DRIVE_ROOT, retained_id)
+                except Exception:
+                    log.debug("Host shutdown controls of retained work could not be revoked", exc_info=True)
             kept_running = preserve_running | set(retained_running_ids)  # neither is interrupted here
             running_task_ids = set(RUNNING) - kept_running
             interrupted_roots = {

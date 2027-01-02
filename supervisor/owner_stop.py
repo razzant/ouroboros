@@ -551,6 +551,62 @@ def host_stop_origin(source: Any) -> Dict[str, Any]:
     return {"source": str(source), "control_reason": REASON_OWNER_STOPPED_DIRECT_TURN} if source else {}
 
 
+def restart_return_named(drive_root: Any, task_id: str) -> bool:
+    """Whether a planned Restart named ``task_id`` to return (``#6845``).
+
+    The naming receipt is durable and is published before the pool teardown, so
+    both the dying attempt and its successor can ask it. Fail-closed: an
+    unreadable, malformed or unprepared receipt proves no return, and a host
+    shutdown control keeps its ordinary meaning for work that was not selected.
+    """
+    try:
+        from ouroboros.delegate_recovery import active_restart_transaction
+        from ouroboros.delegate_restart_records import EXIT_ACK, RETURN_BOUND, return_task_names
+
+        row = active_restart_transaction(drive_root)
+        if not isinstance(row, dict) or not row or str(row.get("status") or "") not in {
+                "prepared", EXIT_ACK, RETURN_BOUND}:
+            return False
+        return str(task_id) in return_task_names(row)
+    except Exception:
+        log.debug("Restart return naming unreadable for %s; host stop keeps its meaning", task_id, exc_info=True)
+        return False
+
+
+def revoke_host_shutdown_controls(drive_root: Any, task_id: str) -> bool:
+    """Revoke host-named ``finalize_now`` frames a dead attempt's shutdown wrote (``#6845``).
+
+    Only frames whose first line is the host stop and whose typed second line
+    names a technical source are revoked; an owner's control (no host line) and
+    every other reason stay live, so a concurrent actual Stop still wins.
+    Returns True when no host control remains live (or none was written); False
+    when a revocation could not be confirmed.
+    """
+    try:
+        from ouroboros.owner_mailbox import (
+            KIND_CONTROL_REVOKED, KIND_FINALIZE_NOW, _mailbox_path, mail_records, revoke_owner_control,
+        )
+
+        root = pathlib.Path(drive_root)
+        rows = mail_records(_mailbox_path(root, str(task_id)))
+    except Exception:
+        log.debug("Host shutdown controls for %s could not be read", task_id, exc_info=True)
+        return False
+    revoked = {str(row.get("text") or "") for row in rows if row.get("kind") == KIND_CONTROL_REVOKED}
+    ok = True
+    for row in rows:
+        if row.get("kind") != KIND_FINALIZE_NOW or not row.get("msg_id") or str(row["msg_id"]) in revoked:
+            continue
+        text = str(row.get("text") or "")
+        if (text.splitlines()[:1] and text.splitlines()[0].strip() == REASON_OWNER_STOPPED_DIRECT_TURN
+                and host_stop_source(text)):
+            if revoke_owner_control(root, str(task_id), str(row["msg_id"])):
+                revoked.add(str(row["msg_id"]))
+            else:
+                ok = False
+    return ok
+
+
 def runner_reads_stop(waiter: Any) -> bool:
     """A Presence author reads its own Stop wherever it runs: no custody kill ends it once witnessed (#2012)."""
     task = getattr(waiter, "task", None)
@@ -951,6 +1007,15 @@ def handle_finalize_now_entry(entry, owner_ctx, drive_root, task_id, controls) -
 
     text = str(entry.get("text") or "deadline")
     first_line = text.splitlines()[0].strip() if text else ""
+    if (first_line == REASON_OWNER_STOPPED_DIRECT_TURN and host_stop_source(text)
+            and restart_return_named(drive_root, task_id)):
+        # A shutdown request to the previous executor, not a Stop of this
+        # return: the Restart already selected it, so the frame must not
+        # finalize the attempt that drains it (#6845). An owner's control
+        # (no host line) never reaches this branch.
+        if owner_ctx is not None:
+            owner_ctx._host_stop_source = ""
+        return
     if first_line == REASON_OWNER_REQUESTED_FINALIZATION:
         if not _owner_stop_control_is_current(
             owner_ctx, drive_root, task_id, str(entry.get("msg_id") or ""),
