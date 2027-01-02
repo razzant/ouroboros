@@ -321,6 +321,46 @@ def test_replacement_receipt_belongs_only_to_the_linked_edit(tmp_path, timed):
     assert ("own_delivery" in edit) is timed and ("authorship_gap" in edit) is not timed
 
 
+def test_a_masked_wakes_whole_text_pointer_opens_its_row(wake, monkeypatch):
+    """The wake links to the original row. Safety keeps the whole description masked across the preview cut."""
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.presence_message_facts import DESCRIPTION_CHARS
+
+    secret = "top-secret-token"
+    monkeypatch.setattr(wake.module, "configured_secret_values", lambda **kw: (secret,))
+    prefix = "x" * (DESCRIPTION_CHARS - len(secret) // 2)
+    tail = " Final checklist item beyond the preview."
+    description = prefix + secret + tail
+    text = f"Text with {secret} inside."
+    row = _place(wake.root, "long", {"message_id": "one",
+                                    "non_text": [{"kind": "checklist", "description": description}]}, text=text)
+    bound = wake.prepare()
+    source = read_actor_source_bytes(wake.root, "work", bound["source"])
+    [line] = [r["line"] for r in map(json.loads, source.splitlines()) if r["kind"] == "correspondent_message"]
+    assert line in wake.ctx.messages[1]["content"] and tail not in line
+    parts = line.split("memory_read(source_ref=")[1:]
+    assert parts, "the cut description left no whole-text pointer"
+    decoder = json.JSONDecoder()
+    for part in parts:
+        address, _end = decoder.raw_decode(part)
+        assert address == chat_chain.context_address(row)
+        found_row, found = chat_chain.resolve_row(wake.root, address)
+        assert found_row is not None, found
+        assert found_row["text"] == text
+        assert found_row["transport"]["message"]["non_text"][0]["description"] == description
+
+    saved = read_actor_source_bytes(wake.root, "work", bound["safety_source"])
+    assert secret.encode() not in saved
+    [captured] = [data for kind, data in json.loads(saved)["rows"] if kind == "correspondent_message"]
+    assert captured["text"] == "Text with *** inside."
+    assert captured["facts"]["non_text"] == [["checklist", prefix + "***" + tail]]
+    assert wake.check()[0]
+    prompt = wake.calls[-1]["user_prompt"]
+    assert secret not in prompt
+    [entry] = _view(prompt)["threads"][0][-1]
+    assert entry[4] == captured["text"] and entry[6]["non_text"] == captured["facts"]["non_text"]
+
+
 def test_report_keeps_transport_identity_only():
     row = {"type": "task_summary", "task_id": "writer"}
     route = {"provider": "slack", "account_id": "team", "conversation_id": "room", "thread_id": "topic"}
@@ -611,6 +651,79 @@ def test_a_completed_transition_never_takes_a_preliminary_outcome(wake, order, e
     assert not later.events and later.safety_rows == []
 
 
+@pytest.mark.parametrize("presence", [False, True])
+def test_a_non_text_summary_cannot_break_the_mask_or_consume_the_ending(wake, presence):
+    from ouroboros import store
+    from ouroboros.consciousness_transitions import read_chain
+    from tests._store_shared import seed_result
+
+    event = {"provider": "slack", "account_id": "A", "conversation_id": "C", "message": {"message_id": "51"}}
+    meta = {"presence": {"event": event, "observed_text": "Original message."},
+            "presence_unknown_outcome": {"source": "transport", "error_kind": "outcome_unknown"}} if presence else {}
+    seed_result(wake.root, "turn", {"status": "failed" if presence else "completed", "updated_at": STAMP,
+                                    "chat_id": 222, "metadata": meta, "wake_summary": {"quote": "draft"}})
+    seed_result(wake.root, "report", {"status": "completed", "updated_at": STAMP, "wake_summary": "Final report."})
+    bound = wake.prepare()
+    assert any("turn" in gap for gap in bound["gaps"]) and wake.check()[0]
+    state = read_chain(wake.root, bound["accepted_boundary"]["transition_chain"]).state
+    assert not state["inventory"]["turn"] and set(state["signatures"]) == {"report"}
+    [report] = _view(wake.calls[-1]["user_prompt"])["works"]
+    assert report[4] == "Final report." and "draft" not in wake.ctx.messages[1]["content"]
+    with store.open_store(wake.root, write=True) as txn:
+        txn.conn.execute("UPDATE task_bodies SET body=json_set(body,'$.wake_summary','Recovered.') WHERE task_id='turn'")
+    fixed = consciousness_wake.observe_wake(wake.root, boundary=bound["accepted_boundary"], since=NOW,
+                                           now=NOW + 60, safety_mask=str)
+    [(_, data)] = fixed.safety_rows
+    assert not fixed.gaps and "Recovered." in fixed.full_text()
+    assert (data["facts"]["own_summary"] if presence else data["text"]) == "Recovered."
+
+
+def test_an_unreadable_presence_field_does_not_erase_another_tasks_masked_observation(wake):
+    from ouroboros import store
+    from tests._store_shared import seed_result
+
+    event = {"provider": "slack", "account_id": "A", "conversation_id": "C", "thread_id": "42",
+             "message": {"message_id": "51", "non_text": 1}, "source_event_id": "source-a"}
+    seed_result(wake.root, "turn", {"status": "failed", "ts": STAMP, "updated_at": STAMP, "chat_id": 222,
+        "metadata": {"presence": {"event": event, "observed_text": "Original message."},
+                     "presence_unknown_outcome": {"source": "transport", "error_kind": "outcome_unknown"}}})
+    seed_result(wake.root, "report", {"status": "completed", "ts": STAMP, "updated_at": STAMP,
+                                      "wake_summary": "Final report."})
+    bound = wake.prepare()
+    assert any("turn" in gap for gap in bound["gaps"]) and wake.check()[0]
+    [report] = _view(wake.calls[-1]["user_prompt"])["works"]
+    assert report[1] == "report" and report[4] == "Final report."
+    with store.open_store(wake.root, write=True) as txn:
+        txn.conn.execute("UPDATE task_bodies SET body=json_remove(body,'$.metadata.presence.event.message.non_text') "
+                         "WHERE task_id='turn'")
+    recovered = consciousness_wake.observe_wake(wake.root, boundary=bound["accepted_boundary"], since=NOW,
+                                                now=NOW + 60, safety_mask=str)
+    [(_, data)] = recovered.safety_rows
+    assert not recovered.gaps and data["text"] == "Original message."
+
+
+def test_unreadable_result_still_keeps_the_final_announcement_at_the_first_position(wake):
+    from ouroboros.artifacts import read_actor_source_bytes
+    from tests._store_shared import seed_result
+
+    seed_result(wake.root, "report", {"status": "completed", "ts": STAMP, "updated_at": STAMP,
+                                      "artifact_status": ["failed"]})
+    common = {"type": "task_summary", "direction": "system", "task_id": "report", "chat_id": 1,
+              "ts": STAMP, "status": "completed"}
+    first = dialogue_store.append(wake.root, "chat", {**common, "summary_kind": "host_task_facts",
+        "outcome": "Working", "outcome_final": False, "outcome_authority": "pre_finalization_host_facts"})
+    dialogue_store.append(wake.root, "chat", {**common, "summary_kind": "terminal_root_projection",
+        "outcome": "Done with warnings", "outcome_final": True, "chat_id": 777,
+        "outcome_authority": "canonical_task_result_after_finalization"})
+    bound = wake.prepare()
+    assert any("report" in gap for gap in bound["gaps"]) and wake.check()[0]
+    lines = read_actor_source_bytes(wake.root, "work", bound["source"]).splitlines()
+    [event] = [record for record in map(json.loads, lines) if record["kind"] == "task_terminal"]
+    assert event["chat_offset"] == first.seq and "Done with warnings" in event["line"]
+    [work] = _view(wake.calls[-1]["user_prompt"])["works"]
+    assert "Done with warnings" in work[2] and work[-1]["room"] == 1
+
+
 def test_owner_only_attempt_zero_accepts_its_own_published_warning(tmp_path):
     from ouroboros.terminal_time import task_attempt_witness
     from tests._store_shared import seed_result
@@ -656,6 +769,75 @@ def test_late_announcement_stays_with_its_attempt(wake):
     assert report[4] == "Current words." and report[-1] == {"room": 1} and b"old-hint" not in saved
 
 
+@pytest.mark.parametrize("attempt", [0, 2], ids=["same-attempt", "attempt-change"])
+def test_a_running_task_with_a_failed_artifact_keeps_the_overview_and_its_neighbour(wake, attempt):
+    from ouroboros.artifacts import read_actor_source_bytes
+    from tests._store_shared import seed_result
+
+    seed_result(wake.root, "split", {"status": "running", "task_attempt": attempt, "chat_id": 1,
+                                     "wake_summary": "Current words.", "artifact_status": ["failed"],
+                                     "ts": STAMP, "updated_at": STAMP})
+    seed_result(wake.root, "report", {"status": "completed", "ts": STAMP, "updated_at": STAMP,
+                                      "wake_summary": "Final report."})
+    dialogue_store.append(wake.root, "chat", {
+        "type": "task_summary", "summary_kind": "host_task_facts", "direction": "system", "ts": STAMP,
+        "task_id": "split", "task_attempt": 0, "chat_id": 7, "project_id": "old-hint", "parent_task_id": "old",
+        "status": "completed", "outcome": "Working", "outcome_final": False}).row
+    bound = wake.prepare()
+    assert any("split" in gap for gap in bound["gaps"]) and not any("report" in gap for gap in bound["gaps"])
+    assert bound["composition"] == {"task_terminal": 2}
+    source = read_actor_source_bytes(wake.root, "work", bound["source"])
+    split, report = [r["line"] for r in map(json.loads, source.splitlines()) if r["kind"] == "task_terminal"]
+    assert "split" in split and "Working" in split and "task report Done" in report
+    assert wake.check()[0]
+    works = _view(wake.calls[-1]["user_prompt"])["works"]
+    assert [item[1] for item in works] == ["split", "report"] and works[1][4] == "Final report."
+    assert "Working" in works[0][2] and "old-hint" not in str(works[0])
+    if attempt:
+        for text in (split, works[0][2]):
+            assert "attempt 0 provisional announcement" in text and "current attempt 2 result running" in text
+        assert works[0][-1] == {"room": 1}  # the old parent belongs to the announcement alone
+    from ouroboros.consciousness_transitions import read_chain
+
+    state = read_chain(wake.root, bound["accepted_boundary"]["transition_chain"]).state
+    assert "split" not in state["signatures"] and "report" in state["signatures"]
+
+
+def test_an_unreadable_presence_result_keeps_the_delayed_attempt_qualified_and_the_neighbour(wake):
+    """A Presence result whose projection raises (``non_text`` not a list) must not let a delayed
+    attempt-0 announcement become the running task's current outcome in either view: the wake line
+    keeps both attempt labels, Safety sees the current attempt's room and no older parent, and the
+    healthy neighbour keeps its own masked observation."""
+    from ouroboros.artifacts import read_actor_source_bytes
+    from tests._store_shared import seed_result
+
+    seed_result(wake.root, "split", {"status": "running", "task_attempt": 2, "chat_id": 1,
+        "ts": STAMP, "updated_at": STAMP, "wake_summary": "Current words.",
+        "metadata": {"presence": {"event": {"provider": "slack", "account_id": "A", "conversation_id": "C",
+                                            "thread_id": "42", "message": {"message_id": "51", "non_text": 1},
+                                            "source_event_id": "source-a"},
+                                 "observed_text": "Original message."},
+                     "presence_unknown_outcome": {"source": "transport", "error_kind": "outcome_unknown"}}})
+    seed_result(wake.root, "report", {"status": "completed", "ts": STAMP, "updated_at": STAMP,
+                                      "wake_summary": "Final report."})
+    dialogue_store.append(wake.root, "chat", {
+        "type": "task_summary", "summary_kind": "host_task_facts", "direction": "system", "ts": STAMP,
+        "task_id": "split", "task_attempt": 0, "chat_id": 7, "project_id": "old-hint", "parent_task_id": "old",
+        "status": "completed", "outcome": "Working", "outcome_final": False}).row
+    bound = wake.prepare()
+    assert any("split" in gap for gap in bound["gaps"]) and not any("report" in gap for gap in bound["gaps"])
+    assert bound["composition"] == {"task_terminal": 2}
+    source = read_actor_source_bytes(wake.root, "work", bound["source"])
+    split, report = [r["line"] for r in map(json.loads, source.splitlines()) if r["kind"] == "task_terminal"]
+    assert "current attempt 2 result running" in split and "attempt 0" in split
+    assert "task report Done" in report
+    assert wake.check()[0]
+    works = _view(wake.calls[-1]["user_prompt"])["works"]
+    assert [item[1] for item in works] == ["split", "report"] and works[1][4] == "Final report."
+    assert "current attempt 2 result running" in works[0][2]  # the current attempt, not the old ending
+    assert works[0][-1].get("room") == 1 and "old" not in json.dumps(works[0][-1])
+
+
 @pytest.mark.parametrize("case", ["matching", "foreign", "missing", "stale", "numbered"])
 def test_owner_only_attempt_zero_before_publication_receipt(tmp_path, case):
     from ouroboros.terminal_time import task_attempt_witness
@@ -687,6 +869,32 @@ def test_owner_only_attempt_zero_before_publication_receipt(tmp_path, case):
     dialogue_store.append(tmp_path, "chat", {**row, "task_attempt": 0, "terminal_projection_token": "current"})
     later = consciousness_wake.observe_wake(tmp_path, boundary=seen.boundary, since=NOW, now=NOW + 60, safety_mask=str)
     assert not later.events and later.safety_rows == []
+
+
+def test_an_unproved_foreign_final_stays_a_qualified_announcement_when_the_result_is_unreadable(tmp_path):
+    """The foreign-token case with a failed artifact: ``record_terminal_announcement`` correctly withholds
+    the unproved final, so neither the wake line nor Safety may report its outcome as the work's ending —
+    an unverified final stays a separately qualified announcement, as the provisional path renders one."""
+    from ouroboros.terminal_time import task_attempt_witness
+    from tests._store_shared import seed_result
+
+    result = {"status": "completed", "task_attempt": None, "ts": STAMP, "updated_at": STAMP,
+              "artifact_status": ["failed"], "execution_owner": {"task_id": "report", "task_attempt": 0}}
+    witness = task_attempt_witness(result)
+    seed_result(tmp_path, "report", {**result, "canonical_terminal_projection_ready": {
+        "token": "current", "attempt": witness}})
+    row = {"type": "task_summary", "direction": "system", "ts": STAMP, "task_id": "report", "chat_id": 1,
+           "summary_kind": "terminal_root_projection", "status": "completed", "outcome": "Done with warnings",
+           "outcome_final": True, "terminal_time": {"attempt": witness}, "terminal_projection_token": "other"}
+    final = dialogue_store.append(tmp_path, "chat", row).seq
+    dialogue_store.append(tmp_path, "chat", {**row, "summary_kind": "host_task_facts", "task_attempt": 0,
+                                             "outcome": "Working", "outcome_final": False})
+    seen = consciousness_wake.observe_wake(tmp_path, boundary=None, since=0, now=NOW, safety_mask=str)
+    assert any("report" in gap for gap in seen.gaps)  # the unreadable result stays a named gap
+    [(kind, offset, line)] = seen.events
+    assert kind == "task_terminal" and offset == final
+    assert seen.safety_rows[0][1]["status"] != "Done with warnings"  # the unproved outcome is not the ending
+    assert "Done with warnings" not in line or "announcement" in line  # named only as a qualified announcement
 
 
 def test_provisional_announcement_keeps_its_lifecycle_when_results_are_unreadable(wake, monkeypatch):
@@ -725,7 +933,9 @@ def test_a_childs_publication_can_be_its_only_project_hint(tmp_path):
     assert all(value not in str(report) for value in ("desk", "Private name", address))
 
 
-def test_an_unreadable_task_window_keeps_the_announced_project_unverified(wake, monkeypatch):
+@pytest.mark.parametrize("damage", ["window", "body", "missing-index"])
+def test_an_unreadable_task_window_keeps_the_announced_project_unverified(wake, monkeypatch, damage):
+    from ouroboros import store
     from ouroboros.artifacts import read_actor_source_bytes
     from tests._bindings import save_bindings
     from tests._store_shared import seed_result
@@ -743,10 +953,27 @@ def test_an_unreadable_task_window_keeps_the_announced_project_unverified(wake, 
     def unavailable(*args):
         raise OSError("unreadable task results")
 
-    with monkeypatch.context() as patch:
-        patch.setattr(consciousness_wake, "_task_window", unavailable)
+    if damage == "missing-index":
+        # A surviving body rules out treating this as a chat-only task.
+        with store.open_store(wake.root, write=True) as txn:
+            assert txn.conn.execute("DELETE FROM tasks WHERE task_id='earlier'").rowcount == 1
+            document = json.loads(txn.body_text("earlier"))
         bound = wake.prepare()
-    assert "task_results unreadable: OSError" in bound["gaps"]
+        assert any("earlier" in gap for gap in bound["gaps"])
+        seed_result(wake.root, "earlier", document)
+    elif damage == "body":
+        with store.open_store(wake.root, write=True) as txn:
+            body = txn.body_text("earlier")
+            txn.conn.execute("UPDATE task_bodies SET body='{' WHERE task_id='earlier'")
+        bound = wake.prepare()
+        assert any("task result of earlier unreadable" in gap for gap in bound["gaps"])
+        with store.open_store(wake.root, write=True) as txn:
+            txn.conn.execute("UPDATE task_bodies SET body=? WHERE task_id='earlier'", (body,))
+    else:
+        with monkeypatch.context() as patch:
+            patch.setattr(consciousness_wake, "_task_window", unavailable)
+            bound = wake.prepare()
+        assert "task_results unreadable: OSError" in bound["gaps"]
     assert not any("project binding" in gap for gap in bound["gaps"])
     source = read_actor_source_bytes(wake.root, "work", bound["source"])
     [line] = [r["line"] for r in map(json.loads, source.splitlines()) if r["kind"] == "task_terminal"]
@@ -760,8 +987,11 @@ def test_an_unreadable_task_window_keeps_the_announced_project_unverified(wake, 
     assert capture["status"] == report[2] == "Done"
     for text in (str(saved), str(report)):
         assert "room 777" not in text and "Private name" not in text and address not in text
+    if damage != "window":
+        assert bound["accepted_boundary"]["transition_chain"]["version"] == 3
     recovered = consciousness_wake.observe_wake(wake.root, boundary=bound.get("accepted_boundary"), since=NOW - 3600,
                                                 now=NOW + 60, safety_mask=str)
+    assert not recovered.gaps and recovered.counts() == {"task_terminal": 1}
     assert "in project Current" in recovered.full_text()
     assert recovered.safety_rows[0][1]["origin"]["project"] == "room 2"
 
@@ -886,6 +1116,38 @@ def test_an_unproved_room_keeps_the_report_and_its_healthy_neighbour(wake, confl
     assert any("task healthy " in line and "in project room 2," in line for line in lines)
     if conflict:
         assert any("task ambiguous " in line and "in project room unknown," in line for line in lines)
+
+
+def test_a_row_and_body_that_disagree_on_the_project_name_one_room_only(wake):
+    """A conflicting unbound Project is not evidence of either room. Recover on an in-place repair."""
+    from ouroboros import store
+    from ouroboros.artifacts import read_actor_source_bytes
+    from tests._store_shared import seed_result
+
+    seed_result(wake.root, "ambiguous", {"status": "failed", "reason_code": "provider_unavailable",
+                "project_id": "first", "ts": STAMP, "updated_at": STAMP, "chat_id": 19,
+                "title": "Private title", "wake_summary": "Report ambiguous"})
+    (wake.root / "state" / "projects.json").write_text(json.dumps({"projects": [
+        {"id": "first", "name": "First project", "chat_id": 2},
+        {"id": "second", "name": "Second project", "chat_id": 7}]}), encoding="utf-8")
+    with store.open_store(wake.root, write=True) as txn:  # the body alone moves to the other project
+        assert txn.row("ambiguous", "project_id") == "first"
+        txn.conn.execute("UPDATE task_bodies SET body=json_set(body,'$.project_id','second')"
+                         " WHERE task_id='ambiguous'")
+    bound = wake.prepare()
+    assert wake.check()[0]
+    view = _view(wake.calls[-1]["user_prompt"])
+    assert any("ambiguous" in gap for gap in bound["gaps"])
+    saved = read_actor_source_bytes(wake.root, "work", bound["safety_source"]).decode()
+    for text in (json.dumps(view), saved):
+        assert "room 2" not in text and "room 7" not in text
+    with store.open_store(wake.root, write=True) as txn:
+        txn.conn.execute("UPDATE task_bodies SET body=json_set(body,'$.project_id','first') WHERE task_id='ambiguous'")
+    recovered = consciousness_wake.observe_wake(wake.root, boundary=bound["accepted_boundary"], since=NOW,
+                                                now=NOW + 60, safety_mask=str)
+    assert not recovered.gaps and "Report ambiguous" in recovered.full_text()
+    [work] = [row for kind, row in recovered.safety_rows if kind == "task_terminal"]
+    assert work["origin"]["project"] == "room 2"
 
 
 @pytest.mark.parametrize("failure", [None, "missing", "render"])

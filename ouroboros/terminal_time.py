@@ -147,14 +147,22 @@ def same_drive(recorded, root) -> bool | None:
         return None
 
 
-def dispatched_attempt(task: dict, root) -> int | None:
+def _assignment_drive(recorded, root, recovering: bool) -> bool | None:
+    """An unreadable comparison of recorded paths leaves the missed assignment owed to archive recovery."""
+    same = same_drive(recorded, root)
+    if recovering and same is None and recorded and root:
+        raise OSError("execution drive identity unavailable")
+    return same
+
+
+def dispatched_attempt(task: dict, root, *, recovering=False) -> int | None:
     """Only the host's physical handoff can move a live result past a missing start."""
     owner = task.get("_execution_owner")
     attempt = execution_owner_attempt(task.get("id"), owner)
     if (attempt is not None and type(task.get("_attempt")) is int and attempt == task["_attempt"]
             and owner.get("kind") in ("direct", "presence", "pooled")
             and isinstance(task.get("_phase_generation"), str) and task["_phase_generation"]
-            and same_drive(owner.get("data_root"), root)):
+            and _assignment_drive(owner.get("data_root"), root, recovering)):
         return attempt
     return None
 
@@ -366,7 +374,7 @@ def ending_checkpoint(row: dict):
     return None if pre_answer_refresh(row.get("status"), checkpoint) else checkpoint
 
 
-def ending_attempt(task: dict, current: dict, root, *, legacy_finish=False) -> dict | None:
+def ending_attempt(task: dict, current: dict, root, *, legacy_finish=False, recovering=False) -> dict | None:
     """Return the executor's fields for this row, or None when it cannot claim the ending.
 
     The first direct carrier can name physical 0 under queue ordinal 1. A return with
@@ -392,19 +400,41 @@ def ending_attempt(task: dict, current: dict, root, *, legacy_finish=False) -> d
     if attempt is not None and (held not in (None, attempt) or recorded not in (None, attempt)):
         if (task_result_ended(current) or ending_checkpoint(current) or type(recorded) is not int
                 or held not in (None, recorded) or attempt <= recorded
-                or dispatched_attempt(task, root) != attempt):
+                or dispatched_attempt(task, root, recovering=recovering) != attempt):
             return None
     elif task.get("started_at") and current.get("started_at") and task["started_at"] != current["started_at"]:
         return None
     if attempt is None:
         return {} if "admitted_dispatch_attempt" not in current else None
     fields = {"task_attempt": attempt}
-    if task.get("_execution_owner") and (recorded != attempt or not current.get("execution_owner")):
-        fields["execution_owner"] = task["_execution_owner"]
-    if (task.get("drive_root") and dispatched_attempt(task, root) == attempt
-            and task["_execution_owner"]["kind"] == "pooled" and same_drive(task["drive_root"], root) is False):
-        fields["execution_handoff"] = task["_phase_generation"]  # a Resume can reuse the attempt and drive
+    owner = task.get("_execution_owner")
+    split = (task.get("drive_root") and dispatched_attempt(task, root, recovering=recovering) == attempt
+             and owner["kind"] == "pooled" and _assignment_drive(task["drive_root"], root, recovering) is False)
+    # A return can reuse the attempt and drive. Copy-back checks the exact owner of this handoff.
+    if owner and (recorded != attempt or not current.get("execution_owner") or (split and not task_result_ended(current))):
+        fields["execution_owner"] = owner
+    if split:
+        fields["execution_handoff"] = task["_phase_generation"]
     return executor_fields(current, fields)
+
+
+def _split_hold(current: dict, recovered_attempt: int | None) -> bool:
+    """Recovery can have parked the very worker whose ending the pending drive proves, before its start
+    reached the issuing store. Discount only that sleep, keeping every independent control."""
+    from ouroboros.budget_pause import STATE_PAUSED
+    from ouroboros.owner_pause import fence_closed
+    from ouroboros.work_stop import retained_warm_sleep, retains_direct_wait
+
+    pause, wait = current.get("budget_pause") or {}, current.get("owner_wait")
+    limit = current.get("resource_limit") or {}
+    if (recovered_attempt is not None and pause.get("state") == STATE_PAUSED and not pause.get("grant")
+            and type(pause.get("task_attempt")) is int and pause["task_attempt"] == recovered_attempt
+            and retained_warm_sleep(pause, wait) and type(wait.get("task_attempt")) is int
+            and pause.get("source_ref") and wait.get("source_ref") and not fence_closed(current.get("owner_pause"))
+            and (not limit or isinstance(limit, dict) and limit.get("status") == "budget_hold"
+                 and retains_direct_wait(limit.get("reason")))):
+        current = {**current, "budget_pause": None}
+    return held_result(current)
 
 
 def split_attempt_fields(root, child, task, current, replica, *, txn=None, observed_drive=None) -> dict:
@@ -434,18 +464,20 @@ def split_attempt_fields(root, child, task, current, replica, *, txn=None, obser
         task = {"id": debt.get("task_id"), "_execution_owner": owner,
                 "_attempt": execution_owner_attempt(current["task_id"], owner),
                 "_phase_generation": debt.get("handoff"), "drive_root": debt.get("execution_drive_root")}
-    attempt = dispatched_attempt(task, root)
+    attempt = dispatched_attempt(task, root, recovering=recovered)
     if (attempt is None or task["_execution_owner"]["kind"] != "pooled"
             or task.get("id") != current["task_id"]
             or replica.get("execution_handoff", task["_phase_generation"]) != task["_phase_generation"]
             or type(replica.get("task_attempt")) is not int or replica["task_attempt"] != attempt
             or not same_attempt_witness(task["_execution_owner"], replica.get("execution_owner"))
             or terminal_time_fact(replica)["source"] != "executor_terminal"
-            or held_result(current) or not same_drive(task.get("drive_root"), child)
-            or same_drive(child, root) is not False
-            or replica.get("drive_root") not in (None, "") and not same_drive(replica["drive_root"], child)):
+            or _split_hold(current, attempt if recovered else None)
+            or not _assignment_drive(task.get("drive_root"), child, recovered)
+            or _assignment_drive(child, root, recovered) is not False
+            or replica.get("drive_root") not in (None, "")
+            and not _assignment_drive(replica["drive_root"], child, recovered)):
         return {}
-    claim = ending_attempt(task, current, root)
+    claim = ending_attempt(task, current, root, recovering=recovered)
     if claim and (recovered or pool_handoff(task, root, txn=txn)):
         return claim
     return {}

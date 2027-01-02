@@ -322,7 +322,8 @@ def test_one_wait_per_turn_is_kept_through_a_real_batch_and_closing_a_question_s
                  "escalate": {"question": "Choose path?", "options": ["one", "two"], "wait_for_answer": True},
                  "continue_in_background": {"reason": "long wait"}}
     for pair in (("wait_task", "await_messages"), ("await_messages", "wait_task"), ("wait_task", "escalate"),
-                 ("escalate", "wait_task"), ("wait_task", "wait_task"), ("wait_task", "continue_in_background")):
+                 ("escalate", "wait_task"), ("wait_task", "wait_task"), ("wait_task", "continue_in_background"),
+                 ("escalate", "await_messages"), ("await_messages", "escalate")):
         cards = quiz_states(tmp_path, "parent")
         registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
         ctx = registry._ctx
@@ -342,6 +343,11 @@ def test_one_wait_per_turn_is_kept_through_a_real_batch_and_closing_a_question_s
         else:
             assert "already armed" in results[1], (pair, results)
             assert not getattr(ctx, "_pending_task_wait", None)
+            if pair[0] == "escalate":
+                assert ctx._owner_wait_requested in quiz_states(tmp_path, "parent") and not getattr(ctx, "_model_sleep", None)
+            else:
+                assert quiz_states(tmp_path, "parent") == cards
+                assert ctx._owner_wait_requested == "sleep:" + ctx._model_sleep["sleep_id"]
     closer = _ctx(tmp_path)
     assert json.loads(_wait_for_task(closer, "kid-a", sleep_mode="warm"))["reason"] == "sleep_armed"
     closed = _escalate(closer, action="close", quiz_id="quiz-never", reason="obsolete")

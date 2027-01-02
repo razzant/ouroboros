@@ -9,7 +9,7 @@ card's closed state: an orphan sweep, a lost ``task_done``, an expired card), an
 accepted sequence (``memory_inventory.memory_changes``), other foci's changed knowledge pages (``knowledge_versions``),
 each with author and exact read (open memory is the view's), then what stands in every wake: every answerable owner
 card and the standing sections (``consciousness_standing``). The wake accepts a chat position, task transition
-identities (``_transitions_since``, kept in ``consciousness_transitions``), memory sequence and knowledge byte
+identities (``consciousness_transitions.next_transitions``), memory sequence and knowledge byte
 positions, never the alarm's finish time, so facts written during a wake or backdated reach the next one; a wake never
 activates the journal.
 """
@@ -17,19 +17,18 @@ activates the journal.
 from __future__ import annotations
 
 import datetime as _dt
-import hashlib
 import json
 import logging
 import pathlib
 import re
-from collections import Counter
+from collections import ChainMap, Counter, defaultdict
 from dataclasses import dataclass, field, replace
 from typing import Any, Dict, List, Optional, Tuple
 
-from ouroboros.recorded_text import display_text, recorded_json
+from ouroboros.recorded_text import display_text, has_surrogate, recorded_json, sha256_recorded
 from ouroboros.consciousness_authority import (CONSCIOUSNESS_CATEGORY, CONSCIOUSNESS_INITIATOR, WAKE_CAUSE_OWN_CLOCK,
                                                WORK_KIND_CONSCIOUSNESS, disabled_tools_for, is_consciousness_origin,
-                                               normalize_level, runtime_mode_cap_for)
+                                               is_own_clock_wake, normalize_level, runtime_mode_cap_for)
 from ouroboros.consciousness_observation_views import (INTERRUPTED_MAIN_TURN, INTERRUPTED_PROJECT_TURN,
                                                        INTERRUPTION_KINDS, RegistryRead, RoomRuleRead,
                                                        TransitionUnreadable, WakeMessageViews, _binding,
@@ -38,9 +37,11 @@ from ouroboros.consciousness_observation_views import (INTERRUPTED_MAIN_TURN, IN
 from ouroboros.consciousness_standing import (FALLEN_KIND, WORK_DOCUMENT_ERRORS, StandingFacts, StandingSection,
                                               WakeProjects, _answered_card_line, _card_line,
                                               _clip_preview, _closed_card_line, _parse_iso, outstanding_cards,
-                                              project_labels, standing_sections)
+                                              project_labels, published_answer, standing_sections)
 from ouroboros.consciousness_transitions import (CHAT_BOUNDARY_KEYS, TRANSITIONS_VERSION, TransitionChain,
-                                                 accepted_transitions, bind_link)
+                                                 _transition_facts, accepted_transitions, bind_link, next_transitions,
+                                                 check_publications, read_link, record_terminal_announcement,
+                                                 reselect_decisions, resume_decision_bootstrap, transitions_since)
 from ouroboros.chat_chain import format_address, row_address, source_row_id
 from ouroboros.context_health import safe_read
 from ouroboros.deadline_utils import ago_text
@@ -201,14 +202,28 @@ def _wake_record(row: Dict[str, Any], task_id: str, now: float) -> str:
             + (f"; retained observation: {shown}" if shown else ""))
 
 
+def _previous_document(root, task_id):
+    """The predecessor's own words and lifecycle, checked in the same snapshot as each other."""
+    from ouroboros import task_store
+
+    with task_store.open_store(root, write=False) as txn:
+        documents = task_store.capture_selected_documents(txn, [task_id])
+    [(_, document, _)] = documents
+    return document
+
+
 def _read_wake(drive_root: Any, task_id: str, now: float) -> Tuple[Optional[Dict[str, Any]], str]:
     """One wake by primary key: its row (``None`` when absent or unreadable) and its record, else ``unreadable``."""
-    from ouroboros.task_store import read_document
+    from ouroboros.task_results import _admit_stored
 
     row = None
     try:
-        row = read_document(drive_root, task_id) or None
-        return row, _wake_record(row, task_id, now) if row else "unreadable"
+        stored = _previous_document(drive_root, task_id)
+        if stored is None:
+            return None, "unreadable"
+        _admit_stored(stored, task_id, strict=True, noun="previous wake")
+        row = stored  # Only this wake can carry authorship forward, even if rendering its line fails.
+        return row, _wake_record(row, task_id, now)
     except Exception:
         log.debug("consciousness: wake %s is unreadable", task_id, exc_info=True)
         return row, "unreadable"
@@ -450,53 +465,32 @@ class _WorkProject:
         return self.project_id
 
 
-def _publication_matches(row, result):
-    """An execution_owner ordinal need not travel in the published terminal_time."""
-    from ouroboros.project_completion_facts import publication_for_attempt
-    from ouroboros.terminal_time import same_attempt_witness, task_attempt_witness
-
-    token = row.get("terminal_projection_token")
-    if not isinstance(token, str) or not token.strip():
-        return False
-    if marker := publication_for_attempt(result):
-        return token == marker.get("token")
-    # The chat append can already be visible while the receipt is still owed.
-    ready = result.get("canonical_terminal_projection_ready")
-    return (isinstance(ready, dict) and token == ready.get("token")
-            and same_attempt_witness(task_attempt_witness(result), ready.get("attempt")))
-
-
-def _chat_events(chat_rows, accounts, transitions, known, fresh, results):
+def _chat_events(chat_rows, accounts, transitions, known, fresh, results, invalid, first_chat):
     """Keep the first compatible position and origin. A Project hint and a final outcome have their own witnesses."""
-    from ouroboros.project_completion_facts import recorded_attempt
-
     events, announced = [], set()
     for offset, row in chat_rows:
         kind = _row_kind(row, accounts)
-        if not kind:
+        if not kind or offset in invalid:
             continue
         tid = str(row.get("task_id") or "")
         facts = transitions.get(tid, {})
-        quiz = row.get("quiz") if isinstance(row.get("quiz"), dict) else {}
-        key = next((key for key, fact in facts.items() if (
-            kind == "task_terminal" and fact["kind"] == "task_terminal")
-            or (kind == "card_answer" and key == f"card:{row.get('task_id')}:{quiz.get('quiz_id')}:answered")
-            or (kind == "card_state" and key == f"card:{row.get('task_id')}:{quiz.get('quiz_id')}:closed")),
-            None)
+        key = None
+        if kind == "task_terminal":
+            key = next((key for key, fact in facts.items() if fact["kind"] == kind), None)
+        elif (kind in ("card_answer", "card_state") and isinstance(quiz := row.get("quiz"), dict)
+              and quiz.get("quiz_id")):
+            state = "answered" if kind == "card_answer" else "closed"
+            candidate = f"card:{tid}:{quiz.get('quiz_id')}:{state}"
+            if candidate in facts:
+                key = candidate
         if key is not None:
-            if key in known and key not in fresh:
+            # If bootstrap could read only tasks, an old task date put a decision in
+            # inventory without showing it. The first actual chat interval still counts.
+            if key in known and key not in fresh and not (first_chat and kind in ("card_answer", "card_state")):
                 continue
             fact = facts[key]
-            if kind == "task_terminal":
-                result = results[tid]
-                attempt, current = recorded_attempt(row), recorded_attempt(result)
-                if attempt is not None and current is not None and attempt != current:
-                    continue  # a delayed callback for another attempt cannot introduce or position this ending
-                if row.get("project_id"):
-                    fact.setdefault("project_announcement", row)
-                if row.get("outcome_final") is True and row.get("outcome") and row.get("status") == result["status"]:
-                    if attempt == current or (attempt is None and _publication_matches(row, result)):
-                        fact["announced_outcome"] = row["outcome"]
+            if kind == "task_terminal" and not record_terminal_announcement(fact, row, results[tid]):
+                continue
             # A late announcement can bring a result older than the time bootstrap into this window.
             fresh[key] = fact
             if key in announced:
@@ -506,22 +500,29 @@ def _chat_events(chat_rows, accounts, transitions, known, fresh, results):
     return events, announced
 
 
-def _chat_only_tasks(root, candidates, signatures, gaps):
+def _chat_only_tasks(root, candidates, known_tasks, gaps):
     """Only an unbound announcement with no document needs proof that its task is absent.
 
     The importer keeps all refusals in one meta value. Capture it at most once, alongside a keyed check for
-    tasks that appeared since the window, and decode it outside the transaction. Never reread a body.
+    both halves of a result, and decode it outside the transaction. Never reread a body.
     """
     from ouroboros import store, task_store
+    from ouroboros.store_capture import capture
 
-    if signatures is None:
+    if known_tasks is None:
         return set()  # the task window already reported the outage
-    absent = {tid for tid in candidates if tid not in signatures}
+    absent = {tid for tid in candidates if tid not in known_tasks}
     if absent:
         try:
             with store.published_transactions(), store.open_store(root, write=False) as txn:
-                absent.difference_update(task_store.signatures(root, absent, txn=txn))
-                raw = task_store.occupied_in(txn) if absent else None
+                # A lost index row can leave a live body. A concurrent admission can add both.
+                missing = capture(txn.conn, "SELECT ids.value AS task_id FROM json_each(?) AS ids "
+                                  "LEFT JOIN tasks AS t ON t.task_id=ids.value "
+                                  "LEFT JOIN task_bodies AS b ON b.task_id=ids.value "
+                                  "WHERE t.task_id IS NULL AND b.task_id IS NULL",
+                                  (json.dumps(sorted(absent)),), ("task_id",))
+                raw = task_store.occupied_in(txn)
+            absent.intersection_update(tid for tid, in missing.tuples())
             if absent:
                 occupied = task_store.decode_occupied(raw)
                 if occupied is None:
@@ -535,20 +536,20 @@ def _chat_only_tasks(root, candidates, signatures, gaps):
     return absent
 
 
-def _work_projects(root, registry, results, fresh, chat_events, fallen, signatures):
+def _work_projects(root, registry, results, fresh, chat_events, fallen, known_tasks, mismatched):
     """Borrow the standing probes' confirmed bindings, or read only the terminals' addresses.
     An announcement can be the only Project clue even when the result records a start or an ending."""
     from ouroboros import store, store_bindings
     from ouroboros.dialogue_provenance import RoomLabelResolver
 
-    tasks = {f["task_id"] for f in fresh.values() if f["kind"] == "task_terminal"}
+    tasks = {f["task_id"] for f in fresh.values() if f["kind"] == "task_terminal"} | mismatched
     chats, hints = set(), []
     for _, row, kind, key in chat_events:
         if kind == "task_terminal":
             tid = str(row.get("task_id") or "")
             tasks.add(tid)
             hint = fresh[key].get("project_announcement") if key is not None else row
-            if hint and hint.get("project_id") and not results.get(tid, {}).get("project_id"):
+            if hint and hint.get("project_id") and (tid in mismatched or not results.get(tid, {}).get("project_id")):
                 hints.append((tid, str(hint["project_id"])))
         elif kind not in _SYSTEM_ROW_KINDS.values() and not RoomLabelResolver.is_telegram_chat(row):
             if (chat := RoomLabelResolver._chat_id(row)[0]) is not None and chat > 1:
@@ -570,6 +571,9 @@ def _work_projects(root, registry, results, fresh, chat_events, fallen, signatur
             except TransitionUnreadable as exc:
                 works[tid] = _WorkProject("", {}, error=str(exc))
                 continue
+            if tid in mismatched and not binding.get("project_id"):
+                works[tid] = _WorkProject("", {}, error="project_id mismatch")
+                continue
             pid = binding.get("project_id") or (results.get(tid) or {}).get("project_id")
             works[tid] = _WorkProject(str(pid or ""), binding)
 
@@ -581,7 +585,7 @@ def _work_projects(root, registry, results, fresh, chat_events, fallen, signatur
             pids.add(pid)
             if tid and tid not in results:
                 candidates.add(tid)
-    chat_only = _chat_only_tasks(root, candidates, signatures, registry.gaps)
+    chat_only = _chat_only_tasks(root, candidates, known_tasks, registry.gaps)
     labels = project_labels(registry.document["projects"], pids, chats, gaps=registry.gaps)
     for tid, work in works.items():
         if work.project_id:
@@ -595,6 +599,27 @@ def _work_projects(root, registry, results, fresh, chat_events, fallen, signatur
             ambiguous.add(chat)
     rooms = RoomLabelResolver(root, projects=physical, ambiguous=ambiguous)
     return works, rooms, labels.by_id, chat_only
+
+
+def _attempt_fallback(task_id, result, current, project):
+    """The current attempt's own facts for both views when the richer projection fails."""
+    from ouroboros.project_completion_facts import recorded_attempt
+    from ouroboros.store_hot_facts import admitted_chat
+
+    kept = {"task_id": task_id, "status": result.get("status"), "task_attempt": recorded_attempt(result)}
+    line = f"- task {task_id}, {current}"
+    if parent := result.get("parent_task_id"):
+        kept["parent_task_id"] = parent
+        line += f", parent {parent}"
+    if chat := admitted_chat(result.get("chat_id")):
+        kept["chat_id"] = int(chat)
+        line += f" in room {chat}"
+    if project and project.name:
+        line += f" in project {project.name}"
+    if isinstance(summary := result.get("wake_summary"), str) and summary:
+        kept["wake_summary"] = summary
+        line += f": {summary}"
+    return line, kept
 
 
 def _event_line(kind: str, row: Dict[str, Any], results: Dict[str, Dict[str, Any]],
@@ -625,7 +650,7 @@ def _event_line(kind: str, row: Dict[str, Any], results: Dict[str, Dict[str, Any
         block = row.get("quiz") if isinstance(row.get("quiz"), dict) else {}
         quiz_id = str(block.get("quiz_id") or "?")
         if kind == "card_answer":
-            return _answered_card_line(task_id, quiz_id, block, now=now)
+            return _answered_card_line(task_id, quiz_id, published_answer(row), now=now)
         return _closed_card_line(task_id, quiz_id, block, now=now)
     if kind == "host_notice":
         words = render_memory_row(row_address(row), row, author=row_author(row, owner_accounts=accounts),
@@ -678,69 +703,6 @@ def _event_line(kind: str, row: Dict[str, Any], results: Dict[str, Dict[str, Any
             outcome += f" (published: {published})"
     return (f"- {noun} {outcome}{cost_text}{where}, {when}: {title}".rstrip(": ") + summary
             + (f" ({cause})" if cause else "") + opened)
-
-
-# --- canonical transitions: identities in the task results, not chat rows or stamps --------
-
-
-def _transition_facts(row: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
-    """Every transition one task result records, by identity: ``key -> fact`` for a terminal of one attempt (the
-    terminal-publication fence's own attempt facts) and each card's closed state. Stamps serve display and the first
-    (time-bootstrapped) window only: a terminal's is its recorded publication instant, else the last update, never
-    shown as the completion time. Closed tasks stay in the inventory: a late owner answer can still add evidence."""
-    from ouroboros.task_status import SETTLED_STATUSES
-    from ouroboros.terminal_projection import _attempt
-
-    task_id, facts = str(row.get("task_id") or ""), {}
-    status = str(row.get("status") or "")
-    quizzes = row.get("owner_quiz") if isinstance(row.get("owner_quiz"), dict) else {}
-    if status in SETTLED_STATUSES:
-        attempt = hashlib.sha256(json.dumps(_attempt(row), sort_keys=True, default=str).encode("utf-8")).hexdigest()
-        proven = [_parse_iso(record[key]) for holder, key in (("canonical_terminal_projection", "written_at"),
-                                                               ("canonical_terminal_projection_ready", "task_done_ts"))
-                  if isinstance(record := row.get(holder), dict) and record.get(key)]
-        proven = [stamp for stamp in proven if stamp is not None]
-        facts[f"terminal:{task_id}:{status}:{attempt[:16]}"] = {
-            "kind": "task_terminal", "task_id": task_id, "proven": bool(proven),
-            "stamp": proven[0] if proven else _parse_iso(row.get("updated_at") or "")}
-    for quiz_id, block in quizzes.items():
-        state = str(block.get("state") or "") if isinstance(block, dict) else ""
-        if state and state != "open":
-            stamp = _parse_iso(block.get("closed_at") or block.get("answered_at") or block.get("reconciled_at") or "")
-            facts[f"card:{task_id}:{quiz_id}:{state}"] = {
-                "kind": "card_answer" if state == "answered" else "card_state", "task_id": task_id,
-                "quiz_id": str(quiz_id), "block": block, "stamp": stamp, "proven": stamp is not None}
-    return facts
-
-
-def _transitions_since(transitions: Dict[str, Dict[str, Dict[str, Any]]], accepted: Any, *,
-                       since: float, scan_at: float) -> Tuple[Dict[str, Dict[str, Any]], set, Dict[str, Any], str]:
-    """Compare complete transition inventories; timestamps serve display and the bootstrap only.
-
-    Every observed task keeps its keys, closed tasks too: absence from a complete accepted inventory then proves a new
-    result even when its first write copied an old stamp, and a key no task records any more (a pre-fold late-review
-    key) is never fresh again. The accepted wake boundary names this state (its transition chain), with no count
-    cutoff; unchanged tasks keep their accepted keys without their bodies. V1 recorded open tasks only: unknown keys in
-    that incomplete inventory replay once, the caller disclosing coverage.
-    """
-    valid = (isinstance(accepted, dict) and accepted.get("version") in {1, TRANSITIONS_VERSION}
-             and isinstance(accepted.get("inventory"), dict))
-    inventory = accepted["inventory"] if valid else {}
-    known = set(accepted.get("observed") or []) if valid else set()
-    known.update(key for keys in inventory.values() for key in keys)
-    fresh, current = {}, {}
-    for task_id, facts in transitions.items():
-        current[task_id] = sorted(facts)
-        for key, fact in facts.items():
-            if valid:
-                if key not in known:
-                    fresh[key] = fact
-            elif fact["stamp"] is not None and fact["stamp"] >= since:
-                fresh[key] = fact
-    state = {"version": TRANSITIONS_VERSION, "scan_at": _iso(scan_at), "inventory": current}
-    basis = ("accepted_inventory" if accepted.get("version") == TRANSITIONS_VERSION else
-             "partial_inventory_upgrade") if valid else "time_bootstrap"
-    return fresh, known, state, basis
 
 
 def _transition_line(fact: Dict[str, Any], results: Dict[str, Dict[str, Any]], rooms: Any,
@@ -912,32 +874,71 @@ class WakeObservation:
 
 # The question read as two indexed arms: ``tasks_has_owner_questions`` holds the 1s, the boot derivation's
 # ``tasks_underived_flags`` the NULLs (rows not derived yet: unknown is never absence). One OR over both walks every row.
-QUESTION_IDS = ("SELECT task_id FROM tasks WHERE has_owner_questions=1 "
-                "UNION ALL SELECT task_id FROM tasks WHERE has_owner_questions IS NULL")
+QUESTION_IDS = ("SELECT task_id, 1 FROM tasks WHERE has_owner_questions=1 "
+                "UNION ALL SELECT task_id, NULL FROM tasks WHERE has_owner_questions IS NULL")
 
 
 def _task_window(root, prior, chat_rows):
     """Capture typed signatures and only changed/question/chat-addressed bodies together, decoded off the lock.
 
     The accepted inventory already owns unchanged transition identities. Old boundaries without signatures scan once:
-    timestamps alone cannot prove a result carrying an old date unchanged. NULL question flags are unknown."""
+    timestamps alone cannot prove a result carrying an old date unchanged. NULL question flags are unknown.
+    Return the readable rows, all stored signatures and the unreadable tasks by their SQL keys."""
     from ouroboros import task_store
+    from ouroboros.owner_quiz import quiz_needs_retention
 
     complete = (isinstance(prior, dict) and prior.get("version") == TRANSITIONS_VERSION
                 and isinstance(prior.get("inventory"), dict) and isinstance(prior.get("signatures"), dict))
     previous = prior["signatures"] if complete else {}
+    prior = prior if isinstance(prior, dict) else {}
+    inventory = prior.get("inventory") if isinstance(prior.get("inventory"), dict) else {}
+    faults = defaultdict(set)
     with task_store.open_store(root, write=False) as txn:
-        signatures = {tid: list(stamp) for tid, stamp in txn.write_seqs().items()}
-        selected = {tid for tid, stamp in signatures.items()
-                    if not complete or tid not in prior["inventory"] or previous.get(tid) != stamp}
-        selected.update(str(row.get("task_id") or "") for _offset, row in chat_rows)
-        selected.update(row[0] for row in txn.conn.execute(QUESTION_IDS))
-        fetched = task_store._fetch(txn, "t.task_id IN (SELECT value FROM json_each(?))",
-                                   (json.dumps(sorted(selected)),))
-    rows = task_store._decode(fetched)
-    retained = {tid: {key: None for key in prior["inventory"][tid]}
-                for tid in signatures if complete and tid not in selected}
-    return rows, signatures, retained
+        signatures, selected = {}, set()
+        for tid, (seq, updated) in txn.write_seqs().items():
+            if type(seq) is not int or updated is not None and not isinstance(updated, str):
+                faults[tid].add("invalid write stamp")
+            signatures[tid] = [seq, updated]
+            if tid not in inventory or previous.get(tid) != signatures[tid]:
+                selected.add(tid)
+        # Only lost keys need proof of deletion. Either a body or quarantine still holds the identity.
+        missing = {tid for tid in inventory if tid not in signatures}
+        missing.update(tid for key in prior.get("observed") or ()
+                       if (tid := key.partition(":")[2].partition(":")[0]) not in signatures)
+        for _, row in chat_rows:
+            tid = str(row.get("task_id") or "")
+            if tid in signatures:
+                selected.add(tid)
+            elif tid and row.get("type") in ("quiz_answer", "quiz_closed") and not has_surrogate(tid):
+                missing.add(tid)  # the index may be torn on the card's very first sighting
+        for tid in missing:
+            if txn.conn.execute("SELECT 1 FROM task_bodies WHERE task_id=?", (tid,)).fetchone():
+                faults[tid].add("index_missing")
+        lost = missing - faults.keys()
+        occupied = task_store.occupied_in(txn) if lost else None
+        questions = dict(txn.conn.execute(QUESTION_IDS))
+        selected.update(questions)
+        documents = task_store.capture_selected_documents(txn, selected)
+    if lost:
+        held = task_store.decode_occupied(occupied)
+        for tid in lost:
+            if held is None or tid in held:
+                faults[tid].add("quarantine unreadable" if held is None else "quarantined")
+    results = {}
+    for tid, document, fault in documents:
+        if fault:
+            faults[tid].add(fault)
+        if document is not None:
+            if questions.get(tid):
+                cards = document.get("owner_quiz")
+                try:
+                    if not isinstance(cards, dict) or not any(
+                            quiz_needs_retention(block, (tid, qid)) for qid, block in cards.items()):
+                        faults[tid].add("question flag disagrees with cards")
+                except WORK_DOCUMENT_ERRORS:
+                    faults[tid].add("question delivery unreadable")
+            results[tid] = document
+    return results, signatures, faults
 
 
 def observe_wake(drive_root: Any, *, boundary: Any, since: float, now: float, reason: str = "",
@@ -969,34 +970,52 @@ def observe_wake(drive_root: Any, *, boundary: Any, since: float, now: float, re
         from ouroboros.store import StoreError
         if isinstance(exc, StoreError):
             gaps.add(str(exc))
+    first_chat = (not source_unreadable and "upper" not in accepted and window.get("lower") is not None
+                  and isinstance(prior, dict) and prior.get("version") == TRANSITIONS_VERSION
+                  and isinstance(prior.get("inventory"), dict))
     try:
-        rows, signatures, transitions = _task_window(root, prior, chat_rows)
+        results, signatures, issues = _task_window(root, reselect_decisions(prior) if first_chat else prior, chat_rows)
         scanned = True
     except Exception as exc:  # a disclosed gap beats a missing wake
-        rows, signatures, transitions, scanned = [], {}, {}, False
+        results, signatures, issues, scanned = {}, {}, {}, False
         gaps.add(f"task_results unreadable: {type(exc).__name__}")
-    results = {str(row.get("task_id") or ""): row for row in rows}
-    transitions.update({task_id: _transition_facts(row) for task_id, row in results.items()})
+    # A binding can decide placement, independently of any other damage to this task.
+    mismatched = {tid for tid, reasons in issues.items() if tid and "project_mismatch" in reasons}
+    faults = {tid: ", ".join(sorted(rest)) for tid, reasons in issues.items() if (rest := reasons - {"project_mismatch"})}
+    transitions = {tid: _transition_facts(row, faults) for tid, row in results.items()}
+    if first_chat and scanned:
+        prior = resume_decision_bootstrap(prior, since, transitions)
+    witnessed, invalid, withheld = check_publications(transitions, results, chat_rows, faults, gaps, root=root,
+                                                      prior=prior, lower=window.get("lower"), since=since)
+    shown, unasked = {}, {}
+    outstanding = outstanding_cards(results, now=now, faults=faults, withheld=withheld)
 
     if source_unreadable:
-        fresh, known, state, basis = {}, set(), None, "unreadable_transition_source"
+        fresh, known, basis = {}, set(), "unreadable_transition_source"
     elif scanned:
-        fresh, known, state, basis = _transitions_since(
-            transitions, prior, since=since, scan_at=now)
-        state["signatures"] = signatures
-    else:  # nothing was read: the accepted state stays, so the next wake finds the same transitions
-        fresh, known, state, basis = {}, set(), prior, "unreadable_task_results"
+        fresh, known, basis = transitions_since(transitions, prior, since=since, signatures=signatures, unasked=unasked)
+    else:  # the task snapshot alone failed; chat can still report a decision
+        fresh, known, basis = {}, set(), "unreadable_task_results"
     window["transitions_basis"] = basis
     try:
         accounts = place_owner_accounts(root)  # one read: whose place rows are my human's, now
     except PlaceError as exc:
         accounts = {}
         gaps.add(f"place owner confirmations unreadable: {exc.code}")
-    chat_events, announced = _chat_events(chat_rows, accounts, transitions, known, fresh, results)
+    chat_events, announced = _chat_events(chat_rows, accounts, transitions, known, fresh, results, invalid, first_chat)
+    for key in unasked.keys() & announced:
+        unasked.pop(key, None)  # A chat position proves inclusion without a fallback timestamp.
+    for tid in unasked.values():
+        faults[tid] = "terminal updated_at mismatch"
     registry = WakeProjects(root, gaps)
     fallen = registry.select_fallen()
+    # A torn or quarantined task stays unconfirmed even if a later project probe sees it gone.
+    known_tasks = ChainMap(signatures, faults) if scanned else None
     projects, rooms, labels, chat_only = _work_projects(
-        root, registry, results, fresh, chat_events, fallen, signatures if scanned else None)
+        root, registry, results, fresh, chat_events, fallen, known_tasks, mismatched)
+    for tid in mismatched:
+        if projects[tid].error:
+            faults.setdefault(tid, projects[tid].error)
     if basis == "partial_inventory_upgrade":
         gaps.add("previous_transition_inventory_incomplete")
     try:  # why each arrival woke nothing, from its own dedup record, one read for the window
@@ -1007,7 +1026,7 @@ def observe_wake(drive_root: Any, *, boundary: Any, since: float, now: float, re
         gaps.add(f"place attention unreadable: {type(exc).__name__}")
     events, views, host_rows = [], WakeMessageViews(chat_rows), {}
     safety_rows, standing_inputs = ([] if safety_mask is not None else None), {}
-    named, unasked = set(), {}  # tasks an interrupted project work line names; transitions a wake asks again
+    named = set()  # tasks an interrupted project work line names
     room_rule, deliveries = RoomRuleRead(root, registry), RegistryRead(root)
 
     def transition(key: str, fact: Dict[str, Any]) -> Tuple[str, str]:
@@ -1021,40 +1040,48 @@ def observe_wake(drive_root: Any, *, boundary: Any, since: float, now: float, re
             gaps.add(f"{exc.fact} of {fact['task_id']} unreadable ({exc}): the next wake decides its {subject} "
                      f"again; get_task_result(task_id='{fact['task_id']}')")
             kind, line = _transition_line(fact, results, rooms, now, project, root=None)
-        if kind == INTERRUPTED_PROJECT_TURN:
-            named.add(fact["task_id"])
         return kind, line
 
     def add(kind, offset, line, row, result, *, fact=None, project=None):
         nonlocal safety_rows
-        events.append((kind, offset, line))
-        if safety_rows is not None:
+        # Validate a document's full source before publishing either view, independently of mask availability.
+        document = fact is not None or (bool(result) and kind in ("task_terminal", "direct_turn_summary"))
+        if document or safety_rows is not None:
             try:
                 data = safety_event(kind, row, result, fact=fact, now=now, accounts=accounts,
                                     project=projects.get(fact["task_id"]) if fact else project)
+                if document and isinstance(data.get("room"), (dict, list)):
+                    raise ValueError("invalid room in wake source")
                 stamp = (fact or {}).get("stamp")
                 if stamp is None:
                     stamp = _parse_iso(row.get("ts"))
                 if data and stamp is not None:
                     data["at"] = round((stamp - now) * 1000)
-                safety_rows.append([kind, data])
-            except Exception:
+                if safety_rows is not None:
+                    safety_rows.append([kind, data])
+            except Exception as exc:
+                if document and isinstance(exc, WORK_DOCUMENT_ERRORS):
+                    raise
                 safety_rows = None  # a gap for Safety alone, not a change to the wake or its boundary
+        events.append((kind, offset, line))
 
-    def add_transition(key, fact, offset=None, row=None, evidence=""):
+    def add_transition(key, fact, offset=None, row=None, evidence="") -> bool:
         tid = fact["task_id"]
         try:
             kind, line = transition(key, fact)
+            if evidence and kind == "direct_turn":
+                kind = "direct_turn_summary"
+            add(kind, offset, line + evidence, row or {}, results[tid], fact=fact)
         except WORK_DOCUMENT_ERRORS as exc:
-            if fact["kind"] != "task_terminal":
-                raise
-            # The same damaged fields can be needed before the standing section on the first wake.
+            # No part of a failed rendering, including a protected answer, can stand in Safety's view.
             unasked[key] = tid
-            gaps.add(f"terminal of {tid} unreadable ({type(exc).__name__}); get_task_result(task_id='{tid}')")
-            return
-        if evidence and kind == "direct_turn":
-            kind = "direct_turn_summary"
-        add(kind, offset, line + evidence, row or {}, results.get(tid, {}), fact=fact)
+            subject = "terminal" if fact["kind"] == "task_terminal" else "card"
+            gaps.add(f"{subject} of {tid} unreadable ({type(exc).__name__}), the next wake will read it again "
+                     f"(get_task_result(task_id='{tid}'))")
+            return False
+        if kind == INTERRUPTED_PROJECT_TURN:
+            named.add(tid)
+        return True
 
     for offset, row, kind, key in chat_events:
         tid = str(row.get("task_id") or "")
@@ -1077,36 +1104,64 @@ def observe_wake(drive_root: Any, *, boundary: Any, since: float, now: float, re
                         evidence += f" ({recorded_json(announced_project.name)})"
             if (error or evidence or parts) and rooms._chat_id(hint)[0] is not None and hint.get("ts"):
                 evidence += f"; {format_address(row_address(hint))}"
-            if key is None and result.get("_is_direct_chat") and not _presence_failure(result):
-                listed = (parts or error or evidence or announcement_status(row, result)
-                          or result.get("wake_summary") or _continue_open(result, tid))
-                kind = "direct_turn_summary" if listed else "direct_turn"
-            if parts:
-                old, current = parts
-                # No fallback to the old row for the current title, parent or timestamp.
-                line = _event_line(kind, {"task_id": tid}, results, rooms, project, now, when=f"at this wake ({current})")
-                add(kind, offset, line + f"; {old}" + evidence, row, result, project=project)
-                continue
+            if key is None and result:
+                try:
+                    if result.get("_is_direct_chat") and not _presence_failure(result):
+                        listed = (parts or error or evidence or announcement_status(row, result)
+                                  or result.get("wake_summary") or _continue_open(result, tid))
+                        kind = "direct_turn_summary" if listed else "direct_turn"
+                    if parts:
+                        # The current title, parent and timestamp must not come from an older attempt.
+                        line = _event_line(kind, {"task_id": tid}, results, rooms, project, now,
+                                           when=f"at this wake ({parts[1]})")
+                        line += f"; {parts[0]}"
+                    else:
+                        line = _event_line(kind, row, results, rooms, project, now)
+                    add(kind, offset, line + evidence, row, result, project=project)
+                    continue
+                except WORK_DOCUMENT_ERRORS as exc:
+                    faults[tid] = type(exc).__name__
+                    if parts:
+                        line, current = _attempt_fallback(tid, result, parts[1], project)
+                        add(kind, offset, line + f"; {parts[0]}" + evidence, row, current, project=project)
+                        continue
+                    kind, result = "task_terminal", {}
         if key is not None:
-            add_transition(key, fresh[key], offset, row, evidence)
-            continue
+            if add_transition(key, fresh[key], offset, row, evidence):
+                continue
+            result = {}  # The chat's own announcement may still be readable at this position.
+        if kind == "task_terminal":
+            if key is not None and (published := fresh[key].get("announced_outcome")):
+                row = {**row, "outcome": published, "outcome_final": True}
+            elif row.get("outcome_final") is True:
+                row = {**row, "outcome": "unverified " + announcement_status(row, {}, standalone=True)}
         if kind == "host_notice":
             host_rows[offset] = row
         presentation = (views.presentation(row) if kind == "correspondent_message"
                         and row_author(row, owner_accounts=accounts)["kind"] != "ouroboros" else {})
-        line = _event_line(kind, row, results, rooms, project, now, accounts=accounts,
-                           attention=heard.get(offset), root=root, presentation=presentation)
+        try:
+            line = _event_line(kind, row, {}, rooms, project, now, accounts=accounts,
+                               attention=heard.get(offset), root=root, presentation=presentation)
+        except WORK_DOCUMENT_ERRORS as exc:
+            if kind not in ("card_answer", "card_state"):
+                raise
+            gaps.add(f"card announcement at chat offset {offset} unreadable ({type(exc).__name__})")
+            continue
         add(kind, offset, line + evidence, row, result, project=project)
+        if offset in witnessed:
+            keys = shown.setdefault(tid, set())
+            if witnessed[offset] is not None:
+                keys.add(witnessed[offset])
     for key, fact in sorted(((key, fact) for key, fact in fresh.items() if key not in announced),
                             key=lambda item: (item[1]["stamp"] is None, item[1]["stamp"] or 0.0, item[0])):
         add_transition(key, fact)
-    if unasked and isinstance(state, dict):
-        # Only those transitions stay new: out of the accepted inventory, and their tasks' signatures dropped so the
-        # unchanged-result reuse fetches them again; every other key of the task stays accepted.
-        for key, task_id in unasked.items():
-            state["inventory"][task_id] = [known_key for known_key in state["inventory"].get(task_id, ())
-                                           if known_key != key]
-            (state.get("signatures") or {}).pop(task_id, None)
+    for tid, reason_code in faults.items():
+        condition = "incomplete" if tid in results else "unreadable"
+        gaps.add(f"task result of {tid or '(empty id)'} {condition} ({reason_code}), the next wake will read it again")
+    state = None
+    if not source_unreadable:
+        state = next_transitions({} if basis == "time_bootstrap" else prior, signatures if scanned else None, transitions,
+                                 faults, unasked, _iso(now), shown)
     memory_boundary = accepted.get("memory")
     knowledge_boundary, knowledge_gaps = accepted.get("knowledge"), set()
     if not source_unreadable:
@@ -1132,7 +1187,7 @@ def observe_wake(drive_root: Any, *, boundary: Any, since: float, now: float, re
                 # A project's id can be cut from its name, so a part of a secret can stand in a knowledge line where no
                 # mask finds it. An empty row is counted by its kind.
                 safety_rows.append([kind, {} if kind == "knowledge_change" else {"text": line}])
-            for line in outstanding_cards(results, now=now, for_safety=True):
+            for line in outstanding_cards(results, now=now, for_safety=True, withheld=withheld):
                 safety_rows.append(["outstanding_card", {"text": line}])
             for section in standing:
                 lines = standing_inputs[section.kind] if section.kind == FALLEN_KIND else section.lines
@@ -1147,41 +1202,21 @@ def observe_wake(drive_root: Any, *, boundary: Any, since: float, now: float, re
                        **({"memory": memory_boundary} if memory_boundary is not None else {}),
                        **({"knowledge": knowledge_boundary} if knowledge_boundary is not None else {})}
     return WakeObservation(trigger=trigger, events=tuple(events),
-                           outstanding=outstanding_cards(results, now=now),
+                           outstanding=outstanding,
                            window=window, gaps=tuple(sorted(gaps)), captured_at=_iso(now),
                            boundary=None if source_unreadable else state_to_accept or None, chain=chain,
                            standing=standing, host_rows=host_rows, safety_rows=safety_rows,
                            knowledge_gaps=frozenset(knowledge_gaps))
 
 
-def _keeps_its_bound_observation(root: pathlib.Path, task: Dict[str, Any]) -> bool:
-    """True when this wake already bound its opening: a resumed attempt keeps that binding (#6951).
-
-    The clock admits a wake once; a pause, a restart or a retry replays the carrier's first step on the
-    saved seed, which never carried the bound observation -- it lived on the attempt's own copy and
-    reached the durable row from there. Collecting a second overview there would bind evidence the saved
-    conversation's opening does not match, so the check stops before it can ask the Safety model, and its
-    accepted boundary would advance the read position past whatever the pause hid. The row's binding --
-    the same opening, observation and read position -- is restored instead. A wake that never retained an
-    observation prepares anew; an unreadable row never blocks a first step."""
-    task_id = str(task.get("id") or "")
-    if not task_id:
-        return False
-    try:
-        from ouroboros.task_results import load_task_result
-
-        row = load_task_result(root, task_id)
-    except Exception:
-        return False
-    metadata = (row or {}).get("metadata")
-    bound = metadata.get(WAKE_OBSERVATION_KEY) if isinstance(metadata, dict) else None
-    if not isinstance(bound, dict) or not isinstance(bound.get("source"), dict):
-        return False  # no observation was retained: this wake has not bound its opening yet
-    carried = task.setdefault("metadata", {})
-    carried[WAKE_OBSERVATION_KEY] = bound
-    if WAKE_CONTINUITY_KEY in metadata:
-        carried[WAKE_CONTINUITY_KEY] = metadata[WAKE_CONTINUITY_KEY]
-    return True
+def _set_wake_text(task, text):
+    """Only a host draft derived from the previous text follows the rendering. Queue copies can be distinct."""
+    old, task["text"] = task.get("text"), text
+    for owner in (task, task.get("metadata") or {}):
+        draft = owner.get("task_contract")
+        if (isinstance(draft, dict) and draft.get("source") == "host_draft"
+                and draft.get("objective") == str(old or "").strip()):
+            draft["objective"] = str(task.get("objective") or task.get("description") or text).strip()
 
 
 def prepare_wake(task: Dict[str, Any], drive_root: Any) -> None:
@@ -1195,18 +1230,26 @@ def prepare_wake(task: Dict[str, Any], drive_root: Any) -> None:
     (``consciousness._settle_wake``), as do the notes it carries (``previous_wake_text``). A failure
     here leaves the admitted text as the only input.
     """
+    from ouroboros.owner_wait import governing_continuation
+
     facts = task.pop("_wake_prepare", None)
-    if not isinstance(facts, dict):
+    # Inline carriers get a shallow copy. A pre-body Pause must still find the untouched
+    # admission in RUNNING, including both possible copies of its draft.
+    task["metadata"] = dict(task.get("metadata") or {})
+    for owner in (task, task["metadata"]):
+        if isinstance(draft := owner.get("task_contract"), dict):
+            owner["task_contract"] = dict(draft)
+    # The server keeps its unconsumed seed. Only a start without saved work owes the observation.
+    if not isinstance(facts, dict) or governing_continuation(task):
         return
-    root = pathlib.Path(drive_root)
-    if _keeps_its_bound_observation(root, task):
-        return  # a resumed attempt keeps the wake's first observation; it never collects a second (#6951)
     from ouroboros.safety_wake import masks
     from ouroboros.consciousness_view import (cache_writes_text, cause_views, format_wake_places, place_views,
                                               root_views, wake_place_lines)
     from ouroboros.safety import _redact_secrets_in_text, configured_secret_values
 
-    now = float(facts.get("now") or 0.0)
+    root = pathlib.Path(drive_root)
+    # A pre-body hold keeps the window's lower bound. Its queued dispatch supplies a fresh wall sample.
+    now = float(task.get("_execution_dispatched_at") or facts.get("now") or 0.0)
     # Capture the predecessor before unrelated observation work can fail. This carry is kept even
     # when the wake runs on its admitted text alone; it does not certify a delivered observation.
     carried: Dict[str, Any] = {}
@@ -1229,6 +1272,8 @@ def prepare_wake(task: Dict[str, Any], drive_root: Any) -> None:
     place_lines = wake_place_lines(root, places)
     place_text = format_wake_places(place_lines)
     template = safe_read(pathlib.Path(facts["repo_dir"]) / PROMPT_REL) or _FALLBACK_TEMPLATE
+    if facts.get("now") and now != facts["now"]:
+        template += f"\nAllowance and counted roots as of admission at {_iso(facts['now'])}.\n"
     context = {"spend_by_cause": cause_views(window.get("spend_by_cause"), places), "template_text": template,
                "counted_roots": root_views(list(facts.get("counted_roots") or []), places),
                "cache_writes": cache_writes_text(root, now)}  # read once: ``render`` runs for each form of the wake
@@ -1242,12 +1287,228 @@ def prepare_wake(task: Dict[str, Any], drive_root: Any) -> None:
             previous_wake=previous, appointment_at=float(facts.get("appointment_at") or 0.0),
             places_rendered=place_text, **context)
 
-    opening = render(observation.full_text())
-    task["text"] = str(opening)
+    _set_wake_text(task, str(render(observation.full_text())))
     accepted = bind_wake_observation(root, task, observation, render, safety_mask=mask, previous=previous,
                                      place_views=places)
     if accepted is not None:
         task.setdefault("metadata", {}).setdefault(WAKE_OBSERVATION_KEY, {})["accepted_boundary"] = accepted
+
+
+def read_wake_return(read):
+    """Wait out positive contention under the worker's controls. Retry another read failure just once
+    before giving up a source the next RUNNING write would replace."""
+    from ouroboros._usage_wait import retry_presend
+    from ouroboros.evidence_packs import evidence_read_contended
+    from ouroboros.store import StoreBusy, StoreError
+
+    def probe():
+        try:
+            return read()
+        except (OSError, ValueError) as exc:
+            if evidence_read_contended(exc) or evidence_read_contended(exc.__cause__):
+                raise StoreBusy("Wake source busy", reason="contention") from exc
+            raise
+
+    try:
+        return retry_presend(probe, check=False)
+    except (OSError, ValueError, StoreError):
+        return retry_presend(probe, check=False)  # final failure belongs to the worker's recovery
+
+
+def unconfirmed_return(task, row, *, unstarted=None):
+    """A start failure can leave the preceding attempt's observation under this same id. An ending written before
+    this attempt's start (``unstarted``, its fields) read nothing: a return keeps the row's earlier read."""
+    from ouroboros.owner_wait import governing_continuation
+    from ouroboros.terminal_time import source_task_attempt
+
+    returning = governing_continuation(task)
+    if unstarted is not None:
+        if returning and isinstance(row.get("metadata"), dict):
+            return {"metadata": row["metadata"]}
+        return withdraw_wake_position(row) or withdraw_wake_position(unstarted)
+    if returning and "accepted_boundary" in (task["metadata"].get(WAKE_OBSERVATION_KEY) or {}):
+        return {}
+    if not returning and type(row.get("task_attempt")) is int and row["task_attempt"] == source_task_attempt(task):
+        return {}
+    return withdraw_wake_position(row, keep_notes=bool(returning) and WAKE_CONTINUITY_KEY in task["metadata"])
+
+
+def withdraw_wake_position(row, *, keep_notes=False):
+    """Keep the sources for diagnosis. Without verified notes the next wake uses the clock's last accepted ones."""
+    prior = row.get("metadata") or {}
+    wake = prior.get(WAKE_OBSERVATION_KEY)
+    if not isinstance(wake, dict) and WAKE_CONTINUITY_KEY not in prior:
+        return {}
+    kept = dict(prior)
+    if isinstance(wake, dict):
+        kept[WAKE_OBSERVATION_KEY] = {k: v for k, v in wake.items() if k != "accepted_boundary"}
+    if not keep_notes:
+        kept.pop(WAKE_CONTINUITY_KEY, None)
+    return {"metadata": kept}
+
+
+def _confirmed_observation(drive_root, task_id, wake):
+    """Read only this observation and its tip. A pruned tip costs the advance alone."""
+    from ouroboros.artifacts import read_actor_source_bytes
+
+    def read_header():
+        raw = read_actor_source_bytes(drive_root, task_id, wake["source"])
+        return json.loads(raw[:raw.index(b"\n")])
+
+    header = read_wake_return(read_header)
+    if (not isinstance(header, dict) or header.get("kind") != "wake_observation"
+            or header.get("captured_at") != wake.get("captured_at") or header.get("window") != wake.get("window")):
+        return None
+    if "accepted_boundary" in wake:
+        boundary = header.get("boundary")
+        if not isinstance(boundary, dict) or wake["accepted_boundary"] != {
+                **boundary, "captured_at": header["captured_at"], "task_id": task_id}:
+            return None
+        if "transition_chain" in boundary:
+            try:
+                read_wake_return(lambda: read_link(drive_root, boundary["transition_chain"]))
+            except (OSError, ValueError):
+                return {k: v for k, v in wake.items() if k != "accepted_boundary"}
+    return wake
+
+
+def restore_wake(task: dict, drive_root: Any, saved_start: dict) -> None:
+    """Rejoin the clock's observation before the agent replaces its RUNNING document.
+
+    The queue has the admission, the saved loop has the opening and the task document has the
+    capture. An earlier worker could have replaced that document with a second look under the
+    same id. Its boundary would skip events the saved loop never saw.
+    """
+    from ouroboros.owner_wait import _restores_unsent_pause
+    from ouroboros.safety_wake import STAMP
+    from ouroboros.task_results import load_task_result
+
+    metadata, task_id = task["metadata"], task.get("id")
+    if (not task_id or task.get("parent_task_id") or task.get("delegation_role")
+            or (task.get("root_task_id") or task_id) != task_id or task.get("_presence_turn")
+            or metadata.get("presence") or metadata.get("schedule_writer_kind") or metadata.get("schedule_id")):
+        return
+    task.pop("_wake_assignment_sha256", None)
+    openings = [row for row in saved_start.get("owner_directives") or ()
+                if isinstance(row, dict) and row.get("source") == "initial_text"]
+    if saved_start.get("task_id") != task_id or len(openings) != 1 or not isinstance(text := openings[0].get("content"), str):
+        raise ValueError("The saved wake has no matching opening")
+    opening = openings[0]
+    stamp = opening.get(STAMP)
+    if STAMP in opening and stamp != sha256_recorded(text):
+        raise ValueError("The saved wake's opening changed")
+    # The loop kept this input even if the observation is gone.
+    admitted = task.get("text")
+    _set_wake_text(task, text)
+    record = read_wake_return(lambda: load_task_result(drive_root, task_id, strict=True, body_only=True)) or {}
+    previous = record.get("metadata")
+    parked = record.get("park_task")
+    if not isinstance(parked, dict) or parked.get("id") != task_id or not parked.get("_is_direct_chat"):
+        parked = {}
+    # A direct pause can outlive a failed first RUNNING write. Never retry a mismatched capture.
+    if previous is None or (isinstance(previous, dict) and WAKE_OBSERVATION_KEY not in previous):
+        previous = parked.get("metadata")
+    wake = _matching_capture(drive_root, task_id, previous, opening, metadata)
+    form = opening.get("wake_form")
+    messages = saved_start.get("messages") or ()
+
+    def opening_inputs():
+        for row in messages:
+            if not isinstance(row, dict) or row.get("role") not in ("system", "user"):
+                break  # only the opening, possibly after a host notice
+            if row.get("role") == "user":
+                yield row.get("content")
+
+    unsent, exact_input = _restores_unsent_pause(saved_start), None
+    if form != "full":
+        # Even an abandoned send can leave the next request needing this pointer.
+        # Only proof of no send lets the loop change its delivery.
+        from ouroboros.context_input_selection import task_input_source, unconsumed_input
+        from ouroboros.artifacts import read_actor_source_bytes
+
+        ref = task_input_source(text) if form in (None, "nano_pointer") else None
+        if (ref is not None and text in opening_inputs()
+                and unconsumed_input(messages, None, saved_start.get("usage"), None) is not None):
+            exact_input = read_wake_return(lambda: read_actor_source_bytes(drive_root, task_id, ref))
+        if unsent and not wake and exact_input is None and (form or ref is not None or opening.get("wake_source_sha256")):
+            raise ValueError("The unsent wake's source could not be verified")
+    if not wake:
+        return
+    forms = wake.get("opening_forms")
+    metadata[WAKE_OBSERVATION_KEY] = wake
+    if isinstance(carried := previous.get(WAKE_CONTINUITY_KEY), dict):
+        metadata[WAKE_CONTINUITY_KEY] = carried
+    if form != "full" and isinstance(forms, dict):
+        # The first round can restore the whole input after a short start (_project_wake_input).
+        # A direct park can also carry it. Only the original binding identifies those bytes.
+        for value in (admitted, record.get("text"), parked.get("text"), *opening_inputs()):
+            if isinstance(value, str) and sha256_recorded(value) == forms.get("full"):
+                _set_wake_text(task, value)
+                break
+    elif (unsent and exact_input is not None and wake.get("safety_source_error")
+          and isinstance(value := parked.get("text"), str) and recorded_json(value).encode() == exact_input):
+        # A failed mask left no forms. The pointer independently binds the parked text.
+        _set_wake_text(task, value)
+    # attach_task_contract built one draft for the task and its metadata from the queue's seed.
+    # Restore only its aim. A short opening may have no whole rendering left in the checkpoint.
+    draft = task.get("task_contract")
+    if (form != "full" and task["text"] == text and not task.get("objective") and not task.get("description")
+            and isinstance(draft, dict) and draft.get("source") == "host_draft" and draft.get("objective") == text.strip()
+            and isinstance(saved := previous.get("task_contract"), dict) and saved.get("source") == "host_draft"
+            and isinstance(objective := saved.get("objective"), str) and objective and objective != text.strip()):
+        draft["objective"] = objective
+        task["_wake_assignment_sha256"] = sha256_recorded(objective)
+
+
+def _matching_capture(drive_root, task_id, previous, opening, metadata):
+    """A different capture is a gap. A read failure leaves the saved work to its recovery owner."""
+    from ouroboros.safety_wake import STAMP, VERSION
+
+    wake = previous.get(WAKE_OBSERVATION_KEY) if is_own_clock_wake(previous) else None
+    if not isinstance(wake, dict):
+        return
+    root = str(pathlib.Path(drive_root).resolve())
+
+    def own(ref):
+        return isinstance(ref, dict) and ref.get("task_id") == task_id and ref.get("canonical_root") == root
+
+    source, evidence = wake.get("source"), wake.get("safety_source")
+    digest = opening.get("wake_source_sha256")
+    matches = own(source) and source.get("sha256") and ("wake_source_sha256" not in opening or digest == source["sha256"])
+    if matches and not digest and STAMP not in opening:
+        # An old overview names its source. The same task can have several captures.
+        matches = (opening["content"] in (wake.get("projection_text"), wake.get("pointer_text"))
+                   and isinstance(source["sha256"], str) and source["sha256"] in opening["content"])
+    if "safety_version" not in wake and STAMP not in opening:
+        # An old process-local stamp cannot confirm a boundary.
+        if matches:
+            metadata[WAKE_OBSERVATION_KEY] = {k: v for k, v in wake.items() if k != "accepted_boundary"}
+        return
+    if wake.get("safety_version") != VERSION:
+        return
+    forms, form, stamp = wake.get("opening_forms"), opening.get("wake_form"), opening.get(STAMP)
+    if wake.get("safety_source_error") and not evidence and STAMP not in opening:
+        if not matches:
+            metadata[WAKE_OBSERVATION_KEY] = {"safety_version": VERSION, "safety_source_error": wake["safety_source_error"]}
+            return
+    elif (not matches or not own(evidence) or not evidence.get("sha256") or evidence["sha256"] != opening.get("wake_evidence_sha256")
+          or not stamp or not isinstance(forms, dict) or not isinstance(form, str)
+          or form != "nano_pointer" and forms.get(form) != stamp):
+        return
+    elif not digest and "accepted_boundary" in wake:
+        # Before the clock stamped its source, only the stamped mask record linked
+        # the opening to one observation among captures under the same task id.
+        from ouroboros.artifacts import read_actor_source_bytes
+
+        try:
+            proof = json.loads(read_wake_return(lambda: read_actor_source_bytes(drive_root, task_id, evidence)))
+        except (OSError, ValueError):
+            wake = {k: v for k, v in wake.items() if k != "accepted_boundary"}
+        else:
+            if (not isinstance(proof, dict) or proof.get("task_id") != task_id
+                    or proof.get("source_sha256") != source["sha256"] or proof.get("forms") != forms):
+                return
+    return _confirmed_observation(drive_root, task_id, wake)
 
 
 def bind_wake_observation(drive_root: Any, task: Dict[str, Any], observation: WakeObservation,

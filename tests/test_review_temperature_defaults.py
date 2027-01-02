@@ -142,7 +142,7 @@ def _applied(usage):
 def _strict(gateway, monkeypatch):
     create = gateway.create_model_operation
 
-    def checked(ref, *, idempotency_key):
+    def checked(ref, *, idempotency_key, timeout_sec):
         options = gateway.uploads[-1][0]["options"]
         for option in ("temperature", "maxOutputTokens"):
             if option in options:
@@ -152,7 +152,7 @@ def _strict(gateway, monkeypatch):
                 failed["message"] = None
                 gateway.results = [failed]
                 gateway.dispatch = ["not_started"]
-        return create(ref, idempotency_key=idempotency_key)
+        return create(ref, idempotency_key=idempotency_key, timeout_sec=timeout_sec)
 
     monkeypatch.setattr(gateway, "create_model_operation", checked)
 

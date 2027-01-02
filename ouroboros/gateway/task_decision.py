@@ -957,6 +957,7 @@ def question_response(drive_root: pathlib.Path, task_id: str, quiz_id: str) -> J
     stands, or the import set its file aside) but has no body to read. It writes nothing and no outcome is cached."""
     from ouroboros.chat_uploads import public_quiz_block
     from ouroboros.gateway.main_decisions import addressed_question_rooms
+    from ouroboros.owner_quiz import wait_for_display
     from ouroboros.secret_requests import consent_result_pending, quiz_history_view
     from ouroboros.store import StoreMigrating
 
@@ -973,7 +974,8 @@ def question_response(drive_root: pathlib.Path, task_id: str, quiz_id: str) -> J
             return UTF8JSONResponse({
                 "task_id": task_id, "owner_quiz": {quiz_id: public_quiz_block(quiz)},
                 "question_rooms": addressed_question_rooms(drive_root, task_id, {quiz_id: quiz}),
-                **({"owner_wait": {key: wait[key] for key in ("quiz_id", "state", "resume_reason") if key in wait}}
+                **({"owner_wait": {key: value for key, value in wait_for_display(wait, document.get("owner_quiz")).items()
+                                   if key in ("quiz_id", "state", "resume_reason")}}
                    if isinstance(wait, dict) else {})}, headers=headers)
         status, payload = _refused("quiz not found" if document or not quiz_id else "task not found", 404)
     except StoreMigrating:

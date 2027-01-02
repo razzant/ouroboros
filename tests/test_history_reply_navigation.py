@@ -762,19 +762,64 @@ def _question(page):
     return card
 
 
-def test_answer_quote_can_reopen_after_its_question_imports(tmp_path):
+def test_exact_owner_opening_imported_during_lookup_is_found_in_the_same_read(tmp_path, monkeypatch):
+    from ouroboros import dialogue_import, project_dialogue
+    from ouroboros.owner_relay import owner_row_source
+
+    opening = {"ts": _ts(1), "direction": "in", "chat_id": 1, "text": "Plant the orchard", "client_message_id": "start"}
+    ref, _ = owner_row_source(opening)
+    dialogue_test.seed(tmp_path, archives={"chat_20240409T110000.jsonl": [opening]})
+    dialogue_import.cutover(tmp_path)
+    lookup, hits = project_dialogue.owner_message_entries, []
+
+    def finish_import(*args, **kwargs):
+        entries = lookup(*args, **kwargs)
+        hits.append(any(entries.values()))
+        if hits == [False]:
+            dialogue_test.import_all(tmp_path)
+        return entries
+
+    monkeypatch.setattr(project_dialogue, "owner_message_entries", finish_import)
+    assert project_dialogue.resolve_owner_message_source(tmp_path, ref) == opening
+    assert hits == [False, True]
+    hits.clear()
+    assert project_dialogue.resolve_owner_message_source(tmp_path, ref) == opening
+    assert hits == [True]
+
+
+@pytest.mark.parametrize('during_lookup', [False, True])
+def test_answer_quote_can_reopen_after_its_question_imports(tmp_path, monkeypatch, during_lookup):
     from ouroboros import dialogue_import
 
+    if during_lookup:
+        # A missing registry would hold Main at first use before the question lookup.
+        dialogue_test.confirm_first_use(tmp_path)
     question = {"ts": "2024-04-09T10:05:00+00:00", "chat_id": 1, "direction": "out", "task_id": "asker",
                 "type": "quiz", "text": "Use blue and gold in the table legend?", "quiz": dict(QUESTION)}
     dialogue_test.seed(tmp_path, archives={"chat_20240409T110000.jsonl": [question]})
     dialogue_import.cutover(tmp_path)
     _, address = _save(tmp_path, ts="2024-04-09T10:14:00+00:00", task_id="asker", direction="system", type="quiz_answer",
                        source="owner_quiz_answer", quiz={**QUESTION, "state": "answered", "answered_index": 0})
+    if during_lookup:
+        from ouroboros import chat_references
+
+        lookup, hits = chat_references.published_question, []
+
+        def finish_import(*args, **kwargs):
+            entry = lookup(*args, **kwargs)
+            hits.append(entry is not None)
+            if len(hits) == 1:
+                dialogue_test.import_all(tmp_path)
+            return entry
+
+        monkeypatch.setattr(chat_references, 'published_question', finish_import)
+    else:
+        status, page = _read(tmp_path, around=address)
+        assert status == 503 and page["reason_code"] == "migrating", page
+        dialogue_test.import_all(tmp_path)
     status, page = _read(tmp_path, around=address)
-    assert status == 503 and page["reason_code"] == "migrating", page
-    dialogue_test.import_all(tmp_path)
-    status, page = _read(tmp_path, around=address)
+    if during_lookup:
+        assert hits[:2] == [False, True], (hits, page)
     assert status == 200 and page["anchor"]["state"] == "found", page
     assert _question(page)["quiz"]["answer_row_address"] == address
 

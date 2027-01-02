@@ -1791,15 +1791,20 @@ def test_a_deep_self_review_runs_no_mail_loop_so_the_source_room_answers(world, 
     ("cold_sleep", "delivered", "reading", [True]),   # its sleep wakes for the words
     ("owner_pause", "fallback", "paused", [None]),    # the room answers; the work keeps them as context
     ("other_drive", "fallback", "not_reading", []),   # never another mailbox than the one verified
+    pytest.param("failed_wake", "fallback", "paused", [None], id="failed-wake"),
 ])
 def test_a_reading_work_parked_while_the_reply_waits_for_its_mail_lock_is_judged_as_it_is_now(
         world, monkeypatch, parked_as, outcome, reason, mail):
     from ouroboros import owner_relay
+    from ouroboros.budget_pause import exact_pause_marker
     from ouroboros.conversation_lease import close_author_intake
 
     task = _running(world, _root("work"), handoff="g1")
     assert open_author_intake(world.root, "work", "work:work", attempt=1)
+    failed = {**SLEEP["_budget_pause"], "state": "paused", "pause_id": "p", "task_attempt": 1,
+              "grant": {"grant_id": "g", "revoked_at": 2, "return_refusal": "saved_work_unverified"}}
     controls = {"cold_sleep": SLEEP, "owner_pause": {"_budget_pause": {"reason": "owner"}},
+                "failed_wake": {"_budget_pause": exact_pause_marker(failed, default_root="work")},
                 "other_drive": {**SLEEP, "drive_root": str(world.root / "elsewhere")}}[parked_as]
     real, moved = owner_relay.write_relay, []
 
@@ -1840,14 +1845,15 @@ def test_settlement_retires_the_loops_closed_intake_also_of_a_work_that_never_ha
 # --- A park is durable before its loop leaves: until the row is parked, the park itself decides -----------------------
 
 
-def _saved_park(world, tid, reason, *, attempt=1, state="paused"):
-    """The loop's own durable write before it raises ``BudgetPauseRequested`` (``budget_pause.set_budget_pause``)."""
+def _saved_park(world, tid, reason, *, attempt=1, state="paused", grant=None):
+    """The attempt's durable pause, independent of its position in the queue."""
     from ouroboros.budget_pause import RAIL_MODEL_SLEEP, RAIL_OWNER_PAUSE, set_budget_pause
 
     rail = {"sleep": RAIL_MODEL_SLEEP, "owner": RAIL_OWNER_PAUSE}.get(reason, "global_exhausted")
     return set_budget_pause(world.root, tid, {
         "pause_id": f"p-{reason}-{attempt}", "state": state, "task_attempt": attempt, "reason": reason, "rail": rail,
         "scope": "root", "root_task_id": tid, "paused_at": 1.0, "source_ref": f"src-{tid}", "physical_calls": 1,
+        **({"grant": grant} if grant else {}),
         **({"sleep": {"sleep_id": "s", "until": "2099-01-01T00:00:00Z"}} if reason == "sleep" else {})})
 
 
@@ -1874,9 +1880,217 @@ def test_a_park_saved_before_its_loop_leaves_decides_the_reply_until_the_row_is_
         0 if reason == "sleep" else 2), "a held park keeps the words as context"
 
 
+@pytest.mark.parametrize("failed_read", [True, False], ids=["failed-read", "lost-worker"])
+def test_a_revoked_sleep_grant_decides_the_reply_while_the_row_is_still_running(world, monkeypatch, failed_read):
+    from ouroboros.budget_pause import budget_pause_row, exact_pause_marker
+    from ouroboros.consciousness_wake import wake_task_metadata
+    from ouroboros.work_stop import stop_presentation
+    from supervisor import queue, state
+    from supervisor.budget_resume import revoke_exact_budget_resume
+    from supervisor.exact_resume_publication import record_failed_wake_return
+
+    monkeypatch.setattr(queue, "DRIVE_ROOT", world.root)
+    monkeypatch.setattr(state, "load_state", lambda: {"bg_consciousness_enabled": True})
+    task = _running(world, _root("work", metadata=wake_task_metadata("act", "heartbeat")), handoff="g2")
+    grant = {"grant_id": "g", "generation": 2}
+    pause = _saved_park(world, "work", "sleep", state="resume_granted", grant=grant)
+    marker = exact_pause_marker(pause)
+    handoff = task["_budget_pause_resume"] = {
+        **marker["checkpoint"], "grant_id": grant["grant_id"], "grant_generation": grant["generation"], "pause": marker}
+    if failed_read:
+        record_failed_wake_return(types.SimpleNamespace(
+            budget_drive_root=world.root, task_id="work", task_attempt=1, budget_pause_resume=handoff))
+    # The first read can fail before intake opens. Only the source room can answer then.
+    row = _reply_row(world, "work", text="Before revocation")
+    with monkeypatch.context() as patch:
+        _door(world, patch, row)
+    assert world.turns == ([(1, row["text"])] if failed_read else [])
+    [before] = _mail(world, "work")
+    assert before["owner_rows"] == [row]
+    assert (before.get("work_reply"), before.get("host_carried", {}).get("handled_by_source_room")) == (
+        (None, True) if failed_read else (True, None))
+    current = budget_pause_row(world.root, "work")
+    assert current["state"] == "resume_granted" and not current["grant"].get("revoked_at")
+    assert "refusal" not in exact_pause_marker(current) and not stop_presentation({"budget_pause": current})["resumable"]
+    # Worker health revokes on its copy before install_exact_budget_pause moves the RUNNING row.
+    assert revoke_exact_budget_resume(dict(task), "worker_death_before_consumption")
+    delivery = _route(world, "work")
+    [_, entry] = _mail(world, "work")
+    assert entry["owner_rows"] == [QUOTE["owner_row"]]
+    if failed_read:
+        assert (delivery.outcome, delivery.reason) == ("fallback", "paused")
+        assert entry["host_carried"]["handled_by_source_room"] and not entry.get("work_reply")
+    else:
+        assert (delivery.outcome, delivery.reason) == ("delivered", "reading")
+        assert entry["work_reply"] is True
+
+
+@pytest.mark.parametrize("failed_read", [False, True], ids=["lost-worker", "failed-read"])
+@pytest.mark.parametrize("before_revocation", [True, False], ids=["before-revocation", "after-revocation"])
+def test_deferred_sleep_repark_keeps_reply_and_wake_policy_through_shutdown(
+        world, monkeypatch, failed_read, before_revocation):
+    from ouroboros import budget_pause as bp
+    from ouroboros.consciousness_wake import wake_task_metadata
+    from ouroboros.pause_notices import WAKE_RETURN_REFUSED
+    from ouroboros.queue_observation import load_queue_document
+    from ouroboros.task_results import load_task_result
+    from ouroboros.utils import iter_jsonl_objects
+    from ouroboros.work_stop import continuation_refusal, stop_presentation
+    from ouroboros.working_checkpoint import checkpoint_path
+    from supervisor import park_confirmation, worker_health
+    from supervisor.exact_resume_publication import record_failed_wake_return
+    from supervisor.queue_publication import persist_queue_snapshot
+    from supervisor.sleep_wake import wake_ready_sleepers
+    from supervisor.task_reaper import TerminalFileRecoveryPending
+    from tests._budget_pause_exact_helpers import _install_queue, cold_park
+    from tests._worker_recovery_helpers import InertProcess, _pool_events
+
+    q, state, workers = _install_queue(world.root, monkeypatch)
+    _pool_events(workers, monkeypatch)
+    world.ctx = q
+    # Unlike the routing-only fixture this recovery uses the real publication barrier.
+    monkeypatch.setattr(q, "persist_queue_snapshot", persist_queue_snapshot)
+    monkeypatch.setattr(state, "budget_remaining", lambda *a, **kw: 5.0)
+    monkeypatch.setattr(state, "load_state", lambda: {"bg_consciousness_enabled": True})
+    tid = "sleeper"
+    _running(world, _root(tid, type="task", _attempt=1, metadata=wake_task_metadata("act", "heartbeat")))
+    cold_park(world.root, monkeypatch, workers, q, tid, wake_after_sec=3600)
+    assert _route(world, tid, row="a").outcome == "delivered"
+    [first] = wake_ready_sleepers(q, only=tid)
+    assert first["ok"], first
+    meta = workers.RUNNING[tid] = {"task": workers.PENDING.pop(), "worker_id": 0, "attempt": 1}
+    handoff = meta["task"]["_budget_pause_resume"]
+    if failed_read:
+        record_failed_wake_return(types.SimpleNamespace(
+            budget_drive_root=world.root, task_id=tid, task_attempt=1, budget_pause_resume=handoff))
+    worker = workers.WORKERS[0] = types.SimpleNamespace(busy_task_id=tid, proc=InertProcess())
+    worker.proc.terminate()
+    job = dict(worker=worker, worker_id=0, task_id=tid, task=dict(meta["task"]), meta=meta,
+               attempt=1, drive_root=str(world.root), exitcode=1)
+    read, gaps = bp.budget_pause_row, []
+
+    def unavailable(root, key):
+        if before_revocation:
+            if len(gaps) == 2:  # the reaper and shutdown both missed it, then revocation can read again
+                return read(root, key)
+        elif job["task"].get("_budget_pause_resume"):  # let the reaper revoke, then miss the park through shutdown
+            return read(root, key)
+        gaps.append(key)
+        raise OSError("pause temporarily unreadable")
+
+    with monkeypatch.context() as gap:
+        gap.setattr(bp, "budget_pause_row", unavailable)
+        with pytest.raises(TerminalFileRecoveryPending):
+            worker_health._complete_exact_budget_pause_after_death(job, world.root, job["task"], tid, 1)
+    workers.WORKERS.clear()  # no process to signal during shutdown
+    assert q.RUNNING[tid] is meta and not q.PENDING and gaps == [tid]
+    assert not checkpoint_path(world.root, tid, 1).exists()
+    grant = read(world.root, tid)["grant"]
+    assert bool(grant.get("revoked_at")) is not before_revocation
+    assert bool(grant.get("return_refusal")) is failed_read
+    delivery = _route(world, tid, row="b")
+    assert (delivery.outcome, delivery.reason) == (("fallback", "paused") if failed_read else ("delivered", "reading"))
+    assert [entry.get("work_reply") for entry in _mail(world, tid)] == [True, None if failed_read else True]
+    if not failed_read and not before_revocation:
+        point = meta["task"]["_budget_pause"]["checkpoint"]
+        with monkeypatch.context() as mismatch:
+            mismatch.setitem(point, "source_ref", {"path": "another"})
+            assert _route(world, tid, row="c").reason == "paused"
+        with monkeypatch.context() as fence:
+            fence.setitem(q.BUDGET_ROOT_FENCES, tid, {"status": "paused", "fence_id": "later"})
+            assert _route(world, tid, row="d").reason == "paused"
+
+    def card_unavailable(*args, **kwargs):
+        raise OSError("the park's card cannot be saved until boot")
+
+    with monkeypatch.context() as gap:
+        gap.setattr(bp, "budget_pause_row", unavailable)
+        if failed_read and not before_revocation:
+            gap.setattr(park_confirmation, "write_task_result", card_unavailable)
+        assert workers.kill_workers(force=True, stop_source="server_shutdown", retain_saved_work=True,
+                                    terminal_status="cancelled", archive_service_logs=False, reconcile_delegate_custody=False)
+    assert gaps == [tid, tid] and not q.RUNNING and [task["id"] for task in q.PENDING] == [tid]
+    if failed_read and not before_revocation:
+        [saved] = load_queue_document(world.root, fresh=True)["pending"]
+        assert saved["task"]["_park_confirmation"] and saved["task"]["_park_confirmation_grant"] == handoff["grant_id"]
+    q.PENDING.clear()
+    q.init(world.root)
+    assert q.restore_pending_from_snapshot() == 1
+    [back] = q.PENDING
+    stored = load_task_result(world.root, tid, strict=True)
+    pause = stored["budget_pause"]
+    assert stored["status"] == "scheduled" and pause["state"] == "paused" and pause["grant"]["revoked_at"]
+    assert pause["grant"]["grant_id"] == handoff["grant_id"] and not back.get("_budget_pause_resume")
+    assert back["_budget_pause"]["checkpoint"]["source_ref"] == pause["source_ref"] == handoff["source_ref"]
+    [wake] = wake_ready_sleepers(q, only=tid)
+    if failed_read:
+        assert not wake["ok"] and stop_presentation(back)["resumable"]
+        refusal = {"reason": "restore_refused:saved_work_unverified", "task_attempt": 1,
+                   "pause_id": handoff["pause_id"], "grant_id": handoff["grant_id"]}
+        [event] = [e for e in iter_jsonl_objects(world.root / "logs" / "events.jsonl")
+                   if e.get("type") == "budget_scope_paused" and e.get("park_grant_id") == handoff["grant_id"]]
+        assert stored["reason_code"] == "restore_refused" and stored["result"] == WAKE_RETURN_REFUSED
+        assert continuation_refusal(back) == stored["resource_limit"]["refusal"] == event["refusal"] == refusal
+        assert stored["resource_limit"]["auto_resume"] is event["auto_resume"] is False
+        assert stored["resource_limit"]["resume_policy"] == bp.RESUME_POLICY
+        assert q.resume_budget_paused_task(tid)["ok"]
+    else:
+        assert wake["ok"] and not continuation_refusal(back)
+    assert back["_budget_pause_resume"]["grant_id"] != handoff["grant_id"]
+
+
+def test_a_failed_money_return_leaves_the_reply_to_the_room_after_the_fence_lifts(world, monkeypatch):
+    from ouroboros.budget_pause import budget_pause_row, exact_pause_marker
+    from ouroboros.consciousness_wake import wake_task_metadata
+    from ouroboros.work_stop import stop_presentation
+    from supervisor import queue, state
+    from supervisor.budget_resume import revoke_exact_budget_resume
+    from supervisor.exact_resume_publication import apply_handoff, record_failed_wake_return
+
+    monkeypatch.setattr(queue, "DRIVE_ROOT", world.root)
+    monkeypatch.setattr(state, "load_state", lambda: {"bg_consciousness_enabled": True})
+    task = _park(world, _root("work", metadata=wake_task_metadata("act", "heartbeat")))
+    grant = {"grant_id": "g", "generation": 2, "granted_at": "2026-11-23T10:00:00Z"}
+    pause = _saved_park(world, "work", "budget", state="resume_granted", grant=grant)
+    marker = task["_budget_pause"] = {**exact_pause_marker(pause), "fence_id": "f"}
+    world.ctx.BUDGET_ROOT_FENCES = {"work": {"status": "paused", "fence_id": "f"}}
+    handoff = {**marker["checkpoint"], "grant_id": "g", "grant_generation": 2, "pause": marker}
+    with queue._queue_lock:
+        apply_handoff(world.ctx, task, handoff, grant, marker, {}, actor=True, observed_fence={})
+    assert not world.ctx.BUDGET_ROOT_FENCES and "_budget_pause" not in task
+    world.ctx.RUNNING["work"] = {"task": world.ctx.PENDING.pop(), "attempt": 1}
+    assert _route(world, "work", row="a").outcome == "delivered"
+    record_failed_wake_return(types.SimpleNamespace(
+        budget_drive_root=world.root, task_id="work", task_attempt=1, budget_pause_resume=handoff))
+    delivery = _route(world, "work", row="b")
+    assert (delivery.outcome, delivery.reason) == ("fallback", "paused")
+    first, second = _mail(world, "work")
+    assert first["work_reply"] and second["host_carried"]["handled_by_source_room"] and not second.get("work_reply")
+    assert budget_pause_row(world.root, "work")["state"] == "resume_granted"
+    assert revoke_exact_budget_resume(dict(task), "worker_death_before_consumption")
+    restored = budget_pause_row(world.root, "work")
+    assert restored["grant"]["revoked_at"] and "refusal" not in exact_pause_marker(restored)
+    assert stop_presentation({"budget_pause": restored})["reason"]["code"] == "spending_limit"
+
+
+@pytest.mark.parametrize("change", ["none", "later_attempt", "replacement_grant", "other_source", "consumed"])
+def test_a_failed_technical_return_holds_only_its_own_preparing_reader(world, change):
+    task = _running(world, _root("work"), attempt=2 if change == "later_attempt" else 1, handoff="g2")
+    grant = {"grant_id": "g", "return_refusal": "saved_work_unverified"}
+    if change == "consumed":
+        grant["consumed_at"] = 2
+    pause = _saved_park(world, "work", "authority", state="resume_granted", grant=grant)
+    task["_budget_pause_resume"] = {"pause_id": pause["pause_id"],
+                                    "source_ref": "other" if change == "other_source" else pause["source_ref"],
+                                    "grant_id": "new" if change == "replacement_grant" else "g"}
+    delivery = _route(world, "work")
+    assert (delivery.outcome, delivery.reason) == (
+        ("fallback", "paused") if change == "none" else ("delivered", "reading"))
+
+
 @pytest.mark.parametrize("pause", ["older_attempt", "granted", "consumed", "abandoned"])
 def test_a_pause_that_is_no_park_of_this_handoff_leaves_the_reply_to_the_work(world, pause):
-    """Only this attempt's saved, ungranted park (``pausing``/``paused``) decides; an older attempt's pause, a granted
+    """Only this attempt's saved, ungranted money park (``pausing``/``paused``) decides; an older attempt's pause, a granted
     or consumed one (the handoff that runs it now) and an abandoned one leave the preparing work its Reply."""
     attempt = 2 if pause == "older_attempt" else 1
     _running(world, _root("work"), attempt=attempt, handoff="g2")

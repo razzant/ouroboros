@@ -56,7 +56,7 @@ from ouroboros.gateways.claudexor_observation import (
     tag_unsent_create,
 )
 from ouroboros.gateways.claudexor_threads import ClaudexorThreadGateway
-from ouroboros.gateways.claudexor_uploads import ClaudexorUploadGateway
+from ouroboros.gateways.claudexor_uploads import ClaudexorUploadGateway, upload_timeout
 from ouroboros.observability import timed_phase
 
 log = logging.getLogger(__name__)
@@ -444,7 +444,7 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
 
     @property
     def store_identity(self) -> str:
-        return self._store_identity if metadata.endpoint_generation(self._endpoint) is not None else ""
+        return metadata.current_store_identity(self)
 
     # -- transport -------------------------------------------------------------
 
@@ -653,7 +653,7 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
         return _model_object(self._request("GET", path, **({"timeout_sec": timeout_sec} if timeout_sec is not None else {})))
 
     def upload_model_request(self, request: Dict[str, Any] | bytes, *, idempotency_key: str,
-                             sha256: str = "", size_bytes: int | None = None) -> Dict[str, Any]:
+                             sha256: str = "", size_bytes: int | None = None, remaining=None) -> Dict[str, Any]:
         """Upload exact request JSON without spending a generation or logging content.
 
         Stage keys derive from the caller's invocation identity, never the prompt.
@@ -679,6 +679,7 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
             raise ClaudexorUnavailable("invalid_model_payload", "Model request must be a JSON object")
         digest = "sha256:" + sha256
         stage_key = hashlib.sha256(key.encode("utf-8")).hexdigest()
+
         created = _model_object(self._upload_request(
             "open", "POST", "/v2/uploads",
             json_body={"purpose": "model", "kind": "file", "mime": "application/json",
@@ -686,14 +687,14 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
                        # equal length alone would let an open upload change payload.
                        "name": f"model-request-{digest.removeprefix('sha256:')}.json",
                        "sizeBytes": size_bytes},
-            headers={"Idempotency-Key": f"model-upload-{stage_key}"},
+            headers={"Idempotency-Key": f"model-upload-{stage_key}"}, **upload_timeout(remaining),
         ))
         upload_id = created.get("uploadId")
         if not isinstance(upload_id, str) or not upload_id:
             raise ClaudexorUnavailable("malformed_response", "Model upload returned no upload id")
         path = f"/v2/uploads/{quote(upload_id, safe='')}"
         try:
-            status = _model_object(self._upload_request("state", "GET", path))
+            status = _model_object(self._upload_request("state", "GET", path, **upload_timeout(remaining)))
         except ClaudexorUnavailable as exc:
             if exc.status_code != 404 or exc.code != "upload_not_found":
                 raise
@@ -702,12 +703,12 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
             if status.get("uploadId") != upload_id:
                 raise ClaudexorUnavailable("malformed_response", "Model upload status identity mismatch")
             if status.get("state") == "open":
-                self.put_upload_bytes(upload_id, data)
+                self.put_upload_bytes(upload_id, data, **upload_timeout(remaining))
             elif status.get("state") != "uploaded":
                 raise ClaudexorUnavailable("model_upload_unavailable", "Model upload is not ready for finalization")
         resource = _model_object(self._upload_request(
             "finalize", "POST", f"{path}/finalize", json_body={"expectedSha256": digest},
-            headers={"Idempotency-Key": f"model-finalize-{stage_key}"},
+            headers={"Idempotency-Key": f"model-finalize-{stage_key}"}, **upload_timeout(remaining),
         ))
         if resource.get("purpose") != "model":
             raise ClaudexorUnavailable("resource_purpose_mismatch", "Model upload returned an Agent attachment")
@@ -719,14 +720,14 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
     def create_model_operation(self, request_ref: Dict[str, Any], *,
                                idempotency_key: str, capture_failure_evidence: bool = False,
                                capture_effort_evidence: bool = False, include_model_limits: bool = False,
-                               credit_approval: Optional[dict] = None) -> Dict[str, Any]:
+                               credit_approval: Optional[dict] = None, timeout_sec: Optional[float] = None) -> Dict[str, Any]:
         """Create or rejoin exactly one caller-identified generation; never mint a retry key. The result's shape
         (``include_model_limits``: its ``modelLimits``) is chosen here; its own read takes no parameter."""
         return self._post_model_operation("/v2/model-operations", request_ref, idempotency_key,
-                                          capture_failure_evidence, capture_effort_evidence, include_model_limits, credit_approval)
+                                          capture_failure_evidence, capture_effort_evidence, include_model_limits, credit_approval, timeout_sec)
 
     def lookup_model_operation(self, request_ref: Dict[str, Any], *, idempotency_key: str,
-                               credit_approval: dict, capture_failure_evidence: bool = False,
+                               credit_approval: Optional[dict] = None, capture_failure_evidence: bool = False,
                                capture_effort_evidence: bool = False, include_model_limits: bool = False,
                                timeout_sec: Optional[float] = None) -> Dict[str, Any]:
         """Read an exact previously accepted create on an engine declaring this noncreating POST; every choice of that
@@ -778,21 +779,21 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
         body = _model_object(body)
         return data if raw_bytes else body
 
-    def acknowledge_model_result(self, operation_id: str, sha256: str) -> Dict[str, Any]:
+    def acknowledge_model_result(self, operation_id: str, sha256: str, *, timeout_sec: Optional[float] = None) -> Dict[str, Any]:
         """Acknowledge only the exact result the caller has retained; no implicit ACK."""
         return _model_operation(self._request(
             "POST", f"/v2/model-operations/{quote(str(operation_id), safe='')}/ack",
-            json_body={"sha256": sha256},
+            json_body={"sha256": sha256}, timeout_sec=timeout_sec,
         ), operation_id)
 
-    def cancel_model_operation(self, operation_id: str, *, reason_code: str = "") -> Dict[str, Any]:
+    def cancel_model_operation(self, operation_id: str, *, reason_code: str = "", timeout_sec: Optional[float] = None) -> Dict[str, Any]:
         """Request cancellation; the returned engine lifecycle, not this POST, proves settlement."""
         control = {"action": "cancel"}
         if reason_code:
             control["reasonCode"] = reason_code
         return _model_operation(self._request(
             "POST", f"/v2/model-operations/{quote(str(operation_id), safe='')}/control",
-            json_body=control,
+            json_body=control, timeout_sec=timeout_sec,
         ), operation_id)
 
     def harnesses(self, *, include_attachment_input_limits: bool = False) -> List[Dict[str, Any]]:

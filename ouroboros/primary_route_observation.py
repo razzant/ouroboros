@@ -267,6 +267,73 @@ def fallback_adoption_text(tool_ctx, model: str, use_local: bool, role: str, wai
             else f"⚡ Fallback: {adopted}, with no usable answer{fallback_reason_text(usage, model, named=False, fresh=fresh)}")
 
 
+def untold_reason(usage: dict, model: str, use_local: bool, fresh: bool) -> str:
+    """The specific reason in ``model``'s own failure, in the words of the walk's next row. That row is never shown when its
+    route is refused before the send (``fallback_attempt_announcer``), so a later one tells it. ``trying …`` past a request
+    that was not sent tells it first, because Details cuts a long line; ``trying …`` past a gate and the walk's last row
+    add it after their own words (``That came …``). "" for a failure known only by its class."""
+    from ouroboros.claudexor_model_source import unanswered_words
+    from ouroboros.loop_transport import fallback_reason_text, own_failure
+
+    return fallback_reason_text(usage, model, use_local, fresh=fresh) if unanswered_words(own_failure(usage, model, fresh)) else ""
+
+
+class FallbackNotices:
+    """Only the last skip actually reported can carry the opening reason if the walk never tries a route."""
+
+    def __init__(self, emit, usage, model, use_local):
+        self.emit_progress, self.usage = emit, usage
+        self.opening = untold_reason(usage, model, use_local, True)
+        self.last_hold = ""
+
+    def held(self, route: str, why: str) -> None:
+        row = f"⚡ Fallback: the request to {route} was not sent: {why}."
+        if not self.opening:
+            self.emit_progress(row)
+            return
+        if self.last_hold:
+            self.emit_progress(self.last_hold)
+        self.last_hold = row  # report_skip can suppress later rows
+
+    def starting_trial(self) -> None:
+        """The first trial takes the opening reason even if its pre-send check later refuses it."""
+        if self.last_hold:
+            self.emit_progress(self.last_hold)
+            self.last_hold = ""
+        self.opening = ""
+
+    def predecessor(self, model, use_local, *, entry, fresh, skip, untold) -> tuple[str, str]:
+        """The next attempt's explanation and the part to carry if it never gets announced."""
+        from ouroboros.loop_transport import fallback_reason_text
+
+        if skip:
+            lead = f"{untold} The" if untold else " after the"
+            return f"{lead} request to {skip['route']} {skip.get('ended') or 'was not sent.'}", untold
+        specific = self.opening if entry else untold_reason(self.usage, model, use_local, fresh)
+        words = specific or fallback_reason_text(self.usage, model, use_local, entry=entry, fresh=fresh)
+        return words + (f" That came{untold}" if untold else ""), untold or specific
+
+    def finish(self, model, use_local, *, tried, fresh, skip, untold) -> None:
+        """The last trial's outcome or, without a trial, only an existing skip or refusal notice."""
+        from ouroboros.loop_transport import fallback_last_attempt_words
+
+        if not tried:
+            if self.last_hold:
+                self.emit_progress(self.last_hold + " That came" + self.opening)
+            elif unasked := unasked_refusal_row(self.usage, model, use_local):
+                self.emit_progress(unasked)
+            return
+        route = local_lane_label(model, use_local)
+        if skip:
+            why = " because it did not fit that context window" if skip.get("size") else ""
+            ended = skip.get("ended") or f"was not sent{why}."
+            text = f"⚡ Fallback: the request to {route} {ended}"
+        else:
+            ended = fallback_last_attempt_words(self.usage, model, fresh=fresh)
+            text = f"⚡ Fallback: the last attempt, on {route}{ended}"
+        self.emit_progress(text + (f" That came{untold}" if untold else ""))
+
+
 def recorded_stream_403(failure: dict) -> bool:
     """Privacy of a recorded frame does not depend on the terminal verdict or its attempt end."""
     from ouroboros.llm_stream import STREAM_403_WORDS
@@ -733,6 +800,7 @@ def round_display_failure(usage: dict, round_idx) -> dict:
     If every recorded attempt stayed local, keep the acting route's pre-send fact instead."""
     from ouroboros.loop_llm_call import HOST_DISPATCH_WITHHELD
     from ouroboros.loop_transport import _unsent_call, deciding_failure
+    from ouroboros.unsent_fallback_wait import ANSWERED_CARD_KEY, waited_failure
 
     this_round = f"{usage.get('execution_id')}:round:{round_idx}"
     if usage.get("_last_llm_error_kind") == HOST_DISPATCH_WITHHELD:
@@ -742,12 +810,19 @@ def round_display_failure(usage: dict, round_idx) -> dict:
         if (veto.get("failure_code") == HOST_DISPATCH_WITHHELD
                 and (round_idx is None or veto.get("round_id") == this_round)):
             return round_unknown_attempt(usage, veto.get("round") if round_idx is None else round_idx) or veto
+    if waited := waited_failure(usage, round_idx):  # a wait for unsent fallbacks ends on the model's own error
+        return waited
     deciding = deciding_failure(usage)
     if round_idx is None or not usage.get("llm_call_refs"):
         return deciding if round_idx is None or deciding.get("round_id") == this_round else {}
     rows = [row for row in _round_rows(usage, round_idx) if row.get("round_id") == this_round]
-    if sent := next((row for row in reversed(rows) if row.get("failure_code") and not _unsent_call(row)), None):
-        return sent
+    mark = usage.get(ANSWERED_CARD_KEY)
+    for row in reversed(rows):
+        if mark and row.get("llm_call_id") == mark:
+            # No refusal since the card. Show the latest unsent attempt, including any earlier paid variant.
+            return rows[-1] if row is not rows[-1] and rows[-1].get("failure_code") else {}
+        if row.get("failure_code") and not _unsent_call(row):
+            return row
     if not rows or not all(row.get("failure_code") and _unsent_call(row) for row in rows):
         return {}
     for bound in (usage.get("_acting_route_failure") or {}, deciding):

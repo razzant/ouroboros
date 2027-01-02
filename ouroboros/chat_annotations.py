@@ -642,7 +642,8 @@ def _settle_picker_claim(root, row, proof, retained_read):
     the card's newest act, or is followed only by the derived act's receipt (``proof["dispatch_token"]``) with the
     same verdict. So a late outcome never overrides a later choice, an identical later claim of the same request and
     option included, and a receipt written before this claim is not its outcome. A promotion's admission is its
-    verdict. A steer's receipt (``proof["target"]``) is the verdict and gives the closing its status; while the claim
+    verdict; once that record says it never started (``proof["settled"]``), its own ``unconfirmed`` line is answered too.
+    A steer's receipt (``proof["target"]``) is the verdict and gives the closing its status; while the claim
     is still newest, a steer reopens only when its writer proves nothing was handed off (``proof["unsent"]``)."""
     room, newest, prior = latest_picker_annotation(root, row["client_message_id"], row["routing_token"])
 
@@ -661,7 +662,8 @@ def _settle_picker_claim(root, row, proof, retained_read):
         return False
     status = newest.get("status")
     if not steer:
-        return (status in {"rejected", "needs_manual_target"}) == refusal
+        return (status in {"rejected", "needs_manual_target"}) == refusal or (
+            status == "unconfirmed" and bool(proof.get("settled")))
     if newest.get("action") != "steer_task" or newest.get("target") != proof["target"]:
         return False
     if refusal:
@@ -715,6 +717,7 @@ def append_chat_annotation(
     retained_read: Optional[dict] = None,
     picker_claim: Optional[dict] = None,
     claim_id: str = "",
+    refused_requests: Any = None,
 ) -> bool:
     """Append one compact UI annotation.
 
@@ -745,6 +748,9 @@ def append_chat_annotation(
     A ``picker_claim`` writes a picker's outcome only in order after its exact claim (``_settle_picker_claim``);
     a steer's read supplies the status on the closing row and is also returned through ``retained_read``.
     ``claim_id`` is a picker claim row's one-time id, compared by its outcomes.
+    ``refused_requests``: every New task press this card answered with a refusal (request, option, reason). None is
+    dropped while the card keeps its token, since a copy of any may still arrive; private to the gateway, so no window
+    or history reply carries them.
     """
     message_id = str(client_message_id or "").strip()
     if not message_id:
@@ -780,6 +786,8 @@ def append_chat_annotation(
         row["cause"] = str(cause)[:200]
     if isinstance(options, list):
         row["options"] = [dict(item) for item in options[:100] if isinstance(item, dict)]
+    if isinstance(refused_requests, list) and refused_requests:
+        row["refused_requests"] = [dict(item) for item in refused_requests if isinstance(item, dict)]
     if isinstance(attachment_manifest, list):
         row["attachment_manifest"] = [
             dict(item) for item in attachment_manifest if isinstance(item, dict)

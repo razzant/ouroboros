@@ -496,50 +496,43 @@ def test_the_socket_names_the_refusal_so_the_page_can_tell_it_apart(rooms, monke
 ASSIGNED = {"model_choice": CHOSEN, "processing_choice": "economy"}
 
 
-class _Roots:
-    """One live reader in every room asked: the work an ordinary message would reach."""
-    gap = ""
-
-    def rows(self, chat_id=None):
-        return [{"task_id": "running-a", "room_reader": True, "status": "running", "chat_id": chat_id}]
-
-
 @pytest.fixture
 def busy(rooms, monkeypatch):
     """A busy room and a busy Main: the reader's delivery is recorded, never performed."""
     root, room = rooms
     delivered = []
-    ctx = _ctx(root, running={"running-a": {"task": {"id": "running-a"}, "attempt": 1}})
+    ctx = _ctx(root, running={
+        "running-a": {"task": {"id": "running-a", "chat_id": room["chat_id"], "project_id": room["id"]}},
+        "main-a": {"lane": "conversation", "task": {"id": "main-a", "chat_id": 1, "_is_direct_chat": True,
+                                                   "metadata": {"origin_suppressed": True}}},
+    })
     monkeypatch.setattr(server_owner_routing, "_deliver_to_reader",
                         lambda _ctx, candidate, *a, **kw: delivered.append(candidate["task_id"]) or candidate["task_id"])
-    monkeypatch.setattr(server_owner_routing, "_ordinary_room_reader", lambda *_a: True)
-    monkeypatch.setattr(server_owner_routing, "_owner_turn_key", lambda *_a: "owner:1")
-    monkeypatch.setattr(server_owner_routing, "_owner_turn_closed", lambda *_a: False)
     return ctx, room, delivered
 
 
 def test_words_sent_as_new_work_reach_no_work_already_running_and_a_clarification_still_does(busy):
     ctx, room, delivered = busy
     project = lambda metadata, **kw: server_owner_routing._route_project_chat_to_running_task(  # noqa: E731
-        ctx, room["chat_id"], "Compare the two drafts", "msg-1", task_metadata=metadata, roots=_Roots(), **kw)
+        ctx, room["chat_id"], "Compare the two drafts", "msg-1", task_metadata=metadata, **kw)
     main = lambda metadata, **kw: server_owner_routing._route_main_followup(  # noqa: E731
-        ctx, 1, "Compare the two drafts", "msg-1", task_metadata=metadata, roots=_Roots(), **kw)
+        ctx, 1, "Compare the two drafts", "msg-1", task_metadata=metadata, **kw)
     # A clarification without a pick keeps its path: the one work reading the room takes it.
-    assert project({}) == main({}) == "running-a" and delivered == ["running-a", "running-a"]
+    assert (project({}), main({})) == ("running-a", "main-a") and delivered == ["running-a", "main-a"]
     delivered.clear()
     # Accepted as new work: neither reader is asked, so the words start their own turn.
     assert project({"new_work": ASSIGNED}) == main({"new_work": ASSIGNED}) == "" and delivered == []
     # Anything but that acceptance's whole answer is no such word.
     for broken in ("beta", {"model_choice": {"kind": "model"}}, None):
         delivered.clear()
-        assert project({"new_work": broken}) == main({"new_work": broken}) == "running-a"
+        assert (project({"new_work": broken}), main({"new_work": broken})) == ("running-a", "main-a")
     # A late answer's own thread and an agent's note keep their readers whatever the metadata carries.
     delivered.clear()
-    rows = _Roots()
-    rows.rows = lambda chat_id=None: [{"task_id": "running-a", "room_reader": True, "late_input_of": "author", "chat_id": chat_id}]
-    assert server_owner_routing._route_project_chat_to_running_task(
-        ctx, room["chat_id"], "An answer", "msg-2", task_metadata={"new_work": ASSIGNED}, thread_of="author", roots=rows) == "running-a"
-    assert main({"new_work": ASSIGNED}, note={"author": {"kind": "agent", "label": "fiction"}}) == "running-a"
+    ctx.RUNNING["running-a"]["task"]["metadata"] = {"late_answer": {"task_id": "author", "quiz_id": "q1"}}
+    target = server_owner_routing._route_project_chat_to_running_task(
+        ctx, room["chat_id"], "An answer", "msg-2", task_metadata={"new_work": ASSIGNED}, thread_of="author")
+    assert target == "running-a"
+    assert main({"new_work": ASSIGNED}, note={"author": {"kind": "agent", "label": "fiction"}}) == "main-a"
 
 
 def test_the_turn_starts_on_what_was_assigned_and_is_told_it_is_new_work(rooms, monkeypatch):

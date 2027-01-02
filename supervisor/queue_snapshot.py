@@ -21,7 +21,7 @@ import time
 from typing import Any, Callable, Optional
 
 from ouroboros.utils import utc_now_iso
-from supervisor.restart_returns import pending_boot_stop, restore_prepared_stop, spend_queue_return, unread_work_words
+from supervisor.restart_returns import restore_prepared_stop, spend_queue_return, split_return_attempt, unread_work_words
 from supervisor.work_stop_migration import normalize_for_restore
 from supervisor.restart_retention import exact_pause_row as _exact_pause_row
 from supervisor.task_admission import (
@@ -30,7 +30,7 @@ from supervisor.task_admission import (
     restore_terminalization_retry_rows,
     restored_handoff_unproven,
 )
-from supervisor.ended_work_helpers import PRIOR_OWNER_UNCONFIRMED, cancelled_after_look, pending_working_return
+from supervisor.ended_work_helpers import PRIOR_OWNER_UNCONFIRMED, cancelled_after_look
 from supervisor.queue_transitions import clear_budget_root_fence_for_settled_tree, sweep_orphaned_budget_fences
 from supervisor.task_lifecycle import restore_queue_fences, snapshot_acceptance_roots
 
@@ -196,11 +196,8 @@ def __getattr__(name: str):
     raise AttributeError(name)
 
 
-# ABI 7.0 (Q8=B): the durable queue snapshot names its schema on every write.
-# Stamp-on-write ONLY — the restore path does not require the stamp (no
-# compat branching), so an N−1 snapshot restores unchanged. Schema 2: rows may
-# reference the document's own ``$shared`` table (``queue_publication``), which
-# the reader expands before anything here runs.
+# ABI 7.0 (Q8=B): stamp on write, not required on restore. The reader expands
+# schema 2's document-local ``$shared`` references before restore.
 QUEUE_SNAPSHOT_SCHEMA_VERSION = 2
 
 
@@ -257,13 +254,12 @@ _PENDING_FIELDS = (
     '_skip_post_task_synthesis',
     'image_source_ref', 'image_mime', 'image_caption',
     'attachment_manifest', 'attachment_images', 'attachments',
+    APP_STOP_RESUME_NOTICE, '_promotion_receipt',
     '_attempt', 'review_reason', 'review_source_task_id', 'reviewer', '_budget_pause', '_park_confirmation',
     'budget_resumed_at', '_terminalization_retry', '_cancel_intent_authority_hold', '_owner_wait_resume',
     '_budget_pause_resume', '_budget_pause_hold', '_resume_selection', '_continuation_prepared', '_admission_owner_token',
-    APP_STOP_RESUME_NOTICE,
     '_is_direct_chat', '_presence_turn', 'source', 'detached_at', 'detached_by', '_placement_folder',
     '_conversation_prepare',  # a turn saved across Restart still owes its first step in the worker that runs it
-    '_wake_prepare',  # a paused wake's admission facts ride its saved row, so Restart replays its one first step (#6951)
 )
 
 def _saved_pending_task(row: dict) -> dict:
@@ -397,15 +393,15 @@ def _retain_snapshot_pending(snapshot_pending: list, running_rows: list, *, stal
     """
     from ouroboros.budget_pause import (RESTORE_REFUSAL_RECORD_UNREADABLE, RESTORE_REFUSAL_SOURCE_MISSING,
                                         budget_pause_restore_refusal)
-    from ouroboros.owner_wait import restore_owner_wait_allowed
     from ouroboros.project_admission import host_unscoped
     from ouroboros.task_results import load_task_result
     from supervisor.budget_resume import resume_hold_requires_fence, revoke_exact_budget_resume
     from supervisor.direct_roots import caught_restore_rows
+    from supervisor.queue_timeouts import retry_deadline
     from supervisor.events_budget import (HOLD_OWNER_RESTART, HOLD_PANIC, HOLD_RESTORE_REFUSED_PREFIX,
                                           budget_hold_fact, hold_budget_row, hold_restored_budget_pause)
-    from supervisor.restart_returns import (ends_with_its_place, hold_stopped_queue, require_return_read_answer,
-                                            return_read_gap, return_reader)
+    from supervisor.restart_returns import (ends_with_its_place, hold_stopped_queue, pending_boot_stop,
+                                            require_return_read_answer, return_read_gap, return_reader, returned_wait_allowed)
     from supervisor.restart_retention import (hold_after_stop, never_started, park_saved_pause, pause_ids,
                                               recover_saved_running, resettle_pause, returned_before_body, retained_pending,
                                               saved_step_refusal, HOLD_SAVED_SLEEP_RECOVERY, unseen_pause)
@@ -481,9 +477,10 @@ def _retain_snapshot_pending(snapshot_pending: list, running_rows: list, *, stal
         manual_sleep = isinstance(wait, dict) and owner_restart and wait.get("reason") == "sleep"
         if wait and not manual_sleep:
             try:
-                wait_allowed = not panicked and restore_owner_wait_allowed(_queue().DRIVE_ROOT, task,
-                                                                          boot_look=receipt.get("look"))
+                wait_allowed = not panicked and returned_wait_allowed(_queue().DRIVE_ROOT, task, receipt)
             except (OSError, ValueError, TypeError, RuntimeError) as exc:
+                if strict and return_read_gap(exc):
+                    raise  # no answer yet is no refusal: the next tick asks again
                 retained.append(hold_restored_budget_pause(task, _queue().DRIVE_ROOT,
                     reason=HOLD_RESTORE_REFUSED_PREFIX + "owner_wait_source_unavailable", detail=str(exc),
                     wait_look=receipt.get("look")))
@@ -497,16 +494,18 @@ def _retain_snapshot_pending(snapshot_pending: list, running_rows: list, *, stal
             before = pause_ids(task)
             paused = park_saved_pause(task, int(task.get("_attempt") or 1),
                 pathlib.Path(task.get("budget_drive_root") or _queue().DRIVE_ROOT),
-                pause_source="restart_owner_wait_handoff", sleep_hold_reason=sleep_hold_reason)
+                pause_source="restart_owner_wait_handoff", sleep_hold_reason=sleep_hold_reason, strict=strict)
             if paused is not None:
                 task = paused
+                # Keep a returned sleep's read gap on the exact pause that replaced it.
+                point = (paused.get("_budget_pause") or {}).get("checkpoint") or {}
+                if (not wait.get("restart_transaction_id") and isinstance(wait.get("refusal"), dict)
+                        and point.get("pause_id") == "sleep-" + str(wait.get("wait_id"))):
+                    paused["_budget_pause"]["refusal"] = wait["refusal"]
                 if unseen_pause(task, before):
                     unseen.add(str(task.get("id") or ""))
-        retry = task.get("_terminalization_retry")
-        if (isinstance(retry, dict) and retry.get("trigger") == "deadline"
-                and isinstance(retry.get("unsubmitted_launch"), dict)):
-            # Already non-dispatchable: its reaper validates the caller's exact
-            # non-put claim. A generic unknown-dispatch hold would strand it.
+        if not panicked and retry_deadline(task):
+            # Restart cannot reissue this row. Only the reaper checks its launch proof and current controls.
             retained.append(task)
             continue
         # Import opaque owner/cap carriers even for an exact saved Pause. Its
@@ -788,7 +787,7 @@ def _guard_split_return(task: dict) -> None:
     # Even a later Stop or Resume can reach this row before boot verifies the old
     # pool. Compare spellings here, physical identity off Q in _hold_split_returns.
     task.pop("_prior_terminal_unchecked", None)  # a previous queue cannot confirm this boot's check
-    if pending_working_return(task) and str(task["drive_root"]) != str(_queue().DRIVE_ROOT):
+    if split_return_attempt(task) is not None and str(task["drive_root"]) != str(_queue().DRIVE_ROOT):
         task["_prior_terminal_unchecked"] = PRIOR_OWNER_UNCONFIRMED
 
 
@@ -1115,24 +1114,20 @@ def retry_pausing_envelopes(q):
 
 
 def archive_recovery_owed(q) -> bool:
-    """The archive recovery duty's due condition, from memory alone (no lock, no read): a settling pause, a
-    returned successor whose exact rolling checkpoint the archive could not answer yet, or a refusal the duty decided
-    whose stored result could not answer then (``REFUSAL_UNSAID``)."""
+    """Memory alone: a settling pause, deferred checkpoint or split drive read, or an unwritten refusal."""
     from ouroboros.work_stop import archive_source_state
+    from supervisor.restart_returns import split_check_owed
     from supervisor.restart_retention import REFUSAL_UNSAID
 
-    return any(archive_source_state(task) == "waiting" or task.get(REFUSAL_UNSAID)
+    return any(archive_source_state(task) == "waiting" or task.get(REFUSAL_UNSAID) or split_check_owed(task)
                for task in list(q.PENDING) if isinstance(task, dict))
 
 
 def settle_archive_recovery(q, *, stop_requested) -> None:
-    """One pass of the host's ``archive_recovery`` duty (``server_maintenance.HOST_DUTIES``), off the loop: the
-    rolling working checkpoints PENDING rows still owe. A boot reads an archive that answers at its own load, outside
-    Q; one it deferred, only this duty reads, and no publication or assignment reads either. A refusal an earlier pass
-    decided whose stored result was busy is written again first, only if the same decision still stands; no archive is
-    opened for that write (``_project_refusal``). Then settling pauses (``settle_pause_sources``), then returned
-    successors' exact digests (``freeze_pending_checkpoints``).
-    The generation's ``stop_requested`` ends the pass; the duty's module-level latch keeps one pass at a time."""
+    """Only this single-flight duty retries boot's deferred archive reads off Q, outside publication and assignment.
+    First write any still-current refusal without reopening the archive. Then settle pauses, freeze successors'
+    digests and check returned waits for an ending on their worker's drive. A generation stop ends the pass."""
+    from supervisor.restart_returns import settle_update_waits
     from supervisor.restart_retention import (REFUSAL_UNSAID, _project_refusal, freeze_pending_checkpoints,
                                               settle_pause_sources)
 
@@ -1145,6 +1140,8 @@ def settle_archive_recovery(q, *, stop_requested) -> None:
     settle_pause_sources(q, stop_requested=stop_requested)
     if not stop_requested():
         freeze_pending_checkpoints(q, stop_requested=stop_requested)
+    if not stop_requested():
+        settle_update_waits(q, stop_requested=stop_requested)
 
 
 def _publish_restored() -> Optional[bool]:
@@ -1239,10 +1236,15 @@ def _restore_pending(key: str, max_age_sec: int, terminalized: Optional[list], *
     from ouroboros.installation_stop import door_input, hold_input
     from ouroboros.queue_observation import queue_stamp
     from supervisor.queue_publication import restore_park_activity
+    from supervisor.queue_return import before_restore, settle_return_holds, unselected
 
     try:
         root, kept = _queue().DRIVE_ROOT, []
+        first_look = True
         while not stop_requested():  # a decided snapshot is applied once, never replaced by a retry of application
+            if first_look:
+                before_restore(root)
+                first_look = False
             snap, code, detail, normalized = _look(key, kept, stop_requested)
             if code == "stopped" or stop_requested():
                 snap = None
@@ -1285,19 +1287,17 @@ def _restore_pending(key: str, max_age_sec: int, terminalized: Optional[list], *
         from ouroboros.delegate_recovery import owner_restart_held
 
         transaction = receipt["returns"]  # spent after the handover lands, also when a Panic door returned none of it
-        _queue().PRIOR_DIRECT_ROOTS[RESTORE_RETURN_BASIS] = transaction if door != "panic" else {}
+        if snap.get("queue_return"):
+            receipt["returns"] = unselected(transaction, snap)
+        _queue().PRIOR_DIRECT_ROOTS[RESTORE_RETURN_BASIS] = receipt["returns"] if door != "panic" else {}
         _RESTORE_FAILED.pop(key, None)
 
         activity_restored = restore_park_activity(snap.get("park_activity"))
-        # A snapshot found absent, or damaged and kept aside, names no queue row; a direct root queue init's
-        # handover names as caught still restores, over an empty, stale queue (the gate below).
         unread = bool(snap.get("_snapshot_invalid") or snap.get("_snapshot_missing"))
         ts = str(queue_stamp(snap, boot=True).get("ts") or "")
         ts_unix = _queue().parse_iso_to_ts(ts)
-        # Timestamp validity and freshness gate ORDINARY rows only (#1196): a readable snapshot whose stamp is
-        # missing or malformed is stale, so an exact pause or an acknowledged owner-wait handoff is still
-        # retained under its own authority, never vanishing for Resume to answer task_not_pending.
-        if ts_unix is None and not unread:
+        # An exact pause or acknowledged wait survives even an absent or invalid stamp (#1196).
+        if ts_unix is None and not unread and not snap.get("queue_return"):
             _queue().append_jsonl(
                 _queue().DRIVE_ROOT / "logs" / "supervisor.jsonl",
                 {"ts": utc_now_iso(), "type": "queue_restore_snapshot_timestamp_invalid",
@@ -1308,12 +1308,7 @@ def _restore_pending(key: str, max_age_sec: int, terminalized: Optional[list], *
         raw_budget_fences = snap.get("budget_root_fences", [])
         snapshot_pending = [_saved_pending_task(row) for row in snap.get("pending", [])]
         running_rows = snap.get("running", [])  # the strict snapshot reader has checked both lanes
-        # The pre-restart RUNNING rows are read HERE, before the stale gate: this
-        # is the last moment the list exists, and a stale snapshot is exactly the
-        # case where nothing else will ever settle them. Direct-chat roots never reach the queue: only
-        # the handover `queue.init` took over names them; both lists describe work the stop caught, and
-        # one fence call gives them the one cancel-intent path custody settles — except a direct root
-        # whose exact budget pause was complete on disk, parked under its own id like a paused RUNNING row (#1196).
+        # Settle even stale RUNNING and queue.init's direct roots together; park exact pauses by id (#1196).
         direct_roots = dict(_queue().PRIOR_DIRECT_ROOTS)
         held = seen[0] if seen else None  # the input this restore holds work by; a damaged one goes on under none
         try:
@@ -1325,7 +1320,7 @@ def _restore_pending(key: str, max_age_sec: int, terminalized: Optional[list], *
             envelopes = []
         running_rows = running_rows + envelopes
         direct_caught = _absent_direct_ids(direct_roots.get("task_ids") or [], snapshot_pending, running_rows)
-        if unread and not direct_caught and not envelopes:
+        if unread and not direct_caught and not envelopes:  # caught direct roots survive a missing snapshot
             # Decided: a confirmed absence, or a damaged file whose bytes are kept (it is this process's to replace).
             _RESTORED.add(key)
             _hand_over(direct_roots, code == "set_aside")
@@ -1335,6 +1330,8 @@ def _restore_pending(key: str, max_age_sec: int, terminalized: Optional[list], *
         snapshot_pending, unseen_pauses, consumed_rows, prior_roots = _retain_snapshot_pending(  # #1183 handoffs
             snapshot_pending, running_rows, stale=stale, certified=ts_unix is not None, direct_caught=direct_caught,
             handoffs=(handoffs := {}), door=door, undecided=(undecided := set()), receipt=receipt, waiting=waiting)
+        if snap.get("queue_return") or door:
+            settle_return_holds(root, snap, snapshot_pending, door)
         from ouroboros.project_lease import spell_folders
         spell_folders(snapshot_pending)  # off Q, before queueing: each row's folders as its volume spells them (#5153)
         fenced_running = _fence_snapshot_running_rows(
@@ -1360,8 +1357,10 @@ def _restore_pending(key: str, max_age_sec: int, terminalized: Optional[list], *
             retry["fences"] = fences
         restored, changed = _restore_retained(snapshot_pending, pending_by_id, fenced_running, fences,
             unseen_pauses, prior_roots, restored, direct_roots.get("incomplete", False),
-            selected_running=handoffs.keys() & set(transaction.get("return_ids") or ()),
+            selected_running=handoffs.keys() & set(receipt["returns"].get("return_ids") or ()),
             wait_looks=receipt.get("verified_wait_looks"))
+        from supervisor.worker_promotion import keep_dropped_starts
+        keep_dropped_starts(_queue(), prior_roots)
         if not any(fences[1:]) and (snapshot_pending or restored or not stale):
             if retry:  # its late pass sweeps these very latches, once their trees are dead in the live queue
                 retry["orphans"] = dict(_queue().BUDGET_ROOT_FENCES)
@@ -1399,7 +1398,8 @@ def _restore_retained(snapshot_pending, pending_by_id, fenced_running, fences, u
     from ouroboros.cancel_retry_lineage import discharged_retry_latch
     from ouroboros.delegate_restart_records import receiver_revoked
     from supervisor.ended_work_helpers import restore_custody_owns
-    from supervisor.restart_returns import hold_revoked_return, read_selected_return_result, return_read_gap, returned_ids
+    from supervisor.restart_returns import (await_updates, hold_revoked_return, read_selected_return_result,
+                                            return_read_gap, returned_ids)
     from ouroboros.work_stop import continuation_refusal
     from supervisor.events_budget import HOLD_RESTORE_REFUSED_PREFIX, HOLD_ROOT_ACCEPTANCE_FENCED, hold_restored_budget_pause
     from supervisor.program_turn import recover_note_binding
@@ -1409,6 +1409,7 @@ def _restore_retained(snapshot_pending, pending_by_id, fenced_running, fences, u
         load_task_result, task_result_ended, write_task_result,
     )
 
+    await_updates(snapshot_pending)
     fenced_roots, malformed_fences, malformed_budget = fences
     if not malformed_budget:
         _raise_parked_root_fences(snapshot_pending, unseen, prior)

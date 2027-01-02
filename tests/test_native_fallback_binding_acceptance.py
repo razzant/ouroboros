@@ -22,8 +22,8 @@ from ouroboros.tools.control_runtime import _switch_model
 from tests._usage_store_testing import attempt_rows_in_start_order
 from tests._cases import case_folders, chosen_rows
 from tests._native_model_testing import (  # noqa: F401 -- the shared scripted engine, its refusals and the fixtures
-    MODEL, ROUTE, ROUTE_B, ROUTE_C, _bounded_creates, _capacity_main, _loop_tools, _reply,
-    fixed_redial_clock as fixed_redial_clock,
+    ANSWERED, CLAUDE, MODEL, ROUTE, ROUTE_B, ROUTE_C, _bounded_creates, _capacity_main, _ends, _loop_tools, _lost, _reply,
+    claude as claude, fixed_redial_clock as fixed_redial_clock,
     _BAD_REQUEST, _run_denial_loop, _refusal_rows, live_wait as live_wait, main_call as main_call, result, setup as setup,
     _BAD, _DENIAL, _DENIED, _FILTERED, _FILTER, _LOST, _QUOTA, _UNDELIVERED, _WORDS, A, B, C, SIBLING, SIBLING_C, THIRD, THIRD_B, _run_sibling_loop, _says, _scripted_round, _sibling_main, _sent, substituted,
 )
@@ -247,13 +247,15 @@ def test_accepted_get_404_recovers_same_native_operation_for_both_turns(live_wai
         return original_get(operation_id, **kwargs)
 
     monkeypatch.setattr(gateway, "get_model_operation", read)
-    monkeypatch.setattr(llm_claudexor, "read_owned_gateway", lambda: gateway)
+    monkeypatch.setattr(llm_claudexor, "read_owned_gateway", lambda *, timeout_sec=None: gateway)
     now = [0.0]
     monkeypatch.setattr(llm_claudexor, "time", SimpleNamespace(
         monotonic=lambda: now[0], sleep=lambda seconds: now.__setitem__(0, now[0] + seconds)))
+    from tests._native_model_testing import round_attempts
     _bounded_creates(monkeypatch, gateway, 1)
-    message, usage = client.chat([{"role": "user", "content": "recover this response"}], MODEL,
-                                 model_role="main", timeout=1)
+    with round_attempts(root):
+        message, usage = client.chat([{"role": "user", "content": "recover this response"}], MODEL,
+                                     model_role="main", timeout=1)
     assert message == result()["message"]
     assert observed_reads == ["op-0"] * 3
     assert len(gateway.uploads) == len(gateway.creates) == len(gateway.accepted_operations) == 1
@@ -266,7 +268,7 @@ def test_accepted_get_404_recovers_same_native_operation_for_both_turns(live_wai
 def test_lost_create_reply_without_operation_id_cannot_authorize_new_generation(main_call, monkeypatch):
     """A generic create 4xx is not model_request_invalid: accepted custody may exist.
 
-    Same-key rereads are allowed. After the second lost reply the scripted owner
+    After the first lookup fails to find the operation the scripted owner
     stops observation; neither another physical id nor a fallback send is allowed.
     An immediate honest recoverable-unknown terminal is also no-new-generation.
     """
@@ -294,7 +296,12 @@ def test_lost_create_reply_without_operation_id_cannot_authorize_new_generation(
 
     monkeypatch.setattr(gateway, "create_model_operation", lost_reply)
     monkeypatch.setattr(llm_claudexor, "read_owned_gateway", lambda: gateway)
-    owner.owner_control = lambda: "cancelled" if len(gateway.creates) >= 2 else None
+    def missing(ref, *, idempotency_key, **kwargs):
+        gateway.lookups.append(idempotency_key)
+        raise ClaudexorUnavailable("model_operation_not_found", "No receipt yet", status_code=404)
+
+    monkeypatch.setattr(gateway, "lookup_model_operation", missing)
+    owner.owner_control = lambda: "cancelled" if gateway.lookups else None
     now = [0.0]
     monkeypatch.setattr(llm_claudexor, "time", SimpleNamespace(
         monotonic=lambda: now[0], sleep=lambda seconds: now.__setitem__(0, now[0] + seconds)))
@@ -304,7 +311,7 @@ def test_lost_create_reply_without_operation_id_cannot_authorize_new_generation(
             queue.Queue(), task_id="task-one", drive_root=ctx.drive_root, event_queue=events, initial_effort="high",
         )
     assert len(gateway.accepted_operations) == len(gateway.uploads) == 1
-    assert set(gateway.creates) == {original_key[0]}
+    assert gateway.creates == gateway.lookups == original_key
     assert gateway.uploads[0][0]["account"] == {"mode": "pin", "profileId": "account-a"}
     rows = ledger(ctx.drive_root)
     assert [(row["state"], row["revision"]) for row in rows] == [("unresolved", 4)]
@@ -1264,6 +1271,54 @@ def test_native_fallback_local_size_is_not_the_rounds_deciding_failure(main_call
     if not size and spare != "later-503":
         assert CONTEXT_REFUSAL_ROUND_KEY not in usage
         assert "context_view_renewed" not in (ctx.drive_logs / "events.jsonl").read_text()
+
+
+@pytest.mark.usefixtures("claude", "fixed_redial_clock")
+@pytest.mark.parametrize("begun,spares,told", [
+    (False, ["small", "fits"], "trying {c} after a connection reset on {lost}; the earlier attempt’s outcome and any unreported cost "
+                               "stay unknown. The request to {b} was not sent."),
+    (False, ["held", "fits"], "trying {c} after no usable answer on {model}. That came after a connection reset on {lost}; the earlier "
+                              "attempt’s outcome and any unreported cost stay unknown."),
+    (True, ["small", "small"], "the request to {model} was not sent because it did not fit that context window. That came after a "
+                               "connection reset on {lost}; generation had already begun there, and any unreported cost stays unknown."),
+], ids=["past_one_that_is_too_small", "past_one_a_gate_held", "none_was_sent"])
+def test_the_reason_of_a_lost_claude_code_request_waits_past_a_spare_that_was_not_sent(main_call, monkeypatch, begun, spares, told):
+    """A spare's own row is never shown when its request is not sent. The walk's next row tells the reason it would have
+    told, once and as the lost request's own. The row of a spare that is sent starts with it and then names the request
+    that was not; a row past a gate and the walk's last row add it after their own words."""
+    ctx, gateway, owner, events, _decide, _observations = main_call
+    tools = _capacity_main(monkeypatch, ctx, owner, fallback_window=150_000, third=True)
+    monkeypatch.setenv("OUROBOROS_MODEL", CLAUDE)
+    monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "claude-login", "fallback": ["account-b", "account-c"]}))
+    codex_route = context._context_fit_route
+
+    def route_evidence(task, **kwargs):
+        route, evidence = codex_route(task, **kwargs)
+        if (role := task["model_role"]) == "main":
+            route["model"], evidence.route_fp, evidence.source_id = CLAUDE, "capacity-claude-login", "claude"
+            evidence.credential_profile_id, evidence.account_fingerprint = "claude-login", None
+        else:
+            evidence.window_tokens = 150_000 if spares[int(role.removeprefix("fallback:"))] == "small" else 400_000
+        return route, evidence
+
+    monkeypatch.setattr(context, "_context_fit_route", route_evidence)
+    ctx.context_fit_plan = tools._ctx.context_fit_plan = replace(
+        ctx.context_fit_plan, model=CLAUDE, model_route=dict(ANSWERED), route_fp="capacity-claude-login")
+    tools._ctx.task_model_override = CLAUDE
+    monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda *_a: False)
+    monkeypatch.setattr(loop_transport, "upstream_transport_reachable", lambda *_a, **_kw: {})
+    if "held" in spares:  # it ends the first spare's call before the send and leaves no row of that call
+        monkeypatch.setattr("ouroboros.loop_llm_call.timeout_repeat_blocked",
+                            lambda _usage: getattr(tools._ctx.context_fit_plan, "model_role", "") == "fallback:0")
+    answers = ROUTE_C if "fits" in spares else ANSWERED  # with no spare that fits, Main itself writes the closing summary
+    _ends(gateway, _lost(begun), _reply(answers, {"role": "assistant", "content": "Answered."}))
+    _bounded_creates(monkeypatch, gateway, 2)
+    text, _usage, notes, _trace = _run_sibling_loop(ctx, tools, events)
+
+    assert [account for _source, _model, account in _sent(gateway)] == ["claude-login", answers["credentialProfileId"]]
+    b, c = (f"{MODEL} (account: account-{name}; pinned account: siblings were not tried)" for name in "bc")
+    assert text == "Answered." and [note for note in notes if "connection reset" in note] == [
+        "⚡ Fallback: " + told.format(b=b, c=c, model=MODEL, lost=CLAUDE)]
 
 
 def test_native_fallback_exact_local_nano_refusal_preserves_server_reply(main_call, monkeypatch):

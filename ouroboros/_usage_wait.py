@@ -246,14 +246,14 @@ def bounded_cleanup():
 
 
 def once_more(step):
-    """A paid answer's own bookkeeping, tried once more after any failure: the answer cannot be asked for again, and what
-    a caller falls back to cannot carry the bill. ``step`` keeps the values already computed, and the row decides what
+    """Bookkeeping for a receipt or interrupted call, tried once more after a failure.
+    ``step`` keeps the values already computed, and the row decides what
     the second try finds: a write that landed unseen returns as stored, a rolled-back one is written now, another
     receipt that won still refuses. The second failure is the caller's."""
     try:
         return step()
     except Exception as exc:
-        log.warning("The money store failed after a paid answer (%s); trying once more", type(exc).__name__)
+        log.warning("Failed to record model usage or interruption (%s), trying once more", type(exc).__name__)
         return step()
 
 
@@ -321,6 +321,7 @@ def model_send(reservation, send, *, settle_late=None):
     once while the sender keeps its reservation.
     """
     from concurrent.futures import ThreadPoolExecutor, wait
+    from ouroboros.llm_attempt import _PhysicalSendNotStarted
     from ouroboros.owner_pause import submit_model
 
     abandonable = bool(_ABANDONABLE.get() and settle_late is not None)
@@ -373,6 +374,13 @@ def model_send(reservation, send, *, settle_late=None):
             _ABANDONED_SENDS.add(future)
             future.add_done_callback(_ABANDONED_SENDS.discard)
             raise _abandoned(reservation, future, handover)
+    except _PhysicalSendNotStarted as error:
+        if episode.admitted_at is None and reservation.provider == "claudexor":
+            from ouroboros.credit_admission_evidence import HOST_REFUSAL
+
+            setattr(error, HOST_REFUSAL, reservation.attempt_id)
+            error.cancel_pending = False
+        raise
     finally:
         executor.shutdown(wait=not abandoned)
 

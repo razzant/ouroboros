@@ -269,21 +269,49 @@ def test_pre_task_budget_refusal_remains_an_exact_failed_operation(tmp_path, mon
     monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
     monkeypatch.setattr(message_bus, "_BRIDGE", bridge)
     monkeypatch.setattr(message_bus, "load_state", lambda: {})
-    monkeypatch.setattr(workers, "send_with_budget", message_bus.send_with_budget)
+    sends = []
+    monkeypatch.setattr(workers, "send_with_budget", lambda *a, **kw: sends.append((a, kw)))
     client = _client(tmp_path, bridge)
-    assert client.post("/chat/inject", headers=_headers(), json={
-        "chat_id": CHAT, "client_message_id": MSG, "text": "do work",
-    }).status_code == 202
+    body = {"chat_id": CHAT, "client_message_id": MSG, "text": "do work"}
+    assert client.post("/chat/inject", headers=_headers(), json=body).status_code == 202
     ref = bridge.get_updates(0, timeout=0)[0]["message"]["accepted_source_ref"]
     worker_chat_lane.handle_chat_direct(CHAT, "do work", task_metadata={"origin_message_ref": ref, "_host_operation": True})
     _carried_refusal(workers, direct_budget_refusal)
     # The carrier's typed refusal is the host operation's exact failed terminal, correlated by its source.
     [task_id] = list(workers.RUNNING)
+    op_ref = f"{CHAT}:{MSG}"
+    phrase = "The total budget is spent, so this turn did not start."
     stored = load_task_result(tmp_path, task_id)
-    assert stored["status"] == "failed"  # its record keeps the step
-    assert stored["result"] == f"The total budget is spent, so this turn did not start. {STEPS['raise_total_budget']}"
-    result = client.get(f"/chat/operations/{CHAT}:{MSG}", headers=_headers()).json()
-    assert result["status"] == "failed" and result["text"] == stored["result"], "the operation answers from its record"
+    assert (stored["status"], stored["reason_code"], stored["origin_message_ref"],
+            stored["execution_owner"]["kind"]) == ("failed", "budget_exhausted", ref, "direct")
+    assert stored["result"] == f"{phrase} {STEPS['raise_total_budget']}"
+
+    def read_op():
+        reply = client.get(f"/chat/operations/{op_ref}", headers=_headers())
+        data = reply.json()
+        assert reply.status_code == 200 and data["ok"] is True and data["operation_ref"] == op_ref
+        assert (data["chat_id"], data["client_message_id"], data["status"], data["task_id"]) == (CHAT, MSG, "failed", task_id)
+        return data
+
+    assert [row["direction"] for row in chat_rows(tmp_path)] == ["in"]
+    without_row = read_op()
+    assert "notice" not in without_row and without_row["text"] == stored["result"], "the operation answers from its record"
+
+    [(args, kwargs)] = sends
+    message_bus.send_with_budget(*args, **kwargs)
+    [_, notice_row] = chat_rows(tmp_path)
+    assert (notice_row["direction"], notice_row["type"], notice_row["task_id"], notice_row["task_terminal_status"],
+            notice_row["origin_message_ref"]) == ("system", "task_not_started", task_id, "failed", ref)
+    result = read_op()
+    assert result["text"] == phrase and result["notice"] == {
+        "code": "budget_exhausted", "step": "raise_total_budget", "details": "setting: TOTAL_BUDGET",
+        "phrase": phrase, "step_text": STEPS["raise_total_budget"], "line": stored["result"],
+    }
+    workers.RUNNING.pop(task_id)  # the supervisor has released the carrier
+    assert read_op() == {**result, "cancel_supported": False}
+    replay = client.post("/chat/inject", headers=_headers(), json=body)
+    assert replay.status_code == 200 and bridge._inbox.empty()
+    assert replay.json() == {"ok": True, "response": phrase, "status": "failed", "rejoined": True, "operation_ref": op_ref}
 
 
 @pytest.mark.parametrize("chat_id", [1, 123456])

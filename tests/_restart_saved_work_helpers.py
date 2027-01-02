@@ -7,9 +7,11 @@ them here, never through a test module.
 
 import copy
 import json
+import os
 import queue as bus
 import threading
 import time
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -17,17 +19,79 @@ import pytest
 from tests._budget_pause_exact_helpers import _install_queue
 
 
-def _stop_and_boot(queue, workers, *, age_sec=0):
-    """The application stops (its teardown kill), then the next generation boots."""
-    workers.kill_workers(force=True, terminal_status="cancelled", result_reason="Server shutdown.",
-                         stop_source="server_shutdown", retain_saved_work=True)
+def prepare_split_drive(root, task):
+    """Place the queued task before assignment records the drive for this handoff."""
+    from ouroboros.headless import prepare_task_drive
+
+    drive = prepare_task_drive(root, task["id"], "empty")
+    assert drive is not None and drive != root
+    task.update(drive_root=str(drive), budget_drive_root=str(root))
+    return drive
+
+
+def _start_record(root, task):
+    from ouroboros.agent import OuroborosAgent
+
+    actor = SimpleNamespace(env=SimpleNamespace(drive_root=root), _task_started_ts=time.time())
+    assert OuroborosAgent._persist_running_record(actor, task)
+
+
+@contextmanager
+def saved_work_boot(root):
+    """Bracket restore and any delegate pre-adoption as in server.py. These slots have
+    no OS processes and these attempts left saved work without a terminal answer."""
+    from ouroboros import config, server_maintenance as startup
+    from ouroboros.queue_observation import prior_workers_ended
+
+    prior = startup._startup_worker_pids(root)
+    assert prior == {}
+    yield
+    with pytest.MonkeyPatch.context() as isolated:
+        # Keep the saved queue, live ownership and execution-drive reads real. No
+        # unrelated repairs, outside runs, model calls or delivery on this boot.
+        def skip(*args, **kwargs):
+            pass
+
+        isolated.setattr(config, "DATA_DIR", root)
+        isolated.setattr(startup, "DATA_DIR", root)
+        isolated.setattr(startup, "_reconcile_cold_custody", skip)
+        isolated.setattr("supervisor.workspace_preparation.recover_interrupted_preparations",
+                         lambda *a, **kw: {"retained": [], "uncertain": [], "errors": []})
+        isolated.setattr("ouroboros.gateway.routing_decision.reconcile_picker_intents", skip)
+        isolated.setattr("ouroboros.task_status.reconcile_orphaned_running_tasks", skip)
+        isolated.setattr("ouroboros.agent_task_pipeline.recover_pending_root_post_task_synthesis", skip)
+        isolated.setattr(startup, "recheck_recovery_gaps", skip)
+        isolated.setattr("ouroboros.server_boot.resume_peer_replies", skip)
+        report = startup._run_startup_task_recovery(root, root, skip_live_data=False, prior_worker_pids=prior)
+    assert report["errors"] == report["unresolved"] == report["recovered"] == [], report
+    assert report["prior_workers_ended"] and prior_workers_ended(root) is True, report
+
+
+def restore_ready_queue(queue, *, restart_id=None):
+    if restart_id:
+        from ouroboros import delegate_recovery
+
+        # Only the launcher's observation is simulated. Let its writer verify the prepared restart.
+        assert delegate_recovery.acknowledge_observed_restart_exit(
+            queue.DRIVE_ROOT, supervisor_pid=os.getpid(), exit_code=42)
+        assert delegate_recovery._read_restart_transaction(queue.DRIVE_ROOT, restart_id)["exit_code"] == 42
+    with saved_work_boot(queue.DRIVE_ROOT):
+        return queue.restore_pending_from_snapshot()
+
+
+def _stop_and_boot(queue, workers, *, age_sec=0, ready=False, restart_id=None):
+    """Stop and restore the snapshot. Only a ready server has checked the previous pool."""
+    stopped = workers.kill_workers(force=True, terminal_status="cancelled", result_reason="Server shutdown.",
+                                   stop_source="server_shutdown", retain_saved_work=True)
+    if ready:
+        assert stopped
     snap = json.loads(queue.QUEUE_SNAPSHOT_PATH.read_text(encoding="utf-8"))
     if age_sec:
         snap["ts"] = "2000-01-01T00:00:00+00:00"
     queue.QUEUE_SNAPSHOT_PATH.write_text(json.dumps(snap), encoding="utf-8")
     workers.PENDING[:] = []
     workers.RUNNING.clear()
-    return queue.restore_pending_from_snapshot()
+    return restore_ready_queue(queue, restart_id=restart_id) if ready else queue.restore_pending_from_snapshot()
 
 
 def _ack(root, transaction_id):

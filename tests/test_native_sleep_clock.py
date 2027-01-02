@@ -15,6 +15,7 @@ from ouroboros.task_results import load_task_result, write_task_result
 from supervisor import worker_owner_wait
 from tests._budget_pause_exact_helpers import _install_queue, _loop_ctx
 from tests._execution_clock_seams import capture_start
+from tests._owner_wait_helpers import isolated_wait_writes as isolated_wait_writes
 from tests.test_execution_clock_resume_handover import clock  # noqa: F401
 from tests.test_resume_handover import _dispatch_one
 from tests.test_warm_restart_retention import _handoff, _pool_events, _stop_boot
@@ -28,7 +29,7 @@ def _event(task_id, checkpoint, *, phase="park"):
             "phase": phase, "checkpoint": checkpoint}
 
 
-def _return_native(root, monkeypatch, now, *, bounded, reason="sleep"):
+def _return_native(root, monkeypatch, now, *, bounded, reason="sleep", before_boot=60):
     from ouroboros import claudexor_daemon, llm
 
     def forbidden(*_a, **_kw):
@@ -76,7 +77,7 @@ def _return_native(root, monkeypatch, now, *, bounded, reason="sleep"):
         owner_wait.wait_after_tools(ctx, limit.messages, {}, {}, 4, [], {"seen-owner"})
     [checkpoint] = captured
     source = read_actor_source_bytes(root, task_id, checkpoint["source_ref"])
-    now[0] += 60
+    now[0] += before_boot
     selected = _handoff(root, workers, checkpoint, ack=True)
     workers.WORKERS.clear()  # no real worker/process: the stop/restore owners run on retained records
     restored = _stop_boot(queue, workers, selected)
@@ -169,6 +170,12 @@ def test_planned_native_sleep_return_then_next_real_park(tmp_path, monkeypatch, 
     assert acknowledged == ["parked"]
 
 
+def test_a_sleep_longer_than_the_whole_budget_still_returns(tmp_path, monkeypatch, clock):  # noqa: F811
+    """The checks of a restore and of a start leave the open sleep out of the time spent, as its worker does."""
+    env = _return_native(tmp_path, monkeypatch, clock, bounded=True, before_boot=600)
+    assert execution_elapsed_seconds(env.meta, clock[0]) == env.waiter.executed_seconds() == 100
+
+
 def test_native_quiz_keeps_explicit_queue_carry_in_both_clock_owners(tmp_path, monkeypatch, clock):  # noqa: F811
     env = _return_native(tmp_path, monkeypatch, clock, bounded=True, reason="owner")
     assert env.launched["_owner_wait_resume"]["budget_paused_sec"] == 30
@@ -177,6 +184,28 @@ def test_native_quiz_keeps_explicit_queue_carry_in_both_clock_owners(tmp_path, m
     saved = owner_wait.load_owner_wait(env.ctx)
     owner_wait.restore_continuation_state(SimpleNamespace(_ctx=env.ctx), saved, [], {}, {}, set())
     assert env.ctx._budget_paused_sec == env.waiter.budget_paused_sec == 30
+
+
+def test_native_sleep_excludes_contention_before_the_first_source_read(tmp_path, monkeypatch, clock):  # noqa: F811
+    from ouroboros import store
+
+    read, attempts = owner_wait._read_owner_wait, []
+
+    def busy(ctx, handoff):
+        attempts.append(handoff["wait_id"])
+        if len(attempts) == 1:
+            assert not hasattr(ctx, "model_wait_context")  # agent bootstrap, before the tool context exists
+            clock[0] += 200  # longer than the entire execution allowance
+            raise store.StoreBusy("busy", reason="contention")
+        return read(ctx, handoff)
+
+    monkeypatch.setattr(owner_wait, "_read_owner_wait", busy)
+    env = _return_native(tmp_path, monkeypatch, clock, bounded=True, before_boot=260)
+    assert attempts == [env.checkpoint["wait_id"]] * 2
+    assert env.waiter.executed_seconds() == execution_elapsed_seconds(env.meta, clock[0]) == 100
+    _run_native(env, monkeypatch, clock)
+    assert env.waiter.budget_paused_sec == env.ctx._budget_paused_sec == 557
+    assert env.waiter.executed_seconds() == 100
 
 
 def test_native_sleep_calendar_deadline_keeps_its_own_authority(tmp_path, monkeypatch, clock):  # noqa: F811

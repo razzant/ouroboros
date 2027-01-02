@@ -336,7 +336,7 @@ def _read(conn, request: BindingRequest, current: Progress) -> Iterable[Captured
             branches.insert(0, "SELECT column1 AS tid FROM (VALUES " + ",".join(["(?)"] * len(batch)) + ")")
         if branches:
             sql = (_ROWS + " FROM (" + " UNION ".join(branches) + ") w "
-                   "CROSS JOIN task_bindings b ON b.task_id=w.tid" + hits)
+                   "CROSS JOIN task_bindings b ON unlikely(b.task_id=w.tid)" + hits)
             yield capture(conn, sql, (*batch, *params), _RESULT)
         branches, params, hits = [], [], ""
 

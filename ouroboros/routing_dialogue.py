@@ -14,14 +14,10 @@ _WINDOW = 20
 
 def _spoken_window(root, gaps):
     """Page backwards to the last spoken row needed, then return the window in storage order."""
-    upper = before = ds.stream_end(root, "chat")
     # An import fills allocated coordinates without moving the end. A segment
     # still pending now can be complete by the time we check the range below.
-    with ds.transaction(root, write=False) as conn:
-        pending = conn.execute(
-            "SELECT base + size FROM import_ledger INDEXED BY ledger_state "
-            "WHERE stream='chat' AND state='pending' AND base<? ORDER BY base DESC LIMIT 1", (upper,)
-        ).fetchone()
+    upper, floor = chat_chain.import_window(root, "chat")
+    before = upper
     rows = []
     while before and len(rows) < _WINDOW:
         page = ds.newest(root, "chat", before=before, limit=_WINDOW)
@@ -35,7 +31,7 @@ def _spoken_window(root, gaps):
         before = page[0].seq
     lower = rows[-1][0].seq if len(rows) == _WINDOW else 0
     coverage = ds.range_coverage(root, "chat", lower=lower, upper=upper)
-    if not coverage["imported"] or (pending and lower < pending[0]):
+    if not coverage["imported"] or floor is None or lower < floor:
         gaps.add(chat_chain.ROOM_RULE_GAPS["rooms_import_failed" if coverage["mismatch"] else "rooms_importing"])
     if coverage["gaps"]:
         gaps.add("recorded invalid intervals")

@@ -1,5 +1,6 @@
 """The duty follows outstanding custody and projection debt, independent of history."""
 import json
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -39,8 +40,251 @@ def _reads(monkeypatch):
     return reads
 
 
-@pytest.mark.parametrize("code", ["not_found", "model_operation_not_found"])
-def test_operation_gone_ends_the_search_but_keeps_the_late_receipt_right(env, monkeypatch, code):
+@pytest.mark.parametrize("failure", ["miss", "busy", "timeout"])
+def test_old_keys_share_one_bounded_lookup_pass(env, monkeypatch, failure):
+    from ouroboros.gateways.claudexor import MODEL_OPERATION_LOOKUP_PATH
+    from ouroboros.observability import persist_call
+
+    _terminal(env)
+    attempts = [_attempt(env, provider="claudexor", state="unresolved") for _ in range(10)]
+    for call in attempts:
+        key = call.attempt_id
+        persist_call(env.root, task_id="child", call_id=f"{key}_model_request",
+                     call_type="llm_claudexor_request", payload={}, keep_raw=True,
+                     manifest={"invocation_id": key, "request_ref": {"resourceId": key},
+                               "capture_failure_evidence": False, "capture_effort_evidence": False})
+    ready = _attempt(env, provider="claudexor")
+    _remote_receipt(env, ready, "offline")
+    reads = []
+
+    def lookup(ref, *, idempotency_key, **kwargs):
+        assert not env.lock_depth[0] and ref["resourceId"] == idempotency_key
+        reads.append(idempotency_key)
+        if failure == "busy":
+            raise ClaudexorUnavailable("daemon_busy", "busy", status_code=503)
+        if failure == "timeout":
+            raise ClaudexorUnavailable("daemon_unreachable", "timeout", observation_timeout=True)
+        if failure == "miss":
+            raise ClaudexorUnavailable("model_operation_not_found", "not yet", status_code=404)
+        return {"id": idempotency_key, "state": "failed", "dispatch": {"state": "not_started"}}
+
+    gateway = SimpleNamespace(lookup_model_operation=lookup, close=lambda: None,
+                              operations=lambda **_: [{"method": "POST", "path": MODEL_OPERATION_LOOKUP_PATH}])
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda: gateway)
+    reconcile_abandoned_usage(env.root)
+    assert len(reads) == (8 if failure == "miss" else 1)
+    assert _final(env, ready)["cost_usd"] == 0.4  # local receipts never wait for the engine
+    if failure == "miss":
+        missed, failure = set(reads), None
+        reads.clear()
+        reconcile_abandoned_usage(env.root)
+        assert set(reads) == {call.attempt_id for call in attempts} - missed
+        assert len(reads) == 2
+        reconcile_abandoned_usage(env.root)
+        assert len(reads) == 2  # the final answers are never looked up again
+
+
+@pytest.mark.parametrize("offline,lookup", [
+    *((engine, lookup) for engine in ("local", "remote", "disconnected") for lookup in (False, True)),
+    ("remote_ssh_timeout", False), ("remote_ssh_failed", False), ("remote_engine_busy", False),
+    ("remote_engine_not_running", False),
+])
+def test_busy_engine_leaves_other_engines_reachable(env, monkeypatch, offline, lookup):
+    from ouroboros.observability import persist_call
+
+    _terminal(env)
+    other = "remote" if offline == "local" else "local"
+    calls, attachments, disconnected_keys = [], [], []
+    for engine in [offline] * (12 if offline == "disconnected" else 2) + [other, "second"]:
+        key = _attempt(env, provider="claudexor").attempt_id
+        if engine == "disconnected":
+            disconnected_keys.append(key)
+        binding = {} if engine == "local" else {"engine_ref": {"kind": "remote", "connection": engine}}
+        identity = ({"request_ref": {"resourceId": key}, "capture_failure_evidence": False,
+                     "capture_effort_evidence": False} if lookup else {"operation_id": key})
+        persist_call(env.root, task_id="child", call_id=f"{key}_model_request", keep_raw=True, payload={},
+                     call_type="llm_claudexor_request", manifest={"invocation_id": key, **binding, **identity})
+
+    def gateway(name):
+        def read(*args, **kwargs):
+            calls.append(name)
+            if name == offline:
+                raise ClaudexorUnavailable("daemon_busy", "busy", status_code=503)
+            return {"id": kwargs.get("idempotency_key") or args[0], "state": "running"}
+
+        return SimpleNamespace(get_model_operation=read, lookup_model_operation=read, close=lambda: None,
+            operations=lambda **_: [{"method": "POST", "path": "/v2/model-operations/lookup"}])
+
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda: gateway("local"))
+    def remote_gateway(record, _, *, attach=True):
+        attachments.append(attach)
+        name = record["engine_ref"]["connection"]
+        if name == "disconnected" or name.startswith("remote_"):
+            calls.append(name)
+            raise ClaudexorUnavailable("remote_engine_offline" if name == "disconnected" else name, "no tunnel")
+        return gateway(name)
+
+    monkeypatch.setattr("ouroboros.execution_domain.run_gateway", remote_gateway)
+    reconcile_abandoned_usage(env.root)
+    assert calls == [offline, other, "second"]
+    assert attachments == [not lookup] * 2  # only a key search may not reopen a disconnected server
+    if offline == "disconnected" and lookup:
+        with usage_store.read(env.root) as txn:
+            assert all("recovery" not in txn.attempt(key) for key in disconnected_keys)
+
+
+@pytest.mark.parametrize("code", ["model_operation_not_found", "daemon_busy", "daemon_unreachable"])
+def test_persistent_lookup_failure_slows_down_and_still_finds_a_late_receipt(env, monkeypatch, code):
+    from datetime import datetime, timezone, timedelta
+    from ouroboros import terminal_cost_reconciliation as duty
+    from ouroboros.observability import persist_call
+    from tests._native_model_testing import Gateway, result
+
+    _terminal(env)
+    attempt = _attempt(env, provider="claudexor")
+    key = attempt.attempt_id
+    persist_call(env.root, task_id="child", call_id=f"{key}_model_request", keep_raw=True, payload={},
+                 call_type="llm_claudexor_request", manifest={"invocation_id": key, "request_ref": {"resourceId": key},
+                 "capture_failure_evidence": False, "capture_effort_evidence": False})
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(duty, "datetime", SimpleNamespace(now=lambda tz: now))
+    monkeypatch.setattr("ouroboros.utils.utc_now_iso", lambda: now.isoformat())
+    gateway = Gateway(results=[result(knowledge="exact", cash=0.4)])
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda: gateway)
+    polls = []
+
+    def lookup(*args, **kwargs):
+        polls.append(now)
+        if len(polls) < 5:
+            raise ClaudexorUnavailable(code, "no receipt", status_code=404 if code == "model_operation_not_found" else 503)
+        return gateway.detail(0)
+
+    monkeypatch.setattr(gateway, "lookup_model_operation", lookup)
+    for _ in range(16):
+        reconcile_abandoned_usage(env.root)
+        now += timedelta(minutes=1)
+    assert [(at - polls[0]).total_seconds() for at in polls] == [0, 60, 180, 420, 900]
+    assert _final(env, attempt)["cost_usd"] == 0.4 and not gateway.creates
+
+
+@pytest.mark.parametrize("retry", [None, "120"])
+def test_lookup_backoff_ends_when_the_id_is_saved_even_if_download_is_busy(env, monkeypatch, retry):
+    from tests._native_model_testing import Gateway, REF, result
+    from ouroboros.observability import persist_call
+
+    _terminal(env)
+    attempt = _attempt(env, provider="claudexor")
+    key = attempt.attempt_id
+    persist_call(env.root, task_id="child", call_id=f"{key}_model_request", keep_raw=True, payload={},
+                 call_type="llm_claudexor_request", manifest={"invocation_id": key, "request_ref": REF,
+                 "capture_failure_evidence": False, "capture_effort_evidence": False})
+    gateway = Gateway(results=[result(knowledge="exact", cash=0.4)])
+    gateway.accepted_operations[key] = 0
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda: gateway)
+    download = gateway.get_model_result
+
+    def busy(*args, **kwargs):
+        gateway.get_model_result = download
+        error = ClaudexorUnavailable("daemon_busy", "busy", status_code=503)
+        error.retry_after = retry
+        raise error
+
+    gateway.get_model_result = busy
+    reconcile_abandoned_usage(env.root)
+    reconcile_abandoned_usage(env.root)
+    assert gateway.lookups == [key] and gateway.reads == ([] if retry else ["op-0"])
+    if retry:
+        assert _final(env, attempt)["recovery"]["basis"]["value"] == retry
+    else:
+        assert _final(env, attempt)["cost_usd"] == 0.4
+
+
+@pytest.mark.parametrize("review,ready", [(False, False), (True, True)])
+def test_expired_system_or_review_send_rejoins_by_key_without_a_task_result(env, monkeypatch, review, ready):
+    from ouroboros import llm_claudexor as transport
+    from ouroboros.llm import LLMClient
+    from tests._native_model_testing import Gateway, MODEL, result
+
+    gateway = Gateway(results=[result(knowledge="exact", cash=0.4)])
+    gateway.pending = gateway.lose_create = True
+    gateway.store_identity = "original"
+    monkeypatch.setattr(transport, "model_gateway", lambda factory: gateway)
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda: gateway)
+    scope = usage.UsageScope(drive_root=env.root, task_id="child" if review else "system:ui_translation",
+                             non_task_operation=not review, review_slot_id="seat" if review else "")
+    with usage.usage_scope(scope), pytest.raises(transport.ClaudexorModelError):
+        LLMClient().chat([], MODEL, model_poll_control=lambda: "deadline" if gateway.creates else None)
+    assert len(gateway.creates) == 1 and not (gateway.lookups or gateway.cancels)
+    with usage_store.read(env.root) as txn:
+        assert txn.expired_model_ids() == set(gateway.creates)
+    gateway.pending = not ready
+    reconcile_abandoned_usage(env.root)
+    assert gateway.lookups == gateway.creates and gateway.cancels == ([] if ready else [("op-0", "host_cancelled")])
+    gateway.pending = False
+    reconcile_abandoned_usage(env.root)
+    assert len(gateway.creates) == 1 and len(gateway.acks) == int(not review)
+    with usage_store.read(env.root) as txn:
+        assert not txn.expired_model_ids() and txn.attempt(gateway.creates[0])["cost_usd"] == 0.4
+
+
+def test_unread_operation_catalog_stops_key_probes_for_this_engine(env, monkeypatch):
+    from ouroboros.observability import persist_call
+
+    _terminal(env)
+    for _ in range(10):
+        key = _attempt(env, provider="claudexor").attempt_id
+        persist_call(env.root, task_id="child", call_id=f"{key}_model_request", keep_raw=True, payload={},
+                     call_type="llm_claudexor_request", manifest={"invocation_id": key, "request_ref": {"resourceId": key},
+                     "capture_failure_evidence": False, "capture_effort_evidence": False})
+    calls = []
+    gateway = SimpleNamespace(operations=lambda **_: calls.append(1) or [], close=lambda: None)
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda: gateway)
+    reconcile_abandoned_usage(env.root)
+    assert len(calls) == 1
+
+
+def test_malformed_recovery_does_not_mask_an_addressed_operation(env, monkeypatch):
+    _terminal(env)
+    call = _attempt(env, provider="claudexor")
+    _remote_request(env, call, "op")
+    with usage_store.hold(env.root) as txn:
+        txn.conn.execute("UPDATE attempts SET extra=json_set(extra, '$.recovery', 'damaged') WHERE attempt_id=?",
+                         (call.attempt_id,))
+    reads = []
+    gateway = SimpleNamespace(get_model_operation=lambda op, **_: reads.append(op) or {"id": op, "state": "running"},
+                              close=lambda: None)
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda: gateway)
+    reconcile_abandoned_usage(env.root)
+    assert reads == ["op"]
+
+
+def test_temporary_get_miss_preserves_deferred_cancellation(env, monkeypatch):
+    from ouroboros import llm_claudexor as transport
+    from ouroboros.llm import LLMClient
+    from tests._native_model_testing import Gateway, MODEL
+
+    gateway = Gateway()
+    gateway.pending, gateway.store_identity = True, "original"
+    monkeypatch.setattr(transport, "model_gateway", lambda factory: gateway)
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda: gateway)
+    scope = usage.UsageScope(drive_root=env.root, task_id="system:vision", non_task_operation=True)
+    with usage.usage_scope(scope), pytest.raises(transport.ClaudexorModelError):
+        LLMClient().chat([], MODEL, model_poll_control=lambda: "deadline" if gateway.creates else None)
+
+    def missing(*args, **kwargs):
+        raise ClaudexorUnavailable("not_found", "temporarily missing", status_code=404)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(gateway, "get_model_operation", missing)
+        reconcile_abandoned_usage(env.root)
+    with usage_store.read(env.root) as txn:
+        assert txn.expired_model_ids() == set(gateway.creates)
+    reconcile_abandoned_usage(env.root)
+    assert gateway.cancels == [("op-0", "host_cancelled")] and len(gateway.creates) == 1
+
+
+@pytest.mark.parametrize("status,code", [(410, "not_found"), (404, "model_operation_not_found")])
+def test_operation_gone_ends_the_search_but_keeps_the_late_receipt_right(env, monkeypatch, status, code):
     _terminal(env)
     reservation = _attempt(env, provider="claudexor")
     _remote_request(env, reservation, "gone")
@@ -49,14 +293,14 @@ def test_operation_gone_ends_the_search_but_keeps_the_late_receipt_right(env, mo
     def gone(*a, **kw):
         assert env.lock_depth[0] == 0
         calls.append(kw)
-        raise ClaudexorUnavailable(code, "gone", status_code=404)
+        raise ClaudexorUnavailable(code, "gone", status_code=status)
 
     monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway",
                         lambda: SimpleNamespace(get_model_operation=gone, close=lambda: None))
     reconcile_abandoned_usage(env.root)
     first = _final(env, reservation)
     assert first["recovery"]["outcome"] == "operation_gone"
-    assert first["recovery"]["basis"] == {"operation_get_status": 404, "code": code}
+    assert first["recovery"]["basis"] == {"operation_get_status": status, "code": code}
     assert first["cost_usd"] is None and first["cost_final"] is False
     # The engine said the call is over: no payload read and no HTTP, even with a retained receipt.
     _remote_receipt(env, reservation, "gone")
@@ -73,6 +317,58 @@ def _record(env, reservation, fact):
     with usage_store.hold(env.root) as txn:
         assert txn.record_recovery(reservation.attempt_id, fact,
                                    expected_revision=txn.attempt(reservation.attempt_id)["revision"])
+
+
+@pytest.mark.parametrize("cause", ["limit", "busy", "silent", "not_due"])
+def test_deferred_keys_skip_their_task_but_a_local_receipt_still_settles(env, monkeypatch, cause):
+    from ouroboros import store
+    from ouroboros.gateways.claudexor import MODEL_OPERATION_LOOKUP_PATH
+    from ouroboros.observability import persist_call
+    from ouroboros.terminal_cost_reconciliation import _refresh_costs
+    from supervisor.task_ownership import TaskOwnershipRead
+
+    calls, owners = [], {}
+    for index in range(10):
+        task = f"ended-{index}"
+        _terminal(env, task)
+        attempt = _attempt(env, task, provider="claudexor", state="unresolved")
+        owners[attempt.attempt_id] = task
+        persist_call(env.root, task_id=task, call_id=f"{attempt.attempt_id}_model_request", keep_raw=True,
+                     call_type="llm_claudexor_request", payload={}, manifest={"invocation_id": attempt.attempt_id,
+                     "request_ref": {"resourceId": task}, "capture_failure_evidence": False, "capture_effort_evidence": False})
+        if cause == "not_due":
+            _record(env, attempt, {"outcome": "unresolved", "basis": {"code": "model_lookup_missing"},
+                                   "due_at": "2099-01-01T00:00:00Z"})
+    _refresh_costs(env.root, TaskOwnershipRead(env.root))  # project the initial spend before counting recovery reads
+
+    def lookup(ref, *, idempotency_key, **kw):
+        calls.append(idempotency_key)
+        if cause == "busy":
+            raise ClaudexorUnavailable("daemon_busy", "busy", status_code=503)
+        if cause == "silent":
+            raise ClaudexorUnavailable("daemon_unreachable", "silent", observation_timeout=True)
+        raise ClaudexorUnavailable("model_operation_not_found", "not yet", status_code=404)
+
+    gateway = SimpleNamespace(lookup_model_operation=lookup, close=lambda: None,
+                              operations=lambda **_: [{"method": "POST", "path": MODEL_OPERATION_LOOKUP_PATH}])
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda: gateway)
+    bodies, body = [], store.Txn.body_text
+    monkeypatch.setattr(store.Txn, "body_text", lambda txn, tid: bodies.append(tid) or body(txn, tid))
+    reads = _reads(monkeypatch)
+    reconcile_abandoned_usage(env.root)
+    assert len(calls) == {"limit": 8, "busy": 1, "silent": 1, "not_due": 0}[cause]
+    assert set(bodies) == {owners[key] for key in calls}
+    assert reads == calls
+    key = next(key for key in owners if key not in calls)
+    persist_call(env.root, task_id=owners[key], call_id=f"{key}_model_response", keep_raw=True,
+                 call_type="llm_claudexor_response", payload={"result_json_utf8": json.dumps({
+                     "outcome": "completed", "usage": {}, "cost": {"knowledge": "exact", "cashUsd": 0.4}})},
+                 manifest={"invocation_id": key, "operation_id": "local", "operation_state": "succeeded",
+                           "dispatch_state": "response_received"})
+    reconcile_abandoned_usage(env.root)
+    assert key not in calls and len(set(calls)) == len(calls)
+    with usage_store.read(env.root) as txn:
+        assert txn.attempt(key)["cost_usd"] == 0.4
 
 
 _ABSENT = object()
@@ -272,7 +568,7 @@ def test_ownership_taken_during_a_blocked_probe_refuses_the_settlement(env, monk
         entered.set()
         assert release.wait(10), "test did not release the probe"
         if operation == "gone":
-            raise ClaudexorUnavailable("not_found", "gone", status_code=404)
+            raise ClaudexorUnavailable("model_operation_not_found", "gone", status_code=404)
         if operation == "not_started":
             return {"id": "operation", "state": "failed", "dispatch": {"state": "not_started"}}
         return {"id": "operation", "state": "cancelled", "dispatch": {"state": "unknown"}}
@@ -557,3 +853,272 @@ def test_one_inflight_probe_per_attempt(env, monkeypatch):
         release.set()
         worker.join(10)
     assert not worker.is_alive()
+
+
+@pytest.mark.parametrize("ready", [False, True])
+def test_vision_parent_interrupt_owns_only_its_child_and_reads_before_ack(env, monkeypatch, ready):
+    import os
+    from ouroboros.observability import persist_call, read_call_payload
+    from ouroboros.tool_custody import vision_sender
+    from ouroboros.tools.vision_process import _record_interruption
+    from tests._native_model_testing import Gateway, result
+
+    env.live.add("child")
+    scope = usage.UsageScope(drive_root=env.root, task_id="child")
+    gateway = Gateway(results=[result(knowledge="exact", cash=.4)])
+    gateway.pending, gateway.store_identity = True, "wrong"
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda: gateway)
+
+    def start(op):
+        send = _attempt(env, provider="claudexor", state="reserved")
+        usage.mark_dispatched(send, local_answer_owner_pid=os.getpid())
+        aid = send.attempt_id
+        persist_call(env.root, task_id="child", call_id=f"{aid}_model_request",
+                     call_type="llm_claudexor_request", payload={}, keep_raw=True,
+                     manifest={"invocation_id": aid, "operation_id": op, "store_identity": "original"})
+        return send
+
+    with vision_sender():
+        child, active = start("op-0"), start("op-1")
+    aid = child.attempt_id
+    _record_interruption(scope, {"capture": {"attempt_id": aid, "state": "dispatched"},
+                                 "custody": {"operation_id": "op-0", "invocation_id": aid}}, "host_timeout")
+    row = _final(env, child)
+    assert row["state"] == "dispatched" and row["interruption_cause"] == "host_timeout"
+    reconcile_abandoned_usage(env.root)
+    assert not gateway.reads and not gateway.cancels
+    gateway.pending, gateway.store_identity = not ready, "original"
+    ack = gateway.acknowledge_model_result
+
+    def retained(op, digest):
+        manifest, payload, _ = read_call_payload(env.root, task_id="child", call_id=f"{aid}_model_response")
+        assert manifest["operation_id"] == op and json.loads(payload["result_json_utf8"]) == gateway.results[0]
+        return ack(op, digest)
+
+    gateway.acknowledge_model_result = retained
+    reconcile_abandoned_usage(env.root)
+    reconcile_abandoned_usage(env.root)
+    assert gateway.cancels == ([] if ready else [("op-0", "host_cancelled")])
+    gateway.pending = False
+    reconcile_abandoned_usage(env.root)
+    assert set(gateway.reads) == {"op-0"} and len(gateway.acks) == 1 and not gateway.creates
+    assert _final(env, child)["cost_usd"] == .4 and _final(env, active)["state"] == "dispatched"
+
+
+def test_detached_lookup_never_blocks_a_known_id_on_that_engine(env, monkeypatch):
+    from ouroboros.observability import persist_call
+    from tests._native_model_testing import Gateway, REF, result
+
+    _terminal(env)
+    attach = []
+    for bound in (False, False, True):
+        send = _attempt(env, provider="claudexor")
+        key = send.attempt_id
+        persist_call(env.root, task_id="child", call_id=f"{key}_model_request",
+                     call_type="llm_claudexor_request", payload={}, keep_raw=True, manifest={
+                         "invocation_id": key, "request_ref": REF, "capture_failure_evidence": False,
+                         "capture_effort_evidence": False, "engine_ref": {"kind": "remote", "connection": "one"},
+                         **({"operation_id": "op-0"} if bound else {})})
+
+    def open_remote(request, owned, **options):
+        attach.append(options["attach"])
+        if not options["attach"]:
+            raise ClaudexorUnavailable("remote_engine_offline", "disconnected")
+        return Gateway(results=[result(knowledge="exact", cash=.4)])
+
+    monkeypatch.setattr("ouroboros.execution_domain.run_gateway", open_remote)
+    reconcile_abandoned_usage(env.root)
+    assert attach == [False, True] and _final(env, send)["cost_usd"] == .4
+
+
+def _expired_calls(env):
+    expected = set()
+    for task, slot in (("system:vision", ""), ("review", "seat"), ("ordinary", "")):
+        scope = usage.UsageScope(drive_root=env.root, task_id=task, non_task_operation=task.startswith("system:"),
+                                 review_slot_id=slot)
+        with usage.usage_scope(scope):
+            attempt = usage.reserve_attempt(usage.AttemptRequest(model="test", provider="claudexor", reservation_usd=1))
+            usage.mark_dispatched(attempt)
+            usage.mark_unresolved(attempt, "timeout", _response_end={"interruption_cause": "host_timeout"})
+        if task != "ordinary":
+            expected.add(attempt.attempt_id)
+    return expected
+
+
+@pytest.mark.parametrize("path", ["import", "upgrade"])
+def test_expired_model_index_survives_store_migration(env, path):
+    expected = _expired_calls(env)
+    with usage_store.hold(env.root) as txn:
+        assert txn.expired_model_ids() == expected
+        if path == "upgrade":
+            txn.conn.execute("DELETE FROM meta WHERE key GLOB 'expired_model:*'")
+            txn.set_meta("expired_models_indexed", None)
+    if path == "import":
+        assert usage_store.export_journal(env.root)["attempts"] == 3
+    usage_store.migrate_from_journal(env.root, initialize_journal=True)
+    with usage_store.read(env.root) as txn:
+        assert txn.expired_model_ids() == expected
+
+
+@pytest.mark.parametrize("extra", [
+    '{"private":', "null", "[]", '"private"',
+    "nesting", "integer",
+])
+def test_upgrade_indexes_good_calls_and_reports_bad_json_without_losing_the_row(env, caplog, extra):
+    if extra == "nesting":
+        depth = sys.getrecursionlimit() + 1
+        extra = '{"private":' + "[" * depth + "]" * depth + "}"
+        with pytest.raises(RecursionError):
+            json.loads(extra)
+    elif extra == "integer":
+        limit = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+        if not limit:
+            pytest.skip("No integer conversion limit")
+        extra = '{"private":' + "9" * (limit + 1) + "}"
+        with pytest.raises(ValueError):
+            json.loads(extra)
+    expected = _expired_calls(env)
+    with usage_store.hold(env.root) as txn:
+        txn.conn.execute("DELETE FROM meta WHERE key GLOB 'expired_model:*'")
+        txn.set_meta("expired_models_indexed", None)
+        key = sorted(expected)[0]
+        original, = txn.conn.execute("SELECT extra FROM attempts WHERE attempt_id=?", (key,)).fetchone()
+        txn.conn.execute("UPDATE attempts SET extra=? WHERE attempt_id=?", (extra, key))
+
+    report = usage_store.migrate_from_journal(env.root, initialize_journal=True)
+    assert report["status"] == "already_completed" and report["expired_models"] == "partial"
+    assert key in caplog.text and "private" not in caplog.text
+    with usage_store.hold(env.root) as txn:
+        assert txn.expired_model_ids() == expected - {key}
+        assert not txn.meta("expired_models_indexed")
+        assert txn.conn.execute("SELECT extra FROM attempts WHERE attempt_id=?", (key,)).fetchone()[0] == extra
+        txn.conn.execute("UPDATE attempts SET extra=? WHERE attempt_id=?", (original, key))
+
+    assert usage_store.migrate_from_journal(env.root, initialize_journal=True)["expired_models"] == "created"
+    with usage_store.read(env.root) as txn:
+        assert txn.expired_model_ids() == expected and txn.meta("expired_models_indexed")
+
+
+def test_index_does_not_hide_column_errors(env, monkeypatch):
+    from ouroboros._usage_open_sets import seed_interruptions
+
+    _expired_calls(env)
+    with usage_store.hold(env.root) as txn:
+        txn.set_meta("expired_models_indexed", None)
+
+        def broken_columns(*args):
+            raise ValueError("column conversion")
+
+        monkeypatch.setattr(usage_store, "_apply_columns", broken_columns)
+        with pytest.raises(ValueError, match="column conversion"):
+            seed_interruptions(txn, None)
+
+
+def test_vision_interruption_evidence_updates_the_expired_index(env):
+    from ouroboros import tool_custody
+    import os
+
+    scope = usage.UsageScope(drive_root=env.root, task_id="system:vision", non_task_operation=True)
+    with usage.usage_scope(scope):
+        attempt = usage.reserve_attempt(usage.AttemptRequest(model="vision", provider="claudexor", reservation_usd=1))
+    with tool_custody.vision_sender():
+        usage.mark_dispatched(attempt, local_answer_owner_pid=os.getpid(), task_receiver=False)
+    key = attempt.attempt_id
+    with usage_store.hold(env.root) as txn:
+        assert not txn.expired_model_ids()
+        rev = txn.attempt(key)["revision"]
+        assert txn.record_evidence(key, {"interruption_cause": "host_timeout"}, expected_revision=rev)
+        assert txn.expired_model_ids() == {key}
+        assert txn.record_evidence(key, {"physical_failure": {"code": "cancelled"}}, expected_revision=rev + 1)
+    with usage_store.read(env.root) as txn:
+        assert not txn.expired_model_ids()
+
+
+@pytest.mark.parametrize("fault", ["evidence", "unresolved"])
+@pytest.mark.parametrize("reason", ["deadline", "owner_restart"])
+def test_interruption_survives_one_busy_write(env, monkeypatch, fault, reason):
+    from ouroboros import llm_claudexor as transport
+    from ouroboros.llm import LLMClient
+    from tests._native_model_testing import Gateway, MODEL, result
+
+    gateway = Gateway(results=[result(knowledge="exact", cash=0.4)])
+    gateway.pending, gateway.store_identity = True, "original"
+    gateway.lose_create = reason == "owner_restart"
+    monkeypatch.setattr(transport, "model_gateway", lambda factory: gateway)
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda: gateway)
+    evidence, write, refused = usage_store.Txn.record_evidence, usage_store.Txn.write, []
+
+    def contend(stage):
+        if stage == fault and not refused:
+            refused.append(stage)
+            error = usage.UsageLockUnavailable("busy", reason="contention")
+            error.rollback_confirmed = True
+            raise error
+
+    def record(txn, aid, fields, **kwargs):
+        if fields.get("interruption_cause"):
+            contend("evidence")
+        return evidence(txn, aid, fields, **kwargs)
+
+    def transition(txn, row, *args, **kwargs):
+        contend(row["state"])
+        return write(txn, row, *args, **kwargs)
+
+    monkeypatch.setattr(usage_store.Txn, "record_evidence", record)
+    monkeypatch.setattr(usage_store.Txn, "write", transition)
+    scope = usage.UsageScope(drive_root=env.root, task_id="system:ui_translation", non_task_operation=True)
+    with usage.usage_scope(scope), pytest.raises(transport.ClaudexorModelError):
+        LLMClient().chat([], MODEL, model_poll_control=lambda: reason if gateway.creates else None)
+    key, = gateway.creates
+    assert refused == [fault]
+    with usage_store.read(env.root) as txn:
+        row = txn.attempt(key)
+        assert row["state"] == "unresolved"
+        assert row.get("interruption_cause") == ("host_timeout" if reason == "deadline" else "app_restart")
+        assert row["physical_failure"]["cancel_pending"] and txn.expired_model_ids() == {key}
+    reconcile_abandoned_usage(env.root)
+    assert gateway.cancels == [("op-0", "host_cancelled")]
+    gateway.pending = False
+    reconcile_abandoned_usage(env.root)
+    with usage_store.read(env.root) as txn:
+        assert not txn.expired_model_ids() and txn.attempt(key)["cost_usd"] == 0.4
+
+
+def test_late_acceptance_after_hourly_key_misses_is_still_collected(env, monkeypatch):
+    from datetime import datetime, timezone, timedelta
+    from ouroboros import terminal_cost_reconciliation as duty
+    from ouroboros.observability import persist_call
+    from tests._native_model_testing import Gateway, REF, result
+
+    _terminal(env)
+    attempt = _attempt(env, provider="claudexor")
+    key = attempt.attempt_id
+    persist_call(env.root, task_id="child", call_id=f"{key}_model_request", keep_raw=True, payload={},
+                 call_type="llm_claudexor_request", manifest={"store_identity": "original", "invocation_id": key,
+                 "request_ref": REF, "creditApproval": {"request": key},
+                 "capture_failure_evidence": False, "capture_effort_evidence": False})
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(duty, "datetime", SimpleNamespace(now=lambda tz: now))
+    monkeypatch.setattr("ouroboros.utils.utc_now_iso", lambda: now.isoformat())
+    gateway = Gateway(results=[result(knowledge="exact", cash=0.4)])
+    gateway.store_identity = "original"
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda: gateway)
+    for minutes in (1, 2, 4, 8, 16, 32, 60, 60, 60):
+        reconcile_abandoned_usage(env.root)
+        row = _final(env, attempt)
+        assert row["state"] == "dispatched" and row["recovery"]["outcome"] == "unresolved"
+        now += timedelta(minutes=minutes)
+        assert datetime.fromisoformat(row["recovery"]["due_at"]) == now
+    gateway.accepted_operations[key] = 0
+    reconcile_abandoned_usage(env.root)
+    assert gateway.lookups == [key] * 10 and not gateway.creates
+    assert _final(env, attempt)["cost_usd"] == 0.4
+
+
+def test_timeout_with_no_cancel_owed_is_not_a_legacy_timeout():
+    from ouroboros._usage_open_sets import expired_model_call
+
+    row = {"provider": "claudexor", "state": "unresolved", "interruption_cause": "host_timeout"}
+    assert expired_model_call(row)
+    assert expired_model_call({**row, "physical_failure": {}})
+    assert not expired_model_call({**row, "physical_failure": {"cancel_pending": False}})

@@ -286,14 +286,17 @@ def _state(ctx, tid, logical, task, drive, carrier, running, *, observer=False, 
     while the source room answers. A Project observer that will share with its tree gets no ordinary queued row;
     its logical tree must agree with the canonical retry authority. A proved attempt of the addressee is no observer,
     even when that proof arrives too late for addressed delivery."""
-    from ouroboros.budget_pause import STATE_PAUSED, STATE_PAUSING, budget_pause_row, exact_pause_marker
+    from ouroboros.budget_pause import STATE_PAUSED, STATE_PAUSING, STATE_RESUME_GRANTED, budget_pause_row, exact_pause_marker
     from ouroboros.cancel_intents import CancelIntentLineageIndeterminate, _validated_retry_root, cancel_pending
     from ouroboros.conversation_lease import author_intake_accepting, author_intake_closed, author_intake_stale, task_attempt
     from ouroboros.owner_mailbox import mailbox_drain_ended
     from ouroboros.owner_pause import fence_closed, read_fence
     from ouroboros.room_reader import unheld_cold_sleep
+    from ouroboros.work_stop import failed_wake_return_grant
+    from supervisor.exact_resume_publication import _same_wake_grant
     from supervisor.queue import ACCEPTANCE_FENCES
     from supervisor.queue_transitions import budget_pause_fact
+    from supervisor.restart_retention import _running_exact_pause
 
     if carrier is None or not drains_mail(task):
         return "not_reading"
@@ -312,16 +315,28 @@ def _state(ctx, tid, logical, task, drive, carrier, running, *, observer=False, 
     fences = getattr(ctx, "BUDGET_ROOT_FENCES", None)
     if not running and unheld_cold_sleep(drive, tid, task, fences=fences, canonical=ctx.DRIVE_ROOT):
         return _reading(task, ctx.DRIVE_ROOT)
-    if budget_pause_fact(task, fences) is not None:
+    attempt = (carrier.get("attempt") if isinstance(carrier, dict) else None) or task_attempt(task)
+    # The reaper can already have put the sleep's locator back on RUNNING. Only its own durable park can read.
+    marker = budget_pause_fact(task, fences)
+    if marker is not None and not (running and marker.get("reason") == "sleep" and not marker.get("refusal")
+                                   and _running_exact_pause(tid, task, attempt)):
         return "paused"
     if not running:
         return "not_reading" if observer or task.get("_terminalization_retry") else _reading(task, ctx.DRIVE_ROOT)
-    attempt = (carrier.get("attempt") if isinstance(carrier, dict) else None) or task_attempt(task)
     # A park of this attempt is durable before its loop leaves (``BudgetPauseRequested``), and the loop drains no
     # more, open fact or not, until the supervisor parks the row (``install_exact_budget_pause``): judged as that row
-    # will be, an unheld sleep or detach takes the words and any other park keeps them as context. A granted, consumed
-    # or older attempt's pause is no park of this handoff.
+    # will be, an unheld sleep or detach takes the words and any other park keeps them as context.
+    resume = task.get("_budget_pause_resume")
     pause = budget_pause_row(task.get("budget_drive_root") or ctx.DRIVE_ROOT, tid)
+    if marker is not None and (pause.get("state") != STATE_PAUSED or any(
+            pause.get(key) != marker["checkpoint"].get(key)
+            for key in ("pause_id", "pause_generation", "task_attempt", "source_ref"))):
+        return "paused"
+    # A refused wake cannot reach its first drain, even while its grant still awaits revocation.
+    if (pause.get("state") == STATE_RESUME_GRANTED and isinstance(resume, dict)
+            and (grant := failed_wake_return_grant(pause)) and not grant.get("revoked_at")
+            and _same_wake_grant(pause, grant, resume, attempt)):
+        return "paused"
     if pause.get("state") in (STATE_PAUSING, STATE_PAUSED) and pause.get("task_attempt") == attempt:
         parked = {**task, "_budget_pause": exact_pause_marker(pause, default_root=str(task.get("root_task_id") or tid))}
         return _reading(task, ctx.DRIVE_ROOT) if unheld_cold_sleep(drive, tid, parked, fences=fences, canonical=ctx.DRIVE_ROOT) else "paused"

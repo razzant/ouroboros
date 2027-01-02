@@ -545,7 +545,7 @@ def _admitted(door, tmp_path, monkeypatch, files):
         return {**queues._task_from_schedule(queues.list_scheduled_tasks(tmp_path)["tasks"][0]), "id": "follow-up"}
     monkeypatch.setattr(workers, "WORKERS", {0: SimpleNamespace()})
     host = SimpleNamespace(DRIVE_ROOT=tmp_path, WORKERS=workers.WORKERS, PENDING=workers.PENDING, bridge=None,
-                           append_jsonl=lambda *_a, **_k: None, persist_queue_snapshot=lambda **_k: True,
+                           append_jsonl=lambda *_a, **_k: None, persist_queue_snapshot=queues.persist_queue_snapshot,
                            enqueue_task=queues.enqueue_task, load_state=lambda: {"owner_chat_id": 1})
     main.current_chat_id, main.event_queue = 1, SimpleNamespace(put_nowait=lambda evt: _handle_promote_chat_to_task(evt, host))
     answer = _start_task(main, "Check it", title="Report", workspace="none", owner_words=cite)

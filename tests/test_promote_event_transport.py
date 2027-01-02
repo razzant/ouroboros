@@ -831,7 +831,7 @@ def test_source_resolution_runs_off_supervisor_loop_and_continues_once(
     monkeypatch.setattr(workers, "DRIVE_ROOT", tmp_path)
     monkeypatch.setattr(workers, "WORKERS", {0: types.SimpleNamespace()})
     monkeypatch.setattr(workers, "_WORKER_POOL_DISABLED_REASON", "")
-    monkeypatch.setattr(supervisor_queue, "DRIVE_ROOT", tmp_path)
+    supervisor_queue.init(tmp_path)
     monkeypatch.setattr(supervisor_queue, "PENDING", pending)
     monkeypatch.setattr(supervisor_queue, "RUNNING", {})
     monkeypatch.setattr(supervisor_queue, "ADMISSION_RESERVATIONS", {})
@@ -841,7 +841,7 @@ def test_source_resolution_runs_off_supervisor_loop_and_continues_once(
         PENDING=pending,
         bridge=None,
         enqueue_task=supervisor_queue.enqueue_task,
-        persist_queue_snapshot=lambda **_kwargs: True,
+        persist_queue_snapshot=supervisor_queue.persist_queue_snapshot,
         load_state=lambda: {"owner_chat_id": 1},
         append_jsonl=lambda *_args, **_kwargs: None,
     )

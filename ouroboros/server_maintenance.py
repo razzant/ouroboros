@@ -1374,12 +1374,14 @@ def _prior_worker_ended(row: dict) -> bool:
 
 
 def _hold_split_returns(root, *, update=None):
-    """Recheck even a saved PENDING successor. Boot and Update both hold admission.
+    """Recheck every queued return whose worker may have ended first (``split_return_attempt``), also after a stop
+    that could not. Boot and Update both hold admission; a tick asks a wait again (``settle_update_waits``).
     Pair the candidate with its in-memory gate. RUNNING is serialized whole, so its gate
     belongs only to the captured update. A None entry owes proof of ownership."""
     from supervisor import queue, restart_retention, workers
     from supervisor.active_activity import get_direct_activity_registry
-    from supervisor.ended_work_helpers import PRIOR_OWNER_UNCONFIRMED, pending_working_return
+    from supervisor.ended_work_helpers import PRIOR_OWNER_UNCONFIRMED
+    from supervisor.restart_returns import AWAITING_UPDATE, split_return_attempt
 
     bound = same_drive(queue.DRIVE_ROOT, root) and (update is None or same_drive(update.get("root"), root))
     if bound is False:
@@ -1388,8 +1390,8 @@ def _hold_split_returns(root, *, update=None):
     if bound and batch and same_drive(workers.DRIVE_ROOT, root):
         update["root"] = workers.DRIVE_ROOT  # abort compares the pool's spelling under Q, without another stat
     with queue._queue_lock:
-        candidates = {tid: (task, task) for task in queue.PENDING
-                      if (tid := task.get("id")) and (update is None or tid in batch) and pending_working_return(task)}
+        candidates = {tid: (task, task) for task in queue.PENDING if (tid := task.get("id"))
+                      and (update is None or tid in batch) and split_return_attempt(task) is not None}
         for tid, captured in batch.items():
             meta = captured["meta"]
             if (tid not in candidates and queue.RUNNING.get(tid) is meta
@@ -1408,16 +1410,16 @@ def _hold_split_returns(root, *, update=None):
                 with queue._queue_lock:
                     gate.pop("_prior_terminal_unchecked", None)
             continue
-        ready = bound and local is False
+        ready = bound and local is not True  # a folder that does not answer is asked again, as its file is
         if captured:
             ready = (ready and tid not in direct and prior.get("id") == tid
                      and restart_retention.captured_worker_ended(captured["meta"], captured))
             if gate is task:
-                source = task["_working_recovery"]
                 ready = (ready and tid not in running and same_drive(task["drive_root"], prior.get("drive_root"))
-                         and source.get("continued_from_attempt", source.get("from_attempt")) == captured["attempt"])
+                         and split_return_attempt(task) == captured["attempt"])
         with queue._queue_lock:
             gate["_prior_terminal_unchecked"] = PRIOR_OWNER_UNCONFIRMED
+            AWAITING_UPDATE.add(tid)
         returns[tid] = (task, gate) if ready else None
     return returns
 
@@ -1540,7 +1542,10 @@ def _run_startup_task_recovery(
     intent_errors = []
     try:  # its own step: an unsettled new-work intent is no reason to skip the file recovery below
         from ouroboros.gateway.routing_decision import reconcile_picker_intents  # also gives back their cards
-        reconcile_picker_intents(drive_root, protected=protected)
+        from supervisor.worker_promotion import restore_start_receipts
+        running = [row["task"] for row in found.document.get("running", [])
+                   if isinstance(row.get("task"), dict) and row["task"].get("id") == row.get("id")]
+        reconcile_picker_intents(drive_root, protected=protected | restore_start_receipts(drive_root, saved + running))
     except Exception:
         intent_errors.append("promotion_intent_reconcile_failed")
         log.warning("Startup new-work intent reconciliation deferred", exc_info=True)

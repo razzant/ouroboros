@@ -306,6 +306,46 @@ def test_a_gone_carrier_row_is_unknown_before_any_stored_fact_is_read(tmp_path, 
 WRITER_WAIT = {"_budget_pause_hold": {"reason": "continuation_writer_unsettled"}}
 
 
+@pytest.mark.parametrize("reason,fields,cause", [
+    ("sleep", {"rail": "model_sleep", "sleep": {"mode": "cold"}, "auto_resume": False}, "technical_resume"),
+    ("authority", {"cause": "dispatch_fence_unreadable", "auto_resume": True}, "technical_resume"),
+    ("authority", {"cause": "safety_record_unwritable", "auto_resume": False}, "safety_record_unwritable"),
+])
+def test_failed_wake_return_names_the_manual_step_from_hot_facts(tmp_path, monkeypatch, reason, fields, cause):
+    from ouroboros.budget_pause import exact_pause_marker
+
+    pause = {**_pause("control_authority_unreadable", reason=reason, scope="task", basis=None), **fields,
+             "grant": {"grant_id": "g", "revoked_at": 2, "return_refusal": "saved_work_unverified"}}
+    seed_result(tmp_path, "wake-x", {"status": "scheduled", "budget_pause": pause})
+    task = {"id": "wake-x", "metadata": _launched(), "_budget_pause": exact_pause_marker(pause)}
+    monkeypatch.setattr("supervisor.queue.PENDING", [task])
+    monkeypatch.setattr("ouroboros.task_results.load_task_result", lambda *a, **kw: pytest.fail("read task body"))
+    held = hold.held_wake_cause(tmp_path, "wake-x")
+    assert held == {"cause": cause, "ceiling_usd": None}
+    described = view.describe_consciousness_state({"live_wake_task_id": "wake-x", "live_wake_held": True,
+                                                  "live_wake_hold": held}, True)
+    assert (described["detail"], described["detail_note"]) == hold.HELD_WORDS[cause]
+
+
+def test_failed_wake_return_does_not_explain_another_veto(tmp_path, monkeypatch):
+    from ouroboros.budget_pause import exact_pause_marker
+
+    pause = {**_pause("model_sleep", reason="sleep", scope="task", basis=None),
+             "grant": {"grant_id": "g", "revoked_at": 2, "return_refusal": "saved_work_unverified"}}
+    seed_result(tmp_path, "wake-x", {"status": "scheduled", "budget_pause": pause})
+    marker = exact_pause_marker(pause)
+    task = {"id": "wake-x", "_budget_pause": marker}
+    for veto, cause in [({"_budget_pause_hold": {"reason": "panic_hold"}}, "panic"),
+                        ({"_budget_pause_hold": {"reason": "owner_restart_hold"}}, "restart"),
+                        ({"_budget_pause_hold": {"reason": "unsaved_pause_intent"}}, "owner"),
+                        (WRITER_WAIT, ""), ({"_owner_hold": True}, "")]:
+        monkeypatch.setattr("supervisor.queue.PENDING", [{**task, **veto}])
+        assert hold.held_wake_cause(tmp_path, "wake-x")["cause"] == cause
+    monkeypatch.setattr("supervisor.queue.PENDING", [task])
+    marker["refusal"]["grant_id"] = "earlier"
+    assert hold.held_wake_cause(tmp_path, "wake-x")["cause"] == ""
+
+
 def test_a_writer_wait_is_no_wait_for_a_worker(tmp_path, monkeypatch):
     """The worker skips a row whose predecessor's writers have not settled (work_stop.writer_wait): it is not waiting
     for a worker, so "queued" is not said of it."""

@@ -1526,7 +1526,7 @@ def test_a_start_from_ruled_work_hands_its_rules_to_that_work_alone(ruled, monke
     assert text.startswith("Queued to start: separate task"), text
     assert ("routing rules choose that work's model" in text) is (where != "its own ruled room")
     [event] = events
-    host = SimpleNamespace(enqueue_task=queue.enqueue_task, persist_queue_snapshot=lambda **kw: True,
+    host = SimpleNamespace(enqueue_task=queue.enqueue_task, persist_queue_snapshot=queue.persist_queue_snapshot,
                            load_state=lambda **kw: {"owner_chat_id": 1}, DRIVE_ROOT=root, REPO_DIR=config.REPO_DIR)
     assert queue.reserve_task_admission(event["task_id"], event["routing_token"], drive_root=root)["status"] == "reserved"
     assert workers.promote_chat_to_task(event, host)["status"] == "scheduled"
@@ -1616,7 +1616,7 @@ def test_a_start_declared_own_never_inherits_routing_rules(ruled, monkeypatch, s
     assert is_declared_own(event) and INTENT not in event.get("metadata", {})
     if not scheduled:  # the previous producer could carry the policy into an already-emitted own start
         event["metadata"] = {INTENT: {"revision": revision, "room": "own-orchard", "inherited": True}}
-    host = SimpleNamespace(enqueue_task=queue.enqueue_task, persist_queue_snapshot=lambda **kw: True,
+    host = SimpleNamespace(enqueue_task=queue.enqueue_task, persist_queue_snapshot=queue.persist_queue_snapshot,
                            load_state=lambda **kw: {"owner_chat_id": 1}, DRIVE_ROOT=ruled.root, REPO_DIR=config.REPO_DIR)
     assert queue.reserve_task_admission(event["task_id"], event["routing_token"], drive_root=ruled.root)["status"] == "reserved"
     outcome = workers.promote_chat_to_task(event, host)

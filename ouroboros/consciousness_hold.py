@@ -119,17 +119,18 @@ def queue_veto(row: Any, budget_fences: Any = None) -> bool:
     return bool(current_stop(observed, {"budget": fences}) or writer_wait(row) or continuation_refusal(row))
 
 
-def hold_cause(metadata: dict, own: dict, members=(), held: str | None = None, veto: bool = False) -> dict:
+def hold_cause(metadata: dict, own: dict, members=(), held: str | None = None, veto: bool = False,
+               *, refusal: dict | None = None) -> dict:
     """``{"cause", "ceiling_usd"}``: what holds my own held wake, only as far as its records prove it (pure).
 
     ``own`` is the wake's pause row, ``members`` the pause rows of its paused tree members, ``held`` what its queue
-    row holds it with (``queue_hold``; None: nothing), ``veto`` whether that row keeps a self-waking pause from going
-    on by itself (``queue_veto``). The wake paused at the
+    row holds it with (``queue_hold``; None: nothing), ``refusal`` the queue's refusal and ``veto`` any independent
+    block on waking by itself (``queue_veto``). The wake paused at the
     carried ceiling (initial or renewed), or, child first, its tree's latch refused it while a member
     holding that inherited number paused at it: the launch stamp (``consciousness_wake.wake_task_metadata``) names
     ``allowance``, ``allowance_and_cap`` or ``per_task_cap``, and a record from before the stamp is only
     ``launch_ceiling``. Otherwise the pause's own reason or rail: ``owner``, ``sleep``, ``technical`` (a typed cause
-    that continues by itself), ``technical_resume`` (an older, untyped one), ``safety_record_unwritable`` (manual
+    that continues by itself), ``technical_resume`` (an untyped pause or a failed return), ``safety_record_unwritable`` (manual
     Resume after a write failure), ``total_budget``,
     ``per_task_fence``; a queue veto takes a self-waking pause's promise (a stop of the app or Panic says itself, an
     owner's unsaved Pause ``owner``, anything else ``""``). With
@@ -139,6 +140,7 @@ def hold_cause(metadata: dict, own: dict, members=(), held: str | None = None, v
                                         REASON_SLEEP, STATE_PAUSED, STATE_PAUSING)
     from ouroboros.consciousness_allowance import at_wake_ceiling
     from ouroboros.task_pacing import recorded_producer_ceiling
+    from ouroboros.work_stop import failed_wake_return_fields
 
     metadata = metadata if isinstance(metadata, dict) else {}
     own = own if isinstance(own, dict) else {}
@@ -148,8 +150,12 @@ def hold_cause(metadata: dict, own: dict, members=(), held: str | None = None, v
     technical = "technical" if own.get("auto_resume") is True else (
         SAFETY_RECORD_UNWRITABLE if own.get("cause") == SAFETY_RECORD_UNWRITABLE else "technical_resume")
     other = {REASON_OWNER: "owner", REASON_SLEEP: "sleep", REASON_AUTHORITY: technical}.get(reason)
-    if other in ("sleep", "technical") and veto:
-        return {"cause": held if held in ("restart", "panic", "owner") else "", "ceiling_usd": None}
+    if other in ("sleep", "technical"):
+        failed = failed_wake_return_fields(own)
+        if veto or (refusal and refusal != failed.get("refusal")):
+            other = held if held in ("restart", "panic", "owner") else ""
+        elif failed:
+            other = "technical_resume"
     if other or reason != "budget":
         return {"cause": other or "", "ceiling_usd": None}
     lifted = isinstance(metadata.get("producer_allowance_lifted"), dict)
@@ -209,6 +215,7 @@ def held_wake_cause(drive_root, task_id: str, *, window=None) -> dict:
     from ouroboros.store import acquisition_budget
     from ouroboros.store_hot_facts import controls
     from ouroboros.task_results import load_task_result
+    from ouroboros.work_stop import continuation_refusal, pause_marker
     from supervisor import queue as q
     from supervisor.consciousness_carriers import paused_tree_members
 
@@ -220,7 +227,11 @@ def held_wake_cause(drive_root, task_id: str, *, window=None) -> dict:
             if row is None:
                 return {"cause": "", "ceiling_usd": None}
             row, metadata = dict(row), dict(row.get("metadata") or {})
-            held, veto = queue_hold(row, q.BUDGET_ROOT_FENCES), queue_veto(row, q.BUDGET_ROOT_FENCES)
+            held = queue_hold(row, q.BUDGET_ROOT_FENCES)
+            # Match the marker's refusal to the revoked grant outside the lock. Other vetoes still win.
+            refusal = dict(continuation_refusal(row))
+            observed = {**row, "_budget_pause": pause_marker(row)} if refusal else row
+            veto = queue_veto(observed, q.BUDGET_ROOT_FENCES)
         facts = controls(drive_root, task_id)
         own = facts.get("budget_pause") or {}
         started = _start_of(own)
@@ -245,7 +256,7 @@ def held_wake_cause(drive_root, task_id: str, *, window=None) -> dict:
                 metadata = wake_ceiling_metadata(load_task_result(drive_root, task_id, strict=True) or {}) or metadata
         except Exception:
             log.debug("The task record of held wake %s is unreadable; its launch stamp stands", task_id, exc_info=True)
-    result = {**hold_cause(metadata, own, members, held, veto), **started}
+    result = {**hold_cause(metadata, own, members, held, veto, refusal=refusal), **started}
     if window is not None and allowance_stopped(metadata, own, witnesses):
         result.update(_resume_room(drive_root, task_id, metadata, own))
     if result["cause"] == "total_budget":

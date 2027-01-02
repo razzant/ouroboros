@@ -162,7 +162,7 @@ def _received_here(row: Mapping[str, Any]) -> bool:
 
 def _mark_received(root: Any, row: dict) -> None:
     # Admission precedes store publication. An already active record needs no GC notification.
-    row.update(status=_RETURN_BOUND, return_generation=_PROCESS_GENERATION,
+    row.update(records.unsaid_update(row), status=_RETURN_BOUND, return_generation=_PROCESS_GENERATION,
                return_pid=os.getpid(), updated_at=utc_now_iso())
     atomic_write_json(_restart_transaction_path(root, row["transaction_id"]), row, fsync=True)
 
@@ -1009,7 +1009,7 @@ def _handoff_wait_source(drive_root: Any, task: Mapping[str, Any], attempt: int)
                 state["runs"].setdefault(run.run_id, {**holder, "status": "wake_pending" if holder.get("pending_wake") else "adopted"})
         else:
             deferred[holder["pending_invocation_id"]] = dict(holder)
-    state.update(deferred_holders=deferred, blocked_holders=blocked)
+    state.update(deferred_holders=deferred, blocked_holders=blocked, previous=previous)
     return state
 
 
@@ -1064,7 +1064,7 @@ def prepare_handoff(
            "worker_id": int(worker_id), "generation": _PROCESS_GENERATION, "supervisor_pid": os.getpid(),
            "exitcode": exitcode, "restart_transaction_id": str(restart_transaction_id or ""),
            "no_resume_veto_causes": list(NO_RESUME_CAUSES), "created_at": utc_now_iso(),
-           **checkpoints.task_facts(supervision)}
+           **checkpoints.task_facts(supervision), **holders.displaced(supervision["previous"], int(old_attempt))}
     _write(drive_root, row)
     return holders.read_view(row)
 
@@ -1197,7 +1197,6 @@ def prepare_planned_restart_handoffs(
             old_attempt=old_attempt,
             new_attempt=old_attempt + 1,
             worker_id=int(meta.get("worker_id") or 0),
-            exitcode=None,
             restart_transaction_id=transaction_id,
         )
         if not row or not any(h.get("status") == "reserved" for h in row["holders"]):
@@ -1298,8 +1297,11 @@ def pre_adopt_planned_handoffs(
             mismatch = "previous_supervisor_generation_not_dead"
         elif int(row.get("new_attempt") or 0) != int(task.get("_attempt") or 1):
             mismatch = "startup_attempt_mismatch"
+        own = holders.of_attempt(row, int(task.get("_attempt") or 1)) if task and not restricted else row
         try:
-            if mismatch:
+            if own is not row and own:  # it returned itself, held or not: a later Resume still needs what it adopted
+                _write(drive_root, own)
+            elif mismatch:
                 veto_handoff(drive_root, task_id, mismatch, boot_record=row)
             elif _pre_adopt_holders(drive_root, task, row):
                 adopted.add(task_id)
@@ -1517,9 +1519,12 @@ def adopt_handoff(ctx: Any, task: Mapping[str, Any]) -> dict[str, Any]:
 
     drive, task_id, saved = custody.custody_root(ctx), str(task.get("id") or ""), bool(governing_continuation(task))
     try:
-        row = _read(drive, task_id, strict=True)
+        record = _read(drive, task_id, strict=True)
     except (OSError, ValueError):
         return {"status": "recovery_required", "reason": "handoff_unreadable"}
+    row = holders.of_attempt(record, int(task.get("_attempt") or 1))
+    if record and not row:  # this attempt returned itself and had adopted nothing: only its successor's reservation ends
+        veto_handoff(drive, task_id, "attempt_returned_itself", boot_record=record)
     if not row or row.get("status") not in {"reserved", "pre_adopted", "adopted", "deferred"}:
         return {"status": "none"}
     try:
@@ -1547,11 +1552,6 @@ def adopt_handoff(ctx: Any, task: Mapping[str, Any]) -> dict[str, Any]:
         if receipt.get("reason"):
             holder["deferred_reason"] = receipt["reason"]
         receipts.append(receipt)
-        if receipt["status"] == "refused":
-            try:
-                custody.reconcile_task_runs(drive, task_id, run_ids=set())
-            except Exception:
-                pass
     row["status"] = ("adopted" if all(h["status"] == "adopted" for h in row["holders"]) else
                      "vetoed" if all(h["status"] == "refused" for h in row["holders"]) else "deferred")
     try:

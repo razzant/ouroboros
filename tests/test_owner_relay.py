@@ -2703,13 +2703,13 @@ def test_file_only_quiz_answer_opens_start_task_by_owner_source_with_empty_owner
 
     monkeypatch.setattr(workers, "DRIVE_ROOT", tmp_path)
     monkeypatch.setattr(workers, "WORKERS", {0: SimpleNamespace()})
-    monkeypatch.setattr(task_queue, "DRIVE_ROOT", tmp_path)
+    task_queue.init(tmp_path)
     monkeypatch.setattr(task_queue, "PENDING", [])
     monkeypatch.setattr(task_queue, "RUNNING", {})
     atomic_write_json(tmp_path / "state" / "queue_snapshot.json", {"worker_total": 1, "pending": [], "running": []})
     host = SimpleNamespace(
         DRIVE_ROOT=tmp_path, WORKERS={0: SimpleNamespace()}, PENDING=task_queue.PENDING, bridge=None,
-        append_jsonl=lambda *_a, **_kw: None, persist_queue_snapshot=lambda **_kw: True,
+        append_jsonl=lambda *_a, **_kw: None, persist_queue_snapshot=task_queue.persist_queue_snapshot,
         enqueue_task=task_queue.enqueue_task, load_state=lambda: {"owner_chat_id": 1},
     )
 
@@ -2884,13 +2884,13 @@ def test_retained_card_input_projects_verified_attachments_for_captioned_and_fil
 
     monkeypatch.setattr(workers, "DRIVE_ROOT", tmp_path)
     monkeypatch.setattr(workers, "WORKERS", {0: SimpleNamespace()})
-    monkeypatch.setattr(task_queue, "DRIVE_ROOT", tmp_path)
+    task_queue.init(tmp_path)
     monkeypatch.setattr(task_queue, "PENDING", [])
     monkeypatch.setattr(task_queue, "RUNNING", {})
     atomic_write_json(tmp_path / "state" / "queue_snapshot.json", {"worker_total": 1, "pending": [], "running": []})
     host = SimpleNamespace(
         DRIVE_ROOT=tmp_path, WORKERS={0: SimpleNamespace()}, PENDING=task_queue.PENDING, bridge=None,
-        append_jsonl=lambda *_a, **_kw: None, persist_queue_snapshot=lambda **_kw: True,
+        append_jsonl=lambda *_a, **_kw: None, persist_queue_snapshot=task_queue.persist_queue_snapshot,
         enqueue_task=task_queue.enqueue_task, load_state=lambda: {"owner_chat_id": 1},
     )
     ctx = context(tmp_path, opening_row)

@@ -32,7 +32,7 @@ Code: `supervisor/event_taxonomy.py` (the table of all kinds), `supervisor/event
 
 **From arrival to a reader.** The bridge accepts messages for the supervisor from people and programs by saving row, receipt and handover atomically. A persistently busy store refuses the message. After acceptance only context may be lost.
 
-**An ordinary message goes to its room's sole live reader.** In Main only the answering turn counts, even while awaiting my human, never a wake, call or `/review`. With no reader or several, a new turn opens and I choose. New work gets its own turn. Replay keeps the accepted model choice, tier and payer restrictions (PERSISTENCE). Paused, held or queued work takes no ordinary messages. An owner turn queued by an update or Restart takes them if nobody else reads. Other live works in the Project and their helpers and runs usually get the words as context.
+**Ordinary input** needs one reader before staging (one short wait) and at mail admission (no store wait). A move wins. Main counts its answering turn even while waiting; Projects count calls too. Pauses and holds exclude readers. Only saved openings can read while queued. Otherwise I choose in a new turn. A Presence rival must stay closed across the room read (local change or published fact). Room proof gates context to other trees. Retries keep the tree. New work starts separately. Replay keeps model, tier and payer restrictions (PERSISTENCE).
 
 **An app Reply addresses one work**, even queued or asleep, and reaches its unfinished helpers. Read bindings by work and ancestry, batch live readers, then recheck each under its mail lock. A move wins; a private Telegram number grants no Project. Telegram Replies start a Project turn or count as ordinary messages. If the work cannot take the Reply, its writing room answers. No Stop, Pause, hold or limit lifts. A refused write returns the turn to that room; an uncertain write (`unconfirmed`) gets neither a retry nor a second answerer.
 
@@ -120,7 +120,7 @@ Healthy workers keep serving. A refused spawn delays growth 90 seconds. After th
 
 **Preparing** ends at handoff after a save and a fresh admission check. While an update changes files, words wait and calls and wakes are refused. Restart can queue my human's unassigned words without a task record. A Project move or missing folder delays their start (§6.15).
 
-**Turns inside the server.** Calls need a thread. Other turns use one with a notice only if no worker can start, including Presence after a failed pool start. Stop acts at the next step.
+**Server threads** run calls and, with notice, turns without a startable worker, including Presence. The thread owns the registered execution until it exits. Stop acts at the next step.
 
 Code: `supervisor/conversation_lane.py`, `supervisor/inline_carrier.py` (turns inside the server).
 

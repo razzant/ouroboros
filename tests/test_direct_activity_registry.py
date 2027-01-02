@@ -142,6 +142,8 @@ def test_a_turn_execution_moves_forward_only_and_ends_with_its_entry(monkeypatch
     registry.unregister("act-other")
     entry = registry.register("act-4", 4, reply_expected=True)
     assert entry.execution is execution and execution.task_id == "act-4"
+    registry.end_execution(execution)  # admission returned before the activity
+    assert registry.executions() == [execution] and execution.ended_at is None
     assert registry.snapshot()[0]["turn_phase"] == "admitted"
     execution.observe("log_event", {"type": "context_building_started"})
     call = {"llm_call_id": "llm-1"}
@@ -234,6 +236,12 @@ def test_a_registered_turn_without_a_begun_execution_gets_one_and_a_replacement_
     first = registry.register("act-5", 5, client_message_id="m-5")
     assert first.execution is not None and first.execution.phase == "admitted"
     assert first.execution.client_message_id == "m-5" and registry.executions() == [first.execution]
+    # A replacement can fail after taking the id but before the entry adopts it.
+    refused = registry.begin_execution(5)
+    with pytest.raises(ValueError):
+        registry.register("act-5", "invalid-chat")
+    registry.end_execution(refused)
+    assert refused.ended_at is not None and registry.executions() == [first.execution]
     second = registry.register("act-5", 5)
     assert registry.executions() == [second.execution] and second.execution is not first.execution
     registry.clear()
@@ -277,3 +285,105 @@ def test_only_an_owner_turn_reports_its_first_dispatch():
     assert [(frame["direct_turn"]["task_id"], frame["direct_turn"]["execution_id"]) for frame in frames
             if "direct_turn" in frame] == [("owner-1", owner.execution_id)]
     registry.unregister("owner-1")
+
+
+def test_inline_start_adopts_only_explicit_owned_execution(monkeypatch):
+    from collections import deque
+    import contextlib
+
+    from ouroboros.task_carrier import EXECUTOR_INLINE_CALL, EXECUTOR_INLINE_DEGRADED
+    from supervisor import active_activity, conversation_lane, inline_carrier
+
+    registry = DirectActivityRegistry()
+    running: dict = {}
+    pool = SimpleNamespace(
+        RUNNING=running,
+        WORKERS={},
+        Worker=lambda **kw: SimpleNamespace(**kw),
+        _repo_writer_gate_lock=contextlib.nullcontext(),
+        get_event_q=lambda **kw: None,
+    )
+    monkeypatch.setattr(active_activity, "_DIRECT_ACTIVITY_REGISTRY", registry)
+    monkeypatch.setattr(active_activity, "_DIRECT_TURNS", deque(maxlen=active_activity.DIRECT_TURNS_KEPT))
+    monkeypatch.setattr("supervisor.state.append_jsonl", lambda *a, **kw: True)
+    monkeypatch.setattr("supervisor.queue.persist_queue_snapshot", lambda **kw: None)
+    monkeypatch.setattr(inline_carrier, "_pool", lambda: pool)
+    monkeypatch.setattr(
+        inline_carrier,
+        "InlineCarrier",
+        lambda target, name, on_stop=None: SimpleNamespace(start=lambda: None, pid=None),
+    )
+    monkeypatch.setattr(conversation_lane, "armed", lambda: False)
+    monkeypatch.setattr(conversation_lane, "binding_allowed", lambda *a, **kw: True)
+    monkeypatch.setattr(conversation_lane, "binding_queue", lambda gate=None: contextlib.nullcontext(gate))
+    monkeypatch.setattr(conversation_lane, "_stop_projection_identity", lambda: None)
+    monkeypatch.setattr(conversation_lane, "_held_by_a_stop", lambda rows, **kw: set())
+    monkeypatch.setattr(conversation_lane, "_placement_waiting", lambda meta: False)
+
+    def start_inline(task_id: str, chat_id: int, client_message_id: str = "", *,
+                     executor: str = EXECUTOR_INLINE_DEGRADED, execution=None):
+        meta = {
+            "task": {"id": task_id, "chat_id": chat_id, "_is_direct_chat": True},
+            "client_message_id": client_message_id,
+            "reply_expected": True,
+            "worker_id": None,
+        }
+        running[task_id] = meta
+        agent = SimpleNamespace(owner_wait_callback=None, _event_queue=None)
+        slot = inline_carrier.start_inline_turn(
+            meta, executor=executor, reason="degraded", agent=agent, execution=execution,
+        )
+        assert slot is not None
+        return registry.get(task_id)
+
+    # Inline start without explicit execution (e.g. dispatch_awaiting_turns on admission's thread) gets
+    # a fresh execution even when chat_id and empty client_message_id match, or when either differs.
+    door_named = registry.begin_execution(11, client_message_id="m-first")
+    older_other = start_inline("older-other", 22, "m-older")
+    assert older_other.execution is not door_named
+    older_other.execution.bind_thread()
+    assert (older_other.execution.chat_id, older_other.execution.client_message_id) == (22, "m-older")
+    assert door_named.task_id == ""
+    registry.end_execution(door_named)
+    assert door_named.ended_at is not None and registry.executions() == [older_other.execution]
+
+    door_same_empty = registry.begin_execution(11, client_message_id="")
+    older_same_empty = start_inline("older-same-empty", 11, "")
+    assert older_same_empty.execution is not door_same_empty
+    older_same_empty.execution.bind_thread()
+    assert (older_same_empty.execution.chat_id, older_same_empty.execution.client_message_id) == (11, "")
+    assert door_same_empty.task_id == ""
+    registry.end_execution(door_same_empty)
+    assert door_same_empty.ended_at is not None
+    assert set(registry.executions()) == {older_other.execution, older_same_empty.execution}
+
+    # Explicit execution (handle_chat_direct -> run_inline_turn) is adopted only when it belongs to this turn,
+    # and only the adopting actor holds it past end_execution until unregister.
+    call_exec = registry.begin_execution(11, client_message_id="m-call")
+    mismatch = start_inline("wrong-chat", 99, "m-call", executor=EXECUTOR_INLINE_CALL, execution=call_exec)
+    assert mismatch.execution is not call_exec and call_exec.task_id == ""
+    call_entry = start_inline("live-call", 11, "m-call", executor=EXECUTOR_INLINE_CALL, execution=call_exec)
+    assert call_entry.execution is call_exec and call_exec.task_id == "live-call"
+    already_claimed = start_inline("second-claim", 11, "m-call", executor=EXECUTOR_INLINE_CALL, execution=call_exec)
+    assert already_claimed.execution is not call_exec and call_exec.task_id == "live-call"
+    registry.end_execution(call_exec)
+    assert call_exec.ended_at is None and call_exec in registry.executions()
+
+    for aid in ("older-other", "older-same-empty", "wrong-chat", "second-claim"):
+        registry.unregister(aid)
+    assert registry.executions() == [call_exec]
+    registry.unregister("live-call")
+    assert call_exec.ended_at is not None and registry.executions() == []
+
+    # Direct register calls still adopt only a matching unclaimed direct_chat execution on this thread.
+    direct_begun = registry.begin_execution(11, client_message_id="m-direct")
+    other_direct = registry.register("direct-other-msg", 11, client_message_id="m-other")
+    presence_entry = registry.register("presence-1", 11, client_message_id="m-direct", kind="presence")
+    own_direct = registry.register("direct-own", 11, client_message_id="m-direct", reply_expected=True)
+    assert other_direct.execution is not direct_begun and presence_entry.execution is not direct_begun
+    assert own_direct.execution is direct_begun and direct_begun.task_id == "direct-own"
+    registry.end_execution(direct_begun)
+    assert direct_begun.ended_at is None
+    for aid in ("direct-other-msg", "presence-1", "direct-own"):
+        registry.unregister(aid)
+    assert direct_begun.ended_at is not None and registry.executions() == []

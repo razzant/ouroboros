@@ -1995,6 +1995,7 @@ def test_a_lifespan_entered_again_waits_for_its_own_supervisor_before_its_update
 
     def supervisor(_settings):
         started.set()
+        srv._bootstrap_ok = True
         return _ready_supervisor(srv)
 
     monkeypatch.setattr(extension_loader, "reload_all", slow_reload)
@@ -2024,7 +2025,7 @@ def test_a_lifespan_entered_again_waits_for_its_own_supervisor_before_its_update
             reload_release.set()
             assert started.wait(10), "the supervisor starts once the extensions ended"
             _wait(lambda: judged, what="the finalizer's judgement of this generation")
-            assert judged == [{"supervisor_ready": True}]
+            assert judged == [{"supervisor_ready": True, "check_return_source": update_progress.check_return_source}]
     finally:
         reload_release.set()
         for thread in threading.enumerate():
@@ -2083,8 +2084,9 @@ def test_settings_and_chat_survive_a_pending_update_smoke(boot_app, native_boot_
     async def no_peer(*_args, **_kwargs):
         pass
 
-    def pending(*, supervisor_ready):
+    def pending(*, supervisor_ready, check_return_source):
         assert supervisor_ready is True
+        assert check_return_source is update_progress.check_return_source
         entered.set()
         assert release.wait(30)
         cleared.set()

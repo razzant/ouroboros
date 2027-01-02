@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import chat_chain as cc, dialogue_store as ds
+from ouroboros import chat_chain as cc, dialogue_store as ds, store_binding_rows as lineage
 from tests._dialogue import import_all
 from tests._source_scan import parse
 from ouroboros.utils import jsonl_generation_signature
@@ -472,15 +472,24 @@ def test_room_rows_are_the_room_evidence_rows_by_room_task_and_period(tmp_path):
 
 
 def test_a_projects_task_reach_reaches_python_in_one_step_whatever_its_size():
-    """The tasks under a project's bound tasks, by parent or by root, as the recursive query names them row by row,
-    handed to Python in one step (each ``sqlite3_step`` releases the GIL)."""
+    """The tasks under a project's bound tasks, by parent or by root, captured through ``store_capture``
+    and handed to Python in one step (each ``sqlite3_step`` releases the GIL)."""
     import sqlite3
 
     conn = sqlite3.connect(":memory:")
-    conn.execute("CREATE TABLE tasks (task_id TEXT PRIMARY KEY, parent_task_id TEXT, root_task_id TEXT)")
+    conn.executescript(
+        "CREATE TABLE tasks (task_id TEXT PRIMARY KEY, parent_task_id TEXT, root_task_id TEXT);"
+        "CREATE INDEX tasks_parent ON tasks(parent_task_id); CREATE INDEX tasks_root ON tasks(root_task_id);"
+    )
     tree = [(f"c{i}", f"c{i - 1}" if i else "bound", "bound" if i % 3 else None) for i in range(300)]
-    conn.executemany("INSERT INTO tasks VALUES (?,?,?)", tree + [("x1", "elsewhere", "elsewhere"), ("x2", None, None)])
-    rows_by_row = {str(row[0]) for row in conn.execute(cc._REACH.replace("json_group_array(id)", "id"), ('["bound"]',))}
+    all_rows = tree + [("x1", "elsewhere", "elsewhere"), ("x2", None, None)]
+    conn.executemany("INSERT INTO tasks VALUES (?,?,?)", all_rows)
+    expected = {"bound"}
+    while True:
+        added = {tid for tid, parent, root in all_rows if tid not in expected and (parent in expected or root in expected)}
+        if not added:
+            break
+        expected |= added
     stepped = []
 
     class Rows(list):
@@ -496,7 +505,10 @@ def test_a_projects_task_reach_reaches_python_in_one_step_whatever_its_size():
             stepped.append(len(rows))
             return rows
 
-    assert cc._reached(Stepped(), {"bound"}) == rows_by_row == {"bound", *(f"c{i}" for i in range(300))}
+    captured = cc._reached(Stepped(), lineage.descendant_queries({"bound"}))
+    assert {str(task) for page in captured for (task,) in page.tuples()} == expected == {
+        "bound", *(f"c{i}" for i in range(300))
+    }
     assert stepped == [1]
 
 
@@ -625,3 +637,155 @@ def test_a_source_that_fails_mid_page_still_answers_the_rows_it_read_first(tmp_p
         for item in cc.iter_rows(tmp_path):
             answered.append(item)
     assert answered == expected[:read_first] and read_first > cc._ADDRESS_PAGE
+
+
+def test_reached_handles_wide_frontier_under_999_variable_floor_cycles_and_nul_ids(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    import sqlite3
+    from ouroboros import store
+
+    conn = sqlite3.connect(":memory:")
+    conn.executescript(store._SCHEMA)
+    if hasattr(conn, "setlimit"):
+        conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
+    rows = [
+        ("bound-root", None, None),
+        *((f"g1-{i:03d}", "bound-root", None) for i in range(600)),
+        ("g2-parent", "g1-550", None),
+        ("g2-root", None, "g1-599"),
+        ("self", "self", "self"),
+        ("cyc-a", "cyc-b", None), ("cyc-b", "cyc-a", None),
+        ("cyc-1", "cyc-3", None), ("cyc-2", "cyc-1", None), ("cyc-3", None, "cyc-2"), ("cyc-leaf", "cyc-3", None),
+        ("pfx", None, None), ("wrong-child", "pfx", "pfx"),
+        ("pfx\x00bound", None, None), ("mid-clean", "pfx\x00bound", None),
+        ("grand\x00nul", "mid-clean", None), ("leaf-after-nul", None, "grand\x00nul"),
+        ("stranger", "other-root", "other-root"),
+    ]
+    conn.executemany("INSERT INTO tasks (task_id, parent_task_id, root_task_id) VALUES (?,?,?)", rows)
+
+    def reach(seeds):
+        return {str(task) for page in cc._reached(conn, lineage.descendant_queries(seeds)) for (task,) in page.tuples()}
+
+    expected_wide = {"bound-root", *(f"g1-{i:03d}" for i in range(600)), "g2-parent", "g2-root"}
+    assert reach({"bound-root"}) == expected_wide
+    assert reach({f"g1-{i:03d}" for i in range(600)}) == expected_wide - {"bound-root"}
+    assert reach({"self"}) == {"self"}
+    assert reach({"cyc-a"}) == {"cyc-a", "cyc-b"}
+    assert reach({"cyc-1"}) == {"cyc-1", "cyc-2", "cyc-3", "cyc-leaf"}
+    nul_expected = {"pfx\x00bound", "mid-clean", "grand\x00nul", "leaf-after-nul"}
+    assert reach({"pfx\x00bound"}) == nul_expected
+    many_nul = {f"nul-{i:03d}\x00seed" for i in range(600)}
+    assert reach(many_nul | {"pfx\x00bound"}) == many_nul | nul_expected
+
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.store_task({"task_id": "par", "status": "running", "_schema_version": 1})
+        txn.store_task({"task_id": "kid", "status": "running", "parent_task_id": "par", "_schema_version": 1})
+    assert cc.reached_tasks(tmp_path, ["par"]) == {"par", "kid"}
+    assert cc.reached_tasks(tmp_path, []) == set()
+
+    held, events = [], []
+    real_open, real_prepare, real_tuples = store.open_store, lineage.descendant_queries, cc.store_capture.Captured.tuples
+
+    @contextmanager
+    def tracked_open(*args, **kwargs):
+        with real_open(*args, **kwargs) as txn:
+            held.append(True)
+            try:
+                yield txn
+            finally:
+                held.pop()
+
+    def tracked_prepare(tasks):
+        assert not held, "seed queries must be prepared before opening the store"
+        events.append("prepare")
+        return real_prepare(tasks)
+
+    def tracked_tuples(self):
+        assert not held, "captured task ids must be unpacked after releasing the store"
+        events.append("unpack")
+        return real_tuples(self)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "open_store", tracked_open)
+        patch.setattr(lineage, "descendant_queries", tracked_prepare)
+        patch.setattr(cc.store_capture.Captured, "tuples", tracked_tuples)
+        assert cc.reached_tasks(tmp_path, ["par"]) == {"par", "kid"}
+    assert events == ["prepare", "unpack"]
+
+    monkeypatch.setattr(cc, "_reached", lambda *_a: (_ for _ in ()).throw(store.StoreBusy("busy")))
+    with pytest.raises(store.StoreBusy):
+        cc.reached_tasks(tmp_path, ["par"])
+
+
+def test_reached_query_plan_never_scans_tasks_under_skewed_analyze_statistics():
+    import re
+    import sqlite3
+    from ouroboros import store
+
+    conn = sqlite3.connect(":memory:")
+    conn.executescript(store._SCHEMA)
+    bulk = [(f"lone-{i}", None, "giant" if i % 2 else None) for i in range(2000)]
+    conn.executemany("INSERT INTO tasks (task_id, parent_task_id, root_task_id) VALUES (?,?,?)",
+                     [*bulk, ("c1", "bound", "bound"), ("c2", "c1", "bound")])
+    conn.execute("ANALYZE")
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_stat4'").fetchone():
+        conn.execute("DELETE FROM sqlite_stat4")
+    conn.execute("ANALYZE sqlite_master")
+
+    def assert_indexed_plan():
+        for sql, params in (*lineage.descendant_queries(["bound"]), *lineage.descendant_queries(["bound\x00id"])):
+            wrapped = f"SELECT json_group_array(json_array(id)) FROM ({sql})"
+            plan = [str(row[3]) for row in conn.execute("EXPLAIN QUERY PLAN " + wrapped, params)]
+            joined = " | ".join(plan)
+            assert "INDEX tasks_parent" in joined and "INDEX tasks_root" in joined, plan
+            assert not [step for step in plan if re.search(r"\bSCAN (?:TABLE )?(?:tasks|t)\b", step)], plan
+
+    assert_indexed_plan()
+    conn.execute("DELETE FROM sqlite_stat1 WHERE tbl='tasks'")
+    conn.executemany("INSERT INTO sqlite_stat1 VALUES (?,?,?)", [
+        ("tasks", None, "2"),
+        ("tasks", "tasks_parent", "10000 5000"),
+        ("tasks", "tasks_root", "10000 5000"),
+    ])
+    conn.execute("ANALYZE sqlite_master")
+    assert_indexed_plan()
+
+
+@pytest.mark.parametrize("tail", list(dict.fromkeys((lineage._REACH_TAIL, lineage._SINGLE_TERM))),
+                         ids=lambda sql: "single" if sql == lineage._SINGLE_TERM else "compound")
+def test_reached_tasks_work_follows_its_keys_not_the_store_after_a_stale_analyze(monkeypatch, tail):
+    """An open index range can look like SEARCH while visiting every unrelated task per vertex."""
+    import sqlite3
+    from contextlib import closing
+    from tests._cost_meter import vm_allowance
+    from ouroboros import store
+
+    insert = "INSERT INTO tasks (task_id, parent_task_id, root_task_id) VALUES (?,?,?)"
+    monkeypatch.setattr(lineage, "_REACH_TAIL", tail)
+    seeds = ["a", "b", "c", "d", "e", "nul\x00seed", "mix\x00ed"]
+
+    def measured(width, others):
+        with closing(sqlite3.connect(":memory:")) as conn:
+            conn.executescript(store._SCHEMA)
+            conn.executemany(insert, [(key, None, None) for key in seeds] + [("kid", "a", None)])
+            conn.execute("ANALYZE")
+            conn.execute(insert, ("root-only", None, "nul\x00seed"))
+            children = {f"child-{i}" for i in range(width)}
+            conn.executemany(insert, ((key, "kid", "kid") for key in children))
+            conn.executemany(insert, ((f"other-{i}", "x" if i % 2 else None, None) for i in range(others)))
+            steps = 0
+
+            def count():
+                nonlocal steps
+                steps += 1
+                return 0
+
+            conn.set_progress_handler(count, 1)
+            captured = cc._reached(conn, lineage.descendant_queries(seeds))
+        assert {task for page in captured for (task,) in page.tuples()} == {*seeds, "kid", "root-only", *children}
+        return steps
+
+    small = measured(32, 0)
+    assert 0 < small and measured(32, 4096) <= small + vm_allowance(4136, 40)
+    # Both edges reach every child. Joining both fan-outs together would cost their product.
+    assert measured(256, 0) <= small * 8 + vm_allowance(264, 40)

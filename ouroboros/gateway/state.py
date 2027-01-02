@@ -556,6 +556,8 @@ def _task_activity_facts(drive_root: Any, task_id: str) -> dict:
     synthesis = str(checkpoint.get("post_task_synthesis") or "") if isinstance(checkpoint, dict) else ""
     wait = data.get("owner_wait") if isinstance(data.get("owner_wait"), dict) else {}
     quizzes = data.get("owner_quiz") if isinstance(data.get("owner_quiz"), dict) else {}
+    from ouroboros.owner_quiz import wait_for_display
+    wait = wait_for_display(wait, quizzes)  # select the card and wait facts from the same snapshot
     quiz_id = wait.get("quiz_id")
     quiz = question_for_display(quizzes.get(quiz_id)) if isinstance(quiz_id, str) else None
     if quiz is None or quiz.get("quiz_id") != quiz_id:

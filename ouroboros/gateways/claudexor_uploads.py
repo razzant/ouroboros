@@ -7,7 +7,7 @@ every recovery decision.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List
+from typing import Any, Callable, Dict, List
 from urllib.parse import quote
 
 # The engine's own feature marker for keyed document import (its catalog descriptor).
@@ -34,6 +34,14 @@ def resource_release_supported(operations: List[Dict[str, Any]]) -> bool:
     return _advertised(operations, RESOURCE_RELEASE_OPERATION)
 
 
+def upload_timeout(remaining: Callable[[], float | None] | None) -> dict[str, float]:
+    """Check the caller's remaining time immediately before each upload step."""
+    from ouroboros.gateways.claudexor import _READ_TIMEOUT_SEC
+
+    left = remaining() if remaining else None
+    return {} if left is None else {"timeout_sec": min(_READ_TIMEOUT_SEC, left)}
+
+
 class ClaudexorUploadGateway:
     """No upload store, retry or source policy lives in transport."""
 
@@ -53,10 +61,11 @@ class ClaudexorUploadGateway:
             raise ClaudexorUnavailable("malformed_response", "Document import returned no object")
         return body
 
-    def put_upload_bytes(self, upload_id: str, data: bytes) -> Dict[str, Any]:
+    def put_upload_bytes(self, upload_id: str, data: bytes, *, timeout_sec: float | None = None) -> Dict[str, Any]:
         """PUT /v2/uploads/:id/bytes: exactly the declared bytes, hashed by the engine."""
         body = self._upload_request("bytes", "PUT", f"/v2/uploads/{quote(str(upload_id), safe='')}/bytes",
-                                    content_body=bytes(data), headers={"Content-Type": "application/octet-stream"})
+                                    content_body=bytes(data), headers={"Content-Type": "application/octet-stream"},
+                                    **({} if timeout_sec is None else {"timeout_sec": timeout_sec}))
         return body if isinstance(body, dict) else {}
 
     def cancel_upload(self, upload_id: str) -> Dict[str, Any]:

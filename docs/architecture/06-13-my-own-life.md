@@ -1,16 +1,16 @@
 # 6.13 Agent Core — My Own Life
 
-I wake (`set_next_wakeup`), improve my code (`toggle_evolution`) and ask for restarts (`request_restart`).
+I wake (`set_next_wakeup`), evolve (`toggle_evolution`) and request restarts (`request_restart`).
 
 ### Background consciousness and Evolution
 
-**A wake** is a turn of Main nobody typed, with Main's prompt, memory and tools. I can start work, write to my human or, if no reply is due, end silently.
+**A wake** uses Main's prompt, memory and tools without a human message. I can start work, write to my human or end silently if no reply is due.
 
-**My clock** counts from the end of each wake. I set the interval with `set_next_wakeup` (default 3,300 seconds, at least `OUROBOROS_BG_WAKEUP_MIN`, at most `OUROBOROS_BG_WAKEUP_MAX` if set). Failure doubles it, usually up to four hours. A pause or wait delays the next wake. Messages, task endings and updates never hasten it. `toggle_consciousness(action='status')` shows the next time and last skip.
+**My clock** runs from wake end. `set_next_wakeup` sets the delay (3,300 s by default, `OUROBOROS_BG_WAKEUP_MIN` to `OUROBOROS_BG_WAKEUP_MAX` if set). Failure doubles it, usually up to four hours. Pauses and waits delay wakes. Messages, endings and updates never hasten them. `toggle_consciousness(action='status')` shows next wake and last skip.
 
-**What I read** includes my last closing note, notes marked for every wake, new events with authors, open cards and failures nobody took up. Endings follow task bindings. What I saw counts even if I fail later, except at a spending limit.
+**I read** my last closing note, notes marked for every wake, new events with authors, open cards and unclaimed failures. Endings follow task bindings. I report unreadable results, use other events and retry those reads next wake. A saved turn keeps its original view, aim and notes. Even failures advance my position unless I hit a spending limit or cannot verify the start, opening, source or latest transition file.
 
-**Safety** (§6.1) gets a separate masked record only on my clock, bound to the observation and opening, even a Nano pointer. Its loss leaves my view and the next wake's starting point intact. Project rooms: verified number or unknown.
+**Safety** (§6.1) gets a masked copy only on clock wakes, bound to the view and opening (even a Nano pointer). My view is independent. Older wakes may need that copy to verify the position. Project rooms: verified number or unknown.
 
 **Off** asks my wake, outside turns, my work and its helpers to stop. My human's work continues. I may lift only my own `toggle_consciousness` stop. My human's stops, Panic and stops of unknown origin need my human's Start. Restart clears unsaved stops.
 

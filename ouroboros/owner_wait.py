@@ -40,7 +40,12 @@ from ouroboros.owner_mailbox import OwnerMailboxPeek
 from ouroboros.serving_preferences import restore_work_route_checkpoint, work_route_checkpoint
 from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, load_task_result
 from ouroboros.utils import utc_now_iso
-from ouroboros.task_store import patch_document
+from ouroboros.owner_wait_store import (
+    OwnerWaitSuperseded, correct_grant, current_wait,
+    confirm_question_return, hard_wait_control, notify_return, settle_pause_questions, set_owner_wait,
+    wait_at_attempt, wait_for_store,
+)
+from ouroboros.store import StoreBusy, StoreError, acquisition_budget
 from ouroboros.transport_custody import legacy_transport_round, restore_transport_round
 
 # ``tools.review_result``'s facts of what its delivery step already showed (findings, a changed request asked
@@ -53,6 +58,12 @@ _CONTEXT_OBSERVATION_KEYS = ("_last_context_observation", "_inspected_context_vi
                              "_mark_changes_since", *OBSERVER_STATE_ATTRS, "_capability_breakage_told", "_held_note_relay",
                              "_update_quiz_post_answer", "_attachment_files", "_attachment_observed")
 log = logging.getLogger(__name__)
+
+
+def _waking_mail(entries):
+    from ouroboros.owner_mailbox import passive_mail, place_arrival_wake, tier_only
+
+    return [row for row in entries if not (tier_only(row) or passive_mail(row) or place_arrival_wake(row) is False)]
 
 
 def classify_wake(entries: list[dict], quiz_id: str, *, peer_question_id: str = "") -> str:
@@ -69,12 +80,12 @@ def classify_wake(entries: list[dict], quiz_id: str, *, peer_question_id: str = 
     """
     from ouroboros.owner_mailbox import (
         KIND_CARD_INPUT, KIND_FINALIZE_NOW, KIND_HURRY, KIND_OWNER_PAUSE, KIND_OWNER_TEXT, KIND_QUIZ_ANSWER,
-        KIND_QUIZ_CLOSED, KIND_TASK_MESSAGE, KIND_OWNER_MODEL, passive_mail, place_arrival_wake, tier_only,
+        KIND_QUIZ_CLOSED, KIND_TASK_MESSAGE, KIND_OWNER_MODEL,
     )
     from ouroboros.peer_letters import peer_question_id as _peer_qid, peer_reply_matches
 
     peer_qid = peer_question_id or _peer_qid(quiz_id)
-    entries = [row for row in entries if not (tier_only(row) or passive_mail(row))]
+    entries = _waking_mail(entries)
     kinds = [str(row.get("kind") or KIND_OWNER_TEXT) for row in entries]
     if KIND_FINALIZE_NOW in kinds:
         return "control:finalize_now"
@@ -98,7 +109,7 @@ def classify_wake(entries: list[dict], quiz_id: str, *, peer_question_id: str = 
     if KIND_OWNER_MODEL in kinds:
         return "model"
     for kind, row in zip(kinds, entries):
-        if kind == KIND_TASK_MESSAGE and place_arrival_wake(row) is not False:  # the first waking mail
+        if kind == KIND_TASK_MESSAGE:  # the first waking mail
             source = str(row.get("source_task_id") or "").strip()
             return f"mail:{source}" if source else "mail:unknown"
     return "mail:unknown" if entries else "unknown"
@@ -114,6 +125,7 @@ def _wait_entries(ctx: Any, read_status: dict | None = None) -> list[dict]:
     )
 
 
+@acquisition_budget(0)
 def _fresh_wake(ctx: Any, quiz_id: str, outcome: str, *, peer_question_id: str = "") -> str:
     """An owner answer can land while a pooled wait is awaiting capacity.
 
@@ -127,7 +139,11 @@ def _fresh_wake(ctx: Any, quiz_id: str, outcome: str, *, peer_question_id: str =
     peer_qid = peer_question_id or _peer_qid(quiz_id)
     try:
         observed = classify_wake(_wait_entries(ctx), quiz_id, peer_question_id=peer_qid)
-    except Exception:
+    except StoreBusy as exc:
+        if exc.reason != "contention":
+            raise
+        return outcome
+    except OSError:
         if outcome == "unknown":
             raise  # A failed refresh cannot establish a wake on its own.
         log.warning("Wake refresh unreadable for %s; retaining %s", ctx.task_id, outcome, exc_info=True)
@@ -137,42 +153,6 @@ def _fresh_wake(ctx: Any, quiz_id: str, outcome: str, *, peer_question_id: str =
     if not peer_qid and _question_closed(ctx, {"quiz_id": quiz_id}):
         return "question_closed"
     return observed if outcome == "unknown" else outcome
-
-
-class OwnerWaitSuperseded(ValueError):
-    """A compare-and-set lost: the wait row changed identity or state since its read."""
-
-
-def set_owner_wait(root: Any, task_id: str, wait: Any,
-                   expected_wait_id: str | None = None, *, expected_state: str | None = None) -> dict:
-    """Update only the existing continuation projection, preserving siblings.
-
-    A callable ``wait`` derives the new row from the CURRENT one inside this same write: a
-    transition (``resumed``) never drops what another writer recorded on that wait meanwhile."""
-    from ouroboros.task_results import (
-        require_writable_task_result_schema,
-        stamp_task_result_schema,
-    )
-
-    written: dict = {}
-
-    def update(current: dict) -> dict:
-        require_writable_task_result_schema(current)
-        if not current.get("status") or current.get("task_id") != task_id:
-            raise ValueError("owner wait requires its lifecycle owner's task result")
-        if current.get("status") in _TRULY_TERMINAL_STATUSES:
-            raise ValueError("a terminal task cannot continue owner waiting")
-        old = current.get("owner_wait") or {}
-        if expected_wait_id is not None and old.get("wait_id") != expected_wait_id:
-            raise OwnerWaitSuperseded("owner wait identity changed")
-        if expected_state is not None and old.get("state") != expected_state:
-            raise OwnerWaitSuperseded("owner wait state changed")
-        written.clear()
-        written.update(wait(dict(old)) if callable(wait) else wait)
-        return stamp_task_result_schema({**current, "owner_wait": dict(written)})
-
-    patch_document(root, task_id, update)
-    return dict(written)
 
 
 def _wait_bound_fields(ctx: Any) -> dict:
@@ -233,6 +213,7 @@ def continuation_state(ctx: Any, messages: list, trace: dict, usage: dict,
         # A successor of this source records its attempt before worker handoff;
         # an absent legacy dispatch mark can only belong to the original run.
         "retained_work_dispatch_protocol": 1,
+        **({"received_owner_grant": dict(grant)} if (grant := getattr(ctx, "_received_owner_grant", None)) else {}),
         "messages": messages, "trace": trace,
         **continuation_capture(plan, getattr(ctx, "active_context_mode", None)),
         **lease_record(ctx, plan),
@@ -368,7 +349,6 @@ def checkpoint_owner_wait(ctx: Any, messages: list, trace: dict, usage: dict,
     wait (``peer-question:<id>``) parks as ``owner`` with ``peer_question`` and no
     card: its sender's answer letter is its answer.
     """
-    wait_id = uuid.uuid4().hex
     sleep = getattr(ctx, "_model_sleep", None) if not (review_binding or pause) else None
     requested = "" if (sleep or pause or review_binding) else str(getattr(ctx, "_owner_wait_requested", "") or "")
     peer_qid = requested.removeprefix("peer-question:") if requested.startswith("peer-question:") else ""
@@ -380,6 +360,14 @@ def checkpoint_owner_wait(ctx: Any, messages: list, trace: dict, usage: dict,
     reason = REASON_OWNER_PAUSE_WARM if pause else "review" if review_binding else "sleep" if sleep else "owner"
     quiz_id = "" if (sleep or pause or peer_question) else requested
     bound = {} if pause else _wait_bound_fields(ctx)
+    batch = getattr(ctx, "_waiting_questions", {})
+    saved_id = getattr(ctx, "_working_question_wait_id", None) if quiz_id in batch else None
+    wait_id = saved_id or uuid.uuid4().hex
+    ctx._working_question_wait_id = None
+    if quiz_id in batch and len(batch) > 1:
+        bound["quiz_ids"] = list(batch)
+    if pause and (prior := getattr(ctx, "_received_owner_grant", None)) and prior.get("paused"):
+        pause = {**pause, "quiz_wait_id": prior["wait_id"]}
     state = {
         **continuation_state(ctx, messages, trace, usage, round_idx, tool_schemas, seen),
         "wait_id": wait_id, "quiz_id": quiz_id,
@@ -463,23 +451,33 @@ def load_owner_wait(ctx: Any, handoff: dict | None = None) -> dict:
     handoff = handoff or getattr(ctx, "owner_wait_resume", None)
     if not handoff:
         return {}
-    root = pathlib.Path(ctx.budget_drive_root or ctx.drive_root)
-    row = load_task_result(root, ctx.task_id, strict=True) or {}
-    current = row.get("owner_wait") or {}
-    if (row.get("status") in _TRULY_TERMINAL_STATUSES
-            or current.get("state") != "waiting"
-            or current.get("wait_id") != handoff.get("wait_id")
-            or not handoff.get("restart_transaction_id")):
-        raise ValueError("owner wait continuation is not an active planned-restart handoff")
-    state = json.loads(read_actor_source_bytes(root, ctx.task_id, current["source_ref"]))
-    if (state.get("task_id") != ctx.task_id
-            or state.get("wait_id") != current.get("wait_id")
-            or state.get("task_attempt") != int(ctx.task_attempt or 1)):
-        raise ValueError("owner wait continuation identity mismatch")
+    state = wait_for_store(ctx, lambda: _read_owner_wait(ctx, handoff))
     from ouroboros.task_pacing import restore_cost_ceiling
 
     # The start's own authority, never the saved number alone (#1128).
     ctx._cost_ceiling = restore_cost_ceiling(ctx, state.get("cost_ceiling"))
+    return state
+
+
+def _read_owner_wait(ctx, handoff):
+    from ouroboros.owner_wait_restart import same_native_wait
+
+    root = pathlib.Path(ctx.budget_drive_root or ctx.drive_root)
+    refusal = "owner wait continuation is not an active planned-restart handoff"
+    row = load_task_result(root, ctx.task_id, strict=True) or {}
+    try:
+        current = wait_at_attempt(row, ctx.task_id, ctx.task_attempt or 1)
+    except OwnerWaitSuperseded as exc:
+        raise OwnerWaitSuperseded(refusal) from exc
+    if (not isinstance(handoff, dict) or current.get("state") != "waiting"
+            or not current.get("source_ref") or not same_native_wait(handoff, current)
+            or type(handoff.get("task_attempt")) is not int or not handoff.get("restart_transaction_id")):
+        raise OwnerWaitSuperseded(refusal)
+    state = json.loads(read_actor_source_bytes(root, ctx.task_id, current["source_ref"]))
+    if (not isinstance(state, dict) or state.get("task_id") != ctx.task_id
+            or state.get("wait_id") != current.get("wait_id")
+            or type(state.get("task_attempt")) is not int or state["task_attempt"] != current["task_attempt"]):
+        raise ValueError("owner wait continuation identity mismatch")
     return state
 
 
@@ -495,19 +493,21 @@ def restore_owner_wait_allowed(root: Any, task: dict, *, strict: bool = False, e
     from ouroboros.delegate_restart_records import RestartLook, receiver_revoked
     from ouroboros.owner_wait_restart import native_wait_source, same_native_wait
     from ouroboros.config import resolve_task_execution_timeout_sec
-    from ouroboros.model_wait import execution_elapsed_seconds
+    from ouroboros.model_wait import execution_elapsed_seconds, native_sleep_started_at
 
     if (not isinstance(handoff := task.get("_owner_wait_resume"), dict)
             or (protect_delegates and handoff.get("without_delegates"))
-            or (not naming and boot_look is None and owner_restart_in_progress(root))
+            or (not naming and not getattr(boot_look, "boot", False) and owner_restart_in_progress(root))
             or (boot_look is not None and receiver_revoked())):
         return False
     root = pathlib.Path(root)
     task_id = str(task.get("id") or "")
     row = load_task_result(root, task_id, strict=True) or {}
-    wait = row.get("owner_wait") or {}
-    if (row.get("status") in _TRULY_TERMINAL_STATUSES
-            or wait.get("state") != "waiting" or wait.get("wait_id") != handoff.get("wait_id")):
+    try:
+        wait = wait_at_attempt(row, task_id, task.get("_attempt") or 1)
+    except OwnerWaitSuperseded:
+        return False
+    if wait.get("state") != "waiting" or type(handoff.get("task_attempt")) is not int or not same_native_wait(handoff, wait):
         return False
     if has_active_intent(root, task_id, strict=True):
         return False
@@ -517,12 +517,12 @@ def restore_owner_wait_allowed(root: Any, task: dict, *, strict: bool = False, e
     started = float(handoff.get("started_at") or wait.get("started_at") or 0)
     ceiling = resolve_task_execution_timeout_sec(task)  # None = no execution bound to have outlived
     # ONE shared clock (``model_wait.execution_elapsed_seconds``): wall time minus
-    # the quota union minus the budget-paused carrier. A task that was paused and
-    # then parked in an owner wait must not have that paused time charged to its
+    # the quota union, the budget-paused carrier and the sleep still open. A task that
+    # was paused and then parked in an owner wait must not have that time charged to its
     # finite lifetime by this reader alone (#1196, F5).
     paused = wait.get("budget_paused_sec")  # a durable zero wins over the legacy handoff clock
     executed = execution_elapsed_seconds(
-        {"task": task, "started_at": started,
+        {"task": task, "started_at": started, "sleep_parked_at": native_sleep_started_at(wait),
          "model_wait_quota_clock": wait.get("model_wait_quota_clock") or {},
          "budget_paused_sec": (handoff.get("budget_paused_sec") or 0.0) if paused is None else paused}, time.time())
     if started and ceiling is not None and executed >= ceiling:
@@ -537,94 +537,112 @@ def restore_owner_wait_allowed(root: Any, task: dict, *, strict: bool = False, e
         if strict or naming:
             raise
         return False
-    if (reselect or handoff.get("resume_only_from")) and (not same_native_wait(handoff, wait)
-            or wait.get("task_attempt") != task.get("_attempt", 1)):
-        return False  # a retained choice cannot name another source or episode
     read_actor_source_bytes(root, task_id, wait["source_ref"])
     return True
 
 
+@acquisition_budget(0)
+def _poll_wake(ctx, checkpoint, peek, deadline) -> str:
+    """Readiness is a peek. A lost read leaves mail for another poll, never a wake by itself."""
+    from ouroboros.deadline_utils import utc_now
+
+    if checkpoint.get("reason") == REASON_OWNER_PAUSE_WARM:
+        return _owner_pause_wake(ctx)
+    selected = _sleep_wake(ctx, checkpoint)
+    if selected:
+        return selected
+    try:
+        if selected is None and peek.pending(pathlib.Path(ctx.drive_root), ctx.task_id,
+                                             set(getattr(ctx, "_loop_mailbox_seen_ids", ()) or ()), ctx.task_attempt or 1):
+            cause = classify_wake(_wait_entries(ctx), checkpoint.get("quiz_id") or "",
+                                  peer_question_id=(checkpoint.get("peer_question") or {}).get("question_id") or "")
+            if cause != "unknown":
+                return cause
+    except StoreBusy as exc:
+        if exc.reason != "contention":
+            raise
+    return "timeout" if deadline is not None and utc_now() >= deadline else ""
+
+
+def _grant_cause(ctx, checkpoint, cause):
+    if checkpoint.get("reason") == REASON_OWNER_PAUSE_WARM:
+        return cause
+    return _fresh_wake(ctx, checkpoint.get("quiz_id") or "", cause,
+                       peer_question_id=(checkpoint.get("peer_question") or {}).get("question_id") or "")
+
+
 def worker_owner_wait(wid: int, in_q: Any, out_q: Any, ctx: Any,
                       checkpoint: dict) -> str:
-    """Keep this stack until the pool grants capacity. Mail and the wait's own
-    bound request Resume only after park; hard controls also end a pre-ACK wait.
-    A request grants nothing: current cancellation and writer gates still bind.
-    """
+    """Mail requests Resume only after park. Stop also reaches a parked inline stack
+    while its request is pending. Only the supervisor can grant its return."""
     import os
 
-    from ouroboros.deadline_utils import parse_deadline_ts, utc_now
-    from ouroboros.budget_pause import _hold_control_reason
+    from ouroboros import custody_owed
+    from ouroboros.deadline_utils import parse_deadline_ts
+    from ouroboros.model_wait import ModelWaitInterrupted
+    from ouroboros.tools.control_events import drain_pending_events
+    from supervisor.owner_stop import runner_reads_stop
 
     identity = {"type": "owner_wait", "worker_id": wid, "pid": os.getpid(),
                 "task_id": ctx.task_id, "task_attempt": int(ctx.task_attempt or 1),
                 "wait_id": checkpoint["wait_id"]}
     # Drain the deferred prefix before the park; ambiguous child choices do not replay.
-    from ouroboros.tools.control_events import drain_pending_events
     drain_pending_events(ctx, lambda event: out_q.put({**event, "worker_id": wid}))
-    out_q.put({**identity, "phase": "park", "checkpoint": checkpoint})
-    peek = OwnerMailboxPeek()
-    # The bound's absolute instant; None = an unbounded wait.
-    deadline = parse_deadline_ts((checkpoint or {}).get("wait_deadline_at"))
-    parked = resume_requested = False
-    outcome = "unknown"
-    from ouroboros import custody_owed
-
+    # A new park may replace the previous wait before its card write settles.
+    prior = getattr(ctx, "_received_owner_grant", None)
+    out_q.put({**identity, "phase": "park", "checkpoint": checkpoint, **({"received": prior} if prior else {})})
+    if not (prior or {}).get("paused"):
+        ctx._received_owner_grant = None
+    peek = OwnerMailboxPeek(waking_only=True)
+    deadline = parse_deadline_ts(checkpoint.get("wait_deadline_at"))
+    # Ordinary parks rely on the supervisor after ACK. A warm Pause ignores mail,
+    # including a finalization request, so keep checking hard bounds through the grant.
+    waiter = getattr(ctx, "model_wait_context", None)
+    self_stops = (checkpoint.get("reason") == REASON_OWNER_PAUSE_WARM
+                  or not getattr(waiter, "worker_slot_held", False) or runner_reads_stop(waiter))
+    parked, requested = False, ""
     while True:
         try:
             command = in_q.get(timeout=1.0)
         except queue.Empty:
             command = None
-        if isinstance(command, dict) and command.get("type") == "owner_wait":
-            if all(command.get(key) == identity[key] for key in ("task_id", "task_attempt", "wait_id")):
-                phase = command.get("phase")
-                if phase == "parked":
-                    parked = True
-                elif phase == "resume_granted":
-                    peer_qid = str(((checkpoint or {}).get("peer_question") or {}).get("question_id") or "")
-                    if checkpoint.get("reason") != REASON_OWNER_PAUSE_WARM:  # the Pause's own wake cause stands
-                        outcome = _fresh_wake(ctx, str(checkpoint.get("quiz_id") or ""), outcome, peer_question_id=peer_qid)
-                    root = pathlib.Path(ctx.budget_drive_root or ctx.drive_root)
-                    wait = (load_task_result(root, ctx.task_id, strict=True) or {}).get("owner_wait") or {}
-                    if wait.get("wait_id") == checkpoint["wait_id"] and wait.get("state") == "resumed":
-                        set_owner_wait(root, ctx.task_id, {**wait, "resume_reason": outcome}, wait["wait_id"])
-                    return outcome
-                elif phase == "refused":
-                    raise RuntimeError(str(command.get("reason") or "owner wait refused"))
-        if custody_owed.pending():  # this park's own poll services what the worker owes (its wake lands here too)
+        if self_stops and (stop := hard_wait_control(ctx)):
+            raise ModelWaitInterrupted(stop)
+        if (isinstance(command, dict) and all(command.get(key) == identity[key]
+                                             for key in ("type", "task_id", "task_attempt", "wait_id"))):
+            phase = command.get("phase")
+            if phase == "parked":
+                parked = True
+            elif phase == "resume_granted":
+                if checkpoint.get("sleep"):
+                    ctx._sleep_return = (out_q, identity)
+                previous = str(command.get("resume_reason") or "")
+                cause = _grant_cause(ctx, checkpoint, previous or requested or "unknown")
+                token = command.get("resume_grant_id")
+                if token and not self_stops and (stop := hard_wait_control(ctx)):
+                    raise ModelWaitInterrupted(stop)
+                if cause != previous and cause != "unknown":
+                    correct_grant(ctx, identity, previous, cause, out_q)
+                if token:
+                    confirm_question_return(ctx, checkpoint, cause, token, (out_q, identity))
+                ctx._last_returned_wait_id = checkpoint["wait_id"]
+                return cause
+            elif phase == "refused":
+                raise RuntimeError(str(command.get("reason") or "owner wait refused"))
+        if not parked and not self_stops and (stop := hard_wait_control(ctx)):
+            raise ModelWaitInterrupted(stop)
+        if custody_owed.pending():
             custody_owed.drain()
-        if not parked and (reason := _hold_control_reason(ctx)):
-            from ouroboros.model_wait import ModelWaitInterrupted
-
-            raise ModelWaitInterrupted(reason)
-        if parked and not resume_requested:
-            woke = _sleep_wake(ctx, checkpoint)
-            if woke is not None:
-                if woke:  # a sleep's own selected source (or the owner) is ready
-                    outcome = woke
-                    out_q.put({**identity, "phase": "resume", "resume_reason": outcome})
-                    resume_requested = True
-            elif checkpoint.get("reason") == REASON_OWNER_PAUSE_WARM:
-                woke = _owner_pause_wake(ctx, checkpoint)
-                if woke:  # the fence opened, or a stop control arrived
-                    outcome = woke
-                    out_q.put({**identity, "phase": "resume", "resume_reason": outcome})
-                    resume_requested = True
-            elif peek.pending(
-                    pathlib.Path(ctx.drive_root), ctx.task_id,
-                    set(getattr(ctx, "_loop_mailbox_seen_ids", set())), ctx.task_attempt or 1):
-                peer_qid = str(((checkpoint or {}).get("peer_question") or {}).get("question_id") or "")
-                outcome = classify_wake(_wait_entries(ctx), str(checkpoint.get("quiz_id") or ""), peer_question_id=peer_qid)
-                out_q.put({**identity, "phase": "resume", "resume_reason": outcome})
-                resume_requested = True
-            elif deadline is not None and utc_now() >= deadline:
-                outcome = "timeout"
-                out_q.put({**identity, "phase": "resume", "resume_reason": outcome})
-                resume_requested = True
+        if parked and not requested:
+            requested = _poll_wake(ctx, checkpoint, peek, deadline)
+            if requested:
+                out_q.put({**identity, "phase": "resume", "resume_reason": requested})
 
 
-_CLOSURE_READS: dict = {}  # (task_id, quiz_id) -> (task record signature, closed)
+_CLOSURE_READS: dict = {}  # (root, task_id, quiz_id) -> (task record signature, closed)
 
 
+@acquisition_budget(0)
 def _question_closed(ctx: Any, checkpoint: dict) -> bool:
     """Only this addressed canonical question can release its paired wait.
 
@@ -637,19 +655,23 @@ def _question_closed(ctx: Any, checkpoint: dict) -> bool:
     if not quiz_id or quiz_id.startswith("peer-question:") or checkpoint.get("review_binding") or checkpoint.get("sleep"):
         return False
     from ouroboros.owner_quiz import quiz_states
-    from ouroboros.store import StoreError
     from ouroboros.task_store import signature
 
     root = pathlib.Path(ctx.budget_drive_root or ctx.drive_root)
-    key = (str(ctx.task_id), quiz_id)
+    key = (root, str(ctx.task_id), quiz_id)
     try:
         stamp = signature(root, ctx.task_id)
-    except StoreError:
-        stamp = None
-    cached = _CLOSURE_READS.get(key)
-    if stamp is not None and cached is not None and cached[0] == stamp:
-        return cached[1]
-    closed = (quiz_states(root, ctx.task_id).get(quiz_id) or {}).get("state") == "closed"
+        cached = _CLOSURE_READS.get(key)
+        if stamp is not None and cached is not None and cached[0] == stamp:
+            return cached[1]
+        closed = (quiz_states(root, ctx.task_id, strict=True).get(quiz_id) or {}).get("state") == "closed"
+    except (StoreError, OSError, ValueError) as exc:
+        if not (isinstance(exc, StoreBusy) and exc.reason == "contention"):
+            if getattr(ctx, "_closure_read_gap", None) != key:
+                log.warning("Cannot check question closure for %s, quiz %s", ctx.task_id, quiz_id, exc_info=True)
+                ctx._closure_read_gap = key
+        return False  # no negative cache entry for a failed observation
+    ctx._closure_read_gap = None
     if len(_CLOSURE_READS) >= 256:
         _CLOSURE_READS.clear()
     if stamp is not None:
@@ -658,8 +680,8 @@ def _question_closed(ctx: Any, checkpoint: dict) -> bool:
 
 
 def _sleep_wake(ctx: Any, checkpoint: dict) -> str | None:
-    """``None`` for an owner/review wait (any mail wakes it; ``review_settled`` once a left
-    review's wave settled) unless its own question was explicitly closed; for a model sleep, the
+    """``None`` asks the caller to peek for waking mail. A closed question or
+    a settled review can wake without mail. For a model sleep, return the
     reason its selected sources give NOW (``""`` = keep sleeping), read from the
     canonical records on every poll — the recheck after the park that closes the
     race with an event landing between the tool's check and the park."""
@@ -676,7 +698,6 @@ def _sleep_wake(ctx: Any, checkpoint: dict) -> str | None:
             return str(left.get("wake_reason") or "review_settled") if left.get("done") else ""
         return "question_closed" if _question_closed(ctx, checkpoint) else None
     from ouroboros.model_sleep import wake_reason
-    from ouroboros.store import acquisition_budget
 
     wait_id = checkpoint.get("wait_id") or id(chosen)
     try:
@@ -693,14 +714,9 @@ def _sleep_wake(ctx: Any, checkpoint: dict) -> str | None:
         return ""
 
 
-def _owner_pause_wake(ctx: Any, checkpoint: dict) -> str:
-    """What ends a WARM owner-Pause park, read on every poll: the root fence's
-    release (or this member's explicit selection) for ``control:owner_resume``,
-    or the task's own ending controls (Stop/cancel, Panic, deadline, lifetime),
-    exactly the ones that end a cold pause's hold. The owner's words, a Wrap up
-    and task mail wait for Resume, as every paused member's do. An unreadable
-    fence keeps the park: unknown authority never wakes a paused task."""
-    from ouroboros.budget_pause import _hold_control_reason
+def _owner_pause_wake(ctx: Any) -> str:
+    """Only a released fence or this member's selection wakes a warm Pause.
+    The caller checks hard stops first. An unreadable fence keeps the park."""
     from ouroboros.owner_pause import member_fence
 
     try:
@@ -709,8 +725,7 @@ def _owner_pause_wake(ctx: Any, checkpoint: dict) -> str:
         fence = {"state": "unknown"}
     if not fence:
         return "control:owner_resume"
-    control = _hold_control_reason(ctx)
-    return f"control:{control}" if control else ""
+    return ""
 
 
 def park_owner_pause_warm(limit_ctx: Any, ctx: Any, *, fence: dict, detached: list,
@@ -789,6 +804,7 @@ def consume_warm_resume(ctx: Any, messages: list | None = None) -> bool:
     from ouroboros.task_pacing import CostCeiling, restore_cost_ceiling
 
     root_drive, root_task_id, task_id = _member_coordinates(ctx)
+    ended = {}
     with launch_lock(root_drive, root_task_id):
         fence = read_fence(root_drive, root_task_id)
         stamp = {"consumed_at": utc_now_iso(), "consumed_by": task_id,
@@ -809,13 +825,15 @@ def consume_warm_resume(ctx: Any, messages: list | None = None) -> bool:
                     and not grant.get("revoked_at")):
                 set_fence_state(root_drive, root_task_id, fence_id=str(fence.get("fence_id") or ""),
                                 state=str(fence.get("state") or ""), expected_state=str(fence.get("state") or ""),
-                                resume_grant={**grant, **stamp})
+                                resume_grant={**grant, **stamp}, row_update=lambda row: settle_pause_questions(ctx, row, ended, fence))
                 if grant.get("producer_allowance_lifted"):  # the owner's own Resume of a moved Presence turn (#2566)
                     from ouroboros.presence_carrier import allowance_lift_line, lift_live_allowance
                     known = allowance_lift_line(ctx)
                     lift_live_allowance(ctx, grant["producer_allowance_lifted"])
                     if messages is not None and not known and (line := allowance_lift_line(ctx)):
                         messages.append({"role": "user", "content": "[SYSTEM NOTICE]" + line})
+    notify_return(ctx, ended)
+    ctx._received_owner_grant = None
     held = getattr(ctx, "_cost_ceiling", None)
     if task_id != root_task_id and isinstance(held, CostCeiling):
         ctx._cost_ceiling = restore_cost_ceiling(ctx, asdict(held))
@@ -895,15 +913,11 @@ def _admit_direct_continuation_wake(task_id: str, wait: dict, root: pathlib.Path
 
 
 def direct_owner_wait(ctx: Any, checkpoint: dict) -> str:
-    """Retain a registered chat actor's stack; it holds no pooled capacity.
-
-    The existing mailbox still owns input and its loop still owns delivery.
-    TaskModelWait supplies the same Stop/deadline clocks as native model calls;
-    this owner wait does not enter a quota pause or grant cold restart authority.
-    An optional bound releases the loop only AFTER those controls are consulted,
-    so Stop, the task deadline and the absolute ceiling keep precedence.
+    """Retain the registered actor. Its stack stays visible to Update until the
+    park commits and again from the one writer admission through the resume write.
+    Events belong to this entry, never to a retry. The loop owns delivery and ACK.
     """
-    from ouroboros.deadline_utils import parse_deadline_ts, utc_now
+    from ouroboros.deadline_utils import parse_deadline_ts
     from supervisor.active_activity import get_direct_activity_registry
 
     control = ctx.model_wait_context
@@ -914,101 +928,65 @@ def direct_owner_wait(ctx: Any, checkpoint: dict) -> str:
     else:
         from ouroboros.tools.control_events import drain_pending_events
         drain_pending_events(ctx, lambda event: ctx.event_queue.put(dict(event)))
-    wait = set_owner_wait(root, ctx.task_id, {**checkpoint, "state": "waiting", "is_direct_chat": True})
-    get_direct_activity_registry().mark_parked(ctx.task_id, wait, drive_root=root)
-    peek = OwnerMailboxPeek(waking_only=True)  # an inline author still hears place arrivals here
-    deadline = parse_deadline_ts((checkpoint or {}).get("wait_deadline_at"))  # None = unbounded
-    outcome = "unknown"
-    warm_pause = checkpoint.get("reason") == REASON_OWNER_PAUSE_WARM
-    control_reason = ""
+
+    wait_id = checkpoint["wait_id"]
+    attempt = getattr(ctx, "task_attempt", None) or 1
+    park = {"task_attempt": attempt, **checkpoint, "state": "waiting", "is_direct_chat": True}
+
+    def read_back(state):
+        current = current_wait(root, ctx.task_id, attempt, park if state == "waiting" else None)
+        if (current.get("wait_id") == wait_id and current.get("task_attempt") == attempt
+                and current.get("source_ref") == checkpoint.get("source_ref")):
+            if current.get("state") == state:
+                return current
+            if state == "resumed" and current.get("state") == "waiting":
+                return None
+        if state == "waiting" and current.get("wait_id") != wait_id:
+            return None
+        raise OwnerWaitSuperseded("direct owner wait changed during write")
+
+    wait = wait_for_store(ctx, lambda: set_owner_wait(root, ctx.task_id, park, expected_attempt=attempt),
+                          reconcile=lambda: read_back("waiting"))
+    registry = get_direct_activity_registry()
+    registry.mark_parked(ctx.task_id, wait, drive_root=root)
+    peek = OwnerMailboxPeek(waking_only=True)
+    deadline = parse_deadline_ts(checkpoint.get("wait_deadline_at"))
     try:
         while True:
-            control_reason = str(control.control_reason() or "")
+            control_reason = control.control_reason()
             if control_reason:
+                outcome = f"control:{control_reason}"
                 if control_reason not in {"finalize_requested", "finalize_now"}:
                     break
-                if _admit_direct_continuation_wake(ctx.task_id, wait, root):
-                    break
-                time.sleep(0.05)
-                continue
-            woke = _sleep_wake(ctx, checkpoint)
-            if woke:
-                if _admit_direct_continuation_wake(ctx.task_id, wait, root):
-                    outcome = woke
-                    break
-                time.sleep(0.05)
-                continue
-            if warm_pause:
-                woke = _owner_pause_wake(ctx, checkpoint)
-                if woke:
-                    if (woke.startswith("control:")
-                            and woke not in {"control:owner_resume", "control:owner_pause",
-                                             "control:finalize_requested", "control:finalize_now"}):
-                        outcome = woke
-                        break
-                    if _admit_direct_continuation_wake(ctx.task_id, wait, root):
-                        outcome = woke
-                        break
-                    time.sleep(0.05)
-                    continue
-            elif woke is None and peek.pending(
-                    pathlib.Path(ctx.drive_root), ctx.task_id,
-                    set(getattr(ctx, "_loop_mailbox_seen_ids", set())), ctx.task_attempt or 1):
-                if _admit_direct_continuation_wake(ctx.task_id, wait, root):
-                    break
-                time.sleep(0.05)
-                continue
-            if deadline is not None and utc_now() >= deadline:
-                if _admit_direct_continuation_wake(ctx.task_id, wait, root):
-                    outcome = "timeout"
-                    break
-                time.sleep(0.05)
-                continue
-            time.sleep(1.0)
+            else:
+                outcome = _poll_wake(ctx, checkpoint, peek, deadline)
+            if outcome and _admit_direct_continuation_wake(ctx.task_id, wait, root):
+                break
+            time.sleep(0.05 if outcome else 1.0)
     finally:
-        get_direct_activity_registry().clear_parked(ctx.task_id)
-    if not control_reason:
-        # Every continuation exit above was already admitted (or is terminal); a late
-        # control only joins it. Re-checking admission here could re-park a stack that
-        # is already resuming and hide it from the update drain (#2191).
-        control_reason = str(control.control_reason() or "")
-    peer_qid = str(((checkpoint or {}).get("peer_question") or {}).get("question_id") or "")
-    outcome = (f"control:{control_reason}" if control_reason else outcome if warm_pause else
-               _fresh_wake(ctx, str(checkpoint.get("quiz_id") or ""), outcome, peer_question_id=peer_qid))
-    # The current same wait, in one write: a settle tick's facts recorded meanwhile stay (#1562).
-    set_owner_wait(root, ctx.task_id, lambda current: {**current, "state": "resumed", "resume_reason": outcome},
-                   wait["wait_id"])
-    if not outcome.startswith("control:"):
-        announce_wait_ended(root, ctx.task_id, str(checkpoint.get("quiz_id") or ""),
-                            int(getattr(ctx, "current_chat_id", 0) or 0))
-    return outcome
+        registry.clear_parked(ctx.task_id)
 
+    # While Presence is still waiting for its conversation, a direct grant is provisional too.
+    token = uuid.uuid4().hex if getattr(ctx, "_on_reacquire", None) is not None else None
 
-def announce_wait_ended(root: Any, task_id: str, quiz_id: str, chat_id: int) -> None:
-    """A bound closed and the turn resumed: the card's projection and the live card both
-    stop saying "waiting" while the question stays answerable. The direct lane calls it
-    here; the pool's supervisor grant calls the same two seams (best effort, never raises).
-    A peer question has no card, so it has nothing to say here."""
-    if not quiz_id or quiz_id.startswith("peer-question:"):
-        return
-    try:
-        from ouroboros.owner_quiz import mark_wait_ended, quiz_states
-        from ouroboros.presence_owner_contact import private_main_contact
+    def resume():
+        # A late Wrap up joins the admitted wake. Another gate check could now
+        # hide a live writer from the update drain (#2191).
+        latest = control.control_reason() or control_reason
+        cause = f"control:{latest}" if latest else _grant_cause(ctx, checkpoint, outcome)
 
-        changed = mark_wait_ended(root, task_id, quiz_id)
-        block = quiz_states(root, task_id).get(quiz_id) or {}
-        chat_id = int(block.get("publication_chat_id", 1 if private_main_contact(block, task_id) else chat_id))
-    except Exception:
-        log.debug("owner-wait end not recorded on quiz %s", quiz_id, exc_info=True)
-        return
-    if not changed:  # an answered card must never be broadcast as open
-        return
-    try:
-        from supervisor.message_bus import get_bridge
+        def grant(current):
+            if current.get("source_ref") != wait.get("source_ref"):
+                raise OwnerWaitSuperseded("the parked source changed")
+            return {**current, "state": "resumed", "resume_reason": cause,
+                    **({"resume_grant_id": token} if token else {})}
 
-        get_bridge().send_quiz_state(quiz_id, task_id, "open", chat_id=chat_id, wait_for_answer=False)
-    except Exception:
-        log.debug("owner-wait end not broadcast for quiz %s", quiz_id, exc_info=True)
+        return set_owner_wait(root, ctx.task_id, grant, wait_id, expected_state="waiting", expected_attempt=attempt)
+
+    resumed = wait_for_store(ctx, resume, reconcile=lambda: read_back("resumed"))
+    confirm_question_return(ctx, resumed, resumed["resume_reason"], token)
+    ctx._last_returned_wait_id = wait_id
+    return resumed["resume_reason"]
 
 
 def owner_wait_ended_notice(checkpoint: dict, block: dict | None, reason: str = "timeout",
@@ -1046,7 +1024,7 @@ def _wake_description(outcome: str, entries: list[dict]) -> str:
         return "an owner hurry request (a request to finish sooner, not an answer)"
     if outcome == "model":
         return "a decision about this work's model"
-    sources = sorted({str(row.get("source_task_id") or row.get("kind") or "mail") for row in entries})
+    sources = sorted({str(row.get("source_task_id") or row.get("kind") or "mail") for row in _waking_mail(entries)})
     return f"task mail from {', '.join(sources)}" if sources else "unconfirmed input"
 
 
@@ -1059,6 +1037,17 @@ def _rendered_owner_authority(entries: list[dict]) -> bool:
     from ouroboros.owner_mailbox import KIND_FINALIZE_NOW, KIND_HURRY, KIND_OWNER_MODEL
 
     return any(kind not in {KIND_FINALIZE_NOW, KIND_HURRY, KIND_OWNER_MODEL} for kind in owner_authority_kinds(entries))
+
+
+def _notice_mail(ctx):
+    """No assertion about a sender on a busy peek. Delivery stays with the loop."""
+    try:
+        with acquisition_budget(0):
+            return _wait_entries(ctx)
+    except StoreBusy as exc:
+        if exc.reason != "contention":
+            raise
+        return []
 
 
 def append_wake_notice(ctx: Any, checkpoint: dict, outcome: Any, messages: list) -> None:
@@ -1080,7 +1069,7 @@ def append_wake_notice(ctx: Any, checkpoint: dict, outcome: Any, messages: list)
 
     if checkpoint.get("reason") == "peer" or peer_question_id(checkpoint):
         root = pathlib.Path(ctx.budget_drive_root or ctx.drive_root)
-        entries = _wait_entries(ctx) if outcome not in {"answer", "timeout", ""} and not outcome.startswith("control:") else []
+        entries = _notice_mail(ctx) if outcome not in {"answer", "timeout", ""} and not outcome.startswith("control:") else []
         woke = "the wait window closing" if outcome == "timeout" else _wake_description(outcome, entries)
         if outcome and (notice := peer_wait_notice(root, ctx.task_id, checkpoint, outcome, woke)):
             messages.append(notice)
@@ -1092,7 +1081,8 @@ def append_wake_notice(ctx: Any, checkpoint: dict, outcome: Any, messages: list)
 
     root = pathlib.Path(ctx.budget_drive_root or ctx.drive_root)
     try:
-        record = quiz_states(root, ctx.task_id, strict=True).get(str(checkpoint.get("quiz_id") or "")) or {}
+        with acquisition_budget(0):
+            record = quiz_states(root, ctx.task_id, strict=True).get(str(checkpoint.get("quiz_id") or "")) or {}
     except Exception:
         log.warning("Question record of %s unreadable at its wait's end", ctx.task_id, exc_info=True)
         record = None
@@ -1101,7 +1091,7 @@ def append_wake_notice(ctx: Any, checkpoint: dict, outcome: Any, messages: list)
         return
     if block.get("state") == "closed":
         if block.get("closed_actor") == "owner" and any(
-                row.get("kind") == "quiz_closed" for row in _wait_entries(ctx)):
+                row.get("kind") == "quiz_closed" for row in _notice_mail(ctx)):
             return  # The typed closure frame reaches the ordinary mailbox drain.
         actor = "the owner" if block.get("closed_actor") == "owner" else f"task {block.get('closed_by_task_id')}"
         messages.append({"role": "user", "content": (
@@ -1112,7 +1102,7 @@ def append_wake_notice(ctx: Any, checkpoint: dict, outcome: Any, messages: list)
     if outcome == "timeout":
         messages.append(owner_wait_ended_notice(checkpoint, record, "timeout"))
         return
-    entries = _wait_entries(ctx)
+    entries = _notice_mail(ctx)
     if _rendered_owner_authority(entries):
         return  # the owner's or a principal's words explain the wake themselves
     messages.append(owner_wait_ended_notice(checkpoint, record, "not_answered",
@@ -1165,6 +1155,7 @@ def wait_after_tools(ctx: Any, messages: list, trace: dict, usage: dict,
         outcome = callback(ctx, checkpoint)
         append_wake_notice(ctx, checkpoint, outcome, messages)
     ctx._owner_wait_requested, ctx._owner_wait_deadline_at, ctx._owner_wait_max_minutes = "", "", 0
+    ctx._waiting_questions = {}
     ctx._peer_question_wait = None
     if callable(callback):
         model_sleep.announce_resumed(ctx, outcome)  # the same attempt prepares again, with no new start
@@ -1277,6 +1268,7 @@ def restore_continuation_state(tools: Any, state: dict, messages: list, trace: d
     # working_checkpoint's idle retry) borrows no reply authority. ``confirmed_reply_works``: a wait saved before the
     # acts themselves carried it.
     same = str(state.get("task_id") or "") == str(ctx.task_id)
+    ctx._received_owner_grant = state.get("received_owner_grant") if same else None
     ctx.unconfirmed_routing_acts = [{key: value for key, value in act.items() if same or key != "about_work"}
                                     for act in state.get("unconfirmed_routing_acts") or [] if isinstance(act, dict)]
     if same:
@@ -1550,7 +1542,8 @@ def resume_native_loop(tools: Any, state: dict, messages: list, trace: dict,
     if (cold_checkpoint or {}).get("reason") == "sleep":
         messages.append(model_sleep.wake_notice(cold_checkpoint.get("sleep") or {}, str(outcome or ""),
                                                 max(0.0, time.time() - started) if started is not None else None, ctx=ctx))
-        model_sleep.append_question_notice(ctx, str(outcome or ""), messages, sleep=cold_checkpoint.get("sleep"))
+        model_sleep.append_question_notice(ctx, str(outcome or ""), messages, sleep=cold_checkpoint.get("sleep"),
+                                           granted=cold_checkpoint.get("observed_runs"))
     else:
         append_wake_notice(ctx, cold_checkpoint or {}, outcome, messages)
     return (ctx.active_model, ctx.active_effort, ctx.active_use_local,
@@ -1575,25 +1568,25 @@ def prepare_owner_wait_handoffs(root: Any, running: dict, transaction_id: str, *
             direct = direct_chat_turns()
         except Exception:
             direct = ()
-    candidates = [
-        *((str(task_id or ""), (meta or {}).get("task") or {}) for task_id, meta in (running or {}).items()),
-        *((str((task or {}).get("id") or ""), task if isinstance(task, dict) else {}) for task in (direct or ())),
-    ]
-    for task_id, task in candidates:
+    candidates = [(str(task_id or ""), (meta or {}).get("task") or {}, (meta or {}).get("attempt"))
+                  for task_id, meta in (running or {}).items()]
+    candidates += [(str(task.get("id") or ""), task, task.get("_attempt"))
+                   for task in direct or () if isinstance(task, dict)]
+    for task_id, task, attempt in candidates:
         if not task_id or task_id in selected:
             continue
         try:
             wait = (load_task_result(root, task_id, strict=True) or {}).get("owner_wait")
             if (not isinstance(wait, dict) or wait.get("state") != "waiting"
-                    or wait.get("reason") not in reasons or not wait.get("source_ref")):
+                    or wait.get("reason") not in reasons or not wait.get("source_ref")
+                    or attempt and (wait.get("task_attempt") or 1) != attempt):  # an ended attempt's wait
                 continue
             read_actor_source_bytes(root, task_id, wait["source_ref"])
         except (OSError, ValueError, TypeError, RuntimeError, KeyError):
             log.warning("Restart handoff of %s could not verify its wait source", task_id, exc_info=True)
             continue
         prior = task.get("_owner_wait_resume") or {}
-        task["_owner_wait_resume"] = {**wait, "restart_transaction_id": transaction_id}
-        if prior.get("without_delegates") and same_native_wait(prior, wait):
-            task["_owner_wait_resume"]["without_delegates"] = True
+        kept = {"without_delegates": True} if prior.get("without_delegates") and same_native_wait(prior, wait) else {}
+        task["_owner_wait_resume"] = {**wait, "restart_transaction_id": transaction_id, **kept}
         selected.add(task_id)
     return selected

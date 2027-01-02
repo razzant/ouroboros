@@ -1892,7 +1892,7 @@ def test_reprojection_voice_and_cold_resume_keep_held_rows_and_refresh_unrelated
     cold = ToolContext(repo_dir=ctx.repo_dir, drive_root=ctx.drive_root, task_id=ctx.task_id)
     cold.model_wait_context = None
     cold.task_attempt = 1
-    handoff = {"wait_id": checkpoint["wait_id"], "restart_transaction_id": "fixture-restart"}
+    handoff = {**checkpoint, "restart_transaction_id": "fixture-restart"}
     persisted = load_owner_wait(cold, handoff)
     _restore_saved_clocks(cold, {**TASK, "_owner_wait_resume": handoff}, persisted)
     same_frame = _plan(world, 12_000, mode="low", ctx=cold)
@@ -1997,7 +1997,8 @@ def door(world, monkeypatch):
         held = queue.reserve_task_admission(event["task_id"], event["routing_token"], drive_root=root)
         assert held["status"] == "reserved", held
         outcome = workers.promote_chat_to_task(event, SimpleNamespace(
-            enqueue_task=queue.enqueue_task, persist_queue_snapshot=lambda **_kw: True, load_state=lambda: dict(owner)))
+            enqueue_task=queue.enqueue_task, persist_queue_snapshot=queue.persist_queue_snapshot,
+            load_state=lambda: dict(owner)))
         assert outcome["status"] == "scheduled", outcome
         return next(row for row in queue.PENDING if row["id"] == event["task_id"])
 

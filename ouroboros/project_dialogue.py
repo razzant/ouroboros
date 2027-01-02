@@ -73,19 +73,19 @@ def question_for_display(block: Any) -> dict | None:
 
 
 def owner_wait_projection(quiz_id: str, owner_wait: Any, block: Any) -> Dict[str, Any]:
-    """Wait facts for one quiz, from evidence only: the task's ``owner_wait`` record when
-    it names this quiz (``waiting`` / ``resumed`` plus the timeout reason), a record that
-    moved on to another quiz (this wait is over), and the block's closed bound."""
+    """A different question may share this wait. Only this card's end outlives the wait."""
+    from ouroboros.owner_quiz import wait_for_display, wait_questions
+
     waiting = owner_wait if isinstance(owner_wait, dict) else {}
     block = block if isinstance(block, dict) else {}
     facts: Dict[str, Any] = {}
-    if waiting.get("quiz_id") == quiz_id and waiting.get("state"):
-        facts["owner_wait_state"] = str(waiting["state"])
-        if waiting.get("resume_reason"):
+    if waiting.get("state") and quiz_id in wait_questions(waiting):
+        waiting = wait_for_display(waiting, {quiz_id: block}, quiz_id=quiz_id)
+        if waiting.get("state"):
+            facts["owner_wait_state"] = str(waiting["state"])
+        if waiting.get("quiz_id") == quiz_id and waiting.get("resume_reason"):
             facts["owner_wait_resume_reason"] = str(waiting["resume_reason"])
-    elif (waiting.get("quiz_id") and str(waiting.get("quiz_id")) != quiz_id
-          and (block.get("wait_for_answer") is True or block.get("wait_ended_at"))):
-        # Only a question the task actually waited on can have been resumed.
+    elif block.get("wait_ended_at") and waiting.get("quiz_id"):
         facts["owner_wait_state"] = "resumed"
     if block.get("wait_ended_at"):
         facts["wait_ended_at"] = str(block["wait_ended_at"])
@@ -217,42 +217,40 @@ def lens_bindings(bindings: Dict[Any, Any] | HistoryBindings, project_chat_id: A
             and opening_address(row.get("project_chat_id")) == chat]
 
 
-def source_refs_for_project(drive_root: Any, project_chat_id: int, *, bindings=None) -> List[Dict[str, Any]]:
+def source_refs_for_project(drive_root: Any, project_chat_id: int, *, bindings=None, partial_entries=None) -> List[Dict[str, Any]]:
     """Canonical owner-row references held by bindings for one Project lens (``lens_bindings``): of the map its caller
     holds, else of that lens's rows alone, read now (``store_bindings.select_bindings``; typed errors when it cannot)."""
     if bindings is None:
         from ouroboros.store_bindings import select_bindings
 
         bindings = select_bindings(drive_root, project_chats=(project_chat_id,)).rows
-    return [dict(ref) for ref in physical_origin_refs(drive_root, lens_bindings(bindings, project_chat_id)) if ref]
+    origins = physical_origin_refs(drive_root, lens_bindings(bindings, project_chat_id), partial_entries=partial_entries)
+    return [dict(ref) for ref in origins if ref]
 
 
-def physical_origin_refs(root: Any, bindings: List[Dict[str, Any]]) -> List[Optional[Dict[str, Any]]]:
+def physical_origin_refs(root: Any, bindings: List[Dict[str, Any]], *, partial_entries=None) -> List[Optional[Dict[str, Any]]]:
     """Each binding's owner-row address, in order, or None: a physical address by value; an older partial address
     (a room and checksum, with a client id or time when it saved one) only while it resolves to one readable
     original, every such address of the read resolved together (``owner_message_entries``)."""
     refs = [projectable_ref(binding) for binding in bindings]
     partial = [ref for ref in refs if ref is not None and "row_sha256" not in ref]
     found = owner_message_entries(root, partial) if partial else {}
+    if partial_entries is not None:  # keep the same witnesses: a rival may arrive before a second lookup
+        partial_entries.update(found)
     return [ref if ref is not None and (owner_message_ref_is_valid(ref) if "row_sha256" in ref
                                         else found.get(_source_ref_identity(ref)) is not None) else None
             for ref in refs]
 
 
 def project_origin_rows(drive_root: Any, project_chat_id: int, *, bindings=None, gaps=None, gap_notices=None,
-                        snapshot=None, indexed=False, on_unreadable=None) -> List[Dict[str, Any]]:
-    """Origin rows a Project lens can SYNTHESIZE when the canonical row is gone.
+                        snapshot=None, indexed=False, on_unreadable=None, partial_entries=None) -> List[Dict[str, Any]]:
+    """Origin rows a Project lens can synthesize when the canonical row is gone.
 
-    A cross-thread binding retains the opening message (``source_text``), attachment refs,
-    ``source``, placeholder mark and any card answer (``source_input``, ``opening_input``,
-    shown through ``opening_words``). Only bindings with that text qualify, once per
-    complete origin identity. A binding that predates its recorded visibility shows only while
-    its one original is readable and visible: the read's older partial addresses
-    resolve together (``owner_message_entries``, room-and-checksum ones included),
-    an exact address one by one (``resolve_owner_message_source``); a recorded
-    visibility with an exact address reads no chat. ``room_rows`` joins copies by the selected tasks
-    or by room for a raw snapshot. Supplied rows use ``with_texts``. Store failures propagate.
-    ``on_unreadable`` reports a recorded ``HistoryGap`` or the original read error for date corrections."""
+    Keep one copy per identity with matching text, attachments and any typed answer.
+    Without recorded visibility even an exact address needs a visible original.
+    Resolve partial addresses together or use the lens's ``partial_entries`` as they
+    stood at admission, misses included. Store failures propagate. Date corrections
+    also receive a recorded gap or source error through ``on_unreadable``."""
     from ouroboros.chat_chain import source_row_id
     from ouroboros.host_notice import record_origin_gap
     from ouroboros.room_membership import binding_origin_allowed
@@ -269,28 +267,27 @@ def project_origin_rows(drive_root: Any, project_chat_id: int, *, bindings=None,
                 room_rows(drive_root, project_chat_id, snapshot=snapshot, selected=snapshot.tasks if placed else None))
     for row in selected:
         same_chat = placed or room_address(row.get("project_chat_id")) == int(project_chat_id or 0)
-        ref, text = row.get("source_ref"), row.get("source_text")
+        ref, text = projectable_ref(row), row.get("source_text")
         if same_chat and row.get("source_text_unreadable"):  # store_bindings.COPY_UNREADABLE
             record_origin_gap(gaps, gap_notices, "origin_unreadable", task=row.get("task_id"))
-            if on_unreadable is not None and projectable_ref(row) is not None:
+            if on_unreadable is not None and ref is not None:
                 on_unreadable(dialogue_store.HistoryGap("Retained opening unavailable"))
-        if not (same_chat and isinstance(ref, dict) and _source_ref_identity(ref) is not None
+        if not (same_chat and ref is not None and _source_ref_identity(ref) is not None
                 and ref.get("chat_id") is not None
                 and isinstance(text, str) and text and ref.get("text_sha256") == _text_sha256(text)):
             continue
-        if "source_projectable" in row and row["source_projectable"] is not True:
-            continue
         bound.append((row, ref, text))
-    try:  # one read for every partial address, whatever their number
-        partial = owner_message_entries(drive_root, [ref for _row, ref, _text in bound if not ref.get("row_sha256")])
-    except (OSError, StoreError) as exc:
-        if on_unreadable is not None:
-            on_unreadable(exc)
-        partial = {}
+    if partial_entries is None:
+        try:
+            partial_entries = owner_message_entries(drive_root, [ref for _, ref, _ in bound if "row_sha256" not in ref])
+        except (OSError, StoreError) as exc:
+            if on_unreadable is not None:
+                on_unreadable(exc)
+            partial_entries = {}
     rows: List[Dict[str, Any]] = []
     seen: Dict[Any, Dict[str, Any]] = {}
     for row, ref, text in bound:
-        found = None if ref.get("row_sha256") else partial.get(_source_ref_identity(ref))
+        found = None if "row_sha256" in ref else partial_entries.get(_source_ref_identity(ref))
         original = found.row if found is not None else None
         if ref.get("row_sha256") and "source_projectable" not in row:
             try:
@@ -490,9 +487,16 @@ def owner_message_entry(drive_root, ref, *, require_imported=True):
     key = _source_ref_identity(ref) if isinstance(ref, dict) else None
     if key is None:
         return None
+    if require_imported and len(key) == 4:
+        # A partial identity already requires full coverage for uniqueness. Check before
+        # walking the room: a checksum alone has no index to retry cheaply.
+        dialogue_store.require_imported(drive_root, "chat")
+        return owner_message_entries(drive_root, [ref])[key]
     found = owner_message_entries(drive_root, [ref])[key]
     if found is None and require_imported:
         dialogue_store.require_imported(drive_root, "chat")
+        # The matching segment may have landed between the first lookup and this proof of coverage.
+        found = owner_message_entries(drive_root, [ref])[key]
     return found
 
 

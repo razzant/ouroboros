@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
+from ouroboros.work_stop import failed_wake_return_fields
 from ouroboros.work_stop_view import refusal_view, stop_view
 
 # Neither carrier feeds a surviving public normalization (loop cost stays inside loop_outcome).
@@ -174,6 +175,14 @@ def _prepare_list_row(row: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def project_task_pause(row: dict) -> dict:
+    """Resolve the return for both task reads before the list drops the grant. Detail keeps its evidence."""
+    pause = row.get("budget_pause")
+    if isinstance(pause, dict) and (fields := failed_wake_return_fields(pause, stop=row.get("current_stop"))):
+        return {**row, "budget_pause": {**pause, **fields}}
+    return row
+
+
 def compact_list_row(row: Dict[str, Any], *, project_public: bool = False) -> Dict[str, Any]:
     """Compact a task row; on HTTP reads use the shared public adapter before the remaining cuts."""
     row = _prepare_list_row(row)
@@ -182,7 +191,7 @@ def compact_list_row(row: Dict[str, Any], *, project_public: bool = False) -> Di
 
         row = public_task_result(row)
     out: Dict[str, Any] = {}
-    for key, value in row.items():
+    for key, value in project_task_pause(row).items():
         if key in LIST_ROW_DROPPED_FIELDS:
             continue
         if key == "metadata" and isinstance(value, dict):
@@ -218,6 +227,8 @@ def _compact_queue_task(task: Dict[str, Any]) -> Dict[str, Any]:
 
 def compact_queue_snapshot(snapshot: Dict[str, Any]) -> Dict[str, Any]:
     """Project operational queue rows for ``GET /api/tasks`` without raw megabyte task carriers."""
+    from ouroboros.owner_quiz import wait_for_display
+
     out = dict(snapshot)
     for lane in ("running", "pending"):
         rows = out.get(lane)
@@ -228,6 +239,8 @@ def compact_queue_snapshot(snapshot: Dict[str, Any]) -> Dict[str, Any]:
             if not isinstance(row, dict):
                 continue
             item = dict(row)
+            if isinstance(wait := item.get("owner_wait"), dict):
+                item["owner_wait"] = wait_for_display(wait, None)  # the queue alone has no card
             if isinstance(item.get("task"), dict):
                 item["task"] = _compact_queue_task(item["task"])
             compact_rows.append(item)

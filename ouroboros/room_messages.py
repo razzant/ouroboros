@@ -163,14 +163,19 @@ def placement_tasks(rows: Iterable[Any]) -> set[str]:
     return keys - {""}
 
 
-def _for_placement(entries: Iterable[Any], rooms: Any, *, share_roles: bool = True) -> List[Any]:
+def _for_placement(entries: Iterable[Any], rooms: Any, *, share_roles: bool = True,
+                   every_key: bool = False) -> List[Any]:
     """Batch lineage only for role keys still named in placement. A child's words can drop
-    out while its delivery, a row naming it as parent or a direct Reply still needs its room."""
+    out while its delivery, a row naming it as parent or a direct Reply still needs its room.
+    ``every_key``: a keyed rule (``binding_rooms``) holds no map, so it takes the page's other tasks along."""
     from ouroboros.store import StoreError
 
     messages, tasks = _messages_and_role_keys((entry.row for entry in entries), rooms, share_roles=share_roles)
 
-    if tasks:
+    if every_key:
+        tasks = placement_tasks(messages)
+        tasks.update(str(row.get("root_task_id") or "").strip() for row in messages if row.get("task_id"))
+    elif tasks:
         tasks.intersection_update(placement_tasks(messages))
     if tasks and not rooms.warm(tasks):
         raise StoreError("message lineage unavailable")
@@ -335,23 +340,49 @@ def _times(conn: Any, keys: Iterable[Tuple[str, Any]], upper: int) -> Dict[int, 
     return times
 
 
-def newest(root: Any, chat: int, *, binding: Optional[dict] = None, upper: Optional[int] = None,
+def binding_rooms(root: Any, end: Optional[list], index: Any) -> Any:
+    """The keyed rule that dates one new binding (``project_routing_reads.BindingRooms``), over the caller's
+    reservations ``index`` (``HistoryReservations``). ``end``, the witness this dates through, must be a point of the
+    bindings found now (``_covered``; None asks nothing). They must then stay as found: a later read at another
+    revision raises ``StoreError``, and ``confirm()`` is the caller's last read before it writes the date."""
+    from ouroboros.project_routing_reads import BindingRooms
+    from ouroboros.store import StoreError
+
+    rooms = BindingRooms(root, index)
+    stamp = rooms.confirm()
+    if end is not None and not _covered(end, [stamp.epoch, stamp.seq]):
+        raise StoreError("Task bindings are not at the revision to date")
+    return rooms
+
+
+def newest(root: Any, chat: int, *, binding: Optional[dict] = None, rooms: Any = None, upper: Optional[int] = None,
            errors: Optional[list] = None) -> str:
     """The newest original time of a message a Project shows: every candidate of its canonical read
     (``chat_chain.room_keys``: its own rows, late bindings, rows shown from elsewhere, the owner rows its bindings
     name) by ``(seq, ts)``, then bodies in that time's order to the first one that counts and is the room's. The
     order rows were written in never stands in for their time; bodies past the answer stay unread.
-    A maintenance read collects gaps alongside proven dates. A direct read propagates the failure."""
+    A maintenance read collects gaps alongside proven dates. A direct read propagates the failure.
+    ``binding`` dates only what it admits: its task tree when its address is a room number, and the message it names.
+    ``rooms`` is a ready rule: ``binding_rooms`` for a binding, an indexed current ``RoomResolver`` for a whole room."""
     from ouroboros import chat_chain, dialogue_store as ds, room_appearances
-    from ouroboros.project_dialogue import project_origin_rows
+    from ouroboros.project_dialogue import project_origin_rows, projectable_ref
     from ouroboros.projects_registry import RoomResolver, reserved_rooms
     from ouroboros.room_membership import HistoryReservations, history_address
 
     # Current store facts, historical placement. A new binding dates only its admitted delta.
-    index = HistoryReservations(reserved_rooms(root))
-    rooms = RoomResolver(root, current=True, indexed=True, reserved=index)
-    if binding is not None and history_address(binding, rooms.reserved) != chat:
-        return ""
+    if rooms is None:
+        index = HistoryReservations(reserved_rooms(root))
+        rooms = (RoomResolver(root, current=True, indexed=True, reserved=index) if binding is None
+                 else binding_rooms(root, None, index))
+    importing = None
+    if binding is not None:
+        if history_address(binding, rooms.reserved, opening=True) != chat:
+            return ""
+        if projectable_ref(binding) is not None:
+            try:  # before the lookup: an archive that lands after a miss would seem to confirm it
+                ds.require_imported(root, "chat")
+            except (ds.StoreMigrating, ds.HistoryGap) as exc:
+                importing = exc
     keys, identities, admits, upper = chat_chain.room_keys(
         root, chat, binding=binding, upper=upper, strict=True, resolver=rooms)
 
@@ -360,18 +391,20 @@ def newest(root: Any, chat: int, *, binding: Optional[dict] = None, upper: Optio
             raise exc
         errors.append(exc)
 
-    if errors is not None:
+    if errors is not None and binding is None:  # only a whole-room correction can lower a date
         shown = [key for field, key in keys if field == "appearance"]
         try:
             if room_appearances.unknown_targets(root, shown, 0, upper, chat=chat, strict=True):
                 errors.append(ds.HistoryGap(room_appearances.REPLY_TARGET_UNREADABLE))
         except ds.HistoryGap as gap:  # a target in a mismatched segment
             errors.append(gap)
-    if binding is None:
-        origins = project_origin_rows(root, chat, snapshot=index.select(rooms.bindings, chat), on_unreadable=unreadable)
-    else:
-        origins = project_origin_rows(root, chat, bindings=[{**binding, "project_chat_id": chat}], on_unreadable=unreadable)
+    origins = []
+    if binding is None or projectable_ref(binding) is not None:
+        held = rooms.bindings if binding is None else {str(binding["task_id"]): binding}
+        origins = project_origin_rows(root, chat, snapshot=rooms.index.select(held, chat), on_unreadable=unreadable)
     retained = max((str(row["ref"].get("ts") or "") for row in origins), default="")
+    if importing is not None and not (identities or retained):
+        unreadable(importing)  # the message this binding names may still arrive
     with ds.transaction(root, write=False) as conn:
         times = _times(conn, keys, upper)
     times.update((seq, str(entry.row.get("ts") or "")) for seq, entry in identities.items())
@@ -380,7 +413,7 @@ def newest(root: Any, chat: int, *, binding: Optional[dict] = None, upper: Optio
         positions = order[start:start + _PAGE]
         page = ds.rows_at(root, "chat", [seq for seq in positions if seq not in identities])
         page.update((seq, identities[seq]) for seq in positions if seq in identities)
-        counted = {id(row) for row in _for_placement(page.values(), rooms)}
+        counted = {id(row) for row in _for_placement(page.values(), rooms, every_key=binding is not None)}
         for seq in positions:
             entry = page.get(seq)
             if entry is None:
@@ -462,21 +495,29 @@ def _advance_bindings(conn: Any, start: Optional[list], end: Optional[list]) -> 
 def bound(root: Any, binding: dict, start: Optional[list], end: Optional[list]) -> None:
     """A binding or its enrichment (the bindings going from revision ``start`` to ``end``) makes its task tree's
     rows and the owner message it names its Project's: date the room now, without waiting for a lock, and move the
-    witness on from exactly ``start``. A store that cannot answer at once leaves the witness behind: the server's next
-    look finds the job owed. A root with no store yet has nothing stored to date. Never raises."""
-    from ouroboros import dialogue_store as ds, store
+    witness on from exactly ``start``. Only this delta is read, by its tasks' own keys, at one bindings revision that
+    covers ``end`` and apart from a map the caller's operation has pinned. A store that cannot answer at once, a
+    revision that moved, an address that names no room or a caller under the queue lock leaves the witness behind: the
+    server's next look finds the job owed. A root with no store yet has nothing stored to date. Never raises."""
+    from ouroboros import dialogue_store as ds, store, store_bindings
+    from ouroboros.projects_registry import reserved_rooms
+    from ouroboros.room_membership import HistoryReservations, history_address
 
-    chat = int(binding["project_chat_id"])
-    if not ds.present(root):
-        return
     try:
-        with store.acquisition_budget(0):
-            at = newest(root, chat, binding=binding)
+        with store_bindings.independent_read(), store.acquisition_budget(0):
+            if not ds.present(root):
+                return
+            rooms = binding_rooms(root, end, HistoryReservations(reserved_rooms(root)))
+            chat = history_address(binding, rooms.reserved, opening=True)  # as registered, not as the row wrote it
+            if not chat:
+                raise store.StoreError("The binding names no room")
+            at = newest(root, chat, binding=binding, rooms=rooms)
+            rooms.confirm()
             with ds.transaction(root, write=True, wait_sec=0) as conn:
                 note(conn, [(chat, at)])
                 _advance_bindings(conn, start, end)
     except Exception:
-        log.debug("Room %s waits for the room_messages job", chat, exc_info=True)
+        log.debug("The binding at %s waits for the room_messages job", end, exc_info=True)
 
 
 def due(root: Any, row: Dict[str, Any], facts: Dict[str, Any], child: bool) -> bool:

@@ -169,22 +169,13 @@ class _TaskCapture:
     """
 
     def __init__(self, conn, sql, task_ids, columns, **fields):
-        from ouroboros.store_capture import capture
+        from ouroboros.store_capture import capture, value_queries
 
-        ids = tuple(task_ids)
-        if any("\x00" in tid for tid in ids):
-            # SQL IN deduplicates within a statement. Do the same across statements.
-            self.pages = [capture(conn, sql.format(ids=",".join("?" * len(batch)), **fields), batch, columns)
-                          for batch in _index.task_batches(dict.fromkeys(ids))]
-        else:
-            query = sql.format(ids="SELECT value FROM json_each(?)", **fields)
-            self.pages = [capture(conn, query, (json.dumps(ids),), columns)]
+        self.pages = [capture(conn, sql.format(ids=query, **fields), params, columns)
+                      for query, params in value_queries(dict.fromkeys(task_ids))]
 
     def tuples(self) -> List[tuple]:
-        rows = self.pages[0].tuples()
-        for page in self.pages[1:]:
-            rows.extend(page.tuples())
-        return rows
+        return [row for page in self.pages for row in page.tuples()]
 
     def has_rows(self) -> bool:
         """Only the empty aggregate proves a miss. Leave the captured facts encoded."""
@@ -203,8 +194,13 @@ class _Rows:
 
         self.texts, self.captured, self.revision = texts, None, None
         if _present(txn):
+            # After ANALYZE of a tiny table even a short IN list can scan the grown table.
+            # Schema 15 onward has one implicit index, the task_id primary key.
+            source = f" FROM {TABLE} b"
+            if task_ids is not None:
+                source += f" INDEXED BY sqlite_autoindex_{TABLE}_1"
             joined = (", typeof(t.text) AS kind, CASE WHEN typeof(t.text)='blob' THEN hex(t.text) ELSE t.text END AS value"
-                      f" FROM {TABLE} b LEFT JOIN {TEXTS} t ON t.digest = b.text_digest") if texts else f" FROM {TABLE} b"
+                      f"{source} LEFT JOIN {TEXTS} t ON unlikely(t.digest=b.text_digest)") if texts else source
             sql = ("SELECT b.task_id AS task_id, b.first_seq AS first_seq, b.seq AS seq, b.facts AS facts, "
                    "b.text_digest AS text_digest" + joined + (f" {where}" if where else ""))
             columns = (*_SLIM, "text_digest", *(("kind", "value") if texts else ()))
@@ -255,9 +251,35 @@ _LINEAGE_SELECT = """
                 CASE WHEN json_type(b.body)='object'
                     AND coalesce(json_type(b.body, '$.status'), '') NOT IN ('array', 'object')
                     THEN hex(json_extract(b.body, '$.task_id', '$.chat_id')) END END
-            FROM task_bodies b WHERE b.task_id=t.task_id
+            FROM task_bodies b WHERE unlikely(b.task_id=t.task_id)
         ) END AS body_chat
-    FROM tasks t WHERE t.task_id IN ({ids})"""
+    FROM ({ids}) k CROSS JOIN tasks t ON unlikely(t.task_id=k.value)"""
+
+
+# Seek both edges from each reached id. OR and even rowid IN can walk every task under stale
+# statistics. Before SQLite 3.34 a recursive CTE allows only one recursive term: give it both
+# edges in turn, disabling the other seek with NULL so the fan-outs never multiply.
+_SINGLE_TERM = """
+    UNION SELECT coalesce(p.task_id, r.task_id) AS id FROM reach
+    CROSS JOIN (SELECT 0 AS via_root UNION ALL SELECT 1) AS arm
+    LEFT JOIN tasks p INDEXED BY tasks_parent ON p.parent_task_id = CASE WHEN NOT arm.via_root THEN reach.id END
+    LEFT JOIN tasks r INDEXED BY tasks_root ON r.root_task_id = CASE WHEN arm.via_root THEN reach.id END
+    WHERE coalesce(p.task_id, r.task_id) IS NOT NULL
+) SELECT id FROM reach"""
+_REACH_TAIL = _SINGLE_TERM if sqlite3.sqlite_version_info < (3, 34) else """
+    UNION SELECT task_id FROM reach CROSS JOIN tasks INDEXED BY tasks_parent
+        WHERE parent_task_id=reach.id AND task_id IS NOT NULL
+    UNION SELECT task_id FROM reach CROSS JOIN tasks INDEXED BY tasks_root
+        WHERE root_task_id=reach.id AND task_id IS NOT NULL
+) SELECT id FROM reach"""
+
+
+def descendant_queries(tasks: Iterable[str]) -> list[tuple[str, tuple[Any, ...]]]:
+    """Prepare exact seeds before opening the task store."""
+    from ouroboros.store_capture import value_queries
+
+    return [("WITH RECURSIVE reach(id) AS (" + seed + _REACH_TAIL, params)
+            for seed, params in value_queries(sorted(set(tasks)))]
 
 
 def capture_lineage(txn: Any, task_ids: Iterable[str]) -> _TaskCapture:

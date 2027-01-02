@@ -257,8 +257,7 @@ export function createChatDecision({
             || !questionInRoom(room, projectId)
             || !block || String(block.quiz_id || '') !== String(quizId)
             || !QUIZ_LIFECYCLE.includes(block.state)) return null;
-        const wait = detail.owner_wait?.quiz_id === quizId ? detail.owner_wait
-            : detail.owner_wait?.quiz_id && (block.wait_for_answer === true || block.wait_ended_at) ? { state: 'resumed' } : null;
+        const wait = detail.owner_wait?.quiz_id === quizId ? detail.owner_wait : null;
         // The detail carries the canonical record; the projection's shape names the owner's removal.
         const delivery = block.delivery && { ...block.delivery, ...(block.delivery.dismissed_at ? { dismissed: true } : {}) };
         const source = { ...block, ...(delivery ? { question_delivery: delivery } : {}), task_id: taskId, project_id: room.project_id, ts: block.asked_at,
@@ -704,28 +703,11 @@ export function createChatDecision({
     }
 
     function appendActivityQuestion(msg, requestedAt = Infinity, dispatchOrder) {
-        // The census positively names the task's single wait. Mere absence proves
-        // nothing. A read begun before a card arrived cannot end that newer wait.
+        // One batch can ask several required questions. Only a card's own
+        // observation (including syncCurrentQuestions) can end its wait.
         if (!isMain || !msg?.task_id || !msg.quiz_id
             || !['waiting', 'resumed'].includes(msg.owner_wait_state)) return false;
-        // A quiz is published before its wait record. Only strictly earlier asked_at
-        // proves an older wait; equal/missing stamps (including millisecond truncation)
-        // cannot close a newer card. Request time alone proves no question ordering.
-        const namedAt = Date.parse(msg.ts ?? '');
-        const source = readSource(requestedAt, dispatchOrder);
-        return onDomWrite(() => {
-            let changed = false;
-            for (const view of [...mirrors.values()]) {
-                const viewAt = Date.parse(view.row.ts ?? '');
-                if (view.row.task_id !== msg.task_id || view.row.quiz_id === msg.quiz_id
-                    || view.row.project_id !== msg.project_id || beforeSource(source, view.source)
-                    || !Number.isFinite(namedAt) || !Number.isFinite(viewAt) || viewAt >= namedAt
-                    || view.row.quiz_state !== 'open' || !waitFacts(view.row).waiting) continue;
-                changed = updateMirror(view, { task_id: msg.task_id, quiz_id: view.row.quiz_id,
-                    state: 'open', owner_wait_state: 'resumed' }, true) || changed;
-            }
-            return appendQuestionPointer(msg, { requestedAt, partial: true, dispatchOrder }) || changed;
-        });
+        return appendQuestionPointer(msg, { requestedAt, partial: true, dispatchOrder });
     }
 
     const submissions = createQuizSubmission({ apiFetch, onDomWrite, showToast, foreignProfile, paintHead: paintQuestionHead,
@@ -1308,10 +1290,9 @@ export function createChatDecision({
             && bubble.dataset.rowAddress === address && bubble.dataset.clientMessageId === cmid);
         if (card.dataset.pending || !current()) return;
         card.dataset.pending = '1';
-        // Same idempotency discipline as the quiz card: ONE stable id per
-        // card, replayed on retry, so the server latch never reads a retry
-        // as a competing second click.
-        if (!card.dataset.requestId) {
+        // Retry a lost response with the same key. A different option or a fresh press after refusal is a new request.
+        if (!card.dataset.requestId || card.dataset.requestOption !== String(index)) {
+            card.dataset.requestOption = String(index);
             card.dataset.requestId = (crypto.randomUUID && crypto.randomUUID()) || `r-${Date.now()}`;
         }
         try {
@@ -1350,9 +1331,8 @@ export function createChatDecision({
             if (status === 409 && body && body.state) {
                 // Honest settlement: the body carries the TRUE state (another
                 // click won, or a newer routing attempt superseded this card).
-                setRoutingCardState(card,
-                    body.state === 'open' ? 'open' : body.state,
-                    Number.isInteger(body.answered_index) ? body.answered_index : null);
+                if (body.state === 'open') delete card.dataset.requestId;
+                setRoutingCardState(card, body.state, Number.isInteger(body.answered_index) ? body.answered_index : null);
                 const cause = tx(body.cause || body.reason || tr('routing.refused_generic', 'the destination refused this message'));
                 showToast(body.state === 'open' ? fmt('Not routed: {cause} — pick again.', { cause })
                     : body.state === 'pending' ? tr('routing.another_choice_in_flight', 'Another choice is already being routed.')
@@ -1450,7 +1430,8 @@ export function createChatDecision({
             const annotationChanged = bubble.querySelector('.msg-routing-annotation')
                 ? renderRoutingAnnotation(bubble, null) : false;
             let card = picker;
-            if (card && card.dataset.routingToken === token && !(reopened && card.dataset.pending === 'posted')) return annotationChanged || outcome;
+            if (card && card.dataset.routingToken === token && !(reopened && (card.dataset.pending === 'posted'
+                || card.dataset.state === 'pending'))) return annotationChanged || outcome;
             card?.remove();
             card = buildRoutingCard(bubble, cmid, token, options);
             const time = bubble.querySelector('.msg-time');

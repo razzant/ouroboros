@@ -15,7 +15,6 @@ helper that ends would refuse the next read of arrivals (``task_settled``) and s
 
 from __future__ import annotations
 
-import json
 import logging
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -51,8 +50,7 @@ def quiet_helpers(reads: Any, rooms: Any, room: int, parents: Iterable[str], sho
         if not parents:
             return [], {}
         trees = parents | {rooms.lineage(task_id).get("root_task_id") or task_id for task_id in parents}
-        facts = task_facts(reads.root, where="root_task_id IN (SELECT value FROM json_each(?))",
-                           params=(json.dumps(sorted(trees)),))
+        facts = task_facts(reads.root, roots=trees)
         helpers = _under(parents, facts, rooms, room)
         quiet = sorted(helpers.keys() - shown, key=lambda task_id: (facts[task_id]["ts"], task_id), reverse=True)
         quiet.sort(key=lambda task_id: facts[task_id]["status"] in FINAL_STATUSES)

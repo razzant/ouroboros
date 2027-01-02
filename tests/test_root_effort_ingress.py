@@ -44,7 +44,7 @@ def _supervisor_ctx(root, workers):
         DRIVE_ROOT=root, WORKERS=workers.WORKERS, RUNNING=workers.RUNNING,
         PENDING=workers.PENDING,
         bridge=types.SimpleNamespace(send_routing_ack=lambda *a, **k: None, broadcast=lambda *a, **k: None),
-        enqueue_task=q.enqueue_task, persist_queue_snapshot=lambda **_k: True,
+        enqueue_task=q.enqueue_task, persist_queue_snapshot=q.persist_queue_snapshot,
         load_state=lambda: {"owner_chat_id": 7}, append_jsonl=lambda *a, **k: None,
     )
 

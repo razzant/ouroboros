@@ -504,8 +504,7 @@ def test_a_move_beats_an_older_event_snapshot_without_a_folder_census(tmp_path, 
     drive = headless.prepare_task_drive(tmp_path, tid, "empty") if split else tmp_path
     if split:
         task.update(drive_root=str(drive), budget_drive_root=str(tmp_path))
-    scans, reads = [], []
-    lookup, projects = store_bindings.result_project, registry.list_projects
+    reads, lookup = [], store_bindings.result_project
     with store_bindings.one_read():
         assert not registry.project_id_for_task(tmp_path, tid, strict=True)
         from ouroboros import obligations, terminal_projection
@@ -520,7 +519,8 @@ def test_a_move_beats_an_older_event_snapshot_without_a_folder_census(tmp_path, 
         # A different writer binds after the result was accepted, before publication.
         contextvars.Context().run(registry.bind_task_to_project, tmp_path, tid, "garden", origin={"absent": "system"})
         assert not registry.project_id_for_task(tmp_path, tid, strict=True)
-        monkeypatch.setattr(registry, "list_projects", lambda *a, **k: scans.append(1) or projects(*a, **k))
+        monkeypatch.setattr("ouroboros.project_admission.select_folder_scope",
+                            lambda *a, **k: pytest.fail("chose a folder shelf after a move"))
         monkeypatch.setattr("ouroboros.project_admission.project_scope_admission",
                             lambda *a, **k: pytest.fail("looked up the worker's folder after a move"))
         monkeypatch.setattr(store_bindings, "result_project",
@@ -528,7 +528,7 @@ def test_a_move_beats_an_older_event_snapshot_without_a_folder_census(tmp_path, 
         _finish_project_phase(tmp_path, tid, artifact_status=headless.ARTIFACT_STATUS_READY_NO_CHANGES)
         terminal_projection.settle_terminal_projection(tmp_path, tid, task=task)
     row = pipeline.load_task_result(tmp_path, tid, strict=True)
-    assert row["project_id"] == "garden" and not scans and reads == [(tmp_path, tid, True)]
+    assert row["project_id"] == "garden" and reads == [(tmp_path, tid, True)]
     assert not obligations.members(tmp_path, "project_letters")
 
 

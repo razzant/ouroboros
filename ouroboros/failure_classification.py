@@ -22,6 +22,7 @@ import time
 from typing import Any, Callable, Mapping, Optional, Tuple
 
 from ouroboros.config import runtime_setting
+from ouroboros.unsent_fallback_wait import CAUSE
 
 # Physical upper bound for parsed vendor Retry-After values (1 year).
 _MAX_RETRY_AFTER_SEC = 365.0 * 86_400.0
@@ -267,9 +268,8 @@ def attempts_per_model() -> int:
         return 1
 
 
-def fallback_attempt_announcer(emit_progress: Callable[..., None], text: str, *, task_id: str, round_idx: int, model: str):
+def fallback_attempt_announcer(emit_progress: Callable[..., None], text: str, *, task_id: str, round_idx: int, model: str, untold: str = ""):
     """One-shot warning-tone progress announcer fired once pre-send context-fit admits a fallback route."""
-    announced = [False]
     incident = {
         "task_incident": "model_lane_attempt",
         "toast_once": f"{task_id}:model_lane_attempt:{round_idx}:{model}",
@@ -277,10 +277,11 @@ def fallback_attempt_announcer(emit_progress: Callable[..., None], text: str, *,
     }
 
     def announce() -> None:
-        if not announced[0]:
-            announced[0] = True
+        if not announce.told:
+            announce.told, announce.untold = True, ""
             emit_progress(text, incident=incident)
 
+    announce.told, announce.untold = False, untold  # the specific reason in ``text``: until shown here, the walk's next row tells it
     return announce
 
 
@@ -1121,6 +1122,7 @@ def interrupted_retry_after(limit: Any, episode: Any, controls: Mapping[str, Any
     usage, ctx, model, round_idx = limit.accumulated_usage, limit.tools._ctx, limit.active_model, limit.round_idx
     if episode is None and (not next(round_call_tail(usage, round_idx), None) or loop_routes.declined_in_round(usage, round_idx)):
         return None  # an ordinary round's first entry has no wait to restore
+    if getattr(episode, "wait_cause", "") == CAUSE: return episode  # its laps wait for unsent fallbacks, not for the model
     live, route = live_retry_binding(waits._acting_binding(ctx, model)), (model, bool(limit.active_use_local))
     delay, now, opened = binding_retry_after(usage, round_idx, live), waits.time.monotonic(), episode is None
     if opened:
@@ -1350,9 +1352,8 @@ class RecoveryRoutes:
         return _remaining(until), refused or {}
 
     def report_skip(self, binding: tuple, cause: str, why: str, tell: Callable[[str], Any]) -> None:
-        if cause == "policy":
-            tell(why)
-            return
+        if cause == "policy" or not why:  # a wait that repeats only unsent requests passes an answered route in silence
+            return tell(why) if why else None
         scope = [self.scope, self.loss]
         said = [mark for mark in self.usage.get("_fallback_holds_said") or () if mark[:2] == scope]
         if (mark := [*scope, *map(str, binding), cause]) not in said:

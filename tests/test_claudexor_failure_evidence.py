@@ -73,10 +73,15 @@ def test_gateway_replacement_reuses_frozen_capture_after_create(setup, monkeypat
     gateway.operation_catalog = capture_catalog(failure, effort)
     gateway.pending = gateway.read_error = True
     replacement = Gateway()
+    gateway.store_identity = replacement.store_identity = "original"
     replacement.operation_catalog = capture_catalog(not failure, not effort)
     for name in ("accepted_operations", "creates", "capture_requests"):
         setattr(replacement, name, getattr(gateway, name))
-    monkeypatch.setattr(transport, "read_owned_gateway", lambda: replacement)
+    def reopen(*, timeout_sec):
+        assert timeout_sec > 0
+        return replacement
+
+    monkeypatch.setattr(transport, "read_owned_gateway", reopen)
     monkeypatch.setattr(transport.config, "NETWORK_WAIT_BACKOFF_START_SEC", 0.001)
     monkeypatch.setattr(transport.config, "NETWORK_WAIT_BACKOFF_MAX_SEC", 0.001)
     manifests, request_writes = [], []

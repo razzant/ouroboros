@@ -464,7 +464,18 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> Op
         _loop()._record_owner_directive(ctx, source=PLACE_CONFIRMED, content=words, carried=True, **place_row_facts(
             event.get("conversation_id"), event.get("message"), source=event_reader(getattr(ctx, "task_id", ""))),
             msg_id=f"chat {focus.get('room_chat_id')} / {event.get('source_event_id') or ''}")
-    from ouroboros.safety_wake import opening_stamp
+
+    def host_opening(message):
+        if focus:
+            return {FOCUS_OPENING: metadata.get("presence_event_identity")}
+        from ouroboros.safety_wake import opening_stamp, own_wake
+
+        wake = metadata.get("wake_observation")
+        stamp = opening_stamp(ctx, message)
+        if isinstance(wake, dict) and isinstance(source := wake.get("source"), dict) and own_wake(ctx):
+            # The clock can identify its observation independently of the optional mask.
+            return {**(stamp or {}), "wake_source_sha256": source.get("sha256")}
+        return stamp
 
     target = None
     for message in messages:
@@ -505,9 +516,7 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> Op
                     content = core.raw_opening
             _loop()._record_owner_directive(ctx, source="initial_user" if stamped else "initial_text", content=content,
                                             origin={"row_sha256": door["row_sha256"], **door_words(door, content)}
-                                            if stamped and door.get("row_sha256") else {FOCUS_OPENING: metadata.get(
-                                                "presence_event_identity")} if not stamped and focus else
-                                                (opening_stamp(ctx, message) if not stamped else None),
+                                            if stamped and door.get("row_sha256") else (None if stamped else host_opening(message)),
                                             attachments=snapshot.get("attachments"), reply_to=target or None)
             break
     schedule_text()

@@ -105,11 +105,12 @@ def test_the_room_manifest_addresses_cancel_facts_and_has_an_honest_omission_cou
                       objective="helper", parent_task_id="racer-cancelled",
                       root_task_id="racer-cancelled", delegation_role="subagent",
                       ts="2026-08-10T00:00:02Z")
-    running = {"racer-live": {"task": {"id": "racer-live", "project_id": "racer",
+    other = create_project(tmp_path, "other", name="Other")
+    running = {"racer-live": {"task": {"id": "racer-live", "project_id": "racer", "chat_id": project["chat_id"],
                                        "title": "Live", "objective": "in flight"},
                               "started_at": "2026-08-10T00:00:03Z"},
                # Another project's live root is none of this room's business.
-               "other-live": {"task": {"id": "other-live", "project_id": "other",
+               "other-live": {"task": {"id": "other-live", "project_id": "other", "chat_id": other["chat_id"],
                                        "title": "Elsewhere", "objective": "not this room"},
                               "started_at": "2026-08-10T00:00:04Z"}}
     request_cancel(tmp_path, "racer-live", source="owner", reason="stop it")
@@ -132,7 +133,8 @@ def test_the_room_manifest_addresses_cancel_facts_and_has_an_honest_omission_cou
     assert manifest["omissions"]["active_roots"] == 0
 
     # The live list is bounded too, and says how many of this room's roots it left out.
-    crowd = {f"racer-live-{index:02d}": {"task": {"id": f"racer-live-{index:02d}", "project_id": "racer"},
+    crowd = {f"racer-live-{index:02d}": {"task": {"id": f"racer-live-{index:02d}", "project_id": "racer",
+                                                  "chat_id": project["chat_id"]},
                                           "started_at": "2026-08-10T00:00:05Z"} for index in range(43)}
     crowded = server._decision_turn_metadata(
         _host_ctx(tmp_path, running=crowd), int(project["chat_id"]), "room-8", {"project_id": "racer"},

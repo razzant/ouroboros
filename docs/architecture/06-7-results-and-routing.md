@@ -2,13 +2,15 @@
 
 Results are reviewed and kept, and with `start_task` and `tell_task` I reach other works.
 
-**The course of one work.** `start_task` saves the request, and the queue admits the work or refuses it with a letter to me. When I finish, reviewers may judge the result. The host then records it, delivers the answer where one is due and saves what the work changed as files (§5.1 "From the final answer to Done"). My human's Stop is in §5.1 "Cancellation", what is kept after a task in §6.14.
+**The course of one work.** The queue admits or refuses a saved `start_task` request. Reviewers may judge my result. The host records it, delivers any answer due and keeps changed files (§5.1 "From the final answer to Done"). For Stop see §5.1 "Cancellation", for retention §6.14.
 
 ### Owner routing verbs
 
-With these tools I start work and address it. `start_task` starts a separate work, `tell_task` sends a note to a live one, and `move_to_project` moves the work that calls it; its folder changes only when it next starts from the queue. A helper normally has only `forward_to_worker`, which writes to another task.
+`start_task` starts a work, `tell_task` sends a note to a live one, and `move_to_project` moves the work that calls it; its folder changes only when it next starts from the queue. A helper normally has only `forward_to_worker`, which writes to another task.
 
-**`Queued`** confirms only that `start_task` saved a start or `tell_task` saved a note. Neither waits for work to begin or a note to arrive or be read. If I get another round, `[SENT_ACTS]` reports admission or delivery once. A refusal or unknown outcome usually brings a letter to me, to my tree's root or, when both have ended, to the room of my human's work. The host never repeats an unclear start because that would create a second task. My human sees a refused start they requested or a refused note quoting them under their message or in a System row. A successful `arrival` handover confirms a separate write.
+**`Queued`** confirms a saved request. `[SENT_ACTS]` reports admission or delivery once if I get another round. Refusal or uncertainty usually brings a letter to me, my tree's root or, after both end, my human's room. My human sees refusals of their starts or quoted notes under their message or in a System row. An `arrival` handover has its own receipt.
+
+**A start is never resent.** Its row and token in a saved queue prove admission even if Stop precedes the receipt. Decisions a busy store missed wait in `state/start_receipts.json` for retry or restart. Without proof an interrupted admission stays unknown. Only a proven refusal offers a retry.
 
 **Which message a new work answers.** As a rule it answers the message that the current work answers. A root that my human's message started may, unless it serves an outside chat, choose another original message of theirs that it holds (`owner_source`). Work declared with `mine=true` answers no message and draws on the allowance of my own time. `start_task` always makes a separate work, even from a message that has already started one; only Continue gives a work a successor (§6.8). The message goes along with its words and files, and a file that could not be copied is named.
 

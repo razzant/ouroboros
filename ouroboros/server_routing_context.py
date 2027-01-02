@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import pathlib
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, Optional
 
 from ouroboros.routing_dialogue import _recent_routing_dialogue
@@ -44,6 +44,9 @@ class RootSnapshot:
 
     pairs: tuple = ()
     gap: str = ""
+    # Keep the census identities, including authors between drains. A new
+    # event can reopen intake and a move can change the room before append.
+    _presence: tuple[tuple[str, bool, str], ...] = field(default=(), repr=False, compare=False)
 
     def rows(self, chat_id: Optional[int] = None) -> list:
         """Copies of the rows one chat (``None``: any) may address; a reading direct turn
@@ -144,6 +147,7 @@ def _root_rooms(root: Any, candidates: list[tuple[dict, Any]]) -> RootSnapshot:
     """
     from ouroboros.conversation_lease import author_intake_accepting, author_intake_open, resolved_presence_turns
     from ouroboros.lead_fact import lead_fields
+    from ouroboros.room_membership import reply_chat
     from ouroboros.room_reader import is_reading
     from ouroboros.store_binding_rows import binding_in
     from ouroboros.store_bindings import slim_rows
@@ -153,7 +157,8 @@ def _root_rooms(root: Any, candidates: list[tuple[dict, Any]]) -> RootSnapshot:
 
     keys = {key(row) for row, _ in candidates}
     presence = []
-    for fact in resolved_presence_turns(root)["roots"]:
+    census = resolved_presence_turns(root)["roots"]
+    for fact in census:
         accepts = author_intake_open if fact["local"] else author_intake_accepting
         if accepts(root, fact["task_id"]):
             presence.append(fact)
@@ -161,7 +166,7 @@ def _root_rooms(root: Any, candidates: list[tuple[dict, Any]]) -> RootSnapshot:
 
     keys.discard("")
     bindings = slim_rows(root, keys, strict=True) if keys else {}
-    pairs = [(row, _task_chats(chat_id, binding_in(bindings, key(row), strict=True)))
+    pairs = [(row, _task_chats(reply_chat({"chat_id": chat_id}), binding_in(bindings, key(row), strict=True)))
              for row, chat_id in candidates]
     for fact in presence:
         task_id, row = fact["task_id"], fact["row"]
@@ -176,8 +181,8 @@ def _root_rooms(root: Any, candidates: list[tuple[dict, Any]]) -> RootSnapshot:
                      "objective": "", "chat_id": row.get("chat_id"), "started_at": row.get("started_at"),
                      "steerable": True, "inline_presence": True, **lead_fields(row.get("lead"), row),
                      "room_reader": is_reading(root, task_id, row, running=True)}
-            pairs.append((moved, _task_chats(moved["chat_id"], binding)))
-    return RootSnapshot(tuple(pairs))
+            pairs.append((moved, _task_chats(reply_chat(moved), binding)))
+    return RootSnapshot(tuple(pairs), _presence=tuple((key(f), f["local"], f["state"]) for f in census))
 
 
 def addressable_roots(ctx: Any) -> RootSnapshot:
@@ -527,7 +532,21 @@ def _cancel_state_facts(ctx: Any, task_id: str) -> Dict[str, Any]:
         return {}
 
 
-def _project_routing_manifest(ctx: Any, project_id: str, roots: Optional[RootSnapshot] = None) -> Dict[str, Any]:
+def _local_roots(ctx, roots, chat_id, project_id, *, foreground=False):
+    """Scope only the local lists. Main's global hints still see the entire roster."""
+    from ouroboros.room_reader import RoomMembers
+
+    try:
+        with acquisition_budget(0) if foreground else nullcontext():
+            local = RoomMembers(ctx, roots, chat_id, project_id)
+        return RootSnapshot(tuple((row, frozenset({chat_id})) for row in local.rows), local.gap)
+    except Exception as exc:
+        log.warning("Cannot confirm the live roots in chat %s", chat_id, exc_info=True)
+        return RootSnapshot(gap=type(exc).__name__)
+
+
+def _project_routing_manifest(ctx: Any, project_id: str, roots: Optional[RootSnapshot] = None, *,
+                              local: Optional[RootSnapshot] = None) -> Dict[str, Any]:
     """The room's bounded HINT for a "continue this work" decision: the project's
     recent ROOT results and the roots still live in it, each with the small typed
     facts that separate the two choices - a settled root is promote's predecessor,
@@ -540,16 +559,20 @@ def _project_routing_manifest(ctx: Any, project_id: str, roots: Optional[RootSna
     name its own interrupted root at all.
     """
     finals, omissions = _recent_root_results(ctx, project_id)
-    roots = roots if roots is not None else addressable_roots(ctx)
+    if local is None:
+        from ouroboros.project_admission import by_ids
+
+        roots = roots if roots is not None else addressable_roots(ctx)
+        chat = by_ids(ctx.DRIVE_ROOT, [project_id]).get(project_id, {}).get("chat_id") if roots.pairs else None
+        local = _local_roots(ctx, roots, chat, project_id)
     active = [
         {**row, **_cancel_state_facts(ctx, str(row.get("task_id") or ""))}
-        for row in roots.rows()
-        if str(row.get("project_id") or "") == project_id
+        for row in local.rows()
     ]
     return {
         "final_results": [_result_reference(row) for row in finals],
         "active_roots": active[:40],
-        "omissions": {**omissions, "active_roots": None if roots.gap else max(0, len(active) - 40)},
+        "omissions": {**omissions, "active_roots": None if local.gap else max(0, len(active) - 40)},
     }
 
 
@@ -706,10 +729,13 @@ def _decision_turn_metadata(ctx: Any, chat_id: int, client_message_id: str, task
     unreadable result store, the same with Projects or without."""
     md = dict(task_metadata) if isinstance(task_metadata, dict) else {}
     roots = roots if roots is not None else addressable_roots(ctx)
-    addressable_here = roots.rows(chat_id)
+    project_id = decided_project_id
+    if project_id is None:
+        project_id = (str(md.get("project_id") or "").strip() or _project_id_for_registered_chat(ctx, chat_id)
+                      if chat_id > 1 else "")
+    local = _local_roots(ctx, roots, chat_id, project_id, foreground=foreground)
+    addressable_here = local.rows()
     running_here = [row for row in addressable_here if row.get("status") == "running"]
-    project_id = decided_project_id if decided_project_id is not None else (
-        str(md.get("project_id") or "").strip() or _project_id_for_registered_chat(ctx, chat_id))
     is_main_lane = not bool(project_id)
     try:
         # Every non-Project owner transport is the Main lane.  External transports
@@ -727,7 +753,7 @@ def _decision_turn_metadata(ctx: Any, chat_id: int, client_message_id: str, task
     except Exception:
         log.warning("Unable to build Main routing manifest", exc_info=True)
         main_manifest = {"error": "routing_manifest_unavailable"} if is_main_lane else {}
-    if not addressable_here and not client_message_id and not main_manifest and not roots.gap:
+    if not addressable_here and not client_message_id and not main_manifest and not local.gap:
         return md
     if addressable_here:
         md["current_chat"] = {
@@ -747,7 +773,7 @@ def _decision_turn_metadata(ctx: Any, chat_id: int, client_message_id: str, task
         except Exception:
             log.debug("project last-task-result projection failed", exc_info=True)
         try:
-            md["project_routing_manifest"] = _project_routing_manifest(ctx, project_id, roots)
+            md["project_routing_manifest"] = _project_routing_manifest(ctx, project_id, local=local)
         except Exception:
             log.warning("Unable to build the project routing manifest", exc_info=True)
     if client_message_id:
@@ -760,7 +786,7 @@ def _decision_turn_metadata(ctx: Any, chat_id: int, client_message_id: str, task
     source_room = receipt_source_room(ref, client_message_id, chat_id)
     routing_contract = routing_contract_for_turn(
         source_lane="main" if is_main_lane else "project",
-        source_chat_id=source_room if client_message_id else None, live_roots_gap=roots.gap)
+        source_chat_id=source_room if client_message_id else None, live_roots_gap=local.gap)
     if fallback := md.pop("work_reply_fallback", None):
         from ouroboros.work_reply import FALLBACK_RULE
 
@@ -809,7 +835,7 @@ def main_lane_routing_metadata(ctx: Any, chat_id: int) -> Dict[str, Any]:
     host shows an owner turn: the manifest is the hint both decide from, while the
     door judges the named result itself, listed or not.
     """
-    facts = _decision_turn_metadata(ctx, int(chat_id or 0), "", {})
+    facts = _decision_turn_metadata(ctx, int(chat_id or 0), "", {}, decided_project_id="")
     return dict(facts) if isinstance(facts, dict) else {}
 
 
@@ -832,7 +858,7 @@ def _owner_binding_chat_id(ctx: Any, chat_id: int, is_external_transport: bool) 
     death, consciousness). External transports bind to their own chat; a WEB owner
     always binds to MAIN (1), never a project panel — so if the first post-reset
     web message lands in a project room, owner notices still reach main."""
-    if not is_external_transport and _project_id_for_registered_chat(ctx, chat_id):
+    if not is_external_transport and chat_id != 1 and _project_id_for_registered_chat(ctx, chat_id):
         return 1
     try:
         return int(chat_id or 0)
@@ -853,7 +879,8 @@ def _project_id_for_registered_chat(ctx: Any, chat_id: int) -> str:
     try:
         from ouroboros.project_routing_reads import active_project_id_for_chat
 
-        return active_project_id_for_chat(ctx.DRIVE_ROOT, int(chat_id or 0))
+        cid = int(chat_id or 0)
+        return active_project_id_for_chat(ctx.DRIVE_ROOT, cid) if cid > 1 else ""
     except Exception:
         log.debug("Project chat_id lookup failed", exc_info=True)
     return ""
@@ -861,8 +888,7 @@ def _project_id_for_registered_chat(ctx: Any, chat_id: int) -> str:
 
 def _reserved_project_for_chat(ctx: Any, chat_id: int) -> Dict[str, Any]:
     """Resolve a logical room; the caller handles proven physical ingress separately."""
-    from ouroboros.contracts.chat_id_policy import is_project_chat_id
     from ouroboros.project_admission import reserved_project_for_chat
 
     cid = int(chat_id or 0)
-    return reserved_project_for_chat(ctx.DRIVE_ROOT, cid) if is_project_chat_id(cid) else {}
+    return reserved_project_for_chat(ctx.DRIVE_ROOT, cid) if cid > 1 else {}

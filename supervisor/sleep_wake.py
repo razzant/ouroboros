@@ -11,7 +11,7 @@ import time
 from types import SimpleNamespace
 from typing import Any, Dict, List
 
-from ouroboros.store import acquisition_budget, bounded_wait
+from ouroboros.store import StoreBusy, acquisition_budget, bounded_wait
 from supervisor.queue_snapshot import APP_STOP_RESUME_NOTICE
 
 log = logging.getLogger(__name__)
@@ -114,9 +114,46 @@ def _vetoed(q: Any, task: Dict[str, Any]) -> str:
     return "owner_pause" if fence else ""
 
 
+def grant_has_carrier(q, grant_id):
+    """Explicit and automatic Resume both respect a grant still waiting for its worker or already with it."""
+    tasks = list(q.PENDING) + [meta.get("task") for meta in q.RUNNING.copy().values() if isinstance(meta, dict)]
+    return any(isinstance(task, dict) and isinstance(carrier := task.get("_budget_pause_resume"), dict)
+               and carrier.get("grant_id") == grant_id for task in tasks)
+
+
+def _recover_automatic_grant(q, task, root, row):
+    """A commit may outlive its rejected proposal. Only that automatic choice
+    without any carrier can be taken back. A new choice still needs every veto."""
+    from supervisor.budget_resume import _revoke_uncarried_grant
+
+    grant = row.get("grant") or {}
+    pause = task["_budget_pause"]
+    point = pause.get("checkpoint") or {}
+    kind = row.get("reason")
+    owner = ("sleep_wake", "sleep_readiness") if kind == "sleep" else ("authority_readable", "authority_readable")
+    if (kind != pause.get("reason") or not point.get("pause_id") or not str(grant.get("grant_id") or "").strip()
+            or grant.get("revoked_at") or grant.get("consumed_at")
+            or (grant.get("selected_by"), grant.get("authority")) != owner
+            or grant.get("sleep_id") != str((row.get("sleep") or {}).get("sleep_id") or "")
+            or any(row.get(k) != point.get(k) for k in ("pause_id", "pause_generation", "task_attempt", "source_ref"))
+            or grant.get("pause_id") != row["pause_id"] or grant.get("pause_generation") != row.get("pause_generation")
+            or grant.get("generation") != row.get("resume_generation")):
+        return None
+    task_id = task["id"]
+    with q._queue_lock:
+        live = next((item for item in q.PENDING if item.get("id") == task_id), None)
+        if (not live or live.get("_budget_pause") is not pause or live.get("_budget_pause_resume")
+                or task_id in q.RUNNING or (live.get("_attempt") or 1) != row.get("task_attempt")
+                or grant_has_carrier(q, grant["grant_id"])):
+            return None
+    restored, refusal = _revoke_uncarried_grant(root, task_id, row, None)
+    return None if refusal else restored
+
+
+@acquisition_budget(0)
 def wake_ready_sleepers(q: Any = None, *, only: str = "") -> List[Dict[str, Any]]:
     """One pass: record readiness, then grant the ready and unvetoed (typed outcomes)."""
-    from ouroboros.budget_pause import BudgetPauseSuperseded, budget_pause_row, set_budget_pause
+    from ouroboros.budget_pause import BudgetPauseSuperseded, budget_pause_row, observe_task_runs, set_budget_pause
     from ouroboros.store_hot_facts import read_ahead, serving
     from supervisor.budget_resume import grant_exact_sleep_resume
     from supervisor.events_budget import HOLD_RESTORE_REFUSED_PREFIX, hold_budget_row
@@ -140,7 +177,9 @@ def wake_ready_sleepers(q: Any = None, *, only: str = "") -> List[Dict[str, Any]
             try:
                 with serving(facts):
                     row = budget_pause_row(root, task_id)
-                if row.get("state") != "paused":
+                if row.get("state") == "resume_granted":
+                    row = _recover_automatic_grant(q, task, root, row)
+                if not row or row.get("state") != "paused":
                     continue
                 if row.get("reason") == "authority":
                     if not authority_readable(task, row, root):
@@ -164,35 +203,42 @@ def wake_ready_sleepers(q: Any = None, *, only: str = "") -> List[Dict[str, Any]
             except BudgetPauseSuperseded:
                 log.debug("Sleep readiness of %s superseded by a newer pause row", task_id, exc_info=True)
                 continue
+            except StoreBusy as exc:
+                if exc.reason != "contention":
+                    log.warning("Sleep store unavailable for %s", task_id, exc_info=True)
+                continue
             except Exception:
                 log.warning("Sleep readiness of %s unreadable; it keeps sleeping", task_id, exc_info=True)
                 continue
-            from ouroboros.budget_pause import observe_task_runs
-
-            external = observe_task_runs(root, task_id, reason="sleep_wake_check", request_stop=False)
-            with q._queue_lock:
-                live = next((item for item in q.PENDING if str(item.get("id") or "") == task_id), None)
-                if live is None or not isinstance(live.get("_budget_pause"), dict):
-                    continue
-                with serving(facts, strict=True):  # the tree's fence as the pass read it, never a store under Q
-                    veto = _vetoed(q, live)
-                if veto:
-                    outcomes.append({"task_id": task_id, "ok": False, "error": "sleep_wake_vetoed", "veto": veto,
-                                     "ready": ready})
-                    continue
-                pause = live["_budget_pause"]
-            granted = grant_exact_sleep_resume(live, pause, external=external, batch=batch)
-            if granted.get("error") == "pause_source_unreadable" and granted["action"] == "cancel_or_new_run":
-                # A start asks only whether the saved work is there. Read whole, it is damaged or gone: held as a start
-                # holds a missing one, so its card says so and no later pass reads it again. A person's Resume does.
+            try:
+                external = observe_task_runs(root, task_id, reason="sleep_wake_check", request_stop=False)
                 with q._queue_lock:
-                    if (live.get("_budget_pause") is pause and not live.get("_budget_pause_resume")
-                            and any(item is live for item in q.PENDING)):
-                        hold_budget_row(live, reason=HOLD_RESTORE_REFUSED_PREFIX + granted["error"],
-                                        detail="the work saved at the pause could not be read when it was due to go on")
-                        mark_dirty_locked("saved_work_unreadable")
-            granted.update(task_id=task_id, ready=ready)
-            outcomes.append(granted)
+                    live = next((item for item in q.PENDING if str(item.get("id") or "") == task_id), None)
+                    if live is None or live.get("_budget_pause") is not task["_budget_pause"] or live.get("_budget_pause_resume"):
+                        continue
+                    with serving(facts, strict=True):  # the tree's fence as the pass read it, never a store under Q
+                        veto = _vetoed(q, live)
+                    if veto:
+                        outcomes.append({"task_id": task_id, "ok": False, "error": "sleep_wake_vetoed", "veto": veto,
+                                         "ready": ready})
+                        continue
+                    pause = live["_budget_pause"]
+                granted = grant_exact_sleep_resume(live, pause, external=external, batch=batch)
+                if granted.get("error") == "pause_source_unreadable" and granted["action"] == "cancel_or_new_run":
+                    # A start asks only whether the saved work is there. Read whole, it is damaged or gone: held as a start
+                    # holds a missing one, so its card says so and no later pass reads it again. A person's Resume does.
+                    with q._queue_lock:
+                        if (live.get("_budget_pause") is pause and not live.get("_budget_pause_resume")
+                                and any(item is live for item in q.PENDING)):
+                            hold_budget_row(live, reason=HOLD_RESTORE_REFUSED_PREFIX + granted["error"],
+                                            detail="the work saved at the pause could not be read when it was due to go on")
+                            mark_dirty_locked("saved_work_unreadable")
+                granted.update(task_id=task_id, ready=ready)
+                outcomes.append(granted)
+            except StoreBusy as exc:
+                if exc.reason != "contention":
+                    raise
+                # This sleeper still owns its pause. Other ready proposals publish below.
     finally:
         if batch:
             _publish_batch(q, batch)
@@ -242,6 +288,8 @@ def publish_wake_grant(q, task, pause, row, handoff, record_grant, granted, batc
                     task.pop("_budget_pause")
                     task["budget_resumed_at"] = handoff["granted_at"]
                     mark_dirty_locked("budget_exact_resume_granted")
+                elif grant_has_carrier(q, handoff["grant_id"]):
+                    return {"ok": False, "error": "selection_authority_changed"}
             if confirmed:
                 return granted()
             from ouroboros.budget_pause import set_budget_pause

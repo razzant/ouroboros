@@ -24,8 +24,8 @@ Restart Claudexor (§3.2) ends the engine too. As a rule a `server_shutdown` row
 | ran and has none | ends as `cancelled` | ends as `cancelled`, before an update as `interrupted` | ends as `cancelled` | the same |
 | was accepted and had not started | waits | starts if named, otherwise waits | the same | waits for my human |
 | slept without a worker | sleeps on | the same | waits | waits for my human |
-| slept and kept its worker | waits | sleeps on if named, otherwise waits | waits | waits for my human |
-| was paused by the host for a technical reason | returns once the reason is gone, but waits if a Safety objection could not be saved | the same | waits | waits for my human |
+| slept and kept its worker | waits | sleeps on if named (update: §5.1), otherwise waits | waits | waits for my human |
+| technical pause | returns when clear; waits on unsaved Safety objections or failed returns (§6.8) | the same | waits | waits for my human |
 | was paused by my human, by me or for money | stays paused | the same | the same | the same |
 
 Some work ends even with a saved state: a running task with a recorded Stop, a turn in an outside chat that no receipt names, and a helper whose parent or root was cut off with nothing saved. A written message whose turn had not reached a model yet may start again after a Restart.
@@ -79,7 +79,7 @@ Code: `supervisor/restart_{retention,returns}.py`, `store_switch.py`, `task_sour
 
 ### What stays held after a stop
 
-Held work shows `saved_work_hold` (`door` names the stop), after a manual Restart `owner_restart_hold`, after a Panic also `panic_hold`. A Resume that was used cannot permit a second start, and a stop revokes an unused one.
+Holds: `saved_work_hold` (`door` names the stop), `owner_restart_hold` after Restart, also `panic_hold` after Panic. Resume works once. Shutdown revokes unused grants and retains unreadable exact handoffs for rechecking.
 
 **Release after a Panic.** My human releases each hold separately, or lets me decide: then my wakes may choose among the works held at that moment, one at a time. Only a native dialog on the desktop gives this permission, not switching my wakes on again. It ends when my wakes are switched off and at every new start. One gap: even after a Panic I can resume work that an earlier Close, fault or Restart holds.
 
@@ -91,7 +91,7 @@ Code: `supervisor/restart_retention.py`, `supervisor/panic_choice.py`, `supervis
 
 Update, Replace, Restore and `vcs_rollback` close the writer gate. Server turns get 30 seconds to finish (`REPO_WRITER_DRAIN_SEC`), maintenance up to 30 more. A saved wait alone cannot release an inline thread. Before capturing work and stopping workers and services, the host checks for turns awaiting handoff. A helper's data folder can hide a kept service, and a process can leave its parent's tree. Earlier maintenance known only by group number is spared (`process_group_unproven`).
 
-**A timeout or a pending handoff** stops no work and restores the prior gate. Try again after the named turns finish. After teardown the same server usually returns saved work. Restore or unverified state leaves it awaiting Resume. Unsaved tasks may end as `interrupted`. Stopped services stay stopped. Restart if `restart_required`. With `custody_ownership:unknown` only repairing `state/owned_processes.json` or a copy beside it helps. On Windows, an unconfirmed descendant (`exit_unmeasured`) blocks the update until the program that stopped it sees the end or the computer restarts.
+**A timeout, a pending handoff, or a wait or Resume still being saved** stops no work and restores the prior gate. Retry after the named turns finish. After teardown the same server usually returns saved work. Restore or unverified state leaves it awaiting Resume. Unsaved tasks may end as `interrupted`. Stopped services stay stopped. Restart if `restart_required`. With `custody_ownership:unknown` only repairing `state/owned_processes.json` or a copy beside it helps. On Windows, an unconfirmed descendant (`exit_unmeasured`) blocks the update until whoever stopped it sees the end or the computer restarts.
 
 **While the gate is closed,** my human's written words are saved (`worker_chat_lane.admit_owner_turn`) or the chat reports failure. They start when it opens, after Restore only with Resume. Live calls are refused, connectors are asked to retry new turns and no maintenance starts. Conversations and calls continue during conflict resolution but cannot change the repository.
 
@@ -117,7 +117,7 @@ My shared engine has its home in `data/claudexor`. A Claudexor that my human ins
 
 **Which build starts:** `OUROBOROS_CLAUDEXOR_BIN` when it is set, then a kept newer copy that has served this data and speaks the same protocol, then the build my code names. The engine's data moves only forward, and an older release refuses it. So a newer engine that runs is used as it is, and while the verdict on an update or a change of my body is open the server does not start its engine early; the first task that needs it still does. An isolated review may only join an engine that already runs.
 
-**A start that takes long** answers `daemon_starting` or `daemon_not_answering`; the next attempt joins it. An engine that imports old data answers `daemon_recovery_only`: leave it alone, because ending it breaks the import off.
+**Join the same process** during startup (`daemon_starting`) or a live engine’s timeout (`daemon_busy`). Let `daemon_recovery_only` finish, because stopping it breaks off the import.
 
 **A start that fails** is named `heap_exhausted`, `writer_lease_contended`, `engine_floor` (the data belongs to a newer engine) or `unclassified`. If the engine ended with an error before it could be reached, further starts are refused with `daemon_spawn_failed`. The buttons Check accounts and Restart Claudexor (§3.2) or the periodic sweep (§5), among others, lift this in the server; a worker needs a running engine or a new process.
 

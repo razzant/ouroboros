@@ -167,15 +167,13 @@ def test_an_authored_end_settles_the_doubt_and_a_cleared_note_stays_cleared(cloc
 @pytest.mark.parametrize("unknowns", [1, 2, 7])
 @pytest.mark.parametrize("settlement", ["host", "authored"])
 def test_resolving_one_attempt_does_not_silently_resolve_an_earlier_span(clock, monkeypatch, unknowns, settlement):
-    from ouroboros import task_store
-
     _settled(clock, monkeypatch, *[UNATTRIBUTED] * unknowns, HOST)
     task_id = f"wake{unknowns + 1:04d}"
     changed = HOST if settlement == "host" else CLEARED
     seed_wake(clock.root, task_id=task_id, metadata=clock.launches[unknowns]["task"]["metadata"],
               wake_summary=None, outcome_axes={}, terminal_time=None, **changed)
-    reads, original = [], task_store.read_document
-    monkeypatch.setattr(task_store, "read_document", lambda root, tid: (reads.append(tid), original(root, tid))[1])
+    reads, original = [], wake._previous_document
+    monkeypatch.setattr(wake, "_previous_document", lambda root, tid: (reads.append(tid), original(root, tid))[1])
     carried = {}
     latest = clock.launches[-1]["task"]["metadata"]["wake_continuity"]
     previous = wake.previous_wake_text(clock.root, f"wake{unknowns + 2:04d}", now=T0, carried=carried, **latest)
@@ -203,12 +201,10 @@ def test_a_settlement_that_could_not_read_or_record_never_brings_an_older_note_b
 
 @pytest.mark.parametrize("note_state", ["unreadable", "absent", "none-known"])
 def test_earlier_uncertainty_is_visible_even_without_a_readable_note(clock, monkeypatch, note_state):
-    from ouroboros import task_store
-
     _settled(clock, monkeypatch, UNATTRIBUTED, UNATTRIBUTED, HOST)
     seed_wake(clock.root, task_id="wake0003", metadata=clock.launches[2]["task"]["metadata"],
               wake_summary=None, outcome_axes={}, terminal_time=None, **HOST)
-    read = task_store.read_document
+    read = wake._previous_document
 
     def changed(root, tid):
         if tid == "wake0001":
@@ -220,7 +216,7 @@ def test_earlier_uncertainty_is_visible_even_without_a_readable_note(clock, monk
             row["metadata"]["wake_continuity"]["last_authored"] = ""
         return row
 
-    monkeypatch.setattr(task_store, "read_document", changed)
+    monkeypatch.setattr(wake, "_previous_document", changed)
     previous = _previous(_launch(clock, 5))
     assert f"wake0004, {CUT}" in previous and f"wake0003, {CUT}" in previous
     assert "unresolved authorship: earlier unattributed attempts before wake0003" in previous
@@ -309,31 +305,27 @@ def test_an_upgrade_seeds_the_note_from_the_finished_predecessor_alone(clock, mo
 
 
 def test_an_unreadable_newest_attempt_keeps_the_last_note_in_doubt(clock, monkeypatch):
-    from ouroboros import task_store
-
     seed_wake(clock.root, task_id="authored", result="The note.", wake_summary="Its line.", terminal_origin="model_final")
     previous = wake.previous_wake_text(clock.root, "missing", now=T0, last_authored="authored")
     prefix = "missing, unreadable; get_task_result(task_id='missing') reads it"
     assert previous.startswith(prefix + ". My last known note before it: authored, Done ")
     assert previous.endswith("its note: «The note.» — dated, what I understood then; the attempt above may have changed it")
     assert wake.previous_wake_text(clock.root, "missing", now=T0) == prefix, "the missing row's identity is still known"
-    original = task_store.read_document
-    monkeypatch.setattr(task_store, "read_document", lambda root, task_id: _raise(OSError("store busy"))
+    original = wake._previous_document
+    monkeypatch.setattr(wake, "_previous_document", lambda root, task_id: _raise(OSError("store busy"))
                         if task_id == "newest" else original(root, task_id))
     assert wake.previous_wake_text(clock.root, "newest", now=T0, last_authored="authored") == previous.replace("missing", "newest")
 
 
 def test_a_doubt_is_read_by_its_current_facts_in_three_addressed_reads_at_most(clock, monkeypatch):
-    from ouroboros import task_store
-
     seed_wake(clock.root, task_id="note-a", result="A.", wake_summary="A line.", terminal_origin="model_final")
     seed_wake(clock.root, task_id="host1", wake_summary=None, outcome_axes={}, terminal_time=None, **HOST)
     seed_wake(clock.root, task_id="doubt", terminal_origin=None, wake_summary=None, outcome_axes={}, terminal_time=None,
               **UNATTRIBUTED)
     seed_wake(clock.root, task_id="now-mine", result="Resumed and ended by me.", terminal_origin="model_final")
     seed_wake(clock.root, task_id="now-host", wake_summary=None, outcome_axes={}, terminal_time=None, **HOST)
-    reads, original = [], task_store.read_document
-    monkeypatch.setattr(task_store, "read_document", lambda root, task_id: (reads.append(task_id), original(root, task_id))[1])
+    reads, original = [], wake._previous_document
+    monkeypatch.setattr(wake, "_previous_document", lambda root, task_id: (reads.append(task_id), original(root, task_id))[1])
 
     def text(unattributed):
         reads.clear()
@@ -394,14 +386,12 @@ def test_a_terminal_nobody_reported_still_records_its_author_before_the_clock_st
 
 
 def test_a_run_of_host_only_wakes_still_reaches_the_note_by_two_addressed_reads(clock, monkeypatch):
-    from ouroboros import task_store
-
     row = seed_wake(clock.root, task_id="authored", result="The note.", wake_summary="Its line.", terminal_origin="model_final")
     for task_id in ("host1", "host2"):
         seed_wake(clock.root, task_id=task_id, status="failed", result=HOST_WORDS, terminal_origin="host_notice",
                   wake_summary=None, outcome_axes={}, terminal_time=None)
-    reads, original = [], task_store.read_document
-    monkeypatch.setattr(task_store, "read_document", lambda root, task_id: (reads.append(task_id), original(root, task_id))[1])
+    reads, original = [], wake._previous_document
+    monkeypatch.setattr(wake, "_previous_document", lambda root, task_id: (reads.append(task_id), original(root, task_id))[1])
     previous = wake.previous_wake_text(clock.root, "host2", now=T0, last_authored=row["task_id"])
     assert reads == ["host2", "authored"], "no history walk: the newest attempt and the one note, by primary key"
     assert "«The note.»" in previous and "host1" not in previous
@@ -411,8 +401,6 @@ def test_a_run_of_host_only_wakes_still_reaches_the_note_by_two_addressed_reads(
 
 
 def test_a_gap_in_the_last_note_is_named_and_never_hides_the_newest_outcome(clock, monkeypatch):
-    from ouroboros import task_store
-
     seed_wake(clock.root, task_id="host1", status="failed", result=HOST_WORDS, terminal_origin="host_notice",
               wake_summary=None, outcome_axes={}, terminal_time=None)
     record = wake.previous_wake_text(clock.root, "host1", now=T0, last_authored="host1")  # the clock's note is this row
@@ -425,14 +413,14 @@ def test_a_gap_in_the_last_note_is_named_and_never_hides_the_newest_outcome(cloc
     assert rewritten.endswith("My last note before it, later-host, no longer reads as a note of mine; "
                               "get_task_result(task_id='later-host') reads it"), "a readable row is never called unreadable"
     assert "«host»" not in rewritten, "a row that no longer reads as authored is not offered as a note"
-    original = task_store.read_document
+    original = wake._previous_document
 
     def broken(root, task_id):
         if task_id == "other":
             raise ValueError("note unavailable")
         return original(root, task_id)
 
-    monkeypatch.setattr(task_store, "read_document", broken)
+    monkeypatch.setattr(wake, "_previous_document", broken)
     assert wake.previous_wake_text(clock.root, "host1", now=T0, last_authored="other") == (
         record + ". My last note before it, other, is unreadable")
 

@@ -469,6 +469,11 @@ def _project_park(root, task, marker, row, grant_id, unsettled, point):
                 return None  # the same live hold already owns the card
             return {**fields, "reason_code": record_policy(hold)["ui_code"], "result": hold.get("detail", ""),
                     "resource_limit": limit}
+        if (grant_id and marker.get("cause") == "saved_work_unverified"
+                and (marker.get("refusal") or {}).get("grant_id") == grant_id):
+            from ouroboros.pause_notices import WAKE_RETURN_REFUSED
+
+            return {**fields, "reason_code": "restore_refused", "result": WAKE_RETURN_REFUSED}
         if (current.get("status") == STATUS_SCHEDULED and current_limit == marker
                 and current.get("reason_code") == fields["reason_code"]):
             return None

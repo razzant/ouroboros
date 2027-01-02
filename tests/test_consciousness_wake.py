@@ -10,17 +10,20 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import consciousness_wake as wake, dialogue_store as ds
+from ouroboros import consciousness_wake as wake, dialogue_store as ds, owner_quiz, store, task_store
+from ouroboros.consciousness_transitions import read_chain
+from tests import _safety_wake_shared as safety_tests, test_consciousness as clock_tests
 from tests._bindings import load_bindings, save_bindings
 from tests._cancel_intents_shared import qenv  # noqa: F401 - the shared reaper fixture
 from tests._consciousness_wake_shared import T0, _iso, _promoted_turn, _write
 from tests._dialogue import confirm_first_use, import_all
+from tests._safety_fixtures import supervisor as supervisor
 from tests._store_shared import read_result, seed_result
 from tests._wake_summary_shared import UNPRICED, seed_wake
-from tests import test_consciousness as clock_tests
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 clock = clock_tests.clock
+checked_wake = safety_tests.wake
 
 
 @pytest.mark.parametrize("summary", ["Проверил состояние системы.", "Проверил состояние системы. Нашёл 42 строки. Дальше шаг владельца.", ""])
@@ -43,18 +46,17 @@ def test_finished_wake_publishes_its_own_title_once(clock, monkeypatch, summary,
 
 @pytest.mark.parametrize("summary", ["Проверил состояние системы.", "Проверил состояние системы.\n\nНашёл 42 строки. Дальше шаг владельца.", ""])
 def test_previous_wake_reads_one_document_and_keeps_the_whole_note(tmp_path, monkeypatch, summary):
-    from ouroboros import task_store
 
     row = seed_wake(tmp_path, **({"wake_summary": summary} if summary else {}))
     row["result"] += "\n\n" + "Своя мысль с {daily_usd}. " * 3000 + "\nLast whole line."
     seed_result(tmp_path, row["task_id"], row)
-    reads, original = [], task_store.read_document
+    reads, original = [], wake._previous_document
 
     def read(root, task_id):
         reads.append(task_id)
         return original(root, task_id)
 
-    monkeypatch.setattr(task_store, "read_document", read)
+    monkeypatch.setattr(wake, "_previous_document", read)
     now = wake._parse_iso(row["terminal_time"]["occurred_at"]) + 3600
     previous = wake.previous_wake_text(tmp_path, row["task_id"], now=now)
     assert reads == [row["task_id"]]
@@ -115,7 +117,6 @@ def test_previous_wake_uses_card_outcome_words_and_never_guesses_completion_time
 
 
 def test_previous_wake_distinguishes_absence_and_unreadability(tmp_path, monkeypatch):
-    from ouroboros import task_store
     from ouroboros.store import StoreError
 
     assert wake.previous_wake_text(tmp_path, "missing", now=T0) == (
@@ -126,7 +127,7 @@ def test_previous_wake_distinguishes_absence_and_unreadability(tmp_path, monkeyp
         reads.append(task_id)
         raise StoreError("unreadable task")
 
-    monkeypatch.setattr(task_store, "read_document", broken)
+    monkeypatch.setattr(wake, "_previous_document", broken)
     assert wake.previous_wake_text(tmp_path, "", now=T0) == "none"
     assert reads == []
     assert wake.previous_wake_text(tmp_path, "previous", now=T0) == (
@@ -134,9 +135,29 @@ def test_previous_wake_distinguishes_absence_and_unreadability(tmp_path, monkeyp
     assert reads == ["previous"]
 
 
+@pytest.mark.parametrize("body", ["json_set(body,'$.task_id','another')", "'[1]'",
+                                  "json_set(body,'$.status','failed')"], ids=["wrong-id", "array", "wrong-status"])
+def test_previous_wake_keeps_the_last_known_note_when_its_own_record_is_invalid(tmp_path, checked_wake, body):
+    seed_wake(tmp_path, task_id="earlier", result="Keep the earlier plan.")
+    seed_wake(tmp_path, task_id="wake-bad", status="completed", result="Foreign decision.", wake_summary="Foreign summary.")
+    with store.open_store(tmp_path, write=True) as txn:
+        assert txn.conn.execute(f"UPDATE task_bodies SET body={body} WHERE task_id='wake-bad'").rowcount == 1
+    task = {"id": "next", "metadata": wake.wake_task_metadata("full", "heartbeat"),
+            "_wake_prepare": {"now": T0, "since": T0 - 60, "repo_dir": str(REPO), "level": "full",
+                              "last_wake_task_id": "wake-bad", "continuity": {"last_authored": "earlier"}}}
+    wake.prepare_wake(task, tmp_path)
+    carry = task["metadata"][wake.WAKE_CONTINUITY_KEY]
+    assert carry["last_authored"] == "earlier" and carry["unattributed"] == "wake-bad"
+    bound = task["metadata"][wake.WAKE_OBSERVATION_KEY]
+    assert bound["accepted_boundary"]["transition_chain"]["version"] == 3
+    for text in (task["text"], bound["projection_text"], _check_opening(checked_wake, task)["previous_wake"]):
+        assert "wake-bad" in text and "Keep the earlier plan." in text
+        assert "Foreign decision." not in text and "Foreign summary." not in text
+
+
 @pytest.mark.parametrize("failure", ["read", "projection", "none"])
 def test_previous_wake_failure_does_not_block_launch(clock, monkeypatch, caplog, failure):
-    from ouroboros import task_store, terminal_time
+    from ouroboros import terminal_time
 
     row = seed_wake(clock.root, result="The whole previous note.\nLast line.")
     clock.clock._last_wake_task_id = row["task_id"]
@@ -147,7 +168,7 @@ def test_previous_wake_failure_does_not_block_launch(clock, monkeypatch, caplog,
         raise ValueError("previous wake unavailable")
 
     if failure == "read":
-        monkeypatch.setattr(task_store, "read_document", broken)
+        monkeypatch.setattr(wake, "_previous_document", broken)
     elif failure == "projection":
         monkeypatch.setattr(terminal_time, "terminal_time_fact", broken)
     with caplog.at_level("DEBUG", logger="ouroboros.consciousness_wake"):
@@ -3020,27 +3041,32 @@ def test_partial_old_inventory_upgrades_with_explicit_coverage_gap(tmp_path):
     assert _wake(tmp_path, second.boundary, T0 + 1200).events == ()
 
 
+def _record_body_decodes(monkeypatch):
+    from ouroboros import store_hot_facts
+
+    reads, original = [], store_hot_facts.own_document
+
+    def decode(task_id, body):
+        reads.append(task_id)
+        return original(task_id, body)
+
+    monkeypatch.setattr(store_hot_facts, "own_document", decode)
+    return reads
+
+
 def test_wake_scan_reads_each_result_and_project_registry_once(tmp_path, monkeypatch):
-    from collections import Counter
-    from ouroboros import project_admission, store, task_store
+    from ouroboros import project_admission, store
 
     total = 240
     for index in range(total):
         _write(tmp_path, f"t{index:04d}", status="completed", ts=_iso(T0 - 10), updated_at=_iso(T0 - 10), project_id="p1")
-    reads, project_reads = Counter(), []
-    real_decode, real_body = task_store._decode, store.Txn.body_text
-
-    def decode(*args):  # every body the scan decodes, by task
-        rows = real_decode(*args)
-        for row in rows:
-            reads[row["task_id"]] += 1
-        return rows
+    reads, project_reads = _record_body_decodes(monkeypatch), []
+    real_body = store.Txn.body_text
 
     def body_text(self, task_id):
-        reads[task_id] += 1
+        reads.append(task_id)
         return real_body(self, task_id)
 
-    monkeypatch.setattr(task_store, "_decode", decode)
     monkeypatch.setattr(store.Txn, "body_text", body_text)
     (tmp_path / "state" / "projects.json").write_text(json.dumps({"projects": [
         {"id": "p1", "name": "Project", "chat_id": 42, "lifecycle": "active"}]}), encoding="utf-8")
@@ -3049,7 +3075,7 @@ def test_wake_scan_reads_each_result_and_project_registry_once(tmp_path, monkeyp
     observed = _wake(tmp_path, None, T0)
     assert len(observed.events) == total
     assert all("in project Project" in line for _, _, line in observed.events)
-    assert len(reads) == total and set(reads.values()) == {1}
+    assert len(reads) == len(set(reads)) == total
     assert project_reads == [True]
 
 
@@ -3090,13 +3116,7 @@ def test_narrow_task_window_equals_full_scan_and_reads_only_selected_bodies(tmp_
                                                      "closed_at": _iso(T0 - 600)}})
     _write(tmp_path, "new-old-date", status="failed", ts=_iso(T0 - 900), updated_at=_iso(T0 - 900))
     _chat(tmp_path, _summary("chat-addressed", T0 + 10))
-    selected = []
-    original_decode = task_store._decode
-    def decode(*args):
-        rows = original_decode(*args)
-        selected.extend(row["task_id"] for row in rows)
-        return rows
-    monkeypatch.setattr(task_store, "_decode", decode)
+    selected = _record_body_decodes(monkeypatch)
     narrow = _wake(tmp_path, first.boundary, T0 + 60)
     assert set(selected) == {"settling", "changed", "new-old-date", "open-card", "chat-addressed"}
     assert len(selected) == 5
@@ -3105,7 +3125,7 @@ def test_narrow_task_window_equals_full_scan_and_reads_only_selected_bodies(tmp_
         rows = task_results.list_task_results(root, strict=True)
         with task_store.open_store(root, write=False) as txn:
             signatures = {tid: list(stamp) for tid, stamp in txn.write_seqs().items()}
-        return rows, signatures, {}
+        return {str(row["task_id"]): row for row in rows}, signatures, {}
     monkeypatch.setattr(wake, "_task_window", full)
     reference = _wake(tmp_path, first.boundary, T0 + 60)
     assert narrow == reference
@@ -3144,8 +3164,8 @@ def test_the_question_read_walks_no_task_row_and_keeps_an_underived_flag_unknown
                 txn.conn.set_trace_callback(None)
 
     monkeypatch.setattr(task_store, "open_store", traced)
-    rows, _signatures, retained = wake._task_window(tmp_path, prior, [])
-    assert {row["task_id"] for row in rows} == {"asked", "old-writer"} and set(retained) == {"plain"}
+    rows, signatures, faults = wake._task_window(tmp_path, prior, [])
+    assert not faults and set(rows) == {"asked", "old-writer"} and signatures.keys() - rows.keys() == {"plain"}
     asked = [sql for sql in executed if "has_owner_questions" in sql]
     with opened(tmp_path, write=False) as txn:
         plan = [row[3] for sql in asked for row in txn.conn.execute("EXPLAIN QUERY PLAN " + sql)]
@@ -3153,18 +3173,25 @@ def test_the_question_read_walks_no_task_row_and_keeps_an_underived_flag_unknown
     assert asked and walks and all("INDEX" in line for line in walks), (asked, plan)
 
 
+def test_a_statusless_body_without_a_question_reads_quiet_like_an_early_hurry(tmp_path, monkeypatch):
+    from ouroboros import owner_hurry
+
+    owner_hurry.record_requested(tmp_path, "hurry", request_id="hurry-1", attempt=1, requested_at=_iso(T0 - 30))
+    with store.open_store(tmp_path, write=False) as txn:
+        assert txn.row("hurry", "task_id", "status") == ("hurry", None)
+        assert not {"owner_quiz", "status"}.intersection(json.loads(txn.body_text("hurry")))
+    first = _wake(tmp_path, None, T0)
+    assert not first.gaps and first.boundary["transitions"]["inventory"]["hurry"] == []
+    reads = _record_body_decodes(monkeypatch)
+    second = _wake(tmp_path, first.boundary, T0 + 60)
+    assert not second.gaps and not second.events and not reads
+
+
 def test_boundary_without_signatures_reads_once_then_preserves_inventory(tmp_path, monkeypatch):
-    from ouroboros import task_store
     _write(tmp_path, "old", status="completed", ts=_iso(T0 - 10), updated_at=_iso(T0 - 10))
     first = _wake(tmp_path, None, T0)
     first.boundary["transitions"].pop("signatures")
-    selected = []
-    original = task_store._decode
-    def decode(*args):
-        rows = original(*args)
-        selected.extend(row["task_id"] for row in rows)
-        return rows
-    monkeypatch.setattr(task_store, "_decode", decode)
+    selected = _record_body_decodes(monkeypatch)
     second = _wake(tmp_path, first.boundary, T0 + 60)
     assert selected == ["old"] and second.events == ()
     selected.clear()
@@ -3176,10 +3203,1058 @@ def test_boundary_without_signatures_reads_once_then_preserves_inventory(tmp_pat
 # --- the accepted transition chain: a base and exact changes beside the observation ---
 
 
-def _bind(root, observation, task_id):
+def _bind(root, observation, task_id, *, safety_mask=None):
     """Bind ``observation`` under the wake ``task_id`` as its carrier does: ``(accepted boundary, task)``."""
+    from ouroboros.recorded_text import display_text
+
     task = {"id": task_id, "metadata": {}}
-    return wake.bind_wake_observation(root, task, observation, lambda events: events), task
+    if safety_mask is not None:
+        task.update(metadata=wake.wake_task_metadata("act", "heartbeat"), text=display_text(observation.full_text()))
+    return wake.bind_wake_observation(root, task, observation, display_text, safety_mask=safety_mask), task
+
+
+def _check_opening(h, task):
+    """Read the bound opening through the ordinary Supervisor, with only the model transport inert."""
+    from ouroboros.loop_messages import _initialize_owner_directives
+
+    h.ctx.task_id, h.ctx.task_metadata = task["id"], task["metadata"]
+    h.ctx.messages = [{"role": "system", "content": "Fixture core"}, {"role": "user", "content": task["text"]}]
+    h.ctx._owner_directives = []
+    _initialize_owner_directives(h.ctx, h.ctx.messages)
+    count = len(h.calls)
+    assert h.check()[0] and len(h.calls) == count + 1
+    return safety_tests._view(h.calls[-1]["user_prompt"])
+
+
+@pytest.fixture
+def accept_wake(checked_wake):
+    """Only the bound v3 reference crosses wakes. Compare both readers' counts at each step."""
+    from ouroboros import safety_wake
+
+    h = checked_wake
+
+    def accept(step, boundary=None, *, since=None):
+        now = T0 + 60 * step
+        secrets = h.module.configured_secret_values(strict=True)
+        question_mask, mask = safety_wake.masks(h.module._redact_secrets_in_text, secrets)
+        seen = wake.observe_wake(h.root, boundary=boundary, since=now - 60 if since is None else since, now=now, reason="heartbeat",
+                                 question_mask=question_mask, safety_mask=mask)
+        accepted, task = _bind(h.root, seen, f"wake-{step}", safety_mask=mask)
+        assert accepted and accepted["transition_chain"]["version"] == 3
+        view = _check_opening(h, task)
+        assert view["counts"] == seen.counts() and view["gaps"] == len(seen.gaps)
+        return seen, accepted, view
+
+    return accept
+
+
+def _inventory(root, boundary):
+    return read_chain(root, boundary["transition_chain"]).state["inventory"]
+
+
+def _answer(key):
+    return {"quiz_id": key, "state": "answered", "question": f"Which {key}?", "options": ["PDF", "HTML"],
+            "asked_at": _iso(T0 - 50), "answered_at": _iso(T0 - 45), "request_id": key, "comment": f"answer-{key}"}
+
+
+def _closure(key):
+    return {"quiz_id": key, "state": "closed", "question": f"Which {key}?", "closed_actor": "owner",
+            "closed_at": _iso(T0 - 45), "closed_request_id": key, "closed_reason": f"Withdrawn {key}."}
+
+
+def _decision_row(block):
+    answer = block["state"] == "answered"
+    kind = "quiz_answer" if answer else "quiz_closed"
+    return {"type": kind, "direction": "system", "task_id": "asker", "chat_id": 1, "quiz": block,
+            "ts": block["answered_at" if answer else "closed_at"],
+            "source": "owner_quiz_answer" if answer else "owner_question_close",
+            "client_message_id": f"{kind}:asker:{block['quiz_id']}"}
+
+
+def _busy(*args, **kwargs):
+    raise store.StoreBusy("busy")
+
+
+@pytest.mark.parametrize("existing", [True, False], ids=["open", "new"])
+def test_chat_decision_survives_a_failed_task_snapshot(tmp_path, accept_wake, monkeypatch, existing):
+    _write(tmp_path, "report", status="running")
+    if existing:
+        _write(tmp_path, "asker", status="running", owner_quiz={"q": {"question": "Which q?"}})
+    _, boundary, _ = accept_wake(0)
+    prior = read_chain(tmp_path, boundary["transition_chain"]).state
+    _write(tmp_path, "report", status="completed", updated_at=_iso(T0 + 5), wake_summary="Ready.")
+    _write(tmp_path, "asker", status="running", owner_quiz={"q": {**_answer("q"), "answered_index": 1}})
+    row = ds.append(tmp_path, "chat", _decision_row(_answer("q")))
+    with monkeypatch.context() as outage:
+        outage.setattr(wake, "_task_window", _busy)
+        if not existing:
+            bootstrap = _observe(tmp_path)
+            assert "answer-q" in bootstrap.full_text() and "transitions" not in bootstrap.boundary
+            assert _bind(tmp_path, bootstrap, "blind-start")[0] is None
+        seen, boundary, view = accept_wake(1, boundary)
+    assert seen.gaps and boundary["upper"] == row.end and not view["works"]
+    for text in (seen.full_text(), view["passive_owner"][0][1]):
+        assert "answer-q" in text and "pressed option" not in text
+    held = read_chain(tmp_path, boundary["transition_chain"]).state
+    assert held["scan_at"] == prior["scan_at"] and held["signatures"] == {"report": prior["signatures"]["report"]}
+    assert held["inventory"] == {"asker": ["card:asker:q:answered"], "report": []}
+    again, boundary, view = accept_wake(2, boundary)
+    assert any("asker" in gap for gap in again.gaps) and "asker" not in again.boundary["transitions"]["signatures"]
+    assert again.counts() == {"task_terminal": 1} and not view["passive_owner"] and view["works"][0][4] == "Ready."
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.conn.execute("UPDATE task_bodies SET body=json_remove(body,'$.owner_quiz.q.answered_index') "
+                         "WHERE task_id='asker'")
+    fixed, _, _ = accept_wake(3, boundary)
+    assert not fixed.gaps and not fixed.events and "asker" in fixed.boundary["transitions"]["signatures"]
+
+
+def test_sparse_decisions_share_one_task_probe_after_alternating_outages(tmp_path, accept_wake, monkeypatch):
+    from contextlib import contextmanager
+
+    _write(tmp_path, "other", status="running", owner_quiz={"peer": {"question": "Other question?"}})
+    _write(tmp_path, "asker", status="running", owner_quiz={
+        "a": {"question": "Which a?"}, "b": {"state": "expired_terminal", "question": "Which b?"}})
+    _, boundary, _ = accept_wake(0)
+    for key in ("a", "b"):
+        row = _decision_row(_answer(key))
+        del row["client_message_id"]
+        ds.append(tmp_path, "chat", row)
+    with monkeypatch.context() as outage:
+        outage.setattr(wake, "_task_window", _busy)
+        seen, boundary, view = accept_wake(1, boundary)
+    assert seen.counts() == {"card_answer": 2} and len(view["passive_owner"]) == 2
+    assert _inventory(tmp_path, boundary)["asker"] == ["card:asker:b:expired_terminal"]
+
+    statements, transaction = [], ds.transaction
+
+    @contextmanager
+    def trace(*args, **kwargs):
+        with transaction(*args, **kwargs) as conn:
+            conn.set_trace_callback(statements.append)
+            try:
+                yield conn
+            finally:
+                conn.set_trace_callback(None)
+
+    monkeypatch.setattr(ds, "transaction", trace)
+    for step in (2, 3):
+        with monkeypatch.context() as outage:
+            if step == 2:
+                outage.setattr(wake, "_chat_window", _busy)
+            seen, boundary, view = accept_wake(step, boundary)
+        assert any("asker" in gap for gap in seen.gaps) and "asker" not in seen.boundary["transitions"]["signatures"]
+        assert seen.counts() == {"outstanding_card": 1}
+        assert "Other question?" in seen.outstanding[0] and "Other question?" in str(view["other"])
+    [probe] = [sql for sql in statements if "INDEXED BY dialogue_task " in sql and "quiz_answer" in sql]
+    assert "'asker'" in probe and "'other'" not in probe
+
+
+@pytest.mark.parametrize("receipt", [False, True])
+def test_a_closure_survives_both_a_chat_outage_and_a_disputed_receipt(tmp_path, accept_wake, monkeypatch, receipt):
+    false_answer = _answer("q")
+    if receipt:
+        false_answer = {**false_answer, "delivery": {"kind": "answer", "state": "delivered",
+                                                    "answer_row": _decision_row(false_answer)}}
+    _write(tmp_path, "asker", status="running", owner_quiz={"q": false_answer})
+    row = ds.append(tmp_path, "chat", _decision_row(_closure("q")))
+    seen, boundary, view = accept_wake(0)
+    assert seen.gaps and not view["passive_owner"]
+    assert "Withdrawn q." in seen.full_text() and "Withdrawn q." in str(view["other"])
+    for step in (1, 2):
+        with monkeypatch.context() as outage:
+            if step == 1:
+                outage.setattr(wake, "_chat_window", _busy)
+            retry, boundary, view = accept_wake(step, boundary)
+        assert boundary["upper"] == row.end and any("asker" in gap for gap in retry.gaps)
+        assert not retry.events and not view["passive_owner"] and "asker" not in retry.boundary["transitions"]["signatures"]
+        assert _inventory(tmp_path, boundary)["asker"] == ["card:asker:q:closed"]
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.conn.execute("UPDATE task_bodies SET body=json_set(body,'$.owner_quiz.q',json(?)) WHERE task_id='asker'",
+                         (json.dumps(_closure("q")),))
+    fixed, _, _ = accept_wake(3, boundary)
+    assert not fixed.events and not fixed.gaps and "asker" in fixed.boundary["transitions"]["signatures"]
+
+
+@pytest.mark.parametrize("state", ["open", "expired_terminal", "superseded", "absent"])
+def test_a_decision_rules_out_stale_card_states_in_both_views(tmp_path, accept_wake, state):
+    peer = {"peer": {"question": "Still open?"}}
+    actual = {"a": _answer("a"), "b": _closure("b")}
+    stale = {key: {"state": state, "question": "Stale?", "reconciled_at": _iso(T0 - 40)}
+             for key in actual if state != "absent"}
+    _write(tmp_path, "asker", status="running", owner_quiz={**peer, **stale})
+    _chat(tmp_path, *map(_decision_row, actual.values()))
+    boundary = None
+    for step in (0, 1, 2, 3):
+        if step == 2:  # In-place repair, then another stale copy after a fully accepted read.
+            with store.open_store(tmp_path, write=True) as txn:
+                txn.conn.execute("UPDATE task_bodies SET body=json_set(body,'$.owner_quiz',json(?)) "
+                                 "WHERE task_id='asker'", (json.dumps({**peer, **actual}),))
+        if step == 3:
+            _write(tmp_path, "asker", status="running", owner_quiz={**peer, **stale})
+        seen, boundary, view = accept_wake(step, boundary)
+        assert any("asker" in gap for gap in seen.gaps) == (step != 2)
+        assert ("asker" in seen.boundary["transitions"]["signatures"]) == (step == 2)
+        assert _inventory(tmp_path, boundary)["asker"] == sorted(
+            f"card:asker:{qid}:{block['state']}" for qid, block in actual.items())
+        [question] = seen.outstanding
+        [safe] = [r[2] for r in view["other"] if r[1] == "outstanding_card"]
+        assert "Still open?" in question and "Still open?" in safe
+        assert "Stale?" not in seen.full_text() + str(view)
+        assert len(seen.events) == (0 if step else len(actual))
+        assert all(offset is not None for _, offset, _ in seen.events)
+        if step == 0:
+            for text in (seen.full_text(), str(view)):
+                assert "answer-a" in text and "Withdrawn b." in text
+
+
+def test_a_discharged_decision_can_leave_a_full_card_map(tmp_path, accept_wake):
+    cards = {str(n): _answer(str(n)) for n in range(owner_quiz._QUIZ_CAP)}
+    cards["0"]["asked_at"] = _iso(T0 - 300)
+    _write(tmp_path, "asker", status="running", owner_quiz=cards)
+    _chat(tmp_path, _decision_row(cards["0"]))
+    _, boundary, _ = accept_wake(0)
+    owner_quiz.record_asked(tmp_path, "asker", quiz_id="new", question="Next one?", options=["A", "B"])
+    assert "0" not in read_result(tmp_path, "asker")["owner_quiz"]
+    seen, boundary, _ = accept_wake(1, boundary)
+    assert not seen.gaps and not seen.events and "Next one?" in seen.outstanding[0]
+    assert "card:asker:0:answered" not in _inventory(tmp_path, boundary)["asker"]
+
+
+@pytest.mark.parametrize("damage, other", [
+    (None, {"answered_index": 1}),
+    ("UPDATE task_bodies SET body='{' WHERE task_id='asker'", {"request_id": "another"}),
+    ("DELETE FROM tasks WHERE task_id='asker'", {"answered_index": 1}),
+], ids=["conflict", "unreadable", "torn-index"])
+def test_independent_answer_writes_keep_the_first_position_of_each_act(tmp_path, accept_wake, damage, other):
+    winner = {**_answer("q"), "answered_index": 0}
+    _write(tmp_path, "asker", status="running", owner_quiz={"q": {**winner, "comment": "Wrong."}})
+    if damage:
+        with store.open_store(tmp_path, write=True) as txn:
+            txn.conn.execute(damage)
+    first = ds.append(tmp_path, "chat", _decision_row(winner))
+    ds.append(tmp_path, "chat", _decision_row({**winner, "discharged_at": _iso(T0), "delivery": {"state": "delivered"}}))
+    last = ds.append(tmp_path, "chat", _decision_row({**winner, **other}))
+    seen, boundary, view = accept_wake(0)
+    assert seen.gaps and [offset for _, offset, _ in seen.events] == [first.seq, last.seq]
+    for lines in (_lines(seen), [r[1] for r in view["passive_owner"]]):
+        assert len(lines) == 2 and all("answer-q" in line and "Wrong." not in line for line in lines)
+        assert "pressed option 1" in lines[0]
+        assert f"pressed option {2 if 'answered_index' in other else 1}" in lines[1]
+    ds.append(tmp_path, "chat", _decision_row(winner))
+    later, _, view = accept_wake(1, boundary)
+    assert later.gaps and not later.events and not view["passive_owner"]
+
+
+@pytest.mark.parametrize("receipt", [False, True])
+def test_a_new_answer_waits_for_a_readable_chat(tmp_path, accept_wake, monkeypatch, receipt):
+    _write(tmp_path, "asker", status="running", owner_quiz={"q": {"question": "Which q?"}})
+    _write(tmp_path, "other", status="running", owner_quiz={"peer": {"question": "Still open?"}})
+    _, boundary, _ = accept_wake(0)
+    answer = {**_answer("q"), "answered_index": 0}
+    disputed = {**answer, "answered_index": 1}
+    if receipt:
+        disputed = {**disputed, "delivery": {"kind": "answer", "state": "delivered",
+                                            "answer_row": _decision_row(disputed)}}
+    _write(tmp_path, "asker", owner_quiz={"q": disputed})
+    first = ds.append(tmp_path, "chat", _decision_row(answer))
+    for step in (1, 2):
+        with monkeypatch.context() as outage:
+            outage.setattr(wake, "_chat_window", _busy)
+            seen, boundary, view = accept_wake(step, boundary)
+        assert boundary["upper"] == 0 and "asker" not in seen.boundary["transitions"]["signatures"]
+        assert not seen.events and not view["passive_owner"] and "Still open?" in seen.outstanding[0]
+        assert "card:asker:q:answered" not in _inventory(tmp_path, boundary)["asker"]
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.conn.execute("UPDATE task_bodies SET body=json_set(body,'$.owner_quiz.q',json(?)) "
+                         "WHERE task_id='asker'", (json.dumps(answer),))
+    last = ds.append(tmp_path, "chat", {"type": "task_error", "task_id": "late", "ts": _iso(T0 - 120)})
+    fixed, boundary, view = accept_wake(3, boundary)
+    assert [offset for _, offset, _ in fixed.events] == [first.seq, last.seq]
+    for text in (fixed.full_text(), view["passive_owner"][0][1]):
+        assert "pressed option 1" in text and "pressed option 2" not in text
+    assert "asker" in fixed.boundary["transitions"]["signatures"]
+    quiet, _, view = accept_wake(4, boundary)
+    assert not quiet.events and not quiet.gaps and not view["passive_owner"]
+
+
+def test_first_chat_outage_retains_the_bootstrap_cut_for_older_decisions(tmp_path, accept_wake, monkeypatch):
+    old = {**_answer("old"), "answered_at": _iso(T0 - 75)}
+    _write(tmp_path, "asker", status="running", owner_quiz={"old": old, "q": _answer("q")})
+    with monkeypatch.context() as outage:
+        outage.setattr(wake, "_chat_window", _busy)
+        seen, boundary, view = accept_wake(0)
+    assert seen.gaps and not view["passive_owner"] and not seen.events
+    assert _inventory(tmp_path, boundary)["asker"] == ["card:asker:old:answered"]
+    retry, boundary, view = accept_wake(1, boundary)
+    assert not retry.gaps and len(retry.events) == len(view["passive_owner"]) == 1
+    for text in (retry.full_text(), view["passive_owner"][0][1]):
+        assert "answer-q" in text and "answer-old" not in text
+
+
+@pytest.mark.parametrize("stamp", [None, "invalid", _iso(T0 - 75)])
+@pytest.mark.parametrize("receipt", [False, True])
+def test_first_unread_chat_cannot_confirm_a_decision_by_the_task_date(tmp_path, accept_wake, monkeypatch, stamp, receipt):
+    actual = {**_answer("q"), "answered_index": 0}
+    disputed = {**actual, "answered_index": 1}
+    if receipt:
+        disputed["delivery"] = {"kind": "answer", "state": "delivered",
+                                 "answer_row": _decision_row(dict(disputed))}
+    if stamp is None:
+        del disputed["answered_at"]
+    else:
+        disputed["answered_at"] = stamp
+    first = ds.append(tmp_path, "chat", _decision_row(actual))
+    _write(tmp_path, "asker", status="running", owner_quiz={"q": disputed})
+    with monkeypatch.context() as outage:
+        outage.setattr(wake, "_chat_window", _busy)
+        seen, boundary, view = accept_wake(0)
+    assert seen.gaps and not seen.events and not view["passive_owner"] and "upper" not in boundary
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.conn.execute("UPDATE task_bodies SET body=json_set(body,'$.owner_quiz.q',json(?)) "
+                         "WHERE task_id='asker'", (json.dumps(actual),))
+    # The clock holds the original bootstrap start until it accepts a chat position.
+    recovered, boundary, view = accept_wake(1, boundary, since=T0 - 60)
+    assert [offset for _, offset, _ in recovered.events] == [first.seq]
+    for text in (recovered.full_text(), view["passive_owner"][0][1]):
+        assert "pressed option 1" in text and "pressed option 2" not in text
+    quiet, _, _ = accept_wake(2, boundary)
+    assert not quiet.events and not quiet.gaps
+
+
+@pytest.mark.parametrize("carrier", ["chain", "inline", "export"])
+@pytest.mark.parametrize("late", [False, True], ids=["published", "task-first"])
+@pytest.mark.parametrize("stamp", [None, "invalid", _iso(T0 - 75)])
+def test_first_chat_rechecks_unseen_decisions_across_carriers(
+        tmp_path, accept_wake, monkeypatch, transition_state, carrier, late, stamp):
+    from ouroboros import consciousness_transitions as ct
+    from ouroboros.consciousness import OBSERVATION_STATE_KEY
+
+    actual = {**_answer("q"), "answered_index": 0}
+    damaged = {**actual, "answered_index": 1, "answered_at": stamp}
+    old = {**_answer("old"), "answered_at": _iso(T0 - 120)}
+    _write(tmp_path, "asker", status="running", owner_quiz={"q": damaged, "old": old})
+    if not late:
+        ds.append(tmp_path, "chat", _decision_row(actual))
+    with monkeypatch.context() as outage:
+        outage.setattr(wake, "_chat_window", _busy)
+        seen, boundary, view = accept_wake(0)
+    assert seen.gaps and not seen.events and not view["passive_owner"] and "upper" not in boundary
+    if carrier == "inline":
+        boundary = seen.boundary
+    elif carrier == "export":
+        transition_state[OBSERVATION_STATE_KEY] = boundary
+        assert ct.export_for_older_body(tmp_path)["status"] == "exported"
+        boundary = transition_state[OBSERVATION_STATE_KEY]
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.conn.execute("UPDATE task_bodies SET body=json_set(body,'$.owner_quiz.q',json(?)) "
+                         "WHERE task_id='asker'", (json.dumps(actual),))
+    recovered, boundary, view = accept_wake(1, boundary, since=T0 - 60)
+    assert not recovered.gaps and len(recovered.events) == len(view["passive_owner"]) == 1
+    assert (recovered.events[0][1] is None) == late
+    for text in (recovered.full_text(), view["passive_owner"][0][1]):
+        assert "pressed option 1" in text and "pressed option 2" not in text and "answer-old" not in text
+    ds.append(tmp_path, "chat", _decision_row(actual))
+    quiet, _, view = accept_wake(2, boundary)
+    assert not quiet.events and not quiet.gaps and not view["passive_owner"]
+
+
+def test_a_new_decision_checks_the_tasks_pre_bootstrap_publication(tmp_path, accept_wake):
+    ds.append(tmp_path, "chat", _decision_row({**_closure("q"), "closed_at": _iso(T0 - 75)}))
+    _write(tmp_path, "asker", status="running", owner_quiz={"q": _answer("q")})
+    boundary = None
+    for step in (0, 1):
+        seen, boundary, view = accept_wake(step, boundary)
+        assert any("asker" in gap for gap in seen.gaps) and not view["passive_owner"]
+        assert not seen.events and "card:asker:q:answered" not in _inventory(tmp_path, boundary)["asker"]
+
+
+@pytest.mark.parametrize("outage", ["busy", "broken", "disagrees"])
+def test_an_answer_retry_after_an_intact_wake_is_not_a_new_press(tmp_path, accept_wake, monkeypatch, outage):
+    answer = {**_answer("q"), "answered_index": 0}
+    _write(tmp_path, "asker", status="running", owner_quiz={"q": answer})
+    ds.append(tmp_path, "chat", _decision_row(answer))
+    seen, boundary, view = accept_wake(0)
+    assert len(seen.events) == len(view["passive_owner"]) == 1
+    ds.append(tmp_path, "chat", _decision_row(answer))
+    distinct = ds.append(tmp_path, "chat", _decision_row({**answer, "request_id": "other", "answered_index": 1}))
+    if outage == "busy":
+        monkeypatch.setattr(wake, "_task_window", _busy)
+    else:
+        with store.open_store(tmp_path, write=True) as txn:
+            if outage == "broken":
+                txn.conn.execute("UPDATE task_bodies SET body='{' WHERE task_id='asker'")
+            else:
+                txn.conn.execute("UPDATE task_bodies SET body=json_set(body,'$.owner_quiz.q.answered_index',1) "
+                                 "WHERE task_id='asker'")
+    again, _, view = accept_wake(1, boundary)
+    assert [offset for _, offset, _ in again.events] == [distinct.seq]
+    assert len(view["passive_owner"]) == 1 and "pressed option 2" in view["passive_owner"][0][1]
+
+
+@pytest.mark.parametrize("count", [1, owner_quiz._QUIZ_CAP])
+def test_one_missing_expiry_with_a_retained_sibling_does_not_replay(tmp_path, accept_wake, count):
+    cards = {k: {"quiz_id": k, "state": "expired_terminal", "question": f"Which {k}?",
+                 "reconciled_at": _iso(T0 - 20)} for k in ["q", *(f"sibling{i}" for i in range(count))]}
+    _write(tmp_path, "asker", status="running", owner_quiz=cards)
+    first, boundary, _ = accept_wake(0)
+    assert len(first.outstanding) == count + 1
+    with store.open_store(tmp_path, write=True) as txn:
+        text = txn.body_text("asker")
+        txn.conn.execute("UPDATE task_bodies SET body=json_remove(body,'$.owner_quiz.q') WHERE task_id='asker'")
+    seen, boundary, view = accept_wake(1, boundary)
+    assert seen.gaps and "card:asker:q:expired_terminal" in _inventory(tmp_path, boundary)["asker"]
+    assert len(seen.outstanding) == count and "Which sibling0?" in str(view["other"])
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.conn.execute("UPDATE task_bodies SET body=? WHERE task_id='asker'", (text,))
+    fixed, _, _ = accept_wake(2, boundary)
+    assert not fixed.gaps and not fixed.events and len(fixed.outstanding) == count + 1
+
+
+def test_stamps_preserve_storage_types_and_restore_the_decoder_after_failure(tmp_path):
+    value = _iso(T0 - 10)
+    for tid in ("normal", "binary", "broken"):
+        _write(tmp_path, tid, status="running", updated_at=value)
+    with store.open_store(tmp_path, write=True) as txn:
+        decoder = txn.conn.text_factory
+        txn.conn.execute("UPDATE tasks SET updated_at=CAST(updated_at AS BLOB) WHERE task_id='binary'")
+        txn.conn.execute("UPDATE tasks SET write_seq=CAST(x'ff' AS TEXT) WHERE task_id='broken'")
+        stamps = txn.write_seqs()
+        assert stamps["normal"][1] == value and stamps["binary"][1] == value.encode()
+        assert stamps["broken"][0] == b"\xff" and txn.conn.text_factory is decoder
+        txn.conn.execute("UPDATE tasks SET task_id=CAST(x'fe' AS TEXT) WHERE task_id='broken'")
+        with pytest.raises(store.StoreError, match="unreadable task id"):
+            txn.write_seqs()
+        assert txn.conn.text_factory is decoder and txn.body_text("normal")
+
+
+@pytest.mark.parametrize("value", ["x'ff'", "CAST(x'ff' AS TEXT)"])
+def test_a_blob_in_a_running_tasks_stamp_keeps_only_that_task_unstamped(tmp_path, accept_wake, value):
+    _write(tmp_path, "bad", status="running", updated_at=_iso(T0 - 20), owner_quiz={"q": _answer("q")})
+    _write(tmp_path, "good", status="completed", updated_at=_iso(T0 - 10), wake_summary="Ready.")
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.conn.execute(f"UPDATE tasks SET updated_at={value} WHERE task_id='bad'")
+    seen, boundary, view = accept_wake(0)
+    assert any("bad" in gap for gap in seen.gaps) and set(seen.boundary["transitions"]["signatures"]) == {"good"}
+    assert "answer-q" in view["passive_owner"][0][1] and view["works"][0][4] == "Ready."
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.conn.execute("UPDATE tasks SET updated_at=? WHERE task_id='bad'", (_iso(T0 - 20),))
+    fixed, _, _ = accept_wake(1, boundary)
+    assert fixed.window["lower"] == 0 and not fixed.gaps and not fixed.events
+    assert set(fixed.boundary["transitions"]["signatures"]) == {"bad", "good"}
+
+
+def test_a_broken_wait_keeps_both_questions_and_retries_the_wait(tmp_path, accept_wake):
+    for tid in ("one", "two"):
+        _write(tmp_path, tid, status="running", owner_wait={"quiz_id": "q", "state": "waiting", "quiz_ids": ["q"]},
+               owner_quiz={"q": {"state": "open", "question": f"Question {tid}?", "wait_for_answer": True,
+                                  "asked_at": _iso(T0 - 3600)}})
+    with store.open_store(tmp_path, write=True) as txn:
+        original = txn.body_text("one")
+        txn.conn.execute("UPDATE task_bodies SET body=json_set(body,'$.owner_wait.quiz_ids',1) WHERE task_id='one'")
+    seen, boundary, view = accept_wake(0)
+    assert any("one" in gap for gap in seen.gaps)
+    assert set(seen.boundary["transitions"]["signatures"]) == {"two"}
+    for lines in (seen.outstanding, [r[2] for r in view["other"] if r[1] == "outstanding_card"]):
+        assert len(lines) == 2
+        assert any("Question one?" in line and "unavailable" in line and "ago" in line for line in lines)
+        assert any("Question two?" in line and "Waiting for your answer" in line for line in lines)
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.conn.execute("UPDATE task_bodies SET body=? WHERE task_id='one'", (original,))
+    fixed, _, _ = accept_wake(1, boundary)
+    assert not fixed.gaps and len(fixed.outstanding) == 2
+    assert all("Waiting for your answer" in line for line in fixed.outstanding)
+
+
+def test_only_an_omitted_card_state_keeps_a_legacy_question_open(tmp_path, accept_wake):
+    from ouroboros.project_dialogue import QUESTION_STATUS, question_for_display
+
+    legacy = {"quiz_id": "legacy", "question": "Which route?", "options": ["River", "Weir"],
+              "asked_at": _iso(T0 - 300), "publication_chat_id": 1, "publication_evidence": "history"}
+    invalid = {f"bad-{i}": {**legacy, "quiz_id": f"bad-{i}", "state": value}
+               for i, value in enumerate((None, False, 0, "", [], {}, "waiting"))}
+    assert question_for_display(legacy)["state"] == "open"
+    assert all(question_for_display(block) is None for block in invalid.values())
+    _write(tmp_path, "asker", status="running", chat_id=1, owner_quiz={"legacy": legacy, **invalid})
+    boundary = None
+    for step in (0, 1):
+        seen, boundary, view = accept_wake(step, boundary)
+        [card] = seen.outstanding
+        [safe] = [row[2] for row in view["other"] if row[1] == "outstanding_card"]
+        for line in (card, safe):
+            assert "legacy" in line and "Which route?" in line and QUESTION_STATUS["open"] in line
+    assert read_result(tmp_path, "asker")["owner_quiz"]["legacy"] == legacy
+
+
+@pytest.mark.parametrize(("damage", "shape"), [
+    pytest.param("UPDATE task_bodies SET body=json_set(body,'$.owner_quiz.setup.secret_outcome.fields[0]',NULL)"
+                 " WHERE task_id='forms'", "field", id="null-field"),
+    pytest.param("UPDATE task_bodies SET body=json_set(body,'$.owner_quiz.setup.secret_outcome',NULL)"
+                 " WHERE task_id='forms'", "outcome", id="null-outcome"),
+    pytest.param("UPDATE task_bodies SET body=json_set(body,'$.owner_quiz.setup.secret_outcome.pluginName','other')"
+                 " WHERE task_id='forms'", "pluginName", id="wrong-plugin"),
+    pytest.param("UPDATE task_bodies SET body=json_set(body,'$.owner_quiz.setup.secret_outcome.event','secret_cancelled')"
+                 " WHERE task_id='forms'", "event", id="wrong-event"),
+])
+def test_a_damaged_secret_outcome_retries_without_replaying_its_neighbours(tmp_path, monkeypatch, accept_wake,
+                                                                           damage, shape):
+    from ouroboros import secret_requests as forms
+
+    _write(tmp_path, "forms", status="running", chat_id=1, updated_at=_iso(T0 - 60), owner_quiz={"peer": _answer("peer")})
+    _write(tmp_path, "report", status="completed", updated_at=_iso(T0 - 5), wake_summary="Report ready")
+    request = {"plugin_name": "fixture", "fields": [{"id": "botToken", "setting_key": "FIXTURE_TOKEN"}]}
+    monkeypatch.setattr(owner_quiz, "utc_now_iso", lambda: _iso(T0 - 40))
+    owner_quiz.record_asked(tmp_path, "forms", quiz_id="setup", question=forms.question_text(request), options=[],
+                            wait_for_answer=True, chat_id=1, secret_request=request)
+    owner_quiz.record_publication(tmp_path, "forms", "setup", 1)
+    monkeypatch.setattr(forms, "utc_now_iso", lambda: _iso(T0 - 20))
+    assert forms.claim_save(tmp_path, "forms", "setup", "save")["ok"]
+    assert forms.finalize_save(tmp_path, "forms", "setup", "save", {})["ok"]
+    monkeypatch.setattr(owner_quiz, "utc_now_iso", lambda: _iso(T0 - 10))
+    owner_quiz.mark_discharged(tmp_path, "forms", "setup")
+    with store.open_store(tmp_path, write=True) as txn:
+        original = txn.body_text("forms")
+        stamp = txn.row("forms", "write_seq", "updated_at")
+        assert txn.row("forms", "has_owner_questions") == 0
+        txn.conn.execute(damage)
+        outcome = json.loads(txn.body_text("forms"))["owner_quiz"]["setup"]["secret_outcome"]
+        if shape == "outcome":
+            assert outcome is None
+        else:
+            assert outcome["fields" if shape == "field" else shape] == {
+                "field": [None], "pluginName": "other", "event": "secret_cancelled"}[shape]
+
+    seen, boundary, view = accept_wake(0)
+    assert any("forms" in gap and gap in seen.full_text() for gap in seen.gaps)
+    assert "forms" in view["coverage"]
+    [(_, answer, _)] = view["passive_owner"]
+    assert "answer-peer" in seen.full_text() and "answer-peer" in answer
+    assert "Report ready" in seen.full_text() and view["works"][0][4] == "Report ready"
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.conn.execute("UPDATE task_bodies SET body=? WHERE task_id='forms'", (original,))
+        assert txn.row("forms", "write_seq", "updated_at") == stamp
+    fixed, boundary, view = accept_wake(1, boundary)
+    [(kind, offset, line)] = fixed.events
+    assert (kind, offset) == ("card_answer", None) and not fixed.gaps
+    assert not view["passive_owner"]  # the protected form recorded a host outcome
+    [safe] = [row[2] for row in view["other"] if row[1] == "card_answer"]
+    for text in (line, safe):
+        assert all(word in text for word in ("setup", "secret_filled", "botToken"))
+    quiet, _, _ = accept_wake(2, boundary)
+    assert not quiet.events and not quiet.gaps
+
+
+@pytest.mark.parametrize(("field", "damage"), [
+    ("comment", []), ("answered_index", []), ("options", {}), ("options", [None, "Keep it here"]),
+    ("comment", ""), ("comment", "A different restriction"), ("options", [" ", "Keep it here"]),
+    ("answered_index", 1), ("materials", 1),
+])
+def test_a_damaged_body_comment_reads_the_chats_own_answer_and_repairs_once(tmp_path, monkeypatch, accept_wake,
+                                                                           field, damage):
+    """The answered card's body has a mistyped field while the chat holds the owner's whole
+    independent answer: the pressed option and its words stay readable in the overview and Safety's source
+    through the chat row, the neighbouring card keeps its own answer, the damaged copy accepts no identity of
+    its own, and an in-place repair — no new chat row — carries the answer to the next wake once."""
+    _write(tmp_path, "asker", status="running", chat_id=1, updated_at=_iso(T0 - 90),
+           owner_quiz={"peer": _answer("peer")})
+    _write(tmp_path, "report", status="completed", updated_at=_iso(T0 - 5), wake_summary="Report ready")
+    monkeypatch.setattr(owner_quiz, "utc_now_iso", lambda: _iso(T0 - 70))
+    owner_quiz.record_asked(tmp_path, "asker", quiz_id="setup", question="Use a computer for this job?",
+                            options=["Use the replica", "Keep it here"], chat_id=1)
+    monkeypatch.setattr(owner_quiz, "utc_now_iso", lambda: _iso(T0 - 30))
+    comment = "Only after the maintenance window."
+    decision = owner_quiz.record_answered(tmp_path, "asker", quiz_id="setup", option_index=0,
+                                         request_id="setup-choice", comment=comment)
+    assert decision["ok"]
+    owner_quiz.mark_discharged(tmp_path, "asker", "setup")
+    block = decision["block"]
+    _chat(tmp_path, {"ts": block["answered_at"], "direction": "system", "type": "quiz_answer", "chat_id": 1,
+                     "task_id": "asker", "quiz": dict(block)})
+    with store.open_store(tmp_path, write=True) as txn:
+        original = txn.body_text("asker")
+        stamp = txn.row("asker", "write_seq", "updated_at")
+        txn.conn.execute("UPDATE task_bodies SET body=json_set(body,?,json(?)) WHERE task_id='asker'",
+                         (f"$.owner_quiz.setup.{field}", json.dumps(damage)))
+        assert json.loads(txn.body_text("asker"))["owner_quiz"]["setup"][field] == damage
+
+    def check_answer(observation, view):
+        [safe] = [row[1] for row in view["passive_owner"] if comment in row[1]]
+        for text in (observation.full_text(), safe):
+            assert "pressed option 1" in text and "Use the replica" in text and comment in text
+
+    seen, boundary, view = accept_wake(0)
+    check_answer(seen, view)
+    assert any("answer-peer" in row[1] for row in view["passive_owner"])  # the neighbouring card stays whole
+    assert "answer-peer" in seen.full_text() and "Report ready" in seen.full_text()
+    assert view["works"][0][4] == "Report ready"
+    assert any("asker" in gap for gap in seen.gaps)  # the damaged copy cannot be confirmed
+    assert "card:asker:setup:answered" not in _inventory(tmp_path, boundary).get("asker", ())
+    assert "asker" not in seen.boundary["transitions"]["signatures"]
+    if field == "answered_index" and damage == 1:
+        # A valid, different press still contradicts the publication without a client id.
+        again, boundary, view = accept_wake(1, boundary)
+        assert again.gaps and not again.events and not view["passive_owner"]
+        assert "asker" not in again.boundary["transitions"]["signatures"]
+        assert _inventory(tmp_path, boundary)["asker"] == ["card:asker:peer:answered"]
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.conn.execute("UPDATE task_bodies SET body=? WHERE task_id='asker'", (original,))
+        assert txn.row("asker", "write_seq", "updated_at") == stamp
+    fixed, boundary, view = accept_wake(2, boundary)  # no new chat row: the repair alone must carry it
+    [(kind, offset, line)] = fixed.events
+    assert not fixed.gaps and (kind, offset) == ("card_answer", None) and "asker" in line
+    assert "card:asker:setup:answered" in _inventory(tmp_path, boundary)["asker"]
+    check_answer(fixed, view)
+    quiet, _, _ = accept_wake(3, boundary)
+    assert not quiet.events and not quiet.gaps
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["same-window", "after-press"])
+def test_the_published_answer_is_seen_once_even_if_the_task_copy_lost_the_words(tmp_path, accept_wake, late):
+    """A prior sighting of just the button cannot swallow a later row with the owner's condition.
+    The receipt still discloses a damaged copy on the next read; the chain uses only the original card key."""
+    from ouroboros import consciousness_transitions as ct
+
+    answer = {**_answer("deploy"), "answered_index": 0, "comment": "Only after approval."}
+    chat = {"ts": answer["answered_at"], "direction": "system", "type": "quiz_answer", "chat_id": 1,
+            "source": "owner_quiz_answer", "task_id": "asker", "quiz": answer,
+            "client_message_id": "quiz_answer:asker:deploy"}
+    stored = dict(answer)
+    del stored["comment"]
+    _write(tmp_path, "asker", status="running", chat_id=1, owner_quiz={"deploy": stored})
+    first = None
+    if late:
+        earlier, first, _ = accept_wake(0)
+        assert "pressed option 1 and wrote no words" in earlier.full_text()
+    ds.append(tmp_path, "chat", chat)
+    stored["delivery"] = {"state": "delivered", "history_at": chat["ts"], "answer_row": chat}
+    _write(tmp_path, "asker", status="running", chat_id=1, owner_quiz={"deploy": stored})
+    # Without a prior boundary bootstrap by time; the answer was stamped T0 - 45.
+    seen, accepted, view = accept_wake(1 if late else 0, first)
+    assert seen.events[0][1] is not None
+    assert seen.gaps and seen.full_text().count(answer["comment"]) == 1
+    assert answer["comment"] in view["passive_owner"][0][1]
+    state = ct.read_chain(tmp_path, accepted["transition_chain"]).state
+    assert state["inventory"]["asker"] == ["card:asker:deploy:answered"]
+    assert "asker" not in state["signatures"]
+    again, accepted, view = accept_wake(2, accepted)
+    assert again.gaps and not again.events and not view["passive_owner"]
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.conn.execute("UPDATE task_bodies SET body=json_set(body,'$.owner_quiz.deploy.comment',?) "
+                         "WHERE task_id='asker'", (answer["comment"],))
+    fixed, accepted, view = accept_wake(3, accepted)
+    assert not fixed.gaps and not fixed.events and not view["passive_owner"]
+    assert "asker" in ct.read_chain(tmp_path, accepted["transition_chain"]).state["signatures"]
+
+
+@pytest.mark.parametrize("files", [False, True], ids=["words", "file-only"])
+def test_answer_without_a_press_needs_its_words_or_files(tmp_path, accept_wake, files):
+    answer = _answer("note")
+    if files:
+        del answer["comment"]
+        answer["attachments"] = [{"name": "map.txt", "size": 6, "sha256": "a" * 64, "upload": "f" * 32 + "_map.txt"}]
+    _write(tmp_path, "asker", status="running", chat_id=1, owner_quiz={"note": answer})
+    _chat(tmp_path, {"ts": answer["answered_at"], "direction": "system", "type": "quiz_answer", "chat_id": 1,
+                     "task_id": "asker", "quiz": answer})
+    with store.open_store(tmp_path, write=True) as txn:
+        body = txn.body_text("asker")
+        path = "$.owner_quiz.note." + ("attachments" if files else "comment")
+        txn.conn.execute("UPDATE task_bodies SET body=json_remove(body,?) WHERE task_id='asker'", (path,))
+    seen, boundary, view = accept_wake(0)
+    assert any("asker" in gap for gap in seen.gaps) and seen.events[0][1] is not None
+    assert "asker" not in seen.boundary["transitions"]["signatures"]
+    assert not _inventory(tmp_path, boundary).get("asker")
+    again, boundary, _ = accept_wake(1, boundary)
+    assert again.gaps and not again.events
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.conn.execute("UPDATE task_bodies SET body=? WHERE task_id='asker'", (body,))
+    fixed, boundary, repaired = accept_wake(2, boundary)
+    assert not fixed.gaps and len(fixed.events) == 1 and fixed.events[0][1] is None
+    for source in (view, repaired):
+        [(_, value, _)] = source["passive_owner"]
+        if files:
+            assert value["file_only"] and value["attachments"] == [{"name": "map.txt", "size": 6, "sha256": "a" * 64}]
+        else:
+            assert "answer-note" in value
+    quiet, _, _ = accept_wake(3, boundary)
+    assert not quiet.events and not quiet.gaps
+
+
+@pytest.mark.parametrize("fabrication", [
+    pytest.param(("answered_index", 0), id="press-on-a-free-answer"),
+    pytest.param(("comment", "Only after the maintenance window."), id="restriction-on-a-wordless-press"),
+])
+@pytest.mark.parametrize("receipt", [False, True], ids=["history-row", "history-row-and-receipt"])
+def test_the_published_answer_cannot_gain_a_body_only_press_or_restriction(
+        tmp_path, monkeypatch, accept_wake, fabrication, receipt):
+    """A complete host publication (its canonical history row, the delivery receipt it names) copies the
+    winning answer whole, so a decision field only the task copy carries is fabricated, not a silence to
+    accept: the owner's own press and words are the ones both views keep, the damage stays a named gap
+    until repair, and no wake replays the fabricated copy."""
+    field, damage = fabrication
+    words = "Ship after the audit." if field == "answered_index" else ""
+    _write(tmp_path, "asker", status="running", chat_id=1, updated_at=_iso(T0 - 90),
+           owner_quiz={"peer": _answer("peer")})
+    monkeypatch.setattr(owner_quiz, "utc_now_iso", lambda: _iso(T0 - 70))
+    owner_quiz.record_asked(tmp_path, "asker", quiz_id="setup", question="Use a computer for this job?",
+                            options=["Use the replica", "Keep it here"], chat_id=1)
+    monkeypatch.setattr(owner_quiz, "utc_now_iso", lambda: _iso(T0 - 30))
+    decision = owner_quiz.record_answered(
+        tmp_path, "asker", quiz_id="setup", option_index=None if field == "answered_index" else 0,
+        request_id="setup-choice", comment=words)
+    assert decision["ok"]
+    owner_quiz.mark_discharged(tmp_path, "asker", "setup")
+    block = decision["block"]
+    chat = {"ts": block["answered_at"], "direction": "system", "type": "quiz_answer", "chat_id": 1,
+            "source": "owner_quiz_answer", "task_id": "asker", "quiz": dict(block),
+            "client_message_id": "quiz_answer:asker:setup"}
+    stored = dict(block)
+    if receipt:
+        stored["delivery"] = {"state": "delivered", "history_at": block["answered_at"], "answer_row": chat}
+    _write(tmp_path, "asker", status="running", chat_id=1,
+           owner_quiz={"setup": stored, "peer": _answer("peer")})
+    with store.open_store(tmp_path, write=True) as txn:
+        original = txn.body_text("asker")
+        stamp = txn.row("asker", "write_seq", "updated_at")
+        txn.conn.execute("UPDATE task_bodies SET body=json_set(body,?,json(?)) WHERE task_id='asker'",
+                         (f"$.owner_quiz.setup.{field}", json.dumps(damage)))
+    _chat(tmp_path, chat)
+
+    def card_texts(observation, view):
+        return [observation.full_text(), *(row[1] for row in view["passive_owner"] if isinstance(row[1], str))]
+
+    seen, boundary, view = accept_wake(0)
+    assert any("asker" in gap for gap in seen.gaps)  # the fabricated copy cannot confirm itself
+    assert "asker" not in seen.boundary["transitions"]["signatures"]
+    assert any("answer-peer" in row[1] for row in view["passive_owner"])  # the neighbour keeps its answer
+    if field == "answered_index":
+        assert words in seen.full_text()  # the owner's own words stay readable
+        [own] = [row[1] for row in view["passive_owner"] if words in row[1]]
+        assert "pressed option" not in own
+        assert all("pressed option" not in text for text in card_texts(seen, view))
+    else:
+        assert "pressed option 1" in seen.full_text()  # the owner's real press stays readable
+        assert all(damage not in text for text in card_texts(seen, view))
+    again, boundary, view = accept_wake(1, boundary)
+    assert any("asker" in gap for gap in again.gaps)  # the fabrication stays a named gap
+    assert not again.events and not view["passive_owner"]
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.conn.execute("UPDATE task_bodies SET body=? WHERE task_id='asker'", (original,))
+        assert txn.row("asker", "write_seq", "updated_at") == stamp
+    fixed, boundary, view = accept_wake(2, boundary)
+    assert not fixed.gaps and not fixed.events
+    assert "asker" in read_chain(tmp_path, boundary["transition_chain"]).state["signatures"]
+    quiet, _, _ = accept_wake(3, boundary)
+    assert not quiet.events and not quiet.gaps
+
+
+def test_a_damaged_question_cannot_unbind_or_replay_the_published_press(tmp_path, accept_wake):
+    """The same-window case of the published answer with only the stored question changed and no
+    delivery receipt: a complete host publication binds its card by identity and decision, not by the
+    disputed question, so the next wake neither replays the press against the damaged terms nor heals
+    the copy, and the repair settles it."""
+    answer = {**_answer("deploy"), "question": "Deploy to production tonight?", "answered_index": 0,
+              "comment": "Only after approval."}
+    chat = {"ts": answer["answered_at"], "direction": "system", "type": "quiz_answer", "chat_id": 1,
+            "source": "owner_quiz_answer", "task_id": "asker", "quiz": answer,
+            "client_message_id": "quiz_answer:asker:deploy"}
+    stored = {**answer, "question": "Deploy to staging tonight?"}
+    _write(tmp_path, "asker", status="running", chat_id=1, owner_quiz={"deploy": stored})
+    _chat(tmp_path, chat)
+    seen, accepted, view = accept_wake(0)
+    assert "pressed option 1" in seen.full_text() and "Deploy to production tonight?" in seen.full_text()
+    assert "staging" not in seen.full_text() and seen.full_text().count(answer["comment"]) == 1
+    assert answer["comment"] in view["passive_owner"][0][1]
+    assert any("asker" in gap for gap in seen.gaps)
+    state = read_chain(tmp_path, accepted["transition_chain"]).state
+    assert state["inventory"]["asker"] == ["card:asker:deploy:answered"]  # bound by identity, not the question
+    assert "asker" not in state["signatures"]
+    again, accepted, view = accept_wake(1, accepted)
+    assert any("asker" in gap for gap in again.gaps)  # the damaged copy is still asked for
+    assert not again.events and not view["passive_owner"] and "staging" not in again.full_text()
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.conn.execute("UPDATE task_bodies SET body=json_set(body,'$.owner_quiz.deploy.question',?) "
+                         "WHERE task_id='asker'", (answer["question"],))
+    fixed, accepted, view = accept_wake(2, accepted)
+    assert not fixed.gaps and not fixed.events and not view["passive_owner"]
+    assert "asker" in read_chain(tmp_path, accepted["transition_chain"]).state["signatures"]
+
+
+@pytest.mark.parametrize(("channel", "damage"), [
+    pytest.param("host", None, id="host-matching"),
+    pytest.param("host", "UPDATE task_bodies SET body=json_remove(body,'$.owner_quiz.stale.state') "
+                         "WHERE task_id='asker'", id="host-lost-state"),
+    pytest.param("host", "UPDATE task_bodies SET body=json_remove(body,'$.owner_quiz.stale.closed_reason') "
+                         "WHERE task_id='asker'", id="host-lost-reason"),
+    pytest.param("host", "UPDATE task_bodies SET body=json_set(body,'$.owner_quiz.stale.closed_actor','model') "
+                         "WHERE task_id='asker'", id="host-wrong-actor"),
+    pytest.param("legacy", None, id="legacy-matching"),
+])
+def test_quiz_closed_publications_keep_their_recorded_actor_and_reason(
+        tmp_path, monkeypatch, accept_wake, channel, damage):
+    """The published closure counts once. Its damaged task copy still needs another read."""
+    reason = "Duplicate of the staging card."
+    _write(tmp_path, "asker", status="running", chat_id=1, updated_at=_iso(T0 - 90),
+           owner_quiz={"peer": _answer("peer")})
+    monkeypatch.setattr(owner_quiz, "utc_now_iso", lambda: _iso(T0 - 70))
+    owner_quiz.record_asked(tmp_path, "asker", quiz_id="stale", question="Keep the nightly build?",
+                            options=["Keep", "Drop"], chat_id=1)
+    monkeypatch.setattr(owner_quiz, "utc_now_iso", lambda: _iso(T0 - 30))
+    closed = owner_quiz.record_closed(tmp_path, "asker", quiz_id="stale", reason=reason,
+                                     actor="owner", request_id="owner-close-1")
+    assert closed["ok"]
+    block = closed["block"]
+    row = {"ts": block["closed_at"], "direction": "system", "type": "quiz_closed", "chat_id": 1,
+           "task_id": "asker", "quiz": dict(block), "text": reason}
+    if channel == "host":  # the shape supervisor/events_chat_delivery publishes
+        row.update(source="owner_question_close", client_message_id="quiz_closed:asker:stale")
+    _chat(tmp_path, row)
+    if damage:
+        with store.open_store(tmp_path, write=True) as txn:
+            original = txn.body_text("asker")
+            stamp = txn.row("asker", "write_seq", "updated_at")
+            txn.conn.execute(damage)
+
+    seen, boundary, view = accept_wake(0)
+    [card_line] = [line for kind, _offset, line in seen.events if kind == "card_state"]
+    [safe_line] = [row[2] for row in view["other"] if row[1] == "card_state"]
+    assert not seen.outstanding and not any(row[1] == "outstanding_card" for row in view["other"])
+    assert "by owner" in card_line and reason in card_line and "by owner" in safe_line and reason in safe_line
+    assert any("asker" in gap for gap in seen.gaps) == bool(damage)
+    assert ("asker" not in seen.boundary["transitions"]["signatures"]) == bool(damage)
+    [(kind, offset, _line)] = [event for event in seen.events if event[0] == "card_state"]
+    assert offset is not None and "card:asker:stale:closed" in _inventory(tmp_path, boundary)["asker"]
+    if damage:
+        again, boundary, _ = accept_wake(1, boundary)
+        assert not again.events and any("asker" in gap for gap in again.gaps)
+        with store.open_store(tmp_path, write=True) as txn:
+            txn.conn.execute("UPDATE task_bodies SET body=? WHERE task_id='asker'", (original,))
+            assert txn.row("asker", "write_seq", "updated_at") == stamp
+    quiet, _, _ = accept_wake(2 if damage else 1, boundary)
+    assert not quiet.events and not quiet.gaps
+
+
+@pytest.mark.parametrize("damage", [
+    pytest.param("DELETE FROM task_bodies WHERE task_id='zeta'", id="missing-body"),
+    pytest.param("UPDATE task_bodies SET body=json_remove(body,'$.owner_quiz.late.state') WHERE task_id='zeta'",
+                 id="answered-as-open"),
+    pytest.param("UPDATE task_bodies SET body=json_set(body,'$.parent_task_id','other') WHERE task_id='zeta'",
+                 id="wrong-parent"),
+    pytest.param("UPDATE task_bodies SET body='{' WHERE task_id='zeta'", id="invalid-json"),
+    pytest.param("UPDATE task_bodies SET body=x'ff' WHERE task_id='zeta'", id="blob"),
+    pytest.param("UPDATE task_bodies SET body=CAST(x'ff' AS TEXT) WHERE task_id='zeta'", id="invalid-utf8"),
+    pytest.param("UPDATE task_bodies SET body='[]' WHERE task_id='zeta'", id="array"),
+    pytest.param("UPDATE task_bodies SET body=json_set(body,'$.owner_quiz',json('[]')) WHERE task_id='zeta'",
+                 id="quiz-array"),
+    # The later row would overwrite the real alpha if the reader trusted the body's id.
+    pytest.param("UPDATE task_bodies SET body=json_set(body,'$.task_id','alpha') WHERE task_id='zeta'", id="wrong-id"),
+    # The id still matches its row; the body's own status is a foreign version of the row's terminal.
+    pytest.param("UPDATE task_bodies SET body=json_set(body,'$.status','failed') WHERE task_id='zeta'",
+                 id="status-conflict"),
+    pytest.param("INSERT INTO task_handoffs(task_id,op_id,kind,facts) VALUES ('zeta','op','launch_handoffs','{')",
+                 id="invalid-handoff"),
+    pytest.param("INSERT INTO task_handoffs(task_id,op_id,kind,facts) VALUES ('zeta','op','task_id','{}')",
+                 id="wrong-field"),
+])
+def test_one_gap_preserves_known_keys_and_retries_only_the_missing_news(tmp_path, monkeypatch, accept_wake, damage):
+    # The question writer can store a card before the first lifecycle status.
+    monkeypatch.setattr(owner_quiz, "utc_now_iso", lambda: _iso(T0 - 50))
+    owner_quiz.record_asked(tmp_path, "bravo", quiz_id="open", question="Which format?", options=["PDF", "HTML"])
+    assert "status" not in task_store.read_document(tmp_path, "bravo")
+    expired = {"quiz_id": "late", "state": "expired_terminal", "question": "Which late?", "options": ["PDF", "HTML"],
+               "asked_at": _iso(T0 - 50), "reconciled_at": _iso(T0 - 40)}
+    _write(tmp_path, "zeta", status="completed", updated_at=_iso(T0 - 40),
+           owner_quiz={"known": _answer("known"), "late": expired})
+    first, boundary, _ = accept_wake(0)
+    known = _inventory(tmp_path, boundary)["zeta"]
+    assert not first.gaps and len(known) == 3  # terminal, earlier answer, expiry
+
+    monkeypatch.setattr(owner_quiz, "utc_now_iso", lambda: _iso(T0 - 30))
+    assert owner_quiz.record_answered(tmp_path, "zeta", quiz_id="late", option_index=None, request_id="reply",
+                                      comment="answer-late", allow_expired=True)["ok"]
+    owner_quiz.mark_discharged(tmp_path, "zeta", "late")
+    _write(tmp_path, "alpha", status="completed", updated_at=_iso(T0 - 10), wake_summary="Report ready",
+           owner_quiz={"peer": _answer("peer")})
+    with store.open_store(tmp_path, write=True) as txn:
+        body = txn.body_text("zeta")
+        signature = txn.row("zeta", "write_seq", "updated_at")
+        assert txn.row("zeta", "has_owner_questions") == 0  # no standing card forces a retry
+        assert txn.conn.execute(damage).rowcount == 1
+
+    for step in (1, 2):
+        seen, boundary, view = accept_wake(step, boundary)
+        gap, = seen.gaps
+        assert "zeta" in gap and gap in seen.full_text() and "zeta" in view["coverage"]
+        assert sorted(_inventory(tmp_path, boundary)["zeta"]) == sorted(known)
+        card, = seen.outstanding
+        assert "bravo" in card and "Which format?" in card
+        assert "Which format?" in str(view["other"])
+        if step == 1:
+            assert sorted(kind for kind, _, _ in seen.events) == ["card_answer", "task_terminal"]
+            assert all("alpha" in line for _, _, line in seen.events)
+            assert all("zeta" not in line for _, _, line in seen.events)  # no event publishes a foreign version
+            assert all(work[1] != "zeta" for work in view["works"])
+            assert "Report ready" in seen.full_text() and "answer-peer" in seen.full_text()
+            assert view["works"][0][4] == "Report ready" and "answer-peer" in view["passive_owner"][0][1]
+        else:
+            assert not seen.events
+
+    # Repair the bytes in place. Neither a new write signature nor a chat row can reveal the late answer.
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.delete_handoff("zeta", "op")
+        txn.conn.execute("INSERT OR REPLACE INTO task_bodies(task_id,body) VALUES ('zeta', ?)", (body,))
+        assert txn.row("zeta", "write_seq", "updated_at") == signature
+    repaired, boundary, view = accept_wake(3, boundary)
+    (kind, offset, line), = repaired.events
+    assert not repaired.gaps and (kind, offset) == ("card_answer", None)
+    assert "zeta" in line and "answer-late" in line
+    [(_, answer, _)] = view["passive_owner"]
+    assert "answer-late" in answer and "zeta" in answer
+    quiet, _, _ = accept_wake(4, boundary)
+    assert not quiet.events and not quiet.gaps
+
+
+def test_chat_names_a_task_with_a_missing_body_then_a_deleted_task(tmp_path, accept_wake):
+    _write(tmp_path, "chat-target", status="completed", updated_at=_iso(T0 - 10))
+    _, boundary, _ = accept_wake(0)
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.conn.execute("DELETE FROM task_bodies WHERE task_id='chat-target'")
+    # Only this announcement selects the unchanged task. Its accepted terminal key has no readable fact.
+    receipt = ds.append(tmp_path, "chat", _summary("chat-target", T0 + 10), emit_live=False)
+    held, boundary, _ = accept_wake(1, boundary)
+    assert boundary["upper"] == receipt.end and any("chat-target" in gap for gap in held.gaps)
+    (kind, offset, line), = held.events
+    assert kind == "task_terminal" and offset is not None and "chat-target" in line
+    again, boundary, _ = accept_wake(2, boundary)
+    assert not again.events and any("chat-target" in gap for gap in again.gaps)
+    assert _inventory(tmp_path, boundary)["chat-target"]
+    assert task_store.delete_document(tmp_path, "chat-target")
+    ds.append(tmp_path, "chat", _summary("chat-target", T0 + 130), emit_live=False)
+    gone, boundary, _ = accept_wake(3, boundary)
+    assert not gone.gaps and "chat-target" not in _inventory(tmp_path, boundary)
+    (kind, offset, line), = gone.events
+    assert kind == "task_terminal" and offset is not None and "chat-target" in line
+
+
+@pytest.mark.parametrize("quarantine", [False, True], ids=["torn-index", "import-reservation"])
+def test_a_lost_tasks_row_keeps_the_accepted_keys_until_the_task_is_really_gone(tmp_path, accept_wake, quarantine):
+    """Only the ``tasks`` row is lost while the body lives: the wake holds the accepted identities, discloses a
+    gap and replays nothing; the row's return is quiet, and deleting both halves stays a real deletion."""
+    from ouroboros.store_import import OCCUPIED
+
+    _write(tmp_path, "held", status="completed", updated_at=_iso(T0 - 30), owner_quiz={"known": _answer("known")})
+    seen, boundary, _ = accept_wake(0)
+    keys = _inventory(tmp_path, boundary)["held"]
+    assert len(keys) == 2 and sorted(seen.counts()) == ["card_answer", "task_terminal"]
+    with store.open_store(tmp_path, write=True) as txn:
+        columns = [row[1] for row in txn.conn.execute("PRAGMA table_info(tasks)")]
+        row = txn.conn.execute("SELECT * FROM tasks WHERE task_id='held'").fetchone()
+        txn.conn.execute("DELETE FROM tasks WHERE task_id='held'")
+        if quarantine:
+            body = txn.body_text("held")
+            txn.conn.execute("DELETE FROM task_bodies WHERE task_id='held'")
+            txn.set_meta(OCCUPIED, {"held": "quarantined"})
+    held, boundary, _ = accept_wake(1, boundary)
+    assert not held.events and any("held" in gap for gap in held.gaps)
+    assert _inventory(tmp_path, boundary)["held"] == keys  # neither the terminal nor the answer is lost
+    with store.open_store(tmp_path, write=True) as txn:
+        if quarantine:
+            txn.conn.execute("INSERT INTO task_bodies(task_id,body) VALUES ('held', ?)", (body,))
+            txn.set_meta(OCCUPIED, {})
+        txn.conn.execute(f"INSERT INTO tasks({','.join(columns)}) VALUES ({','.join('?' * len(columns))})",
+                         tuple(row))
+    quiet, boundary, _ = accept_wake(2, boundary)
+    assert not quiet.events and not quiet.gaps and _inventory(tmp_path, boundary)["held"] == keys
+    assert task_store.delete_document(tmp_path, "held")  # both halves: the real deletion stays real
+    ds.append(tmp_path, "chat", _summary("held", T0 + 130), emit_live=False)
+    gone, boundary, _ = accept_wake(3, boundary)
+    assert not gone.gaps and "held" not in _inventory(tmp_path, boundary)
+    (kind, offset, line), = gone.events
+    assert kind == "task_terminal" and offset is not None and "held" in line
+
+
+def test_v1_observed_answer_survives_a_gap_upgrading_an_imported_numeric_task(tmp_path, accept_wake):
+    from ouroboros.store_import import ensure_current_store
+    from ouroboros.task_results import task_result_path
+
+    # The file importer preserves the numeric id in the body under the file's string key.
+    row = {"task_id": 12345, "_schema_version": 1, "status": "completed", "updated_at": _iso(T0 - 100),
+           "owner_quiz": {"known": _answer("known")}}
+    task_result_path(tmp_path, "12345").write_text(json.dumps(row), encoding="utf-8")
+    ensure_current_store(tmp_path, with_children=False)
+    with store.open_store(tmp_path, write=True) as txn:
+        body = txn.body_text("12345")
+        assert json.loads(body)["task_id"] == 12345
+        txn.conn.execute("UPDATE task_bodies SET body='{' WHERE task_id='12345'")
+    # V1 held only open tasks in inventory. It saw this late answer, but the older terminal was outside its window.
+    old = {"transitions": {"version": 1, "inventory": {}, "scan_at": _iso(T0),
+                           "observed": ["card:12345:known:answered"]}}
+    seen, boundary, _ = accept_wake(1, old)
+    assert any("12345" in gap for gap in seen.gaps)
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.conn.execute("UPDATE task_bodies SET body=? WHERE task_id='12345'", (body,))
+    recovered, boundary, _ = accept_wake(2, boundary)
+    (kind, _, line), = recovered.events
+    assert not recovered.gaps and kind == "task_terminal" and "12345" in line
+    quiet, _, _ = accept_wake(3, boundary)
+    assert not quiet.events and not quiet.gaps
+
+
+def test_an_older_reader_keeps_the_answer_beside_a_newer_operation(tmp_path, monkeypatch, accept_wake):
+    from ouroboros import swarm_rollup, task_results
+    from ouroboros.tools.control_scheduling import _emit_swarm_fanout
+
+    task_results.write_task_result(tmp_path, "parent", "running")
+    _emit_swarm_fanout(SimpleNamespace(drive_logs=lambda: tmp_path / "logs"), parent_task_id="parent",
+                       root_task_id="parent", depth=1, task_group_id="group", task_ids=["child"],
+                       role="researcher", requested_model_lane="auto", objective="fixture", emitted_live=True)
+    before = swarm_rollup.load_swarm_rollup(tmp_path, "parent")
+    assert before["child_ids"] == ["child"]
+    _, boundary, _ = accept_wake(0)
+    with monkeypatch.context() as older:
+        older.setattr(store, "ROW_BACKED_FIELDS", tuple(field for field in store.ROW_BACKED_FIELDS
+                                                        if field != "swarm_fanouts"))
+        task_results.write_task_result(tmp_path, "parent", "running", owner_quiz={"late": _answer("late")})
+        seen, boundary, _ = accept_wake(1, boundary)
+        assert not seen.gaps
+        (kind, offset, line), = seen.events
+        assert kind == "card_answer" and offset is None and "answer-late" in line
+    quiet, _, _ = accept_wake(2, boundary)
+    assert not quiet.events and not quiet.gaps
+    assert swarm_rollup.load_swarm_rollup(tmp_path, "parent") == before
+
+
+@pytest.mark.parametrize("status", ["completed", "failed"], ids=["null-body", "status-conflict"])
+def test_bootstrap_keeps_chat_and_retries_an_unseen_old_terminal_after_repair(tmp_path, accept_wake, status):
+    _write(tmp_path, "repair", status=status, updated_at=_iso(T0 - 86400))
+    _write(tmp_path, "peer", status="completed", updated_at=_iso(T0 - 5))
+    with store.open_store(tmp_path, write=True) as txn:
+        original = txn.body_text("repair")
+        stamp = txn.row("repair", "write_seq", "updated_at")
+        damaged = "null" if status == "completed" else json.dumps({**json.loads(original), "status": "completed",
+                                                                   "wake_summary": "Unconfirmed completion"})
+        txn.conn.execute("UPDATE task_bodies SET body=? WHERE task_id='repair'", (damaged,))
+        assert txn.row("repair", "status") == status
+    receipt = ds.append(tmp_path, "chat", _summary("repair", T0 - 15, status=status), emit_live=False)
+    first, boundary, view = accept_wake(0)
+    assert len(first.gaps) == 1 and "repair" in first.gaps[0]
+    announced, neighbour = first.events
+    assert announced[1] == receipt.seq and "repair" in announced[2]
+    assert [row[1:3] for row in view["works"]] == [["repair", status], ["peer", "completed"]]
+    assert "Unconfirmed completion" not in first.full_text() + str(view)
+    assert neighbour[1] is None and "peer" in neighbour[2]
+    state = read_chain(tmp_path, boundary["transition_chain"]).state
+    assert "repair" not in state["signatures"] and not state["inventory"].get("repair")
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.conn.execute("UPDATE task_bodies SET body=? WHERE task_id='repair'", (original,))
+        assert txn.row("repair", "write_seq", "updated_at") == stamp
+    # The announcement was observed; the terminal identity itself was not known until now.
+    fixed, boundary, view = accept_wake(1, boundary)
+    (kind, offset, line), = fixed.events
+    assert not fixed.gaps and kind == "task_terminal" and offset is None and "repair" in line
+    assert view["works"][0][1:3] == ["repair", status]
+    if status == "failed":  # a later chat copy cannot re-announce the accepted failure
+        receipt = ds.append(tmp_path, "chat", _summary("repair", T0 + 65, status=status), emit_live=False)
+    quiet, boundary, view = accept_wake(2, boundary)
+    assert boundary["upper"] == receipt.end and not quiet.events and not quiet.gaps and not view["works"]
 
 
 def _source_header(root, task):
@@ -3194,7 +4269,6 @@ def test_the_source_header_stays_small_and_the_next_wake_reads_the_whole_state_f
     boundary naming the chain link. The next wake reads the complete accepted state from that link: a known key is not
     fresh, a new one is, an unchanged task keeps its key without its body being read, and the text is the one the same
     state gives inline."""
-    from ouroboros import task_store
     from ouroboros.consciousness_transitions import read_chain
 
     for index in range(300):
@@ -3210,14 +4284,7 @@ def test_the_source_header_stays_small_and_the_next_wake_reads_the_whole_state_f
     assert read_chain(tmp_path, accepted["transition_chain"]).state == first.boundary["transitions"]
     _write(tmp_path, "kid", status="completed", updated_at=_iso(T0 + 100))  # a known task's new terminal
     _write(tmp_path, "late", status="completed", ts=_iso(T0 - 86400), updated_at=_iso(T0 - 86400))  # new, old stamps
-    decoded, original = [], task_store._decode
-
-    def decode(*args):
-        rows = original(*args)
-        decoded.extend(row["task_id"] for row in rows)
-        return rows
-
-    monkeypatch.setattr(task_store, "_decode", decode)
+    decoded = _record_body_decodes(monkeypatch)
     second = _wake(tmp_path, accepted, T0 + 600)
     assert second.window["transitions_basis"] == "accepted_inventory" and not second.gaps
     assert sorted(decoded) == ["kid", "late"]  # the 300 unchanged tasks keep their keys unread
@@ -3363,17 +4430,59 @@ def test_reading_the_accepted_chain_removes_every_other_file_and_an_unreadable_c
     assert {path.name for path in directory.iterdir()} == {f"{base['link']}.json"}
 
 
-def test_the_export_for_an_older_body_writes_the_previous_form_it_reads_with_the_same_state(tmp_path, monkeypatch):
+@pytest.fixture
+def transition_state(monkeypatch):
+    from supervisor import state as runtime_state
+
+    state = {}
+    monkeypatch.setattr(runtime_state, "load_state", lambda: dict(state))
+    monkeypatch.setattr(runtime_state, "update_state", lambda mutator, **_kw: mutator(state) or dict(state))
+    return state
+
+
+def test_a_lone_surrogate_in_an_answer_key_cannot_block_binding_or_export(tmp_path, accept_wake, transition_state):
+    from ouroboros import consciousness_transitions as ct
+    from ouroboros.consciousness import OBSERVATION_STATE_KEY
+
+    _write(tmp_path, "neighbour", status="completed", updated_at=_iso(T0 - 5), wake_summary="Report ready")
+    document = _write(tmp_path, "asker", status="running", owner_quiz={"letter": _answer("letter")})
+    # Only the id is damaged. A JSON escape can survive in a stored document even when raw UTF-8 cannot carry it.
+    key = "letter\ud800"
+    block = {**document["owner_quiz"]["letter"], "quiz_id": key}
+    with store.open_store(tmp_path, write=True) as txn:
+        original = txn.body_text("asker")
+        txn.conn.execute("UPDATE task_bodies SET body=? WHERE task_id='asker'",
+                         (json.dumps({**document, "owner_quiz": {key: block}}),))
+        assert txn.row("asker", "has_owner_questions") == 0
+    first, accepted, view = accept_wake(0)
+    assert "Report ready" in first.full_text() and view["works"][0][4] == "Report ready"
+    state = ct.read_chain(tmp_path, accepted["transition_chain"]).state
+    transition_state[OBSERVATION_STATE_KEY] = accepted
+    assert ct.export_for_older_body(tmp_path)["status"] == "exported"
+    older = transition_state[OBSERVATION_STATE_KEY]
+    assert ct.read_source_transitions(tmp_path, older) == state
+
+    # A previous v3 writer must still be able to rewrite a base with this inventory.
+    json.dumps(state, ensure_ascii=False).encode("utf-8")
+    assert any("asker" in gap for gap in first.gaps) and "asker" not in state["signatures"]
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.conn.execute("UPDATE task_bodies SET body=? WHERE task_id='asker'", (original,))
+    second, accepted, later = accept_wake(1, older)
+    assert not second.gaps and not later["works"]
+    assert (first.full_text() + second.full_text()).count("answer-letter") == 1
+    [(_, answer, _)] = view["passive_owner"] + later["passive_owner"]
+    assert "answer-letter" in answer
+    quiet, _, _ = accept_wake(2, accepted)
+    assert not quiet.events and not quiet.gaps
+
+
+def test_the_export_for_an_older_body_writes_the_previous_form_it_reads_with_the_same_state(tmp_path, transition_state):
     """Before a switch to a body without the chain reader, the accepted chain is written back as the wake source a
     previous-form boundary names: the reader of that form (the code the older body runs) gets the state the chain
     assembles, and the boundary names no chain. A previous-form boundary, or none, has nothing to export."""
     from ouroboros import consciousness_transitions as ct
     from ouroboros.consciousness import OBSERVATION_STATE_KEY
-    from supervisor import state as runtime_state
 
-    store = {}
-    monkeypatch.setattr(runtime_state, "load_state", lambda: dict(store))
-    monkeypatch.setattr(runtime_state, "update_state", lambda mutator, **_kw: mutator(store) or dict(store))
     assert ct.export_for_older_body(tmp_path) == {"status": "nothing_to_export"}
     for index in range(60):  # a base above one block, so the next window is a change
         _write(tmp_path, f"old{index:02d}", status="completed", ts=_iso(T0 - 86400), updated_at=_iso(T0 - 86400))
@@ -3383,9 +4492,9 @@ def test_the_export_for_an_older_body_writes_the_previous_form_it_reads_with_the
     accepted, _task = _bind(tmp_path, _wake(tmp_path, accepted, T0 + 600), "wake-b")
     chain = ct.read_chain(tmp_path, accepted["transition_chain"])
     assert len(chain.names) == 2  # a base and one change
-    store[OBSERVATION_STATE_KEY] = accepted
+    transition_state[OBSERVATION_STATE_KEY] = accepted
     assert ct.export_for_older_body(tmp_path)["status"] == "exported"
-    older = store[OBSERVATION_STATE_KEY]
+    older = transition_state[OBSERVATION_STATE_KEY]
     assert "transition_chain" not in older and older["transitions"]["version"] == 2
     assert older == {**{key: value for key, value in accepted.items() if key != "transition_chain"},
                      "transitions": {"version": 2, "source_ref": older["transitions"]["source_ref"]}}
@@ -3465,3 +4574,61 @@ def test_wake_observes_standalone_host_notices_coalesces_machine_repeats_and_kee
     assert len(host_source) == 9
     assert all(isinstance(r.get("row"), dict) and isinstance(r.get("chat_offset"), int) for r in host_source)
 
+
+@pytest.mark.parametrize("replacement", [None, {}, {"peer": {**_answer("peer"), "discharged_at": _iso(T0 - 20),
+                                                            "delivery": {"kind": "answer", "state": "delivered"}}}],
+                         ids=["missing", "empty", "discharged-sibling"])
+def test_positive_question_flag_does_not_retire_a_lost_expiry(tmp_path, accept_wake, replacement):
+    expiring = {"quiz_id": "q", "state": "expired_terminal", "question": "Keep the copy?",
+                "asked_at": _iso(T0 - 90), "reconciled_at": _iso(T0 - 30)}
+    _write(tmp_path, "held", status="completed", updated_at=_iso(T0 - 120), owner_quiz={"q": expiring})
+    first, boundary, _ = accept_wake(0)
+    keys = _inventory(tmp_path, boundary)["held"]
+    assert first.outstanding and "card:held:q:expired_terminal" in keys
+    if replacement:
+        _write(tmp_path, "held", owner_quiz={"q": expiring, **replacement})
+        keys = sorted([*keys, "card:held:peer:answered"])
+    with store.open_store(tmp_path, write=True) as txn:
+        assert txn.row("held", "has_owner_questions") == 1
+        original = txn.body_text("held")
+        damaged = json.loads(original)
+        if replacement is None:
+            del damaged["owner_quiz"]
+        else:
+            damaged["owner_quiz"] = replacement
+        txn.conn.execute("UPDATE task_bodies SET body=? WHERE task_id='held'", (json.dumps(damaged),))
+    seen, boundary, view = accept_wake(1, boundary)
+    assert any("held" in gap for gap in seen.gaps) and _inventory(tmp_path, boundary)["held"] == keys
+    if replacement:
+        assert seen.counts() == {"card_answer": 1} and "answer-peer" in view["passive_owner"][0][1]
+    else:
+        assert not seen.events and not view["passive_owner"]
+    assert "held" not in seen.boundary["transitions"]["signatures"]
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.conn.execute("UPDATE task_bodies SET body=? WHERE task_id='held'", (original,))
+    fixed, _, _ = accept_wake(2, boundary)
+    assert not fixed.events and not fixed.gaps and "Keep the copy?" in fixed.outstanding[0]
+
+
+@pytest.mark.parametrize("field, value", [("chat_id", [222]), ("chat_id", 333), ("root_task_id", "other"),
+                                          ("updated_at", None)], ids=["object-room", "wrong-room", "root", "stamp"])
+def test_conflicting_task_projection_retries_without_hiding_the_next_work(tmp_path, accept_wake, field, value):
+    _write(tmp_path, "first", status="completed", updated_at=_iso(T0 - 40), chat_id=222, wake_summary="First report")
+    _write(tmp_path, "other", status="completed", updated_at=_iso(T0 - 20), chat_id=1, wake_summary="Other report")
+    with store.open_store(tmp_path, write=True) as txn:
+        assert tuple(txn.row("first", "chat_id", "root_task_id", "updated_at")) == ("222", "first", _iso(T0 - 40))
+        text = txn.body_text("first")
+        body = json.loads(text)
+        if value is None:
+            del body[field]
+        else:
+            body[field] = value
+        txn.conn.execute("UPDATE task_bodies SET body=? WHERE task_id='first'", (json.dumps(body),))
+    seen, boundary, view = accept_wake(0)
+    assert any("first" in gap for gap in seen.gaps) and "first" not in seen.boundary["transitions"]["signatures"]
+    assert [work[4] for work in view["works"]] == ["Other report"]
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.conn.execute("UPDATE task_bodies SET body=? WHERE task_id='first'", (text,))
+    fixed, boundary, view = accept_wake(1, boundary)
+    assert not fixed.gaps and [work[4] for work in view["works"]] == ["First report"]
+    assert not accept_wake(2, boundary)[0].events

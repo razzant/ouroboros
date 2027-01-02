@@ -36,7 +36,7 @@ from ouroboros.dialogue_retry import append_progress, append_quietly  # noqa: F4
 from ouroboros.host_notice import project_notice_words
 from ouroboros.store import StoreBusy, StoreError, StoreLost, StoreMigrating, TIER_ENFORCED, TIER_NAME
 from ouroboros.store_access import _PUBLISHED_DIALOGUE
-from ouroboros.store_capture import capture, in_halves
+from ouroboros.store_capture import capture, in_clauses, in_halves, value_queries, variable_limit
 from ouroboros.utils import json_dumps_utf8, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -1219,8 +1219,8 @@ def _probed(chosen: List[int], pages: List[bytes]) -> List[Row]:
 def _probe(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str, Any]], *, before: Optional[int],
            lower: int, limit: int, newest_first: bool, max_bytes: int | ReadBudget | None = None,
            seqs: Iterable[int] = (), kind: Optional[str] = None, direction: Optional[str] = None) -> Tuple[List[int], List[bytes]]:
-    """Capture the winners, decoded after release. One indexed statement per column binds its keys as one JSON list.
-    The union's first ``limit`` need only each arm's first ``limit``; adding keys does not enlarge an arm's return."""
+    """Capture the winners, decoded after release. Each index takes one JSON list plus direct binds for NULs.
+    Only each arm's first ``limit`` can win, even when a column needs multiple statements."""
     found = _probe_seqs(conn, stream, keys, before=before, lower=lower, limit=limit, newest_first=newest_first,
                         seqs=seqs, kind=kind, direction=direction)
     chosen = heapq.nlargest(limit, found) if newest_first else heapq.nsmallest(limit, found)
@@ -1228,9 +1228,8 @@ def _probe(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str, Any]
         chosen = max_bytes.take(conn, stream, chosen)
     elif max_bytes is not None:
         chosen = within_bytes(conn, stream, chosen, max_bytes)
-    # 500 coordinates a page at most, as every addressed read (Python 3.10 has no getlimit: 999, our SQLite floor's).
-    variables = conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) if hasattr(conn, "getlimit") else 999
-    return chosen, _pages_at(conn, stream, chosen, min(500, variables - 1))
+    # 500 coordinates a page at most, as every addressed read (999 floor on Python 3.10).
+    return chosen, _pages_at(conn, stream, chosen, min(500, variable_limit(conn) - 1))
 
 
 def _probe_seqs(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str, Any]], *, before: Optional[int],
@@ -1249,36 +1248,37 @@ def _probe_seqs(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str,
     exact = {column: value for column, value in (("kind", kind), ("direction", direction)) if value is not None}
     tail, bounds = tail + "".join(f" AND {column}=?" for column in exact), (*bounds, *exact.values())
     if only is not None:
-        tail += " AND seq IN (SELECT value FROM json_each(?))"
-        bounds += (json.dumps(list(only)),)
+        tail, bounds = tail + " AND seq IN (SELECT value FROM json_each(?))", (*bounds, json.dumps(list(only)))
     if limit is not None:
-        tail += f" ORDER BY seq {'DESC' if newest_first else 'ASC'} LIMIT ?"
-        bounds += (limit,)
         if limit <= 0:
             return found
+        tail, bounds = f"{tail} ORDER BY seq {'DESC' if newest_first else 'ASC'} LIMIT ?", (*bounds, limit)
 
     def take(select, *parameters):
-        found.update(json.loads(conn.execute(f"SELECT json_group_array(seq) FROM ({select}{tail})",
-                                            (stream, *parameters, *bounds)).fetchone()[0]))
+        return json.loads(conn.execute(f"SELECT json_group_array(seq) FROM ({select}{tail})",
+                                       (stream, *parameters, *bounds)).fetchone()[0])
 
     for column, listed in values.items():
-        if column == "appearance":  # one seek per key of the derived index; absent before its first row
-            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='room_appearances'").fetchone():
-                source = "room_appearances" + (" JOIN dialogue USING (stream, seq)" if exact else "")
-                take(f"SELECT DISTINCT seq FROM {source} WHERE stream=? AND key IN (SELECT value FROM json_each(?))",
-                     json.dumps(listed))
-            continue
         index, extra = _PROBE_INDEX[column], ""
-        if column == "telegram_inbound_chat":  # older stores use the ordinary inbound index until maintenance
-            index = "dialogue_telegram_inbound" if has_telegram_inbound_index(conn) else "dialogue_inbound"
-            column, extra = "chat_id", f" AND {_TELEGRAM_INBOUND}"
-        seek = f"SELECT seq FROM dialogue INDEXED BY {index} WHERE stream=? AND {column}"
-        if None in listed:  # the chat-less rows, through the full room index
-            take(seek + " IS NULL")
-        if nonnull := [value for value in listed if value is not None]:
-            take(seek + " IN (SELECT +value FROM json_each(?))" + extra, json.dumps(nonnull))  # column affinity
+        if column == "appearance":  # one seek per key of the derived index; absent before its first row
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='room_appearances'").fetchone():
+                continue
+            source = "room_appearances" + (" JOIN dialogue USING (stream, seq)" if exact else "")
+            seek = f"SELECT DISTINCT seq FROM {source} WHERE stream=? AND key"
+        else:
+            if column == "telegram_inbound_chat":  # ordinary inbound index until maintenance
+                index = "dialogue_telegram_inbound" if has_telegram_inbound_index(conn) else "dialogue_inbound"
+                column, extra = "chat_id", f" AND {_TELEGRAM_INBOUND}"
+            seek = f"SELECT seq FROM dialogue INDEXED BY {index} WHERE stream=? AND {column}"
+        arm = set(take(seek + " IS NULL")) if None in listed else set()
+        for clause, params in in_clauses(listed, conn, reserved=1 + len(bounds), affinity=column != "appearance"):
+            arm.update(take(f"{seek} {clause}{extra}", *params))
+            if limit is not None and len(arm) > limit:
+                arm = set((heapq.nlargest if newest_first else heapq.nsmallest)(limit, arm))
+        found.update(arm)
     if seqs:
-        take("SELECT seq FROM dialogue WHERE stream=? AND seq IN (SELECT value FROM json_each(?))", json.dumps(list(seqs)))
+        found.update(take("SELECT seq FROM dialogue WHERE stream=? AND seq IN (SELECT value FROM json_each(?))",
+                          json.dumps(list(seqs))))
     return found
 
 
@@ -1342,17 +1342,15 @@ def rows_by_client_id(root: Any, client_message_id: str, *, stream: str = "chat"
 
 
 def carried_ids(root: Any, client_message_ids: Iterable[str], *, stream: str = "chat") -> set:
-    """The ids among ``client_message_ids`` some row of ``stream`` carries (``rows_by_client_id`` non-empty), in ONE
-    step: one ``dialogue_named`` seek an id inside one statement, never a transaction an id (each releases the GIL).
-    Ids travel as JSON: SQLite 3.44 and older (not 3.51) ask an id holding U+0000 by its prefix, as _probe_seqs."""
-    wanted = list(dict.fromkeys(str(value) for value in client_message_ids if value))
-    if not wanted:
+    """One dialogue_named seek per id, even for repeated messages. Bind NULs outside older JSON1."""
+    keys = value_queries(dict.fromkeys(str(value) for value in client_message_ids if value))
+    if not keys:
         return set()
+    match = "EXISTS (SELECT 1 FROM dialogue INDEXED BY dialogue_named WHERE stream=? AND client_message_id=+value)"
     with transaction(root, write=False) as conn:
-        found = conn.execute("SELECT json_group_array(key) FROM json_each(?) WHERE EXISTS (SELECT 1 FROM dialogue "
-                             "INDEXED BY dialogue_named WHERE stream=? AND client_message_id=+value)",
-                             (json.dumps(wanted, ensure_ascii=False), stream)).fetchone()[0]
-    return {wanted[index] for index in json.loads(found or "[]")}
+        pages = [capture(conn, f"SELECT value FROM ({sql}) WHERE {match}", (*params, stream), ("value",))
+                 for sql, params in keys]
+    return {value for page in pages for value, in page.tuples()}
 
 
 def annotation_rooms(root: Any, message_ids: Iterable[str]) -> dict:
@@ -1369,19 +1367,20 @@ def annotation_sources(root: Any, message_ids: Iterable[str]) -> dict:
     if not wanted or not range_coverage(root, "chat")["imported"]:
         return {}  # an unread line hides only itself
     sources = {}
+    select = "SELECT json_group_array(seq) FROM dialogue INDEXED BY dialogue_named WHERE stream='chat' AND client_message_id"
     with transaction(root, write=False) as conn:
-        for record in conn.execute(
-            "SELECT body FROM dialogue INDEXED BY dialogue_named WHERE stream='chat' "
-            "AND client_message_id IN (SELECT value FROM json_each(?)) AND (direction='in' OR kind='quiz_answer')",
-            (json.dumps(sorted(wanted)),),
-        ):
-            row = decode(record["body"])
-            address = row_address(row)
-            identity = (address["chat_id"], format_address(address))
-            for room in (None, address["chat_id"]):
-                key = (room, row["client_message_id"])
-                if sources.setdefault(key, identity) != identity:
-                    sources[key] = None
+        pages = []
+        for clause, params in in_clauses(wanted, conn):
+            coords = conn.execute(f"{select} {clause} AND (direction='in' OR kind='quiz_answer')", params).fetchone()[0]
+            pages.extend(_pages_at(conn, "chat", json.loads(coords or "[]")))
+    for record in _records(pages):
+        row = decode(body_text(record))
+        address = row_address(row)
+        identity = (address["chat_id"], format_address(address))
+        for room in (None, address["chat_id"]):
+            key = (room, str(row["client_message_id"]))  # same spelling as the indexed fact, including numeric zero
+            if sources.setdefault(key, identity) != identity:
+                sources[key] = None
     return sources
 
 

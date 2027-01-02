@@ -218,7 +218,7 @@ def _observation(q, task_id, *, late=False, nested=False, owned=None, memo=None,
         return {}, {}, {}
     view = _queue_view(q, memo)
     fences, rows = view.fences, view.by_id.get(task_id, [])
-    if len(rows) > 1 or any(running for _r, running in rows):
+    if len(rows) > 1 or any(running or row.get("_prior_terminal_unchecked") for row, running in rows):
         return {}, {}, {}
     row = dict(rows[0][0]) if rows else {}
     stored = load_task_result(q.DRIVE_ROOT, task_id, strict=True) or {}

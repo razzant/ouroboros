@@ -10,7 +10,7 @@ import time
 import uuid
 import pathlib
 import threading
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import contextmanager
 from typing import AbstractSet, Any, Dict, Iterator, List, Literal, Optional
 
 from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID, project_chat_id
@@ -64,10 +64,10 @@ def _file_write_lock(target_path: pathlib.Path, *, timeout_sec: float = _REGISTR
 
 # Keep the registry facade stable; execution reads have their own strict contract.
 from ouroboros.project_admission import (  # noqa: E402, F401
-    InvalidRoomRoute, ProjectAdmissionError, _strict_admission_snapshot, by_chats, by_ids, display_registry_snapshot,
-    project_admission_basis, project_admission_guard, project_admission_view, require_project_name,
-    project_scope_admission, read_mark_rooms, reserved_rooms, routed_reservation, task_project_membership,
-    validate_project_admission,
+    InvalidRoomRoute, ProjectAdmissionError, _strict_admission_snapshot, _writer_document, by_chats, by_ids,
+    display_registry_snapshot, project_admission_basis, project_admission_guard, project_admission_view,
+    project_scope_admission, read_mark_rooms, require_project_name, reserved_rooms, routed_reservation,
+    task_project_membership, validate_project_admission,
 )
 
 
@@ -82,12 +82,15 @@ def _presentation_row(row: dict) -> dict:
 
 
 def _load(drive_root: Any, *, strict: bool = False, project_id: Optional[str] = None, require_readable: bool = False,
-          sidebar: bool = False, prove_absence: bool = False) -> Dict[str, Any]:
+          sidebar: bool = False, prove_absence: bool = False, admission_basis: Optional[dict] = None) -> Dict[str, Any]:
     targeted = strict and project_id is not None  # Writers keep raw neighbours. "" selects no row.
-    data = (_strict_admission_snapshot(drive_root, allow_missing=True, identity_only=targeted,
-                                       preserve_raw=targeted)[0] if strict
-            else display_registry_snapshot(drive_root, require_readable=require_readable, sidebar=sidebar,
-                                           prove_absence=prove_absence))
+    if targeted:
+        data = _writer_document(drive_root, admission_basis)
+    elif strict:
+        data = _strict_admission_snapshot(drive_root, allow_missing=True)[0]
+    else:
+        data = display_registry_snapshot(drive_root, require_readable=require_readable, sidebar=sidebar,
+                                         prove_absence=prove_absence)
     for index, row in enumerate(data["projects"]):
         if not targeted or row["id"] == project_id:
             data["projects"][index] = _presentation_row(_routing_row(row) if targeted else row)
@@ -228,9 +231,8 @@ def bind_task_to_project(
     media = _origin_media(drive_root, origin)  # a chat read: never under the registry's cross-process lock
     requested = time.monotonic()
     # Registry lock linearizes binding with destination deletion.
-    with _file_write_lock(_registry_path(drive_root)), \
-            project_admission_guard(drive_root, admission_basis) if admission_basis is not None else nullcontext():
-        registry_data = _load(drive_root, strict=True, project_id=pid)
+    with _file_write_lock(_registry_path(drive_root)):
+        registry_data = _load(drive_root, strict=True, project_id=pid, admission_basis=admission_basis)
         project = next((row for row in registry_data["projects"] if row.get("id") == pid), None)
         if not isinstance(project, dict) or project.get("lifecycle") != PROJECT_ACTIVE:
             lifecycle = project.get("lifecycle") if isinstance(project, dict) else "missing"
@@ -270,7 +272,7 @@ def bind_task_to_project(
     if outcome != "unchanged":
         from ouroboros.room_messages import bound
 
-        bound(drive_root, row, start, end)  # its task's rows and origin now show there (never raises)
+        bound(drive_root, {**row, "task_id": tid}, start, end)  # indexed history uses the table key
     return dict(row)
 
 
@@ -1057,7 +1059,7 @@ def create_project(
         cognition, choice = main_cognition(settings), new_room_choice(settings, initial_choice)
         ensure_project_cognition(drive_root, baseline=cognition)
     path = _registry_path(drive_root)
-    with _file_write_lock(path), ExitStack() as admission:
+    with _file_write_lock(path):
         if not path.exists():
             if admission_basis is not None:
                 basis = validate_project_admission(admission_basis)
@@ -1067,9 +1069,7 @@ def create_project(
             require_durable_folder(working_dir, drive_root=drive_root)
             _validated_name(name, pid)
             recovery.require_primary(drive_root, path)
-        if admission_basis is not None:
-            admission.enter_context(project_admission_guard(drive_root, admission_basis))
-        data = _load(drive_root, strict=True, project_id=pid)
+        data = _load(drive_root, strict=True, project_id=pid, admission_basis=admission_basis)
         for existing in data["projects"]:
             if existing.get("id") == pid:
                 if (lifecycle := existing.get("lifecycle")) != PROJECT_ACTIVE:
@@ -1125,10 +1125,7 @@ def update_project(
     allowed = {"name", "pinned", "closed", "working_dir", "no_folder", "last_active_at", "provenance",
                "clone_url", "trusted_at", "thread_activity_seen", "last_task_result_id"}
     with _file_write_lock(_registry_path(drive_root), timeout_sec=lock_wait_sec):
-        if admission_basis is not None:
-            with project_admission_guard(drive_root, admission_basis):
-                pass  # the writer lock keeps this comparison valid through _save
-        data = _load(drive_root, strict=True, project_id=pid)
+        data = _load(drive_root, strict=True, project_id=pid, admission_basis=admission_basis)
         for index, entry in enumerate(data["projects"]):
             if entry.get("id") != pid or entry.get("lifecycle") != PROJECT_ACTIVE:
                 continue

@@ -401,6 +401,78 @@ if __name__ == "__main__":  # regenerate the browser's cases after an intended c
         "cases": parity_cases()}, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
 
 
+def _repark(root, pause, **grant):
+    grant = {"grant_id": "first", **grant}
+    set_budget_pause(root, "task", {**pause, "state": "resume_granted", "grant": grant})
+    set_budget_pause(root, "task", {**pause, "grant": {**grant, "revoked_at": "now"}})
+
+
+@pytest.mark.parametrize("second_cause", [None, "owner_pause_authority_unreadable"])
+@pytest.mark.parametrize("first_row", ["pending", "recorded", "acknowledged"])
+def test_failed_wake_return_corrects_the_technical_notice_once(notices, second_cause, first_row):
+    root, sent = notices
+    pause = _pause(root, reason="authority", state="pausing")
+    pause.update(state="paused", task_attempt=1, cause="dispatch_fence_unreadable", auto_resume=True)
+    set_budget_pause(root, "task", pause)
+    expected = []
+    if first_row != "pending":
+        pause_notices.reconcile_pause_notices(root, stop_requested=lambda: first_row == "recorded" and bool(sent))
+        expected.append(pause_notices.notice_text(pause))
+        assert "continue automatically" in expected[0] and [r["text"] for r in _rows(root)] == expected
+        assert bool(obligations.members(root, "pause_notice_receipts")) == (first_row == "recorded")
+    if second_cause:
+        set_budget_pause(root, "task", {**pause, "state": "resumed"})
+        pause.update(pause_id="two", cause=second_cause)
+        set_budget_pause(root, "task", pause)
+    _repark(root, pause, return_refusal="saved_work_unverified")
+    [owed] = load_task_result(root, "task")["pause_notices"].values()
+    if first_row != "acknowledged":
+        assert owed["cause"] == "dispatch_fence_unreadable"
+    if second_cause:
+        # The next park cannot change the correction, even before it lands.
+        _repark(root, pause, grant_id="retry", revoke_reason="restart_before_dispatch")
+    expected.append(pause_notices.WAKE_RETURN_REFUSED)
+    pause_notices.reconcile_pause_notices(root, stop_requested=lambda: len(sent) == len(expected))
+    assert _owing(root) and obligations.members(root, "pause_notice_receipts")
+    pause_notices.reconcile_pause_notices(root)
+    _repark(root, pause, grant_id="again", return_refusal="saved_work_unverified")
+    pause_notices.reconcile_pause_notices(root)
+    rows = _rows(root)
+    assert [text for _, text, _ in sent] == [r["text"] for r in rows] == expected
+    assert len({r["card_row_id"] for r in rows}) == len(expected)
+    assert not _owing(root) and not obligations.members(root, "pause_notice_receipts")
+
+
+@pytest.mark.parametrize("grant", [
+    {"revoke_reason": "saved_work_unverified"}, {"return_refusal": "another_reason"},
+    {"return_refusal": "saved_work_unverified", "consumed_at": "earlier"},
+])
+def test_other_revocations_leave_the_automatic_notice_alone(notices, grant):
+    root, sent = notices
+    pause = {"pause_id": "read", "state": "paused", "reason": "authority", "task_attempt": 1,
+             **pause_notices.authority_envelope("dispatch_fence_invalid")}
+    set_budget_pause(root, "task", pause)
+    _repark(root, pause, **grant)
+    pause_notices.reconcile_pause_notices(root)
+    _repark(root, pause, **grant)
+    pause_notices.reconcile_pause_notices(root)
+    assert [text for _, text, _ in sent] == [pause_notices.notice_text(pause)]
+
+
+def test_manual_safety_repark_does_not_reword_an_earlier_read(notices):
+    root, sent = notices
+    pause = {"state": "paused", "reason": "authority", "task_attempt": 1}
+    read = {**pause, "pause_id": "read", **pause_notices.authority_envelope("dispatch_fence_invalid")}
+    manual = {**pause, "pause_id": "write", **pause_notices.authority_envelope(pause_notices.SAFETY_RECORD_UNWRITABLE)}
+    set_budget_pause(root, "task", read)
+    set_budget_pause(root, "task", manual)
+    _repark(root, manual, return_refusal="saved_work_unverified")
+    pause_notices.reconcile_pause_notices(root)
+    assert {r["card_row_id"]: r["text"] for r in _rows(root)} == {
+        "pause:task:authority": pause_notices.notice_text(read), "pause:task:write": pause_notices.notice_text(manual)}
+    assert len(sent) == 2 and not _owing(root)
+
+
 def test_technical_repark_names_the_read_and_owes_one_notice_per_work(notices):
     from ouroboros.gateway.main_decisions import owner_actions
     from ouroboros.peer_roster import _pause_fact, _queue_hold_facts

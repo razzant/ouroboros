@@ -249,6 +249,10 @@ RELEASE_INVARIANT_PATHS = frozenset({
     # The owner Restore body and the official update-source selection left the
     # protected git_ops facade for these leaves (label parity, as above).
     "supervisor/update_recovery.py",
+    # The external recovery command can retire an Update transaction without the running server.
+    "supervisor/update_handoff.py",
+    "supervisor/offline_installation.py",
+    "scripts/finish_rollback.py",
     "supervisor/update_source.py",
     # This reader determines whether Update can hand an answered task to the next body automatically.
     "supervisor/update_quiz_turn.py",

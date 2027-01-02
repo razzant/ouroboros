@@ -113,7 +113,7 @@ def test_a_write_then_error_is_not_mislabelled_a_pre_effect_refusal(tmp_path, mo
     from ouroboros.tools import git_repo_edit
 
     registry, _queue, _workers, repo = _world(tmp_path, monkeypatch)
-    def write_then_error(path, text):
+    def write_then_error(path, text, *, fsync):
         path.write_text(text, encoding="utf-8")
         raise OSError("injected failure after writing")
     monkeypatch.setattr(git_repo_edit, "write_text_atomic", write_then_error)

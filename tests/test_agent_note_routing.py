@@ -1220,21 +1220,19 @@ def test_a_review_without_a_mail_loop_is_no_reader_of_a_note_or_my_humans_words(
 
 
 @pytest.mark.parametrize("from_connector", [False, True], ids=["app", "connector"])
-def test_in_main_a_connectors_words_pass_by_a_turn_a_note_opened_too(monkeypatch, from_connector):
-    """Main's sibling of the Project rule above: the candidate filter with the real ``_opened_by_note``."""
+def test_in_main_a_connectors_words_pass_by_a_turn_a_note_opened_too(tmp_path, monkeypatch, from_connector):
+    """Main uses the same reader filter as a Project."""
     from ouroboros import server_owner_routing as routing
 
     delivered = []
-    monkeypatch.setattr(routing, "_owner_turn_key", lambda *_a: "owner:1")
-    monkeypatch.setattr(routing, "_owner_turn_closed", lambda *_a: False)
     monkeypatch.setattr(routing, "_deliver_to_reader",
                         lambda _ctx, row, *_a, **_kw: delivered.append(row["task_id"]) or row["task_id"])
-    for tid, facts in (("note-turn", {"admission_author": AUTHOR}), ("owner-turn", {})):
-        ctx = SimpleNamespace(RUNNING={tid: {"task": {"id": tid, "chat_id": 1, **facts}, "attempt": 1}})
-        roots = SimpleNamespace(gap="", rows=lambda chat_id=None, tid=tid: [{"task_id": tid, "room_reader": True}])
-        reached = routing._route_main_followup(ctx, 1, "Is it done?", "m-" + tid, task_metadata={}, roots=roots,
-                                               from_connector=from_connector)
-        assert reached == ("" if from_connector and facts else tid)  # its own turn answers where it was asked
+    for tid, facts in (("note-turn", {"admission_author": AUTHOR}),
+                       ("owner-turn", {"metadata": {"origin_suppressed": True}})):
+        task = {"id": tid, "chat_id": 1, "_is_direct_chat": True, **facts}
+        ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING={tid: {"task": task, "lane": "conversation", "attempt": 1}})
+        reached = routing._route_main_followup(ctx, 1, "Is it done?", "m-" + tid, from_connector=from_connector)
+        assert reached == ("" if from_connector and "admission_author" in facts else tid)
     assert delivered == (["owner-turn"] if from_connector else ["note-turn", "owner-turn"])
 
 

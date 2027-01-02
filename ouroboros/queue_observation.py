@@ -428,6 +428,35 @@ def valid_dispatch_facts(document):
             and isinstance(members, dict) and all(isinstance(member, dict) for member in members.values()))
 
 
+def dispatch_projection(snapshot: dict) -> dict:
+    """The writer's exact dispatch facts, also for comparison with a saved, expanded snapshot.
+
+    Dispatch has its own generation. Only the fence and member content ties it to a snapshot.
+    The writer publishes nulls in task envelopes, but a reader of a member tests key presence.
+    """
+    fences = snapshot["budget_root_fences"]
+    fenced = {str(row.get("root_task_id") or "") for row in fences}
+    members = {}
+    for lane in ("pending", "running"):
+        for row in snapshot[lane]:
+            task = row["task"]
+            if str(task.get("root_task_id") or task.get("id") or "") not in fenced:
+                continue
+            member = {key: task[key] for key in ("id", "_budget_pause", "_continuation_prepared")
+                      if task.get(key) is not None}
+            for key, fields in (("_budget_pause_hold", ("reason", "release")),
+                                ("_owner_wait_resume", ("refusal",)), ("_working_recovery", ("refusal",)),
+                                ("_resume_selection", ("fence_id", "refusal")),
+                                ("_budget_pause_resume", ("pause_id", "grant_id", "authority", "root_fence_id",
+                                                         "selected_by", "selection_door", "root_grant_id",
+                                                         "root_resume_generation"))):
+                if task.get(key) is not None:
+                    value = task[key]
+                    member[key] = {k: value[k] for k in fields if k in value} if isinstance(value, dict) else value
+            members[str(task.get("id") or "")] = member
+    return {"budget_root_fences": fences, "members": members}
+
+
 def dispatch_probe(drive_root):
     """A generated dispatch document stands from its atomic replacement."""
     document = load_queue_document(drive_root, "queue_dispatch.json")

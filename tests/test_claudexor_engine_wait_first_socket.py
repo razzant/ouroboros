@@ -7,8 +7,8 @@ a bound port that no longer listens (macOS drops the SYN: a real connect timeout
 an accepted upload connection closed without a reply, or an accepted upload left unanswered. The real
 ``LLMClient`` → ``chat_claudexor`` → ``_ModelInvocation.prepare`` → ``ClaudexorGateway`` path then meets that socket,
 ``call_llm_with_retry`` spends its same-route burst and records the failure row, and that recorded row alone must
-close the configured-route walk and open the engine wait. A live daemon's received refusal on the same socket stays a
-refusal the walk may follow. No daemon is started or dialed: the descriptor names only this test's port, and
+close the configured-route walk and open the engine wait, including a busy reply to an upload.
+No daemon is started or dialed: the descriptor names only this test's port, and
 ``ensure_owned_gateway`` (start/probe) refuses if reached. Connect and read bounds are scaled to a fraction of a
 second; the production bounds (5 s connect, 60 s read) and the stalls they meet are not reproduced here.
 
@@ -338,19 +338,14 @@ def test_a_window_spent_rebuilding_the_client_records_the_same_unanswered_daemon
     assert not any(cause in failure["error"] for cause in CONNECT_FAILED), failure["error"]
 
 
-def test_a_live_daemons_received_refusal_on_the_same_socket_keeps_the_walk(stand):
-    """The engine answered (status 503, its own code): it is alive, so the configured routes stay open."""
+def test_busy_upload_keeps_the_local_engine_and_closes_the_walk(stand, tmp_path):
+    """A 503 at upload cannot have created a generation. The next attempt waits on the same route."""
     _warm_generation(stand, catalog=True)
     stand.daemon.mode = "busy"
     usage = _send(stand)
-
-    failure = usage["_last_llm_failure"]
-    assert stand.daemon.seen and ("POST", "/v2/model-operations") not in stand.daemon.seen
-    # The not-dispatched receipt carries the engine's own code (its HTTP status stays on the gateway error).
-    assert failure["operation_id"] == "" and failure["provider_code"] == "daemon_busy"
-    assert not daemon_not_delivered(failure) and not engine_unanswered(usage)
-    kind = usage["_last_llm_error_kind"]
-    assert fallback_chain_allowed(_ctx(usage), kind, None, usage) is True
+    failure = _opens_the_engine_wait(stand, usage, tmp_path, "daemon_not_answering")
+    assert stand.daemon.seen == [("POST", "/v2/uploads")] * 3
+    assert "daemon_busy" in failure["error"]
 
 
 @pytest.mark.parametrize("carries_file", [False, True], ids=["text", "file"])
@@ -378,9 +373,8 @@ def test_an_engine_not_ready_for_the_whole_call_is_waited_for_on_its_own_model(s
 
 @pytest.mark.parametrize("code", ["daemon_busy", "daemon_recovery_only", "poll_wall_timeout"])
 @pytest.mark.parametrize("step", ["upload", "create"])
-def test_the_same_code_from_a_later_step_is_no_unanswered_engine(stand, monkeypatch, step, code):
-    """An engine that was reached and then gives one of these codes at the upload refused it (the walk stays open); at
-    the create the request may already be running, so its outcome stays unknown and nothing calls it undelivered."""
+def test_only_busy_upload_joins_the_local_engine_wait(stand, tmp_path, monkeypatch, step, code):
+    """At create the request may already be running, even on a busy reply."""
     asked = []
 
     def refuse(at):
@@ -397,6 +391,10 @@ def test_the_same_code_from_a_later_step_is_no_unanswered_engine(stand, monkeypa
     usage = _send(stand)
 
     failure, kind = usage["_last_llm_failure"], usage["_last_llm_error_kind"]
+    if step == "upload" and code == "daemon_busy":
+        assert asked == ["upload"] * 3
+        _opens_the_engine_wait(stand, usage, tmp_path, "daemon_not_answering")
+        return
     assert not daemon_not_delivered(failure) and not engine_unanswered(usage)
     if step == "upload":
         assert "create" not in asked and failure["provider_code"] == code
@@ -406,8 +404,8 @@ def test_the_same_code_from_a_later_step_is_no_unanswered_engine(stand, monkeypa
         assert fallback_chain_allowed(_ctx(usage), kind, None, usage) is False
 
 
-@pytest.mark.parametrize("answer", ["daemon_busy", "poll_wall_timeout"])
-def test_a_server_engine_s_busy_answer_stays_a_refusal_and_keeps_the_walk(stand, monkeypatch, answer):
+@pytest.mark.parametrize("answer,held", [("daemon_busy", False), ("poll_wall_timeout", False), ("daemon_busy", True)])
+def test_a_server_engine_s_busy_answer_stays_a_refusal_and_keeps_the_walk(stand, monkeypatch, answer, held):
     """The same 503 from a server engine is its answer, asked once a send, and a connection to the server that spends
     the call's whole time says so under its own code: neither is this computer's unanswered engine, and the configured
     routes stay open."""
@@ -425,6 +423,11 @@ def test_a_server_engine_s_busy_answer_stays_a_refusal_and_keeps_the_walk(stand,
         gateway.engine_ref = {"kind": "remote", "connection": "vps", **place, **trust}
         return gateway
 
+    if held:
+        def cannot_release(*args, **kwargs):
+            raise OSError("release write failed")
+
+        monkeypatch.setattr(ua, "release_attempt", cannot_release)
     stand.daemon.mode = "busy"
     target = resolve_target(model, {ENGINE_CONNECTIONS_KEY: [{"name": "vps", **place, "trusted": True}],
                                     TRUST_KEY: {"vps": trust}})
@@ -437,7 +440,9 @@ def test_a_server_engine_s_busy_answer_stays_a_refusal_and_keeps_the_walk(stand,
     assert set(stand.daemon.seen) == ({("GET", "/v2/operations")} if answer == "daemon_busy" else set())
     assert failure["operation_id"] == "" and failure["provider_code"] == answer
     assert not daemon_not_delivered(failure) and not engine_unanswered(usage)
-    assert fallback_chain_allowed(_ctx(usage), kind, None, usage) is True
+    assert fallback_chain_allowed(_ctx(usage), kind, None, usage) is not held
+    if held:
+        assert [row["state"] for row in ledger_rows(stand.root)] == ["reserved"] and not stand.pauses
 
 
 @pytest.mark.parametrize("carries_file", [False, True], ids=["text", "file"])

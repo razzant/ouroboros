@@ -25,11 +25,12 @@ from ouroboros.delegate_custody_usage import disclosed_input_split
 # Re-export the shared queue/money predicate and the historical hold key.
 from ouroboros.budget_pause import BUDGET_HOLD_KEY, budget_fence_selected  # noqa: F401
 from ouroboros.delegate_recovery import owner_restart_in_progress
+from ouroboros.owner_quiz import project_wait_end
 from ouroboros.utils import append_jsonl, utc_now_iso
 from ouroboros.task_results import STATUS_SCHEDULED, write_task_result
 from ouroboros.work_stop import (
     SELECTION_KEY, app_stop_child_hold, clear_refusal, continuation_refusal, declare_stop, direct_selection,
-    hold_fact as budget_hold_fact, pause_marker, record_policy, release_refusal, resume_selection,
+    hold_fact as budget_hold_fact, is_saved_work_hold, pause_marker, record_policy, release_refusal, resume_selection,
     same_selection, saved_warm_sleep, selection_record, stop_record, writer_wait,
 )
 
@@ -221,6 +222,20 @@ def _parking_lock():
                             member.pop(key, None)
 
 
+def root_budget_latch(root_task_id, pause, existing, *, resumed):
+    """Only a selection of the standing latch starts a new generation on another park."""
+    previous_id = existing.get("fence_id")
+    standing_id = None if resumed else previous_id
+    fence_id = str(pause.get("fence_id") or standing_id or uuid.uuid4().hex)
+    row = {"status": "paused", "scope": "root", "root_task_id": root_task_id,
+           "fence_id": fence_id, "auto_resume": False,
+           "paused_at": str(pause.get("paused_at") or existing.get("paused_at") or utc_now_iso())}
+    inherits_owner = existing.get("cause") == "owner_pause" and (not resumed or fence_id == previous_id)
+    if pause.get("reason") == "owner" or pause.get("cause") == "owner_pause" or inherits_owner:
+        row["cause"] = "owner_pause"
+    return row
+
+
 def _set_root_budget_pause_locked(root_task_id: str, pause: Dict[str, Any], *,
                                   prior_root: Optional[Dict[str, Any]] = None, revoked=None) -> Dict[str, Any]:
     """Install the sole root-budget latch under Q. Restore supplies the root before parking
@@ -235,23 +250,9 @@ def _set_root_budget_pause_locked(root_task_id: str, pause: Dict[str, Any], *,
                  list(queue_mod.PENDING) + [m.get("task", {}) for m in queue_mod.RUNNING.values()])
     resumed = any(str(t.get("id") or "") == root_task_id and budget_fence_selected(t, existing)
                   for t in root_rows)
-    previous_id = existing.get("fence_id")
-    standing_id = None if resumed else previous_id
-    fence_id = str(pause.get("fence_id") or standing_id or uuid.uuid4().hex)
-    row = {
-        "status": "paused",
-        "scope": "root",
-        "root_task_id": root_task_id,
-        "fence_id": fence_id,
-        "auto_resume": False,
-        "paused_at": str(pause.get("paused_at") or existing.get("paused_at") or utc_now_iso()),
-    }
-    # A member parking under the owner's latch keeps the cause the owner selected.
-    inherits_owner = existing.get("cause") == "owner_pause" and (not resumed or fence_id == previous_id)
-    if pause.get("reason") == "owner" or pause.get("cause") == "owner_pause" or inherits_owner:
-        row["cause"] = "owner_pause"
+    row = root_budget_latch(root_task_id, pause, existing, resumed=resumed)
     queue_mod.BUDGET_ROOT_FENCES[root_task_id] = row
-    if previous_id != fence_id:
+    if existing.get("fence_id") != row["fence_id"]:
         from supervisor.budget_resume import revoke_exact_budget_resume
 
         for member in queue_mod.PENDING:
@@ -589,10 +590,9 @@ def install_exact_budget_pause(ctx: Any, task_id: str, checkpoint: Dict[str, Any
                 paused_task.update(preserve_carrier(meta["task"], paused_task))
                 carry_note_binding(meta, attempt, paused_task, meta["task"], evt.get("task"))
             ctx.RUNNING.pop(task_id, None)
-            paused_task["_budget_pause"] = marker
-            paused_task["_park_confirmation"] = ticket
+            paused_task.pop("_wake_prepare", None)
             # The worker recorded detachment on the durable pause, after it received its task.
-            paused_task.update(detached_fields(paused_task, row))
+            paused_task.update(detached_fields(paused_task, row), _budget_pause=marker, _park_confirmation=ticket)
             if task.get("_is_direct_chat") or evt.get("_is_direct_chat"):
                 counter = getattr(queue_mod, "QUEUE_SEQ_COUNTER_REF", None)
                 if isinstance(counter, dict) and "_queue_seq" not in paused_task:
@@ -875,13 +875,10 @@ def hold_budget_row(task: Dict[str, Any], *, reason: str, detail: str = "",
     hold = stop_record(str(reason), held_at=utc_now_iso(), detail=detail, by=control_actor(), binding=extra)
     # declare_stop removes a grant handoff. Its removal cannot prove a first attempt.
     prepared = task if task.get("_continuation_prepared") and not task.get("_budget_pause_resume") else None
-    declared = declare_stop(task, hold)
-    if declared is not hold:
-        return declared
-    if result_root is not None:
+    if (declared := declare_stop(task, hold)) is hold and result_root is not None:
         project_hold_result(result_root, str(task.get("id") or ""), hold, existing_result_only=existing_result_only,
                             prepared=prepared)
-    return hold
+    return declared
 
 
 def hold_result_fields(record: dict, code: str) -> dict:
@@ -896,9 +893,8 @@ def project_hold_result(result_root: Any, task_id: str, record: Dict[str, Any], 
                         prepared: Optional[dict] = None,
                         still: Optional[Callable[[Dict[str, Any]], bool]] = None,
                         publication: Optional[Callable[..., Any]] = None) -> Optional[BaseException]:
-    """Project a hold and its proof in one scheduled write. Only new cards take queue fields.
-    existing_result_only keeps a missing card absent. Check still without taking Q.
-    Stop and terminal results win in the reducer. Return the failure for retry or None once answered."""
+    """Write hold and proof together. Check still off Q. Only new cards take queue fields.
+    existing_result_only skips absent cards. Stop and terminal results win. Return the failure for retry, else None."""
     def project(current: Dict[str, Any], incoming: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if (existing_result_only and not current) or (still is not None and not still(current)):
             return None
@@ -919,11 +915,16 @@ def project_hold_result(result_root: Any, task_id: str, record: Dict[str, Any], 
                 if "prepared_stop" in link:
                     proof = {**link["prepared_stop"], **{k: record[k] for k in PREPARED_STOP_FIELDS}}
                     incoming["metadata"] = {**metadata, "continuation": {**link, "prepared_stop": proof}}
+        # A second boot can keep this hold without reopening the verified source that supplied the receipt.
+        if (saved_work and isinstance(wait := current.get("owner_wait"), dict) and wait.get("resume_grant_id")
+                and isinstance(quizzes := current.get("owner_quiz"), dict)):
+            project_wait_end(quizzes, wait)
         return incoming
 
     try:
         policy = record_policy(record)
-        projector = project if existing_result_only or still is not None or prepared else None
+        saved_work = is_saved_work_hold(record)
+        projector = project if existing_result_only or still is not None or prepared or saved_work else None
         write_task_result(result_root, task_id, STATUS_SCHEDULED, **hold_result_fields(record, policy["ui_code"]),
                           _field_projector=projector, strict_existing_dict=existing_result_only, _publication=publication)
     except Exception as exc:
@@ -1137,15 +1138,15 @@ def observe_held_budget_selection(q: Any, task_id: str, picked: Optional[tuple] 
         if native_continuation_repair(candidate):
             from ouroboros.owner_wait import restore_owner_wait_allowed
 
+            safe, error, basis = False, "dispatch_outcome_unknown", "saved_work_unverified"
             if candidate.get("_owner_hold"):
-                safe, error, basis = False, "owner_held", ""
-            else:
+                error, basis = "owner_held", ""
+            elif not candidate.get("_prior_terminal_unchecked"):  # else a start would replace what its last worker ended with
                 root = pathlib.Path(candidate.get("budget_drive_root") or q.DRIVE_ROOT)
                 safe = restore_owner_wait_allowed(root, candidate, strict=True)
                 if not safe and (basis := continuation_refusal(candidate).get("restart_choice")):
                     safe = restore_owner_wait_allowed(root, candidate, strict=True, reselect=True)
-                    if safe:
-                        native_choice = basis
+                    native_choice = basis if safe else None
                 error, basis = ("", "") if safe else ("dispatch_outcome_unknown", "saved_wait_unverified")
         else:
             safe, error, basis = pending_member_replay_safe(q, candidate)

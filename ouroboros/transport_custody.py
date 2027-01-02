@@ -17,6 +17,8 @@ from ouroboros.openrouter_attribution import CONTEXT_COMPRESSION_OFF, is_public_
 from ouroboros.zai_chat import captured_interrupted_batch_end, private_batch_diagnostic
 
 log = logging.getLogger(__name__)
+OPEN_ATTEMPT_STATES = frozenset({"reserved", "dispatched", "unresolved"})
+_RELEASE_FIRST = {"route_moved", "owner_launch_authority_unavailable"}
 
 # Two separate scopes carry a Main send's physical attempts. ``single_physical_send`` is the caller's strict one-send
 # claim: ``claim(reservation)`` runs before dispatch; only an exact legacy auth no-start can re-enter its repair.
@@ -196,6 +198,59 @@ class ProviderNotDispatched(RuntimeError):
     A local control-plane HTTP failure cannot mint this fact: an accepted
     remote operation may already have sent its provider request.
     """
+
+
+def provider_unsent(error):
+    """The engine may have accepted the request and confirmed that the provider never started."""
+    return (isinstance(error, ProviderNotDispatched) and not getattr(error, "provider_response_received", False)
+            and getattr(error, "code", "") != "model_outcome_unknown")
+
+
+def _no_create(error):
+    """Only a refusal before engine acceptance leaves the original admission unused."""
+    return provider_unsent(error) and not (getattr(error, "operation_id", "") or getattr(error, "engine_accepted", False))
+
+
+def _blocks_walk(provider, attempt_id, state):
+    return provider == "claudexor" and bool(attempt_id) and (state in OPEN_ATTEMPT_STATES or state == "settled")
+
+
+def engine_hold(usage: Mapping[str, Any], round_idx: int | None) -> dict:
+    """The round's latest unsent Claudexor attempt whose release was not confirmed."""
+    for row in round_call_tail(usage, round_idx):
+        if (row.get("failure_code") != "provider_outcome_unknown"
+                and (row.get("provider_not_dispatched") or row.get("operation_id") == "")
+                and _blocks_walk(row.get("not_dispatched_provider"), row.get("physical_attempt_id"), row.get("attempt_custody_state"))):
+            return row
+    return {}
+
+
+def remember_control_hold(error, usage, call_ids, model, use_local):
+    """A task control bypasses provider error handling. Keep its unsent attempt in the same call history."""
+    reason = getattr(error, "control_reason", "")
+    if reason and reason not in _RELEASE_FIRST and unreleased_engine_attempt(error, controls=True):
+        capture = error.physical_attempt_capture
+        usage.setdefault("llm_call_refs", []).append({
+            **call_ids, "model": model, "use_local": bool(use_local), "failure_code": "model_operation_interrupted",
+            "provider_not_dispatched": True, "not_dispatched_provider": "claudexor",
+            "operation_id": getattr(error, "operation_id", ""), "engine_accepted": bool(getattr(error, "operation_id", "")),
+            "physical_attempt_id": capture.attempt_id, "attempt_custody_state": capture.state,
+        })
+
+
+def unreleased_engine_attempt(error, *, controls=False) -> bool:
+    """Normally propagate task controls immediately, even with a hold."""
+    from ouroboros.model_wait import ModelWaitInterrupted
+
+    capture = getattr(error, "physical_attempt_capture", None)
+    if not _blocks_walk(getattr(capture, "provider", ""), getattr(capture, "attempt_id", ""), getattr(capture, "state", "")):
+        return False
+    if not controls and (reason := getattr(error, "control_reason", "")) and reason not in _RELEASE_FIRST:
+        return False
+    if isinstance(error, ModelWaitInterrupted):
+        previous = error.previous_error
+        return capture.state == "reserved" or (provider_unsent(previous) and getattr(previous, "physical_attempt_capture", None) is capture)
+    return provider_unsent(error)
 
 
 class ProcessingNotStarted(RuntimeError):
@@ -597,7 +652,7 @@ def mixed_call(row) -> bool:
 def sent_in_round(usage: Mapping[str, Any], round_idx: int | None) -> bool:
     """Whether some request of this round provably left, on any route; a row without custody proves nothing."""
     return any(row.get("recovery_call_has_unreleased_attempt")
-               or row.get("attempt_custody_state") in {"dispatched", "settled", "unresolved"}
+               or (not _unsent_call(row) and row.get("attempt_custody_state") in {"dispatched", "settled", "unresolved"})
                for row in round_call_tail(usage, round_idx))
 
 

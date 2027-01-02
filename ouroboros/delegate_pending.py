@@ -239,7 +239,7 @@ def pending_invocations(
                 "work_order_coverage": str(row.get("work_order_coverage") or ""),
                 **({"independent_start": True} if row.get("independent_start") is True else {}),
                 "authority_fingerprint": str(row.get("authority_fingerprint") or ""),
-                **{key: copy.deepcopy(row[key]) for key in ("processing", "row_processing") if key in row},
+                **{key: copy.deepcopy(row[key]) for key in ("processing", "row_processing", "task_attempt") if key in row},
                 "work_order_source_request": (
                     copy.deepcopy(row.get("work_order_source_request"))
                     if isinstance(row.get("work_order_source_request"), dict) else {}
@@ -378,7 +378,7 @@ def current_rows(root, rows):
                 record["remote_start_phase"] = str(facts["remote_start_phase"])
             if isinstance(facts.get("start_lookup"), dict):  # the engine's last answer about it (``open_facts``)
                 record["start_lookup"] = dict(facts["start_lookup"])
-            for key in ("processing", "row_processing"):
+            for key in ("processing", "row_processing", "task_attempt"):
                 if key in source:
                     record[key] = copy.deepcopy(source[key])
         if source.get("request_ref") is not None and not (isinstance(source.get("request"), dict) and source["request"]):

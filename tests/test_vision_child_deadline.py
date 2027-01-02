@@ -90,6 +90,14 @@ def _install_child(spec_path):
                 now[0] += spec["claim_sec"]
 
         vision_process._private_json = published
+        if spec.get("admit_sec"):
+            admit = transport.claudexor_credit_dispatch.admit_raw_create
+
+            def slow_admission(invocation):
+                admit(invocation)
+                now[0] += spec["admit_sec"]
+
+            transport.claudexor_credit_dispatch.admit_raw_create = slow_admission
         gateway = transport.ensure_owned_gateway()
         create = gateway.create_model_operation
 
@@ -392,7 +400,7 @@ def test_host_timeout_needs_the_same_child_and_an_open_attempt(tmp_path, monkeyp
 
 
 def gateway_calls(env):
-    return [row["kind"] for row in _events(env.events) if row["kind"] in {"upload", "create", "generation", "ack", "cancel"}]
+    return [row["kind"] for row in _events(env.events) if row["kind"] in {"upload", "create", "lookup", "generation", "ack", "cancel"}]
 
 
 def ledger_states(env):
@@ -466,7 +474,7 @@ def test_subscription_execution_cutoff_only_binds_first_create(vlm, subscription
         assert "VLM_QUERY_FAILED" in text and "deadline" in text
         assert not engine.uploads and not engine.creates and not ledger_rows(vlm.data)
     else:
-        assert len(engine.creates) == (2 if mode == "rejoin" else 1) and len(set(engine.creates)) == 1
+        assert len(engine.creates) == 1 and engine.lookups == (engine.creates if mode == "rejoin" else [])
         if mode == "poll":
             assert engine.reads == ["op-0"]
         assert engine.acks and not engine.cancels and ledger_states(vlm) == ["settled"]
@@ -640,9 +648,9 @@ def test_the_screenshot_tool_reports_the_same_unsent_failure(vlm):
     assert vlm.state["terminals"][0]["kind"] == "send_refused" and gateway_calls(vlm) == []
 
 
-@pytest.mark.parametrize("offset,claim_sec,capture", [(10, 0, None), (-5, 10, "released")],
-                         ids=["startup", "before_create"])
-def test_the_task_finishes_its_remaining_work_after_a_refused_send(vlm, monkeypatch, offset, claim_sec, capture):
+@pytest.mark.parametrize("offset,claim_sec,admit_sec,capture", [(10, 0, 0, None), (-5, 10, 0, "released"), (-5, 0, 10, "released")],
+                         ids=["startup", "before_create", "after_admission"])
+def test_the_task_finishes_its_remaining_work_after_a_refused_send(vlm, monkeypatch, offset, claim_sec, admit_sec, capture):
     """A real loop round under a real wait owner, on the real clock with the deadline far off: only the child's own
     clock spends its window. The next round reads the failure and the model answers, with no forced finish."""
     from ouroboros.task_results import write_task_result
@@ -651,7 +659,7 @@ def test_the_task_finishes_its_remaining_work_after_a_refused_send(vlm, monkeypa
     monkeypatch.setattr(deadline_utils, "utc_now", lambda: datetime.now(timezone.utc))
     monkeypatch.setattr(deadline_utils, "time", time)
     deadline = time.time() + 1800
-    vlm.prepare_child(model=SUBSCRIPTION, child_start=deadline - 120 - 2 * 30 + offset, claim_sec=claim_sec)
+    vlm.prepare_child(model=SUBSCRIPTION, child_start=deadline - 120 - 2 * 30 + offset, claim_sec=claim_sec, admit_sec=admit_sec)
     tid = "image-task"
     write_task_result(vlm.data, tid, "running", root_task_id=tid)
     loop, registry, _ = _loop_driver(vlm.data, monkeypatch, tid)
@@ -693,10 +701,10 @@ def test_the_task_finishes_its_remaining_work_after_a_refused_send(vlm, monkeypa
 
 
 def test_a_lost_create_rejoins_its_operation_past_the_window(vlm):
-    """Its first create may have been accepted, so repeating it is no new send and claims nothing unsent."""
+    """Its first create may have been accepted, so only lookup can rejoin it."""
     text = vlm.call(model=SUBSCRIPTION, deadline=DEADLINE, child_start=NOW + 5, mode="lose_create", create_sec=200)
     assert "pixels read exactly once" in text
-    assert gateway_calls(vlm) == ["upload", "create", "generation", "create", "ack"]
+    assert gateway_calls(vlm) == ["upload", "create", "generation", "lookup", "ack"]
     assert ledger_states(vlm) == ["settled"]
 
 

@@ -77,6 +77,15 @@ def _take_u16_prefix(value: str, budget: int) -> tuple[str, str]:
     return value[:index], value[index:]
 
 
+def _clip_u16(text: str, units: int, *, content: bool = False) -> str:
+    """Cut at a character boundary. A preview (content=True) adds its ellipsis outside the budget."""
+    if units <= 0:
+        return ""
+    if _u16len(text) <= units:
+        return text
+    return _take_u16_prefix(text, units if content else units - 1)[0] + "…"
+
+
 class TelegramRequestRejected(RuntimeError):
     """Telegram returned an explicit negative API response; ``retry_after`` is its flood-control wait (429).
     ``missing_reply``: Telegram refused a strict native anchor because that message is gone."""
@@ -1208,7 +1217,7 @@ class TelegramClient:
         again after a wait) costs its toast only, never what follows the press."""
         data: dict = {"callback_query_id": callback_query_id}
         if text:
-            data["text"] = text
+            data["text"] = _clip_u16(text, 200)
         try:
             await self.call("answerCallbackQuery", data=data, timeout=10)
         except TelegramRequestRejected as exc:
@@ -1392,3 +1401,10 @@ _MENU_TEXTS_EN = {
 # dictionary, the light model fills the memory when a language is chosen.
 _LOCALIZED_TEXTS = Index("menu", _MENU_TEXTS_EN, "the Telegram bot's control panel: titles, buttons, notices, command descriptions",
                          asked={"unavailable": "unavailable"})
+
+
+def panel_text(lang: Optional[str], key: str, **fields: Any) -> str:
+    """A panel's words in ``lang``, or the English as written where they would not fit one message: Telegram refuses
+    a longer panel whole, its buttons with it."""
+    text = _LOCALIZED_TEXTS[lang].format(key, **fields)
+    return text if _u16len(text) <= _TELEGRAM_TEXT_LIMIT else _LOCALIZED_TEXTS[None].format(key, **fields)

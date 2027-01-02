@@ -482,7 +482,21 @@ def _writer_alive(pid: Any) -> bool:
 
 
 def _write_intake(drive_root: Any, task_id: str, row: dict) -> None:
+    if "attempt" not in row:  # A Presence author can close and reopen during one room lookup.
+        row = {**row, "publication": uuid.uuid4().hex}
     atomic_write_json(_intake_path(drive_root, task_id), row)
+
+
+def presence_intake(drive_root: Any, task_id: str) -> tuple[str, bool] | None:
+    """One published observation for a remote rival. An old file cannot prove stability."""
+    try:
+        row = json.loads(_intake_path(drive_root, task_id).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if (isinstance(row, dict) and isinstance(row.get("accepting"), bool)
+            and isinstance(row.get("publication"), str) and row["publication"] and "attempt" not in row):
+        return row["publication"], row["accepting"] and _writer_alive(row.get("pid"))
+    return None
 
 
 def open_author_intake(drive_root: Any, task_id: str, conversation_key: str, *, attempt: Any = None,
@@ -645,10 +659,11 @@ def open_root_intake(drive_root: Any, task: Any) -> bool:
     """A root's loop reads its conversation from here on, on its own drive beside its mailbox; never fails the loop."""
     key = root_conversation_key(task)
     if (not key and not owner_conversation_key(task) and not task.get("parent_task_id")
-            and type(task.get("chat_id")) is int and task["chat_id"] > 0):
+            and type(task.get("chat_id")) is int and task["chat_id"] >= 0):
         from ouroboros.dialogue_provenance import is_presence_task
+        from ouroboros.room_reader import drains_mail, owner_visible_reader
 
-        if not is_presence_task(task):
+        if not is_presence_task(task) and (task["chat_id"] > 0 or (drains_mail(task) and owner_visible_reader(task))):
             key = LOCAL_RESULT_INTAKE
     try:
         return bool(key) and open_author_intake(drive_root, str(task.get("id") or ""), key, attempt=task_attempt(task),
@@ -720,6 +735,10 @@ def follow_loop_admission(ctx: Any, accepting: bool) -> None:
     root, task_id = getattr(ctx, "drive_root", None), str(getattr(ctx, "task_id", "") or "")
     if not isinstance(metadata, dict) or root is None or not task_id:
         return
+    # Under the author's admission lock, before even a failed publication.
+    # A local reader can now distinguish two closed intervals without taking that lock.
+    if isinstance(metadata.get("presence"), dict) and (agent := getattr(ctx, "owner_message_admission_agent", None)) is not None:
+        agent._presence_intake_revision = object()
     from ouroboros.task_custody import task_mail_lock
 
     try:

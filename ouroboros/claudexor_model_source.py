@@ -104,6 +104,61 @@ def explain_unoffered(error: Any, source: Any, server: Optional[Mapping[str, Any
     return error
 
 
+# Claudexor #931 (2026-12-31, after 6.12.1): Claude Code's apiError and errorCode (None if absent), then the
+# fallback wording. Checked with synthetic receipt pairs only. Recheck both receipts against the engine's
+# response to a dropped connection. An unrecognised pair keeps the ordinary failure class.
+UNANSWERED = {
+    "connection_reset": ("connection_failed", "ECONNRESET", "a connection reset"),
+    "connection_refused": ("connection_failed", "ECONNREFUSED", "a refused connection"),
+    "host_not_found": ("connection_failed", "ENOTFOUND", "a failed DNS lookup"),
+    "connection_failed": ("connection_failed", None, "a connection failure"),
+    "no_response": ("no_response", None, "the API gave no response to the last request"),
+}
+
+
+def _at(row: Any, *path: str) -> Any:
+    for key in path:
+        row = row.get(key) if isinstance(row, Mapping) else None
+    return row
+
+
+def explain_unanswered(error: Any, source: Any, detail: Any, result: Any) -> Any:
+    """``error``, marked with the reason Claude Code gave for a request that got no answer. The mark is for the owner's
+    Fallback rows alone (``unanswered_words``): class, repeat and price are read from the same facts as without it.
+
+    The engine tells it twice, in the operation's receipt (``detail``) and in its body (``result``). Both must name the
+    ``source`` this call asked, give the same typed reason and agree on how far the request came: nothing is known of a
+    reply, or generation had begun. Account identifiers are optional, but must agree when both report them."""
+    dispatch_route, result_route = _at(detail, "dispatch", "route"), _at(result, "route")
+    generation = _at(result, "problem", "context", "failure", "generation")
+    if ((_at(detail, "dispatch", "state"), _at(result, "outcome"), generation) not in (
+            ("unknown", "unknown", "unknown"), ("response_received", "incomplete", "started"))
+            or _at(detail, "state") != "interrupted"
+            or "message" not in result or result["message"] is not None  # only its own ``null`` says there is no message
+            or not (source == _at(dispatch_route, "source") == _at(result_route, "source") == SOURCE_ID)):
+        return error
+    for key in ("credentialProfileId", "accountFingerprint"):
+        sent, reported = dispatch_route.get(key), result_route.get(key)
+        if sent and reported and sent != reported:
+            return error
+    for kind, (api_error, error_code, _words) in UNANSWERED.items():
+        said = {"terminalReason": "api_error", "apiError": api_error, "errorCode": error_code,
+                "failure": {"cause": "transport_unknown", "scope": "unknown", "generation": generation},
+                "httpStatus": None, "requestDelivery": None}  # beside a status or a proof of delivery it is another failure
+        if all(_at(row, "problem", "code") == "transport_unknown" and _at(row, "problem", "retryable") is False
+               and ((flag := _at(row, "problem", "context", "generationStarted")) is None or flag is (generation == "started"))
+               and all(_at(row, "problem", "context", key) == value for key, value in said.items())
+               for row in (detail, result)):
+            error.unanswered_display_kind = kind
+    return error
+
+
+def unanswered_words(failure: Mapping[str, Any]) -> str:
+    """`` after …``: the reason a failure row is marked with, in the owner's words; "" for a row without one."""
+    kind = failure.get("unanswered_display_kind")
+    return f" after {UNANSWERED[kind][2]}" if isinstance(kind, str) and kind in UNANSWERED else ""
+
+
 def _refused(code: str, said: str, context: Dict[str, Any], role: Any = "") -> Exception:
     """A refusal of this side of the wire: nothing was uploaded, no operation exists, and the owner reads why
     (``loop_transport``: ``presend_guidance``)."""

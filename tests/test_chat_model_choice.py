@@ -847,7 +847,7 @@ def test_a_separately_started_root_reads_its_destination_on_its_own_admission(ro
     assert _start_task(ctx, "Do the long part", title="Long part", workspace="none").startswith("Queued to start: separate task")
     assert "lead" not in events[0]
     client.post("/api/owner/chat-model", json={"kind": "model", "model": OPUS, "project_id": "alpha"})
-    host = types.SimpleNamespace(enqueue_task=queue.enqueue_task, persist_queue_snapshot=lambda **_kwargs: True,
+    host = types.SimpleNamespace(enqueue_task=queue.enqueue_task, persist_queue_snapshot=queue.persist_queue_snapshot,
                                  load_state=lambda: {"owner_chat_id": 1})
     reservation = queue.reserve_task_admission(events[0]["task_id"], events[0]["routing_token"], drive_root=root)
     assert reservation["status"] == "reserved", reservation
@@ -1146,7 +1146,7 @@ def test_promotion_keeps_the_primary_and_only_owner_choices_enter_recents(room, 
                        owner_words='Use the other route' if cited else '')
     assert text.startswith('Queued to start: separate task')
     event = events[0]
-    host = types.SimpleNamespace(enqueue_task=queue.enqueue_task, persist_queue_snapshot=lambda **kw: True,
+    host = types.SimpleNamespace(enqueue_task=queue.enqueue_task, persist_queue_snapshot=queue.persist_queue_snapshot,
                                  load_state=lambda: {'owner_chat_id': 1})
     assert queue.reserve_task_admission(event['task_id'], event['routing_token'], drive_root=root)['status'] == 'reserved'
     assert workers.promote_chat_to_task(event, host)['status'] == 'scheduled'
@@ -1192,7 +1192,7 @@ def starts(room, monkeypatch):
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
     bus = thread_queue.Queue()
     monkeypatch.setattr(workers, "get_event_q", lambda: bus)
-    host = types.SimpleNamespace(enqueue_task=queue.enqueue_task, persist_queue_snapshot=lambda **kw: True,
+    host = types.SimpleNamespace(enqueue_task=queue.enqueue_task, persist_queue_snapshot=queue.persist_queue_snapshot,
                                  load_state=lambda **kw: {"owner_chat_id": 1}, DRIVE_ROOT=root, REPO_DIR=config.REPO_DIR)
 
     def named(model, cited, **arguments):

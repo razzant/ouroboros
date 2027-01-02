@@ -95,3 +95,40 @@ def test_the_rows_of_a_deleted_task_go_with_it_and_a_malformed_projection_import
         assert txn.handoffs("root") == {kind: {} for kind in store.ROW_BACKED_FIELDS}
         txn.store_task({"task_id": "odd", "status": "running", "model_waits": "garbage"})
         assert txn.load("odd")["model_waits"] == {}
+
+
+def test_selected_documents_do_not_scan_unrelated_bodies_or_handoffs(tmp_path):
+    from ouroboros import consciousness_wake as wake, owner_quiz, task_store
+    from tests._consciousness_wake_shared import _write
+
+    expected, costs = [], []
+    for n in range(10):
+        tid = f"asked-{n}"
+        owner_quiz.record_asked(tmp_path, tid, quiz_id="q", question=f"Format for {tid}?", options=["PDF", "HTML"])
+        ops = {op: {"state": "returned", "task": tid} for op in ("z", "a", "m")} if n == 0 else {}
+        row = _write(tmp_path, tid, status="running", result=f"Draft {tid}", launch_handoffs=ops)
+        expected.append((tid, store.document_text(row), ""))  # includes operation order
+
+    # Only two tasks have operations. With that distribution ANALYZE can make a scan
+    # per selected task look cheaper than a probe, even for the nine with no operations.
+    # Grow the archive with stale statistics before refreshing them.
+    for history, operations, analyze in ((8, 8, True), (128, 1024, False), (128, 1024, True)):
+        with store.open_store(tmp_path, write=True) as txn:
+            if not costs or not analyze:
+                older = {str(n): {"state": "returned"} for n in range(operations)}
+                for n in range(history):
+                    txn.store_task({"task_id": f"old-{n}", "_schema_version": 1, "status": "completed",
+                                    "launch_handoffs": older if n == 0 else {}})
+            if analyze:
+                txn.conn.execute("ANALYZE")
+        with store.open_store(tmp_path, write=False) as txn:
+            ids = [row[0] for row in txn.conn.execute(wake.QUESTION_IDS)]
+            steps = []
+            txn.conn.set_progress_handler(lambda: steps.append(1) or 0, 1)
+            try:
+                documents = task_store.capture_selected_documents(txn, ids)
+            finally:
+                txn.conn.set_progress_handler(None, 0)
+        assert [(tid, store.document_text(doc), fault) for tid, doc, fault in documents] == expected
+        costs.append(len(steps))
+    assert 0 < min(costs) and max(costs) <= 2 * costs[0], costs

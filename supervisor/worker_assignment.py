@@ -80,6 +80,9 @@ def _tick_parked_work(queue: Any) -> None:
     from supervisor.worker_owner_wait import retry_pending_owner_waits
 
     retry_pending_owner_waits(_pool())
+    from supervisor.restart_returns import settle_update_waits
+
+    settle_update_waits(queue)  # waits an update stopped: asks about their sessions and, where one can come, its word
     queue.release_read_receipts()  # a written receipt read back unknown: read again off Q, decided once under Q
     try:
         from supervisor.sleep_wake import wake_ready_sleepers
@@ -264,6 +267,7 @@ def _settled_running_task(task: Dict[str, Any], resume: Dict[str, Any], *, now=N
     """Before put, choose the clock carry and retire the pre-dispatch hold fallback on the launched copy."""
     running = dict(task)
     running.pop(APP_STOP_RESUME_NOTICE, None)
+    running.pop("_promotion_witness", None)  # process-local, retired by the pre-launch publication
     if isinstance(selection := running.get("_resume_selection"), dict) and "prior_app_stop" in selection:
         running["_resume_selection"] = {key: value for key, value in selection.items() if key != "prior_app_stop"}
     settle_execution_carry(running, origin_preserved=bool(resume.get("started_at")), now=now)

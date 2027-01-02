@@ -7,6 +7,7 @@ while the bindings still cannot be read (``test_task_room_rule``: the seam). One
 real store, the real terminal outbox and the real caller, in both directions: readable bindings address the
 delivery to the bound Project room; unreadable ones (``tests._bindings.break_bindings``: a failed import, every
 reader typed-unavailable) reach no room and leave the delivery owed (``NotOwed`` names a family that drops it).
+If a task started without a room, only a successful lookup can establish it still has none.
 """
 from __future__ import annotations
 
@@ -63,6 +64,19 @@ def _sent(queue, task_id=None):
             if event.get("type") == "send_message" and task_id in (None, event.get("task_id"))]
 
 
+HIDDEN = 0
+
+
+def _handoffs(root, task_id):
+    """The typed no-room handoff rows the supervisor log holds for one task."""
+    import json
+
+    path = root / "logs" / "supervisor.jsonl"
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    return [row for row in map(json.loads, filter(str.strip, lines))
+            if row.get("type") == "terminal_delivery_handoff" and row.get("task_id") == task_id]
+
+
 @pytest.mark.parametrize("status", ["cancelled", "completed", "failed"])
 def test_custody_lanes_owe_the_terminal_message_until_the_bindings_name_its_room(tmp_path, status):
     """terminal_delivery.py:1443 (salvage), :884/:944 (completed answer), :1137 (open-runs notice) on the custody
@@ -99,6 +113,132 @@ def test_custody_lanes_owe_the_terminal_message_until_the_bindings_name_its_room
     [event] = _sent(queue)
     assert event["chat_id"] == room
     assert [owed["chat_id"] for owed in _owed(tmp_path, tid)] == [room]
+
+
+def test_a_hidden_task_moved_to_a_project_keeps_its_stop_receipt_owed_while_its_room_cannot_be_read(tmp_path, monkeypatch):
+    """Both Stop paths keep the request until its Project can be read. No fallback address exists."""
+    from supervisor import cancel_publication, terminal_delivery as td
+
+    tid = "hidden-moved"
+    room = _bound(tmp_path, tid)
+    write_task_result(tmp_path, tid, "cancelled", chat_id=HIDDEN, result="the retained answer")
+    row = {"task_id": tid, "chat_id": HIDDEN, "result": "the retained answer"}
+    queue = _CaptureQueue()
+
+    break_bindings(tmp_path)
+    assert td.deliver_miss_lane_outcome(tmp_path, tmp_path, row, tid, "cancelled", event_queue=queue) is False
+    for build in (lambda: td.build_unreviewed_salvage_event(tmp_path, row, tid, outcome="stopped"),
+                  lambda: td.deliver_unreviewed_salvage(tmp_path, row, tid, outcome="stopped")):  # the seam its callers catch
+        with pytest.raises(StoreError):
+            build()
+    assert cancel_publication._register_owed_terminal_delivery(
+        SimpleNamespace(DRIVE_ROOT=tmp_path), row, tid, load_task_result(tmp_path, tid), deliver=True) is False
+    assert _sent(queue) == [] and _owed(tmp_path, tid) == [] and _handoffs(tmp_path, tid) == []
+    assert "cancel_receipt" not in load_task_result(tmp_path, tid)  # no receipt names a message that is not owed
+
+    heal_bindings(tmp_path)
+    from unittest.mock import Mock
+    build = Mock(wraps=td.build_unreviewed_salvage_event)
+    monkeypatch.setattr(td, "build_unreviewed_salvage_event", build)
+    assert td.deliver_miss_lane_outcome(tmp_path, tmp_path, row, tid, "cancelled", event_queue=queue) is True
+    assert build.call_count == 1
+    [event] = _sent(queue)
+    [owed] = _owed(tmp_path, tid)
+    assert event["chat_id"] == owed["chat_id"] == room
+    assert event["delivery_id"] == owed["delivery_id"] and event["text"] == owed["text"]
+    assert _handoffs(tmp_path, tid) == []  # a receipt that reached its room needs no handoff row
+
+
+def test_a_stop_run_list_follows_the_notice_that_first_reached_the_outbox(tmp_path):
+    from supervisor import terminal_delivery as td
+
+    tid, did = "hidden-rebuild", "cancel:hidden-rebuild:one"
+    room = _bound(tmp_path, tid)
+    task = write_task_result(tmp_path, tid, "cancelled", chat_id=HIDDEN)
+
+    def build(runs):
+        return td.build_unreviewed_salvage_event(tmp_path, task, tid, outcome="stopped", settled_status="cancelled",
+                                                  delivery_id=did, unreconciled_runs=runs)
+
+    def receipt():
+        return load_task_result(tmp_path, tid, strict=True)["cancel_receipt"]
+
+    build(["old-run"])  # interruption between building the notice and registration
+    assert receipt()["unreconciled_runs"] == ["old-run"] and not _owed(tmp_path, tid)
+    clean = build([])
+    assert clean["chat_id"] == room and "old-run" not in clean["text"]
+    assert not receipt().get("unreconciled_runs")
+    assert td.register_pending_delivery(tmp_path, clean)
+    assert build(["later-run"])["text"] == clean["text"]
+    assert not receipt().get("unreconciled_runs")
+    td.record_cancel_receipt_delivery(tmp_path, tid, did, room, strict=True)
+    assert td.register_delivery(tmp_path, did, emitted=clean, strict=True)
+    build(["later-run"])
+    assert receipt()["delivered_chat_id"] == room and not receipt().get("unreconciled_runs")
+
+
+@pytest.mark.parametrize("registered", [False, True], ids=["before", "after"])
+def test_a_failed_outbox_read_keeps_the_registered_stop_notice_and_run_list(tmp_path, monkeypatch, registered):
+    from ouroboros import terminal_outbox
+    from supervisor import terminal_delivery as td
+
+    tid, did = "stop-gap", "cancel:stop-gap:one"
+    task = write_task_result(tmp_path, tid, "cancelled", chat_id=OWN_CHAT)
+
+    def build(runs):
+        return td.build_unreviewed_salvage_event(tmp_path, task, tid, outcome="stopped", settled_status="cancelled",
+                                                  delivery_id=did, unreconciled_runs=runs)
+
+    warning = build(["pending-run"])
+    if registered:
+        assert td.register_pending_delivery(tmp_path, warning)
+    original = load_task_result(tmp_path, tid, strict=True)["cancel_receipt"]
+    assert original["unreconciled_runs"] == ["pending-run"]
+    reads = []
+
+    def unavailable(root):
+        reads.append(root)
+        raise OSError("transient registry failure")
+
+    with monkeypatch.context() as gap:
+        gap.setattr(terminal_outbox, "_read_registry", unavailable)
+        rebuilt = build([])
+    assert reads == [tmp_path] and "pending-run" not in rebuilt["text"]
+    queue = _CaptureQueue()
+    assert td.enqueue_terminal_delivery(tmp_path, rebuilt, event_queue=queue)
+    [sent] = _sent(queue, tid)
+    expected = warning if registered else rebuilt
+    assert sent["text"] == expected["text"] and ("pending-run" in sent["text"]) is registered
+    [owed] = _owed(tmp_path, tid)
+    assert owed["text"] == sent["text"] and owed["progress_meta"] == sent["progress_meta"]
+    assert "_stop_runs_on_registration" not in owed and "_stop_runs_on_registration" not in sent
+    td.record_cancel_receipt_delivery(tmp_path, tid, did, OWN_CHAT, strict=True)
+    saved = load_task_result(tmp_path, tid, strict=True)["cancel_receipt"]
+    if registered:
+        assert saved["presentation"] == original["presentation"]
+        assert saved["unreconciled_runs"] == original["unreconciled_runs"]
+    else:
+        assert saved["presentation"] == {"delivery_id": did, "chat_id": OWN_CHAT, **sent["progress_meta"]}
+        assert not saved.get("unreconciled_runs")
+
+
+def test_a_task_in_no_room_is_accounted_for_by_its_chatless_handoff_once_the_lineage_is_read(tmp_path, monkeypatch):
+    """A confirmed absence still needs a successful handoff record."""
+    from supervisor import terminal_delivery as td
+
+    tid = "hidden-unbound"
+    write_task_result(tmp_path, tid, "cancelled", chat_id=HIDDEN, result="the retained answer")
+    row = {"task_id": tid, "chat_id": HIDDEN, "result": "the retained answer"}
+    queue = _CaptureQueue()
+
+    with monkeypatch.context() as gap:
+        gap.setattr(td, "record_chatless_handoff", lambda *a, **kw: False)
+        assert not td.deliver_miss_lane_outcome(tmp_path, tmp_path, row, tid, "cancelled", event_queue=queue)
+    assert td.deliver_miss_lane_outcome(tmp_path, tmp_path, row, tid, "cancelled", event_queue=queue) is True
+    assert td.build_unreviewed_salvage_event(tmp_path, row, tid, outcome="stopped") is None
+    assert _sent(queue) == [] and _owed(tmp_path, tid) == []
+    [handoff] = _handoffs(tmp_path, tid)
+    assert handoff["reason"] == "no_lineage_chat" and handoff["settled_status"] == "cancelled"
 
 
 def _emit_final(root, monkeypatch, task_id):

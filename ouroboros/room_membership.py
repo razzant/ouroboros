@@ -274,7 +274,7 @@ def _stream_ends(root: Any) -> tuple:
     """The dialogue streams' ends (``dialogue_store.stream_end``, the readers' change counter): an append and
     a newly planned segment move them. The archive import stores rows under unchanged ends, but only into
     intervals planned before it: while one is pending a row not found answers importing (``resolve_row``), and
-    ``_target_facts`` looks once more after a miss, so no absence outlives an import. An ambiguous address
+    ``resolve_row`` retries after confirmed coverage, so no absence outlives an import. An ambiguous address
     answers before that check and stays unknown: no import makes it exact. Apart from a text revision
     (``_text_revision``) no code rewrites the rows or skipped lines of an imported interval in place; were it
     done by hand, this process would see it after the next append, text revision or restart."""
@@ -335,21 +335,17 @@ def _target_facts(rooms: Any, ref: Mapping[str, Any]) -> tuple:
     from ouroboros.chat_chain import _row_chat_id, resolve_row
     from ouroboros.presence_owner_contact import private_main_row
 
-    # A miss looks once more. A stream whose miss was not an ambiguous address answered imported in the first
-    # look (``resolve_row``), so the second reads the rows an import stored meanwhile, under unchanged marks.
-    for _look in range(2):
-        target, statuses = None, set()
-        for stream in ("chat", "progress"):
-            try:
-                target, found = resolve_row(root, address, stream=stream)
-            except StoreMigrating as exc:
-                raise OpeningImport(str(exc)) from exc
-            if target:
-                break
-            status = found.get("status")
-            statuses.add("row_unreadable" if status == "row_mismatch" and dp.skipped_between(root, stream) else status)
+    # resolve_row confirms a miss after checking import coverage for that stream.
+    target, statuses = None, set()
+    for stream in ("chat", "progress"):
+        try:
+            target, found = resolve_row(root, address, stream=stream)
+        except StoreMigrating as exc:
+            raise OpeningImport(str(exc)) from exc
         if target:
             break
+        status = found.get("status")
+        statuses.add("row_unreadable" if status == "row_mismatch" and dp.skipped_between(root, stream) else status)
     if target:
         decision, ends = (reply_target_home(target), str(target.get("task_id") or ""), _row_chat_id(target),
                           private_main_row(dict(target))), None

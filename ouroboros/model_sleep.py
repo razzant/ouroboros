@@ -316,8 +316,8 @@ def append_question_notice(ctx: Any, reason: str, messages: list, shown: Any = (
     count as delivered, so only questions beyond them are repeated, and the question
     that woke the author could not be re-read when neither they nor a fresh read
     show it pending. A failed fresh read marks nothing it did not show. ``granted`` is
-    the observation an explicit Resume returned its own runs on: when a control took this
-    turn or that read failed, its questions are said as of then, never as current ones.
+    the observation an explicit Resume or an applied update returned its own runs on: when a control took
+    this turn or that read failed, its questions are said as of then, never as current ones.
     ``sleep`` is the saved sleep a new process returns from. An unknown-provider hold's own
     (``delegate_hold``) leaves its question unseen: that process knows of no park, so only an
     unseen question makes the hold send the round that can answer it.
@@ -332,7 +332,7 @@ def append_question_notice(ctx: Any, reason: str, messages: list, shown: Any = (
         granted = granted or {}
         runs = {row["run_id"]: SimpleNamespace(**{**row, "settled": False})
                 for row in granted.get("runs") or [] if row.get("run_id")}
-        as_of = (f" as of {_utc(granted.get('observed_at')) or 'an unrecorded time'} (this Resume's own check; not "
+        as_of = (f" as of {_utc(granted.get('observed_at')) or 'an unrecorded time'} (this return's own check; not "
                  "read again since, so a question may have lapsed)")
     questions = question_sources(ctx, runs)
     waking = reason[13:] if reason.startswith("run_question:") else ""

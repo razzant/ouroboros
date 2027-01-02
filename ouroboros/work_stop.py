@@ -65,14 +65,16 @@ _REPLAY_TEXT = {
     "task_terminal": "The task has already ended",
     "cancel_requested": "Cancellation has been requested",
 }
-_REFUSAL_TEXT = {
-    **_REPLAY_TEXT,
-    "continuation_publication_unconfirmed": "Continue has not been confirmed in the queue",
-    "stale_queue_row_grant_consumed": "The earlier Resume was already used",
-    "stale_resume_grant_superseded": "The earlier Resume no longer matches the current pause",
+_WITHDRAWAL_TEXT = {
     "resume_grant_revocation_unwritten": "Withdrawal of the earlier Resume could not be recorded",
     "restart_revocation_unwritten": "The restart could not record withdrawal of the earlier Resume",
     "pause_record_unreadable_at_revoke": "The pause record could not be read when withdrawing Resume",
+}
+_REFUSAL_TEXT = {
+    **_REPLAY_TEXT, **_WITHDRAWAL_TEXT,
+    "continuation_publication_unconfirmed": "Continue has not been confirmed in the queue",
+    "stale_queue_row_grant_consumed": "The earlier Resume was already used",
+    "stale_resume_grant_superseded": "The earlier Resume no longer matches the current pause",
     "malformed_resume_identity": "The record does not identify which Resume was granted",
     "root_acceptance_fenced_at_restore": "The root work entered result review",
     "owner_held": "An owner hold is in effect",
@@ -123,9 +125,14 @@ def reason_policy(reason: str) -> dict:
             **REFUSAL_FACTS.get(reason, {})}
 
 
+def is_saved_work_hold(record: dict) -> bool:
+    """The hold on saved work, regardless of which door controls Resume."""
+    return record.get("reason") == "saved_work_hold"
+
+
 def record_policy(record: dict | None) -> dict:
     record = record or {}
-    if record.get("reason") == "saved_work_hold" and record.get("door") == "panic":
+    if is_saved_work_hold(record) and record.get("door") == "panic":
         return reason_policy("panic_hold")  # a working restore encoded its origin separately
     policy = reason_policy(str(record.get("reason") or ""))
     if policy["cause"] == "panic":
@@ -133,6 +140,21 @@ def record_policy(record: dict | None) -> dict:
     if policy["cause"] != "refusal":
         policy["release"] = record.get("release", policy["release"])
     return policy
+
+
+def verified_release(hold: dict) -> str:
+    """Read a saved release without changing the bytes its dispatch certificate covers.
+
+    7.10 recorded release by reason alone. Only the Panic door of saved work
+    can therefore carry an older, weaker spelling.
+    """
+    reason = hold.get("reason")
+    policy = record_policy({"reason": reason, "door": hold.get("door")})
+    release = hold.get("release", policy["release"])
+    legacy = is_saved_work_hold(hold) and policy["cause"] == "panic" and release == "resume"
+    if policy["cause"] == "refusal" or release != policy["release"] and not legacy:
+        raise ValueError("invalid queue release rule")
+    return policy["release"]
 
 
 def _refusal_code(reason: str, basis: str | None = None) -> str:
@@ -262,7 +284,7 @@ def app_stop_child_hold(task: dict | None, root_id: str) -> bool:
             and not task.get("_owner_hold")):
         return False
     pause = pause_marker(task)
-    if hold.get("reason") == "saved_work_hold":
+    if is_saved_work_hold(hold):
         return hold.get("door") == "app_stop" and not pause
     return (hold.get("reason") == "saved_sleep_recovery" and hold.get("door") in (None, "app_stop")
             and saved_warm_sleep(pause) and not continuation_refusal(task))
@@ -322,6 +344,52 @@ def current_stop(task: dict | None, fences: dict | None = None) -> dict:
     return stop
 
 
+def _unused_return_grant(pause: dict) -> dict:
+    grant = pause.get("grant")
+    if (not pause.get("pause_id") or not pause.get("task_attempt")
+            or not isinstance(grant, dict) or not grant.get("grant_id") or grant.get("consumed_at")):
+        return {}
+    return grant
+
+
+def failed_wake_return_grant(pause: dict) -> dict:
+    """The worker records a failed read on its unused grant before the supervisor revokes it."""
+    grant = _unused_return_grant(pause)
+    return grant if grant.get("return_refusal") == "saved_work_unverified" else {}
+
+
+def _manual_return_fields(pause: dict, cause: str) -> dict:
+    """Only replace a wake's return policy. Money and a manual Safety pause keep their own cause."""
+    from ouroboros.budget_pause import RESUME_POLICY
+    from ouroboros.pause_notices import SAFETY_RECORD_UNWRITABLE
+
+    if pause.get("reason") not in ("authority", "sleep") or pause.get("cause") == SAFETY_RECORD_UNWRITABLE:
+        return {}
+    return {"auto_resume": False, "resume_policy": RESUME_POLICY, "cause": cause}
+
+
+def failed_wake_return_fields(pause: dict, *, stop: dict | None = None) -> dict:
+    """A revoked grant carries the failed read. A failed withdrawal is known only from that grant's queue stop."""
+    if pause.get("state") == "paused" and (grant := failed_wake_return_grant(pause)).get("revoked_at"):
+        from supervisor.events_budget import HOLD_RESTORE_REFUSED_PREFIX
+
+        cause = grant["return_refusal"]
+        reason = HOLD_RESTORE_REFUSED_PREFIX + cause
+    elif (isinstance(stop, dict) and stop.get("state") == "held"
+          and not stop.get("queue_freshness") and str(stop.get("code")) in _WITHDRAWAL_TEXT
+          and (grant := _unused_return_grant(pause)) and grant["grant_id"] == stop.get("grant_id")
+          and ((pause.get("state") == "resume_granted" and not grant.get("revoked_at"))
+               or (pause.get("state") == "paused" and grant.get("revoked_at")))):
+        # Resume can retire the orphan before its replacement fails to publish, leaving the same queue refusal.
+        cause = reason = stop["code"]
+    else:
+        return {}
+    if not (fields := _manual_return_fields(pause, cause)):
+        return {}
+    return {**fields, "refusal": {"reason": reason, "pause_id": pause["pause_id"], "grant_id": grant["grant_id"],
+                                  "task_attempt": pause["task_attempt"]}}
+
+
 def _display_task(task: dict) -> dict:
     """Join the display snapshot's locator with its current durable point (public policy keys only)."""
     from ouroboros.budget_pause import saved_budget_pause
@@ -333,6 +401,8 @@ def _display_task(task: dict) -> dict:
         return source
     if pause.get("state") in {"pausing", "paused", "resume_granted"}:
         slim = {key: pause[key] for key in PAUSE_DISPLAY_KEYS if key in pause}
+        if not point:
+            slim.update(failed_wake_return_fields(pause, stop=task.get("current_stop")))
         source["_budget_pause"] = {"reason": "budget", **slim, **(source.get("_budget_pause") or {})}
     return source
 
@@ -380,8 +450,12 @@ def stop_presentation(task: dict, fences: dict | None = None, *, root_actor: boo
     elif cause == "refusal":
         code = _refusal_code(str(raw_stop.get("reason") or ""), raw_stop.get("refusal_basis"))
     wait = record_policy(hold) if not raw_stop else {}
-    sleeping = not raw_stop and record_policy(point or task.get("budget_pause")).get("cause") == "wait"
-    if not raw_stop or own_tree:
+    sleeping = not raw_stop and not refusal and record_policy(point or task.get("budget_pause")).get("cause") == "wait"
+    failed_return = cause == "authority" and (
+        refusal.get("reason") == "restore_refused:saved_work_unverified" or str(refusal.get("reason")) in _WITHDRAWAL_TEXT)
+    if failed_return:
+        stop["auto_resume"] = False  # older queue markers kept the policy beneath the refusal
+    if not raw_stop or own_tree or failed_return:
         if reading_archive:
             code = "pause_source_settling" if point.get("settling") else "archive_recovery"
         elif wait.get("wait_for"):
@@ -567,9 +641,10 @@ def restored_row_class(drive_root: Any, row: dict, fences: dict) -> str:
     ``project_admission.HOLD_LABELS``, its host is retrying the write of its outcome, or it is an Evolution cycle that a
     Python package preserves but cannot resume; it needs the source checkout), ``expired``
     (stopped past its hard deadline: Resume refuses, Close or the deadline reaper ends it) or ``unknown`` (a fact it
-    needs is unreadable)."""
+    needs is unreadable, or the update that stopped its sleep has yet to be confirmed)."""
     from ouroboros.project_admission import HOLD_LABELS, project_hold_fact
     from supervisor.evolution_lifecycle import waits_for_checkout
+    from supervisor.restart_returns import awaited_update
 
     control = queue_control(drive_root, row, fences)
     if control["phase"] == "unknown":
@@ -578,7 +653,9 @@ def restored_row_class(drive_root: Any, row: dict, fences: dict) -> str:
         # Only the result write is retried, or no worker here takes it.
         if isinstance(row.get("_terminalization_retry"), dict) or waits_for_checkout(row):
             return "not_starting"
-        return "not_starting" if project_hold_fact(row).get("reason") in HOLD_LABELS else "continues"
+        if project_hold_fact(row).get("reason") in HOLD_LABELS:
+            return "not_starting"
+        return "unknown" if awaited_update(row) else "continues"
     cause = (control["view"].get("stop") or {}).get("cause")
     if (deadline := task_deadline(row)) is not None and deadline <= datetime.now(timezone.utc):
         return "expired"
@@ -728,6 +805,8 @@ def task_current_stop(drive_root: Any, snapshot: dict, task_id: str) -> dict:
     return {"state": "pausing" if live else "held",
             "cause": stop.get("cause") or ("refusal" if view.get("refusal") else "unknown"),
             "scope": stop.get("scope") or "member", "code": reason.get("code"), "text": reason.get("text"),
+            **({"grant_id": view["refusal"]["grant_id"]} if reason.get("code") in _WITHDRAWAL_TEXT
+               and view.get("refusal", {}).get("grant_id") else {}),
             "release": "owner" if view.get("release") == "owner" else "mind" if view.get("resumable") else "none",
             **({"deadline_expired": True, "release": "none"} if expired else {}),
             **{key: reason[key] for key in ("since", "by") if reason.get(key)},
@@ -890,6 +969,9 @@ def refuse_continuation(task: dict, record: dict) -> dict:
     for key in _POINTS[:3]:
         if isinstance(task.get(key), dict):
             task[key] = {**task[key], "refusal": refusal}
+            if key == "_budget_pause" and refusal["reason"] in _WITHDRAWAL_TEXT:
+                # Only a fresh Resume can retire the grant for which this queue row no longer has a handoff.
+                task[key].update(_manual_return_fields(task[key], refusal["reason"]))
             break
     else:
         key = SELECTION_KEY if isinstance(task.get(SELECTION_KEY), dict) else "_budget_pause"
@@ -927,7 +1009,7 @@ def declare_stop(task: dict, record: dict, *, verified_rollback: bool = False) -
             return prior or current_stop(task)
     task.pop("_budget_pause_resume", None)
     selection, recovery = task.pop(SELECTION_KEY, None), task.get("_working_recovery")
-    if isinstance(recovery, dict) and (policy["cause"] == "app_stop" or record.get("reason") == "saved_work_hold"):
+    if isinstance(recovery, dict) and (policy["cause"] == "app_stop" or is_saved_work_hold(record)):
         if isinstance(selection, dict) and recovery.get("source_task_id") == task.get("id"):
             task["_working_recovery"] = {**recovery, INTERRUPTED_SELECTION: {
                 **selection, "source_task_id": recovery["source_task_id"], "from_attempt": recovery.get("from_attempt")}}

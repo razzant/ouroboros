@@ -1,7 +1,36 @@
 """In-process worker recovery fixtures: pool events, a fake worker, and the real crash requeue."""
 
+from itertools import count
 from types import SimpleNamespace
 from unittest.mock import MagicMock
+
+
+class InertProcess:
+    """A handle whose termination never reaches an operating-system PID."""
+
+    _pids = count(2147483000)
+
+    def __init__(self):
+        self.pid = next(self._pids)
+        self.alive = True
+
+    def is_alive(self):
+        return self.alive
+
+    def terminate(self):
+        self.alive = False
+
+    def join(self, timeout=None):
+        pass
+
+
+def kill_inert(pid, **kwargs):
+    """The pool's tree kill for an inert handle: terminate the slot its fake PID names."""
+    from supervisor import workers
+
+    for slot in workers.WORKERS.values():
+        if slot.proc.pid == pid:
+            slot.proc.terminate()
 
 
 def _queued(task_id, **extra):

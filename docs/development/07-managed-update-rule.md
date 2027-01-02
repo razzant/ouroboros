@@ -18,7 +18,9 @@ Code: `supervisor/update_merge.py`, `update_qualification.py`; `tests/test_updat
 
 ### Stopping work and giving it back
 
-**Keep the order in `_stop_repo_writers`.** Close the gate, drain server turns and maintenance children. Refuse on timeout or if a conversation still awaits handoff under Q. Otherwise record returns, stop workers then services and check for survivors. Panic returns nothing.
+**Keep the order in `_stop_repo_writers`.** Close the gate, drain server turns and maintenance children. Refuse on timeout, a conversation awaiting handoff (under Q), or while the store still lacks a wait the supervisor took or the outcome of a Resume it began (`worker_owner_wait.park_owed`). Otherwise record returns, stop workers, name waits saved meanwhile, stop services and check for survivors. Such a late wait is handed over only once the receipt holds its name, and no older step stands in for it. Panic returns nothing.
+
+**Exit 42 proves only an exit.** A sleep beside open sessions returns under the contract that proved them its own, once observed and the finalizer confirms `applied` for this update with the supervisor ready and the server running its commit. Older receipts need the same proof. During merge resolution or after an abort in place, the sessions suffice unless an owner Restart holds them. A return in the same process checks the original Project as boot does and lends a later boot nothing. After confirmed exit the archive duty retries unread endings before dispatch or expiry. An unproved exit waits for boot. Other waits return as after any restart (`supervisor/restart_returns.py`, `tests/test_warm_restart_retention.py`, `tests/test_retry_resume.py`).
 
 **One lock keeps two changes of the files apart.** Update, Replace, Restore, the factory Reset, saving a recovery point, Restart and Evolution's cleanup take `acquire_update_lock`, and refuse while a transaction is open; only the Restart that lands the change may pass.
 
@@ -52,7 +54,7 @@ Code: `supervisor/update_merge_policy.py`, `supervisor/update_merge_plan.py`, `s
 
 ### After a crash
 
-**Unknown is not absent.** If boot cannot read HEAD, the branch, the merge marker, the status, the conflicts, or whether the resolver was stopped or paused, it holds: it rolls nothing back, stages nothing and spends no attempt. An interrupted Replace is as a rule still rolled back. A resolver the owner has paused stays paused (ARCHITECTURE §2 "An update that is still open at boot").
+**Unknown is not absent.** If boot cannot read HEAD, the branch, the merge marker, the status, the conflicts, or whether the resolver was stopped or paused, it holds: it rolls nothing back, stages nothing and spends no attempt. An interrupted Replace is as a rule still rolled back. A resolver the owner has paused stays paused (ARCHITECTURE §2 "An update that is still open at boot"). `rollback_handoff` only permits verification of an already restored checkout. A pre-link observation is diagnostic: never bind an older Update to the first profile that happens to open the checkout.
 
 **Before you destroy, prove that Git acts on this very checkout, and save what is there.** Ask `boot_checkout_refusal` before a rollback or a clean-up, and take a fresh rescue copy before a rollback or a new staging, because the first copy is older than the resolver's edits. If the copy fails, go on and log it, because broken code must stay removable (BIBLE P9).
 

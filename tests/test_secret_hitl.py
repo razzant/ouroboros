@@ -256,6 +256,10 @@ def test_show_secret_hitl_records_a_waiting_metadata_only_question(env, monkeypa
     assert entry.name == "showSecretHitl" and entry.safety_policy == "skip"
     assert entry.schema["parameters"]["required"] == ["pluginName", "fields"]
 
+    ctx._model_sleep, ctx._owner_wait_requested = {"sleep_id": "armed"}, "sleep:armed"
+    assert "already armed" in _show_secret_hitl(ctx, pluginName="fakeplug", fields=["botToken"])
+    assert not sent and ctx._owner_wait_requested == "sleep:armed"
+    ctx._model_sleep, ctx._owner_wait_requested = None, ""
     text = _show_secret_hitl(ctx, pluginName="fakeplug", fields=["botToken"])
     assert text.startswith("OK: secret request ") and "secret_filled or secret_replaced" in text
     assert "If this task ends first, the form stays usable" in text and "stops saving" not in text

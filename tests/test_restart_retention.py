@@ -695,6 +695,203 @@ def _restart_door(tmp_path, monkeypatch, workers):
     return server_restart._stop_owned_work(ctx)
 
 
+@pytest.mark.parametrize("consumed, site", [
+    (False, "census_without_saved_pauses"), (True, "census_without_saved_pauses"), (True, "park_saved_running_rows"),
+], ids=["unused", "consumed", "consumed-at-park"])
+def test_manual_restart_census_read_gap_during_exact_resume(tmp_path, monkeypatch, consumed, site):
+    """The working checkpoint can already exist on either side of grant consumption."""
+    from ouroboros import budget_pause as bp, server_restart, working_checkpoint
+    from ouroboros.cancel_intents import has_active_intent
+    from supervisor import restart_retention
+    from tests._budget_pause_exact_helpers import _loop_ctx
+
+    queue, state, workers = _install_queue(tmp_path, monkeypatch)
+    _pool_events(workers, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_kw: 5.0)
+    monkeypatch.setattr(server_restart, "end_task_runs", lambda *a, **kw: None)
+    tid = "resuming"
+    task, pause = _parked(tmp_path, monkeypatch, task_id=tid)
+    grant = queue.resume_budget_paused_task(tid)
+    assert grant["ok"]
+    workers.RUNNING[tid] = {"task": workers.PENDING.pop(), "worker_id": 0, "attempt": 1}
+    _running_root(tmp_path, workers, "stale", worker_id=1)
+    workers.RUNNING["stale"]["task"]["_budget_pause_resume"] = {
+        "task_attempt": 2, "pause_id": "another", "grant_id": "another"}
+    ctx, limit = _loop_ctx(tmp_path, tid)
+    ctx.budget_pause_resume = task["_budget_pause_resume"]
+    saved = bp.load_budget_pause(ctx)
+    if consumed:
+        monkeypatch.setattr("ouroboros.owner_wait.rebind_restored_route", lambda *_a, **_kw: (None, "max"))
+        monkeypatch.setattr(bp, "_hold_control_reason", lambda _ctx: "test_stop")
+        bp.resume_paused_loop(limit.tools, saved, [], {}, {}, set(), budget_remaining_usd=5.0)
+    else:
+        working_checkpoint.save_resumed(limit.tools, saved, saved["messages"], {}, {}, set())
+
+    stage, failures = getattr(restart_retention, site), []
+
+    def unreadable(root, task_id):
+        failures.append(task_id)
+        raise OSError(f"pause temporarily unreadable during {site}")
+
+    def interrupted(*args, **kwargs):
+        with monkeypatch.context() as gap:
+            gap.setattr(bp, "budget_pause_row", unreadable)
+            return stage(*args, **kwargs)
+
+    monkeypatch.setattr(restart_retention, site, interrupted)
+    assert _restart_door(tmp_path, monkeypatch, workers) == ["stale"]
+    assert set(failures) == {tid, "stale"} and not has_active_intent(tmp_path, tid, strict=True)
+    assert server_restart._LAST_RETURNING == ({tid} if consumed else set())
+    point = bp.budget_pause_row(tmp_path, tid)
+    assert point["pause_id"] == pause["pause_id"] and point["grant"]["grant_id"] == grant["grant_id"]
+    if consumed:
+        assert point["grant"]["consumed_at"] and not point["grant"].get("revoked_at")
+        assert tid in workers.RUNNING and not workers.PENDING
+    else:
+        assert point["state"] == bp.STATE_PAUSED and point["grant"]["revoked_at"]
+        workers.PENDING.clear()
+        assert queue.restore_pending_from_snapshot() == 1
+        [parked] = workers.PENDING
+        assert parked["id"] == tid and not parked.get("_budget_pause_resume")
+        assert parked["_budget_pause"]["checkpoint"]["source_ref"] == pause["source_ref"]
+
+
+@pytest.mark.parametrize("gap", ["once", "persistent", "stop"])
+def test_manual_restart_park_read_gap_before_save_resumed(tmp_path, monkeypatch, gap):
+    """The census saw the grant. Its worker has neither published RUNNING nor saved the resumed step."""
+    from ouroboros import budget_pause as bp, server_restart, working_checkpoint
+    from ouroboros.cancel_intents import has_active_intent, request_cancel
+    from ouroboros.task_results import load_task_result
+    from ouroboros.work_stop import continuation_refusal
+    from supervisor import restart_retention
+    from supervisor.events_budget import HOLD_RECORD_UNREADABLE_AT_REVOKE
+    from tests._work_stop_helpers import act_at
+
+    queue, state, workers = _install_queue(tmp_path, monkeypatch)
+    events = _pool_events(workers, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_kw: 5.0)
+    tid = "resuming"
+    _, pause = _parked(tmp_path, monkeypatch, task_id=tid)
+    grant = queue.resume_budget_paused_task(tid)
+    assert grant["ok"] and not working_checkpoint.checkpoint_path(tmp_path, tid, 1).exists()
+    assert load_task_result(tmp_path, tid, strict=True)["status"] == "scheduled"
+    workers.RUNNING[tid] = {"task": workers.PENDING.pop(), "worker_id": 0, "attempt": 1}
+    read, failures = bp.budget_pause_row, []
+
+    def interrupted(root, task_id):
+        if failures and gap != "persistent":
+            return read(root, task_id)
+        failures.append(task_id)
+        raise OSError("pause unreadable at worker shutdown")
+
+    with monkeypatch.context() as stop:
+        def after_census():
+            if gap == "stop":
+                request_cancel(tmp_path, tid, reason="owner stop", source="owner", requested_by="owner")
+            stop.setattr(bp, "budget_pause_row", interrupted)
+
+        stop.setattr(server_restart, "end_task_runs", lambda *a, **kw: None)
+        act_at(stop, restart_retention, "park_saved_running_rows", after_census)
+        assert _restart_door(tmp_path, stop, workers) == [] and not server_restart._LAST_RETURNING
+    assert set(failures) == {tid} and not workers.RUNNING
+    result = load_task_result(tmp_path, tid, strict=True)
+    if gap == "stop":
+        assert result["status"] == "cancelled" and result["cancel_origin"]["source"] == "owner"
+        assert not workers.PENDING
+        return
+    assert result["status"] == "scheduled" and not _done_ids(events) and not has_active_intent(tmp_path, tid, strict=True)
+    assert result["budget_pause"]["grant"]["grant_id"] == grant["grant_id"]
+    workers.PENDING.clear()
+    assert queue.restore_pending_from_snapshot() == 1
+    [parked] = workers.PENDING
+    assert parked["id"] == tid and not parked.get("_budget_pause_resume")
+    assert parked["_budget_pause"]["checkpoint"]["source_ref"] == pause["source_ref"]
+    if gap == "persistent":
+        refusal = continuation_refusal(parked)
+        assert (refusal["reason"], refusal["grant_id"]) == (HOLD_RECORD_UNREADABLE_AT_REVOKE, grant["grant_id"])
+        assert result["budget_pause"]["state"] == bp.STATE_RESUME_GRANTED
+    else:
+        assert result["budget_pause"]["state"] == bp.STATE_PAUSED and result["budget_pause"]["grant"]["revoked_at"]
+    fresh = queue.resume_budget_paused_task(tid)
+    assert fresh["ok"] and fresh["grant_id"] != grant["grant_id"]
+
+
+@pytest.mark.parametrize("gap", ["none", "at-census", "at-park", "all", "stop"])
+def test_deferred_reaper_repark_survives_manual_restart_read_gaps(tmp_path, monkeypatch, gap):
+    """After a dead worker's unused grant is revoked on the reaper's copy and parking defers,
+    RUNNING keeps the exact pause locator through manual-Restart read gaps while Stop still wins."""
+    from ouroboros import budget_pause as bp, server_restart, working_checkpoint
+    from ouroboros.cancel_intents import request_cancel
+    from ouroboros.task_results import load_task_result
+    from supervisor import restart_retention as rr, worker_health as health
+    from supervisor.task_reaper import TerminalFileRecoveryPending
+    from tests._worker_recovery_helpers import InertProcess
+
+    queue, state, workers = _install_queue(tmp_path, monkeypatch)
+    _pool_events(workers, monkeypatch)
+    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_kw: 5.0)
+    monkeypatch.setattr(server_restart, "end_task_runs", lambda *_a, **_kw: None)
+    tid = "resuming"
+    task, pause = _parked(tmp_path, monkeypatch, task_id=tid, scope="root")
+    grant = queue.resume_budget_paused_task(tid)
+    assert grant["ok"] and tid not in queue.BUDGET_ROOT_FENCES
+    assert not working_checkpoint.checkpoint_path(tmp_path, tid, 1).exists()
+    meta = workers.RUNNING[tid] = {"task": workers.PENDING.pop(), "worker_id": 0, "attempt": 1}
+    w = SimpleNamespace(busy_task_id=tid, proc=InertProcess())
+    w.proc.terminate()
+    workers.WORKERS[0] = w
+    job = {"worker": w, "task_id": tid, "task": dict(task), "meta": meta, "worker_id": 0,
+           "attempt": 1, "exitcode": 1, "drive_root": str(tmp_path)}
+    read = bp.budget_pause_row
+
+    def blocked(root, task_id):
+        if "_budget_pause_resume" in job["task"]:
+            return read(root, task_id)
+        raise OSError("pause lock unavailable")
+
+    with monkeypatch.context() as reaper_gap:
+        reaper_gap.setattr(bp, "budget_pause_row", blocked)
+        with pytest.raises(TerminalFileRecoveryPending):
+            health._complete_exact_budget_pause_after_death(job, tmp_path, job["task"], tid, 1)
+    assert read(tmp_path, tid)["grant"]["revoked_at"] and job["task"]["_budget_pause"]["exact_continuation"]
+    assert meta["task"]["_budget_pause"]["exact_continuation"] and tid in queue.BUDGET_ROOT_FENCES
+    assert workers.RUNNING[tid] is meta and not workers.PENDING
+    workers.WORKERS.clear()  # only the inert handle, no OS signal is needed
+
+    def gap_in(fn):
+        def wrapper(*args, **kwargs):
+            with monkeypatch.context() as inner:
+                inner.setattr(bp, "budget_pause_row", blocked)
+                return fn(*args, **kwargs)
+
+        return wrapper
+
+    if gap in ("all", "at-census"):
+        monkeypatch.setattr(rr, "census_without_saved_pauses", gap_in(rr.census_without_saved_pauses))
+    if gap in ("all", "at-park", "stop"):
+        monkeypatch.setattr(rr, "park_saved_running_rows", gap_in(rr.park_saved_running_rows))
+    if gap == "stop":
+        request_cancel(tmp_path, tid, reason="owner stop", source="owner", requested_by="owner")
+    markers = [key for key in meta["task"] if key.startswith("_budget_pause")]
+    with monkeypatch.context() as restart:
+        stopped = _restart_door(tmp_path, restart, workers)
+    result = load_task_result(tmp_path, tid, strict=True)
+    if gap == "stop":
+        assert stopped == [tid] and result["status"] == "cancelled" and result["cancel_origin"]["source"] == "owner"
+        assert not workers.PENDING
+        return
+    assert not stopped and result["status"] == "scheduled" and len(workers.PENDING) == 1, (
+        stopped, result["status"], len(workers.PENDING), markers)
+    workers.PENDING.clear()
+    queue.BUDGET_ROOT_FENCES.clear()
+    assert queue.restore_pending_from_snapshot() == 1
+    [back] = workers.PENDING
+    assert not back.get("_budget_pause_resume") and tid in queue.BUDGET_ROOT_FENCES
+    assert back["_budget_pause"]["checkpoint"]["source_ref"] == pause["source_ref"]
+    new = queue.resume_budget_paused_task(tid)
+    assert new["ok"] and new["grant_id"] != grant["grant_id"], new
+
+
 def _planned_restart_door(tmp_path, monkeypatch, *, checkout=(True, "fixture checkout landed")):
     """The agent's planned restart as its drain performs it (``server._perform_supervisor_restart``): the
     composition root's own teardown; every effect an inert recording double (admission, the checkout, the

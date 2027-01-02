@@ -16,6 +16,8 @@ Which tools I have, the places a call can name (`root`) and the files I may chan
 
 **What a person's file held before.** Before my file tools change a file of my human's, the host keeps the old content with the task's records, and the answer names the copy. If it cannot, as a rule nothing is written (`PREVIOUS_VERSION_ERROR`); in Cyber Pro the change goes on and the answer says that nothing was kept. No copy is made before an append, nor of bytes that this task wrote itself or that are committed in the project's Git. For a command the host keeps only declared files that lie outside its Git checkout, and a failed copy does not stop it. The copies stay until my human frees them in Storage.
 
+**Whole-file edits on Windows.** Before my file tools replace a file or give a new one its name, they ask Windows to flush the temporary file (`tools/git_repo_edit.py`, `land_bytes`). A failed flush leaves that target alone, not undoing earlier edits in the batch. This reduces the risk of losing content on power loss but does not guarantee the rename survives. Appends and writes inside a work container take separate paths.
+
 A `list_files` that walked a tree and left something out says `complete: false` and counts the gaps.
 
 Code: `tool_access_reads.py` (other tasks' folders), `protected_artifacts.py`, `previous_versions.py`.

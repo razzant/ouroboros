@@ -408,7 +408,7 @@ def _inline_selection(model: str, role: str, account: Any) -> tuple:
 
     route = input_route(model, model_role=role, model_account_override=account)
     try:
-        observed = observe_inline_inputs(route)
+        observed = observe_inline_inputs(route, role=role)
     except ClaudexorUnavailable as error:
         return None, None, _note_fact(
             getattr(error, "detail", "") or f"the Claudexor engine of {model} could not say what it takes ({error.code})",
@@ -449,6 +449,7 @@ def project_media_originals(messages: list, model: str, use_local: Any = None, u
     stays a note, an "aside" one apart (``_form``). Claudexor eligibility is read before bytes, then re-proven before
     upload. ``role``/``account``: the send's (its account policy keys a Claudexor recipient, ``media_route_key``)."""
     from ouroboros.llm_attempt import require_physical_dispatch_window
+    from ouroboros.model_wait import ModelWaitInterrupted
     from ouroboros.store import StoreBusy
     from ouroboros.tools.view_media import expand_tool_media, source_account
     from ouroboros.transport_custody import ProviderNotDispatched
@@ -514,7 +515,7 @@ def project_media_originals(messages: list, model: str, use_local: Any = None, u
                 proof, check, note = engine
                 if check is not None and (refusal := check(row["role"], ref["kind"], ref["mime"], ref["size"]))[0]:
                     note = _note_fact(refusal[1], input_refusal_reason(refusal[0]))
-            except (ProviderNotDispatched, StoreBusy):  # the send ends, never without its file
+            except (ModelWaitInterrupted, ProviderNotDispatched, StoreBusy):  # the send ends, never without its file
                 raise
             except (OSError, ValueError, RuntimeError, KeyError) as exc:
                 note = _note_fact(f"its input declaration could not be read ({type(exc).__name__})", "preparation_failed")
@@ -816,7 +817,7 @@ def _engine_refusals(messages: list, model: str, target: Any, key: str, role: st
         binding, reasons = prove_inline_parts(input_route(model, model_role=role, model_account_override=account), [
             (row_role, {k: v for k, v in part.items() if k not in _HOST_PART_KEYS}) for _mi, row_role, part in order],
             proofs=[getattr(part.get(_REP), "engine_proof", None) for _mi, _role, part in order], held=held,
-            observe=observe_inline_inputs if read else None, typed=True,
+            observe=(lambda route: observe_inline_inputs(route, role=role)) if read else None, typed=True,
             accounts=[getattr(part.get(_REP), "account", "") for _mi, _role, part in order])
     except ClaudexorUnavailable as error:  # a ``ModelInputRefused`` too: unknown is no denial, yet nothing goes on it
         why = getattr(error, "detail", "") or f"the Claudexor engine of {model} could not say now what it takes ({error.code})"

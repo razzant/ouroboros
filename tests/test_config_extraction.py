@@ -262,6 +262,7 @@ _ADDED_OWNERS = {
     "local_lane_label": model_slots,
     "own_lane_text": model_slots,
     "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC": runtime_limits,
+    "claudexor_model_poll_ticks": runtime_limits,
     "CLAUDEXOR_OPERATOR_STOP_TIMEOUT_SEC": runtime_limits,
     "CLAUDEXOR_STOP_EXIT_WAIT_SEC": runtime_limits,
     # Thread-export and retirement responses may re-hash all named bytes before answering.

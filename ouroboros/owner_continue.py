@@ -225,6 +225,8 @@ def continuation_eligibility(result: Dict[str, Any], task_id: str) -> Dict[str, 
         return {"eligible": False, "cause": "", "refusal": "predecessor_live"}
     if not _is_root(result, task_id):
         return {"eligible": False, "cause": "", "refusal": "not_a_root_task"}
+    if result.get("admission_outcome") == "never_admitted":  # nothing ran: its start is asked again, never continued
+        return {"eligible": False, "cause": recorded_cause(result), "refusal": "never_admitted"}
     if (result.get("metadata") or {}).get("execution_transport") is not None:
         return {"eligible": False, "cause": "realtime_transport", "refusal": "realtime_restart_required"}
     reason = recorded_cause(result)

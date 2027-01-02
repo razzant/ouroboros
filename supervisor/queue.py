@@ -513,6 +513,7 @@ def enqueue_task(
     outside the consciousness concurrency cap; money (the allowance) still applies.
     ``defer_barrier``: the caller holding Q publishes after its hold itself (``enqueue_with_admission_receipt``)."""
     t = dict(task)
+    t.pop("_promotion_witness", None)  # only this queue may mint the in-process publication witness
     task_id = str(t.get("id") or "").strip()
     readmitted = (_HOST_READMISSION.get() or ("",))[0] == task_id != ""
     accepted = restoring_snapshot or readmitted  # this host admitted the row before, on the Project record it carries
@@ -551,9 +552,7 @@ def enqueue_task(
     else:
         billing = None if restoring_snapshot else prepare_root_billing(t)
     project_id = str(t.get("project_id") or "").strip()
-    # The host preparation basis survives queue snapshots and retries. Legacy
-    # tasks lacking one are checked against current authority without claiming
-    # that their historical preparation generation is known.
+    # Snapshot retries carry a preparation basis; legacy tasks lacking it must check current authority.
     has_project_admission = project_admission is not None or "_project_admission" in t
     project_admission = t.get("_project_admission") if project_admission is None else project_admission
     with bindings_before_q(), _queue_lock:  # a caller already holding Q read them before it (prepared_root_billing)
@@ -611,8 +610,8 @@ def enqueue_task(
             if not pool_state["available"]:
                 if ADMISSION_RESERVATIONS.get(task_id) == admission_token:
                     ADMISSION_RESERVATIONS.pop(task_id, None)
-                t["_admission_blocked"] = "worker_pool_unavailable"
-                t["_worker_pool_disabled_reason"] = pool_state["disabled_reason"]
+                t.update(_admission_blocked="worker_pool_unavailable", _admission_never_admitted=True,
+                         _worker_pool_disabled_reason=pool_state["disabled_reason"])
                 return t
         consciousness_block = None if restoring_snapshot else _consciousness_admission_block(t, consciousness_window)
         if consciousness_block is not None:
@@ -654,8 +653,11 @@ def enqueue_task(
             t["queued_at"] = utc_now_iso()
         if admission_token:
             t["_admission_owner_token"] = admission_token
+            if t.get("promotion_admission_token") == admission_token:
+                from supervisor.steering import PromotionWitness
+                t["_promotion_witness"] = PromotionWitness(task_id, admission_token)
         from supervisor.followup_policy import scheduled_start
-        from ouroboros.project_admission import ASSIGNMENT_UNPROVEN, host_unscoped, own_room
+        from ouroboros.project_admission import ASSIGNMENT_UNPROVEN, frozen_admission, host_unscoped, own_room
         from ouroboros.projects_registry import (
             ProjectAdmissionError, project_admission_guard, project_admission_view,
             task_project_membership, validate_project_admission,
@@ -737,10 +739,7 @@ def enqueue_task(
                     if project_id:
                         if not accepted and t.get("admission_author") and "closed" in (project or {}):
                             raise ProjectAdmissionError("project_routing_fence", "The Project is closed to agent notes.")
-                        # Keep the admitted folder across recovery, without the transient folder census.
-                        t["_project_admission"] = {key: value for key, value in project_admission.items()
-                                                   if key != "workspace_claims"}
-                        t["_project_admission"]["frozen"] = True
+                        t["_project_admission"] = frozen_admission(project_admission)
                     elif not (accepted or has_project_admission):
                         t["_project_scope_none"] = True
                     if subagents_settings is not None:

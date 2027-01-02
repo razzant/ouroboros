@@ -1012,8 +1012,8 @@ def remember_launch_groups(doomed: Any, *, startup: bool = False) -> str:
 @_serialized_worker_lifecycle
 def kill_workers_for_update(
     *, result_reason: str, terminal_status: str = "interrupted",
-    preserve_running_task_ids: Optional[set[str]] = None, goes_on: bool = False,
-) -> List[str]:
+    preserve_running_task_ids: Optional[set[str]] = None, goes_on: bool = False, update_return_id: str = "",
+) -> Optional[List[str]]:
     """Stop the current pool and return anything whose death could not be proven.
 
     The stopped pool forgets its slots, so what an earlier call named is held here, tried and named again by each
@@ -1032,7 +1032,7 @@ def kill_workers_for_update(
     unnamed = remember_launch_groups([*fenced, *left])
     refused = bool(unnamed) and not goes_on
     fenced = left if refused else [*fenced, *left]
-    teardown_error = ""
+    teardown: List[str] = []
     try:
         kill_ok = refused or _pool().kill_workers(
             result_reason=result_reason,
@@ -1042,12 +1042,14 @@ def kill_workers_for_update(
             preserve_running_task_ids=set(preserve_running_task_ids or ()),
             retain_saved_work=True,  # the update's restart returns what was saved (#1563)
             reconcile_review_custody=False,  # Final death proof below owns this batch.
-            launches_named=True,
+            launches_named=True, update_return_id=update_return_id,
         )
+        if kill_ok is None:  # a helper's wait is being saved: nobody was asked to end (``after_park_writes``)
+            return None
         if kill_ok is False:
-            teardown_error = "teardown:queue_snapshot_persist_failed"
+            teardown = ["teardown:queue_snapshot_persist_failed"]
     except Exception as exc:
-        teardown_error = f"teardown:{type(exc).__name__}: {exc}"
+        teardown = [f"teardown:{type(exc).__name__}: {exc}"]
     survivors: List[str] = [f"services: {unnamed}"] if refused else []
     unended: List[Any] = []
     dead_review_pids: set[int] = set()
@@ -1088,9 +1090,7 @@ def kill_workers_for_update(
 
         for worker in unended:
             close_worker_stop_channel(worker.proc)
-    if teardown_error:
-        survivors.append(teardown_error)
-    return survivors
+    return survivors + teardown
 
 
 def _owed_trees(named: set, *, force: bool) -> List[str]:

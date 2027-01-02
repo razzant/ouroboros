@@ -1347,6 +1347,39 @@ test('a same-token history render during the POST keeps the clicked card and its
     } finally { fx.restore(); }
 });
 
+test('a lost routing reply retains the key only for that option, until a definitive refusal', async () => {
+    const bubble = routingBubble('cm-first');
+    const fx = fixture({ fetchImpl: async () => {
+        if (fx.calls.length <= 2) throw new Error('connection lost');
+        return { ok: false, status: 409, json: async () => ({ error: 'dispatch_rejected', state: 'open' }) };
+    } });
+    try {
+        fx.decision.renderRoutingDecision(bubble, ROUTING_ANNOTATION);
+        for (const i of [0, 0, 1, 1]) {
+            bubble.querySelectorAll('.chat-quiz-option')[i].click();
+            await turn();
+        }
+        const [first, replay, changed, fresh] = fx.calls.map(({ init }) => JSON.parse(init.body).request_id);
+        assert.equal(fx.calls.length, 4);
+        assert.equal(first, replay);
+        assert.notEqual(first, changed);
+        assert.notEqual(changed, fresh);
+    } finally { fx.restore(); }
+});
+
+test('a live reopen revives an existing picker after a competing click, even without a preceding refusal frame', async () => {
+    const bubble = routingBubble('cm-second');
+    const fx = fixture({ fetchImpl: async () => ({ ok: false, status: 409, json: async () => ({ state: 'pending' }) }) });
+    try {
+        fx.decision.renderRoutingDecision(bubble, ROUTING_ANNOTATION);
+        bubble.querySelectorAll('.chat-quiz-option')[1].click();
+        await turn();
+        assert.ok(bubble.querySelectorAll('.chat-quiz-option')[1].disabled);
+        fx.decision.renderRoutingDecision(bubble, ROUTING_ANNOTATION, true);
+        assert.equal(bubble.querySelectorAll('.chat-quiz-option')[1].disabled, false);
+    } finally { fx.restore(); }
+});
+
 test('a routing click posts the routing decision id with a STABLE request id', async () => {
     const fx = fixture();
     try {
@@ -1693,9 +1726,9 @@ test('the Project card reads the wait facts history attaches: a wait resumed by 
         assert.match(replayed.querySelector('.chat-quiz-assumption').textContent, /wait ended without an answer/);
         assert.equal(replayed.querySelector('.chat-quiz-status-text').textContent, 'Unanswered · task continued');
         assert.ok(replayed.querySelectorAll('.chat-quiz-option').every((btn) => !btn.disabled));
-        // A detail read whose wait record moved on to another quiz proves this wait ended too.
+        // One batch can share a wait named after its last question.
         const detail = fx.decision.buildQuizCard(await fx.decision.readQuestion('t-1', 'qz-d', 'p1'));
-        assert.equal(detail.querySelector('.chat-quiz-status-text').textContent, 'Unanswered · task continued');
+        assert.equal(detail.querySelector('.chat-quiz-status-text').textContent, 'Waiting for your answer');
         // A bounded wait that ended under an assumption names the path the task took.
         const assumed = fx.decision.buildQuizCard({ ...WS_MSG, quiz_id: 'qz-a', wait_for_answer: true, wait_ended_at: 'x' });
         assert.match(assumed.querySelector('.chat-quiz-assumption').textContent, /under its assumption \(continuing with the merge\)/);

@@ -21,11 +21,11 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import llm_claudexor as transport
-from ouroboros.claudexor_model_source import ENGINE_ENV, KEY, unavailable_words
+from ouroboros.claudexor_model_source import ENGINE_ENV, KEY, explain_unanswered, unanswered_words, unavailable_words
 from ouroboros.tools.arg_feedback import argument_type_refusal, json_type_refusal
 from tests._native_model_testing import (
-    _BAD, ANSWERED, CLAUDE, MODEL, ROUTE, SOURCES, UNOFFERED, _answered, _bounded_creates,
-    _ends_unoffered, _loop_tools, _scripted_round, _turn_engine, result, run_simulated_model_loop,
+    _BAD, ANSWERED, CLAUDE, MODEL, ROUTE, SOURCES, UNOFFERED, _answered, _bounded_creates, _ends,
+    _ends_unoffered, _loop_tools, _lost, _scripted_round, _turn_engine, result, run_simulated_model_loop,
 )
 from tests._native_model_testing import claude as claude  # noqa: F401 - fixture
 from tests._native_model_testing import live_wait as live_wait  # noqa: F401 - fixture
@@ -245,6 +245,70 @@ def test_another_source_or_an_unconfirmed_create_gets_no_claude_code_step(claude
     with pytest.raises(transport.ClaudexorModelError) as raised:
         client.chat([{"role": "user", "content": "hi"}], model)
     assert raised.value.code == code and getattr(raised.value, "presend_guidance", None) is None
+
+
+@pytest.mark.parametrize("begun,kind", [(False, "provider_outcome_unknown"), (True, "provider_error")],
+                         ids=["no-known-outcome", "generation-begun"])
+def test_a_request_claude_code_got_no_answer_to_keeps_its_reason_beside_the_same_verdict(claude, begun, kind):
+    """Its typed reason becomes the owner's words; one it does not name leaves the error as it was before it said so."""
+    _root, gateway, client = claude
+    told = {("connection_failed", "ECONNRESET"): " after a connection reset",
+            ("connection_failed", "ECONNREFUSED"): " after a refused connection",
+            ("connection_failed", "ENOTFOUND"): " after a failed DNS lookup",
+            ("connection_failed", None): " after a connection failure",
+            ("no_response", None): " after the API gave no response to the last request",
+            (None, None): "", ("connection_failed", "ECONNABORTED"): "", ("no_response", "ECONNRESET"): ""}
+    _ends(gateway, *(_lost(begun, *said) for said in told))
+    for words in told.values():
+        with pytest.raises(transport.ClaudexorModelError) as raised:
+            client.chat([{"role": "user", "content": "hi"}], CLAUDE)
+        assert (unanswered_words(vars(raised.value)), _verdict(raised.value)) == (words, (kind, False))
+
+
+def test_a_reason_the_two_receipts_do_not_both_give_for_this_source_is_not_told():
+    """The operation's receipt and its body are written by one engine for one request. Where they differ, name another
+    source, or show the request another way, the error stays unmarked, and no shape of theirs is a crash."""
+    def marked(*changes, begun=False, source="claude"):
+        receipts = deepcopy(_lost(begun))
+        for which, path, *value in changes:
+            for row in {"detail": receipts[:1], "result": receipts[1:], "both": receipts}[which]:
+                *steps, last = path.split(".")
+                for step in steps:
+                    row = row[step]
+                row.pop(last, None)
+                row.update(zip([last], value))  # a change without a value leaves the field out
+        return bool(unanswered_words(vars(explain_unanswered(SimpleNamespace(), source, *receipts))))
+
+    said, elsewhere = "problem.context.", {**ANSWERED, "source": "codex"}
+    foreign = ("detail", "dispatch.route", elsewhere), ("result", "route", elsewhere)
+    assert marked() and marked(begun=True)
+    for begun in (False, True):
+        # Only the engine can identify a model mismatch. Its two spellings may differ.
+        assert marked(("detail", "dispatch.route.model", "opus"), begun=begun)
+        for key in ("credentialProfileId", "accountFingerprint"):
+            sent, reported = ("detail", "dispatch.route." + key), ("result", "route." + key)
+            assert marked((*sent, "a"), (*reported, "a"), begun=begun)
+            assert marked(sent, (*reported, "a"), begun=begun)
+            assert marked((*sent, "a"), (*reported, None), begun=begun)
+            assert not marked((*sent, "a"), (*reported, "b"), begun=begun)
+    # Whichever way it ended: a body without ``message`` has not said there is none, and the optional flag may not say the opposite.
+    flag = said + "generationStarted"
+    assert marked(("both", flag, False)) and marked(("both", flag, True), begun=True)
+    assert [(begun, change) for begun in (False, True) for change in [
+        ("result", "message"), ("detail", flag, not begun), ("result", flag, not begun),
+        ("detail", flag, int(begun)), ("result", flag, int(begun)),  # a number, though equal to the right flag
+    ] if marked(change, begun=begun)] == []
+    assert not marked(source="codex") and not marked(*foreign) and not marked(*foreign, source="codex")
+    assert [change for change in [
+        ("detail", said + "errorCode", "ENOTFOUND"), ("result", said + "apiError", "no_response"),  # two reasons
+        *foreign, ("detail", "dispatch.state", "response_received"), ("result", "outcome", "incomplete"),  # two ends
+        ("result", said + "failure.generation", "started"), ("both", said + "failure.generation", "not_started"),
+        ("detail", "state", "failed"), ("result", "message", {"role": "assistant", "content": "Kept."}),
+        ("both", said + "httpStatus", 503), ("result", said + "requestDelivery", "not_delivered"),
+        ("both", said + "terminalReason", "completed"), ("both", said + "failure.scope", "account"),
+        ("both", "problem.code", "provider_failed"), ("both", "problem.retryable", True), ("both", "problem.retryable", 0),
+        ("both", "problem.context", "connection_failed"), ("both", "problem", None), ("detail", "dispatch", []),
+    ] if marked(change)] == []
 
 
 # --- A reply's arguments, held call by call to the declared types -----------------------------------------------------

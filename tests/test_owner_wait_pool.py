@@ -12,6 +12,7 @@ from ouroboros.artifacts import store_actor_source_bytes
 from ouroboros.task_results import load_task_result, write_task_result
 from ouroboros.host_memory import MemorySnapshot
 from supervisor import pool_admission, queue, worker_owner_wait, worker_pool_lifecycle, workers
+from tests._owner_wait_helpers import park
 from tests.worker_pool_support import affirm_ready
 
 GIB = 2 ** 30
@@ -108,11 +109,6 @@ def maintain_capacity(demand: int = 0):
     as the pass's reading of the (stubbed) machine admits it."""
     worker_owner_wait.grant_warm_returns()
     worker_pool_lifecycle.reconcile_worker_capacity(lambda: demand, pool_admission.read())
-
-
-def park(pool):
-    worker_owner_wait.handle_owner_wait(pool.event, workers)
-    assert pool.original.in_q.get_nowait()["phase"] == "parked"
 
 
 def test_park_is_durable_before_ack_and_preserves_running_ownership(pool):
@@ -343,7 +339,7 @@ def test_stop_between_warm_grant_and_delivery_keeps_the_wait(pool, monkeypatch, 
 
     def stop_after_write(root, task_id, wait, **kw):
         result = write(root, task_id, wait, **kw)
-        states.append(wait["state"])
+        states.append(result["state"])
         if fence == "panic":
             monkeypatch.setattr(server_control, "_restart_stop_requested", True)
         elif fence == "returns":
@@ -494,10 +490,17 @@ def test_stop_policy_keeps_its_authority_at_resume(pool, monkeypatch, policy, gr
     assert replacement.proc.is_alive() and not replacement.retiring  # no return retires an idle process
 
 
-def test_parked_crash_terminalizes_without_replaying_completed_effects(pool, monkeypatch):
-    from ouroboros import delegate_recovery
+@pytest.mark.parametrize("queued", [False, True])
+def test_parked_crash_terminalizes_without_replaying_completed_effects(pool, monkeypatch, queued):
+    from ouroboros import delegate_recovery, owner_quiz
 
+    owner_quiz.record_asked(pool.root, "owner", quiz_id="quiz", question="Proceed?", options=[],
+                            wait_for_answer=True, assumption="Keep the draft")
     park(pool)
+    if queued:
+        worker_owner_wait.handle_owner_wait({**pool.event, "phase": "resume", "resume_reason": "timeout"}, workers)
+        worker_owner_wait.grant_warm_returns()
+        assert not pool.original.in_q.empty()
     pool.original.proc.alive, pool.original.proc.exitcode = False, 1
     monkeypatch.setattr(workers, "_reconcile_confirmed_dead_review_owner", lambda pid: None)
     monkeypatch.setattr(delegate_recovery, "reconcile_unrecoverable_task", lambda *a: None)
@@ -516,6 +519,11 @@ def test_parked_crash_terminalizes_without_replaying_completed_effects(pool, mon
     assert saved["total_rounds"] == 7 and not workers.PENDING
     assert len(workers.WORKERS) == 1 and workers.WORKERS[0].active_capacity
     assert workers.WORKERS[0] is not pool.original
+    owner_quiz.reconcile_terminal(pool.root, "owner")
+    block = owner_quiz.record_answered(pool.root, "owner", quiz_id="quiz", option_index=None,
+                                       comment="Yes", request_id="r", allow_expired=True)["block"]
+    assert block["wait_ended_at"] == block["reconciled_at"]
+    assert "Keep the draft" not in owner_quiz.recorded_answer_frame(block)
 
 
 def test_stale_snapshot_keeps_only_verified_planned_owner_handoff(pool, monkeypatch):
@@ -534,15 +542,15 @@ def test_stale_snapshot_keeps_only_verified_planned_owner_handoff(pool, monkeypa
     stamp_path.write_text(json.dumps(stamp), encoding="utf-8")
     workers.PENDING.clear()
 
-    def verified(root, task, *, boot_look):
-        assert boot_look.root == root
+    def verified(root, task, *, strict, boot_look):
+        assert boot_look.root == root and not strict
         return task["id"] == "resume"
 
     monkeypatch.setattr(owner_wait, "restore_owner_wait_allowed", verified)
     monkeypatch.setattr(queue, "enqueue_task", lambda task, **kwargs: workers.PENDING.append(task))
     assert queue.restore_pending_from_snapshot(max_age_sec=900) == 1
     assert [task["id"] for task in workers.PENDING] == ["resume"]
-    assert workers.PENDING[0]["_attempt"] == 3
+    assert workers.PENDING[0]["_attempt"] == 3 and "refusal" not in workers.PENDING[0]["_owner_wait_resume"]
 
 
 def test_cold_assignment_restores_old_clock_without_budget_replay_classification(pool, monkeypatch):

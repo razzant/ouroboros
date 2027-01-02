@@ -1,34 +1,21 @@
 """Writes the queue of tasks to state/queue_snapshot.json, state/queue_dispatch.json and state/queue.alive.
 
-Every queue transition marks the publication dirty under Q (``persist_queue_snapshot``: one revision bump,
-no bytes). ONE publisher, the supervisor tick (``publish_queue_changes``), captures the rows under Q when the
-revision moved and serializes and writes them outside Q, one writer at a time, only from a process that
-initialized the queue. The capture copies containers only (``_frozen``), so the owner's text is never copied
-under the lock. A large value that appears in more than one place is published once, by content address
-(``$shared``); ``queue_observation.load_queue_document`` expands it, so every reader still sees whole rows.
+Each transition marks a revision under Q. The tick copies containers there, sharing immutable strings.
+Its writer keeps only the newest capture and writes outside Q. Only an initialized process publishes.
+``queue_observation.load_queue_document`` expands large repeated values shared by content address (``$shared``).
 
-Two documents. The snapshot is certified by ``queue.alive``: the old certificate is revoked, the snapshot
-lands (fsync, rename), the new certificate names its generation (no fsync). ``queue.alive`` carries the rows'
-heartbeats, calls and waits, pool counts and prior worker exit check. Refresh it on change, a new generation
-or after ``QUEUE_ALIVE_REFRESH_SEC``. The dispatch projection
-(``queue_dispatch.json``, the money paths' fence) certifies itself: an atomic replacement under its own
-generation, so admission to a paid call never waits for the snapshot. A tightening may land before the snapshot;
-a relaxation lands only after the durable snapshot and its stamp; a mixed change first publishes the
-intersection of old and new permissions. A failed replacement leaves the preceding fence readable and forces
-the next capture to rewrite.
+Revoke ``queue.alive`` before replacing the snapshot (fsync, rename), then certify its generation without fsync.
+Refresh heartbeats, calls, waits, pool counts and prior worker exit check on change, a new generation or after
+``QUEUE_ALIVE_REFRESH_SEC``. The dispatch fence has its own atomic generation so paid calls need not wait for
+the snapshot. A tightening may land first, a relaxation only after snapshot certification. Mixed changes
+publish the intersection first. A failed replacement leaves the prior fence readable and forces a rewrite.
 
-Durability before an effect is an explicit barrier (``publish_queue_snapshot``), used only where a caller acts
-on the publication, outside Q. The tick's own writes leave the supervisor thread: one publisher thread
-(``start_queue_writer`` / ``stop_queue_writer``) holds the newest capture only, so a slow disk never queues a
-backlog; the tick reports each completed write failure once, and after ``LOOP_CRASH_LIMIT`` consecutive
-failures answers False until a write lands. While the boot still owes its late decision on saved pause
-envelopes (their index was unreadable), the tick answers None and a barrier False: no publication replaces
-the saved queue before that decision. A saved queue no restore of this process has decided (unreadable, newer,
-damaged under an Emergency Stop or not yet copied aside, or failing to apply: #5136) is kept the same way, tick
-and barrier answering None. A process with no live tick publisher (startup, shutdown, tests)
-publishes synchronously from every mark. A process-ending door (``pre_restart_exit``; the shutdown kill as
-``server_shutdown``) publishes embedded rows without the shared table, so an older body restores after a
-rollback; an export in another form never counts as that door's publication.
+Without a live tick, ``persist_queue_snapshot`` publishes synchronously. Manual Resume can hold Q through
+the durability barrier ``publish_queue_snapshot``. The tick reports each failure once and after ``LOOP_CRASH_LIMIT``
+consecutive failures answers False until a write lands. An undecided saved queue (#5136) keeps its bytes.
+Both then return None. While boot retries unread pause envelopes, the tick returns None and the barrier False.
+Process exits embed rows for rollback. During a queue transfer even a late capture or pulse must leave the
+files alone until proven abandonment. Rebinding the queue in this process cannot end a transfer.
 """
 
 from __future__ import annotations
@@ -45,7 +32,8 @@ from typing import Any, Dict, Optional, Tuple
 from ouroboros.contracts.schema_versions import SCHEMA_VERSION_KEY
 from ouroboros.delegate_restart_records import receiver_revoked
 from ouroboros.project_admission import carried_basis
-from ouroboros.queue_observation import POOL_COUNT_KEYS as _POOL_COUNT_KEYS, QUEUE_ALIVE_FRESH_SEC, SHARED_KEY, shared_value_slots
+from ouroboros.queue_observation import (POOL_COUNT_KEYS as _POOL_COUNT_KEYS, QUEUE_ALIVE_FRESH_SEC, SHARED_KEY,
+                                        dispatch_projection, shared_value_slots)
 from ouroboros.shared_values import TOKEN_PATTERN, token, token_digest
 from ouroboros.subagents import subagent_intent_fields
 from ouroboros.utils import machine_json, read_json_dict, utc_now_iso, write_text_atomic
@@ -110,6 +98,7 @@ _STATE: Dict[str, Any] = {"revision": 0, "published": 0, "reason": "", "kept": N
 LOOP_CRASH_LIMIT = 3
 _PUBLISHER: Optional[threading.Thread] = None
 _PUBLISH_LOCK = threading.Lock()
+_TRANSFER = None  # queue_transfer.freeze and abandon alone change this under Q and _PUBLISH_LOCK
 # Under Q, continuation_admission owns each id through preparation (False), enqueue (True) and release (exact row).
 CONTINUE_PUBLICATIONS: dict[str, bool | dict] = {}
 
@@ -127,7 +116,7 @@ class _TickWriter:
 
     def start(self) -> None:
         with self.wake:
-            if self.closed or (self.thread is not None and self.thread.is_alive()):
+            if _TRANSFER is not None or self.closed or (self.thread is not None and self.thread.is_alive()):
                 return
             self.thread = threading.Thread(target=self._run, name="queue-publisher", daemon=True)
             self.thread.start()
@@ -387,6 +376,8 @@ def persist_queue_snapshot(reason: str = "") -> Optional[bool]:
         log.info("Queue snapshot not published (reason=%s): no supervisor queue in this process", reason)
         return None
     with _queue()._queue_lock:
+        if _TRANSFER is not None:
+            return False
         mark_dirty_locked(reason)
     if tick_publisher_alive():
         return None
@@ -410,6 +401,8 @@ def publish_queue_snapshot(reason: str = "") -> Optional[bool]:
 
 
 def _publish_now(reason: str) -> Optional[bool]:
+    if _TRANSFER is not None:
+        return False
     if not _queue().INITIALIZED:
         log.info("Queue snapshot not published (reason=%s): no supervisor queue in this process", reason)
         return None
@@ -417,6 +410,8 @@ def _publish_now(reason: str) -> Optional[bool]:
         return False
     while True:
         with _queue()._queue_lock:
+            if _TRANSFER is not None:
+                return False
             _STATE["revision"] += 1
             capture = _capture(reason)
         if capture is None:
@@ -432,11 +427,15 @@ def publish_queue_changes() -> Optional[bool]:
     """Publish a new revision or census, otherwise refresh liveness. A kept queue returns None.
     The async tick reports each completed write failure once. After LOOP_CRASH_LIMIT consecutive
     failures every tick returns False until a write succeeds, even while a retry is on disk."""
+    if _TRANSFER is not None:
+        return False
     if not _queue().INITIALIZED:
         return None
     if not retry_pausing_envelopes(_queue()):
         return None
     with _queue()._queue_lock:
+        if _TRANSFER is not None:
+            return False
         if _kept_by_memo():
             return None  # the saved queue is still kept: decided once, not copied or counted again
         waits = note_lane_waits()
@@ -556,10 +555,9 @@ def saved_queue_blocks_absence() -> bool:
 
 def _capture(reason: str, *, census: Optional[str] = None, pool: Optional[Dict[str, Any]] = None,
              waits: Optional[Dict[str, Dict[str, Any]]] = None) -> Optional[Dict[str, Any]]:
-    """Under Q: the thin rows and queue facts of this revision; None when the saved queue is kept. ``pool``,
-    ``census`` and ``waits`` are the tick's (one measurement); a barrier's capture measures them here, once, and
-    records the waits it captured so the next tick does not mark them again."""
-    if _kept_by_memo():
+    """Under Q, capture thin rows and facts, or return None during transfer or while keeping the saved queue.
+    Reuse the tick's measurements. A barrier measures once and records waits so the next tick won't mark them again."""
+    if _TRANSFER is not None or _kept_by_memo():
         return None
     pool = _pool_counts() if pool is None else pool
     census = _census(pool) if census is None else census
@@ -573,45 +571,16 @@ def _capture(reason: str, *, census: Optional[str] = None, pool: Optional[Dict[s
         log.info("Queue snapshot kept (reason=%s): this process has not taken the saved queue into custody", reason)
         _STATE["kept"] = _custody_key()
         return None
-    from ouroboros.project_lease import without_folder_observations
     from supervisor.dispatch_choice import lane_waits
 
     waits = lane_waits() if waits is None else waits  # beside the row (who keeps its lane now), never in its task
     _STATE["waits"] = waits
-    pending_rows, park_confirmations = [], []
     admission_holds = tuple((t, t[ADMISSION_RECEIPT_HOLD]) for t in pending_items if t.get(ADMISSION_RECEIPT_HOLD))
     with _queue()._DURABLE_SETTLED:  # Q, then the admissions' own condition, as close_durable_admissions takes them
         open_admissions = set(_queue().DURABLE_ADMISSIONS)
     carried = {hold for t, hold in admission_holds if not t.get("_terminalization_retry")}  # the decision's own row
     _STATE["admission_gaps"] = (_STATE["admission_gaps"] & open_admissions) | (open_admissions - carried)
-    for t in pending_items:
-        ticket = t.get("_park_confirmation")
-        if isinstance(ticket, (str, dict)) and ticket and isinstance(t.get("_budget_pause"), dict):
-            park_confirmations.append((t, t["_budget_pause"], ticket))
-        pending_rows.append({
-            "id": t.get("id"), "type": t.get("type"), "priority": t.get("priority"),
-            "attempt": t.get("_attempt"), "queued_at": t.get("queued_at"),
-            "queue_seq": t.get("_queue_seq"),
-            "task": _frozen({**{key: t.get(key) for key in _PENDING_FIELDS},
-                             # In-process receipt metadata never changes the saved queue format.
-                             **_saved_ticket(t, ticket),
-                             **subagent_intent_fields(t), **carried_basis(t),
-                             **{key: t[key] for key in ('admitted_dispatch', '_project_scope_none', '_working_recovery', '_seed_return', '_worker_crashes',
-                                                        # #939: the execution budget and its carried clock offset travel with the row.
-                                                        'execution_timeout_sec', '_execution_consumed_sec', '_execution_handoff_sec',
-                                                        '_execution_owner', PROGRESS_ANCESTORS_FIELD,  # carrier and admitted order
-                                                        '_archive_refusal_unsaid', '_room_made', '_opening_claim',  # restart_retention, held_notes
-                                                        ) if key in t}}),
-            **({"lane_wait": waits[str(t.get("id") or "")]} if str(t.get("id") or "") in waits else {}),
-        })
-        # Any newer capture can overtake the release barrier. Only the snapshot loses the live dispatch hold.
-        if t.get("_continuation_prepared") and CONTINUE_PUBLICATIONS.get(t.get("id")) is t:
-            pending_rows[-1]["task"]["_continuation_prepared"] = None
-    running_rows = []
-    for task_id, meta in running_items:
-        task = meta.get("task") if isinstance(meta.get("task"), dict) else {}
-        running_rows.append({"id": task_id, "type": task.get("type"), "priority": task.get("priority"),
-                             **_frozen(_row_facts(meta)), "task": _frozen(without_folder_observations(task))})
+    pending_rows, running_rows, park_confirmations = _rows(pending_items, running_items, waits)
     from ouroboros.server_restart import _AGENT_RESTART_REPLY, agent_restart_snapshot
 
     _STATE["park_activity_captured"].update(_STATE["park_activity"])
@@ -627,6 +596,8 @@ def _capture(reason: str, *, census: Optional[str] = None, pool: Optional[Dict[s
         "forced": reason in _FORCED_REASONS,
         "pending": pending_rows, "running": running_rows, "park_confirmations": park_confirmations,
         "admission_holds": admission_holds, "park_activity": list(_STATE["park_activity"].values()),
+        "promotions": [(t["_promotion_witness"], t["id"], t.get("_admission_owner_token"))
+                       for t in pending_items if "_promotion_witness" in t],
         "restore_publication": _queue().PRIOR_DIRECT_ROOTS.get(RESTORE_PUBLICATION),
         "receiver_revoked": receiver_revoked(),
         "acceptance_fences": acceptance_fences, "budget_root_fences": budget_root_fences,
@@ -634,6 +605,48 @@ def _capture(reason: str, *, census: Optional[str] = None, pool: Optional[Dict[s
         "restart_intent": agent_restart_snapshot(), "restart_reply": dict(_AGENT_RESTART_REPLY),
         "pulse": _pulse(),
     }
+
+
+def _rows(pending_items, running_items, waits):
+    """Under Q, freeze the same rows for publication and handoff comparison. Park confirmations keep live references."""
+    from ouroboros.owner_wait import governing_continuation
+    from ouroboros.project_lease import without_folder_observations
+    from supervisor.restart_retention import exact_pause_row
+
+    pending_rows, park_confirmations = [], []
+    for t in pending_items:
+        ticket = t.get("_park_confirmation")
+        if isinstance(ticket, (str, dict)) and ticket and isinstance(t.get("_budget_pause"), dict):
+            park_confirmations.append((t, t["_budget_pause"], ticket))
+        pending_rows.append({
+            "id": t.get("id"), "type": t.get("type"), "priority": t.get("priority"),
+            "attempt": t.get("_attempt"), "queued_at": t.get("queued_at"),
+            "queue_seq": t.get("_queue_seq"),
+            "task": _frozen({**{key: t.get(key) for key in _PENDING_FIELDS},
+                             # In-process receipt metadata never changes the saved queue format.
+                             **_saved_ticket(t, ticket),
+                             **subagent_intent_fields(t), **carried_basis(t),
+                             **{key: t[key] for key in ('admitted_dispatch', '_project_scope_none', '_working_recovery', '_seed_return', '_worker_crashes',
+                                                        'original_task_id', 'timeout_retry_from',  # historical retry links
+                                                        # #939: the execution budget and its carried clock offset travel with the row.
+                                                        'execution_timeout_sec', '_execution_consumed_sec', '_execution_handoff_sec',
+                                                        '_execution_owner', PROGRESS_ANCESTORS_FIELD,  # carrier and admitted order
+                                                        '_archive_refusal_unsaid', '_room_made', '_opening_claim',  # restart_retention, held_notes
+                                                        ) if key in t}}),
+            **({"lane_wait": waits[str(t.get("id") or "")]} if str(t.get("id") or "") in waits else {}),
+        })
+        # On rollback, the old prepare_wake would use this seed to observe again even on a saved continuation.
+        if "_wake_prepare" in t and not (exact_pause_row(t) or governing_continuation(t)):
+            pending_rows[-1]["task"]["_wake_prepare"] = _frozen(t["_wake_prepare"])
+        # Any newer capture can overtake the release barrier. Only the snapshot loses the live dispatch hold.
+        if t.get("_continuation_prepared") and CONTINUE_PUBLICATIONS.get(t.get("id")) is t:
+            pending_rows[-1]["task"]["_continuation_prepared"] = None
+    running_rows = []
+    for task_id, meta in running_items:
+        task = meta.get("task") if isinstance(meta.get("task"), dict) else {}
+        running_rows.append({"id": task_id, "type": task.get("type"), "priority": task.get("priority"),
+                             **_frozen(_row_facts(meta)), "task": _frozen(without_folder_observations(task))})
+    return pending_rows, running_rows, park_confirmations
 
 
 def _pulse() -> dict:
@@ -644,11 +657,8 @@ def _pulse() -> dict:
 
 
 def _pool_counts() -> Dict[str, Any]:
-    """The pool's published facts, measured by ``worker_pool_lifecycle.pool_slot_counts`` (its docstring names
-    each count) from the ACTUAL pool, plus the last reading of the machine's memory (``memory_admission``:
-    ``pool_admission.facts``, dated by its own ``read_at``). A slot mid-reap is not
-    assignable, so no reader is told of a free slot that is not. A failed measurement publishes
-    ``pool_observation_status: "unknown"`` with null counts: never zeros, which would read as an empty pool."""
+    """Live pool_slot_counts (excludes reaping slots from availability) and dated pool_admission.facts.
+    A failed reading publishes unknown with null counts: zero would mean an empty pool."""
     try:
         from supervisor import pool_admission, workers as _workers_mod
         from supervisor.worker_pool_lifecycle import pool_slot_counts
@@ -689,14 +699,11 @@ def _certified_pool(counts: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return {key: counts.get(key) for key in _POOL_COUNT_KEYS}
 
 
-def _documents(capture: Dict[str, Any]) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, str]]:
-    """Outside Q: the two documents of this capture and their texts; task values interned unless rollback-readable."""
-    from ouroboros.budget_pause import BUDGET_HOLD_KEY
-
+def publication_documents(capture: dict) -> dict:
+    """Unstamped snapshot and dispatch facts, before encoding or interning task values."""
     payload = {
         SCHEMA_VERSION_KEY: QUEUE_SNAPSHOT_SCHEMA_VERSION,
-        # Embedded rows are the shape format 1 named; an older body treats only 1 as current and would
-        # otherwise run its legacy conversion over this export (RV_MAIN, queue publication minor).
+        # Older readers would run their legacy conversion on embedded rows without the format 1 stamp.
         FORMAT_KEY: 1 if capture["rollback_readable"] else FORMAT_VERSION,
         "pending_count": len(capture["pending"]), "running_count": len(capture["running"]),
         **capture["pool"],
@@ -706,26 +713,14 @@ def _documents(capture: Dict[str, Any]) -> Tuple[Dict[str, Dict[str, Any]], Dict
         **({"park_activity": capture["park_activity"]} if capture.get("park_activity") else {}),
         "restart_intent": capture["restart_intent"], "restart_reply": capture["restart_reply"],
     }
-    fenced = {str(row.get("root_task_id") or "") for row in capture["budget_root_fences"]}
-    members = {}
-    for task in [row["task"] for row in capture["pending"]] + [row["task"] for row in capture["running"]]:
-        if str(task.get("root_task_id") or task.get("id") or "") in fenced:
-            # Rows carry every _PENDING_FIELDS key (None when unset); a member names only what is set, as the
-            # live tasks did: readers ask ``key in member`` (``queue_transitions`` reads ``_working_recovery`` so).
-            member = {key: task[key] for key in ("id", "_budget_pause", "_continuation_prepared")
-                      if task.get(key) is not None}
-            for key, fields in ((BUDGET_HOLD_KEY, ("reason", "release")),
-                                ("_owner_wait_resume", ("refusal",)), ("_working_recovery", ("refusal",)),
-                                ("_resume_selection", ("fence_id", "refusal")),
-                                ("_budget_pause_resume", ("pause_id", "grant_id", "authority", "root_fence_id", "selected_by", "selection_door", "root_grant_id", "root_resume_generation"))):
-                if task.get(key) is not None:
-                    value = task[key]
-                    member[key] = {k: value[k] for k in fields if k in value} if isinstance(value, dict) else value
-            members[str(task.get("id") or "")] = member
-    dispatch = {"budget_root_fences": capture["budget_root_fences"], "members": members}
-    snapshot = machine_json(payload) if capture["rollback_readable"] else _share_replicated(payload)
-    return ({_SNAPSHOT_NAME: payload, "queue_dispatch.json": dispatch},
-            {_SNAPSHOT_NAME: snapshot, "queue_dispatch.json": machine_json(dispatch)})
+    return {_SNAPSHOT_NAME: payload, _DISPATCH_NAME: dispatch_projection(capture)}
+
+
+def _documents(capture: Dict[str, Any]) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, str]]:
+    documents = publication_documents(capture)
+    encode = machine_json if capture["rollback_readable"] else _share_replicated
+    return documents, {_SNAPSHOT_NAME: encode(documents[_SNAPSHOT_NAME]),
+                       _DISPATCH_NAME: machine_json(documents[_DISPATCH_NAME])}
 
 
 def _share_replicated(payload: Dict[str, Any]) -> str:
@@ -847,14 +842,14 @@ def _before_snapshot(old, new):
 
 
 def _publish(capture: Dict[str, Any], *, writer: Optional[_TickWriter] = None) -> bool:
-    """Outside Q, one writer at a time: encode, compare, then revoke -> changed documents -> certify.
-
-    ``writer``: the tick's thread names itself, so a capture of a generation that ended while it was encoding
-    (``reset`` replaced the writer) is never written over the next generation's documents.
+    """Encode before taking the publication lock, then compare, revoke, write changes and certify.
+    The tick identifies its writer so a reset during encoding cannot overwrite the new generation.
     """
+    if _TRANSFER is not None:
+        return False
     documents, encoded = _documents(capture)
     with _PUBLISH_LOCK:
-        if capture["receiver_revoked"] != receiver_revoked():
+        if _TRANSFER is not None or capture["receiver_revoked"] != receiver_revoked():
             return False  # a captured return cannot be published after revocation
         if _queue().PRIOR_DIRECT_ROOTS.get("retry_pausing_envelopes"):
             return False
@@ -906,6 +901,9 @@ def _publish(capture: Dict[str, Any], *, writer: Optional[_TickWriter] = None) -
                 _queue().QUEUE_PUBLICATION = (_queue().QUEUE_SNAPSHOT_PATH, encoded, snapshot_generation)
             _STATE["park_confirmations"] = capture["revision"], capture["park_confirmations"]
             _STATE["admission_holds"] = capture["admission_holds"]  # the held rows the bundle on disk now carries
+            if capture["promotions"]:
+                from supervisor.steering import publish_witnesses
+                publish_witnesses(capture["promotions"])  # a later Stop cannot erase the earlier publication
             for _task, _marker, ticket in capture["park_confirmations"]:
                 if hasattr(ticket, "certified"):
                     ticket.certified = True  # its moved turn may be answered even after the ticket leaves
@@ -943,6 +941,8 @@ def _complete_restore_publication(q, handover) -> None:
 
 def _refresh_alive(pool: Dict[str, Any], measured_after: int) -> Optional[bool]:
     """Refresh this generation's pulse and counts unless a newer capture already certified its own counts."""
+    if _TRANSFER is not None:
+        return False
     published = _queue().QUEUE_PUBLICATION
     if published is None:
         return None  # nothing of this process is certified; a kept saved queue stays uncertified
@@ -954,7 +954,7 @@ def _refresh_alive(pool: Dict[str, Any], measured_after: int) -> Optional[bool]:
     if not _alive_due(pulse, pool):
         return True
     with _PUBLISH_LOCK:
-        if _STATE["write_failed"]:
+        if _TRANSFER is not None or _STATE["write_failed"]:
             return False  # a barrier failed while this refresh was in flight: its revoked certificate stays revoked (R3-B)
         if _queue().QUEUE_PUBLICATION is not published or _STATE["published_seq"] > measured_after:
             return True  # a publication landed meanwhile and certified itself, or a later capture's counts stand
@@ -984,6 +984,8 @@ def _revoke_alive(state) -> None:
 
 def _certify(state, generation: str, pulse: Dict[str, Any], pool: Optional[Dict[str, Any]]) -> None:
     """Only the snapshot's pulse. A crash can lose freshness."""
+    if _TRANSFER is not None:
+        raise OSError("Queue publication is frozen for transfer")
     alive = {"generation": generation, "ts": utc_now_iso(), **pulse,
              **({"pool": pool} if pool is not None else {})}
     if _write_alive(state / _ALIVE_NAME, json.dumps(alive, separators=(",", ":"))) is False:

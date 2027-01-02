@@ -161,6 +161,27 @@ def requested_executor_route(record: Mapping[str, Any] | None) -> Dict[str, str]
     return {"kind": kind, "target_id": cleaned}
 
 
+def show_configured_routes(document: Dict[str, Any]) -> bool:
+    """Clean both copies of the configured API route in a display document. Report any edit."""
+    changed = False
+    for container in (document, document.get("metadata")):
+        if not isinstance(container, dict):
+            continue
+        snapshot = container.get("configured_subagent")
+        route = snapshot.get("route") if isinstance(snapshot, dict) else None
+        if not isinstance(route, dict) or route.get("kind") != "api_model" or not isinstance(route.get("target_id"), str):
+            continue
+        projected = requested_executor_route(container)
+        if projected == route:
+            continue
+        if projected:
+            snapshot["route"] = projected
+        else:
+            route.pop("target_id", None)
+        changed = True
+    return changed
+
+
 def show_requested_executor_route(row: Dict[str, Any]) -> None:
     """Leave a row's saved ``requested_executor_route`` as ``requested_executor_route`` shows it, in place: a copy that
     names nothing displayable is dropped, and a row without the field is never read."""

@@ -4,7 +4,6 @@ import json
 import queue
 import threading
 import time
-from types import SimpleNamespace
 
 import pytest
 
@@ -13,19 +12,8 @@ from ouroboros.owner_wait import (
     checkpoint_owner_wait, load_owner_wait, restore_owner_wait_allowed,
     set_owner_wait, wait_after_tools, worker_owner_wait,
 )
-from ouroboros.task_results import write_task_result
+from tests._owner_wait_helpers import context, take_grant
 from tests._store_shared import result_signature, seed_result, unreadable_result
-
-
-def context(tmp_path):
-    write_task_result(tmp_path, "root-1", "running")
-    return SimpleNamespace(task_id="root-1", task_attempt=1, drive_root=tmp_path,
-                           budget_drive_root=str(tmp_path), _owner_wait_requested="q1",
-                           _owner_directives=[{"text": "Keep the original form"}],
-                           _loop_mailbox_seen_ids=set(), pending_events=[],
-                           active_model="test-model", active_effort="high",
-                           active_use_local=False, active_context_mode="max",
-                           task_started_at=time.time() - 10)
 
 
 def test_checkpoint_keeps_completed_effects_and_owner_context(tmp_path):
@@ -179,6 +167,8 @@ def test_the_granted_resume_row_records_the_bound_expiry(tmp_path, monkeypatch):
     assert supervisor_wait._grant_resume("root-1", meta, worker) is True
     row = load_task_result(tmp_path, "root-1")["owner_wait"]
     assert row["state"] == "resumed" and row["resume_reason"] == "timeout"
+    assert quiz_states(tmp_path, "root-1")["q1"]["wait_for_answer"] and not frames
+    assert take_grant(pool, worker)["resume_grant_id"] == row["resume_grant_id"]
     # The bound closed: the card's projection and the live card both stop saying "waiting"
     # while the question stays open and answerable (astra round 3).
     block = quiz_states(tmp_path, "root-1")["q1"]

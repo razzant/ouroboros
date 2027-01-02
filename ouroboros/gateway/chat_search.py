@@ -349,10 +349,10 @@ def search_room(data_dir: pathlib.Path, thread_id: int, raw_query: Any, cursor: 
     ascii_key = query.lower() if query.isascii() else ""
     # Strict, as an exact row's landing reads it: "no match" is a claim about the whole room, so a registry, a binding
     # or a row's lineage the rule cannot read makes the search unavailable, never a room read without the rows it moves.
-    project_chat_ids, source_refs, bindings, rooms, _classified = _project_history_context(
+    project_chat_ids, source_refs, bindings, rooms, opening, _classified = _project_history_context(
         data_dir, thread_id, strict=True)
     row_matches_thread = _make_thread_filter(thread_id, project_chat_ids, source_refs, rooms)
-    lens = room_lens(data_dir, thread_id, project_chat_ids, source_refs, bindings, strict=True)  # its lineage too
+    lens = room_lens(data_dir, thread_id, project_chat_ids, source_refs, bindings, opening=opening)
     chrono = bool(lens["chat"].chrono)
     view = room_view_fingerprint(thread_id, project_chat_ids, source_refs, bindings) + (_CHRONOLOGICAL if chrono else "")
     state = _decode_cursor(cursor, thread_id, view, digest, chrono) if cursor else None

@@ -778,6 +778,62 @@ def test_an_origin_a_ref_less_binding_gains_dates_its_project_at_once(bus):
     assert room_messages.JOB not in maintenance.due(root)
 
 
+@pytest.mark.parametrize("numeric", [False, True])
+@pytest.mark.parametrize("inner", [None, "late", "another"])
+def test_enrichment_uses_the_registered_room_and_the_table_key(bus, numeric, inner):
+    from ouroboros.owner_relay import owner_row_source
+    from tests._bindings import load_bindings, save_bindings
+
+    root = bus.root
+    room = registry.create_project(root, "home")["chat_id"]
+    former = registry.create_project(root, "other")["chat_id"]
+    old = {"project_id": "home", "project_chat_id": former if numeric else str(former), "origin_absent": "system"}
+    if inner is not None:
+        old["task_id"] = inner
+    save_bindings(root, {"bindings": {"late": old}})
+    opening = {"direction": "in", "chat_id": 1, "ts": PAST("08:00"), "text": "Start", "client_message_id": "m"}
+    ds.append(root, "chat", opening, appearances=[])
+    ref, text = owner_row_source(opening)
+    dated(root)
+    # A string is enough to place the opening, never a reason to move the task's speech.
+    ds.append(root, "chat", {"direction": "out", "chat_id": 1, "ts": PAST("09:00"), "text": "Line",
+                             "task_id": "late"}, appearances=[])
+    row = registry.bind_task_to_project(root, "late", "home", room, origin={"ref": ref, "text": text})
+    assert row == load_bindings(root)["bindings"]["late"] and row.get("task_id") == inner
+    assert row["project_chat_id"] == old["project_chat_id"]
+    assert time_of(root, room) == room_messages.newest(root, room) == PAST("09:00" if numeric else "08:00")
+    assert not time_of(root, former)
+    assert ds.meta(root, room_messages.BINDINGS_KEY) == room_messages.bindings_witness(root)
+
+
+def test_partial_opening_cannot_certify_a_miss_during_import(bus, monkeypatch):
+    root = bus.root
+    room, origin, _ = refless_binding_with_a_newer_origin(root, "home")
+    origin["ref"].pop("row_sha256", None)
+    start = ds.meta(root, room_messages.BINDINGS_KEY)
+    # A pending archive can hide an otherwise resolvable partial address. Finish just after the last miss.
+    from ouroboros import project_dialogue
+
+    lookup = project_dialogue.project_origin_rows
+    with ds.transaction(root, write=True) as conn:
+        conn.execute("INSERT INTO import_ledger (stream,name,base,size,state) VALUES ('chat','held',0,1,'pending')")
+
+    def finish(*args, **kw):
+        result = lookup(*args, **kw)
+        with ds.transaction(root, write=True) as conn:
+            conn.execute("UPDATE import_ledger SET state='done' WHERE name='held'")
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(project_dialogue, "project_origin_rows", finish)
+        registry.bind_task_to_project(root, "late", "home", room, origin=origin)
+    assert ds.range_coverage(root, "chat")["imported"]
+    assert ds.meta(root, room_messages.BINDINGS_KEY) == start
+    assert time_of(root, room) == PAST("06:00")
+    dated(root)
+    assert time_of(root, room) == PAST("08:00")
+
+
 def test_an_origin_gained_while_the_store_is_busy_is_dated_by_the_job(bus, monkeypatch):
     """The same enrichment while neither the store nor the job row can be written at once: the server's own look
     finds the job owed and its entry point dates the room from that origin, with no other message."""
@@ -1101,6 +1157,124 @@ def test_binding_delta_includes_descendant_deliveries_and_replies_to_their_work(
     registry.bind_task_to_project(root, "tree", "tree", room, origin={"absent": "system"})
     assert time_of(root, room) == PAST("08:00")
     assert room_messages.newest(root, room) == PAST("08:00")
+
+
+@pytest.mark.parametrize("fault", ["epoch", "rollback", "import", "queue"])
+@pytest.mark.parametrize("empty", [False, True])
+def test_an_unconfirmed_binding_never_advances_the_witness(bus, monkeypatch, fault, empty):
+    from ouroboros import store, store_bindings as sb
+
+    root = bus.root
+    room = registry.create_project(root, "home")["chat_id"]
+    if not empty:
+        message_bus.send_with_budget(1, "Earlier words", ts=PAST("07:00"), task_id="move")
+    registry.bind_task_to_project(root, "first", "home", room, origin={"absent": "system"})
+    dated(root)
+    start = ds.meta(root, room_messages.BINDINGS_KEY)
+    saved = []
+    with monkeypatch.context() as hold:
+        hold.setattr(room_messages, "bound", lambda *args: saved.append(args))
+        registry.bind_task_to_project(root, "move", "home", room, origin={"absent": "system"})
+    if fault == "queue":
+        probes = []
+        with sb.read_before(root), monkeypatch.context() as locked:
+            locked.setattr(ds, "present", lambda *_: probes.append(True))
+            room_messages.bound(*saved[0])
+        assert not probes
+    else:
+        with store.open_store(root, write=True) as txn:
+            txn.set_meta(*{"epoch": (sb.EPOCH, "replacement"), "rollback": (sb.SEQ, start[1]),
+                           "import": (sb.IMPORT, {"state": "owed"})}[fault])
+        room_messages.bound(*saved[0])
+    assert not time_of(root, room) and ds.meta(root, room_messages.BINDINGS_KEY) == start
+
+
+@pytest.mark.parametrize("damage", ["needed", "older", "unrelated", "null"])
+def test_only_a_broken_binding_the_walk_needs_can_defer_a_date(bus, damage):
+    from ouroboros import store, store_bindings
+    from tests._bindings import save_bindings
+
+    root = bus.root
+    room = registry.create_project(root, "home")["chat_id"]
+    save_bindings(root, {"bindings": {"other": None}})
+    rows = [("move", "07:00")]
+    if damage != "unrelated":
+        rows.append(("other", "06:00" if damage == "older" else "08:00"))
+    for task, hour in rows:
+        ds.append(root, "chat", {"chat_id": 1, "direction": "out", "type": "photo", "task_id": task,
+                                 "root_task_id": "move", "ts": PAST(hour)}, appearances=[])
+    dated(root)
+    start = ds.meta(root, room_messages.BINDINGS_KEY)
+    if damage != "null":
+        with store.open_store(root, write=True) as txn:
+            txn.conn.execute("UPDATE task_bindings SET facts='{' WHERE task_id='other'")
+        store_bindings.forget(root)
+    with store_bindings.one_read():
+        registry.bind_task_to_project(root, "move", "home", room, origin={"absent": "system"})
+    end = room_messages.bindings_witness(root)
+    assert end != start
+    assert ds.meta(root, room_messages.BINDINGS_KEY) == (start if damage == "needed" else end)
+    assert time_of(root, room) == {"needed": "", "null": PAST("08:00")}.get(damage, PAST("07:00"))
+
+
+@pytest.mark.parametrize("when", ["next_page", "before_publication"])
+def test_dating_a_moved_tree_does_not_mix_pages_across_binding_revisions(bus, monkeypatch, when):
+    """The only complete answers are 06:00 before both moves or 10:00 after the first one."""
+    from ouroboros import project_routing_reads as reads
+    from tests._store_shared import seed_result
+
+    root = bus.root
+    home = registry.create_project(root, "home")["chat_id"]
+    other = registry.create_project(root, "other")["chat_id"]
+    origin = {"absent": "system"}
+    for child, parent in [("middle", "root"), ("older", "middle"), ("newer", "middle")]:
+        seed_result(root, child, {"parent_task_id": parent, "root_task_id": "root", "delegation_role": "subagent"})
+    registry.bind_task_to_project(root, "middle", "other", other, origin=origin)
+    for task, hour in [("root", "06:00"), ("older", "09:00")] + [("newer", "10:00")] * room_messages._PAGE:
+        ds.append(root, "chat", {"chat_id": 1, "ts": PAST(hour), "direction": "out", "type": "photo",
+                                  "task_id": task}, appearances=[])
+    dated(root)
+    assert not time_of(root, home)
+    initial = room_messages.bindings_witness(root)
+    seen, decoded = [], []
+    real, decode, newest = ds.rows_at, reads.decode_facts, room_messages.newest
+
+    def move():
+        with monkeypatch.context() as delayed:
+            delayed.setattr(room_messages, "bound", lambda *_: None)
+            for task in ("newer", "older"):
+                registry.bind_task_to_project(root, task, "home", home, origin=origin)
+
+    def counted(raw):
+        row = decode(raw)
+        decoded.append(row["task_id"])
+        return row
+
+    def read(*args, **kw):
+        batch = real(*args, **kw)
+        seen.append(len(batch))
+        if when == "next_page" and len(seen) == 2:
+            move()
+        return batch
+
+    def last(*args, **kw):
+        at = newest(*args, **kw)
+        if when == "before_publication":
+            move()
+        return at
+
+    with monkeypatch.context() as during:
+        during.setattr(ds, "rows_at", read)
+        during.setattr(reads, "decode_facts", counted)
+        during.setattr(room_messages, "newest", last)
+        registry.bind_task_to_project(root, "root", "home", home, origin=origin)
+    assert seen == [room_messages._PAGE, 2]
+    assert decoded.count("middle") == 1
+    assert room_messages.bindings_witness(root) == [initial[0], initial[1] + 3]
+    assert not time_of(root, home)
+    assert ds.meta(root, room_messages.BINDINGS_KEY) == initial
+    dated(root)
+    assert time_of(root, home) == PAST("10:00")
 
 
 @pytest.mark.parametrize("collisions", [1, 2])

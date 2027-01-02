@@ -322,9 +322,21 @@ def test_a_page_resolves_only_the_receipts_its_owner_messages_can_wear(tmp_path,
     # The pages read the journal once between them: an unchanged journal is not read again.
     assert len(parsed_all) == 1, "the journal was parsed once for every page"
 
-    # The Project's delta with nothing new renders no origin: it asks about nobody and opens no journal.
-    after = json.loads(read({"chat_id": str(alpha)})[0])["after_cursor"]
-    body, page_asked, page_resolved, page_parsed = read({"chat_id": str(alpha), "cursor": after})
+    # The newest page must resolve the opening; an empty delta needs neither that probe nor the journal.
+    lookups, lookup = [], dialogue_store.rows_by_identity
+
+    def track(root, chat_id, ts, **kwargs):
+        if ts == gone["ts"] and chat_id == gone["chat_id"]:
+            lookups.append(ts)
+        return lookup(root, chat_id, ts, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dialogue_store, "rows_by_identity", track)
+        after = json.loads(read({"chat_id": str(alpha)})[0])["after_cursor"]
+        assert lookups
+        lookups.clear()
+        body, page_asked, page_resolved, page_parsed = read({"chat_id": str(alpha), "cursor": after})
+        assert not lookups
     assert json.loads(body)["messages"] == [] and (page_asked, page_parsed, page_resolved) == ([set()], 0, set())
 
     def unreadable(*_args, **_kwargs):

@@ -529,9 +529,9 @@ def _startup_historical_materials(root, task_id, before_adoption, current, task,
 
 
 def prepare_terminal_task_files(canonical_root: pathlib.Path, task: Dict[str, Any], *,
-                                startup_result: Optional[Dict[str, Any]] = None, startup_debt=None,
+                                startup_result: Optional[Dict[str, Any]] = None, startup_debt=None, strict: bool = False,
                                 source_recovery: Literal["terminal", "terminal_or_absent", "absent_only"] = "terminal") -> Dict[str, Any]:
-    """Finish one file-save attempt without turning an I/O failure into a worker crash.
+    """Report a file-save attempt. Strict recovery needs the original exception to distinguish I/O from a mismatch.
 
     ``terminal_source_present`` is True after a strict terminal read, False for absent/nonterminal or another attempt's
     end beside a live row, None for unknown. Re-read CURRENT; pending refs stay held. A later write error keeps the
@@ -559,7 +559,7 @@ def prepare_terminal_task_files(canonical_root: pathlib.Path, task: Dict[str, An
             spellings = restored_store_spellings(canonical_root)
             child = physical_path(spellings, child)
             child = None if child == spellings[0] else child  # canonical is not a separate producer
-        if child is not None and not startup:
+        elif child is not None:
             require_owned_root(child)
         with (task_custody_lock(root, task_id, timeout_sec=PUBLICATION_LOCK_SEC) if startup else nullcontext(True)) as held:
             if not held:
@@ -667,12 +667,12 @@ def prepare_terminal_task_files(canonical_root: pathlib.Path, task: Dict[str, An
     except StoreForeign as exc:
         report.update(error=str(exc), reason_code=exc.reason, reason_detail=str(exc))
         log.warning("Terminal file preparation for %s refused: %s", task_id, exc)
-    except CustodyBusy as exc:
-        # Another publisher (a settlement or copy-back) holds the store: the next attempt
-        # completes the same work; nothing failed and no failure is stamped.
-        report["error"] = f"CustodyBusy: {exc}"
-        log.warning("Terminal file preparation for %s waits: %s", task_id, exc)
     except Exception as exc:
+        if strict:
+            raise
+        if isinstance(exc, CustodyBusy):  # Leave the work for retry without stamping failure.
+            log.warning("Terminal file preparation for %s waits: %s", task_id, exc)
+            return {**report, "error": f"CustodyBusy: {exc}"}
         from ouroboros.observability import redact_projection
 
         report["error"] = str(redact_projection(f"{type(exc).__name__}: {exc}").value)

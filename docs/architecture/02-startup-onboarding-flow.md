@@ -26,7 +26,7 @@ The server claims the data folder against any second server (§1), applies the s
 
 **The chat opens before tasks.** Until then a message is refused and not saved; Panic and Restart work. The workers wait for the stores, the saved queue, the extensions and a model provider. Whether there is one is judged from the settings alone, so a wrong key shows only at the first call. Without a provider the chat stays closed and `POST /api/tasks` refuses; when my human saves one, the supervisor starts without a restart, unless the boot has failed.
 
-**The stores.** Until the task store is ready, writes are refused with 503 `migrating`; the interface repeats a read, but not a write. If the import fails, writes stay refused until the next start. A store that is missing although a record says it was complete is reported as `StoreLost`, not begun empty, because empty lists would hide the loss and new work would make the recovery harder. When my human went back to an older version and returned, the host sees this by the commit that ran last and imports once what that version wrote into its own files. So the supervisor may note the new commit only after the stores are open.
+**The stores.** Until the task store is ready, writes get 503 `migrating`. The interface retries only reads. A missing store recorded as complete raises `StoreLost` because starting empty would hide the loss and hinder recovery. The last commit run tells the host when to import an older version's files once, so the supervisor records the new commit only after the stores open. After import, even without a provider, the host reconciles any queue transfer (§5.1) before admitting writers or starting recovery. Failure at either step keeps writes closed until the next start.
 
 Code: `server.py`, `server_liveness.py`, `server_boot.py`, `gateway/health_contracts.py`, `store_switch.py`.
 
@@ -39,6 +39,14 @@ My human ends the wait for the resolver with Stop or by withdrawing the update. 
 Before an emergency rollback the resolver's edits are rescued once more. Neither a gap in that copy nor a danger to ignored files stops the rollback, because the way back to working code must stay open; it then deletes the untracked files that the copy left out.
 
 Code: `server_boot.py`, `gateway/update_progress.py`, `supervisor/update_merge.py`.
+
+**Interrupted rollback.** This revision can read `rollback_handoff` in `.git/ouroboros-update-tx.json` but does not write that phase. Only for that marker, quit the app and launcher and keep every profile using the checkout stopped. Use Python 3.10+ and a separate clean copy of a trusted revision containing the command. Offline, a local clone of the preserved `failed-update-…` branch can supply it if you verify the revision first. Preview with the installation’s five absolute launch paths:
+
+```sh
+python -I -B /clone/scripts/finish_rollback.py --app-root /app --repo /app/repo --profile /app/data --settings-path /app/data/settings.json --pid-file /app/ouroboros.pid
+```
+
+Review `local_work` and `export_gaps` (counts of unavailable copies or failed best-effort transfers), then repeat with `--apply <preview_sha256>`. A checkout shared by two profiles can have the same branch and commit in both. An Update from before durable progress links, including 7.7.1, cannot authorize completion from those facts alone. Under launcher, server, Update and bootstrap locks, the command verifies the profile, attempt, export or compatible readers, any stash pin and a clean tree and index on the original branch and commit. It archives evidence, removes only that marker and never moves Git, applies a stash or starts work. On refusal or interruption keep the files and check `archive/rollback/<first 40 hex digits of preview_sha256>/README.txt` under the data root if present. Retry the preview only after resolving the reported problem. Retrying `rolling_back` can erase later edits.
 
 ### Onboarding wizard and completion
 

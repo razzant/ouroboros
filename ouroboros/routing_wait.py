@@ -121,6 +121,7 @@ def wait_for_promotion_admission(
     after: Dict[str, Any] | None = None,
     source_chat_id: int | None = None,
     source_row_address: str = "",
+    observe_stop: bool = False,
 ) -> Dict[str, Any]:
     """Wait for matching-token admission in the canonical task-result SSOT. A timeout carries
     the wait it measured (``waited_sec``, monotonic): reads can overrun the configured bound.
@@ -129,7 +130,8 @@ def wait_for_promotion_admission(
     ``after`` (a picker's claim fields, on the claim's source): the negative fallback reads only a
     receipt in order after that claim (``_receipt_after``), since a refusal of the same derived token
     written before it answered an earlier dispatch; ``{}`` once another act follows the claim. The
-    task-result admission stays first: it is final for its token."""
+    task-result admission stays first: it is final for its token. Only the model's observers ask for a terminal
+    Stop while admission is still open. It proves neither a queue publication nor a refusal."""
     from ouroboros.task_results import load_task_result
 
     act = {"client_message_id": str(client_message_id or ""), "routing_token": routing_token,
@@ -144,6 +146,9 @@ def wait_for_promotion_admission(
             and str(admission.get("routing_token") or "") == routing_token
         ):
             status = str(admission.get("status") or "")
+            if (observe_stop and routing_token and status == PROMOTION_ADMISSION_EMITTED
+                    and result.get("status") == "cancelled"):
+                return {"status": "unconfirmed", "task_status": "cancelled"}
             if status in {"scheduled", "rejected", "unconfirmed", "not_started"}:
                 # The EFFECTIVE destination rides back with the receipt. The
                 # admission handler re-resolves an implicit promote's project
@@ -302,22 +307,27 @@ def _settled_act(root: Path, client_message_id: str, row: Dict[str, Any]) -> Dic
     reader states an admission the waiter cannot confirm. Any other act's receipt is its annotation."""
     return wait_for_promotion_admission(
         root, str(row.get("target") or ""), str(row.get("routing_token") or ""),
-        client_message_id=client_message_id, timeout_sec=0,
+        client_message_id=client_message_id, timeout_sec=0, observe_stop=True,
     ) if str(row.get("action") or "") in ADMISSION_ROUTING_ACTIONS else row
 
 
 def routing_act_fields(row: Dict[str, Any], settled: Dict[str, Any]) -> Dict[str, Any]:
     """One recorded routing act as every reader shows it: the decision turn's startup
     receipts and the live observer (``append_routing_receipts``). ``settled``: its outcome (``_settled_act``).
-    A refusal keeps its code; a manifest says how many files were not attached.
+    The saved queue proves admission independently of the receipt under the message. A refusal keeps its code;
+    a manifest says how many files were not attached.
     """
     status, reason = str(settled.get("status") or "unconfirmed"), str(settled.get("reason") or "")
+    start = str(row.get("action") or "") in ADMISSION_ROUTING_ACTIONS
+    queued = start and status == "unconfirmed" and settled.get("queue_snapshot_persisted") is True
     manifest = row.get("attachment_manifest") if isinstance(row.get("attachment_manifest"), list) else []
     rejected = sum(1 for item in manifest if isinstance(item, dict) and item.get("status") == "rejected")
     return {
         "action": str(row.get("action") or ""), "target": str(row.get("target") or ""),
         "target_label": str(row.get("target_label") or ""),
-        "status": status, "ts": str(row.get("ts") or settled.get("confirmed_at") or ""),
+        "status": "scheduled" if queued else status, "ts": str(row.get("ts") or settled.get("confirmed_at") or ""),
+        **({"routing_receipt_status": settled.get("routing_receipt_status") or "unconfirmed"} if queued else {}),
+        **({"task_status": "cancelled"} if start and settled.get("task_status") == "cancelled" else {}),
         "project_id": str(row.get("project_id") or ""),
         **({"retry_available": True} if settled.get("retry_available") is True else {}),
         **({"reason": reason} if reason and status in {"rejected", "needs_manual_target"} else {}),
@@ -363,16 +373,19 @@ def routing_act_lines(acts: Any) -> list:
 
     def note(act: Dict[str, Any]) -> str:
         return "".join((f" ({act['reason']})" if act.get("reason") else "",
+                        ", task cancelled" if act.get("task_status") == "cancelled" else "",
                         f" in project {act['landed_in']}" if act.get("landed_in") else "",
                         f" ({act['source_note']})" if act.get("source_note") else "",
-                        ", explicit retry via start_task available" if act.get("retry_available") else "",
+                        ", get_task_result says how to ask again" if act.get("retry_available") else "",
                         f", files not staged: {'; '.join(act['files_not_staged'])}" if act.get("files_not_staged") else
                         f", {act['files_not_attached']} file(s) not attached" if act.get("files_not_attached") else "",
                         f", no outcome read for {act['files_unread']} file(s): see the new work's own input manifest"
                         if act.get("files_unread") else ""))
 
     return [f"- {act.get('action') or '?'} → {where(act)}: {act.get('status') or 'unknown'}{note(act)}, "
-            f"recorded {act.get('ts') or '?'}" for act in sorted(acts, key=lambda row: str(row.get("ts") or ""))]
+            f"recorded {act.get('ts') or '?'}"
+            + (", owner receipt unconfirmed" if act.get("routing_receipt_status") in {"failed", "unconfirmed"} else "")
+            for act in sorted(acts, key=lambda row: str(row.get("ts") or ""))]
 
 
 SENT_ACTS_HEADER = "[SENT_ACTS]"
@@ -380,9 +393,8 @@ SENT_ACTS_HEADER = "[SENT_ACTS]"
 
 def append_sent_acts(root: Path, messages: list, ctx: Any) -> bool:
     """Tell this work once what became of each act it queued (``control_events.send_act``, read by its exact token even
-    where no owner message carries it), then read that act no more. A refused or unknown note or start is told by its
-    letter (``supervisor.steering``), so it only leaves this list. An act without one tells its refusal here: a move, or
-    an act in a wait saved before there were letters, unless a boot wrote one with its verdict on that start."""
+    where no owner message carries it). A letter tells a refusal or a held outcome. Until a start settles, a later
+    queue publication can still replace its unsent letter with a confirmed landing here."""
     told = []
     for ref in getattr(ctx, "unconfirmed_routing_acts", None) or []:
         if not isinstance(ref, dict) or ref.get("told"):
@@ -394,17 +406,21 @@ def append_sent_acts(root: Path, messages: list, ctx: Any) -> bool:
             if not settled.get("status") or settled.get("reason") == "confirmation_timeout":
                 continue  # nothing recorded yet: it is still queued
             act = routing_act_fields(row, settled)
-            queued = settled.get("queue_snapshot_persisted") is True  # admitted, whatever its receipt line did
-            if act["status"] == "scheduled" or queued:
-                act.update(_landed_start_facts(root, act["target"], settled), status="scheduled")
+            if act["status"] == "scheduled":
+                act.update(_landed_start_facts(root, act["target"], settled))
             elif act["action"] == "ensure_project_scope" and row.get("project_chat_id"):  # as its placement recorded it
                 act["landed_in"] = f"room:{row['project_chat_id']}"
         except Exception:
             log.debug("a sent act's receipt was not read at this boundary", exc_info=True)
             continue
-        ref["told"] = True
-        if act["status"] in {"scheduled", "delivered", "read"} or not (ref.get("letter") or settled.get("letter")):
+        stopped = act.get("task_status") == "cancelled"
+        if (act["action"] in ADMISSION_ROUTING_ACTIONS and act["status"] == "unconfirmed"
+                and not stopped and not settled.get("reconciled_at") and not settled.get("confirmed_at")):
+            continue  # a provisional annotation alone cannot retire this start
+        if (act["status"] in {"scheduled", "delivered", "read"} or stopped
+                or not (ref.get("letter") or settled.get("letter"))):
             told.append(act)
+        ref["told"] = True
     if told:
         messages.append({"role": "user", "content": "\n".join([
             f"{SENT_ACTS_HEADER} What became of acts this work queued, from the routing rail's receipts, each told once:",

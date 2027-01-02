@@ -1,4 +1,5 @@
 """Synthetic Claudexor operations and a full Main loop with controlled route and book facts."""
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
 import hashlib
@@ -124,6 +125,28 @@ def _ends_unoffered(monkeypatch, gateway):
         "problem": {"code": "model_source_unavailable", "message": UNOFFERED, "retryable": False}})
 
 
+def _lost(begun=False, api_error="connection_failed", error_code="ECONNRESET"):
+    """Both receipts of a request Claude Code got no answer to (Claudexor #931): the operation's own and its body, with
+    nothing known of a reply or with generation ``begun``. An empty reason is a field it did not give."""
+    state, outcome, generation = ("response_received", "incomplete", "started") if begun else ("unknown",) * 3
+    given = {key: said for key, said in (("apiError", api_error), ("errorCode", error_code)) if said}
+    body = _answered(message=None, outcome=outcome, route={**ANSWERED, "model": ANSWERED["model"] if begun else None}, problem={
+        "code": "transport_unknown", "message": "Claude Code reported a connection failure.", "retryable": False,
+        "context": {"terminalReason": "api_error", **given,
+                    "failure": {"cause": "transport_unknown", "scope": "unknown", "generation": generation}}})
+    if not begun:
+        body["usage"]["output_tokens"] = 0
+    return {"state": "interrupted", "dispatch": {"state": state, "route": dict(body["route"])},
+            "response": {"state": "ready", "ref": REF}, "problem": deepcopy(body["problem"])}, body
+
+
+def _ends(gateway, *ends):
+    """The engine's operations in turn: an answer, or a lost request's two receipts (``_lost``)."""
+    gateway.receipts = {at: end[0] for at, end in enumerate(ends) if isinstance(end, tuple)}
+    gateway.results = [end[1] if isinstance(end, tuple) else end for end in ends]
+    gateway.dispatch = ["response_received"] * len(ends)
+
+
 def run_simulated_model_loop(ctx, tools, events, plan):
     ctx.context_fit_plan = tools._ctx.context_fit_plan = plan
     return loop.run_llm_loop(ctx.messages, tools, ctx.llm, ctx.drive_logs, lambda *_a, **_kw: None, queue.Queue(),
@@ -134,6 +157,7 @@ class Gateway:
     def __init__(self, results=None, dispatch=None):
         self.results = results or [result()]
         self.dispatch = dispatch or ["response_received"] * len(self.results)
+        self.receipts = {}  # by operation: its own receipt, where it says more than its result
         self.uploads = []
         self.uploaded_bytes = []
         self.accepted_operations = {}
@@ -147,7 +171,8 @@ class Gateway:
         self.pending = False
         self.read_error = False
         self.raw_result = None
-        self.operation_catalog = []
+        self.lookups = []
+        self.operation_catalog = [{"method": "POST", "path": "/v2/model-operations/lookup"}]
         self.catalog_reads = 0
         self.capture_requests = []
 
@@ -155,7 +180,7 @@ class Gateway:
         self.catalog_reads += 1
         return deepcopy(self.operation_catalog)
 
-    def upload_model_request(self, payload, *, idempotency_key, sha256, size_bytes):
+    def upload_model_request(self, payload, *, idempotency_key, sha256, size_bytes, remaining=None):
         assert isinstance(payload, bytes)
         assert hashlib.sha256(payload).hexdigest() == sha256 and len(payload) == size_bytes
         self.uploaded_bytes.append(payload)
@@ -163,7 +188,7 @@ class Gateway:
         self.uploads.append((deepcopy(payload), idempotency_key))
         return REF
 
-    def create_model_operation(self, ref, *, idempotency_key, **options):
+    def create_model_operation(self, ref, *, timeout_sec=None, idempotency_key, **options):
         assert ref == REF
         self.capture_requests.append(deepcopy(options))
         self.creates.append(idempotency_key)
@@ -175,6 +200,13 @@ class Gateway:
             raise ClaudexorUnavailable("daemon_unreachable", "lost create reply")
         return self.detail(index)
 
+    def lookup_model_operation(self, ref, *, idempotency_key, **options):
+        assert ref == REF
+        self.lookups.append(idempotency_key)
+        if idempotency_key not in self.accepted_operations:  # the engine answers so for a key it never took
+            raise ClaudexorUnavailable("model_operation_not_found", "no operation has this key", status_code=404)
+        return self.detail(self.accepted_operations[idempotency_key])
+
     def get_model_operation(self, operation_id, *, timeout_sec=None):
         self.reads.append(operation_id)
         if self.read_error:
@@ -182,6 +214,8 @@ class Gateway:
         return self.detail(int(operation_id.removeprefix("op-")))
 
     def detail(self, index):
+        if index in self.receipts:
+            return {"id": f"op-{index}", **deepcopy(self.receipts[index])}
         value = self.results[index]
         succeeded = value["outcome"] == "completed" and value["message"] is not None
         return {"id": f"op-{index}", "state": "running" if self.pending else "succeeded" if succeeded else "failed",
@@ -196,13 +230,13 @@ class Gateway:
             return self.raw_result or json.dumps(value, ensure_ascii=False).encode("utf-8")
         return value
 
-    def acknowledge_model_result(self, operation_id, sha256):
+    def acknowledge_model_result(self, operation_id, sha256, *, timeout_sec=None):
         self.acks.append((operation_id, sha256))
         if self.ack_error:
             raise self.ack_error
         return {"id": operation_id, "response": {"state": "acknowledged", "ref": REF}}
 
-    def cancel_model_operation(self, operation_id, *, reason_code):
+    def cancel_model_operation(self, operation_id, *, reason_code, timeout_sec=None):
         self.cancels.append((operation_id, reason_code))
         return {"id": operation_id, "state": "running"}
 
@@ -227,6 +261,7 @@ def setup(tmp_path, monkeypatch):
     monkeypatch.setattr(pricing, "_fetch_live_rows", lambda *_: pytest.fail("Claudexor must not fetch API pricing"))
     gateway = Gateway()
     monkeypatch.setattr(transport, "ensure_owned_gateway", lambda **_kw: gateway)
+    monkeypatch.setattr(transport, "read_owned_gateway", lambda **_kw: gateway)
     with ua.usage_scope(ua.UsageScope(drive_root=root, task_id="task-one", root_task_id="task-one")):
         yield root, gateway, LLMClient()
 
@@ -258,6 +293,31 @@ def live_wait(setup, monkeypatch):
     with model_wait.task_model_wait_scope(task=task, drive_root=root, event_queue=events,
                                           worker_slot_held=True) as controller:
         yield root, transport, client, controller, events, lambda body: gateway._decide(root, body)
+
+
+@contextmanager
+def round_attempts(root):
+    """The loop's physical send tracker distinguishes its call from a nested tool's."""
+    from ouroboros.llm_observability import SendRefusals
+    from ouroboros.transport_custody import track_physical_attempts
+
+    with track_physical_attempts(SendRefusals(None, root / "logs", None, {})):
+        yield
+
+
+@contextmanager
+def round_receiver(ctx, root):
+    with model_wait.task_model_wait_scope(task={"id": ctx.task_id}, drive_root=root, event_queue=None,
+                                          worker_slot_held=False) as owner, round_attempts(root):
+        owner.tool_context = ctx
+        owner.control_reason = lambda **_: None
+        yield
+
+
+@pytest.fixture
+def tracked_round(main_call):
+    with round_attempts(main_call[0].drive_root):
+        yield main_call
 
 
 @pytest.fixture
@@ -590,3 +650,19 @@ def _refusal_rows():
               "round_id": "e:round:5", "round": 5, "llm_call_id": "a-1", "ts": "2026-12-16T10:00:01+00:00"}
     return denial, {"model": MODEL, "use_local": False, "failure_code": "bad_request", "round_id": "e:round:5", "round": 5,
                      "llm_call_id": "b-1", "ts": "2026-12-16T10:00:02+00:00"}
+
+
+def _parked(monkeypatch):
+    """Every pause of the wait meets an exact Pause: the wait and the round's usage come back from their saved JSON."""
+    step = loop._transport_wait_step
+
+    def parked(episode, *, tools, **options):
+        going, usage = step(episode, tools=tools, **options), tools._ctx._accumulated_usage
+        if going:
+            saved, facts = json.loads(json.dumps([episode.carried(time.monotonic(), time.time()), usage], default=str))
+            vars(episode).update(vars(loop_transport.TransportWaitEpisode.resumed(saved, time.monotonic(), time.time())))
+            usage.clear()
+            usage.update(facts)
+        return going
+
+    monkeypatch.setattr(loop, "_transport_wait_step", parked)

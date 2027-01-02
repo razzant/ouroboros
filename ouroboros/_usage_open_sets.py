@@ -2,11 +2,15 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from typing import Callable
 
 from ouroboros._usage_rows import REVIEW_CUSTODY_KEYS
+from ouroboros.credit_admission_evidence import HOST_REFUSAL, host_refused_create
 from ouroboros.store_capture import Captured, capture
+
+log = logging.getLogger(__name__)
 
 ACTIVE = "state IN ('reserved','dispatched','unresolved')"
 AWAITING_ANSWER = "state IN ('dispatched','unresolved')"
@@ -65,6 +69,65 @@ INDEXES = {name: f"CREATE INDEX IF NOT EXISTS {name} ON attempts({keys}) WHERE {
                (RECEIVER_PID_INDEX, RECEIVER_PID_KEY, f"{RECEIVERS} AND {BOUND_RECEIVER}"),
                (RECEIVER_ROOT_INDEX, "root_task_id", RECEIVERS),
                *_PROJECTION_KEYS)}
+
+
+def indexed_model_evidence(row):
+    failure = row.get("physical_failure")
+    return row.get("interruption_cause") or isinstance(failure, dict) and HOST_REFUSAL in failure
+
+
+def index_interruption(txn, row):
+    """The same addressed pass finds a local release or an interrupted operation outside the task index."""
+    if (row.get("provider") == "claudexor" and indexed_model_evidence(row)
+            and (str(row.get("task_id")).startswith("system:") or any(row.get(k) for k in REVIEW_CUSTODY_KEYS))):
+        due = expired_model_call(row) or host_refused_create(row, row["attempt_id"])
+        txn.set_meta("expired_model:" + row["attempt_id"], True if due else None)
+
+
+def seed_interruptions(txn, stop_requested):
+    """Keep good entries on a partial upgrade, retrying at boot until every open row was readable."""
+    if txn.meta("expired_models_indexed"):
+        return "present"
+    sql = (f"SELECT attempt_id FROM attempts INDEXED BY attempts_open WHERE {OPEN} AND {AWAITING_ANSWER} "
+           f"AND provider='claudexor' AND NOT ({_TASK_RESULT_SCOPE} AND {_NOT_REVIEW})")
+    complete = True
+    for key, in txn.conn.execute(sql):
+        if stop_requested and stop_requested():
+            raise sqlite3.OperationalError("index build stopped")
+        try:
+            row = txn.attempt(key)
+        except json.JSONDecodeError:
+            log.warning("Invalid extra JSON for usage attempt %r. Interruption index incomplete.", key)
+            complete = False
+            continue
+        index_interruption(txn, row)
+    if not complete:
+        return "partial"
+    txn.set_meta("expired_models_indexed", True)
+    return "created"
+
+
+def expired_model_call(row) -> bool:
+    """The sender stopped waiting for this operation, even if its task continues.
+
+    Only the interrupted Vision child can leave a dispatched checkpoint. For an ordinary sender
+    wait for its unresolved transition. Old timeout rows predate the explicit cancellation handoff.
+    """
+    from ouroboros.usage_ledger import WAIT_INTERRUPTION_CAUSES
+
+    cause = row.get("interruption_cause")
+    if (cause not in WAIT_INTERRUPTION_CAUSES or row.get("provider") != "claudexor"
+            or row.get("category") == "image_generation" or row.get("kind", "attempt") != "attempt"):
+        return False
+    if row.get("state") == "unresolved":
+        failure = row.get("physical_failure")
+        if isinstance(failure, dict) and "cancel_pending" in failure:
+            return failure["cancel_pending"] is True
+        return cause == "host_timeout"
+    proof = row.get("local_answer_owner_proof")
+    return (row.get("state") == "dispatched" and "physical_failure" not in row
+            and isinstance(proof, dict) and proof.get("vision_child") is True
+            and bool(proof.get("pid")) and proof["pid"] == row.get("local_answer_owner_pid"))
 
 
 def index_clause(conn, name: str) -> str:

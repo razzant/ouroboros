@@ -672,7 +672,7 @@ class TaskModelWait:
         self.seen_controls: set[str] = set()
         self.mailbox_stamp = None
         resume = task.get("_budget_pause_resume") or {}
-        sleep_since = resume.get("sleep_exclusion_since")
+        sleep_since = resume.get("sleep_exclusion_since") or native_sleep_started_at(task.get("_owner_wait_resume"))
         self.sleep_started_monotonic: float | None = (
             time.monotonic() - max(0.0, time.time() - float(sleep_since)) if sleep_since else None)
         # Public facts every new row of this owner carries (a review operation
@@ -1420,14 +1420,11 @@ def operation_wait_scope(owner: TaskModelWait) -> Iterator[TaskModelWait]:
 
 
 def model_waitable(function: Callable | None = None, *, client_parameter: str = "self") -> Callable:
-    """Catch resource refusals before helper catches; callers may decline waiting.
-
-    ``wait_for_resources`` is call-local, leaving the shared task's overrides,
-    controls and custody intact even when a refusal returns immediately; so is a
-    round's ``defer_resource_wait``, which retains the refusal for that round.
-    """
+    """Catch resource refusals before helpers. Opting out (``wait_for_resources``) or deferring to the
+    round (``defer_resource_wait``) preserves shared overrides, controls and custody."""
     if function is None:
         return functools.partial(model_waitable, client_parameter=client_parameter)
+    from ouroboros.transport_custody import unreleased_engine_attempt
     signature = inspect.signature(function)
 
     def bind(args, kwargs):
@@ -1503,6 +1500,7 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
         route, origin = reconcile_route_pin(route, origin, error=error)
         if route is not None: error.model_role_route = route  # as sent, a control's interrupt too
         if origin is not None: error._settings_binding = origin
+        if unreleased_engine_attempt(error): raise  # preserve this binding and earlier ledger ids, open no wait
         propagate_model_control(error)
         from ouroboros.failure_classification import is_pin_mismatch, raise_following_moved
         if route is None or is_pin_mismatch(error):
@@ -1555,7 +1553,7 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
                         finish_chat_route(context, values, route, result[1])
                         return merged(result, attempts)
                 except Exception as error:
-                    rebound = compatible_profiles.reprepare_helper_rebind(context, values, error, attempts)
+                    rebound = None if unreleased_engine_attempt(error) else compatible_profiles.reprepare_helper_rebind(context, values, error, attempts)
                     if rebound is None:
                         quota_ids = begin_wait(context, receiver, error, values, route, origin, attempts, quota_ids)
                         captured = (held or WaitTier(values)).refused(error)
@@ -1566,7 +1564,7 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
                             return captured.on(resumed, passive=held is None)
                         try: values, preparation = compatible_profiles.reprepare_wait_call(context, _after_wait, error, attempts)
                         except ModelWaitInterrupted as interrupted:
-                            rebound = compatible_profiles.reprepare_helper_rebind(context, values, interrupted, attempts)
+                            rebound = None if unreleased_engine_attempt(interrupted) else compatible_profiles.reprepare_helper_rebind(context, values, interrupted, attempts)
                             if rebound is None: raise
                     if rebound is not None:
                         (values, preparation), held = rebound, None
@@ -1575,11 +1573,7 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
 
 
 def monotonic_now(review_slot_id: str | None = None) -> float:
-    """Execution clock: only confirmed quota waiting is excluded.
-
-    ISO/calendar deadlines must keep their wall clock. A reviewer reads its
-    own slot's union; ordinary task/tool execution reads the task-wide union.
-    """
+    """Exclude confirmed quota waits for the review slot or whole task. Calendar deadlines use wall time."""
     now, context = time.monotonic(), current_model_wait()
     if context is None: return now
     scope = current_usage_scope()

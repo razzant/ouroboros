@@ -30,6 +30,7 @@ def _not_asked(ctx: ToolContext, refusal: str, tail: str) -> str:
 
 
 def _ask_sender(ctx: ToolContext, question: str = "") -> str:
+    from ouroboros.native_task_wait import armed_conflict
     from ouroboros.peer_letters import (QUESTION_MAX_CHARS, QUESTION_RESERVED, admit_words, ask, can_disclose_stamp,
                                         is_letter_root, open_again, refresh_question_publication)
     from ouroboros.safety_records import safety_code
@@ -42,6 +43,9 @@ def _ask_sender(ctx: ToolContext, question: str = "") -> str:
         return _publish_tool_result(ctx, ToolResult(status="blocked", code="ACCESS_BLOCKED", text=(
             "⚠️ ASK_SENDER_UNAVAILABLE: only the root of a letter from a linked Ouroboros asks its sender; "
             "no question was recorded.")))
+    if conflict := armed_conflict(ctx, peer=True):
+        return _publish_tool_result(ctx, ToolResult(status="blocked", code="OWNER_OPERATION_REFUSED",
+            text=f"⚠️ ASK_SENDER_NOT_SENT: {conflict}. No question was recorded."))
     text = str(question or "").strip()
     if not text or len(text) > QUESTION_MAX_CHARS:
         return argument_refusal(ctx, "ASK_SENDER_QUESTION_INVALID",

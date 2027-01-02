@@ -732,6 +732,380 @@ def test_split_retry_ending_precedes_the_restored_successor(tmp_path, monkeypatc
         assert ended["admitted_dispatch_attempt"] == 2 and TID not in obligations.members(tmp_path, "pending_drives")
 
 
+def _stopped_again(tmp_path, monkeypatch, *, ended, question=False, named=True):
+    """A wait one update returned meets the next one. Its row says waiting even before the new worker has parked again;
+    if that worker ended by itself first (``ended``), only its own drive says so. This update's stop has put the row in
+    the queue and has yet to look at the drive. Its receipt names the wait, unless that came too late (``named``)."""
+    from ouroboros import owner_wait
+    from supervisor import restart_retention, restart_returns
+    from tests._budget_pause_exact_helpers import _save_warm_sleep
+
+    queue, workers, task, drive, text, env = _saved_split_retry(tmp_path, monkeypatch, ended=False)
+    tid = task["id"]
+    _pool_events(workers, monkeypatch)
+    assert agent.OuroborosAgent._persist_running_record(SimpleNamespace(env=env), task)
+    task["_owner_wait_resume"] = {**_save_warm_sleep(tmp_path, tid, attempt=2, question=question),
+                                  "restart_transaction_id": "earlier"}
+    if ended:
+        text, _, _ = agent._task_exception_terminal(env, task, RuntimeError("return failed"), drive / "logs")
+    assert load_task_result(drive, tid, strict=True)["status"] == ("failed" if ended else "running")
+    monkeypatch.setattr(restart_retention, "_update_returns", {})
+    monkeypatch.setattr(restart_returns, "AWAITING_UPDATE", set())
+    dead = SimpleNamespace(proc=SimpleNamespace(pid=None, is_alive=lambda: False))
+    batch = restart_retention.capture_update_returns(tmp_path, workers.RUNNING, {0: dead}, return_ids=[])
+    waits = owner_wait.prepare_owner_wait_handoffs(tmp_path, workers.RUNNING, "update", direct=()) if named else set()
+    with monkeypatch.context() as updating:
+        updating.setattr(workers, "_repo_writer_gate_reason", "managed_update")
+        restart_retention.prepare_restart_returns(tmp_path, workers.RUNNING, workers.PENDING, transaction_id="update",
+                                                  owner_wait_ids=waits)
+    workers.kill_workers(force=True, terminal_status="interrupted", result_reason="Update.", retain_saved_work=True,
+                         preserve_pending=True, preserve_running_task_ids=waits, update_return_id="update")
+    [row] = workers.PENDING
+    assert row["_attempt"] == 2
+    return queue, workers, row, batch, drive, text
+
+
+def _restored(monkeypatch, queue, workers):
+    """Another process takes the queue as it was saved. What was found out in memory only does not come with it."""
+    from ouroboros import delegate_recovery
+    from supervisor import restart_returns
+
+    queue.persist_queue_snapshot(reason="main_loop")
+    assert "_prior_terminal_unchecked" not in queue.QUEUE_SNAPSHOT_PATH.read_text(encoding="utf-8")
+    workers.PENDING.clear()
+    monkeypatch.setattr(delegate_recovery, "_PROCESS_GENERATION", f"after-{delegate_recovery._PROCESS_GENERATION}")
+    monkeypatch.setattr(restart_returns, "AWAITING_UPDATE", set())
+    queue.restore_pending_from_snapshot()
+    [row] = workers.PENDING
+    assert row["_prior_terminal_unchecked"] == "ownership_unconfirmed"
+    return row
+
+
+def _confirmed_exit(root):
+    """The launcher saw exit 42, and the finalizer confirmed the update before the queue was read again."""
+    from ouroboros import delegate_recovery
+
+    receipt = delegate_recovery._read_restart_transaction(root, "update")
+    assert receipt["update_confirmed_at"] == ""
+    delegate_recovery._write_restart_transaction(root, {
+        **receipt, "status": "normal_exit_acknowledged", "exit_code": 42, "update_confirmed_at": "then"})
+
+
+@pytest.mark.parametrize("ended", [True, False])
+def test_an_update_keeps_the_ending_behind_a_wait_it_returns_again(tmp_path, monkeypatch, ended):
+    """The next update's stop keeps the ending of a worker that did not live to park again and starts nobody over it."""
+    from ouroboros import server_maintenance
+    from tests.worker_pool_support import worker
+
+    _, workers, row, batch, _, text = _stopped_again(tmp_path, monkeypatch, ended=ended)
+    before = load_task_result(tmp_path, row["id"], strict=True)
+    assert row["_owner_wait_resume"]["awaits_update"] == "update"
+    assert (before["status"], before["owner_wait"]["state"]) == ("running", "waiting")
+    server_maintenance.check_stopped_update_returns(tmp_path, batch)
+    after = load_task_result(tmp_path, row["id"], strict=True)
+    if not ended:
+        assert after == before and workers.PENDING == [row] and "_prior_terminal_unchecked" not in row
+        return
+    assert after.get("result") == text
+    sent = worker(None, monkeypatch)
+    workers.assign_tasks()
+    assert not sent and not workers.PENDING
+
+
+def _retry_splits(queue):
+    from supervisor.queue_snapshot import archive_recovery_owed, settle_archive_recovery
+
+    assert archive_recovery_owed(queue)
+    settle_archive_recovery(queue, stop_requested=lambda: False)
+
+
+def test_only_the_proved_split_attempt_can_end_over_its_own_retained_sleep(tmp_path, monkeypatch):
+    from ouroboros.terminal_time import split_attempt_fields
+    from supervisor.restart_retention import retain_sleep_checkpoint
+    from tests._budget_pause_exact_helpers import _save_warm_sleep
+
+    _, _, task, drive, _, _ = _saved_split_retry(tmp_path, monkeypatch, ended=True)
+    tid = task["id"]
+    _save_warm_sleep(tmp_path, tid, attempt=2)
+    pause = retain_sleep_checkpoint(tmp_path, tid, 2)
+    current = load_task_result(tmp_path, tid, strict=True)
+    ending = load_task_result(drive, tid, strict=True)
+    assert current["task_attempt"] == 1
+    assert split_attempt_fields(tmp_path, drive, None, current, ending)["task_attempt"] == 2
+    assert not split_attempt_fields(tmp_path, drive, task, current, ending)  # a live executor cannot lift this pause
+    for changed in ({"_owner_hold": True}, {"status": "cancel_requested"}, {"resource_limit": {"reason": "panic_hold"}},
+                    {"owner_pause": {"state": "paused"}}, {"budget_pause": {**pause, "grant": {"grant_id": "held"}}},
+                    {"resource_limit": {"status": "budget_hold", "reason": "owner"}},
+                    {"budget_pause": {**pause, "reason": "owner"}}, {"budget_pause": {**pause, "task_attempt": 3}},
+                    {"owner_wait": {**current["owner_wait"], "wait_id": "another"}}):
+        assert not split_attempt_fields(tmp_path, drive, None, {**current, **changed}, ending)
+    assert not split_attempt_fields(tmp_path, drive, None, current, {**ending, "execution_handoff": "another"})
+    assert not split_attempt_fields(tmp_path, drive, None, current, {**ending, "drive_root": str(tmp_path)})
+
+
+@pytest.mark.parametrize(("unread", "hold"), [
+    ("split", "saved_sleep_recovery"), ("owner", "owner_restart_hold"), ("replica", "panic_hold")])
+def test_archive_retries_a_missed_assignment_under_the_saved_sleep(tmp_path, monkeypatch, unread, hold):
+    """The worker ended before its start was mirrored. Only the inner drive comparison fails on both passes."""
+    import os
+    from ouroboros import server_maintenance, terminal_time
+    from ouroboros.task_store import patch_document
+    from supervisor import restart_returns
+    from supervisor.restart_retention import park_saved_pause
+    from tests._budget_pause_exact_helpers import _save_warm_sleep
+
+    q, pool, task, drive, text, _ = _saved_split_retry(tmp_path, monkeypatch, ended=True)
+    tid = task["id"]
+    _save_warm_sleep(tmp_path, tid, attempt=2)
+    parked = park_saved_pause(task, 2, tmp_path, pause_source="restart", sleep_hold_reason=hold)
+    pool.RUNNING.clear()
+    pool.PENDING.append(parked)
+    monkeypatch.setattr(restart_returns, "AWAITING_UPDATE", set())
+    current = load_task_result(tmp_path, tid, strict=True)
+    assert current["task_attempt"] == 1 and current["resource_limit"]["reason"] == hold
+    # Give the replica its own spelling so the earlier queue and receipt comparisons still succeed.
+    replica_path = str(drive) + os.sep + "."
+    if unread == "replica":
+        patch_document(drive, tid, lambda row: {**row, "drive_root": replica_path})
+    pair = {"split": (drive, tmp_path), "owner": (str(tmp_path.resolve()), tmp_path),
+            "replica": (replica_path, drive)}[unread]
+    same_drive = terminal_time.same_drive
+    failures = []
+
+    def missing(recorded, root):
+        if (recorded, root) != pair:
+            return same_drive(recorded, root)
+        failures.append(q._queue_lock._is_owned())
+        return None
+
+    returns = server_maintenance._hold_split_returns(tmp_path)
+    report = {"recovered": [], "unresolved": [], "errors": []}
+    with monkeypatch.context() as gap:
+        gap.setattr(terminal_time, "same_drive", missing)
+        server_maintenance._check_split_returns(tmp_path, returns, report)
+        assert report["unresolved"] == [tid] and failures
+        before = len(failures)
+        _retry_splits(q)
+        assert len(failures) > before and not any(failures)
+        assert restart_returns.split_check_owed(parked) and budget_hold_fact(parked)["reason"] == hold
+        assert load_task_result(tmp_path, tid, strict=True) == current
+    _retry_splits(q)
+    result = load_task_result(tmp_path, tid, strict=True)
+    assert (result["task_attempt"], result["result"]) == (2, text)
+    assert not pool.RUNNING and not restart_returns.split_check_owed(parked)
+
+
+@pytest.mark.parametrize("change", ["generation", "row", "removed"])
+def test_an_old_drive_read_cannot_clear_a_newer_gate(tmp_path, monkeypatch, change):
+    from ouroboros import server_maintenance
+    from supervisor import ended_work_helpers, queue_snapshot
+    from tests._store_shared import unreadable_result
+
+    queue, workers, row, batch, drive, _ = _stopped_again(tmp_path, monkeypatch, ended=False)
+    disk = unreadable_result(monkeypatch, row["id"], root=drive)
+    server_maintenance.check_stopped_update_returns(tmp_path, batch)
+    disk["on"] = False
+    stopped, read, checked = [], ended_work_helpers.recover_split_ending, []
+
+    def during(root, task):
+        assert read(root, task) is None
+        checked.append(queue._queue_lock._is_owned())
+        with queue._queue_lock:
+            if change == "generation":
+                stopped.append(True)
+            elif change == "removed":
+                workers.PENDING.remove(row)
+            else:
+                row["priority"] = 17
+
+    monkeypatch.setattr(ended_work_helpers, "recover_split_ending", during)
+    queue_snapshot.settle_archive_recovery(queue, stop_requested=lambda: bool(stopped))
+    assert checked == [False] and row["_prior_terminal_unchecked"] is True
+    assert workers.PENDING == ([] if change == "removed" else [row])
+
+
+@pytest.mark.parametrize("boot,retry", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("ended", [True, False])
+def test_split_wait_deadline_needs_verified_absence(tmp_path, monkeypatch, boot, retry, ended):
+    """The deadline passes before the first drive check. Even an old reaper marker must keep the prior winner."""
+    import queue as stdqueue
+    from ouroboros import server_maintenance
+    from supervisor import queue_timeouts
+    from supervisor.restart_returns import settle_update_waits
+    from tests._store_shared import unreadable_result
+
+    queue, workers, row, batch, drive, text = _stopped_again(tmp_path, monkeypatch, ended=ended)
+    tid, jobs = row["id"], stdqueue.Queue()
+    monkeypatch.setattr(queue, "_ensure_reaper_started", lambda: None)
+    monkeypatch.setattr(queue, "_reap_queue", jobs)
+    monkeypatch.setattr(queue_timeouts, "_pending_deadline_jobs", {})
+    assert row["_prior_terminal_unchecked"] == "ownership_unconfirmed"
+    if retry:
+        row.update(workers._make_terminalization_retry_task(
+            row, tid, reason="Elapsed before dispatch", status="failed", trigger="deadline"))
+    if boot:
+        _confirmed_exit(tmp_path)
+        row = _restored(monkeypatch, queue, workers)
+    row["deadline_at"] = "2000-01-01T00:00:00Z"
+    disk = unreadable_result(monkeypatch, tid, root=drive)
+
+    def still_held():
+        assert not queue_timeouts.pending_deadline_expirable(row)
+        queue.enforce_task_timeouts()
+        assert jobs.empty() and bool(row.get("_terminalization_retry")) == retry
+        assert load_task_result(tmp_path, tid, strict=True)["status"] == "running"
+
+    still_held()
+    if boot:
+        server_maintenance._run_startup_task_recovery(tmp_path, tmp_path, skip_live_data=False, prior_worker_pids={})
+    else:
+        server_maintenance.check_stopped_update_returns(tmp_path, batch)
+        batch["quiesced"] = True
+        assert workers.open_repo_writer_admission_after_update_abort()
+    assert row["_prior_terminal_unchecked"] is True
+    _retry_splits(queue)
+    still_held()
+    disk["on"] = False
+    _retry_splits(queue)
+    settle_update_waits(queue)  # the drive answered just after this tick's deadline pass
+    queue.enforce_task_timeouts()
+    if not ended or retry:
+        queue_timeouts._reap_pending_deadline(jobs.get_nowait())
+    stored = load_task_result(tmp_path, tid, strict=True)
+    assert stored["reason_code"] == ("task_exception" if ended else "deadline")
+    assert not ended or stored["result"] == text
+    assert jobs.empty() and not workers.RUNNING
+
+
+@pytest.mark.parametrize("case,ended", [
+    *((case, ended) for case in ("unread at the stop", "the stop was cut short", "a question", "read at the start")
+      for ended in (True, False)), ("a busy publisher", True), ("locked read", True), ("drive identity", True)])
+def test_a_start_looks_for_the_ending_an_updates_stop_did_not_see(tmp_path, monkeypatch, case, ended):
+    """The stop could not read that worker's drive, or was cut short before it looked. The saved queue cannot say so:
+    the next start looks itself, and the archive duty retries an unanswered read. An ending it finds is published, and
+    nobody starts over it. A helper that was still at work goes on once, in the wait it was in, as the same attempt."""
+    from ouroboros import server_maintenance
+    from tests._store_shared import unreadable_result
+    from tests.worker_pool_support import worker
+
+    queue, workers, row, batch, drive, text = _stopped_again(
+        tmp_path, monkeypatch, ended=ended, question=case == "a question")
+    tid, wait_id = row["id"], row["_owner_wait_resume"]["wait_id"]
+    disk = unreadable_result(monkeypatch, tid, root=drive)
+    if case == "unread at the stop":
+        server_maintenance.check_stopped_update_returns(tmp_path, batch)
+        assert row["_prior_terminal_unchecked"] is True
+    _confirmed_exit(tmp_path)
+    row = _restored(monkeypatch, queue, workers)
+    sent = worker(None, monkeypatch)
+    disk["on"] = case not in ("read at the start", "a busy publisher", "locked read", "drive identity")
+    with monkeypatch.context() as gap:
+        failures = []
+        if case in ("a busy publisher", "locked read"):
+            import errno
+            from ouroboros.task_custody import CustodyBusy, holds_task_custody_lock
+
+            def locked(root, name, **kwargs):
+                if root == drive and name == tid and holds_task_custody_lock(tmp_path, tid):
+                    failures.append(queue._queue_lock._is_owned())
+                    if case == "a busy publisher":
+                        raise CustodyBusy("another publisher has it")
+                    raise OSError(errno.EIO, "second read")
+                return load_task_result(root, name, **kwargs)
+
+            gap.setattr(headless, "load_task_result", locked)
+        elif case == "drive identity":
+            from ouroboros.terminal_time import same_drive
+
+            def missing_identity(recorded, root):
+                if (recorded, root) != (str(drive), drive):
+                    return same_drive(recorded, root)
+                failures.append(queue._queue_lock._is_owned())
+                return None
+
+            gap.setattr("ouroboros.terminal_time.same_drive", missing_identity)
+        report = server_maintenance._run_startup_task_recovery(
+            tmp_path, tmp_path, skip_live_data=False, prior_worker_pids={})
+        if case == "read at the start":
+            assert report["recovered"] == [tid] * ended and not report["errors"], report
+        else:
+            assert tid in report["unresolved"], report
+            if case == "drive identity":
+                assert failures == [False]
+            _retry_splits(queue)
+            if case in ("a busy publisher", "locked read", "drive identity"):
+                assert failures == [False, False]
+            with monkeypatch.context() as tick:
+                tick.setattr("supervisor.ended_work_helpers.recover_split_ending",
+                             lambda *_a: pytest.fail("drive recovery on assignment"))
+                workers.assign_tasks()
+            assert not sent and workers.PENDING == [row] and row["_prior_terminal_unchecked"] is True
+            assert budget_hold_fact(row) is None, "it is asked again, not given up to Resume"
+    disk["on"] = False
+    if case != "read at the start":
+        _retry_splits(queue)
+    for _ in range(2):
+        workers.assign_tasks()
+    assert [(start["id"], start["_attempt"], start["_owner_wait_resume"]["wait_id"]) for start in sent] == (
+        [] if ended else [(tid, 2, wait_id)])
+    assert not workers.PENDING
+    if ended:
+        stored = load_task_result(tmp_path, tid, strict=True)
+        assert (stored["task_attempt"], stored["result"]) == (2, text) and not workers.RUNNING
+
+
+@pytest.mark.parametrize("case,ended", [("unread", True), ("unread", False), ("unproven exit", True),
+                                        ("unproven exit", False), ("a later start's ending", False)])
+def test_resume_starts_nobody_over_an_ending_that_was_not_read(tmp_path, monkeypatch, case, ended):
+    """A sleep the update came too late to name waits for my human, and so does one whose worker may have ended and
+    this start can never tell. Resume is refused until that is known: the duty that reads the drive, or the next start
+    with proof of the exit, publishes the ending or leaves the sleep to Resume."""
+    from ouroboros import server_maintenance
+    from tests._store_shared import unreadable_result
+    from tests.worker_pool_support import worker
+
+    queue, workers, row, _, drive, text = _stopped_again(tmp_path, monkeypatch, ended=ended, named=case != "unread")
+    tid = row["id"]
+    if case == "a later start's ending":  # nothing here proves that start, so its ending is neither taken nor lost
+        write_task_result(drive, tid, "failed", task_attempt=3, execution_handoff="other", result="Other ending",
+                          execution_owner=execution_owner_record(tmp_path, {**row, "_attempt": 3}, "pooled"),
+                          _terminal_observed=True)
+    _confirmed_exit(tmp_path)
+    _restored(monkeypatch, queue, workers)
+    sent = worker(None, monkeypatch)
+    disk = unreadable_result(monkeypatch, tid, root=drive)
+    disk["on"] = case == "unread"
+
+    def recover(pids):
+        return server_maintenance._run_startup_task_recovery(
+            tmp_path, tmp_path, skip_live_data=False, prior_worker_pids=pids)
+
+    assert tid in recover(None if case == "unproven exit" else {})["unresolved"]
+    if case != "unproven exit":
+        _retry_splits(queue)
+    for _ in range(2):
+        workers.assign_tasks()
+    [row] = workers.PENDING
+    assert not sent and row["_attempt"] == 2 and budget_hold_fact(row)["reason"] == "saved_sleep_recovery"
+    assert queue.resume_budget_paused_task(tid)["error"] == "saved_work_unverified"
+    disk["on"] = False
+    if case == "unproven exit":
+        _restored(monkeypatch, queue, workers)
+        assert not (report := recover({}))["errors"], report
+    if case == "unread":
+        _retry_splits(queue)
+    workers.assign_tasks()
+    if case == "a later start's ending":
+        assert workers.PENDING and queue.resume_budget_paused_task(tid)["error"] == "saved_work_unverified"
+    elif ended:
+        assert load_task_result(tmp_path, tid, strict=True)["result"] == text and not workers.PENDING
+    else:
+        assert not sent and queue.resume_budget_paused_task(tid)["ok"]
+    workers.assign_tasks()
+    resumed = not ended and case != "a later start's ending"
+    assert [(start["id"], start["_attempt"]) for start in sent] == [(tid, 2)] * resumed
+
+
 @pytest.mark.parametrize("case", ["stamped", "legacy", "possible_only", "equal", "unnumbered"])
 def test_retire_older_split_ending_preserves_original_fanout_fields(root, case):
     from ouroboros.artifacts import read_actor_source_bytes
@@ -891,8 +1265,8 @@ def test_watchdog_stop_after_running_snapshot_lost_its_split_successor(tmp_path,
         assert row["status"] == "cancelled" and row["cancel_origin"]["request_id"] == request["request_id"]
 
 
-def _boot_to_store(root, monkeypatch):
-    """Enter the real lifespan up to store publication. The fixture already has a published store."""
+def _boot_to_store(root, monkeypatch, *, before_ready=None):
+    """Enter lifespan on a fake app. Optionally take its real providerless callback off the boot thread."""
     import asyncio
     from threading import Event
 
@@ -903,6 +1277,14 @@ def _boot_to_store(root, monkeypatch):
 
     def published(drive, **kw):
         assert drive == root
+        if before_ready is None:
+            raise AtStore
+
+    callbacks = []
+
+    def registered(drive, dialogue, after_extensions):
+        assert drive == root
+        callbacks.append(after_extensions)
         raise AtStore
 
     async def enter():
@@ -932,45 +1314,275 @@ def _boot_to_store(root, monkeypatch):
         boot.setattr(server, "needs_local_model_autostart", idle)
         boot.setattr("ouroboros.gateway.history_reader.begin_generation", idle)
         boot.setattr(server.store_switch, "start", published)
+        if before_ready is not None:
+            for name in ("_exit_signalled", "_supervisor_stop"):
+                boot.setattr(server, name, Event())
+            boot.setattr(server, "_boot_stopping", lambda: False)
+            boot.setattr(server, "REPO_DIR", root)
+            boot.setattr(server, "bind_body_lifespan", lambda *a, **kw: idle)
+            boot.setattr(server, "has_startup_ready_provider", lambda _: False)
+            boot.setattr(server, "_start_supervisor_if_needed", lambda _: pytest.fail("started a supervisor"))
+            boot.setattr(server, "_await_extensions_ready", lambda _: True)
+            boot.setattr(server, "_startup_worker_pids", lambda _: {})
+            boot.setattr(server.server_boot, "recover_dialogue", idle)
+            boot.setattr("ouroboros.gateway.update_progress.finalizer_started", idle)
+            boot.setattr("supervisor.update_merge.set_assisted_admission_generation", idle)
+            boot.setattr(server.store_switch, "when_ready", registered)
         with pytest.raises(AtStore):
             asyncio.run(enter())
+        if before_ready is not None:
+            [after_extensions] = callbacks
+            before_ready(after_extensions)
+            hold = queue.prior_pool(root).providerless_hold
+            assert hold()
+            boot.setattr(server, "_supervisor_starts", server._supervisor_starts + 1)
+            assert not hold()  # Settings took over this very callback's boot.
+
+
+def _http_stop(root, key, action_id=""):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from ouroboros.gateway.tasks import api_task_cancel
+
+    body = json.dumps({"stop_action_id": action_id}).encode() if action_id else b""
+    call = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(drive_root=root)),
+                           path_params={"task_id": key}, body=AsyncMock(return_value=body),
+                           json=AsyncMock(return_value=json.loads(body) if body else {}))
+    return asyncio.run(api_task_cancel(call))
+
+
+def _first_stop_read_failure(root, monkeypatch, tid, drive, stop, active, case):
+    from unittest.mock import Mock
+
+    from ouroboros import cancel_intents as ci, store
+    from supervisor.task_ownership import TaskOwnershipRead
+
+    before = load_task_result(root, tid, strict=True)
+
+    def before_ready(ready):
+        if case == "first-handoff-busy":
+            # The missing start mirror leaves the physical assignment as our only placement proof.
+            debt = obligations.members(root, "pending_drives")[tid]
+            read_row, lost = store.Txn.get_row, []
+
+            def busy_handoff(txn, set_name, identity):
+                if set_name == "pending_drives" and identity == tid:
+                    lost.append(identity)
+                    raise store.StoreBusy("handoff read busy")
+                return read_row(txn, set_name, identity)
+
+            with monkeypatch.context() as gap:
+                gap.setattr(store.Txn, "get_row", busy_handoff)
+                refused = stop(tid)
+            assert refused.status_code == 503 and json.loads(refused.body)["reason_code"] == "cancel_intent_write_failed"
+            assert lost == [tid] and not active()
+            assert load_task_result(root, tid, strict=True) == before
+            assert obligations.members(root, "pending_drives")[tid] == debt
+            # Fail the placement comparison, not prior_pool's check of the server's own root.
+            from ouroboros.terminal_time import same_drive
+
+            compared = []
+
+            def unreadable_identity(recorded, compared_root):
+                if str(recorded) != str(drive) or str(compared_root) != str(root):
+                    return same_drive(recorded, compared_root)
+                compared.append((recorded, compared_root))
+                return None
+
+            with monkeypatch.context() as gap:
+                gap.setattr("ouroboros.terminal_time.same_drive", unreadable_identity)
+                refused = stop(tid)
+            assert refused.status_code == 503 and json.loads(refused.body)["reason_code"] == "cancel_intent_write_failed"
+            assert len(compared) == 1
+            assert not active()
+            assert load_task_result(root, tid, strict=True) == before
+            assert obligations.members(root, "pending_drives")[tid] == debt
+        faults = []
+        owner, name = (ci, "active_intent") if case == "first-projection" else (TaskOwnershipRead, "load")
+        read, original = getattr(owner, name), ci.active_intent
+
+        def busy(*args, **kwargs):
+            accepted = original(root, tid, strict=True)
+            if not accepted or faults:
+                return read(*args, **kwargs)
+            faults.append(accepted)
+            raise store.StoreError("first read after accepting Stop")
+
+        with monkeypatch.context() as gap:
+            gap.setattr(owner, name, busy)
+            response = stop(tid)
+        assert response.status_code == 202
+        pending = active()
+        assert faults == [pending]
+        assert pending["state"] == "requested" and pending["request_id"] == json.loads(response.body)["request_id"]
+        assert pending[ci.SPLIT_EXIT_WAIT] == pending["generation"] == 1
+        assert load_task_result(root, tid, strict=True) == before
+        # The same read failure on a local task grants no providerless retry.
+        write_task_result(root, "local", "scheduled", drive_root=str(root))
+        with monkeypatch.context() as gap:
+            gap.setattr(TaskOwnershipRead, "load", Mock(side_effect=store.StoreError("busy")))
+            assert stop("local").status_code == 202
+        ordinary = active("local")
+        assert ci.SPLIT_EXIT_WAIT not in ordinary and ordinary["generation"] == 0
+        ready()  # the callback actually registered by server.lifespan, with no supervisor tick
+        assert active("local") == ordinary and load_task_result(root, "local", strict=True)["status"] == "scheduled"
+        assert not active()
+        assert load_task_result(root, tid, strict=True)["cancel_origin"]["request_id"] == pending["request_id"]
+
+    _boot_to_store(root, monkeypatch, before_ready=before_ready)
+
+
+def _overlap_stops(root, monkeypatch, tid, drive, stop, active, recover):
+    """Both drivers enter custody before either claims. The slower one returns after the boot retry."""
+    from ouroboros import cancel_intents as ci
+    from tests._store_shared import unreadable_result
+
+    # An earlier quiet pass left an ordinary, unmarked request. Neither press
+    # may turn that earlier custody decision into a fresh generation-zero wait.
+    intent = ci.request_cancel(root, tid, source="http_single")
+    assert queue.drive_cancel_intent_scope(tid, deliver=False) == queue.CANCEL_FAILED
+    ordinary = active()
+    assert ordinary["generation"] == 1 and ci.SPLIT_EXIT_WAIT not in ordinary
+    claim, seen, releases, replies = ci.claim_intent, [], [], []
+
+    def delayed(*args, **kwargs):
+        seen.append(active())
+        if len(seen) == 1:
+            replies.append(stop(tid, "overlap"))
+            releases.append(active())
+            unreadable_result(gap, tid, root=drive)
+            recover(exited=True)
+            releases.append(active())
+        return claim(*args, **kwargs)
+
+    with monkeypatch.context() as gap:
+        gap.setattr(ci, "claim_intent", delayed)
+        replies.append(stop(tid, "overlap"))
+    assert [r.status_code for r in replies] == [202, 202]
+    assert {json.loads(r.body)["request_id"] for r in replies} == {intent["request_id"]}
+    first, second, boot = seen
+    assert first == second and ci.SPLIT_EXIT_WAIT not in first
+    marked, retried = releases
+    assert boot == marked and marked[ci.SPLIT_EXIT_WAIT] == marked["generation"] == 2
+    assert retried[ci.SPLIT_EXIT_WAIT] == retried["generation"] == 3 and retried["state"] == "requested"
+    assert active() == retried  # the delayed ordinary claim could have erased the wait here
+    _boot_to_store(root, monkeypatch)
+    assert recover(exited=True)["prior_workers_ended"] and not active()
+    assert load_task_result(root, tid, strict=True)["cancel_origin"]["request_id"] == intent["request_id"]
+
+
+def _stop_across_exit(root, monkeypatch, tid, stop, active, events, case):
+    """Order the first HTTP read against the one handoff from the real providerless boot."""
+    from ouroboros import cancel_intents as ci, store
+    from supervisor import cancel_publication, task_ownership
+
+    resume, published, reads = cancel_publication.resume_split_stops, [], []
+    owner, method = (ci, "active_intent") if case == "exit-projection" else (task_ownership.TaskOwnershipRead, "load")
+    read, original, update = getattr(owner, method), ci.active_intent, ci.update_json_locked
+
+    def handoff(q, prior_exit, holding):
+        pool = q.prior_pool(root)
+        assert prior_exit is pool.ended and prior_exit.is_set() and pool.providerless_hold is None
+
+        def publish():
+            published.append(prior_exit)
+            resume(q, prior_exit, holding)
+
+        def before_rename(path, mutate, **kwargs):
+            def writing(current):
+                written = mutate(current)
+                if not published:
+                    publish()  # boot still sees the previous projection
+                return written
+
+            return update(path, writing, **kwargs)
+
+        def first_read(reader, key, **kwargs):
+            if key == tid and not reads and (row := original(root, tid, strict=True)):
+                reads.append(row)
+                if case == "exit-claimed":
+                    publish()  # the callback takes this very generation before the read fails
+                if case != "exit-ready":
+                    raise store.StoreError("first Stop read after exit")
+            return read(reader, key, **kwargs)
+
+        if case == "exit-ready":
+            publish()
+        with monkeypatch.context() as gap:
+            if case in ("exit-rename", "exit-projection"):
+                gap.setattr(ci, "update_json_locked", before_rename)
+            gap.setattr(owner, method, first_read)
+            response = stop(tid)
+        first = reads[0]
+        if case == "exit-ready":
+            assert first["generation"] == 0 and ci.SPLIT_EXIT_WAIT not in first
+        else:
+            assert first[ci.SPLIT_EXIT_WAIT] == first["generation"] == 1
+        if case == "exit-wait":
+            assert response.status_code == 202 and active() == first and not events
+            assert json.loads(response.body)["request_id"] == first["request_id"]
+            publish()
+        elif case == "exit-claimed":
+            assert response.status_code == 404  # the concurrent handler settled it
+        else:
+            assert response.status_code == 200
+        assert not active()
+        assert load_task_result(root, tid, strict=True)["cancel_origin"]["request_id"] == first["request_id"]
+
+    monkeypatch.setattr(cancel_publication, "resume_split_stops", handoff)
+    _boot_to_store(root, monkeypatch, before_ready=lambda ready: ready())
+    assert published == [queue.prior_worker_exit(root)]
+    assert [event["task_id"] for event in events if event["type"] == "task_done"] == [tid]
 
 
 @pytest.mark.parametrize("case", ["providerless", "in-flight", "providerless-answer", "settings", "widened",
-                                  "late-answer", "standalone", "reboot", "reboot-answer", "reclaimed"])
+                                  "first-read", "first-projection", "first-handoff", "first-handoff-busy", "overlap",
+                                  "exit-wait", "exit-rename", "exit-projection", "exit-claimed", "exit-ready",
+                                  "late-answer", "standalone", "reboot", "reboot-answer", "reclaimed", "pool",
+                                  "replay", "repress-new-key", "repress-no-key",
+                                  "ready-answer", "miss-answer", "readback-answer",
+                                  "miss-readback-answer", "fast-answer",
+                                  "read", "read-answer", "crash", "registration", "registration-answer",
+                                  "registration-binding"])
 def test_http_stop_before_queue_init_waits_for_prior_split_exit(root, monkeypatch, request, case):
-    import asyncio
+    from functools import partial
+    from unittest.mock import Mock
     from ouroboros import cancel_intents, queue_observation, server_maintenance
-    from ouroboros.gateway.tasks import api_task_cancel
+    from supervisor.cancel_publication import resume_split_stops
+    from tests._post_task_synthesis import _move
+    from tests._store_shared import unreadable_result
 
     q, pool, task, drive, _, env = _saved_split_retry(root, monkeypatch, ended=False)
     request.addfinalizer(lambda: q.inherit_worker_pool(restoring=False))
     tid = task["id"]
-    assert agent.OuroborosAgent._persist_running_record(SimpleNamespace(env=env), task)
+    if case.startswith("first-handoff"):
+        write_task_result(root, tid, "interrupted", drive_root=None)
+    else:
+        assert agent.OuroborosAgent._persist_running_record(SimpleNamespace(env=env), task)
     before = load_task_result(root, tid, strict=True)
-    assert (before["status"], before["child_drive_root"]) == ("running", str(drive))
+    if case.startswith("first-handoff"):
+        assert not before.get("child_drive_root") and not before.get("drive_root")
+    else:
+        assert (before["status"], before["child_drive_root"]) == ("running", str(drive))
     debt = obligations.members(root, "pending_drives")[tid]
     pool.RUNNING.clear()
     events = _pool_events(pool, monkeypatch)
     monkeypatch.setattr("ouroboros.server_boot.resume_peer_replies", lambda _: None)
     monkeypatch.setattr("ouroboros.server_boot.start_held_boot_stops", lambda *_: None)
     monkeypatch.setattr("supervisor.worker_pool_lifecycle.kill_worker_tree", lambda *a, **kw: pytest.fail("worker kill"))
+    monkeypatch.setattr("ouroboros.platform_layer.pid_is_alive", lambda pid: True)
     monkeypatch.setattr("ouroboros.delegate_custody_reconcile.reconcile_task_runs", lambda *a, **kw: [])
+    monkeypatch.setattr("ouroboros.delegate_custody.reconcile_task_runs", lambda *a, **kw: [])
     monkeypatch.setattr("ouroboros.agent_task_pipeline.recover_pending_root_post_task_synthesis", lambda *a, **kw: 0)
-    monkeypatch.setattr(terminal_delivery, "deliver_miss_lane_outcome", lambda *a, **kw: True)
     monkeypatch.setattr(q, "INITIALIZED", False)
     monkeypatch.setattr(q, "OWNER_PID", None)
     monkeypatch.setattr(q, "QUEUE_PUBLICATION", None)
-    _boot_to_store(root, monkeypatch)
-    assert not q.INITIALIZED and not q.owns_live_queue(root)
+    repeat_ids = {"replay": "click-1", "repress-new-key": "click-2", "repress-no-key": ""}
 
-    async def empty_body():
-        return b""
+    stop = partial(_http_stop, root)
 
-    def stop(key):
-        call = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(drive_root=root)),
-                               path_params={"task_id": key}, body=empty_body)
-        return asyncio.run(api_task_cancel(call))
+    def active(key=tid):
+        return cancel_intents.active_intent(root, key, strict=True)
 
     def recover(*, exited, hold=lambda: True):
         # Exercise the real prior-worker decision with no OS lookup or signal.
@@ -980,30 +1592,42 @@ def test_http_stop_before_queue_init_waits_for_prior_split_exit(root, monkeypatc
             return server_maintenance._run_startup_task_recovery(
                 root, root, skip_live_data=False, prior_worker_pids={777: {"pid": 777}}, providerless_hold=hold)
 
+    snapshot = q.QUEUE_SNAPSHOT_PATH.read_bytes()
+    def attached_bus(*, create=True):
+        if create and case not in ("late-answer", "fast-answer", "standalone"):
+            pytest.fail("a providerless Stop must not start an event bus")
+        if case == "registration-binding":
+            raise RuntimeError("event bus not attached")
+        return SimpleNamespace(put=events.append)
+
+    monkeypatch.setattr(pool, "get_event_q", attached_bus)
+    if case.startswith(("first-", "exit-")):
+        if case.startswith("exit-"):
+            _stop_across_exit(root, monkeypatch, tid, stop, active, events, case)
+        else:
+            _first_stop_read_failure(root, monkeypatch, tid, drive, stop, active, case)
+        assert not q.INITIALIZED and q.QUEUE_SNAPSHOT_PATH.read_bytes() == snapshot
+        return
+    _boot_to_store(root, monkeypatch)
+    assert not q.INITIALIZED and not q.owns_live_queue(root)
     if case == "standalone":
         q.init(root)
         assert stop(tid).status_code == 200
         assert load_task_result(root, tid)["status"] == "cancelled"
         return
-
-    snapshot = q.QUEUE_SNAPSHOT_PATH.read_bytes()
-    reboot = case in ("reboot", "reboot-answer")
-    if reboot or case in ("providerless", "in-flight"):
-        def attached_bus(*, create=True):
-            if create:
-                pytest.fail("a providerless Stop must not start an event bus")
-            return SimpleNamespace(put=events.append)
-
-        monkeypatch.setattr(pool, "get_event_q", attached_bus)
+    if case == "overlap":
+        _overlap_stops(root, monkeypatch, tid, drive, stop, active, recover)
+        assert q.QUEUE_SNAPSHOT_PATH.read_bytes() == snapshot
+        return
     if case == "in-flight":
         # Boot confirms exit after the first driver saw the gap but before it returned the claim.
         release, crossed = cancel_intents.release_claim, []
 
         def confirm_then_release(*args, **kwargs):
-            claim = cancel_intents.active_intent(root, tid, strict=True)
+            claim = active()
             assert claim["state"] == "claimed" and not crossed
             assert recover(exited=True)["prior_workers_ended"]
-            assert cancel_intents.active_intent(root, tid, strict=True) == claim
+            assert active() == claim
             assert load_task_result(root, tid, strict=True) == before
             crossed.append(claim["request_id"])
             return release(*args, **kwargs)
@@ -1011,30 +1635,35 @@ def test_http_stop_before_queue_init_waits_for_prior_split_exit(root, monkeypatc
         monkeypatch.setattr(cancel_intents, "release_claim", confirm_then_release)
         assert stop(tid).status_code == 200  # this time the same call can report the settlement
         assert crossed == [load_task_result(root, tid, strict=True)["cancel_origin"]["request_id"]]
-        assert not cancel_intents.active_intent(root, tid, strict=True)
+        assert not active()
         assert q.QUEUE_SNAPSHOT_PATH.read_bytes() == snapshot
         return
 
-    response = stop(tid)
+    response = stop(tid, "click-1" if case in repeat_ids else "")
     reply = json.loads(response.body)
     assert response.status_code == 202 and reply["cancel_state"] == "pending", reply
     request_id = reply["request_id"]
+    pending = active()
+    assert pending["request_id"] == request_id and pending["state"] == "requested"
+    assert pending[cancel_intents.SPLIT_EXIT_WAIT] == pending["generation"]
     stale = {"generation": "old", "_queue_alive": {"generation": "old", "prior_workers_ended": True}}
     assert queue_observation.prior_workers_ended(root, stale) is False
     assert load_task_result(root, tid, strict=True) == before and obligations.members(root, "pending_drives")[tid] == debt
     assert not any(e["type"] == "task_done" for e in events)
-    if case in ("settings", "widened", "reclaimed"):
+    if case in ("settings", "widened", "reclaimed", "pool"):
         claim, changed = cancel_intents.claim_intent, []
-        pending = cancel_intents.active_intent(root, tid, strict=True)
 
         def before_claim(*args, **kwargs):
-            # Settings, a wider Stop or another claimant wins just before the claim write.
+            # Change the boot, scope or claimant just before the claim write.
             changed.append(case)
+            if case == "pool":
+                queue_observation.bind_prior_pool(root)
             if case == "widened":
                 cancel_intents.request_cancel(root, tid, source="http_cascade", scope=cancel_intents.SCOPE_CASCADE)
             if case == "reclaimed":
                 # Even another handoff for the same request belongs to a new generation.
-                other = claim(root, tid, owner="cancel_task_custody")
+                other = claim(root, tid, owner="cancel_task_custody", only_if=lambda row: row == pending)
+                assert cancel_intents.SPLIT_EXIT_WAIT not in other
                 assert cancel_intents.release_claim(
                     root, tid, request_id=request_id, expected_generation=other["generation"],
                     waiting_for=cancel_intents.SPLIT_EXIT_WAIT, error=pending["last_error"])
@@ -1042,59 +1671,175 @@ def test_http_stop_before_queue_init_waits_for_prior_split_exit(root, monkeypatc
 
         monkeypatch.setattr(cancel_intents, "claim_intent", before_claim)
         recover(exited=True, hold=lambda: "settings" not in changed)
-        current = cancel_intents.active_intent(root, tid, strict=True)
+        current = active()
         assert changed == [case] and current["request_id"] == request_id
         assert current["scope"] == ("cascade" if case == "widened" else "single")
         assert current["generation"] == pending["generation"] + int(case == "reclaimed")
         assert current["state"] == "requested"
         assert load_task_result(root, tid, strict=True) == before and not events
         return
-    if reboot or case in ("providerless", "providerless-answer"):
-        # A confirmed exit alone cannot settle against an undecided queue.
-        pending = cancel_intents.active_intent(root, tid, strict=True)
-        assert pending["request_id"] == request_id and pending["state"] == "requested"
-        if reboot:
-            # Another single Stop saw the very same gap, but its caller suppressed delivery.
+    fault = case.removesuffix("-answer")
+    answer = fault != case
+    if case == "registration-binding":
+        fault = "registration"
+    if fault in ("ready", "miss", "readback", "miss-readback", "fast"):
+        from ouroboros import delegate_terminal, store, task_results
+
+        miss = fault in ("miss", "miss-readback")
+        fail_read = fault in ("readback", "miss-readback", "fast")
+        text, _, _ = _emit(env, task)
+        _move(root, tid)
+        assert delegate_terminal.record_terminal_reconciliation(root, tid, {
+            "task_id": tid, "audit_status": "ok", "open_run_ids": ["old-run"], "unreconciled": ["old-run"]})
+        if fault == "fast":  # the initialized queue's ordinary Stop sees the adopted answer too
+            q.init(root, restore_owed=True)
+            assert q.restore_pending_from_snapshot() == 0
+            assert recover(exited=True, hold=None)["recovered"] == [tid]
+        refresh, read = delegate_terminal.refresh_terminal_reconciliation, task_results.read_document
+        observed, failed = [], []
+
+        def reconcile(path, key, **kw):
+            if key != tid or kw.get("trigger") != "kill_path_clear":
+                return refresh(path, key, **kw)
+            row = load_task_result(root, tid, strict=True)
+            observed.append((active()["state"], row["result"], row["delegate_terminal_reconciliation"]["open_run_ids"]))
+            changed = refresh(path, key, **kw)
+            if fail_read:
+                gap.setattr(task_results, "read_document", fail_once)
+            return changed
+
+        def fail_once(path, key, **kw):
+            if path == root and key == tid and not failed:
+                failed.append(key)
+                raise store.StoreError("canonical result busy after reconciliation")
+            return read(path, key, **kw)
+
+        with monkeypatch.context() as gap:
+            gap.setattr(delegate_terminal, "refresh_terminal_reconciliation", reconcile)
+            if miss:  # leave copy-back to Stop itself
+                gap.setattr(headless, "prepare_terminal_task_files", Mock(side_effect=OSError("startup busy")))
+            if fault == "fast":
+                assert q.drive_cancel_intent_scope(tid) == q.CANCEL_FAILED
+            else:
+                report = recover(exited=True)
+                assert report["recovered"] == ([] if miss else [tid])
+        assert observed == [("claimed", text, ["old-run"])]
+        assert load_task_result(root, tid, strict=True)["delegate_terminal_reconciliation"]["open_run_ids"] == []
+        if fail_read:
+            assert failed == [tid] and not terminal_delivery.pending_deliveries(root, strict=True)
+            assert not any(e["type"] == "send_message" for e in events)
+            released = active()
+            assert released["state"] == "requested" and released["request_id"] == request_id
+            if fault == "fast":
+                assert q.drive_cancel_intent_scope(tid) == q.CANCEL_ALREADY_SETTLED
+            else:
+                assert released[cancel_intents.SPLIT_EXIT_WAIT] == released["generation"]
+                _boot_to_store(root, monkeypatch)
+                assert recover(exited=True)["prior_workers_ended"]
+        owed, = terminal_delivery.pending_deliveries(root, strict=True)
+        sent, = [e for e in events if e["type"] == "send_message"]
+        for event in (owed, sent):
+            assert event["delivery_id"] == terminal_delivery.delivery_id_for(tid, text)
+            assert event["text"] == text and not event.get("terminal_custody_notice")
+    elif fault != "late":
+        interrupted = fault in ("read", "crash", "registration") or case in repeat_ids
+        if fault == "reboot":
+            # A quiet claimant takes a marked wait but cannot pass it on to boot.
             other_drive = headless.prepare_task_drive(root, "quiet", "empty")
             write_task_result(root, "quiet", "running", child_drive_root=str(other_drive))
-            cancel_intents.request_cancel(root, "quiet", source="http_single")
+            assert stop("quiet").status_code == 202 and cancel_intents.SPLIT_EXIT_WAIT in active("quiet")
             assert q.drive_cancel_intent_scope("quiet", deliver=False) == q.CANCEL_FAILED
-            quiet = cancel_intents.active_intent(root, "quiet", strict=True)
+            quiet = active("quiet")
             assert quiet["state"] == "requested" and quiet["last_error"] == pending["last_error"]
+            assert cancel_intents.SPLIT_EXIT_WAIT not in quiet
+        if answer:
+            text, _, _ = _emit(env, task)
+            before = load_task_result(root, tid, strict=True)
         with monkeypatch.context() as gap:
-            if reboot:
+            if case == "crash":
+                # The claim has just reached disk. Its caller never receives it.
+                gap.setattr(cancel_intents, "_record_press", Mock(side_effect=OSError("lost the claim receipt")))
+            elif fault == "registration":
+                _move(root, tid)  # this hidden task now owes a real Project notice
+                gap.setattr(terminal_delivery, "register_pending_delivery", lambda *a, **kw: False)
+            elif fault == "read" or case in repeat_ids:
+                unreadable_result(gap, tid, root=drive)  # both boot copy-back and Stop's own strict read
+            elif fault == "reboot":
                 gap.setattr(queue_observation, "read_saved_queue",
                             lambda *a, **kw: queue_observation.SavedQueue("unreadable", {}))
             else:
                 gap.setattr("supervisor.queue_snapshot._RESTORE_FAILED", {str(q.QUEUE_SNAPSHOT_PATH.absolute()): "apply"})
-            assert "startup_ownership_unconfirmed: RuntimeError" in recover(exited=True)["errors"]
-        assert queue_observation.prior_workers_ended(root) is False
-        assert cancel_intents.active_intent(root, tid, strict=True) == pending
-        assert load_task_result(root, tid, strict=True) == before
-        answer = case in ("providerless-answer", "reboot-answer")
-        if answer:
-            text, _, _ = _emit(env, task)
-        if reboot:
+            report = recover(exited=True)
+            if case in repeat_ids:
+                first = active()
+                assert first["state"] == "requested" and first["request_id"] == request_id
+                assert first["generation"] == pending["generation"] + 1
+                assert first[cancel_intents.SPLIT_EXIT_WAIT] == first["generation"]
+                replay = stop(tid, repeat_ids[case])
+                assert replay.status_code == 202 and json.loads(replay.body)["request_id"] == request_id
+        assert queue_observation.prior_workers_ended(root) is interrupted
+        observed = active()
+        if case in repeat_ids:
+            # A new press replaces the follow-up control, but keeps the same single Stop.
+            assert observed["scope"] == "single" and observed[cancel_intents.SPLIT_EXIT_WAIT] == observed["generation"]
+            control = observed["followup_stop"]
+            if case == "replay":
+                assert control == pending["followup_stop"]
+            else:
+                assert control["control_id"] != pending["followup_stop"]["control_id"]
+                assert len(control["action_receipts"]) == (2 if case == "repress-new-key" else 1)
+        if interrupted:
+            assert observed["request_id"] == request_id
+            assert observed["generation"] == pending["generation"] + (2 if case in repeat_ids else 1)
+            assert observed["state"] == ("claimed" if case == "crash" else "requested")
+            if case == "crash":
+                resume_split_stops(q, q.prior_worker_exit(root), lambda: True)
+                assert active() == observed  # the same live server still owns this claim
+                monkeypatch.setattr("ouroboros.process_custody._SESSION_ID", "replacement-server")
+        else:
+            assert "startup_ownership_unconfirmed: RuntimeError" in report["errors"] and observed == pending
+        if fault == "registration":
+            assert load_task_result(root, tid)["status"] == ("completed" if answer else "cancelled")
+            assert not terminal_delivery.pending_deliveries(root, strict=True)
+        else:
+            assert load_task_result(root, tid, strict=True) == before and not events
+        if fault == "reboot" or interrupted:
             first = q.prior_pool(root)
             _boot_to_store(root, monkeypatch)
             assert q.prior_pool(root) is not first and queue_observation.prior_workers_ended(root) is False
-            assert cancel_intents.active_intent(root, tid, strict=True) == pending
+            assert active() == observed
+        if case == "registration-binding":
+            # First boot lost registration; second boot cannot prove where the receipt belongs.
+            from ouroboros.projects_registry import project_chat_for_task
+            from tests._bindings import break_bindings, heal_bindings
+
+            room = project_chat_for_task(root, tid, strict=True)
+            assert room and not load_task_result(root, tid, strict=True).get("chat_id")
+            break_bindings(root)
+            assert recover(exited=True)["prior_workers_ended"]
+            retry = active()
+            assert retry and retry["request_id"] == request_id and retry["state"] == "requested"
+            assert retry[cancel_intents.SPLIT_EXIT_WAIT] == retry["generation"] == observed["generation"] + 1
+            assert not events and not terminal_delivery.pending_deliveries(root, strict=True)
+            heal_bindings(root)
+            _boot_to_store(root, monkeypatch)
         assert recover(exited=True)["prior_workers_ended"]
         assert queue_observation.prior_workers_ended(root) is True
-        saved = load_task_result(root, tid, strict=True)
-        if answer:
-            assert (saved["status"], saved["result"]) == ("completed", text)
-            assert "cancel_origin" not in saved
-        else:
-            assert (saved["status"], saved["cancel_origin"]["request_id"]) == ("cancelled", request_id)
-            assert saved["cancel_origin"]["requested_at"] == pending["requested_at"]
-        if reboot:
-            assert cancel_intents.active_intent(root, "quiet", strict=True) == quiet
+        if case in repeat_ids:
+            assert load_task_result(root, tid, strict=True)["followup_stop"] == observed["followup_stop"]
+        if fault == "reboot":
+            assert active("quiet") == quiet
             assert load_task_result(root, "quiet", strict=True)["status"] == "running"
-            cancelled = [e["task_id"] for e in events if e["type"] == "task_done" and e["status"] == "cancelled"]
-            assert cancelled == ([] if answer else [tid])
-            assert not pool.PENDING and not pool.RUNNING
-        assert not cancel_intents.active_intent(root, tid, strict=True)
+        if fault == "registration":
+            owed, = terminal_delivery.pending_deliveries(root, strict=True)
+            expected = terminal_delivery.delivery_id_for(tid, text) if answer else f"cancel:{tid}:{request_id}"
+            assert owed["delivery_id"] == expected
+            if case == "registration-binding":
+                assert owed["chat_id"] == room and not events
+        cancelled = [e["task_id"] for e in events if e["type"] == "task_done" and e["status"] == "cancelled"]
+        assert cancelled == ([] if answer or case == "registration-binding" else [tid])
+        assert not pool.PENDING and not pool.RUNNING and not active()
+        assert observed[cancel_intents.SPLIT_EXIT_WAIT] == observed["generation"]
         assert not q.INITIALIZED and q.QUEUE_SNAPSHOT_PATH.read_bytes() == snapshot
         _boot_to_store(root, monkeypatch)
         assert queue_observation.prior_workers_ended(root) is False
@@ -1108,12 +1853,17 @@ def test_http_stop_before_queue_init_waits_for_prior_split_exit(root, monkeypatc
         assert q.restore_pending_from_snapshot() == 0
         recover(exited=True, hold=lambda: False)  # a late providerless callback cannot certify its successor
         assert q.drive_cancel_intent_scope(tid) == q.CANCEL_FAILED
-        assert cancel_intents.active_intent(root, tid, strict=True)["request_id"] == request_id
+        assert active()["request_id"] == request_id
         assert recover(exited=True, hold=None)["recovered"] == [tid]
         assert q.drive_cancel_intent_scope(tid) == q.CANCEL_ALREADY_SETTLED
-        saved = load_task_result(root, tid, strict=True)
+    saved = load_task_result(root, tid, strict=True)
+    if answer:
         assert (saved["status"], saved["result"]) == ("completed", text)
-    assert not cancel_intents.active_intent(root, tid, strict=True)
+        assert "cancel_origin" not in saved
+    else:
+        assert (saved["status"], saved["cancel_origin"]["request_id"]) == ("cancelled", request_id)
+        assert saved["cancel_origin"]["requested_at"] == pending["requested_at"]
+    assert not active()
 
 
 def test_watchdog_stop_after_running_snapshot_with_current_child_drive(root, monkeypatch):

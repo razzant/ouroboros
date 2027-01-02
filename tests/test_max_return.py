@@ -1232,7 +1232,7 @@ def test_a_reprepared_max_rebound_keeps_only_the_last_dispatched_view(auto_max, 
 
 @pytest.mark.parametrize("case", ["bound_build", "another_version", "another_build", "recovery_only",
                                   "replaced_descriptor", "never_handshaken"])
-def test_an_auto_max_goes_only_to_an_engine_proven_to_bind_its_row(auto_max, case):
+def test_an_auto_max_goes_only_to_an_engine_proven_to_bind_its_row(auto_max, monkeypatch, case):
     """An Auto Max carrying the answer's row goes once to the engine whose normal handshake of its current descriptor
     generation proves the bound build: that engine is open before the send is checked, and nothing is uploaded before
     the check. Another version or build, a recovery-only handshake, one of a descriptor replaced since and none at all
@@ -1245,8 +1245,17 @@ def test_an_auto_max_goes_only_to_an_engine_proven_to_bind_its_row(auto_max, cas
     engine = {"another_version": ("6.6.6", sha), "another_build": (version, "b" * 40)}.get(case, BOUND_ENGINE)
     _handshaken(f.gateway, f.descriptor, engine,
                 serving={"recovery_only": "recovery_only", "never_handshaken": ""}.get(case, "normal"))
+    opens = 1
     if case == "replaced_descriptor":
         f.descriptor.write_text("generation 2, of another daemon", encoding="utf-8")
+        opens = 2  # the stale gateway is discarded before any upload, even for Low
+
+        def rediscover(**_bounds):
+            if f.gateway.closed:
+                return _handshaken(f.gateway, f.descriptor, serving="")  # no build proven for this generation
+            return f.gateway
+
+        monkeypatch.setattr(native.transport, "ensure_owned_gateway", rediscover)
     hint, answer = f.send()
     if case == "bound_build":
         assert f.checked == [(f.witness, 1, 0, False)] and not hint.rebound
@@ -1257,12 +1266,12 @@ def test_an_auto_max_goes_only_to_an_engine_proven_to_bind_its_row(auto_max, cas
         assert len(f.gateway.creates) == 1 and f.states() == ["settled"] and f.gateway.closed == 1
         assert (f.tool_ctx.active_context_mode, f.tool_ctx._max_wish, f.ctx.unsent_max) == ("max", None, None)
         return
-    assert f.checked == [("", 1, 0, True)] and hint.rebound and answer is None
+    assert f.checked == [("", opens, 0, True)] and hint.rebound and answer is None
     assert f.ctx.unsent_max.why == UNPROVEN  # that engine is unproven; nothing says the account changed
-    assert f.gateway.uploads == f.gateway.creates == [] and f.states() == ["released"] and f.gateway.closed == 1
+    assert f.gateway.uploads == f.gateway.creates == [] and f.states() == ["released"] and f.gateway.closed == opens
     loop_routes.leave_max(f.ctx, rebound=True)
     hint, answer = f.send()
-    assert f.checked[1:] == [("", 1, 0, False)] and not hint.rebound  # checked before its engine is opened
+    assert f.checked[1:] == [("", opens, 0, False)] and not hint.rebound  # checked before its engine is opened
     assert answer["content"] == native.result()["message"]["content"]
     ((sent, _key),) = f.gateway.uploads
     assert f"{TOLD} with compact_context mode:max, did not go on this attempt: {UNPROVEN}." in json.dumps(sent["messages"])
@@ -1281,7 +1290,9 @@ def test_a_send_that_rests_on_no_row_is_checked_before_its_engine_is_opened_and_
 
     f = auto_max
     _handshaken(f.gateway, f.descriptor)
-    monkeypatch.setattr(metadata, "endpoint_generation", lambda _endpoint: pytest.fail("no engine build is asked for"))
+    # Every operation checks the descriptor. Only a send relying on a row asks which build serves it.
+    for module in (metadata, native.transport):
+        monkeypatch.setattr(module, "remembered_engine", lambda _gateway: pytest.fail("no engine build is asked for"))
     if case == "no_max":
         loop_routes.leave_max(f.ctx)
     else:
@@ -1378,12 +1389,9 @@ def test_a_max_whose_engine_is_replaced_before_its_create_was_not_sent(auto_max,
 
 @pytest.mark.parametrize("case", ["same_build", "another_build", "known_operation"])
 def test_a_max_whose_create_may_stand_is_rejoined_only_on_the_build_it_was_checked_on(auto_max, native_setup, monkeypatch, case):
-    """The reply to an Auto Max's create is lost, so its operation may stand. The gateway opened in its place repeats
-    that create, with its idempotency key, only once a normal handshake proves the same build there: a recovery-only
-    daemon of that build is the same outage, asked nothing, and the next normal one returns the one operation. Another
-    build receives no create: the outcome stays unknown, never a proof that nothing went, the Max stays the work's view
-    instead of giving way to its Low, and the round starts no new generation over it. Once the operation's id is known,
-    reading it carries no body and goes on through any build (control)."""
+    """After Auto Max loses a create reply, look up its key only on a normal handshake proving the same build.
+    A recovering engine waits. A different build leaves the outcome unknown, preserving Max and forbidding another
+    generation. Once the id is known, control reads on the same store can follow a change of build."""
     from ouroboros import loop_llm_call, loop_transport
     from ouroboros.task_results import write_task_result
     from tests._task_controls import running
@@ -1395,11 +1403,13 @@ def test_a_max_whose_create_may_stand_is_rejoined_only_on_the_build_it_was_check
     monkeypatch.setattr(transport.config, "NETWORK_WAIT_BACKOFF_START_SEC", 0.001)
     monkeypatch.setattr(transport.config, "NETWORK_WAIT_BACKOFF_MAX_SEC", 0.001)
     _handshaken(f.gateway, f.descriptor)
+    f.gateway.store_identity = "original"
     f.gateway.lose_create = case != "known_operation"
     f.gateway.pending = f.gateway.read_error = case == "known_operation"
 
-    def reopen():
+    def reopen(**_bounds):
         replacement = native.Gateway()
+        replacement.store_identity = f.gateway.store_identity
         replacement.accepted_operations = f.gateway.accepted_operations  # one store: a repeated key is one operation
         f.descriptor.write_text(f"generation {'2' * (len(reopened) + 2)}", encoding="utf-8")
         reopened.append(_handshaken(replacement, f.descriptor, BOUND_ENGINE if case == "same_build" else (
@@ -1408,7 +1418,7 @@ def test_a_max_whose_create_may_stand_is_rejoined_only_on_the_build_it_was_check
 
     monkeypatch.setattr(transport, "read_owned_gateway", reopen)
     if case == "another_build":
-        with owner, pytest.raises(transport.ClaudexorModelError) as caught:
+        with owner, native.round_attempts(root), pytest.raises(transport.ClaudexorModelError) as caught:
             f.send()
         error = caught.value
         assert (error.code, error.problem["code"]) == ("model_outcome_unknown", "model_engine_replaced")
@@ -1418,12 +1428,13 @@ def test_a_max_whose_create_may_stand_is_rejoined_only_on_the_build_it_was_check
             "_pending_transport_outcome": {"same_operation_recoverable": error.same_operation_recoverable}})
         assert len(reopened) == 1 and reopened[0].creates == reopened[0].reads == [] and f.states() == ["unresolved"]
     else:
-        with owner:
+        with owner, native.round_attempts(root):
             hint, answer = f.send()
         assert answer["content"] == native.result()["message"]["content"] and not hint.rebound
         assert reopened[0].creates == [] and f.states() == ["settled"]
         if case == "same_build":
-            assert len(reopened) == 2 and reopened[0].reads == [] and reopened[1].creates == f.gateway.creates
+            assert len(reopened) == 2 and reopened[0].reads == [] and reopened[1].creates == []
+            assert reopened[1].lookups == f.gateway.creates
         else:
             assert len(reopened) == 1 and f.gateway.reads == reopened[0].reads == ["op-0"]
     assert len(f.gateway.creates) == len(f.gateway.accepted_operations) == len(f.gateway.uploads) == 1

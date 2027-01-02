@@ -19,7 +19,7 @@ Lifecycle belongs to the installation, not the process that first needed it:
 * ATTACH-IF-ALIVE: a live daemon serving our config dir is attached to. A
   custodied startup without a reachable control endpoint is joined across
   managers/processes; caller wait expiry (``daemon_starting``; a silent live listener:
-  ``daemon_not_answering``) never kills it. Engine writer election owns the first-launch race;
+  ``daemon_busy``) never kills it. Engine writer election owns the first-launch race;
 * ATTACH-ONLY (``review_run_isolation.attach_home``, the isolated contributor
   review, which starts no engine unattached): another data plane's running engine,
   by marker, loopback descriptor and handshake — never started, prepared, rotated,
@@ -442,6 +442,14 @@ def timed_out(exc: BaseException) -> bool:
             and isinstance(exc.__cause__, (httpx.ConnectTimeout, httpx.ReadTimeout, httpx.WriteTimeout)))
 
 
+def busy_probe(exc) -> bool:
+    """A busy or broken handshake. Process custody, admission and stop authority are separate facts."""
+    import httpx
+
+    return (exc.status_code == 503 and exc.code == "daemon_busy" or timed_out(exc)
+            or exc.status_code < 400 and isinstance(exc.__cause__, (httpx.ReadError, httpx.RemoteProtocolError)))
+
+
 class OwnedClaudexorDaemon:
     """Supervisor for the one Ouroboros-owned daemon (module singleton)."""
 
@@ -454,7 +462,6 @@ class OwnedClaudexorDaemon:
         # successful handshake writes it, so a failed probe cannot retract it.
         self._proven_engine_version = ""
         self._engine_build_sha = ""
-        self._silent_listener = False  # last probe: a listener accepted, then sent no answer
         self._attach = threading.local()  # the calling thread's attach request (ensure_owned_gateway)
         self._generation = 0
         self._stopping = False
@@ -489,10 +496,8 @@ class OwnedClaudexorDaemon:
 
         deadline = getattr(self._attach, "deadline", None)
         if deadline is not None and time.monotonic() >= deadline:
-            # The attaching caller's allowance ended: no request starts after it. The last
-            # probe's facts stand, so the start's typed outcome is the one it already earned.
             return None, "allowance_spent", "the caller's allowance ended before this probe"
-        self._silent_listener = False
+        self._attach.busy = None
         if not owned_daemon_provisioned():
             self._engine_version = self._engine_build_sha = ""
             return None, "not_provisioned", ""
@@ -521,11 +526,12 @@ class OwnedClaudexorDaemon:
             _release(gateway)
             self._engine_version = self._engine_build_sha = ""
             status = int(getattr(exc, "status_code", 0) or 0)
-            self._silent_listener = status < 400 and isinstance(exc.__cause__, (httpx.ReadTimeout, httpx.ReadError, httpx.RemoteProtocolError))
             if status in (401, 403):
                 return None, "foreign_daemon", (
                     f"{exc.code}: a live daemon answered on the owned home's descriptor port but REFUSED "
                     "our home's token — a foreign daemon recycled the port; not ours, disclosed, not killed.")
+            if busy_probe(exc):
+                self._attach.busy = endpoint
             # Local request/configuration errors and decoded response failures
             # do not prove an unavailable network; received refusals still win.
             if timed_out(exc):
@@ -537,12 +543,18 @@ class OwnedClaudexorDaemon:
             _release(gateway)  # a decoded-body or thread-retire failure leaves no open client behind
             raise
 
+    def _busy_probe_current(self) -> bool:
+        from ouroboros.gateways.claudexor_metadata import endpoint_generation
+
+        endpoint = getattr(self._attach, "busy", None)
+        return endpoint is not None and (not getattr(endpoint, "descriptor_path", "") or endpoint_generation(endpoint) is not None)
+
     def _attach_bound(self, bound: Optional[float] = None) -> Optional[float]:
         """The probe's read bound under the attaching caller's clock (``ensure_owned_gateway``):
         the phase's own bound (``bound`` when the phase names one, as a readiness poll or the
         re-probe after runtime preparation does; else a passive sweep's short bound, else the
         gateway's default read bound) clamped to what remains of the caller's allowance,
-        floored so a loopback handshake can complete; outside an attach, the bound as given."""
+        floored only outside model waits. Outside an attach the bound stands as given."""
         from ouroboros.gateways.claudexor import _READ_TIMEOUT_SEC
 
         if bound is None:
@@ -551,7 +563,7 @@ class OwnedClaudexorDaemon:
         if deadline is None:
             return bound
         return max(min(_READ_TIMEOUT_SEC if bound is None else bound, deadline - time.monotonic()),
-                   _ADMISSION_POLL_SEC / 3.0)
+                   0.0 if getattr(self._attach, "model_wait", False) else _ADMISSION_POLL_SEC / 3.0)
 
     @property
     def engine_version(self) -> str:
@@ -791,6 +803,7 @@ class OwnedClaudexorDaemon:
             return self._accept_endpoint(endpoint, generation)
         if not self._startup_pids():
             self._refuse_latched_spawn()  # a peer's failure may have latched during preparation
+            self._attach.busy = None  # this process has no probe yet
             self._spawn(selected, generation)
         return self._wait_for_start(generation, startup_wait_sec)
 
@@ -864,11 +877,18 @@ class OwnedClaudexorDaemon:
         if caller is not None and caller < deadline:
             deadline = caller
         census_at, absent = started, 0
+        # Only a model call returns to its own paced loop. Wake and Restart own the entire window here.
+        model_wait = getattr(self._attach, "model_wait", False)
+        pids = None
         while True:
             self._check_start_generation(generation)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
+            if model_wait and self._busy_probe_current():
+                if pids := self._startup_pids():
+                    break
+                self._attach.busy = None
             endpoint = self._alive_endpoint(timeout_sec=min(remaining, SHORT_POLL_TIMEOUT_SEC))
             if endpoint is not None:
                 return self._accept_endpoint(endpoint, generation)
@@ -882,20 +902,21 @@ class OwnedClaudexorDaemon:
                     census_at, absent = now + _SPAWN_WAIT_SEC, 0
                 elif (absent := absent + 1) > 1:  # the second look: a peer writes its row just after its spawn
                     break
-            if deadline > now:
+            if deadline > now and not (model_wait and self._busy_probe_current() and not absent):
                 time.sleep(min(_SPAWN_POLL_SEC, deadline - now))
         self._check_start_generation(generation)
         wait = time.monotonic() - started
-        pids = self._startup_pids()
+        pids = pids or self._startup_pids()
         detail = self._startup_diagnostic(pids)
-        if pids:  # a live listener that accepted and stayed silent is not answering, not starting
-            code, said = (("daemon_not_answering", f"process is alive but did not answer in this {wait:.1f}s wait "
+        if pids:
+            busy = self._busy_probe_current()
+            code, said = (("daemon_busy", f"is busy and did not answer in this {wait:.1f}s wait "
                            f"({_OBSERVATION_READ_TIMEOUT}); retry joins the same daemon")
-                          if self._silent_listener else ("daemon_starting", f"is still starting after this {wait:.1f}s wait; retry joins the same startup"))
+                          if busy else ("daemon_starting", f"is still starting after this {wait:.1f}s wait; retry joins the same startup"))
             self._last_error = f"{code}: {detail}"
             raise ClaudexorUnavailable(code, f"owned daemon {said}; {detail}", status_code=503,
-                                       observation_timeout=self._silent_listener,
-                                       observation_reason=_OBSERVATION_READ_TIMEOUT if self._silent_listener else "")
+                                       observation_timeout=busy,
+                                       observation_reason=_OBSERVATION_READ_TIMEOUT if busy else "")
         with self._lock:
             self._check_start_generation(generation)
         failure = self._settle_exited_child()
@@ -1371,39 +1392,38 @@ def read_owned_gateway(*, timeout_sec: Optional[float] = None) -> Any:
     return gateway
 
 
-def _caller_allowance() -> Optional[float]:
+def caller_allowance() -> Optional[float]:
     """What the calling operation has left of its OWN logical window (a review slot's clock, a
     bounded tool call, a calendar deadline), read from the existing wait context; ``None`` when
     the caller declared none."""
-    from ouroboros.model_wait import current_model_wait, dispatch_deadline_remaining_sec
+    from ouroboros.deadline_utils import accepted_stream_window
+    from ouroboros.model_wait import dispatch_deadline_remaining_sec
 
-    owner = current_model_wait()
-    bounds = [dispatch_deadline_remaining_sec(), owner.execution_window_remaining() if owner is not None else None]
-    known = [bound for bound in bounds if bound is not None]
-    return min(known) if known else None
+    return min((t for t in (dispatch_deadline_remaining_sec(), accepted_stream_window()[0]) if t is not None), default=None)
 
 
-def ensure_owned_gateway(*, admission_wait_sec: Optional[float] = None,
+def ensure_owned_gateway(*, admission_wait_sec: Optional[float] = None, model_wait: Optional[float] = None,
                          startup_wait_sec: Optional[float] = None) -> Any:
     """Return an authenticated gateway to the lazily ensured owned daemon.
 
+    Only callers that pace their own retry on busy pass the seconds left in ``model_wait``.
     Every consumer starts/probes here; rotation reconciliation covers spawn and owned-attach
     paths, never attach-only; callers close the gateway, ``stop()`` verifies custody.
 
     The probe that proves the daemon live (``_classify_liveness``) IS this call's handshake:
     its open gateway comes back to this thread, so START never classifies by a second one
     (27.10: that second, five-second handshake failed every review seat of a live, busy
-    daemon). A silent listener keeps its typed custody (``daemon_not_answering`` with
+    daemon). A silent listener keeps its typed custody (``daemon_busy`` with
     ``observation_reason=observation_read_timeout``); a START caller with no explicit wait
-    retries it within ITS OWN logical allowance (``_caller_allowance``), which no handshake
+    retries it within ITS OWN logical allowance (``caller_allowance``), which no handshake
     resets and which bounds EVERY probe and wait of the start: each probe's read (its phase's
     bound clamped to the remainder, the re-probe after runtime preparation included; no probe
     starts after the allowance), the readiness wait, the backoff (re-checked before another
     probe) and the admission window below. Runtime preparation itself is not a probe and is
     not clamped. A passive sweep (``admission_wait_sec=0``) bounds
-    its probe by ``SHORT_POLL_TIMEOUT_SEC`` and never retries. ADMISSION (``recovery_only``)
-    is re-polled on the same gateway under ``admission_wait_sec``, expiring into the typed
-    refusal the 503 produces (D28). ``startup_wait_sec`` narrows the readiness wait as before.
+    its probe by ``SHORT_POLL_TIMEOUT_SEC`` and never retries. On ``recovery_only`` a model
+    caller paces its own retry. Other callers poll the same gateway for ``admission_wait_sec``
+    before the typed refusal (D28). ``startup_wait_sec`` narrows the readiness wait as before.
     Neither zero-wait parameter promises zero total latency or permission to stop the
     process. Failed admission skips reconciliation until the next ensure.
     """
@@ -1413,6 +1433,7 @@ def ensure_owned_gateway(*, admission_wait_sec: Optional[float] = None,
 
     from ouroboros.delegate_recovery import owner_restart_in_progress
     from ouroboros.config import DATA_DIR
+    model_deadline = None if model_wait is None else time.monotonic() + model_wait
     if owner_restart_in_progress(DATA_DIR):
         raise ClaudexorUnavailable("owner_restart", "The owning generation is restarting.")
 
@@ -1421,12 +1442,12 @@ def ensure_owned_gateway(*, admission_wait_sec: Optional[float] = None,
     daemon = get_owned_daemon()
     home = attach_home()
     sweep = admission_wait_sec is not None and wait <= 0
-    allowance = _caller_allowance() if admission_wait_sec is None and home is None else None
-    if startup_wait_sec is not None and admission_wait_sec is not None and not sweep:
-        # A model call owns its retries. Its dispatch cutoff still bounds the opening handshake and admission.
-        from ouroboros.model_wait import dispatch_deadline_remaining_sec
-        allowance = dispatch_deadline_remaining_sec()
+    bounded = model_wait is not None or (admission_wait_sec is None and home is None) or (
+        startup_wait_sec is not None and admission_wait_sec is not None and not sweep)
+    allowance = caller_allowance() if bounded else None
     deadline = None if allowance is None else time.monotonic() + max(0.0, allowance)
+    if model_deadline is not None:
+        deadline = model_deadline if deadline is None else min(deadline, model_deadline)
 
     def handshake(endpoint):
         gateway = ClaudexorGateway(endpoint)
@@ -1449,13 +1470,14 @@ def ensure_owned_gateway(*, admission_wait_sec: Optional[float] = None,
         fresh: list = []
         proven = False
         if attach is not None:  # the probe, the readiness wait and the admission poll all end at ``deadline``
+            attach.model_wait = model_wait is not None
             attach.sink, attach.bound, attach.deadline = fresh, (SHORT_POLL_TIMEOUT_SEC if sweep else None), deadline
         try:
             endpoint = (daemon.ensure_running() if startup_wait_sec is None
                         else daemon.ensure_running(startup_wait_sec=startup_wait_sec))
             proven = True
         except ClaudexorUnavailable as exc:
-            unanswered = exc.code in ("daemon_not_answering", "daemon_starting", "runtime_install_in_progress")
+            unanswered = exc.code in ("daemon_busy", "daemon_not_answering", "daemon_starting", "runtime_install_in_progress")
             if admission_wait_sec is not None or deadline is None or not unanswered or time.monotonic() >= deadline:
                 raise
             time.sleep(min(_ADMISSION_POLL_SEC, max(0.0, deadline - time.monotonic())))
@@ -1464,7 +1486,7 @@ def ensure_owned_gateway(*, admission_wait_sec: Optional[float] = None,
             continue
         finally:
             if attach is not None:
-                attach.sink = attach.bound = attach.deadline = None
+                attach.sink = attach.bound = attach.deadline = attach.model_wait = None
             for extra, _body in (fresh[:-1] if proven else fresh):
                 _release(extra)
         if fresh:
@@ -1473,7 +1495,7 @@ def ensure_owned_gateway(*, admission_wait_sec: Optional[float] = None,
             gateway, body = handshake(endpoint)
     try:
         admitted_from = time.monotonic()
-        admission = admitted_from + wait
+        admission = admitted_from if model_wait is not None else admitted_from + wait
         if deadline is not None:
             admission = min(admission, deadline)  # the caller's allowance, never a fresh window of its own
 
@@ -1488,15 +1510,11 @@ def ensure_owned_gateway(*, admission_wait_sec: Optional[float] = None,
             if remaining <= 0:
                 raise _expired()
             time.sleep(min(_ADMISSION_POLL_SEC, remaining))
-            # The WHOLE window is usable (each read's bound reaches the window's end, the last one
-            # floored so a loopback handshake can complete) and no read starts after it; a transport
-            # failure inside the window's last read is expiry, mid-window propagates.
             remaining = admission - time.monotonic()
             if remaining <= 0:
                 raise _expired()
             try:
-                body = gateway.handshake(
-                    timeout_sec=max(remaining, _ADMISSION_POLL_SEC / 3.0))
+                body = gateway.handshake(timeout_sec=max(remaining, _ADMISSION_POLL_SEC / 3.0))
             except ClaudexorUnavailable:
                 if admission - time.monotonic() <= 0:
                     raise _expired() from None

@@ -9,7 +9,8 @@ its sleep identity and may wake; an authority park binds by its pause identity
 alone and returns once that authority reads again, or by an explicit Resume.
 A started review panel's run keeps its own controller and is not transferred.
 A warm sleep saved only as its worker stopped asked for no receipt: an explicit
-Resume proves the runs it returns to (``observe_warm_return``).
+Resume proves the runs it returns to (``observe_warm_return``), and so does the
+return by itself of a sleep an update stopped (``observe_update_return``).
 """
 from __future__ import annotations
 
@@ -105,7 +106,7 @@ def record_question_notice(ctx: Any, external: list) -> None:
     ctx._sleep_interaction_seen = seen
 
 
-def _replace(root: Any, task_id: str, expected: dict, replacement: dict) -> dict:
+def _replace(root: Any, task_id: str, expected: dict, replacement: dict, *, row_update=None) -> dict:
     """One conditional writer for acceptance AND withdrawal; neither can win late."""
     from ouroboros.budget_pause import BudgetPauseSuperseded
     from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, require_writable_task_result_schema
@@ -118,7 +119,7 @@ def _replace(root: Any, task_id: str, expected: dict, replacement: dict) -> dict
         updated = {**current, "budget_pause": replacement}
         if replacement.get("state") == "abandoned":
             updated.pop("park_task", None)
-        return updated
+        return row_update(updated) if row_update else updated
 
     patch_document(root, task_id, update)
     return replacement
@@ -132,12 +133,14 @@ def confirm_release(ctx: Any, prepared: dict, seed: dict, *, control: Any) -> di
     """
     from ouroboros.budget_pause import budget_pause_row, end_dispatch_fence, _HOLD_POLL_SEC
     from ouroboros.model_wait import ModelWaitInterrupted
+    from ouroboros.owner_wait_store import pause_publication
     from ouroboros.routing_wait import _confirm_wait_sec
 
     root, tid = pathlib.Path(ctx.budget_drive_root or ctx.drive_root), str(ctx.task_id)
     current = budget_pause_row(root, tid)
     if current == seed:
-        current = _replace(root, tid, seed, prepared)
+        with pause_publication(ctx) as update:
+            current = _replace(root, tid, seed, prepared, **update)
     deadline = time.monotonic() + _confirm_wait_sec(None)
     while True:
         reason = control(ctx)
@@ -348,6 +351,46 @@ def recorded_authority(root: Any, task: dict, result: dict) -> tuple[dict, str]:
         SimpleNamespace(task_id=task_id, drive_root=str(drive), task_metadata=told))
 
 
+def _own_starts(root: Any, task: dict, result: dict, attempt: int, *, returning: bool = False) -> tuple[dict, Any]:
+    """The contract this attempt's worker bound its delegated starts by, and the test of one start: the attempt's own,
+    started or adopted by it under the authority that worker recorded, with nothing standing against it.
+
+    ``returning``: a return by itself asks again when the adoption cannot be read, and takes a letter to a linked
+    Ouroboros by what that start records instead: this attempt, the letter and its link. Nothing it does writes here."""
+    from ouroboros.delegate_recovery import _read
+    from ouroboros.delegate_recovery_holders import of_attempt
+
+    handoff = of_attempt(_read(root, str(task["id"]), strict=returning), attempt)
+    adopted = {name for holder in handoff.get("holders") or [] if holder.get("status") == "adopted"
+               for name in (holder.get("run_id"), holder.get("pending_invocation_id"))
+               if name} if int(handoff.get("new_attempt") or 0) == attempt else set()
+    contract, authority = recorded_authority(root, task, result)
+
+    def own(run: Any) -> bool:
+        letter = returning and _letter(run)
+        started = run.request_event.get("task_attempt") or 1
+        if run.standing_incident:
+            # Only a marked loss of observation yielded to any Stop. The sender can return without the link.
+            fault = run.containment_fault
+            if not (letter and started == attempt and fault.get("reason") == "peer_observation_lost"
+                    and fault.get("yields") is True):
+                return False
+        if int(started) != attempt and adopted.isdisjoint((run.run_id, run.invocation_id)):
+            return False
+        if letter:
+            return bool(run.invocation_id and run.engine_ref.get("place_id") and run.engine_ref.get("link_id"))
+        return run.authority_fingerprint == authority and bool(
+            run.selected_subagent_id and run.config_fingerprint and run.work_order_fingerprint)
+
+    return contract, own
+
+
+def _letter(run: Any) -> bool:
+    from ouroboros.execution_domain import is_peer_ref
+
+    return run.source == "peer_letter" and is_peer_ref(run.engine_ref)
+
+
 def observe_warm_return(root: Any, task: dict, external: dict, open_runs: Any) -> dict:
     """The same, for one explicit Resume of a warm sleep saved only as its worker stopped.
 
@@ -358,7 +401,6 @@ def observe_warm_return(root: Any, task: dict, external: dict, open_runs: Any) -
     none back live.
     """
     from ouroboros.budget_pause import saved_budget_pause
-    from ouroboros.delegate_recovery import _read
     from ouroboros.external_runs import EXTERNAL_STOP_UNKNOWN
     from ouroboros.task_results import load_task_result
     from ouroboros.work_stop import current_stop, retained_warm_sleep
@@ -371,19 +413,11 @@ def observe_warm_return(root: Any, task: dict, external: dict, open_runs: Any) -
     row = saved_budget_pause(result)
     if row.get("external_custody") or not retained_warm_sleep(row, result.get("owner_wait")):
         return {}
-    attempt, handoff = int(row.get("task_attempt") or 1), _read(root, task_id)
-    adopted = {name for holder in handoff.get("holders") or [] if holder.get("status") == "adopted"
-               for name in (holder.get("run_id"), holder.get("pending_invocation_id"))
-               if name} if int(handoff.get("new_attempt") or 0) == attempt else set()
-    contract, authority = recorded_authority(root, task, result)
+    contract, own = _own_starts(root, task, result, int(row.get("task_attempt") or 1))
     bound = {(run.run_id, run.invocation_id): run for run in open_runs}
     for item in held:
         run = bound.get((item["run_id"], item["invocation_id"]))
-        if (run is None or run.review_owned or run.standing_incident or item["state"] == EXTERNAL_STOP_UNKNOWN
-                or run.authority_fingerprint != authority
-                or not (run.selected_subagent_id and run.config_fingerprint and run.work_order_fingerprint)
-                or (int(run.request_event.get("task_attempt") or 1) != attempt
-                    and adopted.isdisjoint((run.run_id, run.invocation_id)))):
+        if run is None or run.review_owned or item["state"] == EXTERNAL_STOP_UNKNOWN or not own(run):
             return {}
     pairs = [[item["run_id"], item["invocation_id"]] for item in held]
     runtime = _runtime(root)
@@ -391,6 +425,47 @@ def observe_warm_return(root: Any, task: dict, external: dict, open_runs: Any) -
         return {}
     external["author_contract"] = contract  # this Resume's own fact, for its dispatch (``supervisor.budget_resume``)
     return {"binding": _warm_binding(task_id, row), "active": True, "runs": pairs}
+
+
+def observe_update_return(root: Any, task: dict) -> dict | None:
+    """The same, off Q, for a sleep an update stopped that returns by itself: ``None`` unless every session that can
+    still ask or write is this attempt's own, and empty when none can. ``sessions`` names those that can write here,
+    which is every one but a letter.
+
+    A start the engine has not bound yet may be one of them: nothing sends it again, and the sweep goes on asking the
+    engine about it. A panel's runs stay with their controller. No observer is no answer yet (``OSError``): the
+    sessions go on, but nothing would wake the helper for them. Each look before there is one costs only the read of
+    what is open. The questions this read saw reach the helper's first request even when its own read fails there
+    (``model_sleep.append_question_notice``).
+    """
+    from ouroboros.delegate_custody import TERMINAL_STATES, RunCustody
+    from ouroboros.delegate_custody_current import open_held_and_pending
+    from ouroboros.task_results import load_task_result
+
+    root, task_id = pathlib.Path(task.get("budget_drive_root") or root), str(task["id"])
+    held, starts = open_held_and_pending(root)
+    unbound = [RunCustody(request_event=start, containment_fault=start.get("containment_fault") or {},
+                          engine_ref=start.get("engine_ref") or {}, **{key: start[key] for key in (
+                              "task_id", "invocation_id", "source", "authority_fingerprint", "selected_subagent_id",
+                              "config_fingerprint", "work_order_fingerprint")})
+               for start in starts if start["task_id"] == task_id]
+    running = [run for run in (*held.values(), *unbound) if run.task_id == task_id and not run.settled
+               and not run.review_owned and run.terminal_state not in TERMINAL_STATES]
+    if not running:
+        return {}
+    if (runtime := _runtime(root)) is not None:
+        result = load_task_result(root, task_id, strict=True) or {}
+        contract, own = _own_starts(root, task, result, int(task.get("_attempt") or 1), returning=True)
+        if not all(own(run) for run in running):
+            return None
+        if runtime.ensure_runs([[run.run_id, run.invocation_id] for run in running if run.run_id], task_id=task_id):
+            return {"author_contract": contract, "observed_at": time.time(),
+                    "sessions": [run.invocation_id for run in running if not _letter(run)],
+                    "runs": [{"run_id": run.run_id, "review_owned": False, "terminal_state": run.terminal_state,
+                              "interaction_source": run.interaction_source,
+                              "pending_interaction_ids": run.pending_interaction_ids}
+                             for run in running if run.pending_interaction_ids]}
+    raise OSError(f"The sessions of {task_id} are not observed yet")
 
 
 def return_allowed(task_id: str, row: dict, external: dict) -> bool:
@@ -442,8 +517,11 @@ def carrier_keeps_custody(task: dict, *, project_lane: bool = False) -> bool:
 
 
 def returns_warm(task: dict) -> bool:
-    """A granted warm return: its runs were proved against the work as it stopped, so until this execution ends no move
-    replaces that work's folder or contract. It holds its lane as an ordinary sleeper does, without a receipt."""
+    """A granted warm return, or one an update stopped that returns by itself: its runs were proved against the work as
+    it stopped, so until this execution ends no move replaces that work's folder or contract. It holds its lane as an
+    ordinary sleeper does, without a receipt."""
+    if isinstance(wait := task.get("_owner_wait_resume"), dict) and (wait.get("observed_runs") or {}).get("sessions"):
+        return True
     observed = ((task.get("_budget_pause_resume") or {}).get("external_runs") or {}).get("body_custody") or {}
     return (observed.get("binding") or {}).get("warm") is True and carrier_keeps_custody(task)
 

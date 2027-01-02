@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import pathlib
+import threading
 import uuid
 from typing import Any, Dict, Optional, Tuple
 
@@ -720,24 +721,190 @@ def _hand_over(ctx: Any, token: str, debt: Dict[str, Any]) -> bool:
     return False
 
 
+def start_receipt_owed(root: Any, tid: str, token: str) -> bool:
+    """The queue took this start, even if the work has ended ahead of its receipt. The coalesced batch keeps every owed
+    token by name, so the duplicate guard stands for each start, not only for a whole root's batch."""
+    with _BATCH_LOCK:
+        return _COALESCED.get(str(root), {}).get(token) == tid
+
+
+class PromotionWitness:
+    """One put, shared by its queue copies. The barrier and the publisher meet in either order.
+    Only the first publication carrying this exact put can turn uncertainty into an owed receipt."""
+
+    def __init__(self, tid: str, token: str):
+        self.key = tid, token
+        self._lock = threading.Lock()
+        self.saved = False
+        self._late = None
+
+    def __deepcopy__(self, memo):
+        return self  # rollback of a queue edit must not fork the witness
+
+    def after_barrier(self, root, row, observed=None) -> bool:
+        from supervisor.worker_promotion import receipt_row
+
+        with self._lock:
+            if not self.saved:
+                if observed:  # only a late first publication still owes this exact reopen
+                    row["_promotion_receipt"]["observed_close"] = list(observed)
+                self._late = root, receipt_row(row)
+            return self.saved
+
+    def published(self, tid, token):
+        """Prove this put. Returns (root, row) when its barrier already left the record to be owed, else None."""
+        with self._lock:
+            if self.saved or self.key != (tid, token):
+                return None
+            self.saved, late, self._late = True, self._late, None
+        return late
+
+
+# Only when even the receipt file failed. _UNWRITTEN temporarily retains the compact receipt row (its start text and
+# contract included) until the receipt file or the task store takes it; custody retries by address, never a context.
+_UNWRITTEN: dict[tuple, dict] = {}
+_BATCH_LOCK = threading.Lock()
+_COALESCED: dict[str, dict] = {}  # root -> {token: tid} still owed: one batch per root, not one callback per token
+
+
+def defer_receipts(root, owed, *, unkept=None) -> None:
+    """Keep a boot batch or live receipts until the delivery duty settles them, coalesced per root: N delayed starts
+    cost one receipt-file read and one settlement write, not a full decode each. Any thread may add; a start that
+    arrives while a drain runs stays owed to the next pass (its own fresh callback keeps the fact alive)."""
+    from ouroboros import custody_owed
+    from supervisor.worker_promotion import restore_start_receipts
+
+    key = ("start_receipts", str(root))
+    with _BATCH_LOCK:
+        _COALESCED.setdefault(str(root), {}).update(owed)
+        if unkept:
+            _UNWRITTEN.setdefault(key, {}).update(unkept)
+
+    def pay():
+        with _BATCH_LOCK:
+            batch = dict(_COALESCED.get(str(root), {}))
+            rows = _UNWRITTEN.get(key)
+            saved = list(rows.values()) if rows else None
+        if not batch:
+            return
+        before = set(batch)
+        try:
+            restore_start_receipts(root, saved, owed=batch)
+        finally:  # restore removes settled tokens even on partial failure. New arrivals have a fresh callback.
+            with _BATCH_LOCK:
+                live = _COALESCED[str(root)]
+                for token in before - batch.keys():
+                    live.pop(token, None)
+                    if rows:
+                        rows.pop(token, None)
+                if not live:
+                    _COALESCED.pop(str(root))
+                    _UNWRITTEN.pop(key, None)
+
+    custody_owed.owe(key, pay, label=f"start_receipts:{root}")
+
+
+def publish_witnesses(promotions) -> None:
+    """Prove every put one publication carried. Its late starts of a root share one receipt-file write."""
+    late: dict = {}  # root -> {token: receipt row}
+    for proof, tid, token in promotions:
+        if found := proof.published(tid, token):
+            late.setdefault(found[0], {})[token] = found[1]
+    for root, rows in late.items():
+        _owe_starts(root, rows)
+
+
+def _owe_starts(root, rows):
+    """Keep admitted openings before Stop can publish their removal, without waiting for a busy file lock."""
+    from ouroboros.promotion_intent import keep_receipts
+    from ouroboros.store import acquisition_budget
+
+    with acquisition_budget(0):
+        unkept = None if keep_receipts(root, rows) else rows
+    defer_receipts(root, {token: row["id"] for token, row in rows.items()}, unkept=unkept)
+
+
+def owe_start_receipt(ctx: Any, event: dict, facts: dict) -> None:
+    """Only the record of a start already in the saved queue waits."""
+    from supervisor.worker_promotion import receipt_row
+
+    row = receipt_row(facts["_admitted_row"])
+    # This live start already offered its announcement. Leave the published queue row intact for transfer.
+    row["_promotion_receipt"] = {k: v for k, v in row.get("_promotion_receipt", {}).items() if k != "opened_project"}
+    _owe_starts(ctx.DRIVE_ROOT, {event["routing_token"]: row})
+
+
+def _free_start(ctx: Any, token: str, debt: Dict[str, Any]) -> None:
+    """Its record is settled, or is not its own: its id is free, and what was kept of it beside the store goes."""
+    from ouroboros.promotion_intent import keep_receipts
+    from supervisor.queue import release_task_admission
+
+    release_task_admission(debt["target"], token)
+    if debt.pop("beside", False):
+        keep_receipts(ctx.DRIVE_ROOT, settled=(token,))
+
+
+def _save_refusal(ctx: Any, token: str, debt: Dict[str, Any]) -> None:
+    """Retry this refusal and its letter together. A busy store raises for the next tick; other failures leave a
+    sender's start to general settlement and the kept decision to the next boot."""
+    from ouroboros.store import StoreBusy
+    from supervisor.events_project_routing import _persist_promote_rejection
+    from supervisor.queue import release_task_admission
+
+    try:
+        _persist_promote_rejection(ctx, debt["event"], debt["refusal"])
+        _free_start(ctx, token, debt)
+    except StoreBusy:
+        raise
+    except Exception:
+        log.warning("start %s: the record of its refusal could not be saved", debt["target"], exc_info=True)
+        if not debt["teller"]:
+            release_task_admission(debt["target"], token)  # my human may press the same option again
+    del debt["refusal"]
+
+
+def _may_create_letter(txn, token: str, debt: dict) -> bool:
+    """Recheck under the write lock: a late admission may have withdrawn the letter since reconciliation."""
+    if not debt.get("start"):
+        return False
+    if debt["outcome"] != "unknown":
+        return True
+    admission = (txn.load(debt["target"]) or {}).get("promotion_admission") or {}
+    return admission.get("routing_token") != token or not (
+        admission.get("letter") or admission.get("queue_snapshot_persisted") or admission.get("status") == "scheduled")
+
+
 def _pay(ctx: Any, token: str) -> None:
     """One attempt at one debt, on the supervisor loop: its letter onto its row (a note's row that is gone was settled
-    before), then to somebody. What meets a busy store or mailbox is tried again at the next tick."""
+    before), then to somebody, unless a late receipt has proved the start since and taken that row away. What meets a
+    busy store or mailbox is tried again at the next tick."""
     from ouroboros import store
     from ouroboros.obligations import SENT_NOTES
     from ouroboros.promotion_intent import reconcile_promotion_intents
 
-    debt = _owed(ctx)[token]
+    debt, settled = _owed(ctx)[token], {}
     try:
         with store.acquisition_budget(0):
-            if debt["teller"] and not debt.get("kept"):
+            if debt.get("refusal"):
+                _save_refusal(ctx, token, debt)
+            if debt.get("kept"):
+                with store.open_store(ctx.DRIVE_ROOT, write=False) as txn:
+                    if txn.get_row(SENT_NOTES, token) is None:
+                        del _owed(ctx)[token]
+                        return
+            elif debt["teller"]:
                 if debt.get("start") and not debt.get("failed"):  # its handler may have left it as it was: then it never began
-                    reconcile_promotion_intents(ctx.DRIVE_ROOT, protected=set(), room=debt["room"], given_up=(
+                    settled = reconcile_promotion_intents(ctx.DRIVE_ROOT, protected=set(), room=debt["room"], given_up=(
                         debt["target"], token, debt["outcome"], debt["reason"], debt["detail"]))
+                    if debt["outcome"] == "refused" or settled["not_started"] or settled.get("answered"):
+                        _free_start(ctx, token, debt)
+                    if settled.get("answered"):
+                        del _owed(ctx)[token]
+                        return
                 debt["letter"] = debt.get("letter") or _letter(ctx, debt)
                 with store.open_store(ctx.DRIVE_ROOT, write=True) as txn:
                     row = txn.get_row(SENT_NOTES, token)
-                    if row is None and not debt.get("start"):
+                    if row is None and (settled.get("told") or not _may_create_letter(txn, token, debt)):
                         del _owed(ctx)[token]
                         return
                     debt["letter"] = (row or {}).get("letter") or debt["letter"]  # the one written with that verdict
@@ -759,17 +926,20 @@ def _pay(ctx: Any, token: str) -> None:
 def owe_start(ctx: Any, evt: Dict[str, Any], outcome: Any, *, now: bool = False) -> None:
     """A start left its handler: when it did not land, its sender is told, ``now`` or at the next tick (any thread may
     ask then). Nothing is owed when it is queued, whatever its receipt line did, is still being prepared or was answered
-    before, or when the host sent it and tells my human itself."""
-    from ouroboros.promotion_intent import start_sender
+    before, or when the host sent it and tells my human itself. A refusal the store was too busy to record is owed its
+    record too, whoever sent it (``_save_refusal``)."""
+    from ouroboros.promotion_intent import refusal_detail, start_sender
 
     outcome = outcome if isinstance(outcome, dict) else {"status": "unconfirmed"}  # the handler raised
     status = str(outcome.get("status") or "")
-    if (not start_sender(evt) or outcome.get("replayed") or outcome.get("queued")
+    unsaved = outcome.pop("_refusal_unsaved", {})
+    outcome.pop("_admission_cleanup_manifest", None)  # its files are the record's to clean, never the caller's
+    if (not (unsaved or start_sender(evt)) or outcome.get("replayed") or outcome.get("queued")
             or status in {"scheduled", "preparing"}):
         return
-    detail = ": ".join(part for key in ("worker_pool_disabled_reason", "detail") if (part := str(outcome.get(key) or "")))
+    detail = refusal_detail(outcome)
     token = _owe(ctx, evt, "unknown" if status == "unconfirmed" else "refused", str(outcome.get("reason") or ""), detail,
-                 room=str(outcome.get("project_id") or ""))
+                 room=str(outcome.get("project_id") or ""), **unsaved)
     if now:
         _pay(ctx, token)
 

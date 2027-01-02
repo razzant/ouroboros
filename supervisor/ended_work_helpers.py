@@ -745,18 +745,6 @@ def cancelled_after_look(q: Any, task: Dict[str, Any], task_id: str, *, result: 
                                  artifact_capture=captured)
 
 
-def pending_working_return(task: dict) -> bool:
-    """A queued successor can locate its own prior attempt even while it owes an ending. Compare drives off Q."""
-    source = task.get("_working_recovery")
-    if not isinstance(source, dict) or not task.get("drive_root"):
-        return False
-    from ouroboros.owner_wait import governing_continuation
-    from supervisor.restart_retention import exact_pause_row
-
-    return (governing_continuation(task) == "working" and not exact_pause_row(task)
-            and source.get("continued_from_task_id", source.get("source_task_id")) == task["id"])
-
-
 def recover_split_ending(root: pathlib.Path, task: dict, *, observed=None) -> Optional[dict]:
     """Boot and Stop after confirmed exit. Only the old handoff identifies the producer.
     Return None for verified absence and raise while the source or publication is uncertain."""
@@ -779,8 +767,13 @@ def recover_split_ending(root: pathlib.Path, task: dict, *, observed=None) -> Op
     if headless.terminal_task_files_ready(root, task, current):
         return current  # already adopted, even if the producer has since been retired
     child = headless._startup_child_drive(root, current, debt)
-    if not current or not same_drive(task["drive_root"], child):
+    if not current or not child or not task.get("drive_root"):
         raise ValueError("unconfirmed execution drive of saved work")
+    same = same_drive(task["drive_root"], child)
+    if same is None:
+        raise OSError("execution drive identity unavailable")
+    if not same:
+        raise ValueError("execution drive differs from the saved return")
     if not task_result_ended(current):
         from ouroboros.history_retention import retire_displaced_split_ending
 
@@ -795,7 +788,7 @@ def recover_split_ending(root: pathlib.Path, task: dict, *, observed=None) -> Op
         if source["status"] in NONTERMINAL_STATUSES or retire_displaced_split_ending(root, child, task, current, source, debt):
             return None
     prepared = headless.prepare_terminal_task_files(
-        root, {**task, "drive_root": str(child)}, startup_result=current, startup_debt=debt)
+        root, {**task, "drive_root": str(child)}, startup_result=current, startup_debt=debt, strict=True)
     if prepared["error"] or not headless.terminal_task_files_ready(root, task, prepared["result"]):
         raise RuntimeError(prepared["error"] or "terminal files still owed")
     return prepared["result"]
