@@ -141,8 +141,8 @@ def _read(path: Path, *, private=False, batch: ExitStack | None = None, sync=Fal
                 _require(info.st_uid == os.geteuid() and mode == 0o600, "unsafe queue copy mode")
         rights = {}
         if os.name == "nt":
-            from ouroboros.platform_tcp_owner import _handle_security
-            owner, dacl = _handle_security(handle.fileno())
+            from ouroboros.platform_tcp_owner import windows_stored_file_security
+            owner, dacl = windows_stored_file_security(handle.fileno())
             rights = {"owner": _digest(owner), "dacl": _digest(dacl) if dacl is not None else None}
         raw = handle.read()
         _require(len(raw) == info.st_size, "queue file changed during read")
