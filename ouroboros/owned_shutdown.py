@@ -55,6 +55,7 @@ import json
 import logging
 import os
 import pathlib
+import stat
 import threading
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional
@@ -70,6 +71,17 @@ _SCHEMA_VERSION = 1
 _RESTART_CAUSES = frozenset({"restart_requested", "owner_restart"})
 _EXECUTOR_KINDS = ("foreground", "service")
 _POLL_SEC = 0.05  # liveness re-check granularity of process_custody.stop_ledgered_processes
+_IMPORT_PUBLISH_ATTEMPTS = 3  # publish retries of a collected import; each _update waits 2s on the ledger lock
+
+
+def _is_regular_file(path: Any) -> bool:
+    """Whether ``path`` names a regular file, without opening it: a named pipe/FIFO, directory, device or
+    socket must never be opened (opening a pipe with no writer blocks for good). A symlink counts by its
+    target, as the walk's ``*.json`` glob and every reader of a record already follow it."""
+    try:
+        return stat.S_ISREG(os.stat(path).st_mode)
+    except OSError:
+        return False
 
 
 class _Stop:
@@ -1000,13 +1012,27 @@ def import_inherited_records(drive_root: Any) -> Optional[int]:
 
     Runs while the set lacks its import mark (a missing file; an unreadable one takes no result), from
     the boot's background thread only, never on exit: one walk of ``data/state`` and
-    ``data/task_drives`` that matches named directory symlinks without descending through them."""
+    ``data/task_drives`` that matches named directory symlinks without descending through them.
+    Returns the number indexed, None when the mark already stands (not needed), and False when the
+    collected entries could not be published: the entries then wait as pending files (read by
+    ``_read_document`` at once) and the mark stays unset, so a later start retries."""
     from ouroboros import workspace_executor as executor
     from ouroboros.install_identity import canonical_root, initialize_install, StoreForeign
 
     root = installation_root(drive_root)
     if _read_document(root).get("inherited_import"):
         return None
+
+    def publish(change: Callable[[Dict[str, Any]], bool]) -> bool:
+        # Keep what the one walk collected and try the write again, without a second walk: a
+        # two-second lock wait lost to a busy ledger must not discard the import.
+        for attempt in range(_IMPORT_PUBLISH_ATTEMPTS):
+            if _update(root, change):
+                return True
+            if attempt + 1 < _IMPORT_PUBLISH_ATTEMPTS:
+                time.sleep(_POLL_SEC)
+        return False
+
     previous = initialize_install().get("copied_from") if root == canonical_root() else None
     if previous:
         # Legacy executor JSON has no install provenance. Its PID/backend may
@@ -1018,16 +1044,18 @@ def import_inherited_records(drive_root: Any) -> Optional[int]:
                                              "reason_code": error.reason, "reason_detail": str(error)}
             return True
 
-        if _update(root, refuse):
+        if publish(refuse):
             log.warning("Inherited process records retained (%s): %s", error.reason, error)
             return 0
-        return None
+        return False
     entries: Dict[str, Dict[str, Any]] = {}
     for base in (root / "state", root / "task_drives"):
         for parent, dirs, _files in os.walk(base):
             if executor._PROCESS_STATE_DIR not in dirs:
                 continue
             for path in sorted((pathlib.Path(parent) / executor._PROCESS_STATE_DIR).glob("*.json")):
+                if not _is_regular_file(path):  # never open a pipe (or other non-regular entry) here
+                    continue
                 record = executor._load_process_record(path)
                 if record is not None and executor._valid_process_record(path, record, check_identity=False):
                     entry = _executor_entry(path, record)
@@ -1040,7 +1068,16 @@ def import_inherited_records(drive_root: Any) -> Optional[int]:
         document["inherited_import"] = {"at": utc_now_iso(), "records": len(entries)}
         return True
 
-    return len(entries) if _update(root, change) else None
+    if publish(change):
+        return len(entries)
+    # No mark and no silent loss: the collected entries wait as pending files, which every read
+    # applies, and the next start walks again and publishes the mark.
+    for entry in entries.values():
+        _write_pending(root, _born_stamped(entry))
+    log.warning("Inherited process records of %s could not be published after %d attempts: %d kept as "
+                "pending files, the import mark stays unset for the next start",
+                root, _IMPORT_PUBLISH_ATTEMPTS, len(entries))
+    return False
 
 
 def finish_unconfirmed_stops(drive_root: Any) -> Dict[str, Any]:
@@ -1082,10 +1119,15 @@ def start_inherited_import(drive_root: Any) -> Optional[threading.Thread]:
 
     def run() -> None:
         records = import_inherited_records(root)
-        if records is not None:
+        if isinstance(records, bool):  # False: the publish failed; pending entries and the unset mark say so
+            append_jsonl(root / "logs" / "supervisor.jsonl", {
+                "ts": utc_now_iso(), "type": "owned_records_import_failed", "records": None,
+                "seconds": round(time.monotonic() - began, 3)})
+        elif isinstance(records, int):
             append_jsonl(root / "logs" / "supervisor.jsonl", {
                 "ts": utc_now_iso(), "type": "owned_records_imported", "records": records,
                 "seconds": round(time.monotonic() - began, 3)})
+        # None: the mark already stood, so there was no import to report.
 
     return _start("owned-records-import", run)
 

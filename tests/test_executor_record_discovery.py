@@ -75,6 +75,92 @@ def test_import_runs_once_and_never_walks_again(tmp_path, monkeypatch):
     assert _indexed(root) == {first}
 
 
+def test_import_skips_non_regular_json_entries_before_opening(tmp_path, monkeypatch):
+    """A named pipe (or any other non-regular ``*.json``) must be skipped before it is opened:
+    opening a pipe with no writer blocks the import thread for good (#5825)."""
+    from ouroboros import owned_shutdown, workspace_executor as executor
+
+    root = tmp_path / "data"
+    regular = _record(root / "state" / NAME, "regular")
+    folder = root / "state" / NAME
+    (folder / "pipe.json").mkdir()  # a non-regular entry; on POSIX a FIFO below is the hanging case
+    if hasattr(os, "mkfifo"):
+        try:
+            os.mkfifo(folder / "fifo.json")
+        except OSError:
+            pass
+    loaded, real_load = [], executor._load_process_record
+
+    def load(path):
+        loaded.append(Path(path))
+        assert owned_shutdown._is_regular_file(path), f"import opened non-regular {path}"
+        return real_load(path)
+
+    monkeypatch.setattr(executor, "_load_process_record", load)
+    assert owned_shutdown.import_inherited_records(root) == 1
+    assert loaded == [regular]
+    assert _indexed(root) == {regular}
+
+
+def test_import_retries_a_lost_lock_wait_without_a_second_walk(tmp_path, monkeypatch):
+    """Losing the ledger lock's two-second wait must not discard the collected entries (#5825):
+    the publish is tried again on the same walk, and only then succeeds."""
+    from ouroboros import owned_shutdown
+
+    root = tmp_path / "data"
+    regular = _record(root / "state" / NAME, "regular")
+    attempts, walks = [], 0
+    real_update, real_walk = owned_shutdown._update, os.walk
+
+    def flaky_update(root_arg, change, **kwargs):
+        attempts.append(1)
+        return len(attempts) >= 3 and real_update(root_arg, change, **kwargs)
+
+    def counting_walk(*args, **kwargs):
+        nonlocal walks
+        walks += 1
+        return real_walk(*args, **kwargs)
+
+    monkeypatch.setattr(owned_shutdown, "_update", flaky_update)
+    monkeypatch.setattr(os, "walk", counting_walk)
+    assert owned_shutdown.import_inherited_records(root) == 1
+    assert len(attempts) == 3
+    assert walks == 2  # one walk per base (state, task_drives); a retry re-walks nothing
+    assert _indexed(root) == {regular}
+
+
+def test_import_publish_failure_keeps_entries_pending_and_is_distinguishable(tmp_path, monkeypatch):
+    """When every publish attempt loses the lock, the import must not give up silently (#5825):
+    it returns False (not None, the already-marked case), keeps the entries as pending files
+    that reads apply at once, and leaves the mark unset so a later start retries."""
+    from ouroboros import owned_shutdown
+
+    root = tmp_path / "data"
+    regular = _record(root / "state" / NAME, "regular")
+    real_update = owned_shutdown._update
+    monkeypatch.setattr(owned_shutdown, "_update", lambda *args, **kwargs: False)
+    assert owned_shutdown.import_inherited_records(root) is False
+    assert _indexed(root) == {regular}
+    path = owned_shutdown.owned_processes_path(root)
+    assert not path.exists() or "inherited_import" not in json.loads(path.read_text(encoding="utf-8"))
+    monkeypatch.setattr(owned_shutdown, "_update", real_update)
+    assert owned_shutdown.import_inherited_records(root) == 1
+    assert _indexed(root) == {regular}
+
+
+def test_start_inherited_import_reports_a_failed_publish_separately(tmp_path, monkeypatch):
+    from ouroboros import owned_shutdown
+
+    root = tmp_path / "data"
+    monkeypatch.setattr(owned_shutdown, "import_inherited_records", lambda root: False)
+    thread = owned_shutdown.start_inherited_import(root)
+    assert thread is not None
+    thread.join(10)
+    assert not thread.is_alive()
+    row = json.loads((root / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert row["type"] == "owned_records_import_failed"
+
+
 def test_an_import_landing_after_the_stop_began_is_born_stamped(tmp_path, monkeypatch):
     """The background import publishes after the generation's stop selected its targets: the inherited
     targets are stored stamped, so the next start finishes them instead of skipping them."""
