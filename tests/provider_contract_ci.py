@@ -12,12 +12,12 @@ from enum import Enum
 
 import pytest
 
+from ouroboros.llm_routing import resolve_target
 from ouroboros.llm_stream import ProviderStreamError
 from ouroboros.provider_models import (
     OPENAI_DIRECT_DEFAULTS,
     OPENAI_RESPONSES_DIRECT_DEFAULTS,
     normalize_deepseek_reasoning_effort,
-    normalize_model_identity,
 )
 from ouroboros.utils import sanitize_tool_result_for_log
 
@@ -505,8 +505,12 @@ def _canary_evidence(canary_or_model, message, usage, *, call=None, call_index=N
     return evidence
 
 
-def _canary_failure_payload(canary_or_model, message, usage, violation, **kwargs):
+def _canary_failure_payload(canary_or_model, message, usage, violation, *, expected_content_bytes=None, **kwargs):
     evidence = _canary_evidence(canary_or_model, message, usage, **kwargs)
+    if expected_content_bytes is not None:
+        # A length only: the expected marker is the canary's own constant, and no
+        # provider text (nor any part of the marker) joins the evidence.
+        evidence["expected_content_bytes"] = _safe_nonnegative_int(expected_content_bytes)
     evidence["violation"] = violation
     return {"provider_contract_violation": evidence}
 
@@ -517,6 +521,16 @@ def _canary_failure(canary_or_model, message, usage, violation, **kwargs):
     ))
 
 
+def expected_accounting_model(model):
+    """Return the route's usage model without reading live settings.
+
+    The route keeps the OpenRouter slug's spelling, which ``normalize_model_identity``
+    can change (5.1 to 5-1). ``llm_pricing.openrouter_endpoint_slug`` preserves that
+    spelling and ``_usage_settlement.settled_cost_facts`` matches provider and model exactly.
+    """
+    return resolve_target(model, settings={})["usage_model"]
+
+
 def assert_openai_canary_usage(usage, model, api_surface="chat_completions"):
     def failure(code):
         return _canary_failure_payload(model, None, usage, code)
@@ -524,7 +538,7 @@ def assert_openai_canary_usage(usage, model, api_surface="chat_completions"):
     dialect = "function" if api_surface == "responses" else "openai_chat_custom"
     assert isinstance(usage, dict), failure("usage_not_mapping")
     assert usage.get("provider") == "openai", failure("unexpected_accounting_provider")
-    assert usage.get("resolved_model") == normalize_model_identity(model), failure("unexpected_accounting_model")
+    assert usage.get("resolved_model") == expected_accounting_model(model), failure("unexpected_accounting_model")
     assert _safe_nonnegative_int(usage.get("prompt_tokens")) > 0, failure("missing_prompt_tokens")
     assert _safe_nonnegative_int(usage.get("completion_tokens")) > 0, failure("missing_completion_tokens")
     assert usage.get("reasoning_effort_clamped") is None, failure("reasoning_effort_clamped")
@@ -569,7 +583,7 @@ def assert_canary_usage(usage, canary: ProviderCanary, *, forced_tool_choice: bo
         return _canary_failure_payload(canary, None, usage, code)
     assert isinstance(usage, dict), failure("usage_not_mapping")
     assert usage.get("provider") == canary.expected_provider, failure("unexpected_accounting_provider")
-    assert usage.get("resolved_model") == normalize_model_identity(canary.model), failure("unexpected_accounting_model")
+    assert usage.get("resolved_model") == expected_accounting_model(canary.model), failure("unexpected_accounting_model")
     if (isinstance(usage.get("stream_receipt"), dict) and not _safe_nonnegative_int(usage.get("prompt_tokens"))
             and not _safe_nonnegative_int(usage.get("completion_tokens"))):
         # A complete streamed reply whose route sent no final usage frame (a provider
@@ -955,5 +969,6 @@ def run_provider_contract_canary(
             final_message,
             final_usage,
             "continuation_marker",
+            expected_content_bytes=len(final_marker.encode("utf-8")),
         )
     return message, usage, final_message, final_usage
