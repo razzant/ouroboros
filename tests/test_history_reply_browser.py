@@ -2794,6 +2794,8 @@ def test_quote_of_evolved_system_card_row_lands_on_exact_earlier_words_and_keeps
     coalescing onto the current status on return to latest."""
     from playwright.sync_api import expect, sync_playwright
 
+    from supervisor.progress_writer import progress_projection
+
     root, url = direct_server_with_data["data_dir"], direct_server_with_data["url"]
     start = datetime(2026, 10, 12, 12, 0, tzinfo=timezone.utc)
     stamp = lambda second: (start + timedelta(seconds=second)).isoformat()
@@ -2831,13 +2833,14 @@ def test_quote_of_evolved_system_card_row_lands_on_exact_earlier_words_and_keeps
     }).row
 
     # Timestamp-only evolving System update (no card_row_revision) on child-ev.
-    unrev_v1 = ds.append(root, "progress", {
+    first_unrev = ds.append(root, "progress", {
         "chat_id": 1, "ts": stamp(14), "task_id": "child-ev", "direction": "out",
         "role": "system", "system_type": "host_progress",
         "card_row": "timeline", "card_row_id": "sys-unrev",
         "text": "UNREV_V1: retired 1 earlier reasoning block", "content": "UNREV_V1: retired 1 earlier reasoning block",
         **lineage,
-    }).row
+    })
+    unrev_v1 = first_unrev.row
     unrev_v2 = ds.append(root, "progress", {
         "chat_id": 1, "ts": stamp(16), "task_id": "child-ev", "direction": "out",
         "role": "system", "system_type": "host_progress",
@@ -3014,14 +3017,24 @@ def test_quote_of_evolved_system_card_row_lands_on_exact_earlier_words_and_keeps
                 window.__focusedV2 = active;
                 return Boolean(active && active.matches(`${feed} .chat-live-line`) && active.dataset.rowAddress === addr);
             }""", [addr_v2, feed])
-            addr_v3 = "row:1@2026-10-12T12:00:50+00:00#333333333333"
-            _emit_ws_frame(page, {
-                "type": "chat", "role": "system", "chat_id": 1, "system_type": "host_progress",
-                "task_id": "child-ev", "card_row": "timeline", "card_row_id": "sys-status", "card_row_revision": 3,
-                "content": "SYSTEM_V3: live evolved after reload", "text": "SYSTEM_V3: live evolved after reload",
-                "ts": stamp(50), "row_address": addr_v3, **lineage,
-            })
-            expect(timeline.locator(f'.chat-live-line[data-row-address={json.dumps(addr_v3)}]')).to_be_visible()
+
+            def frame(receipt):
+                shown, _ = progress_projection(receipt.row, receipt)
+                return {**receipt.row, **shown, "type": "chat", "is_progress": True}
+
+            def save_update(row_id, second, text, **extra):
+                return frame(ds.append(root, "progress", {
+                    "chat_id": 1, "task_id": "child-ev", "direction": "out", "role": "system", "system_type": "host_progress",
+                    "card_row": "timeline", "card_row_id": row_id, "ts": stamp(second), "is_progress": True,
+                    "text": text, "content": text, **lineage, **extra,
+                }, emit_live=False))
+
+            v3 = save_update("sys-status", 50, "SYSTEM_V3: live evolved after reload", card_row_revision=3)
+            addr_v3 = v3["row_address"]
+            _emit_ws_frame(page, v3)
+            latest = timeline.locator(f'.chat-live-line[data-row-address={json.dumps(addr_v3)}]')
+            expect(latest).to_be_visible()
+            expect(latest).to_contain_text(v3["text"])
             live_focus = page.evaluate("""([addrV2, addrV3, feed]) => {
                 const kept = window.__focusedV2;
                 const v3 = document.querySelector(`${feed} .chat-live-line[data-row-address="${addrV3}"]`);
@@ -3054,14 +3067,18 @@ def test_quote_of_evolved_system_card_row_lands_on_exact_earlier_words_and_keeps
                 window.__focusedUnrevV2 = active;
                 return Boolean(active && active.matches(`${feed} .chat-live-line`) && active.dataset.rowAddress === addr);
             }""", [addr_unrev_v2, feed])
-            addr_unrev_v3 = "row:1@2026-10-12T12:00:55+00:00#555555555555"
-            _emit_ws_frame(page, {
-                "type": "chat", "role": "system", "chat_id": 1, "system_type": "host_progress",
-                "task_id": "child-ev", "card_row": "timeline", "card_row_id": "sys-unrev",
-                "content": "UNREV_V3: retired 5 earlier reasoning blocks", "text": "UNREV_V3: retired 5 earlier reasoning blocks",
-                "ts": stamp(55), "row_address": addr_unrev_v3, **lineage,
-            })
-            expect(timeline.locator(f'.chat-live-line[data-row-address={json.dumps(addr_unrev_v3)}]')).to_be_visible()
+            # Neither a prior physical row nor a later address alone may displace the pinned words.
+            _emit_ws_frame(page, frame(first_unrev))
+            assert timeline.locator(f'.chat-live-line[data-row-address={json.dumps(addr_unrev_v1)}]').count() == 0
+            unrev_v3 = save_update("sys-unrev", 55, "UNREV_V3: retired 5 earlier reasoning blocks")
+            addr_unrev_v3 = unrev_v3["row_address"]
+            newest = timeline.locator(f'.chat-live-line[data-row-address={json.dumps(addr_unrev_v3)}]')
+            _emit_ws_frame(page, {k: v for k, v in unrev_v3.items() if k != "stored_history_id"})
+            assert newest.count() == 0
+            assert page.evaluate("document.activeElement === window.__focusedUnrevV2")
+            _emit_ws_frame(page, unrev_v3)
+            expect(newest).to_be_visible()
+            expect(newest).to_contain_text(unrev_v3["text"])
             unrev_live = page.evaluate("""([addrV2, addrV3, feed]) => {
                 const kept = window.__focusedUnrevV2;
                 const v3 = document.querySelector(`${feed} .chat-live-line[data-row-address="${addrV3}"]`);

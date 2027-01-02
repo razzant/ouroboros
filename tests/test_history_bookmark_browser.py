@@ -585,7 +585,8 @@ def test_a_live_receipt_survives_equal_replay_and_a_reopened_one_takes_only_newe
             card = page.locator(f'{feed} .chat-live-card[data-task-id="{task_id}"]')
             if card.get_attribute('data-expanded') != '1':
                 card.locator(':scope > [data-live-summary-button] [data-live-disclosure]').click()
-            lines = card.locator(':scope > [data-live-timeline] > .chat-live-line.result')
+            result = ':scope > [data-live-timeline] > .chat-live-line.result'
+            lines = card.locator(result)
             assert lines.count() == 2, 'same text and time must not merge different receipts'
             line = lines.nth(1)
             # Receipt rows have no individual disclosure; their owning card does.
@@ -601,6 +602,8 @@ def test_a_live_receipt_survives_equal_replay_and_a_reopened_one_takes_only_newe
             _idle(page, feed)
             replay = page.evaluate('id => window.__historyReads.filter(r => r.chatId === id).at(-1).body', cid)
             assert [r['card_row_revision'] for r in replay['messages'] if r.get('card_row_id')] == [3, 3]
+            source = next(r['history_id'] for r in replay['messages'] if r.get('card_row_id') == rows[1]['card_row_id'])
+            assert line.get_attribute('data-source-history-id') == source
             assert line.evaluate('n => n === window.__readingReceipt')
             assert line.get_attribute('data-live-line-key') == live_key
             assert card.get_attribute('data-expanded') == '1'
@@ -614,26 +617,37 @@ def test_a_live_receipt_survives_equal_replay_and_a_reopened_one_takes_only_newe
             if card.get_attribute('data-expanded') != '1':
                 card.locator(':scope > [data-live-summary-button] [data-live-disclosure]').click()
             assert lines.count() == 2
-            assert line.get_attribute('data-live-line-key') != live_key
+            # On cold replay both receipts have identical words and time. Follow the saved row, then its key.
+            cold_key = card.locator(f'{result}[data-source-history-id="{source}"]').get_attribute('data-live-line-key')
+            assert cold_key and cold_key != live_key
+            line = card.locator(f'{result}[data-live-line-key="{cold_key}"]')
+            neighbour = card.locator(f'{result}:not([data-live-line-key="{cold_key}"])')
+            neighbour_node = neighbour.element_handle()
             _screenshot(page, tmp_path, f'receipt-bookmark-after-{browser_engine}')
             evidence = producer_evidence_dir(tmp_path, "history-bookmark", env='HISTORY_UI_EVIDENCE_DIR')
             (evidence / f'receipt-bookmark-{browser_engine}.json').write_text(json.dumps({
-                'live_key': live_key, 'cold_key': line.get_attribute('data-live-line-key'),
+                'live_key': live_key, 'cold_key': cold_key,
                 'card_expanded': card.get_attribute('data-expanded'),
                 'receipt_rows': [r for r in replay['messages'] if r.get('card_row_id')],
             }, indent=2))
             text = line.inner_text()
+            assert neighbour.inner_text() == text
             line.evaluate('n => { window.__coldReceipt = n; }')
             for revision in (2, 3):
                 _emit_ws_frame(page, {**rows[1], 'type': 'chat', 'role': 'system', 'is_progress': True,
                     'card_row_revision': revision, 'ts': '2026-09-02T00:00:00Z', 'text': 'Stale queued receipt',
                     'content': 'Stale queued receipt'})
                 assert line.inner_text() == text
+                assert line.evaluate('n => n === window.__coldReceipt')
             _emit_ws_frame(page, {**rows[1], 'type': 'chat', 'role': 'system', 'is_progress': True,
                 'card_row_revision': 4, 'ts': '2026-08-01T00:00:00Z',
                 'text': rows[1]['text'] + ' Current review evidence.', 'content': rows[1]['text'] + ' Current review evidence.'})
             assert 'Current review evidence.' in line.inner_text()
             assert line.evaluate('n => n === window.__coldReceipt')
+            assert neighbour.evaluate('(n, before) => n === before', neighbour_node)
+            assert neighbour.inner_text() == text
+            assert line.evaluate('(n, other) => Boolean(n.compareDocumentPosition(other) & Node.DOCUMENT_POSITION_FOLLOWING)',
+                                 neighbour_node), 'the earlier timestamp moves the same receipt before its neighbour'
             assert card.get_attribute('data-expanded') == '1'
             assert lines.count() == 2
             _screenshot(page, tmp_path, f'receipt-bookmark-newer-{browser_engine}')

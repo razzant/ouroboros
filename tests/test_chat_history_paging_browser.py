@@ -471,16 +471,32 @@ def _seed_project_terminal_history(root, *, late_answer_receipt=True):
                 else:
                     # The answer reaches the room exactly once, but its receipt has not been registered yet:
                     # the open card must keep its exhausted Stopped state until that late receipt arrives.
-                    def hold_receipt(_ctx, did, *, emitted):
-                        assert did == event["delivery_id"]
+                    held_id = event["delivery_id"]
+                    preserve = sender.progress_delivery.preserve_receipt
+                    register = sender._register_delivered
+
+                    def hold_copy(key, sent, emitted, *, may_send=None):
+                        if key[1] == held_id:
+                            assert sent["delivery_id"] == held_id
+                            return emitted  # no recovery copy for the server to bind at startup
+                        return preserve(key, sent, emitted, may_send=may_send)
+
+                    def hold_receipt(ctx, delivery_id, emitted=None, *, task_id="", companions=(), may_send=None):
+                        if delivery_id != held_id:
+                            return register(ctx, delivery_id, emitted, task_id=task_id, companions=companions, may_send=may_send)
+                        assert not companions and emitted["task_id"] == tid and emitted["text"] == answer
                         (root.parent / "held-receipt.json").write_text(json.dumps(emitted), encoding="utf-8")
                         return True
 
                     with patch.context() as late:
                         # Hold both routes by which the sender registers this same acknowledgement.
-                        late.setattr(sender, "_defer_delivery", lambda *_: None)
+                        late.setattr(sender.progress_delivery, "preserve_receipt", hold_copy)
                         late.setattr(sender, "_register_delivered", hold_receipt)
                         assert sender._handle_send_message(event, host)
+                    receipts = td.terminal_answer_receipts(root, tid)
+                    assert receipts["state"] == "exhausted" and not td.already_delivered(root, held_id)
+                    exhausted, = receipts["exhausted"]
+                    assert exhausted["delivery_id"] == held_id and "emitted" not in exhausted
                 recovered = load_task_result(root, tid, strict=True)["finalization_recovery"]
                 assert recovered["answer"] == "exhausted"
                 assert recovered["delivery_bound"] is late_answer_receipt

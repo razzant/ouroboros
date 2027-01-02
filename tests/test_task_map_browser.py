@@ -2990,22 +2990,39 @@ def test_a_roots_telemetry_loses_its_runs_with_the_connection_and_counts_the_sam
                                                       raw=_asked("f-root"), reads=_runs("f-root")) as room:
         page = room["page"]
 
+        def telemetry():
+            parts = room["facts"]("f-root")["meta"].split(" · ")
+            return parts[parts.index("1m 0s") + 1:]
+
         def after_time(phase):
             page.wait_for_function(PHASE_IS, arg=["f-root", phase])
             _settle(page)
-            parts = room["facts"]("f-root")["meta"].split(" · ")
-            return parts[parts.index("1m 0s") + 1:]
+            return telemetry()
 
         room["emit"](_ferry())
         page.evaluate("giveState", with_work_fields(state, _asked("f-root"), **_runs("f-root")))
         page.wait_for_function("() => (" + MAP + ")('f-root')?.open")
         assert after_time("working")[:2] == ["2 external runs", "14 tool calls"]
+        root = page.locator('.chat-live-card[data-task-id="f-root"]').element_handle()
         page.evaluate("() => window.emit('close')")
         lost = after_time("unknown")
         assert page.evaluate(CHIP_SAYS, ["f-root", "Activity unconfirmed"]) and lost[0] == "14 tool calls" \
             and not any("external run" in part for part in lost), lost
         page.evaluate("() => window.emit('open', {previouslyConnected: true})")   # its /api/state is card_room's own
-        assert after_time("working")[:2] == ["2 external runs", "14 tool calls"]
+        assert after_time("working")[:2] == ["2 external runs", "≥14 tool calls"]
+
+        # The census restores the runs. Only a fresh read covering the missing calls proves the total here.
+        calls = [{"key": f"tool:f-root:{i}", "tool": "read_file", "fact": "settled", "status": "ok",
+                  "live": False, "receipt": False, "hostError": False, "ts": _at(f"22:40:{i:02d}")} for i in range(14)]
+        room["rows"].append({"role": "system", "system_type": "task_evidence", "task_id": "f-root",
+                             "chat_id": 1, "ts": _at("22:41"), "text": "", "tool_calls": 14,
+                             "tool_evidence": {"observations": calls, "coverage": {
+                                 "task_id": "f-root", "source": "logs/tools.jsonl", "matched": 14, "shown": 14,
+                                 "archives_bounded": False, "archives": 0, "archives_available": 0,
+                                 "live_size": 4096, "live_window": 4096, "gaps": []}}})
+        page.evaluate("() => chat.refreshHistory({revision: 1, why: {whole: true}})")
+        assert root.evaluate("el => el.isConnected")
+        assert telemetry()[:2] == ["2 external runs", "14 tool calls"]
 
 
 # ---- 23b. What a move opens comes up from under the composer; a way back keeps the place it gives back ---------------

@@ -13,6 +13,7 @@ import json
 import re
 import shutil
 import uuid
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -205,10 +206,73 @@ def test_a_clarification_reaches_the_turn_answering_my_human_with_one_reply_or_o
     assert server.proc.poll() is not None
 
 
+def _watch_main_reload(page):
+    """Keep the first Main response to a request issued by the new document, without holding the read."""
+    requests, replies = [], []
+    navigating = False
+
+    def sent(request):
+        nonlocal navigating
+        if not navigating:
+            navigating = request.is_navigation_request()
+            return
+        if replies:
+            return
+        url = urlsplit(request.url)
+        if (request.method == "GET" and url.path == "/api/chat/history"
+                and parse_qs(url.query).get("chat_id", ["1"]) == ["1"]):
+            requests.append(request)
+
+    page.on("request", sent)
+    page.on("response", lambda r: replies.append(r) if not replies and r.request in requests else None)
+    return replies
+
+
+def _handoff_rows(rows):
+    keys = ("history_id", "chat_id", "task_id", "project_id", "handoff_id", "project_name", "task_name", "role", "direction")
+    return [{key: row.get(key) for key in keys} for row in rows
+            if (row.get("system_type") or row.get("type")) == "project_handoff"]
+
+
+def _portal_failure(page, tid, oracle, before, replies):
+    """Inspect the failed reload without another request or logging message bodies."""
+    trace = page.evaluate("""id => {
+        const feed = document.querySelector('#chat-messages'), binding = window.__ouroTaskBindings?.[id];
+        const cards = [...document.querySelectorAll('#chat-messages .chat-live-card')].filter(n => n.dataset.taskId === id);
+        return {hydrated: feed?.dataset.historyHydrated === 'true', bound_project: binding?.project_id || null,
+            cards: cards.map(n => {
+                const button = n.querySelector('[data-intent="open-project"]'), phase = n.querySelector('[data-live-phase]');
+                return {visible: !!n.getClientRects().length, portal: n.dataset.portal, project_id: n.dataset.projectId,
+                    phase: phase?.innerText, title: n.querySelector('[data-live-title]')?.innerText,
+                    role: button?.getAttribute('role') || button?.localName, buttonVisible: !!button?.getClientRects().length,
+                    label: button?.getAttribute('aria-label'), name: button?.innerText};
+            })};
+    }""", tid)
+    trace["before"] = _handoff_rows(before)
+    trace["first_main"] = None
+    if replies:
+        response = replies[0]
+        first = trace["first_main"] = {"status": response.status}
+        try:
+            data = response.json()
+            rows = data.get("messages", [])
+            first.update(handoffs=_handoff_rows(rows), truncated_by=data.get("window", {}).get("truncated_by"),
+                         rows=[(row.get("role"), row.get("system_type"), row.get("task_id")) for row in rows])
+        except Exception as exc:
+            first["unreadable"] = type(exc).__name__
+    try:
+        trace["stored"] = _handoff_rows(oracle._jsonl("logs/chat.jsonl", type_filter="project_handoff"))
+    except Exception as exc:
+        trace["store_error"] = type(exc).__name__
+    return trace
+
+
 def test_finished_main_turn_waits_for_a_model_title_before_it_becomes_a_project(wait_clone, tmp_path):
     from threading import Event
 
     from playwright.sync_api import expect, sync_playwright
+
+    from ouroboros.project_handoff import DURABLE_RECEIPTS
 
     original = "Plot the northern streams and label the reservoir."
     answer = "The reservoir is marked in the sketch."
@@ -274,20 +338,36 @@ def test_finished_main_turn_waits_for_a_model_title_before_it_becomes_a_project(
                     with page.expect_response(lambda response: response.url.endswith("/api/projects/from-task")) as created:
                         button.click()
                     assert created.value.status == 200
-                    project = created.value.json()["project"]
+                    move = created.value.json()
+                    project = move["project"]
                     assert project["name"] == title and stub.kinds().count("naming") == before + 2
                     expect(card.locator(".chat-live-project-name")).to_have_text(title)
                     assert len(page.request.get(f"{server.base_url}/api/projects").json()["projects"]) == 1
                     for cid in (1, project["chat_id"]):
                         messages = page.request.get(f"{server.base_url}/api/chat/history?chat_id={cid}").json()["messages"]
+                        if cid == 1:
+                            main_before = messages
                         assert sum(row.get("role") == "user" and row.get("text") == original for row in messages) == 1
                     sent = [data for kind, data in stub.calls if kind == "naming"]
                     assert all(original in message_text(row["messages"][-1]) for row in sent[-2:])
+                    replies = _watch_main_reload(page)
                     page.reload(wait_until="domcontentloaded")
-                    expect(card.locator(".chat-live-project-name")).to_have_text(title)
-                    phase = card.locator("[data-live-phase]")
-                    expect(phase).to_have_text("Done", timeout=30_000)
-                    expect(phase).to_be_visible()
+                    binding = move.get("binding") or {}
+                    transfer = {"task_id": tid, "project_id": project["id"], "handoff_id": move.get("handoff_id"),
+                                "handoff_receipt": move.get("handoff_receipt"),
+                                "binding": {k: binding.get(k) for k in ("task_id", "project_id", "project_chat_id")}}
+                    try:
+                        expect(card.locator(".chat-live-project-name")).to_have_text(title)
+                        phase = card.locator("[data-live-phase]")
+                        expect(phase).to_have_text("Done", timeout=30_000)
+                        expect(phase).to_be_visible()
+                        assert transfer["handoff_receipt"] in DURABLE_RECEIPTS and transfer["handoff_id"]
+                        assert transfer["binding"] == {"task_id": tid, "project_id": project["id"],
+                                                       "project_chat_id": project["chat_id"]}
+                    except AssertionError as exc:
+                        transfer.update(_portal_failure(page, tid, oracle, main_before, replies))
+                        facts["transfer"] = transfer
+                        raise AssertionError(json.dumps(transfer)) from exc
                     facts["reloaded_phase"] = phase.inner_text()
                     assert stub.kinds().count("naming") == before + 2
                     page.screenshot(path=str(evidence / "converted.png"), full_page=True, animations="disabled")

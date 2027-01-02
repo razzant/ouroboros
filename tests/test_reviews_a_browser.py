@@ -2,8 +2,8 @@
 
 The records are written by the ledger's own builder and a pending one is settled by the real late-settlement
 path (``settle_from_collected``) while the task's saved document stays as it was: the card reads the settled
-revision through the ordinary task detail GET, the hydrator and the keyed renderer (only the refresh signal is an
-injected frame), and Read opens the existing document reader. No mock HTML runtime and no paid calls: the fixture
+revision through the ordinary task detail GET, the hydrator and the keyed renderer. Refresh signals and a duration
+update are injected frames. Read opens the existing document reader. No mock HTML runtime and no paid calls: the fixture
 serves this checkout with a local fake provider and reaps its server before releasing the copy. A focused run can
 select the browser, viewport, answer and evidence directory; its report names the browser that actually ran.
 """
@@ -19,10 +19,11 @@ from types import SimpleNamespace
 
 import pytest
 
+from ouroboros import dialogue_store
 from ouroboros import review_ledger as rl
 from ouroboros.agent_task_pipeline import _store_task_result
-from ouroboros.post_task_synthesis import _record_task_facts
-from ouroboros.task_results import load_task_result
+from ouroboros.post_task_synthesis import _compact_review_projection, _record_task_facts
+from ouroboros.task_results import load_task_result, write_task_result
 from tests._shared import LINE_END_SCALES
 from tests.test_review_record_card_projection import CRITICAL, _answer, _gate_record
 from tests.ui_chat_viewport_smoke import _CAPTURE_TEST_SOCKET, _emit_ws_frame
@@ -57,19 +58,36 @@ def _retain(root, task_id, record, seats):
     return rl.write_record(root, record)
 
 
-def seed(fixture):
-    """Seven saved commit reviews (the newest file lost, the oldest still owing one counted answer), a quiet task
-    stored after the index rotated, and one task per viewport whose newest review is still waiting for one counted
-    reviewer beside an adviser that answered; returns the waiting records and the revisions their tasks saved."""
-    root, repo = fixture["data_dir"], fixture["repo_dir"]
-    fixture["stop_server"]()
+def _start_reviews(root, task_id):
+    """Each viewport gets its own open task. The last record is lost and the first still awaits an answer."""
     records = []
     for n in range(7):
-        record = _gate_record(TASK, opus_findings=12, opus_pending=n == 0)
+        record = _gate_record(task_id, opus_findings=12, opus_pending=n == 0)
         record.brief["goal"] = f"Saved changes {n}"
-        records.append(_retain(root, TASK, record, {"sol"} if n == 0 else {"sol", "opus"}))
+        records.append(_retain(root, task_id, record, {"sol"} if n == 0 else {"sol", "opus"}))
     rl.record_path(root, records[-1]["record_id"]).unlink()
-    _store(root, repo, TASK, "Reviews A check")
+    projection = _compact_review_projection({}, {"id": task_id}, root)
+    write_task_result(root, task_id, "running", chat_id=1, review_projection=projection)
+    dialogue_store.append(root, "progress", {**_reference(task_id, "b"), "type": "review_reference", "direction": "out"})
+
+
+def _window(response, status):
+    """Each detail GET carries four readable panels and the missing record's own slot."""
+    assert response.status == 200 and response.request.method == "GET"
+    detail = response.json()
+    assert detail["status"] == status
+    projection = detail["review_projection"]
+    gap, = projection["gaps"]
+    assert gap["review_gap"] == "missing"
+    ids = [panel["record_id"] for panel in projection["panels"]] + [gap["record_id"]]
+    assert len(ids) == len(set(ids)) == 5, ids
+    return set(ids)
+
+
+def seed(fixture):
+    """One finished task per viewport awaiting a late reviewer, plus a quiet task after index rotation."""
+    root, repo = fixture["data_dir"], fixture["repo_dir"]
+    fixture["stop_server"]()
     pending, revisions = {}, {}
     for key, task_id in LIVE.items():
         record = _gate_record(task_id, opus_pending=True, critic_answers=True)
@@ -130,7 +148,7 @@ def _measure(page, selector):
 
 
 def test_reviews_a_real_webkit_card_reader_and_history(direct_server_with_data, tmp_path, subtests):
-    from playwright.sync_api import sync_playwright
+    from playwright.sync_api import expect, sync_playwright
 
     started = time.monotonic()
     pending, pending_revisions = seed(direct_server_with_data)
@@ -144,6 +162,8 @@ def test_reviews_a_real_webkit_card_reader_and_history(direct_server_with_data, 
         assert browser.browser_type.name == BROWSER_ENGINE
         try:
             for (theme, width, height), (key, live_task) in zip(COMBOS, LIVE.items()):
+                task_id = f"{TASK}-{key}"
+                _start_reviews(direct_server_with_data["data_dir"], task_id)
                 page = browser.new_page(viewport={"width": width, "height": height}, accept_downloads=True)
                 errors = []
                 page.on("pageerror", lambda error: errors.append(str(error)))
@@ -154,9 +174,13 @@ def test_reviews_a_real_webkit_card_reader_and_history(direct_server_with_data, 
                     route.fulfill(response=response, body=response.text() + "\nwindow.__reviewsMain = mainChat;")
 
                 page.route("**/static/app.js*", expose_main)  # the core's index names app.js by its version
-                page.goto(url, wait_until="domcontentloaded")
+                pattern = re.compile(r".*/api/tasks/" + task_id + r"(?:\?.*)?$")
+                with page.expect_response(pattern) as initial:
+                    page.goto(url, wait_until="domcontentloaded")
+                first = _window(initial.value, "running")
                 page.evaluate("theme => document.documentElement.dataset.theme = theme", theme)
-                card = page.locator(f'.chat-live-card[data-task-id="{TASK}"]')
+                selector = f'.chat-live-card[data-task-id="{task_id}"]'
+                card = page.locator(selector)
                 card.wait_for(state="visible", timeout=30000)
                 assert card.get_attribute("data-expanded") == "0"
                 # R1 phantom: a quiet task with no review stays without a card, a door or the word "terminal".
@@ -173,7 +197,7 @@ def test_reviews_a_real_webkit_card_reader_and_history(direct_server_with_data, 
                 assert door.get_attribute("aria-expanded") == "true"
                 assert card.get_attribute("data-expanded") == "0", "Reviews never needs Details"
                 section.filter(has_text=re.compile(r"Saved changes")).wait_for(state="attached")
-                door_focus = _measure(page, f'.chat-live-card[data-task-id="{TASK}"] [data-live-review-summary]')
+                door_focus = _measure(page, f'{selector} [data-live-review-summary]')
                 gap = section.locator('[data-review-group]', has_text="Review record unavailable")
                 assert "could not be read" in gap.inner_text()
                 assert not [word for word in section.evaluate(STATES) if TOKENS.search(word)], section.evaluate(STATES)
@@ -192,7 +216,7 @@ def test_reviews_a_real_webkit_card_reader_and_history(direct_server_with_data, 
                 card.screenshot(path=str(evidence / f"card-{theme}-{width}.png"))
                 assert card.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
                 assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
-                type_scale = {name: _measure(page, f'.chat-live-card[data-task-id="{TASK}"] {sel}') for name, sel in (
+                type_scale = {name: _measure(page, f'{selector} {sel}') for name, sel in (
                     ("subject", ".review-check-subject"), ("state", ".review-check-head .review-state"),
                     ("seat", ".review-seat-name"), ("line", ".review-line"), ("read", ".review-read"))}
 
@@ -204,15 +228,18 @@ def test_reviews_a_real_webkit_card_reader_and_history(direct_server_with_data, 
                 # Read goes on to the reader: its chevron points to the line's end, mirrored right to left.
                 assert read.locator(".review-chevron-right").evaluate(LINE_END_SCALES) == ["none", "-1 1"]
                 read.focus()
-                read_focus = _measure(page, f'.chat-live-card[data-task-id="{TASK}"] [data-review-read-url]')
+                read_focus = _measure(page, f'{selector} [data-review-read-url]')
                 page.keyboard.press("Enter")
                 reader = page.locator("dialog[open]:has(.document-reader-panel)")
                 reader.wait_for(state="visible")
                 last = BODY.strip().splitlines()[-1].strip()
                 page.wait_for_function("last => document.querySelector('dialog[open] .document-reader-body')?.textContent.includes(last)", arg=last)
                 page.screenshot(path=str(evidence / f"reader-{theme}-{width}.png"))
-                _emit_ws_frame(page, {"type": "task_done", "task_id": TASK, "status": "completed", "result": "live update",
-                                      "review_projection": {"panels": []}})
+                meta = card.locator(".chat-live-meta")
+                assert "1m 15s" not in meta.text_content()
+                _emit_ws_frame(page, {"type": "log", "chat_id": 1, "data": {
+                    "type": "task_metrics_event", "task_id": task_id, "duration_sec": 75}})
+                expect(meta).to_contain_text("1m 15s")
                 assert last in reader.locator(".document-reader-body").inner_text(), "an update never switches the selected source"
                 with page.expect_download() as download:
                     reader.locator('[data-reader-action="download"]').click()
@@ -233,14 +260,19 @@ def test_reviews_a_real_webkit_card_reader_and_history(direct_server_with_data, 
                 facts.locator("summary").focus()
                 page.evaluate("() => { document.activeElement.__reviewsProbe = true; }")
                 # A new review of the same task lands while the owner reads: the keyed update adds its row only.
-                arrived = _gate_record(TASK, opus_findings=2)
+                arrived = _gate_record(task_id, opus_findings=2)
                 arrived.brief["goal"] = f"Arrived while reading {key}"
-                _retain(direct_server_with_data["data_dir"], TASK, arrived, {"sol"})
-                _store(direct_server_with_data["data_dir"], direct_server_with_data["repo_dir"], TASK, "Reviews A check")
-                _emit_ws_frame(page, _reference(TASK, "a"))
+                _retain(direct_server_with_data["data_dir"], task_id, arrived, {"sol"})
+                _store(direct_server_with_data["data_dir"], direct_server_with_data["repo_dir"], task_id, "Reviews A check")
+                with page.expect_response(pattern) as finished:
+                    _emit_ws_frame(page, _reference(task_id, "a"))
+                second = _window(finished.value, "completed")
+                assert second - first == {arrived.record_id}
                 page.wait_for_function("task => document.querySelector(`.chat-live-card[data-task-id=\"${task}\"] [data-live-review-summary]`)?.textContent === 'Reviews 6'",
-                                       arg=TASK, timeout=15000)
-                assert "Arrived while reading" in section.inner_text()
+                                       arg=task_id, timeout=15000)
+                groups = section.locator("[data-review-group]").evaluate_all("nodes => nodes.map(n => n.dataset.reviewGroup)")
+                assert len(groups) == 6 and {g.split(":")[-1] for g in groups} == first | second, groups
+                assert arrived.brief["goal"] in section.inner_text()
                 assert facts.get_attribute("open") is not None
                 at_update, focus_at_update = body.evaluate("el => el.scrollTop"), page.evaluate(
                     "() => document.activeElement?.__reviewsProbe === true")
@@ -339,10 +371,9 @@ def test_reviews_a_real_webkit_card_reader_and_history(direct_server_with_data, 
                 # A failed refresh stays visible on the closed Reviews door, and Retry reads the real task again.
                 door.click()
                 assert section.get_attribute("data-expanded") == "0"
-                pattern = re.compile(r".*/api/tasks/" + TASK + r"(?:\?.*)?$")
                 page.route(pattern, lambda route: route.fulfill(status=503, content_type="application/json",
                                                                 body='{"error":"controlled read refusal"}'))
-                _emit_ws_frame(page, _reference(TASK, "d"))
+                _emit_ws_frame(page, _reference(task_id, "d"))
                 retry = section.locator("[data-review-hydrate-retry]")
                 retry.wait_for(state="visible", timeout=15000)
                 assert "shown data may be incomplete" in section.inner_text()

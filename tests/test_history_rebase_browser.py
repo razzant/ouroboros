@@ -124,19 +124,27 @@ def test_a_visible_receipt_line_keeps_its_node_when_the_newest_window_moves_past
              'system_type': 'pr_merge_receipt', 'card_row': 'reviews',
              'card_row_id': f"merge-receipt:{receipt['receipt_id']}", 'card_row_revision': 3,
              'narration': False, 'text': card_row_text(receipt)} for index, receipt in enumerate(receipts)]
+    # The update crosses #103 but still has later neighbours on the reading page.
+    rows[4]['ts'], rows[5]['ts'] = '2026-09-02T00:00:05Z', '2026-09-02T00:00:06Z'
     _append(root, 'progress', [{'chat_id': cid, 'task_id': task_id, 'ts': '2026-09-01T10:30:00Z',
                                 'content': 'Reading the retained pull requests.'}, *rows])
     _result(root, task_id, chat_id=cid, project_id=project['id'], result='Completed.', merge_receipts=receipts)
     _result(root, 'receipt-rebase-filler', chat_id=cid, project_id=project['id'], result='Filler completed.')
-    live = lambda row, **fields: {**row, 'type': 'chat', 'role': 'system', 'is_progress': True, 'content': row['text'], **fields}
+
+    def live(row, **fields):
+        return {**row, **fields, 'type': 'chat', 'role': 'system', 'is_progress': True,
+                'content': fields.get('text', row['text'])}
+
     geometry = """line => {
         const card = line.closest('.chat-live-card'), feed = card.closest('.chat-messages');
-        const box = feed.getBoundingClientRect(), rect = node => node.getBoundingClientRect();
+        const rect = node => node.getBoundingClientRect(), box = rect(feed), row = rect(line);
         const shown = node => node.getClientRects().length && rect(node).bottom > box.top && rect(node).top < box.bottom;
         return {header: rect(card.querySelector(':scope > [data-live-summary-button]')).bottom - box.top,
             reviews: rect(card.querySelector(':scope > [data-live-reviews-host]')).bottom - box.top,
-            line: rect(line).top - box.top, height: box.height,
-            others: [...feed.querySelectorAll('[data-history-id]')].filter(n => shown(n) && !n.matches('.chat-live-line.result')).length,
+            line: row.top - box.top, height: box.height,
+            others: [...feed.querySelectorAll('[data-history-id], [data-source-history-id]')]
+                .filter(n => shown(n) && !n.matches('.chat-live-line.result')).length,
+            readable: line.contains(document.elementFromPoint(row.left + row.width / 2, row.top + row.height / 2)),
             focused: feed.contains(document.activeElement)};
     }"""
     with sync_playwright() as pw:
@@ -151,30 +159,41 @@ def test_a_visible_receipt_line_keeps_its_node_when_the_newest_window_moves_past
                 card.locator(':scope > [data-live-summary-button] [data-live-disclosure]').click()
             # Reading moves on from the header: focus there would itself protect the page.
             page.evaluate('() => document.activeElement?.blur()')
-            lines = card.locator(':scope > [data-live-timeline] > .chat-live-line.result')
+            result = ':scope > [data-live-timeline] > .chat-live-line.result'
+            lines = card.locator(result)
             assert lines.count() == 6
-            line = lines.nth(2)
+            key = lines.filter(has_text='PR #102 merge:').get_attribute('data-live-line-key')
+            assert key
+            line = card.locator(f'{result}[data-live-line-key="{key}"]')
+            line.evaluate('n => { window.__readingReceipt = n; }')
+            neighbours = card.locator(f'{result}:not([data-live-line-key="{key}"])')
+            before_text = neighbours.all_inner_texts()
             # The current revision arrives live; the line keeps its archived revision's locator.
             current = rows[2]['text'] + ' Current review evidence.'
             _emit_ws_frame(page, live(rows[2], card_row_revision=4, ts='2026-09-02T00:00:00Z', text=current))
             assert 'Current review evidence.' in line.inner_text()
-            line.evaluate('n => { window.__readingReceipt = n; }')
-            line.evaluate("""line => {
+            assert line.evaluate('n => n === window.__readingReceipt')
+            assert line.evaluate("""n => n.previousElementSibling.innerText.includes('PR #103 merge:')
+                && n.nextElementSibling.innerText.includes('PR #104 merge:')""")
+            line.evaluate("""async line => {
+                const {readBand} = await import('/static/modules/project_read_state.js');
                 const timeline = line.closest('[data-live-timeline]'), feed = line.closest('.chat-messages');
                 feed.dispatchEvent(new WheelEvent('wheel', {deltaY: -1}));
                 const box = () => feed.getBoundingClientRect();
                 feed.scrollTop += timeline.getBoundingClientRect().top - box().top + (timeline.clientHeight - feed.clientHeight) / 2;
-                timeline.scrollTop += line.getBoundingClientRect().top - (box().top + box().height / 2) + line.offsetHeight / 2;
+                const band = readBand(feed, feed.closest('.project-panel').querySelector('.project-panel-bar'),
+                    feed.parentElement.querySelector('.chat-input-area'));
+                timeline.scrollTop += line.getBoundingClientRect().top - (band.top + band.bottom) / 2 + line.offsetHeight / 2;
             }""")
             page.evaluate(_FRAMES)
             placed = line.evaluate(geometry)
             # Reviews sit under the card's header since #2278: both are above the feed, the line inside it.
             assert placed['header'] < 0 and placed['reviews'] < 0 and 0 <= placed['line'] < placed['height'], placed
-            assert placed['others'] == 0 and not placed['focused'], placed
+            assert placed['readable'] and placed['others'] == 0 and not placed['focused'], placed
             _screenshot(page, tmp_path, f'receipt-rebase-before-{browser_engine}')
 
             _append(root, 'progress', [{'chat_id': cid, 'task_id': 'receipt-rebase-filler',
-                'ts': f'2026-09-01T11:{index // 60:02d}:{index % 60:02d}Z', 'content': f'Filler activity {index:03d}'}
+                'ts': f'2026-09-02T11:{index // 60:02d}:{index % 60:02d}Z', 'content': f'Filler activity {index:03d}'}
                 for index in range(80)])
             before = page.evaluate('() => window.__historyReads.length')
             _bookmark_reconnect(page)
@@ -190,12 +209,15 @@ def test_a_visible_receipt_line_keeps_its_node_when_the_newest_window_moves_past
             assert lines.count() == 6, 'no line read under the viewport may leave with its page'
             assert line.evaluate('n => n === window.__readingReceipt'), 'the visible line keeps its node'
             assert 'Current review evidence.' in line.inner_text()
-            assert abs(line.evaluate(geometry)['line'] - placed['line']) <= 8
+            after = line.evaluate(geometry)
+            assert after['readable'] and not after['focused'] and abs(after['line'] - placed['line']) <= 8, after
             _screenshot(page, tmp_path, f'receipt-rebase-after-{browser_engine}')
             # A stale replay neither rolls back nor duplicates the retained receipt;
             # a source-only locator never doubles a physical row stamp.
             _emit_ws_frame(page, live(rows[2], ts='2026-09-02T00:00:01Z'))
             assert 'Current review evidence.' in line.inner_text() and lines.count() == 6
+            assert line.evaluate('n => n === window.__readingReceipt')
+            assert neighbours.all_inner_texts() == before_text
             stamps = page.locator(f'{feed} [data-history-id]').evaluate_all('ns => ns.map(n => n.dataset.historyId)')
             assert len(stamps) == len(set(stamps)), stamps
         finally:

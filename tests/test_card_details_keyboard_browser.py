@@ -27,9 +27,13 @@ HTML = '''<!doctype html><html data-theme="light"><head><meta charset="utf-8">
 <style>html,body,#mount{height:100%;margin:0}</style></head><body><div id="mount"></div>
 <script type="module">
 import {createChatInstance} from '/web/modules/chat.js';
-const handlers=new Map();window.fixture={handlers};
-fixture.instance=createChatInstance({ws:{on(t,f){handlers.set(t,f);return()=>handlers.delete(t)},
-isConnected:()=>true,send(){return {status:'sent'}}},
+import {WS} from '/web/modules/ws.js';
+// Use the page's own subscriptions and dispatch, without opening a network socket.
+const ws = new WS('');
+ws.ws = {readyState: WebSocket.OPEN};
+ws.send = () => ({status: 'sent'});
+window.fixture = {ws};
+fixture.instance=createChatInstance({ws,
 state:{activePage:'chat',projectChatIds:new Set(),unreadCount:0},updateUnreadBadge(){},
 chatId:1,idPrefix:'chat',mountEl:document.getElementById('mount'),
 stateSnapshots:{begin:()=>({generation:1,requestedAt:Date.now()}),gate(){return Promise.resolve(this.begin())},
@@ -100,7 +104,7 @@ def test_capped_details_parts_are_keyboard_regions_only_while_they_scroll(engine
                 page.wait_for_function('window.fixture?.instance.hasPaintedHistory()')
 
                 def emit(row):
-                    page.evaluate('row => fixture.handlers.get("chat")(row)', row)
+                    page.evaluate('row => fixture.ws.emit("chat", row)', row)
 
                 # A root with fifteen notes, then two children (its own notes make it the parent card first).
                 for index in range(15):
@@ -190,7 +194,7 @@ CHILD_ROW = """id => {
 def test_a_disconnected_child_row_keeps_its_role_chip_and_controls_inside_the_card(engine, width):
     """№2 at a phone's narrowest: after a disconnect paints `Activity unconfirmed` the helper read still keeps the whole
     chip, its whole role on a line of its own and `Details` with its chevron inside the card."""
-    from playwright.sync_api import sync_playwright
+    from playwright.sync_api import expect, sync_playwright
 
     server = _serve()
     try:
@@ -203,21 +207,23 @@ def test_a_disconnected_child_row_keeps_its_role_chip_and_controls_inside_the_ca
                 page.wait_for_function('window.fixture?.instance.hasPaintedHistory()')
 
                 def emit(row):
-                    page.evaluate('row => fixture.handlers.get("chat")(row)', row)
+                    page.evaluate('row => fixture.ws.emit("chat", row)', row)
 
                 emit({'chat_id': 1, 'task_id': 'root', 'role': 'assistant', 'is_progress': True, 'narration': True,
                       'suggested_name': 'Delivery check', 'ts': T, 'text': 'Root at work'})
-                for child, role in (('kid-1', 'Builder'), ('kid-2', 'Independent critic')):
+                roles = {'kid-1': 'Builder', 'kid-2': 'Independent critic'}
+                for child, role in roles.items():
                     emit({'chat_id': 1, 'task_id': child, 'role': 'assistant', 'is_progress': True, 'narration': True,
                           'subagent_event': 'running', 'subagent_task_id': child, 'parent_task_id': 'root', 'root_task_id': 'root',
                           'delegation_role': 'subagent', 'subagent_role': role, 'text': f'{role} at work', 'ts': T})
                 page.locator('.chat-live-card.subagent').nth(1).wait_for(state='attached')
-                page.evaluate('() => fixture.handlers.get("close")()')
-                page.wait_for_function("""() => [...document.querySelectorAll('.chat-live-card.subagent [data-live-phase]')]
-                    .every((chip) => chip.textContent.includes('Activity unconfirmed'))""")
-                for kid in ('kid-1', 'kid-2'):   # both helpers' rows are measured, each once picked on the map
+                page.evaluate("""() => { fixture.ws.ws = null; fixture.ws.emit('close'); }""")
+                chips = page.locator('.chat-live-card.subagent > [data-live-summary-button] [data-live-phase]')
+                expect(chips).to_have_text(['Activity unconfirmed', 'Activity unconfirmed'])
+                for kid, role in roles.items():
                     pick_on_map(page, kid)
                     row = page.evaluate(CHILD_ROW, kid)
+                    assert (row['role'], row['phase']) == (role, 'Activity unconfirmed'), row
                     assert row['chevronShown'] and row['chevronRight'] <= row['cardRight'] - 4, row
                     assert row['sideRight'] <= row['cardRight'], row
                     assert not row['phaseSpills'] and row['titleTop'] >= max(row['chipBottom'], row['sideTop']), row
@@ -269,7 +275,7 @@ def test_a_wrapped_card_foot_parts_its_rows_so_finger_targets_never_overlap(engi
                 page.wait_for_function('window.fixture?.instance.hasPaintedHistory()')
 
                 def emit(row):
-                    page.evaluate('row => fixture.handlers.get("chat")(row)', row)
+                    page.evaluate('row => fixture.ws.emit("chat", row)', row)
 
                 emit({'chat_id': 1, 'task_id': 'root', 'role': 'assistant', 'is_progress': True, 'narration': True,
                       'suggested_name': 'Delivery check', 'ts': T, 'text': 'Root at work'})

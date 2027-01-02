@@ -819,15 +819,21 @@ def test_a_late_command_paints_a_bare_or_meta_only_foot_in_a_room(engine):
                                                       "review_projection": {"panels": [{"panel_id": "rv-1", "surface": "task_acceptance",
                                                                                          "aggregate_signal": "PASS", "reason": "ok", "actors": []}]}}})])
         page.locator('.chat-live-card[data-task-id="rv"]').wait_for()
+        page.evaluate("giveState", with_work_fields(room["state"]))  # full census without rv revokes Stop
         _settle(page)
         reviewed = room["facts"]("rv")
         assert reviewed["reviews"] == "Reviews 1" and reviewed["reviewsInHead"], reviewed
         assert not foot("rv")["shown"] and abs(foot("rv")["inset"] - 16) <= 1.5, foot("rv")
         room["emit"]([("log", {"chat_id": 7, "data": {"type": "task_metrics_event", "task_id": "rv", "ts": _at("22:44"),
                                                       "cancelable": True}})])
+        assert not foot("rv")["shown"], "an old unnumbered echo cannot restore Stop"
+        room["state"]["active_chat_activities"] = [
+            {**CENSUS[-1], "activity_id": "rv", "chat_id": 7, "started_at": _epoch("22:43")}]
+        page.evaluate("giveState", with_work_fields(room["state"]))
         page.locator('.chat-live-card[data-task-id="rv"] [data-cancel-run]').wait_for()
         _settle(page)
         granted = foot("rv")
+        assert room["facts"]("rv")["reviews"] == "Reviews 1"
         assert granted["shown"] and granted["buttons"] == ["Stop…"] and abs(granted["inset"] - 16) <= 1.5, granted
         shot = _evidence(f"room-late-commands-{engine}-light-1100.png")
         if shot:
@@ -1177,12 +1183,23 @@ def test_a_dictionary_that_arrives_later_resays_the_mounted_cards_words(engine):
 # A Swarm root's stored detail in the host's receipt facts. Details reads it, the way the line reaches a card.
 SWARM = {"status": "failed", "metadata": {"subagents_mode": "swarm"}, "swarm_efficiency": {"subagent_count": 2}}
 SWARM_SHORT = "Swarm · 2 subagents requested"
-SWARM_LONG = {**SWARM, "swarm_efficiency": {"subagent_count": 12}, "swarm_receipt": {"cost": {
-    "known_final_usd": 12.34, "unknown_attempts": 3, "attempts": [
-        {"attempt_id": "a1", "task_id": "w-root", "model": "model-alpha"},
-        {"attempt_id": "a2", "task_id": "s1", "model": "model-bravo", "kind": "subscription_session"},
-        {"attempt_id": "a3", "task_id": "s2", "model": "model-charlie", "kind": "subscription_session"}]}}}
 SWARM_LONG_TEXT = "Swarm · 12 subagents requested · 3 models · $12.34 known + 3 not final · 2 subscription sessions"
+
+
+def _running_swarm(requested):
+    """The provisional receipt knows the requests, but has no recorded helper start times."""
+    from ouroboros.swarm_receipt import fold_tree
+
+    helpers = ["w-kid-7c2e", "w-kid-9b41", *(f"other-{i}" for i in range(requested - 2))]
+    actors = [{"id": "task:w-root", "kind": "supervisor", "task_id": "w-root", "start": _at("22:46")}]
+    actors.extend({"id": f"task:{kid}", "kind": "task", "task_id": kid, "parent_task_id": "w-root"} for kid in helpers)
+    usage = [] if requested == 2 else [
+        {"attempt_id": "a1", "task_id": "w-root", "model": "model-bravo-5.5", "cost_usd": 12.34, "cost_final": True},
+        {"attempt_id": "a2", "task_id": "w-root", "model": "model-bravo-5.5"},
+        {"attempt_id": "a3", "task_id": helpers[0], "model": "model-charlie-5.5", "kind": "subscription_session"},
+        {"attempt_id": "a4", "task_id": helpers[1], "model": "model-delta", "kind": "subscription_session"}]
+    receipt = fold_tree("w-root", actors, usage=usage, coverage={"tree": "unknown", "usage": "unknown"})
+    return {"task_id": "w-root", "status": "running", "metadata": {"subagents_mode": "swarm"}, "swarm_receipt": receipt}
 
 
 # Measure geometry after the door's transform has stopped, then judge its endpoint separately (#4733).
@@ -1258,12 +1275,12 @@ def _assert_receipt_line(facts, text):
     assert all(other["t"] >= receipt["b"] for other in ([facts["metaBox"]] if facts["meta"] else []) + facts["buttons"]), facts
 
 
-@pytest.mark.parametrize("engine,theme,width,height,coarse,detail,text", [
-    ("webkit", "light", 1100, 750, False, SWARM, SWARM_SHORT), ("chromium", "light", 1100, 750, False, SWARM, SWARM_SHORT),
-    ("webkit", "dark", 1100, 750, False, SWARM_LONG, SWARM_LONG_TEXT), ("webkit", "dark", 390, 844, True, SWARM_LONG, SWARM_LONG_TEXT),
-    ("chromium", "light", 390, 844, True, SWARM, SWARM_SHORT),
+@pytest.mark.parametrize("engine,theme,width,height,coarse,requested,text", [
+    ("webkit", "light", 1100, 750, False, 2, SWARM_SHORT), ("chromium", "light", 1100, 750, False, 2, SWARM_SHORT),
+    ("webkit", "dark", 1100, 750, False, 12, SWARM_LONG_TEXT), ("webkit", "dark", 390, 844, True, 12, SWARM_LONG_TEXT),
+    ("chromium", "light", 390, 844, True, 2, SWARM_SHORT),
 ], ids=["webkit-light-1100-short", "chromium-light-1100-short", "webkit-dark-1100-long", "webkit-dark-390-long", "chromium-light-390-short"])
-def test_a_swarm_receipt_stands_on_its_own_line_above_the_foot_band(engine, theme, width, height, coarse, detail, text):
+def test_a_swarm_receipt_stands_on_its_own_line_above_the_foot_band(engine, theme, width, height, coarse, requested, text):
     """A short receipt never joins the facts' row: it stays its own line, first in the foot, a long one wrapping inside
     that line, and the facts and commands keep their one band under it."""
     playwright = _skip_without_smoke()
@@ -1273,14 +1290,18 @@ def test_a_swarm_receipt_stands_on_its_own_line_above_the_foot_band(engine, them
     named = {"suggested_name": WORK_TITLE}
     with playwright.sync_playwright() as pw, card_room(pw, engine, theme, width, height, coarse=coarse, state=state,
                                                         raw={"w-root": named},
-                                                        details={"w-root": {"task_id": "w-root", **detail}}) as room:
+                                                        details={"w-root": _running_swarm(requested)}) as room:
         room["emit"](WORK)
         _settle(room["page"])
         unasked = room["facts"]("w-root")
         room["raw"]["w-root"] = {**named, **ASKED["w-root"]}
-        room["page"].evaluate("giveState", with_work_fields(room["state"], room["raw"]))
+        snapshot = with_work_fields(room["state"], room["raw"])
+        work, = snapshot["works"]
+        assert work["confirmed"] and work["convertible_to_project"], work
+        assert {"action": "stop", "target": "w-root", "scope": "cascade"} in work["controls"], work
+        room["page"].evaluate("giveState", snapshot)
         _settle(room["page"])
-        label = f"swarm-{engine}-{theme}-{width}-{'long' if detail is SWARM_LONG else 'short'}"
+        label = f"swarm-{engine}-{theme}-{width}-{'long' if requested == 12 else 'short'}"
         with _receipt_evidence(label) as (report, shot):
             facts = _read_receipt(room, "w-root", report)
             report["geometry"] = {key: facts[key] for key in (

@@ -25,9 +25,18 @@ def _seed_room(data, project_id, name, rows, archives=()):
 
     chat_id = create_project(data, project_id, name=name)["chat_id"]
     if archives:
+        from ouroboros import room_appearances
+
         dialogue_test.seed(data, archives={segment: [line if isinstance(line, str) else {**line, "chat_id": chat_id}
                                                      for line in lines] for segment, lines in archives})
         dialogue_test.import_all(data)
+        # Joined segments can leave a Reply pass below the newest page. A concurrent server pass
+        # can advance the cursor first, so resume only work the index still owes.
+        for _ in range(10):
+            if not room_appearances.owed(data):
+                break
+            room_appearances.run(data, lambda: False)
+        assert not room_appearances.owed(data), "the imported room is fully indexed"
     for row in rows:
         dialogue_store.append(data, "chat", {**row, "chat_id": chat_id})
     return chat_id, advance_room_revision(data, chat_id=chat_id)["visible_revision"]

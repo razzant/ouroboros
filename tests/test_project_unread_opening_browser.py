@@ -449,7 +449,7 @@ def test_a_reply_arriving_while_the_opening_proves_a_quiet_start_is_reached_afte
     where the reader already is. Every receipt is posted with the reply shown, and the cursor ends at its revision."""
     from playwright.sync_api import sync_playwright
 
-    from tests.test_project_unread_read_band_browser import _seed_room
+    from tests._room_browser_shared import _seed_room
 
     data = direct_server_with_data["data_dir"]
     note = lambda index: {"ts": f"2026-09-28T10:{(10 + index) // 60:02d}:{(10 + index) % 60:02d}Z",  # noqa: E731
@@ -465,20 +465,27 @@ def test_a_reply_arriving_while_the_opening_proves_a_quiet_start_is_reached_afte
             url = direct_server_with_data["url"]
             room = _Room(browser, url, "late-room", hold=3, init=(_read_receipts(REPLY),))
             # How far the walk had asked when a refresh's read of what arrived brought the reply (#1954).
-            brought, returned = [], []
+            opening, brought, returned = [], [], []
 
             def arrival(response):
-                if _OLDER not in response.url:
+                url = urlparse(response.url)
+                if url.path != _OLDER:
+                    return
+                query = parse_qs(url.query)
+                if query.get("chat_id") != [str(chat_id)]:
                     return
                 token = _cursor(response.url)
-                if token and token["kind"] == "after" and REPLY in _texts(response):
+                if token is None and not opening and "around" not in query:
+                    opening.append(response)  # inspect the browser's own read after releasing the walk
+                elif token and token["kind"] == "after" and REPLY in _texts(response):
                     brought.append(len(room.older))
                 elif token and token["kind"] == "older" and not token["quiet"] and REPLY in _texts(response):
                     returned.append(response.url)
 
             room.page.on("response", arrival)
             room.open()
-            assert _wait_for(room.page, lambda: len(room.held) == 1, attempts=200), room.older
+            assert _wait_for(room.page, lambda: len(room.held) == 1, attempts=200), (
+                room.older, opening[0].json().get("window") if opening and opening[0].ok else "no successful opening")
             _chat_id, newer = _buried_room(data, monkeypatch, "late-room", 160, chat_id=chat_id)
             room.release()
             read = _wait_for(room.page, lambda: room.seen() and _on_screen(room.shown()), attempts=200)
@@ -490,9 +497,16 @@ def test_a_reply_arriving_while_the_opening_proves_a_quiet_start_is_reached_afte
                         room.page.evaluate("() => window.__receipts") if "late-room" in (posted.get("seen") or {})]
             cursor = room.page.request.get(f"{url}/api/ui/preferences").json()["project_seen_revision"]
             name = f"unread-opening-{engine}-reply-after-return"
+            assert opening and opening[0].status == 200, "missing initial room history"
+            recent = opening[0].json()
+            window = recent["window"]
+            before = window.get("latest_before")
+            assert "latest_message" in window and window["latest_message"] is None, window
+            assert type(before) is int and 0 < before < recent["coverage"]["upper"]["chat"], window
+            assert recent["has_more"] and _unpack_cursor(recent["next_cursor"])["quiet"]
             evidence = _evidence(data, name, landed=landed, older=room.older, reads=room.reads, acks=room.acks,
                                  receipts=receipts, cursor=cursor, revisions=[revision, newer],
-                                 brought=brought, returned=returned)
+                                 opening=window, brought=brought, returned=returned)
             room.page.screenshot(path=str(evidence / f"{name}.png"))
             assert read and _on_screen(landed), ("the opening reaches the reply the return named", landed, room.acks)
             # A byte cut can split one logical page into several requests. Only the first starts a new batch.

@@ -77,7 +77,8 @@ def open_evolution(ui, answer, *, width=1100, height=750, scheme="dark", state=S
         route.fulfill(json=answer() if callable(answer) else answer)
 
     page.route("**/api/evolution-data*", data)
-    page.route("**/api/state", lambda route: route.fulfill(json=state() if callable(state) else state))
+    page.route(lambda url: urlparse(url).path == "/api/state",
+               lambda route: route.fulfill(json=state() if callable(state) else state))
     page.goto(ui["url"] + "/#dashboard")
     page.locator('[data-dashboard-tab="evolution"]').click()
     page.locator("#evo-campaign-chip").wait_for(state="visible")
@@ -103,17 +104,23 @@ def test_parked_cycle_shows_budget_until_its_explicit_resume(subscription_ui, ga
     workers.assign_tasks()
     assert pending[0]["_budget_pause"]["status"] == "paused_before_dispatch"
 
-    stopped = read_state(gateway)["evolution_state"]
+    snapshot = read_state(gateway)
+    stopped = snapshot["evolution_state"]
     assert (stopped["queued_task_id"], stopped["status"], stopped["budget_remaining_usd"]) == (
         "evo-1", "budget_stopped", 0.0)
+    page = open_evolution(subscription_ui, history(), state=lambda: snapshot)
+    chip = page.locator("#evo-campaign-chip")
+    expect(chip).to_have_text("Budget")
+    expect(chip).to_have_attribute("data-tone", "warn")
     monkeypatch.setenv("TOTAL_BUDGET", "20")  # the owner raises the budget
     workers.assign_tasks()
-    replenished = read_state(gateway)
-    evolution = replenished["evolution_state"]
+    snapshot = read_state(gateway)
+    evolution = snapshot["evolution_state"]
     assert (evolution["queued_task_id"], evolution["status"], evolution["budget_remaining_usd"]) == (
         "evo-1", "budget_stopped", 15.0)
-    page = open_evolution(subscription_ui, history(), state=replenished)
-    chip = page.locator("#evo-campaign-chip")
+    # Returning to the page forces a state read, including the bindings revision.
+    page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+    expect(page.locator(".evo-campaign-lines")).to_contain_text("Budget left $15.00")
     expect(chip).to_have_text("Budget")
     expect(chip).to_have_attribute("data-tone", "warn")
     note = page.locator("#evo-campaign-note")
@@ -122,8 +129,13 @@ def test_parked_cycle_shows_budget_until_its_explicit_resume(subscription_ui, ga
 
     answer = gateway.client.post("/api/tasks/evo-1/resume")
     assert answer.status_code == 200 and answer.json()["ok"], answer.text
-    ready = read_state(gateway)["evolution_state"]
+    snapshot = read_state(gateway)
+    ready = snapshot["evolution_state"]
     assert (ready["queued_task_id"], ready["status"]) == ("evo-1", "queued")
+    page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+    expect(chip).to_have_text("Queued")
+    expect(chip).to_have_attribute("data-tone", "ok")
+    expect(note).not_to_contain_text("Resume the task in Activity")
 
 
 def overflow(page):
