@@ -167,6 +167,11 @@ def said_at(quote):
     return moment.isoformat() if moment else ""
 
 
+def quote_holder(ident):
+    """The record a quote's own floor id (``story_quote_rows``) stands on."""
+    return ident.removeprefix("quote:").rpartition(":")[0]
+
+
 def story_quote_rows(snapshot):
     """Already-carried human words, individually addressable on the owner's stage of the floor, each at its own ``place``:
     when its row was said (``said_at``, unknown first), its record's sequence, its index there; never the age of the record

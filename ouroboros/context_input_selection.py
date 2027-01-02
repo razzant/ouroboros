@@ -813,7 +813,7 @@ def rescued_start(env: Any, task: Dict[str, Any], user_content_json: str, unfit:
     its projection, then, after that too proves physically unfit, its bare pointer (``wake_projection_inputs``);
     owner-Nano's exact input pointer stays the last rescue (``task_input_pointer``), with a wake's interruption lines,
     else their count (``wake_interruption_notes``), where the window holds them, alone where it holds nothing more.
-    All of it stands beside my human's messages by address; refused whole, it is tried once more beside their count
+    All of it stands beside my human's messages in words; refused whole, it is tried once more beside their count
     (``memory_forms.last_forms``), the whole input first, each only where its refusal says that the count lets it
     through (``countable``); the refusal raised is the first round's.
     Each rescue walks the start again by design, a pass of its own (``context_timing.another_pass``).

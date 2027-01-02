@@ -117,6 +117,28 @@ def owed_listing(groups):
     return f"Conversations whose words no page holds: {len(owed)}", "\n".join(lines)
 
 
+def untold_listing(groups):
+    """``(head, body)`` of every room that holds messages of my human's I have not told, the oldest first, those a view shows
+    whole among them: how many, from when to when, and the reader of what is untold there from the first to the last."""
+    from ouroboros import memory_view as mv
+    from ouroboros.memory_view_conversation_forms import _kind
+    from ouroboros.memory_view_rows import printed
+    from ouroboros.memory_view_work import stored_row_extents
+
+    held = []
+    for room in (room for group in groups for room in group["rooms"]):
+        words = {}
+        for word in room["words"]:
+            if _kind(word) == "owner":
+                words.setdefault(word["id"], word)  # a row stored twice is one message, read where it stands first
+        held += [([*words.values()], room)] if words else []
+    held.sort(key=lambda pair: pair[0][0]["pos"])
+    lines = ["{}; {} messages, {} → {}; memory_read(room_id='{}', rows=true, untold=true, from='{}', to='{}')".format(
+        room["label"], len(words), mv._minute(words[0]["ts"]), mv._minute(words[-1]["ts"]), room["room_id"],
+        *printed(words, *(address for _ts, address in stored_row_extents(words)))) for words, room in held]
+    return f"My human's messages I have not told: {sum(len(words) for words, _room in held)} in {len(held)} rooms", "\n".join(lines)
+
+
 def listing(kind, marks, notes, label=None, outcome=mark_outcome, landing=None, drafts=()):
     """Exact ids and dates for the existing memory_read's paged list modes; no source prose. Late reviews are grouped
     by the room of their work, the room with the oldest first (``label`` names a room), each with the review it is

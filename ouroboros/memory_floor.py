@@ -45,7 +45,7 @@ _ORDINARY = ("F1",)  # task lines collapsed: the form a view takes before any cu
 _LIST_FORMS = {'F7a': ('F2', 'F7p', 'F7'), 'F5a': ('F5',), 'F8a': ('F8',)}
 # The forms a floor fact names (``view_facts``): a change to what a step's elements are or how they are listed raises
 # it, so a fact of other forms is read anew (``kept_level``). A fact without one names the forms before it, version 1.
-FORMS_VERSION = 6
+FORMS_VERSION = 7
 PREPARATION_LIMIT = "preparation limit (this route states no window)"  # what frames a start while no window is known
 
 
@@ -596,8 +596,8 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
     added = []
     counted_groups = {i for s, i in old if s == "F6a" and i != "unread"}
     # My tellings go at one stroke, my story's openings one by one after them, then all the rest. What has gone comes back by
-    # turns, my human's words here and on my records (``late``) going last of all. ``missing``: what the last stroke began short of.
-    limit, entered, late, missing = target if floor is None else floor_bound, None, [], None
+    # turns. ``missing``: what the last stroke began short of.
+    limit, entered, missing = target if floor is None else floor_bound, None, None
     current = measure(level(taken)) if laid else current
     spared = {"F7a": [], "F8a": []}  # what its own shorter form would not shorten, a row or a note: only its list takes it in
     ranged = any(step == "F7a" for step, _ident in old)  # a range kept from before takes a row in at once, at no cost
@@ -609,10 +609,6 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
                 break
             entered, missing = ("rest", current - limit) if stage != "story_openings" else (stage, math.inf)
         if pair in taken or pair in last or (clean and pair not in ordinary) or swallowed(snapshot, step, ident, taken):
-            continue
-        if entered and ident.startswith(("row:", "quote:")) and step == "F7":
-            late.append(pair)
-            forced.update([pair] if held else ())
             continue
         if held and not entered and (floor_bound is None or (current := measure(level(taken))) <= floor_bound):
             continue  # the window's bound is judged on the priced view
@@ -659,7 +655,7 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
     if entered and limit > target:  # what my human's own target took stays short where only the window cut below it
         added = [entry for entry in added if entry[0] in forced]
     if target is not None:
-        current = by_turns(snapshot, table, taken, added, limit if entered else target, current, level, measure, view_tokens, late,
+        current = by_turns(snapshot, table, taken, added, limit if entered else target, current, level, measure, view_tokens,
                            None if saving or budget and floor is None else physical, missing, laid)
     # A kept range may be mine: it cannot cover open owner words newly shortened by the window.
     # Sealed project words render separately; a range newly selected by the window may still grow.
@@ -771,7 +767,7 @@ def _story_places(snapshot: mv.MemoryViewSnapshot) -> Dict[Tuple[str, str], List
         orders = {str(entry["id"]): entry["floor_order"] for entry in snapshot.story
                   if isinstance(entry.get("floor_order"), list)}
         orders |= {ident: row["place"] for ident, row in mv.story_quote_rows(snapshot).items()
-                   if ident.removeprefix("quote:").rpartition(":")[0] in orders}
+                   if mv.quote_holder(ident) in orders}
         places = {(step, ident): [STAGES.index(table.stages[step, ident]), *orders[ident]]
                   for step in PLACED_STEPS for ident in table.ids.get(step, ()) if ident in orders}
         object.__setattr__(snapshot, "_story_places", (table, places))
@@ -799,7 +795,8 @@ def story_floor_of(plan: Any, mode: Optional[str]) -> Dict[str, Any]:
         runs: List[List[List[Any]]] = []
         last = None  # the position of the run's last form in this step's order; a run never spans two stages
         for n, ident in enumerate(table.ids.get(step, ())):
-            if ident in chosen.get(step, ()) and ident not in chosen.get(BESIDE, ()) and (step, ident) in places:  # whole beside my talk: whole there
+            if (ident in chosen.get(step, ()) and (step, ident) in places  # whole beside my talk: whole there, its quotes with it
+                    and (mv.quote_holder(ident) if step == "F7" else ident) not in chosen.get(BESIDE, ())):
                 if last == n - 1 and places[step, ident][0] == runs[-1][1][0]:
                     runs[-1][1] = places[step, ident]
                 else:
@@ -858,7 +855,8 @@ def floor_forms(snapshot: mv.MemoryViewSnapshot, level: mv.FloorLevel) -> Tuple[
     held, parent = {(step, ident) for step, ids in level.addressed for ident in ids}, inherited_pairs(snapshot)
     if not held & parent:
         return level, form_counts(snapshot, level)
-    own, sent = _elements(snapshot).level(held - parent), form_counts(snapshot, _elements(snapshot).level(held & parent))
+    own, sent = _elements(snapshot).level(held - parent), form_counts(snapshot, _elements(snapshot).level(
+        {pair for pair in held if pair in parent or pair[0] == BESIDE}))  # what stands whole beside the talk is no cut of theirs
     return own, {"sent": {label: fact for kind in ("retold", "host", "emergency") for label, fact in sent[kind].items()},
                  **form_counts(snapshot, own)}
 
@@ -901,7 +899,7 @@ def level_with(snapshot: mv.MemoryViewSnapshot, kept: mv.FloorLevel, addresses: 
         lists.update([(step, ident)] if refused is not None and step in _LIST_FORMS else ())
         if not owner_note and (step == 'F7a' and any(
                 ('F7', row['address']) in taken and not row.get('carried') for row in snapshot.room['lane1'])
-                or step == 'F7' and not owner_rows(snapshot)[ident.removeprefix('bare:')].get('carried')):
+                or step == 'F7' and not owner_rows(snapshot)[ident.removeprefix('count:')].get('carried')):
             raise ValueError("Uncovered owner commitments require an authored working_note before changing their form")
         taken.add((step, ident))
         if step in ('F5l', 'F5'):
@@ -975,7 +973,7 @@ def capsule_rows(plan, addresses, mode="max") -> Dict[str, str]:
     """My human's uncovered rows a note of mine keeps with the forms ``addresses`` select on ``plan``'s view in ``mode``
     (``owner_note_capsule``), by id with their lines: the rows I name (``F7``) and, beside a range of rows (``F7a``),
     the open rows the selected range actually groups, the window's cut included. Sealed words stand outside the range."""
-    wanted = {address[3:].removeprefix("bare:") for address in addresses if address.startswith("F7:")}
+    wanted = {address[3:].removeprefix("count:") for address in addresses if address.startswith("F7:")}
     ranged = any(address.startswith("F7a:") for address in addresses)
     snap = getattr(getattr(plan, "core", None), "memory_view", None)
     if snap is None or not (wanted or ranged):

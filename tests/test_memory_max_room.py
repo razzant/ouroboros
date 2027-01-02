@@ -946,10 +946,9 @@ def test_the_mode_says_since_when_this_conversation_stands_whole_and_never_calls
     assert said(1, preferred="low") == "low" + after.format(2) and said(preferred="low") == "low"
     assert said(5) == said() + "; this input aside, even the newest row of the untold talk here is short"
     # The message a wake answers is left aside, since its own frame carries it: another message there is not, nor is a
-    # reply of mine or a program's late result filed under the same id.
+    # reply of mine filed under the same id.
     newest, lane[5]["ref"] = said(5), "chat 7 / Ev1"
-    for facts, event, aside in (({"kind": "human"}, "Ev2", False), ({"kind": "ouroboros"}, "Ev1", False),
-                                ({"kind": "program", "program_source": "late_result"}, "Ev1", False), ({"kind": "human"}, "Ev1", True)):
+    for facts, event, aside in (({"kind": "human"}, "Ev2", False), ({"kind": "ouroboros"}, "Ev1", False), ({"kind": "human"}, "Ev1", True)):
         lane[5].pop("program_source", None)
         lane[5].update(facts)
         mark_reply_protection(lane, {"chat_id": 7, "metadata": {"client_message_id": event}})
@@ -960,9 +959,12 @@ def test_the_mode_says_since_when_this_conversation_stands_whole_and_never_calls
     mark_reply_protection(lane, {"chat_id": 7, "metadata": {"client_message_id": "Ev1"}})
     assert lane[5]["immune"] and not lane[5]["answered"] and said(4) == said() + after.format(5)
     lane[5].update(kind="ouroboros", owner_side=False)
-    # A program's late result stands by its address in every view: what came after it is whole, it is not.
+    # A program's late note stands by its address in every view, so it hides nothing of the talk around it: a start that held
+    # hours of it whole said that it began at the newest such note. A short reply still ends it, before the note or after it.
+    whole = said()
     lane[3].update(kind="program", program_source="late_result")
-    assert said() == said(0) and said().endswith(after.format(4))
+    assert said() == whole and "untold talk" not in whole
+    assert said(0) == whole + after.format(1) and said(2) == said(0, 2) == whole + after.format(4) and said(4) == whole + after.format(5)
     # A saved start from before the fact was kept says nothing of it.
     old = SimpleNamespace(preferred_mode="low", projection=lambda _mode: SimpleNamespace(memory_facts={"floor": {}}))
     assert mode_words(old, "low") == "low"

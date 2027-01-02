@@ -897,14 +897,15 @@ def _groups(root: Path, store: ChronicleStore, *, lost: Optional[dict] = None) -
 
 
 def _read_rooms(root: Path, store: ChronicleStore, start: int, limit: int, *, room_id: str = "*") -> str:
-    """Open rooms by conversation, or the conversations awaiting a page, oldest first. Offsets address the body."""
+    """Open rooms by conversation, or the conversations awaiting a page or the rooms with my human's untold messages, oldest
+    first. Offsets address the body."""
     from ouroboros.memory_view_events import catalogue_lines
-    from ouroboros.memory_waiting import owed_listing
+    from ouroboros.memory_waiting import owed_listing, untold_listing
 
     lost = {}
     groups = _groups(root, store, lost=lost)
-    if room_id == "conversations":
-        head, body = owed_listing(groups)
+    if room_id != "*":
+        head, body = (owed_listing if room_id == "conversations" else untold_listing)(groups)
     else:
         count = sum(len(group["rooms"]) for group in groups)
         head = f"Open rooms: {count} in {len(groups)} conversations"
@@ -984,7 +985,7 @@ def _memory_read(ctx: Any, node_id: str = "", room_id: Any = None, after_seq: in
     asked = [name for name, value in {"task_id": task_id, **bounds, "period": period, "untold": untold}.items() if _asks(value)]
     if asked and not rows:  # only rows take these, so a call that names one and no other reading asks for rows
         if rows is None and not (node_id or source_ref or story or owner_words or members or words is not None or after_seq
-                                 or str(room_id) in {"*", "conversations", "drafts", "late_reviews", "notes", LEGACY_ROOM_ID}):
+                                 or str(room_id) in {"*", "conversations", "untold", "drafts", "late_reviews", "notes", LEGACY_ROOM_ID}):
             rows = True
         else:  # an explicit false stands, a place's grant may bind it, and so does another reading: both are said
             notes = [*notes, f"{', '.join(asked)} ignored: only rows=true takes them"]
@@ -1018,7 +1019,7 @@ def _memory_read(ctx: Any, node_id: str = "", room_id: Any = None, after_seq: in
                            work_words_text(ctx), start, limit, lambda n: f"memory_read(owner_words=true, start={n})")
         elif story:
             text = _read_story(root, store, start, limit)
-        elif str(room_id) in {"*", "conversations"}:
+        elif str(room_id) in {"*", "conversations", "untold"}:
             text = _read_rooms(root, store, start, limit, room_id=str(room_id))
         elif str(room_id) in {"drafts", "late_reviews", "notes"}:
             from ouroboros.late_review_marks import mark_landing, mark_outcome
@@ -1110,7 +1111,7 @@ def chronicle_tools() -> List[ToolEntry]:
         "source": {"type": "string", "description": "identity, world, workpad (this task's project) or workpad:<project id>."},
         "version": {"type": "string", "description": "Revision of the source, not a chronicle record's."},
         "node_id": {"type": "string", "description": "One record, as it acts now: coverage as counts, decisions under it, the stamp one line per task, and its sources."},
-        "room_id": {**room, "description": room["description"].removesuffix(".") + ", not always its view's This room; name the room_id its readers print. '*' lists open rooms by conversation (label, period, counts, reader); 'conversations' those whose words no page holds, with the act that seals each; 'late_reviews' unreleased host review marks; 'notes' unsealed mind notes; 'drafts' undecided helper drafts. Lists name ids, rooms, dates and exact readers, oldest first."},
+        "room_id": {**room, "description": room["description"].removesuffix(".") + ", not always its view's This room; name the room_id its readers print. '*' lists open rooms by conversation; 'conversations' those no page holds, with the act that seals each; 'untold' my human's untold messages by room; 'late_reviews' unreleased host review marks; 'notes' unsealed mind notes; 'drafts' undecided helper drafts. Lists name rooms, ids, dates, counts, readers, oldest first."},
         "after_seq": {"type": "integer", "minimum": 0, "description": "Room records and marks after it (e.g. the previous page's next_after_seq)."},
         "rows": {"type": "boolean", "description": "true: verbatim room chat in stored order (send order: chat_history); from/to, task_id, period and untold filter it."},
         "from": {"type": "string", "description": "rows: the first row's address as printed; a time goes into period."},

@@ -46,7 +46,7 @@ from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
 from ouroboros.dialogue_provenance import (RoomLabelResolver, is_presence_task, memory_row_header, render_memory_row,
                                            render_row_text, stamp_summary, row_class, warm_lineage)
 from ouroboros.memory_view_account import (account_entries, account_lines, accounts_line, change_lines, fix_map, kept_quotes,
-                                         page_quote_lines, quote_line as quote_line, story_quote_rows as story_quote_rows,
+                                         page_quote_lines, quote_holder as quote_holder, quote_line as quote_line, story_quote_rows as story_quote_rows,
                                          told_here, told_here_line, told_lines, told_map)
 from ouroboros.memory_view_legacy import INDENT, TRANSFER_LABEL, indented as _indented, retelling_status_runs, retold_runs
 from ouroboros.memory_view_marks import (_capture_marks, _late_reviews_text, _marks_text, _portable_ref, journal_alone,
@@ -607,7 +607,6 @@ def _spoken(entry: Entry, author: Mapping[str, Any], texts: Mapping[str, Dict[st
     ``render_memory_row``'s (``memory_view_conversations._write_lines`` alone sets these two). ``person``: ``recorded_person``."""
     from ouroboros.dialogue_provenance import owner_speech, reaction_target_excerpt, recorded_person, wordless_reaction
     from ouroboros.memory_view_work import speech_facts, spoken_chars
-    from ouroboros.presence_message_facts import forwarded_by
     from ouroboros.tools.plan_dialogue import late_act
 
     row = texts.get(entry[0]["row_sha256"])
@@ -622,10 +621,7 @@ def _spoken(entry: Entry, author: Mapping[str, Any], texts: Mapping[str, Dict[st
     line = (f"{head} (row unreadable by its address)" if row is None else render_memory_row(entry[0], late_act(row), author=heading,
             indent=INDENT, model_reply=True, reaction_excerpt=reaction_excerpt, root=root, named=named))
     owner_side = owner_speech(entry[1], author, forwards=True)
-    # The shortest form drops the head: a forward keeps there whose words follow.
-    writer = f"{lead}my human; " if owner_side and (lead := forwarded_by(entry[1])) else ""
     return {**facts, "owner_side": owner_side, "person": recorded_person(author),
-            **({"mark": writer + ("; ".join(named) or chat_chain.format_address(entry[0]))} if owner_side else {}),
             "ref": f"chat {entry[0]['chat_id']} / {entry[1].get('client_message_id') or ''}",
             "text_sha256": sha256_recorded(str(row.get("text") or "")) if row else "",
             "line": line, "head": head, "kind": author.get("kind"),
@@ -1533,7 +1529,9 @@ def _room_parts(snapshot: MemoryViewSnapshot, gone: Mapping[str, Tuple[str, ...]
         parts.append(piece(("late_reviews",), lambda: _late_reviews_text(late, snapshot.spec.role, part=part)))
     if ordinary:
         parts.append(piece(("marks",), lambda: _marks_text(ordinary, part=part)))
-    parts += [piece(("beside", told), lambda: beside_text(snapshot, told, _page_lines, part))] if (told := gone.get("F5w")) else []
+    if told := gone.get("F5w"):
+        dropped = tuple(ident for ident in gone.get("F7", ()) if ident.startswith("quote:"))
+        parts.append(piece(("beside", told, dropped), lambda: beside_text(snapshot, told, dropped, _page_lines, part)))
     if room and snapshot.holds("room"):
         parts.append(piece(("room", tuple((step, gone.get(step, ())) for step in _ROOM_STEPS)),
                            lambda: _room_text(room, gone, part=part, pages=pages)))

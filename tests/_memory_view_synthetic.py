@@ -11,7 +11,8 @@ from __future__ import annotations
 from ouroboros.memory_view_job import canonical_view
 import dataclasses
 import datetime
-from typing import Any, Dict, List, Optional
+import re
+from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros import memory_view as mv
 
@@ -311,3 +312,13 @@ def conversations_text(groups, gone) -> str:
 
     groups = list(groups)
     return "\n\n".join(conversations.pieces(groups, gone, lambda _key, make: make())) if groups else ""
+
+
+# My human's messages of other conversations a view shows neither whole nor by their first words: its one line for them all.
+ONE_NUMBER = re.compile(r"^Emergency window form: (\d+) messages of my human's, not told and not shown here, (\d+) rooms, "
+                        r"(\S+) → (\S+); memory_read\(room_id='untold'\)$", re.M)
+
+
+def one_number(text: str) -> List[Tuple[int, int, str, str]]:
+    """``(messages, rooms, first day, last day)`` of every line of ``text`` that counts them."""
+    return [(int(many), int(rooms), first, last) for many, rooms, first, last in ONE_NUMBER.findall(text)]

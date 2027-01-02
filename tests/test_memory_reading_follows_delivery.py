@@ -10,7 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import (chat_chain, memory_coverage as coverage, memory_reading as reading, memory_view_conversations as conversations)
+from ouroboros import (chat_chain, memory_coverage as coverage, memory_reading as reading, memory_view as mv,
+                       memory_view_conversations as conversations)
 from ouroboros.chronicle_store import ChronicleStore
 from ouroboros.memory_floor import FORMS_VERSION
 from ouroboros.tool_call_log import _ACTIVE_CALL
@@ -377,6 +378,29 @@ def test_a_start_that_counts_its_older_pages_still_credits_the_accounts_and_page
     gone = {"F5a": ["story"], "F5": ["counted"], "F5l": ["lead"]}
     assert reading._drawn_records(snapshot, gone) == ["account", "whole"]
     assert reading._drawn_records(snapshot, {}) == ["account", "whole", "counted", "lead"]
+
+
+def test_a_record_is_read_whole_only_with_my_humans_words_on_it(tmp_path):
+    """A tight window takes their quotes off my records before the talk gets shorter. A page whose own words stand while a
+    quote on it had to go was drawn, and a write over it proved, as if they had been read. It is read whole with them: in
+    my story, or beside the talk, where the record stands whole with the quotes the story dropped."""
+    _install(tmp_path)
+    ask = shared.msg(_ts(50), "Never on a Monday.", client_message_id="m50")
+    _append(tmp_path, ask)
+    made = publish_covered_page(tmp_path, ChronicleStore(tmp_path), shared.MIND, "1", "They set a limit. It is about the invoices.",
+                                {"from": _addr(ask), "to": _addr(ask)}, lead_rule=1,
+                                quotes=[{"address": _addr(ask), "text": ask["text"], "speaker": "human"}])[0]
+    assert made.ok, made
+    page, snapshot = made.record["id"], _view(tmp_path, MAIN_TASK)[0]
+    short, dropped, beside = ("F5l", [page]), ("F7", [f"quote:{page}:0"]), ("F5w", [page])
+    for forms, read_whole in (((), True), ((dropped,), False), ((short,), False), ((short, dropped), False),
+                              ((short, beside), True), ((short, dropped, beside), True)):
+        ctx, level = _ctx(snapshot, forms), mv.FloorLevel(tuple((step, tuple(ids)) for step, ids in forms))
+        reading.note_view(ctx, None, [])
+        record = reading.record_of(ctx)
+        assert (page in record["nodes"], page in record["revisions"]) == (read_whole, read_whole), forms
+        text = mv.render_story(snapshot, level) + mv.render_room(snapshot, level)
+        assert ("It is about the invoices." in text and text.count("Never on a Monday.") == 1) is read_whole
 
 
 def test_an_escaped_read_needs_its_own_delivered_address_and_an_escaped_gist_its_own_line(tmp_path):

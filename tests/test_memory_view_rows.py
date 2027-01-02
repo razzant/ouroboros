@@ -209,7 +209,8 @@ def test_every_row_a_view_names_opens_by_the_id_it_prints(world):
 
 def test_every_shorter_form_puts_a_rooms_messages_under_one_line_that_names_it():
     """The full address said which chat a row was written in; now one line above a room's messages does, once for them all.
-    The rooms stand by their newest message, the freshest last, however their messages came between each other."""
+    The rooms stand by their newest message, the freshest last, however their messages came between each other. A message
+    that is one of a count stands under no line, and a room with no other has none."""
     group = syn.conversation(1, words=2, word_chars=900, owner=True)
     [room] = group["rooms"]
     other = json.loads(json.dumps(syn.conversation(2, words=1, word_chars=900, owner=True)["rooms"][0]))
@@ -218,39 +219,47 @@ def test_every_shorter_form_puts_a_rooms_messages_under_one_line_that_names_it()
     for number, word in enumerate((first, between, last)):  # room, the other, room again
         mark = f"10-27 12:0{number}; r{number}#{word['address'].rpartition('#')[2][:4]}"
         head = f"[{mark.replace('; ', '; Owner; ')}]"
-        word.update(seq=number, pos=number, mark=mark, line=word["line"].replace(word["head"], head), head=head)
+        word.update(seq=number, pos=number, line=word["line"].replace(word["head"], head), head=head)
     assert " in chat " not in forms.render_group(group, set(), set(), 0)
     named = [word["id"] for word in (first, between, last)]
-    for gone, drawn in ((set(), lambda word: word["line"]), (set(named), forms.owner_opening), ({"bare:" + ident for ident in named}, forms.owner_pointer)):
-        want = "\n".join([f"#### {other['label']}", drawn(between), f"#### {room['label']}", drawn(first), drawn(last)])
-        assert want.count(f"[chat_id={other['room_id']}]") == want.count(f"[chat_id={room['room_id']}]") == 1
-        assert all(forms.render_group(group, set(), gone, form).endswith("\n" + want) for form in (1, 2, 3))
-        assert forms._counted_text([group], gone, True).endswith("\n" + want)
-    assert forms.owner_pointer(last) == f"[{last['mark']}] ({last['chars']} chars)"
+    for gone, drawn, counted in ((set(), lambda word: word["line"], ()), (set(named), forms.owner_opening, ()),
+                                 ({named[2], *("count:" + ident for ident in named[:2])}, forms.owner_opening, (first, between)),
+                                 ({"count:" + ident for ident in named}, None, (first, between, last))):
+        want = "\n".join(line for place, words in ((other, (between,)), (room, (first, last)))
+                         if (left := [word for word in words if word not in counted])
+                         for line in (f"#### {place['label']}", *map(drawn, left)))
+        for text in (*(forms.render_group(group, set(), gone, form) for form in (1, 2, 3)), forms._counted_text([group], gone, True)):
+            assert text.endswith("\n" + want if want else ")") and text.count("#### ") == want.count("#### ")
+            assert not any(word["head"] in text for word in counted)
+    assert forms.owner_pointer(last) == f"{last['head']} ({last['chars']} chars)" and "; Owner; " in last["head"]  # whose they are
     assert forms.owner_opening(last) == f"{forms.owner_pointer(last)} {last['line'].removeprefix(last['head']).strip()[:160]}…"
 
 
-def test_a_message_no_longer_than_its_address_never_stands_as_one():
+def test_a_message_has_first_words_only_where_they_leave_out_half_of_it_and_any_is_one_of_a_count():
+    """A short answer stands whole or in the count, with nothing between: half of it its first words would already say. What the
+    host says beside it, here the long message it answers, is no reason to cut it. A form that adds nothing is never offered."""
     group = syn.conversation(1, words=2, owner=True)
     short, long = group["rooms"][0]["words"]
-    pointer = "[10-27 12:01; r12#0a0a] (35 chars)"
-    for text, yields in (("Yes, do it.", []), ("y" * len(pointer), []), ("y" * (len(pointer) + 1), [short["id"]])):
-        for word, said in ((short, text), (long, "Please keep every one of my requirements whole.")):
-            word.update(mark="10-27 12:01; r12#0a0a", head="[10-27 12:01; Owner; r12#0a0a]", chars=len(said), text=said)
-            # What the host says beside it, here the message it answers, is no reason to drop it.
-            word["line"] = f"{word['head']} [Reply to a long message of mine: «{'m' * 90}»] {said}"
-        assert [ident for ident, _whole, _short in forms.floor_steps([group])["F7"]] == ["bare:" + ident for ident in (*yields, long["id"])]
-    assert forms.owner_pointer(short) == pointer
+    for size, opens in ((11, []), (2 * forms.OPENING, []), (2 * forms.OPENING + 1, [short["id"]])):
+        for word, said in ((short, "y" * size), (long, "Please keep every one of my requirements whole.")):
+            word.update(head="[10-27 12:01; Owner; r12#0a0a]", chars=len(said), text=said)
+            word["line"] = f"{word['head']} [Reply to a long message of mine: «{'m' * 900}»] {said}"
+        offered = forms.floor_steps([group])["F7"]
+        assert [ident for ident, _whole, _short in offered] == [*opens, "count:" + short["id"], "count:" + long["id"]]
+        assert all(whole == (forms.owner_opening(word) or word["line"]) and shorter == "" for (_ident, whole, shorter), word in zip(
+            offered[len(opens):], (short, long)))
+    assert forms.owner_pointer(short) == "[10-27 12:01; Owner; r12#0a0a] (321 chars)"
     # The first words are those of the whole line, so what the host says of an answer on a card stays with them.
     long.update(line=f"{long['head']} [answer to my question «Which way?»] own answer: \"{'the long one, ' * 60}\"", chars=840, act=True)
     assert forms.owner_opening(long).startswith(forms.owner_pointer(long) + " [answer to my question «Which way?»] own answer: \"the long one, ")
 
 
 @pytest.mark.parametrize("origin, lead", [
-    ({"forward_origin": {"type": "hidden_user", "sender_user_name": "Vera"}}, '"Vera", forwarded by my human; '),
-    ({"forward_origin": {"type": "hidden_user"}}, "an unnamed author, forwarded by my human; "), ({}, "")], ids=["forward", "unnamed", "typed"])
-def test_the_shortest_form_of_a_forward_keeps_whose_words_follow(origin, lead):
-    """(#6637) That form drops the message's head; a typed message is known by its address alone."""
+    ({"forward_origin": {"type": "hidden_user", "sender_user_name": "Vera"}}, '"Vera", forwarded by '),
+    ({"forward_origin": {"type": "hidden_user"}}, "an unnamed author, forwarded by "), ({}, "")], ids=["forward", "unnamed", "typed"])
+def test_the_first_words_of_a_message_begin_with_whose_they_are(origin, lead):
+    """(#6637) They stood without the message's own head, so a forward read as my human's words and a typed message, in a block
+    that is mostly other people's talk, named nobody. They begin with that head, as the whole message does."""
     from ouroboros.chat_chain import format_address, row_address
     from ouroboros.dialogue_provenance import row_author
     from ouroboros.memory_inventory import row_meta
@@ -260,8 +269,10 @@ def test_the_shortest_form_of_a_forward_keeps_whose_words_follow(origin, lead):
            "transport": {"kind": "telegram", "conversation_id": "42", **({"message": origin} if origin else {})}}
     address = row_address(row)
     word = mv._spoken((address, row_meta(row), 1), row_author(row), {address["row_sha256"]: row})
-    pointer = f"[{lead}{format_address(address)}] ({word['chars']} chars)"
+    head = f"[{lead}Telegram (owner) [conversation=42]; {format_address(address)}]"
+    pointer = f"{head} ({word['chars']} chars)"
     assert forms.owner_pointer(word) == pointer and forms.owner_opening(word).startswith(f"{pointer} Yes, publish it.")
+    assert word["head"] == head and word["line"].startswith(f"{head} Yes, publish it.")
 
 
 def test_a_shorter_form_says_the_route_a_rooms_messages_came_by():

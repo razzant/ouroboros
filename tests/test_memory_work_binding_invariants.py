@@ -113,16 +113,17 @@ class World:
                                    drive_root=self.root, require_write=True)
         return self.rows[name]
 
-    def relay(self, name, sender, target, *, quoted=None, summary="", **said):
-        """A note ``sender`` passed to ``target``, as ``owner_relay.publish_relay`` stores its row."""
+    def relay(self, name, sender, target, *, quoted=(), summary="", chat=1, **said):
+        """A note ``sender`` passed to ``target``, as ``owner_relay.publish_relay`` stores its row; ``quoted``: a row of my
+        human's or several."""
         from ouroboros.owner_relay import KIND_RELAY, owner_quote, relay_envelope
         from supervisor.message_ingress import log_chat
 
-        quotes = [owner_quote(self.root, quoted)] if quoted else []
+        quotes = [owner_quote(self.root, row) for row in ([quoted] if isinstance(quoted, dict) else quoted)]
         self.rows[name] = log_chat(
-            "out", 1, 0, f"{name}: a note for this work. {WORDS}", ts=self._ts(), task_id=target,
+            "out", chat, 0, f"{name}: a note for this work. {WORDS}", ts=self._ts(), task_id=target,
             record_type=KIND_RELAY, client_message_id=f"relay:{name}:{target}",
-            message_meta={"relay": {**relay_envelope(name, quotes, chat_id=1, summary=summary),
+            message_meta={"relay": {**relay_envelope(name, quotes, chat_id=chat, summary=summary),
                                     "sender": {"task_id": sender}, "target": {"task_id": target}}},
             drive_root=self.root, require_write=True, **said)
         return self.rows[name]
@@ -163,8 +164,8 @@ class World:
                                      type=kind, **fields)
         ds.append(self.root, "chat", self.rows[name])
 
-    def owner(self, name, text):
-        self.rows[name] = {"chat_id": 1, "direction": "in", "ts": self._ts(), "client_message_id": name, "text": text}
+    def owner(self, name, text, chat=1):
+        self.rows[name] = {"chat_id": chat, "direction": "in", "ts": self._ts(), "client_message_id": name, "text": text}
         ds.append(self.root, "chat", self.rows[name])
         return self.rows[name]
 
@@ -472,14 +473,14 @@ def test_a_mirror_never_moves_where_its_finish_was_written(tmp_path, history):
 # --- P3: relays ------------------------------------------------------------------------------------------------
 
 def test_a_relay_records_no_attempt_and_reads_as_before_beside_replies_that_do(tmp_path):
-    """P3: a relay's row is its receiver's and records no attempt, whatever its caller passes. One quoting my human
-    has no gist, one with its own line is told by that line alone, one without keeps its sender's newest gist, each
-    exactly as before and never established; the sender's and receiver's own replies beside them are marked."""
+    """P3: a relay's row is its receiver's and records no attempt, whatever its caller passes. One that alone holds my human's
+    words here has no gist, one with its own line is told by that line alone, one without keeps its sender's newest gist,
+    each exactly as before and never established; the sender's and receiver's own replies beside them are marked."""
     world = World(tmp_path)
     world.reply("t1", "teller", attempt=1)
     world.finish("tend1", "teller", attempt=1, gist=G1)
     world.reply("t2", "teller", attempt=2)
-    limit = world.owner("limit", "Do not touch the invoices until Friday.")
+    limit = world.owner("limit", "Do not touch the invoices until Friday.", chat=world.rooms["alpha"])
     world.relay("quoting", "teller", "receiver", quoted=limit, summary="Passed on a limit.")
     world.relay("captioned", "teller", "receiver", summary="Told the receiver where the notes are.")
     world.relay("bare", "teller", "receiver")
@@ -505,6 +506,51 @@ def test_a_relay_records_no_attempt_and_reads_as_before_beside_replies_that_do(t
     assert {chat: _told(world.view(chat), world) for chat in shown} == shown
     # A row another writer stamped is still a relay: its sender's attempt never binds it.
     assert "reply_attempt" not in work.speech_facts({**world.rows["bare"], "reply_attempt": 1}, {"kind": "ouroboros"})
+
+
+def test_a_relay_is_told_by_its_line_where_the_words_it_copies_stand_and_whole_where_it_alone_holds_them(tmp_path):
+    """My human's words that a relay of mine quotes were said twice in a room that shows the message itself, and the copy
+    stood whole before the talk. Where every quoted message stands in the same room the relay is a reply like any other and
+    yields to its own line; the message stands by itself. Where one of them does not (said in another chat, told since, a
+    source that names no row, a work that moved to a Project while they stayed in Main) it is their only copy there."""
+    world = World(tmp_path)
+    beta = world.project("moved", "beta")
+    here = world.owner("here", "HERE: do not touch the invoices until Friday.")
+    there = world.owner("there", "THERE: keep the brass keys with Mira.", chat=world.rooms["alpha"])
+    for name, quoted, target in (("copies", here, "receiver"), ("brings", there, "receiver"), ("both", [here, there], "receiver"),
+                                 ("travels", here, "moved")):
+        world.relay(name, "teller", target, quoted=quoted, summary=f"{name} a limit.")
+    said = {"copies": "copies a limit.", "brings": None, "both": None, "travels": None}
+
+    def relays(chat=1):
+        snapshot = world.view(chat)
+        lane = {row["address"]: row for row in snapshot.room["lane1"]}
+        return snapshot, {name: lane[world.address(name)] for name in said if world.address(name) in lane}
+    main, held = relays()
+    project, moved = relays(beta)
+    assert set(held) == {"copies", "brings", "both"} and set(moved) == {"travels"}
+    for name, row in {**held, **moved}.items():
+        assert ((row.get("gist") or {}).get("summary"), "owner_quoted" in row) == (said[name], said[name] is None), name
+        assert row["work_id"] == "relay:" + row["address"]
+    # At the ordinary stages the copy yields to its line and the message stands once, by itself; the only copies stand whole.
+    text = mv.render_room(main, mf.ordinary_level(main))
+    assert text.count(here["text"]) == 3 and "«copies a limit.»" in text  # itself, beside THERE in the relay of both, and in the Project
+    assert all(row["line"] in text for name, row in held.items() if name != "copies") and held["copies"]["line"] not in text
+    assert moved["travels"]["line"] in mv.render_room(project, mf.ordinary_level(project))
+    # Told, the message leaves the room: its copy is the only one left.
+    world.tell("here")
+    assert "owner_quoted" in relays()[1]["copies"] and "gist" not in relays()[1]["copies"]
+    # A quote that names no row, and a view saved before the rows were listed, keep what they hold. So does a copy of a row
+    # that stands here without its words: only named as delivered in another room, or lost to the store.
+    unnamed = {**world.rows["copies"], "relay": {**world.rows["copies"]["relay"], "quotes": [{"text": here["text"]}]}}
+    assert work.speech_facts(unnamed, {"kind": "ouroboros"})["owner_quoted"] == [""]
+    stands, address = {"text_sha256": "f" * 64}, world.address("here")
+    for row, quoted, kept in ((stands, [""], True), (stands, True, True), (stands, [address], False), (stands, [address, ""], True),
+                              ({}, [address], False), ({**stands, "again": address}, [address], True), ({"text_sha256": ""}, [address], True)):
+        words = [{"kind": "human", "owner_side": True, "address": address, **row},
+                 {"kind": "ouroboros", "address": "row:1@r", "task_id": "t", "owner_quoted": quoted}]
+        work.bind({"room_id": "1", "lane1": words}, (), {})
+        assert ("owner_quoted" in words[1]) is kept, (row, quoted)
 
 
 # --- P4: no view changes ---------------------------------------------------------------------------------------
