@@ -36,11 +36,13 @@ from tests.provider_contract_ci import (
     ProviderFailureClassification,
     ProviderFailureKind,
     _emit_canary_response_warnings,
+    assert_canary_usage,
     assert_normalized_canary_call,
     assert_openai_canary_usage,
     classify_provider_failure,
     delegate_start_canary_arguments,
     delegate_start_canary_context,
+    expected_accounting_model,
     full_registry_canary_tools,
     provider_canary_matrix,
     require_provider_canary_credential,
@@ -175,11 +177,8 @@ def test_streamed_reply_without_usage_frame_is_a_warning_not_a_contract_violatio
     unknown, the contract is not broken — a warning, never RED. The non-stream shape still demands tokens."""
     import dataclasses
 
-    from ouroboros.provider_models import normalize_model_identity
-    from tests.provider_contract_ci import assert_canary_usage
-
     canary = dataclasses.replace(next(iter(provider_canary_matrix())), expected_provider="openrouter", reasoning_effort="high")
-    usage = {"provider": "openrouter", "resolved_model": normalize_model_identity(canary.model),
+    usage = {"provider": "openrouter", "resolved_model": expected_accounting_model(canary.model),
              "stream_receipt": {"complete": True, "anomalies": {"count": 0, "first": []}}, "canary_warnings": []}
     assert_canary_usage(usage, canary)
     assert [warning["code"] for warning in usage["canary_warnings"]] == ["streamed_reply_without_usage_frame"]
@@ -420,7 +419,7 @@ def _bind_candidate(model, tools, messages, tool_choice):
         target={
             "provider": "openai",
             "resolved_model": resolved_model,
-            "usage_model": normalize_model_identity(model),
+            "usage_model": expected_accounting_model(model),
             "base_url": "https://api.openai.com/v1",
         },
         api_surface="chat.completions",
@@ -454,7 +453,7 @@ def test_shipped_defaults_bind_full_registry_custom_medium_shape():
         assert candidate.accepted_profile.tool_dialect == "openai_chat_custom"
         assert candidate.accepted_profile.reasoning_carrier == "reasoning_effort"
         assert candidate.candidate_spec.reason_code == "requested_wire_form"
-        assert candidate.physical_model == normalize_model_identity(model)
+        assert candidate.physical_model == expected_accounting_model(model)
         assert physical["model"] == model.split("::", 1)[-1]
         assert physical["reasoning_effort"] == "medium"
         assert physical["max_completion_tokens"] == CANARY_MAX_TOKENS
@@ -725,7 +724,7 @@ def test_custom_call_normalizes_and_replays_role_tool_continuation():
 def _fake_usage(canary: ProviderCanary, ordinal: int):
     usage = {
         "provider": canary.expected_provider,
-        "resolved_model": normalize_model_identity(canary.model),
+        "resolved_model": expected_accounting_model(canary.model),
         "prompt_tokens": 120,
         "completion_tokens": 12,
     }
@@ -765,6 +764,60 @@ def _fake_usage(canary: ProviderCanary, ordinal: int):
         "task_local": False,
     }
     return usage
+
+
+# The accounted model for every canary, written out by hand: a table derived from the
+# router or from the normalizer would repeat the mistake this pins.
+_EXPECTED_ACCOUNTING_MODELS = {
+    "openrouter_gemini": "google/gemini-4-hydrogen",
+    "openrouter_opus": "anthropic/claude-opus-5",
+    "openrouter_fable": "anthropic/claude-fable-5.1",
+    "openrouter_gpt": "openai/gpt-6.1-terra",
+    "openrouter_grok": "x-ai/grok-4.6",
+    "openrouter_deepseek": "deepseek/deepseek-v4-pro-0813",
+    "openai_direct_main": "openai/gpt-5.6-terra",
+    "openai_direct_light": "openai/gpt-5.6-luna",
+    "openai_direct_fallback": "openai/gpt-5.6-sol",
+    "openai_responses_main": "openai/gpt-6.1-terra",
+    "openai_responses_light": "openai/gpt-6-luna",
+    "openai_responses_fallback": "openai/gpt-6.1-sol",
+    "anthropic_direct": "anthropic/claude-sonnet-5-5",
+    "minimax_direct": "minimax/MiniMax-M3",
+    "deepseek_direct": "deepseek/deepseek-flash",
+    "cloudru_direct": "cloudru/zai-org/GLM-5.3",
+    "gigachat_direct": "gigachat/GigaChat-2-Max",
+}
+
+
+def test_accounting_model_is_the_routers_name_for_every_canary():
+    """Usage is accounted under the name the router records, not the normalized alias.
+
+    normalize_model_identity folds anthropic/claude-fable-5.1 to
+    anthropic/claude-fable-5-1, while OpenRouter settles under the slug as written:
+    an expectation built from the normalizer fails a healthy fable canary and
+    accepts a usage row the router never writes.
+    """
+    rows = {row.canary_id: row for row in provider_canary_matrix()}
+    assert sorted(rows) == sorted(_EXPECTED_ACCOUNTING_MODELS)
+    for canary_id, expected in _EXPECTED_ACCOUNTING_MODELS.items():
+        canary = rows[canary_id]
+        assert expected_accounting_model(canary.model) == expected
+        assert normalize_model_identity(expected) == normalize_model_identity(canary.model)
+        assert_canary_usage(_fake_usage(canary, 1), canary, forced_tool_choice=canary.named_tool_choice)
+
+    # The other spelling names the same model to a normalizer, and is still not
+    # what these two rows are accounted under.
+    for canary_id, wrongly_spelled in (
+        ("openrouter_fable", "anthropic/claude-fable-5-1"),
+        ("anthropic_direct", "anthropic/claude-sonnet-5.5"),
+    ):
+        canary = rows[canary_id]
+        assert normalize_model_identity(wrongly_spelled) == normalize_model_identity(canary.model)
+        usage = {**_fake_usage(canary, 1), "resolved_model": wrongly_spelled}
+        with pytest.raises(AssertionError) as caught:
+            assert_canary_usage(usage, canary, forced_tool_choice=canary.named_tool_choice)
+        evidence = caught.value.args[0]["provider_contract_violation"]
+        assert evidence["violation"] == "unexpected_accounting_model"
 
 
 def test_reasoning_integrity_canary_rejects_explicit_none_and_clamp():
@@ -957,7 +1010,7 @@ def test_production_custom_none_text_is_semantic_success(monkeypatch):
     target = {
         "provider": "openai",
         "resolved_model": resolved_model,
-        "usage_model": normalize_model_identity(model),
+        "usage_model": expected_accounting_model(model),
         "base_url": "https://api.openai.com/v1",
     }
     assert candidate.forbids_tool_call is True
@@ -1002,7 +1055,7 @@ def test_production_custom_none_text_is_semantic_success(monkeypatch):
             {"role": "assistant", "content": "semantic text"},
             {
                 "provider": "openai",
-                "resolved_model": normalize_model_identity(model),
+                "resolved_model": expected_accounting_model(model),
                 "prompt_tokens": 120,
                 "completion_tokens": 12,
             },

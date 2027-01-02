@@ -13,7 +13,9 @@ from ouroboros import usage_accounting as ua
 from ouroboros.llm import LLMClient
 from ouroboros.llm_stream import consume_stream
 from tests.provider_contract_ci import (
-    ProviderCanary, delegate_start_canary_arguments, full_registry_canary_tools,
+    ProviderCanary,
+    delegate_start_canary_arguments,
+    full_registry_canary_tools,
     run_provider_contract_canary,
 )
 from tests.provider_contract_diagnostics import ProviderEvidence, provider_evidence
@@ -199,6 +201,9 @@ def test_continuation_keeps_separate_request_and_nonstream_gap(evidence):
     assert error and client.sends == 2
     assert [item["turn"] for item in record["attempts"]] == ["tool", "continuation"]
     assert record["error"]["provider_contract_violation"]["violation"] == "continuation_marker"
+    assert record["error"]["provider_contract_violation"]["expected_content_bytes"] == len(
+        f"FULL_REGISTRY_CONTINUED_{NONCE}".encode("utf-8")
+    )
     assert _physical(record, 1)["received_tool_fields"]["reason"] == "original_body_unavailable"
     assert record["logical_expected"]["value"]["final_marker"] == f"FULL_REGISTRY_CONTINUED_{NONCE}"
     assert record["diagnostics_errors"] == []
@@ -410,6 +415,7 @@ def test_integration_skip_context_and_summary_preserve_original_classification(
     evidence, monkeypatch, status, reason, outcome,
 ):
     import httpx
+
     from tests import test_provider_integration
     error = httpx.HTTPStatusError("synthetic unavailable", request=httpx.Request("POST", "https://provider.invalid"),
                                   response=httpx.Response(status, text="synthetic unavailable"))
