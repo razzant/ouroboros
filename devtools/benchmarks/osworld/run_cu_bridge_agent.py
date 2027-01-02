@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""OSWorld runner: ONE Ouroboros agentic run per task, host-side computer-use bridge.
+"""OSWorld 1.0 runner: ONE Ouroboros agentic run per task, host-side computer-use bridge.
 
-Unlike ``run_step_agent.py`` (host drives ``env.step`` and Ouroboros is a stateless
-per-step action selector with ``--memory-mode empty``), this runner gives Ouroboros
-the wheel:
+Version 2 has a runner of its own, ``run_osworld_v2.py``. Here Ouroboros stays on the host
+and has the wheel:
 
     host: reset VM -> publish VM_IP -> submit ONE task -> wait -> evaluate()
     agent (one run, full memory): screenshot -> reason -> click/type -> screenshot -> ... -> done
@@ -186,7 +185,7 @@ def _refuse_live_data_dir(data_dir: Path) -> None:
 
 
 def _dataset_name(variant: str) -> str:
-    return {"v2": "OSWorld-V2", "v1": "OSWorld"}.get(variant, f"OSWorld-{variant}")
+    return {"v1": "OSWorld"}.get(variant, f"OSWorld-{variant}")
 
 
 def _ensure_vmrun_on_path() -> None:
@@ -208,7 +207,9 @@ def _enable_skill(repo_dir: Path, data_dir: Path) -> str:
     isolated bench data dir as an ordinary built-in (trusted install record for the
     current bytes). Idempotent: re-copies each run so repo edits are reflected. The
     ``net`` permission needs no owner grant; this runner enables it explicitly via
-    ``save_enabled``.
+    ``save_enabled``. Call it only after the bench server's FIRST start: a skill put into an
+    untouched data root makes that start look like an upgrade, which installs and enables
+    every built-in with ``default_on``.
     """
     import shutil
     from ouroboros.skill_builtin import install_builtin_skill
@@ -330,9 +331,9 @@ def main() -> int:
     args = p.parse_args()
 
     # Guards: never drive the live desktop server or publish a bench connection
-    # into the owner's live skill state (mirrors run_step_agent.py).
-    from devtools.benchmarks.osworld.step_agent_env import _is_default_desktop_server
-    from devtools.benchmarks.osworld.step_agent_claims import (
+    # into the owner's live skill state.
+    from devtools.benchmarks.osworld.cu_bridge_env import _is_default_desktop_server
+    from devtools.benchmarks.osworld.cu_bridge_claims import (
         confined_claims_dir,
         scored_claim_state,
         task_claim_key,
@@ -614,7 +615,7 @@ def _write_cu_outcome(run: CuBridgeRun, reward: float | None, status: str, reaso
         still naming the missing file. `attempt_outcome` is published immediately before this,
         so `failed_destinations` is already authoritative here.
         """
-        from devtools.benchmarks.osworld.run_step_agent import amend_task_manifest
+        from devtools.benchmarks.osworld.cu_bridge_runtime import amend_task_manifest
         output_paths: dict[str, str] = {"attempt_dir": str(run.attempt_dir)}
         if "attempt_outcome" not in failed_destinations:
             output_paths["task_outcome"] = str(run.attempt_dir / "task_outcome.json")
@@ -716,12 +717,14 @@ def _prepare_cu_bridge(
     paths: CuBridgePaths,
 ) -> tuple[dict[str, Any], str, dict[str, Any]]:
     """Resolve and bind every pre-claim fact outside the active terminal seam."""
-    from devtools.benchmarks.osworld.run_step_agent import osworld_checkout_info
+    from devtools.benchmarks.osworld.cu_bridge_env import osworld_checkout_info
 
     repo_dir, settings_path = paths.repo_dir, paths.settings_path
     _ensure_vmrun_on_path()
     sys.path.insert(0, str(paths.osworld_root))
     checkout = osworld_checkout_info(paths.osworld_root)
+    if checkout["variant"] == "v2":
+        raise SystemExit(f"{paths.osworld_root} is OSWorld-V2; its one runner is run_osworld_v2.py")
     run.base_manifest["dataset"] = _dataset_name(str(checkout.get("variant") or "unknown"))
     effective_rounds = _effective_max_rounds(settings_path)
     run.base_manifest["harness"] = {
@@ -798,15 +801,15 @@ def _run_cu_bridge(args: argparse.Namespace, final: dict[str, Any], run: CuBridg
     # Bound before ANY early return: the shared `finally` unlinks this credential-bearing
     # file, and a claim-skip path exits long before the proxy block runs.
     _scoped_proxy_path = ""
-    from devtools.benchmarks.osworld.run_step_agent import (
+    from devtools.benchmarks.osworld.cu_bridge_claims import (
         ClaimMarkerNotDurable,
         acquire_task_claim,
         claim_stale_sec,
-        construct_desktop_env,
         mark_task_scored,
         record_unconfirmed_score,
         release_task_claim,
     )
+    from devtools.benchmarks.osworld.cu_bridge_env import construct_desktop_env
     osworld_root = paths.osworld_root
     repo_dir, data_dir, settings_path = paths.repo_dir, paths.data_dir, paths.settings_path
     claims_dir, claim_key = paths.claims_dir, paths.claim_key
@@ -947,8 +950,7 @@ def _run_cu_bridge(args: argparse.Namespace, final: dict[str, Any], run: CuBridg
             cache_dir=str((Path(args.result_dir).parent / "osworld_cache").resolve()),
         )
         # Reset with retries to a VERIFIED task state (screenshot AND setup postcondition —
-        # see _reset_verified). Its own fresh startup window (mirrors
-        # run_step_agent._initial_observation_with_retries): a slow VM boot must not eat
+        # see _reset_verified). Its own fresh startup window: a slow VM boot must not eat
         # the reset budget, which is what sharing one deadline would do.
         try:
             reset_diag: dict[str, Any] = {"initial": _reset_verified(

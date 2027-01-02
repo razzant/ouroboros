@@ -1,17 +1,17 @@
 {
   "_why": {
     "OUROBOROS_MODEL": "the measured model",
-    "OUROBOROS_SUBAGENTS": "the bridge lane withholds every host file tool from an untrusted task, and a file-reading reviewer brings its own, which could open the server's settings with its keys or the evaluator's fixtures; so the three review seats on the measured model get the review packet (delivery: packet). METHODOLOGY section 3 says how a new step-agent series declares file-reading seats instead",
+    "OUROBOROS_SUBAGENTS": "the bridge lane withholds every host file tool from an untrusted task, and a file-reading reviewer brings its own, which could open the server's settings with its keys or the evaluator's fixtures; so the three review seats on the measured model get the review packet (delivery: packet)",
     "OUROBOROS_MODEL_LIGHT": "single-model measurement: every role answers on the measured model, so no other model can enter a run",
     "OUROBOROS_MODEL_FALLBACKS": "single-model measurement: every role answers on the measured model, so no other model can enter a run",
     "OUROBOROS_WEBSEARCH_MODEL": "single-model measurement: every role answers on the measured model, so no other model can enter a run",
-    "OUROBOROS_TASK_REVIEW_MODE": "declared scaffold: every result is reviewed; both launchers refuse a server that serves another mode",
+    "OUROBOROS_TASK_REVIEW_MODE": "declared scaffold: every result is reviewed; the bridge refuses a server that serves another mode",
     "OUROBOROS_REVIEW_MAX_CYCLES": "the round cap and the task timeout bound the work; review cycles carry no separate cap in this series",
     "OUROBOROS_RUNTIME_MODE": "declared scaffold: the agent acts on an isolated VM, not on the system body",
     "OUROBOROS_MAX_WORKERS": "declared scaffold: same-model decomposition slots within one task, never independent attempts",
     "OUROBOROS_MAX_ROUNDS": "the declared round budget of the bridge lane (METHODOLOGY section 7); reported beside the task timeout",
     "OUROBOROS_EFFORT_TASK": "the effort the recorded runs used",
-    "OUROBOROS_SAFETY_MODE": "declared scaffold: the VM is a disposable jail; equals a fresh install's level and is named because the step launcher checks it",
+    "OUROBOROS_SAFETY_MODE": "declared scaffold: the VM is a disposable jail, matching the fresh-install level",
     "OUROBOROS_STARTER_SKILLS": "no starter skill: the bridge lane seeds unix_computer_use itself, and a clean start must not install the recommended set, which an untrusted task could enable"
   },
   "OUROBOROS_MODEL": "anthropic/claude-sonnet-4.6",

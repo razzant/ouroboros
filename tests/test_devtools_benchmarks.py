@@ -39,7 +39,6 @@ from devtools.benchmarks.programbench.programbench_adapter import (
 )
 from devtools.benchmarks.swe_bench.presets import resolve_preset
 from tests._source_scan import parse as parse_source
-from tests._cases import chosen_rows
 from tests._workspace_git import git_repository, world_git
 from tests._worlds import clone_repository, world
 
@@ -262,8 +261,7 @@ def test_executable_devtools_entrypoints_support_direct_help():
         "devtools/benchmarks/gaia/run_gaia.py",
         "devtools/benchmarks/gaia/score_gaia.py",
         "devtools/benchmarks/osworld/normalize_logs.py",
-        "devtools/benchmarks/osworld/osworld_adapter_skeleton.py",
-        "devtools/benchmarks/osworld/run_step_agent.py",
+        "devtools/benchmarks/osworld/run_osworld_v2.py",
         "devtools/benchmarks/cybergym/run_cybergym.py",
     ]
     for rel in scripts:
@@ -1747,18 +1745,6 @@ def test_terminal_bench_adapter_does_not_commit_target_workspace():
     assert "git commit --allow-empty" not in adapter
 
 
-def test_osworld_shell_action_does_not_fabricate_bash_history():
-    """NW-6 methodology integrity: the OSWorld shell action must NOT write the
-    command into ~/.bash_history to satisfy terminal-task evaluators (hidden
-    verifier knowledge / answer fitting). The only allowed mention is the
-    docstring documenting that we deliberately do not do it."""
-    src = (REPO_ROOT / "devtools/benchmarks/osworld/step_agent_actions.py").read_text(encoding="utf-8")
-    # No history-file write in the emitted snippet, no record_history plumbing.
-    assert "hist.open(" not in src
-    assert "record_history" not in src
-    assert ".bash_history'" not in src  # the f.write to the history path is gone
-
-
 def test_terminal_bench_metadata_declares_all_assisting_models(monkeypatch):
     """NW-6: with task_review_mode=required the review pool assists the measured
     run; metadata.yaml must declare every model the container executes."""
@@ -3043,299 +3029,6 @@ def test_osworld_logs_only_normalizer_accepts_nested_trace_manifests(tmp_path):
 
     assert normalized["trace_manifest"]["trace_manifest_paths"] == ["chrome/sample1/traces/trace_manifest.json"]
     assert normalized["traj_count"] == 1
-
-
-def test_osworld_preflight_rejects_unix_computer_use_review_blockers(tmp_path):
-    from devtools.benchmarks.osworld.osworld_adapter_skeleton import preflight
-    from ouroboros.skill_loader import compute_content_hash
-
-    osworld = tmp_path / "OSWorld"
-    osworld.mkdir()
-    (osworld / "evaluation_examples").mkdir()
-    data_root = tmp_path / "data"
-    payload = tmp_path / "unix_computer_use"
-    payload.mkdir()
-    (payload / "SKILL.md").write_text("# unix_computer_use\n", encoding="utf-8")
-    content_hash = compute_content_hash(payload)
-    state_dir = data_root / "state" / "skills" / "unix_computer_use"
-    state_dir.mkdir(parents=True)
-    (state_dir / "review.json").write_text(json.dumps({"status": "blockers", "content_hash": content_hash}), encoding="utf-8")
-    (state_dir / "enabled.json").write_text(json.dumps({"enabled": True}), encoding="utf-8")
-
-    result = preflight(
-        osworld_root=osworld,
-        ouroboros_url="http://127.0.0.1:9",
-        osworld_server_url="http://127.0.0.1:9",
-        unix_computer_use_payload=payload,
-        unix_computer_use_state_dir=state_dir,
-        output_root=tmp_path / "out",
-        repo_root=REPO_ROOT,
-        data_root=data_root,
-    )
-
-    assert result["ok"] is False
-    assert any("fresh executable pass/advisory_pass" in failure for failure in result["failures"])
-
-
-def test_osworld_preflight_rejects_stale_unix_computer_use_review(tmp_path):
-    from devtools.benchmarks.osworld.osworld_adapter_skeleton import preflight
-
-    osworld = tmp_path / "OSWorld"
-    osworld.mkdir()
-    (osworld / "evaluation_examples").mkdir()
-    data_root = tmp_path / "data"
-    payload = tmp_path / "unix_computer_use"
-    payload.mkdir()
-    (payload / "SKILL.md").write_text("# unix_computer_use\n", encoding="utf-8")
-    (payload / "tool.py").write_text("print('v1')\n", encoding="utf-8")
-    state_dir = data_root / "state" / "skills" / "unix_computer_use"
-    state_dir.mkdir(parents=True)
-    (state_dir / "review.json").write_text(
-        json.dumps({"status": "pass", "content_hash": "stale-hash"}),
-        encoding="utf-8",
-    )
-    (state_dir / "enabled.json").write_text(json.dumps({"enabled": True}), encoding="utf-8")
-
-    result = preflight(
-        osworld_root=osworld,
-        ouroboros_url="http://127.0.0.1:9",
-        osworld_server_url="http://127.0.0.1:9",
-        unix_computer_use_payload=payload,
-        unix_computer_use_state_dir=state_dir,
-        output_root=tmp_path / "out",
-        repo_root=REPO_ROOT,
-        data_root=data_root,
-    )
-
-    assert result["ok"] is False
-    assert any("review_stale" in failure for failure in result["failures"])
-
-
-def test_osworld_preflight_rejects_nonisolated_unix_computer_use_state(tmp_path):
-    from devtools.benchmarks.osworld.osworld_adapter_skeleton import preflight
-    from ouroboros.skill_loader import compute_content_hash
-
-    osworld = tmp_path / "OSWorld"
-    osworld.mkdir()
-    (osworld / "evaluation_examples").mkdir()
-    payload = tmp_path / "unix_computer_use"
-    payload.mkdir()
-    (payload / "SKILL.md").write_text("# unix_computer_use\n", encoding="utf-8")
-    content_hash = compute_content_hash(payload)
-    state_dir = tmp_path / "live-state" / "skills" / "unix_computer_use"
-    state_dir.mkdir(parents=True)
-    (state_dir / "review.json").write_text(
-        json.dumps({"status": "pass", "content_hash": content_hash}),
-        encoding="utf-8",
-    )
-    (state_dir / "enabled.json").write_text(json.dumps({"enabled": True}), encoding="utf-8")
-    (state_dir / "grants.json").write_text(json.dumps({"missing_grants": []}), encoding="utf-8")
-
-    result = preflight(
-        osworld_root=osworld,
-        ouroboros_url="http://127.0.0.1:9",
-        osworld_server_url="http://127.0.0.1:9",
-        unix_computer_use_payload=payload,
-        unix_computer_use_state_dir=state_dir,
-        output_root=tmp_path / "out",
-        repo_root=REPO_ROOT,
-        data_root=tmp_path / "isolated-data",
-    )
-
-    assert result["ok"] is False
-    assert any("under isolated data root" in failure for failure in result["failures"])
-
-
-def test_osworld_cli_default_repo_root_blocks_repo_internal_output(tmp_path, monkeypatch):
-    import devtools.benchmarks.osworld.osworld_adapter_skeleton as osworld_adapter
-
-    repo_root = tmp_path / "repo"
-    data_root = tmp_path / "data"
-    osworld = tmp_path / "OSWorld"
-    payload = tmp_path / "unix_computer_use"
-    for path in (repo_root, data_root, osworld, payload):
-        path.mkdir(parents=True)
-    (osworld / "evaluation_examples").mkdir()
-    monkeypatch.setattr(osworld_adapter, "DEFAULT_REPO_ROOT", repo_root)
-    monkeypatch.setattr(osworld_adapter, "DEFAULT_DATA_ROOT", data_root)
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "osworld_adapter_skeleton.py",
-            # This test pins OUTPUT ISOLATION, not seed provenance: its repo_root is a bare
-            # directory with no git identity, so the v6.75.0 clean-seed gate would refuse
-            # first and mask what is under test. The gate itself is covered separately
-            # (test_benchmark_manifest_seed_gate_fails_closed_by_default) against a real repo.
-            "--allow-dirty-seed",
-            "--osworld-root",
-            str(osworld),
-            "--osworld-server-url",
-            "http://127.0.0.1:9",
-            "--unix-computer-use-payload",
-            str(payload),
-            "--output-root",
-            str(repo_root / "bad-output"),
-        ],
-    )
-
-    assert osworld_adapter.main() == 2
-    assert not (repo_root / "bad-output" / "osworld_preflight.ledger.jsonl").exists()
-
-
-def test_osworld_cli_omitted_data_root_defaults_to_output_isolation(tmp_path, monkeypatch):
-    import devtools.benchmarks.osworld.osworld_adapter_skeleton as osworld_adapter
-
-    repo_root = tmp_path / "repo"
-    live_data_root = tmp_path / "live-data"
-    osworld = tmp_path / "OSWorld"
-    payload = tmp_path / "unix_computer_use"
-    output_root = tmp_path / "runs" / "osworld"
-    for path in (repo_root, live_data_root, osworld, payload):
-        path.mkdir(parents=True)
-    (osworld / "evaluation_examples").mkdir()
-    monkeypatch.setattr(osworld_adapter, "DEFAULT_REPO_ROOT", repo_root)
-    monkeypatch.setattr(osworld_adapter, "DEFAULT_DATA_ROOT", live_data_root)
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "osworld_adapter_skeleton.py",
-            # This test pins OUTPUT ISOLATION, not seed provenance: its repo_root is a bare
-            # directory with no git identity, so the v6.75.0 clean-seed gate would refuse
-            # first and mask what is under test. The gate itself is covered separately
-            # (test_benchmark_manifest_seed_gate_fails_closed_by_default) against a real repo.
-            "--allow-dirty-seed",
-            "--osworld-root",
-            str(osworld),
-            "--osworld-server-url",
-            "http://127.0.0.1:9",
-            "--unix-computer-use-payload",
-            str(payload),
-            "--output-root",
-            str(output_root),
-        ],
-    )
-
-    assert osworld_adapter.main() == 2
-    manifest = json.loads((output_root / "osworld_preflight.run_manifest.json").read_text(encoding="utf-8"))
-    assert Path(manifest["isolated_data_root"]) == output_root / "isolated_data"
-    assert not str(manifest["isolated_data_root"]).startswith(str(live_data_root))
-
-
-def test_osworld_cli_rejects_explicit_live_data_root(tmp_path, monkeypatch):
-    import devtools.benchmarks.osworld.osworld_adapter_skeleton as osworld_adapter
-
-    repo_root = tmp_path / "repo"
-    live_data_root = tmp_path / "data"
-    osworld = tmp_path / "OSWorld"
-    payload = tmp_path / "unix_computer_use"
-    output_root = tmp_path / "runs" / "osworld"
-    for path in (repo_root, live_data_root, osworld, payload):
-        path.mkdir(parents=True)
-    (osworld / "evaluation_examples").mkdir()
-    monkeypatch.setattr(osworld_adapter, "DEFAULT_REPO_ROOT", repo_root)
-    monkeypatch.setattr(osworld_adapter, "DEFAULT_DATA_ROOT", live_data_root)
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "osworld_adapter_skeleton.py",
-            # This test pins OUTPUT ISOLATION, not seed provenance: its repo_root is a bare
-            # directory with no git identity, so the v6.75.0 clean-seed gate would refuse
-            # first and mask what is under test. The gate itself is covered separately
-            # (test_benchmark_manifest_seed_gate_fails_closed_by_default) against a real repo.
-            "--allow-dirty-seed",
-            "--osworld-root",
-            str(osworld),
-            "--osworld-server-url",
-            "http://127.0.0.1:9",
-            "--unix-computer-use-payload",
-            str(payload),
-            "--output-root",
-            str(output_root),
-            "--data-root",
-            str(live_data_root),
-        ],
-    )
-
-    assert osworld_adapter.main() == 2
-    rows = [json.loads(line) for line in (output_root / "osworld_preflight.ledger.jsonl").read_text(encoding="utf-8").splitlines()]
-    assert "live Ouroboros data root" in rows[0]["error"]
-
-
-def test_osworld_step_shell_action_uses_temp_script_without_raw_pkill_pattern():
-    from devtools.benchmarks.osworld.run_step_agent import _shell_action
-
-    rendered = _shell_action("pkill -f chromium || true", timeout=12)
-
-    assert "base64.b64decode" in rendered
-    assert "pkill -f chromium" not in rendered
-    assert "NamedTemporaryFile" in rendered
-    assert "subprocess.run(['/bin/bash', script_path]" in rendered
-
-
-def test_osworld_step_prompt_carries_image_and_in_app_done_guidance(tmp_path):
-    from devtools.benchmarks.osworld.run_step_agent import OuroborosStepAgent
-
-    agent = OuroborosStepAgent(
-        ouroboros_bin="ouroboros",
-        ouroboros_url="http://127.0.0.1:8765",
-        repo_dir=tmp_path,
-        data_dir=tmp_path,
-        settings_path=tmp_path / "settings.json",
-        result_dir=tmp_path,
-        task_id="task",
-        model="anthropic/claude-opus-4-7",
-        timeout_sec=1,
-        max_obs_chars=2000,
-        screenshot_check_only=False,
-    )
-    prompt = agent._prompt(
-        "Use LibreOffice Calc to make a pivot table",
-        {"accessibility_tree": "<desktop-frame/>"},
-        "/tmp/step.png",
-        max_steps=50,
-    )
-
-    assert "screenshot is attached" in prompt
-    assert "step 0 of at most 50" in prompt
-    assert "In app-named tasks, work in the named app first" in prompt
-    assert "Use done only after independently checking" in prompt
-    assert "Cross-step notes" in prompt
-
-
-def test_osworld_step_predict_attaches_screenshot(tmp_path, monkeypatch):
-    from devtools.benchmarks.osworld.run_step_agent import OuroborosStepAgent
-
-    calls = {}
-
-    def fake_run(cmd, **kwargs):
-        calls["cmd"] = cmd
-        return SimpleNamespace(returncode=0, stdout='{"response":"wait","notes":"remember","actions":[{"type":"wait"}]}', stderr="")
-
-    monkeypatch.setattr("subprocess.run", fake_run)
-    agent = OuroborosStepAgent(
-        ouroboros_bin="ouroboros",
-        ouroboros_url="http://127.0.0.1:9999",
-        repo_dir=tmp_path,
-        data_dir=tmp_path / "data",
-        settings_path=tmp_path / "settings.json",
-        result_dir=tmp_path,
-        task_id="task",
-        model="anthropic/claude-opus-4-7",
-        timeout_sec=1,
-        max_obs_chars=2000,
-        screenshot_check_only=False,
-    )
-    response, actions, debug = agent.predict("look", {"screenshot": b"png", "accessibility_tree": ""}, max_steps=3)
-
-    assert response == "wait"
-    assert actions == ["WAIT"]
-    assert "--attach" in calls["cmd"]
-    assert "http://127.0.0.1:9999" in calls["cmd"]
-    assert debug["screenshot_upload_path"].endswith("step_001.png")
-    assert agent.notes == ["remember"]
 
 
 def test_terminal_bench_adapter_quotes_hostile_workspace_dir(tmp_path):
@@ -5097,11 +4790,8 @@ def test_runtime_attestation_is_wired_into_url_attaching_readiness_paths():
         # shared readiness seam: every IsolatedServer driver (evolve_smoke + CLB host engine)
         bench / "common" / "server_runner.py": "runtime_attestation(self.base_url, self.clone)",
         bench / "programbench" / "run_programbench_e2e.py": "runtime_attestation(str(args.ouroboros_url), repo_dir)",
-        # OSWorld: the step loop attests inside `_preflight`, the cu_bridge before its first
-        # POST /api/tasks, and the preflight-only skeleton alongside its reachability probes.
-        bench / "osworld" / "run_step_agent.py": "runtime_attestation(config.ouroboros_url, config.repo_dir)",
+        # OSWorld 1.0: the cu_bridge attests before its first POST /api/tasks.
         bench / "osworld" / "run_cu_bridge_agent.py": "runtime_attestation(args.ouroboros_url, repo_dir)",
-        bench / "osworld" / "osworld_adapter_skeleton.py": "runtime_attestation(ouroboros_url, repo_root)",
     }
     for path, call in wired.items():
         assert call in path.read_text(encoding="utf-8"), f"{path.name} lost its attestation call"
@@ -5592,7 +5282,7 @@ def test_the_launcher_gate_forbids_publishing_a_manifest_inside_the_seam():
     its context EXITS. Anything written from inside publishes a PRE-MERGE record — for a refusal,
     the admission seam's generic payload saying exit_code 1 while the process will exit 2. Two
     review rounds fixed this in `run_cu_bridge_agent` and a by-hand sweep still missed
-    `run_step_agent` and `run_pro`, because the sweep asked "is there a second copy that can go
+    `run_pro`, because the sweep asked "is there a second copy that can go
     stale?" when the hazard is "is anything published before the merge?" — true of a single-path
     launcher too. Hence a gate.
 
@@ -6827,27 +6517,17 @@ def test_benchmark_launchers_refuse_invalid_template_roster(tmp_path, monkeypatc
     assert "Traceback" not in captured.err
 
 
-def _refusal_case_run_step_agent(tmp_path, monkeypatch):
-    from devtools.benchmarks.osworld import run_step_agent
+def _refusal_case_run_osworld_v2(tmp_path, monkeypatch):
+    from devtools.benchmarks.osworld import run_osworld_v2
 
     repo_dir = tmp_path / "repo"                 # bare dir: no git identity, ambient-free
     repo_dir.mkdir()
     (repo_dir / "VERSION").write_text("6.76.0\n", encoding="utf-8")
-    task = tmp_path / "OSWorld" / "evaluation_examples" / "examples" / "chrome" / "abc.json"
-    task.parent.mkdir(parents=True)
-    task.write_text(json.dumps({"id": "abc", "instruction": "no-op"}), encoding="utf-8")
-    results = tmp_path / "results"
-    monkeypatch.setattr(
-        sys, "argv",
-        ["run_step_agent.py", "--osworld-root", str(tmp_path / "OSWorld"), "--task", str(task),
-         "--result_dir", str(results), "--repo-dir", str(repo_dir),
-         "--data-dir", str(tmp_path / "data"), "--settings-path", str(tmp_path / "settings.json"),
-         "--ouroboros-url", "http://127.0.0.1:9", "--provider_name", "docker",
-         "--model", "m"],
-    )
-    manifest = (results / "pyautogui" / "screenshot_a11y_tree" / "m" / "chrome" / "abc"
-                / "task_run_manifest.json")
-    return run_step_agent.main, manifest
+    monkeypatch.setattr(run_osworld_v2, "REPO", repo_dir)
+    monkeypatch.setattr(run_osworld_v2, "timestamp_run_id", lambda prefix: prefix)
+    return (lambda: run_osworld_v2.main(["--osworld-root", str(tmp_path / "OSWorld-V2"), "--model", "m",
+                                         "--run-root", str(tmp_path / "run")]),
+            tmp_path / "run/launches/launch/run_manifest.json")
 
 
 def _refusal_case_run_cu_bridge_agent(tmp_path, monkeypatch):
@@ -6907,46 +6587,16 @@ def _refusal_case_run_cu_bridge_agent_seed_gate(tmp_path, monkeypatch):
     return rcb.main, results / "chrome" / "abc" / "task_run_manifest.json"
 
 
-def _refusal_case_osworld_adapter_skeleton(tmp_path, monkeypatch):
-    from devtools.benchmarks.osworld import osworld_adapter_skeleton as skeleton
-
-    repo_root = tmp_path / "repo"                # bare dir: no git identity, ambient-free
-    osworld = tmp_path / "OSWorld"
-    payload = tmp_path / "unix_computer_use"
-    output_root = tmp_path / "runs" / "osworld"
-    for path in (repo_root, osworld, payload):
-        path.mkdir(parents=True)
-    (osworld / "evaluation_examples").mkdir()
-    monkeypatch.setattr(skeleton, "DEFAULT_REPO_ROOT", repo_root)
-    monkeypatch.setattr(skeleton, "DEFAULT_DATA_ROOT", tmp_path / "live-data")
-    monkeypatch.setattr(
-        sys, "argv",
-        ["osworld_adapter_skeleton.py", "--osworld-root", str(osworld),
-         "--ouroboros-url", "http://127.0.0.1:9", "--osworld-server-url", "http://127.0.0.1:9",
-         "--unix-computer-use-payload", str(payload), "--output-root", str(output_root)],
-    )
-    return skeleton.main, output_root / "osworld_preflight.run_manifest.json"
-
-
 _REFUSAL_CASES = (
     _refusal_case_programbench,
-    _refusal_case_programbench_e2e,
-    _refusal_case_swebench_predictions,
-    _refusal_case_pro_predictions,
-    _refusal_case_harness_bench_fast,
-    _refusal_case_run_pro,
     _refusal_case_auto_run,
-    _refusal_case_run_clb,
-    _refusal_case_run_step_agent,
-    _refusal_case_run_cu_bridge_agent,
-    _refusal_case_run_cu_bridge_agent_seed_gate,
-    _refusal_case_osworld_adapter_skeleton,
+    _refusal_case_run_osworld_v2,
 )
 
 
 @pytest.mark.parametrize(
-    "build_case", chosen_rows(_REFUSAL_CASES, 0, 6, 11),
-    ids=chosen_rows([case.__name__[len("_refusal_case_"):] for case in _REFUSAL_CASES], 0, 6, 11),
+    "build_case", _REFUSAL_CASES,
+    ids=lambda case: case.__name__.removeprefix("_refusal_case_"),
 )
 def test_migrated_launcher_exit_status_matches_the_recorded_exit_code(build_case, tmp_path, monkeypatch):
     """The manifest's `exit_code` must BE the status the process exits with, per launcher.
@@ -7006,49 +6656,6 @@ def test_cu_bridge_refusal_mirrors_the_terminal_record_to_the_canonical_manifest
     attempts = sorted((canonical.parent / "attempts").iterdir())
     assert len(attempts) == 1
     assert json.loads((attempts[0] / "task_run_manifest.json").read_text(encoding="utf-8")) == recorded
-
-
-def test_step_agent_refusal_writes_its_manifest_only_on_admission_and_on_seam_exit(
-    tmp_path, monkeypatch, capsys
-):
-    """Invariant C, behaviourally, on the launcher whose canonical path IS the seam's own.
-
-    `run_step_agent` keeps ONE manifest, so round nine's "is there a second copy that can go
-    stale?" sweep cleared it — wrongly, because the hazard is publishing before the merge, which
-    a single-path launcher does just as readily. `_write_task_records` wrote the manifest from
-    inside the seam, so a reader could observe `exit_code` 1 on a run that exits 2, and an
-    interruption in that window left it durable.
-
-    The property is the WRITE SEQUENCE at that path: the deliberate admission record, then the
-    seam's terminal write on exit, and nothing in between. Asserting only the final content
-    passes just as happily with an extra pre-merge publication.
-    """
-    from devtools.benchmarks.common import manifests
-    from devtools.benchmarks.osworld import run_step_agent
-
-    main, manifest_path = _refusal_case_run_step_agent(tmp_path, monkeypatch)
-    target = manifest_path.resolve(strict=False)
-    writes: list[dict] = []
-    real_write_json = manifests.write_json
-
-    def _recording_write_json(path, payload):
-        if Path(path).resolve(strict=False) == target:
-            writes.append(json.loads(json.dumps(payload)))      # snapshot exactly AS WRITTEN
-        return real_write_json(path, payload)
-
-    # Both bindings: the seam writes through `manifests`, the launcher through its own import,
-    # so watching one name only would miss half the writes to the very path under test.
-    monkeypatch.setattr(manifests, "write_json", _recording_write_json)
-    monkeypatch.setattr(run_step_agent, "write_json", _recording_write_json)
-    assert _process_status_of(main) == 2
-    capsys.readouterr()
-
-    states = [((w.get("extra") or {}).get("outcome"), (w.get("extra") or {}).get("exit_code"))
-              for w in writes]
-    # The admission record is written BEFORE any seam is open and is deliberately durable — that
-    # is the whole point of `admit_benchmark_run`. Any write BETWEEN it and the seam's exit is
-    # the forbidden pre-merge publication; before the fix there were three.
-    assert states == [("refused", 1), ("refused", 2)], states
 
 
 def test_cu_bridge_refusal_publishes_the_canonical_manifest_exactly_once(

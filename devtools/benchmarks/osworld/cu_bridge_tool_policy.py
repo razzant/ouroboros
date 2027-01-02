@@ -43,9 +43,10 @@ def _core_tool_names() -> set[str]:
 
     from ouroboros.tools.registry import ToolRegistry
 
-    tmp = Path(tempfile.mkdtemp(prefix="cu_bridge_toolscan_"))
-    reg = ToolRegistry(repo_dir=tmp, drive_root=tmp)
-    return {t["function"]["name"] for t in reg.schemas()}
+    with tempfile.TemporaryDirectory(prefix="cu_bridge_toolscan_") as folder:
+        tmp = Path(folder)
+        reg = ToolRegistry(repo_dir=tmp, drive_root=tmp)
+        return {t["function"]["name"] for t in reg.schemas()}
 
 
 def _host_denied_tools() -> list[str]:

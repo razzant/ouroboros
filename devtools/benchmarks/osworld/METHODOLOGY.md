@@ -1,185 +1,281 @@
-# OSWorld Methodology Notes
+# OSWorld methodology
 
-These notes state the official OSWorld 2.0 contract first, then the Ouroboros
-scaffold disclosures, then the honest status of what is runnable here today.
-Official OSWorld harnesses and `env.evaluate()` outputs remain the scoring
-authority; the sidecar ledgers in this directory are audit artifacts.
+**A new launch method starts a new result series.** Keep OSWorld 2.1
+separate from the OSWorld-Verified 1.0 computer-use bridge and its published
+90.69% and 83.27% results. Keep the two 2.1 series (final state alone,
+or with intermediate evaluations) separate too. This change reruns none of
+the published evaluations. See the [operator instructions](README.md).
 
-## 0. Pinned upstream (authoritative alignment target)
+## 1. Why the official hybrid runner
 
-| Field | Value |
+OSWorld 2.1 evaluates 108 long-horizon tasks on the resulting desktop,
+including multi-phase tasks, questions to a simulated user and model-based
+judgments. We chose the in-VM hybrid integration after comparing it with
+extending the host-side action loop. The latter would make one Ouroboros
+request per step and duplicate the phase, question, worker and evaluation
+protocol. The hybrid integration measures one persistent agent session and
+gives Codex and Ouroboros the same execution and scoring code.
+
+The launcher invokes OSWorld's own interpreter from the pinned checkout.
+[The Codex runner](https://github.com/xlang-ai/OSWorld-V2/blob/osworld-v2.1/scripts/python/run_multienv_codex.py)
+owns task selection, parallel workers, VM creation and reset, runtime
+instructions, cleanup and results. `v2_official/run_multienv_ouroboros.py`
+wraps its endpoint to carry the VM address and its factory to choose the
+agent. For both harnesses alike it also keeps account of each VM until AWS has
+ended it, lets no score, session or VM follow a stop, gives each setup attempt
+an empty cache, writes error records whole and takes keys out of what leaves
+the process. Workers inherit these bindings by fork. No task, evaluator or
+file in that checkout is patched.
+
+## 2. Release and provenance
+
+The [release definition](https://github.com/xlang-ai/OSWorld-V2/blob/osworld-v2.1/benchmark_releases/osworld-v2.1.json)
+and [runner expectations](https://github.com/xlang-ai/OSWorld-V2/blob/osworld-v2.1/benchmark_releases/README.md)
+are authoritative. `v2_release.py` checks the same inputs for both harnesses,
+even for a subset.
+
+| Part | Evidence |
 | --- | --- |
-| Repo | <https://github.com/xlang-ai/OSWorld-V2> |
-| Commit | `c261cb57a699bd18db128787ca4e71b749141762` (2026-06-30) |
-| Paper | arXiv:2606.29537 — "OSWorld 2.0: Benchmarking Computer Use Agents on Long-Horizon Real-World Tasks" |
-| Legacy repo | <https://github.com/xlang-ai/OSWorld> (OSWorld 1.0 / OSWorld-Verified) |
+| OSWorld-V2 | Tag `osworld-v2.1` resolves to `3d778a3c9a34a079316f70df023b166700445792`. Tracked files must be clean. The manifest's `base_commit` predates the tag. |
+| Task classes | The release's SHA-256 list in the code repository and the bytes of all 108 gated Python files. The list in the dataset is stale. No other task module may shadow them. |
+| Assets | All 1,084 local files, checked against the gated commit and blob identifiers recorded by Hugging Face. The anonymous browser assets are pinned separately in the official code. |
+| Websites | Clean OSWorld-web source at the manifest revision with pinned submodules. An operator must attest that the configured host suffix actually serves that deployment. |
+| VM | AWS, us-east-1, Ubuntu 1920×1080. The installed record names the base AMI read from EC2 metadata during provisioning. Each guest must also report the admitted clean Ouroboros commit and CUA driver 0.20.2. |
 
-`run_step_agent.py` records this pin as `ALIGNED_UPSTREAM` in every run
-manifest, and its preflight reports the local checkout's actual git commit and
-variant (`v1`/`v2`, detected by `evaluation_examples/test_v2.json` vs
-`test_all.json`) so a drifted checkout is visible instead of silent.
+The VM check happens after reset, before giving the agent the task.
+A mismatch ends the whole run, because every later task boots the same image.
+Once one VM has passed, `image.json` in the run root keeps what it reported,
+the Codex version included. A later mismatch is then the doing of one task (its
+setup or an earlier phase) and ends only that attempt.
+A dry run cannot inspect a live image. The provisioning record is an
+operator-controlled statement of ancestry. There is no independent remote
+attestation. The release documents a setup timeout on unmodified task
+029. Keep it in the denominator and disclose a setup failure.
 
-## 1. What the bench measures
+Each launch has its own admission and terminal manifest. A run root holds
+the selected task list, release and harness identity, model, effort, budgets,
+judge and simulator settings, proxy identity, website suffix, image, VM
+lifetime settings and source
+revision. A conflicting launch is refused. The command
+and sanitized environment are recorded before the first VM starts. The values
+of known public settings appear as they are, every other variable as a
+fingerprint. A key that the operator names for the judge or the simulated user
+is handed on, and recorded, as `OSWORLD_EVAL_MODEL_NAMED_KEY` or
+`OSWORLD_USER_SIM_NAMED_KEY`: under its own name the client of a provider could
+send it for the other one. Credentials must be supplied afresh. The runner gives
+each setup attempt a fresh cache, including on a snapshot reset within a launch.
+This keeps an interrupted copy out of the next VM. Do not mix task directories
+from other runs.
 
-OSWorld executes an agent against a real Ubuntu desktop VM. Each task ships a
-per-example JSON config with a natural-language `instruction`, a `config`
-setup block, and an `evaluator` block. After the episode the harness calls
-`DesktopEnv.evaluate()`, which scores **VM state only** — files at exact
-paths, in-application/document state, the browser's active tab URL, OS
-configuration — via result/expected getter functions and metric functions
-(`desktop_env/desktop_env.py::_evaluate_with_evaluator` at the pinned commit).
-The agent's chat text is never read by any evaluator. The single
-"message-like" channel is the special `FAIL` action: tasks with
-`evaluator.func == "infeasible"` score 1.0 iff the last action is `FAIL`, and
-a `FAIL` on any feasible task scores 0.
+## 3. What the agent receives
 
-- OSWorld 1.0: 369 tasks (361 without the Google Drive subset when
-  `client_secrets.json` is unavailable), binary rewards, historical step
-  budgets of 15 (run.py default) / 50 (common community setting).
-- OSWorld 2.0: 108 long-horizon tasks (`evaluation_examples/test_v2.json`),
-  fine-grained partial rewards averaging ~27.25 checkpoints per task scored
-  against the final environment state (order-free); model-based judging
-  contributes 11.53% of total score and no task relies on it for more than
-  50% (paper §evaluation).
+After setup, the runner reads `task_instruction(example)` from the official
+mapping, including dynamically generated login details. Both agents get the
+same desktop password and the same simulated-date sentence when applicable.
+The VM clock stays real for TLS. The official
+[one-shot loop](https://github.com/xlang-ai/OSWorld-V2/blob/osworld-v2.1/lib_run_single_oneshot.py)
+calls `predict` once per task or phase. Phase setup, gates, evaluation and
+score aggregation are upstream code.
 
-## 2. Official 2.0 protocol (from the pinned sources)
+Ouroboros runs on guest loopback under the desktop user. The host calls
+`v2_guest.py` via the official Muse Code SSH transport. Each phase gets
+a fresh server, data root and workspace on the same VM. This resets
+Ouroboros memory while preserving changes to the task desktop. A new task
+gets a new VM. Services left by a completed task can survive for evaluation.
+A dropped connection, a crashed guest command or a server that does not
+answer is asked again for a few minutes before the attempt fails. The clock
+keeps running meanwhile.
+Active work is cancelled on failure when the guest is reachable.
 
-- **Step budget 500.** The official launch scripts pass `--max_steps 500`
-  (`scripts/bash/run_multienv_claude.sh`); the paper reports 150/300/500-step
-  curves via inline checkpoint evaluations
-  (`--checkpoint_eval_mode inline --checkpoint_steps 150,300`,
-  `lib_run_single.py::_run_inline_checkpoint_eval`). The bare `run.py`
-  argparse default of 15 is legacy. One step = one `agent.predict()`
-  observe→act exchange; a step may emit several actions.
-- **Action space.** `pyautogui` code strings (plus `claude_computer_use` for
-  Anthropic-native runs) executed through `env.step(action, pause)`; special
-  strings `WAIT` / `DONE` / `FAIL` terminate or pause.
-- **Observations.** Screenshot bytes per step (paper headline runs are
-  screenshot-only); the env can also return an accessibility tree
-  (`require_a11y_tree`).
-- **Result layout** consumed by official `show_result.py`:
-  `<result_dir>/<action_space>/<observation_type>/<model>/<domain>/<example_id>/`
-  containing `traj.jsonl` (rows: `step_num`, `action_timestamp`, `action`,
-  `response`, `reward`, `done`, `info`, `screenshot_file`),
-  `step_<n>_<ts>.png` post-action screenshots, `result.txt` (final float
-  score — the scoring surface), `result.json` (when `evaluate()` returns a
-  dict), `checkpoint_results.json` (inline checkpoint mode), `runtime.log`,
-  `recording.mp4`.
-- **Providers.** Docker (Linux hosts with KVM) and AWS are the officially
-  imaged providers for 2.0; VMware/VirtualBox paths exist in-code. VM login
-  `user` / `osworld-public-evaluation`.
-- **Leaderboard submission.** There is no artifact-upload pipeline: the
-  maintainers schedule a meeting, run the agent code on their side, and
-  require the agent implementation under the OSWorld framework plus a
-  disclosure report (OSWorld-V2 README). Locally produced numbers are
-  therefore *self-reported* by definition; keep the official result layout so
-  they can be reproduced/verified.
+The profile in `v2_profile.py` starts with fresh settings. It pins the
+measured model across roles and one review seat, fixes effort,
+sets Pro mode and Safety off in the disposable guest, and disables
+delegation, first-party web tools, separate vision-model helpers and owner
+question cards. The guest observes the served profile before submission.
+The explicit MCP exception is `qwen-cua-driver mcp`, the same screen and
+input driver as Codex. Both agents retain guest shell, file and browser
+access, and their commands inherit the same display and `PATH`. Codex starts
+in `/home/user`. Ouroboros starts in an empty scratch folder, so its own files
+stay off the desktop, and reaches the same account from there. Each harness
+adds its own system prompt and context to the task text. For Ouroboros that
+includes a block about the scratch folder and a note that its web tools are off.
+Each also keeps its own context policy: Codex the official window of 272,000
+tokens, Ouroboros the Low mode of a fresh install. The official Codex
+service sets `NODE_TLS_REJECT_UNAUTHORIZED=0`, which disables Node's TLS
+certificate checks. Ouroboros leaves the default in place. Tool restrictions
+do not block network egress. Ouroboros receives its model key on SSH stdin
+and Codex through the official setup request. Both agents' commands inherit
+the key. The host takes keys out of all that the official process logs or
+prints, out of error records and the official summary, and out of whatever it
+asks the judge or the simulated user, because a deliverable or a question can
+hold the agent's own. Once a task has been evaluated, it also cleans the texts
+recorded about it. Numbers, the scores above all, are never touched. A key
+shorter than six characters or made of digits alone, such as `EMPTY` for a
+local gateway, is a placeholder and left alone. The login of a proxy is always
+taken out in the form official code writes, `user:password@`, whatever the
+password looks like. The password alone is not: it can be any word, such as the
+role of a message. Keep the image disposable and use dedicated limited
+credentials.
 
-## 3. Ouroboros scaffold disclosures (v6.55.0 sprint decisions)
+When a user exists, the prompt names a blocking shell helper. Ouroboros
+uses the official Muse Code `ask_user.py` and SFTP bridge, Codex its own
+HTTP bridge. Both use the task's host-side simulator and allow 32 questions
+per session. The Muse helper waits up to 310 seconds, Codex allows 300.
+Only the answer returns to the guest. Hidden knowledge, judge inputs and
+the host's simulator credentials remain on the host. A bridge failure
+fails the attempt. The host checks both model services before provisioning.
+These probes cannot guarantee that every later judgment succeeds.
 
-- `OUROBOROS_MAX_WORKERS=4` — same-model decomposition slots within one task,
-  never independent attempts with selection (pass@1 claims hold).
-- `OUROBOROS_SAFETY_MODE=light` — the OSWorld VM is a disposable jail;
-  deterministic guards stay on.
-- `OUROBOROS_RUNTIME_MODE=pro` — the agent acts on an isolated VM, not the
-  live system body.
-- `claude_code_edit` disabled per step (`--disable-tools claude_code_edit`) —
-  benches measure the single-model Ouroboros harness.
-- Single-model: solver/review slots all point at the same model, local routing is
-  off as on a fresh install, and `settings_base.json` carries one canonical Available-subagent
-  API actor plus three marked API review seats on that model. The Claude-SDK
-  advisory is explicitly disabled rather than populated with a provider-routed
-  model id. No default scout, second provider family, or session substrate can
-  enter the run. Because the step CLI submits to an already-running server, preflight
-  checks that server's fixed-model actor and review pool; client env is not
-  accepted as proof. The top-level manifest records the actor returned by the
-  target server even for an explicit `--allow-scaffold-mismatch` ablation, rather
-  than repeating the local declaration. The CU-bridge runner applies the same
-  target `/api/settings` comparison and refuses drift before claiming/booting the
-  VM. `settings_base.json` names only this scaffold's deviations from a fresh
-  install, each with its reason, and no key: render it with
-  `python -m devtools.benchmarks.common.run_profile render` into the bench
-  server's new data root, add the key to the rendered file, never commit it.
-  Whatever the template leaves out is a fresh install's value (Low context,
-  cloud routing, no post-task evolution). `OUROBOROS_STARTER_SKILLS=[]` keeps a
-  clean start from installing the recommended skill set, which an untrusted task
-  could enable; the bridge lane seeds `unix_computer_use` itself. Both launchers
-  record what the server actually served as `server_observation` and refuse a
-  differing chosen value before a VM is claimed.
-- Every step is a new Ouroboros task with `--memory-mode empty`; the runner prompt
-  carries only the action history + agent `notes`. What a step saves with
-  Ouroboros's own memory tools stays on the server and reaches later steps and
-  tasks: [Memory between tasks](../README.md#memory-between-tasks).
-- The shell action executes via a temp in-VM script (base64-encoded command)
-  and deliberately does NOT fabricate `~/.bash_history` entries to satisfy
-  terminal-task evaluators (hidden-verifier-knowledge; enforced by
-  `tests/test_devtools_benchmarks.py::test_osworld_shell_action_does_not_fabricate_bash_history`).
+One thing differs from official code here, for both harnesses alike. The clients
+of the judge and the simulated user follow no redirect, neither to another host,
+where those of Anthropic and Google would send the key along, nor within the
+same one. Both services must answer at the address they are given. One that
+redirects from the start fails the check before provisioning. One that starts to
+redirect during a run fails the question, and official evaluation can count that
+as 0. Official GitLab code is as it was: its client follows the redirects of the
+operator's server with the token.
 
-## 4. The final_answer / VM-state lesson (cu_bridge sample-60 forensics)
+## 4. Limits and checkpoints
 
-In the 2026-06-27 `osworld_cu_bridge_sample60_sonnet46` run, agents that
-finished "chat-style" left the Ouroboros `loop_outcome.final_answer` empty
-(`final_text` carried the message), so the run's own objective ledger degraded
-to `not_evaluated`, and several tasks lost reward because the agent answered
-in chat instead of leaving the VM in the evaluator-expected state (e.g.
-`is_expected_active_tab` checks the active URL, `compare_table` checks a saved
-`.xlsx`). Two structural fixes live in `step_agent_policy.py`:
+The default pair uses the official Codex limit of 7,200 seconds **per
+session**. Each phase is a separate session. VM preparation, server startup
+and grading are outside that limit. Codex also has its upstream idle limit
+of 1,800 seconds. Ouroboros has both the runtime timeout and the host's
+monotonic timer, which starts before the task is submitted. Quota waits count
+against the latter. Only time spent on an intermediate evaluation is excluded,
+up to the request to resume. The host checks at poll
+boundaries, so a response first observed after the deadline fails.
+Ouroboros reserves the final 15 seconds for a forced answer. A forced
+answer does not qualify for evaluation. Codex can use the full limit.
 
-1. **Terminal-message capture.** The per-step JSON schema has a
-   `final_answer` field; when the agent emits `done`/`fail` the runner
-   persists `final_answer` (falling back to the terminal `response` text) into
-   `task_outcome.json` and the `result_index.jsonl` details, together with
-   `terminal_action` (`DONE`/`FAIL`/`max_steps_exhausted`) and
-   `infeasible_declared`. The audit trail therefore never shows an empty
-   answer for an agent that actually answered.
-2. **Evaluator-semantics instruction.** The prompt tells the agent explicitly
-   that the grader inspects VM state only, that question tasks require
-   navigating/leaving the environment in the answering state, and that files
-   must be saved to exact paths before `done`. "Answer in chat" is documented
-   as scoring zero.
+Ouroboros has a USD budget per task, which the runtime holds by the costs it
+knows. The next phase gets what the earlier phases left. Manual token
+tariffs cannot price screenshots. Use a gateway that returns the cost
+of each call or a route with catalog pricing for images. A single answer can
+still come without its bill, because a stream can end between the two. A call
+that failed or that a pause cut has none either. All of them are recorded and
+not counted. Three policy answers in a row without a price are the route's
+doing. No cap can hold there, so the attempt ends as `unpriced`, which can be
+named for a retry. Reviews use the same model and route. They never advance
+checkpoint counters.
 
-## 5. Honest status: runnable today vs not
+`run.json` counts answers without a price in `missing_prices` and flags any
+unbilled call, a review included, in `calls_without_a_bill`. Only known spend
+reduces the next phase's budget. A measured zero or a ledger without a known
+price preserves it. An unreadable ledger prevents a new phase. A finished task
+is evaluated even if its
+last call crossed the budget. Runtime accounting can
+differ from provider invoices. Use hard key limits, including for retries.
+Codex has no equivalent dollar limit. Host models and EC2 are billed
+separately. Report these differences beside any comparison.
 
-Runnable (local code scope):
+The official one-shot runner discards `max_steps` and has no checkpoint
+hook or screen recording. Use `--checkpoint-steps 150,300` for the
+separate intermediate series. One threshold counts **answered policy
+rounds**, potentially several actions each. Once round N+1 is visible,
+the actions of N have finished. The host then asks for a pause of the whole
+task, waits for the runtime to confirm it, calls the pinned
+[`_run_inline_checkpoint_eval`](https://github.com/xlang-ai/OSWorld-V2/blob/osworld-v2.1/lib_run_single.py)
+and resumes that specific pause. If the reply is lost, the guest checks
+the original pause and its resume grant before sending another command.
+The actual paused round and elapsed pause are recorded. The poll of a paused
+task is judged like any other: an attempt that had used up its time when the
+pause was confirmed, or has used up its budget, or whose route names no prices
+any more, ends there without that evaluation.
+The pause is not free for the agent. It interrupts a model call in flight,
+which is then sent again. An action that had not started is returned to the
+model as not started, and the model can spend another round to repeat it. A
+running batch finishes first. A pause also waits for every program that the
+runtime keeps for the task, so this series withholds `start_service`. A
+program started with `&` keeps running and holds nothing up.
+Polling and that batch can delay the snapshot beyond the nominal
+round. These measurements do not establish an exact 150/300/500-action
+curve. The official parser admits thresholds below 500. Hybrid final
+evaluation is time-bound. An early finish, a phased task or
+`intermediate_eval_safe=False` can leave only the final evaluation.
+Omit checkpoints when comparing with Codex, which has no safe pause.
 
-- `run_step_agent.py` — single-task step-loop against a local OSWorld
-  checkout: official actions through `env.step(...)`, official example-dir
-  artifact layout (`show_result.py`-compatible), official `env.evaluate()`
-  scoring, denominator-preserving ledgers, preflight with checkout
-  variant/commit + provider checks. Supports `vmware` and `docker` providers
-  only.
-- `normalize_logs.py` / `schemas.py` — logs-only bundle audits.
-- `osworld_adapter_skeleton.py` — stricter installed-agent preflight path
-  (fail-closed; no scoring).
+## 5. Scores, errors and comparison
 
-NOT implemented (do not compare as if it were the full official 2.0 harness):
+Only an autonomous completion with the required terminal evidence returns
+`["DONE"]` to the official loop. A failed, parked or truncated task gets
+no final evaluation. The agent's answer is a trace. The official evaluator
+scores the VM. Inspect the following files under the run root.
 
-- inline checkpoint evaluations (150/300-step curves) — final-only
-  evaluation here;
-- multi-phase tasks and the human-in-the-loop user simulator (`ASK_USER`
-  rows; our runner maps "no actions" to `WAIT`);
-- `recording.mp4` screen recording;
-- cloud providers (aws/azure/gcp/aliyun/volcengine) and the official
-  parallel `run_multienv*` drivers;
-- model-based evaluation env plumbing (`OSWORLD_EVAL_MODEL_*`) — V2 tasks
-  that need the LLM judge require running inside the official V2 harness.
+- `official/pyautogui/screenshot/<model>/tasks/<id>/` contains the official
+  `result.txt`, optional `result.json` or `phase_results.json`, `traj.jsonl`,
+  logs, optional `user_simulator.jsonl`, raw judge evidence and
+  `checkpoint_results.json` with `result_step_<n>.txt` on successful
+  checkpoints. An exception normally produces `error.json`. A terminal
+  failure is recorded before cleanup and the official report replaces that
+  marker atomically. An unreadable or partial error never licenses a retry.
+  An interrupted
+  worker may leave a partial directory. Ouroboros adds
+  `ouroboros/<phase>/run.json`, `task.json` and best-effort scrubbed logs.
+- `launches/<launch>/result_index.jsonl` contains one row per requested task
+  after the official process exits. `extra.summary.mean_score_over_requested`
+  in the launch manifest divides by all requested tasks (108 for the suite).
+  Failed and missing tasks contribute zero and have separate counts.
+  `official_eval_status` is `not_run` only for a task that never started.
+  `mean_score_over_scored_only` is a diagnostic. Report coverage and errors.
+- The official `show_result.py` reads this layout but drops unscored
+  directories and indexes v1 application groups absent from the v2
+  `tasks` domain. In a rehearsal it raised `KeyError`. Keep the official
+  files and use the ledger for the denominator. The upstream aggregate
+  `official/summary/results.json` is an additional audit artifact.
 
-External infra required before any real run on this machine (none of it is
-vendored here): an OSWorld checkout (ideally the pinned V2 commit with
-`uv sync`), a provider that can actually host the Ubuntu VM — VMware Fusion
-with the official VM image, or a Docker host **with KVM** (macOS Docker/colima
-has no KVM; OSWorld's docker provider targets Linux hosts) — plus provider
-API keys in an isolated settings file. The preflight fails loudly listing
-exactly which of these is missing.
+First scored attempt wins, including a zero. The launcher preserves earlier
+attempts under `launches/<launch>/set_aside/` before retrying interrupted
+tasks or explicitly selected failures around the agent, which
+`v2_results.RETRYABLE_ERRORS` lists. An attempt that used up its time, money or
+context, gave no answer or damaged its own installation keeps that result. Its
+outcome is on record before any cleanup, so a stop cannot turn it into a second
+attempt. Codex names any failure but its time limit only after its user bridge
+has closed. A stop within those seconds is an interruption, as upstream. Many
+official waits, setups and checks catch any exception, a stop of the run too,
+and a check would then report a failure. So a stop is repeated until every
+worker has gone. After it no VM and no agent session starts, and no score,
+intermediate result or new error is recorded.
+The task runs again. What was on record before the stop stays. The aggregate
+that upstream rewrites after each task is not protected in this way.
 
-## 6. Reporting rule
+A worker keeps account of its VMs at the AWS calls that start and end them. A
+stop waits for the answer to a start. The next VM starts only after AWS has
+accepted the end of the last one. When AWS still refuses after a few tries, the
+worker leaves with an error, and the tasks it did not start wait for the next
+launch. That instance needs a manual check in EC2, and so does one whose id
+never arrived or whose process was killed: nothing here can end those.
 
-Report the mean of official `result.txt` scores over the attempted task set,
-with the step budget, provider, model, checkout commit, and every scaffold
-disclosure above. Runs without the official V2 checkpoint protocol are
-final-state-only numbers; say so. Preflight-blocked and adapter-error tasks
-stay in the denominator via `result_index.jsonl` (`status=blocked` /
-`adapter_error`).
+An Ouroboros attempt whose time ran out while its model service was
+failing is a `provider_outage`. Codex gives up sooner under such an outage and
+ends with `rate_limit`, `request_timeout` or `codex_error`. Both can be named
+for a retry. Disclose retries,
+interruptions, subsets and all missing scores. Compare only matched task
+sets on the same release, model, effort, VM, time and host services.
+The [official public evaluation process](https://github.com/xlang-ai/OSWorld-V2/blob/osworld-v2.1/README.md#public-evaluation)
+requires separate verification by the maintainers.
+
+The [paired commands](README.md#run-and-compare) use Codex. For a separate
+Claude Code reference the official launcher can use that same image with
+`ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` and the AWS environment configured.
+
+```bash
+(cd "$OSW" && ENABLE_TTL=false .venv/bin/python scripts/python/run_multienv_claude_code.py \
+  --provider_name aws --region us-east-1 --snapshot_name "$AMI" \
+  --model "$ANTHROPIC_MODEL" --cc_timeout 7200 --num_envs 1 \
+  --result_dir "$RUNS/claude-reference")
+```
+
+This standalone command bypasses adapter preflight and accounting. Claude
+Code in 2.1 lacks the equivalent user bridge and differs in date handling,
+dynamic instruction lookup, web tools and effort. Keep it out of the matched
+pair.
+
+## 6. OSWorld-Verified 1.0 reporting rule
+
+Keep the published server profile, dataset, tool policy, step budget and
+denominator with each score. A different configuration starts a new series.
+The bridge records the terminal answer in `task_outcome.json` for auditing.
 
 The task-acceptance panel is a scaffold axis of its own (2026-09-02): it runs the
 configured review-pool rows (the review-eligible rows of `OUROBOROS_SUBAGENTS`; the
@@ -188,13 +284,7 @@ packet, native inspection episode, or agent session) instead of an API-only
 projection. The runs recorded here used three API packet rows, as `settings_base.json`
 declares. The computer-use bridge refuses any other delivery: it withholds every host
 file tool from the task, and a file-reading reviewer brings its own, which could open
-the server's `settings.json` with its keys or the evaluator's fixtures. For a new
-step-agent series, render the template with `--review-delivery native` as in the README
-and use that same file for the server and the step agent.
-The reviewer can then open files, as in an ordinary install. Keep these runs separate
-from packet runs under the §7.9 dedup rule. Step-agent preflight compares
-review delivery seat by seat against the target server. Only an explicit
-`--allow-scaffold-mismatch` records the difference and proceeds.
+the server's settings with keys or the evaluator's fixtures.
 
 **Do NOT score by filtering `result_index.jsonl` rows on `status == "completed"`.**
 `status` is a claim about the RECORD, not about the evaluation:
@@ -219,22 +309,10 @@ Score from `details.reward` / `official_eval_status` (which are deliberately
 never demoted by a publication failure), and use `status` only to judge how
 complete the record is.
 
-A refused runtime attestation keeps its EVIDENCE: all three launchers catch
-`RuntimeAttestationRefused` and persist the record it carries (the exact typed
-reason plus `runtime_version`, `repo_head`, `repo_version`) under
-`extra.runtime_attestation`, rather than only the string
-`runtime_attestation_failed` — so a blocked row says WHICH runtime disagreed with
-WHICH commit.
-
-All three launchers ADMIT their run through the shared seams in
-`common/manifests.py`: `admit_benchmark_run()` builds the manifest from pure
-argument derivation, WRITES it, and only then does the provenance/clean-seed gate
-enforce, so a dirty or git-identity-less checkout stops the run BEFORE the
-preflight and the VM boot AND leaves a durable record of what was refused;
-`finalize_run_manifest()` records the terminal `outcome` plus the process's real
-`exit_code` on every exit path. Before admission the step loop claims the task
-directory exclusively. Retry with a new `--result_dir` to keep the previous
-manifest, trajectory and score together, including after a failed launch.
+The bridge preserves runtime attestation failures in `extra.runtime_attestation`.
+It uses shared admission and finalization in `common/manifests.py`. A dirty or
+unidentified source tree is refused before a VM boots and the refusal is
+recorded. The manifest names the real process exit code.
 The `--allow-dirty-seed` escape is recorded in the manifest
 (`extra.allow_dirty_seed` and the `seed_gate` block); a run that used it is not
 submittable.
@@ -246,17 +324,13 @@ wins** — never by picking the best score.
 
 ## 7. cu_bridge runner: protocol deltas and disclosures
 
-`run_cu_bridge_agent.py` is a SECOND runner with a different shape from the
-step-loop `run_step_agent.py`. It reuses the official environment but changes
-the control loop, so its numbers are NOT drop-in comparable to a step-loop or
-leaderboard run without the disclosures below.
+The bridge reuses the official 1.0 environment. Disclose the following
+differences from an external action loop when reporting a result.
 
 1. **Runner identity.** One persistent Ouroboros task per OSWorld task
    (`--memory-mode empty`, full within-task memory; notes saved on the server
    [reach later tasks](../README.md#memory-between-tasks)) drives the VM through the
-   bundled `unix_computer_use` skill's `osworld_http` backend — the
-   Terminal-Bench / Pointer shape. The step-loop runner instead has the host
-   call `env.step` with Ouroboros as a stateless per-step action selector.
+   bundled `unix_computer_use` skill's `osworld_http` backend.
 2. **Actions bypass `env.step` (same guest channel).** GUI actions are sent
    straight to the in-VM `/execute` pyautogui server — the SAME guest channel
    `env.step` uses — so guest mutation is identical, but the official
@@ -411,8 +485,8 @@ leaderboard run without the disclosures below.
    any property of an evaluator. **Numbers produced before and after this revision are
    from different scaffolds and MUST NOT be averaged, pooled, or presented as one series.**
 
-4b. **`final_answer` in cu_bridge outcomes was null and is now populated.** §4 promises the
-   terminal answer is captured so the audit trail never shows an empty answer for an agent
+4b. **`final_answer` in cu_bridge outcomes was null and is now populated.** The bridge records the
+   terminal answer so the audit trail never shows an empty answer for an agent
    that answered. On this runner it was never written: every v6.81.0 outcome carried
    `final_answer: null` while the text sat in the runtime result. Outcomes written before
    this fix under-report what the agent said; the reward figures are unaffected.
@@ -674,7 +748,7 @@ leaderboard run without the disclosures below.
      benefit claimed here is the RETRY: previously only `env.reset` was retried,
      so a single transient `DesktopEnv.__init__` failure (a lost port-allocation
      lock race, a slow image load) burned the whole task.
-     `run_step_agent.construct_desktop_env()` now retries the constructor within
+     `cu_bridge_env.construct_desktop_env()` now retries the constructor within
      the startup window. It also tears down every failed attempt (`env.close()` →
      `provider.stop_emulator()`) because a raise inside `__init__` discards the
      half-built object, leaving whatever `_start_emulator()` had already started
@@ -695,9 +769,9 @@ leaderboard run without the disclosures below.
      scores.
 10. **Dataset pin + self-reported vs verified.** The manifest records the
    checkout `variant` (V1-Verified: 369 tasks, 361 without the 8 Google-Drive
-   tasks; OSWorld-V2: 108 long-horizon tasks) and git commit under
+   tasks) and git commit under
    `osworld_checkout`. Locally produced numbers are self-reported by definition;
    the Verified leaderboard requires the maintainers to run the agent code (or a
    trusted institution to share trajectories + monitoring). The bridge does not
    emit official `traj.jsonl`, so a Verified submission needs the official
-   step-loop path or maintainer-side execution.
+   trajectory format or maintainer-side execution.

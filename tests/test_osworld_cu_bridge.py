@@ -19,6 +19,8 @@ from devtools.benchmarks.common.model_slots import pin_single_model
 from devtools.benchmarks.osworld import run_cu_bridge_agent as rcb
 from devtools.benchmarks.osworld import (
     cu_bridge_budget,
+    cu_bridge_claims,
+    cu_bridge_env,
     cu_bridge_gate,
     cu_bridge_runtime,
     cu_bridge_tool_policy,
@@ -94,7 +96,7 @@ def test_connection_switching_ext_tools_are_denied_vm_control_stays():
 
 
 def test_live_server_guard_predicate_and_live_data_dir(monkeypatch, tmp_path):
-    from devtools.benchmarks.osworld.run_step_agent import _is_default_desktop_server
+    from devtools.benchmarks.osworld.cu_bridge_env import _is_default_desktop_server
 
     assert _is_default_desktop_server("http://localhost:8765") is True
     assert _is_default_desktop_server("http://127.0.0.1:8780") is False
@@ -112,8 +114,45 @@ def test_live_server_guard_predicate_and_live_data_dir(monkeypatch, tmp_path):
 
 def test_dataset_name_variant_mapping():
     assert rcb._dataset_name("v1") == "OSWorld"
-    assert rcb._dataset_name("v2") == "OSWorld-V2"
     assert rcb._dataset_name("examples_only") == "OSWorld-examples_only"
+
+
+def test_osworld_checkout_info_variant_markers(tmp_path):
+    trees = {"v1": "test_all.json", "v2": "test_v2.json", "examples_only": ""}
+    for variant, marker in trees.items():
+        examples = tmp_path / variant / "evaluation_examples"
+        examples.mkdir(parents=True)
+        if marker:
+            (examples / marker).write_text("{}", encoding="utf-8")
+        info = cu_bridge_env.osworld_checkout_info(tmp_path / variant)
+        assert (info["variant"], info["has_desktop_env"], info["git_commit"]) == (variant, False, "")
+    assert cu_bridge_env.osworld_checkout_info(tmp_path / "missing")["variant"] == "unknown"
+
+
+def test_the_bridge_sends_a_version_2_checkout_to_its_own_runner(tmp_path, monkeypatch):
+    """One version, one path: the bridge has no version 2 user, judge, release check or step protocol."""
+    bridge, _env = _cu_bridge_stubs(monkeypatch, tmp_path)
+    argv, results = _cu_bridge_argv(tmp_path, tmp_path / "claims")
+    (tmp_path / "OSWorld/evaluation_examples/test_v2.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit, match="run_osworld_v2.py"):
+        bridge.main()
+    assert not list(results.rglob("result.txt")) and not (tmp_path / "claims").exists()
+
+
+def test_settings_template_names_one_model_and_ships_no_secret():
+    template = json.loads(Path(rcb.__file__).with_name("settings_base.json").read_text(encoding="utf-8"))
+    assert (template["OUROBOROS_MAX_WORKERS"], template["OUROBOROS_SAFETY_MODE"], template["OUROBOROS_RUNTIME_MODE"]) == (
+        4, "light", "pro")
+    assert not [key for key, value in template.items() if key.endswith(("_API_KEY", "_TOKEN")) and value]
+    model = template["OUROBOROS_MODEL"]
+    assert model == template["OUROBOROS_MODEL_LIGHT"] == template["OUROBOROS_MODEL_FALLBACKS"]
+    # One actor row plus the packet review seats of the pool, all on the solve model.
+    actors = json.loads(template["OUROBOROS_SUBAGENTS"])["items"]
+    assert {row["route"]["target_id"] for row in actors} == {model}
+    assert [row for row in actors if not row.get("review_eligible")] == actors[:1]
+    assert all(row["delivery"] == "packet" for row in actors[1:])
+    assert not {"OUROBOROS_REVIEWER_SLOTS", "OUROBOROS_MODEL_HEAVY"} & template.keys()
 
 
 def test_effective_max_rounds_sources(tmp_path, monkeypatch):
@@ -218,6 +257,14 @@ def test_settings_path_defaults_into_bench_data_dir():
     _ = argparse  # silence unused in some linters
 
 
+def test_core_tool_scan_removes_its_scratch_directory(tmp_path, monkeypatch):
+    import tempfile
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    assert "view_image" in rcb._core_tool_names()
+    assert not list(tmp_path.glob("cu_bridge_toolscan_*"))
+
+
 def test_denylist_is_allowlist_complement_blocks_all_host_surfaces():
     # Allowlist semantics: every core tool NOT in the allowlist is denied — so the
     # whole host mutation/exec/VCS/GitHub/service/self-mod/chat class is blocked by
@@ -284,7 +331,7 @@ def _reset_flaky(fail_times: int) -> None:
 def test_desktop_env_constructor_is_retried_and_every_failure_is_torn_down():
     import time as _time
 
-    from devtools.benchmarks.osworld.run_step_agent import construct_desktop_env
+    from devtools.benchmarks.osworld.cu_bridge_env import construct_desktop_env
 
     _reset_flaky(2)
     env = construct_desktop_env(
@@ -300,7 +347,7 @@ def test_desktop_env_constructor_is_retried_and_every_failure_is_torn_down():
 def test_desktop_env_construction_exhausts_attempts_and_leaks_nothing():
     import time as _time
 
-    from devtools.benchmarks.osworld.run_step_agent import construct_desktop_env
+    from devtools.benchmarks.osworld.cu_bridge_env import construct_desktop_env
 
     _reset_flaky(99)
     with pytest.raises(RuntimeError) as err:
@@ -314,7 +361,7 @@ def test_desktop_env_construction_exhausts_attempts_and_leaks_nothing():
 
 
 def test_desktop_env_construction_always_tries_once_even_past_deadline():
-    from devtools.benchmarks.osworld.run_step_agent import construct_desktop_env
+    from devtools.benchmarks.osworld.cu_bridge_env import construct_desktop_env
 
     _reset_flaky(0)
     env = construct_desktop_env(
@@ -325,7 +372,7 @@ def test_desktop_env_construction_always_tries_once_even_past_deadline():
 
 
 def test_task_claim_serializes_lanes_and_first_scored_attempt_wins(tmp_path):
-    from devtools.benchmarks.osworld.run_step_agent import (
+    from devtools.benchmarks.osworld.cu_bridge_claims import (
         acquire_task_claim,
         claim_stale_sec,
         release_task_claim,
@@ -362,14 +409,14 @@ def test_task_claim_serializes_lanes_and_first_scored_attempt_wins(tmp_path):
 
 
 def test_task_claim_key_is_filesystem_safe():
-    from devtools.benchmarks.osworld.run_step_agent import task_claim_key
+    from devtools.benchmarks.osworld.cu_bridge_claims import task_claim_key
 
     key = task_claim_key("multi/apps", "a b/c..json")
     assert "/" not in key and " " not in key and key.count("__") >= 1
 
 
 def test_amend_task_manifest_merges_without_mutating_the_base():
-    from devtools.benchmarks.osworld.run_step_agent import amend_task_manifest
+    from devtools.benchmarks.osworld.cu_bridge_runtime import amend_task_manifest
 
     base = {"schema": "x", "output_paths": {"a": "1"}, "extra": {"allow_dirty_seed": False}}
     merged = amend_task_manifest(base, output_paths={"b": "2"}, extra={"reward": 1.0})
@@ -456,100 +503,13 @@ def test_cu_bridge_refuses_before_the_claim_when_attestation_fails(tmp_path, mon
     assert not claims.exists() or not any(claims.iterdir())
 
 
-def test_step_agent_seed_gate_refusal_is_typed_records_not_a_traceback(tmp_path, monkeypatch, capsys):
-    """Owner Q19 fails the seed gate CLOSED. Nothing is spent at that point, so the launcher
-    must report its own `blocked/seed_gate_failed` records (ledger row included) instead of a
-    bare traceback. `repo_dir` here is a non-git directory, so the verdict does not depend on
-    the ambient checkout being clean or dirty."""
-    import sys as _sys
-
-    from devtools.benchmarks.osworld import run_step_agent
-
-    repo_dir = tmp_path / "repo"
-    repo_dir.mkdir()
-    (repo_dir / "VERSION").write_text("6.76.0\n", encoding="utf-8")
-    task = tmp_path / "OSWorld" / "evaluation_examples" / "examples" / "chrome" / "abc.json"
-    task.parent.mkdir(parents=True)
-    task.write_text(json.dumps({"id": "abc", "instruction": "no-op"}), encoding="utf-8")
-    results = tmp_path / "results"
-    monkeypatch.setattr(_sys, "argv", [
-        "run_step_agent.py",
-        "--osworld-root", str(tmp_path / "OSWorld"),
-        "--task", str(task),
-        "--result_dir", str(results),
-        "--repo-dir", str(repo_dir),
-        "--data-dir", str(tmp_path / "data"),
-        "--settings-path", str(tmp_path / "settings.json"),
-        "--ouroboros-url", "http://127.0.0.1:9",
-        "--provider_name", "docker",
-    ])
-
-    assert run_step_agent.main() == 2
-    outcome = json.loads(capsys.readouterr().out)
-    assert outcome["status"] == "blocked" and outcome["reason_code"] == "seed_gate_failed"
-    assert "seed_identity_unavailable" in outcome["error"]
-    rows = [json.loads(line) for line
-            in (results / "result_index.jsonl").read_text(encoding="utf-8").splitlines()]
-    assert rows[-1]["reason_code"] == "seed_gate_failed"
-
-
-def test_osworld_skeleton_seed_gate_refusal_short_circuits_the_preflight(tmp_path, monkeypatch, capsys):
-    """Same gate, non-spending entry point: fold the refusal into the existing typed refusal
-    (return 2 with a `seed_gate_error`) and still report the other preflight failures, so the
-    gate cannot MASK an isolation refusal the operator also needs to see."""
-    import sys as _sys
-
-    from devtools.benchmarks.osworld import osworld_adapter_skeleton as skeleton
-
-    repo_root = tmp_path / "repo"  # deliberately NOT a git checkout: verdict is ambient-free
-    osworld = tmp_path / "OSWorld"
-    payload = tmp_path / "unix_computer_use"
-    output_root = tmp_path / "runs" / "osworld"
-    for path in (repo_root, osworld, payload):
-        path.mkdir(parents=True)
-    (osworld / "evaluation_examples").mkdir()
-    monkeypatch.setattr(skeleton, "DEFAULT_REPO_ROOT", repo_root)
-    monkeypatch.setattr(skeleton, "DEFAULT_DATA_ROOT", tmp_path / "live-data")
-    monkeypatch.setattr(_sys, "argv", [
-        "osworld_adapter_skeleton.py",
-        "--osworld-root", str(osworld),
-        "--ouroboros-url", "http://127.0.0.1:9",
-        "--osworld-server-url", "http://127.0.0.1:9",
-        "--unix-computer-use-payload", str(payload),
-        "--output-root", str(output_root),
-    ])
-
-    assert skeleton.main() == 2
-    result = json.loads(capsys.readouterr().out)
-    assert result["ok"] is False
-    assert "seed_identity_unavailable" in result["details"]["seed_gate_error"]
-    assert any("seed gate refused" in failure for failure in result["failures"])
-    # SHORT-CIRCUIT (v6.76.0): the preflight does NOT run after a refused admission. It probes
-    # the filesystem and reaches two servers over the network, and the documented contract says
-    # an unidentifiable seed stops the run BEFORE the preflight — so no other finding is
-    # reported here, deliberately, and none is spent on.
-    assert result["details"]["skipped"] == "preflight not run: admission refused"
-    assert not any("not reachable" in failure for failure in result["failures"])
-    # v6.76.0: a refused seed now leaves a DURABLE record of what was refused. Writing
-    # nothing (the previous behaviour) meant the one path where provenance was refused was
-    # also the one path that left no evidence of the refusal. It still leaves no LEDGER row:
-    # the run never started, so it owns no denominator entry.
-    manifest = json.loads(
-        (output_root / "osworld_preflight.run_manifest.json").read_text(encoding="utf-8"))
-    assert manifest["extra"]["outcome"] == "refused"
-    assert manifest["extra"]["exit_code"] == 2                    # == the process status
-    assert manifest["extra"]["refusal"]["stage"] == "seed_gate"
-    assert manifest["seed_gate"]["ok"] is False
-    assert not (output_root / "osworld_preflight.ledger.jsonl").exists()
-
-
 def test_scored_claim_is_fail_closed_and_is_never_released_without_a_durable_marker(
         tmp_path, monkeypatch):
     """The `.scored` marker is the AUTHORITY behind "first scored attempt wins", not an
     optimisation. It used to be written inside a bare `except: pass` and the lock released
     anyway, so one disk error handed an already-scored task back to the next lane."""
     import ouroboros.utils as ouroboros_utils
-    from devtools.benchmarks.osworld.run_step_agent import (
+    from devtools.benchmarks.osworld.cu_bridge_claims import (
         ClaimMarkerNotDurable,
         acquire_task_claim,
         release_task_claim,
@@ -591,7 +551,7 @@ def test_a_lane_that_dies_between_scoring_and_its_finally_keeps_the_task_scored(
     """Crash boundary. The marker used to be written in `finally`, AFTER `env.evaluate()` and
     the result projection, so a process death in between left no marker at all and another
     lane reran a task that already had an official score."""
-    from devtools.benchmarks.osworld.run_step_agent import (
+    from devtools.benchmarks.osworld.cu_bridge_claims import (
         acquire_task_claim,
         mark_task_scored,
         task_claim_key,
@@ -619,7 +579,7 @@ def test_a_scored_but_unmarked_task_stays_refused_after_its_lock_goes_stale(tmp_
     the bound elapsed, another attempt claimed a task that already had an official score. The
     durable `.scored_unconfirmed` marker refuses it regardless of staleness."""
     import ouroboros.utils as ouroboros_utils
-    from devtools.benchmarks.osworld.run_step_agent import (
+    from devtools.benchmarks.osworld.cu_bridge_claims import (
         ClaimMarkerNotDurable,
         acquire_task_claim,
         claim_stale_sec,
@@ -674,7 +634,7 @@ def test_a_scored_but_unmarked_task_stays_refused_after_its_lock_goes_stale(tmp_
 def test_the_unconfirmed_marker_does_not_disturb_the_healthy_scored_path(tmp_path):
     """The new state must refuse ONLY when it exists: a clean claim dir stays claimable even
     with a stale lock, and a properly marked task still reports `already_scored`."""
-    from devtools.benchmarks.osworld.run_step_agent import (
+    from devtools.benchmarks.osworld.cu_bridge_claims import (
         acquire_task_claim,
         mark_task_scored,
         release_task_claim,
@@ -763,8 +723,7 @@ def test_an_interrupt_between_the_score_and_its_marker_does_not_release_the_clai
     `acquire_task_claim` reclaims it and reruns a task whose official score was already durably
     recorded — a genuine double count. So the refusal is asserted with the lock AGED AWAY, which
     is the only way to tell a durable protection from a countdown."""
-    from devtools.benchmarks.osworld import run_step_agent
-    from devtools.benchmarks.osworld.run_step_agent import (
+    from devtools.benchmarks.osworld.cu_bridge_claims import (
         acquire_task_claim,
         scored_claim_state,
         task_claim_key,
@@ -779,13 +738,13 @@ def test_an_interrupt_between_the_score_and_its_marker_does_not_release_the_clai
     def _interrupt(*_a, **_k):
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(run_step_agent, "mark_task_scored", _interrupt)
+    monkeypatch.setattr(cu_bridge_claims, "mark_task_scored", _interrupt)
 
     # The retained lock is deleted below, and the lane that took it is a process on its way out
     # — the OS closes its descriptors. Recording the descriptor lets the test close it and model
     # that; on Windows it is mandatory, since a file with an open handle cannot be deleted.
     lane_fds: list[int] = []
-    real_acquire = run_step_agent.acquire_task_claim
+    real_acquire = cu_bridge_claims.acquire_task_claim
 
     def _recording_acquire(*a, **k):
         fd, reason = real_acquire(*a, **k)
@@ -793,7 +752,7 @@ def test_an_interrupt_between_the_score_and_its_marker_does_not_release_the_clai
             lane_fds.append(fd)
         return fd, reason
 
-    monkeypatch.setattr(run_step_agent, "acquire_task_claim", _recording_acquire)
+    monkeypatch.setattr(cu_bridge_claims, "acquire_task_claim", _recording_acquire)
 
     # The operator's interrupt still stops the run...
     with pytest.raises(KeyboardInterrupt):
@@ -827,7 +786,7 @@ def test_claim_dir_is_confined_to_outside_repo_and_live_data(tmp_path, monkeypat
     """The claim dir is operator-supplied and the helpers CREATE it and write `.lock`,
     `.scored` and `.scored_unconfirmed` into it, so a mistaken path mutates the repository or
     the owner's live runtime data. Same boundary every other benchmark output root uses."""
-    from devtools.benchmarks.osworld.run_step_agent import (
+    from devtools.benchmarks.osworld.cu_bridge_claims import (
         ClaimDirNotConfined,
         acquire_task_claim,
         confined_claims_dir,
@@ -874,7 +833,7 @@ def test_claim_dir_is_confined_against_the_execution_checkout_not_only_the_launc
     The clone here is a SECOND checkout under tmp_path, never the ambient one, so the verdict
     is a property of the argument rather than of where the test happens to run.
     """
-    from devtools.benchmarks.osworld.run_step_agent import (
+    from devtools.benchmarks.osworld.cu_bridge_claims import (
         ClaimDirNotConfined,
         acquire_task_claim,
         confined_claims_dir,
@@ -962,7 +921,6 @@ def _cu_bridge_stubs(monkeypatch, tmp_path, *, reward=1.0, served=None):
     import types
 
     from devtools.benchmarks.osworld import run_cu_bridge_agent as rcb
-    from devtools.benchmarks.osworld import run_step_agent
 
     class _FakeEnv:
         vm_ip = "10.0.0.2"
@@ -993,7 +951,7 @@ def _cu_bridge_stubs(monkeypatch, tmp_path, *, reward=1.0, served=None):
     monkeypatch.setitem(sys.modules, "desktop_env.desktop_env", desktop_env_mod)
 
     env = _FakeEnv()
-    monkeypatch.setattr(run_step_agent, "construct_desktop_env", lambda *a, **k: env)
+    monkeypatch.setattr(cu_bridge_env, "construct_desktop_env", lambda *a, **k: env)
     monkeypatch.setattr(rcb, "runtime_attestation", lambda url, repo: {"ok": True})
     monkeypatch.setattr(rcb, "_enable_skill", lambda repo, data: {"skill": "seeded"})
     monkeypatch.setattr(rcb, "_publish_target", lambda data, target: tmp_path / "state_target.txt")
@@ -1052,7 +1010,6 @@ def _attempt_manifests(run_dir):
 
 def test_target_actor_is_durable_before_claim_and_survives_claim_crash(
         tmp_path, monkeypatch):
-    from devtools.benchmarks.osworld import run_step_agent
 
     claims = tmp_path / "claims"
     rcb, _env = _cu_bridge_stubs(monkeypatch, tmp_path)
@@ -1071,7 +1028,7 @@ def test_target_actor_is_durable_before_claim_and_survives_claim_crash(
         observed["claim"] = True
         raise RuntimeError("synthetic claim-boundary crash")
 
-    monkeypatch.setattr(run_step_agent, "acquire_task_claim", crash_at_first_external_boundary)
+    monkeypatch.setattr(cu_bridge_claims, "acquire_task_claim", crash_at_first_external_boundary)
     assert rcb.main() == 1
 
     assert observed["claim"] is True
@@ -1119,7 +1076,7 @@ def test_two_overlapping_attempts_never_share_one_canonical_record(tmp_path, mon
     append-only evidence contract. Each attempt now records into `attempts/<id>/`, and only the
     claim holder writes the canonical artefacts.
     """
-    from devtools.benchmarks.osworld.run_step_agent import (
+    from devtools.benchmarks.osworld.cu_bridge_claims import (
         acquire_task_claim,
         release_task_claim,
         task_claim_key,
@@ -1181,7 +1138,7 @@ def test_cu_bridge_retains_the_lock_when_the_scored_marker_will_not_persist(tmp_
     """
     import ouroboros.utils as ouroboros_utils
 
-    from devtools.benchmarks.osworld.run_step_agent import acquire_task_claim, task_claim_key
+    from devtools.benchmarks.osworld.cu_bridge_claims import acquire_task_claim, task_claim_key
 
     claims = tmp_path / "claims"
     rcb, env = _cu_bridge_stubs(monkeypatch, tmp_path, reward=1.0)
@@ -1224,7 +1181,7 @@ def test_cu_bridge_retains_the_lock_when_the_scored_marker_will_not_persist(tmp_
 def test_cu_bridge_releases_the_lock_and_keeps_the_marker_on_a_healthy_scored_run(
         tmp_path, monkeypatch):
     """The same integrated path when the marker DOES persist: marker kept, lock released."""
-    from devtools.benchmarks.osworld.run_step_agent import acquire_task_claim, task_claim_key
+    from devtools.benchmarks.osworld.cu_bridge_claims import acquire_task_claim, task_claim_key
 
     claims = tmp_path / "claims"
     rcb, _env = _cu_bridge_stubs(monkeypatch, tmp_path, reward=0.0)
@@ -1250,7 +1207,7 @@ def test_claim_rechecks_the_marker_after_winning_the_lock(tmp_path, monkeypatch)
     """
     import ouroboros.platform_layer as platform_layer
 
-    from devtools.benchmarks.osworld.run_step_agent import (
+    from devtools.benchmarks.osworld.cu_bridge_claims import (
         acquire_task_claim,
         mark_task_scored,
         task_claim_key,
@@ -1332,93 +1289,6 @@ def test_cu_bridge_persists_the_attestation_record_it_was_handed(tmp_path, monke
     assert len(attempts) == 2
     assert attempts[0]["extra"]["refusal"]["reason"] == "runtime_skew"
     assert attempts[-1]["extra"]["refusal"]["reason"] == "runtime_attestation_failed"
-
-
-def test_step_agent_preflight_persists_the_attestation_record_it_was_handed(
-        tmp_path, monkeypatch, capsys):
-    """Same defect on the step loop: the preflight kept only the message, and the manifest is
-    amended FROM the preflight details, so the loss propagated into the run's own record."""
-    from devtools.benchmarks.common.manifests import RuntimeAttestationRefused
-    from devtools.benchmarks.osworld import run_step_agent
-
-    repo_dir = tmp_path / "repo"
-    repo_dir.mkdir()
-    (repo_dir / "VERSION").write_text("6.76.0\n", encoding="utf-8")
-    task = tmp_path / "OSWorld" / "evaluation_examples" / "examples" / "chrome" / "abc.json"
-    task.parent.mkdir(parents=True)
-    task.write_text(json.dumps({"id": "abc", "instruction": "no-op"}), encoding="utf-8")
-    results = tmp_path / "results"
-    record = _refused_attestation_record()
-
-    def _refuse(url, repo):
-        raise RuntimeAttestationRefused("runtime attestation failed reason=runtime_skew", record)
-
-    monkeypatch.setattr(run_step_agent, "runtime_attestation", _refuse)
-    monkeypatch.setattr(sys, "argv", [
-        "run_step_agent.py", "--osworld-root", str(tmp_path / "OSWorld"), "--task", str(task),
-        "--result_dir", str(results), "--repo-dir", str(repo_dir),
-        "--data-dir", str(tmp_path / "data"), "--settings-path", str(tmp_path / "settings.json"),
-        "--ouroboros-url", "http://127.0.0.1:9", "--provider_name", "docker", "--model", "m",
-        "--allow-dirty-seed",            # provenance is not what this test pins
-    ])
-
-    assert run_step_agent.main() == 2
-    outcome = json.loads(capsys.readouterr().out)
-    assert outcome["reason_code"] == "preflight_failed"
-    assert any("reason=runtime_skew" in failure
-               for failure in outcome["preflight"]["failures"])
-    assert outcome["preflight"]["details"]["runtime_attestation"] == record
-    run_dir = results / "pyautogui" / "screenshot_a11y_tree" / "m" / "chrome" / "abc"
-    manifest = json.loads((run_dir / "task_run_manifest.json").read_text(encoding="utf-8"))
-    assert manifest["extra"]["runtime_attestation"] == record
-    assert manifest["extra"]["exit_code"] == 2
-    # ...and the typed refusal NAMES the attestation reason. `preflight_failed` alone conflates
-    # "the runtime disagrees with its checkout" with "the task JSON is missing" — different
-    # operator actions — and the documented contract is the specific one.
-    assert manifest["extra"]["refusal"] == {"stage": "runtime_attestation",
-                                            "reason": "runtime_skew", "exit_code": 2}
-
-
-def test_osworld_skeleton_persists_the_attestation_record_it_was_handed(
-        tmp_path, monkeypatch, capsys):
-    """Same defect on the non-spending entry point, whose whole job is to REPORT evidence."""
-    from devtools.benchmarks.common.manifests import RuntimeAttestationRefused
-    from devtools.benchmarks.osworld import osworld_adapter_skeleton as skeleton
-
-    repo_root = tmp_path / "repo"
-    osworld = tmp_path / "OSWorld"
-    payload = tmp_path / "unix_computer_use"
-    output_root = tmp_path / "runs" / "osworld"
-    for path in (repo_root, osworld, payload):
-        path.mkdir(parents=True)
-    (osworld / "evaluation_examples").mkdir()
-    record = _refused_attestation_record()
-
-    def _refuse(url, repo):
-        raise RuntimeAttestationRefused("runtime attestation failed reason=runtime_skew", record)
-
-    monkeypatch.setattr(skeleton, "runtime_attestation", _refuse)
-    monkeypatch.setattr(skeleton, "DEFAULT_REPO_ROOT", repo_root)
-    monkeypatch.setattr(skeleton, "DEFAULT_DATA_ROOT", tmp_path / "live-data")
-    monkeypatch.setattr(sys, "argv", [
-        "osworld_adapter_skeleton.py", "--osworld-root", str(osworld),
-        "--ouroboros-url", "http://127.0.0.1:9", "--osworld-server-url", "http://127.0.0.1:9",
-        "--unix-computer-use-payload", str(payload), "--output-root", str(output_root),
-        "--allow-dirty-seed",            # output isolation/attestation is what this pins
-    ])
-
-    assert skeleton.main() == 2
-    result = json.loads(capsys.readouterr().out)
-    assert result["details"]["runtime_attestation"] == record
-    assert any("reason=runtime_skew" in failure for failure in result["failures"])
-    manifest = json.loads((output_root / "osworld_preflight.run_manifest.json")
-                          .read_text(encoding="utf-8"))
-    assert manifest["extra"]["preflight"]["details"]["runtime_attestation"] == record
-    # The contract is ONE place to read the carried record from, across all three launchers —
-    # burying it under `extra.preflight.details` made this the site that did not honour it.
-    assert manifest["extra"]["runtime_attestation"] == record
-    assert manifest["extra"]["refusal"] == {"stage": "runtime_attestation",
-                                            "reason": "runtime_skew", "exit_code": 2}
 
 
 def test_osworld_operator_patch_raises_provider_lock_timeout_and_is_documented():
@@ -1645,7 +1515,7 @@ def test_gate_claim_window_tracks_the_single_premise_round():
     confirming challenger was removed: 20 invocations, 0 saves, 1 loss, and it confirmed
     every false kill — correlated errors, not an independent check), so the claim window
     must equal one gate window, not two."""
-    from devtools.benchmarks.osworld.run_step_agent import claim_stale_sec
+    from devtools.benchmarks.osworld.cu_bridge_claims import claim_stale_sec
 
     args = _GateArgs(feasibility_gate=True, task_timeout_sec=3600)
     assert rcb._gate_claim_window_sec(args) == rcb._gate_window_sec(args) == 900.0

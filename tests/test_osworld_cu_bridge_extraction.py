@@ -16,19 +16,21 @@ import pytest
 
 from devtools.benchmarks.osworld import (
     cu_bridge_budget,
+    cu_bridge_claims,
+    cu_bridge_env,
     cu_bridge_gate,
     cu_bridge_prompts,
     cu_bridge_runtime,
     cu_bridge_tool_policy,
     run_cu_bridge_agent as rcb,
-    step_agent_claims,
-    step_agent_env,
 )
 
 
 REPO = pathlib.Path(__file__).parents[1]
 OSWORLD = REPO / "devtools" / "benchmarks" / "osworld"
 _LEAVES = (
+    cu_bridge_env,
+    cu_bridge_claims,
     cu_bridge_runtime,
     cu_bridge_prompts,
     cu_bridge_tool_policy,
@@ -125,11 +127,11 @@ def test_cu_bridge_launcher_reexports_every_moved_identity():
 
 
 @pytest.mark.parametrize("helper,owner", [
-    ("_is_default_desktop_server", step_agent_env),
-    ("confined_claims_dir", step_agent_claims),
-    ("scored_claim_state", step_agent_claims),
+    ("_is_default_desktop_server", cu_bridge_env),
+    ("confined_claims_dir", cu_bridge_claims),
+    ("scored_claim_state", cu_bridge_claims),
 ])
-def test_pre_admission_audit_reaches_step_helpers(helper, owner, monkeypatch):
+def test_pre_admission_audit_reaches_the_guard_and_claim_helpers(helper, owner, monkeypatch):
     from devtools.benchmarks.common import launcher_audit as audit
 
     source = (OSWORLD / "run_cu_bridge_agent.py").read_text(encoding="utf-8")

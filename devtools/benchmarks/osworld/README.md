@@ -1,31 +1,211 @@
-# OSWorld Devtools
+# OSWorld
 
-This directory contains OSWorld utilities for both logs-only audits and a
-submission-shaped external step-loop runner. Official OSWorld reproducibility
-still requires a runnable OSWorld checkout plus VM/desktop control
-infrastructure; public verified leaderboard claims require the official
-verification path (the OSWorld 2.0 maintainers run agent code on their side).
+| Benchmark | Launcher | Where the agent runs |
+| --- | --- | --- |
+| [OSWorld 2.1](https://github.com/xlang-ai/OSWorld-V2/tree/osworld-v2.1) | `run_osworld_v2.py` | Inside each AWS VM, through the official hybrid runner |
+| [OSWorld-Verified 1.0](https://github.com/xlang-ai/OSWorld) | [`run_cu_bridge_agent.py`](#osworld-verified-10) | On an isolated host server, through the computer-use skill |
 
-Result review uses Required in the template. Both launchers check the executing
-server through `/api/settings`; a local setting cannot configure a remote server.
-The whole-task computer-use bridge produces GUI-input receipts during the task;
-those can qualify review without certifying goal success. `finish_task` stays
-available to select a result after feedback. The step agent predicts an action
-before the external runner executes it: its inner result review cannot judge
-that future GUI effect. Synthetic adapter tests do not establish live deployment
-or historical score parity.
+**Each launch method starts a separate result series.** Read [METHODOLOGY.md](METHODOLOGY.md)
+before comparing harnesses or reporting results. A local score is self-reported.
 
-Aligned upstream (pinned; see `ALIGNED_UPSTREAM` in `run_step_agent.py` and
-`METHODOLOGY.md` §0): OSWorld 2.0,
-<https://github.com/xlang-ai/OSWorld-V2> @
-`c261cb57a699bd18db128787ca4e71b749141762` (2026-06-30), paper
-arXiv:2606.29537. Protocol highlights verified from that commit: 500-step
-budget (`scripts/bash/run_multienv_claude.sh`; the bare `run.py` default of 15
-is legacy), `pyautogui` action strings with `WAIT`/`DONE`/`FAIL` specials,
-VM-state-only evaluators, and the `show_result.py` result layout
-`<result_dir>/<action_space>/<observation_type>/<model>/<domain>/<example_id>/result.txt`.
+## OSWorld 2.1
 
-Files:
+Start from a clean Ouroboros commit on a Linux host. Run the launcher from
+that checkout with its Python dependencies installed. OSWorld runs in a
+separate environment. Use a private output directory outside both checkouts
+and outside any live Ouroboros data directory.
+
+### Preview without credentials
+
+Only the shallow checkout is needed for this preview. It checks the files
+that are present, lists the missing requirements and prints the official
+command. It spends nothing, starts no VM and writes a launch manifest.
+
+```bash
+export OSW="$HOME/OSWorld-V2"
+export RUNS="$HOME/bench_runs/osworld21"
+git clone --depth 1 --branch osworld-v2.1 https://github.com/xlang-ai/OSWorld-V2 "$OSW"
+python -m devtools.benchmarks.osworld.run_osworld_v2 \
+  --osworld-root "$OSW" --run-root "$RUNS/preview" \
+  --model openai/gpt-6-luna --effort low --checkpoint-steps 150,300 --dry-run
+```
+
+### Prepare the release
+
+1. Request Hugging Face access to both gated datasets
+   [tasks](https://huggingface.co/datasets/xlangai/osworld_v2_tasks) and
+   [assets](https://huggingface.co/datasets/xlangai/osworld_v2_assets_gated).
+   Authenticate on the host. Use Python 3.12+, uv and a fresh mirror directory.
+   Leave the Hugging Face metadata in place for offline verification.
+
+   ```bash
+   export OSWORLD_FILE_BASE_URL="$HOME/osworld-assets-2.1"
+   (
+     cd "$OSW" &&
+     uv sync --frozen &&
+     uv run --frozen scripts/tools/download_osworld_v2_tasks.py --benchmark-release osworld-v2.1 &&
+     uv run --frozen scripts/tools/download_osworld_v2_assets.py --benchmark-release osworld-v2.1 \
+       --target-dir "$OSWORLD_FILE_BASE_URL"
+   )
+   ```
+
+2. Clone and deploy [OSWorld-web at osworld-v2.1](https://github.com/Task-Web/OSWorld-web/tree/osworld-v2.1)
+   with all its pinned submodules. Keep a clean copy of that source at
+   `$WEB` and export `WEBSITE_HOST_SUFFIX` for the deployment. The hosted
+   `site.hku.icu` belongs to an older release. Configure `GITLAB_URL` and
+   `GITLAB_PRIVATE_TOKEN` for the full suite and any GitLab subset. Use a
+   GitLab server that you trust with its redirects too: official code follows
+   them with the token.
+3. Use the [AWS setup guide](https://github.com/xlang-ai/OSWorld-V2/blob/osworld-v2.1/docs/PUBLIC_EVALUATION_GUIDELINE_v2.1.md).
+   Configure AWS credentials or an instance role, `AWS_SUBNET_ID`,
+   `AWS_SECURITY_GROUP_ID`, `AWS_KEY_NAME` and `OSWORLD_AWS_SSH_PRIVATE_KEY`
+   (path to the matching private key). Allow SSH and OSWorld control and task
+   ports including 3000 and 8000 from the runner. Keep the agent services
+   on loopback. Create a role that lets EventBridge Scheduler terminate your
+   VMs and set `AWS_SCHEDULER_ROLE_ARN`, so that a VM ends even if its launcher
+   dies. Without that role the adapter defaults to `ENABLE_TTL=false` and
+   refuses an explicit `true`. Otherwise the official scheduler can change
+   IAM policies in your account. Keep `ENABLE_TTL` and `DEFAULT_TTL_MINUTES`
+   fixed across launches of one run.
+   Check the remaining instances after an interruption. This adapter
+   needs SSH to the desktop. The release's local Docker provider requires
+   KVM and does not expose guest SSH, so use AWS in `us-east-1` here.
+4. Build **one** child AMI for both harnesses. Boot the 1920×1080 Ubuntu
+   base `ami-01017272139e01feb` from the
+   [release manifest](https://github.com/xlang-ai/OSWorld-V2/blob/osworld-v2.1/benchmark_releases/osworld-v2.1.json).
+   In that VM use a clean, public-only clone of OSWorld-V2 at the same tag
+   and a clean clone of the exact Ouroboros commit being measured. From
+   the OSWorld-V2 directory run the following in order.
+
+   ```bash
+   sudo bash scripts/tools/provision_claude_code_vm.sh
+   sudo bash scripts/tools/provision_codex_vm.sh
+   sudo bash "$OURO/devtools/benchmarks/osworld/provision_v2_vm.sh" "$OURO"
+   ```
+
+   Here `$OURO` is the absolute guest path to the Ouroboros clone. Remove
+   staging clones before imaging. Keep task classes, reference assets,
+   evaluation code, keys, cloud profiles and host data off the image. Stop
+   the instance, create the AMI and set `AMI` on the host to its ID.
+5. Export `PROXY_CONFIG_FILE` pointing to an external private copy of the
+   official proxy JSON. Every proxy in it must answer before the first VM
+   starts. The official setup
+   writes proxy credentials in the guest. Use dedicated credentials. To run
+   without proxies, explicitly pass `--no-proxy` to both harnesses and
+   disclose it. Some tasks may be blocked.
+
+### Configure models on the host
+
+Export credentials through your secret manager. The launcher ignores
+checkout `.env` files. Use separate limited keys. The agent's shell in the
+disposable VM inherits its model key. Never reuse a cloud or judge credential
+as that key. Use HTTP(S) endpoints without embedded credentials, query
+strings or fragments. The addresses are public parts of the run record.
+
+- The example pair uses OpenRouter. It serves one model ID to Ouroboros
+  (Chat Completions, [with the cost of every reply](https://openrouter.ai/docs/cookbook/administration/usage-accounting))
+  and to Codex ([Responses](https://openrouter.ai/blog/tutorials/codex-cli-openrouter/)).
+  Set `OPENROUTER_API_KEY` for Ouroboros and `CODEX_API_KEY` for Codex to
+  two separate keys.
+- Another gateway works if the VM can reach it and it serves the same model
+  through both APIs. Use `--model openai-compatible::<id>` with
+  `OPENAI_COMPATIBLE_BASE_URL` and `OPENAI_COMPATIBLE_API_KEY`, and the same
+  address as `--base-url` for Codex. Its default is `CODEX_BASE_URL`, as in the
+  official runner. The gateway must report the USD cost of **every**
+  Chat Completions request, including images and streams, in `usage.cost`.
+  Check this before provisioning AWS.
+- A direct OpenAI key fits Codex alone. Ouroboros has no price for
+  screenshots on that route and could not hold its budget, so the launcher
+  refuses it.
+- Ouroboros sends the key of a direct route to the provider itself. So the
+  launcher refuses `X_API_KEY` for it while an `X_..._BASE_URL` is set.
+- Set `OSWORLD_EVAL_MODEL_PROVIDER`, `OSWORLD_EVAL_MODEL_NAME` and
+  `OSWORLD_EVAL_MODEL_API_KEY` for the judge. Set
+  `OSWORLD_USER_SIM_PROVIDER`, `OSWORLD_USER_SIM_MODEL` and
+  `OSWORLD_USER_SIM_API_KEY` for the simulated user. Each service accepts
+  a custom `_BASE_URL`. Its `_API_KEY_ENV` can name a different variable
+  (in capital letters) holding the key. The simulator takes its provider, key
+  and address from the judge if you set none, whatever a task names. Its other
+  unset options can inherit task or judge settings.
+  Official code looks for a missing provider, key and address one by one, in
+  the judge's settings and then in `OPENAI_*`. The launcher refuses a mixture
+  that would send a key to an address or a provider it was not given for, and
+  says what to set. It also asks for an explicit `_BASE_URL` while another
+  variable holds an address under the name of the provider or of the key's own
+  variable, such as `ANTHROPIC_BASE_URL` for an Anthropic judge or `X_BASE_URL`
+  for a key in `X_API_KEY` or `X_TOKEN`. A key in `CODEX_API_KEY` belongs to
+  Codex's address (`--base-url`, `CODEX_BASE_URL` or, in a Codex run, the
+  default). Official code gets a key that you name under a name of the
+  launcher's own, because provider clients pick up some variables by themselves.
+  So an Anthropic gateway gets it as `x-api-key`, also from
+  `ANTHROPIC_AUTH_TOKEN`. If yours wants a Bearer token, use its
+  OpenAI-compatible address. `MINIMAX_*` variables are not passed on.
+  Set up a MiniMax model like any other one. One official video check
+  (`check_watermark_correct`) ignores the judge settings, reads
+  `OPENAI_API_KEY` and answers "no" without it. Export that key too, because
+  the gated tasks may use the check.
+  Give the final address of each service. The clients of the judge and the
+  simulated user follow no redirect, because some would carry the key along to
+  another host. The runner asks each service one short question before booting a
+  VM, so a redirect stops the launch there. If a service starts to redirect
+  during a run, official evaluation can count the checks that need it as 0.
+- Ouroboros enforces a runtime budget on known spend. An answer without a
+  price is recorded and not counted. Three in a row end the attempt as
+  `unpriced`, because no budget can hold on such a route. Set hard spending
+  limits at the providers as well. Unbilled calls, in-flight requests,
+  retries, Codex, the judge, simulator and AWS can cost extra.
+
+### Run and compare
+
+Use these commands from the Ouroboros checkout. The default task set is
+001–108. Add `--tasks 001,007` for a subset in **new** roots or `--dry-run`
+to check configuration first. Then run one task before the suite: nothing asks
+the measured model before the first VM, and a wrong key would cost every task
+its full time limit. Set `--num-envs` to the number of simultaneous
+VMs you can support. Budget up to two hours per agent session by default.
+
+```bash
+run_osworld() {
+  python -m devtools.benchmarks.osworld.run_osworld_v2 \
+    --osworld-root "$OSW" --website-checkout "$WEB" --ami "$AMI" \
+    --effort low --timeout-sec 7200 --num-envs 1 "$@"
+}
+
+# Intermediate evaluations at the first safe pause after each threshold.
+run_osworld --model openai/gpt-6-luna --per-task-cost-usd 50 \
+  --checkpoint-steps 150,300 --run-root "$RUNS/checkpoints"
+
+# Matched final-state pair. Official Codex has no checkpoint pause.
+run_osworld --model openai/gpt-6-luna --per-task-cost-usd 50 --run-root "$RUNS/ouroboros"
+run_osworld --harness codex --model openai/gpt-6-luna --base-url https://openrouter.ai/api/v1 --run-root "$RUNS/codex"
+```
+
+Read `launches/<launch>/run_manifest.json` and `result_index.jsonl` in the
+same folder. Check `extra.summary` even after exit 0. Official workers record
+individual failures as files. The headline mean keeps every requested task.
+The official result tree is under `official/`. Keep logs, traces, raw judge
+inputs and `launches/<launch>/cache` private. The cache holds files of the VM
+as they were.
+
+Stop a launch with one Ctrl+C or SIGTERM and let it end by itself: it closes
+its VMs first. Killing the launcher leaves them running.
+
+Look in EC2 yourself for instances named `osworld21-<harness>-<run root name>`
+when `official.log` says that AWS did not agree to end a VM, after a launcher or
+a worker was killed, and after the connection to AWS broke while a VM started.
+In the first case the worker starts no other VM and the launch exits with an
+error. In the other two nothing here can end the instance. With
+`AWS_SCHEDULER_ROLE_ARN` AWS still does, if official code had already created
+the schedule for it.
+
+Repeat a command with the same root to resume an interrupted launch. A scored
+task stays scored. Use e.g. `--retry-errors ssh,provider_outage` to archive
+specific failed attempts and run only those errors and unfinished tasks.
+`--help` lists the failures that can be named. The agent's own results,
+time and cost stops among them, cannot be retried. Changing release, task list,
+model, budget, image, judge or harness requires a new root.
+
+## OSWorld-Verified 1.0
 
 - `normalize_logs.py` indexes logs-only bundles for analysis.
 - `schemas.py` validates the known logs-only JSON layout.
@@ -38,21 +218,11 @@ Files:
   root before starting that server, then add the provider key to the rendered
   file:
   `python -m devtools.benchmarks.common.run_profile render devtools/benchmarks/osworld/settings_base.json --output <bench_data>/settings.json`.
-  For a new **step-agent** series add `--review-delivery native` to that command. The
-  computer-use bridge requires the packet panel, as explained in METHODOLOGY §6.
-- `served_profile.py` — reads the server at `--ouroboros-url` back (a direct
-  request: no proxy, no redirect) and compares every value the rendered
-  settings file names. Both launchers record the result as
-  `server_observation` (typed public values, mismatches; no response body,
-  path or key) and refuse a server that serves a different chosen value before
-  a VM is claimed or booted. Both launchers require the address to serve their
-  `--data-dir`; the bridge leaves `OUROBOROS_MAX_ROUNDS` out of the comparison
-  (`not_compared`) because it rewrites that cap per phase. The step launcher's
-  `--allow-scaffold-mismatch` records and waives observed value differences only.
-  A missing observation, an unreadable settings file or a different server still refuses.
-- `METHODOLOGY.md` — official 2.0 protocol, scaffold disclosures, honest
-  runnable-vs-skeleton status, the cu_bridge final_answer lesson, and (§7.9) the
-  pre-registered multi-lane/dedup rules.
+  The bridge requires packet review. See METHODOLOGY §6.
+- `served_profile.py` reads the isolated server's settings and checks its
+  data directory. The bridge owns the per-phase round cap. Read the
+  manifest for settings that were checked and the task receipt for tool
+  and model evidence.
 - **Multiple lanes are supported; the lane-script GENERATOR is not in this
   release.** Overlapping runs are a supported configuration and the smoke uses
   them: several operator-written lane scripts, each invoking
@@ -68,33 +238,6 @@ Files:
   a fork, never a commit into it; never tasks/evaluators/scoring). Currently the
   docker provider's `LOCK_TIMEOUT` 10s→60s, which together with our constructor
   retry keeps concurrent lanes from dying on `/tmp/docker_port_allocation.lck`.
-- `osworld_adapter_skeleton.py` refuses to run unless the official environment,
-  live Ouroboros server, computer-use payload, and output-root isolation are all
-  present. It also requires `unix_computer_use` to have a fresh executable review
-  under the blocking review gate (`pass`/`advisory_pass` legacy aliases or
-  canonical `clean`/`warnings`) and then pass `skill_readiness_for_execution()`
-  for enabled state, grants, and dependencies. It writes fail-closed
-  ledger/manifest artifacts for blocked preflights when the output root is
-  outside `repo/` and runtime `data/`.
-  The readiness probe uses the same runtime skill loader/readiness gate and may
-  initialize empty state directories under the declared isolated data root. If
-  `--data-root` is omitted, the CLI uses `<output-root>/isolated_data`; it must
-  not point at live `/Users/anton/Ouroboros/data` for smoke runs.
-- `run_step_agent.py` is the external OSWorld step-loop runner. It resets an
-  official OSWorld VM, saves each screenshot beside the task trajectory under
-  the result directory, calls `ouroboros run --attach <screenshot>` for the next
-  structured action, executes those actions through `env.step(...)`, and records
-  the official trajectory plus denominator-preserving ledgers. It is the runnable
-  adapter; the skeleton remains a stricter installed-agent preflight path. Its
-  owner leaves are re-exported by it, so behaviour, flags and reward semantics
-  are unchanged: `step_agent_common.py` (run configuration dataclasses and two
-  shared primitives), `step_agent_env.py` (aligned upstream pin, provider
-  preflight, DesktopEnv construction/teardown, live-server guard),
-  `step_agent_claims.py` (cross-lane task claims and the scored-claim ledger of
-  METHODOLOGY §7.9), `step_agent_actions.py` (action translation and the
-  `WAIT`/`DONE`/`FAIL` specials) and `step_agent_policy.py`
-  (`OuroborosStepAgent`). `_preflight` deliberately stays in the launcher: its
-  runtime attestation is pinned to that file by the devtools test suite.
 - `run_cu_bridge_agent.py` is the **persistent-agent** OSWorld runner: it resets
   an official VM, publishes the VM HTTP target into the bench data dir's
   `unix_computer_use` skill state, submits ONE Ouroboros task (`--memory-mode
@@ -111,51 +254,14 @@ Files:
   read-only premise gate) and `cu_bridge_budget.py` (step/round budgets, proxy
   configuration, dataset and step-claim refusals, disclosure counters).
 
-Important step-loop details:
+The bridge's `cu_bridge_env.py` manages the desktop and
+`cu_bridge_claims.py` owns the cross-lane claims.
 
-- `--max_steps` defaults to 500 (the OSWorld 2.0 protocol budget). Inline
-  checkpoint evaluations (official 150/300-step curves), multi-phase tasks,
-  the user simulator, and `recording.mp4` are NOT implemented — final-state
-  evaluation only.
-- Per-example artifacts follow the official layout consumed by upstream
-  `show_result.py`: `traj.jsonl` rows with `step_num`/`action_timestamp`/
-  `action`/`response`/`reward`/`done`/`info`/`screenshot_file` (adapter
-  extras are namespaced under `adapter_debug`), post-action
-  `step_<n>_<ts>.png` screenshots, `result.txt`, and `result.json` when
-  `env.evaluate()` returns a dict.
-- Preflight validates the external environment and fails loudly with what is
-  missing: OSWorld checkout variant (`v1`/`v2` markers) and git commit vs the
-  pinned upstream, `desktop_env` presence, provider availability (`vmware`:
-  vmrun + `.vmx`; `docker`: reachable daemon; cloud providers are
-  unsupported), Ouroboros server/settings/model key, and output-root
-  isolation.
-- The evaluator checks VM STATE, not chat: the prompt says so explicitly, and
-  the runner captures the agent's terminal message into `final_answer` /
-  `terminal_action` / `infeasible_declared` in `task_outcome.json` and
-  `result_index.jsonl` so "answered in chat" is auditable instead of an empty
-  field (cu_bridge sample-60 lesson; METHODOLOGY.md §4).
-- Screenshots are passed as native image attachments to the model. `vlm_query`
-  remains a fallback for non-vision models.
-- Shell actions are written into a temporary in-VM script and executed by path;
-  the raw command is base64-encoded inside the action snippet. This prevents
-  `pkill -f <pattern>` from matching the wrapper process's own argv.
-- The prompt is in-app first: when a task names an application, work in that
-  application or reopen/verify direct file edits in that application before
-  `done`.
-- The agent may return a `notes` field; the runner carries recent notes across
-  otherwise stateless Ouroboros steps.
-- `claude_code_edit` is withheld per step by default (`--disable-tools`).
-
-Important cu_bridge details (`run_cu_bridge_agent.py`):
-
-- **Start the isolated Ouroboros server with `unix_computer_use` ALREADY
-  ENABLED.** The server loads enabled+reviewed extensions only at
-  startup (`reload_all`). The runner's `_enable_skill` writes `enabled.json`,
-  which a server started BEFORE that write will not hot-reload — the skill's
-  `ext_*` tools then come back "Not found" and the agent declares the task
-  infeasible. Seed the skill state (enabled) before `server.py` starts (the
-  parallel orchestrator does this by starting a fresh isolated server per task
-  after seeding), or restart the server after enabling.
+- Start an isolated server once with an empty skill directory and the
+  rendered settings. Enable `unix_computer_use` in that installation and
+  restart the server to load it. Seeding the skill before the first start
+  can enable unrelated default extensions. Check that only the intended
+  skill is enabled before submitting untrusted instructions.
 - One persistent Ouroboros run per task drives the VM through
   `unix_computer_use` (osworld_http backend), instead of the host driving
   `env.step`. GUI actions therefore go straight to the guest `/execute` server
@@ -188,8 +294,7 @@ Important cu_bridge details (`run_cu_bridge_agent.py`):
   `llm_rounds`, `screenshots`, `gui_action_calls`, `remote_exec_calls`) and
   `max_rounds_effective`, and a `task_receipt`: the model the task's own record
   names and whether its contract withheld the host tools the runner asked to
-  withhold. The step-loop lane makes one stateless call per step and keeps no
-  task-level receipt. The manifest records the OSWorld checkout variant/pin
+  withhold. The manifest records the OSWorld checkout variant and revision
   (`osworld_checkout`) and `a11y_enabled`. The budget is the Ouroboros server's
   `OUROBOROS_MAX_ROUNDS` (200 in `settings_base.json`; the runtime itself ships
   `unlimited`) plus `--task_timeout_sec`; this is NOT a 100-step leaderboard cap —
@@ -210,26 +315,10 @@ python devtools/benchmarks/osworld/run_cu_bridge_agent.py \
   --provider_name docker \
   --path_to_vm /path/to/Ubuntu.qcow2 \
   --task evaluation_examples/examples/multi_apps/48d05431-6cd5-4e76-82eb-12b60d823f7d.json \
-  --result_dir results/osworld_cu_bridge \
+  --result_dir /path/to/bench_runs/osworld_cu_bridge \
   --data-dir /path/to/bench_data \
   --target-file /path/to/bench_data/cu_target.txt \
   --ouroboros-url http://127.0.0.1:8780
-```
-
-Example step-loop smoke:
-
-```bash
-# Use an isolated server, its own --data-dir, and a fresh --result_dir for each retry.
-# --allow-live-server permits the default port 8765, not the desktop data folder.
-python devtools/benchmarks/osworld/run_step_agent.py \
-  --osworld-root /path/to/OSWorld \
-  --task evaluation_examples/examples/multi_apps/48d05431-6cd5-4e76-82eb-12b60d823f7d.json \
-  --result_dir results/osworld_step_agent \
-  --ouroboros-url http://127.0.0.1:8770 \
-  --data-dir /path/to/bench_data \
-  --settings-path /path/to/bench_data/settings.json \
-  --model anthropic/claude-sonnet-4.6 \
-  --max_steps 5
 ```
 
 For current official OSWorld comparisons, run on the official

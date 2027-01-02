@@ -934,30 +934,6 @@ def test_programbench_target_actor_is_durable_before_discovery_and_first_task_cr
     assert final["extra"]["error"]["type"] == "RuntimeError"
 
 
-def test_osworld_allowed_target_mismatch_records_the_actual_actor():
-    from devtools.benchmarks.osworld import run_step_agent as rsa
-
-    actual = single_model_subagents_setting("anthropic/claude-fable-5")
-    manifest = {"harness": {}}
-    preflight = {
-        "details": {
-            "scaffold_mismatch_allowed": ["actor drift"],
-            "target_runtime_actor": runtime_actor_snapshot(
-                {
-                    "OUROBOROS_MODEL": "anthropic/claude-fable-5",
-                    "OUROBOROS_SUBAGENTS": actual,
-                },
-                expected_model="openai/gpt-5.5",
-            ),
-        }
-    }
-    rsa._bind_target_actor(manifest, preflight)
-    assert _only_target(json.dumps(manifest["available_subagents"])) == (
-        "anthropic/claude-fable-5"
-    )
-    assert manifest["harness"]["target_runtime_actor"]["mismatches"]
-
-
 def test_osworld_cu_bridge_validates_declared_and_target_actor(tmp_path, monkeypatch):
     from devtools.benchmarks.osworld import run_cu_bridge_agent as cu
 

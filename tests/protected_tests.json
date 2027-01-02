@@ -2596,9 +2596,6 @@
   "tests/test_original_tree_cost_ceiling.py::test_a_pre_upgrade_child_of_an_ordinary_root_loses_the_removed_default": [
    1128
   ],
-  "tests/test_osworld_adapter.py::test_preflight_verifies_server_scaffold_settings": [
-   1731
-  ],
   "tests/test_owner_continue.py::test_continue_reads_a_custody_stamp_by_the_cause_beneath_it": [
    1583
   ],
