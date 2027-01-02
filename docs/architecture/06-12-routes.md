@@ -79,7 +79,7 @@ The focus reports the unknown outcome and ends without a new request if part of 
 
 Otherwise, once the call ends and cannot be rejoined, a new request may follow. It names the old attempt and states that its outcome and any unreported cost stay unknown. It goes to a configured route or, after a probe that generates no text gets a reply, to the same provider. A program on my human's computer must prove it holds the model. One that cannot, such as a gateway, gets no new request this way.
 
-A fallback notice can name Claude Code's cause when both Claudexor receipts agree. Retries and charges stay unchanged.
+A fallback notice can name a usage limit, a missing account or, when both Claudexor receipts agree, Claude Code's cause. It changes no charge. A pool refusal caused by quota, alone or with missing sign-ins, is not repeated at once, with or without a date.
 
 Tool results that arrived are kept, and only an accepted reply starts more tools. A helper that supervises a delegated run and loses its own answer waits while that run lives and buys no new reply. Work an older version paused in such a round gets one new send, only by my human's explicit Resume.
 
