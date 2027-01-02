@@ -2,24 +2,17 @@
 
 ``spawn_supervised`` records a child in ``state/process_ledger.jsonl`` after Popen.
 Pool workers record themselves under the ledger lock before taking work.
-The reaper (server startup + periodic tick) then
-kills ledger entries whose owning generation is gone, and only the process a
-row proves by its birth (``_recorded_identity``) — never by command-line
-class, so a dev instance can never reap a packaged instance's processes (or
-vice versa).
+Startup and periodic sweeps prove orphans by birth (``_recorded_identity``),
+never command-line class: dev and packaged installs must spare each other.
 
 Scopes:
-  - ``task``:    dies with its owning task; reapable as soon as the task is no
-                 longer running (and always across server generations).
+  - ``task``:    reapable when its task ends or the server generation changes.
   - ``session``: dies with the server generation (session_id mismatch → reap).
-  - ``daemon``:  installation-owned processes (e.g. the shared Claudexor daemon)
-                 outlive generations — never killed. Skill COMPANIONS also record
-                 daemon scope but are the exception: ``reap_orphaned_processes``
-                 ends those of an earlier generation.
+  - ``daemon``:  outlives a generation (e.g. the shared Claudexor daemon).
+                 ``reap_orphaned_processes`` ends only earlier skill companions in this scope.
 
-This module deliberately lives OUTSIDE platform_layer (primitives-only) and
-adds no policy to the panic layers it complements (``_active_subprocesses``,
-Windows Job Objects).
+Policy lives here, not in platform_layer. This complements the Panic backstops
+(``_active_subprocesses``, Windows Job Objects).
 """
 
 from __future__ import annotations
@@ -412,22 +405,27 @@ def recorded_alive(entry: Dict[str, Any]) -> bool:
 
 def signal_recorded(entry: Dict[str, Any], retained: Any = (), *, at_once: bool = False, wait: float = 2.0,
                     before: Any = None) -> bool:
-    """Request the forced end of what one unmarked row names: its process, proven by birth, with the group it leads,
-    or, where that group takes no signal, with all below it, each by its own birth (``kill_measured_tree``).
-    False: it is not proven and nothing was signalled (once that process is gone, its number may lead another program's
-    group), the system took no signal for it, or its Windows tree did not end whole. ``retained``: installation daemon
-    roots, spared with their descendants. ``at_once`` (Panic): a Windows root is asked before its children are read, and
-    nobody waits; ``wait`` and ``before`` are ``windows_end_tree``'s otherwise."""
+    """Stop the proven process and any group it leads, falling back to ``kill_measured_tree``. Once the process is
+    gone its number may lead a stranger's group. Spare retained daemons and their descendants. True means POSIX took
+    a signal or the Windows tree ended. ``at_once`` (Panic) asks the Windows root first without waiting; otherwise
+    ``wait`` and ``before`` go to ``windows_end_tree``."""
+    return _signal_recorded(entry, retained, at_once=at_once, wait=wait, before=before) is True
+
+
+def _signal_recorded(entry, retained=(), *, at_once=False, wait=2.0, before=None) -> bool | None:
+    """None means no proof to act on. False means proof, but no accepted signal or no confirmed Windows tree exit."""
     from ouroboros.platform_layer import kill_pid_tree
 
     pid, group, spared = int(entry.get("pid") or 0), _led_group(entry), {"exclude_pids": set(retained)} if retained else {}
     birth = "" if IS_WINDOWS else process_start_time(pid)  # read first: the proof that follows is of its bearer
     if not _fingerprint_matches(entry, require_measured=True) and not recorded_tree_owed(entry):
-        return False
+        return None
     if IS_WINDOWS:
         same, measured, _ = _recorded_identity(entry)
-        return same is True and windows_end_tree(pid, measured["start_time"], retained, wait=0.0 if at_once else wait,
-                                                 force=at_once, before=(lambda: True) if at_once else before)
+        if same is not True:
+            return None
+        return windows_end_tree(pid, measured["start_time"], retained, wait=0.0 if at_once else wait,
+                                force=at_once, before=(lambda: True) if at_once else before)
     sent = bool(group) and kill_process_group_id(group, **spared) is not False
     if not sent or (retained and pid_is_alive(pid)):  # a spared root in that group refuses it whole: the others by PID
         sent = kill_pid_tree(pid, **spared, birth=birth) is not False or sent
@@ -531,23 +529,28 @@ def _read_ledger(drive_root: pathlib.Path) -> List[Dict[str, Any]]:
 
 
 def stop_recorded_companions(drive_root: pathlib.Path, log, *, earlier: bool = False, bounded: bool = False) -> List[int]:
-    """End this installation's companions by their ledger rows, each only where its birth proves it, with the group it
-    leads (``signal_recorded``): never a PID or a port some other file names. One that cannot be proven is named in one
-    ``log`` line and left running. The launcher's every close and Panic use it, waiting for nothing; ``earlier`` is a
-    server's start, which ends what an earlier server left and sees it gone, since its own companions take that place.
-    The ledger is read without waiting, one regular file, ``bounded`` within ``LIMITED_LEDGER_CAP`` (#5015)."""
+    """At launcher close, Panic and startup, stop companions by proven birth, never a saved PID or port alone.
+    Only startup (``earlier``) adds an exit poll before the new companions take their place.
+    Return PIDs with a positive ``signal_recorded`` result. A refusal stays unconfirmed even if the leader disappears.
+    Read one regular ledger without waiting, within ``LIMITED_LEDGER_CAP`` if bounded (#5015)."""
     readable, rows, _ = _read_ledger_records(pathlib.Path(drive_root), strict=False, cap=LIMITED_LEDGER_CAP if bounded else -1)
     if not readable:
         log.warning("Companions left running, if any: the process ledger that names them cannot be read")
     rows = [row for row in rows if str(row.get("purpose") or "").startswith("companion:") and _fingerprint_matches(row)
             and not (earlier and str(row.get("session_id") or "") == _SESSION_ID)]
-    asked = [row for row in rows if signal_recorded(row)]
+    answers = [(row, _signal_recorded(row)) for row in rows]
+    asked = [row for row, sent in answers if sent]
     deadline = time.monotonic() + (_REAP_CONFIRM_SEC if earlier else 0.0)
     while any(map(_fingerprint_matches, asked)) and time.monotonic() < deadline:
         time.sleep(0.05)
-    still = list(filter(_fingerprint_matches, asked))
-    for said, named in (("stopped", [r for r in asked if r not in still]), ("asked to end, not seen to", still),
-                        ("left running, not proven this installation's own", [r for r in rows if r not in asked])):
+    stopped, unconfirmed, unproven = [], [], []
+    for row, sent in answers:
+        if sent is None:
+            unproven.append(row)
+        else:
+            (stopped if sent and not _fingerprint_matches(row) else unconfirmed).append(row)
+    for said, named in (("stopped", stopped), ("asked to end, not seen to", unconfirmed),
+                        ("left running, not proven this installation's own", unproven)):
         if named:
             log.warning("Companions %s: %s", said, "; ".join(f"{row['purpose']} pid={row['pid']}" for row in named))
     return [int(row["pid"]) for row in asked]

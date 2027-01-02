@@ -584,18 +584,51 @@ def test_every_close_ends_only_the_companions_their_custody_row_proves(launcher_
         stranger.stdout.close()
 
 
-def test_a_companion_no_signal_reached_is_not_called_stopped(launcher_root, monkeypatch, caplog, sentinel):
+@pytest.mark.parametrize("sent", [False, True], ids=["refused", "accepted_still_alive"])
+def test_a_companion_no_signal_reached_is_not_called_stopped(launcher_root, monkeypatch, caplog, sentinel, sent):
     """A close waits for nothing. The one it could not end, or did not yet see end, is said to have been asked only."""
-    from ouroboros import process_custody
+    import logging
+
+    from ouroboros import platform_layer, process_custody
 
     launcher, data = launcher_root
     process_custody.ledger_path(data).write_text(json.dumps({
         "pid": sentinel.pid, "pgid": sentinel.pid, "purpose": "companion:skill:held", "scope": "daemon",
         "fingerprint": process_custody.process_fingerprint(sentinel.pid, sentinel.args)}) + "\n", encoding="utf-8")
-    monkeypatch.setattr(process_custody, "kill_process_group_id", lambda *_a, **_kw: False)  # the system refuses it
-    _companion_close(launcher, monkeypatch)
+    birth = process_custody.process_start_time(sentinel.pid)
+    assert birth
+    calls = []
+    monkeypatch.setattr(process_custody, "kill_process_group_id", lambda group: calls.append(("group", group)) or False)
+    monkeypatch.setattr(platform_layer, "kill_pid_tree", lambda pid, *, birth: calls.append(("tree", pid, birth)) or sent)
+    with caplog.at_level(logging.WARNING):
+        _companion_close(launcher, monkeypatch)
     [said] = [record.getMessage() for record in caplog.records if "Companions" in record.getMessage()]
-    assert said == f"Companions asked to end, not seen to: companion:skill:held pid={sentinel.pid}" and sentinel.poll() is None
+    assert calls == [("group", sentinel.pid), ("tree", sentinel.pid, birth)]
+    assert said == f"Companions asked to end, not seen to: companion:skill:held pid={sentinel.pid}"
+    assert sentinel.poll() is None
+
+
+def test_a_disappearing_leader_does_not_turn_a_refusal_into_a_confirmed_stop(tmp_path, monkeypatch, caplog, native_guard):
+    """Both leaders disappear during the request. Only the first group took its signal."""
+    import logging
+
+    from ouroboros import platform_layer
+    from ouroboros import process_custody as custody
+
+    alive = {470001, 470002}
+    rows = [{"pid": pid, "pgid": pid, "purpose": "companion:skill:test"} for pid in sorted(alive)]
+    monkeypatch.setattr(custody, "_read_ledger_records", lambda *_a, **_kw: (True, rows, b""))
+    monkeypatch.setattr(custody, "_fingerprint_matches", lambda row, **_kw: row["pid"] in alive)
+    monkeypatch.setattr(custody, "process_start_time", lambda pid: "birth")
+    monkeypatch.setattr(custody, "kill_process_group_id", lambda pid: alive.remove(pid) or pid == 470001)
+    monkeypatch.setattr(platform_layer, "kill_pid_tree", lambda pid, *, birth: False)
+    log = logging.getLogger("test.companion.close")
+    with caplog.at_level(logging.WARNING, logger=log.name):
+        assert custody.stop_recorded_companions(tmp_path, log) == [470001]
+    assert not alive
+    assert [r.getMessage() for r in caplog.records if r.name == log.name] == [
+        "Companions stopped: companion:skill:test pid=470001",
+        "Companions asked to end, not seen to: companion:skill:test pid=470002"]
 
 
 @pytest.mark.parametrize("ledger", ["folder", "fifo", "oversize"])
